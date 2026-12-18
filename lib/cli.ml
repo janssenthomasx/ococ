@@ -6871,15 +6871,28 @@ let env_secret_handler_of ctx ~session =
              ("kind", Json.String "env-secret");
              ("message", Json.String request.message);
              ("name", Json.String request.name);
-             ( "defaultScope",
-               Json.String
-                 (Tool_hooks.Env_secret.scope_to_string
-                    request.default_scope) );
-             ("projectID", Json.String (env_secret_project_id ~session ctx));
            ]
+          @ (match request.reason with
+             | Some reason -> [ ("reason", Json.String reason) ]
+             | None -> [])
+          @ [
+              ( "defaultScope",
+                Json.String
+                  (Tool_hooks.Env_secret.scope_to_string
+                     request.default_scope) );
+              ("projectID", Json.String (env_secret_project_id ~session ctx));
+            ]
           @
-          match request.reason with
-          | Some reason -> [ ("reason", Json.String reason) ]
+          match !Tool_hooks.Env_secret.form_tool with
+          | Some (message_id, id) ->
+              [
+                ( "tool",
+                  Json.Object
+                    [
+                      ("messageID", Json.String message_id);
+                      ("id", Json.String id);
+                    ] );
+              ]
           | None -> [])
       in
       match
@@ -6901,10 +6914,16 @@ let env_secret_handler_of ctx ~session =
           in
           Tool_hooks.Env_secret.Answered { status; scope }
     in
-    Tool_hooks.Env_secret.execute
-      ~authorize:(fun _ -> true)
-      ~list:(fun () -> env_secret_summaries ~session ctx)
-      ~ask input
+    match
+      Tool_hooks.Env_secret.execute_with_metadata
+        ~authorize:(fun _ -> true)
+        ~list:(fun () -> env_secret_summaries ~session ctx)
+        ~ask input
+    with
+    | Ok _ as ok -> ok
+    | Error (message, metadata) ->
+        Tool_hooks.Env_secret.last_error_metadata := metadata;
+        Error message
 
 
 (* ---------- namespace tools wiring (opencode.*/machine/
@@ -7156,7 +7175,19 @@ let namespace_handler_of ctx ~session ~run_child =
               registry);
     }
   in
-  Tool_namespace_wire.handler env
+  fun path input ->
+    let local = session.Session.location.workspaceID = None in
+    Tool_namespace_wire.local_environment := (local, local);
+    Tool_namespace_wire.skill_virtual :=
+      (fun id ->
+        match
+          List.find_opt
+            (fun (skill : Instructions.skill) -> skill.id = id)
+            (skills_of ~directory:(session_directory session) ctx)
+        with
+        | Some skill -> String.starts_with ~prefix:"skill://" skill.path
+        | None -> false);
+    Tool_namespace_wire.handler env path input
 
 (* ---------- generate_image / generate_video ---------- *)
 
@@ -7335,10 +7366,7 @@ let deliver_media_notice ctx ~session_id ~kind ~id ~state body =
 
 let media_handler_of ctx ~session ~agent =
   let cwd = session_directory session in
-  let policy = policy_of agent session in
-  let denied action resource =
-    (Permission.evaluate policy action resource).effect = Permission.Deny
-  in
+  ignore agent;
   let wait =
     flag_of ctx "full_codemode" && flag_of ctx "codemode_wait"
     && not (flag_of ctx "subagent_join")
@@ -7357,92 +7385,171 @@ let media_handler_of ctx ~session ~agent =
     | Some (Message.String value) -> Some value
     | _ -> None
   in
-  let authorize_target path =
-    (* external-directory + edit on the target (and, for video, the
-       -1 sibling) when it lands outside the session directory. *)
-    let directory = Filename.dirname path in
-    let inside =
-      directory = cwd
-      || String.starts_with ~prefix:(cwd ^ "/") directory
+  let resource_of absolute =
+    if Tool_read.contains ~root:cwd absolute then
+      if absolute = cwd then "."
+      else
+        String.sub absolute (String.length cwd + 1)
+          (String.length absolute - String.length cwd - 1)
+    else absolute
+  in
+  let assert_leaf action resources save metadata =
+    Permission.assert_leaf
+      { Permission.action; resources; save; metadata }
+  in
+  (* FileAccess.authorizeExternal + edit/read asserts, in leaf
+     order: external boundary first, then the action itself. *)
+  let authorize_external paths =
+    let outside =
+      List.filter
+        (fun path -> not (Tool_read.contains ~root:cwd path))
+        paths
     in
-    if (not inside) && denied "external_directory" directory then
-      Error "Permission denied: external_directory"
-    else if denied "edit" path then Error "Permission denied: edit"
-    else Ok ()
+    match outside with
+    | [] -> Ok ()
+    | _ ->
+        assert_leaf "external_directory"
+          (List.map
+             (fun path -> Filename.dirname path ^ "/*")
+             outside)
+          (Some [ "*" ]) []
+  in
+  let authorize_target paths =
+    match authorize_external paths with
+    | Error message -> Error message
+    | Ok () ->
+        assert_leaf "edit"
+          (List.map resource_of paths)
+          (Some [ "*" ]) []
+  in
+  let authorize_read path =
+    match authorize_external [ path ] with
+    | Error message -> Error message
+    | Ok () ->
+        assert_leaf "read" [ resource_of path ] (Some [ "*" ]) []
+  in
+  let assert_generate action input model_ref =
+    let metadata =
+      match input with
+      | Message.Object fields ->
+          List.filter
+            (fun (name, _) ->
+              List.mem name
+                [
+                  "prompt";
+                  "images";
+                  "start";
+                  "end";
+                  "references";
+                  "aspect";
+                  "resolution";
+                  "duration";
+                  "sound";
+                  "path";
+                ])
+            fields
+          @ [ ("model", Message.String model_ref) ]
+      | _ -> [ ("model", Message.String model_ref) ]
+    in
+    assert_leaf action [ model_ref ] (Some [ "*" ]) metadata
   in
   let download ~source ~max_bytes =
-    if denied "webfetch" source then Error "Permission denied: webfetch"
-    else
-      let request =
-        Provider_transport.make_request ~url:source ~body:""
-          ~headers:[ ("User-Agent", user_agent ()) ] ~method_:"GET" ()
-      in
-      match Provider_transport.send_collect request with
-      | Error error ->
-          Error
-            (Printf.sprintf "Unable to download %s: %s" source
-               error.Provider_transport.message)
-      | Ok (_info, bytes) ->
+    match
+      assert_leaf "webfetch" [ source ]
+        (Some (Permission.site source))
+        [ ("url", Message.String source) ]
+    with
+    | Error message -> Error message
+    | Ok () ->
+        let request =
+          Provider_transport.make_request ~url:source ~body:""
+            ~headers:[ ("User-Agent", user_agent ()) ] ~method_:"GET"
+            ~timeouts:(Provider_transport.timeouts_of_total 30_000)
+            ()
+        in
+        (match Provider_transport.send_collect request with
+         | Error error ->
+             if error.Provider_transport.scope <> None then
+               Error (Printf.sprintf "Timed out downloading %s." source)
+             else Error (Printf.sprintf "Unable to download %s" source)
+         | Ok (_info, bytes) ->
+             if String.length bytes > max_bytes then
+               Error
+                 (Printf.sprintf "%s is larger than %d MiB." source
+                    (max_bytes / 1024 / 1024))
+             else Ok bytes)
+  in
+  let load_local ~source ~max_bytes =
+    let path = media_resolve_path ~cwd source in
+    match authorize_read path with
+    | Error message -> Error message
+    | Ok () ->
+        if not (Sys.file_exists path) then
+          Error ("File not found: " ^ source)
+        else
+          let bytes = media_read_file path in
           if String.length bytes > max_bytes then
             Error
               (Printf.sprintf "%s is larger than %d MiB." source
                  (max_bytes / 1024 / 1024))
           else Ok bytes
   in
-  let load_local ~source ~max_bytes =
-    let path = media_resolve_path ~cwd source in
-    if not (Sys.file_exists path) then
-      Error ("File not found: " ^ source)
-    else
-      let bytes = media_read_file path in
-      if String.length bytes > max_bytes then
-        Error
-          (Printf.sprintf "%s is larger than %d MiB." source
-             (max_bytes / 1024 / 1024))
-      else Ok bytes
-  in
   let generate_image input =
     let prompt = Option.value (string_field input "prompt") ~default:"" in
-    if prompt = "" then Error "prompt must not be empty"
-    else
-      let images =
-        match field input "images" with
-        | Some (Message.Array items) ->
-            List.filter_map
-              (function Message.String value -> Some value | _ -> None)
-              items
-        | _ -> []
-      in
-      let aspect = string_field input "aspect" in
-      match aspect with
-      | Some aspect when not (Tool_media.valid_aspect aspect) ->
-          Error
-            (Printf.sprintf
-               "Invalid aspect \"%s\". Use \"width:height\", such as \
-                \"16:9\" or \"1:1\"."
-               aspect)
-      | _ -> (
-          let configured =
-            match media_setting ctx "image" with
-            | Tool_media.Enabled configured -> configured
-            | Tool_media.Disabled -> None
-          in
-          let available =
-            List.map media_model_of (media_models ctx "image")
-          in
-          match
-            Tool_media.resolve ~kind:"image" ~available ~configured
-              ~session_provider ~images:(images <> [])
-              (string_field input "model")
-          with
-          | Error message -> Error message
-          | Ok resolved ->
-              let model_ref =
-                Tool_media.ref_string resolved.model resolved.variant
-              in
-              if denied "generate_image" model_ref then
-                Error "Permission denied: generate_image"
-              else
+    let images =
+      match field input "images" with
+      | Some (Message.Array items) ->
+          List.filter_map
+            (function Message.String value -> Some value | _ -> None)
+            items
+      | _ -> []
+    in
+    let aspect = string_field input "aspect" in
+    let configured =
+      match media_setting ctx "image" with
+      | Tool_media.Enabled configured -> configured
+      | Tool_media.Disabled -> None
+    in
+    let available = List.map media_model_of (media_models ctx "image") in
+    match
+      Tool_media.resolve ~kind:"image" ~available ~configured
+        ~session_provider ~images:(images <> [])
+        (string_field input "model")
+    with
+    | Error message -> Error message
+    | Ok resolved -> (
+        match aspect with
+        | Some aspect when not (Tool_media.valid_aspect aspect) ->
+            Error
+              (Printf.sprintf
+                 "Invalid aspect \"%s\". Use \"width:height\", such as \
+                  \"16:9\" or \"1:1\"."
+                 aspect)
+        | _ ->
+            let model_ref =
+              Tool_media.ref_string resolved.model resolved.variant
+            in
+            let stem =
+              match string_field input "path" with
+              | Some path ->
+                  media_strip_extension (media_resolve_path ~cwd path)
+              | None ->
+                  let paths = Global_paths.current () in
+                  Filename.concat
+                    (Filename.concat
+                       (Filename.concat paths.tmp "images")
+                       session.Session.id)
+                    ("image_" ^ Message.Identifier.ascending ())
+            in
+            match assert_generate "generate_image" input model_ref with
+            | Error message -> Error message
+            | Ok () -> (
+                match
+                  if string_field input "path" = None then Ok ()
+                  else authorize_target [ stem; stem ^ ".png" ]
+                with
+                | Error message -> Error message
+                | Ok () ->
                 (* Load input images in the foreground so a bad
                    source fails the call, as in the original. *)
                 let rec load acc = function
@@ -7471,26 +7578,7 @@ let media_handler_of ctx ~session ~agent =
                 in
                 (match load [] images with
                  | Error message -> Error message
-                 | Ok loaded ->
-                     let stem =
-                       match string_field input "path" with
-                       | Some path ->
-                           media_strip_extension
-                             (media_resolve_path ~cwd path)
-                       | None ->
-                           let paths = Global_paths.current () in
-                           Filename.concat
-                             (Filename.concat
-                                (Filename.concat paths.tmp "images")
-                                session.Session.id)
-                             ("image_" ^ Message.Identifier.ascending ())
-                     in
-                     (match
-                        if string_field input "path" = None then Ok ()
-                        else authorize_target stem
-                      with
-                      | Error message -> Error message
-                      | Ok () ->
+                 | Ok loaded -> (
                           let id =
                             "image_" ^ Message.Identifier.ascending ()
                           in
@@ -7666,57 +7754,83 @@ let media_handler_of ctx ~session ~agent =
                                               ~ref:model_ref ~warnings
                                               ~failed:!failed)))
                                ());
+                          let started =
+                            Tool_media.Image.started_output ~id
+                              ~ref:model_ref ~stem ~note:resolved.note ~wait
+                          in
                           Ok
-                            ( Tool_media.Image.started_output ~id ~ref:model_ref ~stem
-                                ~note:resolved.note ~wait,
-                              None,
+                            ( started,
+                              Some (Message.String started),
                               Some
                                 [
                                   ("path", Message.String stem);
                                   ("model", Message.String model_ref);
                                   ("jobID", Message.String id);
-                                ] ))))
+                                ] )))))
   in
   let generate_video input =
     let prompt = Option.value (string_field input "prompt") ~default:"" in
-    if prompt = "" then Error "prompt must not be empty"
-    else
-      let aspect = string_field input "aspect" in
-      match aspect with
-      | Some aspect when not (Tool_media.valid_video_aspect aspect) ->
-          Error
-            (Printf.sprintf
-               "Invalid aspect \"%s\". Use \"width:height\", such as \
-                \"16:9\", or \"auto\"."
-               aspect)
-      | _ -> (
-          let configured =
-            match media_setting ctx "video" with
-            | Tool_media.Enabled configured -> configured
-            | Tool_media.Disabled -> None
-          in
-          let available =
-            List.map media_model_of (media_models ctx "video")
-          in
-          match
-            Tool_media.resolve ~kind:"video" ~available ~configured
-              ~session_provider ~images:false (string_field input "model")
-          with
-          | Error message -> Error message
-          | Ok resolved ->
-              let model_ref =
-                Tool_media.ref_string resolved.model resolved.variant
-              in
-              if denied "generate_video" model_ref then
-                Error "Permission denied: generate_video"
-              else
+    let aspect = string_field input "aspect" in
+    let configured =
+      match media_setting ctx "video" with
+      | Tool_media.Enabled configured -> configured
+      | Tool_media.Disabled -> None
+    in
+    let available = List.map media_model_of (media_models ctx "video") in
+    match
+      Tool_media.resolve ~kind:"video" ~available ~configured
+        ~session_provider ~images:false (string_field input "model")
+    with
+    | Error message -> Error message
+    | Ok resolved -> (
+        match aspect with
+        | Some aspect when not (Tool_media.valid_video_aspect aspect) ->
+            Error
+              (Printf.sprintf
+                 "Invalid aspect \"%s\". Use \"width:height\", such as \
+                  \"16:9\", or \"auto\"."
+                 aspect)
+        | _ ->
+            let model_ref =
+              Tool_media.ref_string resolved.model resolved.variant
+            in
+            let file =
+              match string_field input "path" with
+              | Some path -> media_resolve_path ~cwd path
+              | None ->
+                  let paths = Global_paths.current () in
+                  Filename.concat
+                    (Filename.concat
+                       (Filename.concat paths.tmp "videos")
+                       session.Session.id)
+                    ("video_" ^ Message.Identifier.ascending () ^ ".mp4")
+            in
+            match assert_generate "generate_video" input model_ref with
+            | Error message -> Error message
+            | Ok () -> (
+                match
+                  if string_field input "path" = None then Ok ()
+                  else
+                    authorize_target
+                      [
+                        file;
+                        media_strip_extension file ^ "-1"
+                        ^ Filename.extension file;
+                      ]
+                with
+                | Error message -> Error message
+                | Ok () ->
                 (* Media inputs: URLs pass through after webfetch
                    permission; local files are read inline. *)
                 let load_media ~expect value =
                   if media_is_url value then
-                    if denied "webfetch" value then
-                      Error "Permission denied: webfetch"
-                    else
+                    match
+                      assert_leaf "webfetch" [ value ]
+                        (Some (Permission.site value))
+                        [ ("url", Message.String value) ]
+                    with
+                    | Error message -> Error message
+                    | Ok () ->
                       Ok
                         (Json.Object
                            ([
@@ -7802,30 +7916,7 @@ let media_handler_of ctx ~session ~agent =
                            Tool_media.configured_duration configured
                              resolved.model
                      in
-                     let file =
-                       match string_field input "path" with
-                       | Some path -> media_resolve_path ~cwd path
-                       | None ->
-                           let paths = Global_paths.current () in
-                           Filename.concat
-                             (Filename.concat
-                                (Filename.concat paths.tmp "videos")
-                                session.Session.id)
-                             ("video_" ^ Message.Identifier.ascending ()
-                            ^ ".mp4")
-                     in
-                     (match
-                        if string_field input "path" = None then Ok ()
-                        else
-                          match authorize_target file with
-                          | Error message -> Error message
-                          | Ok () ->
-                              authorize_target
-                                (media_strip_extension file ^ "-1"
-                               ^ Filename.extension file)
-                      with
-                      | Error message -> Error message
-                      | Ok () ->
+                     (
                           let payload =
                             Json.Object
                               ([
@@ -8192,17 +8283,23 @@ let media_handler_of ctx ~session ~agent =
                                       poll ())
                                     ());
                                Ok
-                                 ( Tool_media.Video.started_output ~id ~ref:model_ref
-                                     ~model_given:
-                                       (string_field input "model" <> None)
-                                     ~file ~wait,
-                                   None,
+                                 (let started =
+                                    Tool_media.Video.started_output ~id
+                                      ~ref:model_ref
+                                      ~model_given:
+                                        (match string_field input "model" with
+                                         | Some model -> model <> ""
+                                         | None -> false)
+                                      ~file ~wait
+                                  in
+                                  ( started,
+                                    Some (Message.String started),
                                    Some
                                      [
                                        ("path", Message.String file);
                                        ("model", Message.String model_ref);
                                        ("jobID", Message.String id);
-                                     ] )))))
+                                     ] )))))))
   in
   fun name input ->
     if name = "generate_image" then generate_image input
@@ -8326,7 +8423,14 @@ let classify_handler_of ctx ~session payload =
   in
   let resolve =
     match field "model" with
-    | Some (Message.String input) -> (
+    | Some (Message.String input) when input <> "" -> (
+        (* Model.Ref: provider/id with an optional #variant suffix
+           that lookup ignores; the id may contain slashes. *)
+        let input =
+          match String.index_opt input '#' with
+          | Some hash -> String.sub input 0 hash
+          | None -> input
+        in
         match String.index_opt input '/' with
         | None -> Error (Classify.invalid_model input)
         | Some i ->
@@ -8405,7 +8509,7 @@ let classify_handler_of ctx ~session payload =
           ]
       in
       (match Generate_ops.generate_decisions (media_env ctx) body with
-      | Error error -> Error (Classify.unable ^ ": " ^ media_gen_error_message error)
+      | Error _ -> Error Classify.unable
       | Ok result ->
           let answers =
             match Json.find "answers" result with
@@ -8420,9 +8524,7 @@ let classify_handler_of ctx ~session payload =
             @ (match Json.find "tokens" result with
               | Some tokens -> [ ("tokens", of_json tokens) ]
               | None -> [])
-            @ (match Json.find "usage" result with
-              | Some usage -> [ ("tokens", of_json usage) ]
-              | None -> [])
+            @ []
           in
           Ok
             ( String.concat "\n" (List.map Classify.line answers),
@@ -9804,6 +9906,11 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
         (Shell_select.name
            (Shell_select.resolve_service ctx.config_wire.Config_wire.shell
               Shell_select.Compat))
+      (* environment.local / local id: a workspace sandbox session
+         (workspaceID set) registers neither move/worktree/
+         cross-session nor machine/automation. *)
+      ~local:(session.Session.location.workspaceID = None)
+      ~local_id:(session.Session.location.workspaceID = None)
       ()
   in
   (* History is loaded fresh at every step (advanceToStep), not

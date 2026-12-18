@@ -9500,6 +9500,23 @@ let automation_handler state request operation params =
                                    Json.Number (string_of_int due) );
                                ]
                            | None -> [])
+                        @ (match string_field payload "expires" with
+                           | Some expires -> (
+                               match Identity.parse_iso8601_ms expires with
+                               | Some ms ->
+                                   [
+                                     ( "expires",
+                                       Json.Number (string_of_int ms) );
+                                   ]
+                               | None -> [])
+                           | None -> [])
+                        @ (match string_field payload "timeout" with
+                           | Some timeout ->
+                               [ ("timeout", Json.String timeout) ]
+                           | None -> [])
+                        @ (match Json.find "state" payload with
+                           | Some state -> [ ("state", state) ]
+                           | None -> [])
                         @ [
                             ("runCount", Json.Number "0");
                             ( "time",

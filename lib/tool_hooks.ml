@@ -777,14 +777,24 @@ module Env_secret = struct
           ];
     }
 
+  (* The invoking tool call for the form metadata
+     (tool: {messageID, id}), installed by the tool loop. *)
+  let form_tool : (string * string) option ref = ref None
+
+  (* ToolFailure metadata of the last failed execute
+     ({name, cancelled:true} / {name, skipped:true}), consumed
+     by the tool loop's error settlement. *)
+  let last_error_metadata : Json.t option ref = ref None
+
   (* [list] is EnvSecret.list for this project (summaries only),
      [ask] the form. Permission refusal settles Permission denied:
      request_secret, as the leaf maps it. *)
-  let execute ~authorize ~list ~ask (input : input) =
+  let execute_with_metadata ~authorize ~list ~ask (input : input) =
+    last_error_metadata := None;
     if not (valid_name input.name) then
-      Error ("Invalid secret name: " ^ input.name)
+      Error ("Invalid secret name: " ^ input.name, None)
     else if not (authorize (permission_request input)) then
-      Error ("Permission denied: " ^ name)
+      Error ("Permission denied: " ^ name, None)
     else
       match find_effective (list ()) input.name with
       | Some existing -> Ok (settled existing "already_set")
@@ -801,30 +811,54 @@ module Env_secret = struct
           in
           (match ask request with
           | Cancelled message ->
+              let metadata =
+                Json.Object
+                  [
+                    ("name", Json.String input.name);
+                    ("cancelled", Json.Bool true);
+                  ]
+              in
+              last_error_metadata := Some metadata;
               Error
-                (Option.value message
-                   ~default:
-                     (Printf.sprintf
-                        "The secret request for %s was cancelled before a \
-                         value was provided."
-                        input.name))
+                ( Option.value message
+                    ~default:
+                      (Printf.sprintf
+                         "The secret request for %s was cancelled before a \
+                          value was provided."
+                         input.name),
+                  Some metadata )
           | Answered { status = "skipped"; _ } ->
+              let metadata =
+                Json.Object
+                  [
+                    ("name", Json.String input.name);
+                    ("skipped", Json.Bool true);
+                  ]
+              in
+              last_error_metadata := Some metadata;
               Error
-                (Printf.sprintf "The user chose not to provide %s now."
-                   input.name)
+                ( Printf.sprintf "The user chose not to provide %s now."
+                    input.name,
+                  Some metadata )
           | Answered _ -> (
               (* Re-read the store: the value must have been
                  persisted via the write-only API. *)
               match find_effective (list ()) input.name with
               | None ->
                   Error
-                    (Printf.sprintf
-                       "%s is still not set. The user has to add it in \
-                        OpenCode Secrets (the desktop app's Settings \
-                        \xe2\x80\xba Secrets, or /secret %s in its composer) \
-                        before shell commands can use it."
-                       input.name input.name)
+                    ( Printf.sprintf
+                        "%s is still not set. The user has to add it in \
+                         OpenCode Secrets (the desktop app's Settings \
+                         \xe2\x80\xba Secrets, or /secret %s in its composer) \
+                         before shell commands can use it."
+                        input.name input.name,
+                      None )
               | Some saved -> Ok (settled saved "set")))
+
+  let execute ~authorize ~list ~ask input =
+    match execute_with_metadata ~authorize ~list ~ask input with
+    | Ok _ as ok -> ok
+    | Error (message, _) -> Error message
 
   (* ---------- redactor (env-secret/redact.ts) ---------- *)
 

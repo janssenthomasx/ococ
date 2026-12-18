@@ -197,6 +197,137 @@ let object_schema description properties required =
       ("additionalProperties", Message.Bool false);
     ]
 
+let patterned_string description pattern =
+  Message.Object
+    [
+      ("type", Message.String "string");
+      ("description", Message.String description);
+      ("pattern", Message.String pattern);
+    ]
+
+let non_empty_string description =
+  Message.Object
+    [
+      ("type", Message.String "string");
+      ("description", Message.String description);
+      ("minLength", Message.Int 1);
+    ]
+
+let bounded_integer description minimum maximum =
+  Message.Object
+    ([ ("type", Message.String "integer");
+       ("description", Message.String description) ]
+    @ (match minimum with
+       | Some minimum -> [ ("minimum", Message.Int minimum) ]
+       | None -> [])
+    @ match maximum with
+      | Some maximum -> [ ("maximum", Message.Int maximum) ]
+      | None -> [])
+
+let record_string_schema description =
+  Message.Object
+    [
+      ("type", Message.String "object");
+      ("description", Message.String description);
+      ("additionalProperties", Message.Object [ ("type", Message.String "string") ]);
+    ]
+
+let const_schema value =
+  Message.Object [ ("const", Message.String value) ]
+
+let union_schema description variants =
+  Message.Object
+    [
+      ("description", Message.String description);
+      ("anyOf", Message.Array variants);
+    ]
+
+(* automation Trigger/Action tagged unions (schema/automation.ts),
+   descriptions stripped as withoutDescriptions renders them. *)
+let automation_trigger_schema description =
+  let tz = ("tz", string_schema "") in
+  union_schema description
+    [
+      schema [ ("type", const_schema "at"); ("at", string_schema ""); tz ]
+        [ "type"; "at" ];
+      schema
+        [ ("type", const_schema "every"); ("every", string_schema ""); tz ]
+        [ "type"; "every" ];
+      schema
+        [ ("type", const_schema "cron"); ("cron", string_schema ""); tz ]
+        [ "type"; "cron" ];
+      schema
+        [
+          ("type", const_schema "event");
+          ("server", non_empty_string "");
+          ("event", non_empty_string "");
+          ( "args",
+            Message.Object
+              [
+                ("type", Message.String "object");
+                ("additionalProperties", Message.Object []);
+              ] );
+        ]
+        [ "type"; "server"; "event" ];
+    ]
+
+let automation_action_schema description =
+  let model_pattern = "^[^/#]+/[^#]+(?:#[^#]+)?$" in
+  union_schema description
+    [
+      schema
+        [
+          ("type", const_schema "prompt");
+          ("prompt", non_empty_string "");
+          ( "to",
+            Message.Object
+              [
+                ( "anyOf",
+                  Message.Array
+                    [
+                      schema
+                        [
+                          ( "session",
+                            patterned_string "" "^ses" );
+                        ]
+                        [ "session" ];
+                      schema
+                        [
+                          ("subagent", non_empty_string "");
+                          ("model", patterned_string "" model_pattern);
+                        ]
+                        [ "subagent" ];
+                    ] );
+              ] );
+        ]
+        [ "type"; "prompt" ];
+      schema
+        [
+          ("type", const_schema "code");
+          ("code", non_empty_string "");
+          ("args", any_schema "");
+        ]
+        [ "type"; "code" ];
+      schema
+        [
+          ("type", const_schema "shell");
+          ("command", non_empty_string "");
+        ]
+        [ "type"; "command" ];
+    ]
+
+let string_or_false_schema description =
+  Message.Object
+    [
+      ("description", Message.String description);
+      ( "anyOf",
+        Message.Array
+          [
+            Message.Object [ ("type", Message.String "string") ];
+            Message.Object [ ("const", Message.Bool false) ];
+          ] );
+    ]
+
 (* generate_image / generate_video input schemas
    (tool/plugin/{image,video}-generate.ts): prompt is required
    minLength 1; images 1..16 non-empty strings; references
@@ -233,6 +364,7 @@ let media_field name description =
           ("description", Message.String description);
           ("exclusiveMinimum", Message.Int 0);
         ]
+  | "start" | "end" -> non_empty_string description
   | "sound" -> boolean_schema description
   | _ -> string_schema description
 
@@ -507,8 +639,9 @@ let tool_schemas =
     ( "opencode_session_rename",
       schema
         [
-          ("sessionID", string_schema "Omit to rename the current session.");
-          ("title", string_schema "New session title.");
+          ( "sessionID",
+            patterned_string "Omit to rename the current session." "^ses" );
+          ("title", non_empty_string "New session title.");
         ]
         [ "title" ] );
     ( "opencode_session_move",
@@ -535,7 +668,7 @@ let tool_schemas =
         ]
         [ "directory" ] );
     ( "opencode_worktree_create",
-      schema [ ("name", string_schema "Worktree name.") ] [ "name" ] );
+      schema [ ("name", non_empty_string "Worktree name.") ] [ "name" ] );
     ("opencode_worktree_list", schema [] []);
     ( "opencode_worktree_remove",
       schema
@@ -577,32 +710,34 @@ let tool_schemas =
               "Include older versions of each model family. By default only \
                the newest version is listed." );
           ( "limit",
-            integer_schema "Maximum number of models to return. Defaults to 20." );
+            bounded_integer "Maximum number of models to return. Defaults to 20."
+              (Some 1) (Some 100) );
           ( "offset",
-            integer_schema "Number of models to skip, for paging through results." );
+            bounded_integer "Number of models to skip, for paging through results."
+              (Some 0) None );
         ]
         [] );
     ( "opencode_session_create",
       schema
         [
-          ("title", string_schema "");
+          ("title", non_empty_string "");
           ( "directory",
-            string_schema
+            non_empty_string
               "Existing directory for the new session, relative to this \
                session's directory or absolute. Supports ~." );
-          ("agent", string_schema "");
+          ("agent", non_empty_string "");
           ( "model",
-            string_schema
+            non_empty_string
               "Model reference: \"providerID/modelID\" or \
                \"providerID/modelID#variant\". Defaults to this session's." );
-          ("prompt", string_schema "");
+          ("prompt", non_empty_string "");
         ]
         [] );
     ( "opencode_session_prompt",
       schema
         [
-          ("sessionID", string_schema "");
-          ("text", string_schema "");
+          ("sessionID", patterned_string "" "^ses");
+          ("text", non_empty_string "");
           ( "queue",
             boolean_schema "Wait until the session's current work is done." );
         ]
@@ -620,7 +755,8 @@ let tool_schemas =
                project, \"all\" for every project."
               [ "project"; "all" ] );
           ( "sessionID",
-            string_schema "Search only inside this session, in any project." );
+            patterned_string "Search only inside this session, in any project."
+              "^ses" );
           ( "directory",
             string_schema "Only sessions in this directory or below it." );
           ( "subagents",
@@ -632,17 +768,19 @@ let tool_schemas =
               "Max sessions. Default 5 when searching (max 20), 20 when \
                listing (max 100)." );
           ( "offset",
-            integer_schema "When listing, skip this many sessions." );
+            bounded_integer "When listing, skip this many sessions." (Some 0)
+              None );
         ]
         [] );
     ( "opencode_session_read",
       schema
         [
-          ("sessionID", string_schema "Session to read.");
+          ("sessionID", patterned_string "Session to read." "^ses");
           ( "messageID",
-            string_schema
+            patterned_string
               "Anchor message, from session.search or a cursor. Omit to start \
-               from the newest or oldest message." );
+               from the newest or oldest message."
+              "^msg_" );
           ( "direction",
             enum_schema
               "Which messages to read relative to the anchor (default \
@@ -658,17 +796,17 @@ let tool_schemas =
         ]
         [ "sessionID" ] );
     ( "opencode_session_interrupt",
-      schema [ ("sessionID", string_schema "The session to interrupt.") ]
+      schema
+        [ ("sessionID", patterned_string "The session to interrupt." "^ses") ]
         [ "sessionID" ] );
     ( "opencode_artifact_create",
       schema
         [
           ("title", string_schema "Human-readable artifact title.");
           ( "files",
-            object_schema
+            record_string_schema
               "UTF-8 file map keyed by relative path (for example index.html \
-               and assets/app.js). Pass this or directory, not both."
-              [] [] );
+               and assets/app.js). Pass this or directory, not both." );
           ( "directory",
             string_schema
               "Folder to publish, such as a build's output. Dotfiles and \
@@ -679,28 +817,28 @@ let tool_schemas =
                folder with artifact.json. Defaults to index.html, index.md, or \
                the sole file." );
           ( "provider",
-            string_schema
+            non_empty_string
               "Artifact provider ID to override the default provider for this \
                request." );
           ( "visibility",
-            string_schema
+            enum_schema
               "Who can open it: one of the provider's audiences. Defaults to \
-               the provider's default audience." );
+               the provider's default audience."
+              [ "local"; "private"; "public" ] );
         ]
         [ "title" ] );
     ( "opencode_artifact_read",
-      schema [ ("id", string_schema "Artifact ID (art_...) to read.") ] [ "id" ] );
+      schema [ ("id", patterned_string "Artifact ID (art_...) to read." "^art_") ] [ "id" ] );
     ( "opencode_artifact_update",
       schema
         [
-          ("id", string_schema "Artifact ID (art_...) to update.");
+          ("id", patterned_string "Artifact ID (art_...) to update." "^art_");
           ( "title",
             string_schema "Updated title, or omit to keep the current title." );
           ( "files",
-            object_schema
+            record_string_schema
               "Replacement UTF-8 file map keyed by relative path. Pass this or \
-               directory, not both."
-              [] [] );
+               directory, not both." );
           ( "directory",
             string_schema
               "Folder to publish, such as a build's output. Dotfiles and \
@@ -709,7 +847,7 @@ let tool_schemas =
         ]
         [ "id" ] );
     ( "opencode_artifact_delete",
-      schema [ ("id", string_schema "Artifact ID (art_...) to delete.") ] [ "id" ] );
+      schema [ ("id", patterned_string "Artifact ID (art_...) to delete." "^art_") ] [ "id" ] );
     ( "opencode_list_mcp_resources",
       schema
         [
@@ -765,15 +903,17 @@ let tool_schemas =
           ( "from",
             object_schema "The machine and loopback port to listen on"
               [
-                ("machine", string_schema "");
-                ("port", integer_schema "");
+                ( "machine",
+                  patterned_string "" "^[a-z][a-z0-9-]{1,62}$" );
+                ("port", bounded_integer "" (Some 1) (Some 65535));
               ]
               [ "machine"; "port" ] );
           ( "to",
             object_schema "The machine and loopback port each connection reaches"
               [
-                ("machine", string_schema "");
-                ("port", integer_schema "");
+                ( "machine",
+                  patterned_string "" "^[a-z][a-z0-9-]{1,62}$" );
+                ("port", bounded_integer "" (Some 1) (Some 65535));
               ]
               [ "machine"; "port" ] );
         ]
@@ -784,16 +924,16 @@ let tool_schemas =
     ( "automation_create",
       schema
         [
-          ("name", string_schema "A short label shown in lists.");
+          ("name", non_empty_string "A short label shown in lists.");
           ( "trigger",
-            any_schema
+            automation_trigger_schema
               "When it runs: { type: \"at\", at: \"in 20 minutes\" | \
                \"2026-10-27T09:00\" }, { type: \"every\", every: \"1 hour\" } or \
                { type: \"cron\", cron: \"0 9 * * 1-5\" }, each with an optional \
                tz. Or { type: \"event\", server, event, args? } for a \
                connected MCP server advertising push delivery." );
           ( "action",
-            any_schema
+            automation_action_schema
               "What it does: { type: \"prompt\", prompt, to? } sends a prompt; \
                { type: \"code\", code, args? } runs Code Mode; { type: \
                \"shell\", command } runs a fixed shell command." );
@@ -814,26 +954,26 @@ let tool_schemas =
     ( "automation_update",
       schema
         [
-          ("id", string_schema "Automation id from automation.list.");
-          ("name", string_schema "A short label shown in lists.");
+          ("id", patterned_string "Automation id from automation.list." "^aut_");
+          ("name", non_empty_string "A short label shown in lists.");
           ( "trigger",
-            any_schema
+            automation_trigger_schema
               "When it runs: { type: \"at\", at: \"in 20 minutes\" | \
                \"2026-10-27T09:00\" }, { type: \"every\", every: \"1 hour\" } or \
                { type: \"cron\", cron: \"0 9 * * 1-5\" }, each with an optional \
                tz. Or { type: \"event\", server, event, args? } for a \
                connected MCP server advertising push delivery." );
           ( "action",
-            any_schema
+            automation_action_schema
               "What it does: { type: \"prompt\", prompt, to? } sends a prompt; \
                { type: \"code\", code, args? } runs Code Mode; { type: \
                \"shell\", command } runs a fixed shell command." );
           ( "expires",
-            any_schema
+            string_or_false_schema
               "When it stops for good: an instant, a wall-clock time in tz, \
                \"in 8 hours\", or false to remove." );
           ( "timeout",
-            any_schema
+            string_or_false_schema
               "Max run duration for code and shell only, like \"10 minutes\", \
                or false to remove." );
           ( "state",
@@ -875,7 +1015,16 @@ let tool_schemas =
     ( "request_secret",
       schema
         [
-          ("name", string_schema Tool_hooks.Env_secret.name_description);
+          ( "name",
+            Message.Object
+              [
+                ("type", Message.String "string");
+                ( "description",
+                  Message.String Tool_hooks.Env_secret.name_description );
+                ("pattern", Message.String "^[A-Z_][A-Z0-9_]*$");
+                ("minLength", Message.Int 1);
+                ("maxLength", Message.Int 128);
+              ] );
           ("reason", string_schema Tool_hooks.Env_secret.reason_description);
           ( "scope",
             Message.Object
@@ -1214,7 +1363,29 @@ let tool_output_schemas =
     ("wait", str);
     ("cancel", str);
     ( "request_secret",
-      obj [ ("name", str); ("status", str); ("scope", str) ]
+      obj
+        [
+          ("name", str);
+          ( "status",
+            Message.Object
+              [
+                ("type", Message.String "string");
+                ( "enum",
+                  Message.Array
+                    [
+                      Message.String "already_set";
+                      Message.String "set";
+                    ] );
+              ] );
+          ( "scope",
+            Message.Object
+              [
+                ("type", Message.String "string");
+                ( "enum",
+                  Message.Array
+                    [ Message.String "global"; Message.String "project" ] );
+              ] );
+        ]
         [ "name"; "status"; "scope" ] );
     ( "cd",
       obj [ ("cwd", nullable str); ("environment", nullable str) ]
@@ -1246,7 +1417,7 @@ let tool_output_schemas =
                             Message.Object
                               [
                                 ( "anyOf",
-                                  Message.Array [ str; bool ] );
+                                  Message.Array [ str; bool; num ] );
                               ] );
                           ( "probabilities",
                             arr
@@ -1256,7 +1427,7 @@ let tool_output_schemas =
                                      Message.Object
                                        [
                                          ( "anyOf",
-                                           Message.Array [ str; bool ] );
+                                           Message.Array [ str; bool; num ] );
                                        ] );
                                    ("probability", num);
                                  ]
@@ -1294,6 +1465,453 @@ let tool_output_schemas =
                     ] );
               ] );
         ] );
+    ("generate_image", str);
+    ("generate_video", str);
+    ( "opencode_session_rename",
+      obj [ ("sessionID", str); ("title", str) ] [ "sessionID"; "title" ] );
+    ( "opencode_session_move",
+      obj [ ("sessionID", str); ("directory", str) ]
+        [ "sessionID"; "directory" ] );
+    ("opencode_worktree_create", obj [ ("directory", str) ] [ "directory" ]);
+    ( "opencode_worktree_list",
+      obj
+        [
+          ( "worktrees",
+            arr (obj [ ("directory", str); ("strategy", str) ] [ "directory" ]) );
+        ]
+        [ "worktrees" ] );
+    ( "opencode_worktree_remove",
+      obj [ ("directory", str); ("removed", bool) ] [ "directory"; "removed" ] );
+    ( "opencode_models",
+      obj
+        [
+          ( "providers",
+            arr
+              (obj
+                 [
+                   ("id", str);
+                   ("name", str);
+                   ( "models",
+                     arr
+                       (obj
+                          [
+                            ("id", str);
+                            ("name", str);
+                            ("released", str);
+                            ("variants", arr str);
+                            ( "cost",
+                              obj
+                                [
+                                  ("input", num);
+                                  ("output", num);
+                                  ("cacheRead", num);
+                                  ("cacheWrite", num);
+                                ]
+                                [] );
+                            ( "status",
+                              Message.Object
+                                [
+                                  ("type", Message.String "string");
+                                  ( "enum",
+                                    Message.Array
+                                      [
+                                        Message.String "active";
+                                        Message.String "alpha";
+                                        Message.String "beta";
+                                        Message.String "deprecated";
+                                      ] );
+                                ] );
+                          ]
+                          [ "id"; "name" ]) );
+                 ]
+                 [ "id"; "name"; "models" ]) );
+          ("total", int);
+          ("next", nullable int);
+        ]
+        [ "providers"; "total"; "next" ] );
+    ( "opencode_session_create",
+      obj [ ("sessionID", str); ("directory", str) ]
+        [ "sessionID"; "directory" ] );
+    ("opencode_session_prompt", obj [ ("delivered", bool) ] [ "delivered" ]);
+    ( "opencode_session_search",
+      obj
+        [
+          ("next", int);
+          ( "results",
+            arr
+              (obj
+                 [
+                   ("sessionID", str);
+                   ("title", str);
+                   ("directory", str);
+                   ("updated", str);
+                   ("messageID", str);
+                   ("type", str);
+                   ("snippet", str);
+                 ]
+                 [ "sessionID"; "title"; "directory"; "updated" ]) );
+          ( "sessions",
+            arr
+              (obj
+                 [
+                   ("sessionID", str);
+                   ("title", str);
+                   ("directory", str);
+                   ("updated", str);
+                   ("parentID", str);
+                   ("agent", str);
+                 ]
+                 [ "sessionID"; "title"; "directory"; "updated" ]) );
+        ]
+        [] );
+    ( "opencode_session_read",
+      obj
+        [
+          ( "session",
+            obj
+              [
+                ("sessionID", str);
+                ("title", str);
+                ("directory", str);
+                ("updated", str);
+                ("parentID", str);
+                ("agent", str);
+              ]
+              [ "sessionID"; "title"; "directory"; "updated" ] );
+          ("older", str);
+          ("newer", str);
+          ( "messages",
+            arr
+              (obj
+                 [
+                   ("messageID", str);
+                   ("type", str);
+                   ("time", str);
+                   ("text", str);
+                   ( "calls",
+                     arr
+                       (obj
+                          [
+                            ("tool", str);
+                            ("status", str);
+                            ("input", Message.Object []);
+                            ("output", Message.Object []);
+                            ("error", str);
+                          ]
+                          [ "tool"; "status" ]) );
+                 ]
+                 [ "messageID"; "type"; "time" ]) );
+        ]
+        [ "session"; "messages" ] );
+    ("opencode_session_interrupt", str);
+    ( "opencode_artifact_create",
+      obj
+        [
+          ("id", str);
+          ("provider", str);
+          ("sessionID", str);
+          ("title", str);
+          ("entry", str);
+          ("url", str);
+          ( "visibility",
+            Message.Object
+              [
+                ("type", Message.String "string");
+                ( "enum",
+                  Message.Array
+                    [
+                      Message.String "local";
+                      Message.String "private";
+                      Message.String "public";
+                    ] );
+              ] );
+          ( "time",
+            obj [ ("created", num); ("updated", num) ] [ "created"; "updated" ] );
+        ]
+        [ "id"; "provider"; "title"; "entry"; "url"; "time" ] );
+    ( "opencode_artifact_update",
+      obj
+        [
+          ("id", str);
+          ("provider", str);
+          ("sessionID", str);
+          ("title", str);
+          ("entry", str);
+          ("url", str);
+          ( "visibility",
+            Message.Object
+              [
+                ("type", Message.String "string");
+                ( "enum",
+                  Message.Array
+                    [
+                      Message.String "local";
+                      Message.String "private";
+                      Message.String "public";
+                    ] );
+              ] );
+          ( "time",
+            obj [ ("created", num); ("updated", num) ] [ "created"; "updated" ] );
+        ]
+        [ "id"; "provider"; "title"; "entry"; "url"; "time" ] );
+    ( "opencode_artifact_read",
+      obj
+        [
+          ( "info",
+            obj
+              [
+                ("id", str);
+                ("provider", str);
+                ("sessionID", str);
+                ("title", str);
+                ("entry", str);
+                ("url", str);
+                ("visibility", str);
+                ( "time",
+                  obj [ ("created", num); ("updated", num) ]
+                    [ "created"; "updated" ] );
+              ]
+              [ "id"; "provider"; "title"; "entry"; "url"; "time" ] );
+          ( "files",
+            Message.Object
+              [
+                ("type", Message.String "object");
+                ("additionalProperties", str);
+              ] );
+          ( "omitted",
+            Message.Object
+              [
+                ("type", Message.String "object");
+                ("additionalProperties", num);
+              ] );
+          ( "source",
+            Message.Object
+              [
+                ("type", Message.String "string");
+                ( "enum",
+                  Message.Array
+                    [ Message.String "live"; Message.String "snapshot" ] );
+              ] );
+        ]
+        [ "info"; "files"; "omitted"; "source" ] );
+    ( "opencode_artifact_delete",
+      obj [ ("id", str); ("deleted", bool) ] [ "id"; "deleted" ] );
+    ( "opencode_list_mcp_resources",
+      obj
+        [
+          ( "resources",
+            arr
+              (obj
+                 [
+                   ("server", str);
+                   ("name", str);
+                   ("uri", str);
+                   ("description", str);
+                   ("mimeType", str);
+                 ]
+                 [ "server"; "name"; "uri" ]) );
+          ( "templates",
+            arr
+              (obj
+                 [
+                   ("server", str);
+                   ("name", str);
+                   ("uriTemplate", str);
+                   ("description", str);
+                   ("mimeType", str);
+                 ]
+                 [ "server"; "name"; "uriTemplate" ]) );
+        ]
+        [ "resources"; "templates" ] );
+    ( "opencode_read_mcp_resource",
+      obj
+        [
+          ("server", str);
+          ("uri", str);
+          ( "contents",
+            arr
+              (Message.Object
+                 [
+                   ( "anyOf",
+                     Message.Array
+                       [
+                         obj
+                           [
+                             ("type", const_schema "text");
+                             ("uri", str);
+                             ("text", str);
+                             ("mimeType", str);
+                           ]
+                           [ "type"; "uri"; "text" ];
+                         obj
+                           [
+                             ("type", const_schema "blob");
+                             ("uri", str);
+                             ("blob", str);
+                             ("mimeType", str);
+                           ]
+                           [ "type"; "uri"; "blob" ];
+                       ] );
+                 ]) );
+        ]
+        [ "server"; "uri"; "contents" ] );
+    ( "opencode_list_mcp_events",
+      obj
+        [
+          ( "events",
+            arr
+              (obj
+                 [
+                   ("server", str);
+                   ("event", str);
+                   ("description", str);
+                   ("args", Message.Object []);
+                   ("data", Message.Object []);
+                 ]
+                 [ "server"; "event" ]) );
+        ]
+        [ "events" ] );
+    ( "machine_list",
+      obj
+        [
+          ( "machines",
+            arr
+              (obj
+                 [
+                   ("id", str);
+                   ( "status",
+                     Message.Object
+                       [
+                         ("type", Message.String "string");
+                         ( "enum",
+                           Message.Array
+                             [
+                               Message.String "unpaired";
+                               Message.String "offline";
+                               Message.String "online";
+                               Message.String "incompatible";
+                             ] );
+                       ] );
+                 ]
+                 [ "id"; "status" ]) );
+        ]
+        [ "machines" ] );
+    ("machine_copy", obj [ ("from", str); ("to", str) ] [ "from"; "to" ]);
+    ("machine_move", obj [ ("from", str); ("to", str) ] [ "from"; "to" ]);
+    ("machine_forward", obj [ ("id", str) ] [ "id" ]);
+    ("machine_unforward", obj [ ("removed", bool) ] [ "removed" ]);
+    ( "automation_create",
+      obj
+        [
+          ("id", str);
+          ("name", str);
+          ("trigger", automation_trigger_schema "");
+          ("tz", str);
+          ("action", automation_action_schema "");
+          ("status", str);
+          ("nextDueAt", str);
+          ("expires", str);
+          ("timeout", str);
+          ("runCount", int);
+          ("lastRunAt", str);
+          ("lastOutcome", str);
+          ("lastOutput", str);
+          ("state", Message.Object []);
+        ]
+        [ "id"; "name"; "trigger"; "tz"; "action"; "status"; "runCount" ] );
+    ( "automation_update",
+      obj
+        [
+          ("id", str);
+          ("name", str);
+          ("trigger", automation_trigger_schema "");
+          ("tz", str);
+          ("action", automation_action_schema "");
+          ("status", str);
+          ("nextDueAt", str);
+          ("expires", str);
+          ("timeout", str);
+          ("runCount", int);
+          ("lastRunAt", str);
+          ("lastOutcome", str);
+          ("lastOutput", str);
+          ("state", Message.Object []);
+        ]
+        [ "id"; "name"; "trigger"; "tz"; "action"; "status"; "runCount" ] );
+    ( "automation_pause",
+      obj
+        [
+          ("id", str);
+          ("name", str);
+          ("trigger", automation_trigger_schema "");
+          ("tz", str);
+          ("action", automation_action_schema "");
+          ("status", str);
+          ("nextDueAt", str);
+          ("expires", str);
+          ("timeout", str);
+          ("runCount", int);
+          ("lastRunAt", str);
+          ("lastOutcome", str);
+          ("lastOutput", str);
+          ("state", Message.Object []);
+        ]
+        [ "id"; "name"; "trigger"; "tz"; "action"; "status"; "runCount" ] );
+    ( "automation_resume",
+      obj
+        [
+          ("id", str);
+          ("name", str);
+          ("trigger", automation_trigger_schema "");
+          ("tz", str);
+          ("action", automation_action_schema "");
+          ("status", str);
+          ("nextDueAt", str);
+          ("expires", str);
+          ("timeout", str);
+          ("runCount", int);
+          ("lastRunAt", str);
+          ("lastOutcome", str);
+          ("lastOutput", str);
+          ("state", Message.Object []);
+        ]
+        [ "id"; "name"; "trigger"; "tz"; "action"; "status"; "runCount" ] );
+    ( "automation_list",
+      obj
+        [
+          ("now", str);
+          ( "automations",
+            arr
+              (obj
+                 [
+                   ("id", str);
+                   ("name", str);
+                   ("trigger", automation_trigger_schema "");
+                   ("tz", str);
+                   ("action", automation_action_schema "");
+                   ("status", str);
+                   ("nextDueAt", str);
+                   ("expires", str);
+                   ("timeout", str);
+                   ("runCount", int);
+                   ("lastRunAt", str);
+                   ("lastOutcome", str);
+                   ("lastOutput", str);
+                   ("state", Message.Object []);
+                 ]
+                 [
+                   "id";
+                   "name";
+                   "trigger";
+                   "tz";
+                   "action";
+                   "status";
+                   "runCount";
+                 ]) );
+        ]
+        [ "now"; "automations" ] );
+    ( "automation_delete",
+      obj [ ("id", str); ("removed", bool) ] [ "id"; "removed" ] );
   ]
 
 
@@ -1339,12 +1957,14 @@ let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false)
     ?(image = false) ?(video = false) ?(machines = false)
     ?(decision = false) ?(hidden = []) ?(denied_actions = [])
     ?(extra_entries = []) ?(subagent_join = false)
-    ?(codemode_shell_timeout = false) ?shell_name () : Provider_openai.tool =
+    ?(codemode_shell_timeout = false) ?shell_name ?(local = true)
+    ?(local_id = true) () : Provider_openai.tool =
   let entries =
     Codemode_exec.registry_entries ~mode ~input_schemas:tool_schemas
       ~output_schemas:tool_output_schemas ~gates ?artifact_description
       ~image ~video ~machines ~decision ~hidden ~denied_actions
-      ~extra_entries ~subagent_join ~codemode_shell_timeout ?shell_name ()
+      ~extra_entries ~subagent_join ~codemode_shell_timeout ?shell_name
+      ~local ~local_id ()
   in
   let definition = Codemode_exec.definition ~mode ~wait ~entries () in
   if mode = Codemode.plain_mode && not wait then
@@ -1415,6 +2035,7 @@ let simulated_catalog_entries : Codemode_exec.tool_entry list ref = ref []
    call, for the same catalog render: tool.ts snapshot drops them
    from the Code Mode inventory, not just the direct table. *)
 let catalog_hidden : string list ref = ref []
+let catalog_local : (bool * bool) ref = ref (true, true)
 let catalog_denied_actions : string list ref = ref []
 
 let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
@@ -1424,7 +2045,8 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     ?(denied_actions = []) ?(gates = Tool_namespace.all_gates)
     ?artifact_description ?(image = false) ?(video = false)
     ?(machines = false) ?(decision = false) ?(simulated = [])
-    ?(codemode_shell_timeout = false) ?shell_name () =
+    ?(codemode_shell_timeout = false) ?shell_name ?(local = true)
+    ?(local_id = true) () =
   let policy_hidden =
     Codemode.model_tools_hidden ?model ~websearch ~full_codemode:mode.full ()
   in
@@ -1456,7 +2078,8 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
            &&
            (match Tool_namespace.find_effective definition.name with
            | Some namespace_definition ->
-               Tool_namespace.enabled gates namespace_definition
+               Tool_namespace.enabled ~local ~local_id gates
+                 namespace_definition
            | None -> true)
            &&
            match definition.codemode with
@@ -1519,6 +2142,7 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
   in
   simulated_catalog_entries := simulated_entries;
   catalog_hidden := hidden;
+  catalog_local := (local, local_id);
   catalog_denied_actions := denied_actions;
   let direct =
     match structured_schema with
@@ -1536,6 +2160,7 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     direct
     @ [
         execute_tool ~mode ~wait ~gates ?artifact_description ~image ~video
+          ~local ~local_id
           ~machines ~decision ~hidden ~denied_actions
           ~extra_entries:simulated_entries ~subagent_join
           ~codemode_shell_timeout ?shell_name ();
@@ -4316,7 +4941,9 @@ let optimize_system config (request : Session_runner.request)
                 ~image:config.catalog_image ~video:config.catalog_video
                 ~hidden:!catalog_hidden
                 ~denied_actions:!catalog_denied_actions
-                ~extra_entries:!simulated_catalog_entries ()
+                ~extra_entries:!simulated_catalog_entries
+                ~local:(fst !catalog_local) ~local_id:(snd !catalog_local)
+                ()
             in
             let inventory = Codemode_exec.catalog_inventory entries in
             let source = Codemode.instructions_source (Some inventory) in
@@ -4390,7 +5017,9 @@ let optimize_system config (request : Session_runner.request)
                 ~image:config.catalog_image ~video:config.catalog_video
                 ~hidden:!catalog_hidden
                 ~denied_actions:!catalog_denied_actions
-                ~extra_entries:!simulated_catalog_entries ()
+                ~extra_entries:!simulated_catalog_entries
+                ~local:(fst !catalog_local) ~local_id:(snd !catalog_local)
+                ()
             in
             [ v251_catalog entries ]
           else []

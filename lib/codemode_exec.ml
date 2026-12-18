@@ -6058,7 +6058,7 @@ let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
     ?(machines = false) ?(decision = false) ?(hidden = [])
     ?(denied_actions = []) ?(extra_entries = [])
     ?(subagent_join = false) ?(codemode_shell_timeout = false) ?shell_name
-    () =
+    ?(local = true) ?(local_id = true) () =
   (* shell.ts Code Mode registration: input drops background (and
      timeout unless codemode_shell_timeout, which re-describes it);
      persistent joins under subagent_join; output drops
@@ -6128,7 +6128,8 @@ let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
       && (d.name <> "classify" || decision)
       &&
       match Tool_namespace.find_effective d.name with
-      | Some definition -> Tool_namespace.enabled gates definition
+      | Some definition ->
+          Tool_namespace.enabled ~local ~local_id gates definition
       | None -> true)
     Tool_loop.registry
   |> List.map

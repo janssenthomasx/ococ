@@ -294,10 +294,15 @@ type gates = {
 let all_gates =
   { machines = true; automations = true; artifacts = true; session_search = true }
 
-let enabled gates definition =
+(* Registration also depends on the environment: move/worktree
+   and cross-session need the server's local host filesystem
+   (environment.local); machine and automation need the local
+   environment id (a bare server Location keeps them, a workspace
+   sandbox gets neither). *)
+let enabled ?(local = true) ?(local_id = true) gates definition =
   match definition.namespace with
-  | "machine" -> gates.machines
-  | "automation" -> gates.automations
+  | "machine" -> gates.machines && local_id
+  | "automation" -> gates.automations && local_id
   | _ ->
       if String.starts_with ~prefix:"artifact_" definition.name then
         gates.artifacts
@@ -305,9 +310,16 @@ let enabled gates definition =
         definition.namespace = "opencode.session"
         && (definition.name = "search" || definition.name = "read")
       then gates.session_search
+      else if
+        (definition.namespace = "opencode.session"
+        && List.mem definition.name [ "move"; "create"; "prompt" ])
+        || (definition.namespace = "opencode"
+           && String.starts_with ~prefix:"worktree_" definition.name)
+      then local
       else true
 
-let enabled_definitions gates = List.filter (enabled gates) definitions
+let enabled_definitions ?local ?local_id gates =
+  List.filter (enabled ?local ?local_id gates) definitions
 
 (* ---------- leaf validation / content (original wording) ---------- *)
 
@@ -405,19 +417,20 @@ let artifact_source input =
   let files_ok =
     match List.assoc_opt "files" (fields input) with
     | Some (Message.Object entries) ->
-        List.for_all (fun (_, v) -> match v with Message.String _ -> true | _ -> false) entries
+        List.for_all
+          (fun (_, v) -> match v with Message.String _ -> true | _ -> false)
+          entries
     | _ -> false
   in
   let has_files = List.mem_assoc "files" (fields input) in
   let directory = string_field input "directory" in
-  let has_directory = List.mem_assoc "directory" (fields input) in
-  if has_files && not files_ok then Error "Expected files to be a record of strings"
-  else if has_directory && directory = None then Error "Expected directory to be a string"
+  if has_files && not files_ok then
+    Error "Expected files to be a record of strings"
   else
     match (has_files, directory) with
-    | true, None -> Ok `Files
-    | false, Some directory -> Ok (`Directory directory)
-    | _ -> Error "Pass either files or directory"
+  | true, None -> Ok `Files
+  | false, Some directory -> Ok (`Directory directory)
+  | _ -> Error "Pass either files or directory"
 
 let artifact_published_content ~title ~id ~provider ~url =
   Printf.sprintf "Published %s (%s via %s): %s" title id provider url
@@ -739,10 +752,9 @@ let models_search ~own ~query ~provider ~all ~limit ~offset entries =
      source too (machine.ts).
    - machine.forward: machine_forward on "from to" (machine.ts).
    - opencode.list_mcp_resources / read_mcp_resource /
-     list_mcp_events: the effective-name action on the server(s)
-     (mcp-resource.ts, mcp-events.ts). Listing every server checks
-     each server name in the original; the loop does not know the
-     registry, so an omitted server asserts on ["*"] instead.
+     list_mcp_events assert in the wire handler, which knows the
+     registry (listing every server checks each server name) and
+     runs the skill:// guard before the read assert.
    - opencode.artifact_create/update with a directory source:
      authorizeRead on the folder (external_directory + read);
      the original also asserts read on every published file and
@@ -876,44 +888,6 @@ let permission_requests ~cwd definition input =
             };
           ]
       | _ -> [])
-  | "opencode.list_mcp_resources" ->
-      let servers =
-        match string_field input "server" with
-        | Some server -> [ server ]
-        | None -> [ "*" ]
-      in
-      [
-        {
-          action = "opencode_list_mcp_resources";
-          resources = servers;
-          save = Some servers;
-          metadata = [];
-        };
-      ]
-  | "opencode.read_mcp_resource" -> (
-      match (string_field input "server", string_field input "uri") with
-      | Some server, Some uri ->
-          [
-            {
-              action = "opencode_read_mcp_resource";
-              resources = [ server ^ ":" ^ uri ];
-              save = Some [ server ^ ":*" ];
-              metadata = [ ("server", server); ("uri", uri) ];
-            };
-          ]
-      | _ -> [])
-  | "opencode.list_mcp_events" -> (
-      match string_field input "server" with
-      | Some server ->
-          [
-            {
-              action = "opencode_list_mcp_events";
-              resources = [ server ];
-              save = Some [ server ];
-              metadata = [];
-            };
-          ]
-      | None -> [])
   | "opencode.artifact_create" | "opencode.artifact_update" -> (
       match string_field input "directory" with
       | Some directory ->
@@ -921,6 +895,349 @@ let permission_requests ~cwd definition input =
           external_request [ target ] @ [ leaf_request "read" target ]
       | None -> [])
   | _ -> []
+
+(* ---------- input decode (tool/plugin/*.ts Input schemas) ----------
+
+   Schema decode failures settle as invalid-arguments with one
+   issue per field, never a defaulted empty string or a clamped
+   number. Execute-time refusals (empty rename title, files xor
+   directory, transfer shape, interrupt self) stay in [validate]
+   below with their ToolFailure wording. *)
+
+let decode definition input =
+  let issues = ref [] in
+  let issue path message = issues := !issues @ [ (path, message) ] in
+  let field input name = List.assoc_opt name (fields input) in
+  let req_string input path name =
+    match field input name with
+    | Some (Message.String value) -> Some value
+    | Some _ ->
+        issue path "Expected string";
+        None
+    | None ->
+        issue path "Missing key";
+        None
+  in
+  let opt_string input path name =
+    match field input name with
+    | None -> None
+    | Some (Message.String value) -> Some value
+    | Some _ ->
+        issue path "Expected string";
+        None
+  in
+  let non_empty path = function
+    | Some value when value = "" ->
+        issue path "Expected a length of at least 1"
+    | _ -> ()
+  in
+  let req_non_empty input path name =
+    let value = req_string input path name in
+    non_empty path value;
+    value
+  in
+  let opt_non_empty input path name =
+    let value = opt_string input path name in
+    non_empty path value;
+    value
+  in
+  let starts_with path prefix = function
+    | Some value when not (String.starts_with ~prefix value) ->
+        issue path
+          (Printf.sprintf "Expected a string starting with \"%s\"" prefix)
+    | _ -> ()
+  in
+  let opt_bool input path name =
+    match field input name with
+    | None | Some (Message.Bool _) -> ()
+    | Some _ -> issue path "Expected boolean"
+  in
+  let opt_int input path name ?min ?max () =
+    let check value =
+      (match min with
+       | Some min when value < min ->
+           issue path
+             (Printf.sprintf "Expected a value greater than or equal to %d"
+                min)
+       | _ -> ());
+      match max with
+      | Some max when value > max ->
+          issue path
+            (Printf.sprintf "Expected a value less than or equal to %d" max)
+      | _ -> ()
+    in
+    match field input name with
+    | None -> ()
+    | Some (Message.Int value) -> check value
+    | Some (Message.Float value) when Float.is_integer value ->
+        check (int_of_float value)
+    | Some _ -> issue path "Expected integer"
+  in
+  let opt_enum input path name values =
+    match opt_string input path name with
+    | Some value when not (List.mem value values) ->
+        issue path
+          (Printf.sprintf "Expected %s"
+             (String.concat " | "
+                (List.map (fun value -> "\"" ^ value ^ "\"") values)))
+    | _ -> ()
+  in
+  let session_id input path name ~required =
+    let value =
+      if required then req_string input path name
+      else opt_string input path name
+    in
+    starts_with path "ses" value
+  in
+  let model_ref path = function
+    | Some value ->
+        let valid =
+          match String.index_opt value '/' with
+          | None -> false
+          | Some slash ->
+              let provider = String.sub value 0 slash in
+              let rest =
+                String.sub value (slash + 1)
+                  (String.length value - slash - 1)
+              in
+              provider <> ""
+              && (not (String.contains provider '#'))
+              &&
+              match String.index_opt rest '#' with
+              | None -> rest <> ""
+              | Some hash ->
+                  let id = String.sub rest 0 hash in
+                  let variant =
+                    String.sub rest (hash + 1)
+                      (String.length rest - hash - 1)
+                  in
+                  id <> "" && variant <> ""
+                  && not (String.contains variant '#')
+        in
+        if not valid then
+          issue path
+            "Expected a string matching the pattern \
+             ^[^/#]+/[^#]+(?:#[^#]+)?$"
+    | None -> ()
+  in
+  let trigger path value =
+    match value with
+    | Message.Object _ -> (
+        match string_field value "type" with
+        | Some "at" ->
+            ignore (req_string value (path ^ ".at") "at");
+            ignore (opt_string value (path ^ ".tz") "tz")
+        | Some "every" ->
+            ignore (req_string value (path ^ ".every") "every");
+            ignore (opt_string value (path ^ ".tz") "tz")
+        | Some "cron" ->
+            ignore (req_string value (path ^ ".cron") "cron");
+            ignore (opt_string value (path ^ ".tz") "tz")
+        | Some "event" ->
+            ignore (req_non_empty value (path ^ ".server") "server");
+            ignore (req_non_empty value (path ^ ".event") "event");
+            (match field value "args" with
+             | None | Some (Message.Object _) -> ()
+             | Some _ -> issue (path ^ ".args") "Expected an object")
+        | Some _ ->
+            issue (path ^ ".type")
+              "Expected \"at\" | \"every\" | \"cron\" | \"event\""
+        | None -> issue (path ^ ".type") "Missing key")
+    | _ -> issue path "Expected an object"
+  in
+  let target path value =
+    match value with
+    | Message.Object _ -> (
+        match
+          (field value "session", field value "subagent", field value "model")
+        with
+        | Some _, None, None ->
+            session_id value (path ^ ".session") "session" ~required:true
+        | None, Some _, _ ->
+            ignore (req_string value (path ^ ".subagent") "subagent");
+            model_ref (path ^ ".model")
+              (opt_string value (path ^ ".model") "model")
+        | _ ->
+            issue path
+              "Expected { session } or { subagent, model? }")
+    | _ -> issue path "Expected an object"
+  in
+  let action path value =
+    match value with
+    | Message.Object _ -> (
+        match string_field value "type" with
+        | Some "prompt" ->
+            ignore (req_non_empty value (path ^ ".prompt") "prompt");
+            (match field value "to" with
+             | Some to_ -> target (path ^ ".to") to_
+             | None -> ())
+        | Some "code" -> ignore (req_non_empty value (path ^ ".code") "code")
+        | Some "shell" ->
+            ignore (req_non_empty value (path ^ ".command") "command")
+        | Some _ ->
+            issue (path ^ ".type") "Expected \"prompt\" | \"code\" | \"shell\""
+        | None -> issue (path ^ ".type") "Missing key")
+    | _ -> issue path "Expected an object"
+  in
+  let automation_id input =
+    starts_with "id" "aut_" (req_string input "id" "id")
+  in
+  let artifact_files input =
+    match field input "files" with
+    | None -> ()
+    | Some (Message.Object entries) ->
+        List.iter
+          (fun (path, value) ->
+            match value with
+            | Message.String _ -> ()
+            | _ -> issue ("files." ^ path) "Expected string")
+          entries
+    | Some _ -> issue "files" "Expected an object"
+  in
+  (match input with
+   | Message.Object _ -> ()
+   | _ -> issue "root" "Expected an object");
+  if !issues = [] then
+    (match qualified_path definition with
+     | "opencode.session.rename" ->
+         session_id input "sessionID" "sessionID" ~required:false;
+         non_empty "title" (req_string input "title" "title")
+     | "opencode.session.move" ->
+         session_id input "sessionID" "sessionID" ~required:false;
+         ignore (req_non_empty input "directory" "directory")
+     | "opencode.worktree_create" ->
+         (match req_string input "name" "name" with
+          | Some name when trim name = "" ->
+              issue "name" "Expected a length of at least 1"
+          | _ -> ())
+     | "opencode.worktree_list" | "machine.list" | "automation.list" -> ()
+     | "opencode.worktree_remove" ->
+         ignore (req_non_empty input "directory" "directory");
+         opt_bool input "force" "force"
+     | "opencode.models" ->
+         ignore (opt_string input "query" "query");
+         ignore (opt_string input "provider" "provider");
+         opt_enum input "type" "type" [ "chat"; "image"; "video"; "decision" ];
+         opt_bool input "all" "all";
+         opt_int input "limit" "limit" ~min:1 ~max:100 ();
+         opt_int input "offset" "offset" ~min:0 ()
+     | "opencode.session.create" ->
+         ignore (opt_non_empty input "title" "title");
+         ignore (opt_non_empty input "directory" "directory");
+         ignore (opt_non_empty input "agent" "agent");
+         ignore (opt_non_empty input "model" "model");
+         ignore (opt_non_empty input "prompt" "prompt")
+     | "opencode.session.prompt" ->
+         session_id input "sessionID" "sessionID" ~required:true;
+         ignore (req_non_empty input "text" "text");
+         opt_bool input "queue" "queue"
+     | "opencode.session.search" ->
+         ignore (opt_string input "query" "query");
+         opt_enum input "scope" "scope" [ "project"; "all" ];
+         session_id input "sessionID" "sessionID" ~required:false;
+         ignore (opt_string input "directory" "directory");
+         opt_bool input "subagents" "subagents";
+         opt_int input "limit" "limit" ();
+         opt_int input "offset" "offset" ~min:0 ()
+     | "opencode.session.read" ->
+         session_id input "sessionID" "sessionID" ~required:true;
+         starts_with "messageID" "msg_"
+           (opt_string input "messageID" "messageID");
+         opt_enum input "direction" "direction"
+           [ "around"; "before"; "after" ];
+         opt_int input "limit" "limit" ();
+         opt_bool input "full" "full"
+     | "opencode.session.interrupt" ->
+         session_id input "sessionID" "sessionID" ~required:true
+     | "opencode.artifact_create" ->
+         ignore (req_string input "title" "title");
+         artifact_files input;
+         ignore (opt_string input "directory" "directory");
+         ignore (opt_string input "entry" "entry");
+         ignore (opt_string input "provider" "provider");
+         opt_enum input "visibility" "visibility"
+           [ "local"; "private"; "public" ]
+     | "opencode.artifact_read" | "opencode.artifact_delete" ->
+         starts_with "id" "art_" (req_string input "id" "id")
+     | "opencode.artifact_update" ->
+         starts_with "id" "art_" (req_string input "id" "id");
+         ignore (opt_string input "title" "title");
+         artifact_files input;
+         ignore (opt_string input "directory" "directory");
+         ignore (opt_string input "entry" "entry")
+     | "opencode.list_mcp_resources" ->
+         ignore (opt_string input "server" "server")
+     | "opencode.read_mcp_resource" ->
+         ignore (req_string input "server" "server");
+         ignore (req_string input "uri" "uri")
+     | "opencode.list_mcp_events" ->
+         ignore (req_string input "server" "server")
+     | "machine.copy" | "machine.move" ->
+         ignore (req_string input "from" "from");
+         ignore (req_string input "to" "to")
+     | "machine.forward" ->
+         List.iter
+           (fun side ->
+             match field input side with
+             | None -> issue side "Missing key"
+             | Some (Message.Object _ as endpoint) ->
+                 (match req_string endpoint (side ^ ".machine") "machine" with
+                  | Some name ->
+                      let valid =
+                        String.length name >= 2 && String.length name <= 63
+                        && name.[0] >= 'a' && name.[0] <= 'z'
+                        && String.for_all
+                             (fun c ->
+                               (c >= 'a' && c <= 'z')
+                               || (c >= '0' && c <= '9') || c = '-')
+                             name
+                      in
+                      if not valid then
+                        issue (side ^ ".machine")
+                          "Expected a string matching the pattern \
+                           ^[a-z][a-z0-9-]{1,62}$"
+                      else if name = "local" then
+                        issue (side ^ ".machine")
+                          "Expected a name other than local"
+                  | None -> ());
+                 (match field endpoint "port" with
+                  | None -> issue (side ^ ".port") "Missing key"
+                  | Some _ ->
+                      opt_int endpoint (side ^ ".port") "port" ~min:1
+                        ~max:65535 ())
+             | Some _ -> issue side "Expected an object")
+           [ "from"; "to" ]
+     | "machine.unforward" -> ignore (req_string input "id" "id")
+     | "automation.create" ->
+         ignore (req_non_empty input "name" "name");
+         (match field input "trigger" with
+          | Some value -> trigger "trigger" value
+          | None -> issue "trigger" "Missing key");
+         (match field input "action" with
+          | Some value -> action "action" value
+          | None -> issue "action" "Missing key");
+         ignore (opt_string input "expires" "expires");
+         ignore (opt_string input "timeout" "timeout")
+     | "automation.update" ->
+         automation_id input;
+         ignore (opt_non_empty input "name" "name");
+         (match field input "trigger" with
+          | Some value -> trigger "trigger" value
+          | None -> ());
+         (match field input "action" with
+          | Some value -> action "action" value
+          | None -> ());
+         List.iter
+           (fun name ->
+             match field input name with
+             | None | Some (Message.String _) | Some (Message.Bool false) ->
+                 ()
+             | Some _ -> issue name "Expected string | false")
+           [ "expires"; "timeout" ]
+     | "automation.pause" | "automation.resume" | "automation.delete" ->
+         automation_id input
+     | _ -> ());
+  match !issues with [] -> Ok () | issues -> Error issues
 
 (* Dispatch validation that needs no host service; [Ok ()] hands the
    call to the host handler. *)
@@ -933,8 +1250,7 @@ let validate ~session_id definition input =
   | "machine.copy" | "machine.move" -> (
       match (string_field input "from", string_field input "to") with
       | Some from, Some to_ -> transfer_check ~from ~to_
-      | None, _ -> Error "Missing key: from"
-      | _, None -> Error "Missing key: to")
+      | _ -> Ok ())
   | "opencode.session.interrupt" -> (
       match string_field input "sessionID" with
       | Some target when target = session_id -> Error interrupt_self_error

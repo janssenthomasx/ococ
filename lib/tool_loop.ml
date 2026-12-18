@@ -529,6 +529,9 @@ type outcome =
 type settled = {
   call : call;
   outcome : outcome;
+  (* ToolFailure metadata on a failed call (request_secret
+     cancelled/skipped), carried into the error state. *)
+  error_metadata : (string * Message.json) list option;
   (* Assistant content with the tool state settled, ready to
      persist / replay. *)
   content : Message.assistant_content;
@@ -539,14 +542,19 @@ let input_record = function Message.Object fields -> fields | _ -> []
 let declined_error_for (call : call) =
   if call.name = "question" then dismissed_error else declined_error
 
-let settled_content call outcome =
+let settled_content ?error_metadata call outcome =
   let state =
     match outcome with
     | Completed { content; metadata; _ } ->
         Message.Completed { input = input_record call.input; content; metadata }
     | Failed error ->
         Message.Error
-          { input = input_record call.input; error; content = None; metadata = None }
+          {
+            input = input_record call.input;
+            error;
+            content = None;
+            metadata = error_metadata;
+          }
     | Declined ->
         Message.Error
           {
@@ -569,14 +577,21 @@ let settled_content call outcome =
       time_completed = Some now;
     }
 
-let settle call outcome = { call; outcome; content = settled_content call outcome }
+let settle ?error_metadata call outcome =
+  {
+    call;
+    outcome;
+    error_metadata;
+    content = settled_content ?error_metadata call outcome;
+  }
 
 let failed call type_ message =
   settle call
     (Failed { Message.type_; message; status = None; retryAfterMs = None })
 
 (* ToolFailure metadata lands on the settled tool state's
-   metadata (step.ts failTool), beside the error. *)
+   metadata (step.ts failTool), beside the error, and on the
+   settled record's error_metadata. *)
 let with_error_metadata settled metadata =
   match (settled.content, metadata) with
   | Message.Tool tool, Some metadata ->
@@ -586,16 +601,18 @@ let with_error_metadata settled metadata =
             Message.Error { error with metadata = Some metadata }
         | state -> state
       in
-      { settled with content = Message.Tool { tool with state } }
+      {
+        settled with
+        error_metadata = Some metadata;
+        content = Message.Tool { tool with state };
+      }
   | _ -> settled
 
-let error_metadata settled =
-  match settled.content with
-  | Message.Tool { state = Message.Error { metadata; _ }; _ } -> metadata
-  | _ -> None
+let error_metadata settled = settled.error_metadata
 
 let failed_with_metadata call type_ message metadata =
-  with_error_metadata (failed call type_ message) metadata
+  settle ?error_metadata:metadata call
+    (Failed { Message.type_; message; status = None; retryAfterMs = None })
 
 (* ---------- permission authorize wiring ---------- *)
 
@@ -662,6 +679,22 @@ let authorize_with_metadata context call ~action ~resources ~metadata
     (fun () ->
       authorize_with_metadata_locked context call ~action ~resources
         ~metadata ?metadata_json ?files ~save ())
+
+(* Install the leaf authorizer for a host-handler call whose leaf
+   asserts inside the handler; restores the previous one. *)
+let with_leaf_authorizer context call f =
+  let previous = !Permission.leaf_authorizer in
+  Permission.leaf_authorizer :=
+    Some
+      (fun (request : Permission.leaf_request) ->
+        ignore
+          (authorize_with_metadata context call ~action:request.action
+             ~resources:request.resources ~metadata:[]
+             ~metadata_json:request.metadata ~save:request.save ());
+        Ok ());
+  Fun.protect
+    ~finally:(fun () -> Permission.leaf_authorizer := previous)
+    f
 
 let authorize context call ~action ~resources ~save =
   authorize_with_metadata context call ~action ~resources ~metadata:[] ~save ()
@@ -1711,14 +1744,23 @@ let execute_skill context call input =
                             ])))))
 
 let execute_wait context call =
-  match context.wait_handler with
-  | None -> failed call "tool.execution" "No background jobs are currently running."
-  | Some handler -> (
-      match handler () with
-      | Error message -> failed call "tool.execution" message
-      | Ok content ->
-          completed_text call ~content ~metadata:None
-            ~output:(Some (Message.String content)))
+  match call.input with
+  | Message.Object _ -> (
+      match context.wait_handler with
+      | None ->
+          failed call "tool.execution"
+            "No background jobs are currently running."
+      | Some handler -> (
+          match handler () with
+          | Error message -> failed call "tool.execution" message
+          | Ok content ->
+              completed_text call ~content ~metadata:None
+                ~output:(Some (Message.String content))))
+  | _ ->
+      failed call "tool.execution"
+        (invalid_arguments call.name
+           [ ("root", "Expected an object") ]
+           call.input)
 
 let execute_cancel context call input =
   match decoder_of call.name input with
@@ -1731,7 +1773,7 @@ let execute_cancel context call input =
               (function
                 | Message.String value -> Some value
                 | _ ->
-                    issue decoder "ids" "Expected a string";
+                    issue decoder "ids" "Expected string";
                     None)
               values
         | Some _ ->
@@ -1743,6 +1785,11 @@ let execute_cancel context call input =
       in
       if ids = [] && decoder.issues = [] then
         issue decoder "ids" "Expected a length of at least 1";
+      let ids =
+        List.fold_left
+          (fun acc id -> if List.mem id acc then acc else acc @ [ id ])
+          [] ids
+      in
       (match finish_decode call.name input decoder (fun () -> ids) with
       | Error message -> failed call "tool.execution" message
       | Ok ids -> (
@@ -1767,8 +1814,15 @@ let execute_env_secret context call input =
   | Error message -> failed call "tool.execution" message
   | Ok decoder ->
       let name = req_string decoder "name" in
-      if decoder.issues = [] && not (Tool_hooks.Env_secret.valid_name name)
-      then issue decoder "name" "Expected a valid environment variable name";
+      if decoder.issues = [] then begin
+        if String.length name < 1 then
+          issue decoder "name" "Expected a length of at least 1"
+        else if String.length name > 128 then
+          issue decoder "name" "Expected a length of at most 128"
+        else if not (Tool_hooks.Env_secret.valid_name name) then
+          issue decoder "name"
+            "Expected a string matching the pattern ^[A-Z_][A-Z0-9_]*$"
+      end;
       let reason = opt_string decoder "reason" in
       let scope =
         match opt_string decoder "scope" with
@@ -1778,7 +1832,7 @@ let execute_env_secret context call input =
             | Some scope -> Some scope
             | None ->
                 issue decoder "scope"
-                  "Expected \"project\" or \"global\"";
+                  "Expected \"global\" | \"project\"";
                 None)
       in
       (match
@@ -1805,8 +1859,24 @@ let execute_env_secret context call input =
                      "%s is still not set. The user has to add it in                       OpenCode Secrets (the desktop app's Settings                       \xe2\x80\xba Secrets, or /secret %s in its composer)                       before shell commands can use it."
                      tool_input.name tool_input.name)
             | Some handler -> (
-                match handler tool_input with
-                | Error message -> failed call "tool.execution" message
+                Tool_hooks.Env_secret.form_tool :=
+                  Option.map
+                    (fun message_id -> (message_id, call.id))
+                    context.message_id;
+                Tool_hooks.Env_secret.last_error_metadata := None;
+                let outcome = handler tool_input in
+                Tool_hooks.Env_secret.form_tool := None;
+                match outcome with
+                | Error message -> (
+                    match !Tool_hooks.Env_secret.last_error_metadata with
+                    | Some (Json.Object fields) ->
+                        failed_with_metadata call "tool.execution" message
+                          (Some
+                             (List.map
+                                (fun (key, value) ->
+                                  (key, message_of_json value))
+                                fields))
+                    | _ -> failed call "tool.execution" message)
                 | Ok result ->
                     completed_text call ~content:result.content
                       ~metadata:(metadata_of_json result.metadata)
@@ -1838,6 +1908,91 @@ let execute_hosted context call handler unavailable =
             failure.metadata
       | Ok (content, output, metadata) ->
           completed_text call ~content ~metadata ~output)
+
+(* generate_image / generate_video input decode
+   (tool/plugin/{image,video}-generate.ts Input): schema failures
+   are invalid-arguments, never a defaulted empty prompt. *)
+let media_decode_issues name input =
+  let issues = ref [] in
+  let issue path message = issues := !issues @ [ (path, message) ] in
+  (match input with
+   | Message.Object fields ->
+       let field name = List.assoc_opt name fields in
+       let opt_string name =
+         match field name with
+         | None -> None
+         | Some (Message.String value) -> Some value
+         | Some _ ->
+             issue name "Expected string";
+             None
+       in
+       let non_empty name value =
+         match value with
+         | Some "" -> issue name "Expected a length of at least 1"
+         | _ -> ()
+       in
+       (match field "prompt" with
+        | Some (Message.String prompt) ->
+            if prompt = "" then
+              issue "prompt" "Expected a length of at least 1"
+        | Some _ -> issue "prompt" "Expected string"
+        | None -> issue "prompt" "Missing key");
+       let string_array name ~max =
+         match field name with
+         | None -> ()
+         | Some (Message.Array items) ->
+             if items = [] then
+               issue name "Expected a length of at least 1";
+             (match max with
+              | Some max when List.length items > max ->
+                  issue name
+                    (Printf.sprintf "Expected a length of at most %d" max)
+              | _ -> ());
+             List.iteri
+               (fun index item ->
+                 match item with
+                 | Message.String "" ->
+                     issue
+                       (Printf.sprintf "%s[%d]" name index)
+                       "Expected a length of at least 1"
+                 | Message.String _ -> ()
+                 | _ ->
+                     issue
+                       (Printf.sprintf "%s[%d]" name index)
+                       "Expected string")
+               items
+         | Some _ -> issue name "Expected an array"
+       in
+       if name = "generate_image" then begin
+         string_array "images" ~max:(Some 16);
+         ignore (opt_string "aspect");
+         ignore (opt_string "resolution");
+         ignore (opt_string "model");
+         ignore (opt_string "path")
+       end
+       else begin
+         non_empty "start" (opt_string "start");
+         non_empty "end" (opt_string "end");
+         string_array "references" ~max:None;
+         (match field "duration" with
+          | None -> ()
+          | Some (Message.Int value) ->
+              if value <= 0 then
+                issue "duration" "Expected a value greater than 0"
+          | Some (Message.Float value) when Float.is_integer value ->
+              if value <= 0. then
+                issue "duration" "Expected a value greater than 0"
+          | Some _ -> issue "duration" "Expected integer");
+         ignore (opt_string "aspect");
+         ignore (opt_string "resolution");
+         (match field "sound" with
+          | None | Some (Message.Bool _) -> ()
+          | Some _ -> issue "sound" "Expected boolean");
+         ignore (opt_string "model");
+         ignore (opt_string "path")
+       end
+   | _ -> issue "root" "Expected an object");
+  !issues
 
 (* codemode execute dispatch hook, registered by Codemode_exec *)
 let execute_hook : (context -> call -> settled) option ref = ref None
@@ -1917,17 +2072,25 @@ let execute_call_inner context call =
       | "cancel" -> execute_cancel context call call.input
       | "request_secret" -> execute_env_secret context call call.input
       | ("generate_image" | "generate_video") as name -> (
-          match context.media_handler with
-          | None ->
+          match media_decode_issues name call.input with
+          | _ :: _ as issues ->
               failed call "tool.execution"
-                (if name = "generate_image" then
-                   "No image model is available."
-                 else "No video model is available.")
-          | Some handler -> (
-              match handler name call.input with
-              | Error message -> failed call "tool.execution" message
-              | Ok (content, output, metadata) ->
-                  completed_text call ~content ~metadata ~output))
+                (invalid_arguments name issues call.input)
+          | [] -> (
+              match context.media_handler with
+              | None ->
+                  failed call "tool.execution"
+                    (if name = "generate_image" then
+                       "No image model is available."
+                     else "No video model is available.")
+              | Some handler -> (
+                  match
+                    with_leaf_authorizer context call (fun () ->
+                        handler name call.input)
+                  with
+                  | Error message -> failed call "tool.execution" message
+                  | Ok (content, output, metadata) ->
+                      completed_text call ~content ~metadata ~output)))
       | "cd" -> (
           match Tool_cd_classify.Cd.decode_issues call.input with
           | Error issues ->
@@ -1957,8 +2120,10 @@ let execute_call_inner context call =
                    | Ok (content, output, metadata) ->
                        completed_text call ~content ~metadata ~output)))
       | "classify" -> (
-          match Tool_cd_classify.Classify.decode call.input with
-          | Error message -> failed call "tool.execution" message
+          match Tool_cd_classify.Classify.decode_issues call.input with
+          | Error issues ->
+              failed call "tool.execution"
+                (invalid_arguments call.name issues call.input)
           | Ok payload -> (
               match context.classify_handler with
               | None ->
@@ -1986,7 +2151,8 @@ let execute_call_inner context call =
                          {
                            content = [ Message.ToolText { text } ];
                            metadata = None;
-                           output = Some call.input;
+                           (* The leaf returns content only. *)
+                           output = None;
                          })
                 | Error message -> failed call "tool.execution" message))
       | "execute" -> (
@@ -2015,6 +2181,11 @@ let execute_call_inner context call =
       | name -> (
           match Tool_namespace.find_effective name with
           | Some definition -> (
+              match Tool_namespace.decode definition call.input with
+              | Error issues ->
+                  failed call "tool.execution"
+                    (invalid_arguments name issues call.input)
+              | Ok () -> (
               match
                 Tool_namespace.validate ~session_id:context.session_id
                   definition call.input
@@ -2080,11 +2251,13 @@ let execute_call_inner context call =
                                       ])
                                  ());
                             Ok ());
+                      Permission.pending_tool_content := None;
                       let outcome =
                         try
-                          handler
-                            (Tool_namespace.qualified_path definition)
-                            call.input
+                          with_leaf_authorizer context call (fun () ->
+                              handler
+                                (Tool_namespace.qualified_path definition)
+                                call.input)
                         with exn ->
                           Permission.publish_authorizer :=
                             previous_authorizer;
@@ -2094,8 +2267,16 @@ let execute_call_inner context call =
                         previous_authorizer;
                       match outcome with
                       | Error message -> failed call "tool.execution" message
-                      | Ok (content, output, metadata) ->
-                          completed_text call ~content ~metadata ~output))))
+                      | Ok (content, output, metadata) -> (
+                          match !Permission.pending_tool_content with
+                          | Some parts ->
+                              Permission.pending_tool_content := None;
+                              settle call
+                                (Completed
+                                   { content = parts; metadata; output })
+                          | None ->
+                              completed_text call ~content ~metadata
+                                ~output))))))
           | None ->
               failed call "tool.execution"
             (Printf.sprintf
@@ -2160,11 +2341,13 @@ let scrub_settled context settled =
               Failed { error with message = redactor.text error.message }
           | Declined -> Declined
         in
-        with_error_metadata (settle settled.call outcome)
-          (Option.map
-             (List.map (fun (key, value) ->
-                  (redactor.text key, scrub_json value)))
-             (error_metadata settled)))
+        settle
+          ?error_metadata:
+            (Option.map
+               (List.map (fun (key, value) ->
+                    (redactor.text key, scrub_json value)))
+               settled.error_metadata)
+          settled.call outcome)
 
 let execute_call context call =
   scrub_settled context (execute_call_inner context call)

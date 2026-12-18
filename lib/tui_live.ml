@@ -329,7 +329,17 @@ let permission_presentation (request : Permission.request) =
         | _ -> "")
     | _ -> ""
   in
-  let meta name = Option.value (List.assoc_opt name request.metadata) ~default:"" in
+  let meta name =
+    match List.assoc_opt name request.metadata with
+    | Some value -> value
+    | None -> (
+        match request.metadata_json with
+        | Some metadata -> (
+            match List.assoc_opt name metadata with
+            | Some (Message.String value) -> value
+            | _ -> "")
+        | None -> "")
+  in
   let first_resource =
     match request.resources with r :: _ -> r | [] -> ""
   in

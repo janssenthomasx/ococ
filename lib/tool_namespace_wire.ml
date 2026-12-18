@@ -41,6 +41,16 @@ type outcome =
   (string * Message.json option * (string * Message.json) list option, string)
   result
 
+(* Environment of the calling session, installed by the CLI
+   wiring per call: (environment.local, environment.id is the
+   local id). Registration gates and the handler recheck share
+   these (move/worktree/cross-session vs machine/automation). *)
+let local_environment : (bool * bool) ref = ref (true, true)
+
+(* Skill lookup for the read_mcp_resource skill:// guard:
+   skill id -> its files are virtual (skill:// path). *)
+let skill_virtual : (string -> bool) ref = ref (fun _ -> false)
+
 let ok ?output content : outcome = Ok (content, output, None)
 let fail message : outcome = Error message
 
@@ -255,16 +265,12 @@ let worktree_create env input =
       ok
         ~output:(message_of_json (Worktree.info_to_json info))
         (Tool_namespace.worktree_created_content info.directory)
-  | Error error ->
-      fail
-        (Printf.sprintf "Unable to create worktree %s: %s" name
-           (Worktree.error_message error))
+  | Error _ -> fail (Printf.sprintf "Unable to create worktree %s" name)
 
 let worktree_list env =
   let service, project = env.worktree () in
   match Worktree.refresh service project with
-  | Error error ->
-      fail ("Unable to list worktrees: " ^ Worktree.error_message error)
+  | Error _ -> fail "Unable to list worktrees"
   | Ok () ->
       output_only
         (Json.Object
@@ -342,17 +348,20 @@ let models env input =
           ~query:(string_field input "query")
           ~provider:(string_field input "provider")
           ~all:(Option.value (bool_field input "all") ~default:false)
-          ~limit:
-            (let limit = Option.value (int_field input "limit") ~default:20 in
-             max 1 (min 100 limit))
-          ~offset:(max 0 (Option.value (int_field input "offset") ~default:0))
+          ~limit:(Option.value (int_field input "limit") ~default:20)
+          ~offset:(Option.value (int_field input "offset") ~default:0)
           entries))
 
 (* ---------- opencode.session.create / prompt ---------- *)
 
 let session_create env input =
   match caller env with
-  | Error message -> fail ("Unable to create session: " ^ message)
+  | Error message ->
+      (* Depth refusal is a ToolFailure and passes through;
+         anything else settles as the bare wrapper. *)
+      if String.starts_with ~prefix:"Subagent depth limit reached" message
+      then fail message
+      else fail "Unable to create session"
   | Ok from ->
       let directory =
         resolve_path ~base:from.Session.location.directory
@@ -394,8 +403,8 @@ let session_create env input =
                     ~location:{ directory; workspaceID = None }
                     ?permissions:from.Session.permissions ()
                 with
-                | Error (Session_store.Not_found id) ->
-                    fail ("Unable to create session: " ^ session_not_found id)
+                | Error (Session_store.Not_found _) ->
+                    fail "Unable to create session"
                 | Ok session ->
                     env.persist session;
                     let prompt = string_field input "prompt" in
@@ -422,13 +431,13 @@ let session_prompt env input =
   let session_id = Option.value (string_field input "sessionID") ~default:"" in
   match caller env with
   | Error message ->
-      fail (Printf.sprintf "Unable to prompt session %s: %s" session_id message)
+      if String.starts_with ~prefix:"Subagent depth limit reached" message
+      then fail message
+      else fail (Printf.sprintf "Unable to prompt session %s" session_id)
   | Ok from -> (
       match Session_store.get env.store session_id with
       | None ->
-          fail
-            (Printf.sprintf "Unable to prompt session %s: %s" session_id
-               (session_not_found session_id))
+          fail (Printf.sprintf "Unable to prompt session %s" session_id)
       | Some target ->
           env.deliver_prompt ~session_id:target.Session.id
             ~text:(Option.value (string_field input "text") ~default:"")
@@ -810,9 +819,7 @@ let session_interrupt env input =
   let session_id = Option.value (string_field input "sessionID") ~default:"" in
   match Session_store.get env.store session_id with
   | None ->
-      fail
-        (Printf.sprintf "Unable to interrupt session %s: %s" session_id
-           (session_not_found session_id))
+      fail (Printf.sprintf "Unable to interrupt session %s" session_id)
   | Some _ ->
       let rec ancestor id =
         if id = session_id then true
@@ -892,64 +899,188 @@ let server_call env ~operation ?(params = []) ?(body = Json.Object []) handler =
 (* artifact source: files map, or a folder read whole (dotfiles and
    node_modules skipped, symlinks refused, 25/100 MiB limits). *)
 let read_folder env directory =
-  let root = resolve_path ~base:env.directory directory in
-  if not (is_dir root) then
-    Error (Printf.sprintf "Unable to read %s" directory)
-  else
-    let files = ref [] in
-    let total = ref 0 in
-    let rec walk relative =
-      let absolute =
-        if relative = "" then root else Filename.concat root relative
-      in
-      match Unix.lstat absolute with
-      | exception _ -> Ok ()
-      | stat -> (
-          match stat.Unix.st_kind with
-          | Unix.S_DIR ->
-              Sys.readdir absolute |> Array.to_list |> List.sort String.compare
-              |> List.fold_left
-                   (fun acc name ->
-                     match acc with
-                     | Error _ as error -> error
-                     | Ok () ->
-                         if
-                           String.starts_with ~prefix:"." name
-                           || name = "node_modules"
-                         then Ok ()
-                         else
-                           walk
-                             (if relative = "" then name
-                              else relative ^ "/" ^ name))
-                   (Ok ())
-          | Unix.S_REG ->
-              if stat.Unix.st_size > 25 * 1024 * 1024 then
-                Error
-                  (Printf.sprintf "%s is over the 25 MiB limit for one file"
-                     relative)
-              else begin
-                total := !total + stat.Unix.st_size;
-                if !total > 100 * 1024 * 1024 then
+  let folder = resolve_path ~base:env.directory directory in
+  let resource_of absolute =
+    if Tool_read.contains ~root:env.directory absolute then
+      let root = env.directory in
+      if absolute = root then "."
+      else
+        String.sub absolute (String.length root + 1)
+          (String.length absolute - String.length root - 1)
+    else absolute
+  in
+  let authorize_read targets =
+    Permission.assert_leaf
+      {
+        Permission.action = "read";
+        resources = List.map resource_of targets;
+        save = Some [ "*" ];
+        metadata = [];
+      }
+  in
+  match Unix.lstat folder with
+  | exception _ -> Error (Printf.sprintf "Unable to read %s" directory)
+  | stat when stat.Unix.st_kind <> Unix.S_DIR
+              && stat.Unix.st_kind <> Unix.S_LNK ->
+      Error (Printf.sprintf "%s is not a folder" (resource_of folder))
+  | _ ->
+      (* A folder is read where it really is; a symlinked folder
+         or parent landing outside the working directory needs
+         its own read approval. *)
+      let root = try Unix.realpath folder with _ -> folder in
+      if not (is_dir root) then
+        Error (Printf.sprintf "%s is not a folder" (resource_of folder))
+      else begin
+        (if
+           root <> folder
+           && not (Tool_read.contains ~root:env.directory root)
+         then
+           match authorize_read [ root ] with
+           | Ok () -> ()
+           | Error message -> raise (Failure message));
+        let manifest_path = Filename.concat root "artifact.json" in
+        let manifest_stat =
+          match Unix.lstat manifest_path with
+          | stat -> Some stat
+          | exception _ -> None
+        in
+        match manifest_stat with
+        | Some stat when stat.Unix.st_kind <> Unix.S_REG ->
+            Error
+              "Can't publish artifact.json: symlinks and special files \
+               aren't published"
+        | _ ->
+            let read_bytes absolute =
+              let ic = open_in_bin absolute in
+              Fun.protect
+                ~finally:(fun () -> close_in ic)
+                (fun () -> really_input_string ic (in_channel_length ic))
+            in
+            let manifest_raw =
+              match manifest_stat with
+              | None -> None
+              | Some _ -> (
+                  match authorize_read [ manifest_path ] with
+                  | Error message -> raise (Failure message)
+                  | Ok () -> Some (read_bytes manifest_path))
+            in
+            let declared =
+              match manifest_raw with
+              | None -> None
+              | Some raw -> (
+                  match Json.parse raw with
+                  | Ok (Json.Object fields) ->
+                      let path name =
+                        match List.assoc_opt name fields with
+                        | Some (Json.String value) -> Some value
+                        | _ -> None
+                      in
+                      let migrations =
+                        match List.assoc_opt "bindings" fields with
+                        | Some (Json.Array bindings) ->
+                            List.concat_map
+                              (function
+                                | Json.Object binding -> (
+                                    match
+                                      List.assoc_opt "migrations" binding
+                                    with
+                                    | Some (Json.Array paths) ->
+                                        List.filter_map
+                                          (function
+                                            | Json.String path -> Some path
+                                            | _ -> None)
+                                          paths
+                                    | _ -> [])
+                                | _ -> [])
+                              bindings
+                        | _ -> []
+                      in
+                      Some
+                        (List.filter_map Fun.id
+                           [ path "assets"; path "server" ]
+                        @ migrations)
+                  | _ -> Some [])
+            in
+            (* Collect first (declared paths only with a manifest),
+               authorize every file, then read bytes. *)
+            let pending =
+              ref (match declared with Some paths -> paths | None -> [ "" ])
+            in
+            let found = ref [] in
+            let failure = ref None in
+            while !pending <> [] && !failure = None do
+              let relative = List.hd !pending in
+              pending := List.tl !pending;
+              let absolute =
+                if relative = "" then root
+                else Filename.concat root relative
+              in
+              match Unix.lstat absolute with
+              | exception _ -> ()
+              | stat -> (
+                  match stat.Unix.st_kind with
+                  | Unix.S_DIR ->
+                      Sys.readdir absolute |> Array.to_list
+                      |> List.sort String.compare
+                      |> List.iter (fun name ->
+                             if
+                               (not (String.starts_with ~prefix:"." name))
+                               && name <> "node_modules"
+                             then
+                               pending :=
+                                 !pending
+                                 @ [
+                                     (if relative = "" then name
+                                      else relative ^ "/" ^ name);
+                                   ])
+                  | Unix.S_REG ->
+                      if stat.Unix.st_size > 25 * 1024 * 1024 then
+                        failure :=
+                          Some
+                            (Printf.sprintf
+                               "%s is over the 25 MiB limit for one file"
+                               relative)
+                      else found := (relative, stat.Unix.st_size) :: !found
+                  | _ ->
+                      failure :=
+                        Some
+                          (Printf.sprintf
+                             "Can't publish %s: symlinks and special files \
+                              aren't published"
+                             relative))
+            done;
+            match !failure with
+            | Some message -> Error message
+            | None ->
+                let found = List.rev !found in
+                let total =
+                  List.fold_left (fun sum (_, size) -> sum + size) 0 found
+                in
+                if total > 100 * 1024 * 1024 then
                   Error "The folder is over the 100 MiB limit"
-                else
-                  let ic = open_in_bin absolute in
-                  let content =
-                    really_input_string ic (in_channel_length ic)
+                else begin
+                  (if found <> [] then
+                     match
+                       authorize_read
+                         (List.map
+                            (fun (relative, _) ->
+                              Filename.concat root relative)
+                            found)
+                     with
+                     | Ok () -> ()
+                     | Error message -> raise (Failure message));
+                  let files =
+                    List.map
+                      (fun (relative, _) ->
+                        (relative, read_bytes (Filename.concat root relative)))
+                      found
                   in
-                  close_in ic;
-                  files := (relative, content) :: !files;
-                  Ok ()
-              end
-          | _ ->
-              Error
-                (Printf.sprintf
-                   "Can't publish %s: symlinks and special files aren't \
-                    published"
-                   relative))
-    in
-    match walk "" with
-    | Error _ as error -> error
-    | Ok () -> Ok (List.rev !files)
+                  Ok
+                    (match manifest_raw with
+                     | Some raw -> ("artifact.json", raw) :: files
+                     | None -> files)
+                end
+      end
 
 let artifact_source env input =
   match Tool_namespace.artifact_source input with
@@ -966,8 +1097,9 @@ let artifact_source env input =
         | _ -> []
       in
       Ok (files, false)
-  | Ok (`Directory directory) ->
-      Result.map (fun files -> (files, true)) (read_folder env directory)
+  | Ok (`Directory directory) -> (
+      try Result.map (fun files -> (files, true)) (read_folder env directory)
+      with Failure message -> Error message)
 
 let artifact_body ?(complete = false) env input files =
   Json.Object
@@ -1443,7 +1575,11 @@ let artifact_via_provider (env : env) path input =
                            | Ok destination -> (
                                match
                                  authorize_publish provider ~destination
-                                   ~visibility ~title
+                                   ~visibility
+                                   ~title:
+                                     (Option.value
+                                        (string_field input "title")
+                                        ~default:"")
                                with
                                | Error message -> fail message
                                | Ok () -> (
@@ -1607,7 +1743,11 @@ let artifact_via_provider (env : env) path input =
                                    | Ok destination -> (
                                        match
                                          authorize_publish provider
-                                           ~destination ~visibility ~title
+                                           ~destination ~visibility
+                                           ~title:
+                                             (Option.value
+                                                (string_field input "title")
+                                                ~default:id)
                                        with
                                        | Error message -> fail message
                                        | Ok () -> (
@@ -1939,23 +2079,135 @@ let artifact env path input =
 
 (* ---------- automation ---------- *)
 
+(* View (tool/plugin/automation.ts toView): Info with times
+   rendered as ISO strings in the automation's timezone (UTC ISO
+   when the zone is unknown) and no Info-only fields. *)
+let automation_time tz value =
+  let ms =
+    match value with
+    | Some (Json.Number _ as number) -> Json.as_float number
+    | Some (Json.String text) ->
+        Option.map float_of_int (Identity.parse_iso8601_ms text)
+    | _ -> None
+  in
+  match ms with
+  | None -> None
+  | Some ms ->
+      let seconds = ms /. 1000. in
+      let millis = int_of_float (mod_float ms 1000.) in
+      let zone_file = "/usr/share/zoneinfo/" ^ tz in
+      let valid =
+        tz <> ""
+        && (not (String.contains tz '.'))
+        && Sys.file_exists zone_file
+      in
+      let previous = Sys.getenv_opt "TZ" in
+      let restore () =
+        match previous with
+        | Some value -> Unix.putenv "TZ" value
+        | None -> Unix.putenv "TZ" "UTC"
+      in
+      let rendered =
+        if not valid then begin
+          Unix.putenv "TZ" "UTC";
+          let tm = Unix.gmtime seconds in
+          Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
+            (tm.Unix.tm_year + 1900) (tm.Unix.tm_mon + 1) tm.Unix.tm_mday
+            tm.Unix.tm_hour tm.Unix.tm_min tm.Unix.tm_sec millis
+        end
+        else begin
+          Unix.putenv "TZ" tz;
+          let tm = Unix.localtime seconds in
+          Unix.putenv "TZ" "UTC";
+          let wall, _ = Unix.mktime tm in
+          let offset = int_of_float (wall -. seconds) in
+          let sign = if offset < 0 then "-" else "+" in
+          let offset = abs offset in
+          Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.%03d%s%02d:%02d"
+            (tm.Unix.tm_year + 1900) (tm.Unix.tm_mon + 1) tm.Unix.tm_mday
+            tm.Unix.tm_hour tm.Unix.tm_min tm.Unix.tm_sec millis sign
+            (offset / 3600) (offset mod 3600 / 60)
+        end
+      in
+      restore ();
+      Some (Json.String rendered)
+
 let automation_view item =
-  (* View: Info with times rendered; the stored item already
-     carries trigger/tz/action/status/runCount. *)
-  item
+  let field name = Json.find name item in
+  let tz =
+    match field "tz" with Some (Json.String tz) -> tz | _ -> "UTC"
+  in
+  let action =
+    match field "action" with
+    | Some (Json.Object fields) as action -> (
+        match List.assoc_opt "type" fields with
+        | Some (Json.String "prompt")
+          when List.assoc_opt "to" fields = None -> (
+            (* Stored prompt actions always carry [to]; fill the
+               create default from the owning session. *)
+            match field "sessionID" with
+            | Some (Json.String session_id) ->
+                Some
+                  (Json.Object
+                     (fields
+                     @ [
+                         ( "to",
+                           Json.Object
+                             [ ("session", Json.String session_id) ] );
+                       ]))
+            | _ -> action)
+        | _ -> action)
+    | other -> other
+  in
+  let expires =
+    match field "expires" with
+    | Some _ as value -> value
+    | None -> field "expiresAt"
+  in
+  Json.Object
+    (List.filter_map
+       (fun (name, value) ->
+         Option.map (fun value -> (name, value)) value)
+       [
+         ("id", field "id");
+         ("name", field "name");
+         ("trigger", field "trigger");
+         ("tz", field "tz");
+         ("action", action);
+         ("status", field "status");
+         ("nextDueAt", automation_time tz (field "nextDueAt"));
+         ("expires", automation_time tz expires);
+         ( "timeout",
+           match field "timeout" with
+           | Some (Json.String _ as value) -> Some value
+           | _ -> None );
+         ("runCount", field "runCount");
+         ("lastRunAt", automation_time tz (field "lastRunAt"));
+         ("lastOutcome", field "lastOutcome");
+         ("lastOutput", field "lastOutput");
+         ( "state",
+           match field "state" with
+           | Some Json.Null -> None
+           | other -> other );
+       ])
+
 
 let automation env path input =
-  if not env.gates.automations then
-    fail
-      "Automations are disabled. Set automations to true in config to enable \
-       them."
-  else
-    let caller_session = Session_store.get env.store env.session_id in
-    let project_id =
-      match caller_session with
-      | Some session -> session.Session.projectID
-      | None -> env.project_id
-    in
+  let caller_session = Session_store.get env.store env.session_id in
+  match caller_session with
+  | None -> fail (session_not_found env.session_id)
+  | Some caller_session ->
+    ensure_server_flags env;
+    if
+      not
+        (Server_gap.automations_enabled_for env.server_state
+           caller_session.Session.location.directory)
+    then
+      fail
+        "Automations are disabled. Set automations to true in config to \
+         enable them."
+    else
+    let project_id = caller_session.Session.projectID in
     let owned id =
       let items = !(Server_gap.collection env.server_state "automation") in
       List.find_opt
@@ -1980,23 +2232,18 @@ let automation env path input =
     in
     match path with
     | "automation.create" ->
+        (* Create body is the input plus sessionID only; the
+           service derives directory/project from the session. *)
         let body =
           match json_of_message input with
           | Json.Object fields ->
               Json.Object
-                (fields
-                @ [
-                    ("sessionID", Json.String env.session_id);
-                    ( "directory",
-                      Json.String
-                        (match caller_session with
-                        | Some session -> session.Session.location.directory
-                        | None -> env.directory) );
-                  ])
+                (fields @ [ ("sessionID", Json.String env.session_id) ])
           | other -> other
         in
-        ensure_server_flags env;
         env.server_state.Server_gap.project_id <- project_id;
+        env.server_state.Server_gap.directory <-
+          caller_session.Session.location.directory;
         changed "Created"
           (server_call env ~operation:"experimental.automation.create" ~body
              Server_gap.automation_handler)
@@ -2092,42 +2339,63 @@ let expand_remote_home connection path =
     else home ^ String.sub path 1 (String.length path - 1)
   else path
 
+(* Resolved resource: relative inside the working directory,
+   absolute outside, machine:<absolute> on a machine. *)
+let machine_resource env machine absolute =
+  match machine with
+  | Some name -> name ^ ":" ^ absolute
+  | None ->
+      if Tool_read.contains ~root:env.directory absolute then
+        if absolute = env.directory then "."
+        else
+          String.sub absolute
+            (String.length env.directory + 1)
+            (String.length absolute - String.length env.directory - 1)
+      else absolute
+
 let read_side env machine path =
   match machine with
   | None ->
       let absolute = resolve_path ~base:env.directory path in
+      let resource = machine_resource env None absolute in
       if not (Sys.file_exists absolute) then
-        Error (Printf.sprintf "Source %s does not exist." path)
+        (* Missing source is the outer wrapper, not a refusal. *)
+        Error (false, resource)
       else if is_dir absolute then
-        Error (Printf.sprintf "Source %s is a directory, not a file." path)
+        Error
+          (true, Printf.sprintf "Source %s is a directory, not a file." resource)
       else
         let ic = open_in_bin absolute in
         let content = really_input_string ic (in_channel_length ic) in
         close_in ic;
-        Ok (absolute, content)
+        Ok (absolute, resource, content)
   | Some name -> (
       let registry = machine_registry env in
       match Machine_link.connection_of registry name with
-      | None ->
-          Error
-            (Printf.sprintf "Machine %s is not connected." name)
+      | None -> Error (false, name ^ ":" ^ path)
       | Some connection -> (
           let absolute = expand_remote_home connection path in
+          let resource = machine_resource env (Some name) absolute in
           match Machine_link.remote_read connection absolute with
-          | Ok (_, content) -> Ok (absolute, content)
-          | Error (error : Machine_link.fs_error) ->
-              Error error.message))
+          | Ok (_, content) -> Ok (absolute, resource, content)
+          | Error _ -> Error (false, resource)))
 
 let write_side env machine path content =
   match machine with
   | None ->
       let absolute = resolve_path ~base:env.directory path in
+      let resource = machine_resource env None absolute in
       let directory = Filename.dirname absolute in
       if not (is_dir directory) then
         Error
-          (Printf.sprintf "Destination directory for %s does not exist." path)
+          ( true,
+            Printf.sprintf "Destination directory for %s does not exist."
+              resource )
       else if is_dir absolute then
-        Error (Printf.sprintf "Destination %s is a directory, not a file." path)
+        Error
+          ( true,
+            Printf.sprintf "Destination %s is a directory, not a file."
+              resource )
       else
         let temporary =
           Filename.concat directory
@@ -2137,18 +2405,19 @@ let write_side env machine path content =
         output_string oc content;
         close_out oc;
         Unix.rename temporary absolute;
-        Ok absolute
+        Ok (absolute, resource)
   | Some name -> (
       let registry = machine_registry env in
       match Machine_link.connection_of registry name with
-      | None -> Error (Printf.sprintf "Machine %s is not connected." name)
+      | None -> Error (false, name ^ ":" ^ path)
       | Some connection -> (
           let absolute = expand_remote_home connection path in
+          let resource = machine_resource env (Some name) absolute in
           match
             Machine_link.remote_write connection absolute ~mode:"write" content
           with
-          | Ok () -> Ok absolute
-          | Error (error : Machine_link.fs_error) -> Error error.message))
+          | Ok () -> Ok (absolute, resource)
+          | Error _ -> Error (false, resource)))
 
 let remove_side env machine absolute =
   match machine with
@@ -2173,29 +2442,29 @@ let machine_transfer env ~move input =
   | Ok () -> (
       let source_machine, source_path = split_machine_path from in
       let target_machine, target_path = split_machine_path to_ in
+      let wrapper =
+        Printf.sprintf "Unable to %s %s to %s"
+          (if move then "move" else "copy")
+          from to_
+      in
       match read_side env source_machine source_path with
-      | Error message ->
-          fail
-            (Printf.sprintf "Unable to %s %s to %s: %s"
-               (if move then "move" else "copy")
-               from to_ message)
-      | Ok (source_absolute, content) -> (
+      | Error (true, message) -> fail message
+      | Error (false, _) -> fail wrapper
+      | Ok (source_absolute, source_resource, content) -> (
           match write_side env target_machine target_path content with
-          | Error message ->
-              fail
-                (Printf.sprintf "Unable to %s %s to %s: %s"
-                   (if move then "move" else "copy")
-                   from to_ message)
-          | Ok _ ->
+          | Error (true, message) -> fail message
+          | Error (false, _) -> fail wrapper
+          | Ok (_, target_resource) ->
               if move then remove_side env source_machine source_absolute;
               ok
                 ~output:
                   (Message.Object
                      [
-                       ("from", Message.String from);
-                       ("to", Message.String to_);
+                       ("from", Message.String source_resource);
+                       ("to", Message.String target_resource);
                      ])
-                (Tool_namespace.transfer_content ~move ~from ~to_)))
+                (Tool_namespace.transfer_content ~move
+                   ~from:source_resource ~to_:target_resource)))
 
 let machine env path input =
   match path with
@@ -2214,10 +2483,11 @@ let machine env path input =
       match (port "from", port "to") with
       | (Some from_machine, Some from_port), (Some to_machine, Some to_port) ->
           let registry = machine_registry env in
-          if not (Machine_link.known registry from_machine) then
-            fail (Printf.sprintf "No machine named \"%s\"." from_machine)
-          else if not (Machine_link.known registry to_machine) then
-            fail (Printf.sprintf "No machine named \"%s\"." to_machine)
+          if
+            not
+              (Machine_link.known registry from_machine
+              && Machine_link.known registry to_machine)
+          then fail "Unable to forward the port"
           else
             (match
                Machine_link.forward registry
@@ -2228,10 +2498,7 @@ let machine env path input =
                    ~output:(Message.Object [ ("id", Message.String id) ])
                    (Tool_namespace.forward_content ~from_machine ~from_port
                       ~to_machine ~to_port ~id)
-             | Error error ->
-                 fail
-                   ("Unable to forward the port: "
-                   ^ Machine_link.peer_error_message error))
+             | Error _ -> fail "Unable to forward the port")
       | _ -> fail "Unable to forward the port")
   | "machine.unforward" ->
       let id = Option.value (string_field input "id") ~default:"" in
@@ -2245,30 +2512,28 @@ let machine env path input =
 
 let mcp env path input =
   let registry = env.mcp () in
+  let assert_leaf action resources save metadata =
+    Permission.assert_leaf
+      { Permission.action; resources; save; metadata }
+  in
   match path with
   | "opencode.list_mcp_resources" -> (
-      match string_field input "server" with
-      | None ->
-          let catalog = Mcp_wiring.resource_catalog registry in
-          let catalog =
-            {
-              Mcp_wiring.resources =
-                List.filter
-                  (fun (resource : Mcp.resource) ->
-                    Tool_namespace.mcp_visible resource.uri)
-                  catalog.resources;
-              templates =
-                List.filter
-                  (fun (template : Mcp.resource_template) ->
-                    Tool_namespace.mcp_visible template.uri_template)
-                  catalog.templates;
-            }
-          in
-          output_only (Mcp_wiring.catalog_json catalog)
-      | Some server -> (
-          match Mcp_wiring.resources registry ~server with
-          | Error message -> fail message
-          | Ok catalog ->
+      let servers =
+        match string_field input "server" with
+        | Some server -> [ server ]
+        | None ->
+            List.map
+              (fun (state : Mcp_wiring.server_state) -> state.name)
+              registry.servers
+      in
+      match
+        assert_leaf "opencode_list_mcp_resources" servers (Some servers) []
+      with
+      | Error message -> fail message
+      | Ok () -> (
+          match string_field input "server" with
+          | None ->
+              let catalog = Mcp_wiring.resource_catalog registry in
               let catalog =
                 {
                   Mcp_wiring.resources =
@@ -2283,60 +2548,182 @@ let mcp env path input =
                       catalog.templates;
                 }
               in
-              output_only (Mcp_wiring.catalog_json catalog)))
+              output_only (Mcp_wiring.catalog_json catalog)
+          | Some server -> (
+              match Mcp_wiring.resources registry ~server with
+              | Error message -> fail message
+              | Ok catalog ->
+                  let catalog =
+                    {
+                      Mcp_wiring.resources =
+                        List.filter
+                          (fun (resource : Mcp.resource) ->
+                            Tool_namespace.mcp_visible resource.uri)
+                          catalog.resources;
+                      templates =
+                        List.filter
+                          (fun (template : Mcp.resource_template) ->
+                            Tool_namespace.mcp_visible
+                              template.uri_template)
+                          catalog.templates;
+                    }
+                  in
+                  output_only (Mcp_wiring.catalog_json catalog))))
   | "opencode.read_mcp_resource" -> (
       let server = Option.value (string_field input "server") ~default:"" in
       let uri = Option.value (string_field input "uri") ~default:"" in
-      match Mcp_wiring.read_resource registry ~server ~uri with
-      | Error message ->
-          fail
-            (Printf.sprintf "Unable to read MCP resource %s:%s: %s" server uri
-               message)
-      | Ok None -> fail (Tool_namespace.mcp_not_connected server)
-      | Ok (Some content) ->
-          let json = Mcp_wiring.resource_content_json content in
-          (* _meta is for MCP App hosts, not the model. *)
-          let strip_meta json =
-            match Json.find "contents" json with
-            | Some (Json.Array parts) ->
-                let parts =
-                  List.map
-                    (function
-                      | Json.Object fields ->
-                          Json.Object (List.remove_assoc "_meta" fields)
-                      | other -> other)
-                    parts
-                in
-                (match json with
-                | Json.Object fields ->
-                    Json.Object
-                      (List.map
-                         (fun (key, value) ->
-                           if key = "contents" then (key, Json.Array parts)
-                           else (key, value))
-                         fields)
-                | other -> other)
-            | _ -> json
-          in
-          output_only (strip_meta json))
+      (* skill:// guard runs before the permission assert. *)
+      let skill_guard =
+        if String.starts_with ~prefix:"skill://" uri then
+          let rest = String.sub uri 8 (String.length uri - 8) in
+          match String.index_opt rest '/' with
+          | Some slash when slash > 0 ->
+              let id = String.sub rest 0 slash in
+              if !skill_virtual id then
+                Some
+                  (Printf.sprintf
+                     "%s is a file of skill %s, not an MCP resource. Read \
+                      it with the read tool at that exact path."
+                     uri id)
+              else None
+          | _ -> None
+        else None
+      in
+      match skill_guard with
+      | Some message -> fail message
+      | None -> (
+          match
+            assert_leaf "opencode_read_mcp_resource"
+              [ server ^ ":" ^ uri ]
+              (Some [ server ^ ":*" ])
+              [
+                ("server", Message.String server);
+                ("uri", Message.String uri);
+              ]
+          with
+          | Error message -> fail message
+          | Ok () -> (
+              match Mcp_wiring.read_resource registry ~server ~uri with
+              | Error message ->
+                  fail
+                    (Printf.sprintf "Unable to read MCP resource %s:%s: %s"
+                       server uri message)
+              | Ok None -> fail (Tool_namespace.mcp_not_connected server)
+              | Ok (Some content) ->
+                  let json = Mcp_wiring.resource_content_json content in
+                  (* _meta is for MCP App hosts, not the model. *)
+                  let strip_meta json =
+                    match Json.find "contents" json with
+                    | Some (Json.Array parts) ->
+                        let parts =
+                          List.map
+                            (function
+                              | Json.Object fields ->
+                                  Json.Object
+                                    (List.remove_assoc "_meta" fields)
+                              | other -> other)
+                            parts
+                        in
+                        (match json with
+                        | Json.Object fields ->
+                            Json.Object
+                              (List.map
+                                 (fun (key, value) ->
+                                   if key = "contents" then
+                                     (key, Json.Array parts)
+                                   else (key, value))
+                                 fields)
+                        | other -> other)
+                    | _ -> json
+                  in
+                  let output = strip_meta json in
+                  (* Model content: text parts prefixed, media
+                     blobs as file parts, other blobs omitted.
+                     With no file part the runtime stringifies the
+                     output; with one, content is the parts. *)
+                  let parts =
+                    List.concat_map
+                      (function
+                        | Mcp.Resource_text { uri; text; _ } ->
+                            [
+                              Message.ToolText
+                                {
+                                  text =
+                                    Printf.sprintf "[Resource %s]\n%s" uri
+                                      text;
+                                };
+                            ]
+                        | Mcp.Resource_blob { uri; blob; mime_type; _ } -> (
+                            match mime_type with
+                            | Some mime
+                              when List.mem
+                                     (String.trim
+                                        (match String.index_opt mime ';' with
+                                         | Some i -> String.sub mime 0 i
+                                         | None -> mime))
+                                     [
+                                       "image/png";
+                                       "image/jpeg";
+                                       "image/gif";
+                                       "image/webp";
+                                       "application/pdf";
+                                     ] ->
+                                [
+                                  Message.ToolText
+                                    {
+                                      text =
+                                        Printf.sprintf "[Resource %s (%s)]"
+                                          uri mime;
+                                    };
+                                  Message.ToolFile
+                                    {
+                                      uri =
+                                        "data:" ^ mime ^ ";base64," ^ blob;
+                                      mime;
+                                      name = None;
+                                    };
+                                ]
+                            | _ -> []))
+                      content.contents
+                  in
+                  let has_file =
+                    List.exists
+                      (function Message.ToolFile _ -> true | _ -> false)
+                      parts
+                  in
+                  if has_file then begin
+                    Permission.pending_tool_content := Some parts;
+                    ok ~output:(message_of_json output) ""
+                  end
+                  else output_only output)))
   | "opencode.list_mcp_events" ->
       let server = Option.value (string_field input "server") ~default:"" in
-      (* The replica's MCP client does not carry the events
-         capability yet; an unconnected/unknown server gets the
-         original refusal, a connected one an empty push list. *)
-      (match Mcp_wiring.find registry server with
-      | None -> fail (Tool_namespace.mcp_events_not_connected server)
-      | Some entry ->
-          if entry.Mcp_wiring.connection = None then
-            fail (Tool_namespace.mcp_events_not_connected server)
-          else output_only (Json.Object [ ("events", Json.Array []) ]))
+      (match
+         assert_leaf "opencode_list_mcp_events" [ server ] (Some [ server ])
+           []
+       with
+       | Error message -> fail message
+       | Ok () ->
+           (* The replica's MCP client does not carry the events
+              capability yet; an unconnected/unknown server gets
+              the original refusal, a connected one an empty
+              push list. *)
+           (match Mcp_wiring.find registry server with
+            | None -> fail (Tool_namespace.mcp_events_not_connected server)
+            | Some entry ->
+                if entry.Mcp_wiring.connection = None then
+                  fail (Tool_namespace.mcp_events_not_connected server)
+                else output_only (Json.Object [ ("events", Json.Array []) ])))
   | _ -> fail ("Unknown MCP tool: " ^ path)
 
 (* ---------- dispatch ---------- *)
 
 let handler env path input : outcome =
   match Tool_namespace.find_path path with
-  | Some definition when not (Tool_namespace.enabled env.gates definition) ->
+  | Some definition
+    when not
+           (Tool_namespace.enabled ~local:(fst !local_environment)
+              ~local_id:(snd !local_environment) env.gates definition) ->
       fail (Tool_namespace.unavailable definition)
   | _ -> (
       match path with

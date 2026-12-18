@@ -262,6 +262,17 @@ module Classify = struct
         match List.assoc_opt "type" fields with
         | Some (Message.String "predicate") ->
             str "name" && str "instructions"
+            &&
+            (match List.assoc_opt "criteria" fields with
+             | None -> true
+             | Some (Message.Object criteria) ->
+                 List.for_all
+                   (fun key ->
+                     match List.assoc_opt key criteria with
+                     | None | Some (Message.String _) -> true
+                     | Some _ -> false)
+                   [ "true"; "false" ]
+             | Some _ -> false)
         | Some (Message.String "choice") ->
             str "name" && str "instructions"
             &&
@@ -270,6 +281,10 @@ module Classify = struct
                 List.for_all
                   (function
                     | Message.Object choice -> (
+                        (match List.assoc_opt "description" choice with
+                         | None | Some (Message.String _) -> true
+                         | Some _ -> false)
+                        &&
                         match List.assoc_opt "value" choice with
                         | Some
                             (Message.String _ | Message.Bool _ | Message.Int _)
@@ -288,6 +303,10 @@ module Classify = struct
                 List.for_all
                   (function
                     | Message.Object level -> (
+                        (match List.assoc_opt "description" level with
+                         | None | Some (Message.String _) -> true
+                         | Some _ -> false)
+                        &&
                         match List.assoc_opt "label" level with
                         | Some (Message.String _) -> true
                         | _ -> false)
@@ -297,22 +316,90 @@ module Classify = struct
         | _ -> false)
     | _ -> false
 
+  (* Decoded questions keep only their schema fields (Effect
+     Struct strips the rest); numeric choice values stringify. *)
   let normalize_question = function
     | Message.Object fields as q -> (
+        let keep names =
+          List.filter_map
+            (fun name ->
+              Option.map (fun value -> (name, value))
+                (List.assoc_opt name fields))
+            names
+        in
         match List.assoc_opt "type" fields with
+        | Some (Message.String "predicate") ->
+            Message.Object (keep [ "type"; "name"; "instructions"; "criteria" ])
         | Some (Message.String "choice") ->
             Message.Object
               (List.map
                  (fun (k, v) ->
                    match (k, v) with
                    | "choices", Message.Array choices ->
-                       (k, Message.Array (List.map normalize_choice choices))
+                       ( k,
+                         Message.Array
+                           (List.map
+                              (fun choice ->
+                                match normalize_choice choice with
+                                | Message.Object choice_fields ->
+                                    Message.Object
+                                      (List.filter
+                                         (fun (name, _) ->
+                                           name = "value"
+                                           || name = "description")
+                                         choice_fields)
+                                | other -> other)
+                              choices) )
                    | _ -> (k, v))
-                 fields)
+                 (keep [ "type"; "name"; "instructions"; "choices" ]))
+        | Some (Message.String "score") ->
+            Message.Object
+              (List.map
+                 (fun (k, v) ->
+                   match (k, v) with
+                   | "levels", Message.Array levels ->
+                       ( k,
+                         Message.Array
+                           (List.map
+                              (function
+                                | Message.Object level_fields ->
+                                    Message.Object
+                                      (List.filter
+                                         (fun (name, _) ->
+                                           name = "label"
+                                           || name = "description")
+                                         level_fields)
+                                | other -> other)
+                              levels) )
+                   | _ -> (k, v))
+                 (keep [ "type"; "name"; "instructions"; "levels" ]))
         | _ -> q)
     | other -> other
 
-  let decode (input : Message.json) : (Message.json, string) result =
+  let normalize_part = function
+    | Message.Object fields -> (
+        match List.assoc_opt "type" fields with
+        | Some (Message.String "text") ->
+            Message.Object
+              [
+                ("type", Message.String "text");
+                ( "text",
+                  Option.value (List.assoc_opt "text" fields)
+                    ~default:(Message.String "") );
+              ]
+        | Some (Message.String "json") ->
+            Message.Object
+              [
+                ("type", Message.String "json");
+                ( "value",
+                  Option.value (List.assoc_opt "value" fields)
+                    ~default:Message.Null );
+              ]
+        | _ -> Message.Object fields)
+    | other -> other
+
+  let decode_issues (input : Message.json) :
+      (Message.json, (string * string) list) result =
     match input with
     | Message.Object fields -> (
         let parts =
@@ -326,51 +413,63 @@ module Classify = struct
                       ("text", Message.String text);
                     ];
                 ]
-          | Some (Message.Array []) -> Error part_message
+          | Some (Message.Array []) -> Error [ ("input", part_message) ]
           | Some (Message.Array items) ->
-              if List.for_all is_part items then Ok items
-              else Error part_message
+              if List.for_all is_part items then
+                Ok (List.map normalize_part items)
+              else Error [ ("input", part_message) ]
           | Some (Message.Object _ as obj) ->
               Ok
                 [
-                  (if is_part obj then obj
+                  (if is_part obj then normalize_part obj
                    else
                      Message.Object
                        [ ("type", Message.String "json"); ("value", obj) ]);
                 ]
-          | Some _ -> Error part_message
-          | None -> Error "Missing required field: input"
+          | Some _ -> Error [ ("input", part_message) ]
+          | None -> Error [ ("input", "Missing key") ]
         in
         match parts with
         | Error _ as e -> e
         | Ok parts -> (
+            let model_issue =
+              match List.assoc_opt "model" fields with
+              | Some (Message.String _) | None -> []
+              | Some _ -> [ ("model", "Expected string") ]
+            in
             match List.assoc_opt "questions" fields with
             | Some (Message.Array (_ :: _ as questions)) ->
-                if
-                  (match List.assoc_opt "model" fields with
-                   | Some (Message.String _) | None -> false
-                   | Some _ -> true)
-                  || not (List.for_all valid_question questions)
-                then Error question_message
-                else
-                  Ok
-                    (Message.Object
-                       ([
-                          ("input", Message.Array parts);
-                          ( "questions",
-                            Message.Array
-                              (List.map normalize_question questions) );
-                        ]
-                       @
-                       match List.assoc_opt "model" fields with
-                       | Some (Message.String _ as model) ->
-                           [ ("model", model) ]
-                       | Some _ -> []
-                       | None -> []))
-            | Some (Message.Array []) -> Error question_message
-            | Some _ -> Error question_message
-            | None -> Error "Missing required field: questions"))
-    | _ -> Error question_message
+                let question_issues =
+                  if List.for_all valid_question questions then []
+                  else [ ("questions", question_message) ]
+                in
+                (match question_issues @ model_issue with
+                 | _ :: _ as issues -> Error issues
+                 | [] ->
+                     Ok
+                       (Message.Object
+                          ([
+                             ("input", Message.Array parts);
+                             ( "questions",
+                               Message.Array
+                                 (List.map normalize_question questions) );
+                           ]
+                          @
+                          match List.assoc_opt "model" fields with
+                          | Some (Message.String _ as model) ->
+                              [ ("model", model) ]
+                          | _ -> [])))
+            | Some _ -> Error ([ ("questions", question_message) ] @ model_issue)
+            | None -> Error ([ ("questions", "Missing key") ] @ model_issue)))
+    | _ -> Error [ ("root", "Expected an object") ]
+
+  let decode input =
+    match decode_issues input with
+    | Ok _ as ok -> ok
+    | Error ((path, "Missing key") :: _) ->
+        Error ("Missing required field: " ^ path)
+    | Error ((_, message) :: _) -> Error message
+    | Error [] -> Error question_message
 
   (* Model resolution wording (classify.ts resolveModel). *)
   let no_model = "No decision model is available."
