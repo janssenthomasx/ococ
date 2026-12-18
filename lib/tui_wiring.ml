@@ -1417,9 +1417,16 @@ let hooks_of_env (env : Tui_data.env) =
           | None -> None
         in
         let deep = Session_deep.make_state () in
+        Session_deep.attach_snapshot deep
+          (Snapshot.create ~directory:env.directory
+             ~project_directory:env.directory
+             ~data:(Global_paths.current ()).data
+             ~project_id:(Project_id.resolve env.directory)
+             ~vcs_git:(System_prompt.is_git_directory env.directory)
+             ());
         match
           Session_deep.stage_revert deep env.store
-            ~session_id:(Session.id session) ~message_id
+            ~session_id:(Session.id session) ~message_id ()
         with
         | Ok _ -> Ok restored
         | Error Session_deep.Revert_busy -> Error "Session is busy"

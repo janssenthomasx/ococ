@@ -3312,7 +3312,7 @@ let git_text directory args =
 let git_lines directory args =
   git_text directory args
   |> String.split_on_char '\n'
-  |> List.map Http_server.trim
+  |> List.map String.trim
   |> List.filter (fun line -> line <> "")
 
 let git_is_repo directory =
@@ -3325,7 +3325,7 @@ let git_branch directory =
   in
   if code <> 0 then None
   else
-    let name = Http_server.trim stdout in
+    let name = String.trim stdout in
     if name = "" then None else Some name
 
 let git_default_branch directory =
@@ -3344,7 +3344,7 @@ let git_default_branch directory =
         in
         if code <> 0 then None
         else
-          let ref_ = Http_server.trim stdout in
+          let ref_ = String.trim stdout in
           let prefix = "refs/remotes/" in
           let ref_ =
             if
@@ -3375,7 +3375,7 @@ let git_default_branch directory =
       in
       let configured =
         let name =
-          Http_server.trim
+          String.trim
             (git_text directory [ "config"; "init.defaultBranch" ])
         in
         if name <> "" && List.mem name list then Some (name, name) else None
@@ -3388,10 +3388,45 @@ let git_default_branch directory =
           else None)
 
 let vcs_kind directory =
-  if Sys.file_exists (directory ^ "/.git") then Some "git"
-  else if Sys.file_exists (directory ^ "/.hg") then Some "hg"
-  else if git_is_repo directory then Some "git"
-  else None
+  (* nearest ancestor marker wins (project.ts resolve) *)
+  let rec up dir =
+    if Sys.file_exists (dir ^ "/.git") then Some "git"
+    else if Sys.file_exists (dir ^ "/.hg") then Some "hg"
+    else
+      let parent = Filename.dirname dir in
+      if parent = dir then None else up parent
+  in
+  match up directory with
+  | Some _ as found -> found
+  | None -> if git_is_repo directory then Some "git" else None
+
+let git_toplevel directory =
+  let code, stdout, _ =
+    git_run directory [ "rev-parse"; "--show-toplevel" ]
+  in
+  if code = 0 then
+    let top = String.trim stdout in
+    if top = "" then directory else top
+  else directory
+
+(* git.ts statUntracked: numstat against /dev/null from the worktree
+   root; folders and binary files count zero *)
+let vcs_untracked_stat directory file =
+  if String.length file > 0 && file.[String.length file - 1] = '/' then (0, 0)
+  else
+    let top = git_toplevel directory in
+    let _, stdout, _ =
+      git_run top
+        [ "diff"; "--no-index"; "--numstat"; "--"; "/dev/null"; file ]
+    in
+    match String.split_on_char '\t' stdout with
+    | additions :: deletions :: _ ->
+        let count value =
+          if value = "-" then 0
+          else Option.value (int_of_string_opt (String.trim value)) ~default:0
+        in
+        (count additions, count deletions)
+    | _ -> (0, 0)
 
 let vcs_info state request =
   let directory = location_directory state request in
@@ -3407,7 +3442,7 @@ let vcs_info state request =
           | None -> [])
     | Some "hg" -> (
         match
-          Http_server.trim
+          String.trim
             (snd (let code, out, _ = run_capture [| "hg"; "-R"; directory; "branch" |] in (code, out)))
         with
         | "" -> []
@@ -3425,16 +3460,11 @@ let vcs_branches state request =
   let directory = location_directory state request in
   let search =
     Option.map
-      (fun s -> String.lowercase_ascii (Http_server.trim s))
+      (fun s -> String.lowercase_ascii (String.trim s))
       (Http_server.query_param request "search")
   in
   let limit =
-    min
-      (Option.value
-         (Option.bind (Http_server.query_param request "limit")
-            int_of_string_opt)
-         ~default:50)
-      100
+    Option.bind (Http_server.query_param request "limit") int_of_string_opt
   in
   let branches =
     match vcs_kind directory with
@@ -3476,12 +3506,14 @@ let vcs_branches state request =
           run_capture [| "hg"; "-R"; directory; "branches"; "-T"; "{branch}\n" |]
         in
         String.split_on_char '\n' stdout
-        |> List.map Http_server.trim
+        |> List.map String.trim
         |> List.filter (fun line -> line <> "")
     | _ -> []
   in
   let branches =
-    List.filteri (fun i _ -> i < limit) branches
+    match limit with
+    | None -> branches
+    | Some limit -> List.filteri (fun i _ -> i < limit) branches
   in
   location_data_at directory
     (Json.Array (List.map (fun name -> Json.String name) branches))
@@ -3595,7 +3627,8 @@ let vcs_status state request =
   location_data_at directory (Json.Array rows)
 
 let empty_patch file =
-  Printf.sprintf "diff --git a/%s b/%s\n" file file
+  Printf.sprintf "Index: %s\n%s\n--- %s\n+++ %s\n" file
+    (String.make 67 '=') file file
 
 let vcs_diff state request =
   let directory = location_directory state request in
@@ -3604,11 +3637,12 @@ let vcs_diff state request =
   | Some ("working" | "branch" | "committed" as mode) -> (
       match vcs_kind directory with
       | Some "git" ->
+          (* vcs/patch.ts PATCH_CONTEXT_LINES: effectively full file *)
           let context =
             Option.value
               (Option.bind (Http_server.query_param request "context")
                  int_of_string_opt)
-              ~default:3
+              ~default:1_000_000
           in
           let untracked = Http_server.query_param request "untracked" in
           let has_head =
@@ -3617,175 +3651,202 @@ let vcs_diff state request =
             in
             code = 0
           in
-          let ref_result =
-            if mode = "working" then
-              Ok
-                (if has_head then "HEAD"
-                 else "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
-            else if not has_head then
-              Ok "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+          let status_items () =
+            let mode_arg =
+              match untracked with
+              | Some "folders" -> "--untracked-files=normal"
+              | _ -> "--untracked-files=all"
+            in
+            nuls
+              (git_text directory
+                 [
+                   "status";
+                   "--porcelain=v1";
+                   mode_arg;
+                   "--no-renames";
+                   "-z";
+                   "--";
+                   ".";
+                 ])
+            |> List.filter_map (fun item ->
+                   if String.length item < 4 then None
+                   else
+                     let code = String.sub item 0 2 in
+                     let file =
+                       String.sub item 3 (String.length item - 3)
+                     in
+                     if file = "" then None
+                     else Some (file, vcs_kind_of_code code, code))
+          in
+          (* rows: sorted by file, total patch budget 10MB, capped
+             rows fall back to the empty patch (vcs.ts + git.ts) *)
+          let rows_of ~ref_ ~target items stats =
+            let top = git_toplevel directory in
+            let total = ref 0 in
+            let capped = ref false in
+            items
+            |> List.sort (fun (a, _, _) (b, _, _) -> String.compare a b)
+            |> List.map (fun (file, status, code) ->
+                   let additions, deletions =
+                     match List.assoc_opt file stats with
+                     | Some pair -> pair
+                     | None ->
+                         if status = "added" && target = [] then
+                           vcs_untracked_stat directory file
+                         else (0, 0)
+                   in
+                   let patch =
+                     if !capped then empty_patch file
+                     else
+                       let text =
+                         if code = "??" || ref_ = None then
+                           if
+                             String.length file > 0
+                             && file.[String.length file - 1] = '/'
+                           then ""
+                           else
+                             git_text top
+                               [
+                                 "diff";
+                                 "--no-index";
+                                 "--patch";
+                                 "--no-ext-diff";
+                                 "--no-renames";
+                                 Printf.sprintf "--unified=%d" context;
+                                 "--";
+                                 "/dev/null";
+                                 file;
+                               ]
+                         else
+                           git_text top
+                             ([
+                                "diff";
+                                "--patch";
+                                "--no-ext-diff";
+                                "--no-renames";
+                                Printf.sprintf "--unified=%d" context;
+                                Option.get ref_;
+                              ]
+                             @ target
+                             @ [ "--"; ":(literal)" ^ file ])
+                       in
+                       if text = "" then empty_patch file
+                       else if !total + String.length text > 10_000_000 then begin
+                         capped := true;
+                         empty_patch file
+                       end
+                       else begin
+                         total := !total + String.length text;
+                         if !total >= 10_000_000 then capped := true;
+                         text
+                       end
+                   in
+                   Json.Object
+                     [
+                       ("file", Json.String file);
+                       ("patch", Json.String patch);
+                       ("additions", Json.Number (string_of_int additions));
+                       ("deletions", Json.Number (string_of_int deletions));
+                       ("status", Json.String status);
+                     ])
+          in
+          let diff_against ref_ target =
+            let code, stdout, _ =
+              git_run directory
+                ([
+                   "diff";
+                   "--no-ext-diff";
+                   "--no-renames";
+                   "--name-status";
+                   "-z";
+                   ref_;
+                 ]
+                @ target @ [ "--"; "." ])
+            in
+            if code <> 0 then
+              unavailable "vcs" "Unable to list Git changes"
             else
-              let base =
-                match Http_server.query_param request "base" with
-                | Some base -> Some base
-                | None ->
-                    Option.map snd (git_default_branch directory)
+              let parts = nuls stdout in
+              let rec pairs acc = function
+                | code :: file :: rest ->
+                    pairs ((file, vcs_kind_of_code code, code) :: acc) rest
+                | _ -> List.rev acc
               in
-              match base with
-              | None -> Error "No review base available"
-              | Some base -> (
-                  let code, stdout, _ =
-                    git_run directory
-                      [
-                        "rev-parse";
-                        "--verify";
-                        "--end-of-options";
-                        base ^ "^{commit}";
+              let items = pairs [] parts in
+              let stats =
+                numstat_map
+                  (git_text directory
+                     ([
+                        "diff";
+                        "--no-ext-diff";
+                        "--no-renames";
+                        "--numstat";
+                        "-z";
+                        ref_;
                       ]
+                     @ target @ [ "--"; "." ]))
+              in
+              let extra =
+                if target <> [] then []
+                else
+                  status_items ()
+                  |> List.filter (fun (_, _, code) -> code = "??")
+                  |> List.filter (fun (file, _, _) ->
+                         not
+                           (List.exists
+                              (fun (known, _, _) -> known = file)
+                              items))
+              in
+              location_data_at directory
+                (Json.Array
+                   (rows_of ~ref_:(Some ref_) ~target (items @ extra)
+                      stats))
+          in
+          if mode = "working" then
+            if has_head then diff_against "HEAD" []
+            else
+              location_data_at directory
+                (Json.Array
+                   (rows_of ~ref_:None ~target:[] (status_items ()) []))
+          else if not has_head then
+            if mode = "committed" then
+              location_data_at directory (Json.Array [])
+            else
+              location_data_at directory
+                (Json.Array
+                   (rows_of ~ref_:None ~target:[] (status_items ()) []))
+          else
+            let base =
+              match Http_server.query_param request "base" with
+              | Some base -> Some base
+              | None -> Option.map snd (git_default_branch directory)
+            in
+            (match base with
+            | None -> unavailable "vcs" "No review base available"
+            | Some base -> (
+                let code, stdout, _ =
+                  git_run directory
+                    [
+                      "rev-parse";
+                      "--verify";
+                      "--end-of-options";
+                      base ^ "^{commit}";
+                    ]
+                in
+                if code <> 0 then
+                  unavailable "vcs"
+                    ("No merge base available for " ^ base)
+                else
+                  let resolved = String.trim stdout in
+                  let code, stdout, _ =
+                    git_run directory [ "merge-base"; resolved; "HEAD" ]
                   in
                   if code <> 0 then
-                    Error ("No merge base available for " ^ base)
+                    unavailable "vcs"
+                      ("No merge base available for " ^ base)
                   else
-                    let resolved = Http_server.trim stdout in
-                    let code, stdout, _ =
-                      git_run directory [ "merge-base"; resolved; "HEAD" ]
-                    in
-                    if code <> 0 then
-                      Error ("No merge base available for " ^ base)
-                    else Ok (Http_server.trim stdout))
-          in
-          (match ref_result with
-          | Error message -> unavailable "vcs" message
-          | Ok ref_ ->
-              let target =
-                if mode = "committed" then [ "HEAD" ] else []
-              in
-              let code, stdout, _ =
-                git_run directory
-                  ([
-                     "diff";
-                     "--no-ext-diff";
-                     "--no-renames";
-                     "--name-status";
-                     "-z";
-                     ref_;
-                   ]
-                  @ target @ [ "--"; "." ])
-              in
-              if code <> 0 then
-                unavailable "vcs" "Unable to list Git changes"
-              else
-                let parts = nuls stdout in
-                let rec pairs acc = function
-                  | code :: file :: rest ->
-                      pairs ((file, vcs_kind_of_code code) :: acc) rest
-                  | _ -> List.rev acc
-                in
-                let items = pairs [] parts in
-                let stats =
-                  numstat_map
-                    (git_text directory
-                       ([
-                          "diff";
-                          "--no-ext-diff";
-                          "--no-renames";
-                          "--numstat";
-                          "-z";
-                          ref_;
-                        ]
-                       @ target @ [ "--"; "." ]))
-                in
-                let untracked_items =
-                  if mode = "committed" then []
-                  else
-                    let mode_arg =
-                      match untracked with
-                      | Some "folders" -> "--untracked-files=normal"
-                      | _ -> "--untracked-files=all"
-                    in
-                    nuls
-                      (git_text directory
-                         [
-                           "status";
-                           "--porcelain=v1";
-                           mode_arg;
-                           "--no-renames";
-                           "-z";
-                           "--";
-                           ".";
-                         ])
-                    |> List.filter_map (fun item ->
-                           if
-                             String.length item >= 4
-                             && String.sub item 0 2 = "??"
-                           then
-                             Some
-                               (String.sub item 3 (String.length item - 3))
-                           else None)
-                    |> List.filter (fun file ->
-                           not (List.mem_assoc file items))
-                    |> List.map (fun file -> (file, "added"))
-                in
-                let rows =
-                  List.map
-                    (fun (file, status) ->
-                      let additions, deletions =
-                        match List.assoc_opt file stats with
-                        | Some pair -> pair
-                        | None ->
-                            if status = "added" then
-                              (count_lines (directory ^ "/" ^ file), 0)
-                            else (0, 0)
-                      in
-                      let patch =
-                        if status = "added" && not (List.mem_assoc file stats)
-                        then
-                          match read_file_bytes (directory ^ "/" ^ file) with
-                          | Some body ->
-                              let lines =
-                                String.split_on_char '\n' body
-                              in
-                              let lines =
-                                if
-                                  body <> ""
-                                  && body.[String.length body - 1] = '\n'
-                                then
-                                  List.filteri
-                                    (fun i _ -> i < List.length lines - 1)
-                                    lines
-                                else lines
-                              in
-                              Printf.sprintf
-                                "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n%s"
-                                file file file (List.length lines)
-                                (String.concat ""
-                                   (List.map (fun line -> "+" ^ line ^ "\n") lines))
-                          | None -> empty_patch file
-                        else
-                          git_text directory
-                            ([
-                               "diff";
-                               "--no-ext-diff";
-                               "--no-renames";
-                               Printf.sprintf "--unified=%d" context;
-                               ref_;
-                             ]
-                            @ target
-                            @ [ "--"; ":(literal)" ^ file ])
-                      in
-                      Json.Object
-                        [
-                          ("file", Json.String file);
-                          ("patch", Json.String patch);
-                          ( "additions",
-                            Json.Number (string_of_int additions) );
-                          ( "deletions",
-                            Json.Number (string_of_int deletions) );
-                          ("status", Json.String status);
-                        ])
-                    (items @ untracked_items)
-                in
-                location_data_at directory (Json.Array rows))
+                    diff_against (String.trim stdout)
+                      (if mode = "committed" then [ "HEAD" ] else [])))
       | _ -> location_data_at directory (Json.Array []))
   | _ -> invalid ~field:"mode" "mode is required"
 
@@ -3843,13 +3904,16 @@ let vcs_base state request =
                   in
                   if
                     origin = "HEAD"
+                    || (String.length origin > 5
+                       && String.sub origin (String.length origin - 5) 5
+                          = "/HEAD")
                     || String.exists
                          (fun c -> List.mem c [ '~'; '^'; ':'; '@'; '{'; '}'; ' ' ])
                          origin
                   then None
                   else
                     let ref_ =
-                      Http_server.trim
+                      String.trim
                         (git_text directory
                            [
                              "rev-parse";
@@ -3904,13 +3968,26 @@ let vcs_base state request =
             | None -> (
                 match git_default_branch directory with
                 | Some (name, ref_) when current = name ->
-                    location_data_at directory
-                      (Json.Object
-                         [
-                           ("name", Json.String name);
-                           ("ref", Json.String ref_);
-                           ("source", Json.String "default");
-                         ])
+                    let code, _, _ =
+                      git_run directory
+                        [
+                          "rev-parse";
+                          "--verify";
+                          "--end-of-options";
+                          ref_ ^ "^{commit}";
+                        ]
+                    in
+                    if code <> 0 then
+                      unavailable "vcs"
+                        "The default review base is unavailable"
+                    else
+                      location_data_at directory
+                        (Json.Object
+                           [
+                             ("name", Json.String name);
+                             ("ref", Json.String ref_);
+                             ("source", Json.String "default");
+                           ])
                 | _ -> unavailable "vcs" "Choose a review base")))
   | _ -> location_data_at directory Json.Null
 

@@ -16,9 +16,8 @@
    capture, restore and diff through the snapshot service
    (session/revert.ts); without it a staged revert carries
    files = [] and no snapshot id, as when the original snapshot
-   service is unavailable. Assistant-message snapshot start/files
-   (the restore plan source) are not recorded yet, so the plan is
-   empty until that segment lands. *)
+   service is unavailable. The restore plan comes from assistant
+   messages after the boundary (snapshot.start/files, first wins). *)
 
 type location = {
   directory : string;
@@ -740,90 +739,123 @@ let apply_move state ~session_id location =
 
 type revert_error = Revert_busy | Revert_message_not_found of string
 
-let stage_revert state store ~session_id ~message_id =
+let stage_revert state store ~session_id ~message_id ?(files = true) () =
   if is_active state session_id then Error Revert_busy
   else
     match Session_store.get store session_id with
     | None -> Error (Revert_message_not_found message_id)
     | Some session ->
-        if
-          List.exists
-            (fun message -> Message.id message = message_id)
-            (Session.history session)
-        then begin
-          (* revert.ts stage: original = staged snapshot ??
-             capture(); restore any previously staged files back
-             to original (the plan from assistant snapshot
-             start/files is empty until that is recorded);
-             files = diff(original, capture()) over those paths. *)
-          let snapshot_service = !(state.snapshot) in
-          let original =
-            match session.Session.revert with
-            | Some staged -> staged.Session.snapshot
-            | None -> (
-                match snapshot_service with
-                | Some service -> Snapshot.capture service
-                | None -> None)
+        let history = Session.history session in
+        let boundary =
+          let rec find i = function
+            | [] -> None
+            | message :: rest ->
+                if Message.id message = message_id then Some i
+                else find (i + 1) rest
           in
-          let files =
-            match (snapshot_service, original) with
-            | Some service, Some original -> (
-                let previous =
-                  match session.Session.revert with
-                  | Some staged ->
-                      Option.value staged.Session.files ~default:[]
-                      |> List.filter_map (fun file ->
-                             match Json.find "file" file with
-                             | Some (Json.String path) -> Some (path, original)
-                             | _ -> None)
-                  | None -> []
-                in
-                if previous <> [] then
-                  ignore (Snapshot.restore service previous);
-                match Snapshot.capture service with
-                | Some current when current <> original && previous <> [] -> (
-                    match
-                      Snapshot.diff service ~from:original ~to_:current
-                        ~paths:(List.map fst previous) ()
-                    with
-                    | Ok diffs ->
-                        List.map
-                          (fun (diff : Tool_edit.file_diff) ->
-                            Json.Object
-                              [
-                                ("file", Json.String diff.file);
-                                ("patch", Json.String diff.patch);
-                                ( "additions",
-                                  Json.Number
-                                    (string_of_int diff.additions) );
-                                ( "deletions",
-                                  Json.Number
-                                    (string_of_int diff.deletions) );
-                                ( "status",
-                                  Json.String
-                                    (Tool_edit.status_to_string diff.status)
-                                );
-                              ])
-                          diffs
-                    | Error _ -> [])
-                | _ -> [])
-            | _ -> []
-          in
-          let revert = { message_id; snapshot = original; files } in
-          Hashtbl.replace state.reverts session_id revert;
-          persist_revert state session_id (Some revert);
-          session.Session.revert <-
-            Some
-              {
-                Session.messageID = message_id;
-                partID = None;
-                snapshot = original;
-                files = Some files;
-              };
-          Session.touch session;
-          Ok revert
-        end
-        else Error (Revert_message_not_found message_id)
+          find 0 history
+        in
+        (match boundary with
+        | None -> Error (Revert_message_not_found message_id)
+        | Some boundary ->
+            (* revert.ts plan: assistant messages after the boundary,
+               first snapshot.start per file wins *)
+            let plan =
+              List.filteri (fun i _ -> i > boundary) history
+              |> List.fold_left
+                   (fun acc message ->
+                     match message with
+                     | Message.Assistant
+                         {
+                           snapshot =
+                             Some { Message.start = Some start; files; _ };
+                           _;
+                         } ->
+                         List.fold_left
+                           (fun acc file ->
+                             if List.mem_assoc file acc then acc
+                             else acc @ [ (file, start) ])
+                           acc
+                           (Option.value files ~default:[])
+                     | _ -> acc)
+                   []
+            in
+            let snapshot_service = !(state.snapshot) in
+            let original =
+              match session.Session.revert with
+              | Some { Session.snapshot = Some _ as staged; _ } -> staged
+              | _ -> (
+                  match snapshot_service with
+                  | Some service -> Snapshot.capture service
+                  | None -> None)
+            in
+            let restore =
+              let previous =
+                match (original, session.Session.revert) with
+                | Some original, Some staged ->
+                    Option.value staged.Session.files ~default:[]
+                    |> List.filter_map (fun file ->
+                           match Json.find "file" file with
+                           | Some (Json.String path) -> Some (path, original)
+                           | _ -> None)
+                | _ -> []
+              in
+              if files then
+                List.fold_left
+                  (fun acc (path, tree) ->
+                    (path, tree) :: List.remove_assoc path acc)
+                  previous plan
+              else previous
+            in
+            (match snapshot_service with
+            | Some service when restore <> [] ->
+                ignore (Snapshot.restore service restore)
+            | _ -> ());
+            let paths = if files then List.map fst plan else [] in
+            let files_json =
+              match (snapshot_service, original) with
+              | Some service, Some original -> (
+                  let current =
+                    Option.value (Snapshot.capture service) ~default:original
+                  in
+                  match
+                    Snapshot.diff service ~from:original ~to_:current
+                      ~paths ()
+                  with
+                  | Ok diffs ->
+                      List.map
+                        (fun (diff : Tool_edit.file_diff) ->
+                          Json.Object
+                            [
+                              ("file", Json.String diff.file);
+                              ("patch", Json.String diff.patch);
+                              ( "additions",
+                                Json.Number (string_of_int diff.additions) );
+                              ( "deletions",
+                                Json.Number (string_of_int diff.deletions) );
+                              ( "status",
+                                Json.String
+                                  (Tool_edit.status_to_string diff.status) );
+                            ])
+                        diffs
+                  | Error _ -> [])
+              | _ -> []
+            in
+            let revert =
+              { message_id; snapshot = original; files = files_json }
+            in
+            Hashtbl.replace state.reverts session_id revert;
+            persist_revert state session_id (Some revert);
+            session.Session.revert <-
+              Some
+                {
+                  Session.messageID = message_id;
+                  partID = None;
+                  snapshot = original;
+                  files = Some files_json;
+                };
+            Session.touch session;
+            Ok revert)
 
 let clear_revert state store ~session_id =
   if is_active state session_id then Error Revert_busy

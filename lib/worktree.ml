@@ -482,8 +482,15 @@ let run_capture ~cwd argv =
     Unix.close fd;
     Buffer.contents buffer
   in
+  (* drain stderr concurrently: a chatty git must not deadlock on a
+     full pipe while stdout is being read *)
+  let stderr_ref = ref "" in
+  let err_thread =
+    Thread.create (fun () -> stderr_ref := read_all err_r) ()
+  in
   let stdout = read_all out_r in
-  let stderr = read_all err_r in
+  Thread.join err_thread;
+  let stderr = !stderr_ref in
   (* ECHILD: the child was already reaped (e.g. SIGCHLD ignored by
      some other subsystem); its output is complete once both pipes
      hit EOF, so treat the exit status as unknown-but-finished

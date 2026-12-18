@@ -1365,6 +1365,11 @@ let session_revert_stage ctx request params =
           match
             Session_deep.stage_revert ctx.deep ctx.store ~session_id
               ~message_id
+              ~files:
+                (match Json.find "files" payload with
+                | Some (Json.Bool value) -> value
+                | _ -> true)
+              ()
           with
           | Ok revert ->
               Ok (data_response (Session_deep.revert_json revert))

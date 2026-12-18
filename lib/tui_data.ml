@@ -995,31 +995,39 @@ let diff_files_of_source ~directory ~mode ?(turn_files = []) ?base () =
                  files
              then None
              else
-               match Tui_effects.read_file (Filename.concat directory file) with
-               | None -> None
-               | Some body ->
-                   let lines = String.split_on_char '\n' body in
-                   let lines =
-                     if body <> "" && body.[String.length body - 1] = '\n'
-                     then
-                       List.filteri
-                         (fun i _ -> i < List.length lines - 1)
-                         lines
-                     else lines
-                   in
-                   Some
-                     {
-                       Tui_feature.file;
-                       patch =
-                         Printf.sprintf
-                           "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n%s"
-                           file file file (List.length lines)
-                           (String.concat ""
-                              (List.map (fun l -> "+" ^ l ^ "\n") lines));
-                       additions = List.length lines;
-                       deletions = 0;
-                       status = "added";
-                     }
+               (* vcs.diff untracked: git diff --no-index vs /dev/null,
+                  so mode/binary/no-newline match the original *)
+               let _, patch_text, _ =
+                 Worktree.git_run ~cwd:directory
+                   [
+                     "diff"; "--no-index"; "--patch"; "--no-ext-diff";
+                     "--no-renames"; "--unified=1000000"; "--"; "/dev/null";
+                     file;
+                   ]
+               in
+               if patch_text = "" then None
+               else
+                 let additions =
+                   String.split_on_char '\n' patch_text
+                   |> List.fold_left
+                        (fun acc line ->
+                          if
+                            String.length line > 0 && line.[0] = '+'
+                            && not
+                                 (String.length line >= 3
+                                 && String.sub line 0 3 = "+++")
+                          then acc + 1
+                          else acc)
+                        0
+                 in
+                 Some
+                   {
+                     Tui_feature.file;
+                     patch = patch_text;
+                     additions;
+                     deletions = 0;
+                     status = "added";
+                   }
            else None)
   in
   match mode with
