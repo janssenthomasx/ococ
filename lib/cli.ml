@@ -3708,7 +3708,10 @@ let form_ask ctx ~session_id ~title ~metadata ~fields ?timeout_ms
           | Some (Form_present.Answered answer) ->
               settle (Form_answered answer)
           | Some Form_present.Cancelled ->
-              settle (Form_cancelled cancel_message)
+              (* form.tsx esc: cancel without message -> dismissal
+                 interrupts (question.ts CancelledError), not the
+                 non-interactive feedback *) 
+              settle (Form_cancelled None)
           | None ->
       if !form_client_attached then
         let deadline =
@@ -3755,7 +3758,8 @@ let question_ask_of ctx =
             title = Some field.title;
             description = Some field.description;
             type_ = field.type_;
-            required = true;
+            (* question.ts toField: not required, may submit unanswered *)
+            required = false;
             custom = field.custom;
             default = None;
             options =
