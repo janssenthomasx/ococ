@@ -6035,9 +6035,16 @@ let input_schema ?(mode = Codemode.plain_mode) () =
 let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
     ?(output_schemas = []) ?(gates = Tool_namespace.all_gates)
     ?artifact_description ?(image = false) ?(video = false)
-    ?(machines = false) ?(decision = false) ?(extra_entries = []) () =
+    ?(machines = false) ?(decision = false) ?(hidden = [])
+    ?(denied_actions = []) ?(extra_entries = []) () =
+  (* tool.ts snapshot: hidden tools and whole-tool permission-denied
+     actions never enter the Code Mode inventory, so they appear in
+     neither the catalog instructions nor the runtime search. *)
   (List.filter
     (fun (d : Tool_loop.definition) ->
+      (not (List.mem d.name hidden))
+      && (not (List.mem d.permission_action denied_actions))
+      &&
       (match d.codemode with
       | Tool_loop.Direct -> false
       | Tool_loop.Codemode -> true

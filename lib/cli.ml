@@ -8957,7 +8957,7 @@ and wake_session_ids ctx ?current_session_id ~inbox_ids session_id =
    child sessions (Codemode_agents_wire) and background-job notice
    delivery into the session, resuming it for another turn. *)
 and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
-    ~model:_model ~emit =
+    ~(model : Message.model_ref) ~emit =
   let ask_fn =
     Option.value ask
       ~default:(fun request ->
@@ -9277,6 +9277,11 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
             api_response_body = response.body;
           }
     in
+    (* tool.ts snapshot: hidden (model policy) and whole-tool
+       permission-denied tools never enter the Code Mode inventory,
+       so the runtime catalog/search cannot offer them. The host is
+       cached per session, as are its mode/gates. *)
+    let policy = policy_of (agent_info ctx agent_id) session in
     let host =
       Codemode_exec.spawn ~api:codemode_api
         ~entries:
@@ -9288,7 +9293,27 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
              ~image:(media_available ctx "image")
              ~video:(media_available ctx "video")
              ~machines:(flag_of ctx "machines")
-             ~decision:(media_models ctx "decision" <> []) ())
+             ~decision:(media_models ctx "decision" <> [])
+             ~hidden:
+               (Codemode.model_tools_hidden
+                  ?model:
+                    (if model.Message.id = "" then None
+                     else
+                       match
+                         Models_catalog.find_model ctx.catalog
+                           model.providerID model.id
+                       with
+                       | Some info -> Some (info.id, info.model_id)
+                       | None -> Some (model.id, model.id))
+                  ~websearch:(websearch_available ctx)
+                  ~full_codemode:mode.full ())
+             ~denied_actions:
+               (List.filter
+                  (Permission.is_action_denied policy)
+                  (List.map
+                     (fun (d : Tool_loop.definition) -> d.permission_action)
+                     Tool_loop.registry))
+             ())
         ~handler ()
     in
     (* Durable agent()/shell phases and plugin execute hooks enter

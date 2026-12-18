@@ -1256,11 +1256,13 @@ let direct_tool ?description (definition : Tool_loop.definition) :
 let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false)
     ?(gates = Tool_namespace.all_gates) ?artifact_description
     ?(image = false) ?(video = false) ?(machines = false)
-    ?(decision = false) ?(extra_entries = []) () : Provider_openai.tool =
+    ?(decision = false) ?(hidden = []) ?(denied_actions = [])
+    ?(extra_entries = []) () : Provider_openai.tool =
   let entries =
     Codemode_exec.registry_entries ~mode ~input_schemas:tool_schemas
       ~output_schemas:tool_output_schemas ~gates ?artifact_description
-      ~image ~video ~machines ~decision ~extra_entries ()
+      ~image ~video ~machines ~decision ~hidden ~denied_actions
+      ~extra_entries ()
   in
   let definition = Codemode_exec.definition ~mode ~wait ~entries () in
   if mode = Codemode.plain_mode && not wait then
@@ -1326,6 +1328,12 @@ let structured_output_tool schema : Provider_openai.tool =
    the system-prompt catalog renders from the same inventory, so
    a Drive-registered tool is discoverable inside execute. *)
 let simulated_catalog_entries : Codemode_exec.tool_entry list ref = ref []
+
+(* Hidden / whole-tool-denied names from the latest model_tools
+   call, for the same catalog render: tool.ts snapshot drops them
+   from the Code Mode inventory, not just the direct table. *)
+let catalog_hidden : string list ref = ref []
+let catalog_denied_actions : string list ref = ref []
 
 let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     ?structured_schema ?(execute_denied = false) ?(todo_enabled = false)
@@ -1426,6 +1434,8 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
          simulated_catalog)
   in
   simulated_catalog_entries := simulated_entries;
+  catalog_hidden := hidden;
+  catalog_denied_actions := denied_actions;
   let direct =
     match structured_schema with
     | Some schema -> structured_output_tool schema :: direct
@@ -1442,7 +1452,8 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     direct
     @ [
         execute_tool ~mode ~wait ~gates ?artifact_description ~image ~video
-          ~machines ~decision ~extra_entries:simulated_entries ();
+          ~machines ~decision ~hidden ~denied_actions
+          ~extra_entries:simulated_entries ();
       ]
 
 let default_tools = model_tools ()
@@ -4015,6 +4026,8 @@ let optimize_system config (request : Session_runner.request)
                 ?artifact_description:
                   config.catalog_artifact_description
                 ~image:config.catalog_image ~video:config.catalog_video
+                ~hidden:!catalog_hidden
+                ~denied_actions:!catalog_denied_actions
                 ~extra_entries:!simulated_catalog_entries ()
             in
             let inventory = Codemode_exec.catalog_inventory entries in
@@ -4087,6 +4100,8 @@ let optimize_system config (request : Session_runner.request)
                 ?artifact_description:
                   config.catalog_artifact_description
                 ~image:config.catalog_image ~video:config.catalog_video
+                ~hidden:!catalog_hidden
+                ~denied_actions:!catalog_denied_actions
                 ~extra_entries:!simulated_catalog_entries ()
             in
             [ v251_catalog entries ]

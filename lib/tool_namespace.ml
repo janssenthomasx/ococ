@@ -724,6 +724,204 @@ let models_search ~own ~query ~provider ~all ~limit ~offset entries =
   let next = if offset + limit < total then Some (offset + limit) else None in
   (page, total, next)
 
+(* Leaf permission assertions, mirroring the original plugin
+   executes: only leaves whose execute asserts get a request here
+   (rename/models/list/... assert nothing in the original, so a
+   whole-tool deny reaches them only through snapshot filtering).
+   - opencode.session.move: file-access authorizeExternal on the
+     destination (the project's own worktrees are exempt in the
+     original; the loop has no worktree list, so an outside-cwd
+     worktree destination still asks here).
+   - opencode.worktree_remove: edit on the directory (opencode.ts;
+     no external_directory assert in the original).
+   - machine.copy/move: authorizeExternal([source; target]), read
+     on the source, edit on the target, and for a move edit on the
+     source too (machine.ts).
+   - machine.forward: machine_forward on "from to" (machine.ts).
+   - opencode.list_mcp_resources / read_mcp_resource /
+     list_mcp_events: the effective-name action on the server(s)
+     (mcp-resource.ts, mcp-events.ts). Listing every server checks
+     each server name in the original; the loop does not know the
+     registry, so an omitted server asserts on ["*"] instead.
+   - opencode.artifact_create/update with a directory source:
+     authorizeRead on the folder (external_directory + read);
+     the original also asserts read on every published file and
+     artifact_publish through the publish authorizer (the latter
+     already wired in Tool_loop).
+   Resources/saves follow the file tools' shapes: relative inside
+   the cwd, absolute outside, [machine:path] on a machine, save
+   ["*"] locally and ["machine:*"] on a machine
+   (FileAccess.always). *)
+type permission_request = {
+  action : string;
+  resources : string list;
+  save : string list option;
+  metadata : (string * string) list;
+}
+
+type perm_target = {
+  resource : string;
+  always : string;
+  external_resource : string option; (* external_directory resource+save *)
+}
+
+let perm_target ~cwd ~directory path =
+  match machine_of_path path with
+  | Some machine ->
+      let rest =
+        String.sub path (String.length machine + 1)
+          (String.length path - String.length machine - 1)
+      in
+      let boundary =
+        if directory then rest else Tool_read.dirname rest
+      in
+      {
+        resource = machine ^ ":" ^ rest;
+        always = machine ^ ":*";
+        external_resource = Some (machine ^ ":" ^ boundary ^ "/*");
+      }
+  | None ->
+      let path =
+        if String.starts_with ~prefix:"local:" path then
+          String.sub path 6 (String.length path - 6)
+        else path
+      in
+      let absolute = Tool_read.resolve ~cwd path in
+      {
+        resource = Tool_read.resource_of ~cwd absolute;
+        always = "*";
+        external_resource =
+          (if Tool_read.contains ~root:cwd absolute then None
+           else
+             Some
+               ((if directory then absolute
+                 else Tool_read.dirname absolute)
+               ^ "/*"));
+      }
+
+let external_request targets =
+  let resources =
+    List.filter_map (fun target -> target.external_resource) targets
+    |> List.fold_left
+         (fun acc resource ->
+           if List.mem resource acc then acc else acc @ [ resource ])
+         []
+  in
+  match resources with
+  | [] -> []
+  | _ ->
+      [
+        {
+          action = "external_directory";
+          resources;
+          save = Some resources;
+          metadata = [];
+        };
+      ]
+
+let leaf_request action target =
+  {
+    action;
+    resources = [ target.resource ];
+    save = Some [ target.always ];
+    metadata = [];
+  }
+
+let permission_requests ~cwd definition input =
+  match qualified_path definition with
+  | "opencode.session.move" -> (
+      match string_field input "directory" with
+      | Some directory ->
+          external_request [ perm_target ~cwd ~directory:true directory ]
+      | None -> [])
+  | "opencode.worktree_remove" -> (
+      match string_field input "directory" with
+      | Some directory ->
+          [ leaf_request "edit" (perm_target ~cwd ~directory:true directory) ]
+      | None -> [])
+  | ("machine.copy" | "machine.move") as path -> (
+      match (string_field input "from", string_field input "to") with
+      | Some from, Some to_ ->
+          let source = perm_target ~cwd ~directory:false from in
+          let target = perm_target ~cwd ~directory:false to_ in
+          external_request [ source; target ]
+          @ [ leaf_request "read" source; leaf_request "edit" target ]
+          @ (if path = "machine.move" then [ leaf_request "edit" source ]
+             else [])
+      | _ -> [])
+  | "machine.forward" -> (
+      let endpoint name =
+        match List.assoc_opt name (fields input) with
+        | Some endpoint -> (
+            match
+              ( string_field endpoint "machine",
+                List.assoc_opt "port" (fields endpoint) )
+            with
+            | Some machine, Some (Message.Int port) ->
+                Some (Printf.sprintf "%s:%d" machine port)
+            | Some machine, Some (Message.Float port) ->
+                Some (Printf.sprintf "%s:%d" machine (int_of_float port))
+            | _ -> None)
+        | None -> None
+      in
+      match (endpoint "from", endpoint "to") with
+      | Some from, Some to_ ->
+          let resource = from ^ " " ^ to_ in
+          [
+            {
+              action = "machine_forward";
+              resources = [ resource ];
+              save = Some [ resource ];
+              metadata = [];
+            };
+          ]
+      | _ -> [])
+  | "opencode.list_mcp_resources" ->
+      let servers =
+        match string_field input "server" with
+        | Some server -> [ server ]
+        | None -> [ "*" ]
+      in
+      [
+        {
+          action = "opencode_list_mcp_resources";
+          resources = servers;
+          save = Some servers;
+          metadata = [];
+        };
+      ]
+  | "opencode.read_mcp_resource" -> (
+      match (string_field input "server", string_field input "uri") with
+      | Some server, Some uri ->
+          [
+            {
+              action = "opencode_read_mcp_resource";
+              resources = [ server ^ ":" ^ uri ];
+              save = Some [ server ^ ":*" ];
+              metadata = [ ("server", server); ("uri", uri) ];
+            };
+          ]
+      | _ -> [])
+  | "opencode.list_mcp_events" -> (
+      match string_field input "server" with
+      | Some server ->
+          [
+            {
+              action = "opencode_list_mcp_events";
+              resources = [ server ];
+              save = Some [ server ];
+              metadata = [];
+            };
+          ]
+      | None -> [])
+  | "opencode.artifact_create" | "opencode.artifact_update" -> (
+      match string_field input "directory" with
+      | Some directory ->
+          let target = perm_target ~cwd ~directory:true directory in
+          external_request [ target ] @ [ leaf_request "read" target ]
+      | None -> [])
+  | _ -> []
+
 (* Dispatch validation that needs no host service; [Ok ()] hands the
    call to the host handler. *)
 let validate ~session_id definition input =

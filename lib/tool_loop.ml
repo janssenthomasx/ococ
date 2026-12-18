@@ -1795,6 +1795,22 @@ let execute_call_inner context call =
                       failed call "tool.execution"
                         (Tool_namespace.unavailable definition)
                   | Some handler -> (
+                      (* Leaf permission assertions (the original
+                         plugin executes assert before acting):
+                         deny settles permission.rejected, ask goes
+                         to the surface, as for direct tools. Runs
+                         for direct and Code Mode calls alike, since
+                         both dispatch through here. *)
+                      List.iter
+                        (fun (request : Tool_namespace.permission_request) ->
+                          ignore
+                            (authorize_with_metadata context call
+                               ~action:request.action
+                               ~resources:request.resources
+                               ~metadata:request.metadata
+                               ~save:request.save ()))
+                        (Tool_namespace.permission_requests
+                           ~cwd:context.cwd definition call.input);
                       Mutex.lock namespace_mutex;
                       Fun.protect
                         ~finally:(fun () -> Mutex.unlock namespace_mutex)
