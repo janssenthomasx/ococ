@@ -1,0 +1,72 @@
+// opencode plugin SDK interface for SA.
+//
+// Same surface as lib/plugin_sdk.ml (OCaml) and the other
+// sdks/: server hooks/tools/commands/rpcs/transforms/
+// artifact+vcs+worktree providers, tui commands/toasts/
+// slots, reverse RPC into the host. Protocol: ../README.md.
+//
+// JSON values are opaque handles (u64) owned by the SDK
+// arena for the current message; callbacks receive borrowed
+// handles and return a fresh handle, or 0 with the error
+// string set via oc_set_error. Implementation lives on top
+// of sa_std JSON + line IO (pending); declarations follow
+// the sa_std .sai convention.
+
+// ---- JSON value layer ----
+@extern oc_json_null() -> u64
+@extern oc_json_bool(value: i32) -> u64
+@extern oc_json_number(value: f64) -> u64
+@extern oc_json_string(&text: ptr, len: u64) -> u64
+@extern oc_json_array() -> u64
+@extern oc_json_object() -> u64
+@extern oc_json_get(value: u64, &key: ptr, key_len: u64) -> u64
+@extern oc_json_set(object: u64, &key: ptr, key_len: u64, value: u64) -> void
+@extern oc_json_push(array: u64, value: u64) -> void
+@extern oc_json_as_string(value: u64, &out: ptr, &out_len: ptr) -> i32
+@extern oc_json_parse(&text: ptr, len: u64) -> u64
+@extern oc_json_clone(value: u64) -> u64
+
+// ---- helpers ----
+@extern oc_set_error(&message: ptr, len: u64) -> void
+@extern oc_call_host(&method: ptr, method_len: u64, params: u64) -> u64
+@extern oc_emit_rpc_event(&rpc_id: ptr, rpc_id_len: u64, &name: ptr, name_len: u64, data: u64) -> void
+@extern oc_snapshot_of_seed(state: u64) -> u64
+@extern oc_base64_encode(&data: ptr, len: u64, &out: ptr, &out_len: ptr) -> i32
+@extern oc_base64_decode(&text: ptr, len: u64, &out: ptr, &out_len: ptr) -> i32
+
+// ---- registration ----
+// Callback shapes (function pointers passed at registration):
+//   hook:      (event: u64) -> u64
+//   tool:      (input: u64, context: u64) -> u64
+//   command:   (invocation: u64) -> i32        (0 = ok)
+//   rpc:       (rpc_id, method, input: u64) -> u64
+//              (0 = failure, see oc_set_rpc_error)
+//   artifact:  (op, input: u64) -> u64
+//   callback:  (op, input: u64, abort_after_ms: i64) -> u64
+//   on_load:   (params: u64) -> i32            (0 = ok)
+//   on_event:  (event: u64) -> void
+//   tui cmd:   (input ptr/len) -> i32, toasts via oc_tui_toast
+//              (host dispatch / slot_render / cleanup)
+@extern oc_server_new(&id: ptr, id_len: u64) -> u64
+@extern oc_server_hook(plugin: u64, &domain: ptr, domain_len: u64, &name: ptr, name_len: u64, *run: ptr) -> void
+@extern oc_server_tool(plugin: u64, &name: ptr, name_len: u64, &description: ptr, description_len: u64, input_schema: u64, *run: ptr) -> void
+@extern oc_server_command(plugin: u64, &name: ptr, name_len: u64, &description: ptr, description_len: u64, *run: ptr) -> void
+@extern oc_server_rpc(plugin: u64, &rpc_id: ptr, rpc_id_len: u64, &methods: ptr, method_count: u64) -> void
+@extern oc_server_transforms(plugin: u64, *run: ptr) -> void
+@extern oc_server_artifact_provider(plugin: u64, &id: ptr, id_len: u64, &name: ptr, name_len: u64, *run: ptr) -> void
+@extern oc_server_vcs_provider(plugin: u64, &id: ptr, id_len: u64, *run: ptr) -> void
+@extern oc_server_worktree_provider(plugin: u64, &id: ptr, id_len: u64, *run: ptr) -> void
+@extern oc_server_on_load(plugin: u64, *run: ptr) -> void
+@extern oc_server_on_rpc(plugin: u64, *run: ptr) -> void
+@extern oc_server_on_event(plugin: u64, *run: ptr) -> void
+@extern oc_server_on_dispose(plugin: u64, *run: ptr) -> void
+@extern oc_set_rpc_error(&type: ptr, type_len: u64, &message: ptr, message_len: u64, data: u64) -> void
+@extern oc_serve_server(plugin: u64) -> i32
+
+@extern oc_tui_new(&id: ptr, id_len: u64) -> u64
+@extern oc_tui_command(plugin: u64, &key: ptr, key_len: u64, &slash: ptr, slash_len: u64, *run: ptr) -> void
+@extern oc_tui_toast(plugin: u64, &message: ptr, message_len: u64) -> void
+@extern oc_tui_slot(plugin: u64, &slot: ptr, slot_len: u64) -> void
+@extern oc_tui_slot_text(plugin: u64, &placement: ptr, placement_len: u64, &path: ptr, path_len: u64, &text: ptr, text_len: u64) -> void
+@extern oc_tui_on_cleanup(plugin: u64, *run: ptr) -> void
+@extern oc_serve_tui(plugin: u64) -> i32

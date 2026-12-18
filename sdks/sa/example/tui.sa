@@ -1,0 +1,26 @@
+// Example SA tui plugin: hello command + toast + slot.
+// Interface: ../opencode_plugin.sai (see ../README.md).
+
+@const PLUGIN_ID = utf8:"example.sa.tui"
+@const CMD_KEY = utf8:"example.hello"
+@const SLASH = utf8:"hello"
+@const TOAST = utf8:"hello from sa plugin"
+@const SLOT = utf8:"append:sidebar.content"
+
+// tui command: (input ptr/len) -> i32, toasts via oc_tui_toast
+@hello(&input: ptr, input_len: u64) -> i32:
+L_ENTRY:
+    !input
+    !input_len
+    // toast "ran:" + input
+    return 0
+
+@main() -> i32:
+L_ENTRY:
+    plugin = call @oc_tui_new(&PLUGIN_ID, 14)
+    call @oc_tui_toast(plugin, &TOAST, 20)
+    call @oc_tui_slot(plugin, &SLOT, 22)
+    call @oc_tui_command(plugin, &CMD_KEY, 13, &SLASH, 5, @hello)
+    code = call @oc_serve_tui(plugin)
+    !plugin
+    return code

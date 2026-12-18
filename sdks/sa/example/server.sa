@@ -1,0 +1,50 @@
+// Example SA server plugin: session prompt hook + echo tool.
+// Mirrors sdks/*/example/server.* in the other languages.
+// Interface: ../opencode_plugin.sai (implementation on
+// sa_std JSON + line IO pending; see ../README.md).
+
+@const PLUGIN_ID = utf8:"example.sa"
+@const DOMAIN = utf8:"session"
+@const HOOK_NAME = utf8:"prompt"
+@const TOOL_NAME = utf8:"echo"
+@const TOOL_DESC = utf8:"Echo input"
+@const TEXT_KEY = utf8:"text"
+@const OUTPUT_KEY = utf8:"output"
+@const CONTENT_KEY = utf8:"content"
+
+// hook: (event: u64) -> u64, 0 = error (oc_set_error)
+@prompt_hook(event: u64) -> u64:
+L_ENTRY:
+    out = call @oc_json_clone(event)
+    text = call @oc_json_get(event, &TEXT_KEY, 4)
+    !event
+    // append " [sa-plugin]" to text when it is a string:
+    // read via oc_json_as_string, build the joined string,
+    // oc_json_string it and oc_json_set(out, "text", joined)
+    !text
+    return out
+
+// tool: (input: u64, context: u64) -> u64
+@echo_tool(input: u64, context: u64) -> u64:
+L_ENTRY:
+    !context
+    out = call @oc_json_object()
+    cloned = call @oc_json_clone(input)
+    call @oc_json_set(out, &OUTPUT_KEY, 6, cloned)
+    text = call @oc_json_get(input, &TEXT_KEY, 4)
+    !input
+    // content = "echo:" + text (oc_json_as_string + concat)
+    call @oc_json_set(out, &CONTENT_KEY, 7, text)
+    return out
+
+@main() -> i32:
+L_ENTRY:
+    plugin = call @oc_server_new(&PLUGIN_ID, 10)
+    call @oc_server_hook(plugin, &DOMAIN, 7, &HOOK_NAME, 6, @prompt_hook)
+    schema = call @oc_json_object()
+    type_key = call @oc_json_string(&TOOL_DESC, 0)
+    !type_key
+    call @oc_server_tool(plugin, &TOOL_NAME, 4, &TOOL_DESC, 10, schema, @echo_tool)
+    code = call @oc_serve_server(plugin)
+    !plugin
+    return code
