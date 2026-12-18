@@ -8,7 +8,14 @@ type mode = Normal | Shell
 
 type phase = Idle | Running
 
-type entry_kind = User | Assistant | Reasoning | Tool | System | Error_entry
+type entry_kind =
+  | User
+  | Assistant
+  | Reasoning
+  | Tool
+  | System
+  | Error_entry
+  | Summary
 
 type entry = { kind : entry_kind; text : string }
 
@@ -31,6 +38,10 @@ type options = {
   splash_show : bool;
   show_timing : bool;
   demo : bool;
+  (* footer settings: shell_output hide (default) / show,
+     turn_summary show (default) / hide *)
+  shell_output_show : bool;
+  turn_summary_show : bool;
 }
 
 let default_options =
@@ -50,6 +61,8 @@ let default_options =
     splash_show = true;
     show_timing = false;
     demo = false;
+    shell_output_show = false;
+    turn_summary_show = true;
   }
 
 let default_replay_limit = 200
@@ -477,7 +490,7 @@ let entry_lines ~width ~mono entry =
         else if String.length clean >= 9 && String.sub clean 0 9 = "Thinking:"
         then clean
         else clean
-    | System -> trim raw
+    | System | Summary -> trim raw
     | Assistant | Tool | Error_entry -> raw
   in
   if body = "" then []
@@ -486,13 +499,19 @@ let entry_lines ~width ~mono entry =
     let fg =
       match entry.kind with
       | Error_entry -> mini_theme.text_feedback_error.base
-      | Reasoning | System -> mini_theme.text_muted
+      | Reasoning | System | Summary -> mini_theme.text_muted
       | User | Assistant | Tool -> mini_theme.text_base
     in
+    (* scrollback word-wraps long lines instead of truncating
+       them (split-footer scrollback reflows at terminal width) *)
     String.split_on_char '\n' body
+    |> List.concat_map (fun line ->
+           if line = "" then [ "" ]
+           else
+             Tui_util.wrap_rows (max 1 width) line
+             |> List.map (fun (a, b) -> String.sub line a (b - a)))
     |> List.map (fun line ->
-           pad width
-             (Tui_theme.style ~enabled ~fg (truncate width line)))
+           pad width (Tui_theme.style ~enabled ~fg line))
 
 let scrollback_lines ~width state =
   entry_splash_lines ~width state
@@ -612,6 +631,25 @@ let statusline ~width state =
 let footer_lines ~width ~height state =
   prompt_lines ~width ~height state @ [ statusline ~width state ]
 
+(* (row, col) of the input insertion point within footer_lines,
+   so paint can park the terminal cursor there instead of at the
+   end of the statusline. *)
+let prompt_cursor ~width ~height state =
+  let padding = prompt_padding ~height in
+  let inner = max 1 (width - 2) in
+  if state.input = "" then (padding, 2)
+  else
+    let byte_cursor =
+      List.map snd (Tui_util.codepoints state.input)
+      |> List.filteri (fun i _ -> i < state.cursor)
+      |> List.fold_left (fun acc c -> acc + String.length c) 0
+    in
+    let row, col = Tui_util.wrap_cursor inner state.input byte_cursor in
+    let rows = List.length (Tui_util.wrap_rows inner state.input) in
+    let shown = min textarea_max_rows rows in
+    let row = max 0 (min (shown - 1) (row - (rows - shown))) in
+    (padding + row, 2 + col)
+
 let render_lines ~width ~height state =
   let width = max 1 width and height = max 1 height in
   let footer = footer_lines ~width ~height state in
@@ -639,23 +677,34 @@ let replay_on_resize state =
 
 type key =
   | Char of string
+  | Paste of string
   | Enter
   | Newline
   | Backspace
   | Delete
+  | Ctrl_a
   | Ctrl_c
   | Ctrl_d
+  | Ctrl_e
+  | Ctrl_k
   | Ctrl_l
   | Ctrl_p
   | Ctrl_t
+  | Ctrl_u
+  | Ctrl_w
+  | Ctrl_x (* leader: leader+return queues the prompt *)
   | Escape
   | Up
   | Down
   | Left
   | Right
+  | Word_left
+  | Word_right
   | Home
   | End
+  | Tab
   | Shift_tab
+  | Eof
   | Other
 
 type action =
@@ -790,8 +839,70 @@ let request_exit state =
   else if state.exit_armed then (state, Exit)
   else ({ state with exit_armed = true; interrupt_armed = false }, Continue)
 
+let delete_word_before state =
+  let chars = codepoints state.input in
+  let before = List.filteri (fun i _ -> i < state.cursor) chars in
+  let after = List.filteri (fun i _ -> i >= state.cursor) chars in
+  let rec drop_spaces = function
+    | " " :: rest -> drop_spaces rest
+    | other -> other
+  in
+  let rec drop_word = function
+    | [] -> []
+    | " " :: _ as other -> other
+    | _ :: rest -> drop_word rest
+  in
+  let kept = before |> List.rev |> drop_spaces |> drop_word |> List.rev in
+  {
+    state with
+    input = String.concat "" (kept @ after);
+    cursor = List.length kept;
+  }
+
 let step state key =
   match key with
+  | Eof -> (state, Exit)
+  | Paste text ->
+      (* bracketed paste inserts whole, never submits per line *)
+      let text = clean_text text in
+      if text = "" then (state, Continue)
+      else (insert_at_cursor state text, Continue)
+  | Tab -> (state, Continue)
+  | Ctrl_x -> (state, Continue)
+  | Ctrl_a -> ({ state with cursor = 0 }, Continue)
+  | Ctrl_e ->
+      ({ state with cursor = List.length (codepoints state.input) }, Continue)
+  | Ctrl_k ->
+      let chars = codepoints state.input in
+      let kept = List.filteri (fun i _ -> i < state.cursor) chars in
+      ({ state with input = String.concat "" kept }, Continue)
+  | Ctrl_u ->
+      let chars = codepoints state.input in
+      let kept = List.filteri (fun i _ -> i >= state.cursor) chars in
+      ({ state with input = String.concat "" kept; cursor = 0 }, Continue)
+  | Ctrl_w -> (delete_word_before state, Continue)
+  | Word_left ->
+      let chars = codepoints state.input in
+      let before = List.filteri (fun i _ -> i < state.cursor) chars in
+      let rec skip_spaces i =
+        if i > 0 && List.nth before (i - 1) = " " then skip_spaces (i - 1)
+        else i
+      in
+      let rec skip_word i =
+        if i > 0 && List.nth before (i - 1) <> " " then skip_word (i - 1)
+        else i
+      in
+      ({ state with cursor = skip_word (skip_spaces state.cursor) }, Continue)
+  | Word_right ->
+      let chars = codepoints state.input in
+      let len = List.length chars in
+      let rec skip_spaces i =
+        if i < len && List.nth chars i = " " then skip_spaces (i + 1) else i
+      in
+      let rec skip_word i =
+        if i < len && List.nth chars i <> " " then skip_word (i + 1) else i
+      in
+      ({ state with cursor = skip_word (skip_spaces state.cursor) }, Continue)
   | Ctrl_c -> request_exit state
   | Ctrl_d ->
       if state.input <> "" && state.cursor < List.length (codepoints state.input)
@@ -900,68 +1011,260 @@ let step state key =
 
 let terminal_size = Tui.terminal_size
 
-let read_key fd =
-  (* Idle resize must repaint: poll the winsize while waiting
-     for a key (OCaml restarts an interrupted read after a
-     SIGWINCH handler, so the signal alone never wakes it).
-     A size change surfaces as Other, which every loop paints
-     after without changing state. *)
-  let start_size = terminal_size () in
-  let rec wait_readable () =
-    match Unix.select [ fd ] [] [] 0.25 with
-    | [], _, _ ->
-        if terminal_size () <> start_size then `Resized
-        else wait_readable ()
-    | _ -> `Ready
-    | exception Unix.Unix_error (Unix.EINTR, _, _) ->
-        if terminal_size () <> start_size then `Resized
-        else wait_readable ()
+(* --- input decoding ---
+   Streaming decoder: bytes may arrive in any chunking (fast
+   typing, bracketed paste split across reads, CSI sequences with
+   modifiers). [feed_decoder] returns every complete key and
+   keeps an incomplete tail buffered; [flush_decoder] resolves a
+   lone ESC / partial sequence after a short idle timeout so the
+   esc key itself never waits for a following byte forever.
+   Unknown CSI/SS3/alt sequences decode to Other and are consumed
+   whole: no residual parameter bytes fall into the input. *)
+type decoder = { mutable pending : string }
+
+let create_decoder () = { pending = "" }
+
+let ctrl_key_of_letter = function
+  | 'a' -> Ctrl_a
+  | 'c' -> Ctrl_c
+  | 'd' -> Ctrl_d
+  | 'e' -> Ctrl_e
+  | 'k' -> Ctrl_k
+  | 'l' -> Ctrl_l
+  | 'p' -> Ctrl_p
+  | 't' -> Ctrl_t
+  | 'u' -> Ctrl_u
+  | 'w' -> Ctrl_w
+  | 'x' -> Ctrl_x
+  | _ -> Other
+
+let key_of_control code =
+  match code with
+  | 1 -> Ctrl_a
+  | 3 -> Ctrl_c
+  | 4 -> Ctrl_d
+  | 5 -> Ctrl_e
+  | 9 -> Tab
+  | 10 -> Newline (* ctrl+j *)
+  | 11 -> Ctrl_k
+  | 12 -> Ctrl_l
+  | 13 -> Enter
+  | 16 -> Ctrl_p
+  | 20 -> Ctrl_t
+  | 21 -> Ctrl_u
+  | 23 -> Ctrl_w
+  | 24 -> Ctrl_x
+  | 8 | 127 -> Backspace
+  | _ -> Other
+
+let csi_key params final =
+  let nums =
+    String.split_on_char ';' params
+    |> List.map (fun part ->
+           if part = "" then 1 else Option.value (int_of_string_opt part) ~default:0)
   in
-  match wait_readable () with
-  | `Resized -> Other
-  | `Ready ->
-  let buf = Bytes.create 1 in
-  match Unix.read fd buf 0 1 with
-  | 0 -> Ctrl_d
-  | _ -> (
-      match Bytes.get buf 0 with
-      | '\003' -> Ctrl_c
-      | '\004' -> Ctrl_d
-      | '\012' -> Newline (* ctrl+j: input.newline *)
-      | '\020' -> Ctrl_p
-      | '\024' -> Ctrl_t
-      | '\r' | '\n' -> Enter
-      | '\127' | '\008' -> Backspace
-      | '\027' -> (
-          let seq = Bytes.create 2 in
-          Unix.set_nonblock fd;
-          let got =
-            try Unix.read fd seq 0 2 with Unix.Unix_error _ -> 0
+  let first = match nums with n :: _ -> n | [] -> 1 in
+  let modifier = match nums with _ :: m :: _ -> m | _ -> 1 in
+  let ctrl = (modifier - 1) land 4 <> 0 in
+  let shift = (modifier - 1) land 1 <> 0 in
+  match final with
+  | 'A' -> Up
+  | 'B' -> Down
+  | 'C' -> if ctrl then Word_right else Right
+  | 'D' -> if ctrl then Word_left else Left
+  | 'H' -> Home
+  | 'F' -> End
+  | 'Z' -> Shift_tab
+  | '~' -> (
+      match first with
+      | 1 | 7 -> Home
+      | 2 -> Other (* insert *)
+      | 3 -> Delete
+      | 4 | 8 -> End
+      | 5 | 6 -> Other (* page up/down *)
+      | 27 ->
+          (* modifyOtherKeys: ESC[27;mod;code~ *)
+          let code = match nums with _ :: _ :: c :: _ -> c | _ -> 0 in
+          if ctrl && code >= 97 && code <= 122 then
+            ctrl_key_of_letter (Char.chr code)
+          else if code = 13 then if shift then Newline else Enter
+          else Other
+      | _ -> Other)
+  | 'u' ->
+      (* kitty keyboard: ESC[code;mod u *)
+      if ctrl && first >= 97 && first <= 122 then
+        ctrl_key_of_letter (Char.chr first)
+      else if first = 13 then if shift then Newline else Enter
+      else if first = 9 then if shift then Shift_tab else Tab
+      else if first = 27 then Escape
+      else if first = 127 then Backspace
+      else if first >= 32 && first < 127 then Char (String.make 1 (Char.chr first))
+      else Other
+  | _ -> Other
+
+(* Parse one key from the head of [s]. [None] = need more bytes. *)
+let parse_key s =
+  let n = String.length s in
+  if n = 0 then None
+  else
+    let c = s.[0] in
+    if c = '\027' then
+      if n = 1 then None
+      else if s.[1] = '[' then
+        if n >= 6 && String.sub s 0 6 = "\027[200~" then
+          (* bracketed paste: whole segment, no per-line submit *)
+          let close = "\027[201~" in
+          let rec find i =
+            if i + 6 > n then None
+            else if String.sub s i 6 = close then Some i
+            else find (i + 1)
           in
-          Unix.clear_nonblock fd;
-          if got < 2 || Bytes.get seq 0 <> '[' then Escape
-          else
-            match Bytes.get seq 1 with
-            | 'A' -> Up
-            | 'B' -> Down
-            | 'C' -> Right
-            | 'D' -> Left
-            | 'H' -> Home
-            | 'F' -> End
-            | 'Z' -> Shift_tab
-            | '3' ->
-                let tail = Bytes.create 1 in
-                ignore (Unix.read fd tail 0 1);
-                Delete
-            | _ -> Escape)
-      | c when Char.code c < 0x80 -> Char (String.make 1 c)
-      | c ->
-          let need =
-            if Char.code c < 0xE0 then 1 else if Char.code c < 0xF0 then 2 else 3
+          (match find 6 with
+           | None -> None
+           | Some i ->
+               Some (Paste (String.sub s 6 (i - 6)), i + 6))
+        else
+          let rec scan i =
+            if i >= n then None
+            else
+              let code = Char.code s.[i] in
+              if code >= 0x40 && code <= 0x7e then
+                Some
+                  ( csi_key (String.sub s 2 (i - 2)) s.[i],
+                    i + 1 )
+              else if code >= 0x20 && code <= 0x3f then scan (i + 1)
+              else Some (Other, i)
           in
-          let rest = Bytes.create need in
-          let got = Unix.read fd rest 0 need in
-          Char (String.make 1 c ^ Bytes.sub_string rest 0 got))
+          scan 2
+      else if s.[1] = 'O' then
+        if n < 3 then None
+        else
+          Some
+            ( (match s.[2] with
+               | 'A' -> Up
+               | 'B' -> Down
+               | 'C' -> Right
+               | 'D' -> Left
+               | 'H' -> Home
+               | 'F' -> End
+               | _ -> Other),
+              3 )
+      else if s.[1] = '\r' || s.[1] = '\n' then Some (Newline, 2)
+      else if s.[1] = '\027' then Some (Escape, 1)
+      else Some (Other, 2) (* alt+key: consumed, nothing inserted *)
+    else if Char.code c < 0x20 || c = '\127' then
+      Some (key_of_control (Char.code c), 1)
+    else if Char.code c < 0x80 then Some (Char (String.make 1 c), 1)
+    else
+      let need =
+        if Char.code c < 0xE0 then 2
+        else if Char.code c < 0xF0 then 3
+        else 4
+      in
+      if n < need then
+        (* incomplete only if the tail could still complete it *)
+        let rec cont i =
+          i >= n || (Char.code s.[i] land 0xC0 = 0x80 && cont (i + 1))
+        in
+        if cont 1 then None else Some (Char "\xef\xbf\xbd", 1)
+      else Some (Char (String.sub s 0 need), need)
+
+let feed_decoder decoder chunk =
+  decoder.pending <- decoder.pending ^ chunk;
+  let rec go acc =
+    match parse_key decoder.pending with
+    | None -> List.rev acc
+    | Some (key, consumed) ->
+        decoder.pending <-
+          String.sub decoder.pending consumed
+            (String.length decoder.pending - consumed);
+        go (key :: acc)
+  in
+  go []
+
+let flush_decoder decoder =
+  let pending = decoder.pending in
+  decoder.pending <- "";
+  if pending = "" then []
+  else if pending = "\027" then [ Escape ]
+  else if
+    String.length pending >= 6 && String.sub pending 0 6 = "\027[200~"
+  then
+    (* unterminated paste at EOF/timeout: insert what arrived *)
+    [ Paste (String.sub pending 6 (String.length pending - 6)) ]
+  else [ Other ]
+
+let decode_keys chunk =
+  let decoder = create_decoder () in
+  let keys = feed_decoder decoder chunk in
+  keys @ flush_decoder decoder
+
+(* One decoder + key queue per process: read_key is only ever
+   driven from the mini main thread. *)
+let input_decoder = create_decoder ()
+let input_queue : key list ref = ref []
+
+(* Wait for one key. [timeout] bounds the wait (None = the next
+   key or a resize, surfaced as Other so loops repaint); a
+   timeout returns None so the caller can tick/drain events.
+   EOF surfaces as Eof once the queue drains, never a busy loop. *)
+let read_key_timeout fd timeout =
+  let start_size = terminal_size () in
+  let deadline =
+    Option.map (fun seconds -> Unix.gettimeofday () +. seconds) timeout
+  in
+  let rec loop () =
+    match !input_queue with
+    | key :: rest ->
+        input_queue := rest;
+        Some key
+    | [] ->
+        let now = Unix.gettimeofday () in
+        let wait =
+          match deadline with
+          | None -> 0.25
+          | Some deadline -> min 0.25 (max 0. (deadline -. now))
+        in
+        if wait <= 0. then None
+        else
+          (match Unix.select [ fd ] [] [] wait with
+           | [], _, _ ->
+               if terminal_size () <> start_size then Some Other
+               else if input_decoder.pending <> "" then begin
+                 (* partial sequence went idle: lone esc etc. *)
+                 input_queue := flush_decoder input_decoder;
+                 loop ()
+               end
+               else loop ()
+           | _ -> (
+               let buf = Bytes.create 8192 in
+               match Unix.read fd buf 0 (Bytes.length buf) with
+               | 0 ->
+                   if input_decoder.pending <> "" then begin
+                     input_queue := flush_decoder input_decoder @ [ Eof ];
+                     loop ()
+                   end
+                   else Some Eof
+               | got ->
+                   input_queue :=
+                     feed_decoder input_decoder (Bytes.sub_string buf 0 got);
+                   if !input_queue = [] then
+                     (* incomplete sequence: brief grace for the rest *)
+                     match Unix.select [ fd ] [] [] 0.025 with
+                     | [], _, _ ->
+                         input_queue := flush_decoder input_decoder;
+                         loop ()
+                     | _ -> loop ()
+                     | exception Unix.Unix_error (Unix.EINTR, _, _) -> loop ()
+                   else loop ()
+               | exception Unix.Unix_error (Unix.EINTR, _, _) -> loop ())
+           | exception Unix.Unix_error (Unix.EINTR, _, _) ->
+               if terminal_size () <> start_size then Some Other else loop ())
+  in
+  loop ()
+
+let read_key fd =
+  match read_key_timeout fd None with Some key -> key | None -> Other
 
 let fail message =
   Printf.eprintf "\027[91m\027[1mError: \027[0m%s\n" message;
@@ -1027,20 +1330,27 @@ let run ?(options = default_options) session =
             }
           in
           let footer_height = ref 0 in
+          let parked_row = ref 0 in
+          let to_frame_top () =
+            if !footer_height > 0 then
+              Printf.printf "\r\027[%dA" !parked_row
+          in
           let paint_footer () =
             let width, height = terminal_size () in
-            if !footer_height > 0 then
-              Printf.printf "\027[%dA" !footer_height;
+            to_frame_top ();
             let lines = footer_lines ~width ~height !state in
             List.iter
               (fun line -> print_string ("\r\027[2K" ^ line ^ "\r\n"))
               lines;
             footer_height := List.length lines;
+            let row, col = prompt_cursor ~width ~height !state in
+            parked_row := row;
+            Printf.printf "\027[%dA\r" (List.length lines - row);
+            if col > 0 then Printf.printf "\027[%dC" col;
             flush stdout
           in
           let append_scrollback lines =
-            if !footer_height > 0 then
-              Printf.printf "\027[%dA" !footer_height;
+            to_frame_top ();
             List.iter
               (fun line -> print_string ("\r\027[2K" ^ line ^ "\r\n"))
               lines;
@@ -1048,7 +1358,11 @@ let run ?(options = default_options) session =
             paint_footer ()
           in
           Unix.tcsetattr input_fd Unix.TCSANOW raw;
+          print_string "\027[?2004h";
+          flush stdout;
           let restore () =
+            print_string "\027[?2004l";
+            flush stdout;
             Unix.tcsetattr input_fd Unix.TCSANOW original;
             close_input ()
           in
@@ -1069,6 +1383,7 @@ let run ?(options = default_options) session =
                | Clear_screen ->
                    print_string "\027[H\027[2J";
                    footer_height := 0;
+                   parked_row := 0;
                    let width, _ = terminal_size () in
                    List.iter print_endline (scrollback_lines ~width !state);
                    paint_footer ();

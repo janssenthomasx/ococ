@@ -173,8 +173,9 @@ type submit_decision =
 let is_local_command text =
   Mini.is_new_command text || Mini.is_compact_command text
 
-(* runtime.queue.ts submit(): ordinary prompts during an ordinary
-   active turn are admitted to the durable queue immediately, unless
+(* runtime.queue.ts submit(): Enter admits with delivery=steer by
+   default (leader+return queues); ordinary prompts during an
+   ordinary active turn are admitted to the durable queue, unless
    they are shell/new/compact/skill or a local command is already
    queued ahead of them. *)
 let submit_decision state prompt =
@@ -194,7 +195,7 @@ let submit_decision state prompt =
                    (fun item ->
                      (not item.shell) && is_local_command item.text)
                    state.queued) ->
-        Admit (Option.value prompt.delivery ~default:Queue)
+        Admit (Option.value prompt.delivery ~default:Steer)
     | _ -> Enqueue
 
 let submit state prompt =
@@ -1305,7 +1306,7 @@ let entry_color theme = function
   | Mini.Assistant -> theme.entry_assistant
   | Mini.Reasoning -> theme.entry_reasoning
   | Mini.Tool -> theme.entry_tool
-  | Mini.System -> theme.entry_system
+  | Mini.System | Mini.Summary -> theme.entry_system
   | Mini.Error_entry -> theme.entry_error
 
 (* Color application helpers over the plain-text mini rendering:

@@ -10230,15 +10230,15 @@ let run_command args =
 
 (* --- mini / root TUI --- *)
 
-(* Mini terminal loop over Mini_live: split-footer repaint exactly
-   as Mini.run (append-only settled scrollback, live entries +
-   blocker/prompt footer repainted in place, no alternate screen),
-   but submits run a real turn through Mini_live.run with
-   transport_of_runner (Runner_routing: catalog/auth resolution,
-   companion headers, package protocol routing, streaming).
-   Enter is intercepted before Mini_live.step_key because step_key
-   already begins the prompt; Mini_live.run owns submit -> queue ->
-   stream -> settle -> promote, repainting via on_frame. *)
+(* Mini terminal loop over Mini_live's async engine: split-footer
+   repaint (append-only settled scrollback, live entries +
+   blocker/prompt footer repainted in place, no alternate
+   screen) while the turn runs on its own thread, so the footer
+   stays editable during a turn -- typing, steer/queue admits,
+   esc interrupt, permission/form footer replies. Paint is
+   mutex-serialized and seq-guarded against out-of-order frames
+   from the turn thread; the cursor parks at the input insertion
+   point after every paint. *)
 let mini_live_terminal ctx ~options session =
   match Mini.validate_options options with
   | Error message -> Mini.fail message
@@ -10290,10 +10290,8 @@ let mini_live_terminal ctx ~options session =
           (* The turn runs against the session the prompt was
              admitted to (request.session), never the startup
              session: after /new the startup object is the old
-             conversation, and running it fed the old history
-             (without the new prompt) to the model. Register the
-             live object so id-keyed lookups find a /new session,
-             and persist it once the turn settles. *)
+             conversation. Register the live object so id-keyed
+             lookups find a /new session, persist on settle. *)
           let transport (request : Mini_live.request) emit ask =
             Mini_live.set_structured_error None;
             let session = request.Mini_live.session in
@@ -10313,102 +10311,120 @@ let mini_live_terminal ctx ~options session =
                   (take_turn_error session.Session.id message);
                 Error message
           in
+          (* Shell turn: async in the engine, stdout/stderr drained
+             concurrently, esc kills the process group. Record a
+             Shell message (never a user prompt); scrollback shows
+             "$ cmd" plus output only when shell_output=show. *)
+          let shell ~register_kill state command =
+            let session = state.Mini_live.mini.Mini.session in
+            let directory =
+              session.Session.location.Session.directory
+            in
+            let result =
+              Mini_live.run_shell_command ~directory ~register_kill command
+            in
+            ignore
+              (Session.add_message session
+                 (Message.shell
+                    ~shellID:("shl_" ^ Message.Identifier.ascending ())
+                    ~command ~status:"exited"
+                    ~exit:(float_of_int result.Mini_live.exit_code)
+                    ~output:
+                      {
+                        Message.output = result.output;
+                        cursor = String.length result.output;
+                        size = String.length result.output;
+                        truncated = false;
+                      }
+                    ~time_completed:(Message.now_ms ()) ()));
+            persist_session ctx session;
+            result
+          in
           let startup_start = Unix.gettimeofday () in
-          let state = ref (Mini_live.create ~options session) in
+          let paint_mutex = Mutex.create () in
           let printed = ref 0 in
-          let timing_shown = ref false in
           let frame_height = ref 0 in
+          let parked_row = ref 0 in
           let paint_width = ref 0 in
-          let drop n list =
-            List.filteri (fun i _ -> i >= n) list
-          in
-          let paint () =
-            let width, height = Mini.terminal_size () in
-            let settled =
-              Mini.scrollback_lines ~width (!state).Mini_live.mini
-            in
-            (* resize rewraps settled scrollback, so its line
-               count no longer matches what was printed: skip
-               reprinting it (the terminal reflows it) and only
-               repaint the live frame at the new width *)
-            if !paint_width <> 0 && width <> !paint_width then begin
-              printed := List.length settled;
-              (* the old frame's line count no longer maps to
-                 rows after reflow; clear and repaint it whole
-                 instead of leaving a duplicate prompt row *)
-              print_string "\027[H\027[2J";
-              frame_height := 0
-            end;
-            paint_width := width;
-            if List.length settled < !printed then
-              printed := List.length settled;
-            let fresh = drop !printed settled in
-            let live =
-              List.concat_map
-                (Mini.entry_lines ~width ~mono:options.Mini.mono)
-                (Mini_live.live_entries !state)
-            in
-            let frame =
-              live @ Mini_live.footer_lines ~width ~height !state
-            in
-            if !frame_height > 0 then
-              Printf.printf "\027[%dA" !frame_height;
-            List.iter
-              (fun line -> print_string ("\r\027[2K" ^ line ^ "\r\n"))
-              (fresh @ frame);
-            let extra =
-              !frame_height - (List.length fresh + List.length frame)
-            in
-            if extra > 0 then begin
-              for _ = 1 to extra do
-                print_string "\r\027[2K\r\n"
-              done;
-              Printf.printf "\027[%dA" extra
-            end;
-            printed := List.length settled;
-            frame_height := List.length frame;
-            flush stdout;
-            (* mini/runtime.ts showTiming: after first paint append
-               a system entry "startup <n>ms". *)
-            if options.Mini.show_timing && not !timing_shown then begin
-              timing_shown := true;
-              let ms =
-                max 0
-                  (int_of_float
-                     ((Unix.gettimeofday () -. startup_start) *. 1000.))
+          let last_seq = ref (-1) in
+          let paint_suppressed = ref false in
+          let paint_state seq state =
+            Mutex.lock paint_mutex;
+            if (not !paint_suppressed) && seq >= !last_seq then begin
+              last_seq := seq;
+              let width, height = Mini.terminal_size () in
+              let settled =
+                Mini.scrollback_lines ~width state.Mini_live.mini
               in
-              Printf.printf "\r\027[2Kstartup %dms\r\n" ms;
+              (* resize rewraps settled scrollback, so its line
+                 count no longer matches what was printed: skip
+                 reprinting it and repaint the live frame whole *)
+              if !paint_width <> 0 && width <> !paint_width then begin
+                printed := List.length settled;
+                print_string "\027[H\027[2J";
+                frame_height := 0;
+                parked_row := 0
+              end;
+              paint_width := width;
+              if List.length settled < !printed then
+                printed := List.length settled;
+              let fresh =
+                List.filteri (fun i _ -> i >= !printed) settled
+              in
+              let live =
+                List.concat_map
+                  (Mini.entry_lines ~width ~mono:options.Mini.mono)
+                  (Mini_live.live_entries state)
+              in
+              let footer =
+                Mini_live.footer_lines ~width ~height state
+              in
+              let frame = live @ footer in
+              if !frame_height > 0 then
+                Printf.printf "\r\027[%dA" !parked_row;
+              List.iter
+                (fun line ->
+                  print_string ("\r\027[2K" ^ line ^ "\r\n"))
+                (fresh @ frame);
+              let extra =
+                !frame_height - (List.length fresh + List.length frame)
+              in
+              if extra > 0 then begin
+                for _ = 1 to extra do
+                  print_string "\r\027[2K\r\n"
+                done;
+                Printf.printf "\027[%dA" extra
+              end;
+              printed := List.length settled;
+              frame_height := List.length frame;
+              (match Mini_live.footer_cursor ~width ~height state with
+               | Some (row, col) ->
+                   let row = List.length live + row in
+                   parked_row := row;
+                   Printf.printf "\027[%dA\r" (List.length frame - row);
+                   if col > 0 then Printf.printf "\027[%dC" col
+               | None -> parked_row := List.length frame);
               flush stdout
-            end
+            end;
+            Mutex.unlock paint_mutex
           in
-          let run_text text =
-            (* Permission blocker: read keys until the footer
-               reply, as the original mini footer does. *)
-            let ask _request =
-              let rec wait () =
-                paint ();
-                let key = Mini.read_key input_fd in
-                let next, action = Mini_live.step_key !state key in
-                state := next;
-                match action with
-                | Mini_live.Permission_reply reply ->
-                    (reply.Mini_service.decision,
-                     reply.Mini_service.message)
-                | _ -> wait ()
-              in
-              wait ()
-            in
-            let next, action =
-              Mini_live.run ~ask ~on_frame:(fun s ->
-                  state := s;
-                  paint ())
-                !state transport text
-            in
-            state := next;
-            if action = Mini_live.Compact then
-              compact_session_now ctx session.Session.id;
-            paint ();
-            action
+          let engine =
+            Mini_live.create_engine ~on_frame:paint_state ~shell transport
+              (Mini_live.create ~options session)
+          in
+          let paint_current () =
+            let seq, state = Mini_live.engine_snapshot engine in
+            paint_state seq state
+          in
+          let clear_and_repaint () =
+            Mutex.lock paint_mutex;
+            print_string "\027[H\027[2J";
+            printed := 0;
+            frame_height := 0;
+            parked_row := 0;
+            last_seq := -1;
+            Mutex.unlock paint_mutex;
+            paint_current ()
           in
           let cycle_agent () =
             let ids =
@@ -10419,114 +10435,47 @@ let mini_live_terminal ctx ~options session =
             match ids with
             | [] -> ()
             | _ ->
-                let current = (!state).Mini_live.mini.Mini.agent in
-                let rec next = function
-                  | a :: b :: _ when a = current -> b
-                  | _ :: rest -> next rest
-                  | [] -> List.hd ids
-                in
-                state :=
-                  {
-                    !state with
-                    Mini_live.mini =
-                      { (!state).Mini_live.mini with Mini.agent = next ids };
-                  }
-          in
-
-          (* Shell turn (runtime.queue.ts): execute locally, record
-             a Shell message (never a user prompt), settle phase.
-             Output is stored on the message; scrollback shows
-             "$ cmd" only (shell_output defaults to hide). *)
-          let run_shell_text command =
-            let directory =
-              (!state).Mini_live.mini.Mini.session.Session.location
-                .Session.directory
-            in
-            let output, exit_code =
-              try
-                let ic, oc, ec =
-                  Unix.open_process_full
-                    (Printf.sprintf "cd %s && exec %s"
-                       (Filename.quote directory) command)
-                    (Unix.environment ())
-                in
-                close_out oc;
-                let buf = Buffer.create 4096 in
-                (try
-                   while true do
-                     Buffer.add_channel buf ic 4096
-                   done
-                 with End_of_file -> ());
-                let err_buf = Buffer.create 1024 in
-                (try
-                   while true do
-                     Buffer.add_channel err_buf ec 4096
-                   done
-                 with End_of_file -> ());
-                let status = Unix.close_process_full (ic, oc, ec) in
-                let code =
-                  match status with
-                  | Unix.WEXITED code -> code
-                  | Unix.WSIGNALED signal -> 128 + signal
-                  | Unix.WSTOPPED signal -> 128 + signal
-                in
-                (Buffer.contents buf ^ Buffer.contents err_buf, code)
-              with Unix.Unix_error (error, _, _) ->
-                (Unix.error_message error, 1)
-            in
-            let session = (!state).Mini_live.mini.Mini.session in
-            ignore
-              (Session.add_message session
-                 (Message.shell
-                    ~shellID:("shl_" ^ Message.Identifier.ascending ())
-                    ~command
-                    ~status:(if exit_code = 0 then "exited" else "exited")
-                    ~exit:(float_of_int exit_code)
-                    ~output:
-                      {
-                        Message.output;
-                        cursor = String.length output;
-                        size = String.length output;
-                        truncated = false;
-                      }
-                    ~time_completed:(Message.now_ms ()) ()));
-            persist_session ctx session;
-            state :=
-              {
-                !state with
-                Mini_live.mini =
-                  {
-                    (!state).Mini_live.mini with
-                    Mini.phase = Mini.Idle;
-                    status = "";
-                    mode = Mini.Normal;
-                  };
-                queue = Mini_service.finish_active (!state).Mini_live.queue;
-              };
-            paint ()
+                Mini_live.engine_update engine (fun state ->
+                    let current = state.Mini_live.mini.Mini.agent in
+                    let rec next = function
+                      | a :: b :: _ when a = current -> b
+                      | _ :: rest -> next rest
+                      | [] -> List.hd ids
+                    in
+                    {
+                      state with
+                      Mini_live.mini =
+                        { state.Mini_live.mini with Mini.agent = next ids };
+                    })
           in
           let show_settings () =
-            (* footer.command.tsx settings body rows; the panel is
-               a notice entry until the footer menu lands. *)
-            let mini = (!state).Mini_live.mini in
-            state :=
-              {
-                !state with
-                Mini_live.mini =
-                  {
-                    mini with
-                    Mini.entries =
-                      mini.Mini.entries
-                      @ [
-                          {
-                            Mini.kind = Mini.System;
-                            text =
-                              "Settings\nverbosity quiet\nthinking hide\ntools hide\nshell_output hide\nturn_summary show";
-                          };
-                        ];
-                  };
-              };
-            paint ()
+            Mini_live.engine_update engine (fun state ->
+                let mini = state.Mini_live.mini in
+                {
+                  state with
+                  Mini_live.mini =
+                    {
+                      mini with
+                      Mini.entries =
+                        mini.Mini.entries
+                        @ [
+                            {
+                              Mini.kind = Mini.System;
+                              text =
+                                Printf.sprintf
+                                  "Settings\nverbosity quiet\nthinking \
+                                   hide\ntools hide\nshell_output %s\n\
+                                   turn_summary %s"
+                                  (if options.Mini.shell_output_show then
+                                     "show"
+                                   else "hide")
+                                  (if options.Mini.turn_summary_show then
+                                     "show"
+                                   else "hide");
+                            };
+                          ];
+                    };
+                })
           in
           let original = Unix.tcgetattr input_fd in
           let raw =
@@ -10541,149 +10490,185 @@ let mini_live_terminal ctx ~options session =
               c_vtime = 0;
             }
           in
-          Unix.tcsetattr input_fd Unix.TCSANOW raw;
+          let exit_now = ref false in
+          let open_editor () =
+            if Mini_live.is_running (Mini_live.engine_state engine) then
+              Mini_live.engine_update engine (fun state ->
+                  {
+                    state with
+                    Mini_live.mini =
+                      {
+                        state.Mini_live.mini with
+                        Mini.notice = "editor unavailable while running";
+                      };
+                  })
+            else begin
+              let editor =
+                match Sys.getenv_opt "VISUAL" with
+                | Some editor when editor <> "" -> editor
+                | _ -> (
+                    match Sys.getenv_opt "EDITOR" with
+                    | Some editor when editor <> "" -> editor
+                    | _ -> "vi")
+              in
+              let file = Filename.temp_file "opencode-mini" ".md" in
+              let draft =
+                (Mini_live.engine_state engine).Mini_live.mini.Mini.input
+              in
+              Mutex.lock paint_mutex;
+              paint_suppressed := true;
+              Mutex.unlock paint_mutex;
+              (try
+                 let oc = open_out file in
+                 output_string oc draft;
+                 close_out oc;
+                 print_string "\027[?2004l";
+                 flush stdout;
+                 Unix.tcsetattr input_fd Unix.TCSANOW original;
+                 let code =
+                   Sys.command (editor ^ " " ^ Filename.quote file)
+                 in
+                 Unix.tcsetattr input_fd Unix.TCSANOW raw;
+                 print_string "\027[?2004h";
+                 flush stdout;
+                 if code = 0 then begin
+                   let ic = open_in file in
+                   let text =
+                     really_input_string ic (in_channel_length ic)
+                   in
+                   close_in ic;
+                   let text =
+                     if
+                       String.length text > 0
+                       && text.[String.length text - 1] = '\n'
+                     then String.sub text 0 (String.length text - 1)
+                     else text
+                   in
+                   Mini_live.engine_update engine (fun state ->
+                       {
+                         state with
+                         Mini_live.mini =
+                           {
+                             state.Mini_live.mini with
+                             Mini.input = text;
+                             cursor =
+                               List.length (Mini.codepoints text);
+                           };
+                       })
+                 end
+                 else
+                   Mini_live.engine_update engine (fun state ->
+                       {
+                         state with
+                         Mini_live.mini =
+                           {
+                             state.Mini_live.mini with
+                             Mini.notice = "failed to open editor";
+                           };
+                       })
+               with _ ->
+                 (try Unix.tcsetattr input_fd Unix.TCSANOW raw with _ -> ());
+                 print_string "\027[?2004h";
+                 flush stdout;
+                 Mini_live.engine_update engine (fun state ->
+                     {
+                       state with
+                       Mini_live.mini =
+                         {
+                           state.Mini_live.mini with
+                           Mini.notice = "failed to open editor";
+                         };
+                     }));
+              (try Sys.remove file with _ -> ());
+              Mutex.lock paint_mutex;
+              paint_suppressed := false;
+              Mutex.unlock paint_mutex;
+              clear_and_repaint ()
+            end
+          in
+          let handle_action = function
+            | Mini_live.Exit -> exit_now := true
+            | Mini_live.Clear_screen -> clear_and_repaint ()
+            | Mini_live.Agent_cycle -> cycle_agent ()
+            | Mini_live.Settings -> show_settings ()
+            | Mini_live.Editor -> open_editor ()
+            | Mini_live.New_session -> clear_and_repaint ()
+            | Mini_live.Compact ->
+                compact_session_now ctx
+                  (Mini_live.engine_state engine).Mini_live.mini.Mini
+                    .session.Session.id;
+                paint_current ()
+            | _ -> ()
+          in
+          let previous_presenter = !Form_present.presenter in
           let restore () =
+            Form_present.presenter := previous_presenter;
+            print_string "\027[?2004l";
+            flush stdout;
             Unix.tcsetattr input_fd Unix.TCSANOW original;
             close_input ()
           in
-          let exit_now = ref false in
-
-          let open_editor () =
-            let editor =
-              match Sys.getenv_opt "VISUAL" with
-              | Some editor when editor <> "" -> editor
-              | _ -> (
-                  match Sys.getenv_opt "EDITOR" with
-                  | Some editor when editor <> "" -> editor
-                  | _ -> "vi")
-            in
-            let file = Filename.temp_file "opencode-mini" ".md" in
-            let draft = (!state).Mini_live.mini.Mini.input in
-            (try
-               let oc = open_out file in
-               output_string oc draft;
-               close_out oc;
-               Unix.tcsetattr input_fd Unix.TCSANOW original;
-               let code =
-                 Sys.command
-                   (editor ^ " " ^ Filename.quote file)
-               in
-               Unix.tcsetattr input_fd Unix.TCSANOW raw;
-               if code = 0 then begin
-                 let ic = open_in file in
-                 let text =
-                   really_input_string ic (in_channel_length ic)
-                 in
-                 close_in ic;
-                 let text =
-                   if
-                     String.length text > 0
-                     && text.[String.length text - 1] = '\n'
-                   then String.sub text 0 (String.length text - 1)
-                   else text
-                 in
-                 let mini = (!state).Mini_live.mini in
-                 state :=
-                   {
-                     !state with
-                     Mini_live.mini =
-                       {
-                         mini with
-                         Mini.input = text;
-                         cursor =
-                           List.length (Mini.codepoints text);
-                       };
-                   }
-               end
-               else
-                 state :=
-                   {
-                     !state with
-                     Mini_live.mini =
-                       {
-                         (!state).Mini_live.mini with
-                         Mini.notice = "failed to open editor";
-                       };
-                   }
-             with _ ->
-               (try Unix.tcsetattr input_fd Unix.TCSANOW raw with _ -> ());
-               state :=
-                 {
-                   !state with
-                   Mini_live.mini =
-                     {
-                       (!state).Mini_live.mini with
-                       Mini.notice = "failed to open editor";
-                     };
-                 });
-            (try Sys.remove file with _ -> ());
-            frame_height := 0;
-            paint ()
-          in
-          let handle_local_action = function
-            | Mini_live.Exit -> exit_now := true
-            | Mini_live.Settings -> show_settings ()
-            | Mini_live.Editor -> open_editor ()
-            | Mini_live.Shell_submit command -> run_shell_text command
-            | _ -> ()
-          in
+          Unix.tcsetattr input_fd Unix.TCSANOW raw;
+          print_string "\027[?2004h";
+          flush stdout;
+          (* form/question asks render in the mini footer and
+             block the turn thread until answered/cancelled;
+             without this they fell to terminal_form, which hangs
+             against raw-mode input *)
+          Form_present.presenter :=
+            Some (Mini_live.engine_present_form engine);
           (try
-             paint ();
+             if options.Mini.show_timing then
+               Mini_live.engine_update engine (fun state ->
+                   let ms =
+                     max 0
+                       (int_of_float
+                          ((Unix.gettimeofday () -. startup_start)
+                           *. 1000.))
+                   in
+                   {
+                     state with
+                     Mini_live.mini =
+                       {
+                         state.Mini_live.mini with
+                         Mini.entries =
+                           state.Mini_live.mini.Mini.entries
+                           @ [
+                               {
+                                 Mini.kind = Mini.System;
+                                 text = Printf.sprintf "startup %dms" ms;
+                               };
+                             ];
+                       };
+                   });
+             paint_current ();
              (match initial with
               | Some text when String.trim text <> "" ->
-                  handle_local_action (run_text text)
+                  handle_action (Mini_live.engine_submit engine text)
               | _ -> ());
              while not !exit_now do
-               let key = Mini.read_key input_fd in
-               let mini = (!state).Mini_live.mini in
-               if
-                 key = Mini.Enter
-                 && (not (Mini_live.awaiting_blocker !state))
-                 && mini.Mini.mode = Mini.Normal
-                 && String.trim mini.Mini.input <> ""
-               then begin
-                 let text = mini.Mini.input in
-                 state :=
-                   {
-                     !state with
-                     Mini_live.mini =
-                       { mini with Mini.input = ""; cursor = 0 };
-                   };
-                 handle_local_action (run_text text)
-               end
-               else begin
-                 let next, action = Mini_live.step_key !state key in
-                 state := next;
-                 (match action with
-                  | Mini_live.Exit -> exit_now := true
-                  | Mini_live.Clear_screen ->
-                      print_string "\027[H\027[2J";
-                      printed := 0;
-                      frame_height := 0
-                  | Mini_live.Agent_cycle -> cycle_agent ()
-                  | Mini_live.Shell_submit command ->
-                      run_shell_text command
-                  | Mini_live.Settings -> show_settings ()
-                  | Mini_live.Editor -> open_editor ()
-                  | Mini_live.New_session ->
-                      printed := 0;
-                      frame_height := 0;
-                      print_string "\027[H\027[2J"
-                  | _ -> ());
-                 if not !exit_now then paint ()
-               end
+               List.iter handle_action
+                 (Mini_live.engine_drain_events engine);
+               if not !exit_now then
+                 match Mini.read_key_timeout input_fd (Some 0.1) with
+                 | None -> Mini_live.engine_tick engine
+                 | Some key ->
+                     handle_action (Mini_live.engine_step_key engine key)
              done
            with e ->
+             Mini_live.engine_close engine;
              restore ();
              raise e);
+          Mini_live.engine_close engine;
           restore ();
+          let final_state = Mini_live.engine_state engine in
           if
-            (not (!state).Mini_live.mini.Mini.first)
+            (not final_state.Mini_live.mini.Mini.first)
             && options.Mini.splash_show
           then begin
             let width, _ = Mini.terminal_size () in
             List.iter print_endline
-              (Mini.exit_splash_lines ~width (!state).Mini_live.mini)
+              (Mini.exit_splash_lines ~width final_state.Mini_live.mini)
           end;
           0
         end

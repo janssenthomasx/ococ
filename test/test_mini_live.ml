@@ -62,7 +62,7 @@ let () =
   let state, action = L.submit_text (L.create ~options session) "first" in
   assert (action = L.Submit "first" && L.is_running state);
   let state, action = L.submit_text state "second" in
-  assert (action = L.Queued Mini_service.Queue);
+  assert (action = L.Queued Mini_service.Steer);
   assert (L.pending_count state = 1);
   assert (contains (render state) "1 pending");
   let state = L.on_turn_event state (text_delta "one") in

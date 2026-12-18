@@ -82,7 +82,7 @@ let () =
   assert (S.submit_decision idle (S.prompt "/exit") = S.Close);
   assert (S.submit_decision idle (S.prompt "hi") = S.Enqueue);
   let running = { idle with active = Some (S.prompt "turn") } in
-  assert (S.submit_decision running (S.prompt "next") = S.Admit S.Queue);
+  assert (S.submit_decision running (S.prompt "next") = S.Admit S.Steer);
   assert (
     S.submit_decision running (S.prompt ~delivery:S.Steer "next")
     = S.Admit S.Steer);
