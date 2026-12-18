@@ -459,6 +459,95 @@ let warn_free_fallback request =
        hit the free usage limit over curl.\n%!"
   end
 
+(* Diagnostic log (OPENCODE_DEBUG_LOG=1): host/path and model
+   only, never query/headers/body/secrets. *)
+let debug_host_path url =
+  let strip_query u =
+    match String.index_opt u '?' with
+    | Some i -> String.sub u 0 i
+    | None -> u
+  in
+  let u = strip_query url in
+  (* Drop any userinfo (user:pass@) before the host. *)
+  match String.index_opt u '@' with
+  | Some at -> (
+      match String.index_opt u '/' with
+      | Some slash when slash < at -> u
+      | _ ->
+          let scheme_end =
+            let rec go i =
+              if i + 2 < String.length u && String.sub u i 3 = "://" then
+                i + 3
+              else if i < String.length u then go (i + 1)
+              else 0
+            in
+            go 0
+          in
+          String.sub u 0 scheme_end
+          ^ String.sub u (at + 1) (String.length u - at - 1))
+  | None -> u
+
+let debug_model (request : request) =
+  (* First "model":"..." string in the JSON body, if any. *)
+  let body = request.body in
+  let needle = "\"model\"" in
+  let n = String.length needle and h = String.length body in
+  let rec find i =
+    if i + n > h then None
+    else if String.sub body i n = needle then Some (i + n)
+    else find (i + 1)
+  in
+  match find 0 with
+  | None -> "(none)"
+  | Some start ->
+      let i = ref start in
+      while
+        !i < h
+        && List.mem body.[!i] [ ' '; '\t'; ':' ]
+      do
+        incr i
+      done;
+      if !i < h && body.[!i] = '"' then begin
+        incr i;
+        let buf = Buffer.create 32 in
+        while !i < h && body.[!i] <> '"' do
+          if body.[!i] = '\\' && !i + 1 < h then incr i;
+          Buffer.add_char buf body.[!i];
+          incr i
+        done;
+        Buffer.contents buf
+      end
+      else "(non-string)"
+
+let debug_log_request (request : request) engine =
+  if Debug_log.enabled () then
+    Debug_log.logf
+      "provider request method=%s url=%s model=%s free=%b engine=%s \
+       body_bytes=%d"
+      request.method_ (debug_host_path request.url)
+      (debug_model request) (is_free_request request)
+      (Sqrequest.engine_name engine)
+      (String.length request.body)
+
+let debug_log_result (result : (response_info, error) result) =
+  if Debug_log.enabled () then
+    match result with
+    | Ok info ->
+        Debug_log.logf "provider response status=%d" info.status
+    | Error e ->
+        Debug_log.logf
+          "provider error status=%s problem=%s code=%s message=%s%s"
+          (match e.status with
+           | Some status -> string_of_int status
+           | None -> "(none)")
+          e.problem
+          (Option.value e.code ~default:"(none)")
+          (Debug_log.truncate e.message)
+          (match e.body with
+           | Some body when body <> "" ->
+               " body=" ^ Debug_log.truncate body
+           | _ -> "")
+
 (* Effect's HttpClient tracer headers, present on every original
    provider request: b3 and traceparent sharing one span id. *)
 let trace_headers () =
@@ -1495,6 +1584,7 @@ let prepare_request (request : request) =
       | Ok headers -> Ok (request, headers))
 
 let send_stream_once ?on_info (request : request) ~on_chunk =
+  Debug_log.ensure ();
   if simulation_enabled () then
     (* backend/index.ts route table: the driver-answered OpenAI
        endpoint first, the empty models catalog, everything else
@@ -1547,21 +1637,46 @@ let send_stream_once ?on_info (request : request) ~on_chunk =
           && request.curl_path = "curl"
           && Sqrequest.mode () = Sqrequest.Auto
           && Sqrequest.find () = None
-        then
-          Error
-            (make_error ~message:Sqrequest.missing_message
-               ~problem:"network" ~retryable:false ())
+        then begin
+          debug_log_request request engine;
+          let result =
+            Error
+              (make_error ~message:Sqrequest.missing_message
+                 ~problem:"network" ~retryable:false ())
+          in
+          Debug_log.log
+            "fallback: free model, sqrequest missing, refusing curl \
+             fallback";
+          debug_log_result result;
+          result
+        end
         else begin
+        debug_log_request request engine;
         (match engine with
-         | Sqrequest.Curl -> warn_free_fallback request
+         | Sqrequest.Curl ->
+             if is_free_request request then
+               Debug_log.log
+                 "fallback: free model over curl (explicit curl or \
+                  custom curl_path)";
+             warn_free_fallback request
          | Sqrequest.Sqrequest _ -> ());
-        (match engine with
-         | Sqrequest.Sqrequest path when pool_enabled () -> (
-             match send_stream_pooled ?on_info ~path request headers ~on_chunk with
-             | `Done result -> result
-             | `Retry_spawn ->
-                 send_stream_spawn ?on_info ~engine request headers ~on_chunk)
-         | _ -> send_stream_spawn ?on_info ~engine request headers ~on_chunk)
+        let result =
+          match engine with
+          | Sqrequest.Sqrequest path when pool_enabled () -> (
+              match
+                send_stream_pooled ?on_info ~path request headers ~on_chunk
+              with
+              | `Done result -> result
+              | `Retry_spawn ->
+                  Debug_log.log
+                    "fallback: resident sqrequest host died pre-head, \
+                     retrying one-shot spawn";
+                  send_stream_spawn ?on_info ~engine request headers
+                    ~on_chunk)
+          | _ -> send_stream_spawn ?on_info ~engine request headers ~on_chunk
+        in
+        debug_log_result result;
+        result
         end
 
 (* A sqrequest failure is final: no fallback retry on another

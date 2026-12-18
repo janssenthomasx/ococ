@@ -130,14 +130,53 @@ let missing_message =
    Set OPENCODE_TRANSPORT=curl to force curl anyway."
 
 let find () =
-  match Sys.getenv_opt "OPENCODE_SQREQUEST" with
-  | Some path when path <> "" && executable path -> Some path
+  let debug = Debug_log.enabled () in
+  let env_path = Sys.getenv_opt "OPENCODE_SQREQUEST" in
+  (if debug then
+     match env_path with
+     | Some path when path <> "" ->
+         Debug_log.logf "sqrequest discovery: OPENCODE_SQREQUEST=%s executable=%b"
+           path (executable path)
+     | _ -> Debug_log.log "sqrequest discovery: OPENCODE_SQREQUEST unset");
+  match env_path with
+  | Some path when path <> "" && executable path ->
+      if debug then
+        Debug_log.logf "sqrequest discovery: selected %s (env)" path;
+      Some path
   | _ -> (
-      match find_in_dir (Filename.dirname Sys.executable_name) with
-      | Some _ as found -> found
-      | None -> find_in_path "sqrequest")
+      let exe_dir = Filename.dirname Sys.executable_name in
+      (if debug then begin
+         Debug_log.logf "sqrequest discovery: exe_dir=%s" exe_dir;
+         List.iter
+           (fun name ->
+             let candidate = Filename.concat exe_dir name in
+             Debug_log.logf "sqrequest candidate %s exists=%b executable=%b"
+               candidate (Sys.file_exists candidate)
+               (executable candidate))
+           candidate_names
+       end);
+      match find_in_dir exe_dir with
+      | Some path as found ->
+          if debug then
+            Debug_log.logf "sqrequest discovery: selected %s (exe dir)" path;
+          found
+      | None -> (
+          match find_in_path "sqrequest" with
+          | Some path as found ->
+              if debug then
+                Debug_log.logf "sqrequest discovery: selected %s (PATH)" path;
+              found
+          | None ->
+              if debug then
+                Debug_log.log
+                  "sqrequest discovery: not found (env, exe dir                    candidates, PATH all missed)";
+              None))
 
 let last_engine : engine option ref = ref None
+
+let engine_name = function
+  | Sqrequest _ -> "sqrequest"
+  | Curl -> "curl"
 
 let resolve ~curl_path =
   let engine =
@@ -157,11 +196,22 @@ let resolve ~curl_path =
           match find () with Some path -> Sqrequest path | None -> Curl)
   in
   last_engine := Some engine;
+  (if Debug_log.enabled () then
+     Debug_log.logf "transport selected=%s mode=%s curl_path=%s%s"
+       (engine_name engine)
+       (match mode () with
+        | Auto -> "auto"
+        | Sqrequest_only -> "sqrequest"
+        | Curl_only -> "curl")
+       curl_path
+       (match engine with
+        | Sqrequest path -> " sqrequest=" ^ path
+        | Curl ->
+            if curl_path <> "curl" then " reason=custom curl_path pins curl"
+            else if mode () = Curl_only then
+              " reason=OPENCODE_TRANSPORT=curl"
+            else " reason=sqrequest not found, curl fallback"));
   engine
-
-let engine_name = function
-  | Sqrequest _ -> "sqrequest"
-  | Curl -> "curl"
 
 (* --- host-mode frame codec (pure) --- *)
 

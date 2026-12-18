@@ -17764,7 +17764,11 @@ let rec run argv =
     end
   in
   (match Array.to_list argv with
-   | _ :: args -> print_logs_start args
+   | _ :: args ->
+       (* Diagnostic log file (OPENCODE_DEBUG_LOG=1 or
+          --log-level debug|all): path printed to stderr. *)
+       Debug_log.init ~args ~version ();
+       print_logs_start args
    | [] -> ());
   match Array.to_list argv with
   | [] -> 1
