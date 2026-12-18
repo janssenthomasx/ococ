@@ -221,6 +221,10 @@ type state = {
   workspace_changes_title : string option;
   workspace_changes_message : string option;
   mouse_press : (int * int) option;
+  (* util/selection.ts + opentui renderer selection: drag
+     anchor/end cells, kept after release (copy never clears) *)
+  text_selection : ((int * int) * (int * int)) option;
+  text_selecting : bool;
   scrollbar_drag : int option;
   (* transcript scrollbar thumb drag: grab offset within thumb *)
   tab_hovered : string option;
@@ -439,6 +443,102 @@ let tabs_vertical state =
       | Some (Tui_dialogs.SString "vertical") -> true
       | _ -> false)
   | None -> false
+
+
+(* app.tsx copyOnSelectEnabled: terminal.copy config, default
+   "select" (win32 "manual"); manual copies on right-click /
+   Ctrl+C, select copies on drag release (util/selection.ts). *)
+let copy_on_select_enabled state =
+  match
+    List.find_opt
+      (fun (setting : Tui_dialogs.setting) ->
+        setting.path = [ "terminal"; "copy" ])
+      Tui_dialogs.settings
+  with
+  | Some setting -> (
+      match state.settings_stored setting with
+      | Some (Tui_dialogs.SString "manual") -> false
+      | _ -> true)
+  | None -> true
+
+let selection_bounds ((ax, ay), (bx, by)) =
+  if ay < by || (ay = by && ax <= bx) then ((ax, ay), (bx, by))
+  else ((bx, by), (ax, ay))
+
+(* cell-range slice of a plain line, wide graphemes count 2 *)
+let line_cells line lo hi =
+  let buf = Buffer.create 64 in
+  let cell = ref 0 in
+  List.iter
+    (fun g ->
+      let w = max 1 (Tui_util.grapheme_width g) in
+      if !cell + w > lo && !cell < hi then Buffer.add_string buf g;
+      cell := !cell + w)
+    (Tui_util.graphemes line);
+  Buffer.contents buf
+
+let rtrim s =
+  let n = ref (String.length s) in
+  while !n > 0 && s.[!n - 1] = ' ' do decr n done;
+  String.sub s 0 !n
+
+let selection_text lines selection =
+  let (x1, y1), (x2, y2) = selection_bounds selection in
+  lines
+  |> List.mapi (fun y line -> (y, line))
+  |> List.filter (fun (y, _) -> y >= y1 && y <= y2)
+  |> List.map (fun (y, line) ->
+         let lo = if y = y1 then x1 else 0 in
+         let hi = if y = y2 then x2 + 1 else max_int in
+         rtrim (line_cells line lo hi))
+  |> String.concat "\n"
+
+(* reverse-video the selected cells, ANSI-aware *)
+let highlight_selection_line line lo hi =
+  let buf = Buffer.create (String.length line + 16) in
+  let cell = ref 0 in
+  let on = ref false in
+  let n = String.length line in
+  let i = ref 0 in
+  while !i < n do
+    if line.[!i] = '\027' && !i + 1 < n && line.[!i + 1] = '[' then begin
+      let j = ref (!i + 2) in
+      while !j < n && not (Char.code line.[!j] >= 0x40 && Char.code line.[!j] <= 0x7e) do
+        incr j
+      done;
+      let stop = min n (!j + 1) in
+      Buffer.add_substring buf line !i (stop - !i);
+      if !on then Buffer.add_string buf "\027[7m";
+      i := stop
+    end else begin
+      (* one grapheme *)
+      let rest = String.sub line !i (n - !i) in
+      let g = match Tui_util.graphemes rest with g :: _ -> g | [] -> "" in
+      let w = max 1 (Tui_util.grapheme_width g) in
+      let sel = !cell + w > lo && !cell < hi in
+      if sel && not !on then (Buffer.add_string buf "\027[7m"; on := true);
+      if (not sel) && !on then (Buffer.add_string buf "\027[27m"; on := false);
+      Buffer.add_string buf g;
+      cell := !cell + w;
+      i := !i + String.length g
+    end
+  done;
+  if !on then Buffer.add_string buf "\027[27m";
+  Buffer.contents buf
+
+let apply_selection_highlight state lines =
+  match state.text_selection with
+  | None -> lines
+  | Some selection ->
+      let (x1, y1), (x2, y2) = selection_bounds selection in
+      List.mapi
+        (fun y line ->
+          if y < y1 || y > y2 then line
+          else
+            highlight_selection_line line
+              (if y = y1 then x1 else 0)
+              (if y = y2 then x2 + 1 else max_int))
+        lines
 
 let is_home state =
   Session.history (tui state).Tui.session = []
@@ -778,6 +878,8 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       workspace_changes_title = None;
       workspace_changes_message = None;
       mouse_press = None;
+      text_selection = None;
+      text_selecting = false;
       scrollbar_drag = None;
       tab_hovered = None;
       tab_marquee_offset = 0;
@@ -6023,7 +6125,7 @@ let fork_pending_lines ~width ~height _state =
   @ List.init (max 0 (height - List.length lines)) (fun _ ->
         pad_line width "")
 
-let render_lines ?color ~width ~height state =
+let render_lines_base ?color ~width ~height state =
   let width, height = Tui_util.clamp_terminal_size width height in
   (* A frame is exactly the terminal height: panel/dialog
      renderers that hand back more rows than the screen (long
@@ -6245,6 +6347,11 @@ let render_lines ?color ~width ~height state =
               in
               (Tui.pad (width - label_w) first ^ styled_label) :: rest))
 
+let render_lines ?color ~width ~height state =
+  let lines = render_lines_base ?color ~width ~height state in
+  if color = Some false then lines
+  else apply_selection_highlight state lines
+
 (* Cell-exact notty image: every panel and select dialog renders
    through Tui_pixel (dialog columns, button row, toast box,
    halfblock image, help/status/debug/usage/highlights/shell/error
@@ -6381,7 +6488,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
       in
       let state =
         match kind with
-        | `Press `Left -> { state with mouse_press = Some (x, y) }
+        | `Press `Left ->
+            { state with mouse_press = Some (x, y); text_selection = None }
         | _ -> state
       in
       (* onMouseUp semantics with a small movement tolerance:
@@ -6439,7 +6547,73 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
             in
             set_transcript_offset state offset
       in
-      if state.scrollbar_drag <> None then
+      (* text selection (app.tsx onMouseUp copy-on-select,
+         util/selection.ts): drag beyond click tolerance selects
+         rendered cells; release copies in select mode, manual
+         mode copies on right-click / Ctrl+C. Scrollbar and tab
+         drags keep precedence. *)
+      let sel_ok =
+        state.dialog = None && state.panel = None
+        && state.connect_view = None && not state.terminal_active
+        && state.scrollbar_drag = None && state.tab_dragging = None
+      in
+      let sel_dragging =
+        sel_ok && kind = `Drag
+        &&
+        match state.mouse_press with
+        | Some (px, py) -> abs (x - px) > 2 || abs (y - py) > 1
+        | None -> false
+      in
+      if sel_dragging then
+        let anchor = Option.get state.mouse_press in
+        ( { state with
+            text_selection = Some (anchor, (x, y));
+            text_selecting = true;
+          },
+          Continue )
+      else if sel_ok && kind = `Release && state.text_selecting then
+        let selection =
+          match state.text_selection with
+          | Some (anchor, _) -> Some (anchor, (x, y))
+          | None -> None
+        in
+        let state =
+          { state with text_selection = selection; text_selecting = false }
+        in
+        if copy_on_select_enabled state then
+          match selection with
+          | Some sel ->
+              let text =
+                selection_text
+                  (render_lines ~color:false ~width:w ~height:h state)
+                  sel
+              in
+              if text = "" then (state, Continue)
+              else
+                ( show_toast state
+                    (Tui_screens.toast_make
+                       ~variant:Tui_screens.Toast_info
+                       "Copied to clipboard"),
+                  Copy_selection text )
+          | None -> (state, Continue)
+        else (state, Continue)
+      else if
+        sel_ok && kind = `Press `Right
+        && not (copy_on_select_enabled state)
+        && state.text_selection <> None
+      then
+        let text =
+          selection_text
+            (render_lines ~color:false ~width:w ~height:h state)
+            (Option.get state.text_selection)
+        in
+        if text = "" then (state, Continue)
+        else
+          ( show_toast state
+              (Tui_screens.toast_make ~variant:Tui_screens.Toast_info
+                 "Copied to clipboard"),
+            Copy_selection text )
+      else if state.scrollbar_drag <> None then
         match kind with
         | `Drag ->
             let grab = Option.get state.scrollbar_drag in
@@ -7356,7 +7530,36 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
              ({ state with dialog = Some (kind, dialog); panel = None; footer_hover = None }, Continue)
          | None -> step_input state (Tui_input.Paste text))
   | `Key _ as event ->
-      if state.live.app.pasting then
+      if
+        (* util/selection.ts handleSelectionKey: Ctrl+C copies in
+           manual mode, clears in select mode; Escape clears *)
+        state.text_selection <> None
+        && state.dialog = None && state.panel = None
+        &&
+        match event with
+        | `Key (`ASCII 'c', mods) -> Tui_notty.has_mod mods `Ctrl
+        | `Key (`Escape, _) -> true
+        | _ -> false
+      then
+        match event with
+        | `Key (`ASCII 'c', _)
+          when not (copy_on_select_enabled state) ->
+            let text =
+              selection_text
+                (render_lines ~color:false ~width:(width state)
+                   ~height:(height state) state)
+                (Option.get state.text_selection)
+            in
+            if text = "" then
+              ({ state with text_selection = None }, Continue)
+            else
+              ( show_toast state
+                  (Tui_screens.toast_make
+                     ~variant:Tui_screens.Toast_info
+                     "Copied to clipboard"),
+                Copy_selection text )
+        | _ -> ({ state with text_selection = None }, Continue)
+      else if state.live.app.pasting then
         (* bracketed paste: literal text, no keybinding meaning *)
         let text =
           if Tui_notty.is_return event || Tui_notty.is_newline event then
