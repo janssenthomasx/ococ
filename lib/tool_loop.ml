@@ -207,6 +207,8 @@ type context = {
      Mutable so the cached codemode host context can adopt the
      current turn's saved set (inner tools share outer approvals). *)
   mutable saved : (string * string) list ref;
+  (* Persist a newly saved always rule (permission/saved.ts). *)
+  mutable on_save : string -> string -> unit;
   unattended : Permission.ruleset option;
   (* Asked only when policy evaluation says ask. The reply carries
      optional feedback: reject with feedback is Corrected (the
@@ -332,13 +334,15 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ?question_ask ?subagent_handler ?websearch_handler ?namespace_handler
     ?skill_resolve ?wait_handler ?cancel_handler ?env_secret_handler
     ?shell_env ?redactor ?media_handler ?tool_output ?shell_select ?progress
-    ?agent_id ?home ?(simulated_tools = []) ?simulated_handler () =
+    ?agent_id ?home ?(simulated_tools = []) ?simulated_handler
+    ?(on_save = fun _ _ -> ()) () =
   {
     cwd;
     session_id;
     message_id;
     policy;
     saved;
+    on_save;
     unattended;
     ask;
     last_step;
@@ -477,7 +481,11 @@ let authorize_with_metadata context call ~action ~resources ~metadata
            | Some resources ->
                List.iter
                  (fun resource ->
-                   context.saved := !(context.saved) @ [ (action, resource) ])
+                   if not (List.mem (action, resource) !(context.saved)) then begin
+                     context.saved :=
+                       !(context.saved) @ [ (action, resource) ];
+                     context.on_save action resource
+                   end)
                  resources
            | None -> ());
           true

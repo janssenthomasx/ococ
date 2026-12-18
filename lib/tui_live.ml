@@ -1089,6 +1089,11 @@ let rec step_permission state event =
                      List.nth options ((idx 0 options - 1 + n) mod n);
                  }),
               Continue )
+        | `Key (`Tab, mods) ->
+            (* mini footer.permission.tsx: tab/shift-tab cycle *)
+            if List.mem `Shift mods then
+              step_permission state (`Key (`Arrow `Left, []))
+            else step_permission state (`Key (`Arrow `Right, []))
         | `Key (`Arrow `Right, _) ->
             ( with_footer
                 (let options = permission_options_for footer pending.request in

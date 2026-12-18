@@ -4759,6 +4759,48 @@ let env_secret_project_id ?session _ctx =
      | Some session -> session_directory session
      | None -> Sys.getcwd ())
 
+
+(* permission/saved.ts: always rules persist per project in the
+   permission table; loaded as fallback policy each turn. *)
+let permission_saved_load ctx session =
+  match ctx.wired with
+  | None -> []
+  | Some wired -> (
+      let db = Store_wiring.db wired in
+      let project_id = project_id_of (session_directory session) in
+      match
+        Sqlite_store.query db [ "action"; "resource" ]
+          (Printf.sprintf
+             "FROM permission WHERE project_id = %s ORDER BY time_created ASC"
+             (Sqlite_store.sql_text project_id))
+      with
+      | Ok rows ->
+          List.filter_map
+            (function
+              | [ Some action; Some resource ] -> Some (action, resource)
+              | _ -> None)
+            rows
+      | Error _ -> [])
+
+let permission_saved_persist ctx session action resource =
+  match ctx.wired with
+  | None -> ()
+  | Some wired ->
+      let db = Store_wiring.db wired in
+      let project_id = project_id_of (session_directory session) in
+      let now = int_of_float (Unix.gettimeofday () *. 1000.) in
+      ignore
+        (Sqlite_store.exec db
+           (Printf.sprintf
+              "INSERT OR IGNORE INTO permission (id, project_id, action, \
+               resource, time_created, time_updated) VALUES (%s, %s, %s, %s, \
+               %d, %d);"
+              (Sqlite_store.sql_text
+                 ("psv_" ^ Message.Identifier.ascending ()))
+              (Sqlite_store.sql_text project_id)
+              (Sqlite_store.sql_text action)
+              (Sqlite_store.sql_text resource) now now))
+
 let env_secret_rows ?session ctx =
   match ctx.wired with
   | None -> !env_secret_memory
@@ -7237,7 +7279,7 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
       ~default:(fun request ->
         Permission.noninteractive_reply ~auto:false request)
   in
-  let saved = ref [] in
+  let saved = ref (permission_saved_load ctx session) in
   let mode, wait =
     ensure_codemode ~ask:ask_fn ~saved ctx session ~agent_id ~model
       ~emit
@@ -7530,6 +7572,7 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                 ~policy:
                   (Permission.from_rules [ agent.Agent.permissions ])
                 ~saved ~ask:ask_fn ~last_step ~formatter:ctx.formatter
+                ~on_save:(permission_saved_persist ctx session)
                 ~progress:(fun ~id metadata ->
                   Hashtbl.replace progress_by_id id metadata;
                   emit (Turn.Tool_progress { id; metadata }))
