@@ -132,9 +132,10 @@ let () =
   assert (
     Session_cmd.import_output Session_cmd.Already_exists
     = "Session already exists\n");
-  (* import with missing parent *)
+  (* import with missing parent: info must pass schema validation
+     (par14) to reach the parent check *)
   let orphan =
-    "{\"info\":{\"id\":\"ses_orphan\",\"parentID\":\"ses_missing\"},\"messages\":[]}"
+    "{\"info\":{\"id\":\"ses_orphan\",\"parentID\":\"ses_missing\",\"projectID\":\"proj_1\",\"cost\":0,\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"time\":{\"created\":1700000000000,\"updated\":1700000000000},\"location\":{\"directory\":\"/tmp/proj\"}},\"messages\":[]}"
   in
   (match Session_cmd.import_into store2 orphan with
    | Error "Session not found: ses_missing" -> ()
