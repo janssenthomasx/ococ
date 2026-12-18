@@ -25,6 +25,12 @@
    [sqrequest-linux-x64] and other [sqrequest-*] names in
    that directory are accepted too, so downloading both
    assets side by side works without renaming), then PATH.
+   "Next to" covers /proc/self/exe, Sys.executable_name and
+   argv0 directories, so a renamed binary ([occ]) invoked
+   relatively or through PATH still finds its sibling; a
+   candidate that lost its executable bit in download is
+   chmodded and used, and the missing error lists every
+   path searched.
 
    Wire contract: sqrequest runs in two modes.
    - Host mode (no arguments): resident, multiplexed.
@@ -65,22 +71,42 @@ let mode_of_string = function
 
 let mode () = mode_of_string (Sys.getenv_opt "OPENCODE_TRANSPORT")
 
+let is_regular_file path =
+  try (Unix.stat path).Unix.st_kind = Unix.S_REG
+  with Unix.Unix_error _ -> false
+
 let executable path =
+  is_regular_file path
+  &&
   try
     Unix.access path [ Unix.X_OK ];
     true
   with Unix.Unix_error _ -> false
 
-let find_in_path name =
-  match Sys.getenv_opt "PATH" with
-  | None -> None
+(* Release assets downloaded from GitHub lose the executable
+   bit (cloudshell report: [occ] chmodded and running, the
+   [sqrequest-linux-x64] next to it still 0644, so discovery
+   silently skipped it and reported "not found"). A regular
+   candidate file in a trusted discovery location is clearly
+   meant to be run, so add the execute bits and retry before
+   giving up; the error message names the file and the chmod
+   command when even that fails (read-only filesystem, foreign
+   owner). *)
+let try_make_executable path =
+  if executable path then true
+  else if not (is_regular_file path) then false
+  else
+    try
+      let perm = (Unix.stat path).Unix.st_perm in
+      Unix.chmod path (perm lor 0o111);
+      executable path
+    with Unix.Unix_error _ -> false
+
+let path_dirs_of = function
+  | None -> []
   | Some path ->
       String.split_on_char ':' path
-      |> List.find_map (fun dir ->
-             if dir = "" then None
-             else
-               let candidate = Filename.concat dir name in
-               if executable candidate then Some candidate else None)
+      |> List.map (fun dir -> if dir = "" then "." else dir)
 
 (* Release asset names users download side by side without
    renaming (WSL report: sqrequest-linux-x64 next to
@@ -121,16 +147,166 @@ let find_in_dir dir =
                    if executable candidate then Some candidate else None
                  else None))
 
-let missing_message =
-  "sqrequest not found: free models need the bundled sqrequest \
-   program (the free gateway rejects curl with a free usage \
-   limit). Download sqrequest-linux-x64 from the same GitHub \
-   release and put it next to the opencode executable (keeping \
-   that name is fine), or set OPENCODE_SQREQUEST=/path/to/sqrequest. \
-   Set OPENCODE_TRANSPORT=curl to force curl anyway."
+let find_nonexec_in_dir dir =
+  let nonexec name =
+    let candidate = Filename.concat dir name in
+    if is_regular_file candidate && not (executable candidate) then
+      Some candidate
+    else None
+  in
+  match List.find_map nonexec candidate_names with
+  | Some _ as found -> found
+  | None -> (
+      match Sys.readdir dir with
+      | exception Sys_error _ -> None
+      | entries ->
+          Array.to_list entries |> List.sort String.compare
+          |> List.find_map (fun name ->
+                 if has_prefix "sqrequest-" name then nonexec name
+                 else None))
+
+let find_in_path () =
+  path_dirs_of (Sys.getenv_opt "PATH")
+  |> List.find_map (fun dir -> find_in_dir dir)
+
+(* --- executable directory resolution --- *)
+
+let normalize_absolute path =
+  let parts = String.split_on_char '/' path in
+  let rec go acc = function
+    | [] -> List.rev acc
+    | "" :: rest | "." :: rest -> go acc rest
+    | ".." :: rest -> (
+        match acc with _ :: acc' -> go acc' rest | [] -> go [] rest)
+    | part :: rest -> go (part :: acc) rest
+  in
+  "/" ^ String.concat "/" (go [] parts)
+
+let strip_deleted_suffix path =
+  let suffix = " (deleted)" in
+  if
+    String.length path > String.length suffix
+    && String.sub path
+         (String.length path - String.length suffix)
+         (String.length suffix)
+       = suffix
+  then
+    String.sub path 0 (String.length path - String.length suffix)
+  else path
+
+(* Directory a possibly-relative, possibly bare [name] (argv0
+   or Sys.executable_name) resolves to: absolute and slashful
+   relative names resolve against [cwd]; a bare name resolves
+   through PATH (renamed binary invoked as [occ] from PATH).
+   [None] when a bare name is not on PATH. *)
+let exe_dir_of ~cwd ~path name =
+  if name = "" then None
+  else if not (Filename.is_relative name) then
+    Some (normalize_absolute (Filename.dirname name))
+  else if String.contains name '/' then
+    Some
+      (normalize_absolute
+         (Filename.dirname (Filename.concat cwd name)))
+  else
+    path_dirs_of path
+    |> List.find_map (fun dir ->
+           let candidate = Filename.concat dir name in
+           if is_regular_file candidate then
+             Some
+               (normalize_absolute
+                  (if Filename.is_relative dir then
+                     Filename.concat cwd dir
+                   else dir))
+           else None)
+
+(* Every directory that counts as "next to the executable":
+   /proc/self/exe (symlink-resolved real binary),
+   Sys.executable_name, and argv0 (covers a wrapper/symlink
+   named e.g. [occ] with sqrequest next to the link, and
+   platforms where executable_name is just argv0). *)
+let exe_dirs_of ~proc_exe ~executable_name ~argv0 ~cwd ~path =
+  [
+    Option.map strip_deleted_suffix proc_exe;
+    Some executable_name;
+    Some argv0;
+  ]
+  |> List.filter_map (function
+       | Some name -> exe_dir_of ~cwd ~path name
+       | None -> None)
+  |> List.fold_left
+       (fun acc dir -> if List.mem dir acc then acc else acc @ [ dir ])
+       []
+
+let search_dirs () =
+  let proc_exe =
+    try Some (Unix.readlink "/proc/self/exe")
+    with Unix.Unix_error _ -> None
+  in
+  exe_dirs_of ~proc_exe ~executable_name:Sys.executable_name
+    ~argv0:(if Array.length Sys.argv > 0 then Sys.argv.(0) else "")
+    ~cwd:(Sys.getcwd ()) ~path:(Sys.getenv_opt "PATH")
+
+let candidates_of dirs =
+  List.concat_map
+    (fun dir -> List.map (Filename.concat dir) candidate_names)
+    dirs
+
+(* Diagnostics from the last [find], for the missing error. *)
+let last_searched : string list ref = ref []
+let last_path_dirs : string list ref = ref []
+let last_nonexecutable : string list ref = ref []
+
+let missing_message_of ~searched ~path_dirs ~nonexecutable =
+  let base =
+    "sqrequest not found: free models need the bundled sqrequest \
+     program (the free gateway rejects curl with a free usage \
+     limit)."
+  in
+  let searched_part =
+    match searched with
+    | [] -> ""
+    | _ -> " Searched: " ^ String.concat ", " searched ^ "."
+  in
+  let path_part =
+    match path_dirs with
+    | [] -> ""
+    | _ ->
+        " Also searched PATH directories for sqrequest candidates: "
+        ^ String.concat ":" path_dirs ^ "."
+  in
+  let nonexec_part =
+    match nonexecutable with
+    | [] -> ""
+    | paths ->
+        " Found but not executable: "
+        ^ String.concat ", " paths
+        ^ " (run chmod +x on it)."
+  in
+  base ^ searched_part ^ path_part ^ nonexec_part
+  ^ " Download sqrequest-linux-x64 from the same GitHub release \
+     and put it next to the opencode executable (keeping that \
+     name is fine), or set OPENCODE_SQREQUEST=/path/to/sqrequest. \
+     Set OPENCODE_TRANSPORT=curl to force curl anyway."
+
+let missing_message () =
+  let searched =
+    if !last_searched <> [] then !last_searched
+    else candidates_of (search_dirs ())
+  in
+  missing_message_of ~searched ~path_dirs:!last_path_dirs
+    ~nonexecutable:!last_nonexecutable
 
 let find () =
   let debug = Debug_log.enabled () in
+  let dirs = search_dirs () in
+  let path_dirs = path_dirs_of (Sys.getenv_opt "PATH") in
+  last_searched := candidates_of dirs;
+  last_path_dirs := path_dirs;
+  last_nonexecutable := [];
+  let note_nonexec path =
+    if not (List.mem path !last_nonexecutable) then
+      last_nonexecutable := !last_nonexecutable @ [ path ]
+  in
   let env_path = Sys.getenv_opt "OPENCODE_SQREQUEST" in
   (if debug then
      match env_path with
@@ -138,38 +314,59 @@ let find () =
          Debug_log.logf "sqrequest discovery: OPENCODE_SQREQUEST=%s executable=%b"
            path (executable path)
      | _ -> Debug_log.log "sqrequest discovery: OPENCODE_SQREQUEST unset");
-  match env_path with
-  | Some path when path <> "" && executable path ->
+  let from_env =
+    match env_path with
+    | Some path when path <> "" ->
+        if executable path || try_make_executable path then Some path
+        else begin
+          if is_regular_file path then note_nonexec path;
+          None
+        end
+    | _ -> None
+  in
+  match from_env with
+  | Some path as found ->
       if debug then
         Debug_log.logf "sqrequest discovery: selected %s (env)" path;
-      Some path
-  | _ -> (
-      let exe_dir = Filename.dirname Sys.executable_name in
-      (if debug then begin
-         Debug_log.logf "sqrequest discovery: exe_dir=%s" exe_dir;
+      found
+  | None -> (
+      (if debug then
          List.iter
-           (fun name ->
-             let candidate = Filename.concat exe_dir name in
+           (fun candidate ->
              Debug_log.logf "sqrequest candidate %s exists=%b executable=%b"
                candidate (Sys.file_exists candidate)
                (executable candidate))
-           candidate_names
-       end);
-      match find_in_dir exe_dir with
+           !last_searched);
+      let found =
+        match List.find_map find_in_dir dirs with
+        | Some _ as found -> found
+        | None -> find_in_path ()
+      in
+      match found with
       | Some path as found ->
           if debug then
-            Debug_log.logf "sqrequest discovery: selected %s (exe dir)" path;
+            Debug_log.logf "sqrequest discovery: selected %s" path;
           found
       | None -> (
-          match find_in_path "sqrequest" with
+          (* Second pass: a candidate that exists but lost its
+             executable bit (downloaded release asset). *)
+          let nonexec_candidates =
+            List.filter_map find_nonexec_in_dir (dirs @ path_dirs)
+          in
+          List.iter note_nonexec nonexec_candidates;
+          match
+            List.find_opt try_make_executable nonexec_candidates
+          with
           | Some path as found ->
               if debug then
-                Debug_log.logf "sqrequest discovery: selected %s (PATH)" path;
+                Debug_log.logf
+                  "sqrequest discovery: selected %s (chmod +x)" path;
               found
           | None ->
               if debug then
                 Debug_log.log
-                  "sqrequest discovery: not found (env, exe dir                    candidates, PATH all missed)";
+                  "sqrequest discovery: not found (env, exe dir \
+                   candidates, PATH all missed)";
               None))
 
 let last_engine : engine option ref = ref None

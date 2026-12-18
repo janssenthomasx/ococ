@@ -1754,7 +1754,7 @@ let send_stream_once ?on_info (request : request) ~on_chunk =
           debug_log_request request engine;
           let result =
             Error
-              (make_error ~message:Sqrequest.missing_message
+              (make_error ~message:(Sqrequest.missing_message ())
                  ~problem:"network" ~retryable:false ())
           in
           Debug_log.log
