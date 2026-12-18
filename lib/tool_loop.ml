@@ -232,6 +232,17 @@ let dismissed_error : Message.error =
   }
 
 
+(* A hosted leaf failure: model-facing message, session error
+   type (to-session-error.ts), and ToolFailure metadata. *)
+type host_failure = {
+  message : string;
+  type_ : string;
+  metadata : (string * Message.json) list option;
+}
+
+let host_failure ?(type_ = "tool.execution") ?metadata message =
+  { message; type_; metadata }
+
 (* ---------- context ---------- *)
 
 type context = {
@@ -281,6 +292,17 @@ type context = {
   (* True for calls made inside an execute script (context.codemode);
      structured_output refuses those. *)
   codemode : bool;
+  (* Parent execute call id while a Code Mode script runs
+     (codemode/tool.ts Parent reference); question form metadata
+     names it instead of the inner call. A ref so the codemode
+     host's context copy shares the dispatch's value. *)
+  parent_call_id : string option ref;
+  (* Registration gates the dispatch must honour: todowrite only
+     registers under the todo flag, webfetch is hidden (and not
+     in the Code Mode catalog) under full_codemode. [None] todo
+     means the host did not gate it (direct unit contexts). *)
+  todo_enabled : bool option;
+  full_codemode : bool;
   (* structured_output settlement for a Code Mode agent child with a
      schema; [None] is the original's no-expected-output failure. *)
   structured_output : (Message.json -> (string, string) result) option;
@@ -294,16 +316,19 @@ type context = {
   question_ask :
     (Tool_task.Question.form_request -> Tool_task.Question.form_state)
     option;
+  (* Hosted leaf handlers receive the call input and a progress
+     sink (context.progress metadata for this call); failures
+     carry their session error type and error metadata. *)
   subagent_handler :
-    (Message.json ->
+    (Message.json * ((string * Message.json) list -> unit) ->
     (string * Message.json option * (string * Message.json) list option,
-     string)
+     host_failure)
     result)
     option;
   websearch_handler :
-    (Message.json ->
+    (Message.json * ((string * Message.json) list -> unit) ->
     (string * Message.json option * (string * Message.json) list option,
-     string)
+     host_failure)
     result)
     option;
   (* Host services for namespace tools (opencode.*/machine/
@@ -412,6 +437,7 @@ let make_context ~cwd ?location ?project_directory ~session_id ?message_id ?(pol
     ?(ask =
       fun _ -> (Permission.Reject, Some Permission.permission_rejected_feedback))
     ?(last_step = false) ?ends_turn_tool ?formatter ?(codemode = false)
+    ?todo_enabled ?(full_codemode = false)
     ?structured_output ?(todo_state = Tool_task.Todo.create_state ())
     ?question_ask ?subagent_handler ?websearch_handler ?namespace_handler
     ?skill_resolve ?instruction_discover ?wait_handler ?cancel_handler
@@ -442,6 +468,9 @@ let make_context ~cwd ?location ?project_directory ~session_id ?message_id ?(pol
     ends_turn_tool;
     formatter;
     codemode;
+    parent_call_id = ref None;
+    todo_enabled;
+    full_codemode;
     structured_output;
     todo_state;
     question_ask;
@@ -546,34 +575,27 @@ let failed call type_ message =
   settle call
     (Failed { Message.type_; message; status = None; retryAfterMs = None })
 
-(* A failure carrying metadata (shell interrupted): the outcome
-   stays Failed, the persisted state carries the metadata. *)
+(* ToolFailure metadata lands on the settled tool state's
+   metadata (step.ts failTool), beside the error. *)
+let with_error_metadata settled metadata =
+  match (settled.content, metadata) with
+  | Message.Tool tool, Some metadata ->
+      let state =
+        match tool.state with
+        | Message.Error error ->
+            Message.Error { error with metadata = Some metadata }
+        | state -> state
+      in
+      { settled with content = Message.Tool { tool with state } }
+  | _ -> settled
+
+let error_metadata settled =
+  match settled.content with
+  | Message.Tool { state = Message.Error { metadata; _ }; _ } -> metadata
+  | _ -> None
+
 let failed_with_metadata call type_ message metadata =
-  let error = { Message.type_; message; status = None; retryAfterMs = None } in
-  let now = Message.now_ms () in
-  {
-    call;
-    outcome = Failed error;
-    content =
-      Message.Tool
-        {
-          id = call.id;
-          name = call.name;
-          executed = (if call.provider_executed then Some true else None);
-          native = None;
-          state =
-            Message.Error
-              {
-                input = input_record call.input;
-                error;
-                content = None;
-                metadata = Some metadata;
-              };
-          time_created = now;
-          time_ran = Some now;
-          time_completed = Some now;
-        };
-  }
+  with_error_metadata (failed call type_ message) metadata
 
 (* ---------- permission authorize wiring ---------- *)
 
@@ -1358,7 +1380,7 @@ let execute_shell context call input =
            | Error message -> (
                match !interrupted_metadata with
                | Some metadata ->
-                   failed_with_metadata call "tool.execution" message metadata
+                   failed_with_metadata call "tool.execution" message (Some metadata)
                | None -> failed call "tool.execution" message)
            | Ok output ->
                let timeout_ms =
@@ -1484,10 +1506,9 @@ let completed_text call ~content ~metadata ~output =
        { content = text_content content; metadata; output })
 
 let execute_todowrite context call input =
-  match Tool_task.Todo.input_of_json (json_of_message input) with
-  | Error message ->
-      failed call "tool.execution"
-        (invalid_arguments call.name [ ("todos", message) ] input)
+  match Tool_task.Todo.validate (json_of_message input) with
+  | Error issues ->
+      failed call "tool.execution" (invalid_arguments call.name issues input)
   | Ok tool_input -> (
       let authorize (request : Tool_task.permission_request) =
         authorize context call ~action:request.action
@@ -1510,10 +1531,9 @@ let execute_todowrite context call input =
                     ])))
 
 let execute_question context call input =
-  match Tool_task.Question.input_of_json (json_of_message input) with
-  | Error message ->
-      failed call "tool.execution"
-        (invalid_arguments call.name [ ("questions", message) ] input)
+  match Tool_task.Question.validate (json_of_message input) with
+  | Error issues ->
+      failed call "tool.execution" (invalid_arguments call.name issues input)
   | Ok tool_input -> (
       match context.question_ask with
       | None ->
@@ -1534,6 +1554,8 @@ let execute_question context call input =
           match
             Tool_task.Question.execute ~authorize ~ask
               ~session_id:context.session_id ?message_id:context.message_id
+              ?parent_id:
+                (if context.codemode then !(context.parent_call_id) else None)
               ~call_id:call.id tool_input
           with
           | Error message -> failed call "tool.execution" message
@@ -1606,9 +1628,16 @@ let execute_webfetch context call input =
              else Error ("Permission denied: " ^ request.action)
            in
            let assert_not_denied (request : Tool_web.permission_request) =
+             let source =
+               Option.map
+                 (fun message_id -> { Permission.message_id; id = call.id })
+                 context.message_id
+             in
              let permission_request =
                Permission.make_request ~session_id:context.session_id
-                 ~action:request.action ~resources:request.resources ()
+                 ~action:request.action ~resources:request.resources
+                 ~metadata:request.metadata ?source
+                 ~tool_name:call.name ~tool_input:call.input ()
              in
              match
                Permission.decide ?unattended:context.unattended
@@ -1616,14 +1645,18 @@ let execute_webfetch context call input =
                  permission_request
              with
              | Permission.Denied blocked ->
-                 Error (Permission.blocked_message blocked)
+                 (* Blocked settlement unwraps past the leaf's
+                    Unable-to-fetch wrapper (runtime settleError). *)
+                 raise (Blocked_call blocked)
              | Permission.Allowed | Permission.Asking _ -> Ok ()
            in
            match
              Tool_web.Webfetch.execute ~authorize ~assert_not_denied tool_input
            with
            | Error _message ->
-               failed call "tool.execution" ("Unable to fetch " ^ url)
+               (* ToolFailure with a plain cause: type "unknown",
+                  curated message (to-session-error.ts). *)
+               failed call "unknown" ("Unable to fetch " ^ url)
            | Ok result ->
                completed_text call ~content:result.content
                  ~metadata:
@@ -1661,8 +1694,10 @@ let execute_skill context call input =
                 authorize context call ~action:request.action
                   ~resources:request.resources ~save:request.save
               in
-              match Tool_hooks.Skill.execute ~authorize ~resolve tool_input with
-              | Error message -> failed call "tool.execution" message
+              match
+                Tool_hooks.Skill.execute_typed ~authorize ~resolve tool_input
+              with
+              | Error failure -> failed call failure.type_ failure.message
               | Ok result ->
                   completed_text call ~content:result.content
                     ~metadata:(metadata_of_json result.metadata)
@@ -1792,11 +1827,15 @@ let execute_hosted context call handler unavailable =
   match handler with
   | None -> failed call "tool.execution" unavailable
   | Some handler -> (
-      (* Permission is asserted by the host handler's leaf, as in
-         the original plugins; the handler receives raw input. *)
-      ignore context;
-      match handler call.input with
-      | Error message -> failed call "tool.execution" message
+      let progress metadata =
+        match context.progress with
+        | Some progress -> progress ~id:call.id metadata
+        | None -> ()
+      in
+      match handler (call.input, progress) with
+      | Error failure ->
+          failed_with_metadata call failure.type_ failure.message
+            failure.metadata
       | Ok (content, output, metadata) ->
           completed_text call ~content ~metadata ~output)
 
@@ -1828,48 +1867,51 @@ let execute_call_inner context call =
       | "patch" -> execute_patch context call call.input
       | "shell" -> execute_shell context call call.input
       | "question" -> execute_question context call call.input
-      | "subagent" ->
-          execute_hosted context call context.subagent_handler
-            "Subagent is not available in this session."
-      | "todowrite" -> execute_todowrite context call call.input
-      | "webfetch" -> execute_webfetch context call call.input
-      | "websearch" ->
-          (* permission.assert (tool/plugin/websearch.ts): action
-             websearch, resources [query], save ["*"]; ask goes
-             to the surface permission footer, deny blocks. The
-             host handler only re-checks deny. *)
-          let query =
-            match call.input with
-            | Message.Object fields -> (
-                match List.assoc_opt "query" fields with
-                | Some (Message.String query) -> query
-                | _ -> "")
-            | _ -> ""
-          in
-          if
-            (match call.input with
-             | Message.Object fields ->
-                 (match List.assoc_opt "query" fields with
-                  | Some (Message.String _) -> false
-                  | _ -> true)
-             | _ -> true)
-          then
+      | "subagent" -> (
+          match Tool_task.Subagent.validate (json_of_message call.input) with
+          | Error issues ->
+              failed call "tool.execution"
+                (invalid_arguments call.name issues call.input)
+          | Ok _ ->
+              execute_hosted context call context.subagent_handler
+                "Subagent is not available in this session.")
+      | "todowrite" ->
+          if context.todo_enabled = Some false then
             failed call "tool.execution"
-              (invalid_arguments call.name
-                 [ ("query", "Expected string") ] call.input)
-          else begin
-          ignore
-            (authorize context call ~action:"websearch"
-               ~resources:[ query ] ~save:(Some [ "*" ]));
-          execute_hosted context call context.websearch_handler
-            (match call.input with
-             | Message.Object fields -> (
-                 match List.assoc_opt "query" fields with
-                 | Some (Message.String query) ->
-                     "Unable to search the web for " ^ query
-                 | _ -> "Unable to search the web")
-             | _ -> "Unable to search the web")
-          end
+              "Tool is not available for this request: todowrite"
+          else execute_todowrite context call call.input
+      | "webfetch" ->
+          if context.full_codemode then
+            failed call "tool.execution"
+              "Tool is not available for this request: webfetch"
+          else execute_webfetch context call call.input
+      | "websearch" -> (
+          (* permission.assert (tool/plugin/websearch.ts): action
+             websearch, resources [query], save ["*"], metadata
+             {query}; ask goes to the surface permission footer,
+             deny blocks. The host handler only re-checks deny. *)
+          match call.input with
+          | Message.Object fields -> (
+              match List.assoc_opt "query" fields with
+              | Some (Message.String query) ->
+                  ignore
+                    (authorize_with_metadata context call ~action:"websearch"
+                       ~resources:[ query ] ~metadata:[ ("query", query) ]
+                       ~save:(Some [ "*" ]) ());
+                  execute_hosted context call context.websearch_handler
+                    ("Unable to search the web for " ^ query)
+              | Some _ ->
+                  failed call "tool.execution"
+                    (invalid_arguments call.name
+                       [ ("query", "Expected string") ] call.input)
+              | None ->
+                  failed call "tool.execution"
+                    (invalid_arguments call.name
+                       [ ("query", "Missing key") ] call.input))
+          | _ ->
+              failed call "tool.execution"
+                (invalid_arguments call.name
+                   [ ("root", "Expected an object") ] call.input))
       | "skill" -> execute_skill context call call.input
       | "wait" -> execute_wait context call
       | "cancel" -> execute_cancel context call call.input
@@ -2118,7 +2160,11 @@ let scrub_settled context settled =
               Failed { error with message = redactor.text error.message }
           | Declined -> Declined
         in
-        settle settled.call outcome)
+        with_error_metadata (settle settled.call outcome)
+          (Option.map
+             (List.map (fun (key, value) ->
+                  (redactor.text key, scrub_json value)))
+             (error_metadata settled)))
 
 let execute_call context call =
   scrub_settled context (execute_call_inner context call)
@@ -2448,7 +2494,9 @@ let bound_outcome context (settled : settled) =
                  | Tool_output.File _ -> None)
             |> String.concat "\n"
           in
-          settle settled.call (Failed { error with message }))
+          with_error_metadata
+            (settle settled.call (Failed { error with message }))
+            (error_metadata settled))
 
 let settle_turn context turn =
   let local_calls, hosted_calls =

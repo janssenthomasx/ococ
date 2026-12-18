@@ -5615,27 +5615,13 @@ let authorize_subagent ~policy ?(managed = []) ?managed_fn ~session_id ?tool_inp
 
 let subagent_handler_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
     ?on_save () =
-  fun input ->
-    let json =
-      match input with
-      | Message.Object fields ->
-          Json.Object
-            (List.map
-               (fun (key, value) ->
-                 ( key,
-                   match value with
-                   | Message.String text -> Json.String text
-                   | Message.Int number -> Json.Number (string_of_int number)
-                   | Message.Float number ->
-                       Json.Number (Printf.sprintf "%g" number)
-                   | Message.Bool value -> Json.Bool value
-                   | Message.Null -> Json.Null
-                   | _ -> Json.String (Tool_loop.json_to_string value) ))
-               fields)
-      | _ -> Json.Object []
-    in
-    match Tool_task.Subagent.input_of_json json with
-    | Error message -> Error message
+  fun (input, progress) ->
+    let json = Tool_loop.json_of_message input in
+    match Tool_task.Subagent.validate json with
+    | Error issues ->
+        Error
+          (Tool_loop.host_failure
+             (Tool_loop.invalid_arguments "subagent" issues input))
     | Ok tool_input ->
         let policy = policy_of agent session in
         let authorize =
@@ -5766,15 +5752,25 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
           ()
         in
         (match
-           Tool_task.Subagent.execute ~store:ctx.store ~agents:ctx.agents
-             ~authorize ~parent_session_id:session.Session.id
+           Tool_task.Subagent.execute_typed ~store:ctx.store
+             ~agents:ctx.agents ~authorize
+             ~parent_session_id:session.Session.id
              ~depth_limit:(subagent_depth_limit ctx) ~wait ~join
              ~resolve_model:(fun input ->
                Result.map Tool_task.Subagent.model_ref_of_agent
                  (Models_catalog.resolve_ref ctx.catalog input))
-             ~is_running ~start_job tool_input
+             ~is_running
+             ~on_progress:(fun child_id ->
+               progress
+                 [
+                   ("sessionID", Message.String child_id);
+                   ("status", Message.String "running");
+                 ])
+             ~start_job tool_input
          with
-        | Error message -> Error message
+        | Error failure ->
+            Error
+              (Tool_loop.host_failure ~type_:failure.type_ failure.message)
         | Ok result ->
             ignore emit;
             (match
@@ -6032,101 +6028,125 @@ let websearch_service_of ctx =
 let websearch_available ctx =
   Tool_hooks.Websearch.available (websearch_service_of ctx)
 
-(* Provider selection consent form (websearch.ts plugin): allow via
-   the listed providers / choose another / disable, 1 minute cap. *)
+(* Provider selection consent (websearch.ts plugin): allow via the
+   listed providers / choose another / disable. Serialized on one
+   lock; inside it the stored selection is re-checked, so a call
+   that waited behind another consent neither asks again nor
+   persists "random" over the choice just made. The whole flow,
+   lock wait included, caps at 1 minute. *)
+let websearch_consent_lock = Mutex.create ()
+
 let websearch_select_provider ctx ~session_id =
-  let service = websearch_service_of ctx in
-  match Tool_hooks.Websearch.default_provider service with
-  | Ok (Some _) -> Ok Tool_web.Websearch.Random
-  | _ -> (
-      let providers =
-        Tool_hooks.Websearch.sort_providers service.providers
-      in
-      match providers with
-      | [] -> Error "Unable to search the web"
-      | first :: _ -> (
-          ignore first;
-          let fields =
-            [
-              {
-                key = "choice";
-                title = None;
-                description =
-                  Some
-                    "Allow OpenCode to search the web for up-to-date \
-                     information?";
-                type_ = "string";
-                required = true;
-                custom = false;
-                default = None;
-                options =
+  let deadline = Unix.gettimeofday () +. 60. in
+  let remaining_ms () =
+    max 0 (int_of_float ((deadline -. Unix.gettimeofday ()) *. 1000.))
+  in
+  let rec acquire () =
+    if Mutex.try_lock websearch_consent_lock then true
+    else if Unix.gettimeofday () >= deadline then false
+    else (
+      Thread.delay 0.01;
+      acquire ())
+  in
+  if not (acquire ()) then Ok Tool_web.Websearch.Cancelled
+  else
+    Fun.protect
+      ~finally:(fun () -> Mutex.unlock websearch_consent_lock)
+      (fun () ->
+        let service = websearch_service_of ctx in
+        match Tool_hooks.Websearch.default_provider service with
+        | Ok (Some _) -> Ok Tool_web.Websearch.Already_selected
+        | Error _ -> Ok Tool_web.Websearch.Already_selected
+        | Ok None -> (
+            let providers =
+              Tool_hooks.Websearch.sort_providers service.providers
+            in
+            match providers with
+            | [] -> Error "Unable to search the web"
+            | _first :: _ -> (
+                let fields =
                   [
-                    ( "allow",
-                      "Allow search via "
-                      ^ String.concat ", "
-                          (List.map
-                             (fun (p : Tool_hooks.Websearch.provider) ->
-                               p.name)
-                             providers),
-                      None );
-                    ("choose", "Choose another provider", None);
-                    ("disable", "Disable web search", None);
-                  ];
-              };
-            ]
-          in
-          match
-            form_ask ctx ~session_id ~title:"Web Search"
-              ~metadata:
-                (Json.Object [ ("kind", Json.String "websearch.provider") ])
-              ~fields ~timeout_ms:60_000 ()
-          with
-          | Form_cancelled _ -> Ok Tool_web.Websearch.Cancelled
-          | Form_answered answer -> (
-              match List.assoc_opt "choice" answer with
-              | Some (Json.String "disable") ->
-                  Ok Tool_web.Websearch.Disable
-              | Some (Json.String "choose") -> (
-                  let fields =
-                    [
-                      {
-                        key = "provider";
-                        title = None;
-                        description = Some "Choose a provider for web search.";
-                        type_ = "string";
-                        required = true;
-                        custom = false;
-                        default = None;
-                        options =
-                          List.map
-                            (fun (p : Tool_hooks.Websearch.provider) ->
-                              (p.id, p.name, None))
-                            providers;
-                      };
-                    ]
-                  in
-                  match
-                    form_ask ctx ~session_id
-                      ~title:"Choose a web search provider"
-                      ~metadata:
-                        (Json.Object
-                           [ ("kind", Json.String "websearch.provider") ])
-                      ~fields ~timeout_ms:60_000 ()
-                  with
-                  | Form_cancelled _ -> Ok Tool_web.Websearch.Cancelled
-                  | Form_answered answer -> (
-                      match List.assoc_opt "provider" answer with
-                      | Some (Json.String id)
-                        when List.exists
-                               (fun (p : Tool_hooks.Websearch.provider) ->
-                                 p.id = id)
-                               providers ->
-                          Ok (Tool_web.Websearch.Provider id)
-                      | _ -> Error "Unable to search the web"))
-              | _ -> Ok Tool_web.Websearch.Random)))
+                    {
+                      key = "choice";
+                      title = None;
+                      description =
+                        Some
+                          "Allow OpenCode to search the web for up-to-date \
+                           information?";
+                      type_ = "string";
+                      required = true;
+                      custom = false;
+                      default = None;
+                      options =
+                        [
+                          ( "allow",
+                            "Allow search via "
+                            ^ String.concat ", "
+                                (List.map
+                                   (fun (p : Tool_hooks.Websearch.provider) ->
+                                     p.name)
+                                   providers),
+                            None );
+                          ("choose", "Choose another provider", None);
+                          ("disable", "Disable web search", None);
+                        ];
+                    };
+                  ]
+                in
+                match
+                  form_ask ctx ~session_id ~title:"Web Search"
+                    ~metadata:
+                      (Json.Object
+                         [ ("kind", Json.String "websearch.provider") ])
+                    ~fields ~timeout_ms:(remaining_ms ()) ()
+                with
+                | Form_cancelled _ -> Ok Tool_web.Websearch.Cancelled
+                | Form_answered answer -> (
+                    match List.assoc_opt "choice" answer with
+                    | Some (Json.String "disable") ->
+                        Ok Tool_web.Websearch.Disable
+                    | Some (Json.String "choose") -> (
+                        let fields =
+                          [
+                            {
+                              key = "provider";
+                              title = None;
+                              description =
+                                Some "Choose a provider for web search.";
+                              type_ = "string";
+                              required = true;
+                              custom = false;
+                              default = None;
+                              options =
+                                List.map
+                                  (fun (p : Tool_hooks.Websearch.provider) ->
+                                    (p.id, p.name, None))
+                                  providers;
+                            };
+                          ]
+                        in
+                        match
+                          form_ask ctx ~session_id
+                            ~title:"Choose a web search provider"
+                            ~metadata:
+                              (Json.Object
+                                 [ ("kind", Json.String "websearch.provider") ])
+                            ~fields ~timeout_ms:(remaining_ms ()) ()
+                        with
+                        | Form_cancelled _ -> Ok Tool_web.Websearch.Cancelled
+                        | Form_answered answer -> (
+                            match List.assoc_opt "provider" answer with
+                            | Some (Json.String id)
+                              when List.exists
+                                     (fun (p : Tool_hooks.Websearch.provider) ->
+                                       p.id = id)
+                                     providers ->
+                                Ok (Tool_web.Websearch.Provider id)
+                            | _ -> Error "Unable to search the web"))
+                    | _ -> Ok Tool_web.Websearch.Random))))
 
 let websearch_handler_of ctx ~session ~agent =
-  fun input ->
+  fun (input, progress) ->
     let query =
       match input with
       | Message.Object fields -> (
@@ -6147,7 +6167,10 @@ let websearch_handler_of ctx ~session ~agent =
     let service = websearch_service_of ctx in
     let search ?provider_id ~query () =
       Tool_hooks.Websearch.query service ?provider_id
-        ~session_id:session.Session.id ~query ()
+        ~session_id:session.Session.id
+        ~on_provider:(fun provider_id ->
+          progress [ ("provider", Message.String provider_id) ])
+        ~query ()
     in
     let select_provider () =
       websearch_select_provider ctx ~session_id:session.Session.id
@@ -6159,13 +6182,21 @@ let websearch_handler_of ctx ~session ~agent =
         | Tool_web.Websearch.Provider id ->
             Tool_hooks.Websearch.Provider id
         | Tool_web.Websearch.Disable -> Tool_hooks.Websearch.Disabled
-        | Tool_web.Websearch.Cancelled -> Tool_hooks.Websearch.Random)
+        | Tool_web.Websearch.Cancelled | Tool_web.Websearch.Already_selected ->
+            Tool_hooks.Websearch.Random)
     in
     match
-      Tool_web.Websearch.execute ~authorize ~search ~select_provider
+      Tool_web.Websearch.execute_full ~authorize ~search ~select_provider
         ~persist_selection { Tool_web.Websearch.query }
     with
-    | Error message -> Error message
+    | Error failure ->
+        Error
+          (Tool_loop.host_failure ~type_:failure.type_
+             ?metadata:
+               (Option.map
+                  (fun provider -> [ ("provider", Message.String provider) ])
+                  failure.provider)
+             failure.message)
     | Ok result ->
         Ok
           ( result.content,
@@ -8431,6 +8462,8 @@ let tool_hooks_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
     media_handler = Some (media_handler_of ctx ~session ~agent);
     cd_handler = Some (cd_handler_of ctx ~session);
     classify_handler = Some (classify_handler_of ctx ~session);
+    todo_enabled = Some (flag_of ctx "todo");
+    full_codemode = flag_of ctx "full_codemode";
   }
 
 
@@ -9336,6 +9369,8 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         ?media_handler:hooks.media_handler
         ?cd_handler:hooks.cd_handler
         ?classify_handler:hooks.classify_handler
+        ~todo_enabled:(flag_of ctx "todo")
+        ~full_codemode:(flag_of ctx "full_codemode")
         ~tool_output:ctx.config_wire.Config_wire.tool_output
         ~shell_select:ctx.config_wire.Config_wire.shell ~agent_id
         ~home:(Global_paths.current ()).home
@@ -10166,6 +10201,8 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                 ?media_handler:hooks.media_handler
                 ?cd_handler:hooks.cd_handler
                 ?classify_handler:hooks.classify_handler
+                ~todo_enabled:(flag_of ctx "todo")
+                ~full_codemode:(flag_of ctx "full_codemode")
                 ~tool_output:ctx.config_wire.Config_wire.tool_output
                 ~shell_select:ctx.config_wire.Config_wire.shell
                 ~agent_id:agent.Agent.id

@@ -91,7 +91,10 @@ let make_request ?id ?save ?source ?message ?(required = false)
   }
 
 (* The metadata as it goes on the wire: native entries when the
-   leaf asserted them, else the string pairs. *)
+   leaf asserted them, else the string pairs. Assert metadata
+   values are strings except webfetch's timeout, which the leaf
+   asserts as the input number (tool/plugin/webfetch.ts
+   metadata: input). *)
 let metadata_json_of_request request =
   match request.metadata_json with
   | Some entries ->
@@ -107,7 +110,20 @@ let metadata_json_of_request request =
             | Message.Array _ | Message.Object _ -> Json.String "" ))
         entries
   | None ->
-      List.map (fun (key, value) -> (key, Json.String value)) request.metadata
+      List.map
+        (fun (key, value) ->
+          ( key,
+            if
+              request.action = "webfetch" && key = "timeout"
+              && float_of_string_opt value <> None
+            then Json.Number value
+            else Json.String value ))
+        request.metadata
+
+let metadata_json (request : request) =
+  match metadata_json_of_request request with
+  | [] -> None
+  | fields -> Some (Json.Object fields)
 
 (* ---------- Wildcard.match ---------- *)
 

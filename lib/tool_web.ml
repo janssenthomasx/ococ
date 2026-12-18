@@ -17,6 +17,10 @@ type permission_request = {
   resources : string list;
   save : string list;
   metadata : (string * string) list;
+  (* The assert metadata as JSON when a value is not a string
+     (webfetch timeout is a number); [None] serializes [metadata]
+     as strings. *)
+  metadata_json : Json.t option;
 }
 
 (* ---------- small string helpers ---------- *)
@@ -843,29 +847,46 @@ module Webfetch = struct
         if has_scheme then Error "URL must use http:// or https://"
         else Error "Invalid URL"
 
+  let timeout_text timeout =
+    if Float.is_integer timeout then string_of_int (int_of_float timeout)
+    else string_of_float timeout
+
+  (* permission.assert metadata is the input itself: url as
+     written, format, and timeout as a number when present. *)
+  let metadata_of_input (input : input) url =
+    ( [ ("url", url); ("format", format_to_string input.format) ]
+      @ (match input.timeout with
+         | Some timeout -> [ ("timeout", timeout_text timeout) ]
+         | None -> []),
+      Json.Object
+        ([ ("url", Json.String url);
+           ("format", Json.String (format_to_string input.format)) ]
+        @ (match input.timeout with
+           | Some timeout ->
+               [ ("timeout", Json.Number (timeout_text timeout)) ]
+           | None -> [])) )
+
   let permission_request (input : input) =
     let url = strip_fragment input.url in
-    let metadata =
-      [ ("url", input.url); ("format", format_to_string input.format) ]
-      @ (match input.timeout with
-         | Some timeout ->
-             [
-               ( "timeout",
-                 if Float.is_integer timeout then
-                   string_of_int (int_of_float timeout)
-                 else string_of_float timeout );
-             ]
-         | None -> [])
-    in
-    { action = name; resources = [ url ]; save = Permission.site url; metadata }
+    let metadata, metadata_json = metadata_of_input input input.url in
+    {
+      action = name;
+      resources = [ url ];
+      save = Permission.site url;
+      metadata;
+      metadata_json = Some metadata_json;
+    }
 
+  (* assertNotDenied for a redirect target carries the same input
+     metadata with the target URL (webfetch.ts check). *)
   let redirect_request (input : input) next =
+    let metadata, metadata_json = metadata_of_input input next in
     {
       action = name;
       resources = [ next ];
       save = [];
-      metadata =
-        [ ("url", next); ("format", format_to_string input.format) ];
+      metadata;
+      metadata_json = Some metadata_json;
     }
 
   (* Resolve a Location header against the current URL with WHATWG
@@ -1090,6 +1111,65 @@ module Webfetch = struct
           in
           render scheme authority (directory ^ path) query
     | None, None -> location
+
+  (* WHATWG URL normalization of the URL actually fetched (the
+     original's fetch parses it): tab/newline removal, leading and
+     trailing C0/space trim, lenient special-scheme slashes and
+     backslashes, host lowercasing, default-port removal,
+     dot-segment removal, and percent-encoding of spaces and
+     non-ASCII bytes in path/query. Permission resources keep the
+     URL as written; only the request uses this form. *)
+  let normalize_url raw =
+    let raw = strip_fragment raw in
+    let cleaned =
+      let buffer = Buffer.create (String.length raw) in
+      String.iter
+        (fun c ->
+          if c <> '\t' && c <> '\n' && c <> '\r' then
+            Buffer.add_char buffer c)
+        raw;
+      let text = Buffer.contents buffer in
+      let start = ref 0 in
+      while
+        !start < String.length text && Char.code text.[!start] <= 0x20
+      do
+        incr start
+      done;
+      let stop = ref (String.length text) in
+      while !stop > !start && Char.code text.[!stop - 1] <= 0x20 do
+        decr stop
+      done;
+      String.sub text !start (!stop - !start)
+    in
+    let lower = String.lowercase_ascii cleaned in
+    let fix scheme =
+      let prefix = scheme ^ ":" in
+      if String.starts_with ~prefix lower then
+        let rest =
+          String.sub cleaned (String.length prefix)
+            (String.length cleaned - String.length prefix)
+        in
+        let rest =
+          String.map (fun c -> if c = '\\' then '/' else c) rest
+        in
+        let rec strip_slashes text =
+          if String.starts_with ~prefix:"/" text then
+            strip_slashes (String.sub text 1 (String.length text - 1))
+          else text
+        in
+        Some (scheme ^ "://" ^ strip_slashes rest)
+      else None
+    in
+    let url =
+      match fix "https" with
+      | Some url -> url
+      | None -> Option.value (fix "http") ~default:cleaned
+    in
+    (* Rendering the URL against itself applies the redirect
+       resolver's WHATWG normalization to the base. *)
+    match scheme_of url with
+    | Some ("http" | "https") -> resolve_redirect ~current:url ""
+    | _ -> url
 
   (* ---------- HTML conversion ---------- *)
 
@@ -2489,31 +2569,7 @@ module Webfetch = struct
               most %d"
              (int_of_float max_timeout_seconds))
     | _ -> (
-        let url =
-          let raw = strip_fragment input.url in
-          let lower = String.lowercase_ascii raw in
-          let fix scheme =
-            let prefix = scheme ^ ":" in
-            if String.starts_with ~prefix lower then
-              let rest =
-                String.sub raw (String.length prefix)
-                  (String.length raw - String.length prefix)
-              in
-              let rest =
-                String.map (fun c -> if c = '\\' then '/' else c) rest
-              in
-              let rec strip_slashes s =
-                if String.starts_with ~prefix:"/" s then
-                  strip_slashes (String.sub s 1 (String.length s - 1))
-                else s
-              in
-              Some (scheme ^ "://" ^ strip_slashes rest)
-            else None
-          in
-          match fix "https" with
-          | Some url -> url
-          | None -> Option.value (fix "http") ~default:raw
-        in
+        let url = normalize_url input.url in
         match validate_url url with
         | Error message -> Error message
         | Ok () -> (
@@ -2619,6 +2675,8 @@ module Websearch = struct
       resources = [ input.query ];
       save = [ "*" ];
       metadata = [ ("query", input.query) ];
+      metadata_json =
+        Some (Json.Object [ ("query", Json.String input.query) ]);
     }
 
   type search_error =
@@ -2631,7 +2689,16 @@ module Websearch = struct
         mcp_message : string option;
       }
 
-  type selection = Random | Provider of string | Disable | Cancelled
+  (* [Already_selected]: the consent lock's re-check found a
+     selection another call just persisted, so nothing is asked
+     and nothing is persisted over it; the search runs with the
+     stored selection. *)
+  type selection =
+    | Random
+    | Provider of string
+    | Disable
+    | Cancelled
+    | Already_selected
 
   let hosted_payment_required =
     "OpenCode Web Search requires payment (HTTP 402). Check workspace \
@@ -2703,43 +2770,81 @@ module Websearch = struct
              Printf.sprintf "## [%s](%s)%s%s" title hit.url published content)
       |> String.concat "\n\n"
 
+  type failure = {
+    message : string;
+    type_ : string;
+    provider : string option;
+  }
+
   (* [search] is the host WebSearch service query; [select_provider] is
      the consent form flow used when no provider is selected yet, and
-     [persist_selection] records the choice. [on_provider] receives the
-     progress provider id. *)
-  let execute ~authorize ~search ?select_provider ?persist_selection
-      ?on_provider (input : input) =
+     [persist_selection] records the choice. Progress per attempted
+     provider is the host search's onProvider (websearch.ts).
+     Every non-request failure (cancelled consent, no provider, an
+     invalid choose answer, disabled) settles with the fallback
+     wording, as the leaf's mapError sends anything that is not a
+     WebSearch.RequestError there; a request failure carries the
+     provider as error metadata. *)
+  let execute_full ~authorize
+      ~(search :
+         ?provider_id:string ->
+         query:string ->
+         unit ->
+         (response, search_error) Stdlib.result) ?select_provider
+      ?persist_selection (input : input) =
+    let fallback =
+      { message = fallback_message input; type_ = "unknown"; provider = None }
+    in
     match authorize (permission_request input) with
-    | Error message -> Error message
+    | Error message ->
+        Error { message; type_ = "permission.rejected"; provider = None }
     | Ok () ->
         let run provider_id =
           match search ?provider_id ~query:input.query () with
           | Ok (response : response) ->
-              (match on_provider with
-               | Some callback -> callback response.provider_id
-               | None -> ());
               Ok
                 {
                   output = response.results;
                   content = to_model_content response.results;
                   metadata_provider = response.provider_id;
                 }
-          | Error error -> Error error
+          | Error (Request { provider_id; _ } as error) ->
+              Error
+                {
+                  message = request_error_message input error;
+                  type_ = "tool.execution";
+                  provider = Some provider_id;
+                }
+          | Error _ -> Error fallback
         in
-        (match run None with
-         | Ok _ as ok -> ok
+        (match search ~query:input.query () with
+         | Ok (response : response) ->
+             Ok
+               {
+                 output = response.results;
+                 content = to_model_content response.results;
+                 metadata_provider = response.provider_id;
+               }
+         | Error (Request { provider_id; _ } as error) ->
+             Error
+               {
+                 message = request_error_message input error;
+                 type_ = "tool.execution";
+                 provider = Some provider_id;
+               }
+         | Error (Disabled | Provider_not_found _) -> Error fallback
          | Error Provider_required -> (
              match select_provider with
-             | None -> Error (fallback_message input)
+             | None -> Error fallback
              | Some select -> (
                  match select () with
-                 | Error message -> Error message
-                 | Ok Cancelled -> Error "Web search cancelled"
+                 | Error _ | Ok Cancelled -> Error fallback
+                 | Ok Already_selected -> run None
                  | Ok Disable ->
                      (match persist_selection with
                       | Some persist -> persist Disable
                       | None -> ());
-                     Error (fallback_message input)
+                     Error fallback
                  | Ok ((Random | Provider _) as selection) ->
                      (match persist_selection with
                       | Some persist -> persist selection
@@ -2749,9 +2854,9 @@ module Websearch = struct
                        | Provider provider_id -> Some provider_id
                        | _ -> None
                      in
-                     (match run provider_id with
-                      | Ok _ as ok -> ok
-                      | Error error ->
-                          Error (request_error_message input error))))
-         | Error error -> Error (request_error_message input error))
+                     run provider_id)))
+
+  let execute ~authorize ~search ?select_provider ?persist_selection input =
+    execute_full ~authorize ~search ?select_provider ?persist_selection input
+    |> Result.map_error (fun failure -> failure.message)
 end

@@ -89,7 +89,15 @@ module Skill = struct
      drop SKILL.md files, sort, sample 10. A skill whose path is
      not SKILL.md lists no files. *)
   let prepare_files (skill : Instructions.skill) =
-    if skill.files <> [] then
+    if Instructions.is_uri skill.path then
+      (* Virtual skill (skill.ts prepare): files besides SKILL.md,
+         sorted, sampled 10, addressed skill://<id>/<file>. *)
+      skill.files |> List.map fst
+      |> List.filter (fun file -> file <> "SKILL.md")
+      |> List.sort String.compare
+      |> List.filteri (fun index _ -> index < 10)
+      |> List.map (fun file -> Instructions.uri ~file skill.id)
+    else if skill.files <> [] then
       skill.files |> List.map fst |> List.sort String.compare
       |> List.filteri (fun index _ -> index < 10)
       |> List.map (fun file -> Filename.dirname skill.path ^ "/" ^ file)
@@ -119,25 +127,48 @@ module Skill = struct
       |> List.sort String.compare
       |> List.filteri (fun index _ -> index < 10)
 
-  (* Skill.approval without an MCP origin: resources/save are the
-     skill id itself. *)
+  (* Skill.approval: resources are the id, plus <id>@<version>
+     for a skill with an origin version; approving saves the exact
+     version, so a changed skill is asked about again. *)
   let permission_request (skill : Instructions.skill) =
-    { action = name; resources = [ skill.id ]; save = Some [ skill.id ] }
+    match (skill.origin_server, Instructions.origin_version_of skill.id) with
+    | Some _, Some version ->
+        let versioned = skill.id ^ "@" ^ version in
+        {
+          action = name;
+          resources = [ skill.id; versioned ];
+          save = Some [ versioned ];
+        }
+    | _ -> { action = name; resources = [ skill.id ]; save = Some [ skill.id ] }
 
   (* [resolve] is Skill.resolve + instructions: the skill with its
      body loaded, or None; an Error is a load failure. Both settle
      as Unable to load skill <id>, as does a permission refusal
      (the leaf maps every failure through unableToLoad). *)
-  let execute ~authorize ~resolve input =
+  (* A resolve/load failure carries a plain cause (type
+     "unknown"); an unknown skill is a bare ToolFailure (type
+     "tool.execution"). *)
+  let execute_typed ~authorize ~resolve input =
     match resolve input.id with
-    | Error _ | Ok None -> Error (unable_to_load input.id)
+    | Error _ ->
+        Error { Tool_task.message = unable_to_load input.id; type_ = "unknown" }
+    | Ok None -> Error (Tool_task.failure (unable_to_load input.id))
     | Ok (Some skill) ->
         if not (authorize (permission_request skill)) then
-          Error (unable_to_load input.id)
+          Error
+            {
+              Tool_task.message = unable_to_load input.id;
+              type_ = "permission.rejected";
+            }
         else
-          let directory = Filename.dirname skill.Instructions.path in
+          let directory =
+            if Instructions.is_uri skill.Instructions.path then
+              Instructions.uri skill.id
+            else Filename.dirname skill.Instructions.path
+          in
           let content =
-            to_model_output ~name:skill.name ~content:skill.content
+            to_model_output ~name:skill.name
+              ~content:(Instructions.instructions_text skill)
               ~directory (prepare_files skill)
           in
           Ok
@@ -151,6 +182,10 @@ module Skill = struct
                     ("directory", Json.String directory);
                   ];
             }
+
+  let execute ~authorize ~resolve input =
+    execute_typed ~authorize ~resolve input
+    |> Result.map_error (fun failure -> failure.Tool_task.message)
 end
 
 (* ---------- wait ---------- *)
@@ -1262,7 +1297,7 @@ module Websearch = struct
             Some provider)
 
   (* WebSearch.query. *)
-  let query service ?provider_id ?session_id ~query () =
+  let query service ?provider_id ?session_id ?on_provider ~query () =
     let choice = if provider_id <> None then None else selection service in
     let initial =
       match provider_id with
@@ -1291,6 +1326,11 @@ module Websearch = struct
           else first
         in
         let rec loop provider attempted =
+          (* onProvider fires for every attempt, cooling or not,
+             before the provider runs (websearch.ts query). *)
+          (match on_provider with
+           | Some callback -> callback provider.id
+           | None -> ());
           let now = service.now_ms () in
           let cooldown =
             if choice = Some Random then
@@ -1561,6 +1601,38 @@ module Websearch = struct
     | Some (Json.String value) -> Some value
     | _ -> None
 
+  (* Strict provider response validation (the Effect schemas in
+     plugin/websearch/*.ts): a required string field must be a
+     string, an optional one string-or-null-or-absent. *)
+  let strict_string fields name =
+    match List.assoc_opt name fields with
+    | Some (Json.String value) -> Some value
+    | _ -> None
+
+  let strict_optional_string fields name =
+    match List.assoc_opt name fields with
+    | None | Some Json.Null -> Some None
+    | Some (Json.String value) -> Some (Some value)
+    | Some _ -> None
+
+  (* WebSearchMcp.TextOutput: content is an array of
+     {type: "text", text: string}. *)
+  let strict_text_content result =
+    match Json.find "content" result with
+    | Some (Json.Array items) ->
+        let valid =
+          List.for_all
+            (fun item ->
+              match item with
+              | Json.Object fields ->
+                  List.assoc_opt "type" fields = Some (Json.String "text")
+                  && strict_string fields "text" <> None
+              | _ -> false)
+            items
+        in
+        if valid then Some (text_content result) else None
+    | _ -> None
+
   (* Provider execution over the injected transport; [credential]
      is the active key credential, [user_agent] App.useragent. *)
   let execute_provider transport ~user_agent ~credential (provider : provider)
@@ -1591,11 +1663,16 @@ module Websearch = struct
          with
         | Error _ as error -> error
         | Ok None -> Ok []
-        | Ok (Some result) ->
-            Ok
-              (match text_content result with
-              | Some text -> parse_exa_results text
-              | None -> []))
+        | Ok (Some result) -> (
+            (* TextOutput schema decode failure fails the call. *)
+            match strict_text_content result with
+            | None ->
+                Error (execute_error "Exa web search response was invalid")
+            | Some text ->
+                Ok
+                  (match text with
+                  | Some text -> parse_exa_results text
+                  | None -> [])))
     | "tavily" -> (
         let headers =
           [
@@ -1629,29 +1706,38 @@ module Websearch = struct
             else
               (match Json.parse body with
               | Ok parsed -> (
+                  (* SearchResponse schema: every result needs string
+                     title/url/content; one bad item fails the whole
+                     response (schemaBodyJson). *)
                   match Json.find "results" parsed with
-                  | Some (Json.Array items) ->
-                      Ok
-                        (List.filter_map
-                           (fun item ->
-                             match item with
-                             | Json.Object fields -> (
-                                 match
-                                   ( json_string_field fields "url",
-                                     json_string_field fields "title" )
-                                 with
-                                 | Some url, Some title ->
-                                     Some
-                                       (make_result ~url ~title
-                                          ?content:
-                                            (non_empty
-                                               (json_string_field fields
-                                                  "content"))
-                                          ())
-                                 | _ -> None)
-                             | _ -> None)
-                           items)
-                  | _ -> Error (execute_error "Tavily web search response was invalid"))
+                  | Some (Json.Array items) -> (
+                      let results =
+                        List.map
+                          (fun item ->
+                            match item with
+                            | Json.Object fields -> (
+                                match
+                                  ( strict_string fields "url",
+                                    strict_string fields "title",
+                                    strict_string fields "content" )
+                                with
+                                | Some url, Some title, Some content ->
+                                    Some
+                                      (make_result ~url ~title
+                                         ?content:(non_empty (Some content))
+                                         ())
+                                | _ -> None)
+                            | _ -> None)
+                          items
+                      in
+                      if List.exists Option.is_none results then
+                        Error
+                          (execute_error
+                             "Tavily web search response was invalid")
+                      else Ok (List.filter_map Fun.id results))
+                  | _ ->
+                      Error
+                        (execute_error "Tavily web search response was invalid"))
               | Error _ ->
                   Error (execute_error "Tavily web search response was invalid")))
     | "parallel" -> (
@@ -1669,48 +1755,71 @@ module Websearch = struct
         | Error _ as error -> error
         | Ok None -> Ok []
         | Ok (Some result) -> (
-            match Json.find "structuredContent" result with
-            | Some structured -> (
+            (* McpOutput schema: TextOutput plus structuredContent
+               with a results array; every item needs a string url,
+               string-or-null title/publish_date, and an excerpts
+               array of strings. One bad item fails the whole
+               response (decodeUnknownEffect in WebSearchMcp.call). *)
+            let invalid =
+              Error (execute_error "Parallel web search response was invalid")
+            in
+            match
+              ( strict_text_content result,
+                Json.find "structuredContent" result )
+            with
+            | Some _, Some structured -> (
                 match Json.find "results" structured with
                 | Some (Json.Array items) ->
-                    Ok
-                      (List.filter_map
-                         (fun item ->
-                           match item with
-                           | Json.Object fields -> (
-                               match json_string_field fields "url" with
-                               | None -> None
-                               | Some url ->
-                                   let excerpts =
-                                     match List.assoc_opt "excerpts" fields with
-                                     | Some (Json.Array values) ->
-                                         List.filter_map
-                                           (function
-                                             | Json.String text -> Some text
-                                             | _ -> None)
-                                           values
-                                     | _ -> []
-                                   in
-                                   Some
-                                     (make_result ~url
-                                        ?title:
-                                          (non_empty
-                                             (json_string_field fields "title"))
-                                        ?content:
-                                          (non_empty
-                                             (Some
-                                                (String.concat "\n\n"
-                                                   excerpts)))
-                                        ?published:
-                                          (Option.bind
-                                             (json_string_field fields
-                                                "publish_date")
-                                             parse_date_ms)
-                                        ()))
-                           | _ -> None)
-                         items)
-                | _ -> Ok [])
-            | None -> Ok []))
+                    let results =
+                      List.map
+                        (fun item ->
+                          match item with
+                          | Json.Object fields -> (
+                              let excerpts =
+                                match List.assoc_opt "excerpts" fields with
+                                | Some (Json.Array values) ->
+                                    let texts =
+                                      List.map
+                                        (function
+                                          | Json.String text -> Some text
+                                          | _ -> None)
+                                        values
+                                    in
+                                    if List.exists Option.is_none texts then
+                                      None
+                                    else Some (List.filter_map Fun.id texts)
+                                | _ -> None
+                              in
+                              match
+                                ( strict_string fields "url",
+                                  strict_optional_string fields "title",
+                                  strict_optional_string fields
+                                    "publish_date",
+                                  excerpts )
+                              with
+                              | Some url, Some title, Some publish_date, Some excerpts ->
+                                  Some
+                                    (make_result ~url
+                                       ?title:(non_empty title)
+                                       ?content:
+                                         (if excerpts = [] then None
+                                          else
+                                            non_empty
+                                              (Some
+                                                 (String.concat "\n\n"
+                                                    excerpts)))
+                                       ?published:
+                                         (Option.bind publish_date
+                                            parse_date_ms)
+                                       ())
+                              | _ -> None)
+                          | _ -> None)
+                        items
+                    in
+                    if List.exists Option.is_none results then invalid
+                    else Ok (List.filter_map Fun.id results)
+                | _ -> invalid)
+            | _ -> invalid))
     | "firecrawl" -> (
         match
           mcp_call transport ~url:"https://mcp.firecrawl.dev/v2/mcp"
@@ -1726,8 +1835,13 @@ module Websearch = struct
         | Error _ as error -> error
         | Ok None -> Ok []
         | Ok (Some result) ->
+            (* decodeSearchResponse is an Option decode: any schema
+               violation (one bad item included) yields no results
+               at all, never the surviving items. *)
             let parsed =
-              Option.bind (text_content result) (fun text ->
+              Option.bind
+                (Option.join (strict_text_content result))
+                (fun text ->
                   match Json.parse text with Ok value -> Some value | _ -> None)
             in
             Ok
@@ -1735,25 +1849,29 @@ module Websearch = struct
               | Some data -> (
                   match Json.find "web" data with
                   | Some (Json.Array items) ->
-                      List.filter_map
-                        (fun item ->
-                          match item with
-                          | Json.Object fields -> (
-                              match json_string_field fields "url" with
-                              | None -> None
-                              | Some url ->
-                                  Some
-                                    (make_result ~url
-                                       ?title:
-                                         (non_empty
-                                            (json_string_field fields "title"))
-                                       ?content:
-                                         (non_empty
-                                            (json_string_field fields
-                                               "description"))
-                                       ()))
-                          | _ -> None)
-                        items
+                      let results =
+                        List.map
+                          (fun item ->
+                            match item with
+                            | Json.Object fields -> (
+                                match
+                                  ( strict_string fields "url",
+                                    strict_optional_string fields "title",
+                                    strict_optional_string fields
+                                      "description" )
+                                with
+                                | Some url, Some title, Some description ->
+                                    Some
+                                      (make_result ~url
+                                         ?title:(non_empty title)
+                                         ?content:(non_empty description)
+                                         ())
+                                | _ -> None)
+                            | _ -> None)
+                          items
+                      in
+                      if List.exists Option.is_none results then []
+                      else List.filter_map Fun.id results
                   | _ -> [])
               | None -> []))
     | "tinyfish" ->
@@ -1809,20 +1927,37 @@ module Websearch = struct
                           (execute_error
                              "TinyFish MCP initialize did not return an \
                               Mcp-Session-Id header")
-                    | Some session ->
-                        ignore
-                          (transport ~url:"https://agent.tinyfish.ai/mcp"
-                             ~accept:"application/json, text/event-stream"
-                             ~headers:
-                               (headers @ [ ("Mcp-Session-Id", session) ])
-                             ~body:
-                               (Json.Object
-                                  [
-                                    ("jsonrpc", Json.String "2.0");
-                                    ( "method",
-                                      Json.String "notifications/initialized" );
-                                  ]));
-                        Ok (headers @ [ ("Mcp-Session-Id", session) ])))
+                    | Some session -> (
+                        (* notifications/initialized goes through the
+                           same filterStatusOk client: a failure
+                           fails the search, it is not ignored. *)
+                        match
+                          transport ~url:"https://agent.tinyfish.ai/mcp"
+                            ~accept:"application/json, text/event-stream"
+                            ~headers:
+                              (headers @ [ ("Mcp-Session-Id", session) ])
+                            ~body:
+                              (Json.Object
+                                 [
+                                   ("jsonrpc", Json.String "2.0");
+                                   ( "method",
+                                     Json.String "notifications/initialized" );
+                                 ])
+                        with
+                        | Error message -> Error (execute_error message)
+                        | Ok (status, response_headers, _) ->
+                            if status < 200 || status >= 300 then
+                              Error
+                                (execute_error ~status
+                                   ?retry_after:
+                                     (header_value response_headers
+                                        "retry-after")
+                                   (Printf.sprintf
+                                      "TinyFish notifications/initialized \
+                                       request failed (HTTP %d)"
+                                      status))
+                            else
+                              Ok (headers @ [ ("Mcp-Session-Id", session) ]))))
         in
         (match session_headers with
         | Error _ as error -> error
@@ -1836,8 +1971,13 @@ module Websearch = struct
             | Error _ as error -> error
             | Ok None -> Ok []
             | Ok (Some result) ->
+                (* Option decode as Firecrawl: one bad item (url,
+                   title and snippet are all required strings)
+                   empties the whole response. *)
                 let parsed =
-                  Option.bind (text_content result) (fun text ->
+                  Option.bind
+                    (Option.join (strict_text_content result))
+                    (fun text ->
                       match Json.parse text with
                       | Ok value -> Some value
                       | _ -> None)
@@ -1848,25 +1988,28 @@ module Websearch = struct
                          Json.find "results" value)
                    with
                   | Some (Json.Array items) ->
-                      List.filter_map
-                        (fun item ->
-                          match item with
-                          | Json.Object fields -> (
-                              match
-                                ( json_string_field fields "url",
-                                  json_string_field fields "title" )
-                              with
-                              | Some url, Some title ->
-                                  Some
-                                    (make_result ~url ~title
-                                       ?content:
-                                         (non_empty
-                                            (json_string_field fields
-                                               "snippet"))
-                                       ())
-                              | _ -> None)
-                          | _ -> None)
-                        items
+                      let results =
+                        List.map
+                          (fun item ->
+                            match item with
+                            | Json.Object fields -> (
+                                match
+                                  ( strict_string fields "url",
+                                    strict_string fields "title",
+                                    strict_string fields "snippet" )
+                                with
+                                | Some url, Some title, Some snippet ->
+                                    Some
+                                      (make_result ~url ~title
+                                         ?content:
+                                           (non_empty (Some snippet))
+                                         ())
+                                | _ -> None)
+                            | _ -> None)
+                          items
+                      in
+                      if List.exists Option.is_none results then []
+                      else List.filter_map Fun.id results
                   | _ -> [])))
     | _ ->
         Error
@@ -1923,6 +2066,15 @@ module Websearch = struct
                 else
                   (match Json.parse body with
                   | Ok json -> (
+                      (* WebSearch.Response schema: providerID and a
+                         results array of strict Result items; one
+                         bad item fails the whole response. *)
+                      let invalid =
+                        Error
+                          (execute_error
+                             "OpenCode web search returned an invalid \
+                              response")
+                      in
                       match Json.find "providerID" json with
                       | Some (Json.String returned)
                         when returned <> hosted_provider.id ->
@@ -1931,47 +2083,59 @@ module Websearch = struct
                                (Printf.sprintf
                                   "OpenCode web search returned provider %s instead of %s"
                                   returned hosted_provider.id))
-                      | _ -> (
+                      | Some (Json.String _) -> (
                           match Json.find "results" json with
                           | Some (Json.Array items) ->
-                              Ok
-                                (List.filter_map
-                                   (fun item ->
-                                     match item with
-                                     | Json.Object fields -> (
-                                         match
-                                           json_string_field fields "url"
-                                         with
-                                         | Some url ->
-                                             let published =
-                                               match
-                                                 List.assoc_opt "time" fields
-                                               with
-                                               | Some (Json.Object time) -> (
-                                                   match
-                                                     List.assoc_opt "published"
-                                                       time
-                                                   with
-                                                   | Some (Json.Number text) ->
-                                                       float_of_string_opt text
-                                                   | _ -> None)
-                                               | _ -> None
-                                             in
-                                             Some
-                                               (make_result ~url
-                                                  ?title:
-                                                    (non_empty
-                                                       (json_string_field
-                                                          fields "title"))
-                                                  ?content:
-                                                    (non_empty
-                                                       (json_string_field
-                                                          fields "content"))
-                                                  ?published ())
-                                         | None -> None)
-                                     | _ -> None)
-                                   items)
-                          | _ -> Ok []))
+                              let results =
+                                List.map
+                                  (fun item ->
+                                    match item with
+                                    | Json.Object fields -> (
+                                        let published =
+                                          match
+                                            List.assoc_opt "time" fields
+                                          with
+                                          | Some (Json.Object time) -> (
+                                              match
+                                                List.assoc_opt "published"
+                                                  time
+                                              with
+                                              | None -> Some None
+                                              | Some (Json.Number text) -> (
+                                                  match
+                                                    float_of_string_opt text
+                                                  with
+                                                  | Some value
+                                                    when Float.is_finite
+                                                           value ->
+                                                      Some (Some value)
+                                                  | _ -> None)
+                                              | Some _ -> None)
+                                          | _ -> None
+                                        in
+                                        match
+                                          ( strict_string fields "url",
+                                            strict_optional_string fields
+                                              "title",
+                                            strict_optional_string fields
+                                              "content",
+                                            published )
+                                        with
+                                        | Some url, Some title, Some content, Some published ->
+                                            Some
+                                              (make_result ~url
+                                                 ?title:(non_empty title)
+                                                 ?content:(non_empty content)
+                                                 ?published ())
+                                        | _ -> None)
+                                    | _ -> None)
+                                  items
+                              in
+                              if List.exists Option.is_none results then
+                                invalid
+                              else Ok (List.filter_map Fun.id results)
+                          | _ -> invalid)
+                      | _ -> invalid)
                   | Error _ ->
                       Error
                         (execute_error

@@ -1189,7 +1189,9 @@ let tool_output_schemas =
           ("pid", int);
         ]
         [ "output"; "exitCode"; "truncated"; "wallTimeSeconds" ] );
-    ("websearch", arr (obj [ ("url", str); ("title", str); ("content", str); ("published", num) ] [ "url"; "title"; "content" ]));
+    (* Output items: only url is required; title/content/published
+       are optional (websearch.ts Output). *)
+    ("websearch", arr (obj [ ("url", str); ("title", str); ("content", str); ("published", num) ] [ "url" ]));
     ("webfetch", obj [ ("contentType", str); ("output", str) ] [ "contentType"; "output" ]);
     ("question", obj [ ("answers", arr (arr str)) ] [ "answers" ]);
     ( "subagent",

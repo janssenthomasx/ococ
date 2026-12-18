@@ -918,6 +918,13 @@ let registry_skills ctx directory =
              match Option.bind (Json.find "id" item) Json.as_string with
              | None -> None
              | Some id ->
+                 (match
+                    Option.bind (Json.find "origin" item) (fun origin ->
+                        Option.bind (Json.find "version" origin) Json.as_string)
+                  with
+                 | Some version ->
+                     Instructions.register_origin_version id version
+                 | None -> ());
                  Some
                    ({
                       Instructions.id;

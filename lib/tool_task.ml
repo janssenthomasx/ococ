@@ -35,6 +35,39 @@ let optional_string_field name json =
 
 let ( let* ) = Result.bind
 
+(* Effect Schema input issues (tool/runtime.ts formatInputIssues):
+   (path, message) pairs, all collected (errors: "all"), with the
+   formatter's wording: Missing key / Expected string / Expected
+   boolean / Expected an array / Expected an object. *)
+type issue = string * string
+
+type failure = { message : string; type_ : string }
+
+let failure ?(type_ = "tool.execution") message = { message; type_ }
+
+(* A plain [Error] cause unwraps to type "unknown" in
+   session/to-session-error.ts; a ToolFailure with no cause (or an
+   empty-message tagged cause) stays "tool.execution". *)
+let unknown_failure message = { message; type_ = "unknown" }
+
+let validate_string issues fields path name =
+  match List.assoc_opt name fields with
+  | Some (Json.String value) -> Some value
+  | Some _ ->
+      issues := !issues @ [ (path, "Expected string") ];
+      None
+  | None ->
+      issues := !issues @ [ (path, "Missing key") ];
+      None
+
+let validate_optional_string issues fields path name =
+  match List.assoc_opt name fields with
+  | None -> None
+  | Some (Json.String value) -> Some value
+  | Some _ ->
+      issues := !issues @ [ (path, "Expected string") ];
+      None
+
 (* ---------- subagent ---------- *)
 
 module Subagent = struct
@@ -167,13 +200,49 @@ module Subagent = struct
         (match input.session_id with Some "" -> None | id -> id);
     }
 
+  (* Input schema decode with Effect issue paths/messages. The
+     execute.before hook deletes empty model/sessionID before
+     decoding, so "" is absent here; sessionID is SessionSchema.ID
+     (a string starting with "ses"). *)
+  let validate json =
+    match json with
+    | Json.Object fields ->
+        let issues = ref [] in
+        let agent = validate_string issues fields "agent" "agent" in
+        let description =
+          validate_string issues fields "description" "description"
+        in
+        let prompt = validate_string issues fields "prompt" "prompt" in
+        let model =
+          match validate_optional_string issues fields "model" "model" with
+          | Some "" -> None
+          | model -> model
+        in
+        let session_id =
+          match
+            validate_optional_string issues fields "sessionID" "sessionID"
+          with
+          | Some "" -> None
+          | Some id
+            when not
+                   (String.length id >= 3 && String.sub id 0 3 = "ses") ->
+              issues :=
+                !issues
+                @ [ ("sessionID", "Expected a string starting with \"ses\"") ];
+              None
+          | session_id -> session_id
+        in
+        (match (!issues, agent, description, prompt) with
+        | [], Some agent, Some description, Some prompt ->
+            Ok { agent; description; prompt; model; session_id }
+        | _ -> Error !issues)
+    | _ -> Error [ ("root", "Expected an object") ]
+
   let input_of_json json =
-    let* agent = string_field "agent" json in
-    let* description = string_field "description" json in
-    let* prompt = string_field "prompt" json in
-    let* model = optional_string_field "model" json in
-    let* session_id = optional_string_field "sessionID" json in
-    Ok (normalize_input { agent; description; prompt; model; session_id })
+    match validate json with
+    | Ok input -> Ok input
+    | Error ((path, message) :: _) -> Error (path ^ ": " ^ message)
+    | Error [] -> Error "invalid input"
 
   let output_to_json output =
     Json.Object
@@ -260,34 +329,46 @@ module Subagent = struct
     description : string;
   }
 
-  let execute ~store ~agents ~authorize ~parent_session_id
+  (* [switch] is sessions.switchAgent+switchModel for a continued
+     child, [create_child] sessions.create; both injectable so
+     their failure wording is testable. A create failure tagged
+     FolderNotFound keeps its own message, any other create
+     failure reads as the parent having vanished (subagent.ts). *)
+  let execute_typed ~store ~agents ~authorize ~parent_session_id
       ?(depth_limit = default_depth_limit) ?(wait = false) ?(join = false)
       ?(resolve_model =
         fun input ->
           Result.map model_ref_of_agent (Model_ref.parse input))
       ?(is_running = fun _ -> false) ?(on_progress = fun _ -> ())
-      ?(admit = fun _ -> Ok ()) ?(start_job = fun _ -> ()) input =
+      ?(admit = fun _ -> Ok ()) ?(start_job = fun _ -> ())
+      ?switch ?create_child input =
     let input = normalize_input input in
     match Session_store.get store parent_session_id with
-    | None -> Error ("Parent session not found: " ^ parent_session_id)
+    | None ->
+        Error (failure ("Parent session not found: " ^ parent_session_id))
     | Some parent -> (
         match depth_reached ~store ~limit:depth_limit parent with
         | Some limit ->
             Error
-              (Printf.sprintf
-                 "Subagent depth limit reached (%d). Increase \
-                  \"experimental.subagent_depth\" to allow nested subagents."
-                 limit)
+              (failure
+                 (Printf.sprintf
+                    "Subagent depth limit reached (%d). Increase \
+                     \"experimental.subagent_depth\" to allow nested \
+                     subagents."
+                    limit))
         | None -> (
             match Agent.get agents input.agent with
-            | None -> Error ("Unknown agent: " ^ input.agent)
+            | None -> Error (failure ("Unknown agent: " ^ input.agent))
             | Some agent when agent.mode = Agent.Primary ->
                 Error
-                  (Printf.sprintf "Agent %s cannot run as a subagent"
-                     input.agent)
+                  (failure
+                     (Printf.sprintf "Agent %s cannot run as a subagent"
+                        input.agent))
             | Some agent ->
                 if not (authorize (permission_request agent)) then
-                  Error ("Subagent denied: " ^ agent.id)
+                  Error
+                    (failure ~type_:"permission.rejected"
+                       ("Subagent denied: " ^ agent.id))
                 else
                   let existing =
                     match input.session_id with
@@ -296,7 +377,8 @@ module Subagent = struct
                         match Session_store.get store session_id with
                         | None ->
                             Error
-                              ("Subagent session not found: " ^ session_id)
+                              (failure
+                                 ("Subagent session not found: " ^ session_id))
                         | Some session -> Ok (Some session))
                   in
                   let* existing = existing in
@@ -304,36 +386,58 @@ module Subagent = struct
                   | Some session
                     when session.Session.parentID <> Some parent_session_id ->
                       Error
-                        (Printf.sprintf
-                           "Session %s is not a child of the current session"
-                           session.id)
+                        (failure
+                           (Printf.sprintf
+                              "Session %s is not a child of the current \
+                               session"
+                              session.id))
                   | _ ->
                       let* override =
                         match input.model with
                         | None -> Ok None
                         | Some model ->
-                            Result.map Option.some (resolve_model model)
+                            resolve_model model
+                            |> Result.map Option.some
+                            |> Result.map_error failure
                       in
                       (* Continuing with a different agent switches the
                          child; an explicit model wins over the agent's
                          configured model, which wins over the
                          inherited one. *)
-                      (match existing with
-                      | Some session ->
-                          let switched = session.agent <> Some agent.id in
-                          if switched then session.agent <- Some agent.id;
-                          let model =
-                            match override with
-                            | Some _ as model -> model
-                            | None when switched ->
-                                Option.map model_ref_of_agent agent.model
-                            | None -> None
-                          in
-                          (match model with
-                          | Some model -> session.model <- Some model
-                          | None -> ());
-                          Session.touch session
-                      | None -> ());
+                      let* () =
+                        match existing with
+                        | None -> Ok ()
+                        | Some session ->
+                            let switched = session.agent <> Some agent.id in
+                            let model =
+                              match override with
+                              | Some _ as model -> model
+                              | None when switched ->
+                                  Option.map model_ref_of_agent agent.model
+                              | None -> None
+                            in
+                            let switch =
+                              match switch with
+                              | Some switch -> switch
+                              | None ->
+                                  fun session ~agent_id ~model ->
+                                    if switched then
+                                      session.Session.agent <- Some agent_id;
+                                    (match model with
+                                    | Some model ->
+                                        session.Session.model <- Some model
+                                    | None -> ());
+                                    Session.touch session;
+                                    Ok ()
+                            in
+                            if not switched && model = None then Ok ()
+                            else
+                              switch session ~agent_id:agent.id ~model
+                              |> Result.map_error (fun _ ->
+                                     unknown_failure
+                                       ("Failed to switch subagent session: "
+                                       ^ session.id))
+                      in
                       let model =
                         match override with
                         | Some _ as model -> model
@@ -345,13 +449,25 @@ module Subagent = struct
                       let child =
                         match existing with
                         | Some session -> Ok session
-                        | None ->
-                            Session_store.create store
-                              ~parentID:parent_session_id ~agent:agent.id
-                              ?model ~title:input.description ()
-                            |> Result.map_error (fun _ ->
-                                   "Parent session not found: "
-                                   ^ parent_session_id)
+                        | None -> (
+                            let created =
+                              match create_child with
+                              | Some create_child -> create_child ()
+                              | None ->
+                                  Session_store.create store
+                                    ~parentID:parent_session_id
+                                    ~agent:agent.id ?model
+                                    ~title:input.description ()
+                                  |> Result.map_error (fun _ -> `Other "")
+                            in
+                            created
+                            |> Result.map_error (function
+                                 | `Folder_not_found message ->
+                                     unknown_failure message
+                                 | `Other _ ->
+                                     unknown_failure
+                                       ("Parent session not found: "
+                                       ^ parent_session_id)))
                       in
                       let* child = child in
                       let running =
@@ -373,7 +489,8 @@ module Subagent = struct
                       let* () =
                         admit admission
                         |> Result.map_error (fun _ ->
-                               "Failed to prompt subagent: " ^ child.id)
+                               unknown_failure
+                                 ("Failed to prompt subagent: " ^ child.id))
                       in
                       (* The admitted prompt is the child's user
                          message; delivery/execution is the job's. *)
@@ -399,6 +516,14 @@ module Subagent = struct
                                 ("status", Json.String output.status);
                               ];
                         }))
+
+  let execute ~store ~agents ~authorize ~parent_session_id ?depth_limit
+      ?wait ?join ?resolve_model ?is_running ?on_progress ?admit ?start_job
+      ?switch ?create_child input =
+    execute_typed ~store ~agents ~authorize ~parent_session_id ?depth_limit
+      ?wait ?join ?resolve_model ?is_running ?on_progress ?admit ?start_job
+      ?switch ?create_child input
+    |> Result.map_error (fun failure -> failure.message)
 end
 
 (* ---------- question ---------- *)
@@ -569,46 +694,108 @@ Usage notes:
                   ];
             }
 
-  let option_of_json json =
-    let* label = string_field "label" json in
-    let* description = string_field "description" json in
-    Ok { label; description }
+  (* Input schema decode with Effect issue paths/messages:
+     questions[0].options[1].label and friends, all collected. *)
+  let validate json =
+    match json with
+    | Json.Object fields ->
+        let issues = ref [] in
+        let validate_option path json =
+          match json with
+          | Json.Object fields ->
+              let label =
+                validate_string issues fields (path ^ ".label") "label"
+              in
+              let description =
+                validate_string issues fields (path ^ ".description")
+                  "description"
+              in
+              (match (label, description) with
+              | Some label, Some description -> Some { label; description }
+              | _ -> None)
+          | _ ->
+              issues := !issues @ [ (path, "Expected an object") ];
+              None
+        in
+        let validate_prompt index json =
+          let path = Printf.sprintf "questions[%d]" index in
+          match json with
+          | Json.Object fields ->
+              let question =
+                validate_string issues fields (path ^ ".question") "question"
+              in
+              let header =
+                validate_string issues fields (path ^ ".header") "header"
+              in
+              let options =
+                match List.assoc_opt "options" fields with
+                | None ->
+                    issues :=
+                      !issues @ [ (path ^ ".options", "Missing key") ];
+                    None
+                | Some (Json.Array items) ->
+                    Some
+                      (List.filter_map
+                         (fun (index, item) ->
+                           validate_option
+                             (Printf.sprintf "%s.options[%d]" path index)
+                             item)
+                         (List.mapi (fun index item -> (index, item)) items))
+                | Some _ ->
+                    issues :=
+                      !issues @ [ (path ^ ".options", "Expected an array") ];
+                    None
+              in
+              let multiple =
+                match List.assoc_opt "multiple" fields with
+                | None -> None
+                | Some (Json.Bool value) -> Some value
+                | Some _ ->
+                    issues :=
+                      !issues
+                      @ [ (path ^ ".multiple", "Expected boolean") ];
+                    None
+              in
+              (match (question, header, options) with
+              | Some question, Some header, Some options ->
+                  Some { question; header; options; multiple }
+              | _ -> None)
+          | _ ->
+              issues := !issues @ [ (path, "Expected an object") ];
+              None
+        in
+        let questions =
+          match List.assoc_opt "questions" fields with
+          | None ->
+              issues := !issues @ [ ("questions", "Missing key") ];
+              None
+          | Some (Json.Array []) ->
+              issues :=
+                !issues
+                @ [
+                    ( "questions",
+                      "Expected a value with a length of at least 1" );
+                  ];
+              None
+          | Some (Json.Array items) ->
+              Some
+                (List.filter_map
+                   (fun (index, item) -> validate_prompt index item)
+                   (List.mapi (fun index item -> (index, item)) items))
+          | Some _ ->
+              issues := !issues @ [ ("questions", "Expected an array") ];
+              None
+        in
+        (match (!issues, questions) with
+        | [], Some questions -> Ok { questions }
+        | _ -> Error !issues)
+    | _ -> Error [ ("root", "Expected an object") ]
 
-  let prompt_of_json json =
-    let* question = string_field "question" json in
-    let* header = string_field "header" json in
-    let* options =
-      match Json.find "options" json with
-      | Some (Json.Array items) ->
-          List.fold_right
-            (fun item acc ->
-              let* option = option_of_json item in
-              let* acc = acc in
-              Ok (option :: acc))
-            items (Ok [])
-      | _ -> Error "options must be an array"
-    in
-    let* multiple =
-      match Json.find "multiple" json with
-      | None -> Ok None
-      | Some (Json.Bool value) -> Ok (Some value)
-      | Some _ -> Error "multiple must be a boolean"
-    in
-    Ok { question; header; options; multiple }
-
-  (* Input.questions is non-empty (Schema.isNonEmpty). *)
   let input_of_json json =
-    match Json.find "questions" json with
-    | Some (Json.Array (_ :: _ as items)) ->
-        List.fold_right
-          (fun item acc ->
-            let* prompt = prompt_of_json item in
-            let* acc = acc in
-            Ok (prompt :: acc))
-          items (Ok [])
-        |> Result.map (fun questions -> { questions })
-    | Some (Json.Array []) -> Error "questions must be non-empty"
-    | _ -> Error "questions must be an array"
+    match validate json with
+    | Ok input -> Ok input
+    | Error ((path, message) :: _) -> Error (path ^ ": " ^ message)
+    | Error [] -> Error "invalid input"
 end
 
 (* ---------- todowrite ---------- *)
@@ -721,22 +908,75 @@ Use it proactively when a task has 3 or more distinct steps, or when the user gi
         }
     end
 
-  let info_of_json json =
-    let* content = string_field "content" json in
-    let* status = string_field "status" json in
-    match status_of_string status with
-    | Some status -> Ok { content; status }
-    | None -> Error ("status must be one of pending, in_progress, completed, cancelled")
+  (* Input schema decode with Effect issue paths/messages. *)
+  let validate json =
+    match json with
+    | Json.Object fields ->
+        let issues = ref [] in
+        let validate_info index json =
+          let path = Printf.sprintf "todos[%d]" index in
+          match json with
+          | Json.Object fields ->
+              let content =
+                validate_string issues fields (path ^ ".content") "content"
+              in
+              let status =
+                match List.assoc_opt "status" fields with
+                | None ->
+                    issues :=
+                      !issues @ [ (path ^ ".status", "Missing key") ];
+                    None
+                | Some (Json.String text) -> (
+                    match status_of_string text with
+                    | Some status -> Some status
+                    | None ->
+                        issues :=
+                          !issues
+                          @ [
+                              ( path ^ ".status",
+                                "Expected \"pending\" | \"in_progress\" | \
+                                 \"completed\" | \"cancelled\"" );
+                            ];
+                        None)
+                | Some _ ->
+                    issues :=
+                      !issues
+                      @ [
+                          ( path ^ ".status",
+                            "Expected \"pending\" | \"in_progress\" | \
+                             \"completed\" | \"cancelled\"" );
+                        ];
+                    None
+              in
+              (match (content, status) with
+              | Some content, Some status -> Some { content; status }
+              | _ -> None)
+          | _ ->
+              issues := !issues @ [ (path, "Expected an object") ];
+              None
+        in
+        let todos =
+          match List.assoc_opt "todos" fields with
+          | None ->
+              issues := !issues @ [ ("todos", "Missing key") ];
+              None
+          | Some (Json.Array items) ->
+              Some
+                (List.filter_map
+                   (fun (index, item) -> validate_info index item)
+                   (List.mapi (fun index item -> (index, item)) items))
+          | Some _ ->
+              issues := !issues @ [ ("todos", "Expected an array") ];
+              None
+        in
+        (match (!issues, todos) with
+        | [], Some todos -> Ok { todos }
+        | _ -> Error !issues)
+    | _ -> Error [ ("root", "Expected an object") ]
 
   let input_of_json json =
-    match Json.find "todos" json with
-    | Some (Json.Array items) ->
-        List.fold_right
-          (fun item acc ->
-            let* info = info_of_json item in
-            let* acc = acc in
-            Ok (info :: acc))
-          items (Ok [])
-        |> Result.map (fun todos -> { todos })
-    | _ -> Error "todos must be an array"
+    match validate json with
+    | Ok input -> Ok input
+    | Error ((path, message) :: _) -> Error (path ^ ": " ^ message)
+    | Error [] -> Error "invalid input"
 end

@@ -100,17 +100,19 @@ type tool_hooks = {
     (Tool_task.Question.form_request -> Tool_task.Question.form_state)
     option;
   subagent_handler :
-    (Message.json ->
+    (Message.json * ((string * Message.json) list -> unit) ->
     (string * Message.json option * (string * Message.json) list option,
-     string)
+     Tool_loop.host_failure)
     result)
     option;
   websearch_handler :
-    (Message.json ->
+    (Message.json * ((string * Message.json) list -> unit) ->
     (string * Message.json option * (string * Message.json) list option,
-     string)
+     Tool_loop.host_failure)
     result)
     option;
+  todo_enabled : bool option;
+  full_codemode : bool;
   skill_resolve :
     (string -> (Instructions.skill option, string) result) option;
   instruction_discover : (Tool_read.discover_info -> unit) option;
@@ -167,6 +169,8 @@ let no_tool_hooks =
     media_handler = None;
     cd_handler = None;
     classify_handler = None;
+    todo_enabled = None;
+    full_codemode = false;
   }
 
 type t = {
@@ -845,6 +849,8 @@ let drain runner ~session_id ?(reach_queue = true) () =
                             ?media_handler:hooks.media_handler
                             ?cd_handler:hooks.cd_handler
                             ?classify_handler:hooks.classify_handler
+                            ?todo_enabled:hooks.todo_enabled
+                            ~full_codemode:hooks.full_codemode
                             ?ends_turn_tool:
                               (Option.map
                                  (fun _ -> "structured_output")

@@ -373,6 +373,7 @@ let materialize registry (skill, id) =
   in
   Result.map
     (fun content ->
+      Instructions.register_origin_version id skill.version;
       {
         Instructions.id;
         name = id;
@@ -381,7 +382,9 @@ let materialize registry (skill, id) =
         autoinvoke = None;
         path = Instructions.uri ~file:manifest_name id;
         content;
-        files = [];
+        (* Virtual files besides SKILL.md, by path; bodies load on
+           use through the registry, not through the record. *)
+        files = List.map (fun (file, _digest) -> (file, "")) skill.files;
         origin_server = Some skill.server;
       })
     content

@@ -6862,6 +6862,11 @@ let dispatch context (call : Tool_loop.call) =
           context.Tool_loop.progress
       in
       host.repl_message_id <- context.Tool_loop.message_id;
+      (* Left set after dispatch: a backgrounded script's inner
+         calls still name this execute call as their parent, and
+         direct calls ignore it (codemode gate in the question
+         leaf). The next execute dispatch overwrites it. *)
+      context.Tool_loop.parent_call_id := Some call.id;
       match
         execute_tool_full host ~session_id:context.session_id ~mode ?progress
           call.input
