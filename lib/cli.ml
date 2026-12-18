@@ -4354,6 +4354,20 @@ let acp_ask_hook :
     (Permission.request -> Permission.reply * string option) option ref =
   ref None
 
+(* ACP slash command execution (turn.ts submit -> session.command):
+   execute_server_command is defined with the serve section below;
+   filled at module load. Returns Error message on failure. *)
+let acp_command_hook :
+    (context ->
+     directory:string ->
+     session_id:string ->
+     name:string ->
+     text:string ->
+     (unit, string) result)
+    option
+    ref =
+  ref None
+
 let question_cancelled_feedback =
   "This non-interactive run cannot ask the user questions, so the question \
    was cancelled. Continue without an answer; make reasonable assumptions \
@@ -13613,7 +13627,7 @@ let acp_command args =
                     ( Permission.Reject,
                       Some Permission.permission_rejected_feedback ))
           in
-          let turn ~session_id ~prompt:_ ~emit =
+          let turn ~session_id ~prompt:prepared ~emit =
             let session =
               Option.bind !acp_store (fun store ->
                   Session_store.get store session_id)
@@ -13635,6 +13649,136 @@ let acp_command args =
                   Option.value session.Session.agent
                     ~default:Session.default_agent
                 in
+                (* turn.ts submit: synthetic context first (steer,
+                   resume:false), then compaction / catalog command
+                   / prompt with files+skills. Previously only the
+                   visible text was admitted and the rest dropped. *)
+                if prepared.Acp.synthetic <> [] then
+                  ignore
+                    (Session_deep.admit ctx.deep ~session_id
+                       ~id:("msg_" ^ Message.Identifier.ascending ())
+                       ~kind:"synthetic"
+                       ~payload:
+                         (Json.Object
+                            [
+                              ( "text",
+                                Json.String
+                                  (String.concat "\n\n"
+                                     prepared.Acp.synthetic) );
+                              ( "description",
+                                Json.String "ACP embedded context" );
+                            ])
+                       ~delivery:"steer"
+                       ~admitted_after:(Session.count session));
+                let slash = prepared.Acp.slash in
+                let command_names =
+                  Server_seed.commands_with
+                    ~plugin_commands:ctx.plugin_commands
+                    ~entries:ctx.config_entries ~mcp_prompts:[] ctx.config
+                  |> List.filter_map (fun command ->
+                         match Json.find "name" command with
+                         | Some (Json.String name) -> Some name
+                         | _ -> None)
+                in
+                let outcome =
+                  match slash with
+                  | Some ("compact", _) ->
+                      compact_session_now ctx session_id;
+                      `Done
+                  | Some (name, args)
+                    when List.mem name command_names -> (
+                      match !acp_command_hook with
+                      | Some hook -> (
+                          match
+                            hook ctx ~directory:cwd ~session_id ~name
+                              ~text:args
+                          with
+                          | Ok () -> `Command
+                          | Error message -> `Error message)
+                      | None -> `Prompt)
+                  | _ -> `Prompt
+                in
+                (match outcome with
+                 | `Done ->
+                     Ok (Acp.prompt_response ~terminal:Acp.Succeeded ())
+                 | `Error message -> Error (Acp.service_failure message)
+                 | `Command ->
+                     (* turn.ts execute: command prompt returns
+                        succeeded at once; the admitted turn streams
+                        behind it through the live emit. *)
+                     ignore
+                       (Thread.create
+                          (fun () ->
+                            ignore
+                              (stream_turn ~ask:acp_ask ctx ~session
+                                 ~agent_id
+                                 ~model:
+                                   (Option.value session.Session.model
+                                      ~default:model)
+                                 ~emit:emit_event);
+                            persist_session ctx session)
+                          ());
+                     Ok (Acp.prompt_response ~terminal:Acp.Succeeded ())
+                 | `Prompt ->
+                     let skill =
+                       match slash with
+                       | Some (name, _) ->
+                           List.find_opt
+                             (fun (skill : Instructions.skill) ->
+                               skill.id = name)
+                             (skills_of ~directory:cwd ctx)
+                       | None -> None
+                     in
+                     (match skill with
+                      | Some skill ->
+                          ignore
+                            (Session.add_message session
+                               (Message.Skill
+                                  {
+                                    base =
+                                      {
+                                        Message.id = Message.create_id ();
+                                        metadata = None;
+                                        time_created = Message.now_ms ();
+                                      };
+                                    skill = skill.id;
+                                    name = skill.name;
+                                    text = skill.content;
+                                  }))
+                      | None -> ());
+                     let files =
+                       match prepared.Acp.files with
+                       | [] -> None
+                       | files ->
+                           Some
+                             (List.map
+                                (fun (uri, name) ->
+                                  Message.Object
+                                    ([ ("uri", Message.String uri) ]
+                                    @
+                                    match name with
+                                    | Some name ->
+                                        [ ("name", Message.String name) ]
+                                    | None -> []))
+                                files)
+                     in
+                     let skills =
+                       Option.map
+                         (fun (skill : Instructions.skill) ->
+                           [
+                             Message.Object
+                               [
+                                 ("id", Message.String skill.id);
+                                 ("name", Message.String skill.name);
+                                 ("text", Message.String skill.content);
+                               ];
+                           ])
+                         skill
+                     in
+                     ignore
+                       (Session.add_message session
+                          (Message.user ?files ?skills prepared.Acp.text));
+                     persist_session ctx session;
                 (match
                    stream_turn
                      ~ask:acp_ask
@@ -13677,7 +13821,7 @@ let acp_command args =
                          text;
                      Ok
                        (Acp.prompt_response ~terminal:Acp.Succeeded ?finish
-                          ()))
+                          ())))
           in
           (* acp/catalog.ts: models/modes/commands for
              configOptions + available_commands_update. *)
@@ -13772,8 +13916,13 @@ let acp_command args =
             }
           in
           let server =
-            Acp.create_server ~version ~turn ~catalog:acp_catalog ()
+            Acp.create_server ~version ~turn ~catalog:acp_catalog
+              ~store:ctx.store ~persist:(persist_session ctx) ()
           in
+          server.Acp.cancel_handler <-
+            Some
+              (fun session_id ->
+                ignore (Session_execution.interrupt session_id));
           server.Acp.steer_handler <-
             Some
               (fun session_id prepared ->
@@ -13795,7 +13944,28 @@ let acp_command args =
                        ~kind:"user"
                        ~payload:
                          (Json.Object
-                            [ ("text", Json.String prepared.Acp.text) ])
+                            ([ ("text", Json.String prepared.Acp.text) ]
+                            @
+                            match prepared.Acp.files with
+                            | [] -> []
+                            | files ->
+                                [
+                                  ( "files",
+                                    Json.Array
+                                      (List.map
+                                         (fun (uri, name) ->
+                                           Json.Object
+                                             ([ ("uri", Json.String uri) ]
+                                             @
+                                             match name with
+                                             | Some name ->
+                                                 [
+                                                   ( "name",
+                                                     Json.String name );
+                                                 ]
+                                             | None -> []))
+                                         files) );
+                                ]))
                        ~delivery:"steer" ~admitted_after:0);
                   true
                 end);
@@ -13874,8 +14044,6 @@ let acp_command args =
           acp_ask_hook := None;
           acp_wake_emit_hook := None;
           acp_elicit_hook := None;
-          List.iter (persist_session ctx)
-            (Session_store.list server.Acp.store ~limit:10000 ());
           close_context ctx;
           0
         end
@@ -15318,6 +15486,24 @@ let execute_server_command ctx ~directory ~mcp_registry ~session_id ~name
                 admit_command_prompt ctx ~session_id ~text:evaluated
                   ~payload
               end))
+
+let () =
+  acp_command_hook :=
+    Some
+      (fun ctx ~directory ~session_id ~name ~text ->
+        match
+          execute_server_command ctx ~directory
+            ~mcp_registry:
+              (match !namespace_mcp_registry with
+               | Some registry -> registry
+               | None ->
+                   Mcp_wiring.of_config ~directory ~version
+                     ~credentials:ctx.credentials ctx.config)
+            ~session_id ~name ~text
+            ~payload:(Json.Object [ ("delivery", Json.String "steer") ])
+        with
+        | Ok () -> Ok ()
+        | Error (_, message) -> Error message)
 
 let generate_for_session ctx ~session_id ~prompt ~payload =
   (* handlers/session.ts session.generate: the v2.5.1 payload is

@@ -453,8 +453,16 @@ let promote_inbox_locked ?(reach = `Steer) state (session : Session.t) =
                         | Some (Json.Array files) when files <> [] ->
                             Some (List.map message_json_of_json files)
                         | _ -> None);
-                     agents = None;
-                     skills = None;
+                     agents =
+                       (match Json.find "agents" item.payload with
+                        | Some (Json.Array agents) when agents <> [] ->
+                            Some (List.map message_json_of_json agents)
+                        | _ -> None);
+                     skills =
+                       (match Json.find "skills" item.payload with
+                        | Some (Json.Array skills) when skills <> [] ->
+                            Some (List.map message_json_of_json skills)
+                        | _ -> None);
                    }
              in
              ignore (Session.add_message session message);

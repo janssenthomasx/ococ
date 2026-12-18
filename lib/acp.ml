@@ -802,14 +802,31 @@ type server = {
      prepared prompt as a steer inbox item (resume:false);
      returns false when no turn is running. *)
   mutable steer_handler : (string -> prompt_content -> bool) option;
+  (* Host persistence (service.ts talks to the server store, never
+     a private one): cli wires the shared DB-backed store plus a
+     per-operation persist, so list/load/delete survive restarts
+     and a delete cannot resurrect at exit. *)
+  persist : Session.t -> unit;
+  (* session/cancel + close interrupt the running turn
+     (turn.ts cancel/close -> session.interrupt). *)
+  mutable cancel_handler : (string -> unit) option;
+  (* turn.ts FiberMap: one active prompt per session; a second
+     concurrent prompt fails instead of queueing behind dispatch. *)
+  active_prompts : (string, unit) Hashtbl.t;
+  state_mutex : Mutex.t;
+  (* Per-dispatch context keyed by thread: concurrent requests
+     (prompt + cancel/steer/other session) each own their emit
+     sink and after-response queue instead of sharing globals. *)
+  dispatches : (int, (Json.t -> unit) * Json.t list ref) Hashtbl.t;
 }
 
 let create_server ?(version = default_version) ?(config_options = fun _ -> [])
-    ?(catalog = fun () -> empty_catalog) ~turn () =
+    ?(catalog = fun () -> empty_catalog) ?store ?(persist = fun _ -> ())
+    ~turn () =
   {
     version;
     catalog;
-    store = Session_store.create_store ();
+    store = Option.value store ~default:(Session_store.create_store ());
     attached = Hashtbl.create 16;
     capabilities = no_capabilities;
     config_options;
@@ -821,7 +838,16 @@ let create_server ?(version = default_version) ?(config_options = fun _ -> [])
     next_request_id = 1;
     after_response = [];
     steer_handler = None;
+    persist;
+    cancel_handler = None;
+    active_prompts = Hashtbl.create 8;
+    state_mutex = Mutex.create ();
+    dispatches = Hashtbl.create 8;
   }
+
+let with_state server f =
+  Mutex.lock server.state_mutex;
+  Fun.protect ~finally:(fun () -> Mutex.unlock server.state_mutex) f
 
 (* elicitation/create round trip (acp/elicitation.ts ask): only
    when the client advertised form elicitation and a stdio channel
@@ -2186,14 +2212,21 @@ let replay_history ?compaction ~cwd session =
    buffer when there is one, otherwise straight to the wire via
    the background writer (turn.ts background consumer). *)
 let emit_notification server notification =
-  Mutex.lock server.emit_mutex;
-  (match server.current_emit with
-   | Some emit -> emit notification
-   | None -> (
-       match server.background_write with
-       | Some write -> write notification
-       | None -> ()));
-  Mutex.unlock server.emit_mutex
+  let dispatch =
+    with_state server (fun () ->
+        Hashtbl.find_opt server.dispatches (Thread.id (Thread.self ())))
+  in
+  match dispatch with
+  | Some (emit, _) -> emit notification
+  | None -> (
+      match server.background_write with
+      | Some write -> write notification
+      | None -> (
+          Mutex.lock server.emit_mutex;
+          (match server.current_emit with
+           | Some emit -> emit notification
+           | None -> ());
+          Mutex.unlock server.emit_mutex))
 
 let emit_child_live server ~root_session_id child event =
   if server.capabilities.child_session_updates then
@@ -2246,11 +2279,14 @@ let attach server session cwd additional_directories =
       cancelled = false;
     }
   in
-  Hashtbl.replace server.attached session.Session.id attached;
+  with_state server (fun () ->
+      Hashtbl.replace server.attached session.Session.id attached);
   attached
 
 let require_attached server session_id =
-  match Hashtbl.find_opt server.attached session_id with
+  match
+    with_state server (fun () -> Hashtbl.find_opt server.attached session_id)
+  with
   | Some attached -> Ok attached
   | None -> Error (session_not_found session_id)
 
@@ -2427,9 +2463,7 @@ let queue_attach_updates server attached =
       @ [ ("compact", "Compact the session") ]
       @ catalog.skills
     in
-    server.after_response <-
-      server.after_response
-      @ [
+    let notification =
           update_notification ~session_id
             (obj
                [
@@ -2444,8 +2478,14 @@ let queue_attach_updates server attached =
                               ("description", str description);
                             ])
                         commands) );
-               ]);
-        ]
+               ])
+    in
+    match
+      with_state server (fun () ->
+          Hashtbl.find_opt server.dispatches (Thread.id (Thread.self ())))
+    with
+    | Some (_, after) -> after := !after @ [ notification ]
+    | None -> server.after_response <- server.after_response @ [ notification ]
   end
 
 let additional_of params =
@@ -2476,6 +2516,7 @@ let new_session server params =
   match session_params server params ~create:true with
   | Error e -> Error e
   | Ok attached ->
+      server.persist attached.session;
       queue_attach_updates server attached;
       Ok
         (obj
@@ -2504,9 +2545,12 @@ let get_existing server params =
           | None -> Error (session_not_found session_id)
           | Some session ->
               let known_cwd =
-                match Hashtbl.find_opt server.attached session_id with
+                match
+                  with_state server (fun () ->
+                      Hashtbl.find_opt server.attached session_id)
+                with
                 | Some attached -> attached.cwd
-                | None -> cwd
+                | None -> session.Session.location.directory
               in
               if known_cwd <> cwd then
                 Error
@@ -2577,6 +2621,7 @@ let fork_session server params =
                    }
            | [] -> ());
           Session.touch forked;
+          server.persist forked;
           let attached =
             attach server forked source.cwd source.additional_directories
           in
@@ -2613,13 +2658,11 @@ let list_sessions server params =
         |> List.filter (fun session ->
                match cwd_filter with
                | None -> true
-               | Some cwd -> (
-                   match Hashtbl.find_opt server.attached session.Session.id with
-                   | Some attached -> attached.cwd = cwd
-                   | None -> false))
+               | Some cwd -> session.Session.location.directory = cwd)
         |> List.map (fun session ->
                let attached =
-                 Hashtbl.find_opt server.attached session.Session.id
+                 with_state server (fun () ->
+                     Hashtbl.find_opt server.attached session.Session.id)
                in
                let cwd =
                  match attached with
@@ -2677,20 +2720,25 @@ let list_sessions server params =
 let delete_session server params =
   let session_id = Option.value (string_field "sessionId" params) ~default:"" in
   ignore (Session_store.remove server.store session_id);
-  Hashtbl.remove server.attached session_id;
+  with_state server (fun () -> Hashtbl.remove server.attached session_id);
   Ok (obj [])
 
 let close_session server params =
   let session_id = Option.value (string_field "sessionId" params) ~default:"" in
-  (match Hashtbl.find_opt server.attached session_id with
+  (match
+     with_state server (fun () -> Hashtbl.find_opt server.attached session_id)
+   with
   | Some attached ->
       attached.cancelled <- true;
+      (match server.cancel_handler with
+       | Some handler -> handler session_id
+       | None -> ());
       (* service.ts discardUnprompted: closing a never-prompted empty
          session removes it instead of keeping it. *)
       if (not attached.prompted) && Session.count attached.session = 0 then
         ignore (Session_store.remove server.store session_id)
   | None -> ());
-  Hashtbl.remove server.attached session_id;
+  with_state server (fun () -> Hashtbl.remove server.attached session_id);
   Ok (obj [])
 
 let set_mode server params =
@@ -2711,6 +2759,7 @@ let set_mode server params =
           then Error (invalid_mode mode)
           else begin
             attached.session.Session.agent <- Some mode;
+            server.persist attached.session;
             Ok (obj [])
           end)
 
@@ -2728,6 +2777,7 @@ let set_config_option server params =
           let catalog = server.catalog () in
           let session = attached.session in
           let reply () =
+            server.persist attached.session;
             Ok
               (obj
                  [ ("configOptions", arr (config_options_of server attached)) ])
@@ -2852,16 +2902,61 @@ let prompt server ~emit params =
       match prepare_prompt blocks with
       | Error e -> Error e
       | Ok prepared ->
-          attached.prompted <- true;
-          attached.cancelled <- false;
-          Session.add_user attached.session prepared.text;
-          server.turn ~session_id ~prompt:prepared ~emit)
+          (* turn.ts prompt: synchronous FiberMap claim, a second
+             concurrent prompt for the session fails. The host
+             turn admits the prepared prompt (files/synthetic/
+             slash/skill) itself; adding bare text here discarded
+             everything but the visible text. *)
+          let claimed =
+            with_state server (fun () ->
+                if Hashtbl.mem server.active_prompts session_id then false
+                else begin
+                  Hashtbl.replace server.active_prompts session_id ();
+                  true
+                end)
+          in
+          if not claimed then
+            Error
+              (service_failure ~service:"session"
+                 ("Session already has an active ACP prompt: " ^ session_id))
+          else begin
+            attached.prompted <- true;
+            attached.cancelled <- false;
+            let result =
+              Fun.protect
+                ~finally:(fun () ->
+                  with_state server (fun () ->
+                      Hashtbl.remove server.active_prompts session_id))
+                (fun () -> server.turn ~session_id ~prompt:prepared ~emit)
+            in
+            server.persist attached.session;
+            match result with
+            | Ok response when attached.cancelled ->
+                (* settle: interrupted terminal, whatever the turn
+                   folded before the interrupt landed. *)
+                Ok
+                  (obj
+                     (List.map
+                        (fun (name, value) ->
+                          if name = "stopReason" then
+                            (name, str "cancelled")
+                          else (name, value))
+                        (match response with
+                         | Json.Object fields -> fields
+                         | _ -> [])))
+            | result -> result
+          end)
 
 let cancel server params =
   let session_id = Option.value (string_field "sessionId" params) ~default:"" in
-  (match Hashtbl.find_opt server.attached session_id with
+  (match
+     with_state server (fun () -> Hashtbl.find_opt server.attached session_id)
+   with
   | Some attached -> attached.cancelled <- true
   | None -> ());
+  (match server.cancel_handler with
+   | Some handler -> handler session_id
+   | None -> ());
   ()
 
 let steer server params =
@@ -2910,17 +3005,26 @@ let handle server message =
   let method_ = string_field "method" message in
   let params = Option.value (field "params" message) ~default:(obj []) in
   let notifications = ref [] in
+  let after = ref [] in
+  (* Live connection (serve_stdio installed the writer): updates
+     stream to the wire as they happen, so a permission request
+     never overtakes the tool_call update that precedes it and
+     the client sees tokens during the turn, not after it.
+     Without a writer (unit handle_line) they buffer in order. *)
+  let sink notification =
+    match server.background_write with
+    | Some write -> write notification
+    | None -> notifications := notification :: !notifications
+  in
   let emit update =
     let session_id =
       Option.value (string_field "sessionId" params) ~default:""
     in
-    notifications :=
-      update_notification ~session_id update :: !notifications
+    sink (update_notification ~session_id update)
   in
-  Mutex.lock server.emit_mutex;
-  server.current_emit <-
-    Some (fun notification -> notifications := notification :: !notifications);
-  Mutex.unlock server.emit_mutex;
+  let thread_id = Thread.id (Thread.self ()) in
+  with_state server (fun () ->
+      Hashtbl.replace server.dispatches thread_id (sink, after));
   let dispatch () =
     match method_ with
     | Some "initialize" ->
@@ -2948,27 +3052,24 @@ let handle server message =
             data = obj [];
           }
   in
-  match (id, method_) with
-  | None, Some "session/cancel" ->
-      cancel server params;
-      []
-  | None, _ -> [] (* other notifications are ignored *)
-  | Some id, _ ->
-      let response =
-        match
-          Fun.protect
-            ~finally:(fun () ->
-              Mutex.lock server.emit_mutex;
-              server.current_emit <- None;
-              Mutex.unlock server.emit_mutex)
-            dispatch
-        with
-        | Ok result -> result_response id result
-        | Error error -> error_response id error
-      in
-      let after = server.after_response in
-      server.after_response <- [];
-      List.rev !notifications @ [ response ] @ after
+  Fun.protect
+    ~finally:(fun () ->
+      with_state server (fun () -> Hashtbl.remove server.dispatches thread_id))
+    (fun () ->
+      match (id, method_) with
+      | None, Some "session/cancel" ->
+          cancel server params;
+          []
+      | None, _ -> [] (* other notifications are ignored *)
+      | Some id, _ ->
+          let response =
+            match dispatch () with
+            | Ok result -> result_response id result
+            | Error error -> error_response id error
+          in
+          let legacy_after = server.after_response in
+          server.after_response <- [];
+          List.rev !notifications @ [ response ] @ !after @ legacy_after)
 
 let handle_line server line =
   let trimmed = String.trim line in
@@ -3146,6 +3247,12 @@ let serve_stdio server ?(input = stdin) ?(output = stdout) () =
   server.request_client <- Some request;
   server.background_write <- Some write;
   ignore (Thread.create reader ());
+  (* Concurrent dispatch (agent.ts handlers run as independent
+     fibers): a prompt turn no longer blocks session/cancel,
+     _session/steering, or prompts on other sessions behind it.
+     Writes stay serialized in [write]; per-dispatch emit/after
+     state is thread-keyed in [handle]. *)
+  let workers = ref [] in
   let rec loop () =
     Mutex.lock inbox_mutex;
     while Queue.is_empty inbox && not !closed do
@@ -3163,9 +3270,17 @@ let serve_stdio server ?(input = stdin) ?(output = stdout) () =
              { code = -32700; message = "Parse error"; data = obj [] });
         loop ()
     | Some (Ok message) ->
-        List.iter write (handle server message);
+        let worker =
+          Thread.create
+            (fun () ->
+              try List.iter write (handle server message)
+              with _ -> ())
+            ()
+        in
+        workers := worker :: !workers;
         loop ()
   in
   loop ();
+  List.iter Thread.join !workers;
   server.background_write <- None;
   server.request_client <- None
