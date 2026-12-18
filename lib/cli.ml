@@ -4807,6 +4807,24 @@ let acp_command_hook :
     ref =
   ref None
 
+(* TUI typed server command (prompt/index.tsx session.command):
+   execute_server_command is defined with the serve section
+   below; filled at module load. [None] = not a server command
+   (typed text is an ordinary prompt); [Some (Ok text)] = the
+   prompt text the command admits, [Ok None] = admitted
+   elsewhere (subagent command). *)
+let tui_server_command_hook :
+    (context ->
+     directory:string ->
+     mcp_registry:Mcp_wiring.t ->
+     session_id:string ->
+     name:string ->
+     args:string ->
+     (string option, string) result option)
+    option
+    ref =
+  ref None
+
 (* run (noninteractive.ts): forms are never shown on a TTY; a
    question cancels with feedback, any other input request cancels
    and fails the run. Set for the duration of [run]. *)
@@ -12156,6 +12174,15 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
      via on_session_changed; host state below must not keep reading
      the startup session *)
   let current_session = ref session in
+  (* command-specific agent/model override (config command
+     agent/model): session.command runs after the composer
+     selection commit, so the override wins for the turn it
+     admits; consumed by the next transport call for that
+     session *)
+  let command_override :
+      (string * string option * Message.model_ref option) option ref =
+    ref None
+  in
   let transport (request : Tui_live.request) emit ask =
     (* The turn runs against the session the prompt was admitted
        to: session.new/session.clear and tab switches replace the
@@ -12173,6 +12200,21 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
     session.agent <- Some request.agent;
     if request.model.Message.id <> "" then
       session.model <- Some request.model;
+    let agent_id, model =
+      match !command_override with
+      | Some (session_id, agent, model)
+        when session_id = session.Session.id ->
+          command_override := None;
+          (match agent with
+           | Some agent_id -> session.agent <- Some agent_id
+           | None -> ());
+          (match model with
+           | Some model -> session.model <- Some model
+           | None -> ());
+          ( Option.value agent ~default:request.agent,
+            Option.value model ~default:request.model )
+      | _ -> (request.agent, request.model)
+    in
     (* /goal server command: execute against the goal plugin, then
        the kickoff/continuation synthetic drives the turn. *)
     let prompt = String.trim request.prompt in
@@ -12212,8 +12254,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
     Tui_live.set_structured_error None;
     ensure_catalog ctx;
     match
-      stream_turn ~ask ctx ~session ~agent_id:request.agent
-        ~model:request.model ~emit
+      stream_turn ~ask ctx ~session ~agent_id ~model ~emit
     with
     | Ok () -> Ok ()
     | Error message ->
@@ -12300,6 +12341,56 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         })
       registry.Mcp_wiring.servers
   in
+  (* typed server commands (/review, /init, /automation, config,
+     MCP prompt, plugin transform) execute like session.command *)
+  Tui_app.server_command_hook :=
+    (fun ~session_id ~name ~args ->
+      match !tui_server_command_hook with
+      | None -> None
+      | Some execute ->
+          let session =
+            match Session_store.get ctx.store session_id with
+            | Some _ as found -> found
+            | None
+              when (!current_session).Session.id = session_id ->
+                (* draft session: register the live object so
+                   command execution resolves it, like transport *)
+                ignore (Session_store.put ctx.store !current_session);
+                Some !current_session
+            | None -> None
+          in
+          let before_agent =
+            Option.bind session (fun s -> s.Session.agent)
+          in
+          let before_model =
+            Option.bind session (fun s -> s.Session.model)
+          in
+          ignore (mcp_servers ());
+          let registry = Option.get !mcp_registry_cache in
+          let directory =
+            match session with
+            | Some s -> s.Session.location.directory
+            | None -> directory
+          in
+          let result =
+            execute ctx ~directory ~mcp_registry:registry ~session_id
+              ~name ~args
+          in
+          (match (result, session) with
+           | Some (Ok (Some _)), Some s
+             when s.Session.agent <> before_agent
+                  || s.Session.model <> before_model ->
+               command_override :=
+                 Some
+                   ( session_id,
+                     (if s.Session.agent <> before_agent then
+                        s.Session.agent
+                      else None),
+                     if s.Session.model <> before_model then
+                       s.Session.model
+                     else None )
+           | _ -> ());
+          result);
   let workspace_name () =
     match Credential.active_entry ctx.credentials "opencode" with
     | Some entry -> (
@@ -12407,6 +12498,24 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         (match !tui_plugin_commands_hook with
          | Some commands -> commands ()
          | None -> [])
+      ~server_commands:
+        (Server_seed.commands_with ~plugin_commands:ctx.plugin_commands
+           ~entries:ctx.config_entries
+           ~mcp_prompts:
+             (match !mcp_registry_cache with
+              | Some registry -> Mcp_wiring.prompts registry
+              | None -> [])
+           ctx.config
+         |> List.filter_map (fun command ->
+                match Json.find "name" command with
+                | Some (Json.String name) ->
+                    Some
+                      ( name,
+                        match Json.find "description" command with
+                        | Some (Json.String description) ->
+                            Some description
+                        | _ -> None )
+                | _ -> None))
       ~plugin_slot_texts:
         (match !tui_plugin_slots_hook with
          | Some slots ->
@@ -16679,6 +16788,17 @@ let command_model_of_string text =
    markdown directories in entry order, then builtins init/review,
    MCP prompts, and plugin transform commands. Later registrations
    replace earlier ones (State editor map set). *)
+(* tool/plugin/automation.ts PROMPT_AUTOMATION
+   (plugin/command/automation.txt) *)
+let command_automation_template =
+  "Manage this project's automations.\n\nRequest: $ARGUMENTS\n\nUse \
+   the `automation` tools: `tools.automation.create` to add one, and \
+   `list`, `update`, `pause`, `resume` or `delete` to manage them \
+   (find ids with `list`). Their descriptions explain triggers and \
+   actions. If the request is empty, list the automations with \
+   their name, trigger, status and next run.\n\nReply in one line: \
+   what changed and when it runs.\n"
+
 let server_command_registry ctx ~directory ~mcp_registry =
   let registry = ref [] in
   let add name command =
@@ -16707,6 +16827,19 @@ let server_command_registry ctx ~directory ~mcp_registry =
          description =
            Some "review changes [commit|branch|pr], defaults to uncommitted";
        });
+  if ctx.config.Config.automations <> Some false then
+    add "automation"
+      (Command_template
+         {
+           template = command_automation_template;
+           agent = None;
+           model = None;
+           subagent = None;
+           description =
+             Some
+               "create an automation, or list, update, pause, resume \
+                and delete this project's automations";
+         });
   List.iter
     (fun prompt ->
       add (Mcp_wiring.prompt_command_name prompt) (Command_mcp_prompt prompt))
@@ -16804,14 +16937,21 @@ let admit_command_prompt ctx ~session_id ~text ~payload =
       in
       ignore
         (Session_deep.commit_revert ctx.deep ctx.store ~session_id);
-      if Json.find "resume" payload = Some (Json.Bool false) then
-        ignore
-          (Session_deep.admit ctx.deep ~session_id
-             ~id:(Message.id message) ~kind:"user"
-             ~payload:(Json.Object [ ("text", Json.String text) ])
-             ~delivery ~admitted_after:(Session.count session))
-      else ignore (Session.add_message session message);
-      Ok ()
+      (* TUI expand mode: the composer admits the returned text
+         itself (idle turn / steer row / queued dock), so
+         execution must not admit a second copy. *)
+      if Json.find "tui_expand" payload = Some (Json.Bool true) then
+        Ok (Some text)
+      else begin
+        if Json.find "resume" payload = Some (Json.Bool false) then
+          ignore
+            (Session_deep.admit ctx.deep ~session_id
+               ~id:(Message.id message) ~kind:"user"
+               ~payload:(Json.Object [ ("text", Json.String text) ])
+               ~delivery ~admitted_after:(Session.count session))
+        else ignore (Session.add_message session message);
+        Ok (Some text)
+      end
 
 let execute_server_command ctx ~directory ~mcp_registry ~session_id ~name
     ~text ~payload =
@@ -16948,13 +17088,18 @@ let execute_server_command ctx ~directory ~mcp_registry ~session_id ~name
                 match child with
                 | Error (Session_store.Not_found id) ->
                     Error ("execution", "Session not found: " ^ id)
-                | Ok child ->
-                    admit_command_prompt ctx ~session_id:child.id
-                      ~text:
-                        ("You are a subagent spawned by another session.\n"
-                        ^ evaluated)
-                      ~payload:
-                        (Json.Object [ ("resume", Json.Bool false) ])
+                | Ok child -> (
+                    match
+                      admit_command_prompt ctx ~session_id:child.id
+                        ~text:
+                          ("You are a subagent spawned by another \
+                            session.\n"
+                          ^ evaluated)
+                        ~payload:
+                          (Json.Object [ ("resume", Json.Bool false) ])
+                    with
+                    | Ok _ -> Ok None
+                    | Error _ as error -> error)
               end
               else begin
                 (match agent with
@@ -16985,8 +17130,24 @@ let () =
             ~session_id ~name ~text
             ~payload:(Json.Object [ ("delivery", Json.String "steer") ])
         with
-        | Ok () -> Ok ()
-        | Error (_, message) -> Error message)
+        | Ok _ -> Ok ()
+        | Error (_, message) -> Error message);
+  tui_server_command_hook :=
+    Some
+      (fun ctx ~directory ~mcp_registry ~session_id ~name ~args ->
+        match
+          execute_server_command ctx ~directory ~mcp_registry
+            ~session_id ~name ~text:args
+            ~payload:
+              (Json.Object
+                 [
+                   ("delivery", Json.String "steer");
+                   ("tui_expand", Json.Bool true);
+                 ])
+        with
+        | Ok expanded -> Some (Ok expanded)
+        | Error ("not_found", _) -> None
+        | Error (_, message) -> Some (Error message))
 
 let generate_for_session ctx ~session_id ~prompt ~payload =
   (* handlers/session.ts session.generate: the v2.5.1 payload is
@@ -17252,8 +17413,12 @@ let configure_server_hooks ctx ~directory ~mcp_registry =
   Server_handlers.command_hook :=
     Some
       (fun ~session_id ~name ~text ~payload ->
-        execute_server_command ctx ~directory ~mcp_registry ~session_id
-          ~name ~text ~payload);
+        match
+          execute_server_command ctx ~directory ~mcp_registry
+            ~session_id ~name ~text ~payload
+        with
+        | Ok _ -> Ok ()
+        | Error _ as error -> error);
   Server_handlers.generate_hook :=
     Some
       (fun ~session_id ~prompt ~payload ->

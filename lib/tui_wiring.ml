@@ -420,7 +420,8 @@ type reference_candidate = {
 }
 
 let candidates_of ?(files = true) ?(skills = []) ?(references = [])
-    ~plugin_commands ~directory ~agents ~commands () =
+    ?(server_commands = []) ~plugin_commands ~directory ~agents
+    ~commands () =
   ignore commands;
   {
     (* The @file walk stats the whole tree (seconds on a large
@@ -490,6 +491,14 @@ let candidates_of ?(files = true) ?(skills = []) ?(references = [])
          insert); palette-only commands have no slash entry.
          [commands] still drives the command palette. *)
       Tui_slash.completion_options
+        ~server:
+          (List.map
+             (fun (name, description) ->
+               {
+                 Tui_slash.server_name = name;
+                 server_description = description;
+               })
+             server_commands)
         ~plugin:
           (List.filter_map
              (fun (c : Tui_plugin_js.command) ->
@@ -718,7 +727,8 @@ let tabs_scope_of settings_stored =
       | _ -> "cwd")
   | None -> "cwd"
 
-let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_panel
+let data_of ?commands ?(plugin_commands = []) ?(server_commands = [])
+    ?(plugin_slot_texts = []) ?plugin_panel
     ?default_model
     ?workspace_name
     ?themes ?theme_name ?theme_mode ?screens
@@ -797,7 +807,8 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_
     candidates =
       (let t = Unix.gettimeofday () in
        let result =
-         candidates_of ~files:(not light) ~plugin_commands ~directory
+         candidates_of ~files:(not light) ~plugin_commands
+           ~server_commands ~directory
            ~skills:
              (match skills with
               | Tui_dialogs.Loaded loaded -> loaded

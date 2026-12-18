@@ -459,6 +459,25 @@ let pending_update_hook :
 let set_pending_hooks ~admit ~update =
   pending_admit_hook := admit;
   pending_update_hook := update
+
+(* Server (session.command) slash execution, installed by the
+   host: prompt/index.tsx submitInner checks the location
+   command list (config/markdown commands, init/review/automation
+   builtins, MCP prompts, plugin transform commands) and sends
+   session.command instead of a prompt. The hook executes the
+   command server-side and returns the prompt text it admits
+   (template/MCP expansion), [Ok None] when execution admitted
+   elsewhere (subagent command), [Error message] on failure, or
+   [None] when the name is not a server command at all (the
+   typed text then goes to the model as an ordinary prompt,
+   like the original). *)
+let server_command_hook :
+    (session_id:string ->
+     name:string ->
+     args:string ->
+     (string option, string) result option)
+    ref =
+  ref (fun ~session_id:_ ~name:_ ~args:_ -> None)
 let debug_fps_is_enabled () = !debug_fps_enabled
 let set_frame_stats ~fps ~frame_ms = debug_fps_stats := (fps, frame_ms)
 
@@ -3648,6 +3667,39 @@ let rec dispatch_command state command =
                "This prompt cannot be queued"),
           Continue )
       else
+        (* server commands are queueable (autocomplete queueable):
+           session.command with delivery queue admits the
+           expanded prompt text parked until the turn ends *)
+        let expanded =
+          if String.length text > 1 && text.[0] = '/' then
+            let body = String.sub text 1 (String.length text - 1) in
+            let name, raw_args =
+              match String.index_opt body ' ' with
+              | Some i ->
+                  ( String.sub body 0 i,
+                    String.sub body (i + 1)
+                      (String.length body - i - 1) )
+              | None -> (body, "")
+            in
+            match
+              !server_command_hook
+                ~session_id:(Session.id (tui state).Tui.session)
+                ~name ~args:raw_args
+            with
+            | Some (Ok (Some expanded)) -> `Text expanded
+            | Some (Ok None) -> `Handled
+            | Some (Error message) -> `Error message
+            | None -> `Text text
+          else `Text text
+        in
+        (match expanded with
+        | `Handled -> (state, Continue)
+        | `Error message ->
+            ( show_toast state
+                (Tui_screens.toast_make ~title:"Failed to run command"
+                   ~variant:Tui_screens.Toast_error message),
+              Continue )
+        | `Text text -> begin
         let files = state.input.Tui_input.files in
         let state =
           admit_pending state ~delivery:Queue ~text ~files
@@ -3666,6 +3718,7 @@ let rec dispatch_command state command =
           let live = Tui_live.begin_turn state.live text in
           ({ state with live }, Submit text)
         end
+        end)
   | "session.tab.close" | "session.tab.reopen" ->
       let key =
         if command = "session.tab.close" then Tui_sidebar.Leader_w
@@ -4817,82 +4870,114 @@ let submit_prompt_inner ?(files = []) state text =
   end
 
 (* typed slash command (autocomplete dismissed, pasted, or with
-   arguments): dispatch, never send to the model as a prompt *)
+   arguments): dispatch, never send to the model as a prompt.
+   Resolution order mirrors prompt/index.tsx submitInner:
+   argument keymap commands (cd/rename/btw) run locally, then a
+   name in the location command list goes to session.command
+   (server hook), and anything else is an ordinary prompt. *)
+let parse_slash_head trimmed =
+  (* prompt/parse.ts parseSlashHead with /\s/: name up to the
+     first whitespace, arguments verbatim after that one
+     separator character *)
+  if String.length trimmed > 1 && trimmed.[0] = '/' then
+    let body = String.sub trimmed 1 (String.length trimmed - 1) in
+    let rec find i =
+      if i >= String.length body then None
+      else if
+        body.[i] = ' ' || body.[i] = '\t' || body.[i] = '\n'
+        || body.[i] = '\r'
+      then Some i
+      else find (i + 1)
+    in
+    match find 0 with
+    | Some i ->
+        Some
+          ( String.sub body 0 i,
+            String.sub body (i + 1) (String.length body - i - 1) )
+    | None -> Some (body, "")
+  else None
+
 let submit_prompt ?(files = []) state text =
   let trimmed = String.trim text in
-  let slash =
-    if String.length trimmed > 1 && trimmed.[0] = '/' then
-      let body = String.sub trimmed 1 (String.length trimmed - 1) in
-      let name, args =
-        match String.index_opt body ' ' with
-        | Some i ->
-            ( String.sub body 0 i,
-              String.trim
-                (String.sub body (i + 1) (String.length body - i - 1)) )
-        | None -> (body, "")
-      in
-      if name = "secret" then None
-      else
-        match Tui_slash.resolve name with
-        | Some command -> Some (command.Tui_slash.id, args)
-        | None when name = "goal" -> Some ("goal", args)
-        | None -> (
-            (* plugin slash (arguments or not): typed form runs
-               the keymap command, never the model *)
-            match
-              List.find_opt
-                (fun (o : Tui_input.completion_option) ->
-                  o.command_id <> None
-                  && (o.value = name || List.mem name o.aliases))
-                state.candidates.commands
-            with
-            | Some option ->
-                let raw_args =
-                  match String.index_opt body ' ' with
-                  | Some i ->
-                      String.sub body (i + 1)
-                        (String.length body - i - 1)
-                  | None -> ""
-                in
-                Some
-                  ( "plugin.command:"
-                    ^ Option.value option.command_id ~default:name,
-                    raw_args )
-            | None -> None)
-    else None
-  in
-  match slash with
-  | Some ("session.rename", args) when args <> "" ->
-      (state, Rename_submit (Session.id (tui state).Tui.session, args))
-  | Some ("session.cd", args) ->
-      if String.trim args = "" then
-        ( show_toast state
-            (Tui_screens.toast_make ~variant:Tui_screens.Toast_error
-               "Directory is required"),
-          Continue )
-      else (state, Command ("session.cd:" ^ args))
-  | Some ("session.aside", args) ->
-      if is_home state then
-        ( show_toast state
-            (Tui_screens.toast_make ~variant:Tui_screens.Toast_warning
-               "Open a session first"),
-          Continue )
-      else if String.trim args = "" then (open_btw_prompt state, Continue)
-      else
-        ( open_btw state ~question:(String.trim args) ~answer:"",
-          Command ("btw:" ^ String.trim args) )
-  | Some ("goal", _args) ->
-      (* /goal drives a turn: submit through the transport, which
-         executes the goal command and runs the kickoff synthetic.
-         Dispatching it as a bare Command only wrote the kickoff
-         into history and never started the turn, so the next
-         ordinary prompt answered kickoff+prompt together. *)
+  match parse_slash_head trimmed with
+  | Some (name, _) when name = "secret" ->
       submit_prompt_inner ~files state text
-  | Some (id, args)
-    when String.length id > 15
-         && String.sub id 0 15 = "plugin.command:" ->
-      (state, Command (id ^ "\n" ^ args))
-  | Some (id, _) -> dispatch_command state id
+  | Some (name, raw_args) -> (
+      let args = String.trim raw_args in
+      match Tui_slash.resolve name with
+      | Some command -> (
+          match command.Tui_slash.id with
+          | "session.rename" when args <> "" ->
+              ( state,
+                Rename_submit (Session.id (tui state).Tui.session, args) )
+          | "session.cd" ->
+              if args = "" then
+                ( show_toast state
+                    (Tui_screens.toast_make
+                       ~variant:Tui_screens.Toast_error
+                       "Directory is required"),
+                  Continue )
+              else (state, Command ("session.cd:" ^ args))
+          | "session.aside" ->
+              if is_home state then
+                ( show_toast state
+                    (Tui_screens.toast_make
+                       ~variant:Tui_screens.Toast_warning
+                       "Open a session first"),
+                  Continue )
+              else if args = "" then (open_btw_prompt state, Continue)
+              else
+                ( open_btw state ~question:args ~answer:"",
+                  Command ("btw:" ^ args) )
+          | id -> dispatch_command state id)
+      | None -> (
+          (* plugin keymap slash (arguments or not): typed form
+             runs the keymap command, never the model *)
+          match
+            List.find_opt
+              (fun (o : Tui_input.completion_option) ->
+                o.command_id <> None
+                && (o.value = name || List.mem name o.aliases))
+              state.candidates.commands
+          with
+          | Some option ->
+              ( state,
+                Command
+                  ( "plugin.command:"
+                    ^ Option.value option.command_id ~default:name
+                    ^ "\n" ^ raw_args ) )
+          | None -> (
+              (* server command (init/review/automation, config,
+                 MCP prompt, plugin transform): execute through
+                 the host hook; the admitted prompt text drives
+                 the turn / steer / queue exactly like a typed
+                 prompt. A config command named goal replaces
+                 the goal plugin, so the hook is consulted
+                 before the /goal transport path. *)
+              match
+                !server_command_hook
+                  ~session_id:(Session.id (tui state).Tui.session)
+                  ~name ~args:raw_args
+              with
+              | Some (Ok (Some expanded)) ->
+                  submit_prompt_inner ~files state expanded
+              | Some (Ok None) -> (state, Continue)
+              | Some (Error message) ->
+                  ( show_toast state
+                      (Tui_screens.toast_make
+                         ~title:"Failed to run command"
+                         ~variant:Tui_screens.Toast_error message),
+                    Continue )
+              | None when name = "goal" ->
+                  (* /goal drives a turn: submit through the
+                     transport, which executes the goal command
+                     and runs the kickoff synthetic. Dispatching
+                     it as a bare Command only wrote the kickoff
+                     into history and never started the turn, so
+                     the next ordinary prompt answered
+                     kickoff+prompt together. *)
+                  submit_prompt_inner ~files state text
+              | None -> submit_prompt_inner ~files state text)))
   | None -> submit_prompt_inner ~files state text
 
 let on_turn_event state event =

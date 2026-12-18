@@ -36,8 +36,8 @@ let builtin_commands =
     ("goal", Some "keep working until an objective is met [pause|resume|clear]");
     ( "automation",
       Some
-        "create an automation, or list, pause, resume and delete this \
-         project's automations" );
+        "create an automation, or list, update, pause, resume and delete \
+         this project's automations" );
   ]
 
 let command_info name description =

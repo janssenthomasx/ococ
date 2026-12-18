@@ -390,7 +390,7 @@ let () =
   check "command.list merge"
     (names
      = [
-         "init"; "review"; "goal"; "mock_srv:extra"; "mock_srv:greet"; "ship";
+         "init"; "review"; "goal"; "automation"; "mock_srv:extra"; "mock_srv:greet"; "ship";
          "deploy"; "nested/review";
        ]);
   let init_info = List.hd commands in

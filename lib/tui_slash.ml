@@ -151,6 +151,22 @@ type plugin_command = {
   plugin_arguments : bool;
 }
 
+(* builtin server commands (core plugin/command.ts init/review,
+   tool/plugin/automation.ts automation, plugin/goal.ts goal):
+   always registered, queueable like other server commands *)
+let builtin_server_commands =
+  [
+    ("goal", "keep working until an objective is met [pause|resume|clear]");
+    ( "automation",
+      "create an automation, or list, update, pause, resume and delete \
+       this project's automations" );
+    ("review", "review changes [commit|branch|pr], defaults to uncommitted");
+    ("init", "guided AGENTS.md setup");
+  ]
+
+let is_builtin_server_command name =
+  List.mem_assoc name builtin_server_commands
+
 let completion_options ?(server = []) ?(plugin = []) ?(in_session = true)
     ?(highlights = false) ?(update = false) ?(restart = false) () :
     Tui_input.completion_option list =
@@ -173,9 +189,6 @@ let completion_options ?(server = []) ?(plugin = []) ?(in_session = true)
                (Some (Option.value c.description ~default:c.title))
              c.name)
   in
-  (* builtin server commands (core plugin/command.ts init/review,
-     tool/plugin/automation.ts automation, plugin/goal.ts goal):
-     always registered, queueable like other server commands *)
   let server =
     List.fold_left
       (fun acc (name, description) ->
@@ -186,16 +199,7 @@ let completion_options ?(server = []) ?(plugin = []) ?(in_session = true)
             server_description = Some description;
           }
           :: acc)
-      server
-      [
-        ("goal", "keep working until an objective is met [pause|resume|clear]");
-        ( "automation",
-          "create an automation, or list, pause, resume and delete this \
-           project's automations" );
-        ( "review",
-          "review changes [commit|branch|pr], defaults to uncommitted" );
-        ("init", "guided AGENTS.md setup");
-      ]
+      server builtin_server_commands
   in
   let server_options =
     List.map
