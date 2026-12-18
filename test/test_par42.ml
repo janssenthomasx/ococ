@@ -79,7 +79,7 @@ let () =
           a_b_c ``code ` tick`` **bold *em* end**")
   in
   check "strikethrough" (contains inline "gone");
-  check "image" (contains inline "alt (https://e.x/i.png)");
+  check "image" (contains inline "alt" && not (contains inline "i.png"));
   check "autolink" (contains inline "https://e.x");
   check "escape" (contains inline "*star*");
   check "intraword underscore" (contains inline "a_b_c");

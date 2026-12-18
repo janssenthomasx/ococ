@@ -754,7 +754,7 @@ let wrap_styled width s =
    image label/url (imageText/image). Rendered mode conceals the
    markers; source mode keeps them. Spans nest recursively. *)
 let rec inline_markdown ?(bold_base = false) ?(underline_base = false)
-    ?(italic_base = false) ?(refs = []) ~color ~theme ~mode ~base_fg text =
+    ?(italic_base = false) ?(_refs = []) ~color ~theme ~mode ~base_fg text =
   let md = theme.Tui_theme.markdown in
   let span ?(bold = bold_base) ?(italic = italic_base)
       ?(underline = underline_base) fg s =
@@ -764,7 +764,7 @@ let rec inline_markdown ?(bold_base = false) ?(underline_base = false)
      color/attributes, so a reset inside cannot strip them *)
   let nested fg ~bold ~italic ~underline inner =
     inline_markdown ~bold_base:bold ~italic_base:italic
-      ~underline_base:underline ~refs ~color ~theme ~mode ~base_fg:fg inner
+      ~underline_base:underline ~color ~theme ~mode ~base_fg:fg inner
   in
   let n = String.length text in
   let is_space c = c = ' ' || c = '\t' in
@@ -834,11 +834,6 @@ let rec inline_markdown ?(bold_base = false) ?(underline_base = false)
     | _ -> None
   in
 
-  let norm_label x =
-    let b=Buffer.create (String.length x) in let sp=ref true in
-    String.iter (fun c -> if c=' '||c='\t' then (if not !sp then Buffer.add_char b ' '; sp:=true) else (Buffer.add_char b (Char.lowercase_ascii c); sp:=false)) (trim x);
-    trim (Buffer.contents b) in
-  let ref_url label = List.assoc_opt (norm_label label) refs in
   (* bracket span starting at i: (label, after) *)
   let bracket i =
     let rec go j d = if j>=n then None else if text.[j]='\\'&&j+1<n then go (j+2) d else if text.[j]='[' then go (j+1) (d+1) else if text.[j]=']' then if d=0 then Some j else go (j+1) (d-1) else go (j+1) d in
@@ -922,19 +917,6 @@ let rec inline_markdown ?(bold_base = false) ?(underline_base = false)
           | _ -> plain i (i + 1); go (i + 1)
         end
         else if
-          (* footnote reference [^id]: no conceal in the query;
-             keep verbatim, label-colored *)
-          c = '[' && i + 1 < stop && text.[i + 1] = '^'
-          && bracket i <> None
-        then begin
-          match bracket i with
-          | Some (_, after) when after <= stop ->
-              Buffer.add_string buf
-                (span md.link_text (String.sub text i (after - i)));
-              go after
-          | _ -> plain i (i + 1); go (i + 1)
-        end
-        else if
           (* reference / collapsed / shortcut link, image ref:
              conceal brackets + label (markdown_inline query) *)
           (c = '[' || (c = '!' && i + 1 < stop && text.[i + 1] = '['))
@@ -949,26 +931,29 @@ let rec inline_markdown ?(bold_base = false) ?(underline_base = false)
                 if after < stop && text.[after] = '[' then
                   match bracket after with
                   | Some (lab2, after2) when after2 <= stop ->
-                      let key = if lab2 = "" then label else lab2 in
-                      (match ref_url key with
-                       | Some url -> Some (url, after2)
-                       | None -> None)
+                      if trim label = "" then None
+                      else Some (lab2, after2)
                   | _ -> None
-                else if after < stop && text.[after] = ':' then None
-                else
-                  match ref_url label with
-                  | Some url -> Some (url, after)
-                  | None -> None
+                else if after < stop && text.[after] = ':' then
+                  (* definition line: [label]: shown verbatim *)
+                  Some ("\000def", after)
+                else if trim label = "" then None
+                else Some ("", after)
               in
               (match full with
-               | Some (url, after2) ->
+               | Some (lab2, after2) ->
                    (match mode with
                     | Rendered ->
-                        if img then begin
-                          Buffer.add_string buf (span ~underline:true md.image_text label);
-                          Buffer.add_string buf (span base_fg " (");
-                          Buffer.add_string buf (span ~underline:true md.image url);
-                          Buffer.add_string buf (span base_fg ")")
+                        if lab2 = "\000def" then
+                          Buffer.add_string buf
+                            (span ~underline:true md.link_text
+                               ("[" ^ label ^ "]"))
+                        else if img then begin
+                          Buffer.add_string buf (span ~underline:true md.link_text label);
+                          if lab2 <> "" then
+                            Buffer.add_string buf
+                              (span ~underline:true md.link_text
+                                 ("[" ^ lab2 ^ "]"))
                         end else begin
                           let lb = Buffer.create 32 in
                           render lb (open_i + 1) (open_i + 1 + String.length label);
@@ -1002,15 +987,12 @@ let rec inline_markdown ?(bold_base = false) ?(underline_base = false)
               (match mode with
                | Rendered ->
                    Buffer.add_string buf
-                     (span ~underline:true md.image_text label);
-                   Buffer.add_string buf (span base_fg " (");
-                   Buffer.add_string buf (span ~underline:true md.image url);
-                   Buffer.add_string buf (span base_fg ")")
+                     (span ~underline:true md.link_text label)
                | Source ->
                    Buffer.add_string buf
-                     (span ~underline:true md.image_text ("![" ^ label ^ "]"));
+                     (span ~underline:true md.link_text ("![" ^ label ^ "]"));
                    Buffer.add_string buf
-                     (span ~underline:true md.image ("(" ^ url ^ ")")));
+                     (span ~underline:true md.link ("(" ^ url ^ ")")));
               go after
           | _ ->
               plain i (i + 1);
@@ -2092,71 +2074,6 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
        | None -> "-")
   in
   let lines = String.split_on_char '\n' text in
-  (* link reference definitions [label]: dest "title" (outside
-     fences); first definition wins, labels case/space-folded *)
-  let refs =
-    let norm x =
-      let b = Buffer.create (String.length x) in
-      let sp = ref true in
-      String.iter
-        (fun c ->
-          if c = ' ' || c = '\t' then begin
-            if not !sp then Buffer.add_char b ' ';
-            sp := true
-          end else begin
-            Buffer.add_char b (Char.lowercase_ascii c);
-            sp := false
-          end)
-        (trim x);
-      trim (Buffer.contents b)
-    in
-    let parse_def line =
-      let t = trim line in
-      let n = String.length t in
-      if n > 2 && t.[0] = '[' && t.[1] <> '^' then
-        match String.index_opt t ']' with
-        | Some j when j + 1 < n && t.[j + 1] = ':' ->
-            let rest = trim (String.sub t (j + 2) (n - j - 2)) in
-            if rest = "" then None
-            else
-              let url =
-                if rest.[0] = '<' then
-                  match String.index_opt rest '>' with
-                  | Some e -> String.sub rest 1 (e - 1)
-                  | None -> rest
-                else
-                  match String.index_opt rest ' ' with
-                  | Some e -> String.sub rest 0 e
-                  | None -> rest
-              in
-              Some (norm (String.sub t 1 (j - 1)), url)
-        | _ -> None
-      else None
-    in
-    let rec scan in_fence acc = function
-      | [] -> List.rev acc
-      | line :: rest ->
-          let t = trim line in
-          let fence =
-            String.length t >= 3
-            && (starts_with "```" t || starts_with "~~~" t)
-          in
-          if fence then scan (not in_fence) acc rest
-          else if in_fence then scan in_fence acc rest
-          else
-            match parse_def line with
-            | Some (k, v) when not (List.mem_assoc k acc) ->
-                scan in_fence ((k, v) :: acc) rest
-            | _ -> scan in_fence acc rest
-    in
-    scan false [] lines
-  in
-  (* cache must not mix documents with different definitions *)
-  let key_prefix =
-    key_prefix
-    ^ String.concat ";" (List.map (fun (k, v) -> k ^ "=" ^ v) refs)
-    ^ "|"
-  in
   (* fence state: (marker char, opening run length) *)
   let fence_open line =
     let t = trim line in
@@ -2182,8 +2099,7 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
     let shown =
       match mode with
       | Rendered ->
-          inline_markdown ~bold_base:true ~refs
-            ~underline_base:(level = 1) ~color ~theme ~mode
+          inline_markdown ~bold_base:true             ~underline_base:(level = 1) ~color ~theme ~mode
             ~base_fg:md.heading heading
       | Source ->
           Tui_theme.style ~enabled:color ~fg:md.heading ~bold:true
@@ -2392,10 +2308,10 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                     let shown =
                       match mode with
                       | Rendered ->
-                          inline_markdown ~italic_base:true ~refs ~color ~theme
+                          inline_markdown ~italic_base:true ~color ~theme
                             ~mode ~base_fg:md.block_quote inner
                       | Source ->
-                          inline_markdown ~italic_base:true ~refs ~color ~theme
+                          inline_markdown ~italic_base:true ~color ~theme
                             ~mode ~base_fg:md.block_quote t
                     in
                     let avail = max 1 (width - Tui.text_width prefix) in
@@ -2448,7 +2364,7 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                         in
                         let wrapped =
                           wrap_styled avail
-                            (inline_markdown ~refs ~color ~theme ~mode ~base_fg
+                            (inline_markdown ~color ~theme ~mode ~base_fg
                                item)
                         in
                         let rendered =
@@ -2493,7 +2409,7 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                           in
                           let rendered =
                             wrap_styled width
-                              (inline_markdown ~refs ~color ~theme ~mode
+                              (inline_markdown ~color ~theme ~mode
                                  ~base_fg line)
                           in
                           finish None false
