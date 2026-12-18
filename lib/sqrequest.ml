@@ -21,7 +21,10 @@
 
    sqrequest discovery, in order: [$OPENCODE_SQREQUEST],
    a [sqrequest] binary next to the running executable
-   (release layout), then PATH.
+   (release layout; the GitHub release asset name
+   [sqrequest-linux-x64] and other [sqrequest-*] names in
+   that directory are accepted too, so downloading both
+   assets side by side works without renaming), then PATH.
 
    Wire contract: sqrequest runs in two modes.
    - Host mode (no arguments): resident, multiplexed.
@@ -79,17 +82,60 @@ let find_in_path name =
                let candidate = Filename.concat dir name in
                if executable candidate then Some candidate else None)
 
+(* Release asset names users download side by side without
+   renaming (WSL report: sqrequest-linux-x64 next to
+   opencode-fast-linux-x64 was missed and free models silently
+   fell back to curl). *)
+let candidate_names =
+  [
+    "sqrequest";
+    "sqrequest-linux-x64";
+    "sqrequest-linux-arm64";
+    "sqrequest-darwin-x64";
+    "sqrequest-darwin-arm64";
+    "sqrequest.exe";
+  ]
+
+let has_prefix prefix value =
+  String.length value >= String.length prefix
+  && String.sub value 0 (String.length prefix) = prefix
+
+let find_in_dir dir =
+  match
+    List.find_map
+      (fun name ->
+        let candidate = Filename.concat dir name in
+        if executable candidate then Some candidate else None)
+      candidate_names
+  with
+  | Some _ as found -> found
+  | None -> (
+      (* Any other sqrequest-* executable in the directory. *)
+      match Sys.readdir dir with
+      | exception Sys_error _ -> None
+      | entries ->
+          Array.to_list entries |> List.sort String.compare
+          |> List.find_map (fun name ->
+                 if has_prefix "sqrequest-" name then
+                   let candidate = Filename.concat dir name in
+                   if executable candidate then Some candidate else None
+                 else None))
+
+let missing_message =
+  "sqrequest not found: free models need the bundled sqrequest \
+   program (the free gateway rejects curl with a free usage \
+   limit). Download sqrequest-linux-x64 from the same GitHub \
+   release and put it next to the opencode executable (keeping \
+   that name is fine), or set OPENCODE_SQREQUEST=/path/to/sqrequest. \
+   Set OPENCODE_TRANSPORT=curl to force curl anyway."
+
 let find () =
   match Sys.getenv_opt "OPENCODE_SQREQUEST" with
   | Some path when path <> "" && executable path -> Some path
   | _ -> (
-      let sibling =
-        Filename.concat
-          (Filename.dirname Sys.executable_name)
-          "sqrequest"
-      in
-      if executable sibling then Some sibling
-      else find_in_path "sqrequest")
+      match find_in_dir (Filename.dirname Sys.executable_name) with
+      | Some _ as found -> found
+      | None -> find_in_path "sqrequest")
 
 let last_engine : engine option ref = ref None
 

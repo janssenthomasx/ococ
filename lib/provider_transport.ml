@@ -1537,6 +1537,21 @@ let send_stream_once ?on_info (request : request) ~on_chunk =
            OPENCODE_TRANSPORT=sqrequest forbids the curl
            fallback. *)
         let engine = Sqrequest.resolve ~curl_path:request.curl_path in
+        (* Free model + auto + no sqrequest found: do not fall
+           back to curl (gateway answers free usage limit);
+           fail loudly with the fix instead. Explicit curl
+           (OPENCODE_TRANSPORT=curl or custom curl_path) is
+           the user's choice and still goes through. *)
+        if
+          engine = Sqrequest.Curl && is_free_request request
+          && request.curl_path = "curl"
+          && Sqrequest.mode () = Sqrequest.Auto
+          && Sqrequest.find () = None
+        then
+          Error
+            (make_error ~message:Sqrequest.missing_message
+               ~problem:"network" ~retryable:false ())
+        else begin
         (match engine with
          | Sqrequest.Curl -> warn_free_fallback request
          | Sqrequest.Sqrequest _ -> ());
@@ -1547,6 +1562,7 @@ let send_stream_once ?on_info (request : request) ~on_chunk =
              | `Retry_spawn ->
                  send_stream_spawn ?on_info ~engine request headers ~on_chunk)
          | _ -> send_stream_spawn ?on_info ~engine request headers ~on_chunk)
+        end
 
 (* A sqrequest failure is final: no fallback retry on another
    engine. A spawn failure (e.g. OPENCODE_TRANSPORT=sqrequest
