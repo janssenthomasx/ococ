@@ -328,13 +328,16 @@ let () =
   in
   let paths = Global_paths.of_env env in
   check "test home isolated" (paths.home = home);
-  check "config under test home"
-    (paths.config = home ^ "/.config/opencode");
-  check "data under test home"
-    (paths.data = home ^ "/.local/share/opencode");
-  check "cache under test home" (paths.cache = home ^ "/.cache/opencode");
-  check "state under test home"
-    (paths.state = home ^ "/.local/state/opencode");
+  (* OPENCODE_TEST_HOME only overrides the reported home; XDG
+     roots still resolve from os.homedir() (preload.ts sets the
+     XDG variables explicitly for isolation). *)
+  check "config under real home"
+    (paths.config = "/real/home/.config/opencode");
+  check "data under real home"
+    (paths.data = "/real/home/.local/share/opencode");
+  check "cache under real home" (paths.cache = "/real/home/.cache/opencode");
+  check "state under real home"
+    (paths.state = "/real/home/.local/state/opencode");
   let env_xdg = function
     | "HOME" -> Some "/real/home"
     | "OPENCODE_TEST_HOME" -> Some home

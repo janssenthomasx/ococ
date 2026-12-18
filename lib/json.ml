@@ -214,6 +214,11 @@ let parse input =
   let peek () = if !pos < len then Some input.[!pos] else None in
   let rec skip_space_and_comments () =
     match peek () with
+    (* A leading UTF-8 BOM is accepted by jsonc-parser/Bun. *)
+    | Some '\xef'
+      when !pos = 0 && len >= 3 && input.[1] = '\xbb' && input.[2] = '\xbf' ->
+        pos := 3;
+        skip_space_and_comments ()
     | Some (' ' | '\t' | '\n' | '\r') ->
         incr pos;
         skip_space_and_comments ()
@@ -371,6 +376,39 @@ let parse input =
     end
     else fail_at start ("Expected " ^ word)
   in
+  (* JS object semantics: a duplicate key keeps its first
+     position and takes the last value. *)
+  let dedup_fields fields =
+    let count = List.length fields in
+    if count < 2 then fields
+    else if count <= 32 then begin
+      let rec has_dup = function
+        | [] -> false
+        | (key, _) :: rest ->
+            List.mem_assoc key rest || has_dup rest
+      in
+      if not (has_dup fields) then fields
+      else
+        List.fold_left
+          (fun acc (key, value) ->
+            if List.mem_assoc key acc then
+              List.map
+                (fun (k, v) -> if k = key then (k, value) else (k, v))
+                acc
+            else acc @ [ (key, value) ])
+          [] fields
+    end
+    else begin
+      let seen = Hashtbl.create 64 in
+      let order = ref [] in
+      List.iter
+        (fun (key, value) ->
+          if not (Hashtbl.mem seen key) then order := key :: !order;
+          Hashtbl.replace seen key value)
+        fields;
+      List.rev_map (fun key -> (key, Hashtbl.find seen key)) !order
+    end
+  in
   (* Cooperative yield on large inputs: the catalog decode runs
      on a background thread, but OCaml systhreads share one
      runtime lock, so an 800ms multi-MB parse starves the TUI
@@ -446,12 +484,12 @@ let parse input =
             skip_space_and_comments ();
             if peek () = Some '}' then begin
               incr pos;
-              Object (List.rev ((key, value) :: acc))
+              Object (dedup_fields (List.rev ((key, value) :: acc)))
             end
             else fields ((key, value) :: acc)
         | Some '}' ->
             incr pos;
-            Object (List.rev ((key, value) :: acc))
+            Object (dedup_fields (List.rev ((key, value) :: acc)))
         | _ -> fail "Expected ',' or '}'"
       in
       fields []

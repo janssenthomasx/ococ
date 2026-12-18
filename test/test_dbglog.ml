@@ -44,6 +44,7 @@ let () =
   (* Default off: no file, enabled=false. *)
   let home = tmpdir () in
   Unix.putenv "OPENCODE_TEST_HOME" home;
+  Unix.putenv "XDG_DATA_HOME" (Filename.concat home ".local/share");
   Unix.putenv "OPENCODE_DEBUG_LOG" "0";
   Debug_log.reset_for_test ();
   Debug_log.init ~args:[ "run" ] ~version:"2.5.1" ();

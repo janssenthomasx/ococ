@@ -1105,21 +1105,39 @@ let log_level_rank () =
       | _ -> 1)
   | None -> 1
 
-(* logging.ts: every start appends the cli starting line to
-   <data>/log/opencode.log; --print-logs also mirrors to stderr. *)
+(* cli/index.ts loggedArgs: values after [service set] (or
+   [service set env <name>]) may be secrets and are redacted. *)
+let logged_args args =
+  let rec find index = function
+    | "service" :: "set" :: rest ->
+        index
+        + (match rest with "env" :: _ -> 4 | _ -> 3)
+    | _ :: rest -> find (index + 1) rest
+    | [] -> List.length args
+  in
+  let kept = find 0 args in
+  List.mapi (fun index arg -> if index < kept then arg else "<redacted>") args
+
+(* Observability file logger: every process appends to
+   <log>/opencode.log; OPENCODE_PRINT_LOGS=1 also mirrors to
+   stderr. Global directories are created first, as
+   Global.acquire does before any command runs. *)
 let append_log_line line =
   try
     let paths = Global_paths.current () in
-    Global_paths.ensure_dirs paths;
-    let oc =
-      open_out_gen [ Open_append; Open_creat; Open_text ] 0o644
+    Global_paths.ensure_directories paths;
+    let channel =
+      open_out_gen
+        [ Open_append; Open_creat; Open_binary ]
+        0o666
         (Filename.concat paths.Global_paths.log "opencode.log")
     in
-    output_string oc line;
-    close_out oc
-  with _ -> ()
+    output_string channel line;
+    close_out channel
+  with Sys_error _ | Unix.Unix_error _ -> ()
 
 let print_logs_start args =
+  let args = logged_args args in
   let seed =
     int_of_float (Unix.gettimeofday () *. 1000.) lxor Unix.getpid ()
   in
@@ -1136,6 +1154,11 @@ let print_logs_start args =
     if Sys.getenv_opt "OPENCODE_PRINT_LOGS" = Some "1" then
       prerr_string line
   end
+  else
+    (* Directories still exist even when the INFO line is
+       filtered out by the log level. *)
+    (try Global_paths.ensure_directories (Global_paths.current ())
+     with Sys_error _ | Unix.Unix_error _ -> ())
 
 let print_logs_failed cause =
   match !print_logs_state with

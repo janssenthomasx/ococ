@@ -2696,18 +2696,28 @@ let parse_document ?getenv ~home ~dir ~source text =
         references )
   | Ok value -> (
       let normalized, legacy_diagnostics = normalize_legacy value in
-      match Config.decode normalized with
-      | Ok (info, found) ->
-          ( Some info,
-            List.map
-              (fun diagnostic -> { source; diagnostic })
-              (legacy_diagnostics @ found),
-            references )
-      | Error found ->
+      (* A non-object root is rejected outright: no document
+         entry at all (parseInfo returns undefined). *)
+      match value with
+      | Json.Object _ -> (
+          match Config.decode normalized with
+          | Ok (info, found) ->
+              ( Some info,
+                List.map
+                  (fun diagnostic -> { source; diagnostic })
+                  (legacy_diagnostics @ found),
+                references )
+          | Error found ->
+              ( None,
+                List.map
+                  (fun diagnostic -> { source; diagnostic })
+                  (legacy_diagnostics @ found),
+                references ))
+      | _ ->
           ( None,
             List.map
               (fun diagnostic -> { source; diagnostic })
-              (legacy_diagnostics @ found),
+              legacy_diagnostics,
             references ))
 
 let load_file ?getenv ~home path =
