@@ -712,6 +712,26 @@ let auth_login_help =
       "";
     ]
 
+let login_help =
+  String.concat "\n"
+    [
+      "DESCRIPTION";
+      "  Connect an integration (alias for auth login)";
+      "";
+      "USAGE";
+      "  opencode login [flags] [<target>]";
+      "";
+      "ARGUMENTS";
+      "  target string    Integration ID, name, or well-known provider URL (optional)";
+      "";
+      "FLAGS";
+      "  --method string    Authentication method ID";
+      "  --answer string    Provider form answer (key=value; repeat for multiple fields)";
+      "";
+      server_global_flags;
+      "";
+    ]
+
 let auth_logout_help =
   String.concat "\n"
     [
@@ -10524,10 +10544,10 @@ let auth_parse_positionals ~help ~command ~value_flags args =
     | Error message -> Error (error_exit help message)
     | Ok parsed -> Ok parsed
 
-let auth_login_command args =
+let auth_login_command ?(help = auth_login_help)
+    ?(command = "opencode auth login") args =
   match
-    auth_parse_positionals ~help:auth_login_help
-      ~command:"opencode auth login"
+    auth_parse_positionals ~help ~command
       ~value_flags:[ ("--method", "--method"); ("--answer", "--answer") ]
       args
   with
@@ -10565,7 +10585,7 @@ let auth_login_command args =
           close_context ctx;
           (match result with Ok () -> 0 | Error message -> auth_fail message)
       | _ :: _extra :: _ ->
-          error_exit auth_login_help
+          error_exit help
             (unexpected_positionals (List.tl parsed.positionals)))
 
 (* Interactive account picker (account.ts chooseIntegration /
@@ -10891,7 +10911,7 @@ let auth_command args =
     ~subs:
       [
         ("list", auth_list_help, auth_list_command);
-        ("login", auth_login_help, auth_login_command);
+        ("login", auth_login_help, fun args -> auth_login_command args);
         ("logout", auth_logout_help, auth_account_command ~kind:`Logout);
         ("export", auth_export_help, auth_export_command);
         ("import", auth_import_help, auth_import_command);
@@ -17464,6 +17484,7 @@ let completions_help_for args =
   | "mini" :: _ -> mini_help
   | "auth" :: "list" :: _ -> auth_list_help
   | "auth" :: "login" :: _ -> auth_login_help
+  | "login" :: _ -> login_help
   | "auth" :: "logout" :: _ -> auth_logout_help
   | "auth" :: "export" :: _ -> auth_export_help
   | "auth" :: "import" :: _ -> auth_import_help
@@ -17624,7 +17645,7 @@ let root_command args =
             error_exit root_help (unexpected_positionals extras))
 
 let known_commands =
-  [ "run"; "mini"; "auth"; "models"; "session"; "debug"; "acp"; "stats";
+  [ "run"; "mini"; "auth"; "login"; "models"; "session"; "debug"; "acp"; "stats";
     "service"; "serve"; "mcp"; "plugin"; "upgrade"; "update"; "uninstall";
     "api"; "reload"; "machine"; "pair" ]
 
@@ -18221,7 +18242,7 @@ let rec run argv =
                   && not
                     (List.mem first
                        [
-                         "auth"; "models"; "session"; "debug"; "stats";
+                         "auth"; "login"; "models"; "session"; "debug"; "stats";
                          "service"; "mcp"; "plugin"; "upgrade"; "update";
                          "uninstall"; "api"; "reload"; "machine"; "pair";
                        ]) ->
@@ -18256,6 +18277,8 @@ and dispatch = function
   | "run" :: rest -> run_command rest
   | "mini" :: rest -> mini_command rest
   | "auth" :: rest -> auth_command rest
+  | "login" :: rest ->
+      auth_login_command ~help:login_help ~command:"opencode login" rest
   | "models" :: rest -> models_command rest
   | "session" :: rest -> session_command rest
   | "debug" :: rest -> debug_command rest
