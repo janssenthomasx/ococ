@@ -6313,6 +6313,180 @@ let media_handler_of ctx ~session ~agent =
     else generate_video input
 
 
+(* cd tool host (tool/plugin/cd.ts): local paths only here; a
+   non-local computer prefix settles with the unable wording.
+   Takes effect from the next step: the session location moves,
+   the running step's context cwd is untouched. *)
+let cd_handler_of _ctx ~session path =
+  let module Cd = Tool_cd_classify.Cd in
+  match path with
+  | None ->
+      Ok
+        ( Cd.reset_content,
+          Some
+            (Message.Object
+               [ ("cwd", Message.Null); ("environment", Message.Null) ]),
+          None )
+  | Some trimmed ->
+      let local =
+        if String.starts_with ~prefix:"local:" trimmed then
+          Some (String.sub trimmed 6 (String.length trimmed - 6))
+        else if
+          String.contains trimmed ':'
+          && not (String.starts_with ~prefix:"/" trimmed)
+          && not (String.starts_with ~prefix:"~" trimmed)
+          && not (String.starts_with ~prefix:"." trimmed)
+        then None
+        else Some trimmed
+      in
+      (match local with
+      | None -> Error (Cd.unable (Some trimmed))
+      | Some raw ->
+          let expanded =
+            if raw = "~" then Sys.getenv_opt "HOME" |> Option.value ~default:raw
+            else if String.starts_with ~prefix:"~/" raw then
+              Filename.concat
+                (Option.value (Sys.getenv_opt "HOME") ~default:"")
+                (String.sub raw 2 (String.length raw - 2))
+            else if Filename.is_relative raw then
+              Filename.concat (session_directory session) raw
+            else raw
+          in
+          if not (Sys.file_exists expanded) then
+            Error (Cd.not_exist trimmed)
+          else if not (Sys.is_directory expanded) then
+            Error (Cd.not_directory trimmed)
+          else begin
+            session.Session.location <-
+              { session.Session.location with directory = expanded };
+            Ok
+              ( Cd.set_content expanded,
+                Some
+                  (Message.Object
+                     [
+                       ("cwd", Message.String expanded);
+                       ("environment", Message.String "local");
+                     ]),
+                None )
+          end)
+
+(* classify tool host (tool/plugin/classify.ts): resolve the
+   decision model (session provider first, else first available),
+   generate through Generate_ops, key answers by name. *)
+let classify_handler_of ctx ~session payload =
+  let module Classify = Tool_cd_classify.Classify in
+  let models = media_models ctx "decision" in
+  let field name =
+    match payload with
+    | Message.Object fields -> List.assoc_opt name fields
+    | _ -> None
+  in
+  let resolve =
+    match field "model" with
+    | Some (Message.String input) -> (
+        match String.index_opt input '/' with
+        | None -> Error (Classify.invalid_model input)
+        | Some i ->
+            let provider = String.sub input 0 i in
+            let id =
+              String.sub input (i + 1) (String.length input - i - 1)
+            in
+            if provider = "" || id = "" then
+              Error (Classify.invalid_model input)
+            else
+              match
+                List.find_opt
+                  (fun (m : Models_catalog.model_info) ->
+                    m.provider_id = provider && m.model_id = id)
+                  models
+              with
+              | Some model -> Ok model
+              | None -> Error (Classify.unavailable_model provider id))
+    | _ -> (
+        let provider =
+          Option.map
+            (fun (model : Message.model_ref) -> model.providerID)
+            session.Session.model
+        in
+        match
+          List.find_opt
+            (fun (m : Models_catalog.model_info) ->
+              Some m.provider_id = provider)
+            models
+        with
+        | Some model -> Ok model
+        | None -> (
+            match models with
+            | model :: _ -> Ok model
+            | [] -> Error Classify.no_model))
+  in
+  match resolve with
+  | Error _ as e -> e
+  | Ok model ->
+      let ref = model.provider_id ^ "/" ^ model.model_id in
+      let rec to_json = function
+        | Message.Null -> Json.Null
+        | Message.Bool b -> Json.Bool b
+        | Message.Int n -> Json.Number (string_of_int n)
+        | Message.Float f -> Json.Number (Printf.sprintf "%g" f)
+        | Message.String s -> Json.String s
+        | Message.Array items -> Json.Array (List.map to_json items)
+        | Message.Object fields ->
+            Json.Object (List.map (fun (k, v) -> (k, to_json v)) fields)
+      in
+      let rec of_json = function
+        | Json.Null -> Message.Null
+        | Json.Bool b -> Message.Bool b
+        | Json.Number n -> (
+            match int_of_string_opt n with
+            | Some i -> Message.Int i
+            | None ->
+                Message.Float (Option.value (float_of_string_opt n) ~default:0.))
+        | Json.String s -> Message.String s
+        | Json.Array items -> Message.Array (List.map of_json items)
+        | Json.Object fields ->
+            Message.Object (List.map (fun (k, v) -> (k, of_json v)) fields)
+      in
+      let body =
+        Json.Object
+          [
+            ( "model",
+              Json.Object
+                [
+                  ("providerID", Json.String model.provider_id);
+                  ("modelID", Json.String model.model_id);
+                ] );
+            ("input", to_json (Option.value (field "input") ~default:Message.Null));
+            ( "questions",
+              to_json (Option.value (field "questions") ~default:Message.Null) );
+          ]
+      in
+      (match Generate_ops.generate_decisions (media_env ctx) body with
+      | Error error -> Error (Classify.unable ^ ": " ^ media_gen_error_message error)
+      | Ok result ->
+          let answers =
+            match Json.find "answers" result with
+            | Some (Json.Array items) -> List.map of_json items
+            | _ -> []
+          in
+          let metadata =
+            [ ("model", Message.String ref) ]
+            @ (match Json.find "cost" result with
+              | Some cost -> [ ("cost", of_json cost) ]
+              | None -> [])
+            @ (match Json.find "tokens" result with
+              | Some tokens -> [ ("tokens", of_json tokens) ]
+              | None -> [])
+            @ (match Json.find "usage" result with
+              | Some usage -> [ ("tokens", of_json usage) ]
+              | None -> [])
+          in
+          Ok
+            ( String.concat "\n" (List.map Classify.line answers),
+              Some (Classify.output_of_answers answers),
+              Some metadata ))
+
+
 (* ---------- assembled hooks ---------- *)
 
 let tool_hooks_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
@@ -6342,6 +6516,8 @@ let tool_hooks_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
     namespace_handler =
       Some (namespace_handler_of ctx ~session ~run_child);
     media_handler = Some (media_handler_of ctx ~session ~agent);
+    cd_handler = Some (cd_handler_of ctx ~session);
+    classify_handler = Some (classify_handler_of ctx ~session);
   }
 
 
@@ -7104,6 +7280,8 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         ?shell_env:hooks.shell_env ?redactor:hooks.redactor
         ?namespace_handler:hooks.namespace_handler
         ?media_handler:hooks.media_handler
+        ?cd_handler:hooks.cd_handler
+        ?classify_handler:hooks.classify_handler
         ~tool_output:ctx.config_wire.Config_wire.tool_output
         ~shell_select:ctx.config_wire.Config_wire.shell ~agent_id
         ~home:(Global_paths.current ()).home
@@ -7205,7 +7383,9 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
              ~artifact_description:
                (artifact_description_of ctx)
              ~image:(media_available ctx "image")
-             ~video:(media_available ctx "video") ())
+             ~video:(media_available ctx "video")
+             ~machines:(flag_of ctx "machines")
+             ~decision:(media_models ctx "decision" <> []) ())
         ~handler ()
     in
     (* Durable agent()/shell phases and plugin execute hooks enter
@@ -7451,7 +7631,9 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
            (Permission.from_rules [ agent.Agent.permissions ])
            "execute")
       ~image:(media_available ctx "image")
-      ~video:(media_available ctx "video") ()
+      ~video:(media_available ctx "video")
+      ~machines:(flag "machines")
+      ~decision:(media_models ctx "decision" <> []) ()
   in
   (* History is loaded fresh at every step (advanceToStep), not
      snapshotted at turn start: messages admitted mid-turn (steer
@@ -7724,6 +7906,8 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                 ?shell_env:hooks.shell_env ?redactor:hooks.redactor
                 ?namespace_handler:hooks.namespace_handler
                 ?media_handler:hooks.media_handler
+                ?cd_handler:hooks.cd_handler
+                ?classify_handler:hooks.classify_handler
                 ~tool_output:ctx.config_wire.Config_wire.tool_output
                 ~shell_select:ctx.config_wire.Config_wire.shell
                 ~agent_id:agent.Agent.id

@@ -4546,7 +4546,7 @@ let input_schema ?(mode = Codemode.plain_mode) () =
 let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
     ?(output_schemas = []) ?(gates = Tool_namespace.all_gates)
     ?artifact_description ?(image = false) ?(video = false)
-    ?(extra_entries = []) () =
+    ?(machines = false) ?(decision = false) ?(extra_entries = []) () =
   (List.filter
     (fun (d : Tool_loop.definition) ->
       (match d.codemode with
@@ -4555,6 +4555,8 @@ let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
       | Tool_loop.Full_codemode -> mode.full)
       && (d.name <> "generate_image" || image)
       && (d.name <> "generate_video" || video)
+      && (d.name <> "cd" || machines)
+      && (d.name <> "classify" || decision)
       &&
       match Tool_namespace.find_effective d.name with
       | Some definition -> Tool_namespace.enabled gates definition

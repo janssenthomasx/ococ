@@ -1,0 +1,364 @@
+(* cd / classify built-in tools (tool/plugin/{cd,classify}.ts).
+   cd registers only under the machines flag; classify only while
+   a decision model is available. Both are codemode:true, so they
+   join the execute catalog and surface directly only when execute
+   is denied. Execution needs host services (session cwd store /
+   decision generation), wired through Tool_loop context handlers;
+   this module owns names, descriptions, input validation and the
+   model-facing wording. *)
+
+module Cd = struct
+  let name = "cd"
+  let id = "opencode.tool.cd"
+
+  let description =
+    "Change this session's working directory. Plain paths resolve in the \
+     current working directory's environment; use `local:/path` (or `null` \
+     to reset to the session default) to return to the server host, \
+     `gpu:/work/app` for a paired computer, or `wrk_\xe2\x80\xa6:/workspace` \
+     for a sandbox. Takes effect from the next step (other tool calls in \
+     the same step keep the current working directory). Loads the new \
+     directory's AGENTS.md automatically; project .opencode/ plugins stay \
+     with the session's Location."
+
+  let path_description =
+    "Target directory: a path in the current working directory's \
+     environment (absolute, relative, or ~/…), an explicit computer path \
+     (`local:/path`, `gpu:/work/app`, `gpu:~/project`, or \
+     `wrk_…:/workspace`), or `null` to reset to the session's default \
+     directory."
+
+  let reset_content =
+    "Reset working directory to the session default from the next step."
+
+  let set_content formatted =
+    Printf.sprintf
+      "Working directory set to %s from the next step. Other tool calls in \
+       this step still use the previous working directory."
+      formatted
+
+  (* Input decode: { path: string | null } required. *)
+  let decode (input : Message.json) : (string option, string) result =
+    match input with
+    | Message.Object fields -> (
+        match List.assoc_opt "path" fields with
+        | Some Message.Null -> Ok None
+        | Some (Message.String path) ->
+            let trimmed = String.trim path in
+            if trimmed = "" then
+              Error "Working directory path must not be empty."
+            else Ok (Some trimmed)
+        | Some _ -> Error "Expected path to be a string or null."
+        | None -> Error "Missing required field: path")
+    | _ -> Error "Expected an object with a path field."
+
+  let not_exist trimmed =
+    Printf.sprintf "Working directory does not exist: %s" trimmed
+
+  let not_directory trimmed =
+    Printf.sprintf "Working directory is not a directory: %s" trimmed
+
+  let unable path =
+    Printf.sprintf "Unable to change working directory to %s"
+      (Option.value path ~default:"default")
+end
+
+module Classify = struct
+  let name = "classify"
+  let id = "opencode.tool.classify"
+
+  let description =
+    String.concat "\n"
+      [
+        "A fast classifier: labels content, answers yes/no and rates on a \
+         scale, with probabilities instead of text. It can't reason or \
+         write.";
+        "Use it instead of judging items yourself to label, filter or rate \
+         many of them, or for a calibrated yes/no.";
+        "\"predicate\": how likely a statement is true. \"choice\": one \
+         value from a fixed set. \"score\": ordered levels, lowest first.";
+        "Split vague judgments into small checkable ones and combine them \
+         in code: instead of \"Is this review negative?\", ask \"The \
+         reviewer asks for a refund.\", \"The reviewer mentions a defect.\" \
+         and score their tone.";
+        "Ask every question about one input in one call; run inputs in \
+         parallel.";
+      ]
+
+  let input_description = "The content to classify: text, parts, or one JSON object."
+  let questions_description = "Unique names; answers are keyed by name."
+
+  let model_description =
+    "Omit unless the user names a decision model (\"providerID/modelID\")."
+
+  let part_message =
+    "Expected { type: \"text\", text } or { type: \"json\", value }. To \
+     classify one object, pass it as input itself."
+
+  let question_message =
+    "Expected a question object, e.g. { type: \"predicate\", name: \"bug\", \
+     instructions: \"The text is a bug report.\" }"
+
+  (* Input decode (classify.ts Input): input string -> one text
+     part; array -> parts as-is (min 1); object -> itself if a part,
+     else one json part. questions min 1, each a predicate/choice/
+     score question; numeric choice values become strings. Returns
+     the normalized {input: parts, questions, model?} payload for
+     the decisions host. *)
+  let is_part = function
+    | Message.Object fields -> (
+        match List.assoc_opt "type" fields with
+        | Some (Message.String "text") ->
+            (match List.assoc_opt "text" fields with
+            | Some (Message.String _) -> true
+            | _ -> false)
+        | Some (Message.String "json") -> List.mem_assoc "value" fields
+        | _ -> false)
+    | _ -> false
+
+  let normalize_choice = function
+    | Message.Object fields as choice -> (
+        match List.assoc_opt "value" fields with
+        | Some (Message.Int n) ->
+            Message.Object
+              (List.map
+                 (fun (k, v) ->
+                   if k = "value" then (k, Message.String (string_of_int n))
+                   else (k, v))
+                 fields)
+        | Some (Message.Float f) ->
+            Message.Object
+              (List.map
+                 (fun (k, v) ->
+                   if k = "value" then
+                     (k, Message.String (Printf.sprintf "%g" f))
+                   else (k, v))
+                 fields)
+        | _ -> choice)
+    | other -> other
+
+  let valid_question = function
+    | Message.Object fields -> (
+        let str key =
+          match List.assoc_opt key fields with
+          | Some (Message.String _) -> true
+          | _ -> false
+        in
+        match List.assoc_opt "type" fields with
+        | Some (Message.String "predicate") ->
+            str "name" && str "instructions"
+        | Some (Message.String "choice") ->
+            str "name" && str "instructions"
+            &&
+            (match List.assoc_opt "choices" fields with
+            | Some (Message.Array (_ :: _)) -> true
+            | _ -> false)
+        | Some (Message.String "score") ->
+            str "name" && str "instructions"
+            &&
+            (match List.assoc_opt "levels" fields with
+            | Some (Message.Array (_ :: _)) -> true
+            | _ -> false)
+        | _ -> false)
+    | _ -> false
+
+  let normalize_question = function
+    | Message.Object fields as q -> (
+        match List.assoc_opt "type" fields with
+        | Some (Message.String "choice") ->
+            Message.Object
+              (List.map
+                 (fun (k, v) ->
+                   match (k, v) with
+                   | "choices", Message.Array choices ->
+                       (k, Message.Array (List.map normalize_choice choices))
+                   | _ -> (k, v))
+                 fields)
+        | _ -> q)
+    | other -> other
+
+  let decode (input : Message.json) : (Message.json, string) result =
+    match input with
+    | Message.Object fields -> (
+        let parts =
+          match List.assoc_opt "input" fields with
+          | Some (Message.String text) ->
+              Ok
+                [
+                  Message.Object
+                    [
+                      ("type", Message.String "text");
+                      ("text", Message.String text);
+                    ];
+                ]
+          | Some (Message.Array []) -> Error part_message
+          | Some (Message.Array items) ->
+              if List.for_all is_part items then Ok items
+              else Error part_message
+          | Some (Message.Object _ as obj) ->
+              Ok
+                [
+                  (if is_part obj then obj
+                   else
+                     Message.Object
+                       [ ("type", Message.String "json"); ("value", obj) ]);
+                ]
+          | Some _ -> Error part_message
+          | None -> Error "Missing required field: input"
+        in
+        match parts with
+        | Error _ as e -> e
+        | Ok parts -> (
+            match List.assoc_opt "questions" fields with
+            | Some (Message.Array (_ :: _ as questions)) ->
+                if not (List.for_all valid_question questions) then
+                  Error question_message
+                else
+                  Ok
+                    (Message.Object
+                       ([
+                          ("input", Message.Array parts);
+                          ( "questions",
+                            Message.Array
+                              (List.map normalize_question questions) );
+                        ]
+                       @
+                       match List.assoc_opt "model" fields with
+                       | Some (Message.String _ as model) ->
+                           [ ("model", model) ]
+                       | _ -> []))
+            | Some (Message.Array []) -> Error question_message
+            | Some _ -> Error question_message
+            | None -> Error "Missing required field: questions"))
+    | _ -> Error question_message
+
+  (* Model resolution wording (classify.ts resolveModel). *)
+  let no_model = "No decision model is available."
+
+  let invalid_model input =
+    Printf.sprintf "Invalid model \"%s\". Use \"providerID/modelID\"." input
+
+  let unavailable_model provider id =
+    Printf.sprintf
+      "Model \"%s/%s\" is not an available decision model. Use the models \
+       tool with type: \"decision\" to see what is available."
+      provider id
+
+  let unable = "Unable to classify"
+
+  (* One line per answer (classify.ts line): close options only. *)
+  let p value =
+    let rounded = Float.round (value *. 100.) /. 100. in
+    if rounded = Float.round rounded then
+      string_of_int (int_of_float rounded)
+    else
+      let s = Printf.sprintf "%.2f" rounded in
+      if String.ends_with ~suffix:"0" s then
+        String.sub s 0 (String.length s - 1)
+      else s
+
+  let num = function
+    | Message.Int n -> float_of_int n
+    | Message.Float f -> f
+    | _ -> 0.
+
+  let label_of = function
+    | Message.String s -> s
+    | Message.Bool b -> string_of_bool b
+    | Message.Int n -> string_of_int n
+    | Message.Float f -> Printf.sprintf "%g" f
+    | _ -> ""
+
+  let line (answer : Message.json) : string =
+    match answer with
+    | Message.Object fields ->
+        let str key =
+          match List.assoc_opt key fields with
+          | Some (Message.String s) -> s
+          | _ -> ""
+        in
+        let name = str "name" in
+        (match str "type" with
+        | "error" ->
+            Printf.sprintf "%s: error %s%s" name (str "reason")
+              (match List.assoc_opt "message" fields with
+              | Some (Message.String message) -> ": " ^ message
+              | _ -> "")
+        | "predicate" ->
+            let probability = num (Option.value (List.assoc_opt "probability" fields) ~default:(Message.Float 0.)) in
+            Printf.sprintf "%s: %s %s" name
+              (string_of_bool (probability >= 0.5))
+              (p (Float.max probability (1. -. probability)))
+        | kind ->
+            let options =
+              match List.assoc_opt "probabilities" fields with
+              | Some (Message.Array items) ->
+                  List.map
+                    (fun item ->
+                      match item with
+                      | Message.Object f ->
+                          let label =
+                            match List.assoc_opt "label" f with
+                            | Some label -> label_of label
+                            | None ->
+                                label_of
+                                  (Option.value (List.assoc_opt "value" f)
+                                     ~default:Message.Null)
+                          in
+                          ( label,
+                            num
+                              (Option.value
+                                 (List.assoc_opt "probability" f)
+                                 ~default:(Message.Float 0.)) )
+                      | _ -> ("", 0.))
+                    items
+              | _ -> []
+            in
+            let top_label, top_probability =
+              match options with
+              | [] ->
+                  ( label_of
+                      (Option.value
+                         (List.assoc_opt
+                            (if kind = "choice" then "choice" else "score")
+                            fields)
+                         ~default:Message.Null),
+                    num
+                      (Option.value (List.assoc_opt "confidence" fields)
+                         ~default:(Message.Float 0.)) )
+              | first :: rest ->
+                  List.fold_left
+                    (fun best option ->
+                      if snd option > snd best then option else best)
+                    first rest
+            in
+            let close =
+              options
+              |> List.filter (fun option ->
+                     option <> (top_label, top_probability)
+                     && snd option >= 0.1)
+              |> List.sort (fun a b -> Float.compare (snd b) (snd a))
+              |> List.map (fun (label, probability) ->
+                     Printf.sprintf "%s %s" label (p probability))
+            in
+            Printf.sprintf "%s: %s %s%s" name top_label (p top_probability)
+              (if close = [] then ""
+               else " (" ^ String.concat ", " close ^ ")"))
+    | _ -> ""
+
+  (* Structured output: answers keyed by name, name dropped. *)
+  let output_of_answers answers =
+    Message.Object
+      (List.filter_map
+         (function
+           | Message.Object fields -> (
+               match List.assoc_opt "name" fields with
+               | Some (Message.String name) ->
+                   Some
+                     ( name,
+                       Message.Object
+                         (List.filter (fun (k, _) -> k <> "name") fields) )
+               | _ -> None)
+           | _ -> None)
+         answers)
+end

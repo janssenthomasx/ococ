@@ -863,7 +863,329 @@ let tool_schemas =
         [ "name" ] );
     ("generate_image", media_schema Tool_media.Image.field_descriptions);
     ("generate_video", media_schema Tool_media.Video.field_descriptions);
+    ( "cd",
+      schema
+        [
+          ( "path",
+            Message.Object
+              [
+                ( "type",
+                  Message.Array
+                    [ Message.String "string"; Message.String "null" ] );
+                ( "description",
+                  Message.String Tool_cd_classify.Cd.path_description );
+              ] );
+        ]
+        [ "path" ] );
+    ( "classify",
+      schema
+        [
+          ( "input",
+            Message.Object
+              [
+                ( "description",
+                  Message.String Tool_cd_classify.Classify.input_description );
+                ( "anyOf",
+                  Message.Array
+                    [
+                      Message.Object [ ("type", Message.String "string") ];
+                      Message.Object
+                        [
+                          ("type", Message.String "array");
+                          ("minItems", Message.Int 1);
+                          ( "items",
+                            Message.Object
+                              [
+                                ( "anyOf",
+                                  Message.Array
+                                    [
+                                      schema
+                                        [
+                                          ( "type",
+                                            Message.Object
+                                              [
+                                                ( "const",
+                                                  Message.String "text" );
+                                              ] );
+                                          ("text", string_schema "");
+                                        ]
+                                        [ "type"; "text" ];
+                                      schema
+                                        [
+                                          ( "type",
+                                            Message.Object
+                                              [
+                                                ( "const",
+                                                  Message.String "json" );
+                                              ] );
+                                          ("value", any_schema "");
+                                        ]
+                                        [ "type"; "value" ];
+                                    ] );
+                              ] );
+                        ];
+                      Message.Object [ ("type", Message.String "object") ];
+                    ] );
+              ] );
+          ( "questions",
+            Message.Object
+              [
+                ("type", Message.String "array");
+                ("minItems", Message.Int 1);
+                ( "description",
+                  Message.String
+                    Tool_cd_classify.Classify.questions_description );
+                ( "items",
+                  Message.Object
+                    [
+                      ( "anyOf",
+                        Message.Array
+                          [
+                            schema
+                              [
+                                ( "type",
+                                  Message.Object
+                                    [ ("const", Message.String "predicate") ]
+                                );
+                                ("name", string_schema "");
+                                ("instructions", string_schema "");
+                                ( "criteria",
+                                  object_schema ""
+                                    [
+                                      ("true", string_schema "");
+                                      ("false", string_schema "");
+                                    ]
+                                    [] );
+                              ]
+                              [ "type"; "name"; "instructions" ];
+                            schema
+                              [
+                                ( "type",
+                                  Message.Object
+                                    [ ("const", Message.String "choice") ] );
+                                ("name", string_schema "");
+                                ("instructions", string_schema "");
+                                ( "choices",
+                                  Message.Object
+                                    [
+                                      ("type", Message.String "array");
+                                      ("minItems", Message.Int 1);
+                                      ( "items",
+                                        schema
+                                          [
+                                            ( "value",
+                                              Message.Object
+                                                [
+                                                  ( "anyOf",
+                                                    Message.Array
+                                                      [
+                                                        Message.Object
+                                                          [
+                                                            ( "type",
+                                                              Message.String
+                                                                "string" );
+                                                          ];
+                                                        Message.Object
+                                                          [
+                                                            ( "type",
+                                                              Message.String
+                                                                "boolean" );
+                                                          ];
+                                                        Message.Object
+                                                          [
+                                                            ( "type",
+                                                              Message.String
+                                                                "number" );
+                                                          ];
+                                                      ] );
+                                                ] );
+                                            ("description", string_schema "");
+                                          ]
+                                          [ "value" ] );
+                                    ] );
+                              ]
+                              [ "type"; "name"; "instructions"; "choices" ];
+                            schema
+                              [
+                                ( "type",
+                                  Message.Object
+                                    [ ("const", Message.String "score") ] );
+                                ("name", string_schema "");
+                                ("instructions", string_schema "");
+                                ( "levels",
+                                  Message.Object
+                                    [
+                                      ("type", Message.String "array");
+                                      ("minItems", Message.Int 1);
+                                      ( "items",
+                                        schema
+                                          [
+                                            ("label", string_schema "");
+                                            ("description", string_schema "");
+                                          ]
+                                          [ "label" ] );
+                                    ] );
+                              ]
+                              [ "type"; "name"; "instructions"; "levels" ];
+                          ] );
+                    ] );
+              ] );
+          ( "model",
+            string_schema Tool_cd_classify.Classify.model_description );
+        ]
+        [ "input"; "questions" ] );
   ]
+
+(* Structured output schemas (tool/plugin/*.ts Output), feeding
+   the Code Mode catalog signatures. Descriptions stripped in the
+   original (withoutDescriptions) stay absent here. *)
+let tool_output_schemas =
+  let str = Message.Object [ ("type", Message.String "string") ] in
+  let bool = Message.Object [ ("type", Message.String "boolean") ] in
+  let num = Message.Object [ ("type", Message.String "number") ] in
+  let int = Message.Object [ ("type", Message.String "integer") ] in
+  let nullable t =
+    Message.Object
+      [ ("anyOf", Message.Array [ t; Message.Object [ ("type", Message.String "null") ] ]) ]
+  in
+  let arr items =
+    Message.Object
+      [ ("type", Message.String "array"); ("items", items) ]
+  in
+  let obj fields required = schema fields required in
+  [
+    ("read", str);
+    ("glob", arr (obj [ ("path", str); ("type", str) ] [ "path" ]));
+    ( "grep",
+      arr
+        (obj
+           [
+             ("path", str);
+             ("line", int);
+             ("text", str);
+           ]
+           [ "path" ]) );
+    ("edit", str);
+    ("write", str);
+    ( "patch",
+      Message.Object
+        [
+          ("type", Message.String "object");
+          ("additionalProperties", Message.Bool false);
+        ] );
+    ( "shell",
+      obj
+        [
+          ("output", str);
+          ("exitCode", nullable int);
+          ("truncated", bool);
+        ]
+        [] );
+    ("websearch", arr (obj [ ("url", str); ("title", str); ("content", str) ] [ "url" ]));
+    ("webfetch", str);
+    ("question", obj [ ("answers", arr (arr str)) ] [ "answers" ]);
+    ( "subagent",
+      obj
+        [
+          ("sessionID", str);
+          ( "status",
+            Message.Object [ ("const", Message.String "running") ] );
+          ("output", str);
+        ]
+        [ "sessionID"; "status"; "output" ] );
+    ( "todowrite",
+      obj
+        [
+          ( "todos",
+            arr (obj [ ("content", str); ("status", str) ] [ "content"; "status" ]) );
+        ]
+        [ "todos" ] );
+    ("skill", obj [ ("directory", str); ("content", str) ] [ "directory"; "content" ]);
+    ("wait", str);
+    ("cancel", str);
+    ( "request_secret",
+      obj [ ("name", str); ("status", str); ("scope", str) ]
+        [ "name"; "status"; "scope" ] );
+    ( "cd",
+      obj [ ("cwd", nullable str); ("environment", nullable str) ]
+        [ "cwd"; "environment" ] );
+    ( "classify",
+      Message.Object
+        [
+          ("type", Message.String "object");
+          ( "additionalProperties",
+            Message.Object
+              [
+                ( "anyOf",
+                  Message.Array
+                    [
+                      obj
+                        [
+                          ( "type",
+                            Message.Object
+                              [ ("const", Message.String "predicate") ] );
+                          ("probability", num);
+                        ]
+                        [ "type"; "probability" ];
+                      obj
+                        [
+                          ( "type",
+                            Message.Object
+                              [ ("const", Message.String "choice") ] );
+                          ( "choice",
+                            Message.Object
+                              [
+                                ( "anyOf",
+                                  Message.Array [ str; bool ] );
+                              ] );
+                          ( "probabilities",
+                            arr
+                              (obj
+                                 [
+                                   ( "value",
+                                     Message.Object
+                                       [
+                                         ( "anyOf",
+                                           Message.Array [ str; bool ] );
+                                       ] );
+                                   ("probability", num);
+                                 ]
+                                 [ "value"; "probability" ]) );
+                          ("confidence", num);
+                        ]
+                        [ "type"; "choice"; "probabilities"; "confidence" ];
+                      obj
+                        [
+                          ( "type",
+                            Message.Object
+                              [ ("const", Message.String "score") ] );
+                          ("score", num);
+                          ( "probabilities",
+                            arr
+                              (obj
+                                 [
+                                   ("value", int);
+                                   ("label", str);
+                                   ("probability", num);
+                                 ]
+                                 [ "value"; "label"; "probability" ]) );
+                          ("confidence", num);
+                        ]
+                        [ "type"; "score"; "probabilities"; "confidence" ];
+                      obj
+                        [
+                          ( "type",
+                            Message.Object
+                              [ ("const", Message.String "error") ] );
+                          ("reason", str);
+                          ("message", str);
+                        ]
+                        [ "type"; "reason" ];
+                    ] );
+              ] );
+        ] );
+  ]
+
 
 let direct_tool ?description (definition : Tool_loop.definition) :
     Provider_openai.tool =
@@ -893,11 +1215,12 @@ let direct_tool ?description (definition : Tool_loop.definition) :
    after the direct tools in Tool.snapshot definitions. *)
 let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false)
     ?(gates = Tool_namespace.all_gates) ?artifact_description
-    ?(image = false) ?(video = false) ?(extra_entries = []) ()
-    : Provider_openai.tool =
+    ?(image = false) ?(video = false) ?(machines = false)
+    ?(decision = false) ?(extra_entries = []) () : Provider_openai.tool =
   let entries =
-    Codemode_exec.registry_entries ~mode ~input_schemas:tool_schemas ~gates
-      ?artifact_description ~image ~video ~extra_entries ()
+    Codemode_exec.registry_entries ~mode ~input_schemas:tool_schemas
+      ~output_schemas:tool_output_schemas ~gates ?artifact_description
+      ~image ~video ~machines ~decision ~extra_entries ()
   in
   let definition = Codemode_exec.definition ~mode ~wait ~entries () in
   if mode = Codemode.plain_mode && not wait then
@@ -970,7 +1293,7 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     ?subagent_description ?model ?(delegate = true) ?(hidden = [])
     ?(denied_actions = []) ?(gates = Tool_namespace.all_gates)
     ?artifact_description ?(image = false) ?(video = false)
-    ?(simulated = []) () =
+    ?(machines = false) ?(decision = false) ?(simulated = []) () =
   let policy_hidden =
     Codemode.model_tools_hidden ?model ~websearch ~full_codemode:mode.full ()
   in
@@ -989,6 +1312,10 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
        not false (tool/plugin/{image,video}-generate.ts). *)
     @ (if image then [] else [ "generate_image" ])
     @ (if video then [] else [ "generate_video" ])
+    (* cd registers only under machines; classify only while a
+       decision model is available. *)
+    @ (if machines then [] else [ "cd" ])
+    @ (if decision then [] else [ "classify" ])
   in
   let direct =
     Tool_loop.registry
@@ -1075,7 +1402,7 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     direct
     @ [
         execute_tool ~mode ~wait ~gates ?artifact_description ~image ~video
-          ~extra_entries:simulated_entries ();
+          ~machines ~decision ~extra_entries:simulated_entries ();
       ]
 
 let default_tools = model_tools ()
@@ -3375,7 +3702,7 @@ let optimize_system config (request : Session_runner.request)
             let entries =
               Codemode_exec.registry_entries ~mode:config.catalog_mode
                 ~input_schemas:tool_schemas
-                ~output_schemas:catalog_output_schemas
+                ~output_schemas:(catalog_output_schemas @ tool_output_schemas)
                 ~gates:config.catalog_gates
                 ?artifact_description:
                   config.catalog_artifact_description
@@ -3447,7 +3774,7 @@ let optimize_system config (request : Session_runner.request)
             let entries =
               Codemode_exec.registry_entries ~mode:config.catalog_mode
                 ~input_schemas:tool_schemas
-                ~output_schemas:catalog_output_schemas
+                ~output_schemas:(catalog_output_schemas @ tool_output_schemas)
                 ~gates:config.catalog_gates
                 ?artifact_description:
                   config.catalog_artifact_description

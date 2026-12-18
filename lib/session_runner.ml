@@ -133,6 +133,18 @@ type tool_hooks = {
      string)
     result)
     option;
+  cd_handler :
+    (string option ->
+    (string * Message.json option * (string * Message.json) list option,
+     string)
+    result)
+    option;
+  classify_handler :
+    (Message.json ->
+    (string * Message.json option * (string * Message.json) list option,
+     string)
+    result)
+    option;
 }
 
 let no_tool_hooks =
@@ -148,6 +160,8 @@ let no_tool_hooks =
     redactor = None;
     namespace_handler = None;
     media_handler = None;
+    cd_handler = None;
+    classify_handler = None;
   }
 
 type t = {
@@ -728,6 +742,8 @@ let drain runner ~session_id ?(reach_queue = true) () =
                             ?redactor:hooks.redactor
                             ?namespace_handler:hooks.namespace_handler
                             ?media_handler:hooks.media_handler
+                            ?cd_handler:hooks.cd_handler
+                            ?classify_handler:hooks.classify_handler
                             ?ends_turn_tool:
                               (Option.map
                                  (fun _ -> "structured_output")

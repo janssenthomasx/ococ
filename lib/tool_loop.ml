@@ -147,6 +147,16 @@ let registry =
       ~description:Tool_media.Video.description
       ~permission_action:"generate_video" ~codemode:Codemode ~pinned:true
       ();
+    (* codemode:true cd (machines flag) / classify (decision model
+       available); filtered in Runner_provider.model_tools and
+       Codemode_exec.registry_entries. *)
+    definition ~name:Tool_cd_classify.Cd.name ~id:Tool_cd_classify.Cd.id
+      ~description:Tool_cd_classify.Cd.description ~permission_action:"cd"
+      ~codemode:Codemode ();
+    definition ~name:Tool_cd_classify.Classify.name
+      ~id:Tool_cd_classify.Classify.id
+      ~description:Tool_cd_classify.Classify.description
+      ~permission_action:"classify" ~codemode:Codemode ();
   ]
   @ List.map
       (fun (d : Tool_namespace.definition) ->
@@ -290,6 +300,22 @@ type context = {
      string)
     result)
     option;
+  (* cd host: receives the decoded path (None resets), validates
+     and persists the session cwd, returns content/output. *)
+  cd_handler :
+    (string option ->
+    (string * Message.json option * (string * Message.json) list option,
+     string)
+    result)
+    option;
+  (* classify host: receives the normalized payload, resolves the
+     decision model and generates answers. *)
+  classify_handler :
+    (Message.json ->
+    (string * Message.json option * (string * Message.json) list option,
+     string)
+    result)
+    option;
   (* ToolOutput service (tool-output.ts): settled outcomes are
      bounded to the configured line/byte limits, a failed tool's
      message likewise (session/runner/step.ts). [None] leaves
@@ -333,7 +359,8 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ?structured_output ?(todo_state = Tool_task.Todo.create_state ())
     ?question_ask ?subagent_handler ?websearch_handler ?namespace_handler
     ?skill_resolve ?wait_handler ?cancel_handler ?env_secret_handler
-    ?shell_env ?redactor ?media_handler ?tool_output ?shell_select ?progress
+    ?shell_env ?redactor ?media_handler ?cd_handler ?classify_handler
+    ?tool_output ?shell_select ?progress
     ?agent_id ?home ?(simulated_tools = []) ?simulated_handler
     ?(on_save = fun _ _ -> ()) () =
   {
@@ -362,6 +389,8 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     shell_env;
     redactor;
     media_handler;
+    cd_handler;
+    classify_handler;
     tool_output;
     shell_select;
     progress;
@@ -1546,6 +1575,32 @@ let execute_call_inner context call =
               | Error message -> failed call "tool.execution" message
               | Ok (content, output, metadata) ->
                   completed_text call ~content ~metadata ~output))
+      | "cd" -> (
+          match Tool_cd_classify.Cd.decode call.input with
+          | Error message -> failed call "tool.execution" message
+          | Ok path -> (
+              match context.cd_handler with
+              | None ->
+                  failed call "tool.execution"
+                    (Tool_cd_classify.Cd.unable path)
+              | Some handler -> (
+                  match handler path with
+                  | Error message -> failed call "tool.execution" message
+                  | Ok (content, output, metadata) ->
+                      completed_text call ~content ~metadata ~output)))
+      | "classify" -> (
+          match Tool_cd_classify.Classify.decode call.input with
+          | Error message -> failed call "tool.execution" message
+          | Ok payload -> (
+              match context.classify_handler with
+              | None ->
+                  failed call "tool.execution"
+                    Tool_cd_classify.Classify.no_model
+              | Some handler -> (
+                  match handler payload with
+                  | Error message -> failed call "tool.execution" message
+                  | Ok (content, output, metadata) ->
+                      completed_text call ~content ~metadata ~output)))
       | "structured_output" ->
           if context.codemode then
             failed call "tool.execution"
