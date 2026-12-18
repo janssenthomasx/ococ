@@ -238,6 +238,9 @@ type state = {
   (* per-tab prompt draft, restored on tab switch *)
   tab_drafts : (string * Tui_input.state) list;
   plugin_panel_focused : bool;
+  (* copy glyph at an assistant answer's end: (message id,
+     check expiry) after a click copied its text *)
+  copy_icon_copied : (string * float) option;
 }
 
 type action =
@@ -913,6 +916,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       tab_did_drag = false;
       tab_drafts = [];
       plugin_panel_focused = false;
+      copy_icon_copied = None;
     }
   in
   let state, _ = set_theme state theme_name in
@@ -3252,6 +3256,13 @@ let request_permission state request =
 
 let tick ?now state =
   let now = Option.value now ~default:(Unix.gettimeofday ()) in
+  let state =
+    (* copy glyph check flips back after its window *)
+    match state.copy_icon_copied with
+    | Some (_, expiry) when now >= expiry ->
+        { state with copy_icon_copied = None }
+    | _ -> state
+  in
   let state =
     (* timed leader expiry (registerTimedLeader timeoutMs) *)
     match leader_deadline state with
@@ -5932,7 +5943,8 @@ let content_lines_inner ?color ~width ~height state =
       in
       let body_height = max 0 (height - List.length bottom) in
       let body =
-        Tui_live.transcript_body_window ?color ~width
+        Tui_live.transcript_body_window ?color
+          ?copied_id:(Option.map fst state.copy_icon_copied) ~width
           ~height:body_height ~offset:state.transcript_offset state.live
       in
       overlay_autocomplete
@@ -6628,6 +6640,62 @@ let label_at lines label ~x ~y =
         else search (i + 1)
       in
       search 0
+
+
+(* Copy glyph click (user request): the glyph sits at the end
+   of an assistant footer row. A plain click on its cell copies
+   that message's text (same text shape as messages.copy) and
+   flips the glyph to a check for a few seconds. Drags keep
+   selection semantics: this only runs on plain_click. *)
+let copy_icon_hit state ~x ~y =
+  if is_home state then None
+  else
+    let w = width state and h = height state in
+    let lines = render_lines ~color:false ~width:w ~height:h state in
+    match List.nth_opt lines y with
+    | None -> None
+    | Some line ->
+        let glyph_at glyph =
+          let n = String.length line and m = String.length glyph in
+          let rec search i =
+            if i + m > n then false
+            else if String.sub line i m = glyph then
+              let col = Tui.text_width (String.sub line 0 i) in
+              abs (x - col) <= 1 || search (i + 1)
+            else search (i + 1)
+          in
+          search 0
+        in
+        if not (glyph_at "\u{29c9}" || glyph_at "\u{2713}") then None
+        else
+          let layout = layout_of ~width:w state in
+          let strip = if layout.tabs_horizontal then 1 else 0 in
+          let _, _, _, offset = transcript_metrics state in
+          (* body row 0 is the leading pad; history chunk rows
+             start at 1 *)
+          let history_row = offset + (y - strip) - 1 in
+          let tui = tui state in
+          let rows =
+            Tui_message.assistant_footer_rows ~color:false
+              ~theme:tui.Tui.theme
+              ?model_name:
+                (if tui.Tui.model_label <> "" then
+                   Some tui.Tui.model_label
+                 else None)
+              ~thinking:
+                (if tui.Tui.thinking_show then Tui_message.Show
+                 else Hide)
+              ~tps:tui.Tui.tps_show
+              ~expanded_groups:state.live.expanded_reasoning_groups
+              ~frame:state.live.frame
+              ~width:(transcript_inner_width state)
+              (Session.history tui.Tui.session)
+          in
+          match
+            List.find_opt (fun (_, row) -> row = history_row) rows
+          with
+          | None -> None
+          | Some (message_id, _) -> message_by_id state message_id
 
 (* --- main step --- *)
 
@@ -7575,11 +7643,15 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                             | _ -> None))
                    | None -> None
                in
+               let copy_click =
+                 if update_click <> None then None
+                 else copy_icon_hit state ~x ~y
+               in
                (* reasoning group onMouseUp toggle
                   (group-view.tsx): click the collapsed/expanded
                   Thought row to flip its disclosure *)
                let thought_click =
-                 if update_click <> None then None
+                 if update_click <> None || copy_click <> None then None
                  else
                    let lines =
                      render_lines ~color:false ~width:w ~height:h state
@@ -7610,6 +7682,33 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                             (Session.history (tui state).Tui.session))
                          ordinal
                in
+               match copy_click with
+               | Some message -> (
+                   let text =
+                     match message with
+                     | Message.Assistant m ->
+                         m.content
+                         |> List.filter_map (function
+                              | Message.Text t -> Some t.text
+                              | _ -> None)
+                         |> String.concat "\n" |> String.trim
+                     | _ -> ""
+                   in
+                   if text = "" then
+                     ( show_toast state
+                         (Tui_screens.toast_make
+                            ~variant:Tui_screens.Toast_error
+                            "No text content found in last assistant message"),
+                       Continue )
+                   else
+                     ( {
+                         state with
+                         copy_icon_copied =
+                           Some (Message.id message, now +. 2.0);
+                         text_selection = None;
+                       },
+                       Copy_selection text ))
+               | None -> (
                match thought_click with
                | Some key ->
                    let groups = state.live.expanded_reasoning_groups in
@@ -7665,7 +7764,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                        (match action with
                         | Some label -> (state, Toast_action label)
                         | None -> (state, Continue))
-                   | _ -> (state, Continue)))))))
+                   | _ -> (state, Continue))))))))
            | _ -> (
            (* toast hover pauses, click activates (ui/toast.tsx) *)
            match Tui_pixel.toast_box ~theme ~width:w state.toast_queue with

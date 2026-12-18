@@ -1247,7 +1247,7 @@ let transcript_total ?color ~width ~height state =
    sliced to [height] by [offset] (None = sticky bottom) and
    padded when short. Only visible history lines are
    concatenated, so frame cost stays flat as history grows. *)
-let transcript_body_window ?color ~width ~height ~offset state =
+let transcript_body_window ?color ?copied_id ~width ~height ~offset state =
   let width = max 1 width and height = max 0 height in
   let tui = state.app.tui in
   let color = Option.value color ~default:tui.color_enabled in
@@ -1278,6 +1278,7 @@ let transcript_body_window ?color ~width ~height ~offset state =
       ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
       ~tps:tui.tps_show
       ~expanded_groups:state.expanded_reasoning_groups ~frame:state.frame
+      ~copy_icons:true ?copied_id
       ~width ~height:(height + List.length live)
       ~offset:
         (match offset with

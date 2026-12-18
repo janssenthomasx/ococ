@@ -2111,9 +2111,14 @@ let user_lines ?(color = true) ?(theme = Tui_theme.default)
         blank :: append_tail text_lines (append_tail skill_chips (append_tail file_chips [ blank ]))
   | _ -> []
 
+(* Copy affordance at the end of an assistant answer (user
+   request, not in the original): a muted copy glyph that
+   flips to a check after a click copies the message text. *)
+type copy_icon = [ `Copy | `Check ]
+
 let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
-    ?(agent_index = 0) ?model_name ?duration ?tokens_per_second ~width
-    (message : Message.t) =
+    ?(agent_index = 0) ?model_name ?duration ?tokens_per_second
+    ?copy_icon ~width (message : Message.t) =
   match message with
   | Message.Assistant { base = msg_base; agent; model; error; _ } ->
       let interrupted =
@@ -2172,6 +2177,12 @@ let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
            | Some value -> muted (Printf.sprintf " · %.1f tok/s" value)
            | None -> "")
         ^ (if interrupted then muted " · interrupted" else "")
+        ^ (match copy_icon with
+           | Some `Copy -> muted " \u{29c9}"
+           | Some `Check ->
+               styled ~color theme.Tui_theme.text_feedback_success.base
+                 " \u{2713}"
+           | None -> "")
       in
       append_tail error_lines [ footer ]
   | _ -> []
@@ -2185,7 +2196,7 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(thinking = Hide) ?(tps = true) ?(expanded_reasoning = false)
     ?(expanded_groups = []) ?(markdown = Rendered)
     ?(animations = true) ?(frame = 0) ?(agent_index = 0) ?model_name
-    ?duration ?tokens_per_second ~width (message : Message.t) =
+    ?duration ?tokens_per_second ?copy_icon ~width (message : Message.t) =
   match message with
   | Message.User _ -> user_lines ~color ~theme ~agent_index ~width message
   | Message.Assistant { content; base; time_completed; _ } ->
@@ -2254,7 +2265,7 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
            (assistant_footer_lines ~color ~theme ~agent_index ?model_name
           ?tokens_per_second:
             (if tps then tokens_per_second else None)
-          ?duration ~width message))
+          ?duration ?copy_icon ~width message))
   | Message.AgentSelected { agent; previous; _ } ->
       let text =
         match previous with
@@ -2442,10 +2453,10 @@ let message_cache_id = Message.id
 (* Per-message rendered chunks (separator blank line not
    included); windowed rendering slices these so a frame only
    concatenates visible lines, not the whole history. *)
-let message_chunks ?color ?theme ?thinking ?(tps = true)
+let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
     ?expanded_reasoning
     ?(expanded_groups = []) ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ~width messages =
+    ?model_name ?duration ?(copy_icons = false) ?copied_id ~width messages =
   let thinking_mode = Option.value thinking ~default:Hide in
   (* Global grouping: an assistant message ending in reasoning
      followed by one starting with reasoning is one group; render
@@ -2510,6 +2521,16 @@ let message_chunks ?color ?theme ?thinking ?(tps = true)
     Option.value (Hashtbl.find_opt metrics (Message.id message))
       ~default:(None, None)
   in
+  let copy_icon_of message =
+    if not copy_icons then None
+    else
+      match message with
+      | Message.Assistant _ ->
+          Some
+            (if copied_id = Some (Message.id message) then `Check
+             else `Copy)
+      | _ -> None
+  in
   let render_one message =
     let metric_duration, tokens_per_second = metric_of message in
     let duration =
@@ -2519,11 +2540,21 @@ let message_chunks ?color ?theme ?thinking ?(tps = true)
     in
     message_lines ?color ?theme ?thinking ~tps ?expanded_reasoning
       ~expanded_groups ?markdown ?animations ?frame ?agent_index
-      ?model_name ?duration ?tokens_per_second ~width message
+      ?model_name ?duration ?tokens_per_second
+      ?copy_icon:(copy_icon_of message) ~width message
   in
   messages
   |> map_tail (fun message ->
          let metric = metric_of message in
+         (* the copy/check glyph is part of the cached lines, so
+            its state joins the per-message cache params *)
+         let params =
+           params
+           ^ (match copy_icon_of message with
+              | Some `Copy -> "|copy"
+              | Some `Check -> "|check"
+              | None -> "")
+         in
          let lines =
            if not (message_static message) then render_one message
            else begin
@@ -2548,14 +2579,48 @@ let message_chunks ?color ?theme ?thinking ?(tps = true)
                  lines
            end
          in
-         lines)
+         (message, lines))
+
+let message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
+    ?expanded_groups ?markdown ?animations ?frame ?agent_index
+    ?model_name ?duration ?copy_icons ?copied_id ~width messages =
+  message_chunks_tagged ?color ?theme ?thinking ?tps ?expanded_reasoning
+    ?expanded_groups ?markdown ?animations ?frame ?agent_index
+    ?model_name ?duration ?copy_icons ?copied_id ~width messages
+  |> map_tail snd
+
+(* (message id, footer row) for every assistant chunk, rows
+   0-based within the history body (each chunk followed by one
+   blank separator). The app layer maps a click on the copy
+   glyph back to its message with this. *)
+let assistant_footer_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
+    ?expanded_groups ?markdown ?animations ?frame ?agent_index
+    ?model_name ?duration ~width messages =
+  let chunks =
+    message_chunks_tagged ?color ?theme ?thinking ?tps ?expanded_reasoning
+      ?expanded_groups ?markdown ?animations ?frame ?agent_index
+      ?model_name ?duration ~copy_icons:true ~width messages
+  in
+  let _, rows =
+    List.fold_left
+      (fun (start, acc) (message, lines) ->
+        let acc =
+          match message with
+          | Message.Assistant _ when lines <> [] ->
+              (Message.id message, start + List.length lines - 1) :: acc
+          | _ -> acc
+        in
+        (start + List.length lines + 1, acc))
+      (0, []) chunks
+  in
+  List.rev rows
 
 let render_messages ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ~width messages =
+    ?model_name ?duration ?copy_icons ?copied_id ~width messages =
   message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ~width messages
+    ?model_name ?duration ?copy_icons ?copied_id ~width messages
   |> concat_map_tail (fun lines -> append_tail lines [ "" ])
 
 (* Window over the chunk stream (each chunk followed by one
@@ -2566,11 +2631,12 @@ let render_messages ?color ?theme ?thinking ?tps ?expanded_reasoning
 let render_messages_window ?color ?theme ?thinking ?tps
     ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ~width ~height ~offset messages =
+    ?model_name ?duration ?copy_icons ?copied_id ~width ~height ~offset
+    messages =
   let chunks =
     message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
       ?expanded_groups ?markdown ?animations ?frame ?agent_index
-      ?model_name ?duration ~width messages
+      ?model_name ?duration ?copy_icons ?copied_id ~width messages
   in
   let total =
     List.fold_left (fun acc lines -> acc + List.length lines + 1) 0 chunks
