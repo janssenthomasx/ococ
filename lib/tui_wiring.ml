@@ -3327,8 +3327,69 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                 close_out oc
               with _ -> ());
              loop ()
+         | Export_confirm (options, action) ->
+             (* routes/session session.export: markdown is
+                formatSessionTranscript(thinking, tools), json is
+                the export payload (sanitize option); copy writes
+                the clipboard, export writes
+                session-<uuid>.<md|json> under temp/project and
+                shows DialogExportResult *)
+             let session = (Tui_app.tui !state).Tui.session in
+             (try
+                let content =
+                  match options.Tui_screens.export_format with
+                  | Tui_screens.Export_markdown ->
+                      Session_cmd.format_session_transcript
+                        ~thinking:options.export_thinking
+                        ~tools:options.export_tools session
+                        (Session.history session)
+                  | Tui_screens.Export_json ->
+                      Session_cmd.export
+                        {
+                          Session_cmd.session;
+                          project_id = session.Session.projectID;
+                          directory;
+                        }
+                        ~sanitize:options.export_sanitize ()
+                in
+                if action = "copy" then begin
+                  ignore (Tui_effects.copy_to_clipboard content);
+                  state :=
+                    Tui_app.show_toast !state
+                      (Tui_screens.toast_make
+                         ~variant:Tui_screens.Toast_success
+                         "Copied to clipboard")
+                end
+                else begin
+                  let dir =
+                    match options.export_location with
+                    | Tui_screens.Export_temp -> Filename.get_temp_dir_name ()
+                    | Tui_screens.Export_project -> directory
+                  in
+                  let ext =
+                    match options.export_format with
+                    | Tui_screens.Export_markdown -> "md"
+                    | Tui_screens.Export_json -> "json"
+                  in
+                  let path =
+                    Filename.concat dir
+                      (Printf.sprintf "session-%s.%s"
+                         (Service.random_uuid ()) ext)
+                  in
+                  let oc = open_out_bin path in
+                  output_string oc content;
+                  close_out oc;
+                  state := Tui_app.open_export_result !state path
+                end
+              with _ ->
+                state :=
+                  Tui_app.show_toast !state
+                    (Tui_screens.toast_make
+                       ~variant:Tui_screens.Toast_error
+                       "Failed to export session"));
+             loop ()
          | Go_upsell_action _ | Go_connect_cancel | Goal_command _
-         | Alert_confirm | Export_confirm _ | Export_result_close
+         | Alert_confirm | Export_result_close
          | Workspace_changes_choice _ | Workspace_changes_cancel ->
              loop ()
          | Error_investigate prompt ->

@@ -24,6 +24,8 @@
 type thinking_mode = Show | Hide
 type markdown_mode = Rendered | Source
 type diff_view = Auto | Unified | Split
+(* config diffs.wrap (config/index.tsx): "word" default, "none" truncates *)
+type diff_wrap = Wrap_word | Wrap_none
 
 (* component/spinner-frames.ts, verbatim; interval 80ms. *)
 let spinner_frames =
@@ -1155,7 +1157,7 @@ let parse_diff patch =
          end)
 
 let diff_lines ?(color = true) ?(theme = Tui_theme.default) ?(view = Auto)
-    ~width patch =
+    ?(wrap = Wrap_word) ~width patch =
   let d = theme.Tui_theme.diff in
   let view =
     match view with
@@ -1181,80 +1183,101 @@ let diff_lines ?(color = true) ?(theme = Tui_theme.default) ?(view = Auto)
     Tui_theme.style ~enabled:color ~fg:d.line_number_text ~bg
       (" " ^ label ^ " ")
   in
-  let unified_row row =
+  (* wrapMode="word": break at spaces, hard-break over-long words,
+     preserve leading indentation (wrap_rows ranges); "none" is
+     the old single truncated row *)
+  let segments avail text =
+    if avail <= 0 then [ "" ]
+    else
+      match wrap with
+      | Wrap_none -> [ Tui.truncate avail text ]
+      | Wrap_word ->
+          Tui_util.wrap_rows avail text
+          |> map_tail (fun (start, stop) ->
+                 let seg = String.sub text start (stop - start) in
+                 (* break space stays at row end in wrap_rows; the
+                    rendered row is padded anyway *)
+                 let len = ref (String.length seg) in
+                 while !len > 0 && seg.[!len - 1] = ' ' do
+                   decr len
+                 done;
+                 if !len = String.length seg then seg
+                 else String.sub seg 0 !len)
+  in
+  (* one logical row -> visual rows; wrapped continuations keep
+     the row background with a blank gutter and blank sign *)
+  let unified_rows row =
+    let body no text fg bg sign sign_fg line_bg =
+      let avail = max 0 (width - digits - 3) in
+      segments avail text
+      |> List.mapi (fun i visible ->
+             let first = i = 0 in
+             gutter (if first then no else 0) line_bg
+             ^ Tui_theme.style ~enabled:color ~fg:sign_fg ~bg
+                 (if first then sign else " ")
+             ^ pad_to avail visible
+                 (Tui_theme.style ~enabled:color ~fg ~bg visible))
+    in
     match row with
     | Hunk header ->
         (* patch-diff: hunk header row on lineNumberBg, " " prefix;
            the first hunk header is part of the diff body. *)
         let visible = Tui.truncate width (" " ^ header) in
-        pad_to width visible
-          (Tui_theme.style ~enabled:color ~fg:d.text_hunk_header
-             ~bg:d.background_context visible)
-    | Meta line ->
-        styled ~color d.text_context (Tui.truncate width line)
+        [
+          pad_to width visible
+            (Tui_theme.style ~enabled:color ~fg:d.text_hunk_header
+               ~bg:d.background_context visible);
+        ]
+    | Meta line -> [ styled ~color d.text_context (Tui.truncate width line) ]
     | Added (no, text) ->
-        let sign =
-          Tui_theme.style ~enabled:color ~fg:d.highlight_added
-            ~bg:d.background_added "+"
-        in
-        let avail = max 0 (width - digits - 3) in
-        let visible = Tui.truncate avail text in
-        gutter no d.line_number_background_added ^ sign
-        ^ pad_to avail visible
-            (Tui_theme.style ~enabled:color ~fg:d.text_added
-               ~bg:d.background_added visible)
+        body no text d.text_added d.background_added "+"
+          d.highlight_added d.line_number_background_added
     | Removed (no, text) ->
-        let sign =
-          Tui_theme.style ~enabled:color ~fg:d.highlight_removed
-            ~bg:d.background_removed "-"
-        in
-        let avail = max 0 (width - digits - 3) in
-        let visible = Tui.truncate avail text in
-        gutter no d.line_number_background_removed ^ sign
-        ^ pad_to avail visible
-            (Tui_theme.style ~enabled:color ~fg:d.text_removed
-               ~bg:d.background_removed visible)
+        body no text d.text_removed d.background_removed "-"
+          d.highlight_removed d.line_number_background_removed
     | Context (_, no, text) ->
-        let avail = max 0 (width - digits - 3) in
-        let visible = Tui.truncate avail text in
-        gutter no d.background_context
-        ^ Tui_theme.style ~enabled:color ~fg:d.text_context
-            ~bg:d.background_context " "
-        ^ pad_to avail visible
-            (Tui_theme.style ~enabled:color ~fg:d.text_context
-               ~bg:d.background_context visible)
+        body no text d.text_context d.background_context " "
+          d.text_context d.background_context
   in
   match view with
-  | Unified | Auto -> map_tail unified_row rows
+  | Unified | Auto -> concat_map_tail unified_rows rows
   | Split ->
-      (* Pair consecutive removed/added runs side by side. *)
+      (* Pair consecutive removed/added runs side by side. Each
+         cell wraps independently; the pair is as tall as the
+         taller cell, the shorter side blank below. *)
       let half = max 10 (width / 2) in
-      let cell sign text fg bg sign_fg no line_bg =
+      let cell_rows sign text fg bg sign_fg no line_bg =
         let avail = max 0 (half - digits - 3) in
-        let visible = Tui.truncate avail text in
-        pad_to half
-          (String.make (digits + 2) ' ' ^ sign ^ visible)
-          (gutter no line_bg
-           ^ Tui_theme.style ~enabled:color ~fg:sign_fg ~bg sign
-           ^ pad_to avail visible
-               (Tui_theme.style ~enabled:color ~fg ~bg visible))
+        segments avail text
+        |> List.mapi (fun i visible ->
+               let first = i = 0 in
+               let shown_sign = if first then sign else " " in
+               (* gutter (digits+2) + sign + avail = half exactly;
+                  an outer pad_to half double-padded short cells *)
+               gutter (if first then no else 0) line_bg
+               ^ Tui_theme.style ~enabled:color ~fg:sign_fg ~bg
+                   shown_sign
+               ^ pad_to avail visible
+                   (Tui_theme.style ~enabled:color ~fg ~bg visible))
       in
       let empty_cell =
         pad_to half (String.make half ' ')
           (Tui_theme.style ~enabled:color ~bg:d.background_context
              (String.make half ' '))
       in
+      let join_cells left right =
+        let count = max (List.length left) (List.length right) in
+        List.init count (fun i ->
+            Option.value (List.nth_opt left i) ~default:empty_cell
+            ^ Option.value (List.nth_opt right i) ~default:empty_cell)
+      in
       let context_cell no text =
-        cell " " text d.text_context d.background_context d.text_context
-          no d.background_context
+        cell_rows " " text d.text_context d.background_context
+          d.text_context no d.background_context
       in
       let rec go acc = function
         | [] -> List.rev acc
         | (Removed _ | Added _) :: _ as rows ->
-            (* one change run (util/diff splitRows groups any
-               +/- run): removed pair line-by-line with added,
-               shorter side blank; an added-only run leaves the
-               left column blank *)
             let rec take removed added = function
               | Removed (no, text) :: rest ->
                   take ((no, text) :: removed) added rest
@@ -1269,29 +1292,33 @@ let diff_lines ?(color = true) ?(theme = Tui_theme.default) ?(view = Auto)
                   let left =
                     match List.nth_opt removed i with
                     | Some (no, text) ->
-                        cell "-" text d.text_removed d.background_removed
-                          d.highlight_removed no
+                        cell_rows "-" text d.text_removed
+                          d.background_removed d.highlight_removed no
                           d.line_number_background_removed
-                    | None -> empty_cell
+                    | None -> [ empty_cell ]
                   in
                   let right =
                     match List.nth_opt added i with
                     | Some (no, text) ->
-                        cell "+" text d.text_added d.background_added
-                          d.highlight_added no d.line_number_background_added
-                    | None -> empty_cell
+                        cell_rows "+" text d.text_added d.background_added
+                          d.highlight_added no
+                          d.line_number_background_added
+                    | None -> [ empty_cell ]
                   in
-                  left ^ right)
+                  join_cells left right)
+              |> concat_tail
             in
             go (List.rev_append paired acc) rest
         | Context (old_no, new_no, text) :: rest ->
             (* context appears in both columns, each with its
                own line number *)
             go
-              ((context_cell old_no text ^ context_cell new_no text)
-              :: acc)
+              (List.rev_append
+                 (join_cells (context_cell old_no text)
+                    (context_cell new_no text))
+                 acc)
               rest
-        | row :: rest -> go (unified_row row :: acc) rest
+        | row :: rest -> go (List.rev_append (unified_rows row) acc) rest
       in
       go [] rows
 
@@ -1656,7 +1683,7 @@ let metadata_files metadata =
 
 let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(animations = true) ?(frame = 0) ?(error_expanded = false)
-    ?(diff_view = Auto) ~width
+    ?(diff_view = Auto) ?(diff_wrap = Wrap_word) ~width
     (part : Message.assistant_content) =
   (* Edit view: config diffs.view, auto = split when the full
      session width > 120 (routes/session/index.tsx), not the
@@ -1831,7 +1858,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                  match path with Some p -> p | None -> opt (str "path")
                in
                let diff =
-                 diff_lines ~color ~theme ~view:diff_view
+                 diff_lines ~color ~theme ~view:diff_view ~wrap:diff_wrap
                    ~width:(max 1 (width - 7)) patch
                  |> map_tail (fun l -> ("", l))
                in
@@ -1868,7 +1895,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                files
                |> concat_map_tail (fun (path, patch) ->
                       let diff =
-                        diff_lines ~color ~theme ~view:diff_view
+                        diff_lines ~color ~theme ~view:diff_view ~wrap:diff_wrap
                           ~width:(max 1 (width - 7)) patch
                         |> map_tail (fun l ->
                                (String.make (max 0 (width - 5)) ' ', l))
@@ -2016,7 +2043,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                     in
                     let body =
                       if st <> "deleted" && contains patch "@@" then
-                        diff_lines ~color ~theme ~view:diff_view
+                        diff_lines ~color ~theme ~view:diff_view ~wrap:diff_wrap
                           ~width:(max 1 (width - 7)) patch
                         |> map_tail (fun l ->
                                (String.make (max 0 (width - 5)) ' ', l))
@@ -2315,7 +2342,7 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(thinking = Hide) ?(tps = true) ?(expanded_reasoning = false)
     ?(expanded_groups = []) ?(markdown = Rendered)
     ?(animations = true) ?(frame = 0) ?(agent_index = 0) ?model_name
-    ?duration ?tokens_per_second ?copy_icon ?diff_view ~width (message : Message.t) =
+    ?duration ?tokens_per_second ?copy_icon ?diff_view ?diff_wrap ~width (message : Message.t) =
   match message with
   | Message.User _ -> user_lines ~color ~theme ~agent_index ~width message
   | Message.Assistant { content; base; time_completed; _ } ->
@@ -2362,7 +2389,7 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
               tail
         | (Message.Tool _ as part) :: tail ->
             render (index + 1)
-              (tool_part_lines ~color ~theme ~animations ~frame ?diff_view ~width part
+              (tool_part_lines ~color ~theme ~animations ~frame ?diff_view ?diff_wrap ~width part
               :: acc)
               tail
         | Message.Compaction_part _ :: tail -> render (index + 1) acc tail
@@ -2582,7 +2609,7 @@ let message_cache_id = Message.id
 let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
     ?expanded_reasoning
     ?(expanded_groups = []) ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?(copy_icons = false) ?copied_id ?diff_view ~width messages =
+    ?model_name ?duration ?(copy_icons = false) ?copied_id ?diff_view ?diff_wrap ~width messages =
   let thinking_mode = Option.value thinking ~default:Hide in
   (* Global grouping: an assistant message ending in reasoning
      followed by one starting with reasoning is one group; render
@@ -2646,6 +2673,8 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
          | Some Split -> "split"
          | Some Unified -> "unified"
          | _ -> "auto")
+      ^ "|"
+      ^ (match diff_wrap with Some Wrap_none -> "nowrap" | _ -> "wrap")
   in
   let metrics = turn_metrics_map messages in
   let metric_of message =
@@ -2672,7 +2701,7 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
     message_lines ?color ?theme ?thinking ~tps ?expanded_reasoning
       ~expanded_groups ?markdown ?animations ?frame ?agent_index
       ?model_name ?duration ?tokens_per_second
-      ?copy_icon:(copy_icon_of message) ?diff_view ~width message
+      ?copy_icon:(copy_icon_of message) ?diff_view ?diff_wrap ~width message
   in
   messages
   |> map_tail (fun message ->
@@ -2727,10 +2756,10 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
 
 let message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ~width messages =
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap ~width messages =
   message_chunks_tagged ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ~width messages
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap ~width messages
   |> map_tail snd
 
 (* (message id, footer row) for every assistant chunk, rows
@@ -2739,11 +2768,11 @@ let message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
    glyph back to its message with this. *)
 let assistant_footer_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?diff_view ~width messages =
+    ?model_name ?duration ?diff_view ?diff_wrap ~width messages =
   let chunks =
     message_chunks_tagged ?color ?theme ?thinking ?tps ?expanded_reasoning
       ?expanded_groups ?markdown ?animations ?frame ?agent_index
-      ?model_name ?duration ~copy_icons:true ?diff_view ~width messages
+      ?model_name ?duration ~copy_icons:true ?diff_view ?diff_wrap ~width messages
   in
   let _, rows =
     List.fold_left
@@ -2761,10 +2790,10 @@ let assistant_footer_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
 
 let render_messages ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ~width messages =
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap ~width messages =
   message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ~width messages
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap ~width messages
   |> concat_map_tail (fun lines -> append_tail lines [ "" ])
 
 (* Window over the chunk stream (each chunk followed by one
@@ -2775,12 +2804,12 @@ let render_messages ?color ?theme ?thinking ?tps ?expanded_reasoning
 let render_messages_window ?color ?theme ?thinking ?tps
     ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ~width ~height ~offset
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap ~width ~height ~offset
     messages =
   let chunks =
     message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
       ?expanded_groups ?markdown ?animations ?frame ?agent_index
-      ?model_name ?duration ?copy_icons ?copied_id ?diff_view ~width messages
+      ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap ~width messages
   in
   let total =
     List.fold_left (fun acc lines -> acc + List.length lines + 1) 0 chunks

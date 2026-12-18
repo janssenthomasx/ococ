@@ -347,6 +347,88 @@ let export entry ?(sanitize = false) () =
   |> Json.to_string_pretty
   |> fun text -> text ^ eol
 
+(* routes/session/index.tsx formatSessionTranscript: the markdown
+   session.copy (thinking=true, tools=true) and session.export
+   markdown share. Only user/shell/assistant messages appear;
+   assistant content is text, reasoning (_Thinking:_ when
+   [thinking]), and tool blocks (Tool/Input headings,
+   fenced json, then output: error message, "" while streaming,
+   else toolDisplayContent text / file name-or-uri lines). *)
+let session_title_fallback (session : Session.t) =
+  match session.title with
+  | Some title -> title
+  | None ->
+      let tm =
+        Unix.gmtime (Int64.to_float session.time_created /. 1000.)
+      in
+      Printf.sprintf "%s session - %04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
+        (if session.parentID = None then "New" else "Child")
+        (tm.tm_year + 1900) (tm.tm_mon + 1) tm.tm_mday tm.tm_hour
+        tm.tm_min tm.tm_sec
+        (Int64.to_int (Int64.rem session.time_created 1000L))
+
+let format_session_transcript ?(thinking = true) ?(tools = true)
+    (session : Session.t) messages =
+  let tool_block name state =
+    let input, output =
+      match state with
+      | Message.Streaming { input } -> (input, "")
+      | Message.Running { input; _ } ->
+          ( Json.to_string_pretty
+              (json_of_message_json (Message.Object input)),
+            "" )
+      | Message.Completed { input; content; _ } ->
+          ( Json.to_string_pretty
+              (json_of_message_json (Message.Object input)),
+            content
+            |> List.map (function
+                 | Message.ToolText t -> t.text
+                 | Message.ToolFile f -> Option.value f.name ~default:f.uri)
+            |> String.concat "\n" )
+      | Message.Error { input; error; _ } ->
+          ( Json.to_string_pretty
+              (json_of_message_json (Message.Object input)),
+            error.message )
+    in
+    Printf.sprintf "**Tool: %s**\n\n**Input:**\n```json\n%s\n```\n\n%s"
+      name input output
+  in
+  let body =
+    messages
+    |> List.filter_map (function
+         | Message.User m -> Some ("## User\n\n" ^ m.text)
+         | Message.Shell m ->
+             Some
+               (Printf.sprintf "## Shell\n\n```\n$ %s\n%s\n```" m.command
+                  (match m.output with
+                   | Some output -> output.output
+                   | None -> ""))
+         | Message.Assistant m ->
+             let content =
+               m.content
+               |> List.filter_map (function
+                    | Message.Text t -> Some t.text
+                    | Message.Reasoning r ->
+                        if thinking then
+                          Some ("_Thinking:_\n\n" ^ r.text)
+                        else None
+                    | Message.Compaction_part _ -> None
+                    | Message.Tool { name; state; _ } ->
+                        if tools then Some (tool_block name state)
+                        else None)
+             in
+             if content = [] then None
+             else
+               Some ("## Assistant\n\n" ^ String.concat "\n\n" content)
+         | _ -> None)
+  in
+  Printf.sprintf
+    "# %s\n\n**Session ID:** %s\n**Created:** %s\n**Updated:** %s\n\n---\n\n%s\n"
+    (session_title_fallback session) session.id
+    (format_updated session.time_created)
+    (format_updated session.time_updated)
+    (String.concat "\n\n---\n\n" body)
+
 let export_by_id store ~project_id ~directory ?(sanitize = false) session_id =
   match Session_store.get store session_id with
   | None -> Error (Printf.sprintf "Session not found: %s" session_id)

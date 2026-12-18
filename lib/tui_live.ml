@@ -478,7 +478,7 @@ let permission_edit_diff (request : Permission.request) =
 (* SessionQuestion box (permission.tsx): left ┃ border, raised bg,
    header △ + icon/title, body, actions bar on decreased bg with
    ctrl+f fullscreen / ⇆ select / enter confirm hints. *)
-let permission_lines ?color ?(diff_view = "auto") ~width state =
+let permission_lines ?color ?(diff_view = "auto") ?(diff_wrap = Tui_message.Wrap_word) ~width state =
   match state.permission with
   | None -> []
   | Some { request; footer; expanded } ->
@@ -683,51 +683,102 @@ let permission_lines ?color ?(diff_view = "auto") ~width state =
                 | _ -> raised
               in
               let inner = max 10 (width - 4) in
-              let unified_row (o, n, sign, text) =
+              (* config diffs.wrap, same word-break as diff_lines *)
+              let segments body_w text =
+                match diff_wrap with
+                | Tui_message.Wrap_none -> [ text ]
+                | Tui_message.Wrap_word ->
+                    Tui_util.wrap_rows (max 1 body_w) text
+                    |> List.map (fun (start, stop) ->
+                           let seg =
+                             String.sub text start (stop - start)
+                           in
+                           let len = ref (String.length seg) in
+                           while !len > 0 && seg.[!len - 1] = ' ' do
+                             decr len
+                           done;
+                           String.sub seg 0 !len)
+              in
+              let unified_rows (o, n, sign, text) =
                 if sign = '@' then
-                  row3
-                    [
-                      ("   ", muted, raised);
-                      ( pad_to inner (" " ^ text),
-                        dt.text_hunk_header,
-                        raised );
-                    ]
+                  [
+                    row3
+                      [
+                        ("   ", muted, raised);
+                        ( pad_to inner (" " ^ text),
+                          dt.text_hunk_header,
+                          raised );
+                      ];
+                  ]
                 else
-                  let gutter =
-                    " " ^ num o ^ " " ^ num n ^ " "
+                  let gutter = " " ^ num o ^ " " ^ num n ^ " " in
+                  let blank_gutter =
+                    String.make (Tui.text_width gutter) ' '
                   in
                   let body_w = max 1 (inner - Tui.text_width gutter - 2) in
-                  row3
-                    [
-                      ("   ", muted, raised);
-                      (gutter, dt.line_number_text, gutter_bg sign);
-                      ( String.make 1 sign ^ " ",
-                        (if sign = '+' then dt.highlight_added
-                         else if sign = '-' then dt.highlight_removed
-                         else muted),
-                        cell_bg sign );
-                      (pad_to body_w text, cell_fg sign, cell_bg sign);
-                    ]
+                  segments body_w text
+                  |> List.mapi (fun i seg ->
+                         let first = i = 0 in
+                         row3
+                           [
+                             ("   ", muted, raised);
+                             ( (if first then gutter else blank_gutter),
+                               dt.line_number_text,
+                               gutter_bg sign );
+                             ( (if first then String.make 1 sign else " ")
+                               ^ " ",
+                               (if sign = '+' then dt.highlight_added
+                                else if sign = '-' then
+                                  dt.highlight_removed
+                                else muted),
+                               cell_bg sign );
+                             (pad_to body_w seg, cell_fg sign, cell_bg sign);
+                           ])
               in
               let split_rows entries =
                 let half = max 10 ((inner - 3) / 2) in
-                let side (no, sign, text) =
+                (* one cell -> visual rows (segment lists) *)
+                let side_rows (no, sign, text) =
                   if sign = '!' then
-                    [ (pad_to half "", muted, raised) ]
+                    [ [ (pad_to half "", muted, raised) ] ]
                   else
                     let gutter = " " ^ num no ^ " " in
+                    let blank_gutter =
+                      String.make (Tui.text_width gutter) ' '
+                    in
                     let body_w =
                       max 1 (half - Tui.text_width gutter - 2)
                     in
-                    [
-                      (gutter, dt.line_number_text, gutter_bg sign);
-                      ( String.make 1 sign ^ " ",
-                        (if sign = '+' then dt.highlight_added
-                         else if sign = '-' then dt.highlight_removed
-                         else muted),
-                        cell_bg sign );
-                      (pad_to body_w text, cell_fg sign, cell_bg sign);
-                    ]
+                    segments body_w text
+                    |> List.mapi (fun i seg ->
+                           let first = i = 0 in
+                           [
+                             ( (if first then gutter else blank_gutter),
+                               dt.line_number_text,
+                               gutter_bg sign );
+                             ( (if first then String.make 1 sign else " ")
+                               ^ " ",
+                               (if sign = '+' then dt.highlight_added
+                                else if sign = '-' then
+                                  dt.highlight_removed
+                                else muted),
+                               cell_bg sign );
+                             (pad_to body_w seg, cell_fg sign, cell_bg sign);
+                           ])
+                in
+                let join_sides left right =
+                  let blank = [ (pad_to half "", muted, raised) ] in
+                  let count =
+                    max (List.length left) (List.length right)
+                  in
+                  List.init count (fun i ->
+                      row3
+                        (("   ", muted, raised)
+                         :: Option.value (List.nth_opt left i)
+                              ~default:blank
+                         @ [ (" \u{2502} ", muted, raised) ]
+                         @ Option.value (List.nth_opt right i)
+                             ~default:blank))
                 in
                 let blank_side = (0, '!', "") in
                 let rec go acc = function
@@ -745,12 +796,10 @@ let permission_lines ?color ?(diff_view = "auto") ~width state =
                         rest
                   | (o, n, ' ', text) :: rest ->
                       go
-                        (row3
-                           (("   ", muted, raised)
-                            :: side (o, ' ', text)
-                            @ [ (" \u{2502} ", muted, raised) ]
-                            @ side (n, ' ', text))
-                         :: acc)
+                        (List.rev_append
+                           (join_sides (side_rows (o, ' ', text))
+                              (side_rows (n, ' ', text)))
+                           acc)
                         rest
                   | entries ->
                       let rec take sign taken = function
@@ -779,10 +828,9 @@ let permission_lines ?color ?(diff_view = "auto") ~width state =
                                 | Some (_, n, _, text) -> (n, '+', text)
                                 | None -> blank_side
                               in
-                              row3
-                                (("   ", muted, raised) :: side left
-                                 @ [ (" \u{2502} ", muted, raised) ]
-                                 @ side right))
+                              join_sides (side_rows left)
+                                (side_rows right))
+                          |> List.concat
                         in
                         go (List.rev_append rows acc) rest
                 in
@@ -790,7 +838,7 @@ let permission_lines ?color ?(diff_view = "auto") ~width state =
               in
               let rows =
                 if split then split_rows entries
-                else List.map unified_row entries
+                else List.concat_map unified_rows entries
               in
               let cap = if expanded then 200 else 6 in
               List.filteri (fun i _ -> i < cap) rows
@@ -1175,7 +1223,7 @@ let tick ?(now = Unix.gettimeofday ()) state =
    every history message plus the live turn, unsliced. The app
    layer windows these by its independent transcript scroll
    offset; [render_lines] below keeps the sticky-bottom slice. *)
-let transcript_lines ?color ?diff_view ~width ~height state =
+let transcript_lines ?color ?diff_view ?diff_wrap ~width ~height state =
   let width = max 1 width and height = max 1 height in
   let tui = state.app.tui in
   let color = Option.value color ~default:tui.color_enabled in
@@ -1191,7 +1239,7 @@ let transcript_lines ?color ?diff_view ~width ~height state =
       ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
       ~tps:tui.tps_show
       ~expanded_groups:state.expanded_reasoning_groups
-      ~frame:(state.frame / 2) ?diff_view ~width history
+      ~frame:(state.frame / 2) ?diff_view ?diff_wrap ~width history
     |> fun history_lines ->
     List.rev_append (List.rev history_lines)
       (match live_message state with
@@ -1203,7 +1251,7 @@ let transcript_lines ?color ?diff_view ~width ~height state =
              Tui_message.message_lines ~color ~theme:tui.theme
                ~thinking:
                  (if tui.thinking_show then Tui_message.Show else Hide)
-               ~frame:(state.frame / 2) ?diff_view ~width message
+               ~frame:(state.frame / 2) ?diff_view ?diff_wrap ~width message
            in
            (* no trailing spinner row: the only running animation
               outside thinking/tool headers is the prompt footer
@@ -1214,7 +1262,7 @@ let transcript_lines ?color ?diff_view ~width ~height state =
    line: metrics/scrollbar ask per frame, and building the full
    line list just to count it churned tens of MB on long
    sessions. Same total as [transcript_lines] length. *)
-let transcript_total ?color ?diff_view ~width ~height state =
+let transcript_total ?color ?diff_view ?diff_wrap ~width ~height state =
   let width = max 1 width and height = max 1 height in
   let tui = state.app.tui in
   let color = Option.value color ~default:tui.color_enabled in
@@ -1235,7 +1283,7 @@ let transcript_total ?color ?diff_view ~width ~height state =
            two calls evict each other's per-message cache
            entries and re-render the whole history per frame *)
         ~copy_icons:true
-        ~frame:(state.frame / 2) ?diff_view ~width ~height:0 ~offset:(Some 0)
+        ~frame:(state.frame / 2) ?diff_view ?diff_wrap ~width ~height:0 ~offset:(Some 0)
         history
     in
     let live_len =
@@ -1246,7 +1294,7 @@ let transcript_total ?color ?diff_view ~width ~height state =
             Tui_message.message_lines ~color ~theme:tui.theme
               ~thinking:
                 (if tui.thinking_show then Tui_message.Show else Hide)
-              ~frame:(state.frame / 2) ?diff_view ~width message
+              ~frame:(state.frame / 2) ?diff_view ?diff_wrap ~width message
           in
           max 0 (List.length lines - 1)
     in
@@ -1256,7 +1304,7 @@ let transcript_total ?color ?diff_view ~width ~height state =
    sliced to [height] by [offset] (None = sticky bottom) and
    padded when short. Only visible history lines are
    concatenated, so frame cost stays flat as history grows. *)
-let transcript_body_window ?color ?copied_id ?diff_view ~width ~height ~offset state =
+let transcript_body_window ?color ?copied_id ?diff_view ?diff_wrap ~width ~height ~offset state =
   let width = max 1 width and height = max 0 height in
   let tui = state.app.tui in
   let color = Option.value color ~default:tui.color_enabled in
@@ -1268,7 +1316,7 @@ let transcript_body_window ?color ?copied_id ?diff_view ~width ~height ~offset s
         let lines =
           Tui_message.message_lines ~color ~theme:tui.theme
             ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
-            ~frame:state.frame ?diff_view ~width message
+            ~frame:state.frame ?diff_view ?diff_wrap ~width message
         in
         List.filteri (fun i _ -> i < List.length lines - 1) lines
         @ [
@@ -1287,7 +1335,7 @@ let transcript_body_window ?color ?copied_id ?diff_view ~width ~height ~offset s
       ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
       ~tps:tui.tps_show
       ~expanded_groups:state.expanded_reasoning_groups ~frame:state.frame
-      ~copy_icons:true ?copied_id ?diff_view
+      ~copy_icons:true ?copied_id ?diff_view ?diff_wrap
       ~width ~height:(height + List.length live)
       ~offset:
         (match offset with

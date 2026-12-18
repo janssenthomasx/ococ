@@ -3922,7 +3922,44 @@ let deliver_subagent_notice ctx job child_id =
        ~delivery:"steer" ~admitted_after:0);
   wake_for_notice ctx job.parent_id
 
-let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
+(* permission.assert for the subagent tool (tool/plugin/subagent.ts):
+   action "subagent", resources [agent.id], save [agent.id]. Ask
+   goes to the surface permission footer (TUI popup / serve pending
+   / noninteractive reply), Always persists via on_save; only deny
+   and reject settle as "Subagent denied: <id>" in the leaf. *)
+let authorize_subagent ~policy ~session_id ?tool_input
+    ?(ask =
+      fun request -> Permission.noninteractive_reply ~auto:false request)
+    ?(saved = ref []) ?(on_save = fun _ _ -> ())
+    (request : Tool_task.permission_request) =
+  let permission_request =
+    Permission.make_request ~session_id ~action:request.action
+      ~resources:request.resources ?save:request.save
+      ~tool_name:"subagent" ?tool_input ()
+  in
+  match Permission.decide ~policy ~saved:!saved permission_request with
+  | Permission.Allowed -> true
+  | Permission.Denied _ -> false
+  | Permission.Asking permission_request -> (
+      match ask permission_request with
+      | Permission.Once, _ -> true
+      | Permission.Always, _ ->
+          (match request.save with
+           | Some resources ->
+               List.iter
+                 (fun resource ->
+                   if not (List.mem (request.action, resource) !saved)
+                   then begin
+                     saved := !saved @ [ (request.action, resource) ];
+                     on_save request.action resource
+                   end)
+                 resources
+           | None -> ());
+          true
+      | Permission.Reject, _ -> false)
+
+let subagent_handler_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
+    ?on_save () =
   fun input ->
     let json =
       match input with
@@ -3946,11 +3983,9 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
     | Error message -> Error message
     | Ok tool_input ->
         let policy = Permission.from_rules [ agent.Agent.permissions ] in
-        let authorize (request : Tool_task.permission_request) =
-          (Permission.evaluate policy request.action
-             (List.hd request.resources))
-            .effect
-          <> Permission.Deny
+        let authorize =
+          authorize_subagent ~policy ~session_id:session.Session.id
+            ~tool_input:input ?ask ?saved ?on_save
         in
         let wait =
           flag_of ctx "full_codemode" && flag_of ctx "codemode_wait"
@@ -6280,12 +6315,14 @@ let media_handler_of ctx ~session ~agent =
 
 (* ---------- assembled hooks ---------- *)
 
-let tool_hooks_of ctx ~session ~agent ~emit ~run_child :
-    Session_runner.tool_hooks =
+let tool_hooks_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
+    ?on_save () : Session_runner.tool_hooks =
   {
     Session_runner.question_ask = Some (question_ask_of ctx);
     subagent_handler =
-      Some (subagent_handler_of ctx ~session ~agent ~emit ~run_child);
+      Some
+        (subagent_handler_of ctx ~session ~agent ~emit ~run_child ?ask
+           ?saved ?on_save ());
     websearch_handler = Some (websearch_handler_of ctx ~session ~agent);
     skill_resolve = Some (skill_resolve_of ctx ~session);
     wait_handler = Some (wait_handler_of ctx ~session);
@@ -7004,11 +7041,17 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         authorize =
           (fun agent ->
             let info = agent_info ctx agent_id in
-            (Permission.evaluate
-               (Permission.from_rules [ info.permissions ])
-               "subagent" agent)
-              .effect
-            <> Permission.Deny);
+            authorize_subagent
+              ~policy:(Permission.from_rules [ info.permissions ])
+              ~session_id:session.id
+              ~ask:(fun request -> !ask_ref request)
+              ?saved
+              ~on_save:(permission_saved_persist ctx session)
+              {
+                Tool_task.action = "subagent";
+                resources = [ agent ];
+                save = Some [ agent ];
+              });
         run_turn =
           (fun child ->
             match
@@ -7042,6 +7085,8 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
             ~model:
               (Option.value child.Session.model ~default:empty_model_ref)
             ~emit:(fun _ -> ()))
+        ~ask:(fun request -> !ask_ref request) ?saved
+        ~on_save:(permission_saved_persist ctx session) ()
     in
     let context =
       Tool_loop.make_context ~cwd:(session_directory session)
@@ -7443,6 +7488,8 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
           ~model:
             (Option.value child.Session.model ~default:empty_model_ref)
           ~emit:(fun _ -> ()))
+      ~ask:ask_fn ~saved
+      ~on_save:(permission_saved_persist ctx session) ()
   in
   let system =
     system_parts_for ~directory:(session_directory session) ctx agent

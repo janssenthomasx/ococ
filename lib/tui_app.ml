@@ -415,6 +415,23 @@ let diff_view_of_setting state =
   | "split" -> Tui_message.Split
   | "unified" -> Tui_message.Unified
   | _ -> Tui_message.Auto
+
+(* config diffs.wrap (app.tsx diffWrapMode): "word" default *)
+let diff_wrap_setting state =
+  match
+    state.settings_stored
+      (List.find
+         (fun (setting : Tui_dialogs.setting) ->
+           setting.path = [ "diffs"; "wrap" ])
+         Tui_dialogs.settings)
+  with
+  | Some (Tui_dialogs.SString "none") -> "none"
+  | _ -> "word"
+
+let diff_wrap_of_setting state =
+  match diff_wrap_setting state with
+  | "none" -> Tui_message.Wrap_none
+  | _ -> Tui_message.Wrap_word
 let is_running state = Tui_live.is_running state.live
 
 let leader_pending state =
@@ -2057,7 +2074,7 @@ let transcript_metrics state =
   let total =
     1
     + Tui_live.transcript_total ~diff_view:(diff_view_of_setting state)
-        ~width ~height state.live
+        ~diff_wrap:(diff_wrap_of_setting state) ~width ~height state.live
   in
   let strip = if (layout state).tabs_horizontal then 1 else 0 in
   let view =
@@ -2104,7 +2121,8 @@ let message_line_offset state message_id =
           let lines =
             Tui_message.message_lines ~color:tui.Tui.color_enabled
               ~theme:tui.Tui.theme ~frame:(state.live.frame / 2)
-              ~diff_view:(diff_view_of_setting state) ~width message
+              ~diff_view:(diff_view_of_setting state)
+              ~diff_wrap:(diff_wrap_of_setting state) ~width message
           in
           go (offset + List.length lines + 1) rest
   in
@@ -2624,14 +2642,12 @@ let rec dispatch_command state command =
              "Session ID copied to clipboard!"),
         Copy_selection (Session.id (tui state).Tui.session) )
   | "session.copy" ->
+      (* routes/session session.copy: export transcript formatted
+         with thinking=true, tools=true (formatSessionTranscript) *)
       let session = (tui state).Tui.session in
       let text =
-        Session.history session
-        |> List.filter_map (fun message ->
-               let text = String.trim (Message.text_of message) in
-               if text = "" then None
-               else Some (Message.type_name message ^ ": " ^ text))
-        |> String.concat "\n\n"
+        Session_cmd.format_session_transcript ~thinking:true ~tools:true
+          session (Session.history session)
       in
       ( show_toast state
           (Tui_screens.toast_make ~variant:Tui_screens.Toast_success
@@ -2687,6 +2703,20 @@ let rec dispatch_command state command =
   | "agent.cycle.reverse" -> cycle_agent_dir state (-1)
   | "prompt.editor" ->
       (state, Open_editor (Tui_input.expanded_text state.input))
+  | "app.toggle.diffwrap" ->
+      (* app.tsx app.toggle.diffwrap: flip config diffs.wrap
+         word<->none, persist, clear dialog *)
+      let next =
+        if diff_wrap_setting state = "word" then "none" else "word"
+      in
+      let previous = state.settings_stored in
+      let settings_stored candidate =
+        if Tui_dialogs.setting_id candidate = "diffs.wrap" then
+          Some (Tui_dialogs.SString next)
+        else previous candidate
+      in
+      ( close_dialog { state with settings_stored },
+        Setting_changed ("diffs.wrap", Tui_dialogs.SString next) )
   | "session.toggle.scrollbar" ->
       (* session.toggle.scrollbar: flip config session.scrollbar
          (default false), persist via Setting_changed, clear the
@@ -6456,7 +6486,8 @@ let content_lines_inner ?color ~width ~height state =
         else if Tui_live.awaiting_permission state.live then
           List.map (Tui.pad width) composer_top
           @ composer
-          @ Tui_live.permission_lines ?color ~diff_view:(diff_view_setting state) ~width state.live
+          @ Tui_live.permission_lines ?color ~diff_view:(diff_view_setting state)
+            ~diff_wrap:(diff_wrap_of_setting state) ~width state.live
           @ [ Tui.pad width "" ]
         else
           List.map (Tui.pad width) composer_top
@@ -6466,7 +6497,8 @@ let content_lines_inner ?color ~width ~height state =
       let body =
         Tui_live.transcript_body_window ?color
           ?copied_id:(Option.map fst state.copy_icon_copied)
-          ~diff_view:(diff_view_of_setting state) ~width
+          ~diff_view:(diff_view_of_setting state)
+          ~diff_wrap:(diff_wrap_of_setting state) ~width
           ~height:body_height ~offset:state.transcript_offset state.live
       in
       overlay_autocomplete
@@ -6544,7 +6576,7 @@ let diff_body ~width state =
         body )
     when cached_files == files && cached_visible = visible
          && cached_reviewed = reviewed && cached_width = width
-         && cached_view = state.diff_view
+         && cached_view = state.diff_view ^ "/" ^ diff_wrap_setting state
          && cached_color = tui.Tui.color_enabled
          && cached_theme == tui.Tui.theme ->
       body
@@ -6583,11 +6615,12 @@ let diff_body ~width state =
               in
               let rendered =
                 Tui_message.diff_lines ~color:tui.Tui.color_enabled
-                  ~theme:tui.Tui.theme ~view ~width:pane file.patch
+                  ~theme:tui.Tui.theme ~view
+                  ~wrap:(diff_wrap_of_setting state) ~width:pane file.patch
               in
               let plain =
-                Tui_message.diff_lines ~color:false ~view ~width:pane
-                  file.patch
+                Tui_message.diff_lines ~color:false ~view
+                  ~wrap:(diff_wrap_of_setting state) ~width:pane file.patch
               in
               let hunk_index = ref 0 in
               List.iter2
@@ -6624,7 +6657,7 @@ let diff_body ~width state =
                visible,
                reviewed,
                width,
-               state.diff_view,
+               state.diff_view ^ "/" ^ diff_wrap_setting state,
                tui.Tui.color_enabled,
                tui.Tui.theme,
                body )
@@ -7289,6 +7322,7 @@ let copy_icon_hit state ~x ~y =
               ~expanded_groups:state.live.expanded_reasoning_groups
               ~frame:state.live.frame
               ~diff_view:(diff_view_of_setting state)
+              ~diff_wrap:(diff_wrap_of_setting state)
               ~width:(transcript_inner_width state)
               (Session.history tui.Tui.session)
           in
@@ -7715,7 +7749,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         let pad = if layout.content_width < 44 then 1 else 2 in
         let inner = max 1 (layout.content_width - (2 * pad)) in
         let box =
-          Tui_live.permission_lines ~color:false ~diff_view:(diff_view_setting state) ~width:inner state.live
+          Tui_live.permission_lines ~color:false ~diff_view:(diff_view_setting state)
+            ~diff_wrap:(diff_wrap_of_setting state) ~width:inner state.live
         in
         let box_top = h - 1 - List.length box in
         let actions_y = box_top + List.length box - 2 in
