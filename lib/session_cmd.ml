@@ -389,15 +389,65 @@ let model_of_json = function
 
 (* Parse an exported transcript ({info, messages}); the server
    validates it, including exports from earlier releases. *)
+let bad_request = "Error: Failed to import session: Bad Request"
+
+let valid_info info =
+  let num name =
+    match field name info with Some (Json.Number _) -> true | _ -> false
+  in
+  let tokens_ok =
+    match field "tokens" info with
+    | Some tokens ->
+        let n name =
+          match field name tokens with
+          | Some (Json.Number _) -> true
+          | _ -> false
+        in
+        n "input" && n "output" && n "reasoning"
+        &&
+        (match field "cache" tokens with
+         | Some cache ->
+             (match field "read" cache with
+              | Some (Json.Number _) -> true
+              | _ -> false)
+             &&
+             (match field "write" cache with
+              | Some (Json.Number _) -> true
+              | _ -> false)
+         | None -> false)
+    | None -> false
+  in
+  let time_ok =
+    match field "time" info with
+    | Some time ->
+        (match field "created" time with
+         | Some (Json.Number _) -> true
+         | _ -> false)
+        &&
+        (match field "updated" time with
+         | Some (Json.Number _) -> true
+         | _ -> false)
+    | None -> false
+  in
+  let location_ok =
+    match field "location" info with
+    | Some loc -> string_field "directory" loc <> None
+    | None -> false
+  in
+  string_field "projectID" info <> None && num "cost" && tokens_ok
+  && time_ok && location_ok
+
 let import_parse text =
   match Json.parse text with
-  | Error e -> Error (Json.error_to_string e)
+  | Error _ -> Error "SchemaError: Expected a valid JSON string"
   | Ok (Json.Object _ as data) -> (
       match (field "info" data, field "messages" data) with
       | Some info, Some (Json.Array raw_messages) -> (
           match string_field "id" info with
-          | None -> Error "Missing session id in import data"
-          | Some session_id ->
+          | Some session_id
+            when String.length session_id >= 3
+                 && String.sub session_id 0 3 = "ses"
+                 && valid_info info ->
               let rec decode acc = function
                 | [] -> Ok (List.rev acc)
                 | raw :: rest -> (
@@ -405,13 +455,14 @@ let import_parse text =
                       Message_json.of_json (message_json_of_json raw)
                     with
                     | Ok message -> decode (message :: acc) rest
-                    | Error message -> Error message)
+                    | Error _ -> Error bad_request)
               in
               Result.map
                 (fun messages -> (info, session_id, List.filter is_settled messages))
-                (decode [] raw_messages))
-      | _ -> Error "Import data must contain info and messages")
-  | Ok _ -> Error "Import data must be a JSON object"
+                (decode [] raw_messages)
+          | _ -> Error bad_request)
+      | _ -> Error bad_request)
+  | Ok _ -> Error "SchemaError: Expected object"
 
 let import_into store text =
   match import_parse text with

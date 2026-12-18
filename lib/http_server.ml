@@ -677,6 +677,11 @@ let handle ?password ~(handler : handler) request =
         | None -> (
             match allowed_methods request.path with
             | [] -> { status = 404; headers = []; body = "" }
+            | _
+              when String.length request.path >= 5
+                   && String.sub request.path 0 5 = "/api/" ->
+                (* HttpApi router: unmatched method is a plain 404 *)
+                { status = 404; headers = []; body = "" }
             | methods ->
                 let base =
                   error_response "UnknownError" "Method Not Allowed"

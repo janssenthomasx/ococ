@@ -11215,6 +11215,15 @@ let session_export_command args =
               1
             end
         | session_id :: _ ->
+            if
+              String.length session_id < 3
+              || String.sub session_id 0 3 <> "ses"
+            then begin
+              prerr_endline "Expected a string starting with \"ses\"";
+              prerr_endline "  at [\"sessionID\"]";
+              1
+            end
+            else
             let ctx = load_context () in
             let directory = Sys.getcwd () in
             let result =

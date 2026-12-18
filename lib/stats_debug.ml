@@ -765,8 +765,8 @@ let stats_json (stats : stats) =
   Json.Object
     [ ( "range",
         Json.Object
-          [ ("from", Json.Number (Printf.sprintf "%g" stats.range_from_ms));
-            ("to", Json.Number (Printf.sprintf "%g" stats.range_to_ms)) ] );
+          [ ("from", Json.Number (Printf.sprintf "%.0f" stats.range_from_ms));
+            ("to", Json.Number (Printf.sprintf "%.0f" stats.range_to_ms)) ] );
       ("sessions", Json.Number (string_of_int stats.sessions));
       ("subagents", Json.Number (string_of_int stats.subagents));
       ("prompts", Json.Number (string_of_int stats.prompts));

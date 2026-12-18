@@ -90,8 +90,7 @@ let () =
         request port
           "DELETE /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n"
       in
-      assert (contains wrong_method "HTTP/1.1 405 Method Not Allowed");
-      assert (contains wrong_method "allow: GET");
+      assert (contains wrong_method "HTTP/1.1 404 Not Found");
       let event =
         request port "GET /api/event HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
       in
