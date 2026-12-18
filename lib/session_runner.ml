@@ -828,6 +828,7 @@ let drain runner ~session_id ?(reach_queue = true) () =
                         in
                         let context =
                           Tool_loop.make_context ~cwd:runner.cwd
+                            ~permission_scope:(Project_id.resolve runner.cwd)
                             ~session_id
                             ~policy:
                               (Permission.from_rules [ agent.permissions ])

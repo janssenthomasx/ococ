@@ -5730,14 +5730,15 @@ let deliver_subagent_notice ctx job child_id =
    goes to the surface permission footer (TUI popup / serve pending
    / noninteractive reply), Always persists via on_save; only deny
    and reject settle as "Subagent denied: <id>" in the leaf. *)
-let authorize_subagent ~policy ?(managed = []) ?managed_fn ~session_id ?tool_input
+let authorize_subagent ~policy ?(managed = []) ?managed_fn ~session_id ?scope
+    ?tool_input
     ?(ask =
       fun request -> Permission.noninteractive_reply ~auto:false request)
     ?(saved = ref []) ?(on_save = fun _ _ -> ())
     (request : Tool_task.permission_request) =
   let permission_request =
     Permission.make_request ~session_id ~action:request.action
-      ~resources:request.resources ?save:request.save
+      ~resources:request.resources ?save:request.save ?scope
       ~tool_name:"subagent" ?tool_input ()
   in
   match Permission.decide ~managed:(match managed_fn with Some fn -> fn () | None -> managed) ~policy ~saved:!saved permission_request with
@@ -5779,6 +5780,7 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
             ~managed_fn:(fun () ->
           Managed_policy.statements_of_entries ctx.config_entries)
             ~session_id:session.Session.id
+            ~scope:(project_id_of (session_directory session))
             ~tool_input:input ?ask ?saved ?on_save
         in
         let wait =
@@ -9427,7 +9429,10 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
    | Some context ->
        context.Tool_loop.ask <- ask_fn;
        (match saved with
-        | Some saved -> context.Tool_loop.saved <- saved
+        | Some saved ->
+            context.Tool_loop.saved <- saved;
+            context.Tool_loop.permission_scope <-
+              Some (project_id_of (session_directory session))
         | None -> ())
    | None -> ());
   Codemode_exec.set_notice_handler
@@ -9552,6 +9557,7 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
               ~managed_fn:(fun () ->
                 Managed_policy.statements_of_entries ctx.config_entries)
               ~session_id:session.id
+              ~scope:(project_id_of (session_directory session))
               ~ask:(fun request -> !ask_ref request)
               ?saved
               ~on_save:(permission_saved_persist ctx session)
@@ -9605,6 +9611,7 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         ~codemode_shell_timeout:(flag_of ctx "codemode_shell_timeout")
         ~wait_offered:wait
         ~session_id:session.id
+        ~permission_scope:(project_id_of (session_directory session))
         ~policy:(policy_of (agent_info ctx agent_id) session)
         ~managed_fn:(fun () ->
           Managed_policy.statements_of_entries ctx.config_entries)
@@ -9858,7 +9865,7 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
       ~assert_not_denied:(fun ~url ~redirected_from:_ ->
         let request =
           Permission.make_request ~session_id:session.id ~action:"webfetch"
-            ~resources:[ url ] ()
+            ~resources:[ url ] ?scope:context.Tool_loop.permission_scope ()
         in
         match
           Permission.decide ?unattended:context.Tool_loop.unattended
@@ -10434,6 +10441,7 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                 ~codemode_shell_timeout:(flag "codemode_shell_timeout")
                 ~wait_offered:wait
                 ~session_id:session.Session.id
+                ~permission_scope:(project_id_of (session_directory session))
                 ~policy:
                   (policy_of agent session)
                 ~managed_fn:(fun () ->
@@ -18656,6 +18664,7 @@ let configure_automation_hooks ctx ~mcp_registry =
                   metadata_json = None;
                   tool_name = None;
                   tool_input = None;
+                  scope = None;
                   files = None;
                 }
               in

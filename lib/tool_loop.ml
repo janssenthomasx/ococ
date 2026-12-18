@@ -268,6 +268,12 @@ type context = {
      Mutable so the cached codemode host context can adopt the
      current turn's saved set (inner tools share outer approvals). *)
   mutable saved : (string * string) list ref;
+  (* Project scope of this run's asks (Permission.request.scope):
+     the project [saved]/[on_save] are bound to. Mutable for the
+     codemode host adoption reason above: a session that moved
+     projects adopts the current turn's scope with its saved set,
+     so an Always cascade cannot settle another project's asks. *)
+  mutable permission_scope : string option;
   (* Persist a newly saved always rule (permission/saved.ts). *)
   mutable on_save : string -> string -> unit;
   unattended : Permission.ruleset option;
@@ -447,7 +453,7 @@ let make_context ~cwd ?location ?project_directory ~session_id ?message_id ?(pol
     ?(subagent_join = false) ?(codemode_shell_timeout = false)
     ?(wait_offered = false)
     ?agent_id ?home ?(simulated_tools = []) ?simulated_handler
-    ?(on_save = fun _ _ -> ()) () =
+    ?permission_scope ?(on_save = fun _ _ -> ()) () =
   {
     cwd;
     location = Option.value location ~default:cwd;
@@ -459,6 +465,7 @@ let make_context ~cwd ?location ?project_directory ~session_id ?message_id ?(pol
     message_id;
     policy;
     saved;
+    permission_scope;
     on_save;
     unattended;
     managed =
@@ -637,7 +644,8 @@ let authorize_with_metadata_locked context call ~action ~resources ~metadata
   in
   let request =
     Permission.make_request ~session_id:context.session_id ~action ~resources
-      ?save ?source ~metadata ?metadata_json ~tool_name:call.name
+      ?save ?source ~metadata ?metadata_json ?scope:context.permission_scope
+      ~tool_name:call.name
       ~tool_input:call.input ?files ()
   in
   match
@@ -703,7 +711,7 @@ let authorize context call ~action ~resources ~save =
 let allows context ~action ~resources =
   let request =
     Permission.make_request ~session_id:context.session_id ~action ~resources
-      ~save:[ "*" ] ()
+      ?scope:context.permission_scope ~save:[ "*" ] ()
   in
   match
     Permission.decide ?unattended:context.unattended ~managed:(context.managed ()) ~policy:context.policy
@@ -1670,6 +1678,7 @@ let execute_webfetch context call input =
                Permission.make_request ~session_id:context.session_id
                  ~action:request.action ~resources:request.resources
                  ~metadata:request.metadata ?source
+                 ?scope:context.permission_scope
                  ~tool_name:call.name ~tool_input:call.input ()
              in
              match

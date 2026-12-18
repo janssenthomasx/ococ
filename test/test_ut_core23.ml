@@ -239,8 +239,10 @@ let () =
       message = None;
       required = false;
       metadata = [];
+      metadata_json = None;
       tool_name = None;
       tool_input = None;
+      scope = None;
       files = None;
     }
   in

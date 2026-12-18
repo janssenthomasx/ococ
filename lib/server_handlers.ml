@@ -2033,9 +2033,18 @@ let session_permission_create ctx request params =
                     | None -> None)
                 | None -> None
               in
+              (* Original: the Permission service is per-location and
+                 saved approvals load by location.project.id, so a
+                 rule saved in another project never settles this
+                 location's asks. Rows without a projectID (legacy
+                 cache entries) fail closed. *)
+              let scope =
+                if ctx.project_id <> "" then ctx.project_id
+                else Project_id.resolve ctx.directory
+              in
               let request =
                 Permission.make_request ?id ?save ?source ~metadata ?files
-                  ~session_id ~action ~resources ()
+                  ~scope ~session_id ~action ~resources ()
               in
               (* handlers/permission.ts calls the same evaluateInput
                  as tools: agent+session rules, saved approvals and
@@ -2045,10 +2054,13 @@ let session_permission_create ctx request params =
                     "permission_saved")
                 |> List.filter_map (fun item ->
                        match
-                         ( Json.find "action" item,
+                         ( Json.find "projectID" item,
+                           Json.find "action" item,
                            Json.find "resource" item )
                        with
-                       | Some (Json.String a), Some (Json.String r) ->
+                       | Some (Json.String project), Some (Json.String a),
+                         Some (Json.String r)
+                         when project = scope ->
                            Some (a, r)
                        | _ -> None)
               in

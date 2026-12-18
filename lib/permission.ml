@@ -52,6 +52,13 @@ type request = {
      None for asks raised outside a tool call. *)
   tool_name : string option;
   tool_input : Message.json option;
+  (* Project scope the ask was raised in (location.project.id in
+     the original, where the Permission service and its pending
+     set are per-location). Internal only, never on the wire.
+     [None] = unscoped legacy/internal ask: an Always reply may
+     settle other pending asks only within the same session or
+     the same scope, never across projects. *)
+  scope : string option;
   (* Permission.assert metadata.files: the edit/write/patch diff
      preview (FileDiff.Info array) shown with the approval;
      acp/permission.ts permissionPreviews applies it to disk. *)
@@ -96,7 +103,7 @@ let assert_leaf request =
    loop for the call that produced it. *)
 let pending_tool_content : Message.tool_content list option ref = ref None
 
-let make_request ?id ?save ?source ?message ?(required = false)
+let make_request ?id ?save ?source ?message ?scope ?(required = false)
     ?(metadata = []) ?metadata_json ?tool_name ?tool_input ?files ~session_id ~action
     ~resources
     () =
@@ -113,6 +120,7 @@ let make_request ?id ?save ?source ?message ?(required = false)
     metadata_json;
     tool_name;
     tool_input;
+    scope;
     files;
   }
 
@@ -937,6 +945,16 @@ let decide ?options ?unattended ?(managed = []) ~policy ~saved
                          request.action);
                 })
 
+(* An Always reply settles other pending asks only inside its own
+   project scope (the original pending set is per-location, so a
+   cascade can never cross projects). Same-session asks share the
+   session's project; unscoped asks from other sessions fail
+   closed instead of inheriting the approval. *)
+let cascade_reaches (answered : request) (other : request) =
+  match (answered.scope, other.scope) with
+  | Some a, Some b -> a <> "" && a = b
+  | _ -> other.session_id = answered.session_id
+
 (* ---------- pending store (service reply semantics) ---------- *)
 
 type outcome = Pending | Approved | Rejected of string option
@@ -1011,7 +1029,7 @@ let reply store ~request_id ~reply ?message () =
           if existing.save <> None && existing.save <> Some [] then
             List.iter
               (fun (r, o) ->
-                if not r.required then
+                if (not r.required) && cascade_reaches existing r then
                   match
                     decide ~policy:store.policy ~saved:store.saved r
                   with
@@ -1142,6 +1160,7 @@ let resolve_pending ~request_id ~reply ?message () =
                (fun _ other ->
                  if
                    other.answer = None && not other.request.required
+                   && cascade_reaches waiter.request other.request
                    && other.request.action = waiter.request.action
                    && List.for_all
                         (fun resource ->
