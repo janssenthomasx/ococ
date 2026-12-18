@@ -78,7 +78,7 @@ let () =
       "/api/session";
       "/api/event";
       "/prompt";
-      "/message?order=asc";
+      "/message?order=desc&limit=";
       "/api/model";
       "/api/agent";
       "/api/info";
