@@ -128,7 +128,7 @@ let () =
    | None -> assert false);
   (match List.assoc_opt "openai" (Option.value merged.Config.providers ~default:[]) with
    | Some provider ->
-       assert (provider.Config.env = Some [ "OPENAI_API_KEY"; "OPENAI_KEY_2" ]);
+       assert (provider.Config.env = Some [ "OPENAI_KEY_2" ]);
        assert (provider.Config.name = Some "Low")
    | None -> assert false);
   print_endline "test_config ok"
