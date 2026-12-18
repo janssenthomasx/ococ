@@ -600,6 +600,37 @@ let parse_http_url url =
     | _ -> None
 
 let http_get ~timeout_ms url headers path =
+  if starts_with "https://" url then
+    (* Remote --server health check over TLS goes through the
+       generic sqrequest/curl engine, like fetch in the original. *)
+    let full =
+      let base =
+        if String.length url > 0 && url.[String.length url - 1] = '/' then
+          String.sub url 0 (String.length url - 1)
+        else url
+      in
+      base ^ path
+    in
+    let seconds = max 1 ((timeout_ms + 999) / 1000) in
+    let curl_argv _config =
+      [ "curl"; "-sS"; "-i"; "--max-time"; string_of_int seconds ]
+      @ List.concat_map
+          (fun (name, value) -> [ "-H"; name ^ ": " ^ value ])
+          headers
+      @ [ full ]
+    in
+    match
+      Http_engine.request ~method_:"GET" ~url:full ~headers ~body:None
+        ~redirects:0 ~curl_argv
+        ~deadline:(Unix.gettimeofday () +. float_of_int seconds)
+        ()
+    with
+    | Error _ -> None
+    | Ok collected -> (
+        match Http_engine.split_head collected.raw with
+        | Some (status, _headers, body) -> Some (status, body)
+        | None -> None)
+  else
   match parse_http_url url with
   | None -> None
   | Some (host, port, base_path) -> (

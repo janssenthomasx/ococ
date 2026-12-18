@@ -1088,7 +1088,9 @@ let has_version args = fst (scan_help_version `Version args) > 0
    emit these for help/version (verified against the original
    binary). Timestamp/run id are per-process, as in the
    original. *)
-let print_logs_state : (string * string list) option ref = ref None
+exception Cli_exit of int
+
+let print_logs_state : (string * string list * bool) option ref = ref None
 
 let log_timestamp () =
   let now = Unix.gettimeofday () in
@@ -1192,7 +1194,25 @@ let print_logs_start args =
     int_of_float (Unix.gettimeofday () *. 1000.) lxor Unix.getpid ()
   in
   let run_id = Printf.sprintf "%08x" (seed land 0xffffffff) in
-  print_logs_state := Some (run_id, args);
+  let print_logs_flag =
+    let rec scan state = function
+      | [] | "--" :: _ -> state
+      | "--print-logs" :: rest -> scan true rest
+      | "--no-print-logs" :: rest -> scan false rest
+      | arg :: rest ->
+          let name, inline = split_eq arg in
+          if name = "--print-logs" then
+            scan
+              (match inline with
+               | Some value -> bool_of_string_opt value = Some true
+               | None -> true)
+              rest
+          else if name = "--no-print-logs" then scan false rest
+          else scan state rest
+    in
+    scan false args
+  in
+  print_logs_state := Some (run_id, args, print_logs_flag);
   if log_level_rank () <= 1 then begin
     let line =
       Printf.sprintf
@@ -1213,7 +1233,7 @@ let print_logs_start args =
 let print_logs_failed cause =
   match !print_logs_state with
   | None -> ()
-  | Some (run_id, args) when log_level_rank () <= 3 ->
+  | Some (run_id, args, _) when log_level_rank () <= 3 ->
       let line =
         Printf.sprintf
           "timestamp=%s level=ERROR run=%s message=\"cli process \
@@ -1240,7 +1260,7 @@ exception Handler_pretty of handler_cause * string
 let handler_fail message frames = Handler_error (Fail, message, frames)
 let handler_die message frames = Handler_error (Die, message, frames)
 
-let error_exit help message =
+let error_exit ?(handler_log = false) help message =
   print_string help;
   if
     String.length message > 0
@@ -1251,6 +1271,21 @@ let error_exit help message =
   else Printf.eprintf "\nERROR\n  %s\n" message;
   print_logs_failed
     "Cause([Fail(~effect/cli/CliError/ShowHelp: Help requested)])";
+  (* Root handler ShowHelp (unknown directory/command) with
+     --print-logs: the original also mirrors the cli process
+     failed line to stderr, even at --log-level none; plain
+     parse errors do not. *)
+  (if handler_log && Sys.getenv_opt "OPENCODE_PRINT_LOGS" <> Some "1" then
+     match !print_logs_state with
+     | Some (run_id, args, true) ->
+         prerr_string
+           (Printf.sprintf
+              "timestamp=%s level=ERROR run=%s message=\"cli process \
+               failed\" \
+               cause=\"Cause([Fail(~effect/cli/CliError/ShowHelp: Help \
+               requested)])\" args=\"%s\" role=cli\n"
+              (log_timestamp ()) run_id (log_args args))
+     | _ -> ());
   1
 
 let format_errors = function
@@ -1260,6 +1295,37 @@ let format_errors = function
 let print_version () =
   print_endline ("opencode v" ^ version);
   0
+
+(* Startup dependency gate (user-requested first-run list +
+   install prompt): armed in [run] for every invocation but
+   only flushed by a real startup command (root TUI, run, mini,
+   serve, acp) after its arguments parse, so parse errors,
+   help/version, wizard and management commands never print
+   the list. *)
+let deps_gate_pending = ref false
+
+let flush_deps_gate () =
+  if !deps_gate_pending then begin
+    deps_gate_pending := false;
+    let gate =
+      Deps.gate
+        ~bin:(Some (Global_paths.current ()).bin)
+        ~state_dir:(Global_paths.current ()).state
+        ~interactive:(Unix.isatty Unix.stdin && Unix.isatty Unix.stderr)
+        ~read_line:(fun () ->
+          try Some (input_line stdin) with End_of_file -> None)
+        ~write:(fun text ->
+          prerr_string text;
+          flush stderr)
+        ~run_command:Deps.run_install ~euid:(Unix.geteuid ()) ()
+    in
+    match (gate.Deps.exit_code, gate.Deps.message) with
+    | Some code, message ->
+        prerr_endline message;
+        raise (Cli_exit code)
+    | None, "" -> ()
+    | None, warning -> prerr_endline warning
+  end
 
 (* Did-you-mean: Levenshtein distance <= 2 on dash-stripped names,
    candidates are the command's own flags (global flags and
@@ -1631,6 +1697,85 @@ let parse_spec ?(server_flags = true) ?arity ~command ~value_flags ~bool_flags
                "Missing value for flag --server. Expected an http(s) \
                 server URL or a host such as example.com";
              ]
+     | "--server", value
+       when (let valid_host_port host =
+               let hostname, port =
+                 if String.length host > 0 && host.[0] = '[' then
+                   match String.index_opt host ']' with
+                   | Some i ->
+                       ( String.sub host 0 (i + 1),
+                         if i + 1 < String.length host
+                            && host.[i + 1] = ':'
+                         then
+                           Some
+                             (String.sub host (i + 2)
+                                (String.length host - i - 2))
+                         else if i + 1 = String.length host then None
+                         else Some "" )
+                   | None -> (host, Some "")
+                 else
+                   match String.rindex_opt host ':' with
+                   | Some i ->
+                       ( String.sub host 0 i,
+                         Some
+                           (String.sub host (i + 1)
+                              (String.length host - i - 1)) )
+                   | None -> (host, None)
+               in
+               hostname <> ""
+               && String.for_all
+                    (fun c ->
+                      (c >= 'a' && c <= 'z')
+                      || (c >= 'A' && c <= 'Z')
+                      || (c >= '0' && c <= '9')
+                      || String.contains "._-[]:" c)
+                    hostname
+               &&
+               match port with
+               | None -> true
+               | Some port ->
+                   port <> ""
+                   && String.for_all
+                        (fun c -> c >= '0' && c <= '9')
+                        port
+             in
+             let authority =
+               match String.index_opt value ':' with
+               | Some i
+                 when i + 2 < String.length value
+                      && String.sub value (i + 1) 2 = "//" ->
+                   if
+                     not
+                       (List.mem (String.sub value 0 i)
+                          [ "http"; "https" ])
+                   then None
+                   else
+                     let rest =
+                       String.sub value (i + 3)
+                         (String.length value - i - 3)
+                     in
+                     Some
+                       (match String.index_opt rest '/' with
+                        | Some j -> String.sub rest 0 j
+                        | None -> rest)
+               | _ ->
+                   Some
+                     (match String.index_opt value '/' with
+                      | Some j -> String.sub value 0 j
+                      | None -> value)
+             in
+             String.exists
+               (fun c -> c = ' ' || c = '\t' || c = '\n' || c = '@')
+               value
+             ||
+             match authority with
+             | None -> true
+             | Some host -> not (valid_host_port host)) ->
+         add_validation "--server"
+           (Printf.sprintf
+              "Invalid value for flag --server: %S. Expected an http(s) \
+               server URL or a host such as example.com"
+              value)
      | canonical, value
        when expected_of_flag ~command canonical = "key=value" -> (
          match String.index_opt value '=' with
@@ -1762,7 +1907,11 @@ let parse_spec ?(server_flags = true) ?arity ~command ~value_flags ~bool_flags
     | "--" :: rest -> (values, bools, List.rev pos @ rest |> List.rev)
     | arg :: rest -> (
         let name, inline = split_eq arg in
-        if String.length name >= 2 && name.[0] = '-' && name.[1] = '-' then
+        if name = "--" && inline <> None then
+          (* --=foo: empty flag name is a positional in the
+             original (root: No directory or command named). *)
+          loop values bools (arg :: pos) rest
+        else if String.length name >= 2 && name.[0] = '-' && name.[1] = '-' then
           match resolve_long name with
           | `Value canonical -> (
               count canonical;
@@ -1992,7 +2141,6 @@ let has_bool parsed name = List.mem name parsed.bools
 
 (* Extra positionals beyond [max]: original wording, checked
    before any context load so the error is immediate. *)
-exception Cli_exit of int
 
 let require_positionals ~help ~max parsed =
   match
@@ -12043,6 +12191,7 @@ let run_command args =
             close_context ctx;
             1
         | Ok () ->
+        flush_deps_gate ();
         let piped =
           if Unix.isatty Unix.stdin then None
           else
@@ -12683,7 +12832,8 @@ let mini_command args =
                   immediately instead of after startup. *)
                if not (Unix.isatty Unix.stdout) then
                  Mini.fail "opencode mini requires a TTY stdout"
-               else
+               else begin
+               flush_deps_gate ();
                let ctx = load_context () in
                (* Session target (mini.ts/session-target.ts):
                   --session resumes or creates that id, --continue
@@ -12784,7 +12934,8 @@ let mini_command args =
                let code = mini_live_terminal ctx ~options session in
                persist_session ctx session;
                close_context ctx;
-               code)
+               code
+               end)
 
 (* Installed plugin inventory (plugin list / plugins panel):
    config entries resolved against the config directory plus
@@ -15897,6 +16048,7 @@ let acp_command args =
             (unexpected_positionals parsed.positionals)
         else if has_bool parsed "--login" then auth_login_command []
         else begin
+          flush_deps_gate ();
           let ctx = load_context () in
           (* The ACP server owns its session store; the turn closure
              reads history from it once create_server returns. *)
@@ -18749,6 +18901,7 @@ let serve_command args =
                          (/$bunfs/root/chunk-myhqv5h9.js:3:9409)" ])
              | Ok () ->
                  require_positionals ~help:serve_help ~max:0 parsed;
+                 flush_deps_gate ();
                  let ctx = load_context ~tolerate_config_defect:true () in
                  let paths = Global_paths.current () in
                  let directory = Sys.getcwd () in
@@ -20995,24 +21148,46 @@ let debug_command args =
    rendering matches the original binary's non-TTY output. *)
 
 let clack_intro title = Printf.printf "┌  %s\n│\n%!" title
+(* The trailing rail is deferred so a following spinner can put
+   its hide-cursor escape before the rail, like clack does. *)
+let clack_pending_rail = ref false
+let clack_flush_rail () =
+  if !clack_pending_rail then begin
+    clack_pending_rail := false;
+    Printf.printf "│\n%!"
+  end
 let clack_log symbol message =
+  clack_flush_rail ();
   List.iter
     (fun line -> Printf.printf "%s  %s\n" symbol line)
     (String.split_on_char '\n' message);
-  Printf.printf "│\n%!"
+  clack_pending_rail := true
 let clack_info message = clack_log "●" message
 let clack_warn message = clack_log "▲" message
 let clack_error message = clack_log "■" message
 let clack_message message =
+  clack_flush_rail ();
   List.iter
     (fun line -> Printf.printf "│  %s\n" line)
     (String.split_on_char '\n' message);
-  Printf.printf "│\n%!"
-let clack_outro message = Printf.printf "└  %s\n\n%!" message
+  clack_pending_rail := true
+let clack_outro message =
+  clack_flush_rail ();
+  Printf.printf "└  %s\n\n%!" message
 let clack_fail message =
   clack_error message;
   clack_outro "Failed";
   1
+
+(* Clack spinner (uninstall): start hides the cursor and prints
+   the rail; stop prints the final diamond line and restores
+   the cursor. Non-TTY output keeps both escape sequences
+   (verified against the original binary). *)
+let clack_spinner_start () =
+  clack_pending_rail := false;
+  Printf.printf "\027[?25l│\n%!"
+let clack_spinner_stop message =
+  Printf.printf "◇  %s\n\027[?25h│\n%!" message
 
 let parse_command ~help ~command ?(server_flags = true) ~value_flags
     ~bool_flags args =
@@ -21739,7 +21914,7 @@ let uninstall_command args =
          | Ok true ->
              let errors = ref [] in
              if services <> [] then begin
-               clack_log "◇" "Stopping background services...";
+               clack_spinner_start ();
                List.iter
                  (fun name ->
                    ignore
@@ -21747,14 +21922,14 @@ let uninstall_command args =
                         ~file:(Filename.concat paths.Global_paths.state name)
                         ()))
                  services;
-               clack_log "◇" "Background services stopped"
+               clack_spinner_stop "Background services stopped"
              end;
-             clack_log "◇" "Removing Cache...";
+             clack_spinner_start ();
              (try
                 remove_tree paths.Global_paths.cache;
-                clack_log "◇" "Removed Cache"
+                clack_spinner_stop "Removed Cache"
               with Unix.Unix_error (error, _, _) ->
-                clack_log "◇" "Failed to remove Cache";
+                clack_spinner_stop "Failed to remove Cache";
                 errors :=
                   ("Cache: " ^ Unix.error_message error) :: !errors);
              List.iter
@@ -21774,19 +21949,20 @@ let uninstall_command args =
                shell_files;
              (match removal with
               | Some command ->
-                  clack_log "◇"
-                    ("Running " ^ String.concat " " command ^ "...");
+                  clack_spinner_start ();
                   (match run_capture ~timeout_s:300 command with
-                   | Some (0, _, _) -> clack_log "◇" "Package removed"
+                   | Some (0, _, _) -> clack_spinner_stop "Package removed"
                    | Some (code, stdout, stderr) ->
-                       clack_log "◇" "Package manager uninstall failed";
+                       clack_spinner_stop
+                         "Package manager uninstall failed";
                        errors :=
                          Stats_debug.result_detail ~code ~stdout ~stderr
                          :: !errors;
                        clack_warn
                          ("Run manually: " ^ String.concat " " command)
                    | None ->
-                       clack_log "◇" "Package manager uninstall failed";
+                       clack_spinner_stop
+                         "Package manager uninstall failed";
                        errors :=
                          ("Failed to run " ^ String.concat " " command)
                          :: !errors;
@@ -21992,11 +22168,18 @@ let percent_encode value =
 (* ServerConnection.resolve failure shape (services/server-connection.ts
    connectError + Cause.pretty), shared by api/reload handlers;
    chunk/definition frames differ per handler file. *)
-let server_connection_error ~handler ~chunk ~resolve_at ~definition_at message =
+let server_connection_error ?(handler_frames = true) ~handler ~chunk
+    ~resolve_at ~definition_at message =
   let frames =
     Printf.sprintf
-      "\n    at cli.server-connection.resolve (/$bunfs/root/%s:%s)\n    at cli.server-connection.resolve (definition) (/$bunfs/root/chunk-11a2388v.js:2:471)\n    at cli.%s (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n    at cli.%s (definition) (/$bunfs/root/%s:%s)"
-      chunk resolve_at handler handler chunk definition_at
+      "\n    at cli.server-connection.resolve (/$bunfs/root/%s:%s)\n    at cli.server-connection.resolve (definition) (/$bunfs/root/chunk-11a2388v.js:2:471)"
+      chunk resolve_at
+    ^
+    if handler_frames then
+      Printf.sprintf
+        "\n    at cli.%s (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n    at cli.%s (definition) (/$bunfs/root/%s:%s)"
+        handler handler chunk definition_at
+    else ""
   in
   if message = "--server and --standalone cannot be combined" then
     Handler_pretty
@@ -22933,9 +23116,13 @@ let machine_update_command args =
       let name =
         match parsed.positionals with [] -> None | name :: _ -> Some name
       in
-      (* handlers/machine/update.ts validates name/--all before
-         touching the server (bare message, exitCode 1). *)
-      if name <> None && has_bool parsed "--all" then begin
+      (* ensureMachineClient refuses --standalone before the
+         name/--all validation (verified against the binary). *)
+      if has_bool parsed "--standalone" then
+        machine_report_error
+          (Machine.plain_error
+             "--standalone starts a server for this command only; a machine needs one that keeps running.")
+      else if name <> None && has_bool parsed "--all" then begin
         prerr_endline "Pass a machine name or --all, not both.";
         1
       end
@@ -23021,6 +23208,14 @@ let completions_help_for args =
   | "debug" :: _ -> debug_help
   | "acp" :: _ -> acp_help
   | "stats" :: _ -> stats_help
+  | "service" :: "start" :: _ ->
+      service_simple_help "Start the background server" "start"
+  | "service" :: "restart" :: _ ->
+      service_simple_help "Restart the background server" "restart"
+  | "service" :: "status" :: _ ->
+      service_simple_help "Show background server status" "status"
+  | "service" :: "stop" :: _ ->
+      service_simple_help "Stop the background server" "stop"
   | "service" :: "get" :: _ -> service_get_help
   | "service" :: "set" :: _ -> service_set_help
   | "service" :: "unset" :: _ -> service_unset_help
@@ -23155,41 +23350,64 @@ let root_command args =
                  [\"sessionID\"]"
           | _ -> None
         in
+        let start directory =
+          (* --server connects (and fails) before the session
+             schema check and the TUI, like the original root
+             handler; a reachable server still renders the local
+             TUI (remote TUI data path is a known gap). *)
+          (match value_of parsed "--server" with
+           | None -> ()
+           | Some url ->
+               if has_bool parsed "--standalone" then
+                 raise
+                   (server_connection_error ~handler_frames:false
+                      ~handler:"root" ~chunk:"chunk-2j4be997.js"
+                      ~resolve_at:"3:6726" ~definition_at:"2:471"
+                      "--server and --standalone cannot be combined")
+               else
+                 match
+                   Service.resolve_connection
+                     (Global_paths.current ())
+                     ~server:
+                       (match Service.infer_server_url url with
+                        | Ok inferred -> inferred
+                        | Error _ -> url)
+                     ~standalone:false ~mismatch:`Ignore
+                     ~version ()
+                 with
+                 | Ok _ -> ()
+                 | Error message ->
+                     raise
+                       (server_connection_error ~handler_frames:false
+                          ~handler:"root" ~chunk:"chunk-2j4be997.js"
+                          ~resolve_at:"3:6726" ~definition_at:"2:471"
+                          message));
+          match session_error with
+          | Some message ->
+              prerr_endline message;
+              1
+          | None ->
+              flush_deps_gate ();
+              root_tui
+                ~auto:
+                  (has_bool parsed "--auto" || has_bool parsed "--yolo"
+                  || has_bool parsed "--dangerously-skip-permissions")
+                ~directory
+                ~prompt:(value_of parsed "--prompt")
+                ~session_id:(value_of parsed "--session")
+                ~continue_:
+                  (has_bool parsed "--continue" || has_bool parsed "-c")
+        in
         match parsed.positionals with
-        | [] when session_error <> None ->
-            prerr_endline (Option.get session_error);
-            1
-        | [ directory ]
-          when is_directory directory && session_error <> None ->
-            prerr_endline (Option.get session_error);
-            1
-        | [] ->
-            root_tui
-              ~auto:
-                (has_bool parsed "--auto" || has_bool parsed "--yolo"
-                || has_bool parsed "--dangerously-skip-permissions")
-              ~directory:(Sys.getcwd ())
-              ~prompt:(value_of parsed "--prompt")
-              ~session_id:(value_of parsed "--session")
-              ~continue_:
-                (has_bool parsed "--continue" || has_bool parsed "-c")
+        | [] -> start (Sys.getcwd ())
         | [ directory ] when is_directory directory ->
             Sys.chdir directory;
-            root_tui
-              ~auto:
-                (has_bool parsed "--auto" || has_bool parsed "--yolo"
-                || has_bool parsed "--dangerously-skip-permissions")
-              ~directory:(Sys.getcwd ())
-              ~prompt:(value_of parsed "--prompt")
-              ~session_id:(value_of parsed "--session")
-              ~continue_:
-                (has_bool parsed "--continue" || has_bool parsed "-c")
+            start (Sys.getcwd ())
         | [ arg ] ->
-            error_exit root_help
+            error_exit ~handler_log:true root_help
               (Printf.sprintf "No directory or command named \"%s\"" arg)
         | _ :: extras ->
             error_exit root_help (unexpected_positionals extras))
-
 let known_commands =
   [ "run"; "mini"; "auth"; "login"; "models"; "session"; "debug"; "acp"; "stats";
     "service"; "serve"; "mcp"; "plugin"; "upgrade"; "update"; "uninstall";
@@ -24014,7 +24232,21 @@ let wizard_parse_help help =
     List.rev !subs )
 
 let wizard_label param =
-  let desc = String.trim param.wdesc in
+  let desc =
+    let desc = String.trim param.wdesc in
+    let strip_suffix_marker marker desc =
+      let rec find i =
+        if i + String.length marker > String.length desc then None
+        else if String.sub desc i (String.length marker) = marker then
+          Some i
+        else find (i + 1)
+      in
+      match find 0 with
+      | Some i -> String.trim (String.sub desc 0 i)
+      | None -> desc
+    in
+    desc |> strip_suffix_marker " (choices:" |> strip_suffix_marker " (optional)"
+  in
   let base =
     if param.wflag && desc <> "" && String.length desc <= 32 then desc
     else
@@ -24156,15 +24388,36 @@ let rec wizard_prompt_command ~help_for path line =
 
 let wizard_run ~help_for args =
   let path =
-    let rec take acc = function
-      | [] -> List.rev acc
-      | arg :: rest
-        when not (String.length arg > 0 && arg.[0] = '-')
-             && List.length acc < 2 ->
-          take (arg :: acc) rest
-      | _ :: rest -> take acc rest
+    (* Only a known command path selects the wizard spec; extra
+       positionals stay in the built line (run --wizard extra
+       still shows RUN). The update alias canonicalizes to
+       upgrade for the section title. *)
+    let positional =
+      List.filter
+        (fun arg -> not (String.length arg > 0 && arg.[0] = '-'))
+        args
     in
-    take [] args
+    match positional with
+    | [] -> []
+    | first :: rest ->
+        let first = if first = "update" then "upgrade" else first in
+        if not (List.mem first known_commands) then []
+        else if
+          List.mem first
+            [ "auth"; "session"; "service"; "mcp"; "plugin"; "debug";
+              "machine" ]
+        then
+          match rest with
+          | second :: _
+            when List.mem second
+                   [ "list"; "login"; "logout"; "export"; "import";
+                     "switch"; "delete"; "add"; "auth"; "check"; "update";
+                     "remove"; "paths"; "agents"; "config"; "heap-dump";
+                     "start"; "restart"; "status"; "stop"; "get"; "set";
+                     "unset" ] ->
+              [ first; second ]
+          | _ -> [ first ]
+        else [ first ]
   in
   let base_args =
     List.filter
@@ -24402,97 +24655,9 @@ let rec run argv =
              (Printexc.get_backtrace ()));
         1
   in
-  (* Startup dependency check (user-requested): required system
-     tools missing -> clear message and exit before any TUI/server
-     starts; optional missing -> one warning line. --help,
-     --version and completions never depend on them. *)
-  let dep_gate args =
-    (* Management/query commands never gate on system deps and
-       never print the first-run list (the original prints
-       nothing extra for them; uninstall must work even when a
-       required tool is missing). The marker is not written, so
-       the first real startup still lists dependencies. *)
-    let management =
-      match args with
-      | first :: _ ->
-          List.mem first
-            [
-              "auth"; "models"; "session"; "debug"; "stats"; "service";
-              "mcp"; "plugin"; "upgrade"; "update"; "uninstall"; "api";
-              "reload"; "machine"; "pair"; "login"; "logout";
-            ]
-      | [] -> false
-    in
-    let exempt =
-      management
-      || List.exists
-        (fun a ->
-          a = "--help" || a = "-h" || a = "--version" || a = "-v"
-          || a = "--completions")
-        args
-      ||
-      (* unknown root flag/command: parse error surface only, no
-         first-run dependency notice (original prints just help) *)
-      match args with
-      | first :: _
-        when String.length first > 0 && first.[0] = '-'
-             && not
-                  (List.mem first
-                     [
-                       "--standalone"; "--server"; "--auto"; "--yolo";
-                       "--dangerously-skip-permissions"; "--continue";
-                       "-c"; "--session"; "-s"; "--prompt"; "-p"; "--wizard";
-                       "--log-level"; "--print-logs";
-                     ]) ->
-          true
-      | first :: _
-        when (not (String.length first > 0 && first.[0] = '-'))
-             && not (List.mem first known_commands)
-             && not (is_directory first) ->
-          true
-      | _ -> false
-    in
-    if exempt then None
-    else begin
-      (* First run (or required tools missing) on a TTY: list the
-         missing dependencies and ask whether to install them. *)
-      let gate =
-        Deps.gate
-          ~bin:(Some (Global_paths.current ()).bin)
-          ~state_dir:(Global_paths.current ()).state
-          ~interactive:
-            (Unix.isatty Unix.stdin && Unix.isatty Unix.stderr)
-          ~read_line:(fun () ->
-            try Some (input_line stdin) with End_of_file -> None)
-          ~write:(fun text ->
-            prerr_string text;
-            flush stderr)
-          ~run_command:Deps.run_install ~euid:(Unix.geteuid ()) ()
-      in
-      match (gate.Deps.exit_code, gate.Deps.message) with
-      | Some code, message ->
-          prerr_endline message;
-          Some code
-      | None, "" -> None
-      | None, warning ->
-          (match args with
-           | [] | "run" :: _ | "mini" :: _ | "serve" :: _ | "acp" :: _ ->
-               prerr_endline warning
-           | first :: _
-             when (not (String.length first > 0 && first.[0] = '-'))
-                  && not
-                    (List.mem first
-                       [
-                         "auth"; "login"; "models"; "session"; "debug"; "stats";
-                         "service"; "mcp"; "plugin"; "upgrade"; "update";
-                         "uninstall"; "api"; "reload"; "machine"; "pair";
-                       ]) ->
-               (* root TUI (flags and/or a directory) *)
-               prerr_endline warning
-           | _ -> ());
-          None
-    end
-  in
+  (* Arm the startup dependency gate; a real startup command
+     flushes it after argument parsing (flush_deps_gate). *)
+  deps_gate_pending := true;
   (match Array.to_list argv with
    | _ :: args ->
        (* global.ts acquire creates the global directories on
@@ -24505,14 +24670,8 @@ let rec run argv =
    | [] -> ());
   match Array.to_list argv with
   | [] -> 1
-  | [ _ ] -> (
-      match dep_gate [] with
-      | Some code -> code
-      | None -> guard (fun () -> root_command []))
-  | _ :: args -> (
-      match dep_gate args with
-      | Some code -> code
-      | None -> guard (fun () -> dispatch_with_precheck dispatch args))
+  | [ _ ] -> guard (fun () -> root_command [])
+  | _ :: args -> guard (fun () -> dispatch_with_precheck dispatch args)
 
 and dispatch = function
   | "run" :: rest -> run_command rest
