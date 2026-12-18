@@ -34,6 +34,10 @@ let builtin_commands =
     ( "review",
       Some "review changes [commit|branch|pr], defaults to uncommitted" );
     ("goal", Some "keep working until an objective is met [pause|resume|clear]");
+    ( "automation",
+      Some
+        "create an automation, or list, pause, resume and delete this \
+         project's automations" );
   ]
 
 let command_info name description =

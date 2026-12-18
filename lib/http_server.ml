@@ -87,6 +87,36 @@ let split_target target =
       )
   | None -> (target, [])
 
+let percent_decode_path s =
+  (* URL pathname decoding: %XX only, '+' stays literal. *)
+  let buf = Buffer.create (String.length s) in
+  let hex c =
+    match c with
+    | '0' .. '9' -> Char.code c - Char.code '0'
+    | 'a' .. 'f' -> Char.code c - Char.code 'a' + 10
+    | 'A' .. 'F' -> Char.code c - Char.code 'A' + 10
+    | _ -> -1
+  in
+  let rec go i =
+    if i < String.length s then
+      if s.[i] = '%' && i + 2 < String.length s then
+        let hi = hex s.[i + 1] and lo = hex s.[i + 2] in
+        if hi >= 0 && lo >= 0 then begin
+          Buffer.add_char buf (Char.chr ((hi * 16) + lo));
+          go (i + 3)
+        end
+        else begin
+          Buffer.add_char buf s.[i];
+          go (i + 1)
+        end
+      else begin
+        Buffer.add_char buf s.[i];
+        go (i + 1)
+      end
+  in
+  go 0;
+  Buffer.contents buf
+
 let trim s =
   let len = String.length s in
   let rec start i = if i < len && (s.[i] = ' ' || s.[i] = '\t') then start (i + 1) else i in
@@ -135,6 +165,7 @@ let parse_request raw =
           match String.split_on_char ' ' (trim request_line) with
           | [ method_; target; _version ] ->
               let path, query = split_target target in
+              let path = percent_decode_path path in
               let headers =
                 header_lines
                 |> List.filter_map (fun line ->
@@ -302,6 +333,9 @@ let base64_decode s =
   in
   go 0 0 0
 
+let server_port : int option ref = ref None
+let set_server_port port = server_port := Some port
+
 let credential_of_request request =
   let decode encoded =
     match base64_decode encoded with
@@ -319,7 +353,10 @@ let credential_of_request request =
       match header request "authorization" with
       | Some value ->
           let len = String.length value in
-          if len > 6 && String.lowercase_ascii (String.sub value 0 6) = "basic "
+          if
+            len > 6
+            && String.lowercase_ascii (String.sub value 0 5) = "basic"
+            && (value.[5] = ' ' || value.[5] = '\t')
           then decode (trim (String.sub value 6 (len - 6)))
           else ("", "")
       | None -> ("", ""))
@@ -339,6 +376,37 @@ let unauthorized request =
     }
   else base
 
+let cookie_authorized request expected =
+  let port =
+    match !server_port with
+    | Some port -> Some port
+    | None -> (
+        match header request "host" with
+        | Some host -> (
+            match String.rindex_opt host ':' with
+            | Some i ->
+                int_of_string_opt
+                  (String.sub host (i + 1) (String.length host - i - 1))
+            | None -> None)
+        | None -> None)
+  in
+  match (port, header request "cookie") with
+  | Some port, Some cookie ->
+      let name = "opencode_session_" ^ string_of_int port in
+      String.split_on_char ';' cookie
+      |> List.exists (fun part ->
+             match String.index_opt (trim part) '=' with
+             | Some i ->
+                 let part = trim part in
+                 String.sub part 0 i = name
+                 && Server_auth.verify_session
+                      (String.sub part (i + 1)
+                         (String.length part - i - 1))
+                      { Server_auth.password = Some expected;
+                        username = "opencode" }
+             | None -> false)
+  | _ -> false
+
 let authorized ?password request =
   match password with
   | None | Some "" -> true
@@ -346,6 +414,7 @@ let authorized ?password request =
       let username, password = credential_of_request request in
       Server_auth.authorized ~username ~password
         { Server_auth.password = Some expected; username = "opencode" }
+      || cookie_authorized request expected
 
 let event_frame event = "data: " ^ Json.to_string event ^ "\n\n"
 
@@ -685,12 +754,15 @@ let preflight_response request =
   {
     status = 204;
     headers =
-      [ ("vary", "Origin, Access-Control-Request-Headers");
+      [ ( "vary",
+          match header request "access-control-request-headers" with
+          | Some _ -> "Origin, Access-Control-Request-Headers"
+          | None -> "Origin" );
         ("access-control-allow-methods", "GET, HEAD, PUT, PATCH, POST, DELETE");
         ("access-control-max-age", "86400") ]
       @ (match header request "access-control-request-headers" with
          | Some headers -> [ ("access-control-allow-headers", headers) ]
-         | None -> [])
+         | None -> [ ("access-control-allow-headers", "") ])
       @ cors_headers request;
     body = "";
   }
@@ -711,6 +783,7 @@ let unsupported_content_type request route =
       if
         String.lowercase_ascii media = "application/json"
         || route.Protocol.operation = "experimental.blob.create"
+        || route.Protocol.operation = "experimental.fs.write"
         || request.body = ""
       then None
       else
@@ -750,6 +823,54 @@ let handle_inner ?password ~(handler : handler) request =
       in
       if (not pairing) && not (authorized ?password request) then
         unauthorized request
+      else if
+        (match
+           Protocol.match_route ~method_:request.method_ ~path:request.path
+         with
+        | Some (route, _) ->
+            List.mem route.Protocol.group
+              [
+                "server.agent"; "server.command"; "server.config";
+                "server.flag"; "server.form"; "server.fs";
+                "server.integration"; "server.mcp"; "server.model";
+                "server.permission"; "server.plugin"; "server.provider";
+                "server.pty"; "server.reference"; "server.shell";
+                "server.skill"; "server.vcs"; "server.websearch";
+              ]
+        | None -> false)
+        &&
+        let directory =
+          match query_param request "location[directory]" with
+          | Some directory when directory <> "" -> Some directory
+          | _ -> (
+              match header request "x-opencode-directory" with
+              | Some directory when directory <> "" ->
+                  Some (percent_decode directory)
+              | _ -> None)
+        in
+        match directory with
+        | Some directory ->
+            not
+              (try Sys.is_directory directory with Sys_error _ -> false)
+        | None -> false
+      then
+        let directory =
+          match query_param request "location[directory]" with
+          | Some directory when directory <> "" -> directory
+          | _ ->
+              percent_decode
+                (Option.value (header request "x-opencode-directory")
+                   ~default:"")
+        in
+        json_response ~status:404
+          (Json.Object
+             [
+               ("_tag", Json.String "LocationNotFoundError");
+               ( "location",
+                 Json.Object [ ("directory", Json.String directory) ] );
+               ( "message",
+                 Json.String ("Location not found: " ^ directory) );
+             ])
       else
         match
           Protocol.match_route ~method_:request.method_ ~path:request.path
@@ -829,6 +950,11 @@ let reason = function
   | 200 -> "OK"
   | 201 -> "Created"
   | 204 -> "No Content"
+  | 301 -> "Moved Permanently"
+  | 302 -> "Found"
+  | 304 -> "Not Modified"
+  | 307 -> "Temporary Redirect"
+  | 308 -> "Permanent Redirect"
   | 400 -> "Bad Request"
   | 401 -> "Unauthorized"
   | 403 -> "Forbidden"

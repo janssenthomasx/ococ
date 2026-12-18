@@ -603,32 +603,60 @@ let pair_connect state request params =
         in
         go 0
       in
-      if contains accept "text/html" then
-        (* Browser navigation: redirect without consuming the code. *)
-        {
-          Http_server.status = 302;
-          headers =
-            [
-              ("location", "/#pair=" ^ code);
-              ("cache-control", "no-store");
-            ];
-          body = "";
-        }
-      else
-        let valid =
-          match Hashtbl.find_opt state.pair_codes code with
-          | Some expires ->
-              Hashtbl.remove state.pair_codes code;
-              expires > Unix.gettimeofday ()
-          | None -> false
-        in
-        let token =
-          if valid then Server_auth.issue_session state.auth ~now_ms:(now_ms ())
-          else None
-        in
-        match token with
-        | Some token -> json (Json.Object [ ("token", Json.String token) ])
-        | None -> unauthorized "Pairing link expired or already used")
+      let valid =
+        match Hashtbl.find_opt state.pair_codes code with
+        | Some expires ->
+            Hashtbl.remove state.pair_codes code;
+            expires > Unix.gettimeofday ()
+        | None -> false
+      in
+      let token =
+        if valid then Server_auth.issue_session state.auth ~now_ms:(now_ms ())
+        else None
+      in
+      match (contains accept "text/html", token) with
+      | true, Some token ->
+          let port =
+            match !Http_server.server_port with
+            | Some port -> port
+            | None -> (
+                match Http_server.header request "host" with
+                | Some host -> (
+                    match String.rindex_opt host ':' with
+                    | Some i ->
+                        Option.value
+                          (int_of_string_opt
+                             (String.sub host (i + 1)
+                                (String.length host - i - 1)))
+                          ~default:0
+                    | None -> 0)
+                | None -> 0)
+          in
+          {
+            Http_server.status = 302;
+            headers =
+              [
+                ("location", "/");
+                ( "set-cookie",
+                  Printf.sprintf
+                    "opencode_session_%d=%s; Max-Age=%d; Path=/; HttpOnly; \
+                     SameSite=Lax"
+                    port token Server_auth.session_cookie_seconds );
+              ];
+            body = "";
+          }
+      | true, None ->
+          {
+            Http_server.status = 401;
+            headers = [ ("content-type", "text/plain") ];
+            body =
+              "This pairing link expired or was already used. Run \
+               `opencode pair` to get a new one.";
+          }
+      | false, Some token ->
+          json (Json.Object [ ("token", Json.String token) ])
+      | false, None ->
+          unauthorized "Pairing link expired or already used")
 
 (* --- experimental.machine.* (handlers/machine.ts) --- *)
 
@@ -2538,7 +2566,7 @@ let consume_browser_ticket state ~ticket ~directory ~session_id
 
 let ws_empty status = { Http_server.status; headers = []; body = "" }
 
-let connect_browser_tunnel state request fd =
+let connect_browser_tunnel state ~password request fd =
   if not (Pty_socket.origin_allowed request) then Error (ws_empty 403)
   else if
     request.Http_server.method_ <> "GET"
@@ -2546,6 +2574,11 @@ let connect_browser_tunnel state request fd =
   then Error (ws_empty 400)
   else if Http_server.query_param request "ticket" <> None then
     Error (ws_empty 403)
+  else if
+    Http_server.header request "x-opencode-browser-ticket" = None
+    && password <> None
+    && not (Http_server.authorized ?password request)
+  then Error (Http_server.unauthorized request)
   else
     let header_or_query header query =
       match Http_server.header request header with
@@ -2648,7 +2681,17 @@ let connect_mcp_client state ~password request fd =
       ticket = None
       && password <> None
       && not (Http_server.authorized ?password request)
-    then Error (ws_empty 401)
+    then Error (Http_server.unauthorized request)
+    else if Http_server.query_param request "name" = None then
+      Error
+        (Http_server.json_response ~status:400
+           (Json.Object
+              [
+                ("_tag", Json.String "InvalidRequestError");
+                ( "message",
+                  Json.String "Missing key\n  at [\"name\"]" );
+                ("kind", Json.String "Query");
+              ]))
     else
       match Http_server.header request "sec-websocket-key" with
       | None -> Error (ws_empty 400)
@@ -2749,7 +2792,7 @@ let socket_connect state ~password request route params fd =
            ~registry:(persistent_registry state) ~tickets:state.tickets
            ~password request pty_id fd)
   | "experimental.browser.tunnel" ->
-      Some (connect_browser_tunnel state request fd)
+      Some (connect_browser_tunnel state ~password request fd)
   | "experimental.mcp.client" ->
       Some (connect_mcp_client state ~password request fd)
   | _ -> None
@@ -3436,13 +3479,14 @@ let git_default_branch directory =
           String.trim
             (git_text directory [ "config"; "init.defaultBranch" ])
         in
-        if name <> "" && List.mem name list then Some (name, name) else None
+        if name <> "" && List.mem name list then Some (name, "refs/heads/" ^ name) else None
       in
       (match configured with
       | Some _ as found -> found
       | None ->
-          if List.mem "main" list then Some ("main", "main")
-          else if List.mem "master" list then Some ("master", "master")
+          if List.mem "main" list then Some ("main", "refs/heads/main")
+          else if List.mem "master" list then
+            Some ("master", "refs/heads/master")
           else None)
 
 let vcs_kind directory =
@@ -10840,6 +10884,62 @@ let pv_validate operation (request : Http_server.request) params =
              \  at [\"deviceID\"]")
     | None -> None
   in
+
+  let q name = Http_server.query_param request name in
+  let q_dup name =
+    if List.length (List.filter (fun (n, _) -> n = name) request.query) > 1
+    then
+      Some
+        (pv_kind_error "Query"
+           (Printf.sprintf "Expected string\n  at [%S]" name))
+    else None
+  in
+  let q_enum name expected values =
+    match q name with
+    | None -> None
+    | Some value when List.mem value values -> None
+    | Some _ ->
+        Some
+          (pv_kind_error "Query"
+             (Printf.sprintf "Expected %s\n  at [%S]" expected name))
+  in
+  let q_bool name =
+    q_enum name "\"true\" | \"false\"" [ "true"; "false" ]
+  in
+  let q_int name ~min ~min_message =
+    match q name with
+    | None -> None
+    | Some raw -> (
+        match int_of_string_opt raw with
+        | None ->
+            Some
+              (pv_kind_error "Query"
+                 (Printf.sprintf "Expected an integer\n  at [%S]" name))
+        | Some value when value < min ->
+            Some
+              (pv_kind_error "Query"
+                 (Printf.sprintf "%s\n  at [%S]" min_message name))
+        | Some _ -> None)
+  in
+  let q_number name =
+    match q name with
+    | None -> None
+    | Some raw -> (
+        match float_of_string_opt raw with
+        | None ->
+            Some
+              (pv_kind_error "Query"
+                 (Printf.sprintf
+                    "Expected a string representing a finite number\n  at [%S]"
+                    name))
+        | Some value when value < 0.0 ->
+            Some
+              (pv_kind_error "Query"
+                 (Printf.sprintf
+                    "Expected a value greater than or equal to 0\n  at [%S]"
+                    name))
+        | Some _ -> None)
+  in
   match operation with
   | "experimental.location.scratch" ->
       (* The v2.5.1 binary answers this route 404 empty. *)
@@ -11006,6 +11106,44 @@ let pv_validate operation (request : Http_server.request) params =
                 ^blob_[0-9a-f]{12}[0-9A-Za-z]{14}$\n\
                \  at [\"blobID\"]")
       | None -> None)
+
+  | "fs.find" ->
+      pv_first
+        [
+          q_dup "query";
+          q_enum "type" "\"file\" | \"directory\"" [ "file"; "directory" ];
+          q_int "limit" ~min:1
+            ~min_message:"Expected a value greater than 0";
+        ]
+  | "vcs.branch.list" ->
+      q_int "limit" ~min:1 ~min_message:"Expected a value greater than 0"
+  | "vcs.diff" -> (
+      match q "mode" with
+      | None ->
+          Some (pv_kind_error "Query" "Missing key\n  at [\"mode\"]")
+      | Some ("working" | "branch" | "committed") ->
+          pv_first
+            [
+              q_enum "untracked" "Vcs.Untracked" [ "files"; "folders" ];
+              q_int "context" ~min:0
+                ~min_message:"Expected a value greater than or equal to 0";
+            ]
+      | Some _ ->
+          Some
+            (pv_kind_error "Query" "Expected Vcs.Mode\n  at [\"mode\"]"))
+  | "experimental.job.list" ->
+      pv_first
+        [
+          q_enum "kind" "Job.Kind"
+            [ "shell"; "subagent"; "image"; "video"; "codemode" ];
+          q_enum "status" "Job.Status"
+            [ "running"; "completed"; "cancelled"; "error" ];
+          q_bool "descendants";
+        ]
+  | "shell.output" -> pv_first [ q_number "cursor"; q_number "limit" ]
+  | "experimental.secret.list" ->
+      q_enum "scope" "EnvSecret.Scope" [ "global"; "project" ]
+  | "project.list" -> q_bool "archived"
   | _ -> None
 
 
@@ -11252,7 +11390,9 @@ let handler state (request : Http_server.request)
            (match state.migration_status with
             | Some status -> status ()
             | None -> Json.Object [ ("status", Json.String "completed") ]))
-  | "project.list" ->
+  | "project.list" -> (
+      match Http_server.query_param request "archived" with
+      | Some ("true" | "false") | None ->
       let projects = collection state "project" in
       if !projects = [] && state.project_id <> "" then begin
         let now =
@@ -11262,7 +11402,7 @@ let handler state (request : Http_server.request)
         projects :=
           [
             Json.Object
-              [
+              ([
                 ("id", Json.String state.project_id);
                 ("canonical", Json.String state.directory);
                 ( "time",
@@ -11271,10 +11411,18 @@ let handler state (request : Http_server.request)
                       ("created", now); ("updated", now); ("active", now);
                     ] );
                 ("sandboxes", Json.Array []);
-              ];
+              ]
+              @
+              (if Sys.file_exists (state.directory ^ "/.git") then
+                 [ ("vcs", Json.String "git") ]
+               else []));
           ]
       end;
       Some (bare (Json.Array !projects))
+      | Some _ ->
+          Some
+            (pv_kind_error "Query"
+               "Expected \"true\" | \"false\"\n  at [\"archived\"]"))
   | "credential.list" -> crud state request route params ~wrap:plain
   | _ -> (
       (* Remaining CRUD-shaped operations over collections. *)

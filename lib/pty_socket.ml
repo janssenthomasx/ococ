@@ -142,6 +142,7 @@ let close conn =
 let origin_allowed request =
   match Http_server.header request "origin" with
   | None -> true
+  | Some origin when Http_server.cors_origin_allowed origin -> true
   | Some origin -> (
       match Http_server.header request "host" with
       | None -> false
@@ -172,7 +173,7 @@ let empty_response status =
 let connect_pty ~registry ~tickets ~password ~directory request pty_id fd =
   if not (origin_allowed request) then Error (empty_response 403)
   else
-    let ticket = Http_server.query_param request "ticket" in
+    let ticket = match Http_server.query_param request "ticket" with Some "" -> None | ticket -> ticket in
     let ticket_ok =
       match ticket with
       | Some ticket ->
@@ -185,7 +186,7 @@ let connect_pty ~registry ~tickets ~password ~directory request pty_id fd =
     else if
       ticket = None
       && not (Http_server.authorized ?password request)
-    then Error (empty_response 401)
+    then Error (Http_server.unauthorized request)
     else if Pty.get registry pty_id = None then
       Error (empty_response 404)
     else
@@ -211,7 +212,7 @@ let connect_pty ~registry ~tickets ~password ~directory request pty_id fd =
           in
           let attachment =
             Pty.attach registry pty_id ~cursor
-              ~on_data:(fun chunk -> enqueue (Websocket.binary_frame chunk))
+              ~on_data:(fun chunk -> enqueue (Websocket.text_frame chunk))
               ~on_end:(fun _ ->
                 match !conn_ref with
                 | Some conn -> queue_close conn 1000 ""
@@ -222,7 +223,7 @@ let connect_pty ~registry ~tickets ~password ~directory request pty_id fd =
             | Ok attachment ->
                 attachment_ref := Some attachment;
                 List.iter
-                  (fun chunk -> enqueue (Websocket.binary_frame chunk))
+                  (fun chunk -> enqueue (Websocket.text_frame chunk))
                   (Pty.chunks attachment.Pty.replay);
                 enqueue
                   (Websocket.binary_frame (Pty.meta_frame attachment.cursor));
@@ -316,7 +317,7 @@ let persistent_event_frame = function
 let connect_persistent ~registry ~tickets ~password request pty_id fd =
   if not (origin_allowed request) then Error (empty_response 403)
   else
-    let ticket = Http_server.query_param request "ticket" in
+    let ticket = match Http_server.query_param request "ticket" with Some "" -> None | ticket -> ticket in
     let ticket_ok =
       match ticket with
       | Some ticket ->
@@ -325,7 +326,7 @@ let connect_persistent ~registry ~tickets ~password request pty_id fd =
     in
     if ticket <> None && not ticket_ok then Error (empty_response 403)
     else if ticket = None && not (Http_server.authorized ?password request)
-    then Error (empty_response 401)
+    then Error (Http_server.unauthorized request)
     else
       let cursor =
         match Http_server.query_param request "cursor" with

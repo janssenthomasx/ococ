@@ -2419,10 +2419,10 @@ let request_ex client ~timeout_ms method_name params =
   let message =
     Json.Object
       [
-        ("jsonrpc", Json.String "2.0");
-        ("id", Json.Number (string_of_int id));
         ("method", Json.String method_name);
         ("params", params);
+        ("jsonrpc", Json.String "2.0");
+        ("id", Json.Number (string_of_int id));
       ]
   in
   match send_json client message with
@@ -2711,7 +2711,7 @@ let spawn ?(version = "unknown") ?(roots = true) ~directory ~name (local : local
               stdout = stdout_read;
               stderr = stderr_read;
               stderr_tail = "";
-              next_id = 1;
+              next_id = 0;
               progress_counter = 0;
               protocol_version = None;
               modern = false;
@@ -3186,7 +3186,7 @@ type socket_attach = {
   ended : unit -> unit;
 }
 
-let attach_socket ?(version = "unknown") ?elicitation ?on_tools_changed
+let attach_socket ?(version = "2.5.1") ?elicitation ?on_tools_changed
     ?on_close ?on_transport ~directory ~name ~timeout_ms ~send () =
   let ours, theirs = Unix.socketpair Unix.PF_UNIX Unix.SOCK_STREAM 0 in
   (* Both ends are internal: a spawned child inheriting [theirs]
@@ -3207,7 +3207,7 @@ let attach_socket ?(version = "unknown") ?elicitation ?on_tools_changed
       stdout = ours;
       stderr = stderr_read;
       stderr_tail = "";
-      next_id = 1;
+      next_id = 0;
       progress_counter = 0;
       protocol_version = None;
       modern = false;
@@ -3215,7 +3215,8 @@ let attach_socket ?(version = "unknown") ?elicitation ?on_tools_changed
       server_info = None;
       capabilities = None;
       client_capabilities =
-        client_capabilities ~elicitation:(elicitation <> None) ~roots:true ();
+        client_capabilities ~events:false ~skills:false ~elicitation:true
+          ~roots:true ();
       closed = false;
       elicitation;
       on_tools_changed;
@@ -3286,16 +3287,12 @@ let attach_socket ?(version = "unknown") ?elicitation ?on_tools_changed
   (* The transport exists before the handshake: inbound frames
      must reach it while initialize is still in flight. *)
   Option.iter (fun callback -> callback deliver ended) on_transport;
+  (* Client-hosted MCP (handlers/mcp.ts) speaks the legacy
+     initialize handshake directly, no server/discover probe. *)
   let handshake =
-    match discover ~timeout_ms:(min probe_timeout_ms timeout_ms) client with
-    | Ok () ->
-        start_listen client;
-        Ok ()
-    | Error _ when client.closed -> Error "Connection closed"
-    | Error _ -> (
-        match initialize ~timeout_ms client with
-        | Ok () -> Ok ()
-        | Error error -> Error error.message)
+    match initialize ~timeout_ms client with
+    | Ok () -> Ok ()
+    | Error error -> Error error.message
   in
   match handshake with
   | Error message ->

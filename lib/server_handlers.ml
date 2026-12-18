@@ -510,7 +510,45 @@ let list_cursor_parse raw =
 
 (* --- session list --- *)
 
+let duplicate_query request name =
+  List.length (List.filter (fun (n, _) -> n = name) request.Http_server.query)
+  > 1
+
 let session_list ctx request =
+  let* () =
+    if duplicate_query request "limit" then
+      Error (kind_error "Query" "Expected string\n  at [\"limit\"]")
+    else Ok ()
+  in
+  let* () =
+    match Http_server.query_param request "archived" with
+    | None | Some "true" | Some "false" -> Ok ()
+    | Some _ ->
+        Error
+          (kind_error "Query"
+             "Expected \"true\" | \"false\"\n  at [\"archived\"]")
+  in
+  let* () =
+    match Http_server.query_param request "parentID" with
+    | None | Some "null" -> Ok ()
+    | Some id
+      when String.length id >= 3 && String.sub id 0 3 = "ses" ->
+        Ok ()
+    | Some _ ->
+        Error
+          (kind_error "Query"
+             "Expected a string starting with \"ses\"\n  at [\"parentID\"]")
+  in
+  let order =
+    match Http_server.query_param request "order" with
+    | None | Some "desc" -> Ok Session_store.Desc
+    | Some "asc" -> Ok Session_store.Asc
+    | Some _ ->
+        Error
+          (kind_error "Query"
+             "Expected \"asc\" | \"desc\"\n  at [\"order\"]")
+  in
+  let* _order_query = order in
   let* limit = query_int request "limit" in
   let limit = Option.value limit ~default:50 in
   if limit < 1 then
@@ -546,7 +584,7 @@ let session_list ctx request =
             | Some "asc" -> Ok Session_store.Asc
             | Some _ ->
                 Error
-                  (invalid_request ~field:"order" "order must be asc or desc")
+                  (kind_error "Query" "Expected \"asc\" | \"desc\"\n  at [\"order\"]")
           in
           let archived =
             match Http_server.query_param request "archived" with
@@ -1083,7 +1121,9 @@ let session_messages ctx request params =
           | None -> Option.value order_raw ~default:"desc"
         in
         if order_name <> "asc" && order_name <> "desc" then
-          Error (invalid_request ~field:"order" "order must be asc or desc")
+          Error
+            (kind_error "Query"
+               "Expected \"asc\" | \"desc\"\n  at [\"order\"]")
         else
           let* limit = query_int request "limit" in
           let limit = Option.value limit ~default:50 in
@@ -1112,7 +1152,10 @@ let session_messages ctx request params =
             then
               Error
                 (kind_error "Query"
-                   "Expected a literal\n  at [\"type\"]")
+                   "Expected \"agent-switched\" | \"model-switched\" | \
+                    \"location-switched\" | \"user\" | \"synthetic\" | \
+                    \"system\" | \"skill\" | \"shell\" | \"assistant\" | \
+                    \"compaction\" | \"idle\"\n  at [\"type\"]")
             else
             (* Anchor locates by seq in the unfiltered order;
                type filters after the boundary (store.ts). *)
@@ -1167,24 +1210,21 @@ let session_messages ctx request params =
                   | _ -> Session_store.take limit window
                 in
                 let cursor_fields =
-                  (match page with
-                   | first :: _ ->
-                       [
-                         ( "previous",
-                           Json.String
-                             (message_cursor_encode first order_name
-                                "previous") );
-                       ]
-                   | [] -> [])
-                  @
-                  match List.rev page with
-                  | last :: _ ->
-                      [
-                        ( "next",
+                  [
+                    ( "previous",
+                      match page with
+                      | first :: _ ->
                           Json.String
-                            (message_cursor_encode last order_name "next") );
-                      ]
-                  | [] -> []
+                            (message_cursor_encode first order_name
+                               "previous")
+                      | [] -> Json.Null );
+                    ( "next",
+                      match List.rev page with
+                      | last :: _ ->
+                          Json.String
+                            (message_cursor_encode last order_name "next")
+                      | [] -> Json.Null );
+                  ]
                 in
                 Ok
                   (Http_server.json_response
@@ -1596,9 +1636,13 @@ let session_form_create ctx request params =
 let owned_form ctx params =
   let session_id = Option.value (param params "sessionID") ~default:"" in
   let form_id = Option.value (param params "formID") ~default:"" in
-  match Session_deep.form_get ctx.deep form_id with
-  | Some entry when entry.Session_deep.session_id = session_id -> Ok (form_id, entry)
-  | _ -> Error (form_not_found form_id)
+  match Session_store.get ctx.store session_id with
+  | None -> Error (session_not_found session_id)
+  | Some _ -> (
+      match Session_deep.form_get ctx.deep form_id with
+      | Some entry when entry.Session_deep.session_id = session_id ->
+          Ok (form_id, entry)
+      | _ -> Error (form_not_found form_id))
 
 let session_form_get ctx params =
   let* _, entry = owned_form ctx params in
@@ -1688,7 +1732,7 @@ let permission_not_found request_id =
     ("Permission request not found: " ^ request_id)
 
 let session_permission_create ctx request params =
-  with_session ctx params (fun session_id _session ->
+  with_session ctx params (fun session_id session ->
       let* payload = parse_body request in
       let* action = string_field payload "action" in
       let resources =
@@ -1766,7 +1810,46 @@ let session_permission_create ctx request params =
                     | _ -> false)
                   saved
               in
-              let effect = if allowed then "allow" else "ask" in
+              let agent_id =
+                Option.value session.Session.agent ~default:"build"
+              in
+              let rules =
+                match
+                  List.find_opt
+                    (fun agent ->
+                      Json.find "id" agent = Some (Json.String agent_id))
+                    ctx.agents
+                with
+                | Some agent -> (
+                    match Json.find "permissions" agent with
+                    | Some (Json.Array items) ->
+                        List.filter_map
+                          (fun item ->
+                            match
+                              ( Json.find "action" item,
+                                Json.find "resource" item,
+                                Json.find "effect" item )
+                            with
+                            | ( Some (Json.String action),
+                                Some (Json.String resource),
+                                Some (Json.String effect) ) ->
+                                Option.map
+                                  (fun effect ->
+                                    { Permission.action; resource; effect })
+                                  (Permission.effect_of_string effect)
+                            | _ -> None)
+                          items
+                    | _ -> [])
+                | None -> []
+              in
+              let evaluated =
+                Permission.evaluate_all (Permission.Rules rules) action
+                  (if resources = [] then [ "*" ] else resources)
+              in
+              let effect =
+                if allowed then "allow"
+                else Permission.effect_to_string evaluated
+              in
               if effect = "ask" then
                 ignore (Permission.register_pending request);
               Ok
@@ -4381,21 +4464,28 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
                           Json.Object
                             [ ("type", Json.String "running") ] ))
                       (Session_deep.active_sessions ctx.deep)))))
-    | "session.interrupt" ->
-        Some
-          (with_session ctx params (fun session_id _ ->
-               let interrupted =
-                 Session_execution.interrupt session_id
-                 || Session_deep.is_active ctx.deep session_id
-               in
-               if interrupted then begin
-                 ignore (Session_execution.interrupt session_id);
-                 Session_execution.settle_asks session_id
-               end;
-               Ok
-                 (Http_server.json_response
-                    (Json.Object
-                       [ ("interrupted", Json.Bool interrupted) ]))))
+    | "session.interrupt" -> (
+        match Http_server.query_param request "resume" with
+        | Some ("true" | "false") | None ->
+            Some
+              (with_session ctx params (fun session_id _ ->
+                   let interrupted =
+                     Session_execution.interrupt session_id
+                     || Session_deep.is_active ctx.deep session_id
+                   in
+                   if interrupted then begin
+                     ignore (Session_execution.interrupt session_id);
+                     Session_execution.settle_asks session_id
+                   end;
+                   Ok
+                     (Http_server.json_response
+                        (Json.Object
+                           [ ("interrupted", Json.Bool interrupted) ]))))
+        | Some _ ->
+            Some
+              (Error
+                 (kind_error "Query"
+                    "Expected \"true\" | \"false\"\n  at [\"resume\"]")))
     | "session.fork" -> Some (session_fork ctx request params)
     | "session.move" -> Some (session_move ctx request params)
     | "session.compact" -> Some (session_compact ctx request params)

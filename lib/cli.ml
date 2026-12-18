@@ -14316,6 +14316,8 @@ let serve_with_events paths (options : Service.serve_options) server_ctx =
         try
           let fd = Service.listen_serve resolved in
           let bound_port = Http_server.port_of_socket fd in
+          Http_server.set_server_port bound_port;
+          Server_gap.configure ~password:resolved.password ();
           let url = Service.service_url resolved.hostname bound_port in
           (* server.info: bound url + machine hostname
              (handlers/server.ts ServerInfo). *)
@@ -14608,12 +14610,37 @@ let server_agent_json (agent : Agent.info) =
              ("body", agent.request.body);
            ] );
      ]
+    @ opt "system"
+        (Option.map (fun value -> Json.String value) agent.system)
+        []
+    @ opt "instructions"
+        (Option.map
+           (function
+             | Agent.Text text -> Json.String text
+             | Agent.Selected_unselected { selected; unselected } ->
+                 Json.Object
+                   [
+                     ("selected", Json.String selected);
+                     ("unselected", Json.String unselected);
+                   ])
+           agent.instructions)
+        []
     @ opt "description"
         (Option.map (fun value -> Json.String value) agent.description)
         []
     @ [
         ("mode", Json.String (Agent.mode_to_string agent.mode));
         ("hidden", Json.Bool agent.hidden);
+      ]
+    @ opt "color"
+        (Option.map (fun value -> Json.String value) agent.color)
+        []
+    @ opt "steps"
+        (Option.map
+           (fun value -> Json.Number (string_of_int value))
+           agent.steps)
+        []
+    @ [
         ( "permissions",
           Json.Array
             (List.map

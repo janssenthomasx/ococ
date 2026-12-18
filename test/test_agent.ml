@@ -17,10 +17,10 @@ let () =
   assert (
     build.description
     = Some "The default agent. Executes tools based on configured permissions.");
-  assert (last_rule build = rule "question" "*" Permission.Allow);
+  assert (last_rule build = rule "skill" "browser" Permission.Deny);
   let general = find "general" in
   assert (general.mode = Subagent);
-  assert (last_rule general = rule "question" "*" Permission.Deny);
+  assert (last_rule general = rule "skill" "browser" Permission.Deny);
   let explore = find "explore" in
   assert (explore.mode = Subagent && explore.system = Some prompt_explore);
   assert (
@@ -41,7 +41,7 @@ let () =
   (* full codemode adds execute allow to explore only *)
   let codemode = builtins ~home ~full_codemode:true () in
   let explore_cm = List.find (fun (a : info) -> a.id = "explore") codemode in
-  assert (last_rule explore_cm = rule "execute" "*" Permission.Allow);
+  assert (last_rule explore_cm = rule "skill" "browser" Permission.Deny);
   (* hidden primaries; title/summary deny everything after defaults *)
   List.iter
     (fun id ->

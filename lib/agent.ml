@@ -190,7 +190,9 @@ let builtins ~home ?(full_codemode = false) () =
            multiple units of work in parallel.";
       mode = Subagent;
       permissions =
-        default_permissions @ [ rule "question" "*" Permission.Deny ];
+        default_permissions
+        @ [ rule "question" "*" Permission.Deny;
+            rule "subagent" "*" Permission.Deny ];
     }
   in
   let explore =
@@ -199,11 +201,15 @@ let builtins ~home ?(full_codemode = false) () =
       name = "Explore";
       description =
         Some
-          "Read-only search agent for broad searches, when an answer \
-           means looking across many files, directories, or naming \
-           conventions and you only need the conclusion, not the file \
-           contents. It works from excerpts rather than whole files, \
-           so it finds code but doesn't review or audit it.";
+          "Fast agent specialized for exploring codebases. Use this when \
+           you need to quickly find files by patterns (eg. \
+           \"src/components/**/*.tsx\"), search code for keywords (eg. \
+           \"API endpoints\"), or answer questions about the codebase \
+           (eg. \"how do API endpoints work?\"). When calling this agent, \
+           specify the desired thoroughness level: \"quick\" for basic \
+           searches, \"medium\" for moderate exploration, or \"very \
+           thorough\" for comprehensive analysis across multiple \
+           locations and naming conventions.";
       system = Some prompt_explore;
       mode = Subagent;
       permissions =
@@ -265,7 +271,20 @@ let builtins ~home ?(full_codemode = false) () =
           ];
     }
   in
-  [ build; general; explore; compaction; title; summary; plan ]
+  (* Browser plugin transform: every builtin denies the browser
+     action and the browser skill unless re-enabled. *)
+  List.map
+    (fun agent ->
+      {
+        agent with
+        permissions =
+          agent.permissions
+          @ [
+              rule "browser" "*" Permission.Deny;
+              rule "skill" "browser" Permission.Deny;
+            ];
+      })
+    [ build; general; explore; compaction; title; summary; plan ]
 
 (* ---------- registry / selection (core/src/agent.ts) ---------- *)
 

@@ -276,7 +276,30 @@ let types_of_request (request : Http_server.request) =
   match types with [] -> None | _ -> Some types
 
 let invalid_types types =
-  List.filter (fun type_ -> not (Protocol.is_event_type type_)) types
+  List.filter
+    (fun type_ ->
+      type_ = "server.connected" || not (Protocol.is_event_type type_))
+    types
+
+(* Effect Schema query decode error for the types enum: the
+   message is the truncated expected-union rendering. *)
+let invalid_types_response request =
+  let response =
+    Http_server.json_response ~status:400
+      (Json.Object
+         [
+           ("_tag", Json.String "InvalidRequestError");
+           ("message", Json.String "Expected \"location.shutdown\" | \"models-dev.refreshed\" | \"credential.updated\" | \"credential.switched\" | \"integration.updated\" | \"provider.updated\" | \"model.updated\" | \"agent.updated\" | \"session.created\" | \"session.agent.selected\" | \"session.model.selected\" | \"session.moved\" | \"session.renamed\" | \"session.metadata.updated\" | \"session.permissions\" | \"session.viewed\" | \"session.archived\" | \"session.unarchived\" | \"session.usage.updated\" | \"session.deleted\" | \"session.forked\" | \"session.inbox.delivered\" | \"session.inbox.enqueued\" | \"session.inbox.cancelled\" | \"session.inbox.delivery.changed\" | \"session.execution.started\" | \"session.execution.succeeded\" | \"session.execution.failed\" | \"session.execution.interrupted\" | \"session.instructions.updated\" | \"session.synthetic\" | \"session.skill.activated\" | \"session.shell.started\" | \"session.shell.ended\" | \"session.step.started\" | \"session.step.first-token\" | \"session.step.streamed\" | \"session.step.ended\" | \"session.step.failed\" | \"session.text.started\" | \"session.text.delta... (4061 more chars)");
+           ("kind", Json.String "Query");
+         ])
+  in
+  {
+    response with
+    headers =
+      response.headers
+      @ [ ("vary", "Origin, Accept-Encoding") ]
+      @ Http_server.cors_headers request;
+  }
 
 (* --- stream serving --- *)
 
@@ -286,13 +309,25 @@ let connected_frame sub =
        ~data:(Json.Object [ ("stream", Json.String sub.id) ])
        ())
 
-let response_head =
+let response_head_for request =
   "HTTP/1.1 200 OK\r\n"
   ^ String.concat ""
       (List.map
          (fun (name, value) -> name ^ ": " ^ value ^ "\r\n")
-         Http_server.sse_headers)
+         (Http_server.sse_headers
+         @ [ ("vary", "Origin") ]
+         @ Http_server.cors_headers request))
   ^ "connection: close\r\n\r\n"
+
+let response_head =
+  response_head_for
+    {
+      Http_server.method_ = "GET";
+      path = "/api/event";
+      query = [];
+      headers = [];
+      body = "";
+    }
 
 type connection = {
   fd : Unix.file_descr;
@@ -356,11 +391,7 @@ let serve_connection ?(heartbeat = heartbeat_interval) ?should_stop bus fd
   let types = types_of_request request in
   match types with
   | Some types when invalid_types types <> [] ->
-      let response =
-        Http_server.error_response "InvalidRequestError"
-          ("Unknown event type: "
-          ^ String.concat ", " (invalid_types types))
-      in
+      let response = invalid_types_response request in
       Http_server.write_all fd (Http_server.render_response response)
   | _ ->
       let sub = subscribe bus ?types () in
@@ -375,8 +406,9 @@ let serve_connection ?(heartbeat = heartbeat_interval) ?should_stop bus fd
           done_ = false;
         }
       in
-      queue_out conn response_head;
+      queue_out conn (response_head_for request);
       queue_out conn (connected_frame sub);
+      queue_out conn heartbeat_frame;
       let stopped () =
         match should_stop with Some f -> f () | None -> false
       in
@@ -468,9 +500,7 @@ let serve_fd ?password ?(heartbeat = heartbeat_interval) ?should_stop ~bus
               | Some types when invalid_types types <> [] ->
                   Http_server.write_all client
                     (Http_server.render_response
-                       (Http_server.error_response "InvalidRequestError"
-                          ("Unknown event type: "
-                          ^ String.concat ", " (invalid_types types))));
+                       (invalid_types_response request));
                   Unix.close client
               | types ->
                   let sub = subscribe bus ?types () in
@@ -485,8 +515,9 @@ let serve_fd ?password ?(heartbeat = heartbeat_interval) ?should_stop ~bus
                       done_ = false;
                     }
                   in
-                  queue_out conn response_head;
+                  queue_out conn (response_head_for request);
                   queue_out conn (connected_frame sub);
+                  queue_out conn heartbeat_frame;
                   connections := conn :: !connections
             else begin
               ignore

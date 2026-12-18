@@ -1910,10 +1910,7 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
               | Some types when Server_sse.invalid_types types <> [] ->
                   Http_server.write_all client
                     (Http_server.render_response
-                       (Http_server.error_response "InvalidRequestError"
-                          ("Unknown event type: "
-                          ^ String.concat ", "
-                              (Server_sse.invalid_types types))));
+                       (Server_sse.invalid_types_response request));
                   Unix.close client
               | types ->
                   let sub = Server_sse.subscribe producer.bus ?types () in
@@ -1928,8 +1925,9 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
                       done_ = false;
                     }
                   in
-                  queue_out conn Server_sse.response_head;
+                  queue_out conn (Server_sse.response_head_for request);
                   queue_out conn (Server_sse.connected_frame sub);
+                  queue_out conn Server_sse.heartbeat_frame;
                   connections := conn :: !connections
             else begin
               let response =
