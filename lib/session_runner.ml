@@ -668,7 +668,8 @@ let drain runner ~session_id ?(reach_queue = true) () =
                   ~initial_instructions:
                     (System_prompt.builtin_instructions
                        ~directory:runner.cwd
-                       ~project_directory:runner.cwd
+                       ~project_directory:
+                         (System_prompt.project_directory runner.cwd)
                        ~git:(System_prompt.is_git_directory runner.cwd)
                        ~tmp:paths.tmp)
               in

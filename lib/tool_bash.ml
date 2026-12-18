@@ -42,6 +42,29 @@ let description ?shell () =
         "The current session ID is available in the OPENCODE_SESSION_ID environment variable.";
       ])
 
+(* shell.ts description(shell, codeMode=true): no background
+   wording; commands run until they exit (codemode_shell_timeout
+   variant says a timed-out command is stopped and throws). *)
+let codemode_description ?shell ?(timeout = false) () =
+  String.concat " "
+    ([
+       "Execute a shell command and return its output.";
+     ]
+    @ (match shell with
+       | Some shell ->
+           [ Printf.sprintf "Commands run on %s using %s." os_name shell ]
+       | None -> [])
+    @ [
+        "Quote file paths containing spaces or special characters.";
+        "Prefer dedicated tools over shell commands when possible.";
+        "When output is large, the full result is saved to a file and a truncated preview is returned.";
+        "Rely on automatic truncation unless filtering the output is more useful.";
+        (if timeout then
+           "A command still running after its timeout is stopped and the call throws."
+         else "Commands run until they exit.");
+        "The current session ID is available in the OPENCODE_SESSION_ID environment variable.";
+      ])
+
 let background_parameter =
   "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion."
 

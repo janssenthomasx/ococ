@@ -32,6 +32,10 @@ type definition = {
   name : string;
   id : string;
   description : string;
+  (* options.codemode.description override shown in the Code Mode
+     catalog/search instead of [description] (read/edit/write/
+     patch/shell under full_codemode). *)
+  codemode_description : string option;
   permission_action : string;
   codemode : codemode_option;
   namespace : string option;
@@ -49,11 +53,12 @@ type definition = {
 }
 
 let definition ~name ~id ~description ~permission_action ~codemode
-    ?(pinned = false) ?async_ ?native ?freeform () =
+    ?codemode_description ?(pinned = false) ?async_ ?native ?freeform () =
   {
     name;
     id;
     description;
+    codemode_description;
     permission_action;
     codemode;
     namespace = None;
@@ -74,8 +79,9 @@ let qualified_path (definition : definition) =
 let registry =
   [
     definition ~name:Tool_read.name ~id:Tool_read.id
-      ~description:Tool_read.description ~permission_action:"read"
-      ~codemode:Full_codemode ();
+      ~description:Tool_read.description
+      ~codemode_description:Tool_read.codemode_description
+      ~permission_action:"read" ~codemode:Full_codemode ~pinned:true ();
     definition ~name:Tool_glob.name ~id:Tool_glob.id
       ~description:Tool_glob.description ~permission_action:"glob"
       ~codemode:Direct ();
@@ -84,21 +90,25 @@ let registry =
       ~codemode:Direct ();
     definition ~name:Tool_edit.Edit.name ~id:Tool_edit.Edit.id
       ~description:Tool_edit.Edit.description
+      ~codemode_description:Tool_edit.Edit.codemode_description
       ~permission_action:Tool_edit.Edit.permission_action
-      ~codemode:Full_codemode ();
+      ~codemode:Full_codemode ~pinned:true ();
     definition ~name:Tool_edit.Write.name ~id:Tool_edit.Write.id
       ~description:Tool_edit.Write.description
+      ~codemode_description:Tool_edit.Write.codemode_description
       ~permission_action:Tool_edit.Write.permission_action
-      ~codemode:Full_codemode ();
+      ~codemode:Full_codemode ~pinned:true ();
     definition ~name:Tool_patch.name ~id:Tool_patch.id
       ~description:Tool_patch.description
+      ~codemode_description:Tool_patch.codemode_description
       ~permission_action:Tool_patch.permission_action
-      ~codemode:Full_codemode
+      ~codemode:Full_codemode ~pinned:true
       ~freeform:(Ai_freeform.Lark { grammar = Tool_patch.grammar; field = None })
       ();
     definition ~name:Tool_bash.name ~id:Tool_bash.id
-      ~description:(Tool_bash.description ()) ~permission_action:"shell"
-      ~codemode:Full_codemode ();
+      ~description:(Tool_bash.description ())
+      ~codemode_description:(Tool_bash.codemode_description ())
+      ~permission_action:"shell" ~codemode:Full_codemode ~pinned:true ();
     (* codemode:false built-ins (tool/plugin/{question,subagent,
        todo,webfetch}.ts); todowrite only registers under the
        opt-in todo flag, filtered in Runner_provider.model_tools. *)
@@ -116,7 +126,8 @@ let registry =
       ~permission_action:"webfetch" ~codemode:Direct ();
     definition ~name:Tool_web.Websearch.name ~id:Tool_web.Websearch.id
       ~description:(Tool_web.Websearch.description ())
-      ~permission_action:"websearch" ~codemode:Full_codemode ();
+      ~permission_action:"websearch" ~codemode:Full_codemode ~pinned:true
+      ();
     (* codemode:false host-hook built-ins (tool/plugin/{skill,wait,
        cancel,env-secret}.ts); wait/cancel/request_secret register
        only under their flags, filtered in
@@ -164,6 +175,7 @@ let registry =
           name = Tool_namespace.effective_name d;
           id = d.id;
           description = d.description;
+          codemode_description = None;
           permission_action = d.permission_action;
           codemode = Codemode;
           namespace = Some d.namespace;

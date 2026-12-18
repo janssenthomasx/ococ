@@ -5071,6 +5071,7 @@ let definition ?(mode = Codemode.plain_mode) ?(wait = false) ?entries:_ () :
       Codemode.execute_description_with_agents ~agents:mode.agents
         ~full:mode.full
         ~repl:mode.repl ~wait;
+    codemode_description = None;
     permission_action = "execute";
     codemode = Tool_loop.Direct;
     namespace = None;
@@ -5152,7 +5153,7 @@ let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
         ~description:
           (if d.name = "opencode_artifact_create" then
              Option.value artifact_description ~default:d.description
-           else d.description)
+           else Option.value d.codemode_description ~default:d.description)
         ~namespace_description:
           (match d.namespace with
           | Some namespace ->

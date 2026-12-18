@@ -3401,7 +3401,7 @@ let system_parts_for ?directory ctx agent =
   in
   let builtins =
     System_prompt.builtin_instructions ~directory
-      ~project_directory:directory
+      ~project_directory:(System_prompt.project_directory directory)
       ~git:(System_prompt.is_git_directory directory) ~tmp:paths.tmp
   in
   let agent_instructions =

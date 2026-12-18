@@ -532,6 +532,17 @@ let astra_version id =
         if
           String.length rest - !idx >= 6
           && String.sub rest !idx 6 = "-astra"
+          &&
+          (* regex \b after astra: next char, if any, is not a word
+             character [A-Za-z0-9_] *)
+          (let after = !idx + 6 in
+           after >= String.length rest
+           || not
+                (let c = rest.[after] in
+                 (c >= 'a' && c <= 'z')
+                 || (c >= 'A' && c <= 'Z')
+                 || (c >= '0' && c <= '9')
+                 || c = '_'))
         then Some (major, !minor)
         else None)
 
@@ -578,14 +589,14 @@ let rules =
       optimize =
         (fun ~id ~name ~family ->
           match family with
-          | Some family ->
+          | Some family when family <> "" ->
               let family = String.lowercase_ascii family in
               if
                 String.length family >= 4
                 && String.sub family 0 4 = "kimi"
               then Some prompt_kimi
               else None
-          | None ->
+          | _ ->
               let text =
                 String.lowercase_ascii (id ^ " " ^ Option.value name ~default:"")
               in
@@ -667,6 +678,21 @@ let is_git_directory directory =
     ||
     let parent = Filename.dirname dir in
     parent <> dir && up parent
+  in
+  up directory
+
+(* project.ts resolve: first ancestor (starting at [directory])
+   holding a .git or .hg marker is the project directory; no
+   marker means the directory itself (scratch project). *)
+let project_directory directory =
+  let rec up dir =
+    if
+      Sys.file_exists (Filename.concat dir ".git")
+      || Sys.file_exists (Filename.concat dir ".hg")
+    then dir
+    else
+      let parent = Filename.dirname dir in
+      if parent = dir then directory else up parent
   in
   up directory
 

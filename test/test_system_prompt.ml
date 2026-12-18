@@ -13,7 +13,7 @@ let () =
     = [ "read"; "glob"; "grep"; "edit"; "write"; "patch"; "shell";
         "question"; "subagent"; "todowrite"; "webfetch"; "websearch";
         "skill"; "wait"; "cancel"; "request_secret"; "generate_image";
-        "generate_video" ]
+        "generate_video"; "cd"; "classify" ]
       @ List.map Tool_namespace.effective_name Tool_namespace.definitions);
   let baseline = System_prompt.make tools in
   (* Baseline prompt verbatim head/tail, placeholder substituted. *)

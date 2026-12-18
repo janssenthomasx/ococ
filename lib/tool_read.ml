@@ -15,6 +15,15 @@ let description =
       "Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files.";
     ]
 
+(* read.ts description(true): catalog/search text under
+   full_codemode. Bun.file is Bun.file_text in the OCaml runtime. *)
+let codemode_description =
+  "Read a file or directory: text, images, and PDFs. An image or \
+   PDF is attached to the execute result even if the program \
+   doesn't return it. A call returns one page, at most 2000 lines \
+   or 50 KB, and `next` is where the following page starts. Use \
+   `Bun.file_text` to read files without these limits."
+
 let max_read_lines = 2_000
 
 let max_read_bytes = 50 * 1024

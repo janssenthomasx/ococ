@@ -1667,6 +1667,7 @@ let definitions registry : Tool_loop.definition list =
         Tool_loop.name = effective_name tool;
         id = "mcp." ^ tool.server ^ "." ^ tool.name;
         description = Option.value ~default:"" tool.description;
+        codemode_description = None;
         permission_action = effective_name tool;
         codemode = Tool_loop.Codemode;
         namespace = None;

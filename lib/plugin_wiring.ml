@@ -497,6 +497,7 @@ let definitions wiring : Tool_loop.definition list =
              Tool_loop.name = tool.info.name;
              id = tool.plugin_id ^ "." ^ tool.info.name;
              description = tool.info.description;
+             codemode_description = None;
              permission_action = tool.info.name;
              codemode = Tool_loop.Codemode;
              namespace = None;
