@@ -7182,6 +7182,10 @@ let deliver_media_notice ctx ~session_id ~kind ~id ~state body =
              (Json.Object
                 [
                   ("text", Json.String text);
+                  ( "description",
+                    Json.String
+                      (if kind = "video" then "Video generation"
+                       else "Image generation") );
                   ( "metadata",
                     Json.Object
                       [
@@ -10702,6 +10706,16 @@ and build_compaction_executor ctx =
       }
 
 let () =
+  Background_jobs.updated_hook :=
+    Some
+      (fun job ->
+        match !serve_event_producer with
+        | Some producer ->
+            Server_events.publish producer
+              ~type_:"experimental.job.updated"
+              ~data:
+                (Json.Object [ ("info", Server_gap.job_json job) ])
+        | None -> ());
   Background_jobs.notify_hook :=
     Some
       (fun job ->
@@ -10721,6 +10735,9 @@ let () =
                    (Json.Object
                       [
                         ("text", Json.String text);
+                        ( "description",
+                          Json.String
+                            (Option.value job.command ~default:"") );
                         ( "metadata",
                           Json.Object
                             [

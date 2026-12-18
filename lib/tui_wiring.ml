@@ -3475,19 +3475,26 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              connect_polling := active;
              loop ()
          | Composer_select (tab, index) ->
-             (match
-                List.nth_opt
-                  (Option.value
-                     (List.assoc_opt tab (!state).composer.entry_ids)
-                     ~default:[])
-                  index
-              with
-             | Some session_id -> (
-                 match hooks.on_activate_session !state session_id with
-                 | Some session ->
-                     state := Tui_app.switch_session !state session
-                 | None -> ())
-             | None -> ());
+             (* Only Subagents entries are sessions; Shell output /
+                Scripts select are handled in the tab components
+                (shell-tab.tsx DialogShellOutput) -- never activate
+                a job id as a session. *)
+             (match tab with
+              | Tui_sidebar.Subagents -> (
+                  match
+                    List.nth_opt
+                      (Option.value
+                         (List.assoc_opt tab (!state).composer.entry_ids)
+                         ~default:[])
+                      index
+                  with
+                  | Some session_id -> (
+                      match hooks.on_activate_session !state session_id with
+                      | Some session ->
+                          state := Tui_app.switch_session !state session
+                      | None -> ())
+                  | None -> ())
+              | _ -> ());
              loop ()
          | Composer_interrupt (tab, index) ->
              (match
@@ -3497,8 +3504,16 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                      ~default:[])
                   index
               with
-             | Some session_id -> ignore (Session_execution.interrupt session_id)
-             | None -> ());
+              | Some id -> (
+                  match tab with
+                  | Tui_sidebar.Subagents ->
+                      ignore (Session_execution.interrupt id)
+                  | Tui_sidebar.Shell ->
+                      ignore (Background_jobs.cancel_any id)
+                  | Tui_sidebar.Scripts ->
+                      ignore (Codemode_exec.cancel_job id)
+                  | Tui_sidebar.Terminals -> ())
+              | None -> ());
              loop ()
          | Variant_selected variant ->
              let tui = (!state).live.app.tui in

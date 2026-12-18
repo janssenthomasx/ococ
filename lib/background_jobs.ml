@@ -39,6 +39,14 @@ type job = {
 }
 
 let jobs : job list ref = ref []
+
+(* job.ts Event.Updated (experimental.job.updated): fired when a
+   listed job starts, moves to background, or ends. The host
+   publishes it on the serve SSE bus. *)
+let updated_hook : (job -> unit) option ref = ref None
+
+let notify_updated job =
+  Option.iter (fun hook -> try hook job with _ -> ()) !updated_hook
 let mutex = Mutex.create ()
 let counter = ref 0
 
@@ -76,6 +84,9 @@ let register ~session_id ~kind ?command ?path ?model ?id
       in
       jobs := job :: List.filter (fun j -> j.id <> id) !jobs;
       job)
+  |> fun job ->
+  notify_updated job;
+  job
 
 let refresh job =
   if job.status = Running then
@@ -83,16 +94,22 @@ let refresh job =
     | Some (status, body) ->
         job.status <- status;
         job.body <- body;
-        job.completed_at <- Some (Unix.gettimeofday ())
+        job.completed_at <- Some (Unix.gettimeofday ());
+        notify_updated job
     | None -> ()
 
 let settle job status body =
-  with_lock (fun () ->
-      if job.status = Running then begin
-        job.status <- status;
-        job.body <- body;
-        job.completed_at <- Some (Unix.gettimeofday ())
-      end)
+  let changed =
+    with_lock (fun () ->
+        if job.status = Running then begin
+          job.status <- status;
+          job.body <- body;
+          job.completed_at <- Some (Unix.gettimeofday ());
+          true
+        end
+        else false)
+  in
+  if changed then notify_updated job
 
 let list session_id =
   with_lock (fun () ->
@@ -118,6 +135,7 @@ let cancel session_id id =
             job.status <- Cancelled;
             job.completed_at <- Some (Unix.gettimeofday ());
             job.quiet_cancelled <- true);
+        notify_updated job;
         Cancelled_now
       end
 
@@ -164,13 +182,17 @@ let watch job =
 let clear () = with_lock (fun () -> jobs := [])
 
 let settle_by_id id status body =
-  with_lock (fun () ->
-      match List.find_opt (fun j -> j.id = id) !jobs with
-      | Some job when job.status = Running ->
-          job.status <- status;
-          job.body <- body;
-          job.completed_at <- Some (Unix.gettimeofday ())
-      | _ -> ())
+  let changed =
+    with_lock (fun () ->
+        match List.find_opt (fun j -> j.id = id) !jobs with
+        | Some job when job.status = Running ->
+            job.status <- status;
+            job.body <- body;
+            job.completed_at <- Some (Unix.gettimeofday ());
+            Some job
+        | _ -> None)
+  in
+  Option.iter notify_updated changed
 
 (* Job.runningBackground: every session's running shell/image/video
    jobs, oldest first, refreshed. *)

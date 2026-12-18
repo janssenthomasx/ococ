@@ -3948,12 +3948,69 @@ let message_lines_flat ?(color = true) ?(theme = Tui_theme.default)
       let text = Option.value description ~default:"Instructions updated" in
       inline_tool_row ~color ~theme ~icon:"◈" ~pending:"Notice"
         ~complete:true text
-  | Message.Synthetic { description; _ } ->
+  | Message.Synthetic { base; description; _ } ->
+      (* SessionNoticeMessageV2: background completions render
+         "↳ Shell finished · <command>" (info; error red,
+         cancelled warning), other synthetics the Notice row. *)
+      let metadata = Option.value base.Message.metadata ~default:[] in
+      let meta key =
+        match List.assoc_opt key metadata with
+        | Some (Message.String value) -> Some value
+        | _ -> None
+      in
       let text = Option.value description ~default:"" in
-      if text = "" then []
-      else
-        inline_tool_row ~color ~theme ~icon:"◈" ~pending:"Notice"
-          ~complete:true text
+      (match meta "source" with
+       | Some (("subagent" | "shell" | "codemode") as source) ->
+           let state = meta "state" in
+           let actor =
+             match source with
+             | "shell" -> "Shell"
+             | "codemode" -> "Script"
+             | _ -> titlecase (Option.value (meta "agent") ~default:"Subagent")
+           in
+           let status =
+             match state with
+             | Some "completed" -> "finished"
+             | Some "error" -> "failed"
+             | Some other -> other
+             | None -> "finished"
+           in
+           let heading =
+             (if state = Some "completed" || state = None then "↳ " else "! ")
+             ^ actor ^ " " ^ status
+           in
+           let description =
+             match source with
+             | "codemode" -> Option.value (meta "jobID") ~default:""
+             | "shell" ->
+                 text |> String.split_on_char '\n'
+                 |> List.map trim |> List.filter (fun l -> l <> "")
+                 |> String.concat " "
+             | _ -> text
+           in
+           let suffix =
+             if description = "" then ""
+             else
+               Tui.truncate
+                 (max 0 (width - 3 - Tui.text_width heading))
+                 (" · " ^ description)
+           in
+           let fg =
+             match state with
+             | Some "error" -> theme.Tui_theme.text_feedback_error.base
+             | Some "cancelled" -> theme.Tui_theme.text_feedback_warning.base
+             | _ -> theme.Tui_theme.text_feedback_info.base
+           in
+           [
+             "   " ^ styled ~color fg heading
+             ^ styled ~color theme.Tui_theme.text_muted suffix;
+           ]
+       | _ ->
+           if text = "" then []
+           else
+             inline_tool_row ~color ~theme
+               ~icon:(if meta "source" = Some "goal" then "◎" else "◈")
+               ~pending:"Notice" ~complete:true text)
   | Message.Idle { error; _ } -> (
       match error with
       | Some e ->

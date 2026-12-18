@@ -4205,6 +4205,8 @@ let rpc_call state request params =
 (* --- job.cancel (handlers/job.ts): cancelling a finished or
    unknown job does nothing. --- *)
 
+(* schema/job.ts Info: id/kind/sessionID/status/title?/time +
+   kind fields (shellID+command, path+model, path). *)
 let job_json (job : Background_jobs.job) =
   Json.Object
     ([
@@ -4214,6 +4216,29 @@ let job_json (job : Background_jobs.job) =
        ( "status",
          Json.String (Background_jobs.status_to_string job.status) );
      ]
+    @ (match job.command with
+       | Some command -> [ ("title", Json.String command) ]
+       | None -> [])
+    @ [
+        ( "time",
+          Json.Object
+            ([
+               ( "started",
+                 Json.Number
+                   (string_of_int (int_of_float (job.started_at *. 1000.))) );
+             ]
+            @
+            match job.completed_at with
+            | Some at ->
+                [
+                  ( "completed",
+                    Json.Number (string_of_int (int_of_float (at *. 1000.))) );
+                ]
+            | None -> []) );
+      ]
+    @ (match job.kind with
+       | Background_jobs.Shell -> [ ("shellID", Json.String job.id) ]
+       | _ -> [])
     @ (match job.command with
        | Some command -> [ ("command", Json.String command) ]
        | None -> [])

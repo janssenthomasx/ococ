@@ -535,6 +535,130 @@ let diff_wrap_of_setting state =
   | _ -> Tui_message.Wrap_word
 let is_running state = Tui_live.is_running state.live
 
+(* composer/tabs.ts busyCounts + footer.tsx live labels: running
+   background shells/scripts/subagents of this session. The shell
+   registry is Background_jobs (kind Shell, status Running); scripts
+   are codemode jobs (main session only, scripts-tab.tsx); subagents
+   are family sessions with a live drive (drive_running is defined
+   below, so the count is completed at the footer render site). *)
+let running_shell_jobs state =
+  Background_jobs.list (tui state).Tui.session.Session.id
+  |> List.filter (fun (job : Background_jobs.job) ->
+         job.kind = Background_jobs.Shell && job.status = Running)
+
+let running_script_jobs state =
+  let session = (tui state).Tui.session in
+  if session.Session.parentID <> None then []
+  else Codemode_exec.running_jobs session.Session.id
+
+let live_label count noun =
+  if count = 0 then None
+  else Some (Printf.sprintf "%d %s%s" count noun (if count = 1 then "" else "s"))
+
+(* scripts-tab.tsx scriptLabel: first non-empty trimmed line of the
+   execute call that backgrounded this job, else "Script". *)
+let script_label state (job : Codemode_exec.job_info) =
+  let session = (tui state).Tui.session in
+  let code =
+    Session.history session
+    |> List.fold_left
+         (fun found message ->
+           match message with
+           | Message.Assistant { content; _ } ->
+               List.fold_left
+                 (fun found part ->
+                   match part with
+                   | Message.Tool
+                       {
+                         name = "execute";
+                         state =
+                           Message.Completed
+                             { input; metadata = Some metadata; _ };
+                         _;
+                       }
+                     when List.assoc_opt "jobID" metadata
+                          = Some (Message.String job.id) -> (
+                       match List.assoc_opt "code" input with
+                       | Some (Message.String code) -> Some code
+                       | _ -> found)
+                   | _ -> found)
+                 found content
+           | _ -> found)
+         None
+  in
+  match code with
+  | None -> "Script"
+  | Some code ->
+      String.split_on_char '\n' code
+      |> List.map String.trim
+      |> List.find_opt (fun line -> line <> "")
+      |> Option.value ~default:"Script"
+
+let script_elapsed (job : Codemode_exec.job_info) =
+  let ms = max 0. ((Unix.gettimeofday () -. job.started_at) *. 1000.) in
+  if ms < 60_000. then Printf.sprintf "%ds" (int_of_float (ms /. 1000.))
+  else
+    let seconds = int_of_float (ms /. 1000.) in
+    if seconds < 3600 then
+      Printf.sprintf "%dm %ds" (seconds / 60) (seconds mod 60)
+    else Printf.sprintf "%dh %dm" (seconds / 3600) (seconds mod 3600 / 60)
+
+(* Refresh the composer's Shell/Scripts tabs from the live job
+   registries (shell-tab.tsx entries: running shells by command
+   first line; scripts-tab.tsx registers only while a script runs,
+   label + elapsed). Subagents/Terminals entries are state-owned. *)
+let composer_with_live_jobs state =
+  let composer = state.composer in
+  if not composer.open_ then composer
+  else
+    let shells = running_shell_jobs state in
+    let scripts = running_script_jobs state in
+    let shell_entries =
+      List.map
+        (fun (job : Background_jobs.job) ->
+          Option.value job.command ~default:""
+          |> String.split_on_char '\n' |> List.hd)
+        shells
+    in
+    let script_entries =
+      List.map
+        (fun job -> script_label state job ^ "  " ^ script_elapsed job)
+        scripts
+    in
+    let entries =
+      composer.entries
+      |> List.filter (fun (tab, _) ->
+             tab <> Tui_sidebar.Shell && tab <> Tui_sidebar.Scripts)
+      |> fun rest ->
+      (Tui_sidebar.Shell, shell_entries)
+      :: (if scripts = [] then rest
+          else (Tui_sidebar.Scripts, script_entries) :: rest)
+    in
+    let entry_ids =
+      composer.entry_ids
+      |> List.filter (fun (tab, _) ->
+             tab <> Tui_sidebar.Shell && tab <> Tui_sidebar.Scripts)
+      |> fun rest ->
+      (Tui_sidebar.Shell, List.map (fun (j : Background_jobs.job) -> j.id) shells)
+      :: (if scripts = [] then rest
+          else
+            ( Tui_sidebar.Scripts,
+              List.map (fun (j : Codemode_exec.job_info) -> j.id) scripts )
+            :: rest)
+    in
+    let registered =
+      [ Tui_sidebar.Subagents; Tui_sidebar.Shell ]
+      @ (if scripts = [] then [] else [ Tui_sidebar.Scripts ])
+      @ (if List.mem Tui_sidebar.Terminals composer.registered then
+           [ Tui_sidebar.Terminals ]
+         else [])
+    in
+    let active_tab =
+      if List.mem composer.active_tab registered then composer.active_tab
+      else Tui_sidebar.Subagents
+    in
+    { composer with registered; active_tab; entries; entry_ids }
+
 let leader_pending state =
   match state.live.app.leader with
   | Tui_dialog.Leader_pending _ -> true
@@ -3093,13 +3217,32 @@ let open_subagents_composer state =
         descendants
     in
     let ids = List.map (fun (e : Tui_dialog.session_entry) -> e.id) descendants in
-    ( {
-        state with
-        composer =
-          {
-            state.composer with
-            open_ = true;
-            active_tab = Tui_sidebar.Subagents;
+    (* routes/session/index.tsx openingTab: busyTab(busyCounts) --
+       a running clone shell opens on Shell, a script on Scripts,
+       subagents first while one runs (child sessions always
+       Subagents). *)
+    let active_tab =
+      if session.Session.parentID <> None then Tui_sidebar.Subagents
+      else
+        Tui_sidebar.busy_tab
+          ~scripts:(List.length (running_script_jobs state))
+          ~subagents:
+            (List.length
+               (List.filter
+                  (fun id ->
+                    Background_jobs.list id
+                    |> List.exists (fun (job : Background_jobs.job) ->
+                           job.status = Running))
+                  ids))
+          ~shells:(List.length (running_shell_jobs state))
+    in
+    {
+      state with
+      composer =
+        {
+          state.composer with
+          open_ = true;
+          active_tab;
             entries =
               (Tui_sidebar.Subagents, labels)
               :: List.filter
@@ -3112,8 +3255,10 @@ let open_subagents_composer state =
                    state.composer.entry_ids;
             selected = 0;
           };
-      },
-      Continue )
+      }
+      |> fun state ->
+      ( { state with composer = composer_with_live_jobs state },
+        Continue )
 
 (* Rich media galleries (component/media/model.ts
    collectSessionMedia, prompt/index.tsx draftMedia/
@@ -8514,7 +8659,9 @@ let content_lines_inner ?color ~width ~height state =
     (* composerVisible(): hidden while a permission prompts *)
     let composer =
       if awaiting_visible_permission state then []
-      else Tui_sidebar.render_composer ?color ~width state.composer
+      else
+        Tui_sidebar.render_composer ?color ~width
+          (composer_with_live_jobs state)
     in
     let prompt =
       center_prompt (prompt_lines ?color ~width:prompt_width ~height state)
@@ -8610,6 +8757,53 @@ let content_lines_inner ?color ~width ~height state =
                     ^ first)
                  :: rest
              | [] -> [ styled ?color state ~fg label ])
+      in
+      (* footer.tsx live counts: "↓ 1 shell · 2 scripts" left of
+         goal/usage while background work runs; click opens the
+         composer on busyTab (session.child.first). *)
+      let prompt_footer =
+        let shells = List.length (running_shell_jobs state) in
+        let scripts = List.length (running_script_jobs state) in
+        let session = (tui state).Tui.session in
+        let subagents =
+          List.length
+            (List.filter
+               (fun (e : Tui_dialog.session_entry) ->
+                 e.parent_id = Some session.Session.id
+                 && drive_running e.id)
+               state.sessions)
+        in
+        let live =
+          List.filter_map
+            (fun (count, noun) -> live_label count noun)
+            [ (scripts, "script"); (subagents, "subagent"); (shells, "shell") ]
+        in
+        match live with
+        | [] -> prompt_footer
+        | _ ->
+            let theme = (tui state).Tui.theme in
+            let shortcut =
+              match
+                Tui_keybind.keys_for state.screens.keybinds
+                  "session.child.first"
+              with
+              | key :: _ -> key ^ " "
+              | [] -> ""
+            in
+            let label =
+              styled ?color state ~fg:theme.text_base shortcut
+              ^ styled ?color state ~fg:theme.text_muted
+                  (String.concat " \u{00b7} " live)
+            in
+            (match prompt_footer with
+             | first :: rest ->
+                 Tui.truncate prompt_width
+                   (label
+                    ^ styled ?color state ~fg:theme.text_muted
+                        " \u{00b7} "
+                    ^ first)
+                 :: rest
+             | [] -> [ label ])
       in
       center_prompt (slot_compose state "prompt.footer" prompt_footer)
     in
@@ -13467,7 +13661,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
               && visible_form state = None
             then
               let composer, action =
-                Tui_sidebar.step_composer state.composer
+                Tui_sidebar.step_composer
+                  (composer_with_live_jobs state)
                   (composer_key_of_event event)
               in
               let state = { state with composer } in
