@@ -278,7 +278,87 @@ let parse args =
     | "--model" -> set (fun o -> { o with model = Some value })
     | "--agent" -> set (fun o -> { o with agent = Some value })
     | "--title" -> set (fun o -> { o with title = Some value })
-    | "--server" -> set (fun o -> { o with server = Some value })
+    | "--server" ->
+        (* Parse-level shape validation, same rule as the generic
+           flag parser: http(s) URL or host[:port], no credentials
+           or whitespace. *)
+        let valid =
+          let authority =
+            match String.index_opt value ':' with
+            | Some i
+              when i + 2 < String.length value
+                   && String.sub value (i + 1) 2 = "//" ->
+                if not (List.mem (String.sub value 0 i) [ "http"; "https" ])
+                then None
+                else
+                  let rest =
+                    String.sub value (i + 3) (String.length value - i - 3)
+                  in
+                  Some
+                    (match String.index_opt rest '/' with
+                     | Some j -> String.sub rest 0 j
+                     | None -> rest)
+            | _ ->
+                Some
+                  (match String.index_opt value '/' with
+                   | Some j -> String.sub value 0 j
+                   | None -> value)
+          in
+          (not
+             (String.exists
+                (fun c -> c = ' ' || c = '\t' || c = '\n' || c = '@')
+                value))
+          &&
+          match authority with
+          | None -> false
+          | Some host ->
+              let hostname, port =
+                if String.length host > 0 && host.[0] = '[' then
+                  match String.index_opt host ']' with
+                  | Some i ->
+                      ( String.sub host 0 (i + 1),
+                        if i + 1 < String.length host && host.[i + 1] = ':'
+                        then
+                          Some
+                            (String.sub host (i + 2)
+                               (String.length host - i - 2))
+                        else if i + 1 = String.length host then None
+                        else Some "" )
+                  | None -> (host, Some "")
+                else
+                  match String.rindex_opt host ':' with
+                  | Some i ->
+                      ( String.sub host 0 i,
+                        Some
+                          (String.sub host (i + 1)
+                             (String.length host - i - 1)) )
+                  | None -> (host, None)
+              in
+              hostname <> ""
+              && String.for_all
+                   (fun c ->
+                     (c >= 'a' && c <= 'z')
+                     || (c >= 'A' && c <= 'Z')
+                     || (c >= '0' && c <= '9')
+                     || String.contains "._-[]:" c)
+                   hostname
+              &&
+              match port with
+              | None -> true
+              | Some port ->
+                  port <> ""
+                  && String.for_all (fun c -> c >= '0' && c <= '9') port
+        in
+        if valid then set (fun o -> { o with server = Some value })
+        else
+          validation :=
+            !validation
+            @ [
+                Printf.sprintf
+                  "Invalid value for flag --server: %S. Expected an \
+                   http(s) server URL or a host such as example.com"
+                  value;
+              ]
     | "--format" -> (
         match value with
         | "default" -> set (fun o -> { o with format = Default })
