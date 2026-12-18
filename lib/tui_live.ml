@@ -274,7 +274,7 @@ let interrupt_turn state =
         Message.assistant
           ~error:
             {
-              Message.type_ = "unknown";
+              Message.type_ = "aborted";
               message = "Step interrupted";
               status = None;
               retryAfterMs = None;

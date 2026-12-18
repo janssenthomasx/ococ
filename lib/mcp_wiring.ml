@@ -1758,7 +1758,7 @@ let content_of_result (result : Mcp.call_result) : Message.tool_content list =
             })
     result.content
 
-let error_message_of_result (result : Mcp.call_result) =
+let error_message_of_result ?(codemode = false) (result : Mcp.call_result) =
   let text =
     result.content
     |> List.filter_map (function Mcp.Text text -> Some text | Mcp.Media _ -> None)
@@ -1766,7 +1766,7 @@ let error_message_of_result (result : Mcp.call_result) =
     |> String.trim
   in
   match result.structured with
-  | Some structured when text = "" -> Json.to_string structured
+  | Some structured when codemode || text = "" -> Json.to_string structured
   | _ -> if text = "" then "MCP tool returned an error" else text
 
 (* Dispatch for Tool_loop.execute_call's unknown names: returns
@@ -1862,7 +1862,7 @@ let execute registry context (call : Tool_loop.call) =
                 | Ok result ->
                     if result.is_error then
                       Tool_loop.failed call "tool.execution"
-                        (error_message_of_result result)
+                        (error_message_of_result ~codemode:context.codemode result)
                     else
                       Tool_loop.settle call
                         (Tool_loop.Completed
@@ -1937,10 +1937,33 @@ let execute registry context (call : Tool_loop.call) =
             | Tool_loop.Corrected_call feedback ->
                 Tool_loop.failed call "permission.rejected" feedback
             | Tool_loop.Declined_call -> Tool_loop.settle call Tool_loop.Declined
+            | Unix.Unix_error (err, _, _) ->
+                Tool_loop.failed call "unknown" (Unix.error_message err)
+            | Sys_error message -> Tool_loop.failed call "unknown" message
             | exn -> Tool_loop.failed call "tool.execution" (Printexc.to_string exn)
           in
           Some settled
-      | _ -> None)
+      | Some _server ->
+          (* tool/mcp.ts: catalog snapshot keeps the tool; permission
+             first, then not-available failure. *)
+          Some
+            (try
+               ignore
+                 (Tool_loop.authorize context call
+                    ~action:(effective_name tool) ~resources:[ "*" ]
+                    ~save:(Some [ "*" ]));
+               Tool_loop.failed call "tool.execution"
+                 (Printf.sprintf "MCP server \"%s\" is not available"
+                    tool.server)
+             with
+             | Tool_loop.Blocked_call blocked ->
+                 Tool_loop.failed call "permission.rejected"
+                   (Permission.blocked_message blocked)
+             | Tool_loop.Corrected_call feedback ->
+                 Tool_loop.failed call "permission.rejected" feedback
+             | Tool_loop.Declined_call ->
+                 Tool_loop.settle call Tool_loop.Declined)
+      | None -> None)
 
 (* execute_calls with MCP dispatch ahead of the built-ins, keeping
    the decline-stops-the-step settlement. *)

@@ -410,16 +410,31 @@ let truncate_file ~full_output_path path =
 
 (* ---------- execution ---------- *)
 
-let signal_name = function
-  | 1 -> "SIGHUP"
-  | 2 -> "SIGINT"
-  | 3 -> "SIGQUIT"
-  | 6 -> "SIGABRT"
-  | 9 -> "SIGKILL"
-  | 11 -> "SIGSEGV"
-  | 13 -> "SIGPIPE"
-  | 15 -> "SIGTERM"
-  | n -> Printf.sprintf "SIG%d" n
+(* Unix.WSIGNALED carries OCaml Sys signal codes (negative for
+   known signals on Unix), not OS numbers. *)
+let signal_name signal =
+  let table =
+    [
+      (Sys.sighup, "SIGHUP"); (Sys.sigint, "SIGINT");
+      (Sys.sigquit, "SIGQUIT"); (Sys.sigill, "SIGILL");
+      (Sys.sigtrap, "SIGTRAP"); (Sys.sigabrt, "SIGABRT");
+      (Sys.sigbus, "SIGBUS"); (Sys.sigfpe, "SIGFPE");
+      (Sys.sigkill, "SIGKILL"); (Sys.sigusr1, "SIGUSR1");
+      (Sys.sigsegv, "SIGSEGV"); (Sys.sigusr2, "SIGUSR2");
+      (Sys.sigpipe, "SIGPIPE"); (Sys.sigalrm, "SIGALRM");
+      (Sys.sigterm, "SIGTERM"); (Sys.sigchld, "SIGCHLD");
+      (Sys.sigcont, "SIGCONT"); (Sys.sigstop, "SIGSTOP");
+      (Sys.sigtstp, "SIGTSTP"); (Sys.sigttin, "SIGTTIN");
+      (Sys.sigttou, "SIGTTOU"); (Sys.sigurg, "SIGURG");
+      (Sys.sigxcpu, "SIGXCPU"); (Sys.sigxfsz, "SIGXFSZ");
+      (Sys.sigvtalrm, "SIGVTALRM"); (Sys.sigprof, "SIGPROF");
+      
+    ]
+  in
+  match List.assoc_opt signal table with
+  | Some name -> name
+  | None when signal > 0 -> Printf.sprintf "SIG%d" signal
+  | None -> Printf.sprintf "SIG%d" (-signal)
 
 let no_output exit_code =
   if exit_code = Some 0 then "(no output, exit code 0)" else "(no output)"
@@ -440,11 +455,7 @@ let notice (output : output) timeout_ms =
     | Some code, _ -> Some (Printf.sprintf "Exit code: %d" code)
     | None, Some signal ->
         let number =
-          match signal with
-          | "SIGKILL" -> 9
-          | "SIGTERM" -> 15
-          | "SIGINT" -> 2
-          | _ -> 0
+          Option.value (Shell_result.signal_number signal) ~default:0
         in
         Some
           (if number > 0 then
@@ -464,7 +475,8 @@ let to_model_content (output : output) timeout_ms =
 let shell_id_of_pid pid =
   Printf.sprintf "sh_%012x" (pid land 0xffffffffffff)
 
-let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input) =
+let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell
+    ?(cancelled = fun () -> false) (input : input) =
   let workdir = resolve ~cwd (Option.value input.workdir ~default:cwd) in
   let rec authorize_all = function
     | [] -> Ok ()
@@ -476,6 +488,9 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input)
   match authorize_all (permission_requests ~cwd input) with
   | Error _ as error -> error
   | Ok () ->
+      if cancelled () then
+        Error "Command interrupted by the user before it started."
+      else
       if not (Sys.file_exists workdir) then
         Error (Printf.sprintf "Working directory does not exist: %s" workdir)
       else if not (Sys.is_directory workdir) then
@@ -594,6 +609,16 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input)
         Unix.close fd;
         Unix.close devnull;
         let shell_id = shell_id_of_pid pid in
+        let bg_deadline =
+          if background && timeout_ms > 0 then
+            Some (started +. (float_of_int timeout_ms /. 1000.))
+          else None
+        in
+        let bg_timed_out = ref false in
+        let kill_group signal =
+          (try Unix.kill (-pid) signal with _ -> ());
+          try Unix.kill pid signal with _ -> ()
+        in
         let background_result timed_out =
           (* wait/cancel coverage: register the background shell job
              under its shell ID for this session. *)
@@ -604,37 +629,61 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input)
                     ~kind:Background_jobs.Shell ~id:shell_id
                     ~command:input.command ~path:output_path
                     ~cancel:(fun () ->
-                      (* The shell leads its own session/process
-                         group (setsid at spawn): signal the group
-                         so children (dev servers, watchers, sleep)
-                         die with it instead of orphaning. *)
-                      (try Unix.kill (-pid) Sys.sigterm with _ -> ());
-                      (try Unix.kill pid Sys.sigterm with _ -> ());
-                      Unix.sleepf 0.05;
-                      (try Unix.kill (-pid) Sys.sigkill with _ -> ());
-                      try Unix.kill pid Sys.sigkill with _ -> ())
+                      (* setsid group kill; original grace is 3s
+                         before SIGKILL, asynchronously so cancel
+                         itself does not block the caller. *)
+                      kill_group Sys.sigterm;
+                      ignore
+                        (Thread.create
+                           (fun () ->
+                             Unix.sleepf 3.0;
+                             kill_group Sys.sigkill)
+                           ()))
                     ~poll:(fun () ->
+                      (match bg_deadline with
+                       | Some deadline
+                         when (not !bg_timed_out)
+                              && Unix.gettimeofday () >= deadline ->
+                           bg_timed_out := true;
+                           kill_group Sys.sigterm;
+                           ignore
+                             (Thread.create
+                                (fun () ->
+                                  Unix.sleepf 3.0;
+                                  kill_group Sys.sigkill)
+                                ())
+                       | _ -> ());
+                      let finish exit_code signal =
+                        let text =
+                          fst
+                            (truncate_file ~full_output_path:output_path
+                               output_path)
+                        in
+                        let out : output =
+                          {
+                            status = Completed;
+                            exit_code;
+                            signal;
+                            truncated = false;
+                            full_output_path = Some output_path;
+                            shell_id = Some shell_id;
+                            pid = Some pid;
+                            wall_time_seconds =
+                              Unix.gettimeofday () -. started;
+                            output = text;
+                            timeout = !bg_timed_out;
+                          }
+                        in
+                        Some
+                          ( Background_jobs.Completed,
+                            String.concat "\n\n"
+                              (to_model_content out timeout_ms) )
+                      in
                       match Unix.waitpid [ Unix.WNOHANG ] pid with
                       | 0, _ -> None
-                      | _, Unix.WEXITED 0 ->
-                          Some
-                            ( Background_jobs.Completed,
-                              fst
-                                (truncate_file ~full_output_path:output_path
-                                   output_path) )
-                      | _, Unix.WEXITED code ->
-                          Some
-                            ( Background_jobs.Error_status,
-                              fst
-                                (truncate_file ~full_output_path:output_path
-                                   output_path)
-                              ^ Printf.sprintf "\n(exit code %d)" code )
-                      | _, Unix.WSIGNALED _ ->
-                          Some
-                            ( Background_jobs.Error_status,
-                              fst
-                                (truncate_file ~full_output_path:output_path
-                                   output_path) )
+                      | _, Unix.WEXITED code -> finish (Some code) None
+                      | _, Unix.WSIGNALED signal ->
+                          finish None (Some (signal_name signal))
                       | _, Unix.WSTOPPED _ -> None
                       | exception Unix.Unix_error (Unix.ECHILD, _, _) ->
                           Some
@@ -683,7 +732,27 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input)
           let rec wait () =
             match Unix.waitpid [ Unix.WNOHANG ] pid with
             | 0, _ ->
-                if Unix.gettimeofday () >= deadline then `Timeout
+                if cancelled () then begin
+                  kill_group Sys.sigterm;
+                  let stop_deadline = Unix.gettimeofday () +. 0.5 in
+                  let rec reap () =
+                    match Unix.waitpid [ Unix.WNOHANG ] pid with
+                    | 0, _ ->
+                        if Unix.gettimeofday () >= stop_deadline then begin
+                          kill_group Sys.sigkill;
+                          ignore (Unix.waitpid [] pid)
+                        end
+                        else begin
+                          Unix.sleepf 0.02;
+                          reap ()
+                        end
+                    | _ -> ()
+                    | exception Unix.Unix_error (Unix.ECHILD, _, _) -> ()
+                  in
+                  reap ();
+                  `Interrupted
+                end
+                else if Unix.gettimeofday () >= deadline then `Timeout
                 else begin
                   Unix.sleepf 0.02;
                   wait ()
@@ -694,6 +763,33 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input)
             | _, Unix.WSTOPPED _ -> wait ()
           in
           match wait () with
+          | `Interrupted ->
+              let text, truncated =
+                truncate_file ~full_output_path:output_path output_path
+              in
+              Error
+                (Shell_result.interrupted
+                   {
+                     Shell_result.info =
+                       {
+                         id = shell_id;
+                         status = "killed";
+                         command = input.command;
+                         cwd = workdir;
+                         shell;
+                         file = output_path;
+                         exit = None;
+                         signal = Some "SIGTERM";
+                       };
+                     capture =
+                       Some
+                         {
+                           output = text;
+                           truncated;
+                           killed = Some "interrupted";
+                         };
+                   })
+                  .message
           | `Timeout -> background_result true
           | `Exited (exit_code, signal) ->
               let wall = Unix.gettimeofday () -. started in

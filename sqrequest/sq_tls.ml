@@ -1749,8 +1749,17 @@ let connect_over ~host ~port ~raw_read ~raw_write_all ~raw_close =
     (match e with
      | Tls_error msg -> Error msg
      | Unix.Unix_error (err, _, _) ->
-         Error ("sqrequest: " ^ Unix.error_message err)
-     | Failure msg -> Error ("sqrequest: " ^ msg)
+         Error
+           ((match err with
+             | Unix.ECONNREFUSED -> "ECONNREFUSED: "
+             | Unix.ECONNRESET -> "ECONNRESET: "
+             | Unix.ETIMEDOUT -> "ETIMEDOUT: "
+             | Unix.EHOSTUNREACH -> "EHOSTUNREACH: "
+             | Unix.ENETUNREACH -> "ENETUNREACH: "
+             | Unix.ENETDOWN -> "ENETDOWN: "
+             | _ -> "")
+            ^ "sqrequest: " ^ Unix.error_message err)
+     | Failure msg -> Error msg
      | Invalid_argument msg -> Error ("sqrequest: " ^ msg)
      | e -> raise e)
 
@@ -1758,10 +1767,13 @@ let connect_over ~host ~port ~raw_read ~raw_write_all ~raw_close =
 let connect ~host ~port =
   try
     let addrs =
-      Unix.getaddrinfo host (string_of_int port)
-        [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
+      try
+        Unix.getaddrinfo host (string_of_int port)
+          [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
+      with Unix.Unix_error _ ->
+        fail "ENOTFOUND: sqrequest: cannot resolve %s" host
     in
-    if addrs = [] then fail "sqrequest: cannot resolve %s" host;
+    if addrs = [] then fail "ENOTFOUND: sqrequest: cannot resolve %s" host;
     let rec try_connect = function
       | [] -> fail "sqrequest: cannot connect to %s" host
       | { Unix.ai_addr; _ } :: rest ->
@@ -1773,9 +1785,10 @@ let connect ~host ~port =
           (try
              Unix.connect fd ai_addr;
              fd
-           with Unix.Unix_error _ ->
+           with Unix.Unix_error (err, fn, arg) ->
              Unix.close fd;
-             try_connect rest)
+             if rest = [] then raise (Unix.Unix_error (err, fn, arg))
+             else try_connect rest)
     in
     let fd = try_connect addrs in
     let closed = ref false in
@@ -1798,4 +1811,14 @@ let connect ~host ~port =
   with
   | Tls_error msg -> Error msg
   | Unix.Unix_error (err, _, _) ->
-      Error ("sqrequest: " ^ Unix.error_message err)
+      Error
+        ((match err with
+          | Unix.ECONNREFUSED -> "ECONNREFUSED: "
+          | Unix.ECONNRESET -> "ECONNRESET: "
+          | Unix.ETIMEDOUT -> "ETIMEDOUT: "
+          | Unix.EHOSTUNREACH -> "EHOSTUNREACH: "
+          | Unix.ENETUNREACH -> "ENETUNREACH: "
+          | Unix.ENETDOWN -> "ENETDOWN: "
+          | _ -> "")
+         ^ "sqrequest: " ^ Unix.error_message err)
+  | Failure msg -> Error msg

@@ -425,6 +425,8 @@ let is_certificate_failure (error : provider_error) =
          "HOSTNAME_MISMATCH";
          "UNKNOWN_CA";
          "certificate verify failed";
+         "certificate chain verification failed";
+         "certificate does not match host";
          "self-signed certificate";
          "self signed certificate";
        ]

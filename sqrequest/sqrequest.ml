@@ -357,10 +357,14 @@ type channel = {
 
 let connect_plain ~host ~port =
   let addrs =
-    Unix.getaddrinfo host (string_of_int port)
-      [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
+    try
+      Unix.getaddrinfo host (string_of_int port)
+        [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
+    with Unix.Unix_error _ ->
+      failwith ("ENOTFOUND: sqrequest: cannot resolve " ^ host)
   in
-  if addrs = [] then failwith ("sqrequest: cannot resolve " ^ host);
+  if addrs = [] then
+    failwith ("ENOTFOUND: sqrequest: cannot resolve " ^ host);
   let rec try_connect = function
     | [] -> failwith ("sqrequest: cannot connect to " ^ host)
     | { Unix.ai_addr; _ } :: rest ->
@@ -372,9 +376,10 @@ let connect_plain ~host ~port =
         (try
            Unix.connect fd ai_addr;
            fd
-         with Unix.Unix_error _ ->
+         with Unix.Unix_error (err, fn, arg) ->
            Unix.close fd;
-           try_connect rest)
+           if rest = [] then raise (Unix.Unix_error (err, fn, arg))
+           else try_connect rest)
   in
   let fd = try_connect addrs in
   let closed = ref false in
@@ -2018,8 +2023,22 @@ let error_code_of = function
       | Unix.ETIMEDOUT -> Some "ETIMEDOUT"
       | Unix.EHOSTUNREACH -> Some "EHOSTUNREACH"
       | Unix.ENETUNREACH -> Some "ENETUNREACH"
+      | Unix.ENETDOWN -> Some "ENETDOWN"
       | Unix.EPIPE -> Some "EPIPE"
       | _ -> None)
+  | Failure msg ->
+      let codes =
+        [
+          "ENOTFOUND"; "EAI_AGAIN"; "ECONNREFUSED"; "ECONNRESET";
+          "ETIMEDOUT"; "EHOSTUNREACH"; "ENETUNREACH"; "ENETDOWN";
+          "ERR_TLS_CERT_VERIFICATION_FAILED"; "HOSTNAME_MISMATCH";
+        ]
+      in
+      List.find_opt
+        (fun code ->
+          String.length msg >= String.length code
+          && String.sub msg 0 (String.length code) = code)
+        codes
   | _ -> None
 
 let run_one_shot () =

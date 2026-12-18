@@ -465,10 +465,14 @@ let read_line host ~timeout_ms =
             (String.length host.buffer - index - 1);
         Some line
     | None ->
+        if Provider_transport.interrupted () then
+          raise Provider_transport.Interrupted_stream;
         let remaining = deadline -. Unix.gettimeofday () in
         if remaining <= 0. then None
         else
-          match Unix.select [ host.from_host ] [] [] remaining with
+          match
+            Unix.select [ host.from_host ] [] [] (min remaining 0.05)
+          with
           | [ _ ], _, _ ->
               let chunk = Bytes.create 65536 in
               (match Unix.read host.from_host chunk 0 (Bytes.length chunk) with
@@ -478,7 +482,8 @@ let read_line host ~timeout_ms =
                      host.buffer ^ Bytes.sub_string chunk 0 n;
                    go ()
                | exception Unix.Unix_error _ -> None)
-          | _ -> None
+          | _ -> go ()
+          | exception Unix.Unix_error (Unix.EINTR, _, _) -> go ()
           | exception Unix.Unix_error _ -> None
   in
   go ()

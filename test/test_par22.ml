@@ -207,12 +207,16 @@ let () =
   in
   assert (authorize Permission.Allow Permission.Reject);
   assert (!asked = 0);
-  assert (not (authorize Permission.Deny Permission.Once));
+  (match authorize Permission.Deny Permission.Once with
+   | _ -> assert false
+   | exception Tool_loop.Blocked_call _ -> ());
   assert (!asked = 0);
   assert (authorize Permission.Ask Permission.Once);
   assert (!asked = 1);
   assert (!saved = []);
-  assert (not (authorize Permission.Ask Permission.Reject));
+  (match authorize Permission.Ask Permission.Reject with
+   | _ -> assert false
+   | exception Tool_loop.Declined_call -> ());
   assert (!asked = 2);
   assert (authorize Permission.Ask Permission.Always);
   assert (!asked = 3);

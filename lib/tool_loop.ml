@@ -1131,6 +1131,9 @@ let execute_shell context call input =
            in
            match
              Tool_bash.execute ~authorize ~cwd:context.cwd
+               ~cancelled:(fun () ->
+                 Provider_transport.interrupted ()
+                 || Session_execution.is_interrupted context.session_id)
                ~session_id:context.session_id
                ?shell:
                  (Option.map
@@ -1273,7 +1276,8 @@ let execute_question context call input =
   | Ok tool_input -> (
       match context.question_ask with
       | None ->
-          failed call "tool.execution" Tool_task.Question.cancelled_message
+          (* no ask channel: dismissal defect, stop the turn *)
+          settle call Declined
       | Some ask -> (
           let authorize (request : Tool_task.permission_request) =
             authorize context call ~action:request.action
@@ -1762,6 +1766,9 @@ let execute_call_inner context call =
       failed call "permission.rejected" message
   | Corrected_call feedback -> failed call "permission.rejected" feedback
   | Declined_call -> settle call Declined
+  | Unix.Unix_error (err, _, _) ->
+      failed call "unknown" (Unix.error_message err)
+  | Sys_error message -> failed call "unknown" message
   | exn -> failed call "tool.execution" (Printexc.to_string exn)
 
 (* env-secret tool execute.after: scrub settled content/output/

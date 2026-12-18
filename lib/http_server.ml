@@ -739,7 +739,17 @@ let handle_inner ?password ~(handler : handler) request =
           then openapi_response ()
           else { status = 404; headers = []; body = "" })
   | _ ->
-      if not (authorized ?password request) then unauthorized request
+      (* authorization.ts: pairing connect skips credential checks;
+         its handler validates the code. *)
+      let pairing =
+        match
+          Protocol.match_route ~method_:request.method_ ~path:request.path
+        with
+        | Some (route, _) -> route.Protocol.operation = "server.connect"
+        | None -> false
+      in
+      if (not pairing) && not (authorized ?password request) then
+        unauthorized request
       else
         match
           Protocol.match_route ~method_:request.method_ ~path:request.path

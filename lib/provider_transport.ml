@@ -284,6 +284,10 @@ let certificate_failure message code =
       "cert_has_expired";
       "cert_not_yet_valid";
       "certificate verify failed";
+      "certificate chain verification failed";
+      "certificate does not match host";
+      "cert_signature_failure";
+      "cert_revoked";
       "hostname_mismatch";
       "unknown_ca";
     ]
@@ -736,7 +740,7 @@ let pool_enabled () =
 let pool_max_active = 8
 let pool_queue_cap = 4 * 1024 * 1024
 
-type pool_item = Pool_chunk of string | Pool_end | Pool_failed of string
+type pool_item = Pool_chunk of string | Pool_end | Pool_failed of string * string option
 
 type pool_entry = {
   id : int;
@@ -854,7 +858,7 @@ let pool_host_died host =
     List.iter
       (fun entry ->
         entry.host_died <- true;
-        pool_enqueue host entry (Pool_failed message))
+        pool_enqueue host entry (Pool_failed (message, None)))
       pending
   end
 
@@ -931,17 +935,14 @@ let pool_reader host =
                pool_enqueue host entry Pool_end
            | None -> ())
        | Some (Sqrequest.Error_frame { id; message; code }) -> (
-           let message =
-             match code with
-             | Some code when code <> "" ->
-                 message ^ " (" ^ code ^ ")"
-             | _ -> message
+           let code =
+             match code with Some code when code <> "" -> Some code | _ -> None
            in
            match pool_lookup host id with
            | Some entry ->
                entry.fetch_error <- true;
                pool_remove host entry;
-               pool_enqueue host entry (Pool_failed message)
+               pool_enqueue host entry (Pool_failed (message, code))
            | None -> ())
        | None -> raise End_of_file
      done
@@ -1193,7 +1194,7 @@ let network_code_of_curl_exit = function
       Some "ERR_TLS_CERT_VERIFICATION_FAILED"
   | 52 -> Some "ConnectionClosed"
   | 56 -> Some "ECONNRESET"
-  | 47 -> Some "EAI_AGAIN"
+  | 47 -> None (* max redirects: plain network failure *)
   | _ -> None
 
 type phase =
@@ -1230,6 +1231,9 @@ exception Interrupted_stream
 let interrupt_check : (unit -> bool) option ref = ref None
 
 let set_interrupt_check check = interrupt_check := check
+
+let interrupted () =
+  match !interrupt_check with Some check -> check () | None -> false
 
 let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
   let started = Unix.gettimeofday () in
@@ -1430,8 +1434,8 @@ let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
                feed chunk
            | `Eof -> eof := true
            | `Again -> ()
-           | `Failed message ->
-               transport_failure := Some message;
+           | `Failed (message, code) ->
+               transport_failure := Some (message, code);
                eof := true)
      done
    with exn ->
@@ -1444,9 +1448,28 @@ let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
   | Some e -> Error e
   | None -> (
       match !transport_failure with
-      | Some detail ->
-          Error
-            (make_error ~message:detail ~problem:"network" ~retryable:true ())
+      | Some (detail, code) ->
+          if !status >= 400 then
+            (* executor.ts failedResponse: a body read failure
+               still classifies by status/headers (429 free-limit
+               settles, retry-after survives). *)
+            Error
+              (error_of_response ~method_:request.method_ ~url:request.url
+                 ~status:!status ~headers:!resp_headers
+                 (Buffer.contents error_body))
+          else
+            Error
+              (make_error ~message:detail ~problem:"network" ?code
+                 ~retryable:
+                   (retryable_of ~problem:"network" ~status:None ~headers:[]
+                      ~message:detail ~code)
+                 ~http:
+                   {
+                     Provider_error.url = request.url;
+                     status = !status;
+                     headers = !resp_headers;
+                   }
+                 ())
       | None -> (
           match wait_status with
           | Unix.WEXITED 0 ->
@@ -1641,7 +1664,7 @@ let send_stream_pooled ?on_info ~path (request : request) headers ~on_chunk =
             match pool_pop host entry with
             | Some (Pool_chunk text) -> `Data text
             | Some Pool_end -> `Eof
-            | Some (Pool_failed message) -> `Failed message
+            | Some (Pool_failed (message, code)) -> `Failed (message, code)
             | None -> (
                 match Unix.select [ entry.wake_r ] [] [] wait with
                 | exception Unix.Unix_error (Unix.EINTR, _, _) -> `Again
@@ -1657,7 +1680,7 @@ let send_stream_pooled ?on_info ~path (request : request) headers ~on_chunk =
                     match pool_pop host entry with
                     | Some (Pool_chunk text) -> `Data text
                     | Some Pool_end -> `Eof
-                    | Some (Pool_failed message) -> `Failed message
+                    | Some (Pool_failed (message, code)) -> `Failed (message, code)
                     | None -> `Again)
           in
           let abort () = pool_cancel host entry in

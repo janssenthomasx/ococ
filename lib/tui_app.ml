@@ -4295,6 +4295,7 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
   let poll_paused = ref false in
   let pending_interrupt = ref false in
   let rec run prompt =
+    pending_interrupt := false;
     let drive_session = (tui !state).Tui.session in
     let poll_interrupt_locked live =
       match poll_event with

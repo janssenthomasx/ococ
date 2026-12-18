@@ -4236,9 +4236,14 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
     | "session.interrupt" ->
         Some
           (with_session ctx params (fun session_id _ ->
-               let interrupted = Session_deep.is_active ctx.deep session_id in
-               if interrupted then
-                 Session_deep.mark_active ctx.deep session_id false;
+               let interrupted =
+                 Session_execution.interrupt session_id
+                 || Session_deep.is_active ctx.deep session_id
+               in
+               if interrupted then begin
+                 ignore (Session_execution.interrupt session_id);
+                 Session_execution.settle_asks session_id
+               end;
                Ok
                  (Http_server.json_response
                     (Json.Object

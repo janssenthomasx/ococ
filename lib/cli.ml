@@ -3999,7 +3999,7 @@ let authorize_subagent ~policy ~session_id ?tool_input
   in
   match Permission.decide ~policy ~saved:!saved permission_request with
   | Permission.Allowed -> true
-  | Permission.Denied _ -> false
+  | Permission.Denied blocked -> raise (Tool_loop.Blocked_call blocked)
   | Permission.Asking permission_request -> (
       match ask permission_request with
       | Permission.Once, _ -> true
@@ -4016,7 +4016,9 @@ let authorize_subagent ~policy ~session_id ?tool_input
                  resources
            | None -> ());
           true
-      | Permission.Reject, _ -> false)
+      | Permission.Reject, Some feedback ->
+          raise (Tool_loop.Corrected_call feedback)
+      | Permission.Reject, None -> raise Tool_loop.Declined_call)
 
 let subagent_handler_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
     ?on_save () =
