@@ -237,11 +237,12 @@ let format_size bytes =
   else Printf.sprintf "%d KB" (int_of_float (Float.round kb))
 
 (* Keep the start and end, each up to half of both limits, with the
-   original cut note between them. *)
-let truncate_output ~full_output_path text =
-  let size = String.length text in
-  let total = line_count text in
-  if size <= max_bytes && total <= max_lines then (text, false)
+   original cut note between them.  Only the head and tail slices
+   are ever in memory: [head] is the first [head_budget] bytes,
+   [tail] starts at [tail_offset] (one byte before the tail budget
+   so the cut-boundary byte is available). *)
+let truncate_slices ~full_output_path ~size ~total ~head ~tail ~tail_offset =
+  if size <= max_bytes && total <= max_lines then (None, false)
   else
     let head_budget = (max_bytes + 1) / 2 in
     let tail_budget = max_bytes / 2 in
@@ -251,32 +252,41 @@ let truncate_output ~full_output_path text =
       let rec go pos lines =
         if lines >= head_lines || pos >= min size head_budget then pos
         else
-          match String.index_from_opt text pos '\n' with
+          match String.index_from_opt head pos '\n' with
           | Some i when i < head_budget -> go (i + 1) (lines + 1)
           | _ -> min size head_budget
       in
       go 0 0
     in
+    let byte_at index = tail.[index - tail_offset] in
     let tail_start =
       let floor = max head_end (size - tail_budget) in
       let rec go pos lines =
         if lines >= tail_lines || pos <= floor then max pos floor
         else
-          match String.rindex_from_opt text (pos - 1) '\n' with
-          | Some i when i >= floor -> go i (lines + 1)
-          | _ -> floor
+          (* Last newline strictly before [pos]. *)
+          let rec rfind i =
+            if i < floor then None
+            else if byte_at i = '\n' then Some i
+            else rfind (i - 1)
+          in
+          match rfind (pos - 1) with
+          | Some i -> go i (lines + 1)
+          | None -> floor
       in
       let start = go size 0 in
-      if start > floor && start < size && text.[start - 1] = '\n' then start
+      if start > floor && start < size && byte_at (start - 1) = '\n' then start
       else if start = floor then floor
       else min size (start + 1)
     in
-    let head = String.sub text 0 head_end in
-    let tail = String.sub text tail_start (size - tail_start) in
+    let head = String.sub head 0 head_end in
+    let tail =
+      String.sub tail (tail_start - tail_offset) (size - tail_start)
+    in
     let cut = size - head_end - (size - tail_start) in
     let first = count_newlines head + 1 in
     let end_lines = line_count tail in
-    let end_cuts = tail <> "" && tail_start > 0 && text.[tail_start - 1] <> '\n' in
+    let end_cuts = tail <> "" && tail_start > 0 && byte_at (tail_start - 1) <> '\n' in
     let last = total - end_lines + if end_cuts then 1 else 0 in
     let partly =
       (head <> "" && head.[String.length head - 1] <> '\n') || end_cuts
@@ -290,8 +300,90 @@ let truncate_output ~full_output_path text =
         (if partly then "part of " else "")
         range total (format_size cut) full_output_path
     in
-    let joiner s = if s = "" || s.[String.length s - 1] = '\n' then "" else "\n" in
-    (head ^ joiner head ^ note ^ "\n" ^ tail, true)
+    let joiner s = if s = "" || s.[String.length s - 1] = '\n' then "" else "
+" in
+    (Some (head ^ joiner head ^ note ^ "
+" ^ tail), true)
+
+let truncate_output ~full_output_path text =
+  let size = String.length text in
+  let total = line_count text in
+  let head_budget = (max_bytes + 1) / 2 in
+  let tail_budget = max_bytes / 2 in
+  let head = String.sub text 0 (min size head_budget) in
+  let tail_offset = max 0 (size - tail_budget - 1) in
+  let tail = String.sub text tail_offset (size - tail_offset) in
+  match
+    truncate_slices ~full_output_path ~size ~total ~head ~tail ~tail_offset
+  with
+  | Some truncated, true -> (truncated, true)
+  | _ -> (text, false)
+
+(* Bounded-memory truncation of the on-disk output file: count lines
+   in chunks, then read only the head/tail slices.  The full output
+   stays in the file (the ring-buffer head/tail the model sees). *)
+let read_range fd offset length =
+  ignore (Unix.lseek fd offset Unix.SEEK_SET);
+  let buf = Buffer.create (min length 8192) in
+  let chunk = Bytes.create 8192 in
+  let rec loop remaining =
+    if remaining > 0 then begin
+      let read = Unix.read fd chunk 0 (min remaining (Bytes.length chunk)) in
+      if read > 0 then begin
+        Buffer.add_subbytes buf chunk 0 read;
+        loop (remaining - read)
+      end
+    end
+  in
+  loop length;
+  Buffer.contents buf
+
+let truncate_file ~full_output_path path =
+  try
+    let fd = Unix.openfile path [ Unix.O_RDONLY ] 0 in
+    let protect f =
+      match f () with
+      | result ->
+          Unix.close fd;
+          result
+      | exception exn ->
+          Unix.close fd;
+          raise exn
+    in
+    protect (fun () ->
+        let size = (Unix.fstat fd).Unix.st_size in
+        (* Count lines in fixed-size chunks. *)
+        let chunk = Bytes.create 65536 in
+        let rec count_loop count last =
+          let read = Unix.read fd chunk 0 (Bytes.length chunk) in
+          if read = 0 then
+            if last = -1 then 0
+            else count + if last = Char.code '\n' then 0 else 1
+          else begin
+            let count = ref count in
+            for i = 0 to read - 1 do
+              if Bytes.get chunk i = '\n' then incr count
+            done;
+            count_loop !count (Char.code (Bytes.get chunk (read - 1)))
+          end
+        in
+        let total = count_loop 0 (-1) in
+        if size <= max_bytes && total <= max_lines then
+          (read_range fd 0 size, false)
+        else
+          let head_budget = (max_bytes + 1) / 2 in
+          let tail_budget = max_bytes / 2 in
+          let head = read_range fd 0 (min size head_budget) in
+          let tail_offset = max 0 (size - tail_budget - 1) in
+          let tail = read_range fd tail_offset (size - tail_offset) in
+          match
+            truncate_slices ~full_output_path ~size ~total ~head ~tail
+              ~tail_offset
+          with
+          | Some truncated, true -> (truncated, true)
+          | _ -> (read_range fd 0 (min size max_bytes), true))
+  with Unix.Unix_error _ | Sys_error _ -> ("", false)
+
 
 (* ---------- execution ---------- *)
 
@@ -345,19 +437,6 @@ let to_model_content (output : output) timeout_ms =
         if output.output = "" then no_output output.exit_code else output.output
       in
       text :: (match notice output timeout_ms with Some n -> [ n ] | None -> [])
-
-let read_file path =
-  try
-    let ic = open_in_bin path in
-    let buf = Buffer.create 8192 in
-    (try
-       while true do
-         Buffer.add_channel buf ic 8192
-       done
-     with End_of_file -> ());
-    close_in ic;
-    Buffer.contents buf
-  with Sys_error _ -> ""
 
 let shell_id_of_pid pid =
   Printf.sprintf "sh_%012x" (pid land 0xffffffffffff)
@@ -515,18 +594,31 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input)
                       match Unix.waitpid [ Unix.WNOHANG ] pid with
                       | 0, _ -> None
                       | _, Unix.WEXITED 0 ->
-                          Some (Background_jobs.Completed, read_file output_path)
+                          Some
+                            ( Background_jobs.Completed,
+                              fst
+                                (truncate_file ~full_output_path:output_path
+                                   output_path) )
                       | _, Unix.WEXITED code ->
                           Some
                             ( Background_jobs.Error_status,
-                              read_file output_path
+                              fst
+                                (truncate_file ~full_output_path:output_path
+                                   output_path)
                               ^ Printf.sprintf "\n(exit code %d)" code )
                       | _, Unix.WSIGNALED _ ->
                           Some
-                            (Background_jobs.Error_status, read_file output_path)
+                            ( Background_jobs.Error_status,
+                              fst
+                                (truncate_file ~full_output_path:output_path
+                                   output_path) )
                       | _, Unix.WSTOPPED _ -> None
                       | exception Unix.Unix_error (Unix.ECHILD, _, _) ->
-                          Some (Background_jobs.Completed, read_file output_path))
+                          Some
+                            ( Background_jobs.Completed,
+                              fst
+                                (truncate_file ~full_output_path:output_path
+                                   output_path) ))
                     ())
            | None -> ());
           let wall = Unix.gettimeofday () -. started in
@@ -582,9 +674,8 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input)
           | `Timeout -> background_result true
           | `Exited (exit_code, signal) ->
               let wall = Unix.gettimeofday () -. started in
-              let raw = read_file output_path in
               let text, truncated =
-                truncate_output ~full_output_path:output_path raw
+                truncate_file ~full_output_path:output_path output_path
               in
               if not truncated then Sys.remove output_path;
               Ok

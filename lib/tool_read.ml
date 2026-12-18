@@ -176,6 +176,13 @@ let split_lines content =
     | "" :: rest -> List.rev rest
     | _ -> lines
 
+let count_lines_text content =
+  if content = "" then 0
+  else
+    let count = ref 0 in
+    String.iter (fun c -> if c = '\n' then incr count) content;
+    !count + if content.[String.length content - 1] = '\n' then 0 else 1
+
 (* ---------- missing path suggestions ---------- *)
 
 let stem name =
@@ -250,7 +257,7 @@ let missing_message ~input ~absolute =
 (* ---------- text paging ---------- *)
 
 let text_output ~resource content (input : input) =
-  let lines = split_lines content |> List.map strip_cr in
+  let lines = split_lines content |> List.rev_map strip_cr |> List.rev in
   let total = List.length lines in
   if
     input.offset = None && input.limit = None
@@ -278,8 +285,15 @@ let text_output ~resource content (input : input) =
       (max 1 (total + 1 - min (Option.value input.limit ~default:tail_lines) tail_lines), true)
     else (requested, false)
   in
-  let indexed = List.mapi (fun i line -> (i + 1, line)) lines in
-  let selected = List.filter (fun (n, _) -> n >= from) indexed in
+  let selected =
+    let _, acc =
+      List.fold_left
+        (fun (i, acc) line ->
+          (i + 1, if i + 1 >= from then (i + 1, line) :: acc else acc))
+        (0, []) lines
+    in
+    List.rev acc
+  in
   let rec collect acc size count = function
     | [] -> (List.rev acc, None, None)
     | (n, line) :: rest ->
@@ -336,6 +350,384 @@ let text_output ~resource content (input : input) =
            oversized;
          })
 
+(* ---------- streaming text paging ----------
+   Bounded-memory replacement for reading the whole file: a positive
+   offset streams line by line and stops at the end of the page
+   (keeping only the last [tail_lines] line offsets, so a past-end
+   offset can seek back for the tail); a negative offset first counts
+   lines in fixed-size chunks, then seeks and streams the page.  A
+   single line is never stored beyond [max_read_bytes + 1] bytes:
+   longer lines only need their byte count and excerpt.  All loops
+   are tail-recursive, so line count cannot overflow the stack. *)
+
+type streamed_line = {
+  no : int;
+  start : int; (* byte offset of the line in the file *)
+  length : int; (* bytes after stripping a trailing CR *)
+  text : string option; (* [None] when [length > max_read_bytes] *)
+  excerpt : string;
+}
+
+type line_reader = {
+  fd : Unix.file_descr;
+  chunk : Bytes.t;
+  mutable pos : int;
+  mutable filled : int;
+  mutable eof : bool;
+  mutable consumed : int; (* bytes consumed from the file so far *)
+  mutable next_no : int;
+}
+
+let reader_of_fd fd =
+  {
+    fd;
+    chunk = Bytes.create 65536;
+    pos = 0;
+    filled = 0;
+    eof = false;
+    consumed = 0;
+    next_no = 1;
+  }
+
+let reader_seek reader offset line_no =
+  ignore (Unix.lseek reader.fd offset Unix.SEEK_SET);
+  reader.pos <- 0;
+  reader.filled <- 0;
+  reader.eof <- false;
+  reader.consumed <- offset;
+  reader.next_no <- line_no
+
+(* Read one line.  [store] controls whether the (capped) prefix is
+   kept; skipped lines cost O(1) memory.  Returns [None] at EOF when
+   no bytes remain. *)
+let reader_next reader ~store =
+  let start = reader.consumed in
+  let stored = Buffer.create 256 in
+  let raw = ref 0 in
+  let last = ref '\000' in
+  let saw_any = ref false in
+  let rec loop () =
+    if reader.pos >= reader.filled then
+      if reader.eof then `Eof
+      else begin
+        let read = Unix.read reader.fd reader.chunk 0 (Bytes.length reader.chunk) in
+        if read = 0 then begin
+          reader.eof <- true;
+          `Eof
+        end
+        else begin
+          reader.pos <- 0;
+          reader.filled <- read;
+          loop ()
+        end
+      end
+    else begin
+      (* Consume up to the next newline within this chunk. *)
+      let from = reader.pos in
+      let rec scan i =
+        if i >= reader.filled then i
+        else if Bytes.get reader.chunk i = '\n' then i
+        else scan (i + 1)
+      in
+      let stop = scan from in
+      let take = stop - from in
+      if take > 0 then begin
+        saw_any := true;
+        last := Bytes.get reader.chunk (stop - 1);
+        if store then begin
+          let room = max_read_bytes + 1 - Buffer.length stored in
+          if room > 0 then
+            Buffer.add_subbytes stored reader.chunk from (min room take)
+        end;
+        raw := !raw + take;
+        reader.consumed <- reader.consumed + take;
+        reader.pos <- stop
+      end;
+      if stop < reader.filled then begin
+        (* The newline itself. *)
+        saw_any := true;
+        reader.pos <- stop + 1;
+        reader.consumed <- reader.consumed + 1;
+        `Line
+      end
+      else loop ()
+    end
+  in
+  match loop () with
+  | `Eof when not !saw_any -> None
+  | `Eof | `Line ->
+      let length = if !raw > 0 && !last = '\r' then !raw - 1 else !raw in
+      let prefix = Buffer.contents stored in
+      let text =
+        if (not store) || length > max_read_bytes then None
+        else Some (String.sub prefix 0 length)
+      in
+      let line =
+        {
+          no = reader.next_no;
+          start;
+          length;
+          text;
+          excerpt = (if store then excerpt prefix else "");
+        }
+      in
+      reader.next_no <- reader.next_no + 1;
+      Some line
+
+(* Count lines in fixed-size chunks without storing anything. *)
+let count_lines_fd fd =
+  ignore (Unix.lseek fd 0 Unix.SEEK_SET);
+  let chunk = Bytes.create 65536 in
+  let rec loop count last =
+    let read = Unix.read fd chunk 0 (Bytes.length chunk) in
+    if read = 0 then
+      if last = -1 then 0 else count + if last = Char.code '\n' then 0 else 1
+    else begin
+      let count = ref count in
+      for i = 0 to read - 1 do
+        if Bytes.get chunk i = '\n' then incr count
+      done;
+      loop !count (Char.code (Bytes.get chunk (read - 1)))
+    end
+  in
+  loop 0 (-1)
+
+let read_prefix_fd fd limit =
+  ignore (Unix.lseek fd 0 Unix.SEEK_SET);
+  let buf = Buffer.create (min limit 8192) in
+  let chunk = Bytes.create 8192 in
+  let rec loop remaining =
+    if remaining > 0 then begin
+      let read = Unix.read fd chunk 0 (min remaining (Bytes.length chunk)) in
+      if read > 0 then begin
+        Buffer.add_subbytes buf chunk 0 read;
+        loop (remaining - read)
+      end
+    end
+  in
+  loop limit;
+  Buffer.contents buf
+
+(* Read at most [limit + 1] bytes; [None] when the file is larger. *)
+let read_bounded_fd fd limit =
+  ignore (Unix.lseek fd 0 Unix.SEEK_SET);
+  let buf = Buffer.create 8192 in
+  let chunk = Bytes.create 65536 in
+  let rec loop () =
+    let read = Unix.read fd chunk 0 (Bytes.length chunk) in
+    if read = 0 then Some (Buffer.contents buf)
+    else if Buffer.length buf + read > limit then None
+    else begin
+      Buffer.add_subbytes buf chunk 0 read;
+      loop ()
+    end
+  in
+  loop ()
+
+type page_result = {
+  page : streamed_line list;
+  page_next : int option;
+  page_oversized : oversized_line option;
+  page_from : int;
+}
+
+(* Collect a page starting at the reader's current line, mirroring
+   the collect loop in [text_output].  Stops as soon as the page is
+   full; never reads past the first line of the next page. *)
+let collect_page reader ~from ~limit ~tail =
+  let rec loop acc size count =
+    match reader_next reader ~store:true with
+    | None -> { page = List.rev acc; page_next = None; page_oversized = None; page_from = from }
+    | Some line ->
+        if line.length > max_read_bytes then
+          if count > 0 && not tail then
+            {
+              page = List.rev acc;
+              page_next = Some line.no;
+              page_oversized = None;
+              page_from = from;
+            }
+          else
+            let oversized =
+              { line = line.no; bytes = line.length; excerpt = line.excerpt }
+            in
+            let next =
+              match reader_next reader ~store:false with
+              | Some _ -> Some (line.no + 1)
+              | None -> None
+            in
+            { page = []; page_next = next; page_oversized = Some oversized; page_from = from }
+        else if (not tail) && count >= limit then
+          {
+            page = List.rev acc;
+            page_next = Some line.no;
+            page_oversized = None;
+            page_from = from;
+          }
+        else
+          let cost = line.length + if count > 0 then 1 else 0 in
+          if (not tail) && count > 0 && size + cost > max_read_bytes then
+            {
+              page = List.rev acc;
+              page_next = Some line.no;
+              page_oversized = None;
+              page_from = from;
+            }
+          else loop (line :: acc) (size + cost) (count + 1)
+  in
+  loop [] 0 0
+
+let finish_page ~resource result =
+  let content =
+    let buf = Buffer.create 1024 in
+    let rec go first = function
+      | [] -> ()
+      | line :: rest ->
+          if not first then Buffer.add_char buf '\n';
+          Buffer.add_string buf (Option.value line.text ~default:"");
+          go false rest
+    in
+    go true result.page;
+    Buffer.contents buf
+  in
+  if
+    String.contains content '\000'
+    || (match result.page_oversized with
+        | Some o -> String.contains o.excerpt '\000'
+        | None -> false)
+  then Error ("Cannot read binary file: " ^ resource)
+  else
+    Ok
+      (Text
+         {
+           offset =
+             (match result.page_oversized with
+              | Some o -> o.line
+              | None -> result.page_from);
+           next = result.page_next;
+           content;
+           line_count = List.length result.page;
+           oversized = result.page_oversized;
+         })
+
+(* Past-end tail: seek back to the first tail line (offsets kept in
+   the ring) and collect with [tail] semantics, then byte-trim. *)
+let tail_page reader ~ring ~total ~limit =
+  let wanted = min (Option.value limit ~default:tail_lines) tail_lines in
+  if wanted <= 0 then
+    {
+      page = [];
+      page_next = None;
+      page_oversized = None;
+      page_from = total + 1 - wanted;
+    }
+  else
+    let from = max 1 (total + 1 - wanted) in
+    (match List.find_opt (fun (no, _) -> no = from) ring with
+     | Some (_, start) -> reader_seek reader start from
+     | None -> reader_seek reader 0 1);
+    let result = collect_page reader ~from ~limit:max_read_lines ~tail:true in
+    (* Byte-trim from the front, as in [text_output]. *)
+    let rec trim lines size =
+      match lines with
+      | _ :: (_ :: _ as rest) when size > max_read_bytes ->
+          let dropped = List.hd lines in
+          trim rest (size - dropped.length - 1)
+      | _ -> lines
+    in
+    let size =
+      List.fold_left (fun acc line -> acc + line.length + 1) 0 result.page
+    in
+    let page = trim result.page size in
+    let page_from =
+      match page with line :: _ -> line.no | [] -> result.page_from
+    in
+    { result with page; page_from }
+
+let streamed_text_output ~resource fd size (input : input) =
+  let limit =
+    min (Option.value input.limit ~default:max_read_lines) max_read_lines
+  in
+  match input.offset with
+  | Some requested when requested < 0 ->
+      (* Count first (chunked, O(1) memory), then stream the page. *)
+      let total = count_lines_fd fd in
+      let from = max 1 (total + 1 + requested) in
+      let reader = reader_of_fd fd in
+      reader_seek reader 0 1;
+      let rec skip () =
+        if reader.next_no < from then
+          match reader_next reader ~store:false with
+          | Some _ -> skip ()
+          | None -> ()
+      in
+      skip ();
+      finish_page ~resource (collect_page reader ~from ~limit ~tail:false)
+  | _ ->
+      let requested = Option.value input.offset ~default:1 in
+      let reader = reader_of_fd fd in
+      reader_seek reader 0 1;
+      (* Skip to [requested], keeping the last [tail_lines] line
+         offsets in a ring for a possible past-end tail. *)
+      let ring = ref [] in
+      let ring_len = ref 0 in
+      let total = ref 0 in
+      let hit_eof = ref false in
+      let rec skip () =
+        if reader.next_no < requested then
+          match reader_next reader ~store:false with
+          | Some line ->
+              total := line.no;
+              ring := (line.no, line.start) :: !ring;
+              incr ring_len;
+              if !ring_len > tail_lines then begin
+                (* Drop the oldest entry; the ring stays <= 100. *)
+                ring := List.rev (List.tl (List.rev !ring));
+                decr ring_len
+              end;
+              skip ()
+          | None -> hit_eof := true
+      in
+      skip ();
+      if size <= max_read_bytes && input.offset = None && input.limit = None
+      then begin
+        (* Small file, whole read: raw content, as before.  Bounded
+           by [max_read_bytes]; the line cap is checked on the text. *)
+        match read_bounded_fd fd max_read_bytes with
+        | Some content when count_lines_text content <= max_read_lines ->
+            if String.contains content '\000' then
+              Error ("Cannot read binary file: " ^ resource)
+            else
+              Ok
+                (Text
+                   {
+                     offset = 1;
+                     next = None;
+                     content;
+                     line_count = count_lines_text content;
+                     oversized = None;
+                   })
+        | _ ->
+            reader_seek reader 0 1;
+            finish_page ~resource
+              (collect_page reader ~from:1 ~limit ~tail:false)
+      end
+      else
+        let result = collect_page reader ~from:requested ~limit ~tail:false in
+        if
+          result.page = [] && result.page_next = None
+          && result.page_oversized = None && requested > 1
+        then
+          (* EOF at or before the requested line: past-end tail. *)
+          let total = if !hit_eof then !total else requested - 1 in
+          if total = 0 then finish_page ~resource result
+          else
+            finish_page ~resource
+              (tail_page reader ~ring:(List.rev !ring) ~total
+                 ~limit:input.limit)
+        else finish_page ~resource result
+
+
 let directory_output absolute (input : input) resource =
   match input.offset with
   | Some offset when offset < 0 ->
@@ -350,13 +742,16 @@ let directory_output absolute (input : input) resource =
       in
       let entries =
         Sys.readdir absolute |> Array.to_list
-        |> List.filter_map (fun entry ->
+        |> List.fold_left
+             (fun acc entry ->
                let path = absolute ^ "/" ^ entry in
                match (Unix.stat path).Unix.st_kind with
-               | Unix.S_DIR -> Some (entry ^ "/", true)
-               | Unix.S_REG -> Some (entry, false)
-               | _ -> None
-               | exception Unix.Unix_error _ -> None)
+               | Unix.S_DIR -> (entry ^ "/", true) :: acc
+               | Unix.S_REG -> (entry, false) :: acc
+               | _ -> acc
+               | exception Unix.Unix_error _ -> acc)
+             []
+        |> List.rev
         |> List.sort (fun (a, a_dir) (b, b_dir) ->
                if a_dir <> b_dir then compare b_dir a_dir
                else String.compare a b)
@@ -409,39 +804,62 @@ let execute ~cwd ~authorize (input : input) =
                   Ok { output; path = input.path; truncated }
               | Error message -> Error message)
           | Unix.S_REG -> (
-              let bytes = read_whole absolute in
-              match media_mime bytes with
-              | Some mime ->
-                  if String.length bytes > max_media_ingest_bytes then
-                    Error
-                      (Printf.sprintf
-                         "Media exceeds %d byte ingestion limit: %s"
-                         max_media_ingest_bytes resource)
-                  else
-                    Ok
-                      {
-                        output =
-                          Media
-                            {
-                              mime;
-                              name = basename absolute;
-                              uri = "file://" ^ absolute;
-                              bytes;
-                            };
-                        path = input.path;
-                        truncated = false;
-                      }
-              | None -> (
-                  match text_output ~resource bytes input with
-                  | Ok output ->
-                      let truncated =
-                        match output with
-                        | Text { next; oversized; _ } ->
-                            next <> None || oversized <> None
-                        | _ -> false
-                      in
-                      Ok { output; path = input.path; truncated }
-                  | Error message -> Error message))
+              (* Sniff only a bounded prefix for media; text is paged
+                 by streaming, never read whole. *)
+              let fd = Unix.openfile absolute [ Unix.O_RDONLY ] 0 in
+              let protect f =
+                match f () with
+                | result ->
+                    Unix.close fd;
+                    result
+                | exception exn ->
+                    Unix.close fd;
+                    raise exn
+              in
+              protect (fun () ->
+                  let prefix = read_prefix_fd fd 65536 in
+                  match media_mime prefix with
+                  | Some mime ->
+                      if stat.Unix.st_size > max_media_ingest_bytes then
+                        Error
+                          (Printf.sprintf
+                             "Media exceeds %d byte ingestion limit: %s"
+                             max_media_ingest_bytes resource)
+                      else
+                        (match read_bounded_fd fd max_media_ingest_bytes with
+                         | Some bytes ->
+                             Ok
+                               {
+                                 output =
+                                   Media
+                                     {
+                                       mime;
+                                       name = basename absolute;
+                                       uri = "file://" ^ absolute;
+                                       bytes;
+                                     };
+                                 path = input.path;
+                                 truncated = false;
+                               }
+                         | None ->
+                             Error
+                               (Printf.sprintf
+                                  "Media exceeds %d byte ingestion limit: %s"
+                                  max_media_ingest_bytes resource))
+                  | None -> (
+                      match
+                        streamed_text_output ~resource fd stat.Unix.st_size
+                          input
+                      with
+                      | Ok output ->
+                          let truncated =
+                            match output with
+                            | Text { next; oversized; _ } ->
+                                next <> None || oversized <> None
+                            | _ -> false
+                          in
+                          Ok { output; path = input.path; truncated }
+                      | Error message -> Error message)))
           | _ ->
               Error ("Path is not a file or directory: " ^ resource))
 
