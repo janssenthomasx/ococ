@@ -1078,7 +1078,9 @@ let switch_session state (session : Session.t) =
     match List.assoc_opt (Session.id session) tab_drafts with
     | Some draft when Session.id session <> outgoing ->
         { draft with Tui_input.width = state.input.width }
-    | _ -> Tui_input.create ~width:state.input.width ()
+    | _ ->
+        Tui_input.create ~width:state.input.width
+          ~history:state.input.history ()
   in
   let state =
     {
@@ -3722,44 +3724,93 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
 
 let input_key_of_event (event : Notty.Unescape.event) : Tui_input.key =
   let ctrl letter = Tui_notty.is_ctrl letter event in
-  if Tui_notty.is_return event then Tui_input.Enter
-  else if Tui_notty.is_newline event then Tui_input.Newline
-  else if ctrl 'c' then Tui_input.Ctrl_c
-  else if ctrl 'p' then Tui_input.Ctrl_p
-  else if ctrl 'n' then Tui_input.Ctrl_n
-  else if ctrl 'a' then Tui_input.Line_home
-  else if ctrl 'e' then Tui_input.Line_end
-  else if ctrl 'k' then Tui_input.Delete_to_line_end
-  else if ctrl 'u' then Tui_input.Delete_to_line_start
-  else if ctrl 'w' then Tui_input.Delete_word_backward
-  else if ctrl 'b' then Tui_input.Left
-  else if ctrl 'f' then Tui_input.Right
-  else
+  (* config/keybind.ts input.* defaults. Shift/alt variants must be
+     checked before the plain ctrl/alt letter: is_ctrl lowercases,
+     so ctrl+shift+a would otherwise read as ctrl+a. *)
+  let ascii =
     match event with
-    | `Key (`Escape, _) -> Tui_input.Escape
-    | `Key (`Backspace, _) -> Tui_input.Backspace
-    | `Key (`Delete, _) -> Tui_input.Delete
-    | `Key (`Tab, _) -> Tui_input.Tab
-    | `Key (`Home, _) -> Tui_input.Line_home
-    | `Key (`End, _) -> Tui_input.Line_end
-    | `Key (`Arrow `Left, mods) ->
-        if Tui_notty.has_mod mods `Meta then Tui_input.Word_backward
-        else if Tui_notty.has_mod mods `Shift then Tui_input.Select_left
-        else Tui_input.Left
-    | `Key (`Arrow `Right, mods) ->
-        if Tui_notty.has_mod mods `Meta then Tui_input.Word_forward
-        else if Tui_notty.has_mod mods `Shift then Tui_input.Select_right
-        else Tui_input.Right
-    | `Key (`Arrow `Up, mods) ->
-        if Tui_notty.has_mod mods `Shift then Tui_input.Select_up
-        else Tui_input.Up
-    | `Key (`Arrow `Down, mods) ->
-        if Tui_notty.has_mod mods `Shift then Tui_input.Select_down
-        else Tui_input.Down
-    | _ -> (
-        match Tui_notty.text_of_event event with
-        | Some text -> Tui_input.Char text
-        | None -> Tui_input.Other)
+    | `Key (`ASCII c, mods) -> Some (Char.lowercase_ascii c, mods)
+    | _ -> None
+  in
+  let has mods m = Tui_notty.has_mod mods m in
+  match ascii with
+  | Some ('a', mods) when has mods `Ctrl && has mods `Shift ->
+      Tui_input.Select_line_home
+  | Some ('e', mods) when has mods `Ctrl && has mods `Shift ->
+      Tui_input.Select_line_end
+  | Some ('d', mods) when has mods `Ctrl && has mods `Shift ->
+      Tui_input.Delete_line
+  | Some ('a', mods) when has mods `Meta && has mods `Shift ->
+      Tui_input.Select_visual_line_home
+  | Some ('e', mods) when has mods `Meta && has mods `Shift ->
+      Tui_input.Select_visual_line_end
+  | Some ('f', mods) when has mods `Meta && has mods `Shift ->
+      Tui_input.Select_word_forward
+  | Some ('b', mods) when has mods `Meta && has mods `Shift ->
+      Tui_input.Select_word_backward
+  | Some ('f', mods) when has mods `Meta -> Tui_input.Word_forward
+  | Some ('b', mods) when has mods `Meta -> Tui_input.Word_backward
+  | Some ('d', mods) when has mods `Meta -> Tui_input.Delete_word_forward
+  | Some ('a', mods) when has mods `Meta -> Tui_input.Visual_line_home
+  | Some ('e', mods) when has mods `Meta -> Tui_input.Visual_line_end
+  | Some ('-', mods) when has mods `Ctrl -> Tui_input.Undo
+  | Some ('.', mods) when has mods `Ctrl -> Tui_input.Redo
+  | _ ->
+      if Tui_notty.is_return event then Tui_input.Enter
+      else if Tui_notty.is_newline event then Tui_input.Newline
+      else if ctrl 'c' then Tui_input.Ctrl_c
+      else if ctrl 'p' then Tui_input.Ctrl_p
+      else if ctrl 'n' then Tui_input.Ctrl_n
+      else if ctrl 'a' then Tui_input.Line_home
+      else if ctrl 'e' then Tui_input.Line_end
+      else if ctrl 'k' then Tui_input.Delete_to_line_end
+      else if ctrl 'u' then Tui_input.Delete_to_line_start
+      else if ctrl 'w' then Tui_input.Delete_word_backward
+      else if ctrl 'b' then Tui_input.Left
+      else if ctrl 'f' then Tui_input.Right
+      (* input.delete ctrl+d; app.exit claims it first only on an
+         empty normal-mode prompt (dispatch above) *)
+      else if ctrl 'd' then Tui_input.Delete
+      else
+        match event with
+        | `Key (`Escape, _) -> Tui_input.Escape
+        | `Key (`Backspace, mods) ->
+            if has mods `Meta || has mods `Ctrl then
+              Tui_input.Delete_word_backward
+            else Tui_input.Backspace
+        | `Key (`Delete, mods) ->
+            if has mods `Meta || has mods `Ctrl then
+              Tui_input.Delete_word_forward
+            else Tui_input.Delete
+        | `Key (`Tab, _) -> Tui_input.Tab
+        | `Key (`Home, mods) ->
+            if has mods `Shift then Tui_input.Select_buffer_home
+            else Tui_input.Line_home
+        | `Key (`End, mods) ->
+            if has mods `Shift then Tui_input.Select_buffer_end
+            else Tui_input.Line_end
+        | `Key (`Arrow `Left, mods) ->
+            if has mods `Meta && has mods `Shift then
+              Tui_input.Select_word_backward
+            else if has mods `Meta || has mods `Ctrl then
+              Tui_input.Word_backward
+            else if has mods `Shift then Tui_input.Select_left
+            else Tui_input.Left
+        | `Key (`Arrow `Right, mods) ->
+            if has mods `Meta && has mods `Shift then
+              Tui_input.Select_word_forward
+            else if has mods `Meta || has mods `Ctrl then
+              Tui_input.Word_forward
+            else if has mods `Shift then Tui_input.Select_right
+            else Tui_input.Right
+        | `Key (`Arrow `Up, mods) ->
+            if has mods `Shift then Tui_input.Select_up else Tui_input.Up
+        | `Key (`Arrow `Down, mods) ->
+            if has mods `Shift then Tui_input.Select_down else Tui_input.Down
+        | _ -> (
+            match Tui_notty.text_of_event event with
+            | Some text -> Tui_input.Char text
+            | None -> Tui_input.Other)
 
 let composer_key_of_event (event : Notty.Unescape.event) =
   if Tui_notty.is_return event then Tui_sidebar.Return

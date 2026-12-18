@@ -34,7 +34,12 @@ type mention = {
   text : string; (* "@name" as shown *)
 }
 
-type history_entry = { text : string; mode : mode; pasted : pasted list }
+type history_entry = {
+  text : string;
+  mode : mode;
+  pasted : pasted list;
+  mentions : mention list;
+}
 
 let max_history_entries = 50
 let draft_retention_min_chars = 20
@@ -91,6 +96,16 @@ type candidates = {
 let no_candidates =
   { files = []; agents = []; skills = []; references = []; commands = [] }
 
+(* Undo/redo snapshot: OpenTUI restores the deleted chip's extmark
+   with its data (prompt/index.tsx syncExtmarksWithPromptParts), so
+   a snapshot carries pasted/mention chips, not just text+cursor. *)
+type snapshot = {
+  snap_text : string;
+  snap_cursor : int;
+  snap_pasted : pasted list;
+  snap_mentions : mention list;
+}
+
 type state = {
   text : string;
   cursor : int;
@@ -103,8 +118,8 @@ type state = {
   history : history_entry list; (* chronological *)
   history_index : int; (* 0 = draft, negative = into history *)
   draft : history_entry option;
-  undo : (string * int) list;
-  redo : (string * int) list;
+  undo : snapshot list;
+  redo : snapshot list;
   autocomplete : autocomplete option;
   dismissed : string option; (* value at which autocomplete was dismissed *)
   goal_col : int option; (* remembered column for up/down *)
@@ -183,6 +198,16 @@ let next_grapheme s i =
 
 let cp_count s =
   let rec go i acc = if i >= String.length s then acc else go (next_cp s i) (acc + 1) in
+  go 0 0
+
+(* JS String.length: UTF-16 code units. The original's paste-fold
+   (> 150) and draft-retention (>= 20) thresholds measure this,
+   so an astral character counts 2, not 1 code point. *)
+let utf16_length s =
+  let rec go i acc =
+    if i >= String.length s then acc
+    else go (next_cp s i) (acc + if cp_at s i >= 0x10000 then 2 else 1)
+  in
   go 0 0
 
 (* Display width approximation: wide CJK/fullwidth ranges count 2. *)
@@ -297,6 +322,14 @@ let selected_text state =
   | None -> ""
   | Some (a, b) -> String.sub state.text a (b - a)
 
+let snapshot_of state =
+  {
+    snap_text = state.text;
+    snap_cursor = state.cursor;
+    snap_pasted = state.pasted;
+    snap_mentions = state.mentions;
+  }
+
 let replace state a b insert =
   let text =
     String.sub state.text 0 a ^ insert
@@ -310,7 +343,7 @@ let replace state a b insert =
     anchor = None;
     pasted;
     mentions;
-    undo = (state.text, state.cursor) :: state.undo;
+    undo = snapshot_of state :: state.undo;
     redo = [];
     goal_col = None;
   }
@@ -367,7 +400,10 @@ let word_backward s i =
 let append_history state (entry : history_entry) =
   let duplicate =
     match List.rev state.history with
-    | last :: _ -> last.text = entry.text && last.mode = entry.mode
+    | last :: _ ->
+        (* isDuplicateEntry: JSON.stringify of the whole entry *)
+        last.text = entry.text && last.mode = entry.mode
+        && last.pasted = entry.pasted && last.mentions = entry.mentions
     | [] -> false
   in
   if duplicate then { state with history_index = 0; draft = None }
@@ -398,7 +434,13 @@ let history_move state direction =
   else
     let draft =
       if state.history_index = 0 then
-        Some { text = state.text; mode = state.mode; pasted = state.pasted }
+        Some
+          {
+            text = state.text;
+            mode = state.mode;
+            pasted = state.pasted;
+            mentions = state.mentions;
+          }
       else state.draft
     in
     if next <> 0 then
@@ -417,7 +459,7 @@ let apply_history_entry state (entry : history_entry) cursor_at_end =
     text = entry.text;
     mode = entry.mode;
     pasted = entry.pasted;
-    mentions = [];
+    mentions = entry.mentions;
     cursor = (if cursor_at_end then String.length entry.text else 0);
     anchor = None;
     autocomplete = None;
@@ -486,6 +528,19 @@ let strip_ansi s =
         in
         go (skip (i + 2))
       end
+      else if
+        s.[i] = '\027' && i + 1 < n
+        && (s.[i + 1] = 'P' || s.[i + 1] = 'X' || s.[i + 1] = '^'
+           || s.[i + 1] = '_')
+      then begin
+        (* DCS/SOS/PM/APC string sequences end at ST (ESC \\) *)
+        let rec skip j =
+          if j >= n then n
+          else if s.[j] = '\027' && j + 1 < n && s.[j + 1] = '\\' then j + 2
+          else skip (j + 1)
+        in
+        go (skip (i + 2))
+      end
       else if s.[i] = '\027' && i + 1 < n && s.[i + 1] = ']' then begin
         let rec skip j =
           if j >= n then n
@@ -494,6 +549,15 @@ let strip_ansi s =
           else skip (j + 1)
         in
         go (skip (i + 2))
+      end
+      else if s.[i] = '\027' then begin
+        (* nF/Fs escape sequences (e.g. ESC ( B charset, ESC =):
+           intermediates 0x20-0x2F then a final 0x30-0x7E *)
+        let rec skip j =
+          if j < n && s.[j] >= ' ' && s.[j] <= '/' then skip (j + 1) else j
+        in
+        let j = skip (i + 1) in
+        go (if j < n && s.[j] >= '0' && s.[j] <= '~' then j + 1 else j)
       end
       else begin
         Buffer.add_char buf s.[i];
@@ -531,7 +595,7 @@ let paste state raw =
   let normalized = normalize_newlines (strip_ansi raw) in
   let content = String.trim normalized in
   let line_count = count_lines content in
-  if (line_count >= 3 || cp_count content > 150) && not state.paste_full then
+  if (line_count >= 3 || utf16_length content > 150) && not state.paste_full then
     (* Pasting the same folded text again next to its chip expands it. *)
     let adjacent =
       List.find_opt
@@ -711,54 +775,94 @@ let refresh_autocomplete state candidates =
   if state.dismissed = Some state.text then { state with autocomplete = None }
   else
     let state = { state with dismissed = None } in
+    (* Autocomplete.onInput: while visible, only whitespace in the
+       trigger..cursor span (or cursor at/before the trigger) hides
+       it; the mode/index stay, so "@a@b" and "/a/b" keep completing
+       instead of re-running trigger detection. Options recompute
+       and selection resets (the options effect). Empty search is
+       not capped at 10 (only the fuzzysort branch slices). *)
+    let options_for mode query =
+      match mode with
+      | Command ->
+          let commands =
+            List.sort
+              (fun (a : completion_option) (b : completion_option) ->
+                String.compare a.display b.display)
+              candidates.commands
+          in
+          if query = "" then commands
+          else take 10 (filter_options Command query commands)
+      | Reference ->
+          let non_file =
+            candidates.skills @ candidates.references @ candidates.agents
+          in
+          if query = "" then non_file @ candidates.files
+          else
+            take 10 (filter_options Reference query non_file @ candidates.files)
+    in
+    let span_has_ws index =
+      let span = String.sub state.text index (state.cursor - index) in
+      let rec go i =
+        i < String.length span && (is_ws_byte span.[i] || go (i + 1))
+      in
+      go 0
+    in
     match state.autocomplete with
-    | Some ac
-      when state.cursor <= ac.index
-           || (let span =
-                 String.sub state.text ac.index (state.cursor - ac.index)
-               in
-               let rec go i =
-                 i < String.length span && (is_ws_byte span.[i] || go (i + 1))
-               in
-               go 0) ->
+    | Some ac when state.cursor <= ac.index || span_has_ws ac.index ->
         { state with autocomplete = None }
-    | _ -> (
+    | Some ac ->
+        let query =
+          String.sub state.text (ac.index + 1) (state.cursor - ac.index - 1)
+        in
+        {
+          state with
+          autocomplete =
+            Some
+              {
+                ac with
+                query;
+                options = options_for ac.mode query;
+                selected = 0;
+              };
+        }
+    | None ->
         if state.cursor = 0 then { state with autocomplete = None }
         else
           match slash_trigger state.text state.cursor with
           | Some 0 ->
               let query = String.sub state.text 1 (state.cursor - 1) in
-              let commands =
-                List.sort
-                  (fun (a : completion_option) (b : completion_option) -> String.compare a.display b.display)
-                  candidates.commands
-              in
-              let options = take 10 (filter_options Command query commands) in
               {
                 state with
                 autocomplete =
-                  Some { mode = Command; index = 0; query; options; selected = 0 };
+                  Some
+                    {
+                      mode = Command;
+                      index = 0;
+                      query;
+                      options = options_for Command query;
+                      selected = 0;
+                    };
               }
           | _ -> (
               match mention_trigger state.text state.cursor with
               | None -> { state with autocomplete = None }
               | Some index ->
                   let query =
-                    String.sub state.text (index + 1) (state.cursor - index - 1)
-                  in
-                  let non_file =
-                    candidates.skills @ candidates.references @ candidates.agents
-                  in
-                  let options =
-                    take 10
-                      (filter_options Reference query non_file @ candidates.files)
+                    String.sub state.text (index + 1)
+                      (state.cursor - index - 1)
                   in
                   {
                     state with
                     autocomplete =
                       Some
-                        { mode = Reference; index; query; options; selected = 0 };
-                  }))
+                        {
+                          mode = Reference;
+                          index;
+                          query;
+                          options = options_for Reference query;
+                          selected = 0;
+                        };
+                  })
 
 let autocomplete_empty_message = function
   | Command -> "No matching commands"
@@ -793,40 +897,57 @@ let mention_kind_of_option = function
 (* insertPart: replace trigger..cursor with @value, plus a trailing space
    unless one already follows; record the mention chip. *)
 let select_reference state ac opt =
-  let needs_space =
-    state.cursor >= String.length state.text || state.text.[state.cursor] <> ' '
-  in
-  let shown = "@" ^ opt.value in
-  let state =
-    replace state ac.index state.cursor (shown ^ if needs_space then " " else "")
-  in
-  let mention =
-    {
-      kind = mention_kind_of_option opt.kind;
-      name = opt.value;
-      start = ac.index;
-      stop = ac.index + String.length shown;
-      text = shown;
-    }
-  in
-  let mentions =
-    (* a second chip for the same file moves the first mention *)
-    if opt.kind = OFile then
-      List.filter (fun (m : mention) -> not (m.kind = File && m.name = opt.value)) state.mentions
-    else if
-      (opt.kind = OSkill || opt.kind = OAgent)
-      && List.exists (fun (m : mention) -> m.kind = mention.kind && m.name = opt.value) state.mentions
-    then state.mentions
-    else state.mentions
-  in
-  let mentions =
-    if
-      (opt.kind = OSkill || opt.kind = OAgent)
-      && List.exists (fun (m : mention) -> m.kind = mention.kind && m.name = opt.value) mentions
-    then mentions
-    else mentions @ [ mention ]
-  in
-  ({ state with mentions; autocomplete = None }, Continue)
+  (* insertPart: a skill already attached returns before inserting,
+     so the typed "@query" stays and only the popup closes. Agents
+     are pushed again (no dedup); a second chip for an attached
+     file (references are file parts too) moves the first part's
+     mention instead of adding one. *)
+  if
+    opt.kind = OSkill
+    && List.exists
+         (fun (m : mention) -> m.kind = Skill && m.name = opt.value)
+         state.mentions
+  then ({ state with autocomplete = None }, Continue)
+  else
+    let needs_space =
+      state.cursor >= String.length state.text
+      || state.text.[state.cursor] <> ' '
+    in
+    let shown = "@" ^ opt.value in
+    let state =
+      replace state ac.index state.cursor
+        (shown ^ if needs_space then " " else "")
+    in
+    let mention =
+      {
+        kind = mention_kind_of_option opt.kind;
+        name = opt.value;
+        start = ac.index;
+        stop = ac.index + String.length shown;
+        text = shown;
+      }
+    in
+    let mentions =
+      if opt.kind = OFile || opt.kind = OReference then
+        let moved = ref false in
+        let mentions =
+          List.map
+            (fun (m : mention) ->
+              if
+                (not !moved)
+                && (m.kind = File || m.kind = Reference)
+                && m.name = opt.value
+              then begin
+                moved := true;
+                mention
+              end
+              else m)
+            state.mentions
+        in
+        if !moved then mentions else mentions @ [ mention ]
+      else state.mentions @ [ mention ]
+    in
+    ({ state with mentions; autocomplete = None }, Continue)
 
 (* insertSlash: delete from line start to cursor, insert "/name ". *)
 let insert_slash state name =
@@ -946,7 +1067,7 @@ let apply_editor_result state = function
           pasted = [];
           mentions;
           autocomplete = None;
-          undo = (state.text, state.cursor) :: state.undo;
+          undo = snapshot_of state :: state.undo;
           redo = [];
         }
 
@@ -1019,21 +1140,42 @@ let submit state =
     else if trimmed = "exit" || trimmed = "quit" || trimmed = ":q" then
       (state, Exit)
     else
-      let entry = { text = state.text; mode = state.mode; pasted = state.pasted } in
+      let entry =
+        {
+          text = state.text;
+          mode = state.mode;
+          pasted = state.pasted;
+          mentions = state.mentions;
+        }
+      in
       let text = expanded_text state in
       let state = append_history state entry in
-      (reset_composer state, Submit { text; mode = entry.mode })
+      (* a submitted shell command returns to normal mode
+         (submitInner setStore("mode", "normal")); resetComposer
+         alone keeps the mode, as clearPrompt does *)
+      ( { (reset_composer state) with mode = Normal },
+        Submit { text; mode = entry.mode } )
 
 (* prompt.clear (ctrl+c): long drafts are kept in history first. *)
 let clear_prompt state =
+  (* clearPrompt: trimmed length (JS .length), pasted, files or
+     agents retain the draft; a skill-only mention does not *)
   let keep =
-    cp_count (String.trim state.text) >= draft_retention_min_chars
-    || state.pasted <> [] || state.mentions <> []
+    utf16_length (String.trim state.text) >= draft_retention_min_chars
+    || state.pasted <> []
+    || List.exists
+         (fun (m : mention) -> m.kind = File || m.kind = Agent || m.kind = Reference)
+         state.mentions
   in
   let state =
     if keep then
       append_history state
-        { text = state.text; mode = state.mode; pasted = state.pasted }
+        {
+          text = state.text;
+          mode = state.mode;
+          pasted = state.pasted;
+          mentions = state.mentions;
+        }
     else state
   in
   reset_composer state
@@ -1058,6 +1200,8 @@ type key =
   | Select_line_end
   | Visual_line_home (* alt+a *)
   | Visual_line_end (* alt+e *)
+  | Select_visual_line_home (* alt+shift+a *)
+  | Select_visual_line_end (* alt+shift+e *)
   | Buffer_home
   | Buffer_end
   | Select_buffer_home (* shift+home *)
@@ -1144,13 +1288,35 @@ let step state key =
       | Up -> (history_previous state, Continue)
       | Down -> (history_next state, Continue)
       | Select_up ->
-          let anchor = Option.value state.anchor ~default:state.cursor in
-          let moved = history_previous { state with anchor = None } in
-          ({ moved with anchor = Some anchor }, Continue)
+          (* input.select.up is a textarea move only; history
+             recall is prompt.history.previous (plain up) *)
+          let index = visual_row_index state state.cursor in
+          if index = 0 then (move_to state 0 true, Continue)
+          else
+            let col =
+              Option.value state.goal_col
+                ~default:(visual_col state state.cursor)
+            in
+            let rs, re = List.nth (visual_rows state) (index - 1) in
+            let moved =
+              move_to state (offset_at_visual_col state rs re col) true
+            in
+            ({ moved with goal_col = Some col }, Continue)
       | Select_down ->
-          let anchor = Option.value state.anchor ~default:state.cursor in
-          let moved = history_next { state with anchor = None } in
-          ({ moved with anchor = Some anchor }, Continue)
+          let rows = visual_rows state in
+          let index = visual_row_index state state.cursor in
+          if index >= List.length rows - 1 then
+            (move_to state (String.length state.text) true, Continue)
+          else
+            let col =
+              Option.value state.goal_col
+                ~default:(visual_col state state.cursor)
+            in
+            let rs, re = List.nth rows (index + 1) in
+            let moved =
+              move_to state (offset_at_visual_col state rs re col) true
+            in
+            ({ moved with goal_col = Some col }, Continue)
       | Line_home -> (move_to state (line_start state.text state.cursor) false, Continue)
       | Line_end -> (move_to state (line_end state.text state.cursor) false, Continue)
       | Select_line_home ->
@@ -1163,6 +1329,12 @@ let step state key =
       | Visual_line_end ->
           let _, stop = visual_row state state.cursor in
           (move_to state stop false, Continue)
+      | Select_visual_line_home ->
+          let start, _ = visual_row state state.cursor in
+          (move_to state start true, Continue)
+      | Select_visual_line_end ->
+          let _, stop = visual_row state state.cursor in
+          (move_to state stop true, Continue)
       | Buffer_home -> (move_to state 0 false, Continue)
       | Buffer_end -> (move_to state (String.length state.text) false, Continue)
       | Select_buffer_home -> (move_to state 0 true, Continue)
@@ -1218,28 +1390,32 @@ let step state key =
       | Undo -> (
           match state.undo with
           | [] -> (state, Continue)
-          | (text, cursor) :: undo ->
+          | snap :: undo ->
               ( {
                   state with
-                  text;
-                  cursor;
+                  text = snap.snap_text;
+                  cursor = snap.snap_cursor;
+                  pasted = snap.snap_pasted;
+                  mentions = snap.snap_mentions;
                   anchor = None;
                   undo;
-                  redo = (state.text, state.cursor) :: state.redo;
+                  redo = snapshot_of state :: state.redo;
                   autocomplete = None;
                 },
                 Continue ))
       | Redo -> (
           match state.redo with
           | [] -> (state, Continue)
-          | (text, cursor) :: redo ->
+          | snap :: redo ->
               ( {
                   state with
-                  text;
-                  cursor;
+                  text = snap.snap_text;
+                  cursor = snap.snap_cursor;
+                  pasted = snap.snap_pasted;
+                  mentions = snap.snap_mentions;
                   anchor = None;
                   redo;
-                  undo = (state.text, state.cursor) :: state.undo;
+                  undo = snapshot_of state :: state.undo;
                   autocomplete = None;
                 },
                 Continue ))
@@ -1252,6 +1428,7 @@ let step_with_candidates state candidates key =
   let state =
     match key with
     | Char _ | Backspace | Delete | Delete_word_backward | Delete_word_forward
+    | Delete_line | Delete_to_line_end | Delete_to_line_start | Newline
     | Paste _ ->
         refresh_autocomplete state candidates
     | _ -> state
