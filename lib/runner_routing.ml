@@ -2482,12 +2482,9 @@ let body_of config (request : Session_runner.request) resolved =
                 [ "frequencyPenalty"; "frequency_penalty" ]
                 settings overlay;
             prompt_cache_key =
-              Some
-                (RP.prompt_cache_key
-                   (Option.value
-                      (RP.generation_string [ "promptCacheKey" ] settings
-                         overlay)
-                      ~default:(affinity_of config request)));
+              RP.responses_prompt_cache_key config request
+                ~provider_id:resolved.model.provider_id
+                ~package:resolved.package ~settings;
             reasoning_mode = native.reasoning_mode;
             reasoning_context = native.reasoning_context;
             context_management = native.context_management;
@@ -2633,6 +2630,12 @@ let body_of config (request : Session_runner.request) resolved =
             seed = RP.generation_int [ "seed" ] settings overlay;
             stop = RP.generation_stop settings overlay;
             reasoning_effort = effort_of resolved settings overlay;
+            (* Mantle Chat is OpenAIChat without an affinity
+               capability: only compatibility opt-in sends the key. *)
+            prompt_cache_key =
+              RP.chat_prompt_cache_key config request
+                ~provider_id:resolved.model.provider_id
+                ~package:resolved.package ~settings;
             freeform_formats =
               Option.value resolved.model.capabilities.tools_freeform
                 ~default:[];
@@ -2698,6 +2701,12 @@ let body_of config (request : Session_runner.request) resolved =
             max_output_tokens = max_tokens;
             temperature;
             top_p;
+            (* alibaba-responses.ts extends OpenResponses, whose
+               lowerGeneration sends the affinity key. *)
+            prompt_cache_key =
+              RP.responses_prompt_cache_key config request
+                ~provider_id:resolved.model.provider_id
+                ~package:resolved.package ~settings;
             hosted_items;
             freeform_formats =
               Option.value resolved.model.capabilities.tools_freeform
@@ -2755,7 +2764,10 @@ let body_of config (request : Session_runner.request) resolved =
               RP.generation_float
                 [ "frequencyPenalty"; "frequency_penalty" ]
                 settings overlay;
-            prompt_cache_key = Some (RP.prompt_cache_key request.session_id);
+            prompt_cache_key =
+              RP.responses_prompt_cache_key config request
+                ~provider_id:resolved.model.provider_id
+                ~package:resolved.package ~settings;
             hosted_tools;
             hosted_items;
             native_tool_key = Some Provider_meta.metadata_key;
@@ -2926,12 +2938,20 @@ let body_of config (request : Session_runner.request) resolved =
         | Error error -> failwith error.message)
     | Venice_chat ->
         let options = venice_options_of settings overlay in
+        (* venice-chat.ts: options.promptCacheKey, else the chat
+           body's clamped affinity key, unless sendsPromptCacheKey
+           is off (cache none or affinity explicitly false). *)
         let cache_none =
-          RP.json_bool_field "cache" settings = Some false
-          || RP.json_string_field "cache" settings = Some "none"
+          RP.cache_none_of settings
+          || RP.prompt_cache_affinity
+               ~provider_id:resolved.model.provider_id
+               ~package:resolved.package ~settings
+             = Some false
         in
         Provider_zai_venice.venice_body ~options
-          ~affinity:(affinity_of config request) ~cache_none
+          ~affinity:
+            (RP.prompt_cache_key (RP.request_affinity config request))
+          ~cache_none
           ?top_k:(RP.generation_int [ "topK"; "top_k" ] settings overlay)
           {
             (Provider_openai.default_request
@@ -3002,6 +3022,12 @@ let body_of config (request : Session_runner.request) resolved =
               safety_identifier =
                 RP.generation_string [ "safetyIdentifier" ] settings overlay;
               verbosity = text_verbosity_of resolved settings overlay;
+              (* Cloudflare chat is OpenAIChat without an affinity
+                 capability: only compatibility opt-in sends it. *)
+              prompt_cache_key =
+                RP.chat_prompt_cache_key config request
+                  ~provider_id:resolved.model.provider_id
+                  ~package:resolved.package ~settings;
               freeform_formats =
                 Option.value resolved.model.capabilities.tools_freeform
                   ~default:[];
@@ -3224,6 +3250,10 @@ let prepare_extended config (request : Session_runner.request) resolved =
     | _ -> (headers, resolved.auth)
   in
   let encoding = if precompressed then None else requested_encoding in
+  let headers, auth =
+    RP.gateway_header_move config resolved.snapshot
+      ~package:resolved.package ~settings:resolved.settings ~headers ~auth
+  in
   let transport_request =
     Provider_transport.make_request ~url:resolved.url ~body ~headers ~auth
       ~timeouts:resolved.timeouts ?encoding ~curl_path:config.RP.curl_path ()
@@ -4290,7 +4320,9 @@ let compact_native config (request : Session_runner.request) ~retained =
                 (if resolved.model.capabilities.tools then config.RP.tools
                  else []);
               prompt_cache_key =
-                Some (RP.prompt_cache_key request.session_id);
+                RP.responses_prompt_cache_key config request
+                  ~provider_id:resolved.model.provider_id
+                  ~package:resolved.package ~settings:resolved.settings;
               hosted_tools =
                 hosted_declarations resolved.settings resolved.body_overlay;
               hosted_items;
@@ -4308,13 +4340,18 @@ let compact_native config (request : Session_runner.request) ~retained =
                 };
             }
           in
+          let headers, auth =
+            RP.gateway_header_move config resolved.snapshot
+              ~package:resolved.package ~settings:resolved.settings
+              ~headers:resolved.headers ~auth:resolved.auth
+          in
           let compact_config =
             {
               (Provider_compact.default_config
                  ~base_url:resolved.base_url)
               with
-              headers = resolved.headers;
-              auth = resolved.auth;
+              headers;
+              auth;
               timeouts = resolved.timeouts;
               curl_path = config.RP.curl_path;
               encoding =

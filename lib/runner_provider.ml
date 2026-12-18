@@ -1880,16 +1880,39 @@ let cache_explicit_of_settings settings =
            })
   | _ -> None
 
-let prompt_cache_key session_id =
+(* shared.ts promptCacheKey: the request affinity (model-request.ts
+   strips ses_ only for the ses_ + 64 hex form), clamped to 64
+   characters, unicode-aware. Callers pass the affinity id; the
+   strip here keeps a raw session id correct too. *)
+let prompt_cache_key affinity =
+  let is_hex c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') in
   let affinity =
     if
-      String.length session_id = 68
-      && String.sub session_id 0 4 = "ses_"
-    then String.sub session_id 4 64
-    else session_id
+      String.length affinity = 68
+      && String.sub affinity 0 4 = "ses_"
+      && String.for_all is_hex (String.sub affinity 4 64)
+    then String.sub affinity 4 64
+    else affinity
   in
-  if String.length affinity <= 64 then affinity
-  else String.sub affinity 0 64
+  let rec clamp index count =
+    if index >= String.length affinity || count = 64 then index
+    else
+      let byte = Char.code affinity.[index] in
+      (* Continuation bytes do not start a character. *)
+      if byte land 0xC0 = 0x80 then clamp (index + 1) count
+      else clamp (index + 1) (count + 1)
+  in
+  let length = clamp 0 0 in
+  (* The clamp stops at a character start; extend over the last
+     character's continuation bytes. *)
+  let rec extend index =
+    if
+      index < String.length affinity
+      && Char.code affinity.[index] land 0xC0 = 0x80
+    then extend (index + 1)
+    else index
+  in
+  String.sub affinity 0 (extend length)
 
 let metadata_pairs settings overlay =
   let from json =
@@ -2547,6 +2570,122 @@ let resolve_auth config snapshot model route settings =
               else
                 Error
                   (model_unavailable provider.id model.id)))
+
+(* Gateway key-header hooks (plugin/provider/{kong,bifrost,
+   portkey}.ts http.request): the openai-compatible package sends
+   the key as Authorization: Bearer, and each gateway reads its
+   own header. Kong (apikey) and Bifrost (x-bf-vk) move only a key
+   OpenCode knows — the active or any saved credential, the env
+   key, settings.apiKey — so an identity token or a token set in
+   the provider's headers stays a bearer token; Kong also leaves
+   a hand-written package's key alone (only the package its
+   plugin sets, openai-compatible, moves). Portkey copies any
+   bearer token into x-portkey-api-key unless one is already
+   there, and keeps Authorization for an open-source gateway. *)
+let gateway_header_move config snapshot ~package ~settings ~headers ~auth =
+  let provider_id = snapshot.Models_catalog.provider.id in
+  let spec =
+    match provider_id with
+    | "kong" -> Some Provider_plugins.Gateway_plugin.kong
+    | "bifrost" -> Some Provider_plugins.Gateway_plugin.bifrost
+    | "portkey" -> Some Provider_plugins.Gateway_plugin.portkey
+    | _ -> None
+  in
+  match spec with
+  | None -> (headers, auth)
+  | Some spec -> (
+      match spec.key_header with
+      | None -> (headers, auth)
+      | Some key_header ->
+          let lower = String.lowercase_ascii in
+          let header_value name =
+            List.find_map
+              (fun (key, value) ->
+                if lower key = name then Some (String.trim value) else None)
+              headers
+          in
+          let bearer_token value =
+            let prefix = "bearer " in
+            if
+              String.length value > String.length prefix
+              && lower (String.sub value 0 (String.length prefix)) = prefix
+            then
+              let token =
+                String.trim
+                  (String.sub value (String.length prefix)
+                     (String.length value - String.length prefix))
+              in
+              if
+                token <> ""
+                && not
+                     (String.exists
+                        (fun c -> c = ' ' || c = '\t' || c = '\r' || c = '\n')
+                        token)
+              then Some token
+              else None
+            else None
+          in
+          (* The token the final Authorization header carries: auth
+             replaces any caller value for its own header. *)
+          let auth_authorization, token =
+            match auth with
+            | Provider_transport.Bearer key -> (true, Some key)
+            | Provider_transport.Api_key { header; prefix; key }
+              when lower header = "authorization" ->
+                (true, bearer_token (prefix ^ key))
+            | Provider_transport.Header (name, key)
+              when lower name = "authorization" ->
+                (true, bearer_token key)
+            | _ ->
+                ( false,
+                  Option.bind (header_value "authorization") bearer_token )
+          in
+          match (provider_id, token) with
+          | _, None -> (headers, auth)
+          | "portkey", Some token ->
+              if header_value key_header <> None then (headers, auth)
+              else (headers @ [ (key_header, token) ], auth)
+          | _, Some token ->
+              let known_keys =
+                let saved =
+                  Credential.list config.credentials
+                    (integration_id snapshot)
+                  |> List.filter_map (fun (entry : Credential.entry) ->
+                         match entry.value with
+                         | Credential.Key { key; _ } when key <> "" ->
+                             Some key
+                         | _ -> None)
+                in
+                let environment =
+                  Provider_env.credential_env_names provider_id
+                    snapshot.environment
+                  |> List.filter_map config.getenv
+                  |> List.filter (fun value -> value <> "")
+                in
+                let configured =
+                  match json_string_field "apiKey" settings with
+                  | Some key when key <> "" -> [ key ]
+                  | _ -> []
+                in
+                saved @ environment @ configured
+              in
+              if
+                not (List.mem token known_keys)
+                || (provider_id = "kong"
+                   && normalize_package package
+                      <> "@opencode/ai/providers/openai-compatible")
+              then (headers, auth)
+              else
+                let headers =
+                  List.filter
+                    (fun (key, _) ->
+                      lower key <> "authorization" && lower key <> key_header)
+                    headers
+                  @ [ (key_header, token) ]
+                in
+                ( headers,
+                  if auth_authorization then Provider_transport.No_auth
+                  else auth ))
 
 let resolve config (request : Session_runner.request) =
   match select_model config request with
@@ -3854,6 +3993,70 @@ let request_affinity config request =
   then String.sub affinity 4 64
   else affinity
 
+(* Body prompt_cache_key affinity (protocols/shared.ts
+   acceptsAffinity/sendsPromptCacheKey, schema/options.ts cache):
+   compatibility.supportsPromptCacheKey (carried in settings, see
+   Models_catalog.with_prompt_cache_compatibility) overrides the
+   package capability either way. Chat packages declaring
+   cache.affinity = true: openai/azure/meta/moonshot chat,
+   cerebras, deepinfra, digitalocean, fireworks, openrouter
+   (providers/*.ts), plus the catalog providers the
+   prompt-cache-key plugin marks (plugin/provider/
+   prompt-cache-key.ts). None leaves it to the protocol default:
+   OpenAI Chat omits the key, Responses/Mistral/Venice send it. *)
+let prompt_cache_affinity ~provider_id ~package ~settings =
+  match json_bool_field "supportsPromptCacheKey" settings with
+  | Some _ as value -> value
+  | None ->
+      if
+        List.mem provider_id
+          [
+            "abliteration-ai"; "aihubmix"; "anyapi"; "auriko"; "edenai";
+            "jalapeno"; "llama"; "morph"; "snowflake-cortex";
+            "tencent-tokenhub"; "upstage"; "venice";
+          ]
+        || List.mem (normalize_package package)
+             [
+               "@opencode/ai/providers/openai/chat";
+               "@opencode/ai/providers/azure/chat";
+               "@opencode/ai/providers/cerebras";
+               "@opencode/ai/providers/deepinfra";
+               "@opencode/ai/providers/digitalocean/chat";
+               "@opencode/ai/providers/fireworks";
+               "@opencode/ai/providers/meta/chat";
+               "@opencode/ai/providers/moonshot/chat";
+               "@opencode/ai/providers/openrouter";
+               "@opencode/ai/providers/venice";
+             ]
+      then Some true
+      else None
+
+(* request.cache = "none" (shared.ts sendsPromptCacheKey): settings
+   cache false / "none" disables body-level prompt_cache_key on
+   every protocol; header affinity is unaffected. *)
+let cache_none_of settings =
+  json_bool_field "cache" settings = Some false
+  || json_string_field "cache" settings = Some "none"
+
+(* openai-chat.ts lowerOptions: only an explicit affinity = true
+   sends prompt_cache_key. *)
+let chat_prompt_cache_key config request ~provider_id ~package ~settings =
+  if
+    prompt_cache_affinity ~provider_id ~package ~settings = Some true
+    && not (cache_none_of settings)
+  then Some (prompt_cache_key (request_affinity config request))
+  else None
+
+(* open-responses.ts lowerGeneration: sends unless affinity is
+   explicitly false or caching is off. *)
+let responses_prompt_cache_key config request ~provider_id ~package
+    ~settings =
+  if
+    prompt_cache_affinity ~provider_id ~package ~settings = Some false
+    || cache_none_of settings
+  then None
+  else Some (prompt_cache_key (request_affinity config request))
+
 let session_headers config (request : Session_runner.request) =
   let affinity = affinity_of config request in
   let parent =
@@ -4304,11 +4507,9 @@ let prepare_inner config (request : Session_runner.request) =
                     [ json_bool_field "store" overlay;
                       json_bool_field "store" settings ];
                 prompt_cache_key =
-                  (if
-                     json_bool_field "supportsPromptCacheKey" settings
-                     = Some true
-                   then Some (prompt_cache_key request.session_id)
-                   else None);
+                  chat_prompt_cache_key config request
+                    ~provider_id:resolved.model.provider_id
+                    ~package:resolved.package ~settings;
                 service_tier =
                   generation_string [ "serviceTier" ] settings overlay;
                 parallel_tool_calls =
@@ -4513,6 +4714,15 @@ let prepare_inner config (request : Session_runner.request) =
                     settings overlay;
                 seed = generation_int [ "seed" ] settings overlay;
                 stop = generation_stop settings overlay;
+                (* mistral-chat.ts: options.promptCacheKey, else the
+                   request affinity unclamped, unless affinity is
+                   explicitly false or caching is off. *)
+                affinity = Some (request_affinity config request);
+                cache_none = cache_none_of settings;
+                cache_affinity =
+                  prompt_cache_affinity
+                    ~provider_id:resolved.model.provider_id
+                    ~package:resolved.package ~settings;
                 options;
               }
             in
@@ -4677,10 +4887,14 @@ let prepare_inner config (request : Session_runner.request) =
              | _ -> None);
           ]
       in
+      let headers, auth =
+        gateway_header_move config resolved.snapshot
+          ~package:resolved.package ~settings ~headers ~auth:resolved.auth
+      in
       let transport_request =
         Provider_transport.make_request ~url:resolved.url
           ~body:(Provider_openai.json_to_string body)
-          ~headers ~auth:resolved.auth ~timeouts:resolved.timeouts
+          ~headers ~auth ~timeouts:resolved.timeouts
           ?encoding:
             (encoding_of config resolved.settings
                ~provider_id:resolved.model.provider_id

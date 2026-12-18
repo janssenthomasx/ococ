@@ -258,6 +258,30 @@ let merge_overlay base overlay =
   | None, value | value, None -> value
   | Some left, Some right -> Some (merge_json left right)
 
+(* compatibility.supportsPromptCacheKey (model-compatibility.ts,
+   model-resolver.ts capabilities()): carried in settings under its
+   own name so provider < model < variant precedence follows the
+   settings merge in the runner; model_to_json/provider_to_json
+   move it back to compatibility and keep it out of settings. *)
+let with_prompt_cache_compatibility settings compatibility =
+  match Option.bind compatibility (field_bool "supportsPromptCacheKey") with
+  | Some value ->
+      merge_overlay settings
+        (Some (Json.Object [ ("supportsPromptCacheKey", Json.Bool value) ]))
+  | None -> settings
+
+let prompt_cache_compatibility settings =
+  Option.bind settings (field_bool "supportsPromptCacheKey")
+
+let without_prompt_cache_compatibility = function
+  | Some (Json.Object fields) -> (
+      match
+        List.filter (fun (name, _) -> name <> "supportsPromptCacheKey") fields
+      with
+      | [] -> None
+      | fields -> Some (Json.Object fields))
+  | other -> other
+
 (* Provider.mergeHeaders: case-insensitive keys, overlay wins. *)
 let merge_headers base overlay =
   match (base, overlay) with
@@ -1949,7 +1973,10 @@ let overlay_model ?provider_package provider_id id base (config : Json.t) =
       (match field_string "package" config with
        | Some _ as value -> value
        | None -> model.package);
-    settings = merge_overlay model.settings (field "settings" config);
+    settings =
+      with_prompt_cache_compatibility
+        (merge_overlay model.settings (field "settings" config))
+        (field "compatibility" config);
     headers =
       merge_headers model.headers
         (Option.bind (field "headers" config) headers_of_json);
@@ -2156,7 +2183,10 @@ let apply_config catalog (config : Config.t) =
                | Some name when name <> "" -> name
                | _ -> base_provider.name);
             package = Option.value item.package ~default:base_provider.package;
-            settings = merge_overlay base_provider.settings item.settings;
+            settings =
+              with_prompt_cache_compatibility
+                (merge_overlay base_provider.settings item.settings)
+                item.compatibility;
             headers = merge_headers base_provider.headers item.headers;
             body = merge_overlay base_provider.body item.body;
             identity =
@@ -2564,6 +2594,9 @@ let model_to_json (model : model_info) =
        | Some binding ->
            [ ("supportsThinkingBlockBinding", Json.Bool binding) ]
        | None -> [])
+    @ (match prompt_cache_compatibility model.settings with
+       | Some value -> [ ("supportsPromptCacheKey", Json.Bool value) ]
+       | None -> [])
   in
   let experimental =
     (match model.speed with
@@ -2604,7 +2637,8 @@ let model_to_json (model : model_info) =
      @ (if compatibility = [] then []
         else [ ("compatibility", Json.Object compatibility) ])
      @ opt_field "package" (fun s -> Json.String s) model.package
-     @ opt_field "settings" Fun.id model.settings
+     @ opt_field "settings" Fun.id
+         (without_prompt_cache_compatibility model.settings)
      @ opt_field "headers" headers_to_json model.headers
      @ opt_field "body" Fun.id model.body
      @ [
@@ -2690,7 +2724,15 @@ let provider_to_json (provider : provider_info) =
            Json.String (activation_to_string provider.activation) );
          ("package", Json.String provider.package);
        ]
-     @ opt_field "settings" Fun.id provider.settings
+     @ (match prompt_cache_compatibility provider.settings with
+        | Some value ->
+            [
+              ( "compatibility",
+                Json.Object [ ("supportsPromptCacheKey", Json.Bool value) ] );
+            ]
+        | None -> [])
+     @ opt_field "settings" Fun.id
+         (without_prompt_cache_compatibility provider.settings)
      @ opt_field "headers" headers_to_json provider.headers
      @ opt_field "body" Fun.id provider.body
      @ opt_field "experimental"
@@ -2757,7 +2799,9 @@ let model_of_json value =
           family = field_string "family" value;
           name;
           package = field_string "package" value;
-          settings = field "settings" value;
+          settings =
+            with_prompt_cache_compatibility (field "settings" value)
+              (field "compatibility" value);
           headers = Option.bind (field "headers" value) headers_of_json;
           body = field "body" value;
           capabilities =
@@ -2854,7 +2898,9 @@ let provider_of_json value =
             activation_of_string
               (Option.value (field_string "activation" value) ~default:"auto");
           package = Option.value (field_string "package" value) ~default:"";
-          settings = field "settings" value;
+          settings =
+            with_prompt_cache_compatibility (field "settings" value)
+              (field "compatibility" value);
           headers = Option.bind (field "headers" value) headers_of_json;
           body = field "body" value;
           identity = field_string "identity" value;
