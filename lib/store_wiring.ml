@@ -121,7 +121,15 @@ let probe ~sqlite3 path =
     else
       let run sql =
         let argv =
-          [| sqlite3; "-readonly"; "-batch"; "-noheader"; "-list"; "--"; path; sql |]
+          [|
+            sqlite3;
+            "-readonly";
+            "-batch";
+            "-noheader";
+            "-list";
+            Sqlite_store.cli_path path;
+            sql;
+          |]
         in
         try
           let ic = Unix.open_process_args_in sqlite3 argv in
@@ -133,15 +141,28 @@ let probe ~sqlite3 path =
            with End_of_file -> ());
           match Unix.close_process_in ic with
           | Unix.WEXITED 0 -> Ok (List.rev !lines)
-          | _ ->
+          | Unix.WEXITED code ->
               Error
                 (Store
                    (Sqlite_store.Sqlite_error
-                      ("cannot read database: " ^ path)))
+                      (Printf.sprintf
+                         "cannot read database: %s (sqlite3 exited with \
+                          code %d)"
+                         path code)))
+          | Unix.WSIGNALED signal | Unix.WSTOPPED signal ->
+              Error
+                (Store
+                   (Sqlite_store.Sqlite_error
+                      (Printf.sprintf
+                         "cannot read database: %s (sqlite3 killed by \
+                          signal %d)"
+                         path signal)))
         with Unix.Unix_error (error, _, _) ->
           Error
             (Store
-               (Sqlite_store.Sqlite_error (Unix.error_message error)))
+               (Sqlite_store.Sqlite_error
+                  (Printf.sprintf "cannot execute %s: %s" sqlite3
+                     (Unix.error_message error))))
       in
       let* tables =
         run

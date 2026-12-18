@@ -237,7 +237,6 @@ let () =
   (* ---- plugin hooks enter the codemode host ---- *)
   let wiring : Plugin_wiring.t =
     {
-      host = None;
       plugins = [];
       diagnostics = [];
       registry = Plugin_transform.create_registry ();

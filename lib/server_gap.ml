@@ -519,8 +519,9 @@ let load_home_identity () =
       contents
     end
     else begin
-      (try Unix.mkdir paths.data 0o755 with Unix.Unix_error _ -> ());
-      (try Unix.mkdir dir 0o755 with Unix.Unix_error _ -> ());
+      (* Recursive: on a fresh HOME even <data>'s parents
+         (~/.local/share) may not exist yet. *)
+      Global_paths.mkdir_p dir;
       let seed = random_bytes 32 in
       let fd =
         Unix.openfile file [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL ] 0o600

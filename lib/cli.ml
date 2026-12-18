@@ -2537,8 +2537,11 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
     with Sys_error _ as exn -> raise exn | _ -> (Config.empty, [])
   in
   (* Store_wiring owns the sqlite load/persist path (migration
-     checks, session/credential caches); fall back to empty
-     in-memory stores only when the database cannot be opened. *)
+     checks, session/credential caches). A database that cannot be
+     opened (sqlite3 child failed, migrations pending, corrupt
+     file) is a hard error: silently falling back to empty
+     in-memory stores would lose every session/credential write
+     while reporting success. *)
   let wired =
     match
       Store_wiring.open_default
@@ -2546,7 +2549,12 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
         ()
     with
     | Ok wired -> Some wired
-    | Error _ -> None
+    | Error error ->
+        raise
+          (handler_die
+             (Printf.sprintf "cannot open database %s: %s" paths.db
+                (Store_wiring.error_to_string error))
+             [])
   in
   let store, credentials =
     match wired with
@@ -10935,7 +10943,12 @@ let auth_export_command args =
                 ()
             with
             | Ok wired -> Some wired
-            | Error _ -> None
+            | Error error ->
+                raise
+                  (handler_die
+                     (Printf.sprintf "cannot open database %s: %s" paths.db
+                        (Store_wiring.error_to_string error))
+                     [])
           in
           let credentials =
             match wired with

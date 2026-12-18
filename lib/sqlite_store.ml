@@ -30,6 +30,16 @@ let error_to_string = function
 
 let ( let* ) = Result.bind
 
+(* Argument form for the sqlite3 CLI. Old sqlite3 releases (Debian 11
+   3.34, Ubuntu 22.04 3.37) reject a [--] separator with "unknown
+   option: -", so never pass one; a relative path whose first
+   component starts with [-] gets a [./] prefix instead, which names
+   the same file without looking like an option. Absolute paths and
+   [:memory:] pass through unchanged. *)
+let cli_path path =
+  if path = ":memory:" || path = "" || path.[0] <> '-' then path
+  else "./" ^ path
+
 (* --- SQL literal encoding -------------------------------------------------
    Every caller string reaches SQLite as CAST(x'<hex>' AS TEXT), never
    interpolated raw, so quoting/injection is impossible by construction
@@ -152,8 +162,24 @@ let spawn store =
          Unix.dup2 out_write Unix.stderr;
          List.iter Unix.close [ in_read; in_write; out_read; out_write ];
          Unix.execvp store.sqlite3
-           [| store.sqlite3; "-batch"; "-noheader"; "-list"; "--"; store.path |]
-       with _ -> ());
+           [|
+             store.sqlite3;
+             "-batch";
+             "-noheader";
+             "-list";
+             cli_path store.path;
+           |]
+       with exn ->
+         (* Report on the pipe (stderr is dup'd onto it) so the
+            parent surfaces why the child never started instead of
+            a bare EOF. *)
+         (try
+            prerr_endline
+              (Printf.sprintf "sqlite3: cannot execute %s: %s" store.sqlite3
+                 (match exn with
+                  | Unix.Unix_error (error, _, _) -> Unix.error_message error
+                  | _ -> Printexc.to_string exn))
+          with _ -> ()));
       Unix._exit 127
   | pid ->
       Unix.close in_read;
