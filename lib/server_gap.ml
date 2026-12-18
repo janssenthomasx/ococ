@@ -93,6 +93,12 @@ type state = {
   mutable pair_denied : string option;
   mutable directory : string;
   mutable project_id : string;
+  (* Locations opened so far (directory, created_ms, active_ms) in
+     open order: debug.location lists them, project.list sorts by
+     active descending. A location opens on the first request that
+     names it (location[directory] / x-opencode-directory); the
+     serve directory is open from the start. *)
+  mutable opened_locations : (string * float * float) list;
   pair_codes : (string, float) Hashtbl.t;
   machines : (string, machine) Hashtbl.t;
   collections : (string, Json.t list ref) Hashtbl.t;
@@ -302,6 +308,7 @@ let make_state ?(password = None) ?(machines_enabled = false)
     pair_denied;
     directory;
     project_id;
+    opened_locations = [];
     pair_codes = Hashtbl.create 16;
     machines = Hashtbl.create 16;
     collections = Hashtbl.create 32;
@@ -390,7 +397,17 @@ let configure ?password ?machines_enabled ?pair_denied ?directory
    | Some message -> default_state.pair_denied <- Some message
    | None -> ());
   (match directory with
-   | Some directory -> default_state.directory <- directory
+   | Some directory ->
+       default_state.directory <- directory;
+       if
+         not
+           (List.exists
+              (fun (dir, _, _) -> dir = directory)
+              default_state.opened_locations)
+       then
+         let now = Unix.gettimeofday () *. 1000. in
+         default_state.opened_locations <-
+           default_state.opened_locations @ [ (directory, now, now) ]
    | None -> ());
   (match project_id with
    | Some project_id -> default_state.project_id <- project_id
@@ -2701,6 +2718,24 @@ let location_directory state request =
       | Some directory when directory <> "" ->
           Http_server.percent_decode directory
       | _ -> state.directory)
+
+let record_location state directory =
+  let now = Unix.gettimeofday () *. 1000. in
+  if List.exists (fun (dir, _, _) -> dir = directory) state.opened_locations
+  then
+    state.opened_locations <-
+      List.map
+        (fun (dir, created, active) ->
+          if dir = directory then (dir, created, now) else (dir, created, active))
+        state.opened_locations
+  else
+    state.opened_locations <-
+      state.opened_locations @ [ (directory, now, now) ]
+
+let opened_locations state =
+  if state.opened_locations = [] && state.directory <> "" then
+    record_location state state.directory;
+  state.opened_locations
 
 let location_data_at directory value =
   json
@@ -9831,7 +9866,12 @@ let blob_handler state request operation params =
                            (Json.Object
                               [
                                 ("data", Json.Array []);
-                                ("cursor", Json.Object []);
+                                ("cursor",
+                                 Json.Object
+                                   [
+                                     ("previous", Json.Null);
+                                     ("next", Json.Null);
+                                   ]);
                               ])))
               | None ->
                   Some
@@ -9839,7 +9879,12 @@ let blob_handler state request operation params =
                        (Json.Object
                           [
                             ("data", Json.Array []);
-                            ("cursor", Json.Object []);
+                            ("cursor",
+                                 Json.Object
+                                   [
+                                     ("previous", Json.Null);
+                                     ("next", Json.Null);
+                                   ]);
                           ]))))
       | "experimental.blob.create" ->
           Some
@@ -9880,13 +9925,16 @@ let blob_handler state request operation params =
               | Error error -> Some (blob_error_response error)
               | Ok (items, previous, next) ->
                   let cursor_fields =
-                    (match previous with
-                    | Some cursor -> [ ("previous", Json.String cursor) ]
-                    | None -> [])
-                    @
-                    match next with
-                    | Some cursor -> [ ("next", Json.String cursor) ]
-                    | None -> []
+                    [
+                      ( "previous",
+                        match previous with
+                        | Some cursor -> Json.String cursor
+                        | None -> Json.Null );
+                      ( "next",
+                        match next with
+                        | Some cursor -> Json.String cursor
+                        | None -> Json.Null );
+                    ]
                   in
                   Some
                     (json
@@ -11605,6 +11653,20 @@ let handler state (request : Http_server.request)
   | Some response -> Some response
   | None ->
   poll_watched_files state;
+  (match
+     match Http_server.query_param request "location[directory]" with
+     | Some directory when directory <> "" -> Some directory
+     | _ -> (
+         match Http_server.header request "x-opencode-directory" with
+         | Some directory when directory <> "" ->
+             Some (Http_server.percent_decode directory)
+         | _ -> None)
+   with
+   | Some directory
+     when (try Sys.is_directory directory with Sys_error _ -> false) ->
+       ignore (opened_locations state);
+       record_location state directory
+   | _ -> ());
   let operation = route.operation in
   let loc value = location_data state value in
   let plain value = data value in
@@ -11691,7 +11753,10 @@ let handler state (request : Http_server.request)
       Some
         (bare
            (Json.Array
-              [ Json.Object [ ("directory", Json.String state.directory) ] ]))
+              (List.map
+                 (fun (directory, _, _) ->
+                   Json.Object [ ("directory", Json.String directory) ])
+                 (opened_locations state))))
   | "debug.location.evict" | "experimental.debug.location.evict" ->
       Some no_content
   | "fs.read" -> Some (fs_read state request params)
@@ -11801,32 +11866,37 @@ let handler state (request : Http_server.request)
   | "project.list" -> (
       match Http_server.query_param request "archived" with
       | Some ("true" | "false") | None ->
-      let projects = collection state "project" in
-      if !projects = [] && state.project_id <> "" then begin
-        let now =
-          Json.Number
-            (Printf.sprintf "%.0f" (Unix.gettimeofday () *. 1000.))
-        in
-        projects :=
-          [
-            Json.Object
-              ([
-                ("id", Json.String state.project_id);
-                ("canonical", Json.String state.directory);
-                ( "time",
-                  Json.Object
-                    [
-                      ("created", now); ("updated", now); ("active", now);
-                    ] );
-                ("sandboxes", Json.Array []);
-              ]
-              @
-              (if Sys.file_exists (state.directory ^ "/.git") then
-                 [ ("vcs", Json.String "git") ]
-               else []));
-          ]
-      end;
-      Some (bare (Json.Array !projects))
+          let ms value = Json.Number (Printf.sprintf "%.0f" value) in
+          let rows =
+            opened_locations state
+            |> List.sort (fun (_, _, a) (_, _, b) -> compare b a)
+            |> List.map (fun (directory, created, active) ->
+                   Json.Object
+                     ([
+                        ( "id",
+                          Json.String
+                            (if
+                               directory = state.directory
+                               && state.project_id <> ""
+                             then state.project_id
+                             else Project_id.resolve directory) );
+                        ("canonical", Json.String directory);
+                      ]
+                     @ (if Sys.file_exists (directory ^ "/.git") then
+                          [ ("vcs", Json.String "git") ]
+                        else [])
+                     @ [
+                         ( "time",
+                           Json.Object
+                             [
+                               ("created", ms created);
+                               ("updated", ms created);
+                               ("active", ms active);
+                             ] );
+                         ("sandboxes", Json.Array []);
+                       ]))
+          in
+          Some (bare (Json.Array rows))
       | Some _ ->
           Some
             (pv_kind_error "Query"

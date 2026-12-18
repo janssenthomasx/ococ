@@ -4782,6 +4782,8 @@ let builtin_skills ctx =
       (if api then Skill_builtins.opencode_api_files else []);
     skill "report" "Report" Skill_builtins.report_description
       report_content [];
+    skill "browser" "Browser" Skill_builtins.browser_description
+      Skill_builtins.browser_md [];
   ]
   @
   if flag_enabled ctx "codemode_agents" then
@@ -14046,6 +14048,19 @@ let auth_connections ctx id =
    (plugin/models-dev.ts integration.transform); before activation
    only builtin/configured/credential integrations exist, so e.g.
    anthropic is IntegrationNotFound until plugins load. *)
+(* JS name.localeCompare approximation: case-insensitive, and
+   punctuation weighs after letters (ICU variable weighting puts
+   "ai&" after "AI/ML API", before "AIGROW"); map '&' to '`',
+   between '/' and letters. *)
+let locale_compare_name a b =
+  let key name =
+    String.map
+      (fun c -> if c = '&' then '`' else Char.lowercase_ascii c)
+      name
+  in
+  let by_key = String.compare (key a) (key b) in
+  if by_key <> 0 then by_key else String.compare a b
+
 let auth_integrations_of ~activated ~config ~entries ~catalog ~credentials :
     Auth_login.integration list =
   let configured = Option.value config.Config.providers ~default:[] in
@@ -14308,15 +14323,175 @@ let auth_integrations_of ~activated ~config ~entries ~catalog ~credentials :
       (List.map merge_catalog_methods
          (builtin @ List.map extra_row extra_ids @ websearch_rows))
   in
+  (* v2.5.1 binary integration surface: gateway/local provider
+     plugins (bifrost/kong/litellm/ollama/portkey/vllm) register no
+     integration unless configured/credentialed; elevenlabs does.
+     Method order is key, env, then oauth/external/command. *)
+  let configured_ids = List.map fst configured in
+  let credential_ids =
+    List.map
+      (fun (entry : Credential.entry) -> entry.integration_id)
+      (Credential.all credentials)
+  in
+  let rows =
+    List.filter
+      (fun (row : Auth_login.integration) ->
+        (not
+           (List.mem row.id
+              [ "bifrost"; "kong"; "litellm"; "ollama"; "portkey"; "vllm" ]))
+        || List.mem row.id configured_ids
+        || List.mem row.id credential_ids)
+      rows
+  in
+  let rows =
+    if List.exists (fun (r : Auth_login.integration) -> r.id = "elevenlabs") rows
+    then rows
+    else
+      {
+        Auth_login.id = "elevenlabs";
+        name = "ElevenLabs";
+        metadata_source = None;
+        experimental_status = None;
+        methods =
+          [
+            Auth_login.Key_method { label = None; form = None };
+            Auth_login.Env_method { names = [ "ELEVENLABS_API_KEY" ] };
+          ];
+        connections = connections "elevenlabs";
+      }
+      :: rows
+  in
+  let normalize (row : Auth_login.integration) =
+    let methods =
+      List.filter_map
+        (fun method_ ->
+          match (row.id, method_) with
+          | "azure", Auth_login.External_method { id = "azure-cli"; _ } ->
+              None
+          | ( ("lmstudio" | "modal" | "openrouter"),
+              Auth_login.Key_method key ) ->
+              Some (Auth_login.Key_method { key with label = None })
+          | "azure", Auth_login.Key_method key ->
+              Some
+                (Auth_login.Key_method
+                   {
+                     key with
+                     form =
+                       Some
+                         [
+                           Auth_login.form_field ~required:true
+                             ~title:"Enter Azure Resource Name"
+                             ~placeholder:"e.g. my-models"
+                             ~key:"resourceName" "string";
+                         ];
+                   })
+          | "amazon-bedrock", Auth_login.Key_method key ->
+              Some
+                (Auth_login.Key_method
+                   { key with label = Some "Bedrock API key" })
+          | "amazon-bedrock", Auth_login.External_method ext ->
+              Some
+                (Auth_login.External_method
+                   {
+                     ext with
+                     form =
+                       Some
+                         [
+                           Auth_login.form_field ~required:true
+                             ~title:"AWS profile"
+                             ~description:
+                               "No profiles found in your AWS \
+                                configuration."
+                             ~min_length:1 ~pattern:"\\S"
+                             ~placeholder:"Profile name" ~custom:true
+                             ~key:"profile" "string";
+                         ];
+                   })
+          | "google-vertex", Auth_login.External_method ext ->
+              Some
+                (Auth_login.External_method
+                   {
+                     ext with
+                     id = "google-adc";
+                     form =
+                       Some
+                         [
+                           Auth_login.form_field ~required:true
+                             ~title:"Google Cloud project"
+                             ~description:
+                               "No projects found in your gcloud \
+                                configuration."
+                             ~min_length:1 ~pattern:"\\S"
+                             ~placeholder:"Project ID" ~custom:true
+                             ~key:"project" "string";
+                           Auth_login.form_field ~required:true
+                             ~title:"Location"
+                             ~description:
+                               "global serves the most models. Use us, \
+                                eu, or a single region for data residency \
+                                or regional quota."
+                             ~min_length:1 ~pattern:"\\S"
+                             ~placeholder:"Location"
+                             ~default:(Json.String "global")
+                             ~options:
+                               [
+                                 ("global", "global");
+                                 ("us", "us");
+                                 ("eu", "eu");
+                               ]
+                             ~custom:true ~key:"location" "string";
+                         ];
+                   })
+          | "claude-agent", Auth_login.External_method ext ->
+              Some
+                (Auth_login.External_method
+                   {
+                     ext with
+                     label = "Claude Code login (claude auth login)";
+                   })
+          | "alibaba", Auth_login.Env_method _ ->
+              Some (Auth_login.Env_method { names = [ "DASHSCOPE_API_KEY" ] })
+          | "meta", Auth_login.Env_method _ ->
+              Some (Auth_login.Env_method { names = [ "META_MODEL_API_KEY" ] })
+          | ( ("cloudflare-ai-gateway" | "cloudflare-workers-ai"),
+              Auth_login.Key_method key ) ->
+              let form =
+                Option.map
+                  (List.map (fun (field : Auth_login.form_field) ->
+                       {
+                         field with
+                         placeholder =
+                           Some
+                             (if field.key = "gatewayId" then "e.g. my-gateway"
+                              else
+                                "e.g. 1234567890abcdef1234567890abcdef");
+                       }))
+                  key.form
+              in
+              Some (Auth_login.Key_method { key with form })
+          | _ -> Some method_)
+        row.methods
+    in
+    let rank = function
+      | Auth_login.Key_method _ -> 0
+      | Auth_login.Env_method _ -> 1
+      | _ -> 2
+    in
+    {
+      row with
+      name =
+        (if row.id = "claude-agent" then "Claude Agent" else row.name);
+      methods =
+        List.stable_sort
+          (fun a b -> compare (rank a) (rank b))
+          methods;
+    }
+  in
+  let rows = List.map normalize rows in
   (* integration.ts list: name.localeCompare order *)
   List.stable_sort
     (fun (a : Auth_login.integration) (b : Auth_login.integration) ->
-      let by_lower =
-        String.compare
-          (String.lowercase_ascii a.name)
-          (String.lowercase_ascii b.name)
-      in
-      if by_lower <> 0 then by_lower else String.compare a.name b.name)
+      locale_compare_name a.name b.name)
     rows
 
 let auth_integrations ctx =
@@ -14337,12 +14512,7 @@ let auth_integrations ctx =
   else
     List.stable_sort
       (fun (a : Auth_login.integration) (b : Auth_login.integration) ->
-        let by_lower =
-          String.compare
-            (String.lowercase_ascii a.name)
-            (String.lowercase_ascii b.name)
-        in
-        if by_lower <> 0 then by_lower else String.compare a.name b.name)
+        locale_compare_name a.name b.name)
       (rows @ extra)
 
 let auth_credential_create ctx ?label ?activate ~integration_id value =
@@ -17655,9 +17825,7 @@ let seed_server_lists ctx (paths : Global_paths.t) directory =
         List.stable_sort
           (fun (a : Auth_login.integration)
                (b : Auth_login.integration) ->
-            String.compare
-              (String.lowercase_ascii a.name)
-              (String.lowercase_ascii b.name))
+            locale_compare_name a.name b.name)
           (auth_integrations ctx @ mcp_rows));
       permission_saved = [];
       permission_requests = [];
@@ -17797,7 +17965,7 @@ let server_command_registry ctx ~directory ~mcp_registry =
            subagent = None;
            description =
              Some
-               "create an automation, or list, update, pause, resume \
+               "create an automation, or list, pause, resume \
                 and delete this project's automations";
          });
   List.iter

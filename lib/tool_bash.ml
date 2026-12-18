@@ -283,7 +283,8 @@ let shell_name path = Shell_select.name path
    META) fall back, any other shell -- including a custom one the
    table does not name -- is compatible. *)
 let select_shell () =
-  Shell_select.environment ~compatible_only:true ()
+  let shell = Shell_select.environment ~compatible_only:true () in
+  try Unix.realpath shell with _ -> shell
 
 let shell_args shell command =
   Array.of_list (shell :: Shell_select.args shell command)

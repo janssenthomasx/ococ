@@ -36,7 +36,7 @@ let builtin_commands =
     ("goal", Some "keep working until an objective is met [pause|resume|clear]");
     ( "automation",
       Some
-        "create an automation, or list, update, pause, resume and delete \
+        "create an automation, or list, pause, resume and delete \
          this project's automations" );
   ]
 
@@ -585,7 +585,10 @@ let form_field_json (field : Auth_login.form_field) =
         (Option.map (fun n -> Json.Number (string_of_int n)) field.min_items)
     @ opt_field "maxItems"
         (Option.map (fun n -> Json.Number (string_of_int n)) field.max_items)
+    @ opt_string "placeholder" field.placeholder
+    @ opt_field "default" field.default
     @ (match field.options with
+       | [] when field.custom -> [ ("options", Json.Array []) ]
        | [] -> []
        | options ->
            [
@@ -600,9 +603,7 @@ let form_field_json (field : Auth_login.form_field) =
                                field.option_descriptions)))
                     options) );
            ])
-    @ opt_string "placeholder" field.placeholder
     @ (if field.custom then [ ("custom", Json.Bool true) ] else [])
-    @ opt_field "default" field.default
     @ opt_string "url" field.url)
 
 let form_json = function

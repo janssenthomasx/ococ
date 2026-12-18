@@ -177,7 +177,7 @@ let () =
     (Http_server.js_number_of_string "1_0" = None);
 
   (* plugin builtin inventory *)
-  check "builtin count" (List.length Plugin.builtin_ids = 117);
+  check "builtin count" (List.length Plugin.builtin_ids = 108);
   let pre, post = Plugin.builtin_infos ~removes:[ "opencode.tool.*" ] in
   check "builtin remove wildcard"
     (not

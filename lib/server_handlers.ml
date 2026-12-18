@@ -693,8 +693,9 @@ let session_list ctx request =
         {
           search;
           order =
-            Some
-              (match order with Session_store.Asc -> "asc" | Desc -> "desc");
+            (match cursor with
+             | Some c -> c.order
+             | None -> Http_server.query_param request "order");
           parent_id =
             (match parent with
              | Session_store.All -> None
@@ -2994,11 +2995,7 @@ let session_stats ctx request =
           match float_of_string_opt raw with
           | Some value when Float.is_finite value ->
               Ok (Some (int_of_float value))
-          | _ ->
-              Error
-                (invalid_request ~field:name
-                   (Printf.sprintf "Expected a number for %s, got %s" name
-                      raw)))
+          | _ -> Error (defect_error ()))
     in
     match (number_param "from", number_param "to") with
     | Error response, _ | _, Error response -> Error response
@@ -4795,29 +4792,10 @@ let pv_validate operation (request : Http_server.request) =
           q_int_range "context" ~min:0 ~max:max_int;
         ]
   | "experimental.session.stats" ->
-      pv_first
-        [
-          (match q "from" with
-           | None -> None
-           | Some raw -> (
-               match Http_server.js_number_of_string raw with
-               | Some value when Float.is_finite value -> None
-               | _ ->
-                   q_error
-                     "Expected a string representing a finite number\n\
-                     \  at [\"from\"]"));
-          (match q "to" with
-           | None -> None
-           | Some raw -> (
-               match Http_server.js_number_of_string raw with
-               | Some value when Float.is_finite value -> None
-               | _ ->
-                   q_error
-                     "Expected a string representing a finite number\n\
-                     \  at [\"to\"]"));
-          q_enum "tools" "\"none\" | \"summary\" | \"detail\""
-            [ "none"; "summary"; "detail" ];
-        ]
+      (* from/to are Number()-parsed in the handler; a non-number
+         becomes NaN and defects there (500), not a Query rejection. *)
+      q_enum "tools" "\"none\" | \"summary\" | \"detail\""
+        [ "none"; "summary"; "detail" ]
   | "plugin.gui" -> q_dup "id"
   | "worktree.list" -> q_dup "projectID"
   | "fs.list" -> q_dup "path"
@@ -4840,6 +4818,20 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
   | Some _ when route.operation <> "server.info" -> Some (defect_error ())
   | _ ->
   register_gap_hooks ctx;
+  (match
+     match Http_server.query_param request "location[directory]" with
+     | Some directory when directory <> "" -> Some directory
+     | _ -> (
+         match Http_server.header request "x-opencode-directory" with
+         | Some directory when directory <> "" ->
+             Some (Http_server.percent_decode directory)
+         | _ -> None)
+   with
+   | Some directory
+     when (try Sys.is_directory directory with Sys_error _ -> false) ->
+       ignore (Server_gap.opened_locations Server_gap.default_state);
+       Server_gap.record_location Server_gap.default_state directory
+   | _ -> ());
   (* Params decode (Effect HttpApi): branded ID schemas reject
      before the handler runs, kind "Params". Patterns probed
      against the v2.5.1 binary. *)
@@ -4960,7 +4952,26 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
                (String.length session_id >= 3
                && String.sub session_id 0 3 = "ses") ->
           Some
-            (if route.operation = "session.prompt" then
+            (if
+               List.mem route.operation
+                 [
+                   "session.prompt";
+                   "session.command";
+                   "session.skill";
+                   "session.shell";
+                   "session.generate";
+                   "session.form.list";
+                   "session.form.create";
+                   "session.form.get";
+                   "session.form.reply";
+                   "session.form.cancel";
+                   "session.permission.create";
+                   "session.permission.get";
+                   "session.permission.reply";
+                   "session.revert.stage";
+                   "session.revert.clear";
+                 ]
+             then
                invalid_request ~field:"sessionID" "Invalid session ID"
              else
                Http_server.json_response ~status:400
@@ -4972,6 +4983,9 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
                       ("kind", Json.String "Params") ]))
       | _ -> None
     in
+    match session_param_error with
+    | Some _ as error -> error
+    | None -> (
     match param_pattern_error with
     | Some _ as error -> error
     | None -> (
@@ -4980,10 +4994,7 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
     | None -> (
     match inbox_param_error with
     | Some _ as error -> error
-    | None -> (
-        match session_param_error with
-        | Some _ as error -> error
-        | None ->
+    | None ->
         if pv_middleware_operation route.operation then
           match param params "sessionID" with
           | Some session_id

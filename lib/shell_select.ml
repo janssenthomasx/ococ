@@ -115,7 +115,10 @@ let full ?options_gitbash ?bin file =
 
 let executable ?options_gitbash ?bin file =
   let shell = full ?options_gitbash ?bin file in
-  if rooted shell then if is_file shell then Some shell else None
+  if rooted shell then
+    if is_file shell then
+      Some (try Unix.realpath shell with _ -> shell)
+    else None
   else find_executable ?bin shell
 
 let win ?options_gitbash ?bin () =

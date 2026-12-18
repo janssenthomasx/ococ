@@ -179,7 +179,7 @@ let () =
        check "automation description"
          (option.description
           = Some
-              "create an automation, or list, update, pause, resume \
+              "create an automation, or list, pause, resume \
                and delete this project's automations")
    | None -> check "automation listed" false);
   check "builtin server names"

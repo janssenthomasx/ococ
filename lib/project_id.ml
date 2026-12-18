@@ -217,5 +217,26 @@ let resolve directory =
        | None -> (
            match cached_id git_dir with
            | Some id -> id
-           | None -> sha1_hex ("directory:" ^ root)))
+           | None -> (
+               (* No origin remote: the root commit identifies the
+                  checkout (project.ts). *)
+               let root_commit =
+                 try
+                   let ic =
+                     Unix.open_process_in
+                       (Printf.sprintf
+                          "git -C %s rev-list --max-parents=0 HEAD \
+                           2>/dev/null"
+                          (Filename.quote root))
+                   in
+                   let line =
+                     try trim (input_line ic) with End_of_file -> ""
+                   in
+                   ignore (Unix.close_process_in ic);
+                   if String.length line = 40 then Some line else None
+                 with _ -> None
+               in
+               match root_commit with
+               | Some id -> id
+               | None -> sha1_hex ("directory:" ^ root))))
   | None -> sha1_hex ("directory:" ^ directory)

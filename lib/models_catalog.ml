@@ -264,11 +264,23 @@ let merge_overlay base overlay =
    settings merge in the runner; model_to_json/provider_to_json
    move it back to compatibility and keep it out of settings. *)
 let with_prompt_cache_compatibility settings compatibility =
-  match Option.bind compatibility (field_bool "supportsPromptCacheKey") with
-  | Some value ->
-      merge_overlay settings
-        (Some (Json.Object [ ("supportsPromptCacheKey", Json.Bool value) ]))
-  | None -> settings
+  let settings =
+    match Option.bind compatibility (field_bool "supportsPromptCacheKey") with
+    | Some value ->
+        merge_overlay settings
+          (Some (Json.Object [ ("supportsPromptCacheKey", Json.Bool value) ]))
+    | None -> settings
+  in
+  (* compatibility string fields ride in settings like
+     supportsPromptCacheKey; to_json moves them back. *)
+  List.fold_left
+    (fun settings name ->
+      match Option.bind compatibility (field_string name) with
+      | Some value ->
+          merge_overlay settings
+            (Some (Json.Object [ (name, Json.String value) ]))
+      | None -> settings)
+    settings [ "reasoningField"; "maxTokensField"; "mediaInput" ]
 
 let prompt_cache_compatibility settings =
   Option.bind settings (field_bool "supportsPromptCacheKey")
@@ -276,10 +288,26 @@ let prompt_cache_compatibility settings =
 let without_prompt_cache_compatibility = function
   | Some (Json.Object fields) -> (
       match
-        List.filter (fun (name, _) -> name <> "supportsPromptCacheKey") fields
+        List.filter
+          (fun (name, _) ->
+            not
+              (List.mem name
+                 [ "supportsPromptCacheKey"; "reasoningField";
+                   "maxTokensField"; "mediaInput" ]))
+          fields
       with
       | [] -> None
       | fields -> Some (Json.Object fields))
+  | other -> other
+
+(* Settings encode order: apiKey first, remaining keys in merge
+   order (provider last when snapshot_model appends it). *)
+let order_settings = function
+  | Some (Json.Object fields) ->
+      let api_key, rest =
+        List.partition (fun (name, _) -> name = "apiKey") fields
+      in
+      Some (Json.Object (api_key @ rest))
   | other -> other
 
 (* Provider.mergeHeaders: case-insensitive keys, overlay wins. *)
@@ -913,6 +941,9 @@ type route = {
   (* models-dev.ts route freeform: api.capabilities.tools.freeform
      filtered to known formats. *)
   freeform : string list option;
+  (* models-dev.ts route compatibility: api.compatibility
+     reasoning_field / max_tokens_field / media_input. *)
+  compatibility : Json.t option;
 }
 
 let known_freeform_formats formats =
@@ -1003,7 +1034,7 @@ let decode_route ~provider_id ~model_id ~type_ ~recommended model =
            package so voice offered() can match engines. *)
         match entries with
         | (protocol, entry) :: _ ->
-            Some { package = Some protocol; base_url = base_url entry; effort_updates = None; system_updates = None; freeform = None }
+            Some { package = Some protocol; base_url = base_url entry; effort_updates = None; system_updates = None; freeform = None; compatibility = None }
         | [] -> None
       else
         let suffix = if type_ = "speech" then "/speech" else "/" ^ type_ ^ "s" in
@@ -1057,6 +1088,24 @@ let decode_route ~provider_id ~model_id ~type_ ~recommended model =
                      (Option.bind (field "capabilities" entry)
                         (field "tools"))
                      (field_string_list "freeform"));
+              compatibility =
+                (let compat = field "compatibility" entry in
+                 let fields =
+                   (match Option.bind compat (field_string "reasoning_field") with
+                    | Some value -> [ ("reasoningField", Json.String value) ]
+                    | None -> [])
+                   @ (match
+                        Option.bind compat (field_string "max_tokens_field")
+                      with
+                      | Some ("max_completion_tokens" | "max_tokens" as value) ->
+                          [ ("maxTokensField", Json.String value) ]
+                      | _ -> [])
+                   @ (match Option.bind compat (field_string "media_input") with
+                      | Some ("assets" | "state" | "root" as value) ->
+                          [ ("mediaInput", Json.String value) ]
+                      | _ -> [])
+                 in
+                 if fields = [] then None else Some (Json.Object fields));
             })
           chosen
   | _ -> None
@@ -1136,10 +1185,12 @@ let decode_source_model ~collect ~today ~provider_id value =
                      name;
                      package = route.package;
                      settings =
-                       Option.map
-                         (fun url ->
-                           Json.Object [ ("baseURL", Json.String url) ])
-                         route.base_url;
+                       with_prompt_cache_compatibility
+                         (Option.map
+                            (fun url ->
+                              Json.Object [ ("baseURL", Json.String url) ])
+                            route.base_url)
+                         route.compatibility;
                      headers = None;
                      body = None;
                      capabilities =
@@ -1256,13 +1307,16 @@ let decode_source_provider ~collect ~today value =
                  List.map
                    (fun (route, (model : model_info)) ->
                      let settings =
-                       match (route.base_url, base_url) with
-                       | Some url, Some provider_url when url = provider_url ->
-                           None
-                       | Some url, _ ->
-                           Some
-                             (Json.Object [ ("baseURL", Json.String url) ])
-                       | None, _ -> None
+                       with_prompt_cache_compatibility
+                         (match (route.base_url, base_url) with
+                          | Some url, Some provider_url when url = provider_url
+                            ->
+                              None
+                          | Some url, _ ->
+                              Some
+                                (Json.Object [ ("baseURL", Json.String url) ])
+                          | None, _ -> None)
+                         route.compatibility
                      in
                      {
                        model with
@@ -2587,7 +2641,13 @@ let variant_to_json (variant : variant) =
    variants, experimental?, time, cost, status, enabled, limit. *)
 let model_to_json (model : model_info) =
   let compatibility =
-    (match model.capabilities.reasoning_updates with
+    (match Option.bind model.settings (field_string "reasoningField") with
+     | Some value -> [ ("reasoningField", Json.String value) ]
+     | None -> [])
+    @ (match Option.bind model.settings (field_string "maxTokensField") with
+       | Some value -> [ ("maxTokensField", Json.String value) ]
+       | None -> [])
+    @ (match model.capabilities.reasoning_updates with
      | Some updates -> [ ("supportsEffortUpdates", Json.Bool updates) ]
      | None -> [])
     @ (match model.capabilities.reasoning_block_binding with
@@ -2596,6 +2656,12 @@ let model_to_json (model : model_info) =
        | None -> [])
     @ (match prompt_cache_compatibility model.settings with
        | Some value -> [ ("supportsPromptCacheKey", Json.Bool value) ]
+       | None -> [])
+    @ (match model.capabilities.system_updates with
+       | Some updates -> [ ("supportsSystemUpdates", Json.Bool updates) ]
+       | None -> [])
+    @ (match Option.bind model.settings (field_string "mediaInput") with
+       | Some value -> [ ("mediaInput", Json.String value) ]
        | None -> [])
   in
   let experimental =
@@ -2638,7 +2704,8 @@ let model_to_json (model : model_info) =
         else [ ("compatibility", Json.Object compatibility) ])
      @ opt_field "package" (fun s -> Json.String s) model.package
      @ opt_field "settings" Fun.id
-         (without_prompt_cache_compatibility model.settings)
+         (order_settings
+            (without_prompt_cache_compatibility model.settings))
      @ opt_field "headers" headers_to_json model.headers
      @ opt_field "body" Fun.id model.body
      @ [
@@ -2700,8 +2767,10 @@ let snapshot_model (provider : provider_info) (model : model_info) =
        | None ->
            if provider.package = "" then None else Some provider.package);
     settings =
-      merge_overlay (model_settings provider.settings)
-        (model_settings model.settings);
+      merge_overlay
+        (merge_overlay (model_settings provider.settings)
+           (model_settings model.settings))
+        (Some (Json.Object [ ("provider", Json.String provider.id) ]));
     headers = merge_headers provider.headers model.headers;
     body = merge_overlay provider.body model.body;
   }
@@ -2716,8 +2785,11 @@ let provider_to_json (provider : provider_info) =
   Json.Object
     ([ ("id", Json.String provider.id) ]
      @ opt_field "canonical" (fun s -> Json.String s) provider.canonical
-     @ opt_field "integrationID" (fun s -> Json.String s)
-         provider.integration_id
+     @ [
+         ( "integrationID",
+           Json.String
+             (Option.value provider.integration_id ~default:provider.id) );
+       ]
      @ [
          ("name", Json.String provider.name);
          ( "activation",
@@ -2732,7 +2804,8 @@ let provider_to_json (provider : provider_info) =
             ]
         | None -> [])
      @ opt_field "settings" Fun.id
-         (without_prompt_cache_compatibility provider.settings)
+         (order_settings
+            (without_prompt_cache_compatibility provider.settings))
      @ opt_field "headers" headers_to_json provider.headers
      @ opt_field "body" Fun.id provider.body
      @ opt_field "experimental"

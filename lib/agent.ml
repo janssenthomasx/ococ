@@ -99,7 +99,7 @@ let prompt_explore =
 Guidelines:
 - Your role is EXCLUSIVELY to search and analyze
 - Parallelize independent tool calls for searches and reads whenever possible
-- Read the relevant parts of files (search matches and targeted line ranges) rather than whole files
+- Adapt your search approach based on the thoroughness level specified by the caller
 - Return file paths as absolute paths in your final response
 - You MUST NOT create, modify, delete, move, or copy files, including temporary files and reports
 - Shell commands MUST be read-only. NEVER run commands that write files or change system state
@@ -145,9 +145,8 @@ Rules:
 let plan_directory ~home = home ^ "/.opencode/plan"
 
 let plan_selected ~home =
-  "You are in Plan mode. Share and discuss the plan in the conversation, \
-   and use the `question` tool when available for decisions or \
-   clarifications that need the user's input. Do not create or update \
+  "You are in Plan mode. Discuss the plan with the user directly in \
+   the conversation. Do not create or update \
    plan files unless the user explicitly asks you to; when they do, \
    write them only in:\n"
   ^ plan_directory ~home
@@ -190,7 +189,11 @@ let builtins ~home ?(full_codemode = false) () =
            multiple units of work in parallel.";
       mode = Subagent;
       permissions =
-        default_permissions @ [ rule "question" "*" Permission.Deny ];
+        default_permissions
+        @ [
+            rule "question" "*" Permission.Deny;
+            rule "subagent" "*" Permission.Deny;
+          ];
     }
   in
   let explore =

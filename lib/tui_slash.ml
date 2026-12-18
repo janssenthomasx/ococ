@@ -167,7 +167,7 @@ let builtin_server_commands =
   [
     ("goal", "keep working until an objective is met [pause|resume|clear]");
     ( "automation",
-      "create an automation, or list, update, pause, resume and delete \
+      "create an automation, or list, pause, resume and delete \
        this project's automations" );
     ("review", "review changes [commit|branch|pr], defaults to uncommitted");
     ("init", "guided AGENTS.md setup");
