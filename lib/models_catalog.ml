@@ -2504,17 +2504,34 @@ let model_to_json (model : model_info) =
       else [ ("experimental", Json.Object experimental) ]))
 
 let provider_to_json (provider : provider_info) =
+  (* Provider.Info encode order (v2.5.1 probe): id,
+     integrationID, name, activation, package, settings with
+     apiKey before baseURL. *)
+  let settings =
+    match provider.settings with
+    | Some (Json.Object fields) ->
+        let api_key = List.assoc_opt "apiKey" fields in
+        let rest = List.remove_assoc "apiKey" fields in
+        Some
+          (Json.Object
+             ((match api_key with
+               | Some value -> [ ("apiKey", value) ]
+               | None -> [])
+             @ rest))
+    | other -> other
+  in
   Json.Object
     ([
        ("id", Json.String provider.id);
+       ( "integrationID",
+         Json.String
+           (Option.value provider.integration_id ~default:provider.id) );
        ("name", Json.String provider.name);
        ("activation", Json.String (activation_to_string provider.activation));
        ("package", Json.String provider.package);
      ]
      @ opt_field "canonical" (fun s -> Json.String s) provider.canonical
-     @ opt_field "integrationID" (fun s -> Json.String s)
-         provider.integration_id
-     @ opt_field "settings" Fun.id provider.settings
+     @ opt_field "settings" Fun.id settings
      @ opt_field "headers" headers_to_json provider.headers
      @ opt_field "body" Fun.id provider.body
      @ opt_field "identity" (fun s -> Json.String s) provider.identity)

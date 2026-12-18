@@ -635,7 +635,93 @@ let web_ui_response request =
               body = (if request.method_ = "HEAD" then "" else file);
             }
 
-let handle ?password ~(handler : handler) request =
+(* server/src/cors.ts isAllowedCorsOrigin + Effect
+   HttpMiddleware.cors (maxAge 86400): preflight answers 204
+   before auth/routing, allowed origins echo back, every
+   response varies on Origin. --cors extras register here. *)
+let cors_origins : string list ref = ref []
+let set_cors_origins origins = cors_origins := origins
+
+let cors_origin_allowed origin =
+  let starts prefix =
+    String.length origin >= String.length prefix
+    && String.sub origin 0 (String.length prefix) = prefix
+  in
+  starts "http://localhost:" || starts "http://127.0.0.1:"
+  || starts "oc://renderer"
+  || origin = "tauri://localhost" || origin = "http://tauri.localhost"
+  || origin = "https://tauri.localhost"
+  || List.mem origin !cors_origins
+  ||
+  (* ^https://([a-z0-9-]+\.)*opencode\.ai$ *)
+  let suffix = ".opencode.ai" in
+  starts "https://"
+  &&
+  let host = String.sub origin 8 (String.length origin - 8) in
+  host = "opencode.ai"
+  || (String.length host > String.length suffix
+      && String.sub host
+           (String.length host - String.length suffix)
+           (String.length suffix)
+         = suffix
+      &&
+      let labels =
+        String.sub host 0 (String.length host - String.length suffix)
+      in
+      labels <> ""
+      && String.for_all
+           (fun c ->
+             (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '-'
+             || c = '.')
+           labels)
+
+let cors_headers request =
+  match header request "origin" with
+  | Some origin when cors_origin_allowed origin ->
+      [ ("access-control-allow-origin", origin) ]
+  | _ -> []
+
+let preflight_response request =
+  {
+    status = 204;
+    headers =
+      [ ("vary", "Origin, Access-Control-Request-Headers");
+        ("access-control-allow-methods", "GET, HEAD, PUT, PATCH, POST, DELETE");
+        ("access-control-max-age", "86400") ]
+      @ (match header request "access-control-request-headers" with
+         | Some headers -> [ ("access-control-allow-headers", headers) ]
+         | None -> [])
+      @ cors_headers request;
+    body = "";
+  }
+
+(* Effect HttpApi payload decode: a body whose content-type is
+   not application/json is a plain-text 415. Raw-body routes
+   (blob upload) accept any content-type; bodyless routes
+   ignore the header entirely (location.reload probe). *)
+let unsupported_content_type request route =
+  match header request "content-type" with
+  | None -> None
+  | Some content_type ->
+      let media =
+        match String.index_opt content_type ';' with
+        | Some i -> trim (String.sub content_type 0 i)
+        | None -> trim content_type
+      in
+      if
+        String.lowercase_ascii media = "application/json"
+        || route.Protocol.operation = "experimental.blob.create"
+        || request.body = ""
+      then None
+      else
+        Some
+          {
+            status = 415;
+            headers = [ ("content-type", "text/plain") ];
+            body = "Unsupported content-type: " ^ media;
+          }
+
+let handle_inner ?password ~(handler : handler) request =
   (* Web UI before authentication, but API routes win: a path
      the protocol knows is never the shell. *)
   match
@@ -662,6 +748,9 @@ let handle ?password ~(handler : handler) request =
             let params =
               List.map (fun (k, v) -> (k, percent_decode v)) params
             in
+            match unsupported_content_type request route with
+            | Some response -> response
+            | None -> (
             match
               (try handler request route params
                with exn -> Some (defect_response request exn))
@@ -672,7 +761,7 @@ let handle ?password ~(handler : handler) request =
                   event_response request
                 else
                   defect_response request
-                    (Failure ("No handler for " ^ route.Protocol.operation)))
+                    (Failure ("No handler for " ^ route.Protocol.operation))))
         | None
           when request.method_ = "GET"
                && request.path = "/openapi.json" ->
@@ -696,6 +785,36 @@ let handle ?password ~(handler : handler) request =
                     ("allow", String.concat ", " methods) :: base.headers;
                 })
 
+let handle ?password ~(handler : handler) request =
+  if request.method_ = "OPTIONS" then preflight_response request
+  else
+    (* HEAD routes as GET; the body is stripped but its length
+       stays in content-length (Effect/Bun server semantics). *)
+    let head = request.method_ = "HEAD" in
+    let request =
+      if head then { request with method_ = "GET" } else request
+    in
+    let response = handle_inner ?password ~handler request in
+    let response =
+      if head && response.body <> "" then
+        {
+          response with
+          headers =
+            ("content-length", string_of_int (String.length response.body))
+            :: response.headers;
+          body = "";
+        }
+      else response
+    in
+    let vary =
+      if List.mem_assoc "vary" response.headers then []
+      else [ ("vary", "Origin, Accept-Encoding") ]
+    in
+    {
+      response with
+      headers = response.headers @ vary @ cors_headers request;
+    }
+
 let reason = function
   | 200 -> "OK"
   | 201 -> "Created"
@@ -706,6 +825,7 @@ let reason = function
   | 404 -> "Not Found"
   | 405 -> "Method Not Allowed"
   | 409 -> "Conflict"
+  | 415 -> "Unsupported Media Type"
   | 422 -> "Unprocessable Entity"
   | 500 -> "Internal Server Error"
   | 501 -> "Not Implemented"
@@ -720,7 +840,8 @@ let render_response response =
   List.iter
     (fun (name, value) -> Printf.bprintf buf "%s: %s\r\n" name value)
     response.headers;
-  Printf.bprintf buf "content-length: %d\r\n" (String.length response.body);
+  if not (List.mem_assoc "content-length" response.headers) then
+    Printf.bprintf buf "content-length: %d\r\n" (String.length response.body);
   Buffer.add_string buf "connection: close\r\n\r\n";
   Buffer.add_string buf response.body;
   Buffer.contents buf

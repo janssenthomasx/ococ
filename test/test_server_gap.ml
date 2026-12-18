@@ -165,8 +165,10 @@ let () =
   assert_eq "command list" "200" (string_of_int commands.status);
   assert_true "command location"
     (field "location" (json_of commands) <> None);
-  (* automations are disabled until config enables them
-     (handlers/automation.ts) *)
+  (* automations are enabled by default; explicit
+     automations:false gates them (v2.5.1 probe) *)
+  Server_gap.set_flags state
+    (Json.Object [ ("automations", Json.Bool false) ]);
   let gated =
     call state "POST" "/api/experimental/automation"
       ~body:{|{"name":"nightly","directory":"/tmp","trigger":{"type":"every","every":"1h"},"action":{"type":"shell","command":"true"}}|} ()

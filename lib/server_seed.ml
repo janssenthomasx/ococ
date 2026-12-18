@@ -770,9 +770,9 @@ let flag_registry =
     "sidebar_multi_select"; "env_secrets";
   ]
 
-let flag_ui =
-  [ "full_codemode"; "mcp_apps"; "env_secrets"; "sidebar_multi_select";
-    "no_project" ]
+(* v2.5.1 binary reports three UI flags; sidebar_multi_select /
+   no_project joined the registry after that build. *)
+let flag_ui = [ "full_codemode"; "mcp_apps"; "env_secrets" ]
 
 let flag_opt_in_only =
   [ "todo"; "codemode_wait"; "env_secrets"; "model_speeds";
@@ -925,8 +925,19 @@ let seed_with_mcp_prompts ?plugin_commands state input mcp_prompts =
     (permission_saved ~project_id:input.project_id input.permission_saved);
   Server_gap.seed state "integration" (integrations input.integrations);
   Server_gap.set_policies state (policies input.entries);
+  (* state.flags carries the whole registry for flag_enabled
+     gates (artifacts/machines/...) plus top-level automations
+     (enabled by default, config/normalize.ts); the flag.get
+     endpoint filters to the UI subset. *)
   Server_gap.set_flags state
-    (flag_ui_json (resolve_flags ~channel:input.channel input.entries))
+    (obj
+       (List.map
+          (fun (key, flag_state) -> (key, Json.Bool flag_state.enabled))
+          (resolve_flags ~channel:input.channel input.entries)
+       @ [ ( "automations",
+             Json.Bool
+               (Option.value input.config.Config.automations
+                  ~default:true) ) ]))
 
 let seed state input = seed_with_mcp_prompts state input []
 

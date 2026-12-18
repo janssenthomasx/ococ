@@ -3052,7 +3052,24 @@ let fs_read state request params =
         (String.length path - String.length prefix)
     else Option.value (List.assoc_opt "*" params) ~default:""
   in
-  let relative = Http_server.percent_decode raw in
+  let relative =
+    (* Lexical normalization for display + resolution: ./ and
+       internal ../ collapse (v2.5.1 probe); leading ../ stays
+       and fails containment below. *)
+    let decoded = Http_server.percent_decode raw in
+    if String.length decoded > 0 && decoded.[0] = '/' then decoded
+    else
+      let segments =
+        List.fold_left
+          (fun acc segment ->
+            match (acc, segment) with
+            | acc, ("" | ".") -> acc
+            | _ :: rest, ".." -> rest
+            | acc, segment -> segment :: acc)
+          [] (String.split_on_char '/' decoded)
+      in
+      String.concat "/" (List.rev segments)
+  in
   if String.contains relative '\x00' then file_not_found relative
   else
     let absolute = resolve_path directory relative in
@@ -5592,13 +5609,13 @@ let plugin_handler state request operation params =
               Some
                 (error "PluginNotFoundError"
                    [ ("pluginID", Json.String id) ]
-                   ("No active plugin with a ./gui-experimental manifest: "
+                   ("No active plugin with a ./gui-experimental bundle: "
                    ^ id)))
       | None ->
           Some
             (error "PluginNotFoundError"
               [ ("pluginID", Json.String id) ]
-              ("No active plugin with a ./gui-experimental manifest: " ^ id)))
+              ("No active plugin with a ./gui-experimental bundle: " ^ id)))
   | "plugin.check" -> (
       match parse_body request with
       | Error response -> Some response
@@ -7477,8 +7494,13 @@ let artifact_handler state request operation params =
 
 (* --- automations --- *)
 
+(* Automations are enabled by default (config/normalize.ts);
+   only an explicit automations:false disables them. *)
+let automations_on state =
+  Json.find "automations" state.flags <> Some (Json.Bool false)
+
 let automations_disabled state =
-  if flag_enabled state "automations" then None
+  if automations_on state then None
   else
     Some
       (forbidden
@@ -7495,8 +7517,8 @@ let automations_enabled_for state directory =
   | Some hook -> (
       match hook directory with
       | Some enabled -> enabled
-      | None -> flag_enabled state "automations")
-  | None -> flag_enabled state "automations"
+      | None -> automations_on state)
+  | None -> automations_on state
 
 let automation_item_enabled state item =
   automations_enabled_for state
@@ -9387,6 +9409,66 @@ let blob_not_found id =
     [ ("blobID", Json.String id) ]
     ("Blob not found: " ^ id)
 
+let pv_kind_error_early kind message =
+  json ~status:400
+    (Json.Object
+       [ ("_tag", Json.String "InvalidRequestError");
+         ("message", Json.String message); ("kind", Json.String kind) ])
+
+let invalid_cursor_error () =
+  error "InvalidCursorError" [] "Invalid cursor"
+
+let base64url_encode s =
+  let alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+  in
+  let buf = Buffer.create ((String.length s + 2) / 3 * 4) in
+  let rec go i =
+    if i < String.length s then begin
+      let a = Char.code s.[i] in
+      let b = if i + 1 < String.length s then Char.code s.[i + 1] else 0 in
+      let c = if i + 2 < String.length s then Char.code s.[i + 2] else 0 in
+      Buffer.add_char buf alphabet.[a lsr 2];
+      Buffer.add_char buf alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+      if i + 1 < String.length s then
+        Buffer.add_char buf alphabet.[((b land 15) lsl 2) lor (c lsr 6)];
+      if i + 2 < String.length s then Buffer.add_char buf alphabet.[c land 63];
+      go (i + 3)
+    end
+  in
+  go 0;
+  Buffer.contents buf
+
+let base64url_decode s =
+  let value c =
+    match c with
+    | 'A' .. 'Z' -> Char.code c - Char.code 'A'
+    | 'a' .. 'z' -> Char.code c - Char.code 'a' + 26
+    | '0' .. '9' -> Char.code c - Char.code '0' + 52
+    | '-' -> 62
+    | '_' -> 63
+    | _ -> -1
+  in
+  let n = String.length s in
+  if n = 0 || n mod 4 = 1 then None
+  else
+    let buf = Buffer.create (n * 3 / 4) in
+    let rec go i acc bits =
+      if i = n then Some (Buffer.contents buf)
+      else
+        let v = value s.[i] in
+        if v < 0 then None
+        else
+          let acc = (acc lsl 6) lor v and bits = bits + 6 in
+          if bits >= 8 then begin
+            Buffer.add_char buf
+              (Char.chr ((acc lsr (bits - 8)) land 0xff));
+            go (i + 1) acc (bits - 8)
+          end
+          else go (i + 1) acc bits
+    in
+    go 0 0 0
+
 let blob_handler state request operation params =
   let blobs = collection state "blob" in
   let blob_id = Option.value (List.assoc_opt "blobID" params) ~default:"" in
@@ -9394,47 +9476,97 @@ let blob_handler state request operation params =
     List.find_opt (fun item -> string_field item "id" = Some blob_id) !blobs
   in
   match operation with
-  | "experimental.blob.list" ->
+  | "experimental.blob.list" -> (
       let session_id = Http_server.query_param request "sessionID" in
       let mime = Http_server.query_param request "mime" in
-      let limit =
-        Option.value
-          (Option.bind (Http_server.query_param request "limit")
-             int_of_string_opt)
-          ~default:50
+      let limit_result =
+        match Http_server.query_param request "limit" with
+        | None -> Ok 50
+        | Some text -> (
+            match int_of_string_opt text with
+            | Some limit when limit > 0 -> Ok limit
+            | Some _ ->
+                Error
+                  (pv_kind_error_early "Query"
+                     "Expected a value greater than 0\n  at [\"limit\"]")
+            | None ->
+                Error
+                  (pv_kind_error_early "Query"
+                     "Expected an integer\n  at [\"limit\"]"))
       in
-      let items =
-        !blobs
-        |> List.filter (fun item ->
-               (match session_id with
-               | None -> true
-               | Some id -> string_field item "sessionID" = Some id)
-               &&
-               match mime with
-               | None -> true
-               | Some prefix -> (
-                   match string_field item "mime" with
-                   | Some value ->
-                       String.length value >= String.length prefix
-                       && String.sub value 0 (String.length prefix) = prefix
-                   | None -> false))
-        |> List.filteri (fun i _ -> i < limit)
+      (* Opaque page cursor: base64url of the offset. Anything
+         else is the InvalidCursorError the original answers. *)
+      let offset_result =
+        match Http_server.query_param request "cursor" with
+        | None -> Ok 0
+        | Some cursor -> (
+            match base64url_decode cursor with
+            | Some text -> (
+                match int_of_string_opt text with
+                | Some offset when offset >= 0 -> Ok offset
+                | _ -> Error (invalid_cursor_error ()))
+            | None -> Error (invalid_cursor_error ()))
       in
-      Some
-        (json
-           (Json.Object
-              [
-                ("data", Json.Array items);
-                ("cursor", Json.Object []);
-              ]))
+      match (limit_result, offset_result) with
+      | Error response, _ | _, Error response -> Some response
+      | Ok limit, Ok offset ->
+          let filtered =
+            !blobs
+            |> List.filter (fun item ->
+                   (match session_id with
+                   | None -> true
+                   | Some id -> string_field item "sessionID" = Some id)
+                   &&
+                   match mime with
+                   | None -> true
+                   | Some prefix -> (
+                       match string_field item "mime" with
+                       | Some value ->
+                           String.length value >= String.length prefix
+                           && String.sub value 0 (String.length prefix)
+                              = prefix
+                       | None -> false))
+          in
+          let total = List.length filtered in
+          let items =
+            filtered
+            |> List.filteri (fun i _ -> i >= offset && i < offset + limit)
+          in
+          let cursor_field value =
+            match value with
+            | Some offset ->
+                Json.String (base64url_encode (string_of_int offset))
+            | None -> Json.Null
+          in
+          Some
+            (json
+               (Json.Object
+                  [
+                    ("data", Json.Array items);
+                    ( "cursor",
+                      Json.Object
+                        [ ( "previous",
+                            cursor_field
+                              (if offset > 0 then
+                                 Some (max 0 (offset - limit))
+                               else None) );
+                          ( "next",
+                            cursor_field
+                              (if offset + limit < total then
+                                 Some (offset + limit)
+                               else None) ) ] );
+                  ])))
   | "experimental.blob.create" ->
       let body = request.Http_server.body in
       let id = "blob_" ^ Message.Identifier.descending () in
       let mime =
-        match Mime.detect_media_type body with
-        | Some mime -> mime
-        | None ->
-            Option.value (Http_server.header request "content-type")
+        match Http_server.header request "content-type" with
+        | Some mime when mime <> "application/octet-stream" ->
+            (match String.index_opt mime ';' with
+             | Some i -> Http_server.trim (String.sub mime 0 i)
+             | None -> mime)
+        | _ ->
+            Option.value (Mime.detect_media_type body)
               ~default:"application/octet-stream"
       in
       let kind =
@@ -9450,8 +9582,8 @@ let blob_handler state request operation params =
       let info =
         Json.Object
           ([
-             ("id", Json.String id);
              ("type", Json.String kind);
+             ("id", Json.String id);
            ]
           @ (match Http_server.query_param request "sessionID" with
             | Some session_id -> [ ("sessionID", Json.String session_id) ]
@@ -10393,6 +10525,9 @@ let pv_delivery ?(required = false) payload =
 (* Parse the request body for validation; [None] payload means the
    body itself failed decode and the response is ready. *)
 let pv_payload (request : Http_server.request) =
+  if Http_server.trim request.body = "" then
+    (None, Some (payload_error "Expected object"))
+  else
   match parse_body request with
   | Ok payload -> (Some payload, None)
   | Error response -> (None, Some response)
@@ -10775,12 +10910,27 @@ let handler state (request : Http_server.request)
   | "worktree.list" | "permission.request.list" | "integration.list" ->
       crud state request route params ~wrap:loc
   | "permission.saved.list" -> crud state request route params ~wrap:data
-  | "experimental.flag.get" -> Some (loc state.flags)
-  | "usage.limits" -> Some (loc Json.Null)
+  | "experimental.flag.get" ->
+      Some
+        (loc
+           (Json.Object
+              (List.filter_map
+                 (fun key ->
+                   Option.map
+                     (fun value -> (key, value))
+                     (Json.find key state.flags))
+                 [ "full_codemode"; "mcp_apps"; "env_secrets" ])))
+  | "experimental.usage.limits" -> Some (loc Json.Null)
   | "location.get" ->
       Some
         (bare
-           (Json.Object [ ("directory", Json.String state.directory) ]))
+           (Json.Object
+              [ ("directory", Json.String state.directory);
+                ( "project",
+                  Json.Object
+                    [ ("id", Json.String state.project_id);
+                      ("directory", Json.String state.directory);
+                      ("canonical", Json.String state.directory) ] ) ]))
   | "location.reload" -> Some no_content
   | "experimental.location.scratch" ->
       Some (forbidden "No project is disabled")
@@ -10873,6 +11023,13 @@ let handler state (request : Http_server.request)
   | "project.update" -> Some (project_update state request params)
   | "permission.saved.update" ->
       Some (permission_saved_update state request params)
+  | "permission.saved.remove" ->
+      (* Idempotent delete: unknown id still 204 (v2.5.1 probe). *)
+      let saved = collection state "permission_saved" in
+      let id = Option.value (List.assoc_opt "id" params) ~default:"" in
+      saved :=
+        List.filter (fun item -> item_id item <> Some id) !saved;
+      Some no_content
   | "experimental.migration.v1.status" ->
       Some
         (bare

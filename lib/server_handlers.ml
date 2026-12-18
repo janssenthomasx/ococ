@@ -31,9 +31,9 @@ type context = {
   directory : string;
   project_id : string;
   version : string;
-  urls : string list;
+  mutable urls : string list;
   tmp : string;
-  hostname : string option;
+  mutable hostname : string option;
   models : Json.t list;
   default_model : Json.t option;
   providers : Json.t list;
@@ -185,6 +185,15 @@ let payload_error message =
          ("kind", Json.String "Payload") ])
 
 let invalid_cursor message = error "InvalidCursorError" [] message
+
+(* Query/Params decode failures: same envelope, kind names the
+   input part (Effect HttpApi). *)
+let kind_error kind message =
+  Http_server.json_response ~status:400
+    (Json.Object
+       [ ("_tag", Json.String "InvalidRequestError");
+         ("message", Json.String message);
+         ("kind", Json.String kind) ])
 
 (* --- base64url (message/list cursors) --- *)
 
@@ -357,11 +366,14 @@ let param params name = List.assoc_opt name params
 let query_int (request : Http_server.request) name =
   match Http_server.query_param request name with
   | None -> Ok None
+  | Some "" -> Ok (Some 0)
   | Some raw -> (
       match int_of_string_opt raw with
       | Some value -> Ok (Some value)
       | None ->
-          Error (invalid_request ~field:name (name ^ " must be an integer")))
+          Error
+            (kind_error "Query"
+               (Printf.sprintf "Expected an integer\n  at [%S]" name)))
 
 (* Session.ListCursor (schema/session.ts): base64url of the JSON
    list filter plus anchor; the canonical session list cursor. *)
@@ -495,7 +507,7 @@ let session_list ctx request =
   let* limit = query_int request "limit" in
   let limit = Option.value limit ~default:50 in
   if limit < 1 then
-    Error (invalid_request ~field:"limit" "limit must be a positive integer")
+    Error (kind_error "Query" "Expected a value greater than 0\n  at [\"limit\"]")
   else
     let parent =
       match Http_server.query_param request "parentID" with
@@ -530,6 +542,11 @@ let session_list ctx request =
     let* anchor = anchor in
     let all =
       Session_store.list ctx.store ~order ~parent ?search ~limit:max_int ()
+      |> List.filter (fun session ->
+             match Http_server.query_param request "directory" with
+             | None -> true
+             | Some directory ->
+                 session.Session.location.Session.directory = directory)
     in
     let window =
       match anchor with
@@ -1000,8 +1017,11 @@ let session_messages ctx request params =
           let limit = Option.value limit ~default:50 in
           if limit < 1 || limit > 200 then
             Error
-              (invalid_request ~field:"limit"
-                 "limit must be between 1 and 200")
+              (kind_error "Query"
+                 (if limit < 1 then
+                    "Expected a value greater than 0\n  at [\"limit\"]"
+                  else
+                    "Expected a value less than or equal to 200\n  at [\"limit\"]"))
           else
             let order =
               if order_name = "asc" then Session_store.Asc
@@ -1416,12 +1436,12 @@ let form_already_settled form_id =
     ("Form already settled: " ^ form_id)
 
 let session_form_list ctx params =
-  let session_id = Option.value (param params "sessionID") ~default:"" in
-  Ok
-    (data_response
-       (Json.Array
-          (List.map Session_deep.form_info_json
-             (Session_deep.form_list ctx.deep ~session_id ()))))
+  with_session ctx params (fun session_id _ ->
+      Ok
+        (data_response
+           (Json.Array
+              (List.map Session_deep.form_info_json
+                 (Session_deep.form_list ctx.deep ~session_id ())))))
 
 let form_list ctx =
   Ok
@@ -3840,6 +3860,9 @@ let pv_delivery ?(required = false) payload =
 (* Parse the request body for validation; [None] payload means the
    body itself failed decode and the response is ready. *)
 let pv_payload (request : Http_server.request) =
+  if Http_server.trim request.body = "" then
+    (None, Some (payload_error "Expected object"))
+  else
   match parse_body request with
   | Ok payload -> (Some payload, None)
   | Error response -> (None, Some response)
@@ -4022,6 +4045,102 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
   | Some _ when route.operation <> "server.info" -> Some (defect_error ())
   | _ ->
   register_gap_hooks ctx;
+  (* Params decode (Effect HttpApi): branded ID schemas reject
+     before the handler runs, kind "Params". Patterns probed
+     against the v2.5.1 binary. *)
+  let param_pattern_error =
+    let starts prefix value =
+      String.length value >= String.length prefix
+      && String.sub value 0 (String.length prefix) = prefix
+    in
+    let hex c =
+      (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+    in
+    let alnum c =
+      (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')
+      || (c >= 'A' && c <= 'Z')
+    in
+    let check name expected valid =
+      match param params name with
+      | Some value when not (valid value) ->
+          Some
+            (kind_error "Params"
+               (Printf.sprintf "Expected %s\n  at [%S]" expected name))
+      | _ -> None
+    in
+    let prefix_check name prefix =
+      check name
+        (Printf.sprintf "a string starting with %S" prefix)
+        (starts prefix)
+    in
+    let id_regex prefix =
+      let pattern =
+        Printf.sprintf "^%s_[0-9a-f]{12}[0-9A-Za-z]{14}$" prefix
+      in
+      ( Printf.sprintf "a string matching the RegExp %s" pattern,
+        fun value ->
+          String.length value = String.length prefix + 27
+          && starts (prefix ^ "_") value
+          && String.for_all hex
+               (String.sub value (String.length prefix + 1) 12)
+          && String.for_all alnum
+               (String.sub value (String.length prefix + 13) 14) )
+    in
+    let blob_expected, blob_valid = id_regex "blob" in
+    let video_expected, video_valid = id_regex "video" in
+    List.find_map
+      (fun check -> check)
+      [ prefix_check "inboxID" "msg_";
+        prefix_check "messageID" "msg_";
+        prefix_check "ptyID" "pty";
+        prefix_check "automationID" "aut_";
+        prefix_check "artifactID" "art_";
+        (if
+           starts "shell." route.operation
+         then prefix_check "id" "sh_"
+         else None);
+        check "blobID" blob_expected blob_valid;
+        (if route.operation = "experimental.generate.video.get" then
+           check "id" video_expected video_valid
+         else None);
+        check "hash"
+          "a string matching the RegExp ^[0-9a-f]{64}$"
+          (fun value ->
+            String.length value = 64 && String.for_all hex value);
+        check "deviceID"
+          "a string matching the RegExp \
+           ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          (fun value ->
+            String.length value = 36
+            && List.for_all
+                 (fun i -> value.[i] = '-')
+                 [ 8; 13; 18; 23 ]
+            && String.for_all
+                 (fun c -> c = '-' || hex c)
+                 value) ]
+  in
+  (* Query decode for required query keys / enums. *)
+  let query_pattern_error =
+    let missing name =
+      match Http_server.query_param request name with
+      | None ->
+          Some
+            (kind_error "Query"
+               (Printf.sprintf "Missing key\n  at [%S]" name))
+      | Some _ -> None
+    in
+    match route.operation with
+    | "fs.find" -> missing "query"
+    | "plugin.gui" -> missing "id"
+    | "worktree.list" -> missing "projectID"
+    | "vcs.diff" -> (
+        match Http_server.query_param request "mode" with
+        | None -> missing "mode"
+        | Some ("working" | "branch" | "committed") -> None
+        | Some _ ->
+            Some (kind_error "Query" "Expected Vcs.Mode\n  at [\"mode\"]"))
+    | _ -> None
+  in
   let pv_error =
     let inbox_param_error =
       match (route.operation, param params "inboxID") with
@@ -4058,6 +4177,12 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
                       ("kind", Json.String "Params") ]))
       | _ -> None
     in
+    match param_pattern_error with
+    | Some _ as error -> error
+    | None -> (
+    match query_pattern_error with
+    | Some _ as error -> error
+    | None -> (
     match inbox_param_error with
     | Some _ as error -> error
     | None -> (
@@ -4072,7 +4197,7 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
                  decode (handlers/session.ts middleware). *)
               Some (session_not_found session_id)
           | _ -> pv_validate route.operation request
-        else pv_validate route.operation request)
+        else pv_validate route.operation request)))
   in
   match pv_error with
   | Some response -> Some response

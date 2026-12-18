@@ -1472,6 +1472,9 @@ let pv_delivery ?(required = false) payload =
 (* Parse the request body for validation; [None] payload means the
    body itself failed decode and the response is ready. *)
 let pv_payload (request : Http_server.request) =
+  if Http_server.trim request.body = "" then
+    (None, Some (payload_error "Expected object"))
+  else
   match parse_body request with
   | Ok payload -> (Some payload, None)
   | Error response -> (None, Some response)

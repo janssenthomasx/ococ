@@ -12738,10 +12738,11 @@ let () =
   config_watcher_hook := Some start_config_watcher;
   config_reload_hook := Some reload_config_now
 
-let serve_with_events paths options server_ctx =
+let serve_with_events paths (options : Service.serve_options) server_ctx =
   (* app-assets.ts load(): OPENCODE_WEB_DIR disk bundle registers
      for serveUI; embedded assets win when present. *)
   Http_server.load_web_bundle_from_env ();
+  Http_server.set_cors_origins options.Service.cors;
   match Service.resolve_serve paths options with
   | Error _ as error -> error
   | Ok resolved -> (
@@ -12762,6 +12763,11 @@ let serve_with_events paths options server_ctx =
           let fd = Service.listen_serve resolved in
           let bound_port = Http_server.port_of_socket fd in
           let url = Service.service_url resolved.hostname bound_port in
+          (* server.info: bound url + machine hostname
+             (handlers/server.ts ServerInfo). *)
+          server_ctx.Server_handlers.urls <- [ url ];
+          server_ctx.Server_handlers.hostname <-
+            (try Some (Unix.gethostname ()) with _ -> None);
           let info =
             {
               Service.id = Some (Service.random_uuid ());
