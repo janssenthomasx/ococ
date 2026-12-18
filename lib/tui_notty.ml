@@ -223,7 +223,7 @@ let hcat_balanced images =
 (* [default_bg] paints cells whose segment carries no bg (plain
    padding, unstyled text) with the frame background instead of
    the terminal default. *)
-let image_of_line ?default_bg line =
+let image_of_line_uncached ?default_bg line =
   let len = String.length line in
   let col = ref 0 in
   let segments = ref [] in
@@ -290,6 +290,28 @@ let image_of_line ?default_bg line =
   match List.rev !segments with
   | [] -> Notty.I.empty
   | images -> hcat_balanced images
+
+(* Per-line image cache: at 60fps streaming most rows (history,
+   sidebar, padding) are byte-identical to the previous frame,
+   but every frame re-parsed their ANSI into notty segments.
+   Images are immutable, so sharing is safe. Bounded: clear at
+   4096 entries (a few screens of distinct rows); long lines
+   bypass so one huge row cannot pin the table. *)
+let line_image_cache :
+    (string, Notty.A.color option * Notty.I.t) Hashtbl.t =
+  Hashtbl.create 1024
+
+let image_of_line ?default_bg line =
+  if String.length line > 4096 then image_of_line_uncached ?default_bg line
+  else
+    match Hashtbl.find_opt line_image_cache line with
+    | Some (cached_bg, image) when cached_bg = default_bg -> image
+    | _ ->
+        let image = image_of_line_uncached ?default_bg line in
+        if Hashtbl.length line_image_cache >= 4096 then
+          Hashtbl.clear line_image_cache;
+        Hashtbl.replace line_image_cache line (default_bg, image);
+        image
 
 let notty_color (c : Tui_theme.color) =
   Notty.A.rgb_888 ~r:(clamp_channel c.r) ~g:(clamp_channel c.g)

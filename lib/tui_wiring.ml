@@ -2004,8 +2004,18 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       let ticker =
         Thread.create
           (fun () ->
+            (* Renderer cadence is 60fps while streaming, like the
+               idle debug-fps loop and the original opentui frame
+               loop: token-driven on_render draws alone cap the
+               visible rate at the token rate (~20fps) and the
+               16ms throttle drops frames with no trailing paint.
+               The ticker paints the latest state every 16ms
+               (frame coalescing); the spinner animation still
+               steps on its 40ms interval (ui/spinner.ts), gated
+               by elapsed time so glyph speed is unchanged. *)
+            let last_tick_at = ref (Unix.gettimeofday ()) in
             while !animating do
-              Thread.delay 0.04;
+              Thread.delay 0.016;
               if !animating then begin
                 (* tick+draw atomically under the draw mutex: an
                    unlocked tick could overwrite a fresher stream
@@ -2015,7 +2025,11 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                 Fun.protect
                   ~finally:(fun () -> Mutex.unlock draw_mutex)
                   (fun () ->
-                    state := Tui_app.tick !state;
+                    let now = Unix.gettimeofday () in
+                    if now -. !last_tick_at >= 0.04 then begin
+                      last_tick_at := now;
+                      state := Tui_app.tick !state
+                    end;
                     draw_locked ~force:true ())
               end
             done)
