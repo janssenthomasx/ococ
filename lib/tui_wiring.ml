@@ -1199,6 +1199,14 @@ type hooks = {
   on_update_action : Tui_screens.update_action -> unit;
   on_workspace_delete : string -> unit;
   on_workspace_refresh : unit -> unit;
+  (* DialogWorkspaces onSelect / ctrl+m: recovery and move go
+     through session.move, ordinary Enter navigates to a session
+     at the location; Ok session is switched to *)
+  on_workspace_move :
+    Tui_app.state ->
+    [ `Select | `Move ] ->
+    Worktree.selection ->
+    (Session.t, string) result;
   (* dialog-fork/dialog-message effects: fork returns the new
      session plus restored prompt; revert returns the restored
      prompt once staged; copy writes the message text *)
@@ -1278,6 +1286,7 @@ let default_hooks =
     on_update_action = (fun _ -> ());
     on_workspace_delete = (fun _ -> ());
     on_workspace_refresh = (fun () -> ());
+    on_workspace_move = (fun _ _ _ -> Error "Workspaces unavailable");
     on_fork = (fun _ _ -> Error "Fork unavailable");
     on_revert = (fun _ _ -> Error "Revert unavailable");
     on_copy_message =
@@ -3526,9 +3535,59 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              loop ()
          | Workspace_delete directory ->
              hooks.on_workspace_delete directory;
+             (match hooks.on_refresh_data () with
+              | Some data -> state := refresh_data !state data
+              | None -> ());
+             state :=
+               {
+                 !state with
+                 Tui_app.workspace_removing = None;
+                 workspace_to_delete = None;
+               };
+             state := Tui_app.open_dialog !state Tui_app.Workspaces;
              loop ()
          | Workspace_refresh ->
              hooks.on_workspace_refresh ();
+             (match hooks.on_refresh_data () with
+              | Some data -> state := refresh_data !state data
+              | None -> ());
+             state := Tui_app.open_dialog !state Tui_app.Workspaces;
+             loop ()
+         | Workspace_selected selection ->
+             (match hooks.on_workspace_move !state `Select selection with
+              | Ok session ->
+                  state :=
+                    Tui_app.switch_session
+                      { !state with Tui_app.workspace_recovery = false }
+                      session
+              | Error message ->
+                  let title =
+                    match selection with
+                    | Worktree.New _ -> "Creating workspace failed"
+                    | Worktree.Directory _ -> "Failed to move session"
+                  in
+                  state :=
+                    Tui_app.show_toast !state
+                      (Tui_screens.toast_make ~title
+                         ~variant:Tui_screens.Toast_error message));
+             loop ()
+         | Workspace_move directory ->
+             (match
+                hooks.on_workspace_move !state `Move
+                  (Worktree.Directory
+                     { directory; subdirectory = false })
+              with
+              | Ok session ->
+                  state :=
+                    Tui_app.switch_session
+                      { !state with Tui_app.workspace_recovery = false }
+                      session
+              | Error message ->
+                  state :=
+                    Tui_app.show_toast !state
+                      (Tui_screens.toast_make
+                         ~title:"Failed to move session"
+                         ~variant:Tui_screens.Toast_error message));
              loop ()
          | Onboarding_dismiss ->
              Tui_sidebar.dismiss_onboarding ();
@@ -3542,8 +3601,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          | Plugin_panel_close ->
              hooks.on_plugin_panel_close ();
              loop ()
-         | Workspace_selected _ | Workspace_new | Workspace_move _
-         | Error_back | Toast_action _ -> loop ()
+         | Workspace_new | Error_back | Toast_action _ -> loop ()
          | Shell_copy (_, text) | Error_copy text ->
              ignore (Tui_effects.copy_to_clipboard text);
              loop ()

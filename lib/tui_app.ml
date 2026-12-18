@@ -27,13 +27,13 @@ type dialog_kind =
   | Variants | Mcps | Skills | Settings
   | Open | Workspaces | Experiments | Stash | Usage_select
   | Timeline | Fork | Message_actions | Diff_source | Diff_base
-  | Queued_prompts | Plugin_dialog
+  | Queued_prompts | Pending_steer | Plugin_dialog
 
 type panel_kind =
   | Help | Status | Debug | Usage | Rename | Mcp_detail
   | Highlights | Pair | Update | Image_preview | Shell_output
   | Error_details | Usage_model | Secret
-  | Go_upsell | Go_upsell_connect | Btw | Goal_panel | Execute_panel
+  | Go_upsell | Go_upsell_connect | Btw | Btw_prompt | Worktree_name | Goal_panel | Execute_panel
   | Alert | Export_options | Export_result | Workspace_changes
   | Compact | Diff | Plugins | Stats | Terminal
 
@@ -281,6 +281,11 @@ type state = {
   (* copy glyph at an assistant answer's end: (message id,
      check expiry) after a click copied its text *)
   copy_icon_copied : (string * float) option;
+  tab_menu : (int * int * string option * string option * int option) option;
+  pending_steer_target : string option;
+  compaction_queued : (string * int) option;
+  location_unavailable : string option;
+  workspace_recovery : bool;
 }
 
 type action =
@@ -1157,6 +1162,11 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       tab_scroll = [];
       plugin_panel_focused = false;
       copy_icon_copied = None;
+      tab_menu = None;
+      pending_steer_target = None;
+      compaction_queued = None;
+      location_unavailable = None;
+      workspace_recovery = false;
     }
   in
   let state, _ = set_theme state theme_name in
@@ -1294,6 +1304,97 @@ let visible_permission state =
 
 let awaiting_visible_permission state =
   visible_permission state <> None
+
+(* routes/session/location-missing.tsx: only a typed
+   LocationNotFound (directory gone) blocks the prompt; remote
+   workspace locations never probe the host filesystem. *)
+let compute_location_unavailable (session : Session.t) =
+  let directory = session.location.directory in
+  if
+    directory = "" || session.location.workspaceID <> None
+    || Session.history session = []
+  then None
+  else if
+    try Sys.is_directory directory with Sys_error _ -> false
+  then None
+  else Some directory
+
+let location_unavailable state =
+  match state.location_unavailable with
+  | Some directory
+    when directory = (tui state).Tui.session.location.directory ->
+      Some directory
+  | _ -> compute_location_unavailable (tui state).Tui.session
+
+(* CompactionQueued divider visibility: optimistic admission
+   until a compaction message lands in history. *)
+let compaction_queued_visible state =
+  match state.compaction_queued with
+  | Some (session_id, at)
+    when session_id = Session.id (tui state).Tui.session ->
+      let history = Session.history (tui state).Tui.session in
+      not
+        (history
+        |> List.filteri (fun i _ -> i >= at)
+        |> List.exists (fun m -> Message.type_name m = "compaction"))
+  | _ -> false
+
+(* session-tabs.tsx TabContextMenu actions *)
+type tab_menu_action = { menu_title : string; menu_run : bool }
+
+let tab_menu_actions state =
+  match state.tab_menu with
+  | None -> []
+  | Some (_, _, Some _, _, _) ->
+      [
+        { menu_title = Tui_sidebar.new_session_tab_title; menu_run = true };
+        { menu_title = "Rename"; menu_run = true };
+        { menu_title = "Copy session ID"; menu_run = true };
+        { menu_title = "Close"; menu_run = true };
+      ]
+  | Some (_, _, None, _, _) ->
+      let closed =
+        state.tabs.Tui_sidebar.closed
+        |> List.filter (fun (entry : Tui_sidebar.closed_tab) ->
+               not
+                 (List.exists
+                    (fun (tab : Tui_sidebar.tab) ->
+                      tab.session_id = entry.tab.session_id)
+                    state.tabs.Tui_sidebar.tabs))
+        |> List.rev
+        |> List.filteri (fun i _ -> i < 10)
+      in
+      { menu_title = "Recently closed tabs"; menu_run = false }
+      :: (match closed with
+          | [] -> [ { menu_title = "No recently closed tabs"; menu_run = false } ]
+          | _ ->
+              List.map
+                (fun (entry : Tui_sidebar.closed_tab) ->
+                  {
+                    menu_title =
+                      Option.value entry.tab.title
+                        ~default:"Untitled session";
+                    menu_run = true;
+                  })
+                closed)
+
+let tab_menu_geometry state =
+  match state.tab_menu with
+  | None -> None
+  | Some (x, y, _, _, selected) ->
+      let actions = tab_menu_actions state in
+      let w = width state and h = height state in
+      let menu_width =
+        min w
+          (List.fold_left
+             (fun acc action ->
+               max acc (min 50 (Tui.text_width action.menu_title + 2)))
+             20 actions)
+      in
+      let menu_height = min (List.length actions) h in
+      let top = max 0 (min (y + 1) (h - menu_height)) in
+      let left = max 0 (min x (w - menu_width)) in
+      Some (left, top, menu_width, menu_height, actions, selected)
 
 let set_permission_owner state permission_owner =
   { state with permission_owner }
@@ -1462,6 +1563,9 @@ let switch_session state (session : Session.t) =
       secret_name = "";
       session_to_delete = None;
       rename_target = None;
+      tab_menu = None;
+      location_unavailable = compute_location_unavailable session;
+      workspace_recovery = false;
       screens =
         {
           state.screens with
@@ -1796,6 +1900,16 @@ let open_dialog state kind =
                    (Printf.sprintf "%d of %d" (i + 1) count)
                  ())
              queued)
+    | Pending_steer ->
+        (* routes/session UserMessage onMouseUp delivery=steer:
+           DialogSelect, no filter under new designs *)
+        Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
+          ~title:"Pending steer" ~title_placeholder:"Search actions"
+          ~search_in_title:true ~flat:true
+          [
+            Tui_dialog.make_item ~value:"queue" ~title:"Move to queue" ();
+            Tui_dialog.make_item ~value:"cancel" ~title:"Delete" ();
+          ]
     | Diff_base -> diff_base_dialog state ~status:`Loading []
     | Message_actions ->
         (* dialog-message.tsx: Jump to / Revert / Copy / Fork *)
@@ -1960,6 +2074,22 @@ let open_panel state kind =
           ~title:Tui_screens.btw_title
           (state.btw_question
            :: String.split_on_char '\n' state.btw_answer)
+    | Btw_prompt ->
+        (* feature-plugins/prompt/btw.tsx: empty /btw opens
+           dialog.prompt { title: "/btw", placeholder: "Ask
+           anything" } (ui/dialog-prompt.tsx, medium) *)
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:Tui_screens.btw_title
+          ~footer_actions:[ ("submit", "enter") ]
+          [ (if state.rename_text = "" then "Ask anything"
+             else state.rename_text) ]
+    | Worktree_name ->
+        (* dialog-worktree-name.tsx *)
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:Worktree.name_dialog_title
+          ~footer_actions:[ ("submit", "enter") ]
+          [ (if state.rename_text = "" then Worktree.name_dialog_placeholder
+             else state.rename_text) ]
     | Goal_panel -> (
         match state.goal_view with
         | Some goal ->
@@ -2079,6 +2209,9 @@ let open_btw state ~question ~answer =
       screen_scroll = 0;
     }
     Btw
+
+let open_btw_prompt state =
+  open_panel { state with rename_text = ""; rename_cursor = 0 } Btw_prompt
 
 (* showGoal: no goal -> info toast, else the dialog *)
 let open_goal state goal =
@@ -2846,7 +2979,21 @@ let rec dispatch_command state command =
              | _ -> state
            in
            (state, Continue))
-  | "session.compact" -> (open_panel state Compact, Continue)
+  | "session.compact" ->
+      (* routes/session session.compact: no confirm panel;
+         optimistic pending compaction row, duplicate gesture
+         suppressed while one is already queued *)
+      if compaction_queued_visible state then (state, Continue)
+      else
+        let session = (tui state).Tui.session in
+        ( {
+            state with
+            compaction_queued =
+              Some
+                ( Session.id session,
+                  List.length (Session.history session) );
+          },
+          Command "session.compact" )
   | "diff.open" ->
       (* deactivated feature plugin: its command/slot is gone *)
       if List.mem "opencode.diff" state.plugin_disabled then
@@ -2924,7 +3071,12 @@ let rec dispatch_command state command =
   | "service.restart" -> (state, Command "service.restart")
   | "location.reload" -> (state, Command "location.reload")
   | "session.aside" ->
-      (set_toast state (Some "Usage: /btw <question>"), Continue)
+      if is_home state then
+        ( show_toast state
+            (Tui_screens.toast_make ~variant:Tui_screens.Toast_warning
+               "Open a session first"),
+          Continue )
+      else (open_btw_prompt state, Continue)
   | "prompt.queue" ->
       (* prompt/index.tsx submit("queue"): shell mode, exit words
          and slash commands cannot be queued *)
@@ -3619,6 +3771,46 @@ let select_dialog state kind value =
                   state.queued
               in
               ({ state with queued }, Continue)))
+  | Pending_steer -> (
+      match state.pending_steer_target with
+      | None -> (state, Continue)
+      | Some pending_id -> (
+          match
+            List.find_opt
+              (fun entry -> entry.pending_id = pending_id)
+              state.queued
+          with
+          | None -> ({ state with pending_steer_target = None }, Continue)
+          | Some entry ->
+              let state = { state with pending_steer_target = None } in
+              if value = "queue" then begin
+                !pending_update_hook entry.pending_session_id
+                  entry.pending_id `Queue;
+                ( {
+                    state with
+                    queued =
+                      List.map
+                        (fun e ->
+                          if e.pending_id = pending_id then
+                            { e with pending_delivery = Queue }
+                          else e)
+                        state.queued;
+                  },
+                  Continue )
+              end
+              else if value = "cancel" then begin
+                !pending_update_hook entry.pending_session_id
+                  entry.pending_id `Cancel;
+                ( {
+                    state with
+                    queued =
+                      List.filter
+                        (fun e -> e.pending_id <> pending_id)
+                        state.queued;
+                  },
+                  Continue )
+              end
+              else (state, Continue)))
   | Palette -> dispatch_command state value
   | Models ->
       let provider, model =
@@ -4034,9 +4226,15 @@ let submit_prompt ?(files = []) state text =
           Continue )
       else (state, Command ("session.cd:" ^ args))
   | Some ("session.aside", args) ->
-      if args = "" then
-        (set_toast state (Some "Usage: /btw <question>"), Continue)
-      else (open_btw state ~question:args ~answer:"", Command ("btw:" ^ args))
+      if is_home state then
+        ( show_toast state
+            (Tui_screens.toast_make ~variant:Tui_screens.Toast_warning
+               "Open a session first"),
+          Continue )
+      else if String.trim args = "" then (open_btw_prompt state, Continue)
+      else
+        ( open_btw state ~question:(String.trim args) ~answer:"",
+          Command ("btw:" ^ String.trim args) )
   | Some ("goal", _args) ->
       (* /goal drives a turn: submit through the transport, which
          executes the goal command and runs the kickoff synthetic.
@@ -4928,6 +5126,82 @@ let step_tabs_key state key =
   | Tui_sidebar.Closed session_id ->
       (state, Command ("session.tab.closed:" ^ session_id))
   | Tui_sidebar.No_tab_action -> (state, Continue)
+
+(* session-tabs.tsx TabContextMenu onSelect *)
+let run_tab_menu_action state index =
+  match state.tab_menu with
+  | None -> (state, Continue)
+  | Some (_, _, session_id, title, _) ->
+      let state = { state with tab_menu = None } in
+      (match session_id with
+       | Some id -> (
+           match index with
+           | 0 -> dispatch_command state "session.new"
+           | 1 ->
+               let text = Option.value title ~default:"" in
+               ( open_panel
+                   {
+                     state with
+                     rename_target = Some id;
+                     rename_text = text;
+                     rename_cursor = String.length text;
+                   }
+                   Rename,
+                 Continue )
+           | 2 ->
+               ( show_toast state
+                   (Tui_screens.toast_make
+                      ~variant:Tui_screens.Toast_info
+                      "Session ID copied to clipboard"),
+                 Copy_selection id )
+           | 3 ->
+               let tabs, _ = Tui_sidebar.close_tab_by_id state.tabs id in
+               ( { state with tabs; tab_hovered = None },
+                 Command ("session.tab.closed:" ^ id) )
+           | _ -> (state, Continue))
+       | None -> (
+           if index <= 0 then (state, Continue)
+           else
+             let closed =
+               state.tabs.Tui_sidebar.closed
+               |> List.filter
+                    (fun (entry : Tui_sidebar.closed_tab) ->
+                      not
+                        (List.exists
+                           (fun (tab : Tui_sidebar.tab) ->
+                             tab.session_id = entry.tab.session_id)
+                           state.tabs.Tui_sidebar.tabs))
+               |> List.rev
+               |> List.filteri (fun i _ -> i < 10)
+             in
+             match List.nth_opt closed (index - 1) with
+             | None -> (state, Continue)
+             | Some entry -> (
+                 let stack, tabs, reopened =
+                   Tui_sidebar.reopen_tab_by_id
+                     state.tabs.Tui_sidebar.closed
+                     state.tabs.Tui_sidebar.tabs entry.tab.session_id
+                 in
+                 match (tabs, reopened) with
+                 | Some tabs, Some id ->
+                     let tabs_state =
+                       {
+                         state.tabs with
+                         Tui_sidebar.tabs;
+                         closed = stack;
+                       }
+                     in
+                     let tabs_state, _ =
+                       Tui_sidebar.activate tabs_state id
+                     in
+                     ({ state with tabs = tabs_state }, Activate_session id)
+                 | _ ->
+                     ( {
+                         state with
+                         tabs =
+                           { state.tabs with Tui_sidebar.closed = stack };
+                       },
+                       Continue ))))
 
 (* bracketed paste / clipboard text: attachment paths become chips
    (resolvePastedAttachments), SVG folds as pasted text *)
@@ -6815,6 +7089,81 @@ let queued_dock_lines ?color ~width state =
         Tui.pad width "";
       ]
 
+let location_missing_lines ?color ~width state directory =
+  let theme = (tui state).Tui.theme in
+  let raised = theme.Tui_theme.background_raised_base in
+  let actions_bg = Tui_theme.decrease theme raised 1 in
+  let row ?(bg = raised) segments =
+    let visible =
+      List.fold_left (fun acc (t, _) -> acc + Tui.text_width t) 1 segments
+    in
+    styled ?color state
+      ~fg:theme.Tui_theme.background_action_primary.focused ~bg
+      "\u{2503}"
+    ^ String.concat ""
+        (List.map
+           (fun (text, fg) -> styled ?color state ~fg ~bg text)
+           segments)
+    ^ styled ?color state ~bg
+        (String.make (max 0 (width - visible)) ' ')
+  in
+  let base = theme.Tui_theme.text_base in
+  let muted = theme.Tui_theme.text_muted in
+  let shown =
+    Tui_util.truncate_middle
+      (Tui_util.abbreviate_home ~home:state.screens.home directory)
+      72
+  in
+  [
+    row [];
+    row
+      [
+        ("  ", base);
+        ("\u{25b3} ", theme.Tui_theme.text_feedback_warning.base);
+        ("Session location unavailable", base);
+      ];
+    row [];
+    row [ ("    ", muted); (Tui.truncate (max 1 (width - 5)) shown, muted) ];
+    row [];
+    row
+      [
+        ( "    ",
+          base );
+        ( Tui.truncate (max 1 (width - 5))
+            "Choose another directory to continue this session.",
+          base );
+      ];
+    row [];
+    row ~bg:actions_bg
+      [
+        ("  ", base);
+        ("Choose directory", base);
+        ( String.make
+            (max 1 (width - 2 - 16 - String.length "enter confirm" - 2))
+            ' ',
+          muted );
+        ("enter confirm", muted);
+      ];
+  ]
+
+let compaction_queued_lines ?color ~width state =
+  if not (compaction_queued_visible state) then []
+  else
+    let theme = (tui state).Tui.theme in
+    let label = " \u{25c7} Compaction queued " in
+    let label_w = Tui.text_width label in
+    let side = max 0 ((width - label_w) / 2) in
+    let right = max 0 (width - label_w - side) in
+    let rule n =
+      String.concat "" (List.init n (fun _ -> "\u{2500}"))
+    in
+    [
+      "";
+      styled ?color state ~fg:theme.Tui_theme.border_base (rule side)
+      ^ styled ?color state ~fg:theme.Tui_theme.text_muted label
+      ^ styled ?color state ~fg:theme.Tui_theme.border_base (rule right);
+    ]
+
 let steer_pending_lines ?color ~width state =
   pending_for_current state
   |> List.filter (fun (_, entry) -> entry.pending_delivery = Steer)
@@ -6856,6 +7205,7 @@ let content_lines_inner ?color ~width ~height state =
       if
         visible_form state <> None
         || awaiting_visible_permission state
+        || location_unavailable state <> None
         || state.dialog <> None || state.panel <> None
         || state.connect_view <> None
       then []
@@ -7179,6 +7529,12 @@ let content_lines_inner ?color ~width ~height state =
           @ form_lines ?color ~width state
               (Option.get (visible_form state))
           @ [ Tui.pad width "" ]
+        else if location_unavailable state <> None then
+          List.map (Tui.pad width) composer_top
+          @ dock @ composer
+          @ location_missing_lines ?color ~width state
+              (Option.get (location_unavailable state))
+          @ [ Tui.pad width "" ]
         else
           List.map (Tui.pad width) composer_top
           @ dock @ composer @ prompt @ prompt_footer
@@ -7190,7 +7546,9 @@ let content_lines_inner ?color ~width ~height state =
           ?copied_id:(Option.map fst state.copy_icon_copied)
           ~diff_view:(diff_view_of_setting state)
           ~diff_wrap:(diff_wrap_of_setting state)
-          ~pending_lines:(steer_pending_lines ?color ~width state)
+          ~pending_lines:
+            (compaction_queued_lines ?color ~width state
+             @ steer_pending_lines ?color ~width state)
           ~width ~height:body_height ~offset:state.transcript_offset
           state.live
       in
@@ -7882,8 +8240,55 @@ let render_lines_base ?color ~width ~height state =
               in
               (Tui.pad (width - label_w) first ^ styled_label) :: rest))
 
+let overlay_tab_menu ?color ~width ~height:_ state lines =
+  match tab_menu_geometry state with
+  | None -> lines
+  | Some (left, top, menu_width, menu_height, actions, selected) ->
+      let theme = (tui state).Tui.theme in
+      lines
+      |> List.mapi (fun i line ->
+             let index = i - top in
+             if index < 0 || index >= menu_height then line
+             else
+               match List.nth_opt actions index with
+               | None -> line
+               | Some action ->
+                   let bg =
+                     if action.menu_run && selected = Some index then
+                       theme.Tui_theme.background_raised_high
+                     else theme.Tui_theme.background_raised_base
+                   in
+                   let fg =
+                     if action.menu_run then theme.Tui_theme.text_base
+                     else theme.Tui_theme.text_muted
+                   in
+                   let text =
+                     Tui.truncate (max 1 (menu_width - 2))
+                       action.menu_title
+                   in
+                   let menu_line =
+                     styled ?color state ~fg ~bg
+                       (" " ^ text
+                       ^ String.make
+                           (max 0 (menu_width - 1 - Tui.text_width text))
+                           ' ')
+                   in
+                   let plain = Tui.truncate left line in
+                   let plain =
+                     plain
+                     ^ String.make (max 0 (left - Tui.text_width plain)) ' '
+                   in
+                   plain ^ menu_line
+                   ^ styled ?color state
+                       (String.make
+                          (max 0 (width - left - menu_width))
+                          ' '))
+
 let render_lines ?color ~width ~height state =
-  let lines = render_lines_base ?color ~width ~height state in
+  let lines =
+    overlay_tab_menu ?color ~width ~height state
+      (render_lines_base ?color ~width ~height state)
+  in
   if color = Some false then lines
   else
     let layout = layout_of ~width state in
@@ -8118,6 +8523,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
            == state.live.Tui_live.permission
         && next.live.Tui_live.phase = state.live.Tui_live.phase
         && next.text_selection = state.text_selection
+        && next.tab_menu = state.tab_menu
         && sanitized.mouse_press = state.mouse_press
         && sanitized.tab_dragging = state.tab_dragging
         && sanitized.scrollbar_drag = state.scrollbar_drag
@@ -8325,7 +8731,176 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
           else None
         else state.sel_autoscroll
       in
-      if sel_dragging then
+      let steer_click_hit =
+        if
+          plain_click && state.dialog = None && state.panel = None
+          && state.connect_view = None && state.text_selection = None
+          && not (is_home state)
+        then
+          let steer =
+            List.filter
+              (fun entry ->
+                entry.pending_delivery = Steer
+                && entry.pending_session_id
+                   = Session.id (tui state).Tui.session)
+              state.queued
+          in
+          if steer = [] then None
+          else
+            let lines =
+              render_lines ~color:false ~width:w ~height:h state
+            in
+            List.find_opt
+              (fun entry ->
+                let first =
+                  match String.split_on_char '\n' entry.pending_text with
+                  | [] -> ""
+                  | line :: _ -> String.trim line
+                in
+                if first = "" then false
+                else
+                  let rows =
+                    lines
+                    |> List.mapi (fun i line -> (i, line))
+                    |> List.filter (fun (_, line) ->
+                           let rec contains j =
+                             j + String.length first
+                             <= String.length line
+                             && (String.sub line j (String.length first)
+                                 = first
+                                 || contains (j + 1))
+                           in
+                           contains 0)
+                    |> List.map fst
+                  in
+                  match List.rev rows with
+                  | last :: _ ->
+                      let span =
+                        List.length
+                          (String.split_on_char '\n' entry.pending_text)
+                      in
+                      y >= last && y < last + max 1 span + 1
+                  | [] -> false)
+              steer
+        else None
+      in
+      if state.tab_menu <> None then
+        (* TabContextMenu portal: backdrop mouseDown closes,
+           hover highlights actionable rows, mouseUp runs *)
+        match tab_menu_geometry state with
+        | None -> ({ state with tab_menu = None }, Continue)
+        | Some (left, top, menu_width, menu_height, actions, _) ->
+            let inside =
+              x >= left && x < left + menu_width && y >= top
+              && y < top + menu_height
+            in
+            let index = y - top in
+            let action = if inside then List.nth_opt actions index else None in
+            (match kind with
+             | `Drag ->
+                 let selected =
+                   match action with
+                   | Some a when a.menu_run -> Some index
+                   | _ -> None
+                 in
+                 (match state.tab_menu with
+                  | Some (mx, my, sid, title, _) ->
+                      ( {
+                          state with
+                          tab_menu = Some (mx, my, sid, title, selected);
+                        },
+                        Continue )
+                  | None -> (state, Continue))
+             | `Press `Right -> ({ state with tab_menu = None }, Continue)
+             | `Press `Left when not inside ->
+                 ({ state with tab_menu = None }, Continue)
+             | `Release -> (
+                 match action with
+                 | Some a when a.menu_run && plain_click ->
+                     run_tab_menu_action state index
+                 | _ -> (state, Continue))
+             | _ -> (state, Continue))
+      else if
+        kind = `Press `Right && state.dialog = None
+        && state.panel = None && state.connect_view = None
+        && (let layout = layout_of ~width:w state in
+            if layout.tabs_horizontal then y = 0
+            else x < layout.tabs_width)
+      then
+        (* session-tabs.tsx onMouseDown button=2: tab menu;
+           the + / draft new-session tab lists Recently closed *)
+        let layout = layout_of ~width:w state in
+        let target =
+          if layout.tabs_horizontal && y = 0 then
+            match Tui_sidebar.tab_at_horizontal ~width:w state.tabs x with
+            | Some (_, tab, _) ->
+                if tab.Tui_sidebar.draft then Some (None, None)
+                else
+                  Some
+                    ( Some tab.Tui_sidebar.session_id,
+                      tab.Tui_sidebar.title )
+            | None ->
+                if Tui_sidebar.add_at_horizontal ~width:w state.tabs x
+                then Some (None, None)
+                else None
+          else if (not layout.tabs_horizontal) && x < layout.tabs_width
+          then
+            match
+              Tui_sidebar.tab_at_vertical ~width:layout.tabs_width
+                state.tabs y
+            with
+            | Some (_, tab) ->
+                if tab.Tui_sidebar.draft then Some (None, None)
+                else
+                  Some
+                    ( Some tab.Tui_sidebar.session_id,
+                      tab.Tui_sidebar.title )
+            | None -> None
+          else None
+        in
+        (match target with
+         | Some (session_id, title) ->
+             ( {
+                 state with
+                 tab_menu = Some (x, y, session_id, title, None);
+                 tab_dragging = None;
+                 text_selection = None;
+               },
+               Continue )
+         | None -> (state, Continue))
+      else if
+        plain_click && state.dialog = None && state.panel = None
+        && state.connect_view = None && state.text_selection = None
+        && location_unavailable state <> None
+        && visible_form state = None
+        && not (awaiting_visible_permission state)
+        && y = h - 2
+      then
+        (* location-missing.tsx Choose directory button *)
+        ( open_dialog
+            {
+              state with
+              workspace_recovery = true;
+              screens =
+                {
+                  state.screens with
+                  workspace_project_id =
+                    (tui state).Tui.session.projectID;
+                  workspace_current_directory =
+                    location_unavailable state;
+                };
+            }
+            Workspaces,
+          Continue )
+      else if steer_click_hit <> None then
+        (* routes/session UserMessage onMouseUp: pending steer
+           row opens Pending steer dialog *)
+        let entry = Option.get steer_click_hit in
+        ( open_dialog
+            { state with pending_steer_target = Some entry.pending_id }
+            Pending_steer,
+          Continue )
+      else if sel_dragging then
         let anchor = Option.get state.mouse_press in
         let selection =
           match (state.sel_behavior, state.sel_anchor_span) with
@@ -9440,7 +10015,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         (match (state.connect_view, state.panel, state.dialog) with
          | Some view, _, _ ->
              step_connect_view state view (Tui_dialog.Char text)
-         | None, Some ((Rename | Secret), _), _ ->
+         | None, Some ((Rename | Secret | Btw_prompt | Worktree_name), _), _ ->
              let cursor =
                max 0
                  (min state.rename_cursor
@@ -9469,6 +10044,41 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
          | None, None, None -> step_input state (Tui_input.Paste text))
   | `Key _ as event ->
       if
+        state.tab_menu <> None
+        && (match event with
+            | `Key (`Escape, _) -> true
+            | `Key (`ASCII 'c', mods) -> Tui_notty.has_mod mods `Ctrl
+            | _ -> false)
+      then ({ state with tab_menu = None }, Continue)
+      else if
+        location_unavailable state <> None
+        && state.dialog = None && state.panel = None
+        && state.connect_view = None
+        && visible_form state = None
+        && not (awaiting_visible_permission state)
+        && tab_key_of_event event = None
+      then
+        (* location-missing.tsx replaces the prompt: Enter /
+           Choose directory is the only action, typing never
+           reaches the composer *)
+        if Tui_notty.is_return event then
+          ( open_dialog
+              {
+                state with
+                workspace_recovery = true;
+                screens =
+                  {
+                    state.screens with
+                    workspace_project_id =
+                      (tui state).Tui.session.projectID;
+                    workspace_current_directory =
+                      location_unavailable state;
+                  };
+              }
+              Workspaces,
+            Continue )
+        else (state, Continue)
+      else if
         (* util/selection.ts handleSelectionKey: Ctrl+C copies in
            manual mode, clears in select mode; Escape clears *)
         state.text_selection <> None
@@ -9628,12 +10238,25 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                       Debug_copy
                         (Tui_dialogs.debug_copy_text state.debug_entries) )
                 | `Continue -> (state, Continue))
-            | (Rename | Secret) as panel_kind -> (
+            | (Rename | Secret | Btw_prompt | Worktree_name) as panel_kind -> (
                 match key with
                 | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
                     (close_dialog { state with rename_text = "" }, Continue)
                 | Tui_dialog.Enter -> (
-                    if panel_kind = Secret then
+                    if panel_kind = Worktree_name then
+                      ( close_dialog
+                          { state with rename_text = ""; rename_cursor = 0 },
+                        Workspace_selected
+                          (Worktree.New (String.trim state.rename_text)) )
+                    else if panel_kind = Btw_prompt then
+                      let question = String.trim state.rename_text in
+                      if question = "" then (state, Continue)
+                      else
+                        ( open_btw
+                            { state with rename_text = ""; rename_cursor = 0 }
+                            ~question ~answer:"",
+                          Command ("btw:" ^ question) )
+                    else if panel_kind = Secret then
                       if state.rename_text = "" then (state, Continue)
                       else
                         ( close_dialog { state with rename_text = "" },
@@ -10959,7 +11582,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                           Workspace_delete directory )
                     | Worktree.Ignore -> (state, Continue))))
         | Some (Workspaces, _) when Tui_notty.is_ctrl 'a' event ->
-            (state, Workspace_new)
+            ( open_panel
+                { state with rename_text = ""; rename_cursor = 0 }
+                Worktree_name,
+              Continue )
         | Some (Workspaces, _) when Tui_notty.is_ctrl 'r' event ->
             (state, Workspace_refresh)
         | Some (Workspaces, dialog)
@@ -11467,6 +12093,17 @@ let image_of_state state =
       Tui_pixel.go_upsell_connect_image ~base:(base ())
         ~new_designs:(new_designs state) ~theme ~width ~height
         ?attempt:state.go_attempt ~title:state.go_connect_title ()
+  | Some (Btw_prompt, _) ->
+      Tui_pixel.prompt_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
+        ~title:Tui_screens.btw_title ~placeholder:"Ask anything"
+        ~value:state.rename_text ~cursor:state.rename_cursor ()
+  | Some (Worktree_name, _) ->
+      Tui_pixel.prompt_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
+        ~title:Worktree.name_dialog_title
+        ~placeholder:Worktree.name_dialog_placeholder
+        ~value:state.rename_text ~cursor:state.rename_cursor ()
   | Some (Btw, _) ->
       Tui_pixel.btw_image ~base:(base ())
         ~new_designs:(new_designs state) ~theme ~width ~height
@@ -11640,7 +12277,7 @@ let cursor_style_param state =
   | _, false -> Some 2
 
 let cursor_of_state state =
-  if match state.panel with Some ((Rename | Secret), _) -> true | _ -> false then
+  if match state.panel with Some ((Rename | Secret | Btw_prompt | Worktree_name), _) -> true | _ -> false then
     Some
       (Tui_pixel.prompt_cursor ~width:(width state)
          ~height:(height state) ~value:state.rename_text

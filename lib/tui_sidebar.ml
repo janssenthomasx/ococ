@@ -931,6 +931,28 @@ let reopen_tab stack tabs =
   in
   go (List.rev stack)
 
+(* context/session-tabs.tsx reopen(sessionID): specific entry,
+   consumed from the stack, inserted at its old index *)
+let reopen_tab_by_id stack tabs session_id =
+  match
+    List.find_opt (fun entry -> entry.tab.session_id = session_id) stack
+  with
+  | None -> (stack, None, None)
+  | Some entry ->
+      let stack =
+        List.filter (fun e -> e.tab.session_id <> session_id) stack
+      in
+      if List.exists (fun t -> t.session_id = session_id) tabs then
+        (stack, None, None)
+      else
+        let at = min entry.index (List.length tabs) in
+        let next =
+          List.filteri (fun i _ -> i < at) tabs
+          @ [ entry.tab ]
+          @ List.filteri (fun i _ -> i >= at) tabs
+        in
+        (stack, Some next, Some session_id)
+
 let move_tab tabs session_id index =
   let from =
     find_index (fun t -> t.session_id = session_id) tabs

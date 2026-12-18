@@ -9516,6 +9516,27 @@ let compact_session_now ctx session_id =
   | Some session -> persist_session ctx session
   | None -> ()
 
+(* TUI session.compact: optimistic queued divider is already on
+   screen; admit first, busy turns drain at the steer boundary,
+   idle wake runs off the UI thread so queued -> running shows. *)
+let compact_session_tui ctx session_id =
+  ignore
+    (Cli_wire.compact_admission ~deep:ctx.deep ~store:ctx.store
+       ~session_id);
+  if
+    Session_deep.is_active ctx.deep session_id
+    || Session_execution.is_active session_id
+  then ()
+  else
+    ignore
+      (Thread.create
+         (fun () ->
+           Compaction_exec.wake (compaction_executor ctx) ~session_id ();
+           match Session_store.get ctx.store session_id with
+           | Some session -> persist_session ctx session
+           | None -> ())
+         ())
+
 let build_goal ctx =
   let generate ~session_id ~prompt =
     let session = Session_store.get ctx.store session_id in
@@ -9759,6 +9780,118 @@ let worktree_wiring ctx ~directory =
   (wiring, project)
 
 let () = worktree_wiring_hook := Some worktree_wiring
+
+(* DialogWorkspaces project resolution by session projectID: the
+   session directory may be gone (location recovery), so the
+   checkout comes from the project row, not git discovery. *)
+let workspace_wiring_for_session ctx (session : Session.t) =
+  let paths = Global_paths.current () in
+  let checkout =
+    match ctx.wired with
+    | Some wired -> (
+        match
+          Sqlite_store.get_project (Store_wiring.db wired)
+            session.Session.projectID
+        with
+        | Ok (Some project) -> project.Sqlite_store.worktree
+        | _ ->
+            if
+              Sys.file_exists session.Session.location.directory
+              && Sys.is_directory session.Session.location.directory
+            then
+              match
+                Worktree.git_discover session.Session.location.directory
+              with
+              | Some (top, _) -> top
+              | None -> session.Session.location.directory
+            else Sys.getcwd ())
+    | None ->
+        if
+          Sys.file_exists session.Session.location.directory
+          && Sys.is_directory session.Session.location.directory
+        then session.Session.location.directory
+        else Sys.getcwd ()
+  in
+  let project =
+    Cli_wire.worktree_project
+      ~db:(Option.map Store_wiring.db ctx.wired)
+      ~id:session.Session.projectID ~worktree:checkout
+  in
+  let resolve_project id =
+    if id = session.Session.projectID then Some project else None
+  in
+  let wiring =
+    match ctx.wired with
+    | Some wired ->
+        let db = Store_wiring.db wired in
+        ignore
+          (Sqlite_store.upsert_project db ~id:session.Session.projectID
+             ~worktree:checkout ());
+        Worktree_wire.make_sqlite ~db ~data_dir:paths.data
+          ~resolve_project
+          ?config:(Worktree_wire.config_of ctx.config) ()
+    | None ->
+        Worktree_wire.make ~data_dir:paths.data ~resolve_project
+          ?config:(Worktree_wire.config_of ctx.config) ()
+  in
+  if Sys.file_exists checkout && Sys.is_directory checkout then
+    Worktree_wire.seed_root wiring project;
+  (wiring, project)
+
+(* session.move (handlers/session.ts move): idle or
+   source-unavailable applies now, active takes inbox handoff,
+   same-directory children follow. *)
+let move_session_to ctx (session : Session.t) directory =
+  let home =
+    Option.value (Sys.getenv_opt "HOME")
+      ~default:session.Session.location.directory
+  in
+  match
+    Session_deep.resolve_destination
+      ~session_directory:session.Session.location.directory ~home
+      directory
+  with
+  | Error (Session_deep.Destination_not_found directory) ->
+      Error ("Directory does not exist: " ^ directory)
+  | Error (Session_deep.Destination_not_directory directory) ->
+      Error ("Not a directory: " ^ directory)
+  | Ok destination ->
+      let rec move_one (sess : Session.t) =
+        let here = sess.Session.location.directory in
+        let source_unavailable = not (Sys.file_exists here) in
+        if
+          source_unavailable
+          || not (Session_deep.is_active ctx.deep sess.Session.id)
+        then begin
+          Session_deep.apply_move ctx.deep ~session_id:sess.Session.id
+            destination;
+          sess.Session.projectID <- destination.project_id;
+          sess.Session.location <-
+            {
+              Session.directory = destination.directory;
+              workspaceID = destination.workspace_id;
+            };
+          sess.Session.subpath <- destination.subpath;
+          persist_session ctx sess
+        end
+        else
+          ignore
+            (Session_deep.admit ctx.deep ~session_id:sess.Session.id
+               ~id:(Message.create_id ()) ~kind:"move"
+               ~payload:(Session_deep.move_payload destination)
+               ~delivery:"steer" ~admitted_after:(Session.count sess));
+        Session_store.children ctx.store sess.Session.id
+        |> List.iter (fun listed ->
+               if listed.Session.location.directory = here then
+                 let child =
+                   Option.value
+                     (Session_store.get ctx.store (Session.id listed))
+                     ~default:listed
+                 in
+                 move_one child)
+      in
+      move_one session;
+      Ok session
 
 let run_command args =
   if has_help args then begin
@@ -10770,10 +10903,44 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
            ~connected_ids:ctx.connected_ids ctx.catalog)
       ~agents:ctx.agents ~store:ctx.store
       ~screens:
-        (Tui_data.screens_of_env ~light
-           ~plugin_lines:(plugin_panel_lines ctx)
-           ~plugin_infos:(plugins_of_ctx ctx)
-           ~terminal_lines:(terminal_panel_lines ()) env)
+        (let screens =
+           Tui_data.screens_of_env ~light
+             ~plugin_lines:(plugin_panel_lines ctx)
+             ~plugin_infos:(plugins_of_ctx ctx)
+             ~terminal_lines:(terminal_panel_lines ()) env
+         in
+         if light then screens
+         else
+           (* DialogWorkspaces data: stored inventory for the
+              current session project (checkout resolved from the
+              project row, so a gone session directory still
+              lists its worktrees) + session bindings *)
+           let wiring, project =
+             workspace_wiring_for_session ctx !current_session
+           in
+           {
+             screens with
+             Tui_screens.workspace_roots =
+               Worktree.list wiring.Worktree_wire.service project;
+             workspace_sessions =
+               Session_store.list ctx.store
+                 ~project_id:!current_session.Session.projectID
+                 ~limit:200 ()
+               |> List.map (fun (sess : Session.t) ->
+                      {
+                        Worktree.session_id = sess.Session.id;
+                        parent_id = sess.Session.parentID;
+                        project_id = sess.Session.projectID;
+                        directory = sess.Session.location.directory;
+                        workspace_id =
+                          sess.Session.location.workspaceID;
+                        subpath = sess.Session.subpath;
+                      });
+             workspace_project_id =
+               !current_session.Session.projectID;
+             workspace_current_directory =
+               Some !current_session.Session.location.directory;
+           })
       ~usage_view:(Tui_data.usage_view_of_env env)
       ~settings_stored:(Tui_data.settings_stored_of_env env)
       ~integrations:
@@ -11055,12 +11222,108 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                   reload ctx ~paths:(Global_paths.current ())
                     ~directory
               | None -> Ok ());
+          on_workspace_delete =
+            (fun directory ->
+              let wiring, project =
+                workspace_wiring_for_session ctx !current_session
+              in
+              ignore
+                (Worktree.remove wiring.Worktree_wire.service project
+                   {
+                     Worktree.project_id =
+                       !current_session.Session.projectID;
+                     directory;
+                     force = false;
+                   }));
+          on_workspace_refresh =
+            (fun () ->
+              let wiring, project =
+                workspace_wiring_for_session ctx !current_session
+              in
+              ignore
+                (Worktree.refresh wiring.Worktree_wire.service project));
+          on_workspace_move =
+            (fun state mode selection ->
+              let session = !current_session in
+              let directory_result =
+                match selection with
+                | Worktree.Directory { directory; _ } -> Ok directory
+                | Worktree.New name ->
+                    let wiring, project =
+                      workspace_wiring_for_session ctx session
+                    in
+                    (match
+                       Worktree.create wiring.Worktree_wire.service
+                         project
+                         {
+                           Worktree.project_id =
+                             session.Session.projectID;
+                           from = Some project.Worktree.worktree;
+                           branch = None;
+                           directory = None;
+                           name =
+                             (if String.trim name = "" then None
+                              else Some (String.trim name));
+                         }
+                     with
+                     | Ok created -> Ok created.Worktree.directory
+                     | Error error ->
+                         Error (Worktree.error_message error))
+              in
+              match directory_result with
+              | Error _ as e -> e
+              | Ok directory ->
+                  if mode = `Move || state.Tui_app.workspace_recovery
+                  then
+                    match move_session_to ctx session directory with
+                    | Ok moved ->
+                        current_session := moved;
+                        Ok moved
+                    | Error _ as e -> e
+                  else
+                    (* ordinary Enter: navigate home at the
+                       location (new empty session there) *)
+                    let home =
+                      Option.value (Sys.getenv_opt "HOME")
+                        ~default:directory
+                    in
+                    (match
+                       Session_deep.resolve_destination
+                         ~session_directory:
+                           session.Session.location.directory
+                         ~home directory
+                     with
+                     | Error
+                         (Session_deep.Destination_not_found directory) ->
+                         Error
+                           ("Directory does not exist: " ^ directory)
+                     | Error
+                         (Session_deep.Destination_not_directory
+                            directory) ->
+                         Error ("Not a directory: " ^ directory)
+                     | Ok destination ->
+                         let fresh =
+                           Session.create_new
+                             ~projectID:destination.project_id
+                             ~location:
+                               {
+                                 Session.directory =
+                                   destination.directory;
+                                 workspaceID =
+                                   destination.workspace_id;
+                               }
+                             ?subpath:destination.subpath ()
+                         in
+                         ignore (Session_store.put ctx.store fresh);
+                         persist_session ctx fresh;
+                         current_session := fresh;
+                         Ok fresh));
           on_command =
             (fun name ->
               if name = "session.compact" then begin
                 (* Manual /compact must reach the session: admit
                    + wake on the live session, not just a toast. *)
-                compact_session_now ctx !current_session.Session.id;
+                compact_session_tui ctx !current_session.Session.id;
                 true
               end
               else if name = "goal" || String.starts_with ~prefix:"goal:" name
