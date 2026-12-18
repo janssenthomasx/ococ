@@ -4467,6 +4467,15 @@ let empty_model_ref : Message.model_ref =
 let codemode_hosts : (string, Codemode_exec.host) Hashtbl.t =
   Hashtbl.create 8
 
+(* repl.ts forget: session projector (fork/revert) drops warm
+   bindings in every cached codemode host. *)
+let () =
+  Session_deep.repl_forget_hook :=
+    fun session_id ->
+      Hashtbl.iter
+        (fun _ host -> Codemode_exec.repl_forget host ~session_id)
+        codemode_hosts
+
 (* Inner-tool context of each cached codemode host, so each turn
    can adopt its surface ask + saved approvals into the host
    (execute-script tools ask through the same surface as direct
@@ -6573,6 +6582,8 @@ let media_model_of (model : Models_catalog.model_info) : Tool_media.model =
 let media_env ctx =
   Generate_ops.make_env ~catalog:ctx.catalog ~credentials:ctx.credentials
     ~connected_ids:ctx.connected_ids
+    ?db:(Option.map Store_wiring.db ctx.wired)
+    ~directory:(Sys.getcwd ())
     ~text_generate:(fun ~prompt:_ ~model:_ ->
       Error
         (Server_media.Unavailable
@@ -7202,11 +7213,17 @@ let media_handler_of ctx ~session ~agent =
                                  | Some resolution ->
                                      [ ("resolution", Json.String resolution) ]
                                  | None -> [])
-                              @
-                              match field input "sound" with
-                              | Some (Message.Bool sound) ->
-                                  [ ("sound", Json.Bool sound) ]
-                              | _ -> [])
+                              @ (match field input "sound" with
+                                 | Some (Message.Bool sound) ->
+                                     [ ("sound", Json.Bool sound) ]
+                                 | _ -> [])
+                              @ [
+                                  ("sessionID", Json.String session.Session.id);
+                                  ("name", Json.String file);
+                                  ("path", Json.String file);
+                                  ( "directory",
+                                    Json.String (session_directory session) );
+                                ])
                           in
                           let env = media_env ctx in
                           (* Submit in the foreground so a rejection
@@ -7221,14 +7238,18 @@ let media_handler_of ctx ~session ~agent =
                                       Json.as_string)
                                    ~default:""
                                in
-                               let id =
-                                 "video_" ^ Message.Identifier.ascending ()
-                               in
+                               (* One id贯穿 server/tool/job
+                                  (VideoID video_<descending>). *)
+                               let id = provider_id in
                                let job =
                                  Background_jobs.register
                                    ~session_id:session.Session.id
                                    ~kind:Background_jobs.Video ~id ~path:file
-                                   ~model:model_ref ()
+                                   ~model:model_ref
+                                   ~cancel:(fun () ->
+                                     ignore
+                                       (Generate_ops.video_cancel env id))
+                                   ()
                                in
                                ignore
                                  (Thread.create
@@ -7244,7 +7265,7 @@ let media_handler_of ctx ~session ~agent =
                                           ~kind:"video" ~id ~state body
                                       in
                                       let deadline =
-                                        Unix.gettimeofday () +. 1800.
+                                        Unix.gettimeofday () +. 7200.
                                       in
                                       let rec poll () =
                                         if
@@ -7279,7 +7300,49 @@ let media_handler_of ctx ~session ~agent =
                                                     with
                                                     | Some (Json.Array items) ->
                                                         items
-                                                    | _ -> []
+                                                    | _ -> (
+                                                        (* Completed jobs
+                                                           carry blobs;
+                                                           write each
+                                                           blob's bytes
+                                                           to its path. *)
+                                                        match
+                                                          Json.find "blobs"
+                                                            result
+                                                        with
+                                                        | Some
+                                                            (Json.Array items) ->
+                                                            List.map
+                                                              (fun blob ->
+                                                                Json.Object
+                                                                  [
+                                                                    ( "data",
+                                                                      Json.String
+                                                                        (match
+                                                                           Option.bind
+                                                                             (Json.find
+                                                                                "id"
+                                                                                blob)
+                                                                             Json.as_string
+                                                                         with
+                                                                         | Some
+                                                                             blob_id -> (
+                                                                             match
+                                                                               Generate_ops.video_blob_bytes
+                                                                                 env
+                                                                                 blob_id
+                                                                             with
+                                                                             | Some
+                                                                                 bytes ->
+                                                                                 Generate_ops.base64_encode
+                                                                                   bytes
+                                                                             | None ->
+                                                                                 "")
+                                                                         | None ->
+                                                                             "") );
+                                                                  ])
+                                                              items
+                                                        | _ -> [])
                                                   in
                                                   let written = ref [] in
                                                   let failure = ref None in
@@ -15715,6 +15778,8 @@ let configure_generate_ops ctx =
   Generate_ops.configure
     (Generate_ops.make_env ~catalog:ctx.catalog
        ~credentials:ctx.credentials ~connected_ids:ctx.connected_ids
+       ?db:(Option.map Store_wiring.db ctx.wired)
+       ~directory:(Sys.getcwd ())
        ~text_generate ~user_agent:(user_agent ()) ())
 
 (* Seed the location list endpoints with real data (command /

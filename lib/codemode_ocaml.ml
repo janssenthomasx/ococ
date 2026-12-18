@@ -49,6 +49,11 @@ type value =
   | Json of Message.json
   | Closure of string * expr * env
   | Builtin of string
+  (* fetch.ts StreamingResponse: head fields as JSON plus the host
+     handle of the still-live body. [r.body] collects the rest
+     (text()), [fetch_read r] takes one chunk, [fetch_cancel r]
+     drops it. *)
+  | Response of Message.json * string
 
 and expr =
   | Lit of Message.json
@@ -584,6 +589,7 @@ type context = {
 
 let json_of_value = function
   | Json json -> json
+  | Response (json, _) -> json
   | Closure _ | Builtin _ -> error "function value is not JSON data"
 
 let truthy = function
@@ -616,6 +622,9 @@ let rec eval ctx env = function
           | "string_of_json" ->
               Builtin name
           | "fetch" when List.mem "fetch" ctx.extensions -> Builtin name
+          | ("fetch_read" | "fetch_text" | "fetch_json" | "fetch_cancel")
+            when List.mem "fetch" ctx.extensions ->
+              Builtin name
           | ("agent" | "llm" | "agent_start" | "worker_ask" | "worker_jobs"
             | "worker_stop" | "worker_close")
             when List.mem "agents" ctx.extensions ->
@@ -650,12 +659,29 @@ let rec eval ctx env = function
                   else Codemode_path.sep flavor))
       | _ -> Builtin name)
   | Field (e, field) -> (
-      match json_of_value (eval ctx env e) with
-      | Message.Object fields -> (
-          match List.assoc_opt field fields with
-          | Some json -> Json json
-          | None -> Json Message.Null)
-      | _ -> error "field access .%s on a non-object" field)
+      match eval ctx env e with
+      | Response (json, handle) -> (
+          match field with
+          | "body" -> (
+              match ctx.host_call "fetch_text" [ Message.String handle ] with
+              | Ok json -> Json json
+              | Error message -> error "%s" message)
+          | "text" | "json" | "read" | "cancel" ->
+              Builtin ("fetch_" ^ field ^ ":" ^ handle)
+          | _ -> (
+              match json with
+              | Message.Object fields -> (
+                  match List.assoc_opt field fields with
+                  | Some json -> Json json
+                  | None -> Json Message.Null)
+              | _ -> Json Message.Null))
+      | value -> (
+          match json_of_value value with
+          | Message.Object fields -> (
+              match List.assoc_opt field fields with
+              | Some json -> Json json
+              | None -> Json Message.Null)
+          | _ -> error "field access .%s on a non-object" field))
   | Index (e, idx) -> (
       let target = json_of_value (eval ctx env e) in
       let index = json_of_value (eval ctx env idx) in
@@ -756,7 +782,7 @@ and apply ctx env fn arg_expr =
       let arg = eval ctx env arg_expr in
       eval ctx ((param, arg) :: captured) body
   | Builtin name -> apply_builtin ctx env name arg_expr
-  | Json _ -> error "attempt to call a non-function value"
+  | Json _ | Response _ -> error "attempt to call a non-function value"
 
 and apply_builtin ctx env name arg_expr =
   let arg () = eval ctx env arg_expr in
@@ -851,6 +877,39 @@ and apply_builtin ctx env name arg_expr =
           | _ -> error "%s: invalid argument" name
         in
         (match ctx.host_call name args with
+         | Ok (Message.Object fields as json) when name = "fetch" -> (
+             match List.assoc_opt "__handle" fields with
+             | Some (Message.String handle) -> Response (json, handle)
+             | _ -> Json json)
+         | Ok json -> Json json
+         | Error message -> error "%s" message)
+    | ("fetch_read" | "fetch_text" | "fetch_json" | "fetch_cancel") as op ->
+        let handle =
+          match arg () with
+          | Response (_, handle) -> handle
+          | Json (Message.String handle) -> handle
+          | Json (Message.Object fields) -> (
+              match List.assoc_opt "__handle" fields with
+              | Some (Message.String handle) -> handle
+              | _ -> error "%s needs a fetch response" op)
+          | _ -> error "%s needs a fetch response" op
+        in
+        (match ctx.host_call op [ Message.String handle ] with
+         | Ok json -> Json json
+         | Error message -> error "%s" message)
+    | _ when
+        (String.length name > 11
+         && (String.sub name 0 11 = "fetch_text:"
+            || String.sub name 0 11 = "fetch_json:"
+            || String.sub name 0 11 = "fetch_read:"))
+        || (String.length name > 13
+            && String.sub name 0 13 = "fetch_cancel:") ->
+        let colon = String.index name ':' in
+        let op = String.sub name 0 colon in
+        let handle =
+          String.sub name (colon + 1) (String.length name - colon - 1)
+        in
+        (match ctx.host_call op [ Message.String handle ] with
          | Ok json -> Json json
          | Error message -> error "%s" message)
     | _ when String.length name > 5 && String.sub name 0 5 = "path_" ->

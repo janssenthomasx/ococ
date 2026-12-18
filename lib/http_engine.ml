@@ -35,6 +35,12 @@ type spawned = {
   err_fd : Unix.file_descr;
   engine : Sqrequest.engine;
   writer : Thread.t;
+  (* curl -D header pipe (spawn_stream): curl buffers the -i head
+     until the first body byte on Content-Length responses, so
+     streaming callers read the head from its own pipe and the
+     body from [out]. sqrequest streams head+body on [out] and
+     leaves this unused. *)
+  head_fd : Unix.file_descr option;
 }
 
 type collected = {
@@ -107,13 +113,20 @@ let sq_meta ~method_ ~url ~headers ~redirects =
    argv[0]; it is only called on the curl engine. [redirects] is
    the redirect budget for sqrequest (0 = manual, like
    --max-redirs 0); the curl argv carries its own redirect flags. *)
-let spawn ?(curl_path = "curl") ?stdin_text ~method_ ~url ~headers ~body
-    ~redirects ~curl_argv () =
+let spawn_gen ?(curl_path = "curl") ?stdin_text ~method_ ~url ~headers ~body
+    ~redirects ~curl_argv ~separate_head () =
   let engine = Sqrequest.resolve ~curl_path in
   let config_r, config_w = Unix.pipe ~cloexec:false () in
   Unix.set_close_on_exec config_w;
   let body_r, body_w = Unix.pipe ~cloexec:true () in
   let out_r, out_w = Unix.pipe ~cloexec:true () in
+  let head_r, head_w =
+    if separate_head then
+      let r, w = Unix.pipe ~cloexec:false () in
+      Unix.set_close_on_exec r;
+      (Some r, Some w)
+    else (None, None)
+  in
   (* Every parent end is close-on-exec: a leaked write end keeps
      the child's stdin/config from EOF or the reader from EOF
      after the child exits (the hang class fixed per call site
@@ -136,7 +149,11 @@ let spawn ?(curl_path = "curl") ?stdin_text ~method_ ~url ~headers ~body
         ( curl_path,
           Array.of_list
             (curl_argv
-               (Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int))),
+               (Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int))
+               (match head_w with
+                | Some fd ->
+                    Printf.sprintf "/dev/fd/%d" (Obj.magic fd : int)
+                | None -> "")),
           Option.value stdin_text
             ~default:(Option.value body ~default:"") )
   in
@@ -147,12 +164,14 @@ let spawn ?(curl_path = "curl") ?stdin_text ~method_ ~url ~headers ~body
   | Error message ->
       List.iter
         (fun fd -> try Unix.close fd with _ -> ())
-        [ config_r; config_w; body_r; body_w; out_r; out_w; err_fd ];
+        ([ config_r; config_w; body_r; body_w; out_r; out_w; err_fd ]
+        @ List.filter_map Fun.id [ head_r; head_w ]);
       Error message
   | Ok pid ->
       Unix.close config_r;
       Unix.close body_r;
       Unix.close out_w;
+      (match head_w with Some fd -> Unix.close fd | None -> ());
       (* Config first: curl reads it before sending. On the
          sqrequest engine nobody reads it; closing is enough. *)
       (match engine with
@@ -169,7 +188,20 @@ let spawn ?(curl_path = "curl") ?stdin_text ~method_ ~url ~headers ~body
             try Unix.close body_w with _ -> ())
           ()
       in
-      Ok { pid; out = out_r; err_fd; engine; writer }
+      Ok { pid; out = out_r; err_fd; engine; writer; head_fd = head_r }
+
+let spawn ?curl_path ?stdin_text ~method_ ~url ~headers ~body ~redirects
+    ~curl_argv () =
+  spawn_gen ?curl_path ?stdin_text ~method_ ~url ~headers ~body ~redirects
+    ~curl_argv:(fun config _head -> curl_argv config)
+    ~separate_head:false ()
+
+(* Streaming spawn: [curl_argv config head] should pass
+   [-D head] (and no [-i]) so the head arrives before the body. *)
+let spawn_stream ?curl_path ?stdin_text ~method_ ~url ~headers ~body
+    ~redirects ~curl_argv () =
+  spawn_gen ?curl_path ?stdin_text ~method_ ~url ~headers ~body ~redirects
+    ~curl_argv ~separate_head:true ()
 
 let read_stderr err_fd =
   try
@@ -190,6 +222,9 @@ let kill spawned =
   (try Unix.kill spawned.pid Sys.sigkill with _ -> ());
   (try ignore (Unix.waitpid [] spawned.pid) with _ -> ());
   (try Unix.close spawned.out with _ -> ());
+  (match spawned.head_fd with
+   | Some fd -> (try Unix.close fd with _ -> ())
+   | None -> ());
   (try Unix.close spawned.err_fd with _ -> ())
 
 (* Collect a spawned response: raw curl -i bytes, stderr, exit
@@ -329,3 +364,168 @@ let split_head raw =
          | [] -> None)
   in
   go raw
+
+(* ---------- streaming (codemode fetch.ts StreamingResponse) ---------- *)
+
+type head = {
+  status : int;
+  reason : string;
+  headers : (string * string) list;
+  prefix : string; (* body bytes already read past the head *)
+}
+
+(* Parse one head block; [None] when more bytes are needed,
+   [`Interim rest] for 1xx / proxy CONNECT blocks to skip. *)
+let parse_head raw =
+  let rec find_end i =
+    if i + 4 <= String.length raw && String.sub raw i 4 = "\r\n\r\n" then
+      Some (i, 4)
+    else if i + 2 <= String.length raw && String.sub raw i 2 = "\n\n" then
+      Some (i, 2)
+    else if i < String.length raw then find_end (i + 1)
+    else None
+  in
+  match find_end 0 with
+  | None -> None
+  | Some (index, sep) ->
+      let head_text = String.sub raw 0 index in
+      let rest =
+        String.sub raw (index + sep) (String.length raw - index - sep)
+      in
+      let lines =
+        head_text |> String.split_on_char '\n' |> List.map String.trim
+      in
+      (match lines with
+       | status_line :: header_lines -> (
+           let parts = String.split_on_char ' ' status_line in
+           match parts with
+           | _ :: code :: reason_parts -> (
+               match int_of_string_opt code with
+               | Some code when code >= 100 && code < 200 ->
+                   Some (`Interim rest)
+               | Some 200
+                 when String.lowercase_ascii status_line
+                      |> fun s ->
+                      let needle = "connection established" in
+                      let rec contains i =
+                        i + String.length needle <= String.length s
+                        && (String.sub s i (String.length needle) = needle
+                            || contains (i + 1))
+                      in
+                      contains 0 ->
+                   Some (`Interim rest)
+               | Some code ->
+                   let headers =
+                     List.filter_map
+                       (fun line ->
+                         match String.index_opt line ':' with
+                         | Some i ->
+                             Some
+                               ( String.lowercase_ascii
+                                   (String.trim (String.sub line 0 i)),
+                                 String.trim
+                                   (String.sub line (i + 1)
+                                      (String.length line - i - 1)) )
+                         | None -> None)
+                       header_lines
+                   in
+                   Some
+                     (`Head
+                        {
+                          status = code;
+                          reason = String.concat " " reason_parts;
+                          headers;
+                          prefix = rest;
+                        })
+               | None -> Some (`Bad status_line))
+           | _ -> Some (`Bad status_line))
+       | [] -> Some (`Bad ""))
+
+type stream_error = Timeout | Eof_without_head of string
+
+(* Read until the response head arrives (fetch.ts returns the
+   StreamingResponse at headers, body still live). The child stays
+   running; [read_chunk]/[finish_stream]/[abort_stream] own it. *)
+let read_head ?deadline (spawned : spawned) =
+  let source =
+    match (spawned.engine, spawned.head_fd) with
+    | Sqrequest.Curl, Some fd -> fd
+    | _ -> spawned.out
+  in
+  Unix.set_nonblock source;
+  let raw = Buffer.create 4096 in
+  let chunk = Bytes.create 65536 in
+  let rec loop () =
+    match parse_head (Buffer.contents raw) with
+    | Some (`Head head) -> Ok head
+    | Some (`Interim rest) ->
+        Buffer.clear raw;
+        Buffer.add_string raw rest;
+        loop ()
+    | Some (`Bad line) -> Error (Eof_without_head line)
+    | None ->
+        let wait =
+          match deadline with
+          | None -> -1.0
+          | Some deadline -> deadline -. Unix.gettimeofday ()
+        in
+        if wait <= 0.0 && deadline <> None then Error Timeout
+        else
+          match Unix.select [ source ] [] [] wait with
+          | exception Unix.Unix_error (Unix.EINTR, _, _) -> loop ()
+          | [], _, _ -> Error Timeout
+          | _ -> (
+              match Unix.read source chunk 0 (Bytes.length chunk) with
+              | 0 ->
+                  Error
+                    (Eof_without_head
+                       (String.trim (read_stderr spawned.err_fd)))
+              | n ->
+                  Buffer.add_subbytes raw chunk 0 n;
+                  if Buffer.length raw > 1024 * 1024 then
+                    Error (Eof_without_head "response head too large")
+                  else loop ()
+              | exception Unix.Unix_error (Unix.EAGAIN, _, _) -> loop ()
+              | exception Unix.Unix_error (err, _, _) ->
+                  Error (Eof_without_head (Unix.error_message err)))
+  in
+  loop ()
+
+(* One body chunk: [Ok (Some bytes)], [Ok None] at EOF,
+   [Error Timeout] past the deadline. *)
+let read_chunk ?deadline ?(max = 65536) spawned =
+  let chunk = Bytes.create (min max 65536) in
+  let rec loop () =
+    let wait =
+      match deadline with
+      | None -> -1.0
+      | Some deadline -> deadline -. Unix.gettimeofday ()
+    in
+    if wait <= 0.0 && deadline <> None then Error Timeout
+    else
+      match Unix.select [ spawned.out ] [] [] wait with
+      | exception Unix.Unix_error (Unix.EINTR, _, _) -> loop ()
+      | [], _, _ -> Error Timeout
+      | _ -> (
+          match Unix.read spawned.out chunk 0 (Bytes.length chunk) with
+          | 0 -> Ok None
+          | n -> Ok (Some (Bytes.sub_string chunk 0 n))
+          | exception Unix.Unix_error (Unix.EAGAIN, _, _) -> loop ()
+          | exception Unix.Unix_error _ -> Ok None)
+  in
+  loop ()
+
+(* Reap after EOF: exit status + stderr. *)
+let finish_stream spawned =
+  let _, status = Unix.waitpid [] spawned.pid in
+  Thread.join spawned.writer;
+  (try Unix.close spawned.out with _ -> ());
+  let stderr = read_stderr spawned.err_fd in
+  (try Unix.close spawned.err_fd with _ -> ());
+  (status, stderr)
+
+(* Cancel a live body (reader.cancel / redirect hop): kill the
+   child so no further bytes are produced or downloaded. *)
+let abort_stream spawned =
+  kill spawned;
+  Thread.join spawned.writer

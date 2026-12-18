@@ -35,12 +35,21 @@ type env = {
   user_agent : string;
   now_ms : unit -> int;
   video_jobs : (string, SM.model_ref * string) Hashtbl.t;
+  (* VideoGeneration service wiring: kv + blob store when a
+     database is attached; None keeps the in-memory job table
+     (tests / unwired contexts). *)
+  db : Sqlite_store.t option;
+  blob_dir : string option;
+  directory : string;
+  video_retry_delay_s : float;
+  mutable video_service : Video_generation.service option;
 }
 
 let make_env ~catalog ~credentials ?(getenv = Sys.getenv_opt)
     ?(connected_ids = []) ?(http = Provider_transport.send_collect)
     ~text_generate ?(user_agent = "opencode/latest/2.5.1/cli")
-    ?(now_ms = fun () -> int_of_float (Unix.gettimeofday () *. 1000.)) () =
+    ?(now_ms = fun () -> int_of_float (Unix.gettimeofday () *. 1000.))
+    ?db ?blob_dir ?(directory = "") ?(video_retry_delay_s = 1.0) () =
   {
     catalog;
     credentials;
@@ -51,6 +60,11 @@ let make_env ~catalog ~credentials ?(getenv = Sys.getenv_opt)
     user_agent;
     now_ms;
     video_jobs = Hashtbl.create 16;
+    db;
+    blob_dir;
+    directory;
+    video_retry_delay_s;
+    video_service = None;
   }
 
 (* ---------- helpers ---------- *)
@@ -2970,510 +2984,6 @@ let video_route provider =
           "/interactions" )
   | _ -> None
 
-let video_create env payload =
-  let ref = Option.get (SM.model_ref payload) in
-  let* resolved = resolve env ref "video" in
-  let* secret = require_secret resolved in
-  match video_route ref.provider with
-  | None -> Error (unsupported_route resolved PM.Image)
-  | Some (default_base, start_path, _status_path) ->
-      let base =
-        let base =
-          Option.value (setting_of resolved "baseURL") ~default:default_base
-        in
-        if ref.provider = "minimax" then Ai_media_jobs.minimax_video_base base
-        else base
-      in
-      let frame_of_json = function
-        | Json.String url -> Some (Ai_media_jobs.frame_url url)
-        | Json.Object _ as obj ->
-            let mime =
-              match string_field obj "mediaType" with
-              | Some _ as t -> t
-              | None -> string_field obj "mime"
-            in
-            let url =
-              match (string_field obj "url", string_field obj "data") with
-              | Some _ as url, _ -> url
-              | None, Some data ->
-                  Some
-                    (Printf.sprintf "data:%s;base64,%s"
-                       (Option.value mime ~default:"application/octet-stream")
-                       data)
-              | None, None -> None
-            in
-            Some
-              {
-                Ai_media_jobs.url;
-                file_id =
-                  (match string_field obj "file_id" with
-                   | Some _ as id -> id
-                   | None -> string_field obj "id");
-                media_type = mime;
-                provider = string_field obj "provider";
-              }
-        | _ -> None
-      in
-      let frame_of name =
-        Option.bind (Json.find name payload) frame_of_json
-      in
-      let references =
-        match Json.find "references" payload with
-        | Some (Json.Array items) -> List.filter_map frame_of_json items
-        | _ -> []
-      in
-      let native =
-        merge_opt (settings_native resolved) (Json.find "native" payload)
-      in
-      let body_result =
-        Ai_media_jobs.video_body
-          (Ai_media_jobs.video_options ~provider:ref.provider
-             ~model:resolved.model.model_id
-             ~prompt:
-               (Option.value (string_field payload "prompt") ~default:"")
-             ?start_frame:(frame_of "start")
-             ?end_frame:(frame_of "end") ~references
-             ?duration:(float_field payload "duration")
-             ?aspect:(string_field payload "aspect")
-             ?resolution:(string_field payload "resolution")
-             ?sound:
-               (match Json.find "sound" payload with
-                | Some (Json.Bool sound) -> Some sound
-                | _ -> None)
-             ?native ())
-      in
-      match body_result with
-      | Error e ->
-          Error (SM.Invalid_request { message = e.message; field = None })
-      | Ok body ->
-      let body =
-        match merge_opt (body_overlay resolved) (http_body_of payload) with
-        | Some overlay -> PM.merge body overlay
-        | None -> body
-      in
-      let start_path =
-        if ref.provider = "xai" then Ai_media_jobs.xai_video_path native
-        else start_path
-      in
-      let url =
-        append_query (join_url base start_path) (http_query_of payload)
-      in
-      let request =
-        Provider_transport.make_request ~url ~body:(Json.to_string body)
-          ~headers:
-            (("User-Agent", env.user_agent)
-            :: headers_for resolved secret @ http_headers_of payload)
-          ~auth:(auth_of resolved secret) ()
-      in
-      (match env.http request with
-       | Error error -> Error (provider_error ref.provider error)
-       | Ok (info, text) ->
-           let* json =
-             parse_json_body ~status:info.status ref.provider text
-           in
-           let provider_id =
-             match ref.provider with
-             | "xai" -> string_field json "request_id"
-             | "minimax" -> string_field json "task_id"
-             | _ -> string_field json "id"
-           in
-           let start_status =
-             let doc =
-               if ref.provider = "minimax" then
-                 match Json.find "task" json with
-                 | Some (Json.Object _ as task) -> task
-                 | _ -> json
-               else json
-             in
-             Option.bind (string_field doc "status")
-               (Ai_media_jobs.video_status_of ~provider:ref.provider)
-           in
-           (match provider_id with
-            | None ->
-                Error
-                  (SM.Provider_request
-                     {
-                       provider = ref.provider;
-                       reason = "provider";
-                       message =
-                         Printf.sprintf "%s/%s returned no video job"
-                           ref.provider ref.id;
-                       status = Some info.status;
-                       retry_after_ms = None;
-                     })
-            | Some provider_id
-              when match start_status with
-                   | Some ("failed" | "cancelled" | "expired") -> true
-                   | _ -> false ->
-                let message =
-                  match
-                    Ai_media_jobs.video_result_of ~provider:ref.provider
-                      ~id:provider_id json
-                  with
-                  | Error e -> e.message
-                  | Ok _ -> "Video generation failed"
-                in
-                Error
-                  (SM.Provider_request
-                     {
-                       provider = ref.provider;
-                       reason = "provider";
-                       message;
-                       status = Some info.status;
-                       retry_after_ms = None;
-                     })
-            | Some provider_id ->
-                let id = "vid_" ^ Message.Identifier.ascending () in
-                Hashtbl.replace env.video_jobs id (ref, provider_id);
-                register_media_job payload Background_jobs.Video id;
-                Ok
-                  (Json.Object
-                     [
-                       ("id", Json.String id);
-                       ("status", Json.String "running");
-                     ])))
-
-let video_get env id =
-  match Hashtbl.find_opt env.video_jobs id with
-  | None ->
-      Error
-        (SM.Video_not_found
-           { id; message = Printf.sprintf "Video not found: %s" id })
-  | Some (ref, provider_id) -> (
-      let* resolved = resolve env ref "video" in
-      let* secret = require_secret resolved in
-      match video_route ref.provider with
-      | None ->
-          Error
-            (SM.Video_not_found
-               { id; message = Printf.sprintf "Video not found: %s" id })
-      | Some (default_base, _start_path, status_path) ->
-          let base =
-            let base =
-              Option.value (setting_of resolved "baseURL")
-                ~default:default_base
-            in
-            if ref.provider = "minimax" then
-              Ai_media_jobs.minimax_video_base base
-            else base
-          in
-          let url =
-            join_url base (status_path ^ "/" ^ url_encode provider_id)
-          in
-          let request =
-            Provider_transport.make_request ~url ~body:""
-              ~headers:
-                (("User-Agent", env.user_agent) :: headers_for resolved secret)
-              ~auth:(auth_of resolved secret) ~method_:"GET" ()
-          in
-          (* Status/result read: READ_RETRY on the GET exchange
-             only; the decoded terminal state below is judged
-             after it, never re-read. *)
-          (match read_retry_http env request with
-           | Error error ->
-               (* generate.ts video.status: a read the provider
-                  refuses (not retryable, not a timeout) settles
-                  as the job's failed status; a retryable read
-                  failure that outlived READ_RETRY, and any
-                  timeout, surface as the request error. *)
-               if error.problem = "timeout" || read_retryable error then
-                 Error (provider_error ref.provider error)
-               else
-                 Ok
-                   (Json.Object
-                      [
-                        ("id", Json.String id);
-                        ("status", Json.String "error");
-                        ("reason", Json.String "failed");
-                        ("error", Json.String error.message);
-                      ])
-           | Ok (info, text) ->
-               let* json =
-                 parse_json_body ~status:info.status ref.provider text
-               in
-               let doc =
-                 if ref.provider = "minimax" then
-                   match Json.find "task" json with
-                   | Some (Json.Object _ as task) -> task
-                   | _ -> json
-                 else json
-               in
-               let raw_status =
-                 Option.value (string_field doc "status") ~default:""
-               in
-               let status =
-                 Ai_media_jobs.video_status_of ~provider:ref.provider
-                   raw_status
-               in
-               match status with
-               | Some "completed" -> (
-                   match
-                     Ai_media_jobs.video_result_of ~provider:ref.provider
-                       ~id:provider_id json
-                   with
-                   | Error e ->
-                       Ok
-                         (Json.Object
-                            [
-                              ("id", Json.String id);
-                              ("status", Json.String "error");
-                              ("reason", Json.String "failed");
-                              ("error", Json.String e.message);
-                            ])
-                   | Ok result ->
-                       let url =
-                         match (result.url, result.data) with
-                         | Some url, _ -> url
-                         | None, Some data ->
-                             "data:" ^ result.mime ^ ";base64," ^ data
-                         | None, None -> ""
-                       in
-                       Background_jobs.settle_by_id id
-                         Background_jobs.Completed url;
-                       Ok
-                         (Json.Object
-                            ([
-                               ("id", Json.String id);
-                               ("status", Json.String "completed");
-                               ( "videos",
-                                 Json.Array
-                                   [
-                                     Json.Object
-                                       ([
-                                          ("url", Json.String url);
-                                          ("mime", Json.String result.mime);
-                                        ]
-                                       @ (match result.expires_at_ms with
-                                          | Some expires ->
-                                              [
-                                                ( "expiresAt",
-                                                  Json.Number
-                                                    (Printf.sprintf "%g"
-                                                       expires) );
-                                              ]
-                                          | None -> [])
-                                       @
-                                       match result.duration_seconds with
-                                       | Some duration ->
-                                           [
-                                             ( "durationSeconds",
-                                               Json.Number
-                                                 (Printf.sprintf "%g"
-                                                    duration) );
-                                           ]
-                                       | None -> []);
-                                   ] );
-                             ]
-                            @ (match result.usage with
-                               | Some usage -> [ ("usage", usage) ]
-                               | None -> [])
-                            @
-                            match result.native with
-                            | Some native -> [ ("native", native) ]
-                            | None -> [])))
-               | Some "running" ->
-                   Ok
-                     (Json.Object
-                        [
-                          ("id", Json.String id);
-                          ("status", Json.String "running");
-                        ])
-               | _ ->
-                   let message =
-                     match
-                       Ai_media_jobs.video_result_of
-                         ~provider:ref.provider ~id:provider_id json
-                     with
-                     | Error e -> e.message
-                     | Ok _ -> "Video generation failed"
-                   in
-                   let reason =
-                     match status with
-                     | Some ("cancelled" | "expired" as reason) -> reason
-                     | _ -> "failed"
-                   in
-                   Ok
-                     (Json.Object
-                        [
-                          ("id", Json.String id);
-                          ("status", Json.String "error");
-                          ("reason", Json.String reason);
-                          ("error", Json.String message);
-                        ])))
-(* ---------- media job ops + Files API ---------- *)
-
-(* generation.ts Route: start/status/result/cancel by job id.
-   Inline image routes fail Unsupported before sending
-   (image-job.test.ts); queued Interactions routes submit and
-   read /interactions/{id} (+ /cancel). *)
-let image_job_route env payload operation =
-  let ref = Option.get (SM.model_ref payload) in
-  let* resolved = resolve env ref "image" in
-  let* secret = require_secret resolved in
-  match route_for resolved PM.Image with
-  | None -> Error (unsupported_route resolved PM.Image)
-  | Some route -> (
-      match Ai_media_jobs.image_job_check route operation with
-      | Error e ->
-          Error
-            (SM.Unsupported_model
-               {
-                 provider = ref.provider;
-                 model = ref.id;
-                 capability = "image";
-                 message = e.message;
-               })
-      | Ok () -> Ok (ref, resolved, secret, route))
-
-let image_job_start env payload =
-  let* ref, resolved, secret, route = image_job_route env payload "start" in
-  let images =
-    match Json.find "images" payload with
-    | Some (Json.Array items) ->
-        List.filter_map
-          (fun item ->
-            match
-              ( string_field item "data",
-                string_field item "mime",
-                string_field item "url" )
-            with
-            | Some data, Some mime, _ ->
-                Some (Printf.sprintf "data:%s;base64,%s" mime data)
-            | _, _, Some url -> Some url
-            | _ -> None)
-          items
-    | _ -> []
-  in
-  let request =
-    PM.image_request ~model:resolved.model.model_id
-      ~prompt:(Option.value (string_field payload "prompt") ~default:"")
-      ?n:(int_field payload "n") ?aspect:(string_field payload "aspect")
-      ?resolution:(string_field payload "resolution") ~images
-      ?native:(Json.find "native" payload) ()
-  in
-  match
-    image_body ~provider:ref.provider
-      ~base_url:(base_url_of resolved route) ~default_response_format:None
-      route request
-  with
-  | Error error -> Error (media_error ref.provider error)
-  | Ok body ->
-      let path =
-        PM.path_of route ~model:resolved.model.model_id ~voice:""
-          ~edit:(images <> [])
-      in
-      let* info, text =
-        post env resolved route ~path ~body:(Json.to_string body) secret
-      in
-      let* json = parse_json_body ~status:info.status ref.provider text in
-      (match string_field json "id" with
-       | None ->
-           Error
-             (SM.Provider_request
-                {
-                  provider = ref.provider;
-                  reason = "provider";
-                  message =
-                    Printf.sprintf "%s/%s returned no image job" ref.provider
-                      ref.id;
-                  status = Some info.status;
-                  retry_after_ms = None;
-                })
-       | Some id ->
-           Ok
-             (Json.Object
-                [
-                  ("id", Json.String id);
-                  ("status", Json.String (PM.interactions_status json));
-                ]))
-
-let image_job_read env payload operation =
-  let* ref, resolved, secret, route =
-    image_job_route env payload operation
-  in
-  let id = Option.value (string_field payload "id") ~default:"" in
-  let path =
-    if operation = "cancel" then Ai_media_jobs.interactions_cancel_path id
-    else Ai_media_jobs.interactions_job_path id
-  in
-  if operation = "cancel" then
-    let* _info, _text = post env resolved route ~path ~body:"{}" secret in
-    Ok (Json.Object [ ("id", Json.String id); ("status", Json.String "cancelled") ])
-  else
-    let* info, text = get env resolved route ~path secret in
-    let* json = parse_json_body ~status:info.status ref.provider text in
-    let status = PM.interactions_status json in
-    if operation = "status" then
-      Ok
-        (Json.Object
-           [ ("id", Json.String id); ("status", Json.String status) ])
-    else if status = "running" then
-      Error
-        (SM.Provider_request
-           {
-             provider = ref.provider;
-             reason = "provider";
-             message =
-               Printf.sprintf
-                 "%s generation %s has not finished; await it before \
-                  reading the result"
-                 route.PM.name id;
-             status = Some info.status;
-             retry_after_ms = None;
-           })
-    else if status <> "completed" then
-      Error
-        (SM.Provider_request
-           {
-             provider = ref.provider;
-             reason = "provider";
-             message =
-               Printf.sprintf "%s generation %s was %s" route.PM.name id
-                 status;
-             status = Some info.status;
-             retry_after_ms = None;
-           })
-    else
-      let metadata_key =
-        if ref.provider = "google-vertex" then "vertex" else "google"
-      in
-      (match PM.decode_interactions_images ~metadata_key route json with
-       | Error error -> Error (media_error ~status:info.status ref.provider error)
-       | Ok result ->
-           Ok
-             (Json.Object
-                ([
-                   ( "images",
-                     Json.Array
-                       (List.map
-                          (fun (kind, value, mime) ->
-                            let mime = Option.value mime ~default:"image/png" in
-                            if kind = "b64" then
-                              Json.Object
-                                [
-                                  ("type", Json.String "image");
-                                  ("data", Json.String value);
-                                  ("mime", Json.String mime);
-                                ]
-                            else
-                              Json.Object
-                                [
-                                  ("type", Json.String "image");
-                                  ("url", Json.String value);
-                                  ("mime", Json.String mime);
-                                ])
-                          result.images) );
-                 ]
-                @ [ ("native", result.native) ])))
-
-let image_job_status env payload = image_job_read env payload "status"
-let image_job_result env payload = image_job_read env payload "result"
-let image_job_cancel env payload = image_job_read env payload "cancel"
-
-(* Files API (OpenAI-compatible /files): upload returns the
-   file_id a Media.ref carries; download carries the provider
-   credential only on the provider origin and follows redirects
-   by hand so it never leaks cross-origin (media-io.ts). *)
 (* URL.origin: scheme/host lowercased, default port dropped,
    userinfo/query/fragment never part of it. *)
 let origin_of url =
@@ -3655,11 +3165,883 @@ let download_asset ?provider_origin env resolved secret url =
   in
   go url 0 true
 
+(* ---------- VideoGeneration service (kv + blobs + leader) ---------- *)
+
+let video_service_of env =
+  match env.video_service with
+  | Some _ as service -> service
+  | None -> (
+      match env.db with
+      | None -> None
+      | Some db ->
+          let blob_dir =
+            match env.blob_dir with
+            | Some dir -> dir
+            | None -> Sqlite_store.blob_dir_of db
+          in
+          let service = Video_generation.make_service ~db ~blob_dir in
+          env.video_service <- Some service;
+          Some service)
+
+let video_model_json (ref : SM.model_ref) =
+  Json.Object
+    ([
+       ("providerID", Json.String ref.provider);
+       ("id", Json.String ref.id);
+     ]
+    @
+    match ref.variant with
+    | Some variant -> [ ("variant", Json.String variant) ]
+    | None -> [])
+
+let video_ref_of_record record =
+  SM.model_ref_of_json (Video_generation.model_of record)
+
+let video_remote_of_record = function
+  | Video_generation.Running r -> Some r.remote
+  | _ -> None
+
+let video_progress_fields doc : Video_generation.progress_fields =
+  let number names =
+    List.find_map (fun name -> float_field doc name) names
+  in
+  {
+    Video_generation.queue_position =
+      number [ "queuePosition"; "queue_position" ];
+    queue_wait_seconds =
+      number [ "queueWaitSeconds"; "queue_wait_seconds" ];
+    phase = string_field doc "phase";
+    refine_step = number [ "refineStep"; "refine_step" ];
+    refine_total = number [ "refineTotal"; "refine_total" ];
+    rendered_seconds =
+      number [ "renderedSeconds"; "rendered_seconds" ];
+    window = number [ "window" ];
+    total_windows = number [ "totalWindows"; "total_windows" ];
+    step = number [ "step" ];
+    total_steps = number [ "totalSteps"; "total_steps" ];
+    progress = number [ "progress" ];
+    eta_seconds = number [ "etaSeconds"; "eta_seconds"; "eta" ];
+    preview_urls =
+      (match Json.find "previewUrls" doc with
+       | Some (Json.Array items) ->
+           List.filter_map Json.as_string items
+       | _ -> []);
+  }
+
+(* One provider status read: (doc, raw json) or the gen error.
+   A transport refusal READ_RETRY cannot cure (not retryable, not
+   a timeout) is terminal for the job, as in par66's video_get:
+   the status callback settles it failed instead of polling the
+   same refusal until the deadline. *)
+type video_read_error =
+  | Video_read_error of SM.gen_error
+  | Video_read_refused of string
+
+let video_provider_doc env (ref : SM.model_ref) provider_id =
+  let lift result =
+    Result.map_error (fun error -> Video_read_error error) result
+  in
+  let* resolved = lift (resolve env ref "video") in
+  let* secret = lift (require_secret resolved) in
+  match video_route ref.provider with
+  | None ->
+      Error
+        (Video_read_error
+           (SM.Video_not_found
+              {
+                id = provider_id;
+                message = Printf.sprintf "Video not found: %s" provider_id;
+              }))
+  | Some (default_base, _start_path, status_path) ->
+      let base =
+        let base =
+          Option.value (setting_of resolved "baseURL") ~default:default_base
+        in
+        if ref.provider = "minimax" then
+          Ai_media_jobs.minimax_video_base base
+        else base
+      in
+      let url = join_url base (status_path ^ "/" ^ url_encode provider_id) in
+      let request =
+        Provider_transport.make_request ~url ~body:""
+          ~headers:
+            (("User-Agent", env.user_agent) :: headers_for resolved secret)
+          ~auth:(auth_of resolved secret) ~method_:"GET" ()
+      in
+      (match read_retry_http env request with
+       | Error error ->
+           if error.problem = "timeout" || read_retryable error then
+             Error (Video_read_error (provider_error ref.provider error))
+           else Error (Video_read_refused error.message)
+       | Ok (info, text) ->
+           let* json =
+             lift (parse_json_body ~status:info.status ref.provider text)
+           in
+           let doc =
+             if ref.provider = "minimax" then
+               match Json.find "task" json with
+               | Some (Json.Object _ as task) -> task
+               | _ -> json
+             else json
+           in
+           Ok (resolved, secret, doc, json))
+
+let gen_error_reason_message = function
+  | SM.Provider_request { reason; message; _ } -> (reason, message)
+  | SM.Unavailable { message; _ } -> ("provider", message)
+  | SM.Video_not_found { message; _ } -> ("provider", message)
+  | SM.Invalid_request { message; _ } -> ("invalid_request", message)
+  | SM.Model_not_found { message; _ } -> ("invalid_request", message)
+  | SM.Unsupported_model { message; _ } -> ("invalid_request", message)
+
+let video_callbacks env : Video_generation.callbacks =
+  {
+    status =
+      (fun ~id:_ record ->
+        match (video_ref_of_record record, video_remote_of_record record) with
+        | Some ref, Some remote -> (
+            match video_provider_doc env ref remote with
+            | Error (Video_read_refused message) ->
+                Ok (Video_generation.Status_failed message)
+            | Error (Video_read_error error) ->
+                Error (snd (gen_error_reason_message error))
+            | Ok (_resolved, _secret, doc, json) -> (
+                let raw_status =
+                  Option.value (string_field doc "status") ~default:""
+                in
+                match
+                  Ai_media_jobs.video_status_of ~provider:ref.provider
+                    raw_status
+                with
+                | Some "completed" -> Ok Video_generation.Status_completed
+                | Some "running" ->
+                    Ok
+                      (Video_generation.Status_running
+                         (video_progress_fields doc))
+                | Some "failed" ->
+                    let message =
+                      match
+                        Ai_media_jobs.video_result_of ~provider:ref.provider
+                          ~id:remote json
+                      with
+                      | Error e -> e.message
+                      | Ok _ -> "Video generation failed"
+                    in
+                    Ok (Video_generation.Status_failed message)
+                | Some other -> Ok (Video_generation.Status_other other)
+                | None -> Ok (Video_generation.Status_other raw_status)))
+        | _ -> Error "video record has no model");
+    download =
+      (fun ~id:_ record ->
+        match (video_ref_of_record record, video_remote_of_record record) with
+        | Some ref, Some remote -> (
+            match video_provider_doc env ref remote with
+            | Error (Video_read_refused message) -> Error ("failed", message)
+            | Error (Video_read_error error) ->
+                Error (gen_error_reason_message error)
+            | Ok (resolved, secret, _doc, json) -> (
+                match
+                  Ai_media_jobs.video_result_of ~provider:ref.provider
+                    ~id:remote json
+                with
+                | Error e -> Error ("provider", e.message)
+                | Ok result ->
+                    let bytes_result =
+                      match (result.data, result.url) with
+                      | Some data, _ ->
+                          Ok (Provider_media.base64_decode data)
+                      | None, Some url
+                        when String.length url >= 5
+                             && String.sub url 0 5 = "data:" -> (
+                          match String.index_opt url ',' with
+                          | Some comma ->
+                              Ok
+                                (Provider_media.base64_decode
+                                   (String.sub url (comma + 1)
+                                      (String.length url - comma - 1)))
+                          | None -> Error ("provider", "no video data"))
+                      | None, Some url ->
+                          let provider_origin =
+                            match video_route ref.provider with
+                            | Some (default_base, _, _) ->
+                                origin_of
+                                  (Option.value
+                                     (setting_of resolved "baseURL")
+                                     ~default:default_base)
+                            | None -> origin_of url
+                          in
+                          (match
+                             download_asset ~provider_origin env resolved
+                               secret url
+                           with
+                           | Ok (_info, bytes) -> Ok bytes
+                           | Error error ->
+                               Error (gen_error_reason_message error))
+                      | None, None -> Error ("provider", "no video data")
+                    in
+                    (match bytes_result with
+                     | Error _ as error -> error
+                     | Ok bytes ->
+                         Ok
+                           [
+                             {
+                               Video_generation.bytes;
+                               mime = result.mime;
+                               duration_ms =
+                                 Option.map
+                                   (fun seconds ->
+                                     int_of_float (seconds *. 1000.))
+                                   result.duration_seconds;
+                             };
+                           ])))
+        | _ -> Error ("provider", "video record has no model"));
+    cancel =
+      (fun ~id record ->
+        match (video_ref_of_record record, video_remote_of_record record) with
+        | Some ref, Some remote -> (
+            match
+              ( Ai_media_jobs.video_cancel_spec ~provider:ref.provider
+                  ~id:remote,
+                video_route ref.provider )
+            with
+            | Ok (method_, path), Some (default_base, _start, _status) -> (
+                match resolve env ref "video" with
+                | Error _ -> ()
+                | Ok resolved -> (
+                    match require_secret resolved with
+                    | Error _ -> ()
+                    | Ok secret ->
+                        let base =
+                          let base =
+                            Option.value (setting_of resolved "baseURL")
+                              ~default:default_base
+                          in
+                          if ref.provider = "minimax" then
+                            Ai_media_jobs.minimax_video_base base
+                          else base
+                        in
+                        let request =
+                          Provider_transport.make_request
+                            ~url:(join_url base path)
+                            ~body:(if method_ = "POST" then "{}" else "")
+                            ~method_
+                            ~headers:
+                              (("User-Agent", env.user_agent)
+                              :: headers_for resolved secret)
+                            ~auth:(auth_of resolved secret) ()
+                        in
+                        ignore (env.http request);
+                        Background_jobs.settle_by_id id
+                          Background_jobs.Cancelled ""))
+            | _ -> ())
+        | _ -> ());
+    progress =
+      (fun ~id:_ _progress ->
+        (* Job progress rows are the cli background registry's;
+           the record itself carries no progress. *)
+        ());
+  }
+
+let video_start_polling env =
+  match video_service_of env with
+  | None -> ()
+  | Some service ->
+      Video_generation.start_polling service (video_callbacks env)
+        ~retry_delay_s:env.video_retry_delay_s ~now_ms:env.now_ms;
+      Video_generation.wake service
+
+(* One synchronous poll tick (tests, wait): leader claim, expiry
+   sweep, checks spawned per running job. *)
+let video_tick env =
+  match video_service_of env with
+  | None -> ()
+  | Some service ->
+      Video_generation.tick service (video_callbacks env)
+        ~retry_delay_s:env.video_retry_delay_s (env.now_ms ())
+
+let video_wait env id =
+  let rec loop () =
+    match video_service_of env with
+    | None -> None
+    | Some service -> (
+        match Video_generation.public_job service id (env.now_ms ()) with
+        | None -> None
+        | Some job -> (
+            match string_field job "status" with
+            | Some "running" ->
+                Thread.delay Video_generation.poll_interval_s;
+                loop ()
+            | _ -> Some job))
+  in
+  loop ()
+
+let video_create env payload =
+  let ref = Option.get (SM.model_ref payload) in
+  let* resolved = resolve env ref "video" in
+  let* secret = require_secret resolved in
+  match video_route ref.provider with
+  | None -> Error (unsupported_route resolved PM.Image)
+  | Some (default_base, start_path, _status_path) ->
+      let base =
+        let base =
+          Option.value (setting_of resolved "baseURL") ~default:default_base
+        in
+        if ref.provider = "minimax" then Ai_media_jobs.minimax_video_base base
+        else base
+      in
+      let frame_of_json = function
+        | Json.String url -> Some (Ai_media_jobs.frame_url url)
+        | Json.Object _ as obj ->
+            let mime =
+              match string_field obj "mediaType" with
+              | Some _ as t -> t
+              | None -> string_field obj "mime"
+            in
+            let url =
+              match (string_field obj "url", string_field obj "data") with
+              | Some _ as url, _ -> url
+              | None, Some data ->
+                  Some
+                    (Printf.sprintf "data:%s;base64,%s"
+                       (Option.value mime ~default:"application/octet-stream")
+                       data)
+              | None, None -> None
+            in
+            Some
+              {
+                Ai_media_jobs.url;
+                file_id =
+                  (match string_field obj "file_id" with
+                   | Some _ as id -> id
+                   | None -> string_field obj "id");
+                media_type = mime;
+                provider = string_field obj "provider";
+              }
+        | _ -> None
+      in
+      let frame_of name =
+        Option.bind (Json.find name payload) frame_of_json
+      in
+      let references =
+        match Json.find "references" payload with
+        | Some (Json.Array items) -> List.filter_map frame_of_json items
+        | _ -> []
+      in
+      let native =
+        merge_opt (settings_native resolved) (Json.find "native" payload)
+      in
+      let body_result =
+        Ai_media_jobs.video_body
+          (Ai_media_jobs.video_options ~provider:ref.provider
+             ~model:resolved.model.model_id
+             ~prompt:
+               (Option.value (string_field payload "prompt") ~default:"")
+             ?start_frame:(frame_of "start")
+             ?end_frame:(frame_of "end") ~references
+             ?duration:(float_field payload "duration")
+             ?aspect:(string_field payload "aspect")
+             ?resolution:(string_field payload "resolution")
+             ?sound:
+               (match Json.find "sound" payload with
+                | Some (Json.Bool sound) -> Some sound
+                | _ -> None)
+             ?native ())
+      in
+      match body_result with
+      | Error e ->
+          Error (SM.Invalid_request { message = e.message; field = None })
+      | Ok body ->
+      let body =
+        match merge_opt (body_overlay resolved) (http_body_of payload) with
+        | Some overlay -> PM.merge body overlay
+        | None -> body
+      in
+      let start_path =
+        if ref.provider = "xai" then Ai_media_jobs.xai_video_path native
+        else start_path
+      in
+      let url =
+        append_query (join_url base start_path) (http_query_of payload)
+      in
+      let request =
+        Provider_transport.make_request ~url ~body:(Json.to_string body)
+          ~headers:
+            (("User-Agent", env.user_agent)
+            :: headers_for resolved secret @ http_headers_of payload)
+          ~auth:(auth_of resolved secret) ()
+      in
+      (match env.http request with
+       | Error error -> Error (provider_error ref.provider error)
+       | Ok (info, text) ->
+           let* json =
+             parse_json_body ~status:info.status ref.provider text
+           in
+           let provider_id =
+             match ref.provider with
+             | "xai" -> string_field json "request_id"
+             | "minimax" -> string_field json "task_id"
+             | _ -> string_field json "id"
+           in
+           let start_status =
+             let doc =
+               if ref.provider = "minimax" then
+                 match Json.find "task" json with
+                 | Some (Json.Object _ as task) -> task
+                 | _ -> json
+               else json
+             in
+             Option.bind (string_field doc "status")
+               (Ai_media_jobs.video_status_of ~provider:ref.provider)
+           in
+           (match provider_id with
+            | None ->
+                Error
+                  (SM.Provider_request
+                     {
+                       provider = ref.provider;
+                       reason = "provider";
+                       message =
+                         Printf.sprintf "%s/%s returned no video job"
+                           ref.provider ref.id;
+                       status = Some info.status;
+                       retry_after_ms = None;
+                     })
+            | Some provider_id
+              when match start_status with
+                   | Some ("failed" | "cancelled" | "expired") -> true
+                   | _ -> false ->
+                let message =
+                  match
+                    Ai_media_jobs.video_result_of ~provider:ref.provider
+                      ~id:provider_id json
+                  with
+                  | Error e -> e.message
+                  | Ok _ -> "Video generation failed"
+                in
+                Error
+                  (SM.Provider_request
+                     {
+                       provider = ref.provider;
+                       reason = "provider";
+                       message;
+                       status = Some info.status;
+                       retry_after_ms = None;
+                     })
+            | Some provider_id ->
+                let id = "video_" ^ Message.Identifier.descending () in
+                Hashtbl.replace env.video_jobs id (ref, provider_id);
+                (match video_service_of env with
+                 | Some service ->
+                     (* Written once the provider accepted it, so a
+                        restart resumes polling; the poller wakes. *)
+                     Video_generation.store service id
+                       (Video_generation.Running
+                          {
+                            remote = provider_id;
+                            session_id = string_field payload "sessionID";
+                            name =
+                              (match string_field payload "name" with
+                               | Some _ as name -> name
+                               | None -> string_field payload "path");
+                            model = video_model_json ref;
+                            location =
+                              Json.Object
+                                [
+                                  ( "directory",
+                                    Json.String
+                                      (Option.value
+                                         (string_field payload "directory")
+                                         ~default:env.directory) );
+                                ];
+                            created = env.now_ms ();
+                          });
+                     video_start_polling env
+                 | None -> ());
+                register_media_job payload Background_jobs.Video id;
+                Ok
+                  (Json.Object
+                     [
+                       ("id", Json.String id);
+                       ("status", Json.String "running");
+                     ])))
+
+let video_get env id =
+  match video_service_of env with
+  | Some service -> (
+      match Video_generation.public_job service id (env.now_ms ()) with
+      | Some job ->
+          (match string_field job "status" with
+           | Some "completed" ->
+               Background_jobs.settle_by_id id Background_jobs.Completed ""
+           | Some "error" ->
+               Background_jobs.settle_by_id id Background_jobs.Error_status
+                 (Option.value (string_field job "error") ~default:"")
+           | _ -> ());
+          Ok job
+      | None ->
+          Error
+            (SM.Video_not_found
+               { id; message = Printf.sprintf "Video not found: %s" id }))
+  | None -> (
+  match Hashtbl.find_opt env.video_jobs id with
+  | None ->
+      Error
+        (SM.Video_not_found
+           { id; message = Printf.sprintf "Video not found: %s" id })
+  | Some (ref, provider_id) -> (
+      let* resolved = resolve env ref "video" in
+      let* secret = require_secret resolved in
+      match video_route ref.provider with
+      | None ->
+          Error
+            (SM.Video_not_found
+               { id; message = Printf.sprintf "Video not found: %s" id })
+      | Some (default_base, _start_path, status_path) ->
+          let base =
+            let base =
+              Option.value (setting_of resolved "baseURL")
+                ~default:default_base
+            in
+            if ref.provider = "minimax" then
+              Ai_media_jobs.minimax_video_base base
+            else base
+          in
+          let url =
+            join_url base (status_path ^ "/" ^ url_encode provider_id)
+          in
+          let request =
+            Provider_transport.make_request ~url ~body:""
+              ~headers:
+                (("User-Agent", env.user_agent) :: headers_for resolved secret)
+              ~auth:(auth_of resolved secret) ~method_:"GET" ()
+          in
+          (match read_retry_http env request with
+           | Error error ->
+               (* generate.ts video.status: a read the provider
+                  refuses (not retryable, not a timeout) settles
+                  as the job's failed status; a retryable read
+                  failure that outlived READ_RETRY, and any
+                  timeout, surface as the request error. *)
+               if error.problem <> "timeout" && not (read_retryable error)
+               then
+                 Ok
+                   (Json.Object
+                      [
+                        ("id", Json.String id);
+                        ("status", Json.String "error");
+                        ("reason", Json.String "failed");
+                        ("error", Json.String error.message);
+                      ])
+               else Error (provider_error ref.provider error)
+           | Ok (info, text) ->
+               let* json =
+                 parse_json_body ~status:info.status ref.provider text
+               in
+               let doc =
+                 if ref.provider = "minimax" then
+                   match Json.find "task" json with
+                   | Some (Json.Object _ as task) -> task
+                   | _ -> json
+                 else json
+               in
+               let raw_status =
+                 Option.value (string_field doc "status") ~default:""
+               in
+               let status =
+                 Ai_media_jobs.video_status_of ~provider:ref.provider
+                   raw_status
+               in
+               match status with
+               | Some "completed" -> (
+                   match
+                     Ai_media_jobs.video_result_of ~provider:ref.provider
+                       ~id:provider_id json
+                   with
+                   | Error e ->
+                       Ok
+                         (Json.Object
+                            [
+                              ("id", Json.String id);
+                              ("status", Json.String "error");
+                              ("reason", Json.String "failed");
+                              ("error", Json.String e.message);
+                            ])
+                   | Ok result ->
+                       let url =
+                         match (result.url, result.data) with
+                         | Some url, _ -> url
+                         | None, Some data ->
+                             "data:" ^ result.mime ^ ";base64," ^ data
+                         | None, None -> ""
+                       in
+                       Background_jobs.settle_by_id id
+                         Background_jobs.Completed url;
+                       Ok
+                         (Json.Object
+                            ([
+                               ("id", Json.String id);
+                               ("status", Json.String "completed");
+                               ( "videos",
+                                 Json.Array
+                                   [
+                                     Json.Object
+                                       ([
+                                          ("url", Json.String url);
+                                          ("mime", Json.String result.mime);
+                                        ]
+                                       @ (match result.expires_at_ms with
+                                          | Some expires ->
+                                              [
+                                                ( "expiresAt",
+                                                  Json.Number
+                                                    (Printf.sprintf "%g"
+                                                       expires) );
+                                              ]
+                                          | None -> [])
+                                       @
+                                       match result.duration_seconds with
+                                       | Some duration ->
+                                           [
+                                             ( "durationSeconds",
+                                               Json.Number
+                                                 (Printf.sprintf "%g"
+                                                    duration) );
+                                           ]
+                                       | None -> []);
+                                   ] );
+                             ]
+                            @ (match result.usage with
+                               | Some usage -> [ ("usage", usage) ]
+                               | None -> [])
+                            @
+                            match result.native with
+                            | Some native -> [ ("native", native) ]
+                            | None -> [])))
+               | Some "running" ->
+                   Ok
+                     (Json.Object
+                        [
+                          ("id", Json.String id);
+                          ("status", Json.String "running");
+                        ])
+               | _ ->
+                   let message =
+                     match
+                       Ai_media_jobs.video_result_of
+                         ~provider:ref.provider ~id:provider_id json
+                     with
+                     | Error e -> e.message
+                     | Ok _ -> "Video generation failed"
+                   in
+                   let reason =
+                     match status with
+                     | Some ("cancelled" | "expired" as reason) -> reason
+                     | _ -> "failed"
+                   in
+                   Ok
+                     (Json.Object
+                        [
+                          ("id", Json.String id);
+                          ("status", Json.String "error");
+                          ("reason", Json.String reason);
+                          ("error", Json.String message);
+                        ]))))
+(* ---------- media job ops + Files API ---------- *)
+
+(* generation.ts Route: start/status/result/cancel by job id.
+   Inline image routes fail Unsupported before sending
+   (image-job.test.ts); queued Interactions routes submit and
+   read /interactions/{id} (+ /cancel). *)
+let image_job_route env payload operation =
+  let ref = Option.get (SM.model_ref payload) in
+  let* resolved = resolve env ref "image" in
+  let* secret = require_secret resolved in
+  match route_for resolved PM.Image with
+  | None -> Error (unsupported_route resolved PM.Image)
+  | Some route -> (
+      match Ai_media_jobs.image_job_check route operation with
+      | Error e ->
+          Error
+            (SM.Unsupported_model
+               {
+                 provider = ref.provider;
+                 model = ref.id;
+                 capability = "image";
+                 message = e.message;
+               })
+      | Ok () -> Ok (ref, resolved, secret, route))
+
+let image_job_start env payload =
+  let* ref, resolved, secret, route = image_job_route env payload "start" in
+  let images =
+    match Json.find "images" payload with
+    | Some (Json.Array items) ->
+        List.filter_map
+          (fun item ->
+            match
+              ( string_field item "data",
+                string_field item "mime",
+                string_field item "url" )
+            with
+            | Some data, Some mime, _ ->
+                Some (Printf.sprintf "data:%s;base64,%s" mime data)
+            | _, _, Some url -> Some url
+            | _ -> None)
+          items
+    | _ -> []
+  in
+  let request =
+    PM.image_request ~model:resolved.model.model_id
+      ~prompt:(Option.value (string_field payload "prompt") ~default:"")
+      ?n:(int_field payload "n") ?aspect:(string_field payload "aspect")
+      ?resolution:(string_field payload "resolution") ~images
+      ?native:(Json.find "native" payload) ()
+  in
+  match
+    image_body ~provider:ref.provider
+      ~base_url:(base_url_of resolved route) ~default_response_format:None
+      route request
+  with
+  | Error error -> Error (media_error ref.provider error)
+  | Ok body ->
+      let path =
+        PM.path_of route ~model:resolved.model.model_id ~voice:""
+          ~edit:(images <> [])
+      in
+      let* info, text =
+        post env resolved route ~path ~body:(Json.to_string body) secret
+      in
+      let* json = parse_json_body ~status:info.status ref.provider text in
+      (match string_field json "id" with
+       | None ->
+           Error
+             (SM.Provider_request
+                {
+                  provider = ref.provider;
+                  reason = "provider";
+                  message =
+                    Printf.sprintf "%s/%s returned no image job" ref.provider
+                      ref.id;
+                  status = Some info.status;
+                  retry_after_ms = None;
+                })
+       | Some id ->
+           Ok
+             (Json.Object
+                [
+                  ("id", Json.String id);
+                  ("status", Json.String (PM.interactions_status json));
+                ]))
+
+let image_job_read env payload operation =
+  let* ref, resolved, secret, route =
+    image_job_route env payload operation
+  in
+  let id = Option.value (string_field payload "id") ~default:"" in
+  let path =
+    if operation = "cancel" then Ai_media_jobs.interactions_cancel_path id
+    else Ai_media_jobs.interactions_job_path id
+  in
+  if operation = "cancel" then
+    let* _info, _text = post env resolved route ~path ~body:"{}" secret in
+    Ok (Json.Object [ ("id", Json.String id); ("status", Json.String "cancelled") ])
+  else
+    let* info, text = get env resolved route ~path secret in
+    let* json = parse_json_body ~status:info.status ref.provider text in
+    let status = PM.interactions_status json in
+    if operation = "status" then
+      Ok
+        (Json.Object
+           [ ("id", Json.String id); ("status", Json.String status) ])
+    else if status = "running" then
+      Error
+        (SM.Provider_request
+           {
+             provider = ref.provider;
+             reason = "provider";
+             message =
+               Printf.sprintf
+                 "%s generation %s has not finished; await it before \
+                  reading the result"
+                 route.PM.name id;
+             status = Some info.status;
+             retry_after_ms = None;
+           })
+    else if status <> "completed" then
+      Error
+        (SM.Provider_request
+           {
+             provider = ref.provider;
+             reason = "provider";
+             message =
+               Printf.sprintf "%s generation %s was %s" route.PM.name id
+                 status;
+             status = Some info.status;
+             retry_after_ms = None;
+           })
+    else
+      let metadata_key =
+        if ref.provider = "google-vertex" then "vertex" else "google"
+      in
+      (match PM.decode_interactions_images ~metadata_key route json with
+       | Error error -> Error (media_error ~status:info.status ref.provider error)
+       | Ok result ->
+           Ok
+             (Json.Object
+                ([
+                   ( "images",
+                     Json.Array
+                       (List.map
+                          (fun (kind, value, mime) ->
+                            let mime = Option.value mime ~default:"image/png" in
+                            if kind = "b64" then
+                              Json.Object
+                                [
+                                  ("type", Json.String "image");
+                                  ("data", Json.String value);
+                                  ("mime", Json.String mime);
+                                ]
+                            else
+                              Json.Object
+                                [
+                                  ("type", Json.String "image");
+                                  ("url", Json.String value);
+                                  ("mime", Json.String mime);
+                                ])
+                          result.images) );
+                 ]
+                @ [ ("native", result.native) ])))
+
+let image_job_status env payload = image_job_read env payload "status"
+let image_job_result env payload = image_job_read env payload "result"
+let image_job_cancel env payload = image_job_read env payload "cancel"
+
+(* Files API (OpenAI-compatible /files): upload returns the
+   file_id a Media.ref carries; download carries the provider
+   credential only on the provider origin and follows redirects
+   by hand so it never leaks cross-origin (media-io.ts). *)
 (* Video cancel per protocol spec: google POST .../cancel,
    seedance/minimax/xai DELETE the job, openrouter has no cancel
    endpoint (ai_media_jobs.video_cancel_spec). Unsupported maps to
    InvalidRequest (core/generate.ts providerError). *)
 let video_cancel env id =
+  match video_service_of env with
+  | Some service ->
+      if
+        Video_generation.cancel service (video_callbacks env) id
+          (env.now_ms ())
+      then
+        Ok
+          (Json.Object
+             [
+               ("id", Json.String id);
+               ("status", Json.String "cancelled");
+             ])
+      else
+        Error
+          (SM.Video_not_found
+             { id; message = Printf.sprintf "Video not found: %s" id })
+  | None -> (
   match Hashtbl.find_opt env.video_jobs id with
   | None ->
       Error
@@ -3706,7 +4088,7 @@ let video_cancel env id =
       | Ok _, None ->
           Error
             (SM.Video_not_found
-               { id; message = Printf.sprintf "Video not found: %s" id }))
+               { id; message = Printf.sprintf "Video not found: %s" id })))
 
 (* Video download: result URLs on the provider origin (OpenRouter
    content URLs, Google uri delivery) only download with the API
@@ -3714,7 +4096,24 @@ let video_cancel env id =
 (* Download one result URL of a known job with the provider
    credential scoped to the provider origin (media-io.ts). *)
 let video_download_url env id url =
-  match Hashtbl.find_opt env.video_jobs id with
+  let known =
+    match Hashtbl.find_opt env.video_jobs id with
+    | Some _ as known -> known
+    | None -> (
+        match video_service_of env with
+        | Some service -> (
+            match Video_generation.load service id with
+            | Some record -> (
+                match
+                  ( video_ref_of_record record,
+                    video_remote_of_record record )
+                with
+                | Some ref, Some remote -> Some (ref, remote)
+                | _ -> None)
+            | None -> None)
+        | None -> None)
+  in
+  match known with
   | None ->
       Error
         (SM.Video_not_found
@@ -3732,9 +4131,52 @@ let video_download_url env id url =
       in
       download_asset ~provider_origin env resolved secret url
 
+let video_blob_bytes env blob_id =
+  match video_service_of env with
+  | Some service -> Video_generation.blob_bytes service blob_id
+  | None -> None
+
 let video_download env id =
   let* json = video_get env id in
   match string_field json "status" with
+  | Some "completed"
+    when (match Json.find "blobs" json with
+          | Some (Json.Array (_ :: _)) -> true
+          | _ -> false) -> (
+      match (video_service_of env, Json.find "blobs" json) with
+      | Some service, Some (Json.Array (first :: _)) -> (
+          match string_field first "id" with
+          | Some blob_id -> (
+              match Video_generation.blob_bytes service blob_id with
+              | Some bytes ->
+                  Ok
+                    ( { Provider_transport.status = 200; headers = [] },
+                      bytes )
+              | None ->
+                  Error
+                    (SM.Invalid_request
+                       {
+                         message =
+                           Printf.sprintf "Video %s has no downloadable URL"
+                             id;
+                         field = None;
+                       }))
+          | None ->
+              Error
+                (SM.Invalid_request
+                   {
+                     message =
+                       Printf.sprintf "Video %s has no downloadable URL" id;
+                     field = None;
+                   }))
+      | _ ->
+          Error
+            (SM.Invalid_request
+               {
+                 message =
+                   Printf.sprintf "Video %s has no downloadable URL" id;
+                 field = None;
+               }))
   | Some "completed" -> (
       let url =
         match Json.find "videos" json with

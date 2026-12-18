@@ -305,8 +305,8 @@ let () =
   in
   let code =
     Printf.sprintf
-      "let r = fetch \"%s/hello\" in let a = tools.read { path = \"x\" } in \
-       return (r.body ^ string_of_json a.value)"
+      "let r = fetch \"%s/hello\" in let body = r.body in let a = \
+       tools.read { path = \"x\" } in return (body ^ string_of_json a.value)"
       base
   in
   let program =

@@ -1497,6 +1497,21 @@ type api_response = {
 
 type api_fn = api_request -> (api_response, diagnostic) result
 
+(* fetch.ts StreamingResponse live body: child process + bytes
+   already read past the head. [settle] journals the final
+   collected response once the body ends (EOF/cancel/text), so a
+   suspend/resume replays it instead of refetching. *)
+type fetch_handle = {
+  mutable spawned : Http_engine.spawned option;
+  mutable prefix : string;
+  deadline : float;
+  mutable done_ : bool;
+  mutable read_any : bool;
+  collected : Buffer.t;
+  mutable settle : (Message.json -> unit) option;
+  mutable head_json : Message.json;
+}
+
 type host = {
   entries : tool_entry list;
   handler : handler;
@@ -1548,6 +1563,11 @@ type host = {
   (* Per-cell input bindings (tool.ts bindings): seed env only,
      never persisted into repl_bindings. *)
   mutable seed_bindings : (string * Codemode_ocaml.value) list;
+  fetch_handles : (string, fetch_handle) Hashtbl.t;
+  mutable fetch_counter : int;
+  (* repl.ts pendingMessageIDs: the message whose cell is running,
+     for visible_seq at commit. *)
+  mutable repl_message_id : string option;
 }
 
 (* Tool kinds by path: read and websearch are idempotent in the
@@ -1593,7 +1613,8 @@ let repl_build = "ocaml-1"
 
 let binding_to_json = function
   | Codemode_ocaml.Json json -> json
-  | Codemode_ocaml.Closure _ | Codemode_ocaml.Builtin _ ->
+  | Codemode_ocaml.Closure _ | Codemode_ocaml.Builtin _
+  | Codemode_ocaml.Response _ ->
       Message.Object [ ("$lostNative", Message.Bool true) ]
 
 (* Root blob encoding: tagged per binding so user data that happens
@@ -1611,7 +1632,8 @@ let repl_root_encode bindings =
                     match value with
                     | Codemode_ocaml.Json json ->
                         Message.Object [ ("data", json) ]
-                    | Codemode_ocaml.Closure _ | Codemode_ocaml.Builtin _ ->
+                    | Codemode_ocaml.Closure _ | Codemode_ocaml.Builtin _
+                    | Codemode_ocaml.Response _ ->
                         Message.Object [ ("lostNative", Message.Bool true) ] ))
                 bindings) );
        ])
@@ -1664,11 +1686,22 @@ let repl_commit host ~session_id bindings =
                  ("build", Message.String repl_build);
                ])
         in
+        (* repl.ts visibleSeq: seq of the newest message whose cell
+           fed this snapshot; never moves backwards. *)
+        let visible_seq =
+          match host.repl_message_id with
+          | Some message_id -> (
+              match Sqlite_store.message_seq db session_id message_id with
+              | Some seq -> seq
+              | None -> 0)
+          | None -> 0
+        in
         ignore
           (Sqlite_store.exec db
              (Printf.sprintf
-                "INSERT INTO codemode_repl_session (session_id, visible_seq, root_blob, bytes, metadata, time_updated) VALUES (%s, 0, %s, %d, %s, %Ld) ON CONFLICT(session_id) DO UPDATE SET root_blob = excluded.root_blob, bytes = excluded.bytes, metadata = excluded.metadata, time_updated = excluded.time_updated;"
+                "INSERT INTO codemode_repl_session (session_id, visible_seq, root_blob, bytes, metadata, time_updated) VALUES (%s, %d, %s, %d, %s, %Ld) ON CONFLICT(session_id) DO UPDATE SET visible_seq = MAX(visible_seq, excluded.visible_seq), root_blob = excluded.root_blob, bytes = excluded.bytes, metadata = excluded.metadata, time_updated = excluded.time_updated;"
                 (Sqlite_store.sql_text session_id)
+                visible_seq
                 (Sqlite_store.sql_text root)
                 (String.length root)
                 (Sqlite_store.sql_text metadata)
@@ -1745,6 +1778,107 @@ let repl_put host ~session_id bindings =
   Mutex.unlock host.repl_mutex;
   repl_commit host ~session_id merged
 
+(* repl.ts forget: drop the warm in-memory bindings only; the
+   persisted row stays (revert stage/clear). *)
+let repl_forget host ~session_id =
+  Mutex.lock host.repl_mutex;
+  Hashtbl.remove host.repl_bindings session_id;
+  Mutex.unlock host.repl_mutex
+
+let repl_delete_persisted db ~session_id =
+  ignore
+    (Sqlite_store.exec db
+       ("DELETE FROM codemode_repl_session WHERE session_id = "
+       ^ Sqlite_store.sql_text session_id ^ ";"));
+  ignore
+    (Sqlite_store.exec db
+       ("DELETE FROM codemode_repl_blob_ref WHERE session_id = "
+       ^ Sqlite_store.sql_text session_id ^ ";"));
+  (* Blob rows no session references any more are released. *)
+  ignore
+    (Sqlite_store.exec db
+       "DELETE FROM codemode_repl_blob WHERE hash NOT IN (SELECT hash FROM codemode_repl_blob_ref);")
+
+(* repl.ts releaseSession: forget + delete persisted state. *)
+let repl_release_session host db ~session_id =
+  repl_forget host ~session_id;
+  repl_delete_persisted db ~session_id
+
+(* repl.ts releaseFrom: drop persisted state whose latest cell is
+   at or after [seq] (revert commit boundary). *)
+let repl_release_from host db ~session_id ~seq =
+  repl_forget host ~session_id;
+  match
+    Sqlite_store.query_one db [ "visible_seq" ]
+      ("FROM codemode_repl_session WHERE session_id = "
+      ^ Sqlite_store.sql_text session_id)
+  with
+  | Ok (Some [ Some visible ]) -> (
+      match int_of_string_opt visible with
+      | Some visible when visible >= seq ->
+          repl_delete_persisted db ~session_id
+      | _ -> ())
+  | _ -> ()
+
+(* repl.ts fork: share the source snapshot + blob refs with the
+   target when forked at or after its latest cell
+   (visible_seq <= through_seq); earlier forks start empty. *)
+let repl_fork host db ~source_id ~target_id ~through_seq =
+  match through_seq with
+  | None -> ()
+  | Some through_seq ->
+      repl_forget host ~session_id:target_id;
+      if source_id <> target_id then
+        match
+          Sqlite_store.query_one db [ "visible_seq" ]
+            ("FROM codemode_repl_session WHERE session_id = "
+            ^ Sqlite_store.sql_text source_id)
+        with
+        | Ok (Some [ Some visible ]) -> (
+            match int_of_string_opt visible with
+            | Some visible when visible <= through_seq ->
+                repl_delete_persisted db ~session_id:target_id;
+                ignore
+                  (Sqlite_store.exec db
+                     (Printf.sprintf
+                        "INSERT INTO codemode_repl_session (session_id, visible_seq, root_blob, bytes, metadata, time_updated) SELECT %s, visible_seq, root_blob, bytes, metadata, time_updated FROM codemode_repl_session WHERE session_id = %s ON CONFLICT(session_id) DO UPDATE SET visible_seq = excluded.visible_seq, root_blob = excluded.root_blob, bytes = excluded.bytes, metadata = excluded.metadata, time_updated = excluded.time_updated;"
+                        (Sqlite_store.sql_text target_id)
+                        (Sqlite_store.sql_text source_id)));
+                ignore
+                  (Sqlite_store.exec db
+                     (Printf.sprintf
+                        "INSERT OR IGNORE INTO codemode_repl_blob_ref (session_id, hash) SELECT %s, hash FROM codemode_repl_blob_ref WHERE session_id = %s;"
+                        (Sqlite_store.sql_text target_id)
+                        (Sqlite_store.sql_text source_id)))
+            | _ -> ())
+        | _ -> ()
+
+(* repl.ts isEmpty (persisted side): no row, or a row from another
+   mode/build, counts empty. *)
+let repl_is_empty host db ~session_id =
+  Mutex.lock host.repl_mutex;
+  let warm = Hashtbl.mem host.repl_bindings session_id in
+  Mutex.unlock host.repl_mutex;
+  if warm then false
+  else
+    match
+      Sqlite_store.query_one db [ "metadata" ]
+        ("FROM codemode_repl_session WHERE session_id = "
+        ^ Sqlite_store.sql_text session_id)
+    with
+    | Ok (Some [ Some text ]) -> (
+        match Json.parse text with
+        | Ok json -> (
+            match message_of_json json with
+            | Message.Object fields ->
+                List.assoc_opt "mode" fields
+                <> Some (Message.String (repl_mode_key host))
+                || List.assoc_opt "build" fields
+                   <> Some (Message.String repl_build)
+            | _ -> true)
+        | Error _ -> true)
+    | _ -> true
+
 (* OCaml codemode only: creating a host never spawns Bun/Node.
    [?runtime] is accepted and ignored for call-site compatibility
    (it named the deleted JS host executable). *)
@@ -1774,6 +1908,9 @@ let spawn ?runtime:_ ~entries ~handler ?(limits = no_limits) ?api () =
     repl_db = None;
     repl_agents = false;
     seed_bindings = [];
+    fetch_handles = Hashtbl.create 4;
+    fetch_counter = 0;
+    repl_message_id = None;
   }
 
 (* No host process to stop; kept for call-site compatibility. *)
@@ -2962,20 +3099,43 @@ let seed_of_run_id run_id =
 
 (* fetch.ts response shape for the OCaml surface: the streaming
    response's data fields plus the body text (json_of_string it). *)
-let fetch_response_json ~status ~headers ~url ~redirected ~body =
-  Message.Object
-    [
-      ("status", Message.Int status);
-      ("statusText", Message.String (Http_server.reason status));
-      ("ok", Message.Bool (status >= 200 && status < 300));
-      ( "headers",
-        Message.Object
-          (List.map (fun (name, value) -> (name, Message.String value)) headers) );
-      ("url", Message.String url);
-      ("redirected", Message.Bool redirected);
-      ("body", Message.String body);
-    ]
+let merge_headers headers =
+  List.fold_left
+    (fun acc (name, value) ->
+      match List.assoc_opt name acc with
+      | Some existing ->
+          (name, existing ^ ", " ^ value)
+          :: List.remove_assoc name acc
+      | None -> acc @ [ (name, value) ])
+    [] headers
 
+(* fetch.ts StreamingResponse data fields; [body] is present only
+   once collected (journal replay / settled), [__handle] names the
+   live body for fetch_read/fetch_text/fetch_cancel. *)
+let fetch_response_json ?(reason = "") ?handle ~status ~headers ~url
+    ~redirected ~body () =
+  Message.Object
+    ([
+       ("status", Message.Int status);
+       ( "statusText",
+         Message.String
+           (if reason <> "" then reason else Http_server.reason status) );
+       ("ok", Message.Bool (status >= 200 && status < 300));
+       ( "headers",
+         Message.Object
+           (List.map
+              (fun (name, value) -> (name, Message.String value))
+              (merge_headers headers)) );
+       ("url", Message.String url);
+       ("redirected", Message.Bool redirected);
+     ]
+    @ (match body with
+       | Some body -> [ ("body", Message.String body) ]
+       | None -> [])
+    @
+    match handle with
+    | Some handle -> [ ("__handle", Message.String handle) ]
+    | None -> [])
 let fetch_init args =
   let url, init =
     match args with
@@ -3086,7 +3246,7 @@ let resolve_location base location =
 (* fetch.ts request loop: manual redirects, each hop checked
    (assertNotDenied), 30s timeout, redirected() method/header
    rules. [check ~url ~redirected_from] is the per-hop gate. *)
-let perform_fetch
+let perform_fetch host
     ~(check : url:string -> redirected_from:string -> (unit, string) result)
     ~(url : string) ~(method_ : string)
     ~(headers : (string * string) list) ~(body : string option)
@@ -3095,48 +3255,72 @@ let perform_fetch
     Unix.gettimeofday () +. (float_of_int Codemode_fetch.timeout_ms /. 1000.)
   in
   let rec loop ~redirects ~target ~method_ ~headers ~body =
-    let curl_argv _config =
-      [ "curl"; "-q"; "-sS"; "-i"; "--max-redirs"; "0"; "-X"; method_ ]
+    let curl_argv _config head =
+      [ "curl"; "-q"; "-sS"; "-D"; head; "-N"; "--compressed";
+        "--max-redirs"; "0"; "-X"; method_ ]
       @ List.concat_map (fun (name, value) -> [ "-H"; name ^ ": " ^ value ]) headers
       @ (match body with Some _ -> [ "--data-binary"; "@-" ] | None -> [])
       @ [ "--"; target ]
     in
     match
-      Http_engine.request ~method_ ~url:target ~headers ~body ~redirects:0
-        ~curl_argv ~deadline ~cap:(64 * 1024 * 1024) ()
+      Http_engine.spawn_stream ~method_ ~url:target ~headers ~body ~redirects:0
+        ~curl_argv ()
     with
     | Error message -> Error (diagnostic "ExecutionFailure" message)
-    | Ok collected ->
-        if collected.Http_engine.too_large then
-          Error
-            (diagnostic "ExecutionFailure"
-               "fetch response body exceeded the 64MiB limit")
-        else if collected.Http_engine.timed_out then
-          Error
-            (diagnostic "ExecutionFailure"
-               (Printf.sprintf "fetch timed out after %dms"
-                  Codemode_fetch.timeout_ms))
-        else
-          match Http_engine.split_head collected.Http_engine.raw with
-          | None ->
-              let detail = String.trim collected.Http_engine.stderr in
-              Error
-                (diagnostic "ExecutionFailure"
-                   (if detail <> "" then detail
-                    else
-                      Printf.sprintf "fetch failed with exit code %d"
-                        (Http_engine.exit_code collected.Http_engine.status)))
-          | Some (status, response_headers, response_body) -> (
-              let location = List.assoc_opt "location" response_headers in
-              if
-                (not (Codemode_fetch.is_redirect_status status))
-                || location = None || redirect = "manual"
-              then
-                Ok
-                  (fetch_response_json ~status ~headers:response_headers
-                     ~url:target ~redirected:(redirects > 0)
-                     ~body:response_body)
-              else if redirect = "error" then
+    | Ok spawned -> (
+        match Http_engine.read_head ~deadline spawned with
+        | Error Http_engine.Timeout ->
+            Http_engine.abort_stream spawned;
+            Error
+              (diagnostic "ExecutionFailure"
+                 (Printf.sprintf "fetch timed out after %dms"
+                    Codemode_fetch.timeout_ms))
+        | Error (Http_engine.Eof_without_head detail) ->
+            let status, stderr = Http_engine.finish_stream spawned in
+            let detail =
+              if detail <> "" then detail else String.trim stderr
+            in
+            Error
+              (diagnostic "ExecutionFailure"
+                 (if detail <> "" then detail
+                  else
+                    Printf.sprintf "fetch failed with exit code %d"
+                      (Http_engine.exit_code status)))
+        | Ok head ->
+            let status = head.Http_engine.status in
+            let response_headers = head.Http_engine.headers in
+            let location = List.assoc_opt "location" response_headers in
+            if
+              (not (Codemode_fetch.is_redirect_status status))
+              || location = None || redirect = "manual"
+            then begin
+              host.fetch_counter <- host.fetch_counter + 1;
+              let handle_id =
+                Printf.sprintf "fetch-%d" host.fetch_counter
+              in
+              let json =
+                fetch_response_json ~reason:head.Http_engine.reason
+                  ~handle:handle_id ~status ~headers:response_headers
+                  ~url:target ~redirected:(redirects > 0) ~body:None ()
+              in
+              Hashtbl.replace host.fetch_handles handle_id
+                {
+                  spawned = Some spawned;
+                  prefix = head.Http_engine.prefix;
+                  deadline;
+                  done_ = false;
+                  read_any = false;
+                  collected = Buffer.create 8192;
+                  settle = None;
+                  head_json = json;
+                };
+              Ok json
+            end
+            else begin
+              (* fetch.ts: response.body?.cancel() on redirect hops;
+                 the hop body is never downloaded. *)
+              Http_engine.abort_stream spawned;
+              if redirect = "error" then
                 Error
                   (diagnostic "ExecutionFailure"
                      (Printf.sprintf
@@ -3152,10 +3336,9 @@ let perform_fetch
                   Codemode_fetch.strip_fragment
                     (resolve_location target (Option.get location))
                 in
-                match
-                  Codemode_fetch.validate_redirect ~from:target next
-                with
-                | Error message -> Error (diagnostic "ExecutionFailure" message)
+                match Codemode_fetch.validate_redirect ~from:target next with
+                | Error message ->
+                    Error (diagnostic "ExecutionFailure" message)
                 | Ok next -> (
                     match check ~url:next ~redirected_from:target with
                     | Error message ->
@@ -3170,8 +3353,7 @@ let perform_fetch
                               List.filter
                                 (fun (name, _) ->
                                   not
-                                    (List.mem
-                                       (String.lowercase_ascii name)
+                                    (List.mem (String.lowercase_ascii name)
                                        [
                                          "content-type";
                                          "content-length";
@@ -3198,11 +3380,205 @@ let perform_fetch
                               headers
                           else headers
                         in
-                        loop ~redirects:(redirects + 1) ~target:next ~method_
-                          ~headers ~body:(if to_get then None else body)))
+                        loop ~redirects:(redirects + 1) ~target:next
+                          ~method_ ~headers
+                          ~body:(if to_get then None else body))
+            end)
   in
   loop ~redirects:0 ~target:url ~method_ ~headers ~body
 
+(* StreamingResponse body operations. A body is single-consume:
+   fetch_read takes chunks until done, fetch_text/fetch_json
+   collect the rest (only before any read), fetch_cancel drops
+   it. The 30s deadline covers reads, not just the head. *)
+let fetch_handle_of host args =
+  match args with
+  | [ Message.String handle ] -> Hashtbl.find_opt host.fetch_handles handle
+  | _ -> None
+
+let fetch_settle_handle handle =
+  match handle.settle with
+  | None -> ()
+  | Some settle ->
+      handle.settle <- None;
+      let body = Buffer.contents handle.collected in
+      let fields =
+        match handle.head_json with
+        | Message.Object fields ->
+            List.filter (fun (name, _) -> name <> "__handle") fields
+            @ [ ("body", Message.String body) ]
+        | other -> [ ("body", Message.String body); ("head", other) ]
+      in
+      settle (Message.Object fields)
+
+let fetch_finish handle =
+  if not handle.done_ then begin
+    handle.done_ <- true;
+    (match handle.spawned with
+     | Some spawned ->
+         handle.spawned <- None;
+         ignore (Http_engine.finish_stream spawned)
+     | None -> ());
+    fetch_settle_handle handle
+  end
+
+let fetch_abort handle =
+  if not handle.done_ then begin
+    handle.done_ <- true;
+    handle.prefix <- "";
+    (match handle.spawned with
+     | Some spawned ->
+         handle.spawned <- None;
+         Http_engine.abort_stream spawned
+     | None -> ());
+    fetch_settle_handle handle
+  end
+
+let fetch_read_chunk host args =
+  match fetch_handle_of host args with
+  | None -> Error "fetch response body is no longer available"
+  | Some handle ->
+      if handle.done_ then
+        Ok
+          (Message.Object
+             [ ("done", Message.Bool true); ("value", Message.String "") ])
+      else if handle.prefix <> "" then begin
+        let value = handle.prefix in
+        handle.prefix <- "";
+        handle.read_any <- true;
+        Buffer.add_string handle.collected value;
+        Ok
+          (Message.Object
+             [ ("done", Message.Bool false); ("value", Message.String value) ])
+      end
+      else
+        match handle.spawned with
+        | None ->
+            fetch_finish handle;
+            Ok
+              (Message.Object
+                 [
+                   ("done", Message.Bool true);
+                   ("value", Message.String "");
+                 ])
+        | Some spawned -> (
+            match
+              Http_engine.read_chunk ~deadline:handle.deadline spawned
+            with
+            | Error Http_engine.Timeout ->
+                fetch_abort handle;
+                Error
+                  (Printf.sprintf "fetch timed out after %dms"
+                     Codemode_fetch.timeout_ms)
+            | Error (Http_engine.Eof_without_head _) ->
+                fetch_finish handle;
+                Ok
+                  (Message.Object
+                     [
+                       ("done", Message.Bool true);
+                       ("value", Message.String "");
+                     ])
+            | Ok None ->
+                fetch_finish handle;
+                Ok
+                  (Message.Object
+                     [
+                       ("done", Message.Bool true);
+                       ("value", Message.String "");
+                     ])
+            | Ok (Some value) ->
+                handle.read_any <- true;
+                Buffer.add_string handle.collected value;
+                Ok
+                  (Message.Object
+                     [
+                       ("done", Message.Bool false);
+                       ("value", Message.String value);
+                     ]))
+
+let fetch_collect host args =
+  match fetch_handle_of host args with
+  | None -> Error "fetch response body is no longer available"
+  | Some handle ->
+      if handle.read_any && not handle.done_ then
+        Error "Body is disturbed or locked"
+      else if handle.done_ then
+        Ok (Message.String (Buffer.contents handle.collected))
+      else begin
+        let cap = 64 * 1024 * 1024 in
+        let rec loop () =
+          if Buffer.length handle.collected > cap then begin
+            fetch_abort handle;
+            Error "fetch response body exceeded the 64MiB limit"
+          end
+          else
+            match
+              fetch_read_chunk host
+                [ Message.String
+                    (match args with
+                     | [ Message.String handle ] -> handle
+                     | _ -> "") ]
+            with
+            | Error _ as error -> error
+            | Ok (Message.Object fields) -> (
+                match List.assoc_opt "done" fields with
+                | Some (Message.Bool true) ->
+                    Ok (Message.String (Buffer.contents handle.collected))
+                | _ -> loop ())
+            | Ok _ -> loop ()
+        in
+        (* read_any was just set by the first chunk; collect owns
+           the body from here. *)
+        loop ()
+      end
+
+let fetch_body_op host op args =
+  match op with
+  | "fetch_read" -> fetch_read_chunk host args
+  | "fetch_text" -> fetch_collect host args
+  | "fetch_json" -> (
+      match fetch_collect host args with
+      | Error _ as error -> error
+      | Ok (Message.String text) -> (
+          match Json.parse text with
+          | Ok json -> Ok (message_of_json json)
+          | Error e -> Error e.Json.message)
+      | Ok other -> Ok other)
+  | "fetch_cancel" -> (
+      match fetch_handle_of host args with
+      | None -> Ok Message.Null
+      | Some handle ->
+          fetch_abort handle;
+          Ok Message.Null)
+  | _ -> Error ("unknown fetch operation " ^ op)
+
+(* Register a synthetic live body (journal replay / opencode api):
+   reads serve [body] as one chunk, then done. *)
+let fetch_register_synthetic host json body =
+  host.fetch_counter <- host.fetch_counter + 1;
+  let handle_id = Printf.sprintf "fetch-%d" host.fetch_counter in
+  let json =
+    match json with
+    | Message.Object fields ->
+        Message.Object
+          (List.filter
+             (fun (name, _) -> name <> "__handle" && name <> "body")
+             fields
+          @ [ ("__handle", Message.String handle_id) ])
+    | other -> other
+  in
+  Hashtbl.replace host.fetch_handles handle_id
+    {
+      spawned = None;
+      prefix = body;
+      deadline = Unix.gettimeofday () +. 3600.0;
+      done_ = false;
+      read_any = false;
+      collected = Buffer.create 256;
+      settle = None;
+      head_json = json;
+    };
+  json
 (* Bun.* argument -> bun_call params. *)
 let bun_params method_name args =
   match args with
@@ -3270,11 +3646,13 @@ let direct_host_call host method_name args =
                         with
                         | Ok response ->
                             Ok
-                              (fetch_response_json
-                                 ~status:response.api_status
-                                 ~headers:response.api_response_headers ~url
-                                 ~redirected:false
-                                 ~body:response.api_response_body)
+                              (fetch_register_synthetic host
+                                 (fetch_response_json
+                                    ~reason:response.api_status_text
+                                    ~status:response.api_status
+                                    ~headers:response.api_response_headers
+                                    ~url ~redirected:false ~body:None ())
+                                 response.api_response_body)
                         | Error d -> Error d.message)))
           else
             match Codemode_fetch.validate_initial url with
@@ -3290,13 +3668,15 @@ let direct_host_call host method_name args =
                 | Error message -> Error message
                 | Ok () ->
                     diag_result
-                      (perform_fetch
+                      (perform_fetch host
                          ~check:(fun ~url ~redirected_from ->
                            match host.fetch_assert_not_denied with
                            | Some assert_not_denied ->
                                assert_not_denied ~url ~redirected_from
                            | None -> Ok ())
                          ~url ~method_ ~headers ~body ~redirect))))
+  | ("fetch_read" | "fetch_text" | "fetch_json" | "fetch_cancel") as op ->
+      fetch_body_op host op args
   | ("agent" | "llm" | "agent_start") as kind -> (
       match host.handler.agents with
       | None -> agents_unavailable
@@ -3498,37 +3878,48 @@ let execute_ocaml_journaled host run ~session_id ~mode ~timeout_ms parsed =
                 | Some (Message.Object api) ->
                     let get name = List.assoc_opt name api in
                     Ok
-                      (fetch_response_json
-                         ~status:
-                           (match get "status" with
-                            | Some (Message.Int n) -> n
-                            | _ -> 0)
-                         ~headers:
-                           (match get "headers" with
-                            | Some (Message.Array pairs) ->
-                                List.filter_map
-                                  (function
-                                    | Message.Array
-                                        [ Message.String n; Message.String v ] ->
-                                        Some (n, v)
-                                    | _ -> None)
-                                  pairs
-                            | _ -> [])
-                         ~url
-                         ~redirected:false
-                         ~body:
-                           (match get "body" with
-                            | Some (Message.String b) -> b
-                            | _ -> ""))
+                      (fetch_register_synthetic host
+                         (fetch_response_json
+                            ~reason:
+                              (match get "statusText" with
+                               | Some (Message.String t) -> t
+                               | _ -> "")
+                            ~status:
+                              (match get "status" with
+                               | Some (Message.Int n) -> n
+                               | _ -> 0)
+                            ~headers:
+                              (match get "headers" with
+                               | Some (Message.Array pairs) ->
+                                   List.filter_map
+                                     (function
+                                       | Message.Array
+                                           [ Message.String n;
+                                             Message.String v ] ->
+                                           Some (n, v)
+                                       | _ -> None)
+                                     pairs
+                               | _ -> [])
+                            ~url ~redirected:false ~body:None ())
+                         (match get "body" with
+                          | Some (Message.String b) -> b
+                          | _ -> ""))
                 | _ -> Error "fetch: malformed api response")
             | _, Ok (Message.Object fields)
               when List.mem_assoc "replayed" fields -> (
                 match List.assoc_opt "replayed" fields with
+                | Some (Message.Object final_fields as final) ->
+                    let body =
+                      match List.assoc_opt "body" final_fields with
+                      | Some (Message.String b) -> b
+                      | _ -> ""
+                    in
+                    Ok (fetch_register_synthetic host final body)
                 | Some final -> Ok final
                 | None -> Error "fetch: malformed replay")
             | Some entry, Ok _ ->
                 let outcome =
-                  perform_fetch
+                  perform_fetch host
                     (* fetch.ts: redirect checks happen inside the
                        one fetch host call; they must not consume
                        journal seqs (resume would misalign). *)
@@ -3540,9 +3931,32 @@ let execute_ocaml_journaled host run ~session_id ~mode ~timeout_ms parsed =
                     ~url:(Codemode_fetch.strip_fragment url) ~method_
                     ~headers ~body ~redirect
                 in
-                settle host run entry outcome;
+                (match outcome with
+                 | Ok (Message.Object fields) -> (
+                     match List.assoc_opt "__handle" fields with
+                     | Some (Message.String handle_id) -> (
+                         match
+                           Hashtbl.find_opt host.fetch_handles handle_id
+                         with
+                         | Some handle ->
+                             (* Entry settles when the live body ends
+                                (EOF/cancel/text), with the collected
+                                body, so resume replays it. Until
+                                then a POST stays Running_blocking
+                                (suspend refused, as the original
+                                refuses suspend with a live body)
+                                and a GET stays idempotent. *)
+                             handle.settle <-
+                               Some
+                                 (fun final ->
+                                   settle host run entry (Ok final))
+                         | None -> settle host run entry outcome)
+                     | _ -> settle host run entry outcome)
+                 | _ -> settle host run entry outcome);
                 diag_result outcome
             | None, Ok _ -> Error "fetch: not admitted"))
+    | ("fetch_read" | "fetch_text" | "fetch_json" | "fetch_cancel") as op ->
+        fetch_body_op host op args
     | ("agent" | "llm" | "agent_start") as kind ->
         diag_result
           (call kind (Message.Object [ ("args", Message.Array args) ]))
@@ -4152,6 +4566,19 @@ let rec suspend_program ?max_bytes program =
                   | Running_idempotent | Durable_started _ | Settled _ ->
                       None)
                 run.journal
+              (* fetch.ts: a live StreamingResponse body is host
+                 state a snapshot cannot keep; suspend is refused
+                 while it can still deliver data. A GET still in
+                 flight (no head yet, no handle) stays idempotent
+                 and is resent on resume. *)
+              @ (if
+                   Hashtbl.fold
+                     (fun _ handle acc ->
+                       acc
+                       || (handle.settle <> None && not handle.done_))
+                     host.fetch_handles false
+                 then [ ("fetch", "fetch") ]
+                 else [])
             in
             if blockers <> [] then Error blockers
             else
@@ -4664,7 +5091,8 @@ let session_bindings_info host ~session_id =
         binding_kind =
           (match value with
           | Codemode_ocaml.Json _ -> "data"
-          | Codemode_ocaml.Closure _ | Codemode_ocaml.Builtin _ ->
+          | Codemode_ocaml.Closure _ | Codemode_ocaml.Builtin _
+          | Codemode_ocaml.Response _ ->
               "lostNative");
         binding_bytes =
           String.length (Codemode.json_compact (binding_to_json value));
@@ -6136,6 +6564,7 @@ let dispatch context (call : Tool_loop.call) =
           (fun progress metadata -> progress ~id:call.id metadata)
           context.Tool_loop.progress
       in
+      host.repl_message_id <- context.Tool_loop.message_id;
       match
         execute_tool_full host ~session_id:context.session_id ~mode ?progress
           call.input
