@@ -27,8 +27,8 @@ let () =
   let im = join (md "![alt][i]\n\n[i]: https://e.x/i.png") in
   check "image ref" (contains im "alt[i]");
   (* footnote verbatim *)
-  let f = join (md "text[^1]\n\n[^1]: note") in
-  check "footnote" (contains f "text^1" && contains f "^1: note");
+  let f = join (md "text[^1]\n\n[^1]: note text") in
+  check "footnote" (contains f "text^1" && contains f "[^1]: note text");
   (* entities: common set only *)
   let e = join (md "a &amp; b &lt;x&gt; &quot;q&quot; x&nbsp;y &copy;") in
   check "entities" (contains e "a & b <x> \"q\" xy &copy;");
