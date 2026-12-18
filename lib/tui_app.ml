@@ -2735,8 +2735,16 @@ let select_dialog state kind value =
       let variants =
         Option.value (List.assoc_opt value state.model_variants) ~default:[]
       in
+      (* dialog-model.tsx select(): set the model, then cur =
+         variant.current() (the saved per-model preference); cur in
+         list clears, a non-empty list replaces with DialogVariant
+         (Select variant: Default first, then named variants), an
+         empty list clears. *)
       let variant =
-        match state.variant_current with
+        match
+          Model_preference.resolve_variant (Model_preference.load ())
+            { Model_preference.provider_id = provider; model_id = model }
+        with
         | Some v when List.mem v variants -> Some v
         | _ -> None
       in
@@ -2753,13 +2761,19 @@ let select_dialog state kind value =
             (match entry with Some e -> e.provider_name | None -> "");
         }
       in
-      ( {
+      let state =
+        {
           state with
           variants;
           variant_current = variant;
           live = { state.live with app = { app with tui } };
-        },
-        Model_selected value )
+        }
+      in
+      let state =
+        if variant = None && variants <> [] then open_dialog state Variants
+        else state
+      in
+      (state, Model_selected value)
   | Agents ->
       let app = state.live.app in
       let tui = { app.tui with Tui.agent = value } in
