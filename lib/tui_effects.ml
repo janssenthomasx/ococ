@@ -243,6 +243,58 @@ let base64 alphabet_input =
 
 let osc52 text = "\027]52;c;" ^ base64 text ^ "\007"
 
+(* Inside tmux/screen the sequence must ride the DCS passthrough
+   or the multiplexer swallows it and the outer terminal (the one
+   owning the clipboard) never sees it. *)
+let osc52_wrapped ~env text =
+  let seq = osc52 text in
+  if env "TMUX" <> None then
+    "\027Ptmux;\027" ^ seq ^ "\027\\"
+  else if env "STY" <> None then "\027P" ^ seq ^ "\027\\"
+  else seq
+
+(* clip.exe decodes stdin in the console ANSI/OEM codepage unless
+   a UTF-16LE BOM says otherwise; raw UTF-8 Chinese pastes as
+   mojibake on WSL. Encode UTF-8 input as UTF-16LE with BOM. *)
+let utf16le_bom text =
+  let buffer = Buffer.create (2 + (2 * String.length text)) in
+  Buffer.add_string buffer "\xff\xfe";
+  let add_unit unit =
+    Buffer.add_char buffer (Char.chr (unit land 0xff));
+    Buffer.add_char buffer (Char.chr (unit lsr 8))
+  in
+  let rec go i =
+    if i < String.length text then begin
+      let byte = Char.code text.[i] in
+      let cp, width =
+        if byte < 0x80 then (byte, 1)
+        else if byte < 0xe0 && i + 1 < String.length text then
+          (((byte land 0x1f) lsl 6) lor (Char.code text.[i + 1] land 0x3f), 2)
+        else if byte < 0xf0 && i + 2 < String.length text then
+          ( ((byte land 0x0f) lsl 12)
+            lor ((Char.code text.[i + 1] land 0x3f) lsl 6)
+            lor (Char.code text.[i + 2] land 0x3f),
+            3 )
+        else if i + 3 < String.length text then
+          ( ((byte land 0x07) lsl 18)
+            lor ((Char.code text.[i + 1] land 0x3f) lsl 12)
+            lor ((Char.code text.[i + 2] land 0x3f) lsl 6)
+            lor (Char.code text.[i + 3] land 0x3f),
+            4 )
+        else (0xfffd, 1)
+      in
+      if cp < 0x10000 then add_unit cp
+      else begin
+        let v = cp - 0x10000 in
+        add_unit (0xd800 lor (v lsr 10));
+        add_unit (0xdc00 lor (v land 0x3ff))
+      end;
+      go (i + width)
+    end
+  in
+  go 0;
+  Buffer.contents buffer
+
 let clipboard_commands =
   [ "pbcopy"; "wl-copy"; "xclip -selection clipboard"; "xsel --clipboard --input";
     "clip.exe" ]
@@ -253,30 +305,69 @@ let command_exists command =
     ("command -v " ^ Filename.quote name ^ " >/dev/null 2>&1")
   = 0
 
-(* Write via the first available external tool, else OSC 52 to
-   stdout. [emit] is injectable for tests. *)
-let copy_to_clipboard ?(emit = fun text -> output_string stdout text; flush stdout)
+(* Original clipboard.ts writes destination "all-available": host
+   clipboard AND terminal OSC 52, skipping the process host in a
+   remote (SSH/mosh) session where the host clipboard is the far
+   machine's. Either route accepting the write is success. The
+   old either/or here lost both ways: a present-but-broken host
+   tool (xclip without DISPLAY on Cloud Shell) suppressed OSC 52
+   entirely, and clip.exe alone garbled UTF-8 on WSL.
+   [emit]/[run]/[env]/[exists] are injectable for tests. *)
+let copy_to_clipboard
+    ?(emit =
+      fun text ->
+        if Unix.isatty Unix.stdout then begin
+          output_string stdout text;
+          flush stdout
+        end)
+    ?(env = Sys.getenv_opt) ?(exists = command_exists)
     ?(run = fun command text ->
       (* Not open_process_out: its parent write end is not
          close-on-exec, so a concurrent long-lived spawn would
          inherit it and the clipboard tool (xclip reads to EOF)
          would never see stdin close. *)
       let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+      (* Tool chatter (xclip "Can't open display") must not paint
+         over the TUI frame. *)
+      let devnull =
+        Unix.openfile "/dev/null" [ Unix.O_WRONLY ] 0o600
+      in
       let pid =
         Unix.create_process "/bin/sh" [| "/bin/sh"; "-c"; command |]
-          stdin_read Unix.stdout Unix.stderr
+          stdin_read devnull devnull
       in
       Unix.close stdin_read;
+      Unix.close devnull;
       let channel = Unix.out_channel_of_descr stdin_write in
       output_string channel text;
       close_out channel;
       snd (Unix.waitpid [] pid) = Unix.WEXITED 0)
     text =
-  match List.find_opt command_exists clipboard_commands with
-  | Some command -> run command text
-  | None ->
-      emit (osc52 text);
-      true
+  (* Original strips NUL before any destination. *)
+  let text = String.concat "" (String.split_on_char '\000' text) in
+  emit (osc52_wrapped ~env text);
+  let remote =
+    env "SSH_CONNECTION" <> None || env "SSH_CLIENT" <> None
+    || env "SSH_TTY" <> None || env "MOSH_CONNECTION" <> None
+  in
+  if remote then true
+  else
+    (* On WSL the Windows clipboard is clip.exe; WSLg's X11/Wayland
+       bridges (xclip/wl-copy) sync unreliably and garble. *)
+    let wsl = env "WSL_DISTRO_NAME" <> None || env "WSL_INTEROP" <> None in
+    let commands =
+      if wsl then [ "clip.exe" ] else clipboard_commands
+    in
+    match List.find_opt exists commands with
+    | Some command ->
+        let payload =
+          if command = "clip.exe" then utf16le_bom text else text
+        in
+        (* Terminal route already attempted; host failure (tool
+           present but no display) must not fail the copy. *)
+        ignore (try run command payload with _ -> false);
+        true
+    | None -> true
 
 (* util/open openUrl: platform opener, best effort *)
 let open_url url =
