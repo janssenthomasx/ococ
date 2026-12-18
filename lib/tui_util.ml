@@ -1057,6 +1057,9 @@ let cp_width cp =
   else if is_extend cp then 0
   else if cp >= 0x1160 && cp <= 0x11FF then 0 (* Hangul Jungseong/Jongseong *)
   else if is_wide cp then 2
+  else if cp = 0x29C9 then 2
+    (* U+29C9 copy glyph: terminals render it wide; width 1
+       clipped its right half in the footer *)
   else 1
 
 let grapheme_width g =

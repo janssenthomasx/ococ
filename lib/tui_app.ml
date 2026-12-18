@@ -3486,6 +3486,27 @@ let tick ?now state =
       }
   in
   let state =
+    (* toast auto-dismiss (ui/toast.tsx: duration ?? 5000, timer
+       dismiss; hover pauses via toast_pause). toast_expired was
+       never consulted, so toasts stuck forever. *)
+    if
+      Tui_screens.toast_expired ~now_ms:(now *. 1000.0) state.toast_queue
+    then
+      let queue =
+        Tui_screens.toast_dismiss ~now_ms:(now *. 1000.0) state.toast_queue
+      in
+      {
+        state with
+        toast_queue = queue;
+        toast =
+          Option.map
+            (fun (t : Tui_screens.toast) -> t.message)
+            queue.Tui_screens.current;
+        toast_hovered = false;
+      }
+    else state
+  in
+  let state =
     (* copy glyph check flips back after its window *)
     match state.copy_icon_copied with
     | Some (_, expiry) when now >= expiry ->
