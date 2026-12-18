@@ -54,13 +54,24 @@ let error_to_string = function
 
 let create_event_id () = "evt_" ^ Message.Identifier.ascending ()
 
-let make_event ?id ?metadata ?location ~type_ ~data () =
+let make_event ?id ?metadata ?location ?durable ~type_ ~data () =
+  (* PayloadBase: created (ms) is required on every event except
+     the server.connected handshake frame. *)
   let fields =
     [
       ("id", Json.String (Option.value id ~default:(create_event_id ())));
       ("type", Json.String type_);
-      ("data", data);
     ]
+    @ (if type_ = "server.connected" then []
+       else
+         [
+           ( "created",
+             Json.Number (Int64.to_string (Message.now_ms ())) );
+         ])
+    @ [ ("data", data) ]
+    @ (match durable with
+      | Some durable -> [ ("durable", durable) ]
+      | None -> [])
   in
   let fields =
     match metadata with

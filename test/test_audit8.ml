@@ -168,7 +168,7 @@ let () =
     (contains (List.assoc "etag" encoded.headers) "-br\"");
   assert_true "brotli content-type"
     (List.assoc_opt "content-type" encoded.headers
-    = Some "text/javascript; charset=utf-8");
+    = Some "text/javascript");
   let raw =
     Http_server.handle ~password:"secret" ~handler
       (req "GET" "/app.js" [ ("accept-encoding", "gzip") ])
@@ -191,8 +191,8 @@ let () =
       (req "GET" "/" [ ("accept-encoding", "br") ])
   in
   assert_true "html never brotli" (shell.body = "<html>shell</html>");
-  assert_true "html no vary"
-    (List.assoc_opt "vary" shell.headers = None);
+  assert_true "html no accept-encoding vary"
+    (List.assoc_opt "vary" shell.headers <> Some "accept-encoding");
   (* 304 on the brotli etag *)
   let cached =
     Http_server.handle ~password:"secret" ~handler

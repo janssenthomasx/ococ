@@ -1163,6 +1163,17 @@ let form_list state ?session_id () =
 
 let form_get state id = Hashtbl.find_opt state.forms id
 
+(* Bus publication seam (form.created/replied/cancelled ephemeral
+   events): the serve producer registers here. *)
+type form_event =
+  | Form_created of form_entry
+  | Form_replied of form_entry * (string * Json.t) list
+  | Form_cancelled of form_entry
+
+let form_event_hook : (form_event -> unit) ref = ref (fun _ -> ())
+let set_form_event_hook hook = form_event_hook := hook
+let emit_form_event event = try !form_event_hook event with _ -> ()
+
 let field_key field =
   match Json.find "key" field with
   | Some (Json.String key) -> Some key
@@ -1298,6 +1309,7 @@ let form_create state ~id ~session_id ~title ~metadata ~fields =
         in
         Hashtbl.replace state.forms id entry;
         state.form_order := !(state.form_order) @ [ id ];
+        emit_form_event (Form_created entry);
         Ok entry
 
 (* validateAnswer helpers *)
@@ -1568,6 +1580,7 @@ let form_reply state ~id ~answer =
                   ("status", Json.String "answered");
                   ("answer", Json.Object answer);
                 ];
+            emit_form_event (Form_replied (entry, answer));
             Ok ()
 
 let form_cancel state ~id ~message =
@@ -1584,6 +1597,7 @@ let form_cancel state ~id ~message =
             match message with
             | Some message -> [ ("message", Json.String message) ]
             | None -> []);
+        emit_form_event (Form_cancelled entry);
         Ok ()
       end
 

@@ -5088,7 +5088,7 @@ let asset_follow_pending state session_id =
 (* Durable bus append for session events (bus.ts publish with a
    durable definition): aggregate is the session. Followed
    sessions index the event as it lands (asset.ts subscribe). *)
-let record_durable state ~type_ ~data =
+let record_durable_event state ~type_ ~data =
   match (state.db, Json.find "sessionID" data) with
   | Some db, Some (Json.String session_id)
     when Protocol.is_durable_event_type type_ -> (
@@ -5096,9 +5096,13 @@ let record_durable state ~type_ ~data =
         Sqlite_store.event_append db ~aggregate_id:session_id ~type_ ~data
       with
       | Ok event ->
-          asset_follow_event state ~type_ ~data ~seq:event.seq
-      | Error _ -> ())
-  | _ -> ()
+          asset_follow_event state ~type_ ~data ~seq:event.seq;
+          Some event
+      | Error _ -> None)
+  | _ -> None
+
+let record_durable state ~type_ ~data =
+  ignore (record_durable_event state ~type_ ~data)
 
 (* --- automation real execution (automation.ts run) --- *)
 
@@ -10694,9 +10698,122 @@ let project_update state request params =
               !projects;
           json updated)
 
+(* Saved approvals live in the permission table (written by the
+   turn's on_save); the collection is only a cache for update/
+   remove. List reads the table so always-replies are visible. *)
+let permission_saved_rows state project_id =
+  let from_db =
+    match state.db with
+    | None -> []
+    | Some db -> (
+        match
+          Sqlite_store.query db
+            [ "id"; "project_id"; "action"; "resource"; "time_created";
+              "time_updated" ]
+            (Printf.sprintf
+               "FROM permission WHERE project_id = %s ORDER BY \
+                time_created ASC"
+               (Sqlite_store.sql_text project_id))
+        with
+        | Ok rows ->
+            List.filter_map
+              (function
+                | [ Some id; Some project; Some action; Some resource;
+                    created; updated ] ->
+                    let number = function
+                      | Some text -> Json.Number text
+                      | None -> Json.Number "0"
+                    in
+                    Some
+                      (Json.Object
+                         [
+                           ("id", Json.String id);
+                           ("projectID", Json.String project);
+                           ("action", Json.String action);
+                           ("resource", Json.String resource);
+                           ( "time",
+                             Json.Object
+                               [
+                                 ("created", number created);
+                                 ("updated", number updated);
+                               ] );
+                         ])
+                | _ -> None)
+              rows
+        | Error _ -> [])
+  in
+  let cached =
+    !(collection state "permission_saved")
+    |> List.filter (fun item ->
+           string_field item "projectID" = Some project_id
+           && not
+                (List.exists
+                   (fun row -> string_field row "id" = string_field item "id")
+                   from_db))
+  in
+  from_db @ cached
+
+let permission_request_list state =
+  let requests =
+    List.map
+      (fun (request : Permission.request) ->
+        Json.Object
+          ([
+             ("id", Json.String request.id);
+             ("sessionID", Json.String request.session_id);
+             ("action", Json.String request.action);
+             ( "resources",
+               Json.Array
+                 (List.map (fun r -> Json.String r) request.resources) );
+           ]
+          @ (match request.save with
+            | Some save ->
+                [ ("save", Json.Array (List.map (fun s -> Json.String s) save)) ]
+            | None -> [])
+          @ (match request.source with
+            | Some source ->
+                [
+                  ( "source",
+                    Json.Object
+                      [
+                        ("type", Json.String "tool");
+                        ("messageID", Json.String source.message_id);
+                        ("id", Json.String source.id);
+                      ] );
+                ]
+            | None -> [])
+          @ (match request.message with
+            | Some message -> [ ("message", Json.String message) ]
+            | None -> [])
+          @
+          let metadata_fields =
+            List.map (fun (k, v) -> (k, Json.String v)) request.metadata
+            @ (if request.required then [ ("required", Json.Bool true) ]
+               else [])
+          in
+          match metadata_fields with
+          | [] -> []
+          | fields -> [ ("metadata", Json.Object fields) ]))
+      (Permission.pending_requests ())
+  in
+  location_data state (Json.Array requests)
+
 let permission_saved_update state request params =
   let id = Option.value (List.assoc_opt "id" params) ~default:"" in
   let saved = collection state "permission_saved" in
+  (* Rows written by always-replies live in the table; pull them
+     into the cache so update/remove see them. *)
+  if not (List.exists (fun item -> string_field item "id" = Some id) !saved)
+  then
+    saved :=
+      permission_saved_rows state state.project_id
+      @ List.filter
+          (fun item ->
+            not
+              (List.exists
+                 (fun row -> string_field row "id" = string_field item "id")
+                 (permission_saved_rows state state.project_id)))
+          !saved;
   match List.find_opt (fun item -> string_field item "id" = Some id) !saved with
   | None ->
       error "PermissionSavedNotFoundError"
@@ -10746,6 +10863,18 @@ let permission_saved_update state request params =
                   if string_field candidate "id" = Some id then updated
                   else candidate)
                 !saved;
+            (match state.db with
+             | Some db ->
+                 ignore
+                   (Sqlite_store.exec db
+                      (Printf.sprintf
+                         "UPDATE permission SET action = %s, resource = \
+                          %s, time_updated = %d WHERE id = %s;"
+                         (Sqlite_store.sql_text action)
+                         (Sqlite_store.sql_text resource)
+                         (int_of_float (Unix.gettimeofday () *. 1000.))
+                         (Sqlite_store.sql_text id)))
+             | None -> ());
             data updated
           end)
 
@@ -11582,9 +11711,16 @@ let handler state (request : Http_server.request)
       shell_handler state request operation params
   | "command.list" | "reference.list" | "skill.list" | "form.list"
   | "websearch.providers" | "mcp.list" | "plugin.list"
-  | "worktree.list" | "permission.request.list" | "integration.list" ->
+  | "worktree.list" | "integration.list" ->
       crud state request route params ~wrap:loc
-  | "permission.saved.list" -> crud state request route params ~wrap:data
+  | "permission.request.list" -> Some (permission_request_list state)
+  | "permission.saved.list" ->
+      let project_id =
+        Option.value
+          (Http_server.query_param request "projectID")
+          ~default:state.project_id
+      in
+      Some (data (Json.Array (permission_saved_rows state project_id)))
   | "experimental.flag.get" ->
       Some
         (loc
@@ -11709,6 +11845,13 @@ let handler state (request : Http_server.request)
       let id = Option.value (List.assoc_opt "id" params) ~default:"" in
       saved :=
         List.filter (fun item -> item_id item <> Some id) !saved;
+      (match state.db with
+       | Some db ->
+           ignore
+             (Sqlite_store.exec db
+                (Printf.sprintf "DELETE FROM permission WHERE id = %s;"
+                   (Sqlite_store.sql_text id)))
+       | None -> ());
       Some no_content
   | "experimental.migration.v1.status" ->
       Some

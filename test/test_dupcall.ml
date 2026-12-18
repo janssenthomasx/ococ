@@ -1,7 +1,8 @@
 open Ocaml_opencode_lib
 
 (* Duplicate tool call ID self-heal: polluted history (model
-   switch replay) must lower to one call + its output, and
+   switch replay, gateways reusing ids across turns) must lower
+   to unique ids without dropping any call's result, and the
    compaction window must be clean too. *)
 
 let model = { Message.id = "iceman"; providerID = "opencode"; variant = None }
@@ -56,7 +57,7 @@ let () =
     ]
   in
   let window = Compaction.window_history dup in
-  assert (tool_ids window = [ "call_1"; "call_2" ]);
+  assert (tool_ids window = [ "call_1"; "call_1_dup1"; "call_2"; "call_2_dup1" ]);
   (* merged state keeps output + input *)
   (match window with
    | _ :: Message.Assistant { content; _ } :: _ -> (
@@ -73,6 +74,7 @@ let () =
                    };
                _;
              };
+           Message.Tool { id = "call_1_dup1"; _ };
            Message.Tool
              {
                state =
@@ -85,5 +87,5 @@ let () =
        | _ -> assert false)
    | _ -> assert false);
   (* dedupe is idempotent / clean history untouched *)
-  assert (tool_ids (Compaction.window_history window) = [ "call_1"; "call_2" ]);
+  assert (tool_ids (Compaction.window_history window) = tool_ids window);
   print_endline "test_dupcall ok"

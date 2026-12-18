@@ -153,7 +153,8 @@ let record_turn_failure ?agent ?model ?error session message =
     (add_message session
        (Message.assistant ~agent ~model ~finish:"error" ~error
           ~time_completed:(Message.now_ms ()) []));
-  ignore (add_message session (Message.idle ~error "failed"));
+  let outcome = if error.type_ = "aborted" then "interrupted" else "failed" in
+  ignore (add_message session (Message.idle ~error outcome));
   (* session-view execution terminal: idle advances strictly. *)
   let now = Message.now_ms () in
   session.time_idle <-
@@ -161,7 +162,7 @@ let record_turn_failure ?agent ?model ?error session message =
       (match session.time_idle with
        | Some previous when previous >= now -> Int64.add previous 1L
        | _ -> now);
-  session.outcome <- Some "failed"
+  session.outcome <- Some outcome
 
 let add_assistant ?agent ?model session text =
   let agent =
@@ -268,9 +269,31 @@ let info_json ?project_id ?directory session =
     opt "agent" (Option.map (fun v -> Json.String v) session.agent) fields
   in
   let fields = opt "model" (Option.map model_json session.model) fields in
+  (* Info.tokens aggregates assistant usage (session.ts); the
+     stored column is only a fallback for imported sessions whose
+     messages carry no usage. *)
+  let aggregated =
+    List.fold_left
+      (fun acc message ->
+        match message with
+        | Message.Assistant { tokens = Some tokens; _ } ->
+            {
+              input = acc.input + int_of_float tokens.input;
+              output = acc.output + int_of_float tokens.output;
+              reasoning = acc.reasoning + int_of_float tokens.reasoning;
+              cache_read = acc.cache_read + int_of_float tokens.cache_read;
+              cache_write =
+                acc.cache_write + int_of_float tokens.cache_write;
+            }
+        | _ -> acc)
+      zero_tokens session.messages_rev
+  in
+  let tokens =
+    if aggregated = zero_tokens then session.tokens else aggregated
+  in
   let fields =
     fields
-    @ [ ("cost", cost_json session.cost); ("tokens", tokens_json session.tokens) ]
+    @ [ ("cost", cost_json session.cost); ("tokens", tokens_json tokens) ]
   in
   let fields =
     opt "outcome" (Option.map (fun v -> Json.String v) session.outcome) fields

@@ -698,10 +698,10 @@ let session_list ctx request =
           anchor_direction = direction;
         }
     in
-    (* Non-empty page: both cursors present; empty page: neither. *)
+    (* Both cursors always present; empty page: both null. *)
     let cursor_fields =
       match page with
-      | [] -> []
+      | [] -> [ ("previous", Json.Null); ("next", Json.Null) ]
       | first :: _ ->
           let last = List.nth page (List.length page - 1) in
           [
@@ -4819,7 +4819,9 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
                         ( id,
                           Json.Object
                             [ ("type", Json.String "running") ] ))
-                      (Session_deep.active_sessions ctx.deep)))))
+                      (List.sort_uniq String.compare
+                         (Session_execution.active ()
+                          @ Session_deep.active_sessions ctx.deep))))))
     | "session.interrupt" -> (
         match Http_server.query_param request "resume" with
         | Some ("true" | "false") | None ->

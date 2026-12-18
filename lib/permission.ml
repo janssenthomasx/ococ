@@ -953,6 +953,17 @@ type waiter = {
 
 let waiter_seq = ref 0
 
+(* Bus publication seam: the serve producer registers here so
+   permission.asked/replied reach SSE subscribers (original
+   ephemeral bus events); headless surfaces leave it unset. *)
+type event =
+  | Asked of request
+  | Replied of { session_id : string; request_id : string; reply : reply }
+
+let event_hook : (event -> unit) ref = ref (fun _ -> ())
+let set_event_hook hook = event_hook := hook
+let emit_event event = try !event_hook event with _ -> ()
+
 let waiters : (string, waiter) Hashtbl.t = Hashtbl.create 16
 let waiters_mutex = Mutex.create ()
 let waiters_cond = Condition.create ()
@@ -989,6 +1000,7 @@ let register_pending request =
       { request; seq = !waiter_seq; answer = None }
   end;
   Mutex.unlock waiters_mutex;
+  if not exists then emit_event (Asked request);
   not exists
 
 let remove_pending request_id =
@@ -1038,6 +1050,7 @@ let resolve_pending ~request_id ~reply ?message () =
       Mutex.unlock waiters_mutex;
       false
   | Some waiter ->
+      let answered = ref [ waiter ] in
       waiter.answer <- Some (reply, message);
       (if reply = Always && not waiter.request.required then
          match waiter.request.save with
@@ -1058,7 +1071,10 @@ let resolve_pending ~request_id ~reply ?message () =
                                 resource pattern)
                             save)
                         other.request.resources
-                 then other.answer <- Some (Always, message))
+                 then begin
+                  other.answer <- Some (Always, message);
+                  answered := other :: !answered
+                end)
                waiters
          | _ -> ());
       (if reply = Reject then
@@ -1072,25 +1088,44 @@ let resolve_pending ~request_id ~reply ?message () =
                | None, None -> true
                | _ -> false
              then
-               if other.answer = None then
-                 other.answer <- Some (Reject, message))
+               if other.answer = None then begin
+                 other.answer <- Some (Reject, message);
+                 answered := other :: !answered
+               end)
            waiters);
       Condition.broadcast waiters_cond;
+      let answered = !answered in
       Mutex.unlock waiters_mutex;
+      List.iter
+        (fun waiter ->
+          match waiter.answer with
+          | Some (reply, _) ->
+              emit_event
+                (Replied
+                   {
+                     session_id = waiter.request.session_id;
+                     request_id = waiter.request.id;
+                     reply;
+                   })
+          | None -> ())
+        answered;
       true
 
 (* Block until the ask is answered through [resolve_pending]. *)
 let wait_reply request =
   Mutex.lock waiters_mutex;
-  let waiter =
+  let waiter, fresh =
     match Hashtbl.find_opt waiters request.id with
-    | Some waiter -> waiter
+    | Some waiter -> (waiter, false)
     | None ->
         incr waiter_seq;
         let waiter = { request; seq = !waiter_seq; answer = None } in
         Hashtbl.replace waiters request.id waiter;
-        waiter
+        (waiter, true)
   in
+  Mutex.unlock waiters_mutex;
+  if fresh then emit_event (Asked request);
+  Mutex.lock waiters_mutex;
   while waiter.answer = None do
     Condition.wait waiters_cond waiters_mutex
   done;

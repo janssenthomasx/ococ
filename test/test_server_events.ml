@@ -50,6 +50,7 @@ let () =
   let sub = Server_sse.subscribe bus () in
   let session =
     Session.create ~agent:"build"
+      ~location:{ Session.directory = "/work"; workspaceID = None }
       ~model:{ Message.id = "gpt-x"; providerID = "openai"; variant = None }
       ~title:"hello" "ses_1"
   in

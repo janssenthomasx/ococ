@@ -184,10 +184,10 @@ let asset_content_type path =
   in
   if ends ".svg.body" then "image/svg+xml; charset=utf-8"
   else if ends ".dic" || ends ".aff" then "text/plain; charset=utf-8"
-  else if ends ".html" then "text/html; charset=utf-8"
-  else if ends ".js" || ends ".mjs" then "text/javascript; charset=utf-8"
-  else if ends ".css" then "text/css; charset=utf-8"
-  else if ends ".json" || ends ".map" then "application/json; charset=utf-8"
+  else if ends ".html" then "text/html"
+  else if ends ".js" || ends ".mjs" then "text/javascript"
+  else if ends ".css" then "text/css"
+  else if ends ".json" || ends ".map" then "application/json"
   else if ends ".webmanifest" then "application/manifest+json"
   else if ends ".wasm" then "application/wasm"
   else if ends ".svg" then "image/svg+xml"
@@ -199,8 +199,8 @@ let asset_content_type path =
   else if ends ".woff2" then "font/woff2"
   else if ends ".woff" then "font/woff"
   else if ends ".ttf" then "font/ttf"
-  else if ends ".md" then "text/markdown; charset=utf-8"
-  else if ends ".txt" then "text/plain; charset=utf-8"
+  else if ends ".md" then "text/markdown"
+  else if ends ".txt" then "text/plain"
   else if ends ".mp3" then "audio/mpeg"
   else if ends ".wav" then "audio/wav"
   else if ends ".mp4" then "video/mp4"
@@ -211,7 +211,7 @@ let asset_content_type path =
   else if ends ".pdf" then "application/pdf"
   else if ends ".avif" then "image/avif"
   else if ends ".bmp" then "image/bmp"
-  else if ends ".csv" then "text/csv; charset=utf-8"
+  else if ends ".csv" then "text/csv"
   else if ends ".xml" then "application/xml"
   else if ends ".otf" then "font/otf"
   else if ends ".eot" then "application/vnd.ms-fontobject"
@@ -222,7 +222,7 @@ let asset_content_type path =
 let web_csp ?(hash = "") () =
   "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'"
   ^ (if hash = "" then "" else " 'sha256-" ^ hash ^ "'")
-  ^ "; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:      blob:; font-src 'self' data:; media-src 'self' data: blob:;      connect-src * data: blob:; worker-src 'self' blob:; frame-src      'self' blob:; object-src 'self' blob:"
+  ^ "; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src * data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:"
 
 let theme_preload_script html =
   let lower = String.lowercase_ascii html in

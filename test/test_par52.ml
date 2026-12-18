@@ -90,9 +90,9 @@ let () =
   in
   let r3 = call ("/api/session?limit=2&cursor=" ^ previous) in
   check "previous page1" (contains r3.body "ses_d" && contains r3.body "ses_a");
-  (* empty page cursor {} *)
+  (* empty page cursor nulls *)
   let r = call "/api/session?directory=/nowhere" in
-  check "empty cursor object" (contains r.body "\"cursor\":{}");
+  check "empty cursor nulls" (contains r.body "\"cursor\":{\"previous\":null,\"next\":null}");
   (* message type validation *)
   let r = call "/api/session/ses_a/message?type=bogus" in
   check "message type 400" (r.status = 400);

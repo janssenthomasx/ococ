@@ -14,6 +14,6 @@ let () =
   assert (not (Ocaml_opencode_lib.Server9.may_run g gen));
   assert (Ocaml_opencode_lib.Server9.is_web_asset "/assets/index-abc.js");
   assert (not (Ocaml_opencode_lib.Server9.is_web_asset "/session/123"));
-  assert (Ocaml_opencode_lib.Server9.asset_content_type "/a.css" = "text/css; charset=utf-8");
+  assert (Ocaml_opencode_lib.Server9.asset_content_type "/a.css" = "text/css");
   assert (String.length (Ocaml_opencode_lib.Server9.stats_main_sql ~from_ms:0L ~to_ms:1L) > 50);
   print_endline "test_server10 ok"

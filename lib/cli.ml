@@ -8189,8 +8189,22 @@ let rec stream_turn ?ask ?on_retry ?(settle_final = false) ctx ~session
   let claim = Session_execution.claim_drain session.Session.id in
   if claim = Session_execution.Busy then Ok ()
   else
+    (* Transport-level interrupt: the streaming read polls this
+       check every 50ms and aborts the response, so serve/ACP/
+       run interrupts land mid-stream, not only at step
+       boundaries (the TUI registers its own flag; chain it). *)
+    let previous_interrupt_check = Provider_transport.interrupt_check () in
+    Provider_transport.set_interrupt_check
+      (Some
+         (fun () ->
+           Session_execution.is_interrupted session.Session.id
+           ||
+           match previous_interrupt_check with
+           | Some check -> check ()
+           | None -> false));
     Fun.protect
       ~finally:(fun () ->
+        Provider_transport.set_interrupt_check previous_interrupt_check;
         if claim = Session_execution.Owned then
           Session_execution.finish_drain session.Session.id)
       (fun () ->
@@ -8203,6 +8217,7 @@ let rec stream_turn ?ask ?on_retry ?(settle_final = false) ctx ~session
          | _ -> ignore (Session_store.put ctx.store session));
         (* Admitted inbox items (background notices, resume:false
            prompts) land in history before the turn reads it. *)
+        session.Session.time_busy <- Some (Message.now_ms ());
         if Session_deep.promote_inbox ~reach:`Input ctx.deep session > 0 then
           persist_session ctx session;
         maybe_generate_title ctx ~session ~model;
@@ -8433,16 +8448,21 @@ and wake_session_ids ctx ?current_session_id ~inbox_ids session_id =
                                ~outcome:"succeeded" ~reason:"user"
                          | Error _ -> ())
                      | Error message ->
+                         let typed_error =
+                           take_turn_error session_id message
+                         in
                          Option.iter
                            (fun publisher ->
                              Server_events.turn_finish publisher
                                ~outcome:
                                  (Error
-                                    (Message.error_of_message message)))
+                                    (Option.value typed_error
+                                       ~default:
+                                         (Message.error_of_message
+                                            message))))
                            publisher;
                          Session.record_turn_failure ~agent:agent_id ~model
-                           ?error:(take_turn_error session_id message)
-                           session message);
+                           ?error:typed_error session message);
                     persist_session ctx session
               with _ -> ());
              Session_execution.finish_drain session_id;
@@ -9179,9 +9199,19 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
       events := [];
       output_started := false;
       match
-        Runner_routing.stream ~on_event:emit_step
-          (runner_config ~session ~tools ctx)
-          { request with attempt; history }
+        (try
+           Runner_routing.stream ~on_event:emit_step
+             (runner_config ~session ~tools ctx)
+             { request with attempt; history }
+         with Provider_transport.Interrupted_stream ->
+           Error
+             (Session_runner.provider_error
+                {
+                  Message.type_ = "aborted";
+                  message = "Step interrupted";
+                  status = None;
+                  retryAfterMs = None;
+                }))
       with
       | Error error -> (
           last_attempt_output := !output_started;
@@ -9197,7 +9227,12 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
           in
           let excluded =
             List.mem error.Session_runner.error.type_
-              [ "context-overflow"; "payload-too-large"; "media-limit" ]
+              [
+                "context-overflow";
+                "payload-too-large";
+                "media-limit";
+                "aborted";
+              ]
           in
           if excluded then Error error
           else
@@ -15700,6 +15735,11 @@ let () =
   config_watcher_hook := Some start_config_watcher;
   config_reload_hook := Some reload_config_now
 
+(* Set when serve stops via SIGINT/SIGTERM: the original turns
+   signals into interruption, cleans up (registration file,
+   connections) and exits 130/143. *)
+let serve_signal_exit_code = ref 0
+
 let serve_with_events paths (options : Service.serve_options) server_ctx =
   (* app-assets.ts load(): OPENCODE_WEB_DIR disk bundle registers
      for serveUI; embedded assets win when present. *)
@@ -15722,14 +15762,82 @@ let serve_with_events paths (options : Service.serve_options) server_ctx =
       if incumbent_found then Ok ()
       else
         try
-          let fd = Service.listen_serve resolved in
+          let fd =
+            (* server-process.ts: a managed service whose port is
+               taken polls for an incumbent and retries the bind
+               for up to 15s (the old service may be exiting),
+               then reports the managed-service message. *)
+            let deadline =
+              Unix.gettimeofday ()
+              +. (match
+                    Sys.getenv_opt "OPENCODE_SERVICE_BIND_TIMEOUT_MS"
+                  with
+                 | Some value -> (
+                     match float_of_string_opt value with
+                     | Some ms when ms > 0. -> ms /. 1000.
+                     | _ -> 15.)
+                 | None -> 15.)
+            in
+            let rec attempt () =
+              try Service.listen_serve resolved
+              with Unix.Unix_error (Unix.EADDRINUSE, _, _) as error ->
+                if
+                  resolved.Service.mode <> Service.Service_mode
+                  || Unix.gettimeofday () >= deadline
+                then raise error
+                else begin
+                  Unix.sleepf 0.1;
+                  match resolved.port with
+                  | Some port
+                    when Service.incumbent ~file
+                           ~url:
+                             (Service.service_url resolved.hostname port)
+                           ()
+                         <> None ->
+                      raise error
+                  | _ -> attempt ()
+                end
+            in
+            attempt ()
+          in
           let bound_port = Http_server.port_of_socket fd in
           Http_server.set_server_port bound_port;
           Server_gap.configure ~password:resolved.password ();
           let url = Service.service_url resolved.hostname bound_port in
           (* server.info: bound url + machine hostname
              (handlers/server.ts ServerInfo). *)
-          server_ctx.Server_handlers.urls <- [ url ];
+          server_ctx.Server_handlers.urls <-
+            (let host = resolved.hostname in
+             if host = "0.0.0.0" || host = "::" || host = "[::]" then
+               (* server-info.ts connectionURLs: wildcard binds
+                  report loopback plus non-internal interfaces,
+                  never the wildcard itself (pair links are
+                  built from these). *)
+               let loopback =
+                 if host = "0.0.0.0" then "127.0.0.1" else "::1"
+               in
+               let interfaces =
+                 try
+                   let entry = Unix.gethostbyname (Unix.gethostname ()) in
+                   Array.to_list entry.Unix.h_addr_list
+                   |> List.map Unix.string_of_inet_addr
+                   |> List.filter (fun addr ->
+                          (not
+                             (String.length addr >= 4
+                              && String.sub addr 0 4 = "127."))
+                          && addr <> "::1"
+                          && (host = "0.0.0.0"
+                              = (not (String.contains addr ':'))))
+                 with _ -> []
+               in
+               List.sort_uniq String.compare (loopback :: interfaces)
+               |> List.map (fun addr ->
+                      Service.service_url addr bound_port)
+               |> fun urls ->
+               (* loopback first, as the original *)
+               let loop_url = Service.service_url loopback bound_port in
+               loop_url :: List.filter (fun u -> u <> loop_url) urls
+             else [ url ]);
           server_ctx.Server_handlers.hostname <-
             (try Some (Unix.gethostname ()) with _ -> None);
           let info =
@@ -15775,17 +15883,47 @@ let serve_with_events paths (options : Service.serve_options) server_ctx =
                   ~type_:Reference.updated_event ~data:(Json.Object []));
           let last_check = ref (Unix.gettimeofday ()) in
           let replaced = ref false in
+          (* server-process.ts waitForStdinClose: --stdio serves
+             until stdin ends/closes, then shuts down. *)
+          let stdin_closed = ref false in
+          let signal_stop = ref false in
+          let on_signal code _ =
+            serve_signal_exit_code := code;
+            signal_stop := true
+          in
+          Sys.set_signal Sys.sigint
+            (Sys.Signal_handle (on_signal 130));
+          Sys.set_signal Sys.sigterm
+            (Sys.Signal_handle (on_signal 143));
+          if resolved.mode = Service.Stdio_mode then
+            ignore
+              (Thread.create
+                 (fun () ->
+                   (try
+                      let buffer = Bytes.create 4096 in
+                      while Unix.read Unix.stdin buffer 0 4096 > 0 do
+                        ()
+                      done
+                    with _ -> ());
+                   stdin_closed := true)
+                 ());
           let should_stop () =
-            if resolved.mode = Service.Service_mode && not !replaced then begin
-              let now = Unix.gettimeofday () in
-              if now -. !last_check >= 5.0 then begin
-                last_check := now;
-                match Service.read_info file with
-                | Some registered when Service.owns_info registered info -> ()
-                | _ -> replaced := true
+            if !stdin_closed || !signal_stop then true
+            else
+              begin
+                if resolved.mode = Service.Service_mode && not !replaced
+                then begin
+                  let now = Unix.gettimeofday () in
+                  if now -. !last_check >= 5.0 then begin
+                    last_check := now;
+                    match Service.read_info file with
+                    | Some registered when Service.owns_info registered info ->
+                        ()
+                    | _ -> replaced := true
+                  end
+                end;
+                !replaced
               end
-            end;
-            !replaced
           in
           Server_events.serve_fd ~password:resolved.password ~should_stop
             ~ctx:server_ctx producer fd;
@@ -15796,8 +15934,25 @@ let serve_with_events paths (options : Service.serve_options) server_ctx =
                  (try Sys.remove file with Sys_error _ -> ())
              | _ -> ());
           Ok ()
-        with Unix.Unix_error (error, _, _) ->
-          Error (Unix.error_message error))
+        with
+        | Unix.Unix_error (Unix.EADDRINUSE, _, _) -> (
+            match resolved.port with
+            | Some port
+              when resolved.Service.mode = Service.Service_mode ->
+                Error
+                  (Printf.sprintf
+                     "Managed service port %d on %s is already in use \
+                      by another process. Configure another port with \
+                      `opencode service set port <port>` and start the \
+                      service again."
+                     port resolved.hostname)
+            | Some port ->
+                Error
+                  (Printf.sprintf
+                     "Failed to start server. Is port %d in use?" port)
+            | None -> Error "Address already in use")
+        | Unix.Unix_error (error, _, _) ->
+            Error (Unix.error_message error))
 
 (* Generate / voice real ops (core/generate.ts + voice.ts): the
    runner serves text (fresh session id for gateway attribution, no
@@ -17172,7 +17327,7 @@ let serve_command args =
                  in
                  close_context ctx;
                  (match result with
-                  | Ok () -> 0
+                  | Ok () -> !serve_signal_exit_code
                   | Error message ->
                       prerr_endline message;
                       1)))

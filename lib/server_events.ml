@@ -35,9 +35,18 @@ type t = {
   enqueued_seen : (string * string, unit) Hashtbl.t;
 }
 
+(* Permission/form bus wiring is installed by [install_bus_hooks]
+   below (defined after the publishers); create calls through
+   this seam so the newest producer owns the hooks. *)
+let bus_hook_installer : (t -> unit) ref = ref (fun _ -> ())
+
 let create ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(version = "unknown") bus =
-  { bus; directory; project_id; version; enqueued_seen = Hashtbl.create 16 }
+  let producer =
+    { bus; directory; project_id; version; enqueued_seen = Hashtbl.create 16 }
+  in
+  !bus_hook_installer producer;
+  producer
 
 let of_context (ctx : Server_handlers.context) bus =
   create ~directory:ctx.directory ~project_id:ctx.project_id
@@ -45,9 +54,50 @@ let of_context (ctx : Server_handlers.context) bus =
 
 let bus producer = producer.bus
 
+(* Fallback durable seq when no database is attached (tests,
+   in-memory serve): per-aggregate counters so the envelope still
+   carries durable:{aggregateID,seq,version}. *)
+let fallback_seq : (string, int) Hashtbl.t = Hashtbl.create 16
+let fallback_seq_mutex = Mutex.create ()
+
 let publish producer ~type_ ~data =
-  Server_gap.record_durable Server_gap.default_state ~type_ ~data;
-  Server_sse.publish producer.bus (Server_sse.make_event ~type_ ~data ());
+  let durable_event =
+    Server_gap.record_durable_event Server_gap.default_state ~type_ ~data
+  in
+  let durable =
+    if not (Protocol.is_durable_event_type type_) then None
+    else
+      let aggregate_id =
+        match Json.find "sessionID" data with
+        | Some (Json.String session_id) -> session_id
+        | _ -> producer.project_id
+      in
+      let seq =
+        match durable_event with
+        | Some event -> event.Sqlite_store.seq
+        | None ->
+            Mutex.lock fallback_seq_mutex;
+            let seq =
+              Option.value (Hashtbl.find_opt fallback_seq aggregate_id)
+                ~default:0
+            in
+            Hashtbl.replace fallback_seq aggregate_id (seq + 1);
+            Mutex.unlock fallback_seq_mutex;
+            seq
+      in
+      Some
+        (Json.Object
+           [
+             ("aggregateID", Json.String aggregate_id);
+             ("seq", Json.Number (string_of_int seq));
+             ("version", Json.Number "1");
+           ])
+  in
+  Server_sse.publish producer.bus
+    (Server_sse.make_event ~type_ ~data ?durable
+       ~location:
+         (Json.Object [ ("directory", Json.String producer.directory) ])
+       ());
   (* push/watcher.ts observes the same bus. *)
   let field name =
     match Json.find name data with
@@ -178,10 +228,13 @@ let session_created producer ?slug ?metadata ?permissions (session : Session.t) 
     @ [
         ("projectID", Json.String producer.project_id);
         ( "location",
-          Json.Object [ ("directory", Json.String producer.directory) ] );
+          Json.Object
+            [ ("directory", Json.String session.location.directory) ] );
       ]
+    |> opt_string "subpath" session.subpath
     |> opt_string "parentID" session.parentID
-    |> opt_string "slug" slug
+    |> opt_string "slug"
+         (Some (Option.value slug ~default:(Worktree.slug_create ())))
     |> opt_string "title" session.title
     |> opt_string "agent" session.agent
     |> opt "model" (Option.map model_json session.model)
@@ -674,6 +727,45 @@ let permission_replied producer ~session_id ~request_id ~reply =
            ("requestID", Json.String request_id);
            ("reply", Json.String (Permission.reply_to_string reply));
          ])
+
+let form_created producer entry =
+  publish producer ~type_:"form.created"
+    ~data:
+      (Json.Object
+         [ ("form", Session_deep.form_info_json entry) ])
+
+let form_replied producer entry answer =
+  publish producer ~type_:"form.replied"
+    ~data:
+      (Json.Object
+         [
+           ("id", Json.String entry.Session_deep.form_id);
+           ("sessionID", Json.String entry.Session_deep.session_id);
+           ("answer", Json.Object answer);
+         ])
+
+let form_cancelled producer entry =
+  publish producer ~type_:"form.cancelled"
+    ~data:
+      (Json.Object
+         [
+           ("id", Json.String entry.Session_deep.form_id);
+           ("sessionID", Json.String entry.Session_deep.session_id);
+         ])
+
+let () =
+  bus_hook_installer :=
+    fun producer ->
+      Permission.set_event_hook (function
+        | Permission.Asked request -> permission_asked producer request
+        | Permission.Replied { session_id; request_id; reply } ->
+            permission_replied producer ~session_id ~request_id ~reply);
+      Session_deep.set_form_event_hook (function
+        | Session_deep.Form_created entry -> form_created producer entry
+        | Session_deep.Form_replied (entry, answer) ->
+            form_replied producer entry answer
+        | Session_deep.Form_cancelled entry ->
+            form_cancelled producer entry)
 
 (* --- runner / multistep adapters --- *)
 
@@ -1568,8 +1660,12 @@ let turn_finish publisher ~outcome =
          execution_succeeded publisher.producer
            ~session_id:publisher.session_id
      | Error error ->
-         execution_failed publisher.producer
-           ~session_id:publisher.session_id ~error);
+         if error.Message.type_ = "aborted" then
+           execution_interrupted publisher.producer
+             ~session_id:publisher.session_id ()
+         else
+           execution_failed publisher.producer
+             ~session_id:publisher.session_id ~error);
     status_idle publisher.producer ~session_id:publisher.session_id
   end;
   Mutex.unlock publisher.mutex
@@ -1592,9 +1688,35 @@ let handler ctx producer (request : Http_server.request)
   let previous_agent = Option.bind before (fun s -> s.Session.agent) in
   let previous_model = Option.bind before (fun s -> s.Session.model) in
   let previous_title = Option.bind before (fun s -> s.Session.title) in
+  (* Idempotent retries return the existing resource without
+     publishing again (session.ts: existing -> return, no event). *)
+  let body_id =
+    match Json.parse request.Http_server.body with
+    | Ok json -> (
+        match Json.find "id" json with
+        | Some (Json.String id) -> Some id
+        | _ -> None)
+    | Error _ -> None
+  in
+  let already_existed =
+    match (route.operation, body_id, session_id) with
+    | "session.create", Some id, _ ->
+        Session_store.get ctx.Server_handlers.store id <> None
+    | ("session.prompt" | "session.synthetic"), Some id, Some sid -> (
+        match Session_store.get ctx.store sid with
+        | Some session ->
+            List.exists
+              (fun message -> Message.id message = id)
+              (session.Session.messages_rev)
+            || (match Session_deep.find_inbox ctx.deep id with
+                | Some item -> item.Session_deep.session_id = sid
+                | None -> false)
+        | None -> false)
+    | _ -> false
+  in
   let response = Server_handlers.handler ctx request route params in
   (match response with
-   | Some response when response.Http_server.status < 300 -> (
+   | Some response when response.Http_server.status < 300 && not already_existed -> (
        match (route.operation, session_id) with
        | "session.create", _ -> (
            match response_data response with
@@ -2016,7 +2138,10 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
       @ List.map Pty_socket.fd current_sockets
       @ List.map (fun (conn : log_connection) -> conn.fd) current_logs
     in
-    let readable, _, _ = Unix.select fds [] [] 0.02 in
+    let readable, _, _ =
+      try Unix.select fds [] [] 0.02
+      with Unix.Unix_error (Unix.EINTR, _, _) -> ([], [], [])
+    in
     if List.mem fd readable then begin
       let client, _ = Unix.accept ~cloexec:true fd in
       ignore (Thread.create handle_accept client)

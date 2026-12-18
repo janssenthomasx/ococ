@@ -206,7 +206,7 @@ let () =
     (Server9.asset_content_type "favicon.ico"
      = "image/vnd.microsoft.icon");
   check "md mime"
-    (Server9.asset_content_type "x.md" = "text/markdown; charset=utf-8");
+    (Server9.asset_content_type "x.md" = "text/markdown");
   check "favicon static" (Server9.is_static_asset_path "favicon.ico");
 
   print_endline "test_par59 ok"

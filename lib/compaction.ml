@@ -2158,10 +2158,13 @@ let window_history_raw history =
 
 (* Self-heal polluted history: duplicate tool call IDs (model
    switch replay, native window tool-call+tool-result pairs,
-   re-admitted steer) make providers reject the whole request
-   ("duplicate tool call ID") and block /compact too. Keep the
-   first occurrence position, merge in the most settled state
-   (completed content wins), drop later duplicates. *)
+   re-admitted steer, gateways reusing call_0 every turn) make
+   providers reject the whole request ("duplicate tool call ID")
+   and block /compact too. Keep the first occurrence position
+   with the most settled state (completed content wins); later
+   occurrences are renamed, not dropped -- dropping a legitimate
+   cross-turn call erases its result from history and the model
+   re-issues it forever. *)
 let dedupe_tool_calls history =
   let score = function
     | Message.Completed { content = _ :: _; _ } -> 4
@@ -2214,13 +2217,29 @@ let dedupe_tool_calls history =
                 List.filter_map
                   (function
                     | Message.Tool ({ id; _ } as tool) when id <> "" ->
-                        if Hashtbl.mem seen id then None
-                        else (
-                          Hashtbl.add seen id ();
+                        let count =
+                          Option.value (Hashtbl.find_opt seen id)
+                            ~default:0
+                        in
+                        Hashtbl.replace seen id (count + 1);
+                        if count = 0 then
+                          (* Replay pollution: first copy may be the
+                             unsettled shell of the settled later
+                             copy; a settled first copy keeps its
+                             own result (cross-turn reuse). *)
                           match Hashtbl.find_opt best id with
-                          | Some (_, state) ->
+                          | Some (best_score, state)
+                            when best_score > score tool.state ->
                               Some (Message.Tool { tool with state })
-                          | None -> Some (Message.Tool tool))
+                          | _ -> Some (Message.Tool tool)
+                        else
+                          Some
+                            (Message.Tool
+                               {
+                                 tool with
+                                 id =
+                                   Printf.sprintf "%s_dup%d" id count;
+                               })
                     | other -> Some other)
                   content;
             }

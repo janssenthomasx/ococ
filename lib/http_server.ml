@@ -761,18 +761,48 @@ let load_web_bundle_from_env () =
   | Some root -> register_web_disk_root root
   | None -> ()
 
-let web_disk_asset key =
-  let root =
+(* Default bundle locations beside the executable, mirroring
+   the sqrequest sibling-program layout: a release tarball may
+   ship web/ next to the binary (package/bin/web), one level up
+   (package/web), or under share/opencode/web. OPENCODE_WEB_DIR
+   and an explicitly registered root win. *)
+let web_default_roots () =
+  let dirs_of name =
+    if name = "" then []
+    else
+      let exe =
+        if Filename.is_relative name then
+          Filename.concat (Sys.getcwd ()) name
+        else name
+      in
+      let dir = Filename.dirname exe in
+      [
+        Filename.concat dir "web";
+        Filename.concat (Filename.dirname dir) "web";
+        Filename.concat (Filename.dirname dir) "share/opencode/web";
+      ]
+  in
+  (* Sys.executable_name resolves symlinks; argv[0] keeps the
+     directory the user actually launched from. *)
+  dirs_of Sys.executable_name
+  @ (if Array.length Sys.argv > 0 then dirs_of Sys.argv.(0) else [])
+
+let web_disk_roots () =
+  let explicit =
     match !web_disk_root with
-    | Some _ as root -> root
+    | Some root -> [ root ]
     | None -> (
         match Sys.getenv_opt "OPENCODE_WEB_DIR" with
-        | Some root when String.trim root <> "" -> Some (String.trim root)
-        | _ -> None)
+        | Some root when String.trim root <> "" -> [ String.trim root ]
+        | _ -> [])
   in
-  match root with
-  | None -> None
-  | Some root ->
+  explicit
+  @ List.filter
+      (fun root ->
+        try (Unix.stat root).Unix.st_kind = Unix.S_DIR with _ -> false)
+      (web_default_roots ())
+
+let web_disk_asset_in root key =
       let ends suffix =
         let n = String.length key and m = String.length suffix in
         n >= m && String.sub key (n - m) m = suffix
@@ -807,6 +837,16 @@ let web_disk_asset key =
                   Some body
               with _ -> None))
 
+let web_disk_asset key =
+  List.find_map (fun root -> web_disk_asset_in root key) (web_disk_roots ())
+
+(* A bundle is usable only when its index.html is present; the
+   embedded shell snapshot alone references assets that are not
+   carried, so serving it would white-screen the browser. *)
+let web_bundle_available () =
+  List.mem_assoc "index.html" !web_assets
+  || web_disk_asset "index.html" <> None
+
 let web_ui_response request =
   let path = request.path in
   let starts prefix =
@@ -823,6 +863,43 @@ let web_ui_response request =
         String.sub path 1 (String.length path - 1)
       else path
     in
+    if not (web_bundle_available ()) then
+      (* No bundle: do not serve the shell snapshot, whose
+         /_assets references would all 404 and white-screen.
+         The API stays up; say so plainly (the original
+         headless build answers an empty 404 here). *)
+      if Server9.is_static_asset_path key then
+        Some
+          {
+            status = 404;
+            headers = [ ("cache-control", "no-store") ];
+            body = "";
+          }
+      else if request.method_ <> "GET" && request.method_ <> "HEAD" then
+        Some { status = 405; headers = []; body = "" }
+      else
+        Some
+          {
+            status = 404;
+            headers =
+              [
+                ("content-type", "text/html");
+                ("cache-control", "no-store");
+                ("x-content-type-options", "nosniff");
+              ];
+            body =
+              (if request.method_ = "HEAD" then ""
+               else
+                 "<!doctype html>\n<html lang=\"en\"><head><meta \
+                  charset=\"utf-8\"><title>OpenCode</title></head>\
+                  <body><h1>OpenCode server</h1><p>The web UI assets \
+                  are not included in this build. The API is available \
+                  under /api. To serve the web UI, place the web bundle \
+                  in a web/ directory next to the executable or set \
+                  OPENCODE_WEB_DIR to the bundle directory.</p>\
+                  </body></html>\n");
+          }
+    else
     let shell =
       Option.value (Openapi.web_shell_text ())
         ~default:
@@ -1152,7 +1229,32 @@ let unsupported_content_type request route =
             body = "Unsupported content-type: " ^ media;
           }
 
-let handle_inner ?password ~(handler : handler) request =
+let rec handle_inner ?password ~(handler : handler) request =
+  (* protocol/groups/server.ts isPairingConnectURL:
+     ^/auth/connect/[^/]+$ exactly. A trailing slash or extra
+     segment is not a pairing URL (401, code not consumed);
+     other methods on the exact URL skip auth and 404. *)
+  let connect_prefix = "/auth/connect/" in
+  let is_connect_path =
+    String.length request.path > String.length connect_prefix
+    && String.sub request.path 0 (String.length connect_prefix)
+       = connect_prefix
+  in
+  if is_connect_path then
+    let code =
+      String.sub request.path (String.length connect_prefix)
+        (String.length request.path - String.length connect_prefix)
+    in
+    if String.contains code '/' then
+      if authorized ?password request then
+        { status = 404; headers = []; body = "" }
+      else unauthorized request
+    else if request.method_ <> "GET" && request.method_ <> "HEAD" then
+      { status = 404; headers = []; body = "" }
+    else handle_inner_dispatch ?password ~handler request
+  else handle_inner_dispatch ?password ~handler request
+
+and handle_inner_dispatch ?password ~(handler : handler) request =
   (* Web UI before authentication, but API routes win: a path
      the protocol knows is never the shell. *)
   match

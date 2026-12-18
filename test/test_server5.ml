@@ -42,11 +42,13 @@ let () =
   let response =
     Http_server.handle ~handler (request_of "GET" "/provider" ())
   in
-  assert_true "web fallback 200" (response.status = 200);
+  (* No web bundle in this build: explicit 404 page, not the
+     shell snapshot whose assets would white-screen. *)
+  assert_true "web fallback 404 no bundle" (response.status = 404);
   assert_true "web fallback html" (contains response.body "<html");
   assert_true "web fallback content-type"
     (List.assoc_opt "content-type" response.headers
-     = Some "text/html; charset=utf-8");
+     = Some "text/html");
   let response =
     Http_server.handle ~handler (request_of "GET" "/api/nope" ())
   in
