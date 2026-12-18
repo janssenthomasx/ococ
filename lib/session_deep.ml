@@ -93,6 +93,8 @@ let attach_snapshot state snapshot = state.snapshot := Some snapshot
    (host registry lives in cli, registered through this hook);
    fork/releaseFrom operate on the persisted rows here. *)
 let repl_forget_hook : (string -> unit) ref = ref (fun _ -> ())
+let repl_cancel_hook : (string -> unit) ref = ref (fun _ -> ())
+let repl_cancel session_id = !repl_cancel_hook session_id
 
 let repl_forget session_id = !repl_forget_hook session_id
 
@@ -149,6 +151,15 @@ let repl_release_from_sql db ~session_id ~seq =
           repl_delete_persisted db session_id
       | _ -> ())
   | _ -> ()
+
+(* projector.ts repl.fork for the fork paths that do not go
+   through Session_deep.fork (run/mini, ACP): share the snapshot
+   only when forked at or after its latest cell; an empty fork
+   (through_seq None) is a no-op. *)
+let repl_fork db ~source_id ~target_id ~through_seq =
+  match through_seq with
+  | None -> ()
+  | Some through_seq -> repl_fork_sql db ~source_id ~target_id ~through_seq
 
 (* Execution ownership seam: the runner marks a session active
    while it drains; revert stage/clear/commit reject busy
@@ -967,6 +978,7 @@ let stage_revert state store ~session_id ~message_id ?(files = true) () =
                   files = Some files_json;
                 };
             Session.touch session;
+            repl_cancel session_id;
             repl_forget session_id;
             Ok revert)
 

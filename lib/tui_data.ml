@@ -664,6 +664,9 @@ type env = {
   version : string;
   channel : string;
   store : Session_store.t;
+  (* Shared session-deep state (attach_db'd): fork/revert go
+     through it, never a throwaway. *)
+  deep : Session_deep.state option;
   current_session_id : string option;
   server_urls : string list;
   signed_in : bool;

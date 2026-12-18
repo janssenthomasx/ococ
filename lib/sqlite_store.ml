@@ -127,6 +127,12 @@ type t = {
   mutex : Mutex.t;
 }
 
+(* projector session delete: repl.releaseSession per deleted
+   session (parent and descendants). The cli registers the warm
+   side (forget + host cache drop); persisted repl rows are
+   deleted in remove_session below. *)
+let repl_release_hook : (string -> unit) ref = ref (fun _ -> ())
+
 let close_fds store =
   (match store.stdin_fd with
    | Some fd -> ( try Unix.close fd with Unix.Unix_error _ -> ())
@@ -960,18 +966,33 @@ let release_refs_sql where =
      AND NOT EXISTS (SELECT 1 FROM session_asset a WHERE a.blob_id = blob_v2.id);\n\
    DELETE FROM _lion_rel;"
 
+(* BlobStore.release/reclaim: each hash in its own write
+   transaction rechecking no row names it, so a write committing
+   a row with those bytes can't race the unlink. Only released
+   hashes are touched, never the whole folder. *)
 let release_blob_files store hashes =
   List.iter
     (fun hash ->
-      match
-        query store [ "1" ]
-          ("FROM blob_v2 WHERE hash = " ^ sql_text hash ^ " LIMIT 1")
-      with
-      | Ok [] ->
-          let path = Filename.concat (blob_dir_of store) hash in
-          (try Unix.chmod path 0o600 with _ -> ());
-          (try Sys.remove path with _ -> ())
-      | _ -> ())
+      if Session_blob.is_hash hash then begin
+        let nested = store.in_transaction in
+        if not nested then begin
+          ignore (exec store "BEGIN IMMEDIATE;");
+          store.in_transaction <- true
+        end;
+        (match
+           query store [ "1" ]
+             ("FROM blob_v2 WHERE hash = " ^ sql_text hash ^ " LIMIT 1")
+         with
+        | Ok [] ->
+            let path = Filename.concat (blob_dir_of store) hash in
+            (try Unix.chmod path 0o600 with _ -> ());
+            (try Sys.remove path with _ -> ())
+        | _ -> ());
+        if not nested then begin
+          ignore (exec store "COMMIT;");
+          store.in_transaction <- false
+        end
+      end)
     hashes
 
 let referenced_hashes store where =
@@ -2380,12 +2401,20 @@ let remove_session store session_id =
                  "DELETE FROM session_asset WHERE session_id = "
                  ^ sql_text id ^ ";";
                  release_refs_sql ("session_id = " ^ sql_text id);
+                 "DELETE FROM codemode_repl_session WHERE session_id = "
+                 ^ sql_text id ^ ";";
+                 "DELETE FROM codemode_repl_blob_ref WHERE session_id = "
+                 ^ sql_text id ^ ";";
                  "DELETE FROM session_v2 WHERE id = " ^ sql_text id ^ ";";
                ])
              (session_id :: descendant_ids))
       ^ "\nCOMMIT;"
     in
     let* _ = exec store script in
+    ignore
+      (exec store
+         "DELETE FROM codemode_repl_blob WHERE hash NOT IN (SELECT hash FROM codemode_repl_blob_ref);");
+    List.iter !repl_release_hook (session_id :: descendant_ids);
     release_blob_files store hashes;
     Ok ()
 

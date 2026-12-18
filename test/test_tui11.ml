@@ -96,11 +96,11 @@ let () =
     Tui_sidebar.render_tabs_horizontal ~color:false
       ~hovered:(Session.id session) ~width:120 state.tabs
   in
-  assert (contains strip "×");
+  assert (contains strip "✕");
   let strip_plain =
     Tui_sidebar.render_tabs_horizontal ~color:false ~width:120 state.tabs
   in
-  assert (not (contains strip_plain "×"));
+  assert (not (contains strip_plain "✕"));
   (* close_tab_by_id *)
   let tabs_state, action =
     Tui_sidebar.close_tab_by_id state.tabs (Session.id session)

@@ -390,143 +390,39 @@ let make_service ~db ~blob_dir =
 
 let blob_file service hash = Filename.concat service.blob_dir hash
 
-let write_blob service ?session_id ?name ?duration_ms ~mime bytes =
-  let hash = Provider_bedrock.sha256_hex bytes in
-  mkdir_p service.blob_dir;
-  let path = blob_file service hash in
-  if not (Sys.file_exists path) then begin
-    let channel = open_out_bin path in
-    output_string channel bytes;
-    close_out channel
-  end;
-  let id = "blob_" ^ Message.Identifier.descending () in
-  let now = Int64.to_int (Sqlite_store.now_ms ()) in
-  ignore
-    (Sqlite_store.exec service.db
-       ("INSERT OR REPLACE INTO blob_v2 (id, session_id, hash, mime, \
-         bytes, name, width, height, duration_ms, metadata, \
-         time_created, time_updated) VALUES ("
-       ^ String.concat ", "
-           [
-             Sqlite_store.sql_text id;
-             Sqlite_store.sql_text_opt session_id;
-             Sqlite_store.sql_text hash;
-             Sqlite_store.sql_text mime;
-             string_of_int (String.length bytes);
-             Sqlite_store.sql_text_opt name;
-             "NULL";
-             "NULL";
-             (match duration_ms with
-              | Some ms -> string_of_int ms
-              | None -> "NULL");
-             "NULL";
-             string_of_int now;
-             string_of_int now;
-           ]
-       ^ ");"));
-  id
+(* Video downloads land through the generic BlobStore
+   (video-generation.ts blobs.write(stream, {sessionID, name})):
+   the provider mime is the claimed type, the sniffed type wins
+   when the bytes carry one. *)
+let write_blob service ?session_id ?name ?mime bytes =
+  match
+    Blob_store.write service.db service.blob_dir ?session_id ?name ?mime bytes
+  with
+  | Ok info -> (
+      match Json.find "id" info with
+      | Some (Json.String id) -> Ok id
+      | _ -> Error "blob write returned no id")
+  | Error error -> Error (Blob_store.error_message error)
 
 let blob_info service id =
-  match
-    Sqlite_store.query_one service.db
-      [
-        "session_id"; "hash"; "mime"; "bytes"; "name"; "width"; "height";
-        "duration_ms"; "metadata"; "time_created"; "time_updated";
-      ]
-      ("FROM blob_v2 WHERE id = " ^ Sqlite_store.sql_text id)
-  with
-  | Ok
-      (Some
-         [
-           session_id; Some hash; Some mime; Some bytes; name; width; height;
-           duration_ms; metadata; Some created; Some updated;
-         ]) ->
-      if not (Sys.file_exists (blob_file service hash)) then None
-      else
-        Some
-          (Json.Object
-             ([
-                ("type", Json.String (blob_kind_of_mime mime));
-                ("id", Json.String id);
-              ]
-             @ (match session_id with
-                | Some session_id -> [ ("sessionID", Json.String session_id) ]
-                | None -> [])
-             @ [
-                 ("mime", Json.String mime);
-                 ("bytes", Json.Number bytes);
-               ]
-             @ (match name with
-                | Some name -> [ ("name", Json.String name) ]
-                | None -> [])
-             @ (match metadata with
-                | Some raw -> (
-                    match Json.parse raw with
-                    | Ok value -> [ ("metadata", value) ]
-                    | Error _ -> [])
-                | None -> [])
-             @ [
-                 ( "time",
-                   Json.Object
-                     [
-                       ("created", Json.Number created);
-                       ("updated", Json.Number updated);
-                     ] );
-               ]
-             @ (match (width, height) with
-                | Some width, Some height ->
-                    [
-                      ( "size",
-                        Json.Object
-                          [
-                            ("width", Json.Number width);
-                            ("height", Json.Number height);
-                          ] );
-                    ]
-                | _ -> [])
-             @
-             match duration_ms with
-             | Some duration -> [ ("durationMs", Json.Number duration) ]
-             | None -> []))
-  | _ -> None
+  match Blob_store.get service.db id with
+  | Ok info ->
+      (* A completed video whose file vanished reads as missing. *)
+      (match Blob_store.find_row service.db id with
+      | Some row
+        when Blob_store.is_hash row.Blob_store.hash
+             && Sys.file_exists (blob_file service row.Blob_store.hash) ->
+          Some info
+      | _ -> None)
+  | Error _ -> None
 
 let blob_bytes service id =
-  match
-    Sqlite_store.query_one service.db [ "hash" ]
-      ("FROM blob_v2 WHERE id = " ^ Sqlite_store.sql_text id)
-  with
-  | Ok (Some [ Some hash ]) -> (
-      let path = blob_file service hash in
-      try
-        let channel = open_in_bin path in
-        let bytes = really_input_string channel (in_channel_length channel) in
-        close_in channel;
-        Some bytes
-      with Sys_error _ | End_of_file -> None)
-  | _ -> None
+  match Blob_store.content service.db service.blob_dir id () with
+  | Ok (_, bytes) -> Some bytes
+  | Error _ -> None
 
 let remove_blob service id =
-  let hash =
-    match
-      Sqlite_store.query_one service.db [ "hash" ]
-        ("FROM blob_v2 WHERE id = " ^ Sqlite_store.sql_text id)
-    with
-    | Ok (Some [ Some hash ]) -> Some hash
-    | _ -> None
-  in
-  ignore
-    (Sqlite_store.exec service.db
-       ("DELETE FROM blob_v2 WHERE id = " ^ Sqlite_store.sql_text id ^ ";"));
-  match hash with
-  | Some hash -> (
-      match
-        Sqlite_store.query_one service.db [ "count(*)" ]
-          ("FROM blob_v2 WHERE hash = " ^ Sqlite_store.sql_text hash)
-      with
-      | Ok (Some [ Some "0" ]) ->
-          (try Sys.remove (blob_file service hash) with Sys_error _ -> ())
-      | _ -> ())
-  | None -> ()
+  ignore (Blob_store.remove service.db service.blob_dir id)
 
 (* ---------- records ---------- *)
 
@@ -706,16 +602,16 @@ let check service callbacks ~retry_delay_s id now =
                            failure :=
                              Some "The provider returned an empty video"
                          else
-                           let blob =
+                           match
                              write_blob service ?session_id:r.session_id
-                               ?name:
+                               ~mime:video.mime ?name:
                                  (Option.map
                                     (fun name -> video_path name index)
                                     r.name)
-                               ?duration_ms:video.duration_ms ~mime:video.mime
                                video.bytes
-                           in
-                           written := !written @ [ blob ])
+                           with
+                           | Ok blob -> written := !written @ [ blob ]
+                           | Error message -> failure := Some message)
                      videos;
                    (match !failure with
                     | Some message ->

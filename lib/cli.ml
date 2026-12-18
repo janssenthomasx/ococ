@@ -4593,6 +4593,8 @@ let () =
       Hashtbl.iter
         (fun _ host -> Codemode_exec.repl_forget host ~session_id)
         codemode_hosts
+;
+  Session_deep.repl_cancel_hook := Codemode_exec.cancel_session_jobs
 
 (* Inner-tool context of each cached codemode host, so each turn
    can adopt its surface ask + saved approvals into the host
@@ -4606,6 +4608,18 @@ let codemode_asks :
      (Permission.request -> Permission.reply * string option) ref)
     Hashtbl.t =
   Hashtbl.create 8
+
+(* projector session delete: repl.releaseSession warm side. *)
+let () =
+  Sqlite_store.repl_release_hook :=
+    fun session_id ->
+      Codemode_exec.cancel_session_jobs session_id;
+      Hashtbl.iter
+        (fun _ host -> Codemode_exec.repl_forget host ~session_id)
+        codemode_hosts;
+      Hashtbl.remove codemode_hosts session_id;
+      Hashtbl.remove codemode_contexts session_id;
+      Hashtbl.remove codemode_asks session_id
 
 (* worktree_wiring lives with the run command below; the namespace
    tool handler reaches it through this hook, filled at module
@@ -9147,6 +9161,35 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
      model answer without the newest instruction. *)
   let load_history_count () =
     let promoted = Session_deep.promote_inbox ctx.deep session in
+    (* runner/llm.ts loadContext: mode.repl + needsEmptyNotice +
+       repl.isEmpty publishes the repl-reset synthetic once and
+       reloads history with it. *)
+    (if mode.Codemode.repl then
+       let history = Session.history session in
+       if Codemode_exec.needs_empty_notice history then
+         let empty =
+           match
+             ( Hashtbl.find_opt codemode_hosts session.Session.id,
+               ctx.wired )
+           with
+           | Some host, Some wired ->
+               Codemode_exec.repl_is_empty host (Store_wiring.db wired)
+                 ~session_id:session.Session.id
+           | Some host, None ->
+               (* No database: warm bindings are the whole state. *)
+               Codemode_exec.bindings host ~session_id:session.Session.id
+               = []
+           | None, _ -> true
+         in
+         if empty then begin
+           ignore
+             (Session.add_message session
+                (Message.synthetic
+                   ~metadata:[ ("notice", Message.String "repl-reset") ]
+                   ~description:"Code Mode REPL reset"
+                   Codemode_exec.empty_notice));
+           persist_session ctx session
+         end);
     (* Window first, then the goal reminder: inserting the
        reminder into the full history put it before the
        compaction checkpoint, where the downstream window
@@ -11774,7 +11817,8 @@ let mini_command args =
                      match Session_store.get ctx.store id with
                      | Some session ->
                          Ok
-                           (if fork then Run_cmd.fork_session ctx.store session
+                           (if fork then Run_cmd.fork_session ?db:(Option.map Store_wiring.db ctx.wired)
+                                ctx.store session
                             else session)
                      | None ->
                          if fork then Error "Session not found"
@@ -11808,7 +11852,8 @@ let mini_command args =
                            in
                            Ok
                              (if fork then
-                                Run_cmd.fork_session ctx.store session
+                                Run_cmd.fork_session ?db:(Option.map Store_wiring.db ctx.wired)
+                                ctx.store session
                               else session)
                        | [] ->
                            if fork then Error "Session not found"
@@ -12176,6 +12221,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       version;
       channel = app_channel;
       store = ctx.store;
+      deep = Some ctx.deep;
       current_session_id = Some session.id;
       server_urls = Tui_data.server_urls ~port:0xc0de ();
       signed_in = ctx.connected;
@@ -15057,7 +15103,8 @@ let acp_command args =
           in
           let server =
             Acp.create_server ~version ~turn ~catalog:acp_catalog
-              ~store:ctx.store ~persist:(persist_session ctx) ()
+              ~store:ctx.store ~persist:(persist_session ctx)
+              ?db:(Option.map Store_wiring.db ctx.wired) ()
           in
           server.Acp.cancel_handler <-
             Some

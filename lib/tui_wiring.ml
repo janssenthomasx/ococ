@@ -1408,7 +1408,9 @@ let hooks_of_env (env : Tui_data.env) =
               | None -> None)
           | None -> None
         in
-        let deep = Session_deep.make_state () in
+        let deep =
+          Option.value env.deep ~default:(Session_deep.make_state ())
+        in
         match
           Session_deep.fork deep env.store
             ~session_id:(Session.id session) ~before
@@ -1435,8 +1437,11 @@ let hooks_of_env (env : Tui_data.env) =
           | Some message -> Tui_feature.restored_prompt_text message
           | None -> None
         in
-        let deep = Session_deep.make_state () in
-        Session_deep.attach_snapshot deep
+        let deep =
+          Option.value env.deep ~default:(Session_deep.make_state ())
+        in
+        if env.deep = None then
+          Session_deep.attach_snapshot deep
           (Snapshot.create ~directory:env.directory
              ~project_directory:env.directory
              ~data:(Global_paths.current ()).data

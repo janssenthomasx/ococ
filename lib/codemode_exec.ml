@@ -1553,7 +1553,10 @@ type host = {
      in memory on the host (the cli host lives per session). *)
   mutable repl_bindings :
     (string, (string * Codemode_ocaml.value) list) Hashtbl.t;
-  repl_mutex : Mutex.t;
+  mutable repl_mutex : Mutex.t;
+  (* Epoch captured by the running cell's repl_get; repl_put
+     discards its write when forget/release moved the epoch. *)
+  mutable repl_cell_epoch : (string * int) option;
   (* Session working directory (path.ts workingContext). *)
   mutable directory : string;
   (* repl.ts persistence: SQLite store + agents profile for the
@@ -1671,6 +1674,83 @@ let repl_delete_row host ~session_id =
 (* repl.ts saveRow: one row per session, metadata {mode, build}.
    Save failures keep the in-memory bindings (dirty retry next
    cell) instead of failing the execute call. *)
+(* repl.ts global warm registry: one epoch + warm table for the
+   whole process (makeGlobalNode), however many per-session hosts
+   the cli caches. forget bumps the epoch (tombstone kept), so a
+   cell or restore that started before a revert/delete cannot
+   write its bindings back. Warm entries cap at 64 sessions /
+   256MiB / 30min idle, LRU first, current session kept. *)
+let repl_epochs : (string, int) Hashtbl.t = Hashtbl.create 16
+let repl_warm : (string, float * int) Hashtbl.t = Hashtbl.create 16
+let repl_registry_mutex = Mutex.create ()
+let repl_hosts : host list ref = ref []
+
+let repl_epoch session_id =
+  Mutex.lock repl_registry_mutex;
+  let epoch = Option.value (Hashtbl.find_opt repl_epochs session_id) ~default:0 in
+  Mutex.unlock repl_registry_mutex;
+  epoch
+
+let repl_bump_epoch session_id =
+  Mutex.lock repl_registry_mutex;
+  let epoch = Option.value (Hashtbl.find_opt repl_epochs session_id) ~default:0 in
+  Hashtbl.replace repl_epochs session_id (epoch + 1);
+  Hashtbl.remove repl_warm session_id;
+  Mutex.unlock repl_registry_mutex
+
+let repl_register_host host =
+  Mutex.lock repl_registry_mutex;
+  if not (List.exists (fun h -> h == host) !repl_hosts) then
+    repl_hosts := host :: !repl_hosts;
+  Mutex.unlock repl_registry_mutex
+
+let repl_evict_warm ~keep =
+  let now = Unix.gettimeofday () in
+  Mutex.lock repl_registry_mutex;
+  let entries =
+    Hashtbl.fold (fun id (used, bytes) acc -> (id, used, bytes) :: acc)
+      repl_warm []
+  in
+  let total = List.fold_left (fun acc (_, _, bytes) -> acc + bytes) 0 entries in
+  let sorted = List.sort (fun (_, a, _) (_, b, _) -> compare a b) entries in
+  let evict = ref [] in
+  let count = ref (List.length entries) in
+  let bytes_left = ref total in
+  List.iter
+    (fun (id, used, bytes) ->
+      if id <> keep
+         && (now -. used > 1800. || !count > 64 || !bytes_left > 256 * 1024 * 1024)
+      then begin
+        evict := id :: !evict;
+        decr count;
+        bytes_left := !bytes_left - bytes;
+        Hashtbl.remove repl_warm id
+      end)
+    sorted;
+  let hosts = !repl_hosts in
+  Mutex.unlock repl_registry_mutex;
+  List.iter
+    (fun id ->
+      List.iter
+        (fun host ->
+          Mutex.lock host.repl_mutex;
+          Hashtbl.remove host.repl_bindings id;
+          Mutex.unlock host.repl_mutex)
+        hosts)
+    !evict
+
+let repl_touch_warm ~session_id ~bytes =
+  Mutex.lock repl_registry_mutex;
+  Hashtbl.replace repl_warm session_id (Unix.gettimeofday (), bytes);
+  Mutex.unlock repl_registry_mutex;
+  repl_evict_warm ~keep:session_id
+
+let repl_warm_count () =
+  Mutex.lock repl_registry_mutex;
+  let count = Hashtbl.length repl_warm in
+  Mutex.unlock repl_registry_mutex;
+  count
+
 let repl_commit host ~session_id bindings =
   match host.repl_db with
   | None -> ()
@@ -1748,39 +1828,69 @@ let repl_load host ~session_id =
       | Ok (Some _) -> [])
 
 let repl_get host ~session_id =
+  repl_register_host host;
+  let epoch = repl_epoch session_id in
+  host.repl_cell_epoch <- Some (session_id, epoch);
   Mutex.lock host.repl_mutex;
   let cached = Hashtbl.find_opt host.repl_bindings session_id in
   Mutex.unlock host.repl_mutex;
   match cached with
-  | Some bindings -> bindings
+  | Some bindings ->
+      repl_touch_warm ~session_id
+        ~bytes:(600 * 1024 + String.length (repl_root_encode bindings));
+      bindings
   | None ->
       let bindings = repl_load host ~session_id in
-      Mutex.lock host.repl_mutex;
-      (match Hashtbl.find_opt host.repl_bindings session_id with
-       | Some existing ->
-           Mutex.unlock host.repl_mutex;
-           existing
-       | None ->
-           Hashtbl.replace host.repl_bindings session_id bindings;
-           Mutex.unlock host.repl_mutex;
-           bindings)
+      (* A forget/release during the load wins: do not resurrect. *)
+      if repl_epoch session_id <> epoch then bindings
+      else begin
+        Mutex.lock host.repl_mutex;
+        let result =
+          match Hashtbl.find_opt host.repl_bindings session_id with
+          | Some existing -> existing
+          | None ->
+              Hashtbl.replace host.repl_bindings session_id bindings;
+              bindings
+        in
+        Mutex.unlock host.repl_mutex;
+        repl_touch_warm ~session_id
+          ~bytes:(600 * 1024 + String.length (repl_root_encode result));
+        result
+      end
 
 let repl_put host ~session_id bindings =
-  let base = repl_get host ~session_id in
-  Mutex.lock host.repl_mutex;
-  let merged =
-    List.fold_left
-      (fun acc (name, value) -> (name, value) :: List.remove_assoc name acc)
-      base bindings
-    |> List.rev
+  repl_register_host host;
+  (* Epoch guard: a cell that started before forget/release
+     (revert commit, session delete) must not write back. *)
+  let stale =
+    match host.repl_cell_epoch with
+    | Some (id, epoch) when id = session_id -> repl_epoch session_id <> epoch
+    | _ -> false
   in
-  Hashtbl.replace host.repl_bindings session_id merged;
-  Mutex.unlock host.repl_mutex;
-  repl_commit host ~session_id merged
+  if stale then ()
+  else begin
+    Mutex.lock host.repl_mutex;
+    let base =
+      Option.value (Hashtbl.find_opt host.repl_bindings session_id)
+        ~default:[]
+    in
+    let merged =
+      List.fold_left
+        (fun acc (name, value) -> (name, value) :: List.remove_assoc name acc)
+        base bindings
+      |> List.rev
+    in
+    Hashtbl.replace host.repl_bindings session_id merged;
+    Mutex.unlock host.repl_mutex;
+    repl_commit host ~session_id merged;
+    repl_touch_warm ~session_id
+      ~bytes:(600 * 1024 + String.length (repl_root_encode merged))
+  end
 
 (* repl.ts forget: drop the warm in-memory bindings only; the
    persisted row stays (revert stage/clear). *)
 let repl_forget host ~session_id =
+  repl_bump_epoch session_id;
   Mutex.lock host.repl_mutex;
   Hashtbl.remove host.repl_bindings session_id;
   Mutex.unlock host.repl_mutex
@@ -1857,7 +1967,11 @@ let repl_fork host db ~source_id ~target_id ~through_seq =
    mode/build, counts empty. *)
 let repl_is_empty host db ~session_id =
   Mutex.lock host.repl_mutex;
-  let warm = Hashtbl.mem host.repl_bindings session_id in
+  let warm =
+    match Hashtbl.find_opt host.repl_bindings session_id with
+    | Some (_ :: _) -> true
+    | _ -> false
+  in
   Mutex.unlock host.repl_mutex;
   if warm then false
   else
@@ -1882,6 +1996,42 @@ let repl_is_empty host db ~session_id =
 (* OCaml codemode only: creating a host never spawns Bun/Node.
    [?runtime] is accepted and ignored for call-site compatibility
    (it named the deleted JS host executable). *)
+(* repl.ts EMPTY_NOTICE / needsEmptyNotice: after a completed
+   compaction or execute call, an empty REPL must tell the model
+   once that earlier bindings do not exist here. *)
+let empty_notice =
+  "The Code Mode REPL is empty: variables, functions, and classes from \
+   earlier execute calls do not exist here (even if a compaction summary \
+   lists them). Redefine what you need before using it, and check before \
+   repeating side-effecting actions."
+
+let needs_empty_notice messages =
+  let rec scan = function
+    | [] -> false
+    | Message.Synthetic message :: rest ->
+        let notice =
+          match message.base.Message.metadata with
+          | Some metadata -> List.assoc_opt "notice" metadata
+          | None -> None
+        in
+        if notice = Some (Message.String "repl-reset") then false
+        else scan rest
+    | Message.Compaction { status = Message.Compaction_completed _; _ } :: _ ->
+        true
+    | Message.Assistant message :: rest ->
+        if
+          List.exists
+            (function
+              | Message.Tool { name = "execute"; state = Message.Completed _; _ } ->
+                  true
+              | _ -> false)
+            message.content
+        then true
+        else scan rest
+    | _ :: rest -> scan rest
+  in
+  scan (List.rev messages)
+
 let spawn ?runtime:_ ~entries ~handler ?(limits = no_limits) ?api () =
   validate_limits limits;
   {
@@ -1904,6 +2054,7 @@ let spawn ?runtime:_ ~entries ~handler ?(limits = no_limits) ?api () =
     diffs = make_diff_collector ();
     repl_bindings = Hashtbl.create 4;
     repl_mutex = Mutex.create ();
+    repl_cell_epoch = None;
     directory = "";
     repl_db = None;
     repl_agents = false;
@@ -4129,6 +4280,7 @@ type program = {
     (action:string -> path:string -> (unit, string) result) option;
   repl_store :
     (string, (string * Codemode_ocaml.value) list) Hashtbl.t option;
+  repl_mutex : Mutex.t option;
   directory : string;
   repl_db : Sqlite_store.t option;
   resume_state : suspended_state option;
@@ -4142,7 +4294,7 @@ let make_program ~entries ~handler ?api ?(mode = Codemode.plain_mode)
     ?(session_id = "") ?run_id ?(limits = no_limits) ?bindings
     ?(hooks = no_hooks) ?(snapshot_hooks = []) ?agent_durable
     ?fetch_authorize ?fetch_assert_not_denied ?api_authorize ?file_authorize
-    ?repl_store ?(directory = "") ?repl_db
+    ?repl_store ?repl_mutex ?(directory = "") ?repl_db
     ?(diffs = make_diff_collector ()) code =
   validate_limits limits;
   let run_id = Option.value run_id ~default:(new_run_id ()) in
@@ -4171,6 +4323,7 @@ let make_program ~entries ~handler ?api ?(mode = Codemode.plain_mode)
     api_authorize;
     file_authorize;
     repl_store;
+    repl_mutex;
     directory;
     repl_db;
     resume_state = None;
@@ -4191,7 +4344,7 @@ let program_tool_kind program path =
 let resume_program ~entries ~handler ?api ?mode ?(hooks = no_hooks)
     ?(snapshot_hooks = []) ?agent_durable ?fetch_authorize
     ?fetch_assert_not_denied ?api_authorize ?file_authorize ?repl_store
-    ?(directory = "") ?repl_db (state : suspended_state) =
+    ?repl_mutex ?(directory = "") ?repl_db (state : suspended_state) =
   {
     entries;
     handler;
@@ -4217,6 +4370,7 @@ let resume_program ~entries ~handler ?api ?mode ?(hooks = no_hooks)
     api_authorize;
     file_authorize;
     repl_store;
+    repl_mutex;
     directory;
     repl_db;
     resume_state = Some state;
@@ -4348,6 +4502,9 @@ and run_program_started program state =
       host.file_authorize <- program.file_authorize;
       (match program.repl_store with
       | Some store -> host.repl_bindings <- store
+      | None -> ());
+      (match program.repl_mutex with
+      | Some mutex -> host.repl_mutex <- mutex
       | None -> ());
       host.directory <- program.directory;
       host.repl_db <- program.repl_db;
@@ -5059,7 +5216,7 @@ let session_save host ~session_id ?max_bytes () =
         }
   | _ -> Ok snap
 
-let restore host ?mode:_ snap =
+let restore (host : host) ?mode:_ snap =
   match snap.bindings with
   | Message.Object fields ->
       let bindings =
@@ -5072,10 +5229,13 @@ let restore host ?mode:_ snap =
               | json -> Codemode_ocaml.Json json ))
           fields
       in
-      Mutex.lock host.repl_mutex;
-      Hashtbl.replace host.repl_bindings snap.session_id bindings;
-      Mutex.unlock host.repl_mutex;
-      repl_commit host ~session_id:snap.session_id bindings
+      let epoch = repl_epoch snap.session_id in
+      if repl_epoch snap.session_id = epoch then begin
+        Mutex.lock host.repl_mutex;
+        Hashtbl.replace host.repl_bindings snap.session_id bindings;
+        Mutex.unlock host.repl_mutex;
+        repl_commit host ~session_id:snap.session_id bindings
+      end
   | _ -> ()
 
 let bindings host ~session_id =
@@ -5110,7 +5270,7 @@ type trim_result = {
 let session_trim _host ~session_id:_ ?all:_ () =
   { unloaded = []; skipped = []; reloads = 0 }
 
-let drop_session host ~session_id =
+let drop_session (host : host) ~session_id =
   Mutex.lock host.repl_mutex;
   Hashtbl.remove host.repl_bindings session_id;
   Mutex.unlock host.repl_mutex;
@@ -5419,6 +5579,11 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) ?diffs cod
                   ~handler:host.handler ~limits:host.limits ?api:host.api ()
               in
               clone.repl_bindings <- host.repl_bindings;
+              clone.repl_mutex <- host.repl_mutex;
+              clone.repl_db <- host.repl_db;
+              clone.repl_agents <- host.repl_agents;
+              clone.directory <- host.directory;
+              clone.repl_message_id <- host.repl_message_id;
               clone.fetch_authorize <- host.fetch_authorize;
               clone.fetch_assert_not_denied <- host.fetch_assert_not_denied;
               clone.api_authorize <- host.api_authorize;
@@ -5441,7 +5606,8 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) ?diffs cod
                   ?fetch_assert_not_denied:host.fetch_assert_not_denied
                   ?api_authorize:host.api_authorize
                   ?file_authorize:host.file_authorize
-                  ~repl_store:host.repl_bindings ~directory:host.directory
+                  ~repl_store:host.repl_bindings ~repl_mutex:host.repl_mutex
+                  ~directory:host.directory
                   ?repl_db:host.repl_db ~snapshot_hooks:
                     (Hashtbl.fold
                        (fun name hook acc -> (name, hook) :: acc)
@@ -5675,6 +5841,22 @@ let cancel_job id =
   in
   Mutex.unlock jobs_mutex;
   cancelled
+
+(* revert.ts stage / session delete: quiet-cancel every running
+   background job of the session. The worker thread cannot be
+   killed, but its repl commit is discarded by the epoch bump
+   that follows (repl_forget), and no notice is delivered. *)
+let cancel_session_jobs session_id =
+  Mutex.lock jobs_mutex;
+  Hashtbl.iter
+    (fun _ (job : job) ->
+      if job.session_id = session_id && job.status = "running" then begin
+        job.cancelled <- true;
+        job.status <- "cancelled";
+        job.completed_at <- Some (Unix.gettimeofday ())
+      end)
+    jobs;
+  Mutex.unlock jobs_mutex
 
 (* Blocks until the job settles (or timeout_ms passes) *)
 let wait_job ?timeout_ms ?background_flag id =
@@ -6468,7 +6650,8 @@ let execute_tool_full (host : host) ~session_id ?(mode = Codemode.plain_mode)
             ?fetch_assert_not_denied:host.fetch_assert_not_denied
             ?api_authorize:host.api_authorize
             ?file_authorize:host.file_authorize
-            ~repl_store:host.repl_bindings ~directory:host.directory
+            ~repl_store:host.repl_bindings ~repl_mutex:host.repl_mutex
+                  ~directory:host.directory
                   ?repl_db:host.repl_db
             ~snapshot_hooks:
               (Hashtbl.fold
@@ -6625,7 +6808,8 @@ let resume_job (host : host) ~session_id ~job_id =
                 ?fetch_assert_not_denied:host.fetch_assert_not_denied
                 ?api_authorize:host.api_authorize
                 ?file_authorize:host.file_authorize
-                ~repl_store:host.repl_bindings ~directory:host.directory
+                ~repl_store:host.repl_bindings ~repl_mutex:host.repl_mutex
+                  ~directory:host.directory
                   ?repl_db:host.repl_db
                 ~snapshot_hooks:
                   (Hashtbl.fold

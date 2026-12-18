@@ -679,7 +679,7 @@ type target = {
    id-keyed lookups (prompt idempotency, message owner) resolve to
    the wrong conversation, and dropping project/location ran the
    fork with another project's context. *)
-let fork_session store (source : Session.t) =
+let fork_session ?db store (source : Session.t) =
   match
     Session_store.create store ?agent:source.agent ?model:source.model
       ?title:(Session_deep.fork_title source.title)
@@ -711,6 +711,16 @@ let fork_session store (source : Session.t) =
                }
        | [] -> ());
       Session.touch session;
+      (match (db, List.rev history) with
+      | Some db, last :: _ ->
+          let copied_seq =
+            match Sqlite_store.message_seq db source.Session.id (Message.id last) with
+            | Some seq -> seq
+            | None -> List.length history - 1
+          in
+          Session_deep.repl_fork db ~source_id:source.Session.id
+            ~target_id:session.Session.id ~through_seq:(Some copied_seq)
+      | _ -> ());
       session
   | Error _ -> source
 

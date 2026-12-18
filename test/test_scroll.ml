@@ -113,12 +113,11 @@ let () =
     go 0 rows
   in
   assert (first_thumb top_thumb < first_thumb bottom_thumb);
-  (* palette carries the session scroll commands *)
+  (* session.toggle.scrollbar is palette:undefined in the
+     original: dispatch/keybind only, never in the palette *)
   let palette = Tui_dialog.command_palette () in
   let palette =
     fst (Tui_dialog.step palette (Tui_dialog.Char "scrollbar"))
   in
-  (match Tui_dialog.selected_option palette with
-  | Some item -> assert (item.value = "session.toggle.scrollbar")
-  | None -> assert false);
+  assert (Tui_dialog.selected_option palette = None);
   print_endline "test_scroll ok"

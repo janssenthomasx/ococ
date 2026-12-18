@@ -807,6 +807,7 @@ type server = {
      per-operation persist, so list/load/delete survive restarts
      and a delete cannot resurrect at exit. *)
   persist : Session.t -> unit;
+  db : Sqlite_store.t option;
   (* session/cancel + close interrupt the running turn
      (turn.ts cancel/close -> session.interrupt). *)
   mutable cancel_handler : (string -> unit) option;
@@ -821,7 +822,7 @@ type server = {
 }
 
 let create_server ?(version = default_version) ?(config_options = fun _ -> [])
-    ?(catalog = fun () -> empty_catalog) ?store ?(persist = fun _ -> ())
+    ?(catalog = fun () -> empty_catalog) ?store ?(persist = fun _ -> ()) ?db
     ~turn () =
   {
     version;
@@ -839,6 +840,7 @@ let create_server ?(version = default_version) ?(config_options = fun _ -> [])
     after_response = [];
     steer_handler = None;
     persist;
+    db;
     cancel_handler = None;
     active_prompts = Hashtbl.create 8;
     state_mutex = Mutex.create ();
@@ -2622,6 +2624,20 @@ let fork_session server params =
            | [] -> ());
           Session.touch forked;
           server.persist forked;
+          (match (server.db, List.rev history) with
+          | Some db, last :: _ ->
+              let copied_seq =
+                match
+                  Sqlite_store.message_seq db parent.Session.id
+                    (Message.id last)
+                with
+                | Some seq -> seq
+                | None -> List.length history - 1
+              in
+              Session_deep.repl_fork db ~source_id:parent.Session.id
+                ~target_id:forked.Session.id
+                ~through_seq:(Some copied_seq)
+          | _ -> ());
           let attached =
             attach server forked source.cwd source.additional_directories
           in

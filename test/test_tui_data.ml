@@ -176,6 +176,7 @@ let () =
       version = "2.5.1";
       channel = "latest";
       store;
+      deep = None;
       current_session_id = Some parent.id;
       server_urls = [ "http://127.0.0.1:49374" ];
       signed_in = false;

@@ -102,7 +102,7 @@ let () =
             <= content_hi)
       end)
     lines;
-  (* release: copy + toast + selection cleared immediately *)
+  (* release: copy + toast, selection kept (original copy never clears) *)
   let st, action = step st (mouse `Release 199 35) in
   (match action with
    | Tui_app.Copy_selection text ->
@@ -110,12 +110,10 @@ let () =
        (* sidebar content not copied *)
        assert (not (contains text "Context"))
    | _ -> assert false);
-  assert (st.Tui_app.text_selection = None);
+  assert (st.Tui_app.text_selection <> None);
   assert (not st.Tui_app.text_selecting);
   let lines = Tui_app.render_lines ~width:200 ~height:40 st in
-  assert (
-    not
-      (List.exists (fun l -> contains l "\027[7m") lines));
+  assert (List.exists (fun l -> contains l "\027[7m") lines);
   (* interface responsive: next key handled normally *)
   let _st, action = step st (`Key (`ASCII 'x', [])) in
   assert (action = Tui_app.Continue);

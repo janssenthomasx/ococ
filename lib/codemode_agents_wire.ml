@@ -335,6 +335,9 @@ let drain env (child : Session.t) ~text ~output =
                            | None -> Error (schema_miss child)))))))
 
 let close_child env (child : Session.t) ~kind =
+  (* codemode-agents.ts close: repl.forget(childID) only; the
+     persisted snapshot stays for a later resume. *)
+  Session_deep.repl_forget child.id;
   Hashtbl.remove open_workers child.id;
   set_marker env child ~kind ~closed:true ();
   env.stop child.id

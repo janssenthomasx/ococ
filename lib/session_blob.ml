@@ -39,27 +39,68 @@ let mkdir_p dir =
   go dir
 
 (* BlobStore.stage: publish bytes under their hash, read-only;
-   an existing file already holds the same bytes. *)
+   an existing file already holds the same bytes and is made
+   read-only again. The .part write is exclusive, fsynced, and
+   renamed over nothing: losing a race drops the .part. *)
 let stage ~blob_dir blob =
   try
     mkdir_p blob_dir;
     let target = Filename.concat blob_dir blob.hash in
-    if Sys.file_exists target then Ok ()
+    if Sys.file_exists target then begin
+      (try Unix.chmod target 0o400 with _ -> ());
+      Ok ()
+    end
     else begin
       let part =
         Filename.concat blob_dir
-          (blob.hash ^ ".part." ^ string_of_int (Unix.getpid ()))
+          (Message.Identifier.descending () ^ ".part")
       in
-      let oc = open_out_bin part in
-      output_string oc blob.bytes;
-      close_out oc;
-      (try Unix.chmod part 0o400 with _ -> ());
-      (try Unix.rename part target
-       with _ ->
-         (try Unix.chmod part 0o600 with _ -> ());
-         (try Sys.remove part with _ -> ());
-         if not (Sys.file_exists target) then raise (Sys_error target));
-      Ok ()
+      let cleanup () =
+        (try Unix.chmod part 0o600 with _ -> ());
+        try Sys.remove part with _ -> ()
+      in
+      match
+        try
+          let fd =
+            Unix.openfile part
+              [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_EXCL ] 0o600
+          in
+          Fun.protect
+            ~finally:(fun () -> try Unix.close fd with _ -> ())
+            (fun () ->
+              let rec loop offset =
+                if offset < String.length blob.bytes then
+                  loop
+                    (offset
+                    + Unix.write_substring fd blob.bytes offset
+                        (String.length blob.bytes - offset))
+              in
+              loop 0;
+              Unix.fsync fd);
+          if Sys.file_exists target then begin
+            cleanup ();
+            Ok ()
+          end
+          else begin
+            (try Unix.chmod part 0o400 with _ -> ());
+            try
+              Unix.rename part target;
+              Ok ()
+            with Unix.Unix_error (_, message, _) ->
+              if Sys.file_exists target then begin
+                cleanup ();
+                Ok ()
+              end
+              else Error message
+          end
+        with
+        | Unix.Unix_error (_, message, _) -> Error message
+        | Sys_error message -> Error message
+      with
+      | Ok () -> Ok ()
+      | Error message ->
+          cleanup ();
+          Error message
     end
   with Sys_error message | Unix.Unix_error (_, message, _) -> Error message
 

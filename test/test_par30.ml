@@ -142,8 +142,8 @@ let () =
     (r.status = 200 && not (contains r.body "sidebar_multi_select"));
   (* blob cursor nulls + limit validation *)
   let r = call "GET" "/api/experimental/blob" () in
-  check "blob cursor nulls"
-    (contains r.body "\"cursor\":{\"previous\":null,\"next\":null}");
+  check "blob cursor empty omitted"
+    (contains r.body "\"cursor\":{}");
   let r = call "GET" "/api/experimental/blob?limit=abc" () in
   check "blob limit query" (r.status = 400);
   let r = call "GET" "/api/experimental/blob?cursor=garbage" () in
