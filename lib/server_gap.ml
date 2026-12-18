@@ -4348,24 +4348,40 @@ let push_target state session_id (device : push_device) :
   }
 
 let push_post ~url ~body =
-  (* sender.ts post: manual redirect, 10s timeout, {box} JSON. *)
-  let code, stdout, _ =
-    run_capture_stdin
-      [|
-        "curl"; "-sS"; "--max-time"; "10"; "--max-redirs"; "0"; "-X";
-        "POST"; "-H"; "content-type: application/json"; "--data-binary";
-        "@-"; "-w"; "\n%{http_code}"; url;
-      |]
-      body
+  (* sender.ts post: manual redirect, 10s timeout, {box} JSON.
+     Http_engine: sqrequest, curl fallback (curl argv keeps the
+     -w http_code trailer shape). *)
+  let curl_argv _config =
+    [
+      "curl"; "-sS"; "--max-time"; "10"; "--max-redirs"; "0"; "-X";
+      "POST"; "-H"; "content-type: application/json"; "--data-binary";
+      "@-"; "-w"; "\n%{http_code}"; url;
+    ]
   in
-  if code <> 0 then Error "push post failed"
-  else
-    match List.rev (String.split_on_char '\n' stdout) with
-    | status :: _ -> (
-        match int_of_string_opt (Http_server.trim status) with
-        | Some status -> Ok status
-        | None -> Error "push post failed")
-    | [] -> Error "push post failed"
+  match
+    Http_engine.request ~method_:"POST" ~url
+      ~headers:[ ("content-type", "application/json") ]
+      ~body:(Some body) ~redirects:0 ~curl_argv
+      ~deadline:(Unix.gettimeofday () +. 10.0)
+      ()
+  with
+  | Error _ -> Error "push post failed"
+  | Ok collected -> (
+      match collected.engine with
+      | Sqrequest.Curl ->
+          if Http_engine.exit_code collected.status <> 0 then
+            Error "push post failed"
+          else
+            (match List.rev (String.split_on_char '\n' collected.raw) with
+             | status :: _ -> (
+                 match int_of_string_opt (Http_server.trim status) with
+                 | Some status -> Ok status
+                 | None -> Error "push post failed")
+             | [] -> Error "push post failed")
+      | Sqrequest.Sqrequest _ -> (
+          match Http_engine.split_head collected.raw with
+          | Some (status, _headers, _body) -> Ok status
+          | None -> Error "push post failed"))
 
 let push_sender_env state : Push_sender.env =
   {
@@ -5055,15 +5071,36 @@ let integration_handler state request operation params =
                 in
                 strip url
               in
-              let code, _, stderr =
-                run_capture
-                  [|
-                    "curl";
-                    "-fsSL";
-                    "--max-time";
-                    "10";
-                    trimmed ^ "/.well-known/opencode";
-                  |]
+              let wellknown_url = trimmed ^ "/.well-known/opencode" in
+              let curl_argv _config =
+                [ "curl"; "-fsSL"; "--max-time"; "10"; wellknown_url ]
+              in
+              let fetched =
+                Http_engine.request ~method_:"GET" ~url:wellknown_url
+                  ~headers:[] ~body:None ~redirects:20 ~curl_argv
+                  ~deadline:(Unix.gettimeofday () +. 10.0)
+                  ()
+              in
+              let code, stderr =
+                match fetched with
+                | Error message -> (1, message)
+                | Ok collected -> (
+                    match collected.engine with
+                    | Sqrequest.Curl ->
+                        ( Http_engine.exit_code collected.status,
+                          collected.stderr )
+                    | Sqrequest.Sqrequest _ -> (
+                        match Http_engine.split_head collected.raw with
+                        | Some (status, _headers, _body)
+                          when status >= 200 && status < 300 ->
+                            (0, "")
+                        | Some (status, _headers, _body) ->
+                            ( 1,
+                              Printf.sprintf
+                                "curl: (22) The requested URL returned \
+                                 error: %d"
+                                status )
+                        | None -> (1, collected.stderr)))
               in
               if code = 0 then Some no_content
               else

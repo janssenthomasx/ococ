@@ -4,7 +4,8 @@
    packages/core/src/{mime,websearch}.ts and
    packages/schema/src/websearch.ts in the original tree.
 
-   Webfetch delegates HTTP to the system [curl] binary with redirects
+   Webfetch delegates HTTP to Http_engine (sqrequest, curl
+   fallback) with redirects
    disabled, so every redirect target is permission-checked before it is
    requested, exactly as the original follows redirects manually.
    Websearch delegates the provider query to an injected callback: the
@@ -2320,7 +2321,7 @@ module Webfetch = struct
       | Text -> extract_text_from_html content
       | Html -> content
 
-  (* ---------- curl transport ---------- *)
+  (* ---------- engine transport ---------- *)
 
   type response = {
     status : int;
@@ -2381,96 +2382,38 @@ module Webfetch = struct
     in
     parse_block 0
 
-  (* Run curl once. Raw output is capped a little above the response
-     limit so an oversized body is detected without unbounded memory;
-     the caller checks the declared length and the collected body. *)
+  (* Run the engine once. Raw output is capped a little above the
+     response limit so an oversized body is detected without
+     unbounded memory; the caller checks the declared length and
+     the collected body. Redirects are manual (redirects:0 /
+     --max-redirs 0) so every hop is permission-checked. *)
   let run_curl ~curl_path ~deadline ~url ~headers =
-    let args =
+    let curl_argv _config =
       [ curl_path; "-q"; "-sS"; "-i"; "--max-redirs"; "0" ]
       @ List.concat_map (fun (name, value) -> [ "-H"; name ^ ": " ^ value ]) headers
       @ [ "--"; url ]
     in
-    let out_r, out_w = Unix.pipe ~cloexec:true () in
-    let err_r, err_w = Unix.pipe ~cloexec:true () in
-    let devnull = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
-    let pid =
-      try
-        Unix.create_process curl_path (Array.of_list args) devnull out_w err_w
-      with Unix.Unix_error (err, _, _) ->
-        Unix.close out_r;
-        Unix.close out_w;
-        Unix.close err_r;
-        Unix.close err_w;
-        Unix.close devnull;
-        raise (Failure (Unix.error_message err))
-    in
-    Unix.close out_w;
-    Unix.close err_w;
-    Unix.close devnull;
-    Unix.set_nonblock out_r;
-    Unix.set_nonblock err_r;
-    let raw = Buffer.create 65536 in
-    let err_buf = Buffer.create 1024 in
-    let raw_cap = max_response_bytes + (1024 * 1024) in
-    let too_large = ref false in
-    let timed_out = ref false in
-    let open_fds = ref [ out_r; err_r ] in
-    let chunk = Bytes.create 65536 in
-    while !open_fds <> [] do
-      let remaining = deadline -. Unix.gettimeofday () in
-      if remaining <= 0. then begin
-        timed_out := true;
-        (try Unix.kill pid Sys.sigkill with Unix.Unix_error _ -> ());
-        open_fds := []
-      end
-      else
-        match Unix.select !open_fds [] [] (min remaining 0.25) with
-        | exception Unix.Unix_error (Unix.EINTR, _, _) -> ()
-        | ready, _, _ ->
-            List.iter
-              (fun fd ->
-                match Unix.read fd chunk 0 (Bytes.length chunk) with
-                | 0 -> open_fds := List.filter (fun other -> other <> fd) !open_fds
-                | n ->
-                    if fd = out_r then begin
-                      if Buffer.length raw + n > raw_cap then begin
-                        too_large := true;
-                        let keep = max 0 (raw_cap - Buffer.length raw) in
-                        Buffer.add_subbytes raw chunk 0 keep;
-                        (try Unix.kill pid Sys.sigkill
-                         with Unix.Unix_error _ -> ());
-                        open_fds := []
-                      end
-                      else Buffer.add_subbytes raw chunk 0 n
-                    end
-                    else if Buffer.length err_buf < 8192 then
-                      Buffer.add_subbytes err_buf chunk 0
-                        (min n (8192 - Buffer.length err_buf))
-                | exception Unix.Unix_error (Unix.EAGAIN, _, _) -> ()
-                | exception Unix.Unix_error _ ->
-                    open_fds := List.filter (fun other -> other <> fd) !open_fds)
-              ready
-    done;
-    Unix.close out_r;
-    Unix.close err_r;
-    let _, status = Unix.waitpid [] pid in
-    if !timed_out then Error Timed_out
-    else
-      match parse_response (Buffer.contents raw) with
-      | Some response ->
-          Ok { response with body_too_large = !too_large }
-      | None ->
-          let detail = trim (Buffer.contents err_buf) in
-          let code =
-            match status with
-            | Unix.WEXITED code -> code
-            | Unix.WSIGNALED signal -> 128 + signal
-            | Unix.WSTOPPED signal -> 128 + signal
-          in
-          Error
-            (Message
-               (if detail <> "" then detail
-                else Printf.sprintf "curl exited with code %d" code))
+    match
+      Http_engine.request ~curl_path ~method_:"GET" ~url ~headers
+        ~body:None ~redirects:0 ~curl_argv ~deadline
+        ~cap:(max_response_bytes + (1024 * 1024))
+        ()
+    with
+    | Error message -> Error (Message message)
+    | Ok collected ->
+        if collected.timed_out then Error Timed_out
+        else
+          match parse_response collected.raw with
+          | Some response ->
+              Ok { response with body_too_large = collected.too_large }
+          | None ->
+              let detail = trim collected.stderr in
+              Error
+                (Message
+                   (if detail <> "" then detail
+                    else
+                      Printf.sprintf "curl exited with code %d"
+                        (Http_engine.exit_code collected.status)))
 
   let redirect_statuses = [ 301; 302; 303; 307; 308 ]
 

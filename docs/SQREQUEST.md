@@ -17,7 +17,7 @@ Bun，系统不用安装 Bun/Node；工具调用用 OCaml；sqrequest 是
 | 5 | codemode JS 执行 | `lib/codemode_exec.ml` spawn bun/node `-e` host_script | **已落地**：`lib/codemode_ocaml.ml` 进程内 OCaml 求值器（let..in/tools.path 输入/search/inputs/all 并行），execute 描述改 OCaml；JS host 懒启动仅兼容存量 JS 程序（OPENCODE_CODEMODE=js 可强制），建 host 不需要 bun | — | 4 |
 | 6 | deps 检查把 bun 列为依赖 | `lib/deps.ml` js_host_missing、安装提示 | 缺 bun/node 提示安装 | 0.1.13 删 bun 依赖项与提示 | 5（随 1-5 落地） |
 | 7 | upgrade/install method 含 bun/npm 等 | `lib/cli.ml` --method 枚举、stats_debug 包管理命令 | 原版语义面（用户选 bun 装 opencode 本身） | 保留枚举语义（1:1），但默认路径不依赖；不属运行时依赖 | 不动 |
-| 8 | 系统 curl 子进程（非 JS，但同类外部运行时） | provider_transport curl 引擎、mcp_remote、oauth_exec、credential_chain、machine、server_gap、tool_web、catalog_fetch | 多处 spawn curl | sqrequest 通用 HTTP 模式逐步收编（先 provider，再 MCP/oauth 等小请求）；curl 保留为最后回退直至 sqrequest 全覆盖 | 6 |
+| 8 | 系统 curl 子进程（非 JS，但同类外部运行时） | provider_transport curl 引擎、mcp_remote、oauth_exec、credential_chain、machine、server_gap、tool_web、catalog_fetch、cli（websearch/console/auth/registry/api）、tui_data 更新检查 | **已落地（tls4）**：全部非 provider 调用点改走 `lib/http_engine.ml`（sqrequest `--curl-compat` 通用 HTTP，meta 支持 redirects 预算与 [[name,value]] 重复头；curl 仅作 sqrequest 缺失/`OPENCODE_TRANSPORT=curl`/自定义 curl_path 时的回退，argv 形状不变）；deps 中 curl 降为 optional，系统无 curl 可跑。保留不动：upgrade `--method curl` 等用户选的安装方式（原版语义）、release 下载 fallback argv 形状 | sqrequest 通用 HTTP | 6 |
 
 非依赖：MCP stdio server、LSP、formatter 等用户配置的外部
 命令（可能恰好是 node 程序）是用户自己的工具，不在本清单；
@@ -40,6 +40,13 @@ cli.ml 里 `/$bunfs/` 等是原版错误文案复刻字符串，不是运行时�
   `Sqrequest.request_frame/cancel_frame/parse_response_frame`；
   host 模式 demux 需 per-request 有界队列保 RSS。
 - 密钥不进 argv（meta 经 stdin），与 curl 路径一致。
+- 通用 HTTP（tls4）：`lib/http_engine.ml` 是非 provider 调用点
+  的唯一 seam（spawn/collect、deadline、响应 cap、split_head）；
+  调用点保留原响应解析与错误分类，curl argv 经回调原样保留。
+  已知差距：sqrequest 不读 http_proxy 等代理环境变量（curl
+  回退路径读）、跨 host 重定向不剥 Authorization（fetch 会；
+  带 auth 的调用点均为 redirects=0）、GET/HEAD body 不发送
+  （fetch 语义）。
 
 ## 0.1.13 去 Bun 验收标准
 

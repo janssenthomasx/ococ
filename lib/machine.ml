@@ -671,27 +671,8 @@ let run_update client ~name ~all ~version ~force ~wait ~output
          | Error _ as error -> error
          | Ok reconnect_failed -> Ok (reconnect_failed || failed))
 
-(* --- real HTTP client over curl (headers via config pipe) --- *)
-
-let curl_escape value =
-  let buf = Buffer.create (String.length value + 8) in
-  String.iter
-    (fun c ->
-      match c with
-      | '"' -> Buffer.add_string buf "\\\""
-      | '\\' -> Buffer.add_string buf "\\\\"
-      | '\n' | '\r' -> ()
-      | c -> Buffer.add_char buf c)
-    value;
-  Buffer.contents buf
-
-let write_all fd text =
-  let bytes = Bytes.of_string text in
-  let rec loop offset =
-    if offset < Bytes.length bytes then
-      loop (offset + Unix.write fd bytes offset (Bytes.length bytes - offset))
-  in
-  loop 0
+(* --- real HTTP client over Http_engine (sqrequest, curl
+   fallback; headers via stdin/config pipe, never argv) --- *)
 
 (* Split a curl -i response, skipping interim 1xx and proxy CONNECT
    header blocks. *)
@@ -763,86 +744,34 @@ let http_client ~endpoint =
         let body_text =
           match body with Some json -> Json.to_string json | None -> ""
         in
-        let config_r, config_w = Unix.pipe ~cloexec:false () in
-        Unix.set_close_on_exec config_w;
-        let body_r, body_w = Unix.pipe ~cloexec:true () in
-        let out_r, out_w = Unix.pipe ~cloexec:true () in
-        Unix.set_close_on_exec body_w;
-        Unix.set_close_on_exec out_r;
-        let err_path = Filename.temp_file "opencode-machine-" ".err" in
-        let err_fd = Unix.openfile err_path [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o600 in
-        Unix.unlink err_path;
-        Unix.set_close_on_exec err_fd;
-        let args =
-          [|
-            "curl"; "-sS"; "-i"; "-X"; method_name; "-K";
-            Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int);
+        let curl_argv config =
+          [
+            "curl"; "-sS"; "-i"; "-X"; method_name; "-K"; config;
             "--data-binary"; "@-"; url;
-          |]
+          ]
         in
         match
-          (try Ok (Unix.create_process "curl" args body_r out_w err_fd)
-           with Unix.Unix_error (err, _, _) ->
-             Error (Unix.error_message err))
+          Http_engine.request ~method_:method_name ~url ~headers
+            ~body:(Some body_text) ~redirects:0 ~curl_argv ()
         with
-        | Error message ->
-            List.iter
-              (fun fd -> try Unix.close fd with _ -> ())
-              [ config_r; config_w; body_r; body_w; out_r; out_w; err_fd ];
-            Error (plain_error message)
-        | Ok pid ->
-            Unix.close config_r;
-            Unix.close body_r;
-            Unix.close out_w;
-            let config =
-              headers
-              |> List.map (fun (name, value) ->
-                     Printf.sprintf "header = \"%s: %s\"\n" name
-                       (curl_escape value))
-              |> String.concat ""
-            in
-            (try write_all config_w config with _ -> ());
-            Unix.close config_w;
-            (try write_all body_w body_text with _ -> ());
-            Unix.close body_w;
-            let buf = Buffer.create 8192 in
-            let chunk = Bytes.create 8192 in
-            let rec read_loop () =
-              match Unix.read out_r chunk 0 (Bytes.length chunk) with
-              | 0 -> ()
-              | count ->
-                  Buffer.add_subbytes buf chunk 0 count;
-                  read_loop ()
-            in
-            (try read_loop () with Unix.Unix_error _ -> ());
-            let _, status = Unix.waitpid [] pid in
-            Unix.close out_r;
-            let stderr_text =
-              let size = (Unix.fstat err_fd).Unix.st_size in
-              ignore (Unix.lseek err_fd 0 Unix.SEEK_SET);
-              let bytes = Bytes.create size in
-              let rec fill offset =
-                if offset < size then
-                  fill (offset + Unix.read err_fd bytes offset (size - offset))
-              in
-              fill 0;
-              String.trim (Bytes.to_string bytes)
-            in
-            Unix.close err_fd;
-            (match status with
-             | Unix.WEXITED 0 -> (
-                 match split_response (Buffer.contents buf) with
-                 | Some response -> Ok response
-                 | None ->
-                     Error
-                       (plain_error "Invalid HTTP response from server"))
-             | Unix.WEXITED code ->
-                 Error
-                   (plain_error
-                      (if stderr_text = "" then
-                         Printf.sprintf "curl exited with code %d" code
-                       else stderr_text))
-             | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
-                 Error
-                   (plain_error "Connection lost while reading the response")));
+        | Error message -> Error (plain_error message)
+        | Ok collected -> (
+            match collected.status with
+            | Unix.WEXITED 0 -> (
+                match split_response collected.raw with
+                | Some response -> Ok response
+                | None ->
+                    Error
+                      (plain_error "Invalid HTTP response from server"))
+            | Unix.WEXITED code ->
+                let stderr_text = String.trim collected.stderr in
+                Error
+                  (plain_error
+                     (if stderr_text = "" then
+                        Printf.sprintf "curl exited with code %d" code
+                      else stderr_text))
+            | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
+                Error
+                  (plain_error
+                     "Connection lost while reading the response")));
   }

@@ -147,22 +147,29 @@ type update_check = {
   channel : string;
 }
 
+(* Update check fetch via Http_engine (sqrequest, curl fallback):
+   -fsSL semantics = follow redirects, non-2xx is failure. The
+   engine streams curl -i shape, so split the head off here. *)
 let curl_fetch url =
-  let command =
-    Printf.sprintf "curl -fsSL --max-time 10 %s" (Filename.quote url)
-  in
-  match Unix.open_process_in command with
-  | exception _ -> Error "curl unavailable"
-  | channel ->
-      let buffer = Buffer.create 1024 in
-      (try
-         while true do
-           Buffer.add_channel buffer channel 4096
-         done
-       with End_of_file -> ());
-      (match Unix.close_process_in channel with
-       | Unix.WEXITED 0 -> Ok (Buffer.contents buffer)
-       | _ -> Error "update check failed")
+  let curl_argv _config = [ "curl"; "-fsSL"; "--max-time"; "10"; url ] in
+  match
+    Http_engine.request ~method_:"GET" ~url ~headers:[] ~body:None
+      ~redirects:20 ~curl_argv
+      ~deadline:(Unix.gettimeofday () +. 10.0)
+      ()
+  with
+  | Error _ -> Error "curl unavailable"
+  | Ok collected -> (
+      match collected.engine with
+      | Sqrequest.Curl ->
+          if collected.status = Unix.WEXITED 0 then Ok collected.raw
+          else Error "update check failed"
+      | Sqrequest.Sqrequest _ -> (
+          match Http_engine.split_head collected.raw with
+          | Some (status, _headers, body)
+            when status >= 200 && status < 300 ->
+              Ok body
+          | _ -> Error "update check failed"))
 
 (* updater release(): GET .../update/api/<channel>/cli/npm?current=
    returns {version, package?}; same version = current, newer =

@@ -3979,93 +3979,28 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child =
 (* ---------- websearch ---------- *)
 
 let websearch_transport ~url ~accept ~headers ~body =
-  let config_path, config_channel =
-    Filename.open_temp_file ~mode:[ Open_wronly ] "opencode-websearch-"
-      ".curl"
+  let headers =
+    ("Accept", accept) :: ("Content-Type", "application/json") :: headers
   in
-  Unix.chmod config_path 0o600;
-  let escape value =
-    let buffer = Buffer.create (String.length value) in
-    String.iter
-      (fun c ->
-        match c with
-        | '"' -> Buffer.add_string buffer "\\\""
-        | '\\' -> Buffer.add_string buffer "\\\\"
-        | '\n' | '\r' -> ()
-        | c -> Buffer.add_char buffer c)
-      value;
-    Buffer.contents buffer
-  in
-  List.iter
-    (fun (name, value) ->
-      Printf.fprintf config_channel "header = \"%s: %s\"\n" name
-        (escape value))
-    (("Accept", accept) :: ("Content-Type", "application/json") :: headers);
-  close_out config_channel;
   let body_text = Json.to_string body in
-  let body_r, body_w = Unix.pipe ~cloexec:true () in
-  let out_r, out_w = Unix.pipe ~cloexec:true () in
-  let err_r, err_w = Unix.pipe ~cloexec:true () in
-  (* Parent ends must not leak into curl: a leaked body_w keeps
-     curl's stdin from ever seeing EOF, hanging the search past
-     --max-time (the reported Web Search stall). *)
-  List.iter Unix.set_close_on_exec [ body_w; out_r; err_r ];
-  let pid =
-    try
-      Unix.create_process "curl"
-        [|
-          "curl";
-          "-sS";
-          "-i";
-          "--max-time";
-          "25";
-          "-K";
-          config_path;
-          "-X";
-          "POST";
-          "--data-binary";
-          "@-";
-          url;
-        |]
-        body_r out_w err_w
-    with Unix.Unix_error (error, _, _) ->
-      List.iter Unix.close [ body_r; body_w; out_r; out_w; err_r; err_w ];
-      (try Unix.unlink config_path with _ -> ());
-      raise (Unix.Unix_error (error, "create_process", "curl"))
+  let curl_argv config =
+    [
+      "curl"; "-sS"; "-i"; "--max-time"; "25"; "-K"; config; "-X"; "POST";
+      "--data-binary"; "@-"; url;
+    ]
   in
-  Unix.close body_r;
-  Unix.close out_w;
-  Unix.close err_w;
-  (try
-     let rec write_all pos =
-       if pos < String.length body_text then
-         let written =
-           Unix.write_substring body_w body_text pos
-             (String.length body_text - pos)
-         in
-         write_all (pos + written)
-     in
-     write_all 0
-   with Unix.Unix_error _ -> ());
-  Unix.close body_w;
-  let read_all fd =
-    let buffer = Buffer.create 4096 in
-    let chunk = Bytes.create 4096 in
-    let rec go () =
-      match Unix.read fd chunk 0 (Bytes.length chunk) with
-      | 0 -> ()
-      | count ->
-          Buffer.add_subbytes buffer chunk 0 count;
-          go ()
-    in
-    (try go () with Unix.Unix_error _ -> ());
-    Unix.close fd;
-    Buffer.contents buffer
-  in
-  let output = read_all out_r in
-  let errors = read_all err_r in
-  let _, status = Unix.waitpid [] pid in
-  (try Unix.unlink config_path with _ -> ());
+  match
+    Http_engine.request ~method_:"POST" ~url ~headers
+      ~body:(Some body_text) ~redirects:0 ~curl_argv
+      ~deadline:(Unix.gettimeofday () +. 25.0)
+      ()
+  with
+  | Error message ->
+      raise (Unix.Unix_error (Unix.ENOENT, "create_process", message))
+  | Ok collected ->
+      let output = collected.raw in
+      let errors = collected.stderr in
+      let status = collected.status in
   match status with
   | Unix.WEXITED 0 ->
       (* Skip intermediate header blocks (proxy CONNECT). *)
@@ -4130,84 +4065,27 @@ let websearch_transport ~url ~accept ~headers ~body =
             else ": " ^ String.trim errors))
   | _ -> Error "Web search request failed"
 
-(* Generic method/body curl transport (Console artifact calls):
-   headers in a 0600 curl config, body on stdin, status + body out. *)
+(* Generic method/body transport over Http_engine (Console
+   artifact calls): headers on stdin/config pipe, body on stdin,
+   status + body out. *)
 let http_method_transport ~method_ ~url ~headers ~body =
-  let config_path, config_channel =
-    Filename.open_temp_file ~mode:[ Open_wronly ] "opencode-http-" ".curl"
-  in
-  Unix.chmod config_path 0o600;
-  let escape value =
-    let buffer = Buffer.create (String.length value) in
-    String.iter
-      (fun c ->
-        match c with
-        | '"' -> Buffer.add_string buffer "\\\""
-        | '\\' -> Buffer.add_string buffer "\\\\"
-        | '\n' | '\r' -> ()
-        | c -> Buffer.add_char buffer c)
-      value;
-    Buffer.contents buffer
-  in
-  List.iter
-    (fun (name, value) ->
-      Printf.fprintf config_channel "header = \"%s: %s\"\n" name
-        (escape value))
-    headers;
-  close_out config_channel;
   let body_text = Option.value body ~default:"" in
-  let body_r, body_w = Unix.pipe ~cloexec:true () in
-  let out_r, out_w = Unix.pipe ~cloexec:true () in
-  let err_r, err_w = Unix.pipe ~cloexec:true () in
-  List.iter Unix.set_close_on_exec [ body_w; out_r; err_r ];
-  let args =
-    [|
-      "curl"; "-sS"; "-i"; "--max-time"; "25"; "-K"; config_path; "-X";
-      method_; "--data-binary"; "@-"; url;
-    |]
+  let curl_argv config =
+    [
+      "curl"; "-sS"; "-i"; "--max-time"; "25"; "-K"; config; "-X"; method_;
+      "--data-binary"; "@-"; url;
+    ]
   in
   match
-    (try Ok (Unix.create_process "curl" args body_r out_w err_w)
-     with Unix.Unix_error (error, _, _) -> Error error)
+    Http_engine.request ~method_ ~url ~headers ~body:(Some body_text)
+      ~redirects:0 ~curl_argv
+      ~deadline:(Unix.gettimeofday () +. 25.0)
+      ()
   with
-  | Error error ->
-      List.iter Unix.close [ body_r; body_w; out_r; out_w; err_r; err_w ];
-      (try Unix.unlink config_path with _ -> ());
-      Error (Unix.error_message error)
-  | Ok pid ->
-      Unix.close body_r;
-      Unix.close out_w;
-      Unix.close err_w;
-      (try
-         let rec write_all pos =
-           if pos < String.length body_text then
-             let written =
-               Unix.write_substring body_w body_text pos
-                 (String.length body_text - pos)
-             in
-             write_all (pos + written)
-         in
-         write_all 0
-       with Unix.Unix_error _ -> ());
-      Unix.close body_w;
-      let read_all fd =
-        let buffer = Buffer.create 4096 in
-        let chunk = Bytes.create 4096 in
-        let rec go () =
-          match Unix.read fd chunk 0 (Bytes.length chunk) with
-          | 0 -> ()
-          | count ->
-              Buffer.add_subbytes buffer chunk 0 count;
-              go ()
-        in
-        (try go () with Unix.Unix_error _ -> ());
-        Unix.close fd;
-        Buffer.contents buffer
-      in
-      let output = read_all out_r in
-      let _errors = read_all err_r in
-      let _, status = Unix.waitpid [] pid in
-      (try Unix.unlink config_path with _ -> ());
+  | Error message -> Error message
+  | Ok collected ->
+      let output = collected.raw in
+      let status = collected.status in
       (match status with
       | Unix.WEXITED 0 ->
           let rec split text =
@@ -10071,30 +9949,9 @@ let auth_prompt_text message =
   flush stdout;
   auth_read_line ()
 
-(* Console device flow over curl (connect.ml request shapes); the
+(* Console device flow over Http_engine (connect.ml shapes); the
    attempt state lives in this closure. Non-console OAuth and
    command methods run through Oauth_exec. *)
-(* Write all of [text] to a subprocess stdin on a writer thread:
-   a single Unix.write may partial-write a >4KiB payload, and
-   writing inline before reading stdout deadlocks when the child
-   fills its stdout pipe before consuming stdin (2.6.1 #72058
-   class). The thread closes the fd at EOF. *)
-let spawn_stdin_writer fd text =
-  Thread.create
-    (fun () ->
-      (try
-         let rec loop pos =
-           if pos < String.length text then
-             loop
-               (pos
-               + Unix.write_substring fd text pos
-                   (String.length text - pos))
-         in
-         loop 0
-       with Unix.Unix_error _ -> ());
-      try Unix.close fd with Unix.Unix_error _ -> ())
-    ()
-
 (* Bodyless POST/PUT/PATCH must still send Content-Length: 0
    (fetch does; curl -X POST without data sends no length at all,
    which some servers treat as a dropped request, 2.6.1 #72112). *)
@@ -10103,147 +9960,58 @@ let bodyless_length_args method_ =
   | "POST" | "PUT" | "PATCH" -> [ "-H"; "content-length: 0" ]
   | _ -> []
 
+(* Body-only JSON over Http_engine: curl argv has no -i, so on the
+   sqrequest engine the head is split off here; status handling
+   matches the old curl shape (any HTTP status with a JSON body
+   parses, transport failure is "request failed"). *)
+let auth_http_body ~method_ ~url ~headers ~body ~curl_argv =
+  match
+    Http_engine.request ~method_ ~url ~headers ~body ~redirects:0
+      ~curl_argv
+      ~deadline:(Unix.gettimeofday () +. 30.0)
+      ()
+  with
+  | Error _ -> Error "request failed"
+  | Ok collected -> (
+      let text =
+        match collected.engine with
+        | Sqrequest.Curl -> collected.raw
+        | Sqrequest.Sqrequest _ -> (
+            match Http_engine.split_head collected.raw with
+            | Some (_status, _headers, body) -> body
+            | None -> "")
+      in
+      match collected.status with
+      | Unix.WEXITED 0 -> (
+          match Json.parse text with
+          | Ok json -> Ok json
+          | Error _ -> Error text)
+      | _ -> Error (if text = "" then "request failed" else text))
+
 let auth_http_json ~url ~body ~headers =
-  let args =
+  let curl_argv _config =
     [ "curl"; "-sS"; "--max-time"; "30"; "-X"; "POST"; url;
       "-H"; "content-type: application/json" ]
     @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) headers
     @ [ "--data-binary"; "@-" ]
   in
-  let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
-  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
-  match Unix.fork () with
-  | 0 ->
-      Unix.dup2 stdin_read Unix.stdin;
-      Unix.dup2 stdout_write Unix.stdout;
-      List.iter Unix.close
-        [ stdin_read; stdin_write; stdout_read; stdout_write ];
-      (try Unix.execvp "curl" (Array.of_list args) with _ -> ());
-      exit 127
-  | pid ->
-      Unix.close stdin_read;
-      Unix.close stdout_write;
-      let writer = spawn_stdin_writer stdin_write (Json.to_string body) in
-      let text = read_fd_all stdout_read in
-      Thread.join writer;
-      Unix.close stdout_read;
-      let _, status = Unix.waitpid [] pid in
-      (match status with
-       | Unix.WEXITED 0 -> (
-           match Json.parse text with
-           | Ok json -> Ok json
-           | Error _ -> Error text)
-       | _ -> Error (if text = "" then "request failed" else text))
+  auth_http_body ~method_:"POST" ~url
+    ~headers:(("content-type", "application/json") :: headers)
+    ~body:(Some (Json.to_string body)) ~curl_argv
 
 let auth_http_get_json ~url ~headers =
-  let args =
+  let curl_argv _config =
     [ "curl"; "-sS"; "--max-time"; "30"; url; "-H"; "accept: application/json" ]
     @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) headers
   in
-  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
-  match Unix.fork () with
-  | 0 ->
-      Unix.dup2 stdout_write Unix.stdout;
-      List.iter Unix.close [ stdout_read; stdout_write ];
-      (try Unix.execvp "curl" (Array.of_list args) with _ -> ());
-      exit 127
-  | pid ->
-      Unix.close stdout_write;
-      let text = read_fd_all stdout_read in
-      Unix.close stdout_read;
-      let _, status = Unix.waitpid [] pid in
-      (match status with
-       | Unix.WEXITED 0 -> (
-           match Json.parse text with
-           | Ok json -> Ok json
-           | Error _ -> Error text)
-       | _ -> Error (if text = "" then "request failed" else text))
+  auth_http_body ~method_:"GET" ~url
+    ~headers:(("accept", "application/json") :: headers)
+    ~body:None ~curl_argv
 
-(* Oauth_exec transport over curl: status/headers/body, no redirect
-   following (LiteLLM posts must not replay codes). *)
-let oauth_transport (request : Oauth_exec.http_request) =
-  let args =
-    [ "curl"; "-sS"; "-i"; "--max-time"; "30"; "-X"; request.meth;
-      request.url ]
-    @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) request.headers
-    @ (if request.body = "" then bodyless_length_args request.meth
-       else [ "--data-binary"; "@-" ])
-  in
-  let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
-  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
-  match Unix.fork () with
-  | 0 ->
-      Unix.dup2 stdin_read Unix.stdin;
-      Unix.dup2 stdout_write Unix.stdout;
-      List.iter Unix.close
-        [ stdin_read; stdin_write; stdout_read; stdout_write ];
-      (try Unix.execvp "curl" (Array.of_list args) with _ -> ());
-      exit 127
-  | pid ->
-      Unix.close stdin_read;
-      Unix.close stdout_write;
-      let writer = spawn_stdin_writer stdin_write request.body in
-      let text = read_fd_all stdout_read in
-      Thread.join writer;
-      Unix.close stdout_read;
-      let _, status = Unix.waitpid [] pid in
-      (match status with
-       | Unix.WEXITED 0 ->
-           (* Skip proxy CONNECT / 1xx header blocks. *)
-           let rec split_blocks text =
-             let rec find i =
-               if i + 3 < String.length text
-                  && String.sub text i 4 = "\r\n\r\n"
-               then Some i
-               else if i < String.length text then find (i + 1)
-               else None
-             in
-             match find 0 with
-             | None -> (text, "")
-             | Some i ->
-                 let head = String.sub text 0 i in
-                 let rest =
-                   String.sub text (i + 4) (String.length text - i - 4)
-                 in
-                 let first =
-                   match String.split_on_char '\n' head with
-                   | line :: _ -> String.trim line
-                   | [] -> ""
-                 in
-                 if
-                   String.length first > 12
-                   && String.sub first 0 12 = "HTTP/1.1 200"
-                   && String.length rest > 5
-                   && String.sub rest 0 5 = "HTTP/"
-                 then split_blocks rest
-                 else (head, rest)
-           in
-           let head, body = split_blocks text in
-           let lines = String.split_on_char '\n' head in
-           let status =
-             match lines with
-             | first :: _ -> (
-                 match String.split_on_char ' ' (String.trim first) with
-                 | _ :: code :: _ ->
-                     Option.value (int_of_string_opt code) ~default:0
-                 | _ -> 0)
-             | [] -> 0
-           in
-           let headers =
-             List.filter_map
-               (fun line ->
-                 match String.index_opt line ':' with
-                 | Some i ->
-                     Some
-                       ( String.trim (String.sub line 0 i),
-                         String.trim
-                           (String.sub line (i + 1)
-                              (String.length line - i - 1)) )
-                 | None -> None)
-               (match lines with _ :: rest -> rest | [] -> [])
-           in
-           Ok { Oauth_exec.status; headers; body }
-       | _ -> Error "request failed")
+(* Oauth_exec transport: the shared Http_engine transport in
+   Oauth_exec (status/headers/body, no redirect following --
+   LiteLLM posts must not replay codes). *)
+let oauth_transport = Oauth_exec.curl_transport
 
 let oauth_storage_path () =
   Filename.concat (Global_paths.current ()).state "plugin-storage.json"
@@ -14857,10 +14625,33 @@ let plugin_inventory ctx paths selected =
           let encoded =
             String.concat "%2f" (String.split_on_char '/' name)
           in
+          let registry_url = "https://registry.npmjs.org/" ^ encoded in
           let status, output =
-            run_capture
-              [| "curl"; "-fsSL"; "--max-time"; "15";
-                 "https://registry.npmjs.org/" ^ encoded |]
+            (* Http_engine (sqrequest, curl fallback); -fsSL =
+               follow redirects, non-2xx fails. *)
+            match
+              Http_engine.request ~method_:"GET" ~url:registry_url
+                ~headers:[] ~body:None ~redirects:20
+                ~curl_argv:(fun _config ->
+                  [ "curl"; "-fsSL"; "--max-time"; "15"; registry_url ])
+                ~deadline:(Unix.gettimeofday () +. 15.0)
+                ()
+            with
+            | Error message -> (Unix.WEXITED 1, message)
+            | Ok collected -> (
+                match collected.engine with
+                | Sqrequest.Curl -> (collected.status, collected.raw)
+                | Sqrequest.Sqrequest _ -> (
+                    match Http_engine.split_head collected.raw with
+                    | Some (code, _headers, body)
+                      when code >= 200 && code < 300 ->
+                        (Unix.WEXITED 0, body)
+                    | Some (code, _headers, _body) ->
+                        ( Unix.WEXITED 22,
+                          Printf.sprintf
+                            "curl: (22) The requested URL returned error: %d"
+                            code )
+                    | None -> (Unix.WEXITED 1, collected.stderr)))
           in
           match status with
           | Unix.WEXITED 0 -> (
@@ -15902,64 +15693,37 @@ let detect_method paths info =
             | None -> None)
           checks
 
-(* HTTP via curl subprocess: status, body. Headers never carry
-   secrets in argv beyond the service password the original also
-   sends as a header; body goes through stdin. *)
+(* HTTP via Http_engine (sqrequest, curl fallback): status, body.
+   Headers never carry secrets in argv beyond the service password
+   the original also sends as a header; body goes through stdin. *)
 let http_request ~method_ ~url ~headers ~body =
-  let header_args =
-    List.concat_map (fun (name, value) -> [ "-H"; name ^ ": " ^ value ]) headers
-  in
-  let header_args =
-    match body with
-    | Some body ->
-        header_args
-        @ [ "-H"; "content-length: " ^ string_of_int (String.length body);
-            "-H"; "expect:" ]
-    | None -> header_args @ bodyless_length_args method_
-  in
-  let argv =
+  let curl_argv _config =
+    let header_args =
+      List.concat_map (fun (name, value) -> [ "-H"; name ^ ": " ^ value ]) headers
+    in
+    let header_args =
+      match body with
+      | Some body ->
+          header_args
+          @ [ "-H"; "content-length: " ^ string_of_int (String.length body);
+              "-H"; "expect:" ]
+      | None -> header_args @ bodyless_length_args method_
+    in
     [ "curl"; "-sS"; "-i"; "--max-time"; "30"; "-X"; method_ ] @ header_args
     @ (match body with Some _ -> [ "--data-binary"; "@-" ] | None -> [])
     @ [ url ]
   in
   try
-    let stdin_r, stdin_w = Unix.pipe ~cloexec:true () in
-    let stdout_r, stdout_w = Unix.pipe ~cloexec:true () in
-    let stderr_r, stderr_w = Unix.pipe ~cloexec:true () in
-    List.iter Unix.set_close_on_exec
-      [ stdin_w; stdout_r; stderr_r ];
-    let pid =
-      Unix.create_process "curl" (Array.of_list argv) stdin_r stdout_w stderr_w
-    in
-    Unix.close stdin_r;
-    Unix.close stdout_w;
-    Unix.close stderr_w;
-    let writer =
-      spawn_stdin_writer stdin_w (Option.value body ~default:"")
-    in
-    let read_all fd =
-      let buf = Buffer.create 4096 in
-      let chunk = Bytes.create 4096 in
-      let rec loop () =
-        match Unix.read fd chunk 0 (Bytes.length chunk) with
-        | 0 -> ()
-        | n ->
-            Buffer.add_subbytes buf chunk 0 n;
-            loop ()
-      in
-      loop ();
-      Unix.close fd;
-      Buffer.contents buf
-    in
-    let stderr_text = ref "" in
-    let stderr_thread =
-      Thread.create (fun () -> stderr_text := read_all stderr_r) ()
-    in
-    let raw = read_all stdout_r in
-    Thread.join writer;
-    Thread.join stderr_thread;
-    ignore !stderr_text;
-    let _, status = Unix.waitpid [] pid in
+    match
+      Http_engine.request ~method_ ~url ~headers ~body ~redirects:0
+        ~curl_argv
+        ~deadline:(Unix.gettimeofday () +. 30.0)
+        ()
+    with
+    | Error _ -> None
+    | Ok collected ->
+        let raw = collected.raw in
+        let status = collected.status in
     match status with
     | Unix.WEXITED 0 -> (
         (* Skip intermediate header blocks (proxy CONNECT, 1xx). *)
@@ -16470,36 +16234,35 @@ let uninstall_command args =
    stdout closes. Returns (status, status_text) or None when the
    server cannot be reached. No overall timeout, like fetch. *)
 let http_stream ~method_ ~url ~headers ~body =
-  let header_args =
-    List.concat_map (fun (name, value) -> [ "-H"; name ^ ": " ^ value ]) headers
-  in
-  let header_args =
-    match body with
-    | Some body ->
-        header_args
-        @ [ "-H"; "content-length: " ^ string_of_int (String.length body);
-            "-H"; "expect:" ]
-    | None -> header_args @ bodyless_length_args method_
-  in
-  let argv =
+  let curl_argv _config =
+    let header_args =
+      List.concat_map (fun (name, value) -> [ "-H"; name ^ ": " ^ value ]) headers
+    in
+    let header_args =
+      match body with
+      | Some body ->
+          header_args
+          @ [ "-H"; "content-length: " ^ string_of_int (String.length body);
+              "-H"; "expect:" ]
+      | None -> header_args @ bodyless_length_args method_
+    in
     [ "curl"; "-sS"; "-i"; "-N"; "-X"; method_ ] @ header_args
     @ (match body with Some _ -> [ "--data-binary"; "@-" ] | None -> [])
     @ [ url ]
   in
   try
-    let stdin_r, stdin_w = Unix.pipe ~cloexec:true () in
-    let stdout_r, stdout_w = Unix.pipe ~cloexec:true () in
-    let stderr_r, stderr_w = Unix.pipe ~cloexec:true () in
-    List.iter Unix.set_close_on_exec [ stdin_w; stdout_r; stderr_r ];
-    let pid =
-      Unix.create_process "curl" (Array.of_list argv) stdin_r stdout_w stderr_w
+    let spawned =
+      match
+        Http_engine.spawn ~method_ ~url ~headers ~body ~redirects:0
+          ~curl_argv ()
+      with
+      | Ok spawned -> spawned
+      | Error message ->
+          raise (Unix.Unix_error (Unix.ENOENT, "create_process", message))
     in
-    Unix.close stdin_r;
-    Unix.close stdout_w;
-    Unix.close stderr_w;
-    let writer =
-      spawn_stdin_writer stdin_w (Option.value body ~default:"")
-    in
+    let pid = spawned.pid in
+    let stdout_r = spawned.out in
+    let writer = spawned.writer in
     let chunk = Bytes.create 16384 in
     let pending = Buffer.create 4096 in
     let status = ref None in
@@ -16576,22 +16339,10 @@ let http_stream ~method_ ~url ~headers ~body =
           if not !output_closed then loop ()
       | exception Unix.Unix_error (Unix.EINTR, _, _) -> loop ()
     in
-    let stderr_thread =
-      Thread.create
-        (fun () ->
-          let chunk = Bytes.create 4096 in
-          (try
-             while Unix.read stderr_r chunk 0 (Bytes.length chunk) > 0 do
-               ()
-             done
-           with Unix.Unix_error _ -> ());
-          try Unix.close stderr_r with Unix.Unix_error _ -> ())
-        ()
-    in
     Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
     loop ();
     Thread.join writer;
-    Thread.join stderr_thread;
+    Unix.close spawned.err_fd;
     Unix.close stdout_r;
     let _, process_status = Unix.waitpid [] pid in
     match (!status, process_status) with

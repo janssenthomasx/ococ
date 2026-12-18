@@ -4126,11 +4126,12 @@ let remove_credential env store ~id =
   | None -> ());
   Credential.remove store id
 
-(* curl transport shared by the CLI and server executors: status,
-   headers and body from one request; proxy CONNECT / 1xx header
-   blocks are skipped. Body goes over stdin, never argv. *)
+(* Http_engine transport shared by the CLI and server executors:
+   status, headers and body from one request; proxy CONNECT / 1xx
+   header blocks are skipped. Body goes over stdin, never argv.
+   No redirects (LiteLLM posts must not replay codes). *)
 let curl_transport (request : http_request) =
-  let args =
+  let curl_argv _config =
     [ "curl"; "-sS"; "-i"; "--max-time"; "30"; "-X"; request.meth;
       request.url ]
     @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) request.headers
@@ -4142,51 +4143,19 @@ let curl_transport (request : http_request) =
          | _ -> []
        else [ "--data-binary"; "@-" ])
   in
-  let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
-  let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
-  match Unix.fork () with
-  | 0 ->
-      Unix.dup2 stdin_read Unix.stdin;
-      Unix.dup2 stdout_write Unix.stdout;
-      List.iter Unix.close
-        [ stdin_read; stdin_write; stdout_read; stdout_write ];
-      (try Unix.execvp "curl" (Array.of_list args) with _ -> ());
-      exit 127
-  | pid ->
-      Unix.close stdin_read;
-      Unix.close stdout_write;
-      let writer =
-        Thread.create
-          (fun () ->
-            (try
-               let rec loop pos =
-                 if pos < String.length request.body then
-                   loop
-                     (pos
-                     + Unix.write_substring stdin_write request.body pos
-                         (String.length request.body - pos))
-               in
-               loop 0
-             with Unix.Unix_error _ -> ());
-            try Unix.close stdin_write with Unix.Unix_error _ -> ())
-          ()
-      in
-      let buffer = Buffer.create 4096 in
-      let chunk = Bytes.create 8192 in
-      let rec loop () =
-        match Unix.read stdout_read chunk 0 (Bytes.length chunk) with
-        | 0 -> ()
-        | n ->
-            Buffer.add_subbytes buffer chunk 0 n;
-            loop ()
-      in
-      (try loop () with _ -> ());
-      Thread.join writer;
-      Unix.close stdout_read;
-      let text = Buffer.contents buffer in
-      let _, status = Unix.waitpid [] pid in
-      (match status with
-       | Unix.WEXITED 0 ->
+  match
+    Http_engine.request ~method_:request.meth ~url:request.url
+      ~headers:request.headers
+      ~body:(if request.body = "" then None else Some request.body)
+      ~redirects:0 ~curl_argv
+      ~deadline:(Unix.gettimeofday () +. 30.0)
+      ()
+  with
+  | Error _ -> Error "request failed"
+  | Ok collected -> (
+      match collected.status with
+      | Unix.WEXITED 0 ->
+          let text = collected.raw in
            let rec split_blocks text =
              let rec find i =
                if i + 3 < String.length text

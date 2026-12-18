@@ -9,7 +9,8 @@
 
    The pure request/response/refresh-decision shapes live in
    Free_models; this module is the effectful shell around them:
-   curl subprocess fetch (10s timeout, transient retry), a
+   sqrequest/curl subprocess fetch via Http_engine (10s timeout,
+   transient retry), a
    file-backed KV store keyed exactly like the original
    (models-dev:v8:catalog[:meta]), base64-gzipped cache base, and
    the populate precedence file > pending > cache > bundled > fetch. *)
@@ -446,7 +447,7 @@ let write_meta t (meta : Models_catalog.cache_meta) =
       kv_set t.options (meta_key t.options)
         (Json.to_string (Models_catalog.cache_meta_to_json meta))
 
-(* --- fetch via curl --- *)
+(* --- fetch via Http_engine (sqrequest, curl fallback) --- *)
 
 type fetch_error = { message : string; status : int option }
 
@@ -504,28 +505,39 @@ let parse_http_response raw =
            Some (status, headers, body))
 
 let curl_once t ~url ~etag =
-  let args =
-    [
-      "-sS";
-      "-i";
-      "-L";
-      "--max-redirs";
-      "20";
-      "--compressed";
-      "--max-time";
-      string_of_int t.options.timeout_seconds;
-      "-H";
-      "Accept: */*";
-      "-H";
-      "User-Agent: " ^ t.options.user_agent;
-    ]
+  let headers =
+    [ ("Accept", "*/*"); ("User-Agent", t.options.user_agent) ]
     @ (match etag with
-       | Some etag -> [ "-H"; "If-None-Match: " ^ etag ]
+       | Some etag -> [ ("If-None-Match", etag) ]
        | None -> [])
+  in
+  let curl_argv _config =
+    t.options.curl_path
+    :: [
+         "-sS";
+         "-i";
+         "-L";
+         "--max-redirs";
+         "20";
+         "--compressed";
+         "--max-time";
+         string_of_int t.options.timeout_seconds;
+       ]
+    @ List.concat_map (fun (name, value) -> [ "-H"; name ^ ": " ^ value ]) headers
     @ [ url ]
   in
-  match run_capture t.options.curl_path args None with
-  | code, out, err -> (
+  match
+    Http_engine.request ~curl_path:t.options.curl_path ~method_:"GET" ~url
+      ~headers ~body:None ~redirects:20 ~curl_argv
+      ~deadline:
+        (Unix.gettimeofday () +. float_of_int t.options.timeout_seconds)
+      ()
+  with
+  | Error message -> Error { message; status = None }
+  | Ok collected ->
+      let code = Http_engine.exit_code collected.status in
+      let out = collected.raw and err = collected.stderr in
+      (
       match parse_http_response out with
       | Some (status, headers, body) ->
           Ok
@@ -542,7 +554,6 @@ let curl_once t ~url ~etag =
                  else Printf.sprintf "curl exited with code %d" code);
               status = None;
             })
-  | exception Failure message -> Error { message; status = None }
 
 (* HttpClient.retryTransient: errors and transient responses, 2
    retries, exponential 200ms jittered. Jitter is deterministic

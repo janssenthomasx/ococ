@@ -12,10 +12,9 @@
      Credential types: authorized_user, service_account (RS256 JWT
      bearer via openssl), impersonated_service_account,
      external_account (STS token exchange).
-   HTTP goes through curl like the rest of the replica; secrets never
-   appear in argv (headers/body via stdin config is unnecessary here:
-   bearer headers for metadata endpoints are not user secrets, and
-   token-exchange bodies go through stdin). *)
+   HTTP goes through Http_engine (sqrequest, curl fallback);
+   secrets never appear in argv on the sqrequest engine, and
+   token-exchange bodies go through stdin on both engines. *)
 
 type getenv = string -> string option
 
@@ -105,12 +104,15 @@ let run ?(input = "") argv =
     match status with Unix.WEXITED 0 -> Ok out | _ -> Error out
   with Unix.Unix_error (err, _, _) -> Error (Unix.error_message err)
 
-(* curl: status + body. [timeout] seconds. *)
+(* Http_engine: status + body. [timeout] seconds, no redirects
+   (metadata/token endpoints answer directly, as curl did). *)
 let http ?(timeout = 10) ?(headers = []) ?body ~meth url =
-  let header_args =
-    List.concat_map (fun (name, value) -> [ "-H"; name ^ ": " ^ value ]) headers
-  in
-  let argv =
+  let curl_argv _config =
+    let header_args =
+      List.concat_map
+        (fun (name, value) -> [ "-H"; name ^ ": " ^ value ])
+        headers
+    in
     [ "curl"; "-sS"; "-i"; "--max-time"; string_of_int timeout; "-X"; meth ]
     @ header_args
     @ (match body with
@@ -123,9 +125,19 @@ let http ?(timeout = 10) ?(headers = []) ?body ~meth url =
             | _ -> []))
     @ [ url ]
   in
-  match run ~input:(Option.value body ~default:"") argv with
-  | Error _ as error -> error
-  | Ok raw -> (
+  match
+    Http_engine.request ~method_:meth ~url ~headers ~body ~redirects:0
+      ~curl_argv
+      ~deadline:(Unix.gettimeofday () +. float_of_int timeout)
+      ()
+  with
+  | Error message -> Error message
+  | Ok collected when collected.status <> Unix.WEXITED 0 ->
+      Error
+        (if collected.raw <> "" then collected.raw else collected.stderr)
+  | Ok collected ->
+      let raw = collected.raw in
+      (
       (* Skip intermediate header blocks (proxy CONNECT, 1xx). *)
       let rec parse raw =
         match String.index_opt raw '\n' with

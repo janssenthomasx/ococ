@@ -56,7 +56,7 @@ let () =
   assert (ran = []);
   assert (contains output "Some system dependencies are missing:");
   assert (contains output "sqlite3 (required) - session and credential database");
-  assert (contains output "curl (required) - provider requests and model catalog");
+  assert (contains output "curl (optional) - HTTP fallback if sqrequest is missing");
   assert (contains output "ffmpeg (optional) - image resizing");
   assert (not (contains output "bun"));
   assert (contains output "Install them now? (y/n) ");

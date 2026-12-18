@@ -1,0 +1,327 @@
+(* Generic HTTP subprocess engine: sqrequest first, curl fallback.
+
+   Every non-provider HTTP call site (catalog, OAuth, credential
+   chains, MCP remote, machine, webfetch/websearch, push, update
+   check, ...) used to spawn system curl directly, which made curl
+   a hard runtime dependency even though the bundled sqrequest
+   program already speaks generic HTTP/HTTPS. This module is the
+   single seam: callers describe the request once (method, URL,
+   headers, body, redirect budget) plus the exact curl argv they
+   used before, and the engine picks
+
+   - sqrequest (--curl-compat one-shot) when found, or
+   - the caller's curl argv otherwise,
+
+   under the same OPENCODE_TRANSPORT selection as the provider
+   transport (Sqrequest.resolve): a custom [curl_path] pins curl,
+   OPENCODE_TRANSPORT=curl pins curl, =sqrequest makes a missing
+   sqrequest a loud spawn error instead of a silent curl request.
+
+   Both engines stream a curl -i shaped response (status line,
+   headers, blank line, body) on stdout, so callers keep their
+   existing response parsing and error classification; only the
+   process behind the pipe changes. Secrets never reach argv:
+   sqrequest takes headers/body on stdin, and curl callers keep
+   their config-pipe / stdin shapes via the argv callback (the
+   config pipe path is handed to it). *)
+
+type spawned = {
+  pid : int;
+  out : Unix.file_descr;
+  err_fd : Unix.file_descr;
+  engine : Sqrequest.engine;
+  writer : Thread.t;
+}
+
+type collected = {
+  raw : string;
+  stderr : string;
+  status : Unix.process_status;
+  timed_out : bool;
+  too_large : bool;
+  engine : Sqrequest.engine;
+}
+
+let curl_escape value =
+  let buf = Buffer.create (String.length value + 8) in
+  String.iter
+    (fun c ->
+      match c with
+      | '"' -> Buffer.add_string buf "\\\""
+      | '\\' -> Buffer.add_string buf "\\\\"
+      | '\n' | '\r' -> ()
+      | c -> Buffer.add_char buf c)
+    value;
+  Buffer.contents buf
+
+(* curl config text for [headers] (the -K pipe shape). *)
+let curl_config headers =
+  headers
+  |> List.map (fun (name, value) ->
+         Printf.sprintf "header = \"%s: %s\"\n" name (curl_escape value))
+  |> String.concat ""
+
+let write_all fd text =
+  let rec loop pos =
+    if pos < String.length text then
+      loop
+        (pos + Unix.write_substring fd text pos (String.length text - pos))
+  in
+  loop 0
+
+(* Headers as sqrequest sees them: content-length is recomputed
+   from the actual body (a bodyless POST still gets
+   Content-Length: 0, fetch semantics), and an empty Expect is the
+   curl idiom for suppressing Expect: 100-continue, not a header
+   to send. Duplicates are preserved as [[name,value],...] pairs;
+   sqrequest merges them case-insensitively like Bun fetch. *)
+let sq_headers headers =
+  List.filter
+    (fun (name, value) ->
+      let lower = String.lowercase_ascii name in
+      lower <> "content-length"
+      && not (lower = "expect" && String.trim value = ""))
+    headers
+
+let sq_meta ~method_ ~url ~headers ~redirects =
+  let pairs =
+    sq_headers headers
+    |> List.map (fun (name, value) ->
+           Printf.sprintf "[\"%s\",\"%s\"]" (Sqrequest.json_escape name)
+             (Sqrequest.json_escape value))
+    |> String.concat ","
+  in
+  Printf.sprintf
+    "{\"url\":\"%s\",\"method\":\"%s\",\"headers\":[%s],\"redirects\":%d}\n"
+    (Sqrequest.json_escape url) (Sqrequest.json_escape method_) pairs
+    redirects
+
+(* Spawn one request. [body] is the request body ([None] =
+   bodyless); [stdin_text] is what the curl argv reads on stdin
+   (defaults to the body). [curl_argv] receives the config-pipe
+   path ("/dev/fd/N") and returns the full curl argv including
+   argv[0]; it is only called on the curl engine. [redirects] is
+   the redirect budget for sqrequest (0 = manual, like
+   --max-redirs 0); the curl argv carries its own redirect flags. *)
+let spawn ?(curl_path = "curl") ?stdin_text ~method_ ~url ~headers ~body
+    ~redirects ~curl_argv () =
+  let engine = Sqrequest.resolve ~curl_path in
+  let config_r, config_w = Unix.pipe ~cloexec:false () in
+  Unix.set_close_on_exec config_w;
+  let body_r, body_w = Unix.pipe ~cloexec:true () in
+  let out_r, out_w = Unix.pipe ~cloexec:true () in
+  (* Every parent end is close-on-exec: a leaked write end keeps
+     the child's stdin/config from EOF or the reader from EOF
+     after the child exits (the hang class fixed per call site
+     before this seam existed). *)
+  List.iter Unix.set_close_on_exec [ body_r; body_w; out_r; out_w ];
+  let err_path = Filename.temp_file "opencode-http-" ".err" in
+  let err_fd =
+    Unix.openfile err_path [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o600
+  in
+  Unix.unlink err_path;
+  Unix.set_close_on_exec err_fd;
+  let program, args, stdin_payload =
+    match engine with
+    | Sqrequest.Sqrequest path ->
+        ( path,
+          [| path; "--curl-compat" |],
+          sq_meta ~method_ ~url ~headers ~redirects
+          ^ Option.value body ~default:"" )
+    | Sqrequest.Curl ->
+        ( curl_path,
+          Array.of_list
+            (curl_argv
+               (Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int))),
+          Option.value stdin_text
+            ~default:(Option.value body ~default:"") )
+  in
+  match
+    (try Ok (Unix.create_process program args body_r out_w err_fd)
+     with Unix.Unix_error (err, _, _) -> Error (Unix.error_message err))
+  with
+  | Error message ->
+      List.iter
+        (fun fd -> try Unix.close fd with _ -> ())
+        [ config_r; config_w; body_r; body_w; out_r; out_w; err_fd ];
+      Error message
+  | Ok pid ->
+      Unix.close config_r;
+      Unix.close body_r;
+      Unix.close out_w;
+      (* Config first: curl reads it before sending. On the
+         sqrequest engine nobody reads it; closing is enough. *)
+      (match engine with
+       | Sqrequest.Curl ->
+           (try write_all config_w (curl_config headers) with _ -> ())
+       | Sqrequest.Sqrequest _ -> ());
+      Unix.close config_w;
+      (* Writer thread: inline write-then-read deadlocks when the
+         child fills stdout before consuming a >64KiB stdin. *)
+      let writer =
+        Thread.create
+          (fun () ->
+            (try write_all body_w stdin_payload with _ -> ());
+            try Unix.close body_w with _ -> ())
+          ()
+      in
+      Ok { pid; out = out_r; err_fd; engine; writer }
+
+let read_stderr err_fd =
+  try
+    let size = (Unix.fstat err_fd).Unix.st_size in
+    ignore (Unix.lseek err_fd 0 Unix.SEEK_SET);
+    let bytes = Bytes.create size in
+    let rec fill offset =
+      if offset < size then
+        let n = Unix.read err_fd bytes offset (size - offset) in
+        if n = 0 then offset else fill (offset + n)
+      else offset
+    in
+    let got = fill 0 in
+    Bytes.sub_string bytes 0 got
+  with _ -> ""
+
+let kill spawned =
+  (try Unix.kill spawned.pid Sys.sigkill with _ -> ());
+  (try ignore (Unix.waitpid [] spawned.pid) with _ -> ());
+  (try Unix.close spawned.out with _ -> ());
+  (try Unix.close spawned.err_fd with _ -> ())
+
+(* Collect a spawned response: raw curl -i bytes, stderr, exit
+   status. [deadline] (gettimeofday) kills the child on expiry;
+   [cap] keeps at most that many raw bytes and kills the child
+   past it (too_large), so oversized bodies stay bounded. *)
+let collect ?deadline ?cap spawned =
+  Unix.set_nonblock spawned.out;
+  let raw = Buffer.create 8192 in
+  let chunk = Bytes.create 65536 in
+  let timed_out = ref false in
+  let too_large = ref false in
+  let rec loop () =
+    let wait =
+      match deadline with
+      | None -> -1.0
+      | Some deadline ->
+          let remaining = deadline -. Unix.gettimeofday () in
+          if remaining <= 0.0 then begin
+            timed_out := true;
+            0.0
+          end
+          else remaining
+    in
+    if !timed_out then ()
+    else
+      match Unix.select [ spawned.out ] [] [] wait with
+      | exception Unix.Unix_error (Unix.EINTR, _, _) -> loop ()
+      | [], _, _ ->
+          timed_out := true
+      | _ -> (
+          match Unix.read spawned.out chunk 0 (Bytes.length chunk) with
+          | 0 -> ()
+          | n ->
+              (match cap with
+               | Some cap when Buffer.length raw + n > cap ->
+                   too_large := true;
+                   let keep = max 0 (cap - Buffer.length raw) in
+                   Buffer.add_subbytes raw chunk 0 keep
+               | _ -> Buffer.add_subbytes raw chunk 0 n);
+              if !too_large then () else loop ()
+          | exception Unix.Unix_error (Unix.EAGAIN, _, _) -> loop ()
+          | exception Unix.Unix_error _ -> ())
+  in
+  loop ();
+  if !timed_out || !too_large then
+    (try Unix.kill spawned.pid Sys.sigkill with _ -> ());
+  let _, status = Unix.waitpid [] spawned.pid in
+  Thread.join spawned.writer;
+  Unix.close spawned.out;
+  let stderr = read_stderr spawned.err_fd in
+  Unix.close spawned.err_fd;
+  {
+    raw = Buffer.contents raw;
+    stderr;
+    status;
+    timed_out = !timed_out;
+    too_large = !too_large;
+    engine = spawned.engine;
+  }
+
+(* spawn + collect in one call. *)
+let request ?curl_path ?stdin_text ?deadline ?cap ~method_ ~url ~headers
+    ~body ~redirects ~curl_argv () =
+  match
+    spawn ?curl_path ?stdin_text ~method_ ~url ~headers ~body ~redirects
+      ~curl_argv ()
+  with
+  | Error _ as error -> error
+  | Ok spawned -> Ok (collect ?deadline ?cap spawned)
+
+let exit_code status =
+  match status with
+  | Unix.WEXITED code -> code
+  | Unix.WSIGNALED signal -> 128 + signal
+  | Unix.WSTOPPED signal -> 128 + signal
+
+(* Split a curl -i shaped response into (status, headers, body),
+   skipping interim 1xx and proxy CONNECT header blocks. For
+   callers that only need status/body; sites with their own
+   header semantics keep their parsers. *)
+let split_head raw =
+  let rec find_header_end i =
+    if i + 4 <= String.length raw && String.sub raw i 4 = "\r\n\r\n" then
+      Some (i, 4)
+    else if i + 2 <= String.length raw && String.sub raw i 2 = "\n\n" then
+      Some (i, 2)
+    else if i < String.length raw then find_header_end (i + 1)
+    else None
+  in
+  let rec go raw =
+    match find_header_end 0 with
+    | None -> None
+    | Some (index, sep) ->
+        let head = String.sub raw 0 index in
+        let body =
+          String.sub raw (index + sep) (String.length raw - index - sep)
+        in
+        let lines =
+          head |> String.split_on_char '\n' |> List.map String.trim
+        in
+        (match lines with
+         | status_line :: header_lines -> (
+             match String.split_on_char ' ' status_line with
+             | _ :: code :: _ -> (
+                 match int_of_string_opt code with
+                 | Some code when code >= 100 && code < 200 -> go body
+                 | Some 200
+                   when String.lowercase_ascii status_line
+                        |> fun s ->
+                        let needle = "connection established" in
+                        let rec contains i =
+                          i + String.length needle <= String.length s
+                          && (String.sub s i (String.length needle) = needle
+                              || contains (i + 1))
+                        in
+                        contains 0 ->
+                     go body
+                 | Some code ->
+                     let headers =
+                       List.filter_map
+                         (fun line ->
+                           match String.index_opt line ':' with
+                           | Some i ->
+                               Some
+                                 ( String.lowercase_ascii
+                                     (String.trim (String.sub line 0 i)),
+                                   String.trim
+                                     (String.sub line (i + 1)
+                                        (String.length line - i - 1)) )
+                           | None -> None)
+                         header_lines
+                     in
+                     Some (code, headers, body)
+                 | None -> None)
+             | _ -> None)
+         | [] -> None)
+  in
+  go raw

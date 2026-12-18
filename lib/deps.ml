@@ -4,9 +4,11 @@
    instead of a TUI that silently cannot submit/persist; optional
    tools only warn. External commands used at runtime, from grep
    of execvp/create_process/run_capture across lib/:
-   required: sqlite3 (session/credential DB), curl (provider
-   transport, catalog, OAuth).
-   optional: zstd/gzip (body compression; plain fallback), ffmpeg
+   required: sqlite3 (session/credential DB).
+   optional: curl (HTTP fallback when the bundled sqrequest is
+   absent; provider/catalog/OAuth/MCP/webfetch all run through
+   sqrequest first, so a system without curl still works),
+   zstd/gzip (body compression; plain fallback), ffmpeg
    (image resize), git (project/worktree/snapshot), openssl
    (AWS/GCP credential signing), rg (grep tool fast path),
    bash/sh (shell tool). Bun/Node are NOT dependencies (0.1.13):
@@ -18,11 +20,11 @@ type dep = { name : string; purpose : string; required : bool }
 let required_deps =
   [
     { name = "sqlite3"; purpose = "session and credential database"; required = true };
-    { name = "curl"; purpose = "provider requests and model catalog"; required = true };
   ]
 
 let optional_deps =
   [
+    { name = "curl"; purpose = "HTTP fallback if sqrequest is missing"; required = false };
     { name = "zstd"; purpose = "request compression (falls back to plain)"; required = false };
     { name = "gzip"; purpose = "request compression (falls back to plain)"; required = false };
     { name = "ffmpeg"; purpose = "image resizing"; required = false };

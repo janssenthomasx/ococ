@@ -35,13 +35,13 @@ let () = Sys.set_signal Sys.sigpipe Sys.Signal_ignore
    arrives as input_required results answered and retried, and
    list changes arrive on a subscriptions/listen stream that
    reopens with backoff and relists. Legacy notifications arrive
-   on the standalone GET stream. Requests stream through curl so
+   on the standalone GET stream. Requests stream through the engine so
    server-initiated elicitation is answered while the response is
    still open.
 
-   HTTP goes through the system curl subprocess like
+   HTTP goes through Http_engine (sqrequest, curl fallback) like
    provider_transport: headers (including the bearer token) travel
-   in a curl config pipe, never argv. The OAuth flow is a state
+   on stdin / in a curl config pipe, never argv. The OAuth flow is a state
    machine over injected steps so it can be driven by mocks; the
    browser/loopback listener wiring is the caller's. *)
 
@@ -1222,185 +1222,100 @@ type http_response = {
   body : string;
 }
 
-let curl_escape value =
-  let buf = Buffer.create (String.length value + 8) in
-  String.iter
-    (fun c ->
-      match c with
-      | '"' -> Buffer.add_string buf "\\\""
-      | '\\' -> Buffer.add_string buf "\\\\"
-      | '\n' | '\r' -> ()
-      | c -> Buffer.add_char buf c)
-    value;
-  Buffer.contents buf
-
-let write_all fd text =
-  let bytes = Bytes.of_string text in
-  let rec loop offset =
-    if offset < Bytes.length bytes then
-      let written = Unix.write fd bytes offset (Bytes.length bytes - offset) in
-      loop (offset + written)
-  in
-  loop 0
-
-(* One HTTP request through curl. Headers go in a config pipe so the
-   bearer token never reaches argv; the body goes on stdin. *)
+(* One HTTP request through Http_engine. Headers go on stdin
+   (sqrequest) or in a config pipe (curl) so the bearer <redacted>
+   never reaches argv; the body goes on stdin. No redirects:
+   MCP endpoints answer directly, as curl did. *)
 let http_request ?(curl_path = "curl") ~method_name ~url ~headers ~body
     ~timeout_ms () =
-  let config_r, config_w = Unix.pipe ~cloexec:false () in
-  Unix.set_close_on_exec config_w;
-  let body_r, body_w = Unix.pipe ~cloexec:true () in
-  let out_r, out_w = Unix.pipe ~cloexec:true () in
-  (* Every pipe end is close-on-exec (create_process dups body_r
-     and out_w onto stdin/stdout): otherwise a concurrent spawn
-     (the subscriptions/listen stream racing a request) inherits
-     this request's stdout write end, the reader never sees EOF
-     after curl exits, and the request hangs to its timeout. *)
-  Unix.set_close_on_exec body_r;
-  Unix.set_close_on_exec body_w;
-  Unix.set_close_on_exec out_r;
-  Unix.set_close_on_exec out_w;
-  let err_path = Filename.temp_file "opencode-mcp-" ".err" in
-  let err_fd = Unix.openfile err_path [ Unix.O_CLOEXEC; Unix.O_RDWR ] 0o600 in
-  Unix.unlink err_path;
-  Unix.set_close_on_exec err_fd;
-  let args =
-    [|
+  let curl_argv config =
+    [
       curl_path; "-sS"; "-N"; "--no-buffer"; "-i"; "-X"; method_name;
-      "-K"; Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int);
-      "--data-binary"; "@-"; url;
-    |]
+      "-K"; config; "--data-binary"; "@-"; url;
+    ]
   in
   match
-    (try Ok (Unix.create_process curl_path args body_r out_w err_fd)
-     with Unix.Unix_error (err, _, _) -> Error (Unix.error_message err))
+    Http_engine.request ~curl_path ~method_:method_name ~url ~headers
+      ~body:(Some body) ~redirects:0 ~curl_argv
+      ~deadline:(Unix.gettimeofday () +. (float_of_int timeout_ms /. 1000.0))
+      ()
   with
-  | Error message ->
-      List.iter
-        (fun fd -> try Unix.close fd with _ -> ())
-        [ config_r; config_w; body_r; body_w; out_r; out_w; err_fd ];
-      Error (Transport message)
-  | Ok pid ->
-      Unix.close config_r;
-      Unix.close body_r;
-      Unix.close out_w;
-      let config =
-        headers
-        |> List.map (fun (name, value) ->
-               Printf.sprintf "header = \"%s: %s\"\n" name (curl_escape value))
-        |> String.concat ""
-      in
-      (try write_all config_w config with _ -> ());
-      Unix.close config_w;
-      (try write_all body_w body with _ -> ());
-      Unix.close body_w;
-      let deadline = Unix.gettimeofday () +. (float_of_int timeout_ms /. 1000.0) in
-      let buf = Buffer.create 8192 in
-      let chunk = Bytes.create 8192 in
-      let timed_out = ref false in
-      let rec read_loop () =
-        let remaining = deadline -. Unix.gettimeofday () in
-        if remaining <= 0.0 then timed_out := true
-        else
-          match Unix.select [ out_r ] [] [] remaining with
-          | [], _, _ -> timed_out := true
-          | _ -> (
-              match Unix.read out_r chunk 0 (Bytes.length chunk) with
-              | 0 -> ()
-              | count ->
-                  Buffer.add_subbytes buf chunk 0 count;
-                  read_loop ())
-      in
-      read_loop ();
-      if !timed_out then (try Unix.kill pid Sys.sigkill with _ -> ());
-      let _, status = Unix.waitpid [] pid in
-      Unix.close out_r;
-      let stderr_text =
-        let size = (Unix.fstat err_fd).Unix.st_size in
-        ignore (Unix.lseek err_fd 0 Unix.SEEK_SET);
-        let bytes = Bytes.create size in
-        let rec fill offset =
-          if offset < size then
-            fill (offset + Unix.read err_fd bytes offset (size - offset))
-        in
-        fill 0;
-        Bytes.to_string bytes
-      in
-      Unix.close err_fd;
-      if !timed_out then
+  | Error message -> Error (Transport message)
+  | Ok collected ->
+      if collected.timed_out then
         Error
           (Transport
              (Printf.sprintf "MCP request timed out after %dms" timeout_ms))
       else
-        match status with
+        match collected.status with
         | Unix.WEXITED 0 ->
-            let raw = Buffer.contents buf in
-            (* Skip interim 1xx header blocks. *)
-            let rec split raw =
-              match String.index_opt raw '\n' with
+            let raw = collected.raw in
+        (* Skip interim 1xx header blocks. *)
+        let rec split raw =
+          match String.index_opt raw '\n' with
+          | None -> None
+          | Some _ -> (
+              let header_end =
+                let rec find i =
+                  if i + 3 < String.length raw
+                     && String.sub raw i 4 = "\r\n\r\n"
+                  then Some (i, 4)
+                  else if
+                    i + 1 < String.length raw
+                    && String.sub raw i 2 = "\n\n"
+                  then Some (i, 2)
+                  else if i < String.length raw then find (i + 1)
+                  else None
+                in
+                find 0
+              in
+              match header_end with
               | None -> None
-              | Some _ -> (
-                  let header_end =
-                    let rec find i =
-                      if i + 3 < String.length raw
-                         && String.sub raw i 4 = "\r\n\r\n"
-                      then Some (i, 4)
-                      else if
-                        i + 1 < String.length raw
-                        && String.sub raw i 2 = "\n\n"
-                      then Some (i, 2)
-                      else if i < String.length raw then find (i + 1)
-                      else None
-                    in
-                    find 0
+              | Some (index, sep) ->
+                  let head = String.sub raw 0 index in
+                  let body =
+                    String.sub raw (index + sep)
+                      (String.length raw - index - sep)
                   in
-                  match header_end with
-                  | None -> None
-                  | Some (index, sep) ->
-                      let head = String.sub raw 0 index in
-                      let body =
-                        String.sub raw (index + sep)
-                          (String.length raw - index - sep)
-                      in
-                      let lines =
-                        head |> String.split_on_char '\n'
-                        |> List.map String.trim
-                      in
-                      (match lines with
-                       | status_line :: header_lines ->
-                           let code =
-                             match String.split_on_char ' ' status_line with
-                             | _ :: code :: _ -> int_of_string_opt code
-                             | _ -> None
-                           in
-                           (match code with
-                            | Some code when code >= 100 && code < 200 ->
-                                split body
-                            | Some code ->
-                                let headers =
-                                  header_lines
-                                  |> List.filter_map (fun line ->
-                                         match String.index_opt line ':' with
-                                         | Some i ->
-                                             Some
-                                               ( String.lowercase_ascii
-                                                   (String.trim
-                                                      (String.sub line 0 i)),
-                                                 String.trim
-                                                   (String.sub line (i + 1)
-                                                      (String.length line
-                                                     - i - 1)) )
-                                         | None -> None)
-                                in
-                                Some { status = code; headers; body }
-                            | None -> None)
-                       | [] -> None))
-            in
-            (match split raw with
-             | Some response -> Ok response
-             | None -> Error (Transport "Invalid HTTP response from MCP server"))
+                  let lines =
+                    head |> String.split_on_char '\n'
+                    |> List.map String.trim
+                  in
+                  (match lines with
+                   | status_line :: header_lines ->
+                       let code =
+                         match String.split_on_char ' ' status_line with
+                         | _ :: code :: _ -> int_of_string_opt code
+                         | _ -> None
+                       in
+                       (match code with
+                        | Some code when code >= 100 && code < 200 ->
+                            split body
+                        | Some code ->
+                            let headers =
+                              header_lines
+                              |> List.filter_map (fun line ->
+                                     match String.index_opt line ':' with
+                                     | Some i ->
+                                         Some
+                                           ( String.lowercase_ascii
+                                               (String.trim
+                                                  (String.sub line 0 i)),
+                                             String.trim
+                                               (String.sub line (i + 1)
+                                                  (String.length line
+                                                 - i - 1)) )
+                                     | None -> None)
+                            in
+                            Some { status = code; headers; body }
+                        | None -> None)
+                   | [] -> None))
+        in
+        (match split raw with
+         | Some response -> Ok response
+         | None -> Error (Transport "Invalid HTTP response from MCP server"))
         | Unix.WEXITED code ->
-            let detail = String.trim stderr_text in
+            let detail = String.trim collected.stderr in
             Error
               (Transport
                  (if detail = "" then
@@ -1750,69 +1665,39 @@ let answer_server_request client ~timeout_ms message =
       | _ -> ())
   | _ -> ()
 
-(* ---------- streaming curl ---------- *)
+(* ---------- streaming engine ---------- *)
 
 type stream = { pid : int; out : Unix.file_descr }
 
-(* Spawn curl for a request whose response is read incrementally:
-   headers in a config pipe (token never in argv), body on stdin
-   for POST. *)
-let spawn_curl ?(extra_headers = []) client ~method_name ~body =
-  let config_r, config_w = Unix.pipe ~cloexec:false () in
-  Unix.set_close_on_exec config_w;
-  let body_r, body_w = Unix.pipe ~cloexec:true () in
-  let out_r, out_w = Unix.pipe ~cloexec:true () in
-  (* Every pipe end is close-on-exec (create_process dups body_r
-     and out_w onto stdin/stdout): otherwise a concurrent spawn
-     (the subscriptions/listen stream racing a request) inherits
-     this request's stdout write end, the reader never sees EOF
-     after curl exits, and the request hangs to its timeout. *)
-  Unix.set_close_on_exec body_r;
-  Unix.set_close_on_exec body_w;
-  Unix.set_close_on_exec out_r;
-  Unix.set_close_on_exec out_w;
-  let err_fd = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_WRONLY ] 0o600 in
-  Unix.set_close_on_exec err_fd;
-  let args =
+(* Spawn the HTTP engine for a request whose response is read
+   incrementally: headers on stdin/config pipe (token never in
+   argv), body on stdin for POST. *)
+let spawn_stream ?(extra_headers = []) client ~method_name ~body =
+  let headers = request_headers client @ extra_headers in
+  let curl_argv config =
     [ "curl"; "-sS"; "-N"; "--no-buffer"; "-i"; "-X"; method_name; "-K";
-      Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int) ]
+      config ]
     @ (if method_name = "POST" then [ "--data-binary"; "@-" ] else [])
     @ [ client.config.url ]
   in
   match
-    (try
-       Ok
-         (Unix.create_process "curl" (Array.of_list args) body_r out_w err_fd)
-     with Unix.Unix_error (err, _, _) -> Error (Unix.error_message err))
+    Http_engine.spawn ~method_:method_name ~url:client.config.url ~headers
+      ~body:(Some body) ~redirects:0 ~curl_argv ()
   with
-  | Error message ->
-      List.iter
-        (fun fd -> try Unix.close fd with _ -> ())
-        [ config_r; config_w; body_r; body_w; out_r; out_w; err_fd ];
-      Error (Transport message)
-  | Ok pid ->
-      Unix.close config_r;
-      Unix.close body_r;
-      Unix.close out_w;
-      Unix.close err_fd;
-      let config =
-        (request_headers client @ extra_headers)
-        |> List.map (fun (name, value) ->
-               Printf.sprintf "header = \"%s: %s\"\n" name (curl_escape value))
-        |> String.concat ""
-      in
-      (try write_all config_w config with _ -> ());
-      Unix.close config_w;
-      (try write_all body_w body with _ -> ());
-      Unix.close body_w;
-      Ok { pid; out = out_r }
+  | Error message -> Error (Transport message)
+  | Ok spawned ->
+      (* stderr is discarded on the streaming path (was /dev/null):
+         close our end; the child's writes go to the unlinked temp
+         file and are never read back. *)
+      Unix.close spawned.err_fd;
+      Ok { pid = spawned.pid; out = spawned.out }
 
 let kill_stream stream =
   (try Unix.kill stream.pid Sys.sigkill with _ -> ());
   (try ignore (Unix.waitpid [] stream.pid) with _ -> ());
   (try Unix.close stream.out with _ -> ())
 
-(* Incremental HTTP response reader over a curl stream: interim
+(* Incremental HTTP response reader over an engine stream: interim
    1xx blocks skipped, then SSE events or a whole JSON body. *)
 type reader = {
   stream : stream;
@@ -2017,7 +1902,7 @@ let request ?(headers = []) client ~timeout_ms method_name params =
             timeout_ms))
   in
   let rec attempt refreshed =
-    match spawn_curl ~extra_headers:headers client ~method_name:"POST" ~body with
+    match spawn_stream ~extra_headers:headers client ~method_name:"POST" ~body with
     | Error _ as error -> error
     | Ok stream ->
         let reader =
@@ -2222,7 +2107,7 @@ let rec listen_loop client generation =
            ])
     in
     let outcome =
-      match spawn_curl client ~method_name:"POST" ~body with
+      match spawn_stream client ~method_name:"POST" ~body with
       | Error _ -> `Dropped
       | Ok stream ->
           client.stream_pids <- stream.pid :: client.stream_pids;
@@ -2320,7 +2205,7 @@ let start_get_stream client =
            let rec loop backoff =
              if not client.closed then begin
                let outcome =
-                 match spawn_curl client ~method_name:"GET" ~body:"" with
+                 match spawn_stream client ~method_name:"GET" ~body:"" with
                  | Error _ -> `Dropped
                  | Ok stream ->
                      client.stream_pids <- stream.pid :: client.stream_pids;

@@ -216,6 +216,13 @@ let json_headers obj =
       List.filter_map
         (fun (k, v) -> match v with JStr v -> Some (k, v) | _ -> None)
         hs
+  | Some (JArr pairs) ->
+      (* [[name,value],...] preserves duplicate headers (generic
+         HTTP callers); object form is the provider shape. *)
+      List.filter_map
+        (function
+          | JArr [ JStr k; JStr v ] -> Some (k, v) | _ -> None)
+        pairs
   | _ -> []
 
 let json_escape value =
@@ -1341,6 +1348,9 @@ let run_one_shot () =
     json_string_field meta "method" |> Option.value ~default:"GET"
   in
   let headers = json_headers meta in
+  let redirects =
+    json_int_field meta "redirects" |> Option.value ~default:20
+  in
   let cb =
     {
       on_head =
@@ -1362,7 +1372,7 @@ let run_one_shot () =
       register_close = (fun _ -> ());
     }
   in
-  perform ~meth ~url_s ~headers ~body ~redirects:20 cb
+  perform ~meth ~url_s ~headers ~body ~redirects cb
 
 (* ---------- resident host mode ---------- *)
 
@@ -1430,6 +1440,9 @@ let run_host () =
          |> Option.value ~default:"GET"
        in
        let headers = json_headers meta in
+       let redirects =
+         json_int_field meta "redirects" |> Option.value ~default:20
+       in
        let cb =
          {
            on_head =
@@ -1461,7 +1474,7 @@ let run_host () =
                if !(entry.cancelled) then close ());
          }
        in
-       perform ~meth ~url_s ~headers ~body ~redirects:20 cb;
+       perform ~meth ~url_s ~headers ~body ~redirects cb;
        if not !(entry.cancelled) then
          send_frame
            (Printf.sprintf "{\"id\":%d,\"type\":\"end\"}\n" id)
