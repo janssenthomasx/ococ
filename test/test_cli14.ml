@@ -80,9 +80,10 @@ let () =
   in
   assert (toast.Tui_screens.variant = Tui_screens.Toast_error);
   assert (toast.Tui_screens.duration_ms = 5000);
-  (* v2.5.1 catalog wording: partial header, multiline search
-     signature, Code Mode tools section, namespace counts; no
-     source-HEAD Namespaces section *)
+  (* catalog wording: partial header, OCaml search forms (the
+     executor is the OCaml subset, par89), Code Mode tools
+     section, namespace counts; no source-HEAD Namespaces
+     section *)
   let catalog =
     System_prompt.codemode_catalog
       [
@@ -105,6 +106,7 @@ let () =
   assert (contains catalog "The catalog is partial.");
   assert (contains catalog "## Code Mode tools (call only inside `execute`)");
   assert (contains catalog "- github (2 tools, 1 shown)");
-  assert (contains catalog "search(query: string | {");
+  assert (contains catalog "only work as OCaml inside the `execute`");
+  assert (contains catalog "- search \"query\"");
   assert (not (contains catalog "## Namespaces"));
   print_endline "test_cli14 ok"

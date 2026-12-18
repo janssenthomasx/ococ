@@ -11814,6 +11814,10 @@ let run_remote ~endpoint ~(options : Run_cmd.options) ~sink ~directory ~piped =
             match session_id with
             | Some id when not options.Run_cmd.fork -> Some id
             | Some id ->
+                (* A failed remote fork is an error (None -> fail
+                   "Session not found" below, like the local fork
+                   path), never a silent continue in the original
+                   session the user asked to fork away from. *)
                 (match
                    json_request ~method_:"POST"
                      ("/api/session/" ^ id ^ "/fork")
@@ -11822,8 +11826,8 @@ let run_remote ~endpoint ~(options : Run_cmd.options) ~sink ~directory ~piped =
                  | Some json -> (
                      match Json.find "id" (data_of json) with
                      | Some (Json.String forked) -> Some forked
-                     | _ -> Some id)
-                 | None -> Some id)
+                     | _ -> None)
+                 | None -> None)
             | None -> (
                 let payload =
                   Json.Object

@@ -188,15 +188,18 @@ let tool_expression path =
            else "[\"" ^ String.escaped segment ^ "\"]")
          (String.split_on_char '.' path))
 
-(* searchSignature is rendered from the search tool schema in the
-   original runtime; kept as the same callable shape. *)
+(* The executor is the confined OCaml subset (Codemode_ocaml);
+   the original's JavaScript wording would send the model to the
+   JS migration error, so the catalog header states the real
+   language and call forms. Signatures still describe input/output
+   fields in type notation; they are not call syntax. *)
 let search_signature =
-  "search(query: string | { query?: string, namespace?: string, limit?: number, offset?: number }): { items: Array<{ path: string, signature: string }>, remaining: number, next: { offset: number } | null }"
+  "search \"query\"  or  search { query = \"...\"; namespace = \"...\"; limit = 10; offset = 0 }  (every field optional), returning { items; remaining; next } where each item is { path; description; signature }"
 
 let header =
   "# Code Mode\n\n\
-   The tools and namespaces below, and `search`, cannot be called directly: they only work as JavaScript inside `execute`. Every other tool you have is a normal tool call: call it directly, never inside `execute`.\n\n\
-   Tools with signatures below are ready to call on `tools` with `await`. For any other tool (standalone tools without signatures, or tools in a namespace) call `search(...)` first and use the exact `path` and `signature` it returns, for example `await tools.github.get_issue({ ... })`. Search before saying you can't do something. Never guess names or arguments.\n\n\
+   The tools and namespaces below, and `search`, cannot be called directly: they only work as OCaml inside `execute` (a confined OCaml subset; JavaScript/TypeScript programs are rejected). Every other tool you have is a normal tool call: call it directly, never inside `execute`.\n\n\
+   Tools with signatures below are ready to call on `tools` as OCaml: `let r = tools.ns.tool_name { field = value } in return r` (no `await`, no call parentheses; input is a record `{ field = value }`, a JSON literal `{|...|}`, or a plain value). For any other tool (standalone tools without signatures, or tools in a namespace) call `search \"query\"` first and use the exact `path` it returns, for example `tools.github.get_issue { id = 1 }`. Search before saying you can't do something. Never guess names or arguments.\n\n\
    - " ^ search_signature
 
 let trim s =
@@ -285,11 +288,11 @@ let other_blocks unpinned =
     let shown =
       List.sort (fun (a, _) (b, _) -> String.compare a b) (List.rev !shown)
     in
-    [ Block_other "Other tools (look up the signature with `search(...)` before calling):" ]
+    [ Block_other "Other tools (look up the signature with `search \"query\"` before calling):" ]
     @ List.map (fun (name, text) -> Block_unlisted ([ name ], text)) shown
     @
     if List.length shown = List.length unpinned then []
-    else [ Block_more "More tools aren't listed here: find them with `search(...)`." ]
+    else [ Block_more "More tools aren't listed here: find them with `search \"query\"`." ]
 
 let by_name a b = String.compare a b
 
@@ -397,7 +400,7 @@ let render_catalog catalog =
       ([ catalog.header ]
       @ section "## Tools\n" (text (List.filter standalone catalog.blocks))
       @ section
-          "## Namespaces\n\nA namespace is not a tool. Call `search({ namespace })` to find its tools."
+          "## Namespaces\n\nA namespace is not a tool. Call `search { namespace = \"...\" }` to find its tools."
           (text (List.filter (fun b -> not (standalone b)) catalog.blocks)))
 
 let dedent2 text =

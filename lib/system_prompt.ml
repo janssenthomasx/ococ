@@ -814,37 +814,31 @@ let codemode_catalog entries =
         "# Code Mode";
         "";
         "The tools listed below, and `search`, cannot be called \
-         directly: they only work as JavaScript inside the `execute` \
-         tool. Every other tool you have is a normal tool call: call \
-         it directly, never inside `execute`.";
+         directly: they only work as OCaml inside the `execute` \
+         tool (a confined OCaml subset; JavaScript/TypeScript \
+         programs are rejected). Every other tool you have is a \
+         normal tool call: call it directly, never inside \
+         `execute`.";
         "";
         "The catalog is partial. Before calling a tool that is not \
-         listed below, find it with the global `search(...)` \
-         function. Do not guess tool names. Each result's `path` is \
-         the complete call expression: write it out as code, for \
-         example `await tools.ns.tool_name({ ... })`. Do not use it \
-         as a key such as `tools[path]`.";
+         listed below, find it with the global `search` function. \
+         Do not guess tool names. Each result's `path` is the \
+         complete call expression: write it out as OCaml code, for \
+         example `let r = tools.ns.tool_name { field = value } in \
+         return r` (no `await`, no call parentheses; input is a \
+         record `{ field = value }`, a JSON literal `{|...|}`, or \
+         a plain value). Do not use it as a key such as \
+         `tools[path]`. Signatures below describe input/output \
+         fields in type notation only; they are not call syntax.";
         "";
-        "- search(query: string | {";
-        "  query?: string,";
-        "  namespace?: string,";
-        "  /** @integer @exclusiveMinimum 0 */";
-        "  limit?: number,";
-        "  /** @integer @minimum 0 */";
-        "  offset?: number,";
-        "}): {";
-        "  items: Array<{";
-        "      path: string,";
-        "      description: string,";
-        "      signature: string,";
-        "    }>,";
-        "  /** @integer @minimum 0 */";
-        "  remaining: number,";
-        "  next: {";
-        "      /** @integer @minimum 0 */";
-        "      offset: number,";
-        "    } | null,";
-        "}";
+        "- search \"query\"";
+        "- search { query = \"...\"; namespace = \"...\"; limit = 10; \
+         offset = 0 }  (* every field optional; limit > 0, \
+         offset >= 0 *)";
+        "  Both return a record: result.items holds \
+         { path; description; signature } entries, \
+         result.remaining is how many more matched, and \
+         result.next is null or { offset } for the next page.";
         "";
         "## Code Mode tools (call only inside `execute`)";
         "";

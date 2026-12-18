@@ -136,18 +136,23 @@ let metadata_json_fields metadata =
    asserts as the input number (tool/plugin/webfetch.ts
    metadata: input). *)
 let metadata_json_of_request request =
-  match request.metadata_json with
-  | Some entries -> metadata_json_fields entries
-  | None ->
-      List.map
-        (fun (key, value) ->
-          ( key,
-            if
-              request.action = "webfetch" && key = "timeout"
-              && float_of_string_opt value <> None
-            then Json.Number value
-            else Json.String value ))
-        request.metadata
+  (match request.metadata_json with
+   | Some entries -> metadata_json_fields entries
+   | None ->
+       List.map
+         (fun (key, value) ->
+           ( key,
+             if
+               request.action = "webfetch" && key = "timeout"
+               && float_of_string_opt value <> None
+             then Json.Number value
+             else Json.String value ))
+         request.metadata)
+  (* permission.ts metadata is Record<string, unknown>: metadata.files
+     (the FileDiff.Info array) rides through verbatim (par89). *)
+  @ (match request.files with
+    | Some files -> [ ("files", json_of_message files) ]
+    | None -> [])
 
 let metadata_json (request : request) =
   match metadata_json_of_request request with

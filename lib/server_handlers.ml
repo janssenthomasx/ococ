@@ -2021,8 +2021,20 @@ let session_permission_create ctx request params =
                       fields
                 | _ -> []
               in
+              (* metadata is Record<string, unknown>: metadata.files
+                 (FileDiff.Info array) is kept on the request so the
+                 asked event / list / get answers carry it back. *)
+              let files =
+                match Json.find "metadata" payload with
+                | Some metadata -> (
+                    match Json.find "files" metadata with
+                    | Some files ->
+                        Some (Session_cmd.message_json_of_json files)
+                    | None -> None)
+                | None -> None
+              in
               let request =
-                Permission.make_request ?id ?save ?source ~metadata
+                Permission.make_request ?id ?save ?source ~metadata ?files
                   ~session_id ~action ~resources ()
               in
               (* handlers/permission.ts calls the same evaluateInput

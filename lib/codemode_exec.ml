@@ -837,7 +837,7 @@ let unknown_tool entries name =
       [
         (if more > 0 then
            Printf.sprintf
-             "%d more under '%s'. Use search({ namespace: \"%s\" }) to list them."
+             "%d more under '%s'. Use search { namespace = \"%s\" } to list them."
              more name name
          else "Use search to find available tools.");
       ]
@@ -6000,7 +6000,7 @@ let input_schema ?(mode = Codemode.plain_mode) () =
                    ("type", Message.String "string");
                    ( "description",
                      Message.String
-                       "JavaScript to run in the Code Mode runtime." );
+                       "OCaml to run in the Code Mode runtime (confined OCaml subset; tool calls look like tools.ns.tool_name { field = value })." );
                  ] );
            ]
           @
