@@ -1231,6 +1231,10 @@ let transcript_total ?color ?diff_view ~width ~height state =
         ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
         ~tps:tui.tps_show
         ~expanded_groups:state.expanded_reasoning_groups
+        (* same copy-icons variant as the body window, or the
+           two calls evict each other's per-message cache
+           entries and re-render the whole history per frame *)
+        ~copy_icons:true
         ~frame:(state.frame / 2) ?diff_view ~width ~height:0 ~offset:(Some 0)
         history
     in

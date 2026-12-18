@@ -25,6 +25,10 @@
    their config-pipe / stdin shapes via the argv callback (the
    config pipe path is handed to it). *)
 
+(* See bin/main: EPIPE, not SIGPIPE death, when a child
+   exits early. Module init so library callers are covered. *)
+let () = Sys.set_signal Sys.sigpipe Sys.Signal_ignore
+
 type spawned = {
   pid : int;
   out : Unix.file_descr;

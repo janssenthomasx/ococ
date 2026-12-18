@@ -137,9 +137,20 @@ let () =
       }
       ~directory:installed_dir ~name:(Some "my-plugin")
   in
+  (* JS entries resolve via package.json main, then fail with
+     the OCaml-plugin migration error naming that entrypoint
+     (Bun/Node plugin host removed). *)
   check "installed entrypoint via name"
-    (Plugin_wiring.entrypoint_of item
-     = Ok (Filename.concat installed_dir "entry.js"));
+    (match Plugin_wiring.entrypoint_of item with
+     | Error message ->
+         let needle = Filename.concat installed_dir "entry.js" in
+         let rec contains i =
+           i + String.length needle <= String.length message
+           && (String.sub message i (String.length needle) = needle
+               || contains (i + 1))
+         in
+         contains 0
+     | Ok _ -> false);
   check "installed features server"
     (Plugin_wiring.features_of item).Plugin.server;
 

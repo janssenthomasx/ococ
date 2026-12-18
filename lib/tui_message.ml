@@ -2689,7 +2689,11 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
          let lines =
            if not (message_static message) then render_one message
            else begin
-             let key = message_cache_id message in
+             (* params in the key: metrics (no copy icons) and
+                body (copy icons) alternate every frame, and a
+                single entry per message made each call evict
+                and re-render the whole history *)
+             let key = message_cache_id message ^ "|" ^ params in
              (* physical hit first (steady-state frames pay
                 nothing); fingerprint only when the object is
                 fresh, i.e. right after a tab switch reload *)

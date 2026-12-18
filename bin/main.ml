@@ -1,4 +1,8 @@
 let () =
+  (* Writing to a pipe whose reader exited (curl/sqrequest
+     child, closed stdout) must surface as EPIPE, not kill
+     the process with SIGPIPE (audit test_tool_web rc=141). *)
+  Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   (* Memory red line (low-spec machines, RSS far under 1G):
      trade a little CPU for a smaller major heap. Defaults are
      space_overhead=120 / max_overhead=500, which let the heap

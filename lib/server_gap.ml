@@ -4941,9 +4941,29 @@ let automation_execute ?event state item ~run_number =
             ^ ";\n" ^ code
           in
           (match
-             Codemode_exec.execute host
-               ~session_id:(Option.value owner ~default:"automation")
-               program
+             (match
+                Codemode_exec.execute host
+                  ~session_id:(Option.value owner ~default:"automation")
+                  program
+              with
+              | Codemode_exec.Failure { error; _ }
+                when String.length error.Codemode_exec.message >= 3
+                     && String.sub error.Codemode_exec.message 0 3 = "JS/" -> (
+                  (* Stored automation code is JavaScript in the
+                     original; run the pure subset instead of the
+                     codemode migration error. *)
+                  match Js_subset.eval_program ~input code with
+                  | Ok value ->
+                      Codemode_exec.Success
+                        { value; warnings = []; logs = [];
+                          truncated = false; tool_calls = [] }
+                  | Error message ->
+                      Codemode_exec.Failure
+                        { error =
+                            Codemode_exec.diagnostic "AutomationCodeError"
+                              message;
+                          logs = []; truncated = false; tool_calls = [] })
+              | outcome -> outcome)
            with
           | Codemode_exec.Failure { error; logs; _ } ->
               let output =

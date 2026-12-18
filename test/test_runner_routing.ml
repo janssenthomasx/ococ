@@ -3,6 +3,11 @@ open Ocaml_opencode_lib
 module RR = Runner_routing
 module RP = Runner_provider
 
+(* Loopback mock: explicit curl transport, or the free-model
+   cases refuse curl fallback when no sqrequest sits beside the
+   test binary (CI) and never reach the mock. *)
+let () = Unix.putenv "OPENCODE_TRANSPORT" "curl"
+
 let check name condition =
   if not condition then failwith ("runner_routing: " ^ name)
 
