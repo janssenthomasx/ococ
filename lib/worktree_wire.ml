@@ -242,7 +242,7 @@ let create_location wiring ~(project : Worktree.project) ~directory ?name () =
         else Ok { root; directory = root }
 
 (* run.ts: UI.println(dim + "worktree " + root + normal) *)
-let run_line root = "\027[2mworktree " ^ root ^ "\027[0m"
+let run_line root = "\x1b[90mworktree " ^ root ^ "\x1b[0m"
 
 (* ---------- TUI dialog (dialog-workspaces.tsx) ---------- *)
 

@@ -95,8 +95,8 @@ let () =
   check "acp configOptions mode" (contains created "\"id\":\"mode\"");
   check "acp available commands"
     (contains created "available_commands_update");
-  check "acp config option update"
-    (contains created "config_option_update");
+  check "acp no attach config option update"
+    (not (contains created "config_option_update"));
   let session_id =
     match Json.parse (List.hd (String.split_on_char '\n' created)) with
     | Ok json -> (

@@ -2288,9 +2288,10 @@ let config_options_of server attached =
     in
     let select_variant =
       match current_variant with
-      | Some variant when variant <> "default" && List.mem variant variants ->
-          variant
-      | _ -> "default"
+      | Some variant when List.mem variant variants -> variant
+      | _ ->
+          if List.mem "default" variants || variants = [] then "default"
+          else List.hd variants
     in
     let title_case variant =
       String.split_on_char '_' variant
@@ -2388,7 +2389,9 @@ let config_options_of server attached =
                         ("name", str mode.mode_name);
                       ]
                      |> opt_field "description"
-                          (Option.map str mode.mode_description)))
+                          (match mode.mode_description with
+                           | Some "" | None -> None
+                           | Some text -> Some (str text))))
                  catalog.modes) );
         ]
     in
@@ -2413,10 +2416,11 @@ let invalid_mode mode =
 
 
 (* sessions.ts attach: after new/load/resume/fork the client gets
-   available_commands_update then config_option_update. *)
+   available_commands_update only; config_option_update is sent
+   when catalog/selection actually changes. *)
 let queue_attach_updates server attached =
   let catalog = server.catalog () in
-  if catalog.commands <> [] || catalog.models <> [] then begin
+  begin
     let session_id = attached.session.Session.id in
     let commands =
       catalog.commands
@@ -2441,13 +2445,6 @@ let queue_attach_updates server attached =
                             ])
                         commands) );
                ]);
-          update_notification ~session_id
-            (obj
-               [
-                 ("sessionUpdate", str "config_option_update");
-                 ( "configOptions",
-                   arr (config_options_of server attached) );
-               ]);
         ]
   end
 
@@ -2463,12 +2460,15 @@ let session_params server params ~create =
       match supported_mcp_servers params with
       | Error e -> Error e
       | Ok _ ->
+          let location =
+            { Session.directory = cwd; workspaceID = None }
+          in
           let session =
             if create then
-              match Session_store.create server.store () with
+              match Session_store.create server.store ~location () with
               | Ok session -> session
-              | Error _ -> Session.create_new ()
-            else Session.create_new ()
+              | Error _ -> Session.create_new ~location ()
+            else Session.create_new ~location ()
           in
           Ok (attach server session cwd additional))
 
@@ -2591,9 +2591,10 @@ let fork_session server params =
 let iso_of_ms ms =
   let seconds = Int64.to_float ms /. 1000.0 in
   let tm = Unix.gmtime seconds in
-  Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.000Z" (tm.Unix.tm_year + 1900)
-    (tm.Unix.tm_mon + 1) tm.Unix.tm_mday tm.Unix.tm_hour tm.Unix.tm_min
-    tm.Unix.tm_sec
+  Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
+    (tm.Unix.tm_year + 1900) (tm.Unix.tm_mon + 1) tm.Unix.tm_mday
+    tm.Unix.tm_hour tm.Unix.tm_min tm.Unix.tm_sec
+    (Int64.to_int (Int64.rem ms 1000L))
 
 let list_sessions server params =
   let cwd_filter = string_field "cwd" params in

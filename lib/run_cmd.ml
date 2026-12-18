@@ -223,7 +223,8 @@ let parse args =
     | "--fork" -> set (fun o -> { o with fork = value })
     | "--archived" -> set (fun o -> { o with archived = value })
     | "--thinking" -> set (fun o -> { o with thinking = value })
-    | "--auto" -> set (fun o -> { o with auto = value })
+    | "--auto" | "--yolo" | "--dangerously-skip-permissions" ->
+        set (fun o -> { o with auto = o.auto || value })
     | "--standalone" -> set (fun o -> { o with standalone = value })
     | _ -> ()
   in
@@ -384,8 +385,10 @@ let parse args =
     | "--fork" -> Some "--fork"
     | "--archived" -> Some "--archived"
     | "--thinking" -> Some "--thinking"
-    | "--auto" | "--yolo" | "--dangerously-skip-permissions" ->
-        Some "--auto"
+    | "--auto" -> Some "--auto"
+    | "--yolo" -> Some "--yolo"
+    | "--dangerously-skip-permissions" ->
+        Some "--dangerously-skip-permissions"
     | "--standalone" -> Some "--standalone"
     | "--print-logs" -> Some "--print-logs"
     | "--wizard" -> Some "--wizard"
@@ -493,10 +496,15 @@ let parse args =
 (* run.ts validation order: fork, then worktree combination, then
    the merged message must be non-blank. *)
 let validate (options : options) =
-  if options.fork && not options.continue_ && options.session = None then
+  if
+    options.fork && not options.continue_
+    && (options.session = None || options.session = Some "")
+  then
     Error "--fork requires --continue or --session"
   else if
-    options.worktree <> None && (options.continue_ || options.session <> None)
+    options.worktree <> None
+    && (options.continue_
+       || (options.session <> None && options.session <> Some ""))
   then
     Error
       "--worktree starts a new session and cannot be combined with \
@@ -607,10 +615,18 @@ let prepare_file ~directory input =
           ^ input)
       else
         let bytes =
-          let channel = open_in_bin path in
-          let content = really_input_string channel stat.Unix.st_size in
-          close_in channel;
-          content
+          match
+            (try
+               let channel = open_in_bin path in
+               let content =
+                 really_input_string channel stat.Unix.st_size
+               in
+               close_in channel;
+               Some content
+             with Sys_error _ -> None)
+          with
+          | Some content -> content
+          | None -> raise_notrace Exit
         in
         let name = Filename.basename path in
         let detected = mime_of_name name in
@@ -635,7 +651,10 @@ let prepare_files ~directory files =
   let rec go acc = function
     | [] -> Ok (List.rev acc)
     | file :: rest -> (
-        match prepare_file ~directory file with
+        match
+          (try prepare_file ~directory file
+           with Exit -> Error ("File not found: " ^ file))
+        with
         | Ok part -> go (part :: acc) rest
         | Error message -> Error message)
   in
@@ -948,7 +967,7 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
               | _ -> (
               let explicit_model =
                 match options.model with
-                | None -> Ok None
+                | None | Some "" -> Ok None
                 | Some value -> (
                     match Model_ref.parse value with
                     | Ok ref ->
@@ -988,6 +1007,9 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                       (match title with
                        | Some title -> session.Session.title <- Some title
                        | None -> ());
+                      if archived then
+                        session.Session.time_archived <-
+                          Some (Message.now_ms ());
                       let prompt_text =
                         String.concat "\n\n"
                           (message

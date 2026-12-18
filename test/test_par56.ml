@@ -146,4 +146,27 @@ let () =
       {|{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"ses_nope"}}|}
   in
   check "acp cancel notification silent" (cancel_notification = "");
+  (* --auto/--yolo are independent flags, ORed (handlers/run.ts) *)
+  (match Run_cmd.parse [ "--auto"; "--yolo"; "hi" ] with
+   | Ok options -> check "run auto+yolo" options.Run_cmd.auto
+   | Error message -> failwith ("run auto+yolo parse: " ^ message));
+  (* -s '' is falsy for the fork requirement (session-target.ts) *)
+  check "run fork empty session"
+    (Run_cmd.validate
+       {
+         Run_cmd.default_options with
+         Run_cmd.fork = true;
+         session = Some "";
+         message = [ "hi" ];
+       }
+     = Error "--fork requires --continue or --session");
+  (* attach sends available_commands_update only (sessions.ts) *)
+  let created =
+    rpc
+      {|{"jsonrpc":"2.0","id":10,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}|}
+  in
+  check "acp attach available commands"
+    (contains created "available_commands_update");
+  check "acp attach no config update"
+    (not (contains created "config_option_update"));
   print_endline "test_par56 ok"

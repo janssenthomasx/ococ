@@ -10111,6 +10111,27 @@ let run_command args =
     | Error message -> error_exit run_help message
     | Ok options ->
         let ctx = load_context () in
+        let sink : Run_cmd.sink =
+          {
+            (* process.stdout.write per event: flush each write so
+               json/text consumers see events during a long turn. *)
+            stdout =
+              (fun text ->
+                print_string text;
+                flush stdout);
+            stderr = prerr_string;
+            is_tty = Unix.isatty Unix.stdout;
+          }
+        in
+        (* run.ts validates fork/worktree before reading stdin: a
+           bad combination must not block on an open pipe. *)
+        match Run_cmd.validate options with
+        | Error message ->
+            Run_cmd.report_error ~sink ~format:options.Run_cmd.format
+              message;
+            close_context ctx;
+            1
+        | Ok () ->
         let piped =
           if Unix.isatty Unix.stdin then None
           else
@@ -10118,13 +10139,6 @@ let run_command args =
               ~has_message:
                 (String.concat " " options.Run_cmd.message <> "")
               Unix.stdin
-        in
-        let sink : Run_cmd.sink =
-          {
-            stdout = print_string;
-            stderr = prerr_string;
-            is_tty = Unix.isatty Unix.stdout;
-          }
         in
         let directory = Sys.getcwd () in
         (* run.ts order: fork/worktree validation, merged message,
@@ -10163,7 +10177,7 @@ let run_command args =
                    ?name ()
                with
                | Ok location ->
-                   print_endline (Worktree_wire.run_line location.root);
+                   prerr_endline (Worktree_wire.run_line location.root);
                    Ok location.directory
                | Error error -> Error (Worktree.error_message error)))
         in
@@ -13416,6 +13430,8 @@ let acp_command args =
     with
     | Error message -> error_exit acp_help message
     | Ok parsed ->
+        (* handlers/acp.ts: OPENCODE_CLIENT=acp for provider headers *)
+        Unix.putenv "OPENCODE_CLIENT" "acp";
         if parsed.positionals <> [] then
           error_exit acp_help
             (unexpected_positionals parsed.positionals)

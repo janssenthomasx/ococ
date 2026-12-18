@@ -16,9 +16,11 @@ let field name json = Json.find name json
 let str_field name json = Option.bind (field name json) Json.as_string
 
 let result_of responses =
+  (* attach notifications (available_commands_update) may follow
+     the response; the response itself is first. *)
   match responses with
-  | [ response ] -> Option.get (field "result" response)
-  | _ -> failwith "expected exactly one response"
+  | response :: _ -> Option.get (field "result" response)
+  | [] -> failwith "expected at least one response"
 
 let error_of responses =
   match responses with
