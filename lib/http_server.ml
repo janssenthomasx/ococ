@@ -1464,15 +1464,24 @@ and handle_inner_dispatch ?password ~(handler : handler) request =
    (brotli has no compressor here; identity stays valid), never
    for no-transform / already-encoded / tiny / empty responses. *)
 let gzip_body body =
-  try
-    let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
-    let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
-    let pid =
-      Unix.create_process "gzip" [| "gzip"; "-cn" |] stdin_read
-        stdout_write Unix.stderr
-    in
-    Unix.close stdin_read;
-    Unix.close stdout_write;
+  match Which_util.which ~bin:(Global_paths.current ()).bin "gzip" with
+  | None -> None
+  | Some gzip -> (
+      try
+        let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+        let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
+        (* /dev/null, not the terminal: gzip errors must not leak
+           into the TUI (the original compresses in-process). *)
+        let devnull =
+          Unix.openfile "/dev/null" [ Unix.O_WRONLY; Unix.O_CLOEXEC ] 0o600
+        in
+        let pid =
+          Unix.create_process gzip [| gzip; "-cn" |] stdin_read stdout_write
+            devnull
+        in
+        Unix.close devnull;
+        Unix.close stdin_read;
+        Unix.close stdout_write;
     let writer =
       Thread.create
         (fun () ->
@@ -1503,10 +1512,10 @@ let gzip_body body =
     read_all ();
     Unix.close stdout_read;
     Thread.join writer;
-    (match Unix.waitpid [] pid with
-     | _, Unix.WEXITED 0 -> Some (Buffer.contents buf)
-     | _ -> None)
-  with _ -> None
+        (match Unix.waitpid [] pid with
+         | _, Unix.WEXITED 0 -> Some (Buffer.contents buf)
+         | _ -> None)
+      with _ -> None)
 
 let accepts_gzip request =
   match header request "accept-encoding" with

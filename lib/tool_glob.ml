@@ -165,19 +165,20 @@ type rg_outcome = {
   timed_out : bool;
 }
 
+(* ripgrep/binary.ts [existing]: system [which] (PATH with the
+   global bin appended), then OPENCODE_RIPGREP_PATH when it is a
+   file, then the downloaded bin/ripgrep/<version>/rg. An env
+   override pointing nowhere, or a non-executable PATH entry,
+   must not shadow a working rg. *)
 let find_rg () =
-  match Sys.getenv_opt "OPENCODE_RIPGREP_PATH" with
-  | Some path when path <> "" -> Some path
-  | _ ->
-      let dirs =
-        Sys.getenv_opt "PATH" |> Option.value ~default:""
-        |> String.split_on_char ':'
-      in
-      List.find_map
-        (fun dir ->
-          let candidate = if dir = "" then "rg" else dir ^ "/rg" in
-          if Sys.file_exists candidate then Some candidate else None)
-        dirs
+  let bin = (Global_paths.current ()).bin in
+  match Which_util.which ~bin "rg" with
+  | Some _ as found -> found
+  | None -> (
+      match Sys.getenv_opt "OPENCODE_RIPGREP_PATH" with
+      | Some path when path <> "" && Which_util.is_executable path ->
+          Some path
+      | _ -> Deps.downloaded_rg bin)
 
 (* Run ripgrep in [cwd], collecting stdout lines until [is_item] has
    matched [max_items] times (the original takes limit + 1 rows, then

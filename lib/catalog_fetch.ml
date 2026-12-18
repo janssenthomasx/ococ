@@ -188,17 +188,26 @@ let base64_decode text =
     loop 0;
     if !ok then Some (Buffer.contents buf) else None
 
+let gzip_program () =
+  Which_util.which ~bin:(Global_paths.current ()).bin "gzip"
+
 let gzip_text text =
-  match run_capture "gzip" [ "-cn" ] (Some text) with
-  | 0, out, _ -> Some out
-  | _ -> None
-  | exception Failure _ -> None
+  match gzip_program () with
+  | None -> None
+  | Some gzip -> (
+      match run_capture gzip [ "-cn" ] (Some text) with
+      | 0, out, _ -> Some out
+      | _ -> None
+      | exception Failure _ -> None)
 
 let gunzip_text text =
-  match run_capture "gzip" [ "-dc" ] (Some text) with
-  | 0, out, _ -> Some out
-  | _ -> None
-  | exception Failure _ -> None
+  match gzip_program () with
+  | None -> None
+  | Some gzip -> (
+      match run_capture gzip [ "-dc" ] (Some text) with
+      | 0, out, _ -> Some out
+      | _ -> None
+      | exception Failure _ -> None)
 
 (* Cache base exactly as the original KV value: base64 gzipped JSON
    of the normalized snapshot array. Falls back to plain JSON text

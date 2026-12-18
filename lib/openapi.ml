@@ -325,15 +325,23 @@ let base64_decode text =
     if !ok then Some (Buffer.contents buf) else None
 
 let gunzip_text text =
-  try
-    let in_read, in_write = Unix.pipe ~cloexec:true () in
-    let out_read, out_write = Unix.pipe ~cloexec:true () in
-    let pid =
-      Unix.create_process "gzip" [| "gzip"; "-dc" |] in_read out_write
-        Unix.stderr
-    in
-    Unix.close in_read;
-    Unix.close out_write;
+  match Which_util.which ~bin:(Global_paths.current ()).bin "gzip" with
+  | None -> None
+  | Some gzip -> (
+      try
+        let in_read, in_write = Unix.pipe ~cloexec:true () in
+        let out_read, out_write = Unix.pipe ~cloexec:true () in
+        (* /dev/null, not the terminal: gzip errors must not leak
+           into the TUI (the original decompresses in-process). *)
+        let devnull =
+          Unix.openfile "/dev/null" [ Unix.O_WRONLY; Unix.O_CLOEXEC ] 0o600
+        in
+        let pid =
+          Unix.create_process gzip [| gzip; "-dc" |] in_read out_write devnull
+        in
+        Unix.close devnull;
+        Unix.close in_read;
+        Unix.close out_write;
     let writer =
       Thread.create
         (fun () ->
@@ -353,10 +361,10 @@ let gunzip_text text =
      with End_of_file -> ());
     close_in_noerr channel;
     ignore (Thread.join writer);
-    match Unix.waitpid [] pid with
-    | _, Unix.WEXITED 0 -> Some (Buffer.contents buf)
-    | _ -> None
-  with _ -> None
+        match Unix.waitpid [] pid with
+        | _, Unix.WEXITED 0 -> Some (Buffer.contents buf)
+        | _ -> None
+      with _ -> None)
 
 let document_cache : string option ref = ref None
 

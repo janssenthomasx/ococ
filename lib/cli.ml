@@ -23078,6 +23078,7 @@ let rec run argv =
          missing dependencies and ask whether to install them. *)
       let gate =
         Deps.gate
+          ~bin:(Some (Global_paths.current ()).bin)
           ~state_dir:(Global_paths.current ()).state
           ~interactive:
             (Unix.isatty Unix.stdin && Unix.isatty Unix.stderr)

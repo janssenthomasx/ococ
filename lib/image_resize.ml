@@ -277,25 +277,14 @@ let dimensions bytes =
 (* ---------- ffmpeg engine ---------- *)
 
 
+(* Env override is authoritative when set; otherwise [which]
+   (PATH with the global bin appended, as the original resolves
+   tools). *)
 let ffmpeg_path () =
   match Sys.getenv_opt "OPENCODE_FFMPEG_PATH" with
   | Some path when path <> "" ->
-      (try
-         Unix.access path [ Unix.X_OK ];
-         Some path
-       with Unix.Unix_error _ -> None)
-  | _ -> (
-      let dirs =
-        String.split_on_char ':' (Option.value (Sys.getenv_opt "PATH") ~default:"")
-      in
-      List.find_map
-        (fun dir ->
-          let candidate = (if dir = "" then "." else dir) ^ "/ffmpeg" in
-          try
-            Unix.access candidate [ Unix.X_OK ];
-            Some candidate
-          with Unix.Unix_error _ -> None)
-        dirs)
+      if Which_util.is_executable path then Some path else None
+  | _ -> Which_util.which ~bin:(Global_paths.current ()).bin "ffmpeg"
 
 (* Run ffmpeg with [input] on stdin, capture stdout. [None] on spawn
    failure or nonzero exit. *)

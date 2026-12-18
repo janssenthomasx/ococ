@@ -33,33 +33,86 @@ let optional_deps =
     { name = "rg"; purpose = "fast grep tool"; required = false };
   ]
 
-let find_in_path ?(path = Sys.getenv_opt "PATH") name =
-  match path with
-  | None -> None
-  | Some path ->
-      String.split_on_char ':' path
-      |> List.find_map (fun dir ->
-             let dir = if dir = "" then "." else dir in
-             let candidate = Filename.concat dir name in
-             try
-               Unix.access candidate [ Unix.X_OK ];
-               Some candidate
-             with Unix.Unix_error _ -> None)
+(* Detection mirrors runtime resolution, which mirrors the
+   original: [which] searches PATH with the global bin directory
+   appended (util/which.ts), rg additionally honors
+   OPENCODE_RIPGREP_PATH and the copy the original downloads to
+   bin/ripgrep/<version>/rg (ripgrep/binary.ts [installed]), and
+   ffmpeg honors OPENCODE_FFMPEG_PATH. Checking PATH alone
+   reported tools installed in the global bin (or pointed to by
+   the env overrides) as missing while the runtime used them,
+   and vice versa. A directory named like the tool is not an
+   executable (which requires a regular file). *)
+let env_override name =
+  match name with
+  | "rg" -> Some "OPENCODE_RIPGREP_PATH"
+  | "ffmpeg" -> Some "OPENCODE_FFMPEG_PATH"
+  | _ -> None
 
-let present ?path name = Option.is_some (find_in_path ?path name)
+let downloaded_rg bin =
+  let root = Filename.concat bin "ripgrep" in
+  let candidate dir = Filename.concat (Filename.concat root dir) "rg" in
+  if Which_util.is_executable (candidate "16.0.0") then
+    Some (candidate "16.0.0")
+  else
+    match Sys.readdir root with
+    | exception Sys_error _ -> None
+    | entries ->
+        Array.to_list entries |> List.sort String.compare
+        |> List.find_map (fun dir ->
+               let path = candidate dir in
+               if Which_util.is_executable path then Some path else None)
 
-let missing ?path deps =
-  List.filter (fun dep -> not (present ?path dep.name)) deps
+let find_tool ?(path = None) ?(bin = None) ?(getenv = None) name =
+  let getenv =
+    match getenv with
+    | Some getenv -> getenv
+    | None -> if path = None then Sys.getenv_opt else fun _ -> None
+  in
+  let env =
+    match path with
+    | Some path -> Some [ ("PATH", path) ]
+    | None -> None
+  in
+  (* OPENCODE_FFMPEG_PATH is authoritative when set (a stale
+     override disables resizing, matching Image_resize), while
+     OPENCODE_RIPGREP_PATH falls through like the original. *)
+  match (name, getenv "OPENCODE_FFMPEG_PATH") with
+  | "ffmpeg", Some override when override <> "" ->
+      if Which_util.is_executable override then Some override else None
+  | _ -> (
+      match Which_util.which ?env ?bin name with
+      | Some _ as found -> found
+      | None -> (
+      match env_override name with
+      | Some var -> (
+          match getenv var with
+          | Some override
+            when override <> "" && Which_util.is_executable override ->
+              Some override
+          | _ -> (
+              match (name, bin) with
+              | "rg", Some bin -> downloaded_rg bin
+              | _ -> None))
+          | None -> None))
+
+let find_in_path ?(path = None) ?(bin = None) ?(getenv = None) name = find_tool ~path ~bin ~getenv name
+
+let present ?(path = None) ?(bin = None) ?(getenv = None) name =
+  Option.is_some (find_tool ~path ~bin ~getenv name)
+
+let missing ?(path = None) ?(bin = None) ?(getenv = None) deps =
+  List.filter (fun dep -> not (present ~path ~bin ~getenv dep.name)) deps
 
 (* Package managers we can drive for the install prompt. Detection
    order matches the manual hint below. *)
 type manager = Apt | Brew | Pacman | Dnf
 
-let detect_manager ?path () =
-  if present ?path "apt-get" then Some Apt
-  else if present ?path "brew" then Some Brew
-  else if present ?path "pacman" then Some Pacman
-  else if present ?path "dnf" then Some Dnf
+let detect_manager ?(path = None) () =
+  if present ~path "apt-get" then Some Apt
+  else if present ~path "brew" then Some Brew
+  else if present ~path "pacman" then Some Pacman
+  else if present ~path "dnf" then Some Dnf
   else None
 
 (* Tool name -> package name per manager. *)
@@ -70,8 +123,8 @@ let package_name manager name =
   | _, "sqlite3" -> "sqlite"
   | _, name -> name
 
-let install_hint ?path names =
-  match detect_manager ?path () with
+let install_hint ?(path = None) names =
+  match detect_manager ~path () with
   | Some manager ->
       let pkgs =
         String.concat " " (List.map (package_name manager) names)
@@ -87,7 +140,7 @@ let install_hint ?path names =
 (* Non-interactive install command for [names] (tool names). sudo
    is prefixed when not root (never for brew); None when sudo would
    be needed but is not available. *)
-let install_argv ?path ~euid manager names =
+let install_argv ?(path = None) ~euid manager names =
   let pkgs = List.map (package_name manager) names in
   let base =
     match manager with
@@ -97,13 +150,13 @@ let install_argv ?path ~euid manager names =
     | Dnf -> "dnf" :: "install" :: "-y" :: pkgs
   in
   if manager = Brew || euid = 0 then Some base
-  else if present ?path "sudo" then Some ("sudo" :: base)
+  else if present ~path "sudo" then Some ("sudo" :: base)
   else None
 
 (* Returns (exit_code option, message): Some code = do not start. *)
-let check ?path () =
-  let missing_required = missing ?path required_deps in
-  let missing_optional = missing ?path optional_deps in
+let check ?(path = None) ?(bin = None) ?(getenv = None) () =
+  let missing_required = missing ~path ~bin ~getenv required_deps in
+  let missing_optional = missing ~path ~bin ~getenv optional_deps in
   let optional_names = List.map (fun d -> d.name) missing_optional in
   if missing_required <> [] then
     let lines =
@@ -114,7 +167,7 @@ let check ?path () =
       @ [
           "Install them, then run opencode again:";
           "  "
-          ^ install_hint ?path (List.map (fun d -> d.name) missing_required);
+          ^ install_hint ~path (List.map (fun d -> d.name) missing_required);
         ]
     in
     (Some 1, String.concat "\n" lines)
@@ -130,16 +183,16 @@ let check ?path () =
    required tools (check above). *)
 let marker_path state_dir = Filename.concat state_dir "deps-checked"
 
-let first_run_message ?path ?(hint = true) () =
+let first_run_message ?(path = None) ?(bin = None) ?(getenv = None) ?(hint = true) () =
   let line dep =
     Printf.sprintf "  [%s] %s (%s) - %s"
-      (if present ?path dep.name then "installed" else "missing")
+      (if present ~path ~bin ~getenv dep.name then "installed" else "missing")
       dep.name
       (if dep.required then "required" else "optional")
       dep.purpose
   in
   let missing_names =
-    List.map (fun d -> d.name) (missing ?path (required_deps @ optional_deps))
+    List.map (fun d -> d.name) (missing ~path ~bin ~getenv (required_deps @ optional_deps))
   in
   String.concat "\n"
     ([
@@ -153,10 +206,10 @@ let first_run_message ?path ?(hint = true) () =
     else
       [
         "Install the missing ones with:";
-        "  " ^ install_hint ?path missing_names;
+        "  " ^ install_hint ~path missing_names;
       ])
 
-let first_run ?path ~state_dir () =
+let first_run ?(path = None) ?(bin = None) ?(getenv = None) ~state_dir () =
   let marker = marker_path state_dir in
   if Sys.file_exists marker then None
   else begin
@@ -173,7 +226,7 @@ let first_run ?path ~state_dir () =
        output_string oc "1\n";
        close_out oc
      with _ -> ());
-    Some (first_run_message ?path ())
+    Some (first_run_message ~path ~bin ~getenv ())
   end
 
 (* ---------- install prompt (user-requested) ----------
@@ -185,7 +238,8 @@ let first_run ?path ~state_dir () =
    keeps the plain check behaviour above. Dependencies are never
    bundled. IO is injected for tests. *)
 
-let missing_all ?path () = missing ?path (required_deps @ optional_deps)
+let missing_all ?(path = None) ?(bin = None) ?(getenv = None) () =
+  missing ~path ~bin ~getenv (required_deps @ optional_deps)
 
 let missing_list_message deps =
   String.concat "\n"
@@ -222,10 +276,10 @@ let run_install argv =
 
 type gate_result = { exit_code : int option; message : string }
 
-let gate ?path ~state_dir ~interactive ~read_line ~write ~run_command
+let gate ?(path = None) ?(bin = None) ?(getenv = None) ~state_dir ~interactive ~read_line ~write ~run_command
     ~euid () =
   let first = not (Sys.file_exists (marker_path state_dir)) in
-  let missing_deps = missing_all ?path () in
+  let missing_deps = missing_all ~path ~bin ~getenv () in
   let required_missing =
     List.exists (fun d -> d.required) missing_deps
   in
@@ -233,9 +287,9 @@ let gate ?path ~state_dir ~interactive ~read_line ~write ~run_command
     if
       interactive && missing_deps <> [] && (first || required_missing)
     then
-      match detect_manager ?path () with
+      match detect_manager ~path () with
       | Some manager ->
-          install_argv ?path ~euid manager
+          install_argv ~path ~euid manager
             (List.map (fun d -> d.name) missing_deps)
       | None -> None
     else None
@@ -244,9 +298,9 @@ let gate ?path ~state_dir ~interactive ~read_line ~write ~run_command
     (* write the marker (first_run) but print the list ourselves
        so the manual install hint can be suppressed when the
        prompt follows *)
-    ignore (first_run ?path ~state_dir ());
+    ignore (first_run ~path ~bin ~getenv ~state_dir ());
     write
-      (first_run_message ?path ~hint:(prompt_argv = None) () ^ "\n")
+      (first_run_message ~path ~bin ~getenv ~hint:(prompt_argv = None) () ^ "\n")
   end;
   (match prompt_argv with
    | Some argv ->
@@ -262,5 +316,5 @@ let gate ?path ~state_dir ~interactive ~read_line ~write ~run_command
                 "opencode: dependency install failed (exit %d).\n" code)
        end
    | None -> ());
-  let exit_code, message = check ?path () in
+  let exit_code, message = check ~path ~bin ~getenv () in
   { exit_code; message }

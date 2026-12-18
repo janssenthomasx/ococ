@@ -2802,18 +2802,30 @@ module Request_encoding = struct
 
   let fast_gzip_threshold = 2 * 1024 * 1024
 
+  (* Resolve like the original resolves tools (PATH with the
+     global bin appended); a missing compressor is a plain
+     fallback, never a spawn. Child stderr goes to /dev/null:
+     the original compresses in-process, so a gzip/zstd error
+     line must not leak into the TUI frame. *)
   let run_capture program args input =
-    try
-      let in_r, in_w = Unix.pipe ~cloexec:true () in
-      let out_r, out_w = Unix.pipe ~cloexec:true () in
-      (* Parent ends must not leak into the child: a leaked stdin
-         write end keeps the compressor from ever seeing EOF. *)
-      Unix.set_close_on_exec in_w;
-      Unix.set_close_on_exec out_r;
-      let pid =
-        Unix.create_process program (Array.of_list (program :: args)) in_r
-          out_w Unix.stderr
-      in
+    match Which_util.which ~bin:(Global_paths.current ()).bin program with
+    | None -> None
+    | Some program -> (
+        try
+          let in_r, in_w = Unix.pipe ~cloexec:true () in
+          let out_r, out_w = Unix.pipe ~cloexec:true () in
+          (* Parent ends must not leak into the child: a leaked stdin
+             write end keeps the compressor from ever seeing EOF. *)
+          Unix.set_close_on_exec in_w;
+          Unix.set_close_on_exec out_r;
+          let devnull =
+            Unix.openfile "/dev/null" [ Unix.O_WRONLY; Unix.O_CLOEXEC ] 0o600
+          in
+          let pid =
+            Unix.create_process program (Array.of_list (program :: args)) in_r
+              out_w devnull
+          in
+          Unix.close devnull;
       Unix.close in_r;
       Unix.close out_w;
       let writer =
@@ -2845,10 +2857,10 @@ module Request_encoding = struct
       read_loop ();
       Unix.close out_r;
       Thread.join writer;
-      match Unix.waitpid [] pid with
-      | _, Unix.WEXITED 0 -> Some (Buffer.contents buf)
-      | _ -> None
-    with Unix.Unix_error _ -> None
+          match Unix.waitpid [] pid with
+          | _, Unix.WEXITED 0 -> Some (Buffer.contents buf)
+          | _ -> None
+        with Unix.Unix_error _ -> None)
 
   (* compressBodyAsync: unset/none sends plain JSON; a missing
      compressor or a compression failure also falls back to plain
