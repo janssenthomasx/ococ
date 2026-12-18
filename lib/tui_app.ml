@@ -2243,6 +2243,81 @@ let rec dispatch_command state command =
   | "opencode.status" -> (open_panel state Status, Continue)
   | "opencode.debug" -> (open_panel state Debug, Continue)
   | "usage.show" -> (open_usage state, Continue)
+  | "messages.copy" ->
+      (* routes/session/index.tsx messages.copy: last assistant (or
+         completed compaction summary) before the revert boundary,
+         text parts joined with newline, trimmed *)
+      let session = (tui state).Tui.session in
+      let history = Session.history session in
+      let boundary =
+        match session.Session.revert with
+        | None -> List.length history
+        | Some revert ->
+            let rec find index = function
+              | [] -> List.length history
+              | message :: rest ->
+                  if Message.id message = revert.Session.messageID then index
+                  else find (index + 1) rest
+            in
+            find 0 history
+      in
+      let rec last index = function
+        | [] -> None
+        | message :: rest ->
+            if index >= boundary then None
+            else
+              match last (index + 1) rest with
+              | Some _ as found -> found
+              | None -> (
+                  match message with
+                  | Message.Assistant m ->
+                      Some
+                        (m.content
+                        |> List.filter_map (function
+                             | Message.Text t -> Some t.text
+                             | _ -> None)
+                        |> String.concat "\n" |> String.trim)
+                  | Message.Compaction
+                      { status = Message.Compaction_completed { summary; _ }; _ }
+                    when String.trim summary <> "" ->
+                      Some (String.trim summary)
+                  | _ -> None)
+      in
+      (match last 0 history with
+       | None ->
+           ( show_toast state
+               (Tui_screens.toast_make ~variant:Tui_screens.Toast_error
+                  "No assistant messages found"),
+             Continue )
+       | Some "" ->
+           ( show_toast state
+               (Tui_screens.toast_make ~variant:Tui_screens.Toast_error
+                  "No text content found in last assistant message"),
+             Continue )
+       | Some text ->
+           ( show_toast state
+               (Tui_screens.toast_make ~variant:Tui_screens.Toast_success
+                  "Message copied to clipboard!"),
+             Copy_selection text ))
+  | "session.copy.id" ->
+      ( show_toast state
+          (Tui_screens.toast_make ~variant:Tui_screens.Toast_success
+             "Session ID copied to clipboard!"),
+        Copy_selection (Session.id (tui state).Tui.session) )
+  | "session.copy" ->
+      let session = (tui state).Tui.session in
+      let text =
+        Session.history session
+        |> List.filter_map (fun message ->
+               let text = String.trim (Message.text_of message) in
+               if text = "" then None
+               else Some (Message.type_name message ^ ": " ^ text))
+        |> String.concat "\n\n"
+      in
+      ( show_toast state
+          (Tui_screens.toast_make ~variant:Tui_screens.Toast_success
+             "Session transcript copied to clipboard!"),
+        Copy_selection text )
   | "session.export" -> (open_export state, Continue)
   | "session.rename" ->
       let state =
