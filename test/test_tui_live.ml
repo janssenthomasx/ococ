@@ -134,12 +134,17 @@ let () =
   assert (contains footer "Allow once");
   assert (contains footer "Always allow");
   assert (contains footer "Reject");
-  (* right cycles to Always: body switches to always patterns,
-     enter replies immediately (no Confirm stage) *)
+  (* right cycles to Always: body switches to always patterns;
+     enter opens the final Confirm/Cancel dialogue, second enter
+     on Confirm replies Always (permission.shared.ts) *)
   let state, action = Tui_live.step_term_event state right in
   assert (action = Tui_live.Continue);
   assert (contains (render state) "always allow the following patterns");
   assert (contains (render state) "- src/*");
+  let state, action = Tui_live.step_term_event state enter in
+  assert (action = Tui_live.Continue);
+  assert (contains (render state) "Confirm");
+  assert (contains (render state) "Cancel");
   let state, action = Tui_live.step_term_event state enter in
   (match action with
    | Tui_live.Permission_reply reply ->

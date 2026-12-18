@@ -439,6 +439,16 @@ let permission_options_of (request : Permission.request) =
       ]
   | _ -> [ Mini_service.Once; Mini_service.Reject_option ]
 
+(* permission.shared.ts permissionOptions: the always stage is a
+   final confirmation (Confirm/Cancel) before granting permanent
+   access; selecting Always + enter lands here, it does not reply. *)
+let permission_options_for (footer : Mini_service.permission_state)
+    (request : Permission.request) =
+  match footer.stage with
+  | Mini_service.Always -> [ Mini_service.Confirm; Mini_service.Cancel ]
+  | Mini_service.Reject_stage -> []
+  | Mini_service.Permission -> permission_options_of request
+
 let permission_edit_diff (request : Permission.request) =
   (* metadata.files[0].patch/diff (request.files), else patchText *)
   let from_files =
@@ -498,6 +508,7 @@ let permission_lines ?color ?(diff_view = "auto") ~width state =
       let muted = theme.Tui_theme.text_muted in
       let icon, title, lines = permission_presentation request in
       let reject = footer.stage = Mini_service.Reject_stage in
+      let always_stage = footer.stage = Mini_service.Always in
       let header =
         if reject then
           [
@@ -535,14 +546,14 @@ let permission_lines ?color ?(diff_view = "auto") ~width state =
               [
                 ("  ", base);
                 ("\u{25b3} ", theme.Tui_theme.text_feedback_warning.base);
-                ("Permission required", base);
+                ((if always_stage then "Always allow" else "Permission required"), base);
               ];
           ]
           @ title_row @ [ blank () ]
       in
       let body =
         if reject then []
-        else if footer.selected = Mini_service.Always_option then
+        else if always_stage || footer.selected = Mini_service.Always_option then
           let always =
             Mini_service.permission_always_lines ~action:request.action
               ~save:(Option.value request.save ~default:[])
@@ -833,7 +844,7 @@ let permission_lines ?color ?(diff_view = "auto") ~width state =
               ~border_fg:theme.Tui_theme.text_feedback_error.base ();
           ]
         else
-          let options = permission_options_of request in
+          let options = permission_options_for footer request in
           let buttons =
             List.map
               (fun option ->
@@ -848,6 +859,7 @@ let permission_lines ?color ?(diff_view = "auto") ~width state =
           let hint_text =
             (if expanded then "ctrl+f minimize" else "ctrl+f fullscreen")
             ^ "  \u{21c6} select  enter confirm"
+            ^ (if always_stage then "  esc cancel" else "")
           in
           let gap =
             if narrow then 1
@@ -892,6 +904,10 @@ let permission_lines ?color ?(diff_view = "auto") ~width state =
             ^ styled ~fg:muted ~bg:actions_bg "select  "
             ^ styled ~fg:base ~bg:actions_bg "enter "
             ^ styled ~fg:muted ~bg:actions_bg "confirm"
+            ^ (if always_stage then
+                 styled ~fg:base ~bg:actions_bg "  esc "
+                 ^ styled ~fg:muted ~bg:actions_bg "cancel"
+               else "")
             ^ styled ~bg:actions_bg
                 (String.make (max 0 (width - visible)) ' ')
           in
@@ -916,7 +932,7 @@ let permission_option_at ~width state x =
   | Some { request; footer; _ } ->
       if footer.stage = Mini_service.Reject_stage then None
       else
-        let options = permission_options_of request in
+        let options = permission_options_for footer request in
         let rec go pos = function
           | [] -> None
           | option :: rest ->
@@ -964,10 +980,25 @@ let rec step_permission state event =
         state.app.tui.Tui.session.Session.parentID <> None
       in
       let select option =
-        match option with
-        | Mini_service.Once -> reply Permission.Once None
-        | Mini_service.Always_option -> reply Permission.Always None
-        | Mini_service.Reject_option ->
+        match (footer.stage, option) with
+        | Mini_service.Always, Mini_service.Confirm ->
+            reply Permission.Always None
+        | Mini_service.Always, Mini_service.Cancel ->
+            ( with_footer
+                {
+                  footer with
+                  stage = Mini_service.Permission;
+                  selected = Mini_service.Always_option;
+                },
+              Continue )
+        | _, Mini_service.Once -> reply Permission.Once None
+        | _, Mini_service.Always_option ->
+            (* final confirmation dialogue (permission.shared.ts):
+               Always + enter opens Confirm/Cancel, no reply yet *)
+            ( with_footer
+                { footer with stage = Mini_service.Always; selected = Mini_service.Confirm },
+              Continue )
+        | _, Mini_service.Reject_option ->
             if child then
               ( with_footer
                   {
@@ -978,6 +1009,15 @@ let rec step_permission state event =
                 Continue )
             else reply Permission.Reject None
         | _ -> (state, Continue)
+      in
+      let cancel_always () =
+        ( with_footer
+            {
+              footer with
+              stage = Mini_service.Permission;
+              selected = Mini_service.Always_option;
+            },
+          Continue )
       in
       if footer.stage = Mini_service.Reject_stage then
         if Tui_notty.is_ctrl 'c' event then
@@ -1022,6 +1062,7 @@ let rec step_permission state event =
         if expanded then
           ({ state with permission = Some { pending with expanded = false } },
            Continue)
+        else if footer.stage = Mini_service.Always then cancel_always ()
         else select Mini_service.Reject_option
       else
         match event with
@@ -1031,10 +1072,11 @@ let rec step_permission state event =
                   permission = Some { pending with expanded = false }
                 },
                 Continue )
+            else if footer.stage = Mini_service.Always then cancel_always ()
             else select Mini_service.Reject_option
         | `Key (`Arrow `Left, _) ->
             ( with_footer
-                (let options = permission_options_of pending.request in
+                (let options = permission_options_for footer pending.request in
                  let rec idx i = function
                    | [] -> 0
                    | o :: _ when o = footer.selected -> i
@@ -1049,7 +1091,7 @@ let rec step_permission state event =
               Continue )
         | `Key (`Arrow `Right, _) ->
             ( with_footer
-                (let options = permission_options_of pending.request in
+                (let options = permission_options_for footer pending.request in
                  let rec idx i = function
                    | [] -> 0
                    | o :: _ when o = footer.selected -> i
