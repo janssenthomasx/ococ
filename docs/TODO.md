@@ -21,3 +21,10 @@ the currently open session (Split left/right/up/down from the
 menu, as in their web terminal screenshots). Same feasibility
 note applies; menu + split of current session is the requested
 shape if/when directed.
+
+User directed (2026-12-18): implement this as a plugin — our
+first plugin example. That resolves the original-design concern:
+core stays 1:1, split view ships as the OCaml plugin example
+(right-click menu -> split current session). Plugin API gaps to
+check first: TUI slot/panel bindings for a second transcript
+region, mouse/context-menu hooks, focus routing.
