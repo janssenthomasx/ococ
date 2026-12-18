@@ -145,7 +145,7 @@ let diagnose kind path message =
   diagnostics := { kind; path; message } :: !diagnostics
 
 let invalid path =
-  diagnose Invalid path "dropped invalid configuration value";
+  diagnose Invalid path "skipped malformed recognized value";
   None
 
 let decode_string path = function

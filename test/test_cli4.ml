@@ -10,32 +10,20 @@ let has_path diagnostics path =
   List.exists (fun (d : Config.diagnostic) -> d.path = path) diagnostics
 
 let () =
-  (* provider settings/compatibility named leaves, rest kept *)
+  (* provider settings/compatibility invalid leaves drop the
+     whole provider (decodeMap); valid rest keys are kept *)
   let normalized, diagnostics =
     Config_load.normalize_legacy
       (parse
-         {|{"providers":{"p":{"settings":{"timeout":"x","transport":"udp","encoding":"zstd","compaction":{"type":"bogus"},"cache":{"ttl":"5x"},"tls":{"cert":"c"},"custom_opt":1},"compatibility":{"maxTokensField":"bogus","streamUsage":"yes","cacheFormat":"alibaba","mediaInput":"assets"}}}}|})
+         {|{"providers":{"p":{"settings":{"timeout":"x","transport":"udp","encoding":"zstd","compaction":{"type":"bogus"},"cache":{"ttl":"5x"},"tls":{"cert":"c"},"custom_opt":1},"compatibility":{"maxTokensField":"bogus","streamUsage":"yes","cacheFormat":"alibaba","mediaInput":"assets"}},"ok":{"settings":{"encoding":"zstd","custom_opt":1},"compatibility":{"cacheFormat":"alibaba"}}}}|})
   in
-  let base = [ "providers"; "p" ] in
-  check "settings timeout diag"
-    (has_path diagnostics (base @ [ "settings"; "timeout" ]));
-  check "settings transport diag"
-    (has_path diagnostics (base @ [ "settings"; "transport" ]));
-  check "settings compaction diag"
-    (has_path diagnostics (base @ [ "settings"; "compaction" ]));
-  check "settings cache diag"
-    (has_path diagnostics (base @ [ "settings"; "cache" ]));
-  check "settings tls diag"
-    (has_path diagnostics (base @ [ "settings"; "tls" ]));
-  check "compat maxTokens diag"
-    (has_path diagnostics (base @ [ "compatibility"; "maxTokensField" ]));
-  check "compat streamUsage diag"
-    (has_path diagnostics (base @ [ "compatibility"; "streamUsage" ]));
+  check "provider p diag" (has_path diagnostics [ "providers"; "p" ]);
   (match Json.find "providers" normalized with
    | Some providers -> (
-       match Json.find "p" providers with
-       | Some p -> (
-           (match Json.find "settings" p with
+       check "provider p dropped" (Json.find "p" providers = None);
+       match Json.find "ok" providers with
+       | Some ok -> (
+           (match Json.find "settings" ok with
             | Some settings ->
                 check "settings encoding kept"
                   (Json.find "encoding" settings
@@ -43,59 +31,26 @@ let () =
                 check "settings rest kept"
                   (Json.find "custom_opt" settings <> None)
             | None -> failwith "settings");
-           match Json.find "compatibility" p with
+           match Json.find "compatibility" ok with
            | Some compat ->
                check "compat sibling kept"
                  (Json.find "cacheFormat" compat
                   = Some (Json.String "alibaba"))
            | None -> failwith "compatibility")
-       | None -> failwith "p")
+       | None -> failwith "ok")
    | None -> failwith "providers");
-  (* model capabilities/variants/realtime/settings *)
+  (* model invalid leaves drop the whole provider *)
   let normalized, diagnostics =
     Config_load.normalize_legacy
       (parse
          {|{"providers":{"p":{"models":{"m":{"type":"chat","realtime":{"protocol":"x","auth":"bogus"},"settings":{"encoding":"bogus","timeout":"rest-ok"},"capabilities":{"tools":"yes","freeform":["text","bogus"],"input":["text"],"reasoning":{"supported":true,"effort":"high"}},"variants":[{"id":"high","settings":{"encoding":"gzip"},"headers":{"a":1}},{"settings":{}},5]}}}}}|})
   in
-  let m = [ "providers"; "p"; "models"; "m" ] in
-  check "realtime diag" (has_path diagnostics (m @ [ "realtime" ]));
-  check "model settings encoding diag"
-    (has_path diagnostics (m @ [ "settings"; "encoding" ]));
-  check "cap tools diag"
-    (has_path diagnostics (m @ [ "capabilities"; "tools" ]));
-  check "cap freeform diag"
-    (has_path diagnostics (m @ [ "capabilities"; "freeform" ]));
-  check "cap reasoning diag"
-    (has_path diagnostics (m @ [ "capabilities"; "reasoning" ]));
-  check "variant no-id diag"
-    (has_path diagnostics (m @ [ "variants"; "1" ]));
-  check "variant non-object diag"
-    (has_path diagnostics (m @ [ "variants"; "2" ]));
-  check "variant headers diag"
-    (has_path diagnostics (m @ [ "variants"; "0"; "headers" ]));
+  check "model invalid provider diag"
+    (has_path diagnostics [ "providers"; "p" ]);
   (match Json.find "providers" normalized with
-   | Some providers -> (
-       match Json.find "p" providers with
-       | Some p -> (
-           match Json.find "models" p with
-           | Some models -> (
-               match Json.find "m" models with
-               | Some model ->
-                   (match Json.find "settings" model with
-                    | Some settings ->
-                        check "model settings rest kept"
-                          (Json.find "timeout" settings
-                           = Some (Json.String "rest-ok"))
-                    | None -> failwith "model settings");
-                   (match Json.find "variants" model with
-                    | Some (Json.Array [ variant ]) ->
-                        check "variant kept"
-                          (Json.find "id" variant
-                           = Some (Json.String "high"))
-                    | _ -> failwith "variants shape")
-               | None -> failwith "m")
-           | None -> failwith "models")
-       | None -> failwith "p")
+   | Some providers ->
+       check "model invalid provider dropped"
+         (Json.find "p" providers = None)
    | None -> failwith "providers");
   (* agent request headers/body *)
   let _normalized, diagnostics =
@@ -103,12 +58,10 @@ let () =
       (parse
          {|{"agents":{"build":{"request":{"headers":{"a":1},"body":"x"}},"plan":{"request":{"headers":{"a":"b"},"body":{}}}}}|})
   in
-  check "agent request headers diag"
-    (has_path diagnostics [ "agents"; "build"; "request"; "headers" ]);
-  check "agent request body diag"
-    (has_path diagnostics [ "agents"; "build"; "request"; "body" ]);
+  check "agent request invalid drops agent"
+    (has_path diagnostics [ "agents"; "build" ]);
   check "agent request valid no diag"
-    (not (has_path diagnostics [ "agents"; "plan"; "request"; "headers" ]));
+    (not (has_path diagnostics [ "agents"; "plan" ]));
   (* experimental policies: legacy integration.use prefix converts,
      malformed entries diagnosed *)
   let normalized, diagnostics =

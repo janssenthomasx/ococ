@@ -14,29 +14,23 @@ let has_path diagnostics path =
   List.exists (fun (d : Config.diagnostic) -> d.path = path) diagnostics
 
 let () =
-  (* Nested atomic schemas: invalid leaves drop, siblings stay. *)
+  (* Atomic native fields (normalize.ts nativeAtomic): decode is
+     all-or-nothing per field, one diagnostic at the field path. *)
   let normalized, diagnostics =
     diagnostics_of
       {|{"media":{"image":{"auto_resize":"yes","max_width":0,"max_height":100}},"tool_output":{"max_lines":-1,"max_bytes":10},"websearch":{"provider":5},"worktree":{"directory":"  "},"warming":{"prompt":1,"interval":"soon","duration":"5 minutes"},"references":{"good":"x","bad":{"branch":1},"git":{"repository":"r","hidden":true}},"enterprise":{"url":5}}|}
   in
-  check "media auto_resize diag"
-    (has_path diagnostics [ "media"; "image"; "auto_resize" ]);
-  check "media max_width diag"
-    (has_path diagnostics [ "media"; "image"; "max_width" ]);
-  check "tool_output diag" (has_path diagnostics [ "tool_output"; "max_lines" ]);
+  check "media diag" (has_path diagnostics [ "media" ]);
+  check "media dropped whole" (Json.find "media" normalized = None);
+  check "tool_output diag" (has_path diagnostics [ "tool_output" ]);
+  check "tool_output dropped whole"
+    (Json.find "tool_output" normalized = None);
   check "websearch dropped" (Json.find "websearch" normalized = None);
   check "worktree dropped" (Json.find "worktree" normalized = None);
-  check "warming interval diag" (has_path diagnostics [ "warming"; "interval" ]);
+  check "warming diag" (has_path diagnostics [ "warming" ]);
+  check "warming dropped whole" (Json.find "warming" normalized = None);
   check "references bad diag" (has_path diagnostics [ "references"; "bad" ]);
-  check "enterprise url diag" (has_path diagnostics [ "enterprise"; "url" ]);
-  (match Json.find "media" normalized with
-   | Some media -> (
-       match Json.find "image" media with
-       | Some image ->
-           check "media sibling kept"
-             (Json.find "max_height" image = Some (Json.Number "100"))
-       | None -> failwith "media image")
-   | None -> failwith "media");
+  check "enterprise diag" (has_path diagnostics [ "enterprise" ]);
   (* Valid nested values survive untouched. *)
   let normalized, diagnostics =
     diagnostics_of

@@ -292,6 +292,44 @@ let normalize_legacy value =
              entries
        | _ -> ());
 
+      (* Native atomic values decode first; an invalid native
+         value is diagnosed and dropped, so a legacy value can
+         still apply (normalize.ts overlay/prefer). *)
+      let validate_native name valid =
+        match get name with
+        | Some value when not (valid value) ->
+            diagnose Invalid [ name ] "skipped malformed recognized value";
+            remove name
+        | _ -> ()
+      in
+      validate_native "snapshots" (function Json.Bool _ -> true | _ -> false);
+      validate_native "update" (function
+        | Json.String ("disable" | "notify" | "auto") -> true
+        | _ -> false);
+      validate_native "share" (function
+        | Json.String ("manual" | "auto" | "disabled") -> true
+        | _ -> false);
+      validate_native "media" (function
+        | Json.Object media -> (
+            match List.assoc_opt "image" media with
+            | None -> true
+            | Some (Json.Object image) ->
+                List.for_all
+                  (fun (key, value) ->
+                    match key with
+                    | "auto_resize" -> (
+                        match value with Json.Bool _ -> true | _ -> false)
+                    | "max_width" | "max_height" | "max_base64_bytes" -> (
+                        match value with
+                        | Json.Number text -> (
+                            match float_of_string_opt text with
+                            | Some n -> n >= 1. && Float.is_integer n
+                            | None -> false)
+                        | _ -> false)
+                    | _ -> true)
+                  image
+            | Some _ -> false)
+        | _ -> false);
       (match get "snapshot" with
        | Some (Json.Bool _ as value) -> prefer "snapshots" (Some value)
        | Some _ ->
@@ -317,7 +355,9 @@ let normalize_legacy value =
        | None -> ());
       remove "autoshare";
       (match get "attachment" with
-       | Some value -> prefer "media" (Some value)
+       | Some value ->
+           if get "media" = None then set "media" value
+           else prefer "media" (Some value)
        | None -> ());
       remove "attachment";
       let merge_map ?(native_valid = fun _ -> true) legacy_name native_name transform =
@@ -342,9 +382,21 @@ let normalize_legacy value =
                     false
                   end)
                 entries
-          | _ -> []
+          | Some _ ->
+              diagnose Invalid [ native_name ]
+                "skipped malformed recognized value";
+              []
+          | None -> []
         in
-        if legacy <> [] || native <> [] then begin
+        let present =
+          (match get legacy_name with
+           | Some (Json.Object _) -> true
+           | _ -> false)
+          || match get native_name with
+             | Some (Json.Object _) -> true
+             | _ -> false
+        in
+        if legacy <> [] || native <> [] || present then begin
           let merged =
             List.fold_left
               (fun acc (name, value) ->
@@ -361,6 +413,11 @@ let normalize_legacy value =
         remove legacy_name
       in
       merge_map "reference" "references" (fun entries -> entries);
+      let legacy_command_names =
+        match get "command" with
+        | Some (Json.Object entries) -> List.map fst entries
+        | _ -> []
+      in
       merge_map
         ~native_valid:(function
           | Json.Object fields -> (
@@ -539,6 +596,11 @@ let normalize_legacy value =
         let agents =
           List.fold_left
             (fun acc (name, value) ->
+              (match List.assoc_opt name acc with
+               | Some existing when not (Json.equal existing value) ->
+                   diagnose Conflict [ "agents"; name ]
+                     "retained native value over legacy value"
+               | _ -> ());
               (name, value) :: List.remove_assoc name acc)
             agents (from "mode" true)
           |> List.rev
@@ -651,6 +713,36 @@ let normalize_legacy value =
         | "allow" | "deny" | "ask" -> true
         | _ -> false
       in
+      (* JS Object.entries order: canonical integer-index keys
+         first, ascending; the rest in insertion order. *)
+      let js_order entries =
+        let index_key key =
+          let len = String.length key in
+          if
+            len = 0 || len > 10
+            || not
+                 (String.for_all
+                    (fun c -> c >= '0' && c <= '9')
+                    key)
+            || (len > 1 && key.[0] = '0')
+          then None
+          else
+            match int_of_string_opt key with
+            | Some value when value < 4294967295 -> Some value
+            | _ -> None
+        in
+        let indexed, rest =
+          List.partition_map
+            (fun ((key, _) as entry) ->
+              match index_key key with
+              | Some index -> Left (index, entry)
+              | None -> Right entry)
+            entries
+        in
+        List.map snd
+          (List.sort (fun (a, _) (b, _) -> compare a b) indexed)
+        @ rest
+      in
       let tool_rules =
         match get "tools" with
         | Some (Json.Object entries) ->
@@ -665,7 +757,7 @@ let normalize_legacy value =
                     diagnose Invalid [ "tools"; action ]
                       "skipped malformed recognized value";
                     None)
-              entries
+              (js_order entries)
         | Some _ ->
             diagnose Invalid [ "tools" ] "skipped malformed recognized value";
             []
@@ -696,12 +788,14 @@ let normalize_legacy value =
                               [ "permission"; action; string_of_int index ]
                               "skipped malformed recognized value";
                             None)
-                      (List.mapi (fun index item -> (index, item)) resources)
+                      (List.mapi
+                         (fun index item -> (index, item))
+                         (js_order resources))
                 | _ ->
                     diagnose Invalid [ "permission"; action ]
                       "skipped malformed recognized value";
                     [])
-              entries
+              (js_order entries)
         | Some _ ->
             diagnose Invalid [ "permission" ]
               "skipped malformed recognized value";
@@ -724,30 +818,39 @@ let normalize_legacy value =
                     | _ -> value)
                 | _ -> value)
               rules
-        | _ -> []
+        | Some _ ->
+            if tool_rules <> [] || permission_rules <> [] then
+              diagnose Invalid [ "permissions" ]
+                "skipped malformed recognized value";
+            []
+        | None -> []
       in
       let permissions = tool_rules @ permission_rules @ native_permissions in
       if permissions <> [] then set "permissions" (Json.Array permissions);
       (* plugin -> plugins: string stays, [package, options] becomes
          {package, options} *)
+      let plugin_present =
+        (match get "plugin" with Some (Json.Array _) -> true | _ -> false)
+        || match get "plugins" with Some (Json.Array _) -> true | _ -> false
+      in
       let legacy_plugins =
         match get "plugin" with
         | Some (Json.Array items) ->
             List.filter_map
-              (fun item ->
+              (fun (index, item) ->
                 match item with
                 | Json.String _ -> Some item
-                | Json.Array [ Json.String package; options ] ->
+                | Json.Array [ Json.String package; (Json.Object _ as options) ] ->
                     Some
                       (Json.Object
                          [ ("package", Json.String package); ("options", options) ])
                 | Json.Array [ Json.String package ] ->
                     Some (Json.Object [ ("package", Json.String package) ])
                 | _ ->
-                    diagnose Invalid [ "plugin" ]
+                    diagnose Invalid [ "plugin"; string_of_int index ]
                       "skipped malformed recognized value";
                     None)
-              items
+              (List.mapi (fun index item -> (index, item)) items)
         | Some _ ->
             diagnose Invalid [ "plugin" ] "skipped malformed recognized value";
             []
@@ -755,9 +858,16 @@ let normalize_legacy value =
       in
       remove "plugin";
       let native_plugins =
-        match get "plugins" with Some (Json.Array items) -> items | _ -> []
+        match get "plugins" with
+        | Some (Json.Array items) -> items
+        | Some _ ->
+            if legacy_plugins <> [] then
+              diagnose Invalid [ "plugins" ]
+                "skipped malformed recognized value";
+            []
+        | None -> []
       in
-      if legacy_plugins <> [] || native_plugins <> [] then
+      if legacy_plugins <> [] || native_plugins <> [] || plugin_present then
         set "plugins" (Json.Array (legacy_plugins @ native_plugins));
       (* skills {paths, urls} -> flat list *)
       (match get "skills" with
@@ -766,23 +876,30 @@ let normalize_legacy value =
              match List.assoc_opt name skill_fields with
              | Some (Json.Array items) ->
                  List.filter_map
-                   (fun item ->
+                   (fun (index, item) ->
                      match item with
                      | Json.String _ -> Some item
                      | _ ->
-                         diagnose Invalid [ "skills"; name ]
+                         diagnose Invalid
+                           [ "skills"; name; string_of_int index ]
                            "skipped malformed recognized value";
                          None)
-                   items
-             | _ -> []
+                   (List.mapi (fun index item -> (index, item)) items)
+             | Some _ ->
+                 diagnose Invalid [ "skills"; name ]
+                   "skipped malformed recognized value";
+                 []
+             | None -> []
            in
            set "skills" (Json.Array (list "paths" @ list "urls"))
        | _ -> ());
       (* --- model selections: provider renames, explicit form --- *)
-      let selection_json ?variant provider model_id =
+      let selection_json ?(rename = false) ?variant provider model_id =
         Json.Object
           ([
-             ("providerID", Json.String (provider_id provider));
+             ( "providerID",
+               Json.String
+                 (if rename then provider_id provider else provider) );
              ("model", Json.String model_id);
            ]
           @
@@ -791,7 +908,7 @@ let normalize_legacy value =
               [ ("variant", Json.String variant) ]
           | _ -> [])
       in
-      let normalize_selection ?separate_variant value =
+      let normalize_selection ?(rename = false) ?separate_variant value =
         match value with
         | Json.String text -> (
             match Model_ref.parse text with
@@ -802,8 +919,8 @@ let normalize_legacy value =
                   | None -> separate_variant
                 in
                 Some
-                  (selection_json ?variant ref.Model_ref.provider_id
-                     ref.Model_ref.model_id)
+                  (selection_json ~rename ?variant
+                     ref.Model_ref.provider_id ref.Model_ref.model_id)
             | Error _ -> None)
         | Json.Object _ -> (
             match
@@ -814,21 +931,28 @@ let normalize_legacy value =
               when provider <> "" && model <> ""
                    && (not (String.contains provider '/'))
                    && (not (String.contains provider '#'))
-                   && not (String.contains model '#') ->
-                let variant =
-                  match Json.find "variant" value with
-                  | Some (Json.String variant) -> Some variant
-                  | _ -> separate_variant
-                in
-                Some (selection_json ?variant provider model)
+                   && not (String.contains model '#') -> (
+                match Json.find "variant" value with
+                | Some (Json.String variant)
+                  when variant <> "" && not (String.contains variant '#') ->
+                    Some
+                      (selection_json ~rename ~variant provider model)
+                | Some _ -> None
+                | None ->
+                    Some
+                      (selection_json ~rename ?variant:separate_variant
+                         provider model))
             | _ -> None)
         | _ -> None
       in
       (match get "model" with
        | Some value -> (
-           match normalize_selection value with
+           match normalize_selection ~rename:true value with
            | Some selection -> set "model" selection
-           | None -> ())
+           | None ->
+               diagnose Invalid [ "model" ]
+                 "skipped malformed recognized value";
+               remove "model")
        | None -> ());
       (* --- agent entries: legacy prompt/model/variant/temperature --- *)
       let agent_rules entries =
@@ -853,11 +977,13 @@ let normalize_legacy value =
                      put key
                        (Json.String (if enabled then "allow" else "deny"))
                  | _ -> ())
-               tools
+               (js_order tools)
          | _ -> ());
         (match List.assoc_opt "permission" entries with
          | Some (Json.Object permissions) ->
-             List.iter (fun (key, value) -> put key value) permissions
+             List.iter
+               (fun (key, value) -> put key value)
+               (js_order permissions)
          | Some (Json.String effect) -> put "*" (Json.String effect)
          | _ -> ());
         List.concat_map
@@ -874,9 +1000,9 @@ let normalize_legacy value =
                       when List.mem effect [ "allow"; "deny"; "ask" ] ->
                         Some (rule (normalize_action key) resource effect)
                     | _ -> None)
-                  resources
+                  (js_order resources)
             | _ -> [])
-          !order
+          (List.map fst (js_order (List.map (fun k -> (k, Json.Null)) !order)))
       in
       let normalize_agent_entry ~legacy value =
         match value with
@@ -920,7 +1046,7 @@ let normalize_legacy value =
                   "name"; "model"; "variant"; "temperature"; "top_p";
                   "prompt"; "system"; "tools"; "disable"; "disabled";
                   "description"; "mode"; "hidden"; "options"; "color";
-                  "steps"; "maxSteps"; "permission"; "permissions";
+                  "steps"; "maxSteps"; "permission";
                   "request";
                 ]
               in
@@ -987,7 +1113,13 @@ let normalize_legacy value =
             in
             let entries =
               let existing =
-                match List.assoc_opt "permissions" entries with
+                (* Legacy agents have no native permissions field:
+                   it is an unknown key and lands in request.body
+                   via body_fields above, never as rules. *)
+                match
+                  if legacy then None
+                  else List.assoc_opt "permissions" entries
+                with
                 | Some (Json.Array items) ->
                     List.map
                       (fun item ->
@@ -1003,7 +1135,9 @@ let normalize_legacy value =
                       items
                 | _ -> []
               in
-              if rules = [] && existing = [] then entries
+              if rules = [] && existing = [] then
+                if legacy then List.remove_assoc "permissions" entries
+                else entries
               else
                 ("permissions", Json.Array (rules @ existing))
                 :: List.remove_assoc "permissions" entries
@@ -1071,7 +1205,14 @@ let normalize_legacy value =
                                      (("model", selection)
                                      :: List.remove_assoc "variant"
                                           (List.remove_assoc "model" command)) )
-                             | None -> (name, value))
+                             | None ->
+                                 if List.mem name legacy_command_names then
+                                   ( name,
+                                     Json.Object
+                                       (List.remove_assoc "variant"
+                                          (List.remove_assoc "model"
+                                             command)) )
+                                 else (name, value))
                          | None -> (name, value))
                      | _ -> (name, value))
                    entries))
@@ -1134,7 +1275,10 @@ let normalize_legacy value =
             List.filter_map
               (fun (index, item) -> normalize_policy path index item)
               (List.mapi (fun index item -> (index, item)) items)
-        | _ -> []
+        | Some _ ->
+            diagnose Invalid path "skipped malformed recognized value";
+            []
+        | None -> []
       in
       let provider_list name =
         match get name with
@@ -1153,13 +1297,15 @@ let normalize_legacy value =
             (true, items <> [], values)
         | Some _ ->
             diagnose Invalid [ name ] "skipped malformed recognized value";
-            (false, false, [])
+            (* decodeProviderList: present and nonEmpty stay true,
+               so enabled_providers still generates the deny. *)
+            (true, true, [])
         | None -> (false, false, [])
       in
       let generated_policies =
-        let present, non_empty, enabled = provider_list "enabled_providers" in
+        let present, _non_empty, enabled = provider_list "enabled_providers" in
         let generated =
-          if present && ((not non_empty) || enabled <> []) then
+          if present then
             Json.Object
               [
                 ("action", Json.String "provider.use");
@@ -1191,6 +1337,14 @@ let normalize_legacy value =
       in
       remove "enabled_providers";
       remove "disabled_providers";
+      let experimental_policies_present =
+        match get "experimental" with
+        | Some (Json.Object experimental) -> (
+            match List.assoc_opt "policies" experimental with
+            | Some (Json.Array _) -> true
+            | _ -> false)
+        | _ -> false
+      in
       let experimental_policies =
         match get "experimental" with
         | Some (Json.Object experimental) ->
@@ -1204,11 +1358,16 @@ let normalize_legacy value =
             policies
         | _ -> []
       in
+      let policies_present =
+        (match get "policies" with Some (Json.Array _) -> true | _ -> false)
+        || experimental_policies_present
+      in
       let native_policies = policy_list [ "policies" ] (get "policies") in
       let all_policies =
         generated_policies @ experimental_policies @ native_policies
       in
-      if all_policies <> [] then set "policies" (Json.Array all_policies)
+      if all_policies <> [] || policies_present then
+        set "policies" (Json.Array all_policies)
       else remove "policies";
       (* --- list recovery for instructions / native skills --- *)
       let recover_string_list name =
@@ -1247,8 +1406,9 @@ let normalize_legacy value =
                          Option.bind (Json.find "resource" item) Json.as_string,
                          Option.bind (Json.find "effect" item) Json.as_string )
                      with
-                     | Some _, Some _, Some effect when valid_effect effect ->
-                         Some item
+                     | Some action, Some resource, Some effect
+                       when valid_effect effect ->
+                         Some (rule action resource effect)
                      | _ ->
                          diagnose Invalid
                            [ "permissions"; string_of_int index ]
@@ -1260,8 +1420,9 @@ let normalize_legacy value =
                      None)
                (List.mapi (fun index item -> (index, item)) rules)
            in
-           if kept = [] then remove "permissions"
-           else set "permissions" (Json.Array kept)
+           (* An explicit native array survives even when every
+              rule is malformed (normalize.ts: Array.isArray). *)
+           set "permissions" (Json.Array kept)
        | Some _ ->
            diagnose Invalid [ "permissions" ]
              "skipped malformed recognized value";
@@ -1449,7 +1610,10 @@ let normalize_legacy value =
                       "skipped malformed recognized value";
                     None)
             | None -> Some (Json.Object server))
-        | _ -> None
+        | _ ->
+            diagnose Invalid [ "mcp"; "servers"; name ]
+              "skipped malformed recognized value";
+            None
       in
       (match get "mcp" with
        | Some (Json.Object mcp) ->
@@ -1472,7 +1636,11 @@ let normalize_legacy value =
                let native =
                  match List.assoc_opt "servers" mcp with
                  | Some (Json.Object entries) -> entries
-                 | _ -> []
+                 | Some _ ->
+                     diagnose Invalid [ "mcp"; "servers" ]
+                       "skipped malformed recognized value";
+                     []
+                 | None -> []
                in
                let legacy =
                  List.filter
@@ -1526,8 +1694,28 @@ let normalize_legacy value =
                    List.assoc_opt "mcp_timeout" experimental
                | _ -> None
              in
-             match legacy with
-             | Some (Json.Number _ as value) when valid_timeout_number value ->
+             let positive_int = function
+              | Json.Number text -> (
+                  match float_of_string_opt text with
+                  | Some value ->
+                      value > 0. && value = Float.floor value
+                  | None -> false)
+              | _ -> false
+            in
+            match legacy with
+            | Some value when not (positive_int value) ->
+                diagnose Invalid [ "experimental"; "mcp_timeout" ]
+                  "skipped malformed recognized value";
+                (match get "experimental" with
+                 | Some (Json.Object experimental) ->
+                     let remaining =
+                       List.remove_assoc "mcp_timeout" experimental
+                     in
+                     if remaining = [] then remove "experimental"
+                     else set "experimental" (Json.Object remaining)
+                 | _ -> ());
+                timeout
+            | Some (Json.Number _ as value) ->
                  (match get "experimental" with
                   | Some (Json.Object experimental) ->
                       let remaining =
@@ -1541,17 +1729,20 @@ let normalize_legacy value =
                    | Some (Json.Object leaves) -> leaves
                    | _ -> []
                  in
-                 (match List.assoc_opt "execution" leaves with
-                  | Some _ -> ()
-                  | None -> ());
-                 (match List.assoc_opt "catalog" leaves with
-                  | Some catalog when not (Json.equal catalog value) ->
-                      diagnose Conflict [ "mcp"; "timeout"; "catalog" ]
-                        "retained native value over legacy value"
-                  | _ -> ());
+                 List.iter
+                   (fun key ->
+                     match List.assoc_opt key leaves with
+                     | Some existing when not (Json.equal existing value) ->
+                         diagnose Conflict [ "mcp"; "timeout"; key ]
+                           "retained native value over legacy value"
+                     | _ -> ())
+                   [ "catalog"; "execution" ];
                  let leaves =
-                   if List.mem_assoc "execution" leaves then leaves
-                   else ("execution", value) :: leaves
+                   List.fold_left
+                     (fun acc key ->
+                       if List.mem_assoc key acc then acc
+                       else (key, value) :: acc)
+                     leaves [ "catalog"; "execution" ]
                  in
                  Some
                    (Json.Object
@@ -1573,6 +1764,38 @@ let normalize_legacy value =
            in
            if result = [] && mcp <> [] then remove "mcp"
            else set "mcp" (Json.Object result)
+       | None -> (
+           (* experimental.mcp_timeout is consumed even without mcp. *)
+           match get "experimental" with
+           | Some (Json.Object experimental) -> (
+               match List.assoc_opt "mcp_timeout" experimental with
+               | Some (Json.Number text as value)
+                 when (match float_of_string_opt text with
+                       | Some n -> n > 0. && n = Float.floor n
+                       | None -> false) ->
+                   let remaining =
+                     List.remove_assoc "mcp_timeout" experimental
+                   in
+                   if remaining = [] then remove "experimental"
+                   else set "experimental" (Json.Object remaining);
+                   set "mcp"
+                     (Json.Object
+                        [
+                          ( "timeout",
+                            Json.Object
+                              [ ("catalog", value); ("execution", value) ]
+                          );
+                        ])
+               | Some _ ->
+                   diagnose Invalid [ "experimental"; "mcp_timeout" ]
+                     "skipped malformed recognized value";
+                   let remaining =
+                     List.remove_assoc "mcp_timeout" experimental
+                   in
+                   if remaining = [] then remove "experimental"
+                   else set "experimental" (Json.Object remaining)
+               | None -> ())
+           | _ -> ())
        | _ -> ());
       (* --- formatter / lsp selection maps (normalizeSelection) --- *)
       (match get "formatter" with
@@ -1725,28 +1948,73 @@ let normalize_legacy value =
            remove "mcp");
       (match get "compaction" with
        | Some (Json.Object compaction) ->
+           let nonneg_int = function
+             | Json.Number text -> (
+                 match float_of_string_opt text with
+                 | Some value -> value >= 0. && Float.is_integer value
+                 | None -> false)
+             | _ -> false
+           in
+           let percent text =
+             (* ^([1-9]\d?(\.\d+)?)%$ *)
+             let len = String.length text in
+             len >= 2 && text.[len - 1] = '%'
+             &&
+             let body = String.sub text 0 (len - 1) in
+             match String.split_on_char '.' body with
+             | [ whole ] ->
+                 (String.length whole = 1 || String.length whole = 2)
+                 && whole.[0] >= '1' && whole.[0] <= '9'
+                 && String.for_all (fun c -> c >= '0' && c <= '9') whole
+             | [ whole; frac ] ->
+                 (String.length whole = 1 || String.length whole = 2)
+                 && whole.[0] >= '1' && whole.[0] <= '9'
+                 && String.for_all (fun c -> c >= '0' && c <= '9') whole
+                 && frac <> ""
+                 && String.for_all (fun c -> c >= '0' && c <= '9') frac
+             | _ -> false
+           in
            let compaction =
-             List.filter
+             List.filter_map
                (fun (key, value) ->
                  match key with
                  | "auto" | "background" -> (
                      match value with
-                     | Json.Bool _ -> true
+                     | Json.Bool _ -> Some (key, value)
                      | _ ->
                          diagnose Invalid [ "compaction"; key ]
                            "skipped malformed recognized value";
-                         false)
+                         None)
                  | "keep" -> (
                      match value with
-                     | Json.Object _ -> true
+                     | Json.Object keep -> (
+                         match List.assoc_opt "tokens" keep with
+                         | Some tokens when nonneg_int tokens ->
+                             Some ("keep", Json.Object [ ("tokens", tokens) ])
+                         | Some _ ->
+                             diagnose Invalid
+                               [ "compaction"; "keep"; "tokens" ]
+                               "skipped malformed recognized value";
+                             None
+                         | None -> None)
                      | _ ->
                          diagnose Invalid [ "compaction"; "keep" ]
                            "skipped malformed recognized value";
-                         false)
-                 | _ -> true)
+                         None)
+                 | "buffer" -> (
+                     match value with
+                     | Json.String text when percent text -> Some (key, value)
+                     | Json.Number _ when nonneg_int value -> Some (key, value)
+                     | _ ->
+                         diagnose Invalid [ "compaction"; "buffer" ]
+                           "skipped malformed recognized value";
+                         None)
+                 | _ -> None)
                compaction
            in
-           set "compaction" (Json.Object compaction)
+           if compaction = [] && get "compaction" <> Some (Json.Object [])
+           then remove "compaction"
+           else set "compaction" (Json.Object compaction)
        | Some _ ->
            diagnose Invalid [ "compaction" ]
              "skipped malformed recognized value";
@@ -1783,39 +2051,101 @@ let normalize_legacy value =
       in
       let bool_leaf = function Json.Bool _ -> true | _ -> false in
       let string_leaf = function Json.String _ -> true | _ -> false in
+      (* Atomic native fields (normalize.ts nativeAtomic): decode
+         is all-or-nothing per field, unknown keys stripped, one
+         diagnostic at the field path. *)
+      let duration_millis = function
+        | Json.String text -> (
+            match String.split_on_char ' ' (String.trim text) with
+            | [ number; unit ] -> (
+                match float_of_string_opt number with
+                | Some value ->
+                    let factor =
+                      match unit with
+                      | "millisecond" | "milliseconds" | "millis" | "ms" ->
+                          Some 1.
+                      | "second" | "seconds" | "s" -> Some 1000.
+                      | "minute" | "minutes" | "m" -> Some 60000.
+                      | "hour" | "hours" | "h" -> Some 3600000.
+                      | "day" | "days" | "d" -> Some 86400000.
+                      | "week" | "weeks" | "w" -> Some 604800000.
+                      | _ -> None
+                    in
+                    Option.map (fun factor -> value *. factor) factor
+                | None -> None)
+            | _ -> None)
+        | _ -> None
+      in
+      let canonical_duration value =
+        match duration_millis value with
+        | Some millis when Float.is_integer millis ->
+            Some
+              (Json.String
+                 (Printf.sprintf "%d millis" (int_of_float millis)))
+        | Some _ -> Some value
+        | None -> None
+      in
       (match get "media" with
        | Some (Json.Object media) -> (
            match List.assoc_opt "image" media with
            | Some (Json.Object image) ->
-               let image =
-                 leaf_filter [ "media"; "image" ]
-                   [ ("auto_resize", bool_leaf);
-                     ("max_width", positive_int);
-                     ("max_height", positive_int);
-                     ("max_base64_bytes", positive_int) ]
+               let valid =
+                 List.for_all
+                   (fun (key, value) ->
+                     match key with
+                     | "auto_resize" -> bool_leaf value
+                     | "max_width" | "max_height" | "max_base64_bytes" ->
+                         positive_int value
+                     | _ -> true)
                    image
                in
-               set "media"
-                 (Json.Object
-                    (("image", Json.Object image)
-                     :: List.remove_assoc "image" media))
+               if valid then
+                 set "media"
+                   (Json.Object
+                      [ ( "image",
+                          Json.Object
+                            (List.filter
+                               (fun (key, _) ->
+                                 List.mem key
+                                   [ "auto_resize"; "max_width";
+                                     "max_height"; "max_base64_bytes" ])
+                               image) ) ])
+               else begin
+                 diagnose Invalid [ "media" ]
+                   "skipped malformed recognized value";
+                 remove "media"
+               end
            | Some _ ->
-               diagnose Invalid [ "media"; "image" ]
+               diagnose Invalid [ "media" ]
                  "skipped malformed recognized value";
-               set "media" (Json.Object (List.remove_assoc "image" media))
-           | None -> ())
+               remove "media"
+           | None -> set "media" (Json.Object []))
        | Some _ ->
            diagnose Invalid [ "media" ] "skipped malformed recognized value";
            remove "media"
        | None -> ());
       (match get "tool_output" with
        | Some (Json.Object fields) ->
-           set "tool_output"
-             (Json.Object
-                (leaf_filter [ "tool_output" ]
-                   [ ("max_lines", positive_int);
-                     ("max_bytes", positive_int) ]
-                   fields))
+           let valid =
+             List.for_all
+               (fun (key, value) ->
+                 match key with
+                 | "max_lines" | "max_bytes" -> positive_int value
+                 | _ -> true)
+               fields
+           in
+           if valid then
+             set "tool_output"
+               (Json.Object
+                  (List.filter
+                     (fun (key, _) ->
+                       List.mem key [ "max_lines"; "max_bytes" ])
+                     fields))
+           else begin
+             diagnose Invalid [ "tool_output" ]
+               "skipped malformed recognized value";
+             remove "tool_output"
+           end
        | Some _ ->
            diagnose Invalid [ "tool_output" ]
              "skipped malformed recognized value";
@@ -1825,7 +2155,9 @@ let normalize_legacy value =
        | Some (Json.Bool false) | None -> ()
        | Some (Json.Object fields) -> (
            match List.assoc_opt "provider" fields with
-           | Some (Json.String _) -> ()
+           | Some (Json.String _ as provider) ->
+               set "websearch"
+                 (Json.Object [ ("provider", provider) ])
            | _ ->
                diagnose Invalid [ "websearch" ]
                  "skipped malformed recognized value";
@@ -1854,45 +2186,57 @@ let normalize_legacy value =
       (match get "warming" with
        | Some (Json.Bool _) | None -> ()
        | Some (Json.Object fields) ->
-           let duration = function
-             | Json.String text ->
-                 (* Effect DurationFromString: "<n> <unit>" forms. *)
-                 let parts = String.split_on_char ' ' (String.trim text) in
-                 (match parts with
-                  | [ number; unit ] ->
-                      float_of_string_opt number <> None
-                      && List.mem unit
-                           [ "millisecond"; "milliseconds"; "ms"; "second";
-                             "seconds"; "s"; "minute"; "minutes"; "m";
-                             "hour"; "hours"; "h"; "day"; "days"; "d";
-                             "week"; "weeks"; "w" ]
-                  | _ -> false)
-             | _ -> false
+           let decoded =
+             List.filter_map
+               (fun (key, value) ->
+                 match key with
+                 | "prompt" ->
+                     if string_leaf value then Some (key, value) else None
+                 | "interval" ->
+                     if value = Json.String "auto" then Some (key, value)
+                     else
+                       Option.map
+                         (fun v -> (key, v))
+                         (canonical_duration value)
+                 | "duration" ->
+                     Option.map
+                       (fun v -> (key, v))
+                       (canonical_duration value)
+                 | _ -> Some (key, value))
+               fields
            in
-           set "warming"
-             (Json.Object
-                (leaf_filter [ "warming" ]
-                   [ ("prompt", string_leaf);
-                     ( "interval",
-                       fun value ->
-                         value = Json.String "auto" || duration value );
-                     ("duration", duration) ]
-                   fields))
+           let valid =
+             List.for_all
+               (fun (key, _) ->
+                 List.mem_assoc key decoded
+                 || not
+                      (List.mem key [ "prompt"; "interval"; "duration" ]))
+               fields
+           in
+           if valid then
+             set "warming"
+               (Json.Object
+                  (List.filter
+                     (fun (key, _) ->
+                       List.mem key [ "prompt"; "interval"; "duration" ])
+                     decoded))
+           else begin
+             diagnose Invalid [ "warming" ]
+               "skipped malformed recognized value";
+             remove "warming"
+           end
        | Some _ ->
            diagnose Invalid [ "warming" ]
              "skipped malformed recognized value";
            remove "warming");
       (match get "enterprise" with
        | Some (Json.Object fields) -> (
-           (* Schema.Struct: unknown keys stripped; an invalid url
-              drops the whole enterprise object (verified against
-              v2.5.1 debug config). *)
            match List.assoc_opt "url" fields with
            | Some (Json.String _ as url) ->
                set "enterprise" (Json.Object [ ("url", url) ])
            | None -> set "enterprise" (Json.Object [])
            | Some _ ->
-               diagnose Invalid [ "enterprise"; "url" ]
+               diagnose Invalid [ "enterprise" ]
                  "skipped malformed recognized value";
                remove "enterprise")
        | Some _ ->
@@ -2352,6 +2696,11 @@ let normalize_legacy value =
                         | Some value -> positive_int value)
              | _ -> false
            in
+           let known_keys =
+             flag_keys
+             @ [ "video_generate"; "image_generate"; "subagent_depth";
+                 "location_idle_timeout"; "machine_relays" ]
+           in
            let experimental =
              leaf_filter [ "experimental" ]
                (List.map (fun k -> (k, bool_leaf)) flag_keys
@@ -2359,7 +2708,8 @@ let normalize_legacy value =
                    ("image_generate", generate false);
                    ("subagent_depth", nonneg_int);
                    ( "location_idle_timeout",
-                     fun v -> v = Json.Bool false || string_leaf v );
+                     fun v ->
+                       v = Json.Bool false || duration_millis v <> None );
                    ( "machine_relays",
                      fun v ->
                        v = Json.Bool false
@@ -2374,9 +2724,26 @@ let normalize_legacy value =
                                   | _ -> false)
                                 items
                           | _ -> false ) ])
+               (List.filter
+                  (fun (key, _) -> List.mem key known_keys)
+                  experimental)
+           in
+           let experimental =
+             List.map
+               (fun (key, value) ->
+                 if key = "location_idle_timeout" then
+                   match canonical_duration value with
+                   | Some canonical -> (key, canonical)
+                   | None -> (key, value)
+                 else (key, value))
                experimental
            in
-           if experimental = [] then remove "experimental"
+           if experimental = [] then
+             (* explicit {} survives; all-invalid/unknown-only
+                does not (normalizeExperimental) *)
+             if get "experimental" = Some (Json.Object []) then
+               set "experimental" (Json.Object [])
+             else remove "experimental"
            else set "experimental" (Json.Object experimental)
        | _ -> ());
       (match get "agents" with
@@ -2392,41 +2759,107 @@ let normalize_legacy value =
                       (String.sub text 1 6)
              | _ -> false
            in
+           let rules_leaf = function
+             | Json.Array items ->
+                 List.for_all
+                   (function
+                     | Json.Object rule_fields -> (
+                         match
+                           ( List.assoc_opt "action" rule_fields,
+                             List.assoc_opt "resource" rule_fields,
+                             List.assoc_opt "effect" rule_fields )
+                         with
+                         | Some (Json.String _), Some (Json.String _),
+                           Some (Json.String effect) ->
+                             valid_effect effect
+                         | _ -> false)
+                     | _ -> false)
+                   items
+             | _ -> false
+           in
            let entries =
              List.filter_map
                (fun (name, entry) ->
                  match entry with
                  | Json.Object fields ->
-                     Some
-                       ( name,
-                         Json.Object
-                           (leaf_filter [ "agents"; name ]
-                              [ ("model", selection_leaf);
-                                ("system", string_leaf);
-                                ("description", string_leaf);
-                                ( "mode",
-                                  fun v ->
-                                    List.mem v
-                                      [ Json.String "subagent";
-                                        Json.String "primary";
-                                        Json.String "all" ] );
-                                ("hidden", bool_leaf);
-                                ("color", color_leaf);
-                                ("steps", positive_int);
-                                ("disabled", bool_leaf);
-                                ( "permissions",
-                                  function
-                                  | Json.Array _ -> true | _ -> false ) ]
-                              fields
-                           |> nested_filter [ "agents"; name ] "request"
-                                (fun path inner ->
-                                  leaf_filter path
-                                    [ ("headers", string_record);
-                                      ( "body",
-                                        function
-                                        | Json.Object _ -> true
-                                        | _ -> false ) ]
-                                    inner)) )
+                     (* decodeMap(ConfigAgent.Info): any invalid
+                        field drops the whole agent with one
+                        diagnostic at the entry path; color alone
+                        is caught and dropped silently. Unknown
+                        keys are stripped. *)
+                     let fields =
+                       match List.assoc_opt "color" fields with
+                       | Some color when not (color_leaf color) ->
+                           List.remove_assoc "color" fields
+                       | _ -> fields
+                     in
+                     let fields =
+                       List.filter
+                         (fun (key, _) ->
+                           List.mem key
+                             [ "model"; "request"; "system";
+                               "description"; "mode"; "hidden"; "color";
+                               "steps"; "disabled"; "permissions" ])
+                         fields
+                     in
+                     let before = !diagnostics in
+                     let filtered =
+                       leaf_filter [ "agents"; name ]
+                         [ ("model", selection_leaf);
+                           ("system", string_leaf);
+                           ("description", string_leaf);
+                           ( "mode",
+                             fun v ->
+                               List.mem v
+                                 [ Json.String "subagent";
+                                   Json.String "primary";
+                                   Json.String "all" ] );
+                           ("hidden", bool_leaf); ("color", color_leaf);
+                           ("steps", positive_int);
+                           ("disabled", bool_leaf);
+                           ("permissions", rules_leaf) ]
+                         fields
+                       |> nested_filter [ "agents"; name ] "request"
+                            (fun path inner ->
+                              leaf_filter path
+                                [ ("headers", string_record);
+                                  ( "body",
+                                    function
+                                    | Json.Object _ -> true
+                                    | _ -> false ) ]
+                                (List.filter
+                                   (fun (key, _) ->
+                                     List.mem key [ "headers"; "body" ])
+                                   inner))
+                     in
+                     if !diagnostics <> before then begin
+                       diagnostics := before;
+                       diagnose Invalid [ "agents"; name ]
+                         "skipped malformed recognized value";
+                       None
+                     end
+                     else
+                       let filtered =
+                         match List.assoc_opt "permissions" filtered with
+                         | Some (Json.Array items) ->
+                             ( "permissions",
+                               Json.Array
+                                 (List.map
+                                    (function
+                                      | Json.Object rule_fields ->
+                                          Json.Object
+                                            (List.filter
+                                               (fun (key, _) ->
+                                                 List.mem key
+                                                   [ "action"; "resource";
+                                                     "effect" ])
+                                               rule_fields)
+                                      | item -> item)
+                                    items) )
+                             :: List.remove_assoc "permissions" filtered
+                         | _ -> filtered
+                       in
+                       Some (name, Json.Object filtered)
                  | _ ->
                      diagnose Invalid [ "agents"; name ]
                        "skipped malformed recognized value";
@@ -2440,6 +2873,17 @@ let normalize_legacy value =
            let model_entry provider name entry =
              match entry with
              | Json.Object fields ->
+                 let fields =
+                   List.filter
+                     (fun (key, _) ->
+                       List.mem key
+                         [ "modelID"; "type"; "family"; "name";
+                           "releaseDate"; "compatibility"; "package";
+                           "realtime"; "settings"; "headers"; "body";
+                           "capabilities"; "variants"; "cost"; "disabled";
+                           "limit" ])
+                     fields
+                 in
                  let fields =
                    leaf_filter [ "providers"; provider; "models"; name ]
                      [ ("name", string_leaf); ("package", string_leaf);
@@ -2614,6 +3058,18 @@ let normalize_legacy value =
                (fun (name, entry) ->
                  match entry with
                  | Json.Object fields ->
+                     (* decodeMap(ConfigProvider.Info): any invalid
+                        field or model drops the whole provider. *)
+                     let before = !diagnostics in
+                     let fields =
+                       List.filter
+                         (fun (key, _) ->
+                           List.mem key
+                             [ "canonical"; "name"; "env"; "package";
+                               "compatibility"; "settings"; "headers";
+                               "body"; "identity"; "discovery"; "models" ])
+                         fields
+                     in
                      let fields =
                        leaf_filter [ "providers"; name ]
                          [ ("canonical", string_leaf);
@@ -2662,7 +3118,13 @@ let normalize_legacy value =
                            List.remove_assoc "models" fields
                        | None -> fields
                      in
-                     Some (name, Json.Object fields)
+                     if !diagnostics <> before then begin
+                       diagnostics := before;
+                       diagnose Invalid [ "providers"; name ]
+                         "skipped malformed recognized value";
+                       None
+                     end
+                     else Some (name, Json.Object fields)
                  | _ ->
                      diagnose Invalid [ "providers"; name ]
                        "skipped malformed recognized value";
@@ -2671,7 +3133,39 @@ let normalize_legacy value =
            in
            set "providers" (Json.Object entries)
        | _ -> ());
-      (Json.Object !fields, List.rev !diagnostics)
+      (* Remaining native scalars decode all-or-nothing
+         (normalize.ts nativeAtomic). *)
+      List.iter
+        (fun (name, valid) ->
+          match get name with
+          | Some value when not (valid value) ->
+              diagnose Invalid [ name ]
+                "skipped malformed recognized value";
+              remove name
+          | _ -> ())
+        [
+          ("$schema", (function Json.String _ -> true | _ -> false));
+          ("shell", (function Json.String _ -> true | _ -> false));
+          ("default_agent", (function Json.String _ -> true | _ -> false));
+          ("username", (function Json.String _ -> true | _ -> false));
+          ("timezone", (function Json.String _ -> true | _ -> false));
+          ("automations", (function Json.Bool _ -> true | _ -> false));
+        ];
+      (* Encoded output carries only Config.Info fields
+         (schema/config.ts); unknown top-level keys are stripped
+         silently, like onExcessProperty: "ignore". *)
+      let info_fields =
+        [ "$schema"; "shell"; "model"; "default_agent"; "update";
+          "share"; "enterprise"; "username"; "timezone"; "automations";
+          "permissions"; "policies"; "agents"; "snapshots"; "watcher";
+          "formatter"; "lsp"; "media"; "tool_output"; "mcp";
+          "compaction"; "skills"; "commands"; "instructions";
+          "references"; "websearch"; "plugins"; "worktree"; "warming";
+          "providers"; "identities"; "experimental" ]
+      in
+      ( Json.Object
+          (List.filter (fun (key, _) -> List.mem key info_fields) !fields),
+        List.rev !diagnostics )
   | _ ->
       ( Json.Object [],
         [

@@ -31,63 +31,39 @@ let () =
    | Some exp ->
        check "exp sibling kept"
          (Json.find "machines" exp = Some (Json.Bool true));
-       check "exp unknown kept" (Json.find "unknown_key" exp <> None)
+       check "exp unknown stripped" (Json.find "unknown_key" exp = None)
    | None -> failwith "experimental");
-  (* agents deep leaves; bad color drops leaf only *)
+  (* agents: decodeMap drops the whole entry on any invalid
+     field (color alone is caught silently) *)
   let normalized, diagnostics =
     diagnostics_of
-      {|{"agents":{"build":{"mode":"bogus","steps":0,"color":"red","hidden":true,"system":"s"},"bad":5}}|}
+      {|{"agents":{"build":{"mode":"bogus","steps":0,"color":"red","hidden":true,"system":"s"},"bad":5,"coloronly":{"color":"red","hidden":true}}}|}
   in
-  check "agent mode diag" (has_path diagnostics [ "agents"; "build"; "mode" ]);
-  check "agent steps diag"
-    (has_path diagnostics [ "agents"; "build"; "steps" ]);
-  check "agent color diag"
-    (has_path diagnostics [ "agents"; "build"; "color" ]);
+  check "agent build diag" (has_path diagnostics [ "agents"; "build" ]);
   check "agent bad diag" (has_path diagnostics [ "agents"; "bad" ]);
+  check "agent color no diag"
+    (not (has_path diagnostics [ "agents"; "coloronly" ]));
   (match Json.find "agents" normalized with
-   | Some agents -> (
-       match Json.find "build" agents with
-       | Some build ->
-           check "agent sibling kept"
-             (Json.find "hidden" build = Some (Json.Bool true))
-       | None -> failwith "build")
+   | Some agents ->
+       check "agent build dropped" (Json.find "build" agents = None);
+       (match Json.find "coloronly" agents with
+        | Some agent ->
+            check "agent color dropped silently"
+              (Json.find "color" agent = None
+               && Json.find "hidden" agent = Some (Json.Bool true))
+        | None -> failwith "coloronly")
    | None -> failwith "agents");
-  (* providers deep leaves incl. models/limit/cost/discovery *)
+  (* providers: decodeMap drops the whole entry on any invalid
+     field or model *)
   let normalized, diagnostics =
     diagnostics_of
-      {|{"providers":{"p":{"env":"KEY","headers":{"a":1},"discovery":{"format":"bogus"},"models":{"m":{"releaseDate":"Jan","limit":{"context":-5,"output":10},"cost":{"input":"x"}},"bad":5}}}}|}
+      {|{"providers":{"p":{"env":"KEY","headers":{"a":1},"discovery":{"format":"bogus"},"models":{"m":{"releaseDate":"Jan","limit":{"context":-5,"output":10},"cost":{"input":"x"}},"bad":5}},"ok":{"name":"Ok"}}}|}
   in
-  check "provider env diag" (has_path diagnostics [ "providers"; "p"; "env" ]);
-  check "provider headers diag"
-    (has_path diagnostics [ "providers"; "p"; "headers" ]);
-  check "provider discovery diag"
-    (has_path diagnostics [ "providers"; "p"; "discovery" ]);
-  check "model releaseDate diag"
-    (has_path diagnostics [ "providers"; "p"; "models"; "m"; "releaseDate" ]);
-  check "model limit diag"
-    (has_path diagnostics
-       [ "providers"; "p"; "models"; "m"; "limit"; "context" ]);
-  check "model cost diag"
-    (has_path diagnostics [ "providers"; "p"; "models"; "m"; "cost" ]);
-  check "model bad diag"
-    (has_path diagnostics [ "providers"; "p"; "models"; "bad" ]);
+  check "provider p diag" (has_path diagnostics [ "providers"; "p" ]);
   (match Json.find "providers" normalized with
-   | Some providers -> (
-       match Json.find "p" providers with
-       | Some p -> (
-           match Json.find "models" p with
-           | Some models -> (
-               match Json.find "m" models with
-               | Some m -> (
-                   match Json.find "limit" m with
-                   | Some limit ->
-                       check "limit sibling kept"
-                         (Json.find "output" limit
-                          = Some (Json.Number "10"))
-                   | None -> failwith "limit")
-               | None -> failwith "m")
-           | None -> failwith "models")
-       | None -> failwith "p")
+   | Some providers ->
+       check "provider p dropped" (Json.find "p" providers = None);
+       check "provider ok kept" (Json.find "ok" providers <> None)
    | None -> failwith "providers");
   (* valid deep values survive *)
   let _, diagnostics =
