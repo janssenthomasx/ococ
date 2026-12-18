@@ -12485,6 +12485,21 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
     startup_data := !startup_data @ [ data ];
     Mutex.unlock startup_data_mutex
   in
+  (* plugin/context.tsx reconcile starts on mount, gated on
+     neither catalog nor server-plugin wiring: local TUI
+     plugins (config + discovered, plugins_of_ctx needs no
+     catalog) activate on their own thread so slot claims land
+     on the first frames. The deferred thread below re-runs
+     the hook for package plugins whose entrypoints only exist
+     after deferred install; the hook is idempotent per id. *)
+  ignore
+    (Thread.create
+       (fun () ->
+         (match !tui_plugin_startup_hook with
+          | Some start -> (try start ctx with _ -> ())
+          | None -> ());
+         push_startup_data ())
+       ());
   ignore
     (Thread.create
        (fun () ->
@@ -19061,6 +19076,12 @@ let tui_plugin_registrations :
 let tui_plugin_hosts : (string, Tui_plugin_js.loaded) Hashtbl.t =
   Hashtbl.create 16
 
+(* Startup activation runs on two threads (early local load,
+   then again after deferred package install): serialize the
+   hook so both cannot pass the hosts check for the same id
+   and spawn duplicate plugin processes. *)
+let tui_plugin_load_mutex = Mutex.create ()
+
 let tui_plugin_entry_of_id ctx id =
   List.find_map
     (fun (info : Plugin.info) ->
@@ -19087,32 +19108,38 @@ let () =
   tui_plugin_startup_hook :=
     Some
       (fun ctx ->
-        List.iter
-          (fun (info : Plugin.info) ->
-            match (info.id, info.state) with
-            | Some id, Plugin.Active
-              when info.features.tui
-                   && not (Hashtbl.mem tui_plugin_hosts id) -> (
-                let already_inactive =
-                  match Hashtbl.find_opt tui_plugin_registrations id with
-                  | Some reg -> not reg.Tui_feature.plugin_active
-                  | None -> false
-                in
-                if not already_inactive then
-                  match tui_plugin_entry_of_id ctx id with
-                  | None -> ()
-                  | Some entry -> (
-                      match Tui_plugin_js.load entry with
-                      | Ok loaded ->
-                          Hashtbl.remove tui_plugin_failed id;
-                          Hashtbl.replace tui_plugin_hosts id loaded;
-                          let reg = Tui_feature.tui_plugin_register id in
-                          Hashtbl.replace tui_plugin_registrations id
-                            { reg with plugin_active = true }
-                      | Error message ->
-                          Hashtbl.replace tui_plugin_failed id message))
-            | _ -> ())
-          (plugins_of_ctx ctx));
+        Mutex.lock tui_plugin_load_mutex;
+        Fun.protect
+          ~finally:(fun () -> Mutex.unlock tui_plugin_load_mutex)
+          (fun () ->
+            List.iter
+              (fun (info : Plugin.info) ->
+                match (info.id, info.state) with
+                | Some id, Plugin.Active
+                  when info.features.tui
+                       && not (Hashtbl.mem tui_plugin_hosts id) -> (
+                    let already_inactive =
+                      match Hashtbl.find_opt tui_plugin_registrations id with
+                      | Some reg -> not reg.Tui_feature.plugin_active
+                      | None -> false
+                    in
+                    if not already_inactive then
+                      match tui_plugin_entry_of_id ctx id with
+                      | None -> ()
+                      | Some entry -> (
+                          match Tui_plugin_js.load entry with
+                          | Ok loaded ->
+                              Hashtbl.remove tui_plugin_failed id;
+                              Hashtbl.replace tui_plugin_hosts id loaded;
+                              let reg =
+                                Tui_feature.tui_plugin_register id
+                              in
+                              Hashtbl.replace tui_plugin_registrations id
+                                { reg with plugin_active = true }
+                          | Error message ->
+                              Hashtbl.replace tui_plugin_failed id message))
+                | _ -> ())
+              (plugins_of_ctx ctx)));
   tui_plugin_commands_hook :=
     Some
       (fun () ->

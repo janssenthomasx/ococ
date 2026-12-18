@@ -3002,11 +3002,13 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               | None -> ());
              ignore (hooks.on_plugin_pending_dialogs plugin_dialog_answer);
              (* reactive slot re-render: panel input getters and
-                signal reads stay current on the idle tick *)
-             if
-               !state.Tui_app.screens.plugin_panel <> None
-               || !state.Tui_app.screens.plugin_slot_texts <> []
-             then begin
+                signal reads stay current on the idle tick. Poll
+                unconditionally: gating on existing panel/texts
+                meant a plugin that finished loading after the
+                first frame (no texts yet) was never picked up
+                until some unrelated refresh. With no plugin
+                hosts loaded the hook folds an empty table. *)
+             begin
                let texts, events =
                  hooks.on_plugin_slots
                    (Tui_app.plugin_slot_input !state)

@@ -7448,8 +7448,14 @@ let slot_compose_inline state path children =
   Tui_slot.compose_inline (slot_resolved state) path children
 
 (* panel-host.tsx Slot input for the current frame: panel
-   name/presentation from ui.panel.open, width = right-pane
-   width, focused = activePane right. *)
+   name/presentation from ui.panel.open, focused = activePane
+   right. Width: the original passes width only on the
+   session.panel slot (right-pane width); app/home.footer/
+   session.composer.top slots carry no width, so a full-row
+   claim aligns against the terminal. Our single slot_render
+   input therefore reports the pane width while a panel is
+   open and the full terminal width otherwise -- never the
+   sidebar width, which misplaced middle/right claims. *)
 let plugin_slot_input state : Tui_plugin_js.slot_input =
   let name, presentation =
     match state.screens.plugin_panel with
@@ -7459,7 +7465,10 @@ let plugin_slot_input state : Tui_plugin_js.slot_input =
   {
     Tui_plugin_js.session_id = (tui state).Tui.session.Session.id;
     name;
-    width = (layout state).sidebar_width;
+    width =
+      (match state.screens.plugin_panel with
+       | Some _ -> (layout state).sidebar_width
+       | None -> width state);
     presentation;
     focused = state.plugin_panel_focused;
   }
