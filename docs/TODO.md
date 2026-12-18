@@ -1,0 +1,17 @@
+# TODO
+
+## Split view (分隔视图) — feasibility TBD
+
+User asked (2026-12-18) whether a split view can be done, after
+showing their web terminal app splitting panes (Split left/right/
+up/down, maximize/close pane) with ococ in one pane.
+
+Assessment: ococ itself is a single-session TUI; the original
+opencode TUI has no split-pane session view (tabs only). A native
+split view (two sessions side by side in one terminal) is
+technically feasible with the existing renderer (layout already
+composes tabs/transcript/sidebar regions; a second transcript
+region + focus switching + per-pane input routing would be the
+work), but it would be original design beyond the 1:1 target.
+Do not start without explicit user direction; revisit after
+public 1:1 parity is settled.
