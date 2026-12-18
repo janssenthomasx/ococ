@@ -6205,6 +6205,102 @@ let skill_resolve_of ctx ~session =
                        skill.id = resolved)
                      (Mcp_skill.skills registry))))
 
+(* SessionInstructions.discover: after a successful read, nearby
+   AGENTS.md/CLAUDE.md (below the cwd/location, already covered
+   above it) are admitted as a durable synthetic steer with
+   metadata {instruction:{paths}}, deduplicated against earlier
+   synthetics in the session history.  No wake: the original
+   publishes the synthetic directly, mid-turn. *)
+let instruction_discover_claimed : (string, string list) Hashtbl.t =
+  Hashtbl.create 16
+
+let instruction_discover_of ctx ~session =
+  fun (info : Tool_read.discover_info) ->
+    let directory = session_directory session in
+    let already_injected =
+      Session.history session
+      |> List.concat_map (fun message ->
+             match message with
+             | Message.Synthetic { base; _ } -> (
+                 match base.Message.metadata with
+                 | Some metadata -> (
+                     match List.assoc_opt "instruction" metadata with
+                     | Some (Message.Object fields) -> (
+                         match List.assoc_opt "paths" fields with
+                         | Some (Message.Array paths) ->
+                             List.filter_map
+                               (function
+                                 | Message.String path -> Some path
+                                 | _ -> None)
+                               paths
+                         | _ -> [])
+                     | _ -> [])
+                 | None -> [])
+             | _ -> [])
+    in
+    (* In-flight claim: concurrent reads in one step must not
+       admit the same instruction file twice before the synthetic
+       lands in history. *)
+    let claimed =
+      Option.value
+        (Hashtbl.find_opt instruction_discover_claimed session.Session.id)
+        ~default:[]
+    in
+    let files =
+      Instructions.discover_after_read ~cwd:directory ~location:directory
+        ~target:info.absolute ~is_directory:info.is_directory
+        ~external_:info.external_
+        ~names:(Instructions.filenames ~claude:(claude_prompt_enabled ()))
+        ~already_injected:(already_injected @ claimed)
+    in
+    if files <> [] then begin
+      Hashtbl.replace instruction_discover_claimed session.Session.id
+        (claimed
+        @ List.map (fun (file : Instructions.file) -> file.path) files);
+      let root = System_prompt.project_directory directory in
+      let describe path =
+        if
+          String.length path > String.length root
+          && String.sub path 0 (String.length root + 1) = root ^ "/"
+        then
+          String.sub path (String.length root + 1)
+            (String.length path - String.length root - 1)
+        else path
+      in
+      ignore
+        (Session_deep.admit ctx.deep ~session_id:session.Session.id
+           ~id:("msg_" ^ Message.Identifier.ascending ())
+           ~kind:"synthetic"
+           ~payload:
+             (Json.Object
+                [
+                  ("text", Json.String (Instructions.render files));
+                  ( "description",
+                    Json.String
+                      ("Loaded "
+                      ^ String.concat ", "
+                          (List.map
+                             (fun (file : Instructions.file) ->
+                               describe file.path)
+                             files)) );
+                  ( "metadata",
+                    Json.Object
+                      [
+                        ( "instruction",
+                          Json.Object
+                            [
+                              ( "paths",
+                                Json.Array
+                                  (List.map
+                                     (fun (file : Instructions.file) ->
+                                       Json.String file.path)
+                                     files) );
+                            ] );
+                      ] );
+                ])
+           ~delivery:"steer" ~admitted_after:0)
+    end
+
 (* ---------- wait / cancel ---------- *)
 
 let wait_jobs_of _ctx ~session =
@@ -8259,6 +8355,7 @@ let tool_hooks_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
            ?saved ?on_save ());
     websearch_handler = Some (websearch_handler_of ctx ~session ~agent);
     skill_resolve = Some (skill_resolve_of ctx ~session);
+    instruction_discover = Some (instruction_discover_of ctx ~session);
     wait_handler = Some (wait_handler_of ctx ~session);
     cancel_handler = Some (cancel_handler_of ctx ~session);
     env_secret_handler = Some (env_secret_handler_of ctx ~session);
@@ -9168,8 +9265,9 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         ~formatter:ctx.formatter ?question_ask:hooks.question_ask
         ?subagent_handler:hooks.subagent_handler
         ?websearch_handler:hooks.websearch_handler
-        ?skill_resolve:hooks.skill_resolve ?wait_handler:hooks.wait_handler
-        ?cancel_handler:hooks.cancel_handler
+        ?skill_resolve:hooks.skill_resolve
+        ?instruction_discover:hooks.instruction_discover
+        ?wait_handler:hooks.wait_handler ?cancel_handler:hooks.cancel_handler
         ?env_secret_handler:hooks.env_secret_handler
         ?shell_env:hooks.shell_env ?redactor:hooks.redactor
         ?namespace_handler:hooks.namespace_handler
@@ -9961,6 +10059,7 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                 ?subagent_handler:hooks.subagent_handler
                 ?websearch_handler:hooks.websearch_handler
                 ?skill_resolve:hooks.skill_resolve
+                ?instruction_discover:hooks.instruction_discover
                 ?wait_handler:hooks.wait_handler
                 ?cancel_handler:hooks.cancel_handler
                 ?env_secret_handler:hooks.env_secret_handler

@@ -26,6 +26,9 @@ type permission_request = {
   save : string list;
   (* metadata.files preview shown with the edit approval, when known *)
   files : file_diff list option;
+  (* Extra permission metadata (patch's external {filepath,
+     parentDir}); [None] lets the caller build its default. *)
+  metadata : (string * string) list option;
 }
 
 (* ---------- small string helpers ---------- *)
@@ -491,30 +494,44 @@ let file_diff ?(status = Modified) file before after =
 
 (* ---------- target resolution and permission ---------- *)
 
-type target = { absolute : string; resource : string; external_ : bool }
+type target = {
+  absolute : string;
+  resource : string;
+  external_ : bool;
+  external_directory : File_access.external_directory option;
+}
 
-let resolve_target ~cwd path =
-  let absolute = Tool_read.resolve ~cwd path in
+(* FileAccess.resolve with kind "file": internal is the cwd or
+   the worktree, the resource stays relative to the cwd, and an
+   external boundary is the file's parent directory with save
+   widened to the project root. *)
+let resolve_target ~cwd ?project_directory ?home path =
+  let target =
+    Tool_read.resolve_target ~cwd ?project_directory ?home
+      ~kind:File_access.File path
+  in
   {
-    absolute;
-    resource = Tool_read.resource_of ~cwd absolute;
-    external_ = not (Tool_read.contains ~root:cwd absolute);
+    absolute = target.absolute;
+    resource = target.resource;
+    external_ = target.external_directory <> None;
+    external_directory = target.external_directory;
   }
 
 (* FileWrite.target approves external_directory first; FileWrite.authorize
    then asserts action "edit" with save ["*"] and the diff preview in
    metadata.files. *)
-let external_request target =
-  if not target.external_ then None
-  else
-    let boundary = Tool_read.dirname target.absolute in
-    Some
-      {
-        action = "external_directory";
-        resources = [ boundary ^ "/*" ];
-        save = [ boundary ^ "/*" ];
-        files = None;
-      }
+let external_request ?metadata target =
+  match target.external_directory with
+  | None -> None
+  | Some external_ ->
+      Some
+        {
+          action = "external_directory";
+          resources = [ external_.resource ];
+          save = [ Option.value external_.save ~default:external_.resource ];
+          files = None;
+          metadata;
+        }
 
 let edit_request target preview =
   {
@@ -522,6 +539,7 @@ let edit_request target preview =
     resources = [ target.resource ];
     save = [ "*" ];
     files = Option.map (fun diff -> [ diff ]) preview;
+    metadata = None;
   }
 
 let permission_requests ~cwd path preview =
@@ -1061,7 +1079,8 @@ module Edit = struct
       | Ok () -> (
           let read_result =
             match Unix.stat target.absolute with
-            | exception Unix.Unix_error (Unix.ENOENT, _, _) ->
+            | exception
+                Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
                 Error ("File not found: " ^ input.path)
             | exception Unix.Unix_error _ ->
                 Error ("Unable to edit " ^ input.path)
@@ -1069,14 +1088,24 @@ module Edit = struct
                 match stat.Unix.st_kind with
                 | Unix.S_DIR ->
                     Error ("Path is a directory, not a file: " ^ input.path)
-                | Unix.S_REG ->
-                    let bytes = read_whole target.absolute in
+                | Unix.S_REG -> (
+                    match
+                      try Ok (read_whole target.absolute)
+                      with
+                      | Unix.Unix_error
+                          ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
+                          Error ("File not found: " ^ input.path)
+                      | Unix.Unix_error _ | Sys_error _ ->
+                          Error ("Unable to edit " ^ input.path)
+                    with
+                    | Error message -> Error message
+                    | Ok bytes ->
                     if not (is_valid_utf8 bytes) then
                       Error
                         (Printf.sprintf
                            "Unable to edit %s: file is not valid UTF-8. It was left unchanged because rewriting it as text would replace every byte that is not UTF-8 with U+FFFD; change it with a tool that preserves its bytes, or convert it to UTF-8 first"
                            input.path)
-                    else Ok (split_bom bytes)
+                    else Ok (split_bom bytes))
                 | _ -> Error ("Unable to edit " ^ input.path))
           in
           match read_result with
@@ -1227,14 +1256,34 @@ module Write = struct
     | Ok () -> (
         let current =
           match Unix.stat target.absolute with
-          | exception Unix.Unix_error (Unix.ENOENT, _, _) -> Ok None
+          | exception
+              Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
+              (* readOptionalText: NotFound is no current file; the
+                 commit then fails on the missing parent. *)
+              Ok None
           | exception Unix.Unix_error _ ->
               Error ("Unable to write " ^ input.path)
           | stat -> (
               match stat.Unix.st_kind with
-              | Unix.S_REG ->
-                  let _, text = split_bom (read_whole target.absolute) in
-                  Ok (Some text)
+              | Unix.S_REG -> (
+                  match
+                    try Ok (Some (read_whole target.absolute))
+                    with
+                    | Unix.Unix_error
+                        ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
+                        Ok None
+                    | Unix.Unix_error _ | Sys_error _ ->
+                        Error ("Unable to write " ^ input.path)
+                  with
+                  | Error message -> Error message
+                  | Ok None -> Ok None
+                  | Ok (Some bytes) ->
+                      (* Bom.decodeBytes: lossy UTF-8 for the diff
+                         preview, BOM split off. *)
+                      let _, text =
+                        split_bom (Tool_read.utf8_lossy bytes)
+                      in
+                      Ok (Some text))
               | _ -> Error ("Unable to write " ^ input.path))
         in
         match current with

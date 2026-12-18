@@ -318,6 +318,10 @@ type context = {
      settles with the leaf's unavailable wording. *)
   skill_resolve :
     (string -> (Instructions.skill option, string) result) option;
+  (* SessionInstructions.discover after a successful read: nearby
+     AGENTS.md/CLAUDE.md become durable synthetic instructions.
+     [None] skips discovery (read.ts catches its failures). *)
+  instruction_discover : (Tool_read.discover_info -> unit) option;
   wait_handler : (unit -> (string, string) result) option;
   cancel_handler : (string list -> (string, string) result) option;
   env_secret_handler :
@@ -397,7 +401,8 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ?(last_step = false) ?ends_turn_tool ?formatter ?(codemode = false)
     ?structured_output ?(todo_state = Tool_task.Todo.create_state ())
     ?question_ask ?subagent_handler ?websearch_handler ?namespace_handler
-    ?skill_resolve ?wait_handler ?cancel_handler ?env_secret_handler
+    ?skill_resolve ?instruction_discover ?wait_handler ?cancel_handler
+    ?env_secret_handler
     ?shell_env ?redactor ?media_handler ?cd_handler ?classify_handler
     ?tool_output ?shell_select ?progress
     ?agent_id ?home ?(simulated_tools = []) ?simulated_handler
@@ -427,6 +432,7 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     websearch_handler;
     namespace_handler;
     skill_resolve;
+    instruction_discover;
     wait_handler;
     cancel_handler;
     env_secret_handler;
@@ -801,7 +807,34 @@ let execute_read context call input =
              authorize context call ~action:request.action
                ~resources:request.resources ~save:(Some request.save)
            in
-           match Tool_read.execute ~cwd:context.cwd ~authorize tool_input with
+           (* skill:// reads resolve through the same registry as
+              the skill tool; only virtual skills are readable. *)
+           let skill_lookup id =
+             match context.skill_resolve with
+             | None -> None
+             | Some resolve -> (
+                 match resolve id with
+                 | Ok (Some skill)
+                   when String.length skill.Instructions.path >= 8
+                        && String.sub skill.Instructions.path 0 8
+                           = "skill://" ->
+                     Some
+                       {
+                         Tool_read.skill_id = skill.id;
+                         approval_resources = [ skill.id ];
+                         approval_save = [ skill.id ];
+                         manifest = skill.content;
+                         files = skill.files;
+                       }
+                 | _ -> None)
+           in
+           match
+             Tool_read.execute ~cwd:context.cwd ~authorize ~skill_lookup
+               ~allows_read:(fun resource ->
+                 allows context ~action:"read" ~resources:[ resource ])
+               ?discover:context.instruction_discover
+               ~codemode:context.codemode tool_input
+           with
            | Error message -> failed call "tool.execution" message
            | Ok result ->
                let content =
@@ -815,7 +848,7 @@ let execute_read context call input =
                        Message.ToolText
                          {
                            text =
-                             Tool_read.to_model_content ~path ~offset
+                             Tool_read.to_model_content ~path:result.path ~offset
                                result.output;
                          }
                      in
@@ -825,7 +858,9 @@ let execute_read context call input =
                            uri =
                              "data:" ^ mime ^ ";base64," ^ base64_encode bytes;
                            mime;
-                           name = Some name;
+                           (* toModelContent names the file by the
+                              path as written, not the basename. *)
+                           name = Some result.path;
                          }
                      in
                      if
@@ -852,7 +887,7 @@ let execute_read context call input =
                      else [ text; file mime bytes ]
                  | _ ->
                      text_content
-                       (Tool_read.to_model_content ~path ~offset result.output)
+                       (Tool_read.to_model_content ~path:result.path ~offset result.output)
                in
                let output =
                  match result.output with
@@ -1124,18 +1159,26 @@ let execute_patch context call input =
              authorize_with_metadata context call ~action:request.action
                ~resources:request.resources
                ~metadata:
-                 [
-                   ("filepath", String.concat ", " request.resources);
-                   ( "diff",
-                     match request.files with
-                        | Some files ->
-                            String.concat ""
-                              (List.map
-                                 (fun (f : Tool_edit.file_diff) ->
-                                   f.patch ^ "\n")
-                                 files)
-                     | None -> "" );
-                 ]
+                 (match request.metadata with
+                  | Some metadata -> metadata
+                  | None ->
+                      (* The edit assert carries {filepath, diff,
+                         files}; an external assert without its own
+                         metadata carries none. *)
+                      if request.action <> "edit" then []
+                      else
+                        [
+                          ("filepath", String.concat ", " request.resources);
+                          ( "diff",
+                            match request.files with
+                            | Some files ->
+                                String.concat ""
+                                  (List.map
+                                     (fun (f : Tool_edit.file_diff) ->
+                                       f.patch ^ "\n")
+                                     files)
+                            | None -> "" );
+                        ])
                ?files:
                  (Option.map
                     (fun files ->

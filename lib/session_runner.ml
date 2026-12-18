@@ -113,6 +113,7 @@ type tool_hooks = {
     option;
   skill_resolve :
     (string -> (Instructions.skill option, string) result) option;
+  instruction_discover : (Tool_read.discover_info -> unit) option;
   wait_handler : (unit -> (string, string) result) option;
   cancel_handler : (string list -> (string, string) result) option;
   env_secret_handler :
@@ -155,6 +156,7 @@ let no_tool_hooks =
     subagent_handler = None;
     websearch_handler = None;
     skill_resolve = None;
+    instruction_discover = None;
     wait_handler = None;
     cancel_handler = None;
     env_secret_handler = None;
@@ -832,6 +834,7 @@ let drain runner ~session_id ?(reach_queue = true) () =
                             ?subagent_handler:hooks.subagent_handler
                             ?websearch_handler:hooks.websearch_handler
                             ?skill_resolve:hooks.skill_resolve
+                            ?instruction_discover:hooks.instruction_discover
                             ?wait_handler:hooks.wait_handler
                             ?cancel_handler:hooks.cancel_handler
                             ?env_secret_handler:hooks.env_secret_handler

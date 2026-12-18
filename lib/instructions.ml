@@ -95,6 +95,64 @@ let discover_up ~start ~stop ~names ?(exclude = []) () =
     unavailable = List.exists (function Unavailable -> true | _ -> false) outcomes;
   }
 
+(* SessionInstructions.discover (local environment): after a
+   successful read, walk ancestors of the target collecting the
+   first instruction file per directory.  External reads are
+   skipped; the walk stops exclusive of the cwd and the location
+   directory (already covered by initial instructions); the
+   directory holding the read file itself is skipped when that
+   file is the top-priority instruction name; files already
+   injected (by path, with lower-priority fallbacks in the same
+   directory) are not re-read. *)
+let discover_after_read ~cwd ~location ~target ~is_directory ~external_
+    ~names ~already_injected =
+  if external_ then []
+  else
+    let resolved = resolve target in
+    let start = if is_directory then resolved else Filename.dirname resolved in
+    let exclusive_stops = [ resolve cwd; resolve location ] in
+    let is_excluded dir =
+      List.exists (fun stop -> contains_directory dir stop) exclusive_stops
+    in
+    let rec walk dir acc =
+      if is_excluded dir then List.rev acc
+      else
+        let parent = Filename.dirname dir in
+        if parent = dir then List.rev (dir :: acc)
+        else walk parent (dir :: acc)
+    in
+    let dirs =
+      walk start []
+      |> List.filter (fun dir ->
+             is_directory || names = []
+             || normalize (join dir (List.hd names)) <> normalize resolved)
+    in
+    List.filter_map
+      (fun dir ->
+        let injected_index =
+          let rec find index = function
+            | [] -> None
+            | name :: rest ->
+                if List.mem (join dir name) already_injected then Some index
+                else find (index + 1) rest
+          in
+          find 0 names
+        in
+        let candidates =
+          match injected_index with
+          | None -> names
+          | Some index -> List.filteri (fun i _ -> i < index) names
+        in
+        let targets =
+          List.map (join dir) candidates
+          |> List.filter (fun target ->
+                 is_directory || normalize target <> normalize resolved)
+        in
+        match read_first targets with
+        | Found file -> Some file
+        | Missing | Unavailable -> None)
+      dirs
+
 (* ~/.claude/CLAUDE.md stands in for the global AGENTS.md when it is missing. *)
 let global_files ~config_dir ~home ~claude =
   resolve (join config_dir "AGENTS.md")

@@ -250,10 +250,17 @@ let tool_schemas =
           ("offset",
             integer_schema
               "The line or directory entry to start reading from (1-based)");
-          ("limit",
-            integer_schema
-              "The maximum number of lines or directory entries to read \
-               (defaults to and capped at 2000)");
+          ( "limit",
+            (* NonNegativeInt *)
+            Message.Object
+              [
+                ("type", Message.String "integer");
+                ("minimum", Message.Int 0);
+                ( "description",
+                  Message.String
+                    "The maximum number of lines or directory entries to \
+                     read (defaults to and capped at 2000)" );
+              ] );
         ]
         [ "path" ] );
     ( "glob",
@@ -1044,6 +1051,22 @@ let tool_output_schemas =
   let bool = Message.Object [ ("type", Message.String "boolean") ] in
   let num = Message.Object [ ("type", Message.String "number") ] in
   let int = Message.Object [ ("type", Message.String "integer") ] in
+  (* PositiveInt *)
+  let positive_int =
+    Message.Object
+      [
+        ("type", Message.String "integer");
+        ("exclusiveMinimum", Message.Int 0);
+      ]
+  in
+  let next description =
+    Message.Object
+      [
+        ("type", Message.String "integer");
+        ("exclusiveMinimum", Message.Int 0);
+        ("description", Message.String description);
+      ]
+  in
   let nullable t =
     Message.Object
       [ ("anyOf", Message.Array [ t; Message.Object [ ("type", Message.String "null") ] ]) ]
@@ -1063,17 +1086,23 @@ let tool_output_schemas =
                 obj
                   [
                     ("type", Message.Object [ ("const", Message.String "text") ]);
-                    ("offset", int);
+                    ("offset", positive_int);
+                    ( "next",
+                      next
+                        "The line to continue reading from. Absent when the \
+                         content reaches the end of the file." );
                     ("content", str);
-                    ("next", int);
                   ]
                   [ "type"; "offset"; "content" ];
                 obj
                   [
                     ( "type",
                       Message.Object [ ("const", Message.String "directory") ] );
+                    ( "next",
+                      next
+                        "The entry to continue reading from. Absent when the \
+                         listing reaches the last entry." );
                     ("entries", arr str);
-                    ("next", int);
                   ]
                   [ "type"; "entries" ];
                 obj

@@ -56,6 +56,24 @@ type permission_request = {
   save : string list;
 }
 
+(* A virtual (skill://) skill as the read leaf needs it: the
+   manifest body plus its other files, and the Skill.approval
+   resources/save for the skill assert. *)
+type virtual_skill = {
+  skill_id : string;
+  approval_resources : string list;
+  approval_save : string list;
+  manifest : string;
+  files : (string * string) list;
+}
+
+(* SessionInstructions.discover input, local-environment subset. *)
+type discover_info = {
+  absolute : string;
+  is_directory : bool;
+  external_ : bool;
+}
+
 (* ---------- path handling ---------- *)
 
 let is_absolute path = String.length path > 0 && path.[0] = '/'
@@ -148,23 +166,60 @@ let utf8_lossy text =
   in
   go 0; Buffer.contents buf
 
-(* Permission requests in the original's order: external_directory first
-   when the target is outside the working directory, then read. *)
-let permission_requests ~cwd (input : input) =
-  let absolute = resolve ~cwd input.path in
-  let resource = resource_of ~cwd absolute in
-  let read_request = { action = "read"; resources = [ resource ]; save = [ "*" ] } in
-  if contains ~root:cwd absolute then [ read_request ]
-  else
-    let boundary = dirname absolute in
-    [
-      {
-        action = "external_directory";
-        resources = [ boundary ^ "/*" ];
-        save = [ boundary ^ "/*" ];
-      };
-      read_request;
-    ]
+(* FileAccess context for the local environment: internal is the
+   cwd or the worktree (project directory, defaulting to the
+   nearest .git/.hg ancestor of the cwd), resources stay relative
+   to the cwd, and an external boundary is the directory itself or
+   a file's parent with save widened to the project root. *)
+let access_context ~cwd ?project_directory ?home () : File_access.context =
+  {
+    directory = cwd;
+    project_directory =
+      (match project_directory with
+       | Some directory -> directory
+       | None ->
+           Option.value
+             (File_access.project_root ~exists:Sys.file_exists cwd)
+             ~default:cwd);
+    home =
+      (match home with
+       | Some home -> home
+       | None -> Option.value (Sys.getenv_opt "HOME") ~default:cwd);
+    environment_id = "local";
+    type_following =
+      (fun absolute ->
+        try
+          match (Unix.stat absolute).Unix.st_kind with
+          | Unix.S_DIR -> Some File_access.Directory
+          | _ -> Some File_access.File
+        with Unix.Unix_error _ -> None);
+    exists = Sys.file_exists;
+    ready = true;
+  }
+
+let resolve_target ~cwd ?project_directory ?home ?kind path =
+  File_access.resolve
+    (access_context ~cwd ?project_directory ?home ())
+    ?kind path
+
+let external_request (target : File_access.target) =
+  match target.external_directory with
+  | None -> None
+  | Some external_ ->
+      Some
+        {
+          action = "external_directory";
+          resources = [ external_.resource ];
+          save = [ Option.value external_.save ~default:external_.resource ];
+        }
+
+(* Permission requests in the original's order: external_directory
+   first when the target is outside cwd/worktree, then read with
+   save ["*"] (FileAccess.authorizeRead). *)
+let permission_requests ~cwd ?project_directory ?home (input : input) =
+  let target = resolve_target ~cwd ?project_directory ?home input.path in
+  (match external_request target with Some request -> [ request ] | None -> [])
+  @ [ { action = "read"; resources = [ target.resource ]; save = [ "*" ] } ]
 
 (* ---------- helpers ---------- *)
 
@@ -229,170 +284,382 @@ let count_lines_text content =
 
 (* ---------- missing path suggestions ---------- *)
 
-let stem name =
-  match String.rindex_opt name '.' with
-  | Some i when i > 0 -> String.sub name 0 i
-  | _ -> name
+(* Decode UTF-8 code points; invalid bytes decode as their own
+   byte value so comparisons stay total. *)
+let codepoints s =
+  let n = String.length s in
+  let rec go i acc =
+    if i >= n then List.rev acc
+    else
+      let c = Char.code s.[i] in
+      let len, cp =
+        if c < 0x80 then (1, c)
+        else if c >= 0xC2 && c <= 0xDF && i + 1 < n then
+          (2, ((c land 0x1F) lsl 6) lor (Char.code s.[i + 1] land 0x3F))
+        else if c >= 0xE0 && c <= 0xEF && i + 2 < n then
+          ( 3,
+            ((c land 0x0F) lsl 12)
+            lor ((Char.code s.[i + 1] land 0x3F) lsl 6)
+            lor (Char.code s.[i + 2] land 0x3F) )
+        else if c >= 0xF0 && c <= 0xF4 && i + 3 < n then
+          ( 4,
+            ((c land 0x07) lsl 18)
+            lor ((Char.code s.[i + 1] land 0x3F) lsl 12)
+            lor ((Char.code s.[i + 2] land 0x3F) lsl 6)
+            lor (Char.code s.[i + 3] land 0x3F) )
+        else (1, c)
+      in
+      go (i + len) (cp :: acc)
+  in
+  go 0 []
 
+(* read.ts canonical: NFC, NBSP/NNBSP as space, curly single
+   quotes as '.  Compared as NFD code points (NFC equivalence). *)
+let canonical name =
+  codepoints name
+  |> List.map (function
+       | 0x00A0 | 0x202F -> Char.code ' '
+       | 0x2018 | 0x2019 -> Char.code '\''
+       | cp -> cp)
+  |> Unicode_norm.decompose
+
+(* node:path extname for a basename. *)
+let extname name =
+  let n = String.length name in
+  let rec last_dot i =
+    if i < 0 then None
+    else if name.[i] = '.' then Some i
+    else last_dot (i - 1)
+  in
+  match last_dot (n - 1) with
+  | None -> ""
+  | Some 0 -> ""
+  | Some i ->
+      (* "..foo" / "..." have no extension. *)
+      let rec all_dots j = j >= i || (name.[j] = '.' && all_dots (j + 1)) in
+      if all_dots 0 then ""
+      else String.sub name i (n - i)
+
+let stem name =
+  let ext = extname name in
+  let stem = String.sub name 0 (String.length name - String.length ext) in
+  if stem = "" then name else stem
+
+let edit_distance a b =
+  let la = String.length a and lb = String.length b in
+  let previous = Array.init (lb + 1) (fun index -> index) in
+  for i = 1 to la do
+    let current = Array.make (lb + 1) i in
+    for j = 1 to lb do
+      current.(j) <-
+        min
+          (min (previous.(j) + 1) (current.(j - 1) + 1))
+          (previous.(j - 1) + if a.[i - 1] = b.[j - 1] then 0 else 1)
+    done;
+    Array.blit current 0 previous 0 (lb + 1)
+  done;
+  previous.(lb)
+
+let contains_sub haystack needle =
+  let h = String.length haystack and n = String.length needle in
+  let rec go i = i + n <= h && (String.sub haystack i n = needle || go (i + 1)) in
+  n = 0 || go 0
+
+(* read.ts similar: same name ignoring case, then same stem with
+   another extension, then one containing the other, then a typo
+   in the stem.  Names differing only in look-alike characters
+   (canonical-equal) are alternatePath's, never suggestions. *)
 let similar names requested =
   let lower = String.lowercase_ascii in
-  let wanted = lower requested in
-  let wanted_stem = stem wanted in
+  let name = lower requested in
+  let wanted = stem name in
+  let typos =
+    if String.length wanted < 3 then 0
+    else if String.length wanted < 5 then 1
+    else 2
+  in
+  let tier candidate =
+    if candidate = name then Some 1
+    else if canonical candidate = canonical name then None
+    else
+      let found = stem candidate in
+      if found = wanted then Some 2
+      else if
+        min (String.length found) (String.length wanted) >= 3
+        && (contains_sub candidate name || contains_sub name candidate
+           || contains_sub found wanted || contains_sub wanted found)
+      then Some 3
+      else if
+        typos > 0
+        && abs (String.length found - String.length wanted) <= typos
+        && edit_distance found wanted <= typos
+      then Some 4
+      else None
+  in
   names
   |> List.filter (fun entry -> entry <> requested)
   |> List.filter_map (fun entry ->
-         let candidate = lower entry in
-         let rank =
-           if candidate = wanted then Some 1
-           else if stem candidate = wanted_stem then Some 2
-           else if
-             String.length candidate >= 3
-             && (starts_with candidate wanted || starts_with wanted candidate)
-           then Some 3
-           else None
-         in
-         Option.map (fun rank -> (rank, entry)) rank)
-  |> List.sort (fun (a, x) (b, y) ->
-         if a <> b then compare a b else String.compare x y)
+         Option.map
+           (fun rank -> (rank, edit_distance (lower entry) name, entry))
+           (tier (lower entry)))
+  |> List.sort (fun (rank_a, dist_a, a) (rank_b, dist_b, b) ->
+         if rank_a <> rank_b then compare rank_a rank_b
+         else if dist_a <> dist_b then compare dist_a dist_b
+         else String.compare a b)
   |> List.filteri (fun i _ -> i < 3)
-  |> List.map snd
+  |> List.map (fun (_, _, entry) -> entry)
 
-let list_names dir =
-  try Ok (Array.to_list (Sys.readdir dir)) with Sys_error _ -> Error ()
+(* Environment listing outcome: a missing folder walks up, any
+   other failure is unknown and only the plain message is shown. *)
+type listing = Found of string list | Missing_folder | Unknown_folder
 
-let missing_message ~input ~absolute =
-  let folder = dirname absolute in
-  match list_names folder with
-  | Ok names ->
-      let suggestions =
-        similar names (basename input)
-        |> List.map (fun entry -> dirname input ^ "/" ^ entry)
-      in
-      let base = "File not found: " ^ input in
-      if suggestions = [] then base
+let listing dir =
+  match Sys.readdir dir with
+  | entries -> Found (Array.to_list entries)
+  | exception Sys_error _ -> (
+      match Unix.stat dir with
+      | exception Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
+          Missing_folder
+      | exception Unix.Unix_error _ -> Unknown_folder
+      | _ -> Unknown_folder)
+
+let did_you_mean suggestions =
+  match suggestions with
+  | [] -> []
+  | _ ->
+      [
+        "Did you mean one of these?\n"
+        ^ String.concat "\n" (List.filteri (fun i _ -> i < 3) suggestions);
+      ]
+
+(* A path written from the wrong root usually means
+   <cwd>/<path relative to cwd's parent>; suggest that one path
+   when it exists and reading it is already allowed. *)
+let reroot ~cwd ~allows_read ~input (target : File_access.target) =
+  let root = normalize cwd in
+  if
+    contains ~root target.absolute
+    || not (contains ~root:(dirname root) target.absolute)
+  then []
+  else
+    let parent = dirname root in
+    let relative =
+      if parent = "/" then
+        String.sub target.absolute 1 (String.length target.absolute - 1)
       else
-        base ^ "\n\nDid you mean one of these?\n"
-        ^ String.concat "\n" suggestions
-  | Error () ->
-      (* Walk up to the nearest existing folder, as the original does. *)
+        String.sub target.absolute
+          (String.length parent + 1)
+          (String.length target.absolute - String.length parent - 1)
+    in
+    let candidate = normalize (root ^ "/" ^ relative)
+    in
+    let exists =
+      try
+        ignore (Unix.stat candidate);
+        true
+      with Unix.Unix_error _ -> false
+    in
+    if not exists then []
+    else
+      let resource = resource_of ~cwd candidate in
+      if not (allows_read resource) then []
+      else if is_absolute input || starts_with input "~/" then [ candidate ]
+      else [ resource ]
+
+let missing_message ~cwd ~allows_read ~input (target : File_access.target) =
+  let moved = reroot ~cwd ~allows_read ~input target in
+  let folder = dirname target.absolute in
+  let join_suggestion dir entry =
+    if dir = "." then entry
+    else if dir = "/" then "/" ^ entry
+    else dir ^ "/" ^ entry
+  in
+  match listing folder with
+  | Found names ->
+      let suggestions =
+        moved
+        @ List.map
+            (join_suggestion (dirname input))
+            (similar names (basename input))
+      in
+      String.concat "\n\n"
+        (("File not found: " ^ input) :: did_you_mean suggestions)
+  | Unknown_folder ->
+      String.concat "\n\n"
+        (("File not found: " ^ input) :: did_you_mean moved)
+  | Missing_folder ->
+      (* Name the first missing folder and its nearest existing
+         parent; a listing failure on the way up ends the walk
+         with only the plain message (plus any reroot). *)
       let rec up child parent =
         if parent = child then
-          "File not found: " ^ input
+          String.concat "\n\n"
+            (("File not found: " ^ input) :: did_you_mean moved)
         else
-          match list_names parent with
-          | Ok names ->
+          match listing parent with
+          | Unknown_folder ->
+              String.concat "\n\n"
+                (("File not found: " ^ input) :: did_you_mean moved)
+          | Found names ->
               let suggestions =
-                similar names (basename child)
-                |> List.map (fun entry -> parent ^ "/" ^ entry)
+                moved
+                @ List.map
+                    (join_suggestion parent)
+                    (similar names (basename child))
               in
-              let base =
-                Printf.sprintf
-                  "File not found: %s\n\nThe folder %s does not exist. The nearest folder that does is %s."
-                  input child parent
-              in
-              if suggestions = [] then base
-              else
-                base ^ "\n\nDid you mean one of these?\n"
-                ^ String.concat "\n" suggestions
-          | Error () -> up parent (dirname parent)
+              String.concat "\n\n"
+                ([
+                   "File not found: " ^ input;
+                   Printf.sprintf
+                     "The folder %s does not exist. The nearest folder that does is %s."
+                     child parent;
+                 ]
+                @ did_you_mean suggestions)
+          | Missing_folder -> up parent (dirname parent)
       in
       up folder (dirname folder)
 
 (* ---------- text paging ---------- *)
 
 let text_output ~resource content (input : input) =
-  let lines = split_lines content |> List.rev_map strip_cr |> List.rev in
+  (* Lines with their byte offsets, for the binary check: a NUL
+     anywhere before the consumed end of the page (including
+     lines skipped by offset) makes the file binary, one after
+     the page does not (read-filesystem.ts firstNul < consumed). *)
+  let raw_lines =
+    let rec go start acc =
+      if start >= String.length content then List.rev acc
+      else
+        match String.index_from_opt content start '\n' with
+        | Some index ->
+            go (index + 1)
+              ((start, String.sub content start (index - start), true) :: acc)
+        | None ->
+            List.rev
+              (( start,
+                 String.sub content start (String.length content - start),
+                 false )
+              :: acc)
+    in
+    go 0 []
+  in
+  let lines =
+    List.map (fun (start, line, newline) -> (start, strip_cr line, newline)) raw_lines
+  in
   let total = List.length lines in
+  let first_nul = String.index_opt content '\000' in
   if
     input.offset = None && input.limit = None
     && String.length content <= max_read_bytes
     && total <= max_read_lines
   then
-    if String.contains content '\000' then
-      Error ("Cannot read binary file: " ^ resource)
+    if first_nul <> None then Error ("Cannot read binary file: " ^ resource)
     else
       Ok
         (Text
            {
              offset = 1;
              next = None;
-             content;
+             content = utf8_lossy content;
              line_count = total;
              oversized = None;
            })
   else
-  let requested = max 1 (Option.value input.offset ~default:1) in
-  let limit = min (Option.value input.limit ~default:max_read_lines) max_read_lines in
-  let from, tail =
-    if requested < 0 then (max 1 (total + 1 + requested), false)
-    else if requested > total && total > 0 then
-      (max 1 (total + 1 - min (Option.value input.limit ~default:tail_lines) tail_lines), true)
-    else (requested, false)
-  in
-  let selected =
-    let _, acc =
-      List.fold_left
-        (fun (i, acc) line ->
-          (i + 1, if i + 1 >= from then (i + 1, line) :: acc else acc))
-        (0, []) lines
+    let requested = Option.value input.offset ~default:1 in
+    let requested = if requested = 0 then 1 else requested in
+    let limit =
+      min (Option.value input.limit ~default:max_read_lines) max_read_lines
     in
-    List.rev acc
-  in
-  let rec collect acc size count = function
-    | [] -> (List.rev acc, None, None)
-    | (n, line) :: rest ->
-        let bytes = String.length line in
-        if bytes > max_read_bytes then
-          if count > 0 && not tail then (List.rev acc, Some n, None)
+    let from, tail =
+      if requested < 0 then (max 1 (total + 1 + requested), false)
+      else if requested > total && total > 0 then
+        ( max
+            1
+            (total + 1
+            - min (Option.value input.limit ~default:tail_lines) tail_lines),
+          true )
+      else (requested, false)
+    in
+    let selected =
+      lines
+      |> List.mapi (fun i (start, line, newline) -> (i + 1, start, line, newline))
+      |> List.filter (fun (n, _, _, _) -> n >= from)
+    in
+    let line_end (start, line, newline) =
+      start + String.length line
+      + (if newline then 1 else 0)
+      + (if
+           start + String.length line < String.length content
+           && content.[start + String.length line] = '\r'
+         then 1
+         else 0)
+    in
+    let rec collect acc size count consumed = function
+      | [] -> (List.rev acc, None, None, consumed)
+      | (n, start, line, newline) :: rest ->
+          let bytes = String.length line in
+          if bytes > max_read_bytes then
+            if count > 0 && not tail then (List.rev acc, Some n, None, consumed)
+            else
+              let oversized = { line = n; bytes; excerpt = excerpt line } in
+              let next = if rest = [] then None else Some (n + 1) in
+              ( [],
+                next,
+                Some oversized,
+                line_end (start, line, newline) )
+          else if (not tail) && count >= limit then
+            (List.rev acc, Some n, None, consumed)
           else
-            let oversized =
-              { line = n; bytes; excerpt = excerpt line }
-            in
-            let next = if rest = [] then None else Some (n + 1) in
-            ([], next, Some oversized)
-        else if (not tail) && count >= limit then (List.rev acc, Some n, None)
-        else
-          let cost = bytes + if count > 0 then 1 else 0 in
-          if (not tail) && count > 0 && size + cost > max_read_bytes then
-            (List.rev acc, Some n, None)
-          else collect ((n, line) :: acc) (size + cost) (count + 1) rest
-  in
-  let page, next, oversized = collect [] 0 0 selected in
-  let page, from =
-    if tail then
-      (* A past-end tail is also bounded by the byte cap. *)
-      let rec trim lines =
-        let size =
-          List.fold_left (fun acc (_, line) -> acc + String.length line + 1) 0 lines
+            let cost = bytes + if count > 0 then 1 else 0 in
+            if (not tail) && count > 0 && size + cost > max_read_bytes then
+              (List.rev acc, Some n, None, consumed)
+            else
+              collect
+                ((n, line) :: acc)
+                (size + cost) (count + 1)
+                (line_end (start, line, newline))
+                rest
+    in
+    let page, next, oversized, consumed = collect [] 0 0 0 selected in
+    let consumed = if tail then String.length content else consumed in
+    let page, from =
+      if tail then
+        let rec trim lines =
+          let size =
+            List.fold_left
+              (fun acc (_, line) -> acc + String.length line + 1)
+              0 lines
+          in
+          if size > max_read_bytes && List.length lines > 1 then
+            trim (List.tl lines)
+          else lines
         in
-        if size > max_read_bytes && List.length lines > 1 then
-          trim (List.tl lines)
-        else lines
-      in
-      let trimmed = trim page in
-      let start =
-        match trimmed with (n, _) :: _ -> n | [] -> from
-      in
-      (trimmed, start)
-    else (page, from)
-  in
-  let content = String.concat "\n" (List.map snd page) in
-  if String.contains content '\000'
-     || (match oversized with
-         | Some o -> String.contains o.excerpt '\000'
-         | None -> false)
-  then Error ("Cannot read binary file: " ^ resource)
-  else
-    Ok
-      (Text
-         {
-           offset =
-             (match oversized with Some o -> o.line | None -> from);
-           next;
-           content = utf8_lossy content;
-           line_count = List.length page;
-           oversized;
-         })
+        let trimmed = trim page in
+        let start = match trimmed with (n, _) :: _ -> n | [] -> from in
+        (trimmed, start)
+      else (page, from)
+    in
+    let page_content = String.concat "\n" (List.map snd page) in
+    if
+      match first_nul with
+      | Some index -> index < consumed
+      | None -> false
+    then Error ("Cannot read binary file: " ^ resource)
+    else
+      Ok
+        (Text
+           {
+             offset =
+               (match oversized with Some o -> o.line | None -> from);
+             next;
+             content = utf8_lossy page_content;
+             line_count = List.length page;
+             oversized =
+               Option.map
+                 (fun (o : oversized_line) ->
+                   { o with excerpt = utf8_lossy o.excerpt })
+                 oversized;
+           })
 
 (* ---------- streaming text paging ----------
    Bounded-memory replacement for reading the whole file: a positive
@@ -408,9 +675,16 @@ type streamed_line = {
   no : int;
   start : int; (* byte offset of the line in the file *)
   length : int; (* bytes after stripping a trailing CR *)
+  raw_length : int; (* bytes before the newline, CR included *)
+  has_newline : bool;
   text : string option; (* [None] when [length > max_read_bytes] *)
   excerpt : string;
 }
+
+(* Byte offset just past this line, newline included: the
+   [consumed] frontier of read-filesystem.ts. *)
+let line_consumed (line : streamed_line) =
+  line.start + line.raw_length + if line.has_newline then 1 else 0
 
 type line_reader = {
   fd : Unix.file_descr;
@@ -420,6 +694,7 @@ type line_reader = {
   mutable eof : bool;
   mutable consumed : int; (* bytes consumed from the file so far *)
   mutable next_no : int;
+  mutable first_nul : int option;
 }
 
 let reader_of_fd fd =
@@ -431,6 +706,7 @@ let reader_of_fd fd =
     eof = false;
     consumed = 0;
     next_no = 1;
+    first_nul = None;
   }
 
 let reader_seek reader offset line_no =
@@ -450,6 +726,7 @@ let reader_next reader ~store =
   let raw = ref 0 in
   let last = ref '\000' in
   let saw_any = ref false in
+  let has_newline = ref false in
   let rec loop () =
     if reader.pos >= reader.filled then
       if reader.eof then `Eof
@@ -477,6 +754,15 @@ let reader_next reader ~store =
       let take = stop - from in
       if take > 0 then begin
         saw_any := true;
+        if reader.first_nul = None then begin
+          let rec find_nul i =
+            if i < stop then
+              if Bytes.get reader.chunk i = '\000' then
+                reader.first_nul <- Some (reader.consumed + (i - from))
+              else find_nul (i + 1)
+          in
+          find_nul from
+        end;
         last := Bytes.get reader.chunk (stop - 1);
         if store then begin
           let room = max_read_bytes + 1 - Buffer.length stored in
@@ -490,6 +776,7 @@ let reader_next reader ~store =
       if stop < reader.filled then begin
         (* The newline itself. *)
         saw_any := true;
+        has_newline := true;
         reader.pos <- stop + 1;
         reader.consumed <- reader.consumed + 1;
         `Line
@@ -511,6 +798,8 @@ let reader_next reader ~store =
           no = reader.next_no;
           start;
           length;
+          raw_length = !raw;
+          has_newline = !has_newline;
           text;
           excerpt = (if store then excerpt prefix else "");
         }
@@ -573,24 +862,31 @@ type page_result = {
   page_next : int option;
   page_oversized : oversized_line option;
   page_from : int;
+  page_consumed : int;
+  page_first_nul : int option;
 }
 
 (* Collect a page starting at the reader's current line, mirroring
    the collect loop in [text_output].  Stops as soon as the page is
    full; never reads past the first line of the next page. *)
 let collect_page reader ~from ~limit ~tail =
-  let rec loop acc size count =
+  let result page next oversized consumed =
+    {
+      page;
+      page_next = next;
+      page_oversized = oversized;
+      page_from = from;
+      page_consumed = consumed;
+      page_first_nul = reader.first_nul;
+    }
+  in
+  let rec loop acc size count consumed =
     match reader_next reader ~store:true with
-    | None -> { page = List.rev acc; page_next = None; page_oversized = None; page_from = from }
+    | None -> result (List.rev acc) None None consumed
     | Some line ->
         if line.length > max_read_bytes then
           if count > 0 && not tail then
-            {
-              page = List.rev acc;
-              page_next = Some line.no;
-              page_oversized = None;
-              page_from = from;
-            }
+            result (List.rev acc) (Some line.no) None consumed
           else
             let oversized =
               { line = line.no; bytes = line.length; excerpt = line.excerpt }
@@ -600,26 +896,17 @@ let collect_page reader ~from ~limit ~tail =
               | Some _ -> Some (line.no + 1)
               | None -> None
             in
-            { page = []; page_next = next; page_oversized = Some oversized; page_from = from }
+            result [] next (Some oversized) (line_consumed line)
         else if (not tail) && count >= limit then
-          {
-            page = List.rev acc;
-            page_next = Some line.no;
-            page_oversized = None;
-            page_from = from;
-          }
+          result (List.rev acc) (Some line.no) None consumed
         else
           let cost = line.length + if count > 0 then 1 else 0 in
           if (not tail) && count > 0 && size + cost > max_read_bytes then
-            {
-              page = List.rev acc;
-              page_next = Some line.no;
-              page_oversized = None;
-              page_from = from;
-            }
-          else loop (line :: acc) (size + cost) (count + 1)
+            result (List.rev acc) (Some line.no) None consumed
+          else
+            loop (line :: acc) (size + cost) (count + 1) (line_consumed line)
   in
-  loop [] 0 0
+  loop [] 0 0 0
 
 let finish_page ~resource result =
   let content =
@@ -634,11 +921,12 @@ let finish_page ~resource result =
     go true result.page;
     Buffer.contents buf
   in
+  (* A NUL before the consumed frontier (skipped lines included)
+     is binary; one in a later line is not. *)
   if
-    String.contains content '\000'
-    || (match result.page_oversized with
-        | Some o -> String.contains o.excerpt '\000'
-        | None -> false)
+    match result.page_first_nul with
+    | Some index -> index < result.page_consumed
+    | None -> false
   then Error ("Cannot read binary file: " ^ resource)
   else
     Ok
@@ -667,6 +955,8 @@ let tail_page reader ~ring ~total ~limit =
       page_next = None;
       page_oversized = None;
       page_from = total + 1 - wanted;
+      page_consumed = 0;
+      page_first_nul = reader.first_nul;
     }
   else
     let from = max 1 (total + 1 - wanted) in
@@ -689,7 +979,18 @@ let tail_page reader ~ring ~total ~limit =
     let page_from =
       match page with line :: _ -> line.no | [] -> result.page_from
     in
-    { result with page; page_from }
+    (* A tail consumes to EOF for the binary check. *)
+    {
+      result with
+      page;
+      page_from;
+      page_consumed = max result.page_consumed reader.consumed;
+      page_first_nul =
+        (match (result.page_first_nul, reader.first_nul) with
+         | Some a, Some b -> Some (min a b)
+         | Some _ as some, None -> some
+         | None, other -> other);
+    }
 
 let streamed_text_output ~resource fd size (input : input) =
   let limit =
@@ -776,7 +1077,9 @@ let streamed_text_output ~resource fd size (input : input) =
         else finish_page ~resource result
 
 
-let directory_output absolute (input : input) resource =
+(* Directory paging shared by disk and virtual (skill://)
+   listings: directories first with a trailing slash. *)
+let directory_page entries (input : input) resource =
   match input.offset with
   | Some offset when offset < 0 ->
       Error
@@ -789,17 +1092,7 @@ let directory_output absolute (input : input) resource =
         min (Option.value input.limit ~default:max_read_lines) max_read_lines
       in
       let entries =
-        Sys.readdir absolute |> Array.to_list
-        |> List.fold_left
-             (fun acc entry ->
-               let path = absolute ^ "/" ^ entry in
-               match (Unix.lstat path).Unix.st_kind with
-               | Unix.S_DIR -> (entry ^ "/", true) :: acc
-               | Unix.S_REG | Unix.S_LNK -> (entry, false) :: acc
-               | _ -> acc
-               | exception Unix.Unix_error _ -> acc)
-             []
-        |> List.rev
+        entries
         |> List.sort (fun (a, a_dir) (b, b_dir) ->
                if a_dir <> b_dir then compare b_dir a_dir
                else
@@ -822,54 +1115,340 @@ let directory_output absolute (input : input) resource =
       in
       Ok (Directory { next; entries = selected })
 
+let directory_output absolute (input : input) resource =
+  let entries =
+    Sys.readdir absolute |> Array.to_list
+    |> List.fold_left
+         (fun acc entry ->
+           let path =
+             if absolute = "/" then "/" ^ entry else absolute ^ "/" ^ entry
+           in
+           match (Unix.lstat path).Unix.st_kind with
+           | Unix.S_DIR -> (entry ^ "/", true) :: acc
+           | Unix.S_REG | Unix.S_LNK -> (entry, false) :: acc
+           | _ -> acc
+           | exception Unix.Unix_error _ -> acc)
+         []
+    |> List.rev
+  in
+  directory_page entries input resource
+
+(* ---------- skill:// virtual paths (skill.ts) ---------- *)
+
+let is_skill_uri value = starts_with value "skill://"
+
+let is_safe_segment value =
+  value <> "" && value <> "." && value <> ".."
+  && not (String.exists (fun c -> c = '/' || c = '\\' || c = '\000') value)
+
+let decode_uri_component value =
+  let hex c =
+    match c with
+    | '0' .. '9' -> Some (Char.code c - Char.code '0')
+    | 'a' .. 'f' -> Some (Char.code c - Char.code 'a' + 10)
+    | 'A' .. 'F' -> Some (Char.code c - Char.code 'A' + 10)
+    | _ -> None
+  in
+  let buffer = Buffer.create (String.length value) in
+  let rec go index =
+    if index >= String.length value then Some (Buffer.contents buffer)
+    else if value.[index] = '%' then
+      if index + 2 < String.length value then
+        match (hex value.[index + 1], hex value.[index + 2]) with
+        | Some high, Some low ->
+            Buffer.add_char buffer (Char.chr ((high * 16) + low));
+            go (index + 3)
+        | _ -> None
+      else None
+    else begin
+      Buffer.add_char buffer value.[index];
+      go (index + 1)
+    end
+  in
+  go 0
+
+let is_safe_relative_path value =
+  let has_scheme =
+    match String.index_opt value ':' with
+    | Some colon when colon > 0 ->
+        let scheme = String.sub value 0 colon in
+        let alpha c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') in
+        alpha scheme.[0]
+        && String.for_all
+             (fun c ->
+               alpha c || (c >= '0' && c <= '9') || c = '+' || c = '-'
+               || c = '.')
+             scheme
+    | _ -> false
+  in
+  value <> ""
+  && not
+       (String.exists
+          (fun c -> c = '\\' || c = '\000' || c = '?' || c = '#')
+          value)
+  && not has_scheme
+  && not (String.length value > 0 && value.[0] = '/')
+  && List.for_all
+       (fun segment ->
+         match decode_uri_component segment with
+         | Some decoded -> is_safe_segment decoded
+         | None -> false)
+       (String.split_on_char '/' value)
+
+type skill_address = { address_id : string; file : string option; uri : string }
+
+let parse_skill_address value =
+  if not (is_skill_uri value) then None
+  else
+    let trimmed =
+      let rest = String.sub value 8 (String.length value - 8) in
+      let rec strip text =
+        if text <> "" && text.[String.length text - 1] = '/' then
+          strip (String.sub text 0 (String.length text - 1))
+        else text
+      in
+      strip rest
+    in
+    match String.index_opt trimmed '/' with
+    | None ->
+        if is_safe_segment trimmed then
+          Some
+            { address_id = trimmed; file = None; uri = "skill://" ^ trimmed }
+        else None
+    | Some slash ->
+        let id = String.sub trimmed 0 slash in
+        let file =
+          String.sub trimmed (slash + 1) (String.length trimmed - slash - 1)
+        in
+        if is_safe_segment id && is_safe_relative_path file then
+          Some
+            {
+              address_id = id;
+              file = Some file;
+              uri = "skill://" ^ id ^ "/" ^ file;
+            }
+        else None
+
+let size_text bytes =
+  if bytes >= 1024 * 1024 then
+    Printf.sprintf "%.1f MB" (float_of_int bytes /. 1024. /. 1024.)
+  else Printf.sprintf "%d KB" ((bytes + 1023) / 1024)
+
+(* read.ts tooLarge: a codemode script gets exact text, so an
+   oversized line fails its read instead of excerpting. *)
+let too_large (line : oversized_line) next =
+  Printf.sprintf
+    "Line %d is %s, more than the %s one read returns, so it isn't shown.%s"
+    line.line (size_text line.bytes) (size_text max_read_bytes)
+    (match next with
+     | Some next -> Printf.sprintf " Continue reading with offset: %d." next
+     | None -> "")
+
 (* ---------- execute ---------- *)
 
-(* [authorize] receives each permission request in order and returns
-   whether it is allowed. The original asserts external_directory then
-   read through its Permission service before touching the filesystem. *)
-let execute ~cwd ~authorize (input : input) =
+exception Not_found_path
+exception Unable_read
+
+let denied (request : permission_request) =
+  Error
+    (Printf.sprintf "Permission denied: %s %s" request.action
+       (String.concat ", " request.resources))
+
+(* [authorize] receives each permission request in order and
+   returns whether it is allowed; the original asserts
+   external_directory then read through its Permission service
+   before touching the filesystem.  [skill_lookup] resolves a
+   virtual skill by id, [allows_read] gates the reroot suggestion,
+   [discover] is SessionInstructions.discover after a successful
+   disk read (its failures never fail the read), and [codemode]
+   makes an oversized line fail instead of excerpting. *)
+let execute ~cwd ~authorize ?project_directory ?home ?skill_lookup
+    ?(allows_read = fun _ -> false) ?discover ?(codemode = false)
+    (input : input) =
   if input.limit = Some 0 then Error "Limit must be a positive integer"
   else
-    let requests = permission_requests ~cwd input in
-    if not (List.for_all authorize requests) then
-      Error
-        (Printf.sprintf "Permission denied: %s %s"
-           (List.hd (List.rev requests)).action
-           (String.concat ", " (List.hd (List.rev requests)).resources))
+    let finish result =
+      match result with
+      | Ok ({ output = Text { oversized = Some line; next; _ }; _ } as ok)
+        when codemode ->
+          ignore ok;
+          Error (too_large line next)
+      | other -> other
+    in
+    if is_skill_uri input.path then
+      finish
+        (match parse_skill_address input.path with
+         | None -> Error ("File not found: " ^ input.path)
+         | Some parsed -> (
+             match Option.bind skill_lookup (fun lookup -> lookup parsed.address_id) with
+             | None -> Error ("File not found: " ^ input.path)
+             | Some skill ->
+                 (* Skill assert first, then read on the canonical
+                    uri with save ["*"]. *)
+                 let skill_request =
+                   {
+                     action = "skill";
+                     resources = skill.approval_resources;
+                     save = skill.approval_save;
+                   }
+                 in
+                 if not (authorize skill_request) then denied skill_request
+                 else
+                   let read_request =
+                     {
+                       action = "read";
+                       resources = [ parsed.uri ];
+                       save = [ "*" ];
+                     }
+                   in
+                   if not (authorize read_request) then denied read_request
+                   else
+                     let files =
+                       ("SKILL.md", skill.manifest)
+                       :: List.filter (fun (file, _) -> file <> "SKILL.md") skill.files
+                     in
+                     let listing prefix =
+                       let seen = ref [] in
+                       List.iter
+                         (fun (file, _) ->
+                           let rest =
+                             if prefix = "" then Some file
+                             else if starts_with file (prefix ^ "/") then
+                               Some
+                                 (String.sub file
+                                    (String.length prefix + 1)
+                                    (String.length file - String.length prefix - 1))
+                             else None
+                           in
+                           match rest with
+                           | None -> ()
+                           | Some rest -> (
+                               match String.index_opt rest '/' with
+                               | Some slash ->
+                                   let name =
+                                     String.sub rest 0 slash ^ "/"
+                                   in
+                                   if not (List.mem_assoc name !seen) then
+                                     seen := (name, true) :: !seen
+                               | None ->
+                                   if not (List.mem_assoc rest !seen) then
+                                     seen := (rest, false) :: !seen))
+                         files;
+                       List.rev !seen
+                     in
+                     let output_result =
+                       match parsed.file with
+                       | None -> directory_page (listing "") input input.path
+                       | Some file -> (
+                           match List.assoc_opt file files with
+                           | Some bytes -> (
+                               match media_mime bytes with
+                               | Some mime ->
+                                   if String.length bytes > max_media_ingest_bytes
+                                   then
+                                     Error
+                                       (Printf.sprintf
+                                          "Media exceeds %d byte ingestion limit: %s"
+                                          max_media_ingest_bytes input.path)
+                                   else
+                                     Ok
+                                       (Media
+                                          {
+                                            mime;
+                                            name = basename file;
+                                            uri = input.path;
+                                            bytes;
+                                          })
+                               | None -> text_output ~resource:input.path bytes input)
+                           | None ->
+                               let entries = listing file in
+                               if entries = [] then
+                                 Error ("File not found: " ^ input.path)
+                               else directory_page entries input input.path)
+                     in
+                     match output_result with
+                     | Error message -> Error message
+                     | Ok output ->
+                         let truncated =
+                           match output with
+                           | Text { next; oversized; _ } ->
+                               next <> None || oversized <> None
+                           | Directory { next; _ } -> next <> None
+                           | Media _ -> false
+                         in
+                         Ok { output; path = input.path; truncated }))
     else
-      let absolute = resolve ~cwd input.path in
-      let resource = resource_of ~cwd absolute in
-      match Unix.stat absolute with
-      | exception Unix.Unix_error (Unix.ENOENT, _, _) ->
-          Error (missing_message ~input:input.path ~absolute)
-      | exception Unix.Unix_error _ ->
-          Error ("Unable to read " ^ input.path)
-      | stat -> (
-          match stat.Unix.st_kind with
-          | Unix.S_DIR -> (
-              match directory_output absolute input resource with
-              | Ok output ->
-                  let truncated =
-                    match output with
-                    | Directory { next; _ } -> next <> None
-                    | _ -> false
-                  in
-                  Ok { output; path = input.path; truncated }
-              | Error message -> Error message)
-          | Unix.S_REG -> (
-              (* Sniff only a bounded prefix for media; text is paged
-                 by streaming, never read whole. *)
-              let fd = Unix.openfile absolute [ Unix.O_RDONLY ] 0 in
-              let protect f =
-                match f () with
-                | result ->
-                    Unix.close fd;
-                    result
-                | exception exn ->
-                    Unix.close fd;
-                    raise exn
-              in
-              protect (fun () ->
+      let target = resolve_target ~cwd ?project_directory ?home input.path in
+      let authorize_target ?(sibling = false) (target : File_access.target) =
+        let external_ok =
+          if sibling then Ok ()
+          else
+            match external_request target with
+            | None -> Ok ()
+            | Some request ->
+                if authorize request then Ok () else denied request
+        in
+        match external_ok with
+        | Error _ as error -> error
+        | Ok () ->
+            let request =
+              {
+                action = "read";
+                resources = [ target.resource ];
+                save = [ "*" ];
+              }
+            in
+            if authorize request then Ok () else denied request
+      in
+      (* Read one authorized target; Not_found_path is the
+         original's Environment.NotFound (ENOENT/ENOTDIR), every
+         other filesystem failure is Unable to read. *)
+      let read_target (target : File_access.target) shown_path =
+        let absolute = target.absolute in
+        let resource = target.resource in
+        let stat =
+          match Unix.stat absolute with
+          | stat -> stat
+          | exception Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
+              raise Not_found_path
+          | exception Unix.Unix_error _ -> raise Unable_read
+        in
+        match stat.Unix.st_kind with
+        | Unix.S_DIR -> (
+            match
+              try directory_output absolute input resource
+              with
+              | Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
+                  raise Not_found_path
+              | Unix.Unix_error _ | Sys_error _ -> raise Unable_read
+            with
+            | Ok output ->
+                let truncated =
+                  match output with
+                  | Directory { next; _ } -> next <> None
+                  | _ -> false
+                in
+                Ok { output; path = shown_path; truncated }
+            | Error message -> Error message)
+        | Unix.S_REG ->
+            let fd =
+              match Unix.openfile absolute [ Unix.O_RDONLY ] 0 with
+              | fd -> fd
+              | exception Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
+                  raise Not_found_path
+              | exception Unix.Unix_error _ -> raise Unable_read
+            in
+            let protect f =
+              match f () with
+              | result ->
+                  Unix.close fd;
+                  result
+              | exception exn ->
+                  Unix.close fd;
+                  raise exn
+            in
+            protect (fun () ->
+                try
                   let prefix = read_prefix_fd fd 65536 in
                   match media_mime prefix with
                   | Some mime ->
@@ -889,23 +1468,26 @@ let execute ~cwd ~authorize (input : input) =
                                        mime;
                                        name = basename absolute;
                                        uri =
-                                       "file://"
-                                       ^ String.concat ""
-                                           (List.init (String.length absolute)
-                                              (fun i ->
-                                                let c = absolute.[i] in
-                                                if
-                                                  (c >= 'A' && c <= 'Z')
-                                                  || (c >= 'a' && c <= 'z')
-                                                  || (c >= '0' && c <= '9')
-                                                  || String.contains "/-._~!$&'()*+,;=:@" c
-                                                then String.make 1 c
-                                                else
-                                                  Printf.sprintf "%%%02X"
-                                                    (Char.code c)));
+                                         "file://"
+                                         ^ String.concat ""
+                                             (List.init
+                                                (String.length absolute)
+                                                (fun i ->
+                                                  let c = absolute.[i] in
+                                                  if
+                                                    (c >= 'A' && c <= 'Z')
+                                                    || (c >= 'a' && c <= 'z')
+                                                    || (c >= '0' && c <= '9')
+                                                    || String.contains
+                                                         "/-._~!$&'()*+,;=:@"
+                                                         c
+                                                  then String.make 1 c
+                                                  else
+                                                    Printf.sprintf "%%%02X"
+                                                      (Char.code c)));
                                        bytes;
                                      };
-                                 path = input.path;
+                                 path = shown_path;
                                  truncated = false;
                                }
                          | None ->
@@ -925,17 +1507,104 @@ let execute ~cwd ~authorize (input : input) =
                                 next <> None || oversized <> None
                             | _ -> false
                           in
-                          Ok { output; path = input.path; truncated }
-                      | Error message -> Error message)))
-          | _ ->
-              Error ("Path is not a file or directory: " ^ resource))
+                          Ok { output; path = shown_path; truncated }
+                      | Error message -> Error message)
+                with
+                | Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR), _, _) ->
+                    raise Not_found_path
+                | Unix.Unix_error _ -> raise Unable_read)
+        | _ -> Error ("Path is not a file or directory: " ^ resource)
+      in
+      (* Filename recovery: a unique sibling whose name is
+         canonical-equal (NFC/NBSP/curly quote) to the requested
+         basename.  It shares the directory approval but checks
+         its own read rules; a directory recovery is still
+         missing. *)
+      let alternate_path (target : File_access.target) =
+        let folder = dirname target.absolute in
+        match Sys.readdir folder with
+        | exception Sys_error _ -> None
+        | entries ->
+            let wanted = canonical (basename target.absolute) in
+            let matches =
+              Array.to_list entries
+              |> List.filter (fun entry ->
+                     let path =
+                       if folder = "/" then "/" ^ entry
+                       else folder ^ "/" ^ entry
+                     in
+                     (match (Unix.stat path).Unix.st_kind with
+                      | Unix.S_REG -> true
+                      | _ -> false
+                      | exception Unix.Unix_error _ -> false)
+                     && canonical entry = wanted)
+            in
+            (match matches with
+             | [ entry ] ->
+                 Some
+                   (if folder = "/" then "/" ^ entry
+                    else folder ^ "/" ^ entry)
+             | _ -> None)
+      in
+      let missing () =
+        Error (missing_message ~cwd ~allows_read ~input:input.path target)
+      in
+      match authorize_target target with
+      | Error message -> Error message
+      | Ok () -> (
+          let effective = ref target in
+          let result =
+            try read_target target input.path
+            with
+            | Unable_read -> Error ("Unable to read " ^ input.path)
+            | Not_found_path -> (
+                match alternate_path target with
+                | None -> missing ()
+                | Some alternate -> (
+                    let alternate_target =
+                      resolve_target ~cwd ?project_directory ?home
+                        ~kind:File_access.File alternate
+                    in
+                    match authorize_target ~sibling:true alternate_target with
+                    | Error message -> Error message
+                    | Ok () -> (
+                        effective := alternate_target;
+                        try
+                          match read_target alternate_target input.path with
+                          | Ok { output = Directory _; _ } -> missing ()
+                          | Ok result ->
+                              let shown =
+                                let dir = dirname input.path in
+                                if dir = "." then basename alternate
+                                else if dir = "/" then "/" ^ basename alternate
+                                else dir ^ "/" ^ basename alternate
+                              in
+                              Ok { result with path = shown }
+                          | Error _ as error -> error
+                        with
+                        | Not_found_path -> missing ()
+                        | Unable_read ->
+                            Error ("Unable to read " ^ input.path))))
+          in
+          (* After a successful read, discover nearby AGENTS.md /
+             CLAUDE.md; discovery failures never fail the read. *)
+          (match (result, discover) with
+           | Ok ok, Some discover ->
+               (try
+                  discover
+                    {
+                      absolute = !effective.absolute;
+                      is_directory =
+                        (match ok.output with
+                         | Directory _ -> true
+                         | _ -> false);
+                      external_ = !effective.external_directory <> None;
+                    }
+                with _ -> ())
+           | _ -> ());
+          finish result)
 
 (* ---------- model content ---------- *)
-
-let size_text bytes =
-  if bytes >= 1024 * 1024 then
-    Printf.sprintf "%.1f MB" (float_of_int bytes /. 1024. /. 1024.)
-  else Printf.sprintf "%d KB" ((bytes + 1023) / 1024)
 
 let media_kind mime =
   if mime = "application/pdf" then "PDF"
