@@ -677,7 +677,14 @@ type managed_statement = {
   m_action : string;
   m_resource : string;
   m_effect : string; (* allow | deny *)
+  m_message : string;
 }
+
+let policy_blocked_message organization =
+  match organization with
+  | Some name when name <> "" -> "Blocked by " ^ name ^ "'s policy"
+  | Some _ -> "Blocked by your organization's policy"
+  | None -> "Blocked by configuration policy"
 
 let managed_match ?options ?tool_action ?tool_resource statements action
     resource =
@@ -720,18 +727,20 @@ let opaque_shell_denied statements action =
 (* tool.use deny outranks experimental.tool.auto deny (fresh ask). *)
 let managed_tool_policy ?options statements (request : request) =
   let denied =
-    List.exists
+    List.find_map
       (fun resource ->
         match
           managed_match ?options ~tool_action:request.action ~tool_resource:resource statements "tool.use"
             (request.action ^ ":" ^ resource)
         with
-        | Some statement -> statement.m_effect = "deny"
-        | None -> false)
+        | Some statement when statement.m_effect = "deny" ->
+            Some statement.m_message
+        | _ -> None)
       request.resources
   in
-  if denied then Some (Managed_deny "Blocked by configuration policy")
-  else
+  match denied with
+  | Some message -> Some (Managed_deny message)
+  | None ->
     let auto_denied =
       List.exists
         (fun resource ->

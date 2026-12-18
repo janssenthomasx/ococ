@@ -16,6 +16,13 @@
 type entry =
   | Document of { path : string option; info : Config.t }
   | Directory of string
+  (* ConfigIntegration.Document (config/integration.ts): Console
+     document carrying organization for policy messages. *)
+  | Integration of {
+      integration_id : string;
+      organization : string option;
+      info : Config.t;
+    }
 
 type sourced_diagnostic = { source : string; diagnostic : Config.diagnostic }
 
@@ -3676,6 +3683,8 @@ let project_overlay_enabled ?getenv entries =
   in
   let experimental_of = function
     | Document { info; _ } -> List.assoc_opt "experimental" info.Config.extra
+    | Integration { info; _ } ->
+        List.assoc_opt "experimental" info.Config.extra
     | Directory _ -> None
   in
   let last_experimental =
@@ -3746,6 +3755,7 @@ let load ?getenv ?content ~(paths : Global_paths.t)
                           { Config.empty with Config.policies = info.policies };
                       })
              | None -> None)
+         | Integration _ -> None
          | Directory _ -> None)
     |> List.rev
   in
@@ -3755,6 +3765,7 @@ let load ?getenv ?content ~(paths : Global_paths.t)
         | Document { path; info } ->
             Document
               { path; info = { info with Config.policies = None } }
+        | Integration _ as entry -> entry
         | Directory _ as entry -> entry)
       managed
   in
@@ -3825,7 +3836,10 @@ let load ?getenv ?content ~(paths : Global_paths.t)
   let config =
     Config.merge
       (List.filter_map
-         (function Document { info; _ } -> Some info | Directory _ -> None)
+         (function
+           | Document { info; _ } -> Some info
+           | Integration { info; _ } -> Some info
+           | Directory _ -> None)
          entries)
   in
   {

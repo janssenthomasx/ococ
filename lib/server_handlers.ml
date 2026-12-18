@@ -63,6 +63,15 @@ type context = {
   on_skill_activated :
     (session_id:string -> id:string -> name:string -> text:string -> unit)
     option;
+  (* Per-location skill registry (location-services.ts): skills for
+     a session directory, resolved fresh; resolve additionally
+     confirms MCP URI addresses, Error is a SkillLoadError message. *)
+  skill_registry : (directory:string -> Instructions.skill list) option;
+  skill_resolve :
+    (directory:string ->
+     string ->
+     (Instructions.skill option, string) result)
+    option;
   (* durable session writes (create/update/remove/switch): the
      in-memory store alone loses serve-created sessions on exit,
      so /sessions history must persist through the wired store *)
@@ -86,7 +95,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(agents = [])
     ?(config_entries = []) ?worktree ?(deep = Session_deep.make_state ())
     ?compaction_wake ?prompt_wake ?on_inbox_enqueued ?prompt_wake_inbox
-    ?on_skill_activated ?prompt_hook ?persist_session ?remove_session ?config_defect store =
+    ?on_skill_activated ?skill_registry ?skill_resolve ?prompt_hook ?persist_session ?remove_session ?config_defect store =
   {
     store;
     directory;
@@ -110,6 +119,8 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     on_inbox_enqueued;
     prompt_wake_inbox;
     on_skill_activated;
+    skill_registry;
+    skill_resolve;
     prompt_hook;
     persist_session;
     remove_session;
@@ -902,13 +913,59 @@ let find_message_owner ctx message_id =
    Skill.prepare output, mention?}, repeats keep only {id, name,
    mention?}; skills: [] omits the field; an unknown or policy-denied
    id fails the prompt with InvalidRequestError field "skills". *)
-let materialize_prompt_skills payload =
+let skill_load_error id message =
+  error "SkillLoadError" [ ("skill", Json.String id) ] message
+
+let registry_skills ctx directory =
+  match ctx.skill_registry with
+  | Some registry -> registry ~directory
+  | None ->
+      !(Server_gap.collection Server_gap.default_state "skill")
+      |> List.filter_map (fun item ->
+             match Option.bind (Json.find "id" item) Json.as_string with
+             | None -> None
+             | Some id ->
+                 Some
+                   ({
+                      Instructions.id;
+                      name =
+                        Option.value
+                          (Option.bind (Json.find "name" item) Json.as_string)
+                          ~default:id;
+                      description =
+                        Option.bind (Json.find "description" item)
+                          Json.as_string;
+                      autoinvoke = None;
+                      path =
+                        Option.value
+                          (Option.bind (Json.find "path" item) Json.as_string)
+                          ~default:("skill://" ^ id ^ "/SKILL.md");
+                      content =
+                        Option.value
+                          (Option.bind (Json.find "content" item)
+                             Json.as_string)
+                          ~default:"";
+                      files =
+                        (match Json.find "files" item with
+                         | Some (Json.Array files) ->
+                             List.filter_map
+                               (fun file ->
+                                 Option.map
+                                   (fun name -> (name, ""))
+                                   (Json.as_string file))
+                               files
+                         | _ -> []);
+                      origin_server =
+                        Option.bind (Json.find "origin" item) (fun origin ->
+                            Option.bind (Json.find "server" origin)
+                              Json.as_string);
+                    }
+                     : Instructions.skill))
+
+let materialize_prompt_skills ctx directory payload =
   match Json.find "skills" payload with
   | Some (Json.Array []) -> Ok None
   | Some (Json.Array items) ->
-      let collection =
-        !(Server_gap.collection Server_gap.default_state "skill")
-      in
       let seen = ref [] in
       let mention item =
         match Json.find "mention" item with
@@ -922,70 +979,69 @@ let materialize_prompt_skills payload =
             | None -> go acc rest
             | Some id -> (
                 match List.assoc_opt id !seen with
-                | Some name ->
+                | Some (canonical, name) ->
                     go
                       (Json.Object
-                         ([ ("id", Json.String id); ("name", Json.String name) ]
+                         ([
+                            ("id", Json.String canonical);
+                            ("name", Json.String name);
+                          ]
                          @ mention item)
                       :: acc)
                       rest
                 | None -> (
-                    match
+                    let resolved =
                       if
                         Server_gap.policy_effect Server_gap.default_state
                           "skill.use" id
                         = Some "deny"
-                      then None
+                      then Ok None
                       else
-                        List.find_opt
-                          (fun candidate ->
-                            Json.find "id" candidate = Some (Json.String id))
-                          collection
-                    with
-                    | None ->
+                        match
+                          List.find_opt
+                            (fun (skill : Instructions.skill) ->
+                              skill.id = id)
+                            (registry_skills ctx directory)
+                        with
+                        | Some _ as found -> Ok found
+                        | None -> (
+                            match ctx.skill_resolve with
+                            | Some resolve -> resolve ~directory id
+                            | None -> Ok None)
+                    in
+                    match resolved with
+                    | Error message -> Error (skill_load_error id message)
+                    | Ok None ->
                         Error
                           (invalid_request ~field:"skills"
                              ("Skill not found: " ^ id))
-                    | Some found ->
-                        let name =
-                          Option.value
-                            (Option.bind (Json.find "name" found)
-                               Json.as_string)
-                            ~default:id
-                        in
-                        seen := (id, name) :: !seen;
-                        let skill : Instructions.skill =
-                          {
-                            id;
-                            name;
-                            description =
-                              Option.bind (Json.find "description" found)
-                                Json.as_string;
-                            autoinvoke = None;
-                            path =
-                              Option.value
-                                (Option.bind (Json.find "path" found)
-                                   Json.as_string)
-                                ~default:("skill://" ^ id ^ "/SKILL.md");
-                            content =
-                              Option.value
-                                (Option.bind (Json.find "content" found)
-                                   Json.as_string)
-                                ~default:"";
-                            files = [];
-                          }
-                        in
-                        let _directory, text = Instructions.prepare skill in
-                        go
-                          (Json.Object
-                             ([
-                                ("id", Json.String id);
-                                ("name", Json.String name);
-                                ("text", Json.String text);
-                              ]
-                             @ mention item)
-                          :: acc)
-                          rest)))
+                    | Ok (Some skill) ->
+                        if
+                          Server_gap.policy_effect
+                            Server_gap.default_state "skill.use" skill.id
+                          = Some "deny"
+                        then
+                          Error
+                            (invalid_request ~field:"skills"
+                               ("Skill not found: " ^ id))
+                        else (
+                          seen :=
+                            (id, (skill.id, skill.name))
+                            :: (skill.id, (skill.id, skill.name))
+                            :: !seen;
+                          let _directory, text =
+                            Instructions.prepare skill
+                          in
+                          go
+                            (Json.Object
+                               ([
+                                  ("id", Json.String skill.id);
+                                  ("name", Json.String skill.name);
+                                  ("text", Json.String text);
+                                ]
+                               @ mention item)
+                            :: acc)
+                            rest))))
       in
       go [] items
   | _ -> Ok None
@@ -1130,7 +1186,7 @@ let session_prompt ctx request params =
                       in
                       (text, delivery, payload)
                 in
-                match materialize_prompt_skills payload with
+                match materialize_prompt_skills ctx session.Session.location.directory payload with
                 | Error _ as error -> error
                 | Ok materialized_skills ->
                 let files =
@@ -2176,13 +2232,9 @@ let session_skill ctx request params =
         match id with
         | None -> Error (invalid_request ~field:"id" "id is required")
         | Some skill_id ->
-            let skills =
-              !(Server_gap.collection Server_gap.default_state "skill")
-            in
-            (* Session.skill (core/session/session.ts): resolve by id,
-               publish session.skill.activated (projected as a Skill
-               message carrying the instructions text), persist, and
-               resume execution unless resume is false. *)
+            (* Session.skill uses get, not resolve: MCP URI
+               addresses are SkillNotFound here; registry is the
+               session location's, fresh per request. *)
             match
               if
                 Server_gap.policy_effect Server_gap.default_state "skill.use"
@@ -2191,26 +2243,17 @@ let session_skill ctx request params =
               then None
               else
                 List.find_opt
-                  (fun item ->
-                    Json.find "id" item = Some (Json.String skill_id))
-                  skills
+                  (fun (skill : Instructions.skill) -> skill.id = skill_id)
+                  (registry_skills ctx session.Session.location.directory)
             with
             | None ->
                 Error
                   (error "SkillNotFoundError"
                      [ ("skill", Json.String skill_id) ]
                      ("Skill not found: " ^ skill_id))
-            | Some item ->
-                let name =
-                  Option.value
-                    (Option.bind (Json.find "name" item) Json.as_string)
-                    ~default:skill_id
-                in
-                let text =
-                  Option.value
-                    (Option.bind (Json.find "content" item) Json.as_string)
-                    ~default:""
-                in
+            | Some skill ->
+                let name = skill.name in
+                let text = Instructions.instructions_text skill in
                 ignore
                   (Session.add_message session
                      (Message.skill ~skill:skill_id ~name text));

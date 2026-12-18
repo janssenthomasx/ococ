@@ -341,7 +341,15 @@ type skill = {
   path : string;
   content : string;
   files : (string * string) list;
+  origin_server : string option;
 }
+
+let instructions_text skill =
+  match skill.origin_server with
+  | Some server ->
+      "This skill comes from MCP server \"" ^ server
+      ^ "\", not from this machine.\n\n" ^ skill.content
+  | None -> skill.content
 
 type source =
   | Directory_source of string
@@ -1699,6 +1707,7 @@ let parse_skill_file ~directory ~filepath content =
               path = filepath;
               content = body;
               files = [];
+              origin_server = None;
             })
 
 let load_skill_directory directory =
@@ -1799,7 +1808,7 @@ let to_model_output skill files =
        "<skill_content name=\"" ^ skill.name ^ "\">";
        "# Skill: " ^ skill.name;
        "";
-       trim skill.content;
+       trim (instructions_text skill);
        "";
        "Base directory for this skill: " ^ directory;
        "Relative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.";

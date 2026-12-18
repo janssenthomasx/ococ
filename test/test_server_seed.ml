@@ -94,6 +94,7 @@ let () =
           path = "/skills/demo/SKILL.md";
           content = "body";
           files = [];
+          origin_server = None;
         };
       ]
   in

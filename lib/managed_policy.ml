@@ -6,7 +6,10 @@
    are evaluated in Permission.decide. Statements keep config entry
    order (earliest-loaded first) and the earliest match wins. *)
 
-let statements_of_json policies =
+let statements_of_json ?message policies =
+  let message =
+    Option.value message ~default:"Blocked by configuration policy"
+  in
   List.filter_map
     (fun policy ->
       match
@@ -21,6 +24,10 @@ let statements_of_json policies =
               Permission.m_action = action;
               m_resource = resource;
               m_effect = effect;
+              m_message =
+                Option.value
+                  (Option.bind (Json.find "message" policy) Json.as_string)
+                  ~default:message;
             }
       | _ -> None)
     policies
@@ -32,6 +39,15 @@ let statements_of_entries entries =
     (fun entry ->
       match entry with
       | Config_load.Directory _ -> []
+      | Config_load.Integration { organization; info; _ } ->
+          List.rev
+            (statements_of_json
+               ~message:
+                 (Permission.policy_blocked_message
+                    (match organization with
+                     | Some _ as org -> org
+                     | None -> Some ""))
+               (Option.value info.Config.policies ~default:[]))
       | Config_load.Document { info; _ } ->
           (* Earliest-loaded document wins; within a document the
              last statement wins (managed-policy.ts findLast over

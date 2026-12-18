@@ -2649,12 +2649,40 @@ let load_config_only () =
    defect 500 shape. CLI commands keep raising. *)
 let serve_config_defect : string option ref = ref None
 
+(* Console integration document (plugin/provider/opencode.ts):
+   policies + organization from credential metadata orgName,
+   inserted after managed policies in config entries. *)
+let console_entry : Config_load.entry option ref = ref None
+
+let insert_console_entry entries =
+  match !console_entry with
+  | None -> entries
+  | Some entry ->
+      let entries =
+        List.filter
+          (function
+            | Config_load.Integration { integration_id; _ } ->
+                integration_id <> "opencode"
+            | _ -> true)
+          entries
+      in
+      let rec go acc = function
+        | [] -> List.rev (entry :: acc)
+        | (Config_load.Document { info; _ } as head) :: rest
+          when info.Config.policies <> None
+               && info = { Config.empty with Config.policies = info.policies } ->
+            go (head :: acc) rest
+        | rest -> List.rev acc @ (entry :: rest)
+      in
+      go [] entries
+
 (* Agent documents in config entry order: JSON documents plus
    agent/mode markdown files from each Directory entry. *)
 let agent_documents entries =
   List.concat_map
     (function
       | Config_load.Document { info; _ } -> [ info ]
+      | Config_load.Integration { info; _ } -> [ info ]
       | Config_load.Directory path -> Agent.documents_of_directory path)
     entries
 
@@ -3455,6 +3483,20 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                   ~source:"console" (Json.to_string remote)
               with
               | Some remote_config, _, _ ->
+                  console_entry :=
+                    Some
+                      (Config_load.Integration
+                         {
+                           integration_id = "opencode";
+                           organization =
+                             (match metadata with
+                              | Some fields -> (
+                                  match List.assoc_opt "orgName" fields with
+                                  | Some (Json.String name) -> Some name
+                                  | _ -> None)
+                              | None -> None);
+                           info = remote_config;
+                         });
                   let merged, _ =
                     Models_catalog.apply_config catalog remote_config
                   in
@@ -3625,7 +3667,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
   let ctx =
     {
       config;
-      config_entries;
+      config_entries = insert_console_entry config_entries;
       wired;
       store;
       credentials;
@@ -3657,6 +3699,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
       in
       catalog_base := base;
       merged_base := base;
+      ctx.config_entries <- insert_console_entry ctx.config_entries;
       ctx.catalog <- finalize_catalog base);
   ctx_ref := Some ctx;
   shell_notice_ctx := Some ctx;
@@ -3679,6 +3722,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
           let base = compute_catalog () in
           catalog_base := base;
           merged_base := base;
+          ctx.config_entries <- insert_console_entry ctx.config_entries;
           ctx.catalog <- finalize_catalog base);
   if defer_plugins then
     (* Server plugins (npm install + JS host setup) load off the
@@ -4215,12 +4259,19 @@ let namespace_mcp_registry : Mcp_wiring.t option ref = ref None
 (* MCP-origin skills (plugin/mcp-skill.ts) over the connected MCP
    registry, when one exists: listed skills register as
    server:name, confirmed ones resolve by SKILL.md URI. *)
+let mcp_skill_registry_cache :
+    (Mcp_wiring.t * Mcp_skill.registry) option ref =
+  ref None
+
 let mcp_skill_registry () =
   match !namespace_mcp_registry with
   | None -> None
-  | Some registry ->
-      Some
-        (Mcp_skill.create
+  | Some registry -> (
+      match !mcp_skill_registry_cache with
+      | Some (owner, cached) when owner == registry -> Some cached
+      | _ ->
+          let created =
+            Mcp_skill.create
            ~read_skill:(fun ~server ~entry ~file ->
              match
                Mcp_wiring.read_skill registry ~server entry ?ref:file ()
@@ -4243,9 +4294,12 @@ let mcp_skill_registry () =
                         | `Frontmatter -> "frontmatter"),
                         mismatch.Mcp.message ))
              | Error (`Failed message) -> Error (`Failed message))
-           ~get_skill:(fun ~server ~uri ->
-             Mcp_wiring.get_skill registry ~server ~uri)
-           (Mcp_wiring.skills registry))
+              ~get_skill:(fun ~server ~uri ->
+                Mcp_wiring.get_skill registry ~server ~uri)
+              (Mcp_wiring.skills registry)
+          in
+          mcp_skill_registry_cache := Some (registry, created);
+          Some created)
 
 (* Builtin skills (plugin/skill.ts, codemode-agents.ts): registered
    first, config/MCP skills override by id keeping position. *)
@@ -4364,6 +4418,7 @@ let builtin_skills ctx =
       path = "skill://" ^ id ^ "/SKILL.md";
       content;
       files;
+      origin_server = None;
     }
   in
   [
@@ -4617,6 +4672,12 @@ let subagent_depth_limit ctx =
       (fun acc entry ->
         match entry with
         | Config_load.Document { info; _ } -> (
+            match List.assoc_opt "experimental" info.Config.extra with
+            | Some (Json.Object fields as value)
+              when List.mem_assoc "subagent_depth" fields ->
+                Some value
+            | _ -> acc)
+        | Config_load.Integration { info; _ } -> (
             match List.assoc_opt "experimental" info.Config.extra with
             | Some (Json.Object fields as value)
               when List.mem_assoc "subagent_depth" fields ->
@@ -6583,6 +6644,13 @@ let media_setting ctx kind =
       (fun acc entry ->
         match entry with
         | Config_load.Document { info; _ } -> (
+            match List.assoc_opt "experimental" info.Config.extra with
+            | Some (Json.Object experimental) -> (
+                match List.assoc_opt key experimental with
+                | Some _ as value -> value
+                | None -> acc)
+            | _ -> acc)
+        | Config_load.Integration { info; _ } -> (
             match List.assoc_opt "experimental" info.Config.extra with
             | Some (Json.Object experimental) -> (
                 match List.assoc_opt key experimental with
@@ -8759,6 +8827,27 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
                   match !compaction_wake_hook with
                   | Some wake -> wake session_id
                   | None -> ()))
+            ~skill_registry:(fun ~directory -> skills_of ~directory ctx)
+            ~skill_resolve:(fun ~directory id ->
+              match
+                List.find_opt
+                  (fun (skill : Instructions.skill) -> skill.id = id)
+                  (skills_of ~directory ctx)
+              with
+              | Some _ as found -> Ok found
+              | None -> (
+                  match mcp_skill_registry () with
+                  | None -> Ok None
+                  | Some registry -> (
+                      match Mcp_skill.resolve registry id with
+                      | Error message -> Error message
+                      | Ok None -> Ok None
+                      | Ok (Some resolved) ->
+                          Ok
+                            (List.find_opt
+                               (fun (skill : Instructions.skill) ->
+                                 skill.id = resolved)
+                               (Mcp_skill.skills registry)))))
             ~config_entries:(Server_seed.entries_json ctx.config_entries)
             ~persist_session:(persist_session ctx)
             ctx.store
@@ -16563,6 +16652,29 @@ let server_command_registry ctx ~directory ~mcp_registry =
                          description = json_string_field command "description";
                        }))
             (Option.value info.Config.commands ~default:[])
+      | Config_load.Integration { info; _ } ->
+          List.iter
+            (fun (name, command) ->
+              match json_string_field command "template" with
+              | None -> ()
+              | Some template ->
+                  add name
+                    (Command_template
+                       {
+                         template;
+                         agent = json_string_field command "agent";
+                         model =
+                           command_model_of_json (Json.find "model" command);
+                         subagent =
+                           (match Json.find "subagent" command with
+                           | Some (Json.Bool flag) -> Some flag
+                           | _ -> (
+                               match Json.find "subtask" command with
+                               | Some (Json.Bool flag) -> Some flag
+                               | _ -> None));
+                         description = json_string_field command "description";
+                       }))
+            (Option.value info.Config.commands ~default:[])
       | Config_load.Directory path ->
           List.iter
             (fun (command : Server_seed.markdown_command) ->
@@ -17296,6 +17408,27 @@ let serve_command args =
                                       ("text", Json.String text);
                                     ]))
                            !serve_event_producer)
+                     ~skill_registry:(fun ~directory -> skills_of ~directory ctx)
+                     ~skill_resolve:(fun ~directory id ->
+              match
+                List.find_opt
+                  (fun (skill : Instructions.skill) -> skill.id = id)
+                  (skills_of ~directory ctx)
+              with
+              | Some _ as found -> Ok found
+              | None -> (
+                  match mcp_skill_registry () with
+                  | None -> Ok None
+                  | Some registry -> (
+                      match Mcp_skill.resolve registry id with
+                      | Error message -> Error message
+                      | Ok None -> Ok None
+                      | Ok (Some resolved) ->
+                          Ok
+                            (List.find_opt
+                               (fun (skill : Instructions.skill) ->
+                                 skill.id = resolved)
+                               (Mcp_skill.skills registry)))))
                      ~prompt_hook:(fun ~session_id:_ ~message_id:_ ~event ->
                        match ctx.plugin_wiring with
                        | None -> event
@@ -19247,6 +19380,10 @@ let config_entry_json = function
   | Config_load.Directory path ->
       Json.Object
         [ ("type", Json.String "directory"); ("path", Json.String path) ]
+  | Config_load.Integration { info; _ } ->
+      Json.Object
+        [ ("type", Json.String "document");
+          ("info", Config.info_to_json info) ]
 
 let debug_config_command args =
   if has_help args then begin

@@ -4,7 +4,7 @@ let check name condition =
   if not condition then failwith ("par67: " ^ name)
 
 let stmt action resource effect =
-  { Permission.m_action = action; m_resource = resource; m_effect = effect }
+  { Permission.m_action = action; m_resource = resource; m_effect = effect; m_message = "Blocked by configuration policy" }
 
 let request ?save ?(metadata = []) action resources =
   Permission.make_request ~session_id:"ses_test" ~action ~resources ?save
@@ -280,6 +280,8 @@ let () =
      mention preserved; [] omits *)
   (match
      Server_handlers.materialize_prompt_skills
+       (Server_handlers.make_context (Session_store.create_store ()))
+       "."
        (match
           Json.parse
             {|{"skills":[{"id":"demo","mention":"@demo"},{"id":"demo","mention":"@demo"}]}|}
@@ -295,6 +297,8 @@ let () =
   | _ -> check "prompt skills materialize" false);
   check "empty skills omitted"
     (Server_handlers.materialize_prompt_skills
+       (Server_handlers.make_context (Session_store.create_store ()))
+       "."
        (Json.Object [ ("skills", Json.Array []) ])
      = Ok None);
   (* serve permission create goes through managed decide and the

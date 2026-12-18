@@ -346,16 +346,16 @@ let read registry skill id digest file =
           Hashtbl.replace registry.cache cache_key result;
           Ok result
       | Error (`Mismatch (check, detail)) ->
+          ignore check;
           Error
-            (Printf.sprintf
-               "MCP skill %s file %s failed %s check: %s" id
+            (Printf.sprintf "Failed to load %s of skill %s: %s"
                (Option.value file ~default:manifest_name)
-               check detail)
+               id detail)
       | Error (`Failed detail) ->
           Error
-            (Printf.sprintf "MCP skill %s file %s unavailable: %s" id
+            (Printf.sprintf "Failed to load %s of skill %s: %s"
                (Option.value file ~default:manifest_name)
-               detail))
+               id detail))
 
 (* Materialize one registered skill: content is the cached SKILL.md
    body when loaded once, else read now (and cached). *)
@@ -382,6 +382,7 @@ let materialize registry (skill, id) =
         path = Instructions.uri ~file:manifest_name id;
         content;
         files = [];
+        origin_server = Some skill.server;
       })
     content
 
@@ -406,7 +407,7 @@ let resolve registry id =
           | Error detail ->
               Error
                 (Printf.sprintf
-                   "MCP skill %s not confirmed by %s (%s): %s" id server uri
+                   "MCP server \"%s\" did not confirm %s: %s" server uri
                    detail)
           | Ok entry ->
               let accepted, _ = accept [ (server, entry) ] in

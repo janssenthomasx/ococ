@@ -304,6 +304,7 @@ let commands_with ?(plugin_commands = []) ~entries ~mcp_prompts (config : Config
     List.concat_map
       (function
         | Config_load.Document { info; _ } -> configured_of info
+        | Config_load.Integration { info; _ } -> configured_of info
         | Config_load.Directory directory ->
             scan_markdown_commands directory
             |> List.map (fun command -> (command.name, command.description)))
@@ -384,6 +385,7 @@ let references ~directory ~home ~repos entries =
     (fun entry ->
       match entry with
       | Config_load.Directory _ -> []
+      | Config_load.Integration _ -> []
       | Config_load.Document { path; info } -> (
           let base =
             match path with
@@ -734,7 +736,7 @@ let policy_actions =
     "websearch.use";
   ]
 
-let normalize_policy value =
+let normalize_policy ?message value =
   match
     ( Json.find "action" value,
       Json.find "resource" value,
@@ -763,11 +765,19 @@ let normalize_policy value =
       in
       Some
         (obj
-           [
-             ("action", str action);
-             ("resource", str resource);
-             ("effect", str effect);
-           ])
+           ([
+              ("action", str action);
+              ("resource", str resource);
+              ("effect", str effect);
+            ]
+           @
+           match
+             ( message,
+               Option.bind (Json.find "message" value) Json.as_string )
+           with
+           | _, Some m -> [ ("message", str m) ]
+           | Some m, None -> [ ("message", str m) ]
+           | None, None -> []))
   | _ -> None
 
 (* Policies evaluate earliest-loaded first (config.ts), so the
@@ -778,6 +788,15 @@ let policies entries =
     (fun entry ->
       match entry with
       | Config_load.Directory _ -> []
+      | Config_load.Integration { organization; info; _ } ->
+          Option.value info.Config.policies ~default:[]
+          |> List.filter_map
+               (normalize_policy
+                  ~message:
+                    (Permission.policy_blocked_message
+                       (match organization with
+                        | Some _ as org -> org
+                        | None -> Some "")))
       | Config_load.Document { info; _ } ->
           Option.value info.Config.policies ~default:[]
           |> List.filter_map normalize_policy)
@@ -839,6 +858,8 @@ let resolve_flags ?(getenv = Sys.getenv_opt) ~channel entries =
   let experimental_of entry =
     match entry with
     | Config_load.Document { info; _ } ->
+        List.assoc_opt "experimental" info.Config.extra
+    | Config_load.Integration { info; _ } ->
         List.assoc_opt "experimental" info.Config.extra
     | Config_load.Directory _ -> None
   in
@@ -939,6 +960,16 @@ let policies_evaluation entries =
     (fun entry ->
       match entry with
       | Config_load.Directory _ -> []
+      | Config_load.Integration { organization; info; _ } ->
+          List.rev
+            (Option.value info.Config.policies ~default:[]
+            |> List.filter_map
+                 (normalize_policy
+                    ~message:
+                      (Permission.policy_blocked_message
+                         (match organization with
+                          | Some _ as org -> org
+                          | None -> Some ""))))
       | Config_load.Document { info; _ } ->
           List.rev
             (Option.value info.Config.policies ~default:[]
@@ -990,5 +1021,8 @@ let entry_json = function
         @ [ ("info", Config.info_to_json info) ])
   | Config_load.Directory path ->
       obj [ ("type", str "directory"); ("path", str path) ]
+  | Config_load.Integration { info; _ } ->
+      (* Wire Entry schema strips organization (schema/config.ts). *)
+      obj [ ("type", str "document"); ("info", Config.info_to_json info) ]
 
 let entries_json entries = List.map entry_json entries

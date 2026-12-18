@@ -564,7 +564,7 @@ let set_registry state registry =
 (* Managed policy over the seeded statements (entry order,
    earliest-loaded wins): handlers/integration.ts requireConnectable
    and server/src/remote-access.ts. *)
-let policy_effect state action resource =
+let policy_statement state action resource =
   List.find_map
     (fun policy ->
       match
@@ -574,18 +574,24 @@ let policy_effect state action resource =
       with
       | Some a, Some r, Some effect
         when a = action && Permission.wildcard_match resource r ->
-          Some effect
+          Some
+            ( effect,
+              Option.value (string_field policy "message")
+                ~default:"Blocked by configuration policy" )
       | _ -> None)
     state.policies
+
+let policy_effect state action resource =
+  Option.map fst (policy_statement state action resource)
 
 let pair_denied_message state =
   match state.pair_denied with
   | Some _ as message -> message
   | None ->
-      if policy_effect state "experimental.server.pair" "*" = Some "deny"
-      then
-        Some "Blocked by configuration policy: remote access is turned off"
-      else None
+      match policy_statement state "experimental.server.pair" "*" with
+      | Some ("deny", message) ->
+          Some (message ^ ": remote access is turned off")
+      | _ -> None
 
 (* --- server.pair / server.connect (pairing.ts: 16 random bytes
    base64url, 5 minute TTL, single use, capacity 1000) --- *)
@@ -5430,16 +5436,15 @@ let integration_connect_denied state integration_id =
         | None -> false)
     | None -> false
   in
-  if
-    (not is_mcp)
-    && policy_effect state "integration.connect" integration_id
-       = Some "deny"
-  then
-    Some
-      (invalid ~kind:"integration_policy"
-         ("Blocked by configuration policy: connecting " ^ integration_id
-        ^ " is not allowed"))
-  else None
+  match
+    if is_mcp then None
+    else policy_statement state "integration.connect" integration_id
+  with
+  | Some ("deny", message) ->
+      Some
+        (invalid ~kind:"integration_policy"
+           (message ^ ": connecting " ^ integration_id ^ " is not allowed"))
+  | _ -> None
 
 let integration_handler state request operation params =
   let directory = location_directory state request in
