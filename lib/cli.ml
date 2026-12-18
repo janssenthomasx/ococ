@@ -3080,7 +3080,323 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
               | _ -> catalog))
         catalog configured
   in
-  let discover_models catalog = discover_gateway (discover_local catalog) in
+  (* Subscription discovery (github-copilot/digitalocean/litellm/
+     google-ai-plan/gitlab/console): live model lists replace or
+     extend the static catalog for connected accounts. *)
+  let credential_for integration_id =
+    Credential.all credentials
+    |> List.find_opt (fun (e : Credential.entry) ->
+           e.integration_id = integration_id)
+  in
+  let metadata_string metadata name =
+    Option.bind metadata (List.assoc_opt name)
+    |> Option.fold ~none:None ~some:Json.as_string
+  in
+  let replace_snapshot catalog (updated : Models_catalog.snapshot) =
+    if
+      List.exists
+        (fun (s : Models_catalog.snapshot) -> s.provider.id = updated.provider.id)
+        catalog
+    then
+      List.map
+        (fun (s : Models_catalog.snapshot) ->
+          if s.provider.id = updated.provider.id then updated else s)
+        catalog
+    else catalog @ [ updated ]
+  in
+  let find_snapshot catalog id =
+    List.find_opt
+      (fun (s : Models_catalog.snapshot) -> s.provider.id = id)
+      catalog
+  in
+  let discover_copilot catalog =
+    match find_snapshot catalog "github-copilot" with
+    | None -> catalog
+    | Some snapshot ->
+        let token, metadata =
+          match credential_for "github-copilot" with
+          | Some { value = Credential.OAuth { refresh; metadata; _ }; _ } ->
+              (Some refresh, metadata)
+          | Some { value = Credential.Key { key; metadata }; _ } ->
+              (Some key, metadata)
+          | _ ->
+              ( Sys.getenv_opt "COPILOT_GITHUB_TOKEN",
+                None )
+        in
+        (match token with
+         | None | Some "" -> catalog
+         | Some token ->
+             let enterprise = metadata_string metadata "enterpriseUrl" in
+             let user_url =
+               (match enterprise with
+                | Some domain -> "https://api." ^ domain
+                | None -> "https://api.github.com")
+               ^ "/copilot_internal/user"
+             in
+             let endpoint =
+               discovery_http ~method_:"GET" ~url:user_url
+                 ~headers:
+                   [
+                     ("accept", "application/json");
+                     ("authorization", "Bearer " ^ token);
+                     ("user-agent", user_agent ());
+                     ( "x-github-api-version",
+                       Subscription_models.Copilot.user_api_version );
+                   ]
+                 ~body:None
+               |> (fun result ->
+                    match result with
+                    | Some json -> (
+                        match Json.find "endpoints" json with
+                        | Some e ->
+                            Option.bind (Json.find "api" e) Json.as_string
+                        | None -> None)
+                    | None -> None)
+             in
+             let root =
+               match endpoint with
+               | Some url when url <> "" ->
+                   Provider_plugins.strip_trailing_slashes url
+               | _ -> (
+                   match metadata_string metadata "apiEndpoint" with
+                   | Some url when url <> "" -> url
+                   | _ -> (
+                       match enterprise with
+                       | Some domain -> "https://copilot-api." ^ domain
+                       | None -> "https://api.githubcopilot.com"))
+             in
+             let headers =
+               Option.value snapshot.provider.headers ~default:[]
+               @ [
+                   ("authorization", "Bearer " ^ token);
+                   ("user-agent", user_agent ());
+                   ( "x-github-api-version",
+                     Subscription_models.Copilot.api_version );
+                 ]
+             in
+             let models_json =
+               discovery_http ~method_:"GET" ~url:(root ^ "/models")
+                 ~headers ~body:None
+             in
+             let tiers =
+               match
+                 discovery_http ~method_:"GET" ~url:(root ^ "/meta")
+                   ~headers ~body:None
+               with
+               | Some json -> Subscription_models.Copilot.decode_tiers json
+               | None -> Subscription_models.Copilot.standard_tiers
+             in
+             let models =
+               match models_json with
+               | Some json ->
+                   let remotes =
+                     Subscription_models.Copilot.decode_models json
+                   in
+                   if remotes = [] then
+                     List.map
+                       (Subscription_models.Copilot.route_catalog ~root)
+                       snapshot.models
+                   else
+                     Subscription_models.Copilot.derive ~root remotes
+                       snapshot.models tiers
+               | None ->
+                   List.map
+                     (Subscription_models.Copilot.route_catalog ~root)
+                     snapshot.models
+             in
+             replace_snapshot catalog { snapshot with models })
+  in
+  let discover_digitalocean catalog =
+    match (find_snapshot catalog "digitalocean", credential_for "digitalocean") with
+    | Some snapshot, Some { value = Credential.OAuth { access; expires; method_id = "browser"; _ }; _ }
+      when expires = 0 || float_of_int expires > Unix.gettimeofday () *. 1000. ->
+        (match
+           discovery_http ~method_:"GET"
+             ~url:"https://api.digitalocean.com/v2/gen-ai/models/routers"
+             ~headers:
+               [
+                 ("accept", "application/json");
+                 ("authorization", "Bearer " ^ access);
+                 ("user-agent", user_agent ());
+               ]
+             ~body:None
+         with
+         | None -> catalog
+         | Some json ->
+             let routers = Subscription_models.digitalocean_models json in
+             let existing =
+               List.filter
+                 (fun (m : Models_catalog.model_info) ->
+                   not
+                     (List.exists
+                        (fun (r : Models_catalog.model_info) -> r.id = m.id)
+                        routers))
+                 snapshot.models
+             in
+             replace_snapshot catalog
+               { snapshot with models = existing @ routers })
+    | _ -> catalog
+  in
+  let discover_litellm catalog =
+    match find_snapshot catalog "litellm" with
+    | None -> catalog
+    | Some snapshot ->
+        let credential = credential_for "litellm" in
+        let metadata =
+          match credential with
+          | Some { value = Credential.OAuth { metadata; _ }; _ } -> metadata
+          | Some { value = Credential.Key { metadata; _ }; _ } -> metadata
+          | _ -> None
+        in
+        let configured_base =
+          Option.bind snapshot.provider.settings
+            (Models_catalog.field_string "baseURL")
+        in
+        let root =
+          [ configured_base; metadata_string metadata "baseURL";
+            Sys.getenv_opt "LITELLM_BASE_URL";
+            Sys.getenv_opt "LITELLM_PROXY_URL" ]
+          |> List.find_map (fun v ->
+                 Option.bind v (fun url ->
+                     let url =
+                       Provider_plugins.strip_trailing_slashes (String.trim url)
+                     in
+                     if url = "" then None
+                     else if Provider_plugins.ends_with ~suffix:"/v1" url then
+                       Some (String.sub url 0 (String.length url - 3))
+                     else Some url))
+        in
+        (match root with
+         | None -> catalog
+         | Some root ->
+             let api_key =
+               match credential with
+               | Some { value = Credential.Key { key; _ }; _ } -> Some key
+               | Some { value = Credential.OAuth { access; _ }; _ } ->
+                   Some access
+               | _ ->
+                   Option.fold
+                     ~none:(Sys.getenv_opt "LITELLM_PROXY_API_KEY")
+                     ~some:(fun k -> Some k)
+                     (Sys.getenv_opt "LITELLM_API_KEY")
+             in
+             let headers =
+               ("accept", "application/json")
+               :: ("user-agent", user_agent ())
+               :: (match api_key with
+                   | Some key -> [ ("authorization", "Bearer " ^ key) ]
+                   | None -> [])
+               @ Option.value snapshot.provider.headers ~default:[]
+             in
+             let discovered =
+               match
+                 discovery_http ~method_:"GET" ~url:(root ^ "/v1/model/info")
+                   ~headers ~body:None
+               with
+               | Some json ->
+                   let items = Subscription_models.Litellm.decode_info json in
+                   if items = [] then
+                     match
+                       discovery_http ~method_:"GET"
+                         ~url:(root ^ "/v1/models") ~headers ~body:None
+                     with
+                     | Some listed ->
+                         Subscription_models.Litellm.decode_listed listed
+                     | None -> []
+                   else items
+               | None -> (
+                   match
+                     discovery_http ~method_:"GET" ~url:(root ^ "/v1/models")
+                       ~headers ~body:None
+                   with
+                   | Some listed ->
+                       Subscription_models.Litellm.decode_listed listed
+                   | None -> [])
+             in
+             if discovered = [] then catalog
+             else
+               let configured =
+                 Option.value config.providers ~default:[]
+                 |> List.assoc_opt "litellm"
+                 |> Option.fold ~none:[] ~some:(fun (p : Config.provider) ->
+                        Option.value p.models ~default:[] |> List.map fst)
+               in
+               replace_snapshot catalog
+                 {
+                   snapshot with
+                   provider =
+                     {
+                       snapshot.provider with
+                       name = "LiteLLM";
+                       activation = Models_catalog.Enabled;
+                       package = "@opencode/ai/providers/openai-compatible";
+                       settings =
+                         Some
+                           (Subscription_models.merge_settings
+                              snapshot.provider.settings
+                              [
+                                ("baseURL", Json.String (root ^ "/v1"));
+                                ("provider", Json.String "litellm");
+                              ]);
+                     };
+                   models =
+                     Subscription_models.Litellm.apply ~configured
+                       snapshot.models discovered;
+                 })
+  in
+  let discover_google_plan catalog =
+    match find_snapshot catalog "google" with
+    | None -> catalog
+    | Some google ->
+        replace_snapshot catalog
+          (Subscription_models.google_plan_snapshot google)
+  in
+  let discover_console catalog =
+    match credential_for "opencode" with
+    | Some { value; _ } -> (
+        let access, metadata =
+          match value with
+          | Credential.OAuth { access; metadata; _ } -> (access, metadata)
+          | Credential.Key { key; metadata } -> (key, metadata)
+          | Credential.External _ -> ("", None)
+        in
+        if access = "" then catalog
+        else
+          let server =
+            Connect.console_server (Option.value metadata ~default:[])
+          in
+          match
+            discovery_http ~method_:"GET"
+              ~url:(Connect.console_config_url ~server)
+              ~headers:
+                (("user-agent", user_agent ())
+                :: Connect.console_headers ~access
+                     ~metadata:(Option.value metadata ~default:[]))
+              ~body:None
+          with
+          | Some (Json.Object _ as remote) -> (
+              (* Console document merges as config: its providers
+                 overlay the catalog (ConfigProviderPlugin.integrate). *)
+              match
+                Config_load.parse_document ~home:paths.home ~dir:start
+                  ~source:"console" (Json.to_string remote)
+              with
+              | Some remote_config, _, _ ->
+                  let merged, _ =
+                    Models_catalog.apply_config catalog remote_config
+                  in
+                  merged
+              | None, _, _ -> catalog)
+          | _ -> catalog)
+    | None -> catalog
+  in
+  let discover_subscription catalog =
+    catalog |> discover_google_plan |> discover_copilot
+    |> discover_digitalocean |> discover_litellm |> discover_console
+  in
+  let discover_models catalog =
+    discover_subscription (discover_gateway (discover_local catalog))
+  in
   let connected_ids = ref (connected_ids_of ()) in
   let connected = ref (List.mem Free_models.provider_id !connected_ids) in
   (* Catalog: models.dev base through Catalog_fetch (populate /
