@@ -264,8 +264,10 @@ let () =
   in
   check "symlink prospective absolute"
     (target.absolute = tmp ^ "/escape/new.txt");
-  check "symlink prospective resource" (target.resource = "escape/new.txt");
-  check "symlink prospective internal" (target.external_directory = None);
+  check "symlink prospective resource"
+    (target.resource = tmp ^ "/escape/new.txt");
+  (* audit S3: symlink escaping the project is external *)
+  check "symlink prospective external" (target.external_directory <> None);
   Unix.mkdir (tmp ^ "/actual") 0o755;
   Unix.symlink (tmp ^ "/actual") (tmp ^ "/linked");
   let target =

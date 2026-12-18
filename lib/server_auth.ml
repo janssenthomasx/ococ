@@ -41,8 +41,22 @@ let sign ?(label = session_key_label) password payload =
   let key = Provider_bedrock.hmac_sha256 ~key:password label in
   base64url_encode (Provider_bedrock.hmac_sha256 ~key payload)
 
+(* Constant-time equality (audit S5): xor-fold every byte of
+   the fixed-length digests; no early exit on first mismatch. *)
+let ct_equal a b =
+  let la = String.length a and lb = String.length b in
+  let diff = ref (la lxor lb) in
+  for i = 0 to max la lb - 1 do
+    let ca = if i < la then Char.code a.[i] else 0 in
+    let cb = if i < lb then Char.code b.[i] else 0 in
+    diff := !diff lor (ca lxor cb)
+  done;
+  !diff = 0
+
 let equal_secret actual expected =
-  Provider_bedrock.sha256_raw actual = Provider_bedrock.sha256_raw expected
+  ct_equal
+    (Provider_bedrock.sha256_raw actual)
+    (Provider_bedrock.sha256_raw expected)
 
 (* verifySignature: "<digits>.<mac>", safe-integer timestamp,
    constant-shape MAC comparison. Returns the timestamp. *)
@@ -54,7 +68,7 @@ let verify_signature token mac =
       match int_of_string_opt stamp with
       | Some timestamp when timestamp >= 0 ->
           let expected = mac stamp in
-          if String.length actual = String.length expected && actual = expected
+          if ct_equal actual expected
           then Some timestamp
           else None
       | _ -> None)
@@ -103,5 +117,8 @@ let authorized ~username ~password config =
   match password_of config with
   | None -> false
   | Some expected ->
-      username = config.username
-      && (equal_secret password expected || verify_session password config)
+      let user_ok = ct_equal username config.username in
+      let pass_ok =
+        equal_secret password expected || verify_session password config
+      in
+      user_ok && pass_ok

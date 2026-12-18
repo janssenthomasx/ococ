@@ -223,16 +223,55 @@ let external_boundary context ~absolute ~kind =
        else Some (match root with Some root -> join root "*" | None -> contents));
   }
 
+(* Real path of the longest existing prefix plus the lexical
+   suffix, so a symlink inside the project pointing outside is
+   judged by where it actually lands (audit S3). Nonexistent
+   (memory-driver) paths fall back to the lexical form. *)
+let real_prefix path =
+  let path = normalize_absolute path in
+  let rec go current suffix =
+    let exists =
+      try
+        ignore (Unix.lstat current);
+        true
+      with Unix.Unix_error _ -> false
+    in
+    if exists then
+      let real =
+        try Unix.realpath current with Unix.Unix_error _ -> current
+      in
+      normalize_absolute
+        (List.fold_left Filename.concat real suffix)
+    else
+      let parent = dirname current in
+      if parent = current then path
+      else
+        go parent
+          (String.sub current
+             (String.length parent + if parent = "/" then 0 else 1)
+             (String.length current - String.length parent
+              - if parent = "/" then 0 else 1)
+           :: suffix)
+  in
+  go path []
+
 let resolve context ?kind ?working_directory input =
   let working =
     Option.value working_directory ~default:context.directory
   in
   let absolute = resolve_path ~home:context.home working input in
   let worktree = normalize_absolute context.project_directory in
-  let internal =
+  let lexical_internal =
     contains working absolute
     || (worktree <> "/" && contains worktree absolute)
   in
+  let real_absolute = real_prefix absolute in
+  let real_internal =
+    contains (real_prefix working) real_absolute
+    || (worktree <> "/"
+        && contains (real_prefix worktree) real_absolute)
+  in
+  let internal = lexical_internal && real_internal in
   if internal then
     let relative = relative working absolute in
     {
@@ -247,7 +286,11 @@ let resolve context ?kind ?working_directory input =
       absolute;
       resource = absolute;
       external_directory =
-        Some (external_boundary context ~absolute ~kind);
+        Some
+          (external_boundary context
+             ~absolute:
+               (if real_internal then absolute else real_absolute)
+             ~kind);
       environment_id = context.environment_id;
       machine = None;
     }

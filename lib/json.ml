@@ -417,7 +417,11 @@ let parse input =
      every few thousand values lets frames interleave; small
      inputs never yield. *)
   let values = ref 0 in
-  let rec parse_value () =
+  (* Depth cap (audit V3): unbounded nesting overflowed the
+     stack (segfault) on hostile config/provider JSON. *)
+  let max_depth = 512 in
+  let rec parse_value depth =
+    if depth > max_depth then fail "Maximum JSON nesting depth exceeded";
     if len > 262_144 then begin
       incr values;
       if !values land 0xFFF = 0 then Thread.yield ()
@@ -425,15 +429,15 @@ let parse input =
     skip_space_and_comments ();
     match peek () with
     | None -> fail "Unexpected end of input"
-    | Some '{' -> parse_object ()
-    | Some '[' -> parse_array ()
+    | Some '{' -> parse_object depth
+    | Some '[' -> parse_array depth
     | Some '"' -> String (parse_string ())
     | Some 't' -> parse_literal "true" (Bool true)
     | Some 'f' -> parse_literal "false" (Bool false)
     | Some 'n' -> parse_literal "null" Null
     | Some ('-' | '0' .. '9') -> parse_number ()
     | Some c -> fail (Printf.sprintf "Unexpected character '%c'" c)
-  and parse_array () =
+  and parse_array depth =
     expect_char '[';
     skip_space_and_comments ();
     if peek () = Some ']' then begin
@@ -442,7 +446,7 @@ let parse input =
     end
     else
       let rec items acc =
-        let value = parse_value () in
+        let value = parse_value (depth + 1) in
         skip_space_and_comments ();
         match peek () with
         | Some ',' ->
@@ -459,7 +463,7 @@ let parse input =
         | _ -> fail "Expected ',' or ']'"
       in
       items []
-  and parse_object () =
+  and parse_object depth =
     expect_char '{';
     skip_space_and_comments ();
     if peek () = Some '}' then begin
@@ -476,7 +480,7 @@ let parse input =
         in
         skip_space_and_comments ();
         expect_char ':';
-        let value = parse_value () in
+        let value = parse_value (depth + 1) in
         skip_space_and_comments ();
         match peek () with
         | Some ',' ->
@@ -495,7 +499,7 @@ let parse input =
       fields []
   in
   try
-    let value = parse_value () in
+    let value = parse_value 0 in
     skip_space_and_comments ();
     if !pos <> len then fail "Unexpected trailing content";
     Ok value

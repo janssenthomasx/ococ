@@ -572,9 +572,21 @@ let aes_ctr_crypt ~key ~iv data =
 let aes_gcm_encrypt ~key ~nonce ~aad data =
   aes_gcm_crypt key nonce aad data true
 
+(* Constant-time equality for MAC/tag/Finished values: xor-fold
+   every byte; length mismatch still scans the longer input. *)
+let ct_equal a b =
+  let la = String.length a and lb = String.length b in
+  let diff = ref (la lxor lb) in
+  for i = 0 to max la lb - 1 do
+    let ca = if i < la then Char.code a.[i] else 0 in
+    let cb = if i < lb then Char.code b.[i] else 0 in
+    diff := !diff lor (ca lxor cb)
+  done;
+  !diff = 0
+
 let aes_gcm_decrypt ~key ~nonce ~aad ~ciphertext ~tag =
   let plain, want = aes_gcm_crypt key nonce aad ciphertext false in
-  if want = tag then Some plain else None
+  if ct_equal want tag then Some plain else None
 
 (* ---- bignum: base 2^30 limbs, Montgomery multiplication ----
    Fixed limb length per modulus; values are always reduced (< n)
@@ -3468,7 +3480,7 @@ let decrypt_record cipher key iv seq header payload =
         let plain, want =
           Bear_chacha.aead_decrypt ~key ~nonce:(nonce_of iv seq) ~aad:header ct
         in
-        if want = tag then Some plain else None
+        if ct_equal want tag then Some plain else None
       else
         aes_gcm_decrypt ~key ~nonce:(nonce_of iv seq) ~aad:header
           ~ciphertext:ct ~tag
@@ -3922,7 +3934,7 @@ let accept_transport ctx transport ~rng =
               ~traffic_secret:hs_keys.client_hs_secret
               ~transcript_hash:(transcript_hash cipher transcript)
           in
-          if body <> expected then begin
+          if not (ct_equal body expected) then begin
             send_app_alert 51 (* decrypt_error *);
             raise (Accept_fail status_io)
           end;
@@ -4677,18 +4689,29 @@ let hostname_matches ~host leaf =
                         && List.for_all
                              (fun l -> not (String.contains l '*'))
                              rest ->
-                     let glob pat s =
-                       let lp = String.length pat and ls = String.length s in
-                       let rec go pi si =
-                         if pi = lp then si = ls
-                         else if pat.[pi] = '*' then
-                           go (pi + 1) si
-                           || (si < ls && go pi (si + 1))
-                         else
-                           si < ls && pat.[pi] = s.[si]
-                           && go (pi + 1) (si + 1)
-                       in
-                       go 0 0
+                     (* Linear greedy glob: remember the last '*'
+                       and retry from there; no exponential
+                       backtracking on many-star SAN patterns
+                       (audit S1). *)
+                    let glob pat s =
+                      let lp = String.length pat and ls = String.length s in
+                      let pi = ref 0 and si = ref 0 in
+                      let star = ref (-1) and mark = ref 0 in
+                      let ok = ref true in
+                      while !ok && !si < ls do
+                        if !pi < lp && pat.[!pi] = s.[!si] then begin
+                          incr pi; incr si
+                        end
+                        else if !pi < lp && pat.[!pi] = '*' then begin
+                          star := !pi; mark := !si; incr pi
+                        end
+                        else if !star >= 0 then begin
+                          pi := !star + 1; incr mark; si := !mark
+                        end
+                        else ok := false
+                      done;
+                      while !pi < lp && pat.[!pi] = '*' do incr pi done;
+                      !ok && !pi = lp
                      in
                      glob first hfirst
                  | _ -> false
@@ -4734,22 +4757,24 @@ let verify_server_chain ~anchors_pem ~host ders =
               match parse_cert leaf_der with
               | None -> Error "sqrequest: unparseable leaf certificate"
               | Some leaf ->
-                  if not (hostname_matches ~host leaf) then
+                  (* Chain/signature first; hostname identity only
+                     on a verified chain (audit S1), so an
+                     unauthenticated SAN never drives matching. *)
+                  let code =
+                    verify_chain_eku [ 1; 3; 6; 1; 5; 5; 7; 3; 1 ]
+                      anchors ders
+                  in
+                  if code <> 0 then
+                    Error
+                      (Printf.sprintf
+                         "sqrequest: certificate chain verification \
+                          failed (X509_V_ERR %d)"
+                         code)
+                  else if not (hostname_matches ~host leaf) then
                     Error
                       ("sqrequest: certificate does not match host "
                       ^ host)
-                  else
-                    let code =
-                      verify_chain_eku [ 1; 3; 6; 1; 5; 5; 7; 3; 1 ]
-                        anchors ders
-                    in
-                    if code = 0 then Ok ()
-                    else
-                      Error
-                        (Printf.sprintf
-                           "sqrequest: certificate chain verification \
-                            failed (X509_V_ERR %d)"
-                           code))))
+                  else Ok ())))
 
 let verify_certificate_verify ~leaf_der ~sigalg ~transcript_hash
     ~signature =

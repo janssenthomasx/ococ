@@ -100,13 +100,16 @@ let trim s =
 
 let parse_request raw =
   let header_end =
+    let n = String.length raw in
     let rec find i =
-      if i + 4 <= String.length raw && String.sub raw i 4 = "\r\n\r\n" then
-        Some (i, i + 4)
-      else if i + 2 <= String.length raw && String.sub raw i 2 = "\n\n" then
+      if i >= n then None
+      else if
+        raw.[i] = '\r' && i + 3 < n && raw.[i + 1] = '\n'
+        && raw.[i + 2] = '\r' && raw.[i + 3] = '\n'
+      then Some (i, i + 4)
+      else if raw.[i] = '\n' && i + 1 < n && raw.[i + 1] = '\n' then
         Some (i, i + 2)
-      else if i < String.length raw then find (i + 1)
-      else None
+      else find (i + 1)
     in
     find 0
   in
@@ -722,52 +725,80 @@ let render_response response =
   Buffer.add_string buf response.body;
   Buffer.contents buf
 
+(* Audit S2/P5: header block capped at 64KiB, terminator scan
+   only over newly arrived bytes (the old rescan + Buffer.contents
+   per chunk was O(n^2): 4MiB header ~30s), and the socket carries
+   a read timeout so a slowloris connection dies on its own. *)
+let max_header_bytes = 64 * 1024
+let read_timeout_seconds = 10.0
+
+exception Header_too_large
+
 let read_request fd =
+  (try
+     Unix.setsockopt_float fd Unix.SO_RCVTIMEO read_timeout_seconds;
+     Unix.setsockopt_float fd Unix.SO_SNDTIMEO read_timeout_seconds
+   with Unix.Unix_error _ -> ());
   let buf = Buffer.create 4096 in
-  let chunk = Bytes.create 4096 in
-  let headers_complete () =
+  let chunk = Bytes.create 16384 in
+  (* scan position: bytes before it are known terminator-free *)
+  let scan = ref 0 in
+  let find_terminator () =
     let raw = Buffer.contents buf in
+    let n = String.length raw in
     let rec find i =
-      if i + 4 <= String.length raw && String.sub raw i 4 = "\r\n\r\n" then
-        Some (i + 4)
-      else if i < String.length raw then find (i + 1)
-      else None
+      if i >= n then None
+      else if
+        raw.[i] = '\r' && i + 3 < n && raw.[i + 1] = '\n'
+        && raw.[i + 2] = '\r' && raw.[i + 3] = '\n'
+      then Some (i + 4)
+      else if raw.[i] = '\n' && i + 1 < n && raw.[i + 1] = '\n' then
+        Some (i + 2)
+      else find (i + 1)
     in
-    find 0
-  in
-  let rec loop () =
-    match headers_complete () with
-    | Some head_len -> (
-        let raw = Buffer.contents buf in
-        match parse_request raw with
-        | Ok request ->
-            let needed =
-              match header request "content-length" with
-              | Some value -> (
-                  match int_of_string_opt (trim value) with
-                  | Some n -> head_len + n
-                  | None -> head_len)
-              | None -> head_len
-            in
-            if String.length raw >= needed then raw
-            else begin
-              let n = Unix.read fd chunk 0 (Bytes.length chunk) in
-              if n = 0 then raw
-              else begin
-                Buffer.add_subbytes buf chunk 0 n;
-                loop ()
-              end
-            end
-        | Error _ -> raw)
+    match find !scan with
+    | Some _ as hit -> hit
     | None ->
-        let n = Unix.read fd chunk 0 (Bytes.length chunk) in
-        if n = 0 then Buffer.contents buf
-        else begin
-          Buffer.add_subbytes buf chunk 0 n;
-          loop ()
-        end
+        scan := max 0 (n - 3);
+        None
   in
-  loop ()
+  let read_more () =
+    let n = Unix.read fd chunk 0 (Bytes.length chunk) in
+    if n = 0 then false
+    else begin
+      Buffer.add_subbytes buf chunk 0 n;
+      true
+    end
+  in
+  let rec await_headers () =
+    match find_terminator () with
+    | Some head_len -> head_len
+    | None ->
+        if Buffer.length buf > max_header_bytes then
+          raise Header_too_large
+        else if read_more () then await_headers ()
+        else Buffer.length buf
+  in
+  let head_len = await_headers () in
+  if head_len > max_header_bytes then raise Header_too_large;
+  let raw = Buffer.contents buf in
+  match parse_request raw with
+  | Error _ -> raw
+  | Ok request ->
+      let needed =
+        match header request "content-length" with
+        | Some value -> (
+            match int_of_string_opt (trim value) with
+            | Some n when n > 0 -> head_len + n
+            | _ -> head_len)
+        | None -> head_len
+      in
+      let rec await_body () =
+        if Buffer.length buf >= needed then Buffer.contents buf
+        else if read_more () then await_body ()
+        else Buffer.contents buf
+      in
+      await_body ()
 
 let write_all fd s =
   let bytes = Bytes.of_string s in
@@ -797,21 +828,30 @@ let port_of_socket fd =
 let upgrade_hook : (request -> Unix.file_descr -> bool) ref =
   ref (fun _ _ -> false)
 
-let serve_n ?password ~(handler : handler) fd count =
-  for _ = 1 to count do
-    let client, _ = Unix.accept ~cloexec:true fd in
-    let upgraded = ref false in
-    (try
-       let raw = read_request client in
-       match parse_request raw with
-       | Ok request when !upgrade_hook request client -> upgraded := true
-       | Ok request ->
-           write_all client
-             (render_response (handle ?password ~handler request))
-       | Error message ->
-           write_all client
-             (render_response (error_response "InvalidRequestError" message))
-     with exn ->
+(* One thread per connection (audit S2): an idle/slow client
+   blocks only its own thread, and its socket timeout reaps it. *)
+let handle_client ?password ~(handler : handler) client =
+  let upgraded = ref false in
+  (try
+     let raw = read_request client in
+     match parse_request raw with
+     | Ok request when !upgrade_hook request client -> upgraded := true
+     | Ok request ->
+         write_all client
+           (render_response (handle ?password ~handler request))
+     | Error message ->
+         write_all client
+           (render_response (error_response "InvalidRequestError" message))
+   with
+   | Header_too_large ->
+       (try
+          write_all client
+            (render_response
+               (error_response "InvalidRequestError"
+                  "request headers too large"))
+        with _ -> ())
+   | Unix.Unix_error _ -> () (* timeout / reset: drop the client *)
+   | exn ->
        (try
           write_all client
             (render_response
@@ -825,11 +865,20 @@ let serve_n ?password ~(handler : handler) fd count =
                   }
                   exn))
         with _ -> ()));
-    if not !upgraded then Unix.close client
-  done
+  if not !upgraded then try Unix.close client with _ -> ()
+
+let accept_one_async ?password ~(handler : handler) fd =
+  let client, _ = Unix.accept ~cloexec:true fd in
+  Thread.create (fun () -> handle_client ?password ~handler client) ()
+
+let serve_n ?password ~(handler : handler) fd count =
+  let threads =
+    List.init count (fun _ -> accept_one_async ?password ~handler fd)
+  in
+  List.iter Thread.join threads
 
 let serve ?password ~(handler : handler) ?host ~port () =
   let fd = listen ?host ~port () in
   while true do
-    serve_n ?password ~handler fd 1
+    ignore (accept_one_async ?password ~handler fd)
   done

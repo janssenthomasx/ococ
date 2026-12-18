@@ -1822,7 +1822,9 @@ let run_serve ?env ?channel ?(version = "unknown") ?(should_stop = fun () -> fal
             else begin
               let readable, _, _ = Unix.select [ fd ] [] [] 0.25 in
               if readable <> [] then
-                Http_server.serve_n ~password:resolved.password ~handler fd 1;
+                ignore
+                  (Http_server.accept_one_async
+                     ~password:resolved.password ~handler fd);
               loop ()
             end
           in
