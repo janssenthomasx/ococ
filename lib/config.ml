@@ -575,32 +575,258 @@ let merge_agent (older : agent) (newer : agent) =
        | Some a, Some b -> Some (a @ b));
   }
 
+(* Provider.mergeOverlay (aisdk-native.ts mergeRecord): records
+   merge recursively, any other overlay value replaces. *)
+let rec merge_overlay_json older newer =
+  match (older, newer) with
+  | Json.Object a, Json.Object b ->
+      Json.Object
+        (List.fold_left
+           (assoc_overlay merge_overlay_json)
+           a b)
+  | _, value -> value
+
+let merge_overlay_option older newer =
+  match (older, newer) with
+  | None, value | value, None -> value
+  | Some a, Some b -> Some (merge_overlay_json a b)
+
+(* Object.assign / spread: shallow, later keys replace whole. *)
+let shallow_assign_json older newer =
+  match (older, newer) with
+  | Json.Object a, Json.Object b ->
+      Json.Object (List.fold_left (assoc_overlay (fun _ v -> v)) a b)
+  | _, value -> value
+
+let shallow_assign_option older newer =
+  match (older, newer) with
+  | None, value | value, None -> value
+  | Some a, Some b -> Some (shallow_assign_json a b)
+
+(* Provider.mergeHeaders: keys match case-insensitively, the later
+   entry (spelling included) wins at the first position. *)
+let merge_headers older newer =
+  match (older, newer) with
+  | None, value | value, None -> value
+  | Some a, Some b ->
+      Some
+        (List.fold_left
+           (fun acc (key, value) ->
+             let lower = String.lowercase_ascii key in
+             if
+               List.exists
+                 (fun (other, _) -> String.lowercase_ascii other = lower)
+                 acc
+             then
+               List.map
+                 (fun (other, old) ->
+                   if String.lowercase_ascii other = lower then (key, value)
+                   else (other, old))
+                 acc
+             else acc @ [ (key, value) ])
+           a b)
+
+let headers_of_json = function
+  | Json.Object fields ->
+      Some
+        (List.filter_map
+           (fun (key, value) ->
+             match value with
+             | Json.String text -> Some (key, text)
+             | _ -> None)
+           fields)
+  | _ -> None
+
+let json_of_headers fields =
+  Json.Object (List.map (fun (key, value) -> (key, Json.String value)) fields)
+
+(* One configured model over an earlier document's same model
+   (config/plugin/provider.ts overlay): scalar fields replace,
+   settings/body mergeOverlay, headers mergeHeaders, compatibility
+   and limit spread, capabilities replace per field, variants
+   overlay per id, and cost/realtime/disabled replace whole. A
+   later capabilities.reasoning resets the variant list, so earlier
+   configured variants do not survive it. *)
+let merge_model_config older newer =
+  match (older, newer) with
+  | Json.Object a, Json.Object b ->
+      let reasoning_reset =
+        match List.assoc_opt "capabilities" b with
+        | Some capabilities -> Json.find "reasoning" capabilities <> None
+        | None -> false
+      in
+      let a =
+        if reasoning_reset then List.remove_assoc "variants" a else a
+      in
+      let merge_variant older newer =
+        match (older, newer) with
+        | Json.Object _, Json.Object _ ->
+            List.fold_left
+              (fun acc (key, value) ->
+                let merged =
+                  match (key, List.assoc_opt key acc) with
+                  | ("settings" | "body"), Some existing ->
+                      merge_overlay_json existing value
+                  | "headers", Some existing -> (
+                      match
+                        merge_headers (headers_of_json existing)
+                          (headers_of_json value)
+                      with
+                      | Some fields -> json_of_headers fields
+                      | None -> value)
+                  | _ -> value
+                in
+                assoc_overlay (fun _ v -> v) acc (key, merged))
+              (match older with Json.Object fields -> fields | _ -> [])
+              (match newer with Json.Object fields -> fields | _ -> [])
+            |> fun fields -> Json.Object fields
+        | _, value -> value
+      in
+      let merge_variants older newer =
+        match (older, newer) with
+        | Json.Array a, Json.Array b ->
+            let id_of = function
+              | Json.Object _ as variant ->
+                  Option.bind (Json.find "id" variant) Json.as_string
+              | _ -> None
+            in
+            Json.Array
+              (List.fold_left
+                 (fun acc variant ->
+                   match id_of variant with
+                   | Some id
+                     when List.exists
+                            (fun existing -> id_of existing = Some id)
+                            acc ->
+                       List.map
+                         (fun existing ->
+                           if id_of existing = Some id then
+                             merge_variant existing variant
+                           else existing)
+                         acc
+                   | _ -> acc @ [ variant ])
+                 a b)
+        | _, value -> value
+      in
+      Json.Object
+        (List.fold_left
+           (fun acc (key, value) ->
+             let merged =
+               match (key, List.assoc_opt key acc) with
+               | "name", Some existing when value = Json.String "" ->
+                   existing
+               | ("settings" | "body"), Some existing ->
+                   merge_overlay_json existing value
+               | "headers", Some existing -> (
+                   match
+                     merge_headers (headers_of_json existing)
+                       (headers_of_json value)
+                   with
+                   | Some fields -> json_of_headers fields
+                   | None -> value)
+               | ("compatibility" | "limit" | "capabilities"), Some existing
+                 ->
+                   shallow_assign_json existing value
+               | "variants", Some existing -> merge_variants existing value
+               | _ -> value
+             in
+             assoc_overlay (fun _ v -> v) acc (key, merged))
+           a b)
+  | _, value -> value
+
+(* Cross-document provider fold (config/plugin/provider.ts): every
+   document's entry overlays the provider in order. Name and env
+   land on the integration registry, where a later defined env
+   replaces the method whole and an empty name never overrides;
+   settings/body mergeOverlay, headers mergeHeaders, compatibility
+   spreads, and models overlay per model. A canonical change
+   resets the provider (and its models) to the new source, so the
+   earlier entry's overlay fields do not carry over. *)
 let merge_provider (older : provider) (newer : provider) =
-  {
-    canonical = prefer newer.canonical older.canonical;
-    name = prefer newer.name older.name;
-    (* foldProvider joins env lists across documents. *)
-    env =
-      (match (older.env, newer.env) with
-       | None, value | value, None -> value
-       | Some a, Some b -> Some (a @ b));
-    package = prefer newer.package older.package;
-    settings = prefer newer.settings older.settings;
-    headers =
-      (match (older.headers, newer.headers) with
-       | None, value | value, None -> value
-       | Some a, Some b ->
-           Some (List.fold_left (assoc_overlay (fun _ v -> v)) a b));
-    body = prefer newer.body older.body;
-    identity = prefer newer.identity older.identity;
-    discovery = prefer newer.discovery older.discovery;
-    models =
-      (match (older.models, newer.models) with
-       | None, value | value, None -> value
-       | Some a, Some b ->
-           Some (List.fold_left (assoc_overlay (fun _ v -> v)) a b));
-    compatibility = prefer newer.compatibility older.compatibility;
-  }
+  let name =
+    match newer.name with
+    | Some name when name <> "" -> Some name
+    | _ -> older.name
+  in
+  let env = prefer newer.env older.env in
+  let discovery = prefer newer.discovery older.discovery in
+  match (older.canonical, newer.canonical) with
+  | Some before, Some after when before <> after ->
+      { newer with name; env; discovery }
+  | _ ->
+      {
+        canonical = prefer newer.canonical older.canonical;
+        name;
+        env;
+        package = prefer newer.package older.package;
+        settings = merge_overlay_option older.settings newer.settings;
+        headers = merge_headers older.headers newer.headers;
+        body = merge_overlay_option older.body newer.body;
+        identity = prefer newer.identity older.identity;
+        discovery;
+        models =
+          (match (older.models, newer.models) with
+           | None, value | value, None -> value
+           | Some a, Some b ->
+               Some
+                 (List.fold_left
+                    (assoc_overlay merge_model_config)
+                    a b));
+        compatibility =
+          shallow_assign_option older.compatibility newer.compatibility;
+      }
+
+(* MCP fold (config/plugin/mcp.ts): global timeout defaults assign
+   per leaf in document order, and each named server is replaced
+   whole by the later document defining it; servers and timeout
+   leaves only earlier documents define survive. *)
+let merge_mcp_extra older newer =
+  match (older, newer) with
+  | Json.Object a, Json.Object b ->
+      Json.Object
+        (List.fold_left
+           (fun acc (key, value) ->
+             let merged =
+               match (key, List.assoc_opt key acc) with
+               | "timeout", Some existing ->
+                   shallow_assign_json existing value
+               | "servers", Some (Json.Object servers) -> (
+                   match value with
+                   | Json.Object later ->
+                       Json.Object
+                         (List.fold_left
+                            (assoc_overlay (fun _ v -> v))
+                            servers later)
+                   | _ -> value)
+               | _ -> value
+             in
+             assoc_overlay (fun _ v -> v) acc (key, merged))
+           a b)
+  | _, value -> value
+
+(* Compaction fold (config/plugin/observers.ts): each field takes
+   the latest document defining it, keep.tokens included, so a
+   later partial block does not drop earlier fields. *)
+let merge_compaction_extra older newer =
+  match (older, newer) with
+  | Json.Object a, Json.Object b ->
+      Json.Object
+        (List.fold_left
+           (fun acc (key, value) ->
+             let merged =
+               match (key, List.assoc_opt key acc) with
+               | "keep", Some existing -> shallow_assign_json existing value
+               | _ -> value
+             in
+             assoc_overlay (fun _ v -> v) acc (key, merged))
+           a b)
+  | _, value -> value
+
+let merge_extra_entry name older newer =
+  match name with
+  | "mcp" -> merge_mcp_extra older newer
+  | "compaction" -> merge_compaction_extra older newer
+  | _ -> newer
 
 let merge_formatter_entry (older : formatter_entry)
     (newer : formatter_entry) =
@@ -696,6 +922,11 @@ let merge entries =
         (fun acc entry ->
           List.fold_left
             (fun acc (name, value) ->
+              let value =
+                match List.assoc_opt name acc with
+                | Some existing -> merge_extra_entry name existing value
+                | None -> value
+              in
               (name, value) :: List.remove_assoc name acc)
             acc entry.extra)
         [] entries

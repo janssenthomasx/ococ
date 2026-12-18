@@ -41,7 +41,7 @@ type context = {
      only the available providers (handlers/provider.ts). *)
   all_providers : Json.t list;
   agents : Json.t list;
-  config_entries : Json.t list;
+  mutable config_entries : Json.t list;
   worktree : Worktree_wire.wiring option;
   deep : Session_deep.state;
   (* execution.wake after a compaction admission: drains the
@@ -1592,6 +1592,10 @@ let agent_get ctx params =
 
 let config_get ctx =
   Ok (Http_server.json_response (Json.Array ctx.config_entries))
+
+(* A config reload (config.updated) replaces the entries config.get
+   serves, as the original reads them fresh per request. *)
+let set_config_entries ctx entries = ctx.config_entries <- entries
 
 
 (* --- deep session handlers: fork/move/compact/revert/inbox/form

@@ -17740,6 +17740,29 @@ let serve_command args =
                      ctx.store
                  in
                  start_config_watcher ctx ~paths ~directory;
+                 (* experimental.config.update reloads synchronously
+                    after writing the global document (config.ts
+                    update), refreshing what config.get and
+                    experimental.flag.get serve. *)
+                 Server_gap.set_config_reload Server_gap.default_state
+                   (fun () ->
+                     ignore (reload_config_now ctx ~paths ~directory);
+                     Server_handlers.set_config_entries server_ctx
+                       (Server_seed.entries_json ctx.config_entries);
+                     Server_gap.set_flags Server_gap.default_state
+                       (Json.Object
+                          (List.map
+                             (fun (key, flag_state) ->
+                               ( key,
+                                 Json.Bool
+                                   flag_state.Server_seed.enabled ))
+                             (Server_seed.resolve_flags
+                                ~channel:app_channel ctx.config_entries)
+                          @ [ ( "automations",
+                                Json.Bool
+                                  (Option.value
+                                     ctx.config.Config.automations
+                                     ~default:true) ) ])));
                  let result =
                    serve_with_events paths options server_ctx
                  in

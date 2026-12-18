@@ -219,6 +219,11 @@ type state = {
      in the type payload is handled by the hook). *)
   mutable asset_publish :
     (string -> string -> Sqlite_store.asset_row -> unit) option;
+  (* Config reload after experimental.config.update writes the
+     global document (core/src/config.ts update reloads before
+     answering, publishing config.updated when entries changed),
+     fed by the serve wiring that owns the config context. *)
+  mutable config_reload : (unit -> unit) option;
 }
 
 and automation_watch_update =
@@ -350,6 +355,7 @@ let make_state ?(password = None) ?(machines_enabled = false)
     asset_follows = Hashtbl.create 8;
     asset_follow_locks = Hashtbl.create 8;
     asset_publish = None;
+    config_reload = None;
   }
 
 let default_state = make_state ()
@@ -8992,6 +8998,7 @@ let automation_event state ~server ~event_name ~event =
 (* --- scheduler loop (automation.ts loop/run) --- *)
 
 let set_automation_wake state hook = state.automation_wake <- Some hook
+let set_config_reload state hook = state.config_reload <- Some hook
 
 let set_automation_session_agent state hook =
   state.automation_session_agent <- Some hook
@@ -11378,6 +11385,24 @@ let pv_validate operation (request : Http_server.request) params =
   | _ -> None
 
 
+(* PATCH /api/experimental/config (handlers/config.ts): patch the
+   highest-precedence global document on disk, then reload like
+   Config.update does before answering 204. A write failure is a
+   defect in the original (Effect.orDie). Without serve wiring the
+   reload falls back to queueing config.updated for the event bus;
+   the config watcher still rebuilds the domain state. *)
+let config_update state request =
+  match parse_body request with
+  | Error response -> response
+  | Ok payload -> (
+      match Config_update.update payload with
+      | Error _ -> error "UnknownError" [] "Unknown error"
+      | Ok _filepath ->
+          (match state.config_reload with
+           | Some reload -> (try reload () with _ -> ())
+           | None -> record_event state "config.updated" (Json.Object []));
+          no_content)
+
 (* core/shell/select.ts unix list: /etc/shells deduped (fallback
    bash/zsh/sh), name is basename when that name resolves in PATH,
    acceptable unless fish/nu. *)
@@ -11522,7 +11547,7 @@ let handler state (request : Http_server.request)
   | "experimental.location.scratch" ->
       Some (forbidden "No project is disabled")
   | "config.shells" -> Some (bare (shells_list ()))
-  | "experimental.config.update" -> Some no_content
+  | "experimental.config.update" -> Some (config_update state request)
   | "debug.heapDump" -> Some (heap_dump state request)
   | "debug.location" ->
       Some

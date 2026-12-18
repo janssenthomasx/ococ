@@ -214,6 +214,17 @@ let modify text path value =
     | key :: rest -> (
         match find_property text start key with
         | None -> None
+        | Some (Some (value_start, value_end), _)
+          when text.[value_start] <> '{' ->
+            (* jsonc-parser modify replaces a non-object intermediate
+               with the nested object the path needs. *)
+            let rec nest = function
+              | [] -> value
+              | k :: ks -> Json.Object [ (k, nest ks) ]
+            in
+            Some
+              (replace_span text value_start value_end
+                 (format_value depth (nest rest)))
         | Some (Some (value_start, _), _) -> go text value_start (depth + 1) rest
         | Some (None, _) ->
             (* Create the intermediate object whole. *)
@@ -246,3 +257,107 @@ let modify text path value =
              | _ -> None))
   in
   go text 0 1 path
+
+(* Key/value span of [key] in the object at [start]; a repeated key
+   keeps its last occurrence, matching JS object semantics. *)
+let find_property_span text start key =
+  let n = String.length text in
+  let i = skip_ws_comments text start in
+  if i >= n || text.[i] <> '{' then None
+  else
+    let rec go j found =
+      let j = skip_ws_comments text j in
+      if j >= n then None
+      else if text.[j] = '}' then Some found
+      else
+        match scan_string text j with
+        | None -> None
+        | Some (name, after_name) -> (
+            let colon = skip_ws_comments text after_name in
+            if colon >= n || text.[colon] <> ':' then None
+            else
+              let value_start = skip_ws_comments text (colon + 1) in
+              let value_end = scan_value text value_start in
+              let found =
+                if name = key then Some (j, value_start, value_end)
+                else found
+              in
+              let after = skip_ws_comments text value_end in
+              if after < n && text.[after] = ',' then
+                go (after + 1) found
+              else go after found)
+    in
+    go (i + 1) None
+
+(* modify(text, path, undefined): delete the property at [path].
+   An absent property (or a non-object intermediate, which cannot
+   hold it) leaves the text unchanged; [None] only when the scanner
+   cannot walk the document. The property's whole line goes when it
+   sits alone on one, so clearing a block prunes back cleanly;
+   comments elsewhere survive. *)
+let remove text path =
+  let n = String.length text in
+  let line_start index =
+    let rec go i =
+      if i <= 0 then 0
+      else if text.[i - 1] = '\n' then i
+      else go (i - 1)
+    in
+    go index
+  in
+  let blank_to_newline index =
+    let rec go i =
+      if i >= n then Some i
+      else if text.[i] = '\n' then Some (i + 1)
+      else if text.[i] = ' ' || text.[i] = '\t' || text.[i] = '\r' then
+        go (i + 1)
+      else None
+    in
+    go index
+  in
+  let delete_span key_start value_end =
+    let start_of_line = line_start key_start in
+    let alone_on_line =
+      let rec go i =
+        i >= key_start || ((text.[i] = ' ' || text.[i] = '\t') && go (i + 1))
+      in
+      go start_of_line
+    in
+    let after = skip_ws_comments text value_end in
+    if after < n && text.[after] = ',' then
+      match (alone_on_line, blank_to_newline (after + 1)) with
+      | true, Some line_end -> replace_span text start_of_line line_end ""
+      | _ -> replace_span text key_start (after + 1) ""
+    else
+      (* Last property: take the preceding comma with it. *)
+      let rec preceding_comma i =
+        if i < 0 then None
+        else if is_ws text.[i] then preceding_comma (i - 1)
+        else if text.[i] = ',' then Some i
+        else None
+      in
+      match preceding_comma (key_start - 1) with
+      | Some comma -> replace_span text comma value_end ""
+      | None -> (
+          match (alone_on_line, blank_to_newline value_end) with
+          | true, Some line_end ->
+              replace_span text start_of_line line_end ""
+          | _ -> replace_span text key_start value_end "")
+  in
+  let rec go start = function
+    | [] -> None
+    | [ key ] -> (
+        match find_property_span text start key with
+        | None -> None
+        | Some None -> Some text
+        | Some (Some (key_start, _, value_end)) ->
+            Some (delete_span key_start value_end))
+    | key :: rest -> (
+        match find_property_span text start key with
+        | None -> None
+        | Some None -> Some text
+        | Some (Some (_, value_start, _)) ->
+            if text.[value_start] = '{' then go value_start rest
+            else Some text)
+  in
+  go 0 path
