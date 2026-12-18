@@ -275,6 +275,32 @@ let image_of_line_uncached ?default_bg line =
                    state := outer;
                    state_stack := rest
                | [] -> state := sgr_empty
+             else if
+               (* Attribute toggles are orthogonal to the styled-
+                  segment nesting: the selection highlight layer
+                  emits bare 7m/27m inside whatever segment it
+                  crosses, and tool output emits bare off-codes.
+                  Pushing them made the segment's closing 0m pop
+                  back to the pre-27m state, resurrecting reverse
+                  video over every following segment -- the
+                  transcript selection painted the sidebar layer.
+                  Apply toggles to the current state and every
+                  stacked outer state, without pushing, so a later
+                  pop cannot resurrect a cleared attribute and a
+                  set one survives the pop (highlight re-emits 7m
+                  after each escape, but the stack must agree). *)
+               params <> []
+               && List.for_all
+                    (fun p ->
+                      List.mem p [ 7; 22; 23; 24; 25; 27; 39; 49 ])
+                    params
+             then begin
+               state := sgr_apply !state params;
+               state_stack :=
+                 List.map
+                   (fun outer -> sgr_apply outer params)
+                   !state_stack
+             end
              else begin
                state_stack := !state :: !state_stack;
                state := sgr_apply !state params

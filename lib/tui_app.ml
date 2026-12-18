@@ -7552,13 +7552,29 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         && state.connect_view = None && not state.terminal_active
         && state.scrollbar_drag = None && state.tab_dragging = None
       in
+      (* Selection belongs to the transcript layer only: every
+         layout is bounded, so a press in the tab strip/rail or
+         the sidebar never starts a selection, and the drag
+         endpoint clamps into the transcript column (highlight
+         and copy clip to the same bounds as a second guard). *)
+      let sel_layout = layout_of ~width:w state in
+      let sel_strip = if sel_layout.tabs_horizontal then 1 else 0 in
+      let sel_lo = sel_layout.tabs_width in
+      let sel_hi = sel_lo + sel_layout.content_width - 1 in
+      let in_transcript (px, py) =
+        px >= sel_lo && px <= sel_hi && py >= sel_strip
+      in
+      let clamp_sel (px, py) =
+        (max sel_lo (min sel_hi px), max sel_strip py)
+      in
       let sel_dragging =
         sel_ok && kind = `Drag
         &&
         match state.mouse_press with
-        | Some (px, py) ->
-            state.sel_anchor_span <> None
-            || abs (x - px) > 2 || abs (y - py) > 1
+        | Some ((px, py) as anchor) ->
+            in_transcript anchor
+            && (state.sel_anchor_span <> None
+                || abs (x - px) > 2 || abs (y - py) > 1)
         | None -> false
       in
       (* pointer beyond the transcript edge while selecting:
@@ -7588,7 +7604,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
           | _ -> Some (anchor, (x, y))
         in
         ( { state with
-            text_selection = selection;
+            text_selection =
+              (match selection with
+               | Some (a, b) -> Some (a, clamp_sel b)
+               | None -> None);
             text_selecting = true;
             sel_autoscroll = autoscroll;
           },
