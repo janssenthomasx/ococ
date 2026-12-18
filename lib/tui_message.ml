@@ -754,7 +754,7 @@ let wrap_styled width s =
    image label/url (imageText/image). Rendered mode conceals the
    markers; source mode keeps them. Spans nest recursively. *)
 let rec inline_markdown ?(bold_base = false) ?(underline_base = false)
-    ?(italic_base = false) ~color ~theme ~mode ~base_fg text =
+    ?(italic_base = false) ?(refs = []) ~color ~theme ~mode ~base_fg text =
   let md = theme.Tui_theme.markdown in
   let span ?(bold = bold_base) ?(italic = italic_base)
       ?(underline = underline_base) fg s =
@@ -764,7 +764,7 @@ let rec inline_markdown ?(bold_base = false) ?(underline_base = false)
      color/attributes, so a reset inside cannot strip them *)
   let nested fg ~bold ~italic ~underline inner =
     inline_markdown ~bold_base:bold ~italic_base:italic
-      ~underline_base:underline ~color ~theme ~mode ~base_fg:fg inner
+      ~underline_base:underline ~refs ~color ~theme ~mode ~base_fg:fg inner
   in
   let n = String.length text in
   let is_space c = c = ' ' || c = '\t' in
@@ -833,6 +833,39 @@ let rec inline_markdown ?(bold_base = false) ?(underline_base = false)
         | None -> None)
     | _ -> None
   in
+
+  let norm_label x =
+    let b=Buffer.create (String.length x) in let sp=ref true in
+    String.iter (fun c -> if c=' '||c='\t' then (if not !sp then Buffer.add_char b ' '; sp:=true) else (Buffer.add_char b (Char.lowercase_ascii c); sp:=false)) (trim x);
+    trim (Buffer.contents b) in
+  let ref_url label = List.assoc_opt (norm_label label) refs in
+  (* bracket span starting at i: (label, after) *)
+  let bracket i =
+    let rec go j d = if j>=n then None else if text.[j]='\\'&&j+1<n then go (j+2) d else if text.[j]='[' then go (j+1) (d+1) else if text.[j]=']' then if d=0 then Some j else go (j+1) (d-1) else go (j+1) d in
+    match go (i+1) 0 with Some j -> Some (String.sub text (i+1) (j-i-1), j+1) | None -> None in
+  let entity_at i =
+    let table=[("&nbsp;","");("&lt;","<");("&gt;",">");("&amp;","&");("&quot;","\"");("&ensp;"," ");("&emsp;"," ")] in
+    List.find_map (fun (e,r) -> let m=String.length e in if i+m<=n && String.sub text i m=e then Some (r,i+m) else None) table in
+  let bare_autolink i =
+    let starts pre = let m=String.length pre in i+m<=n && String.sub text i m=pre in
+    let is_url = starts "https://"||starts "http://"||starts "ftp://"||starts "www." in
+    let email_end =
+      if is_url then None else
+      let rec go j = if j<n && (let c=text.[j] in (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||String.contains "._%+-" c) then go (j+1) else j in
+      let j=go i in
+      if j>i && j<n && text.[j]='@' then
+        let rec dom k = if k<n && (let c=text.[k] in (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c='-'||c='.') then dom (k+1) else k in
+        let k=dom (j+1) in let d=String.sub text (j+1) (k-j-1) in
+        if contains d "." && d.[0]<>'.' && d.[String.length d-1]<>'.' then Some k else None
+      else None in
+    match email_end with Some k -> Some k | None ->
+    if not is_url then None else
+    let rec go j = if j<n && not (String.contains " \t<>\"'" text.[j]) then go (j+1) else j in
+    let j=ref (go i) in
+    let count c = let r=ref 0 in for k=i to !j-1 do if text.[k]=c then incr r done; !r in
+    while !j>i && (String.contains "?!.,:*_~" text.[!j-1] || (text.[!j-1]=')' && count ')' > count '(') || (text.[!j-1]=']' && count ']' > count '[')) do decr j done;
+    if starts "www." && not (contains (String.sub text (i+4) (max 0 (!j-i-4))) ".") then None
+    else if !j>i+4 then Some !j else None in
   let rec render buf start stop =
     let plain i j =
       if j > i then
@@ -878,6 +911,87 @@ let rec inline_markdown ?(bold_base = false) ?(underline_base = false)
           | _ ->
               plain i open_end;
               go open_end
+        end
+        else if c = '&' && entity_at i <> None then begin
+          match entity_at i with
+          | Some (rep, after) when after <= stop ->
+              Buffer.add_string buf
+                (span theme.Tui_theme.syntax.string_
+                   (match mode with Rendered -> rep | Source -> String.sub text i (after - i)));
+              go after
+          | _ -> plain i (i + 1); go (i + 1)
+        end
+        else if
+          (* footnote reference [^id]: no conceal in the query;
+             keep verbatim, label-colored *)
+          c = '[' && i + 1 < stop && text.[i + 1] = '^'
+          && bracket i <> None
+        then begin
+          match bracket i with
+          | Some (_, after) when after <= stop ->
+              Buffer.add_string buf
+                (span md.link_text (String.sub text i (after - i)));
+              go after
+          | _ -> plain i (i + 1); go (i + 1)
+        end
+        else if
+          (* reference / collapsed / shortcut link, image ref:
+             conceal brackets + label (markdown_inline query) *)
+          (c = '[' || (c = '!' && i + 1 < stop && text.[i + 1] = '['))
+          && parse_link (if c = '!' then i + 1 else i) = None
+          && bracket (if c = '!' then i + 1 else i) <> None
+        then begin
+          let img = c = '!' in
+          let open_i = if img then i + 1 else i in
+          match bracket open_i with
+          | Some (label, after) when after <= stop ->
+              let full =
+                if after < stop && text.[after] = '[' then
+                  match bracket after with
+                  | Some (lab2, after2) when after2 <= stop ->
+                      let key = if lab2 = "" then label else lab2 in
+                      (match ref_url key with
+                       | Some url -> Some (url, after2)
+                       | None -> None)
+                  | _ -> None
+                else if after < stop && text.[after] = ':' then None
+                else
+                  match ref_url label with
+                  | Some url -> Some (url, after)
+                  | None -> None
+              in
+              (match full with
+               | Some (url, after2) ->
+                   (match mode with
+                    | Rendered ->
+                        if img then begin
+                          Buffer.add_string buf (span ~underline:true md.image_text label);
+                          Buffer.add_string buf (span base_fg " (");
+                          Buffer.add_string buf (span ~underline:true md.image url);
+                          Buffer.add_string buf (span base_fg ")")
+                        end else begin
+                          let lb = Buffer.create 32 in
+                          render lb (open_i + 1) (open_i + 1 + String.length label);
+                          Buffer.add_string buf (span ~underline:true md.link_text (Buffer.contents lb))
+                        end
+                    | Source ->
+                        Buffer.add_string buf (span ~underline:true md.link_text (String.sub text i (after2 - i))));
+                   go after2
+               | None -> plain i (i + 1); go (i + 1))
+          | _ -> plain i (i + 1); go (i + 1)
+        end
+        else if
+          (* GFM bare autolink at a word boundary *)
+          ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
+          && (i = start || String.contains " \t(*_~" text.[i - 1])
+          && bare_autolink i <> None
+        then begin
+          match bare_autolink i with
+          | Some j when j <= stop ->
+              Buffer.add_string buf
+                (span ~underline:true md.link (String.sub text i (j - i)));
+              go j
+          | _ -> plain i (i + 1); go (i + 1)
         end
         else if
           c = '!' && i + 1 < stop && text.[i + 1] = '['
@@ -926,22 +1040,46 @@ let rec inline_markdown ?(bold_base = false) ?(underline_base = false)
               go (i + 1)
         end
         else if c = '<' then begin
-          (* autolink <scheme:...> / <email> *)
-          match String.index_from_opt text i '>' with
-          | Some j
-            when j < stop && j > i + 1
-                 && (contains (String.sub text i (j - i)) "://"
-                    || contains (String.sub text i (j - i)) "@") ->
+          (* uri/email autolink (CommonMark), else raw HTML token
+             verbatim (no markdown parsing inside), else plain *)
+          let close = String.index_from_opt text i '>' in
+          let valid_autolink inner =
+            if contains inner " " || contains inner "\t" then false
+            else
+              match String.index_opt inner ':' with
+              | Some k ->
+                  k >= 2 && k <= 32
+                  && (let c0 = inner.[0] in (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z'))
+                  && String.for_all (fun c -> (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c='+'||c='.'||c='-') (String.sub inner 0 k)
+              | None ->
+                  contains inner "@"
+                  && String.for_all (fun c -> not (String.contains "<>()[]\\,;:\"" c)) inner
+          in
+          match close with
+          | Some j when j < stop && j > i + 1 && valid_autolink (String.sub text (i+1) (j-i-1)) ->
               let url = String.sub text (i + 1) (j - i - 1) in
               Buffer.add_string buf
                 (span ~underline:true md.link
-                   (match mode with
-                    | Rendered -> url
-                    | Source -> "<" ^ url ^ ">"));
+                   (match mode with Rendered -> url | Source -> "<" ^ url ^ ">"));
               go (j + 1)
           | _ ->
-              plain i (i + 1);
-              go (i + 1)
+              (* raw HTML: comment / tag with quoted attrs / PI / CDATA *)
+              let html_end =
+                if i + 3 < stop && String.sub text i 4 = "<!--" then
+                  let rec find k = if k + 2 >= stop then None else if String.sub text k 3 = "-->" then Some (k + 3) else find (k + 1) in
+                  find (i + 4)
+                else if i + 1 < stop && (let c1 = text.[i+1] in (c1>='a'&&c1<='z')||(c1>='A'&&c1<='Z')||c1='/'||c1='!'||c1='?') then
+                  let rec scan k q =
+                    if k >= stop then None
+                    else match q with
+                      | Some qc -> if text.[k] = qc then scan (k+1) None else scan (k+1) q
+                      | None -> if text.[k] = '"' || text.[k] = '\'' then scan (k+1) (Some text.[k]) else if text.[k] = '>' then Some (k+1) else scan (k+1) None
+                  in scan (i+1) None
+                else None
+              in
+              (match html_end with
+               | Some j -> plain i j; go j
+               | None -> plain i (i + 1); go (i + 1))
         end
         else if
           (c = '*' || c = '_') && i + 2 < stop && text.[i + 1] = c
@@ -1047,9 +1185,16 @@ let rec inline_markdown ?(bold_base = false) ?(underline_base = false)
         else begin
           let rec stop_at j =
             if j >= stop then j
+            else if
+              j > i
+              && ((text.[j] >= 'a' && text.[j] <= 'z')
+                 || (text.[j] >= 'A' && text.[j] <= 'Z'))
+              && String.contains " \t(*_~" text.[j - 1]
+              && bare_autolink j <> None
+            then j
             else
               match text.[j] with
-              | '*' | '_' | '`' | '[' | '<' | '~' | '\\' | '!' -> j
+              | '*' | '_' | '`' | '[' | '<' | '~' | '\\' | '!' | '&' -> j
               | _ -> stop_at (j + 1)
           in
           let j = max (i + 1) (stop_at i) in
@@ -1144,7 +1289,18 @@ let rec syntax_line ~color ~theme line =
         || (c = '#' && (i = 0 || line.[i - 1] = ' ' || line.[i - 1] = '\t'))
         || (c = '-' && i + 1 < n && line.[i + 1] = '-'
            && (i + 2 >= n || line.[i + 2] = ' '))
-      then emit ~italic:true syn.comment (String.sub line i (n - i))
+      then
+        let text = String.sub line i (n - i) in
+        let fg, bold =
+          if contains text "FIXME" || contains text "XXX" then
+            (theme.Tui_theme.text_feedback_error.base, true)
+          else if contains text "TODO" || contains text "HACK" then
+            (theme.Tui_theme.text_feedback_warning.base, true)
+          else if contains text "NOTE" then
+            (theme.Tui_theme.text_feedback_info.base, true)
+          else (syn.comment, false)
+        in
+        emit ~italic:true ~bold fg text
       else if c = '/' && i + 1 < n && line.[i + 1] = '*' then begin
         let rec stop j =
           if j + 1 >= n then n
@@ -1175,7 +1331,22 @@ let rec syntax_line ~color ~theme line =
           else stop (j + 1)
         in
         let j = stop (i + 1) in
-        emit syn.string_ (String.sub line i (j - i));
+        (* string.escape: keyword color inside the string *)
+        let rec esc k =
+          if k < j then
+            if line.[k] = '\\' && k + 1 < j then begin
+              emit syn.keyword (String.sub line k 2);
+              esc (k + 2)
+            end else begin
+              let rec run m =
+                if m < j && line.[m] <> '\\' then run (m + 1) else m
+              in
+              let m = run k in
+              emit syn.string_ (String.sub line k (m - k));
+              esc m
+            end
+        in
+        esc i;
         prev_word := "";
         prev_char := c;
         go j
@@ -1332,6 +1503,91 @@ let rec syntax_line ~color ~theme line =
         prev_word := word;
         prev_char := 'a';
         go j
+      end
+      else if
+        c = '@' && i + 1 < n && is_ident_start line.[i + 1]
+      then begin
+        (* attribute/annotation: feedback.warning *)
+        let rec stop j =
+          if j < n && is_ident line.[j] then stop (j + 1) else j
+        in
+        let j = stop (i + 1) in
+        emit theme.Tui_theme.text_feedback_warning.base
+          (String.sub line i (j - i));
+        prev_word := "";
+        prev_char := '@';
+        go j
+      end
+      else if
+        c = '$' && i + 1 < n
+        && (is_ident_start line.[i + 1] || line.[i + 1] = '{')
+      then begin
+        let j =
+          if line.[i + 1] = '{' then
+            match String.index_from_opt line i '}' with
+            | Some k -> k + 1
+            | None -> n
+          else
+            let rec stop j =
+              if j < n && is_ident line.[j] then stop (j + 1) else j
+            in
+            stop (i + 1)
+        in
+        emit syn.variable (String.sub line i (j - i));
+        prev_word := "";
+        prev_char := '$';
+        go j
+      end
+      else if
+        c = '<' && i + 1 < n
+        && (is_ident_start line.[i + 1] || line.[i + 1] = '/')
+        && contains line ">"
+      then begin
+        (* tag: feedback.error, tag.attribute keyword, delimiters
+           operator, attribute values string *)
+        let rec scan j =
+          if j < n && line.[j] <> '>' then
+            if line.[j] = '"' || line.[j] = '\'' then begin
+              let q = line.[j] in
+              let rec stop k =
+                if k >= n then n
+                else if line.[k] = q then k + 1
+                else stop (k + 1)
+              in
+              let k = stop (j + 1) in
+              emit syn.string_ (String.sub line j (k - j));
+              scan k
+            end else if is_ident_start line.[j] then begin
+              let rec stop k =
+                if k < n && (is_ident line.[k] || line.[k] = '-') then
+                  stop (k + 1)
+                else k
+              in
+              let k = stop j in
+              let word = String.sub line j (k - j) in
+              let after =
+                let rec f m =
+                  if m < n && line.[m] = ' ' then f (m + 1) else m
+                in
+                f k
+              in
+              if after < n && line.[after] = '=' then
+                emit syn.keyword word
+              else
+                emit theme.Tui_theme.text_feedback_error.base word;
+              scan k
+            end else begin
+              emit syn.operator (String.make 1 line.[j]);
+              scan (j + 1)
+            end
+          else j
+        in
+        emit syn.operator "<";
+        let j = scan (i + 1) in
+        if j < n then emit syn.operator ">";
+        prev_word := "";
+        prev_char := '>';
+        go (min n (j + 1))
       end
       else if String.contains "+-*/%=<>!&|?:~^@" c then begin
         (* operator run: =>, ==, &&, ->, ::, ... *)
@@ -1836,6 +2092,71 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
        | None -> "-")
   in
   let lines = String.split_on_char '\n' text in
+  (* link reference definitions [label]: dest "title" (outside
+     fences); first definition wins, labels case/space-folded *)
+  let refs =
+    let norm x =
+      let b = Buffer.create (String.length x) in
+      let sp = ref true in
+      String.iter
+        (fun c ->
+          if c = ' ' || c = '\t' then begin
+            if not !sp then Buffer.add_char b ' ';
+            sp := true
+          end else begin
+            Buffer.add_char b (Char.lowercase_ascii c);
+            sp := false
+          end)
+        (trim x);
+      trim (Buffer.contents b)
+    in
+    let parse_def line =
+      let t = trim line in
+      let n = String.length t in
+      if n > 2 && t.[0] = '[' && t.[1] <> '^' then
+        match String.index_opt t ']' with
+        | Some j when j + 1 < n && t.[j + 1] = ':' ->
+            let rest = trim (String.sub t (j + 2) (n - j - 2)) in
+            if rest = "" then None
+            else
+              let url =
+                if rest.[0] = '<' then
+                  match String.index_opt rest '>' with
+                  | Some e -> String.sub rest 1 (e - 1)
+                  | None -> rest
+                else
+                  match String.index_opt rest ' ' with
+                  | Some e -> String.sub rest 0 e
+                  | None -> rest
+              in
+              Some (norm (String.sub t 1 (j - 1)), url)
+        | _ -> None
+      else None
+    in
+    let rec scan in_fence acc = function
+      | [] -> List.rev acc
+      | line :: rest ->
+          let t = trim line in
+          let fence =
+            String.length t >= 3
+            && (starts_with "```" t || starts_with "~~~" t)
+          in
+          if fence then scan (not in_fence) acc rest
+          else if in_fence then scan in_fence acc rest
+          else
+            match parse_def line with
+            | Some (k, v) when not (List.mem_assoc k acc) ->
+                scan in_fence ((k, v) :: acc) rest
+            | _ -> scan in_fence acc rest
+    in
+    scan false [] lines
+  in
+  (* cache must not mix documents with different definitions *)
+  let key_prefix =
+    key_prefix
+    ^ String.concat ";" (List.map (fun (k, v) -> k ^ "=" ^ v) refs)
+    ^ "|"
+  in
   (* fence state: (marker char, opening run length) *)
   let fence_open line =
     let t = trim line in
@@ -1861,7 +2182,7 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
     let shown =
       match mode with
       | Rendered ->
-          inline_markdown ~bold_base:true
+          inline_markdown ~bold_base:true ~refs
             ~underline_base:(level = 1) ~color ~theme ~mode
             ~base_fg:md.heading heading
       | Source ->
@@ -1873,7 +2194,62 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
   in
   (* state: fence, previous line blank (indented code / setext),
      last paragraph (source, rendered line count) for setext *)
-  let rec go fence prev_blank last_para acc = function
+  (* HTML block (CommonMark types 1/2/6): verbatim source until
+     blank line (type 6) or closing marker (pre/script/style/
+     textarea/comment); markdown inside is not parsed *)
+  let html_block_tags =
+    [ "address"; "article"; "aside"; "base"; "basefont"; "blockquote";
+      "body"; "caption"; "center"; "col"; "colgroup"; "dd"; "details";
+      "dialog"; "dir"; "div"; "dl"; "dt"; "fieldset"; "figcaption";
+      "figure"; "footer"; "form"; "frame"; "frameset"; "h1"; "h2"; "h3";
+      "h4"; "h5"; "h6"; "head"; "header"; "hr"; "html"; "iframe";
+      "legend"; "li"; "link"; "main"; "menu"; "menuitem"; "nav";
+      "noframes"; "ol"; "optgroup"; "option"; "p"; "param"; "section";
+      "source"; "summary"; "table"; "tbody"; "td"; "tfoot"; "th";
+      "thead"; "title"; "tr"; "track"; "ul" ]
+  in
+  let html_block_start line =
+    let t = trim line in
+    let lower = String.lowercase_ascii t in
+    if starts_with "<!--" t then
+      if contains t "-->" then None else Some "-->"
+    else if
+      List.exists
+        (fun tag ->
+          starts_with ("<" ^ tag) lower || starts_with ("</" ^ tag) lower)
+        [ "pre"; "script"; "style"; "textarea" ]
+    then
+      let tag =
+        List.find
+          (fun tag ->
+            starts_with ("<" ^ tag) lower || starts_with ("</" ^ tag) lower)
+          [ "pre"; "script"; "style"; "textarea" ]
+      in
+      if contains lower ("</" ^ tag) then None else Some ("</" ^ tag)
+    else if
+      List.exists
+        (fun tag ->
+          let open_ = "<" ^ tag and close = "</" ^ tag in
+          (starts_with open_ lower
+           && (String.length lower = String.length open_
+               || String.contains " \t/>"
+                    lower.[String.length open_]))
+          || starts_with close lower)
+        html_block_tags
+    then Some ""
+    else None
+  in
+  let rec go_html terminator acc = function
+    | [] -> List.rev acc
+    | line :: rest ->
+        if terminator = "" && trim line = "" then
+          go None true None ("" :: acc) rest
+        else
+          let rendered = styled ~color base_fg (Tui.truncate width line) in
+          if terminator <> "" && contains (String.lowercase_ascii line) terminator
+          then go None false None (rendered :: acc) rest
+          else go_html terminator (rendered :: acc) rest
+  and go fence prev_blank last_para acc = function
     | [] -> List.rev acc
     | line :: rest -> (
         match fence with
@@ -1890,6 +2266,18 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
               go fence false None
                 (syntax_line ~color ~theme (Tui.truncate width line) :: acc)
                 rest
+        | None when prev_blank && html_block_start line <> None -> (
+            match html_block_start line with
+            | Some terminator ->
+                let rendered =
+                  styled ~color base_fg (Tui.truncate width line)
+                in
+                if
+                  terminator <> ""
+                  && contains (String.lowercase_ascii line) terminator
+                then go None false None (rendered :: acc) rest
+                else go_html terminator (rendered :: acc) rest
+            | None -> go_line prev_blank acc line rest)
         | None -> (
             (* GFM table: header row + delimiter row *)
             let table =
@@ -2004,10 +2392,10 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                     let shown =
                       match mode with
                       | Rendered ->
-                          inline_markdown ~italic_base:true ~color ~theme
+                          inline_markdown ~italic_base:true ~refs ~color ~theme
                             ~mode ~base_fg:md.block_quote inner
                       | Source ->
-                          inline_markdown ~italic_base:true ~color ~theme
+                          inline_markdown ~italic_base:true ~refs ~color ~theme
                             ~mode ~base_fg:md.block_quote t
                     in
                     let avail = max 1 (width - Tui.text_width prefix) in
@@ -2060,7 +2448,7 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                         in
                         let wrapped =
                           wrap_styled avail
-                            (inline_markdown ~color ~theme ~mode ~base_fg
+                            (inline_markdown ~refs ~color ~theme ~mode ~base_fg
                                item)
                         in
                         let rendered =
@@ -2093,10 +2481,20 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                                       (String.length line - 4)));
                             ]
                         else
+                          let line =
+                            (* hard break: trailing backslash concealed *)
+                            let len = String.length line in
+                            if
+                              mode = Rendered && len >= 1
+                              && line.[len - 1] = '\\'
+                              && not (len >= 2 && line.[len - 2] = '\\')
+                            then String.sub line 0 (len - 1)
+                            else line
+                          in
                           let rendered =
                             wrap_styled width
-                              (inline_markdown ~color ~theme ~mode ~base_fg
-                                 line)
+                              (inline_markdown ~refs ~color ~theme ~mode
+                                 ~base_fg line)
                           in
                           finish None false
                             (Some (t, List.length rendered))
