@@ -14585,8 +14585,10 @@ let session_import_command args =
                     Ok body
                 | Ok (status, _) ->
                     Error
-                      (Printf.sprintf "Failed to fetch session data: %d"
-                         status)
+                      (Printf.sprintf
+                         "Failed to read session data: Failed to fetch \
+                          session data: %s"
+                         (Http_server.reason status))
                 | Error message ->
                     Error ("Failed to read session data: " ^ message)
               else if is_directory file then
@@ -14612,7 +14614,18 @@ let session_import_command args =
                           (/$bunfs/root/chunk-zmzz6gph.js:2:1538)" ])
             | Ok text ->
                 let ctx = load_context () in
-                let result = Session_cmd.import_into ctx.store text in
+                let directory =
+                  match value_of parsed "--directory" with
+                  | Some dir when dir <> "" ->
+                      if Filename.is_relative dir then
+                        Filename.concat (Sys.getcwd ()) dir
+                      else dir
+                  | _ -> Sys.getcwd ()
+                in
+                let result =
+                  Session_cmd.import_into ~directory
+                    ~project_id:(project_id_of directory) ctx.store text
+                in
                 (match result with
                  | Ok (Session_cmd.Imported session_id) ->
                      (match Session_store.get ctx.store session_id with
@@ -14622,7 +14635,7 @@ let session_import_command args =
                        (Session_cmd.import_output
                           (Session_cmd.Imported session_id))
                  | Ok Session_cmd.Already_exists ->
-                     print_string
+                     prerr_string
                        (Session_cmd.import_output Session_cmd.Already_exists)
                  | Error message -> prerr_endline message);
                 close_context ctx;
@@ -17644,7 +17657,18 @@ let mcp_add_command args =
                  in
                  let config_path = Mcp.resolve_config_path directory in
                  let existing =
-                   try read_file config_path with Sys_error _ -> "{}"
+                   (* add.ts: only ENOENT means start from {}; any
+                      other read error propagates instead of
+                      truncating the existing config. *)
+                   try read_file config_path
+                   with Sys_error message ->
+                     if Sys.file_exists config_path then
+                       raise
+                         (handler_fail
+                            ("Failed to read config: " ^ message)
+                            [ "at cli.mcp.add \
+                               (/$bunfs/root/chunk-q3t3fa98.js:7:24446)" ])
+                     else "{}"
                  in
                  (try
                     let channel = open_out_bin config_path in
@@ -21732,7 +21756,9 @@ let root_command args =
             ("--session", "--session"); ("-s", "--session");
             ("--prompt", "--prompt"); ("-p", "--prompt");
           ]
-        ~bool_flags:[ "--auto"; "--continue"; "-c" ] args
+        ~bool_flags:
+          [ "--auto"; "--yolo"; "--dangerously-skip-permissions";
+            "--continue"; "-c" ] args
     with
     | Error message -> error_exit root_help message
     | Ok parsed -> (
@@ -21758,7 +21784,10 @@ let root_command args =
             prerr_endline (Option.get session_error);
             1
         | [] ->
-            root_tui ~auto:(has_bool parsed "--auto")
+            root_tui
+              ~auto:
+                (has_bool parsed "--auto" || has_bool parsed "--yolo"
+                || has_bool parsed "--dangerously-skip-permissions")
               ~directory:(Sys.getcwd ())
               ~prompt:(value_of parsed "--prompt")
               ~session_id:(value_of parsed "--session")
@@ -21766,7 +21795,10 @@ let root_command args =
                 (has_bool parsed "--continue" || has_bool parsed "-c")
         | [ directory ] when is_directory directory ->
             Sys.chdir directory;
-            root_tui ~auto:(has_bool parsed "--auto")
+            root_tui
+              ~auto:
+                (has_bool parsed "--auto" || has_bool parsed "--yolo"
+                || has_bool parsed "--dangerously-skip-permissions")
               ~directory:(Sys.getcwd ())
               ~prompt:(value_of parsed "--prompt")
               ~session_id:(value_of parsed "--session")
@@ -22797,7 +22829,9 @@ let dispatch_with_precheck dispatch args =
       ~value_flags:
         [ "--server"; "--log-level"; "--completions"; "--session"; "-s";
           "--prompt"; "-p" ]
-      ~bool_flags:[ "--auto"; "--continue"; "-c" ] args
+      ~bool_flags:
+        [ "--auto"; "--yolo"; "--dangerously-skip-permissions";
+          "--continue"; "-c" ] args
   in
   let hoisted, effective =
     match rest with
@@ -22931,6 +22965,24 @@ let dispatch_with_precheck dispatch args =
 
 let rec run argv =
   Printexc.record_backtrace true;
+  (* index.ts: keep local-service requests off any proxy (merge
+     both NO_PROXY spellings, force loopback entries) and never
+     leak the OSC 7577 resume token to children. *)
+  let no_proxy =
+    let seen = Hashtbl.create 16 in
+    [ Sys.getenv_opt "NO_PROXY"; Sys.getenv_opt "no_proxy";
+      Some "127.0.0.1,localhost,::1" ]
+    |> List.concat_map (fun value ->
+           String.split_on_char ',' (Option.value value ~default:"")
+           |> List.map String.trim
+           |> List.filter (fun entry ->
+                  entry <> "" && not (Hashtbl.mem seen entry)
+                  && (Hashtbl.add seen entry (); true)))
+    |> String.concat ","
+  in
+  Unix.putenv "NO_PROXY" no_proxy;
+  Unix.putenv "no_proxy" no_proxy;
+  (try Pty.unsetenv "OSC7577_TOKEN" with _ -> ());
   (* cli/index.ts: an uncaught handler failure prints Cause.pretty
      (message + stack) to stderr and exits 1; interrupts only are
      quiet. Parse errors keep their ERROR block shape above. *)
@@ -23007,7 +23059,8 @@ let rec run argv =
              && not
                   (List.mem first
                      [
-                       "--standalone"; "--server"; "--auto"; "--continue";
+                       "--standalone"; "--server"; "--auto"; "--yolo";
+                       "--dangerously-skip-permissions"; "--continue";
                        "-c"; "--session"; "-s"; "--prompt"; "-p"; "--wizard";
                        "--log-level"; "--print-logs";
                      ]) ->

@@ -26,6 +26,8 @@ external spawn_native :
 external resize_native : Unix.file_descr -> int -> int -> unit
   = "ocaml_pty_resize"
 
+external unsetenv : string -> unit = "ocaml_unsetenv"
+
 let buffer_limit = 1024 * 1024 * 2
 let exited_limit = 25
 let replay_chunk = 64 * 1024

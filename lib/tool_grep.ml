@@ -464,7 +464,7 @@ let contains_sub haystack needle =
   in
   n = 0 || go 0
 
-let execute ~cwd ~authorize (input : input) =
+let execute ?max_bytes ~cwd ~authorize (input : input) =
   if input.pattern = "" then Error "Pattern must not be empty"
   else
     match input.limit with
@@ -543,7 +543,7 @@ let execute ~cwd ~authorize (input : input) =
                              matches
                          in
                          let content, rendered_truncated =
-                           render absolute_matches truncated
+                           render ?max_bytes absolute_matches truncated
                          in
                          Ok
                            {
@@ -578,7 +578,7 @@ let execute ~cwd ~authorize (input : input) =
                          matches
                      in
                      let content, rendered_truncated =
-                       render absolute_matches truncated
+                       render ?max_bytes absolute_matches truncated
                      in
                      Ok
                        {

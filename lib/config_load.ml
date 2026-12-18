@@ -1861,10 +1861,12 @@ let normalize_legacy value =
             ("startup", value); ("catalog", value); ("execution", value);
           ]
       in
+      (* schema/mcp.ts TimeoutConfig leaves are PositiveInt. *)
       let valid_timeout_number = function
         | Json.Number text -> (
             match float_of_string_opt text with
-            | Some value -> value >= 0.
+            | Some value ->
+                value > 0. && Float.is_integer value
             | None -> false)
         | _ -> false
       in
@@ -1874,26 +1876,20 @@ let normalize_legacy value =
             Some (expand_timeout value)
         | Json.Object leaves ->
             let kept = ref [] in
-            let unknown = ref false in
             List.iter
               (fun (key, leaf) ->
+                (* excess keys are ignored, leaves recover
+                   individually (normalize.ts overlay). *)
                 if List.mem key [ "startup"; "catalog"; "execution" ] then
                   if valid_timeout_number leaf then
                     kept := (key, leaf) :: !kept
                   else if report then
                     diagnose Invalid (path @ [ key ])
-                      "skipped malformed recognized value"
-                else unknown := true)
+                      "skipped malformed recognized value")
               leaves;
-            if !unknown then begin
-              if report then
-                diagnose Invalid path "skipped malformed recognized value";
-              None
-            end
-            else if !kept = [] then None
-            else
-              (* Schema order: startup, catalog, execution. *)
-              Some
+            (* timeout:{} is a valid empty TimeoutConfig.
+               Schema order: startup, catalog, execution. *)
+            Some
                 (Json.Object
                    (List.filter_map
                       (fun key ->

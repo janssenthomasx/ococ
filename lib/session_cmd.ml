@@ -702,7 +702,7 @@ let import_parse text =
       | _ -> Error bad_request)
   | Ok _ -> Error "SchemaError: Expected object"
 
-let import_into store text =
+let import_into ?directory ?project_id store text =
   match import_parse text with
   | Error message -> Error message
   | Ok (info, session_id, messages) ->
@@ -784,7 +784,11 @@ let import_into store text =
                 | _ -> None
               in
               let location =
-                match field "location" info with
+                match directory with
+                | Some directory ->
+                    Some { Session.directory; workspaceID = None }
+                | None -> (
+                    match field "location" info with
                 | Some loc ->
                     Option.map
                       (fun directory ->
@@ -793,11 +797,14 @@ let import_into store text =
                           workspaceID = string_field "workspaceID" loc;
                         })
                       (string_field "directory" loc)
-                | None -> None
+                    | None -> None)
               in
               let session =
                 Session.create ?parentID:(string_field "parentID" info)
-                  ?projectID:(string_field "projectID" info)
+                  ?projectID:
+                    (match project_id with
+                     | Some _ as p -> p
+                     | None -> string_field "projectID" info)
                   ?agent:(string_field "agent" info)
                   ?model:(Option.bind (field "model" info) model_of_json)
                   ?cost:(number_field "cost" info) ~tokens ?outcome

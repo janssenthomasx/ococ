@@ -616,6 +616,8 @@ let agent_known_keys =
   ]
 
 let parse_agent_markdown ~directory ~filepath ~primary content =
+  if content = "" then None
+  else
   match Instructions.parse_markdown content with
   | None -> None
   | Some (frontmatter, body) ->
@@ -668,6 +670,19 @@ let parse_agent_markdown ~directory ~filepath ~primary content =
           List.map
             (fun (key, value) -> (key, Instructions.yaml_to_json value))
             fields
+        in
+        (* markdown.ts joinLegacyVariant: model + variant join
+           with # when model has no variant yet. *)
+        let entries =
+          match
+            (List.assoc_opt "model" entries, List.assoc_opt "variant" entries)
+          with
+          | Some (Json.String model), Some (Json.String variant)
+            when (not (String.contains model '#'))
+                 && variant <> "" && not (String.contains variant '#') ->
+              ("model", Json.String (model ^ "#" ^ variant))
+              :: List.remove_assoc "model" entries
+          | _ -> entries
         in
         if legacy then
           Json.Object
@@ -743,20 +758,28 @@ let documents_of_directory directory =
       Some text
     with Sys_error _ -> None
   in
+  let visited = Hashtbl.create 64 in
   let rec walk dir acc =
-    let entries =
-      try Array.to_list (Sys.readdir dir) with Sys_error _ -> []
-    in
-    List.fold_left
-      (fun acc entry ->
-        let path = Filename.concat dir entry in
-        let is_dir =
-          try (Unix.stat path).Unix.st_kind = Unix.S_DIR with _ -> false
-        in
-        if is_dir then walk path acc
-        else if Filename.check_suffix entry ".md" then path :: acc
-        else acc)
-      acc entries
+    let real = try Unix.realpath dir with _ -> dir in
+    if Hashtbl.mem visited real then acc
+    else begin
+      Hashtbl.add visited real ();
+      let entries =
+        try Array.to_list (Sys.readdir dir) with Sys_error _ -> []
+      in
+      List.fold_left
+        (fun acc entry ->
+          if List.mem entry [ "node_modules"; ".git" ] then acc
+          else
+            let path = Filename.concat dir entry in
+            let is_dir =
+              try (Unix.stat path).Unix.st_kind = Unix.S_DIR with _ -> false
+            in
+            if is_dir then walk path acc
+            else if Filename.check_suffix entry ".md" then path :: acc
+            else acc)
+        acc entries
+    end
   in
   let shallow dir =
     let entries =

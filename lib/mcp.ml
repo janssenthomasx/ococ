@@ -634,7 +634,9 @@ let url_can_parse url =
 (* add.ts validation order and wording. *)
 let add_server input =
   let has_command = input.command <> [] in
-  match input.url with
+  (* add.ts: empty --url is falsy, treated as not provided. *)
+  let url = match input.url with Some "" -> None | url -> url in
+  match url with
   | Some _ when has_command ->
       Error "Provide either --url <url> or a command after --, not both"
   | None when not has_command ->

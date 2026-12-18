@@ -223,3 +223,11 @@ long __isoc23_strtol(const char *nptr, char **endptr, int base) {
 }
 
 #endif
+
+/* OCaml 4.14 Unix has no unsetenv; index.ts deletes
+   OSC7577_TOKEN so it never reaches children. */
+CAMLprim value ocaml_unsetenv(value name) {
+  CAMLparam1(name);
+  unsetenv(String_val(name));
+  CAMLreturn(Val_unit);
+}

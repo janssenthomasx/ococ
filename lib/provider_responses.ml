@@ -259,7 +259,22 @@ let lower_media_part ?(provider = "openai") ?native
         ("detail", str (Option.value detail ~default:"auto"));
       ]
   else if starts "video/" then
-    obj [ ("type", str "input_video"); ("video_url", str (url_or_data ())) ]
+    (* openai-responses.ts lowerMedia: same-provider Files API
+       ref goes as input_video_reference for video_read. *)
+    match asset.source with
+    | Ai_core.Media.Ref { provider = ref_provider; id; _ }
+      when ref_provider = provider ->
+        obj
+          [
+            ("type", str "input_video_reference");
+            ("execution", str "server");
+            ("file_id", str id);
+          ]
+    | _ ->
+        obj
+          [ ("type", str "input_video"); ("video_url", str (url_or_data ())) ]
+  else if starts "audio/" then
+    obj [ ("type", str "input_audio"); ("audio_url", str (url_or_data ())) ]
   else
     match asset.source with
     | Ai_core.Media.Url { url; _ } ->

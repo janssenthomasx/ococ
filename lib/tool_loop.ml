@@ -971,7 +971,14 @@ let execute_grep context call input =
                ~resources:request.resources ~metadata:request.metadata
                ~save:(Some request.save) ()
            in
-           match Tool_grep.execute ~cwd:context.cwd ~authorize tool_input with
+           match
+             Tool_grep.execute
+               ?max_bytes:
+                 (Option.map
+                    (fun (output : Tool_output.t) -> output.limits.max_bytes)
+                    context.tool_output)
+               ~cwd:context.cwd ~authorize tool_input
+           with
            | Error message -> failed call "tool.execution" message
            | Ok result ->
                settle call
@@ -1115,7 +1122,20 @@ let execute_patch context call input =
        | Ok tool_input -> (
            let authorize (request : Tool_edit.permission_request) =
              authorize_with_metadata context call ~action:request.action
-               ~resources:request.resources ~metadata:[]
+               ~resources:request.resources
+               ~metadata:
+                 [
+                   ("filepath", String.concat ", " request.resources);
+                   ( "diff",
+                     match request.files with
+                        | Some files ->
+                            String.concat ""
+                              (List.map
+                                 (fun (f : Tool_edit.file_diff) ->
+                                   f.patch ^ "\n")
+                                 files)
+                     | None -> "" );
+                 ]
                ?files:
                  (Option.map
                     (fun files ->

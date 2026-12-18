@@ -857,7 +857,7 @@ let tool_schemas =
                   Message.String Tool_hooks.Env_secret.scope_description );
                 ( "enum",
                   Message.Array
-                    [ Message.String "project"; Message.String "global" ] );
+                    [ Message.String "global"; Message.String "project" ] );
               ] );
         ]
         [ "name" ] );
@@ -1116,7 +1116,7 @@ let tool_output_schemas =
           ("wallTimeSeconds", num);
           ("shellID", str);
           ("signal", str);
-          ("killed", bool);
+          ("killed", str);
           ("fullOutputPath", str);
           ("pid", int);
         ]
@@ -3821,15 +3821,30 @@ let force_stream_and_model body model_id =
    the session itself); parent headers appear only for children;
    x-opencode-project is session.projectID, always present in the
    original, so an unset project falls back to the global ID. *)
-let session_headers config (request : Session_runner.request) =
-  let affinity =
-    match config.parent_session_id with
-    | Some parent -> parent
-    | None -> (
-        match config.fork_session_id with
-        | Some fork -> fork
-        | None -> request.session_id)
+let affinity_of config (request : Session_runner.request) =
+  match config.parent_session_id with
+  | Some parent -> parent
+  | None -> (
+      match config.fork_session_id with
+      | Some fork -> fork
+      | None -> request.session_id)
+
+(* model-request.ts: request.affinity strips ses_ only for the
+   ses_ + 64 hex form. *)
+let request_affinity config request =
+  let affinity = affinity_of config request in
+  let is_hex c =
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
   in
+  if
+    String.length affinity = 68
+    && String.sub affinity 0 4 = "ses_"
+    && String.for_all is_hex (String.sub affinity 4 64)
+  then String.sub affinity 4 64
+  else affinity
+
+let session_headers config (request : Session_runner.request) =
+  let affinity = affinity_of config request in
   let parent =
     match config.parent_session_id with
     | Some parent -> parent
@@ -4638,6 +4653,13 @@ let prepare_inner config (request : Session_runner.request) =
                  None);
             Some resolved.headers;
             Some (session_headers config request);
+            (* xai.ts: OpenAIChat api adds x-grok-conv-id from
+               request.affinity. *)
+            (match (resolved.model.provider_id, resolved.route) with
+             | "xai", Openai_chat ->
+                 Some
+                   [ ("x-grok-conv-id", request_affinity config request) ]
+             | _ -> None);
           ]
       in
       let transport_request =
