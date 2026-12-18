@@ -82,9 +82,20 @@ four:
   via s_server -tls1_2, test/test_tls12.ml)
   and a local HTTPS POST echo. MLKEM hybrid agree path is not yet
   exercised against a live MLKEM server (local OpenSSL 3.0 has
-  none; the free-model gateway is the real test). No PSK/session
-  resumption yet (tickets are read and discarded; Bun's psk_modes
-  extension is sent for shape, first connect does not use it).
+  none; the free-model gateway is the real test). PSK session
+  resumption (psk_dhe_ke, no early data): NewSessionTickets are
+  kept in a bounded in-process store (64 hosts x 4 tickets,
+  single-use, lifetime-capped) keyed by host:port, so the second
+  connection inside the resident host process resumes with
+  pre_shared_key as the last ClientHello extension and a binder
+  over the truncated hello (HRR prefix included). The first
+  ClientHello is unchanged (Bun does not resume); a resumed
+  handshake sends no certificate and skips chain verification
+  (PSK authenticates the previously verified server).
+  SQREQUEST_PSK=0 disables storing/offering tickets. Verified
+  against a local OpenSSL (python ssl) ticket server: conn 1
+  full, conn 2+ session_reused, incl. forced P-256 HRR and
+  SHA384 cipher; test/test_tls1.ml (pending registration).
 - Size/RSS (measured 2026-12-17): 1.63MB stripped PIE with TLS;
   ~11MB max RSS on an HTTPS request.
   Bun fetch host same test: ~25.6MB max RSS, plus bun itself

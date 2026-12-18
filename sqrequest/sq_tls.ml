@@ -12,7 +12,15 @@
    (same posture as bear's cores); Finished/tag comparisons are
    constant-time. Certificate verification is strict and fails
    loudly: system CA bundle, serverAuth EKU, SAN hostname, validity,
-   CertificateVerify signature. No insecure mode. *)
+   CertificateVerify signature. No insecure mode.
+   PSK session resumption (RFC 8446 4.2.11, psk_dhe_ke only, no
+   early data): NewSessionTickets are kept in a bounded in-process
+   store keyed by host:port, single-use, so resumption happens on
+   the second connection to a host inside the resident sqrequest
+   host process. The first ClientHello is byte-shape unchanged
+   (Bun does not resume, docs/SQDEBUG.md); only a resumed hello
+   appends pre_shared_key as the last extension. SQREQUEST_PSK=0
+   disables offering and storing tickets. *)
 
 exception Tls_error of string
 
@@ -32,6 +40,13 @@ let u16 n =
 
 let u24 n =
   String.init 3 (fun i -> Char.chr ((n lsr (8 * (2 - i))) land 0xff))
+
+let u32 n =
+  String.init 4 (fun i -> Char.chr ((n lsr (8 * (3 - i))) land 0xff))
+
+let get32 s i =
+  (Char.code s.[i] lsl 24) lor (Char.code s.[i + 1] lsl 16)
+  lor (Char.code s.[i + 2] lsl 8) lor Char.code s.[i + 3]
 
 let vec16 s = u16 (String.length s) ^ s
 let vec8 s = String.make 1 (Char.chr (String.length s)) ^ s
@@ -155,9 +170,219 @@ let make_share = function
   | 24 -> make_p384_share ()
   | g -> fail "sqrequest: unsupported key_share group %d" g
 
+
+(* ---------- PSK session resumption (RFC 8446 4.2.11) ---------- *)
+
+let psk_hash_len cipher = if cipher = 0x1302 then 48 else 32
+
+let psk_hash cipher s =
+  if cipher = 0x1302 then Bear_tls_server.sha384 s
+  else Bear_tls_server.sha256 s
+
+let hmac cipher key msg =
+  let block = if cipher = 0x1302 then 128 else 64 in
+  let key =
+    if String.length key > block then psk_hash cipher key else key
+  in
+  let key = key ^ String.make (block - String.length key) '\x00' in
+  let xor_pad byte =
+    String.map (fun c -> Char.chr (Char.code c lxor byte)) key
+  in
+  psk_hash cipher (xor_pad 0x5c ^ psk_hash cipher (xor_pad 0x36 ^ msg))
+
+let hkdf_extract cipher salt ikm =
+  let salt =
+    if salt = "" then String.make (psk_hash_len cipher) '\x00'
+    else salt
+  in
+  hmac cipher salt ikm
+
+let derive_secret cipher secret label transcript_hash =
+  Bear_tls_server.hkdf_expand_label ~cipher ~secret ~label
+    ~context:transcript_hash ~len:(psk_hash_len cipher)
+
+type ticket = {
+  t_identity : string;
+  t_psk : string;
+  t_cipher : int;
+  t_age_add : int;
+  t_lifetime : int; (* seconds, capped at 7 days per RFC *)
+  t_received : float;
+}
+
+(* Bounded store: at most 64 hosts, 4 tickets each, tickets at
+   most 8KB. Tickets are single-use (popped when offered). *)
+let ticket_store : (string, ticket list) Hashtbl.t = Hashtbl.create 16
+let ticket_mutex = Mutex.create ()
+
+let psk_enabled () = Sys.getenv_opt "SQREQUEST_PSK" <> Some "0"
+
+let ticket_key host port = host ^ ":" ^ string_of_int port
+
+let store_ticket host port t =
+  if psk_enabled () && String.length t.t_identity <= 8192 then begin
+    Mutex.lock ticket_mutex;
+    let key = ticket_key host port in
+    (match Hashtbl.find_opt ticket_store key with
+     | Some ts ->
+         let ts = t :: ts in
+         let rec cap n = function
+           | [] -> []
+           | x :: rest -> if n <= 0 then [] else x :: cap (n - 1) rest
+         in
+         Hashtbl.replace ticket_store key (cap 4 ts)
+     | None ->
+         if Hashtbl.length ticket_store >= 64 then begin
+           (* evict one arbitrary host to stay bounded *)
+           let victim = ref None in
+           Hashtbl.iter
+             (fun k _ -> if !victim = None then victim := Some k)
+             ticket_store;
+           (match !victim with
+            | Some k -> Hashtbl.remove ticket_store k
+            | None -> ())
+         end;
+         Hashtbl.replace ticket_store key [ t ]);
+    Mutex.unlock ticket_mutex
+  end
+
+(* Pop the freshest unexpired ticket for [host:port], if any. *)
+let take_ticket host port =
+  if not (psk_enabled ()) then None
+  else begin
+    Mutex.lock ticket_mutex;
+    let key = ticket_key host port in
+    let now = Unix.gettimeofday () in
+    let fresh t =
+      now -. t.t_received < float_of_int t.t_lifetime
+    in
+    let result =
+      match Hashtbl.find_opt ticket_store key with
+      | None -> None
+      | Some ts -> (
+          match List.filter fresh ts with
+          | [] ->
+              Hashtbl.remove ticket_store key;
+              None
+          | t :: rest ->
+              if rest = [] then Hashtbl.remove ticket_store key
+              else Hashtbl.replace ticket_store key rest;
+              Some t)
+    in
+    Mutex.unlock ticket_mutex;
+    result
+  end
+
+let obfuscated_age t =
+  let age_ms =
+    int_of_float ((Unix.gettimeofday () -. t.t_received) *. 1000.0)
+  in
+  (age_ms + t.t_age_add) land 0xffffffff
+
+(* Binder over the truncated ClientHello (RFC 8446 4.2.11.2):
+   [prefix] is the HRR transcript prefix (message_hash(CH1) || HRR)
+   or empty on the first hello. *)
+let psk_binder t prefix truncated_ch =
+  let cipher = t.t_cipher in
+  let early = hkdf_extract cipher "" t.t_psk in
+  let binder_key =
+    derive_secret cipher early "res binder" (psk_hash cipher "")
+  in
+  let finished_key =
+    Bear_tls_server.hkdf_expand_label ~cipher ~secret:binder_key
+      ~label:"finished" ~context:"" ~len:(psk_hash_len cipher)
+  in
+  hmac cipher finished_key (psk_hash cipher (prefix ^ truncated_ch))
+
+(* Handshake keys with a PSK in the early secret; same schedule as
+   Bear_tls_server.derive_handshake_keys but Early Secret =
+   HKDF-Extract(0, PSK) instead of zeros. *)
+let derive_handshake_keys_psk ~cipher ~psk ~shared ~transcript_hash =
+  let empty_hash = psk_hash cipher "" in
+  let early = hkdf_extract cipher "" psk in
+  let derived = derive_secret cipher early "derived" empty_hash in
+  let handshake_secret = hkdf_extract cipher derived shared in
+  let client_hs_secret =
+    derive_secret cipher handshake_secret "c hs traffic"
+      transcript_hash
+  in
+  let server_hs_secret =
+    derive_secret cipher handshake_secret "s hs traffic"
+      transcript_hash
+  in
+  let key_iv secret =
+    ( Bear_tls_server.hkdf_expand_label ~cipher ~secret ~label:"key"
+        ~context:""
+        ~len:(match cipher with 0x1301 -> 16 | _ -> 32),
+      Bear_tls_server.hkdf_expand_label ~cipher ~secret ~label:"iv"
+        ~context:"" ~len:12 )
+  in
+  let client_hs_key, client_hs_iv = key_iv client_hs_secret in
+  let server_hs_key, server_hs_iv = key_iv server_hs_secret in
+  { Bear_tls_server.handshake_secret;
+    client_hs_secret;
+    server_hs_secret;
+    client_hs_key;
+    client_hs_iv;
+    server_hs_key;
+    server_hs_iv }
+
+let master_secret_of ~cipher ~handshake_secret =
+  let derived =
+    derive_secret cipher handshake_secret "derived"
+      (psk_hash cipher "")
+  in
+  hkdf_extract cipher derived
+    (String.make (psk_hash_len cipher) '\x00')
+
+(* Parse a NewSessionTicket handshake message and store it.
+   [resumption_master] is Derive-Secret(Master, "res master",
+   Transcript-Hash(CH..client Finished)) of this connection. *)
+let handle_new_session_ticket ~host ~port ~cipher ~resumption_master
+    msg =
+  try
+    let body = String.sub msg 4 (String.length msg - 4) in
+    if String.length body < 13 then ()
+    else begin
+      let lifetime = min (get32 body 0) 604800 in
+      let age_add = get32 body 4 in
+      let nonce_len = Char.code body.[8] in
+      let pos = 9 + nonce_len in
+      if pos + 2 > String.length body then ()
+      else begin
+        let nonce = String.sub body 9 nonce_len in
+        let ticket_len = get16 body pos in
+        if pos + 2 + ticket_len > String.length body then ()
+        else begin
+          let identity = String.sub body (pos + 2) ticket_len in
+          (* extensions (early_data max size etc.) are ignored:
+             we never send early data *)
+          let psk =
+            Bear_tls_server.hkdf_expand_label ~cipher
+              ~secret:resumption_master ~label:"resumption"
+              ~context:nonce ~len:(psk_hash_len cipher)
+          in
+          if lifetime > 0 && identity <> "" then
+            store_ticket host port
+              { t_identity = identity;
+                t_psk = psk;
+                t_cipher = cipher;
+                t_age_add = age_add;
+                t_lifetime = lifetime;
+                t_received = Unix.gettimeofday () }
+        end
+      end
+    end
+  with _ -> ()
+
 (* ---------- ClientHello (Bun shape) ---------- *)
 
-let build_client_hello ~host ~shares =
+(* Returns (message, truncated, client_random) where [truncated]
+   is the message
+   without the PSK binders list, for binder computation; equal to
+   the message when no PSK is offered. [psk] carries the ticket
+   and the binder to embed (zero placeholder while computing). *)
+let build_client_hello ~host ~shares ~psk =
   let is_ip =
     String.length host > 0
     && (let ok = ref true in
@@ -199,11 +424,27 @@ let build_client_hello ~host ~shares =
         ext 43 (vec8 (u16 772 ^ u16 771)) ]
   in
   let client_random = random_bytes 32 in
+  (* pre_shared_key MUST be the last extension (RFC 8446 4.2.11) *)
+  let extensions, binders_len =
+    match psk with
+    | None -> (extensions, 0)
+    | Some (t, binder) ->
+        let identities =
+          vec16 (vec16 t.t_identity ^ u32 (obfuscated_age t))
+        in
+        let binders = vec16 (vec8 binder) in
+        ( extensions ^ ext 41 (identities ^ binders),
+          String.length binders )
+  in
   let body =
     u16 771 ^ client_random ^ vec8 (random_bytes 32)
     ^ list16 bun_ciphers ^ vec8 "\x00" ^ vec16 extensions
   in
-  ("\x01" ^ u24 (String.length body) ^ body, client_random)
+  let msg = "\x01" ^ u24 (String.length body) ^ body in
+  let truncated =
+    String.sub msg 0 (String.length msg - binders_len)
+  in
+  (msg, truncated, client_random)
 
 (* ---------- record layer ---------- *)
 
@@ -211,6 +452,7 @@ type conn = {
   read : Bytes.t -> int -> int -> int;
   write_all : string -> unit;
   close : unit -> unit;
+  resumed : bool; (* PSK session resumption was accepted *)
 }
 
 type aead = { key : string; iv : string; mutable seq : int64 }
@@ -495,6 +737,7 @@ type server_hello = {
   sh_version : int;
   sh_random : string;
   sh_extensions : (int * string) list;
+  sh_psk_index : int option;
 }
 
 let hrr_random =
@@ -525,6 +768,7 @@ let parse_server_hello msg =
   let group = ref 0 and share = ref "" and cookie = ref None in
   let negotiated = ref None in
   let extensions = ref [] in
+  let psk_index = ref None in
   while !pos + 4 <= stop do
     let ty = get16 body !pos in
     let len = get16 body (!pos + 2) in
@@ -546,6 +790,7 @@ let parse_server_hello msg =
            share := String.sub data 4 (min slen (len - 4))
          end
      | 44 -> cookie := Some data
+     | 41 -> if len = 2 then psk_index := Some (get16 data 0)
      | _ -> ());
     pos := !pos + 4 + len
   done;
@@ -583,6 +828,8 @@ let parse_server_hello msg =
              (possible downgrade attack)";
         771
   in
+  if version = 771 && !psk_index <> None then
+    fail "sqrequest: pre_shared_key selected in TLS 1.2 ServerHello";
   {
     sh_cipher = cipher;
     sh_group = !group;
@@ -592,6 +839,7 @@ let parse_server_hello msg =
     sh_version = version;
     sh_random = random;
     sh_extensions = List.rev !extensions;
+    sh_psk_index = !psk_index;
   }
 
 let parse_extensions body pos =
@@ -1013,7 +1261,7 @@ let handshake_tls12 st ~host ~sh ~client_random ~transcript =
    version). TLS 1.3 post-handshake KeyUpdate/NewSessionTicket are
    handled here; TLS 1.2 post-handshake messages (ticket,
    HelloRequest renegotiation) are ignored. *)
-let conn_of_state st fd =
+let conn_of_state ?(resumed = false) ?(on_ticket = fun _ -> ()) st fd =
   let update_keys secret =
     let next =
       Bear_tls_server.hkdf_expand_label ~cipher:st.cipher ~secret
@@ -1066,14 +1314,14 @@ let conn_of_state st fd =
           st.closed <- true;
           0
       | 22 ->
-          (* post-handshake: NewSessionTicket (ignore, no PSK
-             resumption yet), KeyUpdate (1.3 only; rotate + ack
-             if asked) *)
+          (* post-handshake: NewSessionTicket (stored for PSK
+             resumption via on_ticket; no-op on TLS 1.2),
+             KeyUpdate (1.3 only; rotate + ack if asked) *)
           let msgs, _ = split_handshake payload in
           List.iter
             (fun msg ->
                match Char.code msg.[0] with
-               | 4 -> () (* NewSessionTicket *)
+               | 4 -> on_ticket msg (* NewSessionTicket *)
                | 24 when not st.tls12 ->
                    let next, aead = update_keys st.server_app_secret in
                    st.server_app_secret <- next;
@@ -1091,6 +1339,7 @@ let conn_of_state st fd =
     end
   in
   {
+    resumed;
     read = read_app;
     write_all =
       (fun s ->
@@ -1166,9 +1415,35 @@ let connect ~host ~port =
     in
     let transcript = ref [] in
     let add_transcript msg = transcript := !transcript @ [ msg ] in
+    (* Offer a stored ticket for this host, if any (single-use).
+       First connection to a host offers none: hello shape is the
+       measured Bun shape, unchanged. *)
+    let offered = take_ticket host port in
+    let build_ch shares binder_prefix =
+      match offered with
+      | None ->
+          let msg, _truncated, client_random =
+            build_client_hello ~host ~shares ~psk:None
+          in
+          (msg, client_random)
+      | Some t ->
+          let placeholder =
+            String.make (psk_hash_len t.t_cipher) '\x00'
+          in
+          let msg, truncated, client_random =
+            build_client_hello ~host ~shares
+              ~psk:(Some (t, placeholder))
+          in
+          let binder = psk_binder t binder_prefix truncated in
+          (* binder is the last field of the message *)
+          ( String.sub msg 0
+              (String.length msg - String.length binder)
+            ^ binder,
+            client_random )
+    in
     (* ClientHello with MLKEM + X25519 shares (Bun shape). *)
     let shares = [ make_mlkem_share (); make_x25519_share () ] in
-    let ch, client_random = build_client_hello ~host ~shares in
+    let ch, client_random = build_ch shares "" in
     add_transcript ch;
     send_client_hello st ch;
     (* ServerHello, with one HelloRetryRequest round if demanded. *)
@@ -1196,8 +1471,9 @@ let connect ~host ~port =
                 in
                 transcript := [ message_hash; msg ];
                 let share = make_share sh.sh_group in
+                (* binder transcript includes the HRR prefix *)
                 let ch2, _client_random2 =
-                  build_client_hello ~host ~shares:[ share ]
+                  build_ch [ share ] (message_hash ^ msg)
                 in
                 add_transcript ch2;
                 send_client_hello st ch2;
@@ -1222,9 +1498,26 @@ let connect ~host ~port =
             sh.sh_group
     in
     let shared = share.agree sh.sh_share in
+    let resumed =
+      match sh.sh_psk_index, offered with
+      | Some 0, Some t ->
+          if t.t_cipher <> st.cipher then
+            fail
+              "sqrequest: server selected PSK with mismatched                cipher hash";
+          true
+      | Some _, _ ->
+          fail "sqrequest: server selected PSK we did not offer"
+      | None, _ -> false
+    in
     let hs_keys =
-      Bear_tls_server.derive_handshake_keys ~cipher:st.cipher ~shared
-        ~transcript_hash:(transcript_hash st.cipher !transcript)
+      let th = transcript_hash st.cipher !transcript in
+      match resumed, offered with
+      | true, Some t ->
+          derive_handshake_keys_psk ~cipher:st.cipher ~psk:t.t_psk
+            ~shared ~transcript_hash:th
+      | _ ->
+          Bear_tls_server.derive_handshake_keys ~cipher:st.cipher
+            ~shared ~transcript_hash:th
     in
     st.recv_aead <-
       Some
@@ -1238,6 +1531,7 @@ let connect ~host ~port =
     let cert_context = ref "" in
     let server_finished = ref false in
     let hs_buf = ref "" in
+    let pending_tickets = ref [] in
     let transcript_before_cv = ref "" in
     while not !server_finished do
       let typ, payload = read_record st in
@@ -1257,6 +1551,12 @@ let connect ~host ~port =
                if String.length msg < 4 then
                  fail "sqrequest: short handshake message";
                match Char.code msg.[0] with
+               | 4 ->
+                   (* NewSessionTicket coalesced with the server
+                      flight; stored once the resumption master
+                      secret exists (after client Finished). Not
+                      part of the transcript. *)
+                   pending_tickets := msg :: !pending_tickets
                | 8 ->
                    (* EncryptedExtensions *)
                    let body =
@@ -1340,13 +1640,17 @@ let connect ~host ~port =
             msgs
       | _ -> fail "sqrequest: unexpected record type %d" typ
     done;
-    (* Certificate chain + hostname, strict. *)
-    (match
-       Bear_tls_server.verify_server_chain
-         ~anchors_pem:(ca_anchors_pem ()) ~host !cert_ders
-     with
-     | Ok () -> ()
-     | Error e -> raise (Tls_error e));
+    (* Certificate chain + hostname, strict. A resumed handshake
+       sends no certificate: the PSK authenticates the server as
+       the same party verified on the ticket-issuing connection.
+       If a certificate was sent anyway, verify it as usual. *)
+    if not (resumed && !cert_ders = []) then
+      (match
+         Bear_tls_server.verify_server_chain
+           ~anchors_pem:(ca_anchors_pem ()) ~host !cert_ders
+       with
+       | Ok () -> ()
+       | Error e -> raise (Tls_error e));
     (* Application keys from transcript CH..server Finished. *)
     let app_keys =
       Bear_tls_server.derive_application_keys ~cipher:st.cipher
@@ -1376,6 +1680,20 @@ let connect ~host ~port =
     in
     Buffer.add_string flight (encrypted_record st 22 client_finished);
     st.pending_flight <- Buffer.contents flight;
+    (* Resumption master secret over CH..client Finished; tickets
+       from this connection (queued or later post-handshake) are
+       stored against it. *)
+    let resumption_master =
+      derive_secret st.cipher
+        (master_secret_of ~cipher:st.cipher
+           ~handshake_secret:hs_keys.handshake_secret)
+        "res master"
+        (transcript_hash st.cipher (!transcript @ [ client_finished ]))
+    in
+    List.iter
+      (handle_new_session_ticket ~host ~port ~cipher:st.cipher
+         ~resumption_master)
+      !pending_tickets;
     (* Switch to application keys. *)
     st.send_aead <-
       Some
@@ -1391,7 +1709,12 @@ let connect ~host ~port =
           iv = app_keys.server_app_iv;
           seq = 0L;
         };
-    Ok (conn_of_state st fd)
+    Ok
+      (conn_of_state ~resumed
+         ~on_ticket:
+           (handle_new_session_ticket ~host ~port ~cipher:st.cipher
+              ~resumption_master)
+         st fd)
     end
   with
   | Tls_error msg -> Error msg
