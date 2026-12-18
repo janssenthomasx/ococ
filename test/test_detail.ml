@@ -201,12 +201,17 @@ let () =
   assert (contains joined "Always allow");
   assert (contains joined "ctrl+f fullscreen");
   assert (contains joined "enter confirm");
-  (* right/l cycles, enter on always replies immediately *)
+  (* right/l cycles; enter on always opens the final
+     Confirm/Cancel dialogue, enter again replies *)
   let live, _ = Tui_live.step_permission live (`Key (`Arrow `Right, [])) in
   let lines = Tui_live.permission_lines ~color:false ~width:100 live in
   assert (
     contains (String.concat "\n" lines)
       "This will always allow the following patterns");
+  let live, action =
+    Tui_live.step_permission live (`Key (`ASCII 'M', [ `Ctrl ]))
+  in
+  (match action with Tui_live.Continue -> () | _ -> assert false);
   let _, action = Tui_live.step_permission live (`Key (`ASCII 'M', [ `Ctrl ])) in
   (match action with
    | Tui_live.Permission_reply reply ->

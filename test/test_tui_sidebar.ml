@@ -172,27 +172,30 @@ let () =
     Tui_sidebar.step_tabs state Tui_sidebar.Alt_shift_down
   in
   assert (state.active = "ses_2");
+  (* 2.6.3 pin: the active tab sits first, so digit 1 selects the
+     current tab (ses_2 after the unread jump). *)
   let state, _ =
     Tui_sidebar.step_tabs state (Tui_sidebar.Leader_digit 1)
   in
-  assert (state.active = "ses_1");
+  assert (state.active = "ses_2");
   (* close picks the neighbour, reopen restores position *)
   let state, action = Tui_sidebar.step_tabs state Tui_sidebar.Leader_w in
-  assert (action = Tui_sidebar.Closed "ses_1");
-  assert (state.active = "ses_2");
+  assert (action = Tui_sidebar.Closed "ses_2");
+  assert (state.active = "ses_3");
   assert (List.length state.tabs = 2);
   let state, action =
     Tui_sidebar.step_tabs state Tui_sidebar.Ctrl_shift_t
   in
-  assert (action = Tui_sidebar.Reopened "ses_1");
-  assert (state.active = "ses_1");
-  assert ((List.hd state.tabs).session_id = "ses_1");
+  assert (action = Tui_sidebar.Reopened "ses_2");
+  assert (state.active = "ses_2");
+  assert ((List.hd state.tabs).session_id = "ses_2");
   (* move + history *)
   let moved = Tui_sidebar.move_tab state.tabs "ses_1" 2 in
   assert ((List.nth moved 2).session_id = "ses_1");
   let state, _ = Tui_sidebar.step_tabs state Tui_sidebar.Ctrl_tab in
   let state, _ = Tui_sidebar.step_tabs state Tui_sidebar.Ctrl_tab in
-  assert (state.active = "ses_3");
+  (* rotate cycle from ses_2: ses_3 then ses_1 *)
+  assert (state.active = "ses_1");
   (* compact rail shows the search control *)
   let compact =
     Tui_sidebar.render_tabs ~width:5 ~height:10 state |> join

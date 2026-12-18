@@ -3268,8 +3268,13 @@ let open_after_sign_in state integration_id =
              state.model_variants)
           ~default:[]
       in
-      if List.mem "high" variants then set_variant state (Some "high")
-      else state
+      (* select_dialog may chain into the variant picker; the
+         preset already chose the variant, so close it. *)
+      let state =
+        if List.mem "high" variants then set_variant state (Some "high")
+        else state
+      in
+      { state with dialog = None }
   | None ->
       open_dialog
         { state with model_integration = Some integration_id }

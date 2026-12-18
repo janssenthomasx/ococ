@@ -95,17 +95,19 @@ let () =
   in
   check "vertical drag activates source"
     (action = Tui_app.Activate_session "ses_1");
+  (* 2.6.3 pin: the activated tab sits first after the drop. *)
   check "vertical drag reorders"
     (List.map
        (fun (tab : Tui_sidebar.tab) -> tab.session_id)
        state.Tui_app.tabs.Tui_sidebar.tabs
-     = [ "ses_2"; "ses_3"; "ses_1" ]);
-  (* plain click on vertical rail activates *)
+     = [ "ses_1"; "ses_2"; "ses_3" ]);
+  (* plain click on vertical rail activates (second tab, row 4;
+     the active tab is pinned first) *)
   let state, _ =
-    Tui_app.step_term_event state (`Mouse (`Press `Left, (2, 1), []))
+    Tui_app.step_term_event state (`Mouse (`Press `Left, (2, 4), []))
   in
   let _state, action =
-    Tui_app.step_term_event state (`Mouse (`Release, (2, 1), []))
+    Tui_app.step_term_event state (`Mouse (`Release, (2, 4), []))
   in
   check "vertical click activates"
     (action = Tui_app.Activate_session "ses_2");

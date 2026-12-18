@@ -98,12 +98,15 @@ let () =
   (* /sessions dialog shows at least the current session *)
   let state, _ = type_enter (fresh ()) "/sessions" in
   assert (contains (render state) "Search sessions");
-  (* unhandled commands surface as Command for the caller *)
-  List.iter
-    (fun cmd ->
-      let _, action = Tui_app.submit_prompt (fresh ()) cmd in
-      match action with Tui_app.Command _ -> () | _ -> assert false)
-    [ "/copy"; "/reload" ];
+  (* /copy is handled internally (messages.copy, toast);
+     /reload surfaces as Command for the caller *)
+  let state, action = Tui_app.submit_prompt (fresh ()) "/copy" in
+  assert (action = Tui_app.Continue);
+  assert (state.Tui_app.toast = Some "No assistant messages found");
+  let _, action = Tui_app.submit_prompt (fresh ()) "/reload" in
+  (match action with
+   | Tui_app.Command "location.reload" -> ()
+   | _ -> assert false);
   (* undo/redo stage/clear the revert internally *)
   List.iter
     (fun cmd ->

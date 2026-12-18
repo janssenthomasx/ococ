@@ -1027,6 +1027,31 @@ let pin_active tabs active =
   | [ _ ] as head, rest when tabs = head @ rest -> tabs
   | head, rest -> head @ rest
 
+(* Cycling must rotate, not move-to-front: pinning the target
+   first while keeping the rest in place makes the next cycle
+   step land back on the previous tab, so tabs beyond the
+   second are unreachable by Ctrl+Tab. Rotating preserves the
+   cyclic order with the active tab first. *)
+let rotate_to_front tabs session_id =
+  let rec go acc = function
+    | [] -> tabs
+    | tab :: rest when tab.session_id = session_id ->
+        (tab :: rest) @ List.rev acc
+    | tab :: rest -> go (tab :: acc) rest
+  in
+  go [] tabs
+
+let activate_cyclic state session_id =
+  if List.exists (fun t -> t.session_id = session_id) state.tabs then
+    ( {
+        state with
+        tabs = rotate_to_front state.tabs session_id;
+        active = session_id;
+        history = record_history state.history session_id;
+      },
+      Activate session_id )
+  else (state, No_tab_action)
+
 let activate state session_id =
   if List.exists (fun t -> t.session_id = session_id) state.tabs then
     ( {
@@ -1057,11 +1082,11 @@ type key =
 let step_tabs state = function
   | Ctrl_tab | Alt_down -> (
       match cycle_tab state.tabs state.active 1 with
-      | Some tab -> activate state tab.session_id
+      | Some tab -> activate_cyclic state tab.session_id
       | None -> (state, No_tab_action))
   | Ctrl_shift_tab | Alt_up -> (
       match cycle_tab state.tabs state.active (-1) with
-      | Some tab -> activate state tab.session_id
+      | Some tab -> activate_cyclic state tab.session_id
       | None -> (state, No_tab_action))
   | Alt_shift_down -> (
       match
@@ -1069,7 +1094,7 @@ let step_tabs state = function
           ~matches:(fun t -> t.unread <> None)
           state.tabs state.active 1
       with
-      | Some tab -> activate state tab.session_id
+      | Some tab -> activate_cyclic state tab.session_id
       | None -> (state, No_tab_action))
   | Alt_shift_up -> (
       match
@@ -1077,7 +1102,7 @@ let step_tabs state = function
           ~matches:(fun t -> t.unread <> None)
           state.tabs state.active (-1)
       with
-      | Some tab -> activate state tab.session_id
+      | Some tab -> activate_cyclic state tab.session_id
       | None -> (state, No_tab_action))
   | Leader_digit n -> (
       match (if n < 1 then None else List.nth_opt state.tabs (n - 1)) with

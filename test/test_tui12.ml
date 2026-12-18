@@ -112,11 +112,13 @@ let () =
     Tui_app.step_term_event state (`Mouse (`Release, (70, 0), []))
   in
   assert (action = Tui_app.Activate_session "ses_1");
+  (* 2.6.3 pin: committing the drag activates ses_1, and the
+     active tab always sits first, overriding the drop position. *)
   assert (
     List.map
       (fun (t : Tui_sidebar.tab) -> t.session_id)
       state.Tui_app.tabs.Tui_sidebar.tabs
-    = [ "ses_2"; "ses_3"; "ses_1" ]);
+    = [ "ses_1"; "ses_2"; "ses_3" ]);
   assert (state.Tui_app.tab_dragging = None);
   assert (state.Tui_app.tabs.Tui_sidebar.active = "ses_1");
   (* OCaml TUI plugin真加载: ready captures commands/toast/slot,
