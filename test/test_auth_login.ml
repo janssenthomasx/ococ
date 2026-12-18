@@ -16,6 +16,7 @@ let integration ?(source = None) ?(connections = []) id name methods =
     Auth_login.id;
     name;
     metadata_source = source;
+    experimental_status = None;
     methods;
     connections;
   }

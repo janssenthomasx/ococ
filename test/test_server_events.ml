@@ -204,7 +204,7 @@ let () =
     let request =
       match
         Http_server.parse_request
-          (Printf.sprintf "%s %s HTTP/1.1\r\ncontent-length: %d\r\n\r\n%s"
+          (Printf.sprintf "%s %s HTTP/1.1\r\nhost: localhost\r\ncontent-length: %d\r\n\r\n%s"
              method_ path (String.length body) body)
       with
       | Ok request -> request
@@ -303,7 +303,7 @@ let () =
        in
        let stream = connect () in
        Http_server.write_all stream
-         "GET /api/event HTTP/1.1\r\nhost: localhost\r\n\r\n";
+         "GET /api/event HTTP/1.1\r\nhost: localhost\r\nhost: localhost\r\n\r\n";
        let head = read_until stream "server.connected" in
        assert_true "serve connected frame" (contains head "server.connected");
        assert_true "serve sse headers"
@@ -312,7 +312,7 @@ let () =
        let body = {|{"id":"ses_3","title":"live"}|} in
        Http_server.write_all mutation
          (Printf.sprintf
-            "POST /api/session HTTP/1.1\r\nhost: localhost\r\ncontent-length: %d\r\n\r\n%s"
+            "POST /api/session HTTP/1.1\r\nhost: localhost\r\nhost: localhost\r\ncontent-length: %d\r\n\r\n%s"
             (String.length body) body);
        let response = read_until mutation "ses_3" in
        assert_true "serve mutation response" (contains response "ses_3");

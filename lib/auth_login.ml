@@ -83,6 +83,7 @@ type integration = {
   metadata_source : string option;
   methods : method_ list;
   connections : Auth_models.connection list;
+  experimental_status : Auth_models.status option;
 }
 
 let method_id = function

@@ -17,7 +17,7 @@ let call state method_ path ?(headers = []) ?(body = "") () =
   let request =
     match
       Http_server.parse_request
-        (Printf.sprintf "%s %s HTTP/1.1\r\n%scontent-length: %d\r\n\r\n%s"
+        (Printf.sprintf "%s %s HTTP/1.1\r\nhost: localhost\r\n%scontent-length: %d\r\n\r\n%s"
            method_ path header_lines (String.length body) body)
     with
     | Ok request -> request

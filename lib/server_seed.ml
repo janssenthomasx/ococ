@@ -530,7 +530,7 @@ let plugins infos = List.map Plugin.info_to_json infos
 
 let form_field_json (field : Auth_login.form_field) =
   obj
-    ([ ("key", str field.key); ("type", str field.field_type) ]
+    ([ ("key", str field.key) ]
     @ opt_string "title" field.title
     @ opt_string "description" field.description
     @ (if field.required then [ ("required", Json.Bool true) ] else [])
@@ -548,6 +548,7 @@ let form_field_json (field : Auth_login.form_field) =
                           ("value", value) ])
                     conditions) );
            ])
+    @ [ ("type", str field.field_type) ]
     @ opt_string "format" field.format
     @ opt_field "minLength"
         (Option.map
@@ -630,7 +631,13 @@ let connection_json = function
         ([ ("type", str "credential"); ("id", str id);
            ("label", str label); ("method", str method_name) ]
         @ opt_field "status" (Option.map connection_status_json status)
-        @ opt_string "identity" identity)
+        @ (match identity with
+           | Some identity ->
+               [
+                 ( "experimental",
+                   obj [ ("identity", str identity) ] );
+               ]
+           | None -> []))
   | Auth_models.Env_connection { name; status } ->
       obj
         ([ ("type", str "env"); ("name", str name) ]
@@ -638,12 +645,23 @@ let connection_json = function
 
 let integration_info (item : Auth_login.integration) =
   obj
-    [
-      ("id", str item.id);
-      ("name", str item.name);
-      ("methods", Json.Array (List.map method_json item.methods));
-      ("connections", Json.Array (List.map connection_json item.connections));
-    ]
+    ([ ("id", str item.id); ("name", str item.name) ]
+    @ (match item.metadata_source with
+       | Some source ->
+           [ ("metadata", obj [ ("source", str source) ]) ]
+       | None -> [])
+    @ [
+        ("methods", Json.Array (List.map method_json item.methods));
+        ( "connections",
+          Json.Array (List.map connection_json item.connections) );
+      ]
+    @ (match item.experimental_status with
+       | Some status ->
+           [
+             ( "experimental",
+               obj [ ("status", connection_status_json status) ] );
+           ]
+       | None -> []))
 
 let integrations list = List.map integration_info list
 

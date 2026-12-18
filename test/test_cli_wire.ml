@@ -193,6 +193,7 @@ let () =
           Auth_login.id = "plain";
           name = "plain";
           metadata_source = None;
+          experimental_status = None;
           methods = [ Auth_login.Key_method { label = None; form = None } ];
           connections = [];
         };
@@ -200,6 +201,7 @@ let () =
           Auth_login.id = "gw";
           name = "gw";
           metadata_source = None;
+          experimental_status = None;
           methods = [ Auth_login.Key_method { label = None; form = None } ];
           connections = [];
         };

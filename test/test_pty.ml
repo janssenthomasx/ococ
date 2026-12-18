@@ -364,7 +364,7 @@ let () =
     let request =
       match
         Http_server.parse_request
-          (Printf.sprintf "%s %s HTTP/1.1\r\n%scontent-length: %d\r\n\r\n%s"
+          (Printf.sprintf "%s %s HTTP/1.1\r\nhost: localhost\r\n%scontent-length: %d\r\n\r\n%s"
              method_ path header_lines (String.length body) body)
       with
       | Ok request -> request
@@ -542,7 +542,7 @@ let () =
     match
       Http_server.parse_request
         (Printf.sprintf
-           "GET /api/pty/%s/connect HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+           "GET /api/pty/%s/connect HTTP/1.1\r\nhost: localhost\r\nHost: 127.0.0.1\r\n\
             Upgrade: websocket\r\nConnection: Upgrade\r\n\
             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
             Sec-WebSocket-Version: 13\r\n\r\n"

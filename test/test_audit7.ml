@@ -4,7 +4,7 @@ let call state method_ path =
   let request =
     match
       Http_server.parse_request
-        (Printf.sprintf "%s %s HTTP/1.1\r\ncontent-length: 0\r\n\r\n" method_
+        (Printf.sprintf "%s %s HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\n\r\n" method_
            path)
     with
     | Ok request -> request

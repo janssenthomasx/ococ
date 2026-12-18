@@ -135,6 +135,51 @@ let trim s =
   let a = start 0 and b = stop len in
   if b <= a then "" else String.sub s a (b - a)
 
+(* Node llhttp request parsing: version must be HTTP/1.0 or 1.1,
+   HTTP/1.1 requires Host, header lines need a colon and a token
+   name, duplicate Content-Length must agree, duplicate headers
+   merge with ", " (cookie with "; "), chunked bodies dechunk,
+   Content-Length bodies truncate exactly. The version rides in
+   a pseudo header for keep-alive decisions. *)
+let decode_chunked body =
+  let n = String.length body in
+  let buf = Buffer.create 256 in
+  let rec line_end i =
+    if i >= n then None
+    else if body.[i] = '\n' then Some i
+    else line_end (i + 1)
+  in
+  let rec go pos =
+    match line_end pos with
+    | None -> Error "incomplete chunked body"
+    | Some eol ->
+        let line = trim (String.sub body pos (eol - pos)) in
+        let size_text =
+          match String.index_opt line ';' with
+          | Some i -> trim (String.sub line 0 i)
+          | None -> line
+        in
+        (match int_of_string_opt ("0x" ^ size_text) with
+         | None -> Error "invalid chunk size"
+         | Some 0 -> Ok (Buffer.contents buf)
+         | Some size ->
+             let start = eol + 1 in
+             if start + size > n then Error "incomplete chunked body"
+             else begin
+               Buffer.add_substring buf body start size;
+               let after = start + size in
+               let after =
+                 if after + 1 < n && body.[after] = '\r'
+                    && body.[after + 1] = '\n'
+                 then after + 2
+                 else if after < n && body.[after] = '\n' then after + 1
+                 else after
+               in
+               go after
+             end)
+  in
+  go 0
+
 let parse_request raw =
   let header_end =
     let n = String.length raw in
@@ -154,7 +199,7 @@ let parse_request raw =
   | None -> Error "incomplete request headers"
   | Some (head_len, body_start) -> (
       let head = String.sub raw 0 head_len in
-      let body =
+      let raw_body =
         String.sub raw body_start (String.length raw - body_start)
       in
       let lines =
@@ -170,24 +215,185 @@ let parse_request raw =
       | [] -> Error "empty request"
       | request_line :: header_lines -> (
           match String.split_on_char ' ' (trim request_line) with
-          | [ method_; target; _version ] ->
-              let path, query = split_target target in
-              let path = percent_decode_path path in
-              let headers =
-                header_lines
-                |> List.filter_map (fun line ->
-                       match String.index_opt line ':' with
-                       | Some i ->
-                           Some
-                             ( String.lowercase_ascii
-                                 (trim (String.sub line 0 i)),
-                               trim
-                                 (String.sub line (i + 1)
-                                    (String.length line - i - 1)) )
-                       | None -> None)
+          | [ method_; target; version ]
+            when version = "HTTP/1.1" || version = "HTTP/1.0" -> (
+              let token_char c =
+                match c with
+                | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' -> true
+                | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-'
+                | '.' | '^' | '_' | '`' | '|' | '~' -> true
+                | _ -> false
               in
-              Ok { method_; path; query; headers; body }
+              let rec parse_headers acc = function
+                | [] -> Ok (List.rev acc)
+                | "" :: rest -> parse_headers acc rest
+                | line :: rest -> (
+                    match String.index_opt line ':' with
+                    | None -> Error "malformed header line"
+                    | Some i ->
+                        let name =
+                          String.lowercase_ascii
+                            (trim (String.sub line 0 i))
+                        in
+                        if
+                          name = ""
+                          || not (String.for_all token_char name)
+                        then Error "malformed header name"
+                        else
+                          let value =
+                            trim
+                              (String.sub line (i + 1)
+                                 (String.length line - i - 1))
+                          in
+                          parse_headers ((name, value) :: acc) rest)
+              in
+              match parse_headers [] header_lines with
+              | Error _ as error -> error
+              | Ok parsed ->
+                  let lengths =
+                    List.filter_map
+                      (fun (name, value) ->
+                        if name = "content-length" then Some value
+                        else None)
+                      parsed
+                  in
+                  let length_ok =
+                    match lengths with
+                    | [] -> true
+                    | first :: rest ->
+                        List.for_all (fun value -> value = first) rest
+                        && (match int_of_string_opt (trim first) with
+                            | Some n -> n >= 0
+                            | None -> false)
+                  in
+                  if not length_ok then
+                    Error "invalid content-length"
+                  else if
+                    version = "HTTP/1.1"
+                    && not (List.mem_assoc "host" parsed)
+                  then Error "missing host header"
+                  else
+                    let headers =
+                      List.fold_left
+                        (fun acc (name, value) ->
+                          match List.assoc_opt name acc with
+                          | None -> acc @ [ (name, value) ]
+                          | Some existing ->
+                              let separator =
+                                if name = "cookie" then "; " else ", "
+                              in
+                              List.map
+                                (fun (n, v) ->
+                                  if n = name then
+                                    (n, existing ^ separator ^ value)
+                                  else (n, v))
+                                acc)
+                        [] parsed
+                    in
+                    let chunked =
+                      match List.assoc_opt "transfer-encoding" headers with
+                      | Some value ->
+                          String.lowercase_ascii value = "chunked"
+                          || String.lowercase_ascii
+                               (trim
+                                  (match
+                                     String.rindex_opt value ','
+                                   with
+                                   | Some i ->
+                                       String.sub value (i + 1)
+                                         (String.length value - i - 1)
+                                   | None -> value))
+                             = "chunked"
+                      | None -> false
+                    in
+                    let body_result =
+                      if chunked then decode_chunked raw_body
+                      else
+                        match lengths with
+                        | first :: _ ->
+                            let n =
+                              Option.value
+                                (int_of_string_opt (trim first))
+                                ~default:0
+                            in
+                            if String.length raw_body < n then
+                              Error
+                                "The upload ended before its body was \
+                                 complete"
+                            else Ok (String.sub raw_body 0 n)
+                        | [] -> Ok raw_body
+                    in
+                    (match body_result with
+                     | Error _ as error -> error
+                     | Ok body ->
+                         let path, query = split_target target in
+                         let path = percent_decode_path path in
+                         Ok
+                           {
+                             method_;
+                             path;
+                             query;
+                             headers =
+                               ("x-http-version", version) :: headers;
+                             body;
+                           }))
+          | [ _; _; _ ] -> Error "unsupported HTTP version"
           | _ -> Error "malformed request line"))
+
+(* JS Number(string) lexing (Effect NumberFromString): trims,
+   empty is 0, 0x/0b/0o literals, decimal exponent; underscores
+   and bare words are NaN. *)
+let js_number_of_string raw =
+  let text = String.trim raw in
+  if text = "" then Some 0.0
+  else if text = "Infinity" || text = "+Infinity" then Some infinity
+  else if text = "-Infinity" then Some neg_infinity
+  else
+    let lower = String.lowercase_ascii text in
+    let radix prefix base digits =
+      if
+        String.length lower > 2
+        && String.sub lower 0 2 = prefix
+        && String.for_all
+             (fun c -> String.contains digits c)
+             (String.sub lower 2 (String.length lower - 2))
+      then
+        let digits_text =
+          String.sub lower 2 (String.length lower - 2)
+        in
+        Some
+          (String.fold_left
+             (fun acc c ->
+               let digit =
+                 match c with
+                 | '0' .. '9' -> Char.code c - Char.code '0'
+                 | 'a' .. 'f' -> Char.code c - Char.code 'a' + 10
+                 | _ -> 0
+               in
+               (acc *. float_of_int base) +. float_of_int digit)
+             0.0 digits_text)
+      else if String.length lower > 2 && String.sub lower 0 2 = prefix
+      then None
+      else (ignore base; None)
+    in
+    match radix "0x" 16 "0123456789abcdef" with
+    | Some _ as value -> value
+    | None -> (
+        match radix "0b" 2 "01" with
+        | Some _ as value -> value
+        | None -> (
+            match radix "0o" 8 "01234567" with
+            | Some _ as value -> value
+            | None ->
+                if
+                  String.contains text '_'
+                  || String.contains text 'x'
+                  || String.contains text 'X'
+                then None
+                else
+                  match float_of_string_opt text with
+                  | Some value when value = value -> Some value
+                  | _ -> None))
 
 let json_response ?(status = 200) value =
   {
@@ -774,6 +980,150 @@ let preflight_response request =
     body = "";
   }
 
+
+(* Endpoints declaring a payload in protocol/groups/*.ts; payload
+   decode (and its 415) only happens for these. *)
+let payload_operations =
+  [
+    "artifacts.create";
+    "artifacts.update";
+    "automation.create";
+    "automation.update";
+    "blob.create";
+    "blob.update";
+    "config.update";
+    "credential.create";
+    "credential.update";
+    "fs.unwatch";
+    "fs.watch";
+    "fs.write";
+    "generate.decisions";
+    "generate.image";
+    "generate.speech";
+    "generate.transcription";
+    "generate.video.create";
+    "integration.command.connect";
+    "integration.connect.external";
+    "integration.connect.key";
+    "integration.oauth.connect";
+    "integration.wellknown.add";
+    "machine.add";
+    "machine.update";
+    "mcp.add";
+    "mcp.app.call";
+    "mcp.app.resource";
+    "permission.saved.update";
+    "persistentPty.create";
+    "persistentPty.update";
+    "plugin.check";
+    "plugin.update";
+    "pty.create";
+    "pty.update";
+    "push.device.register";
+    "push.device.session.set";
+    "push.device.update";
+    "push.session.set";
+    "push.settings.set";
+    "rpc.call";
+    "secret.set";
+    "session.command";
+    "session.compact";
+    "session.create";
+    "session.environment";
+    "session.fork";
+    "session.form.create";
+    "session.form.reply";
+    "session.generate";
+    "session.import";
+    "session.inbox.update";
+    "session.move";
+    "session.permission.create";
+    "session.permission.reply";
+    "session.prompt";
+    "session.revert.stage";
+    "session.shell";
+    "session.skill";
+    "session.switchAgent";
+    "session.switchModel";
+    "session.synthetic";
+    "session.update";
+    "session.view";
+    "shell.create";
+    "space.subscribe";
+    "space.sync";
+    "space.unsubscribe";
+    "space.write";
+    "voice.session";
+    "websearch.query";
+  ]
+
+let route_has_payload operation =
+  let bare =
+    if
+      String.length operation > 13
+      && String.sub operation 0 13 = "experimental."
+    then String.sub operation 13 (String.length operation - 13)
+    else operation
+  in
+  List.mem bare payload_operations
+
+(* request-site.ts: cross-site/same-site browser requests to /api
+   are rejected (navigate, or a non-allowed Origin), except the
+   artifact view surface. Runs before authorization. *)
+let request_site_rejected request =
+  match header request "sec-fetch-site" with
+  | Some ("cross-site" | "same-site") ->
+      let pathname = String.lowercase_ascii request.path in
+      let starts prefix =
+        String.length pathname >= String.length prefix
+        && String.sub pathname 0 (String.length prefix) = prefix
+      in
+      if pathname <> "/api" && not (starts "/api/") then false
+      else if
+        let prefix = "/api/experimental/artifacts/" in
+        starts prefix
+        &&
+        let rest =
+          String.sub pathname (String.length prefix)
+            (String.length pathname - String.length prefix)
+        in
+        match String.index_opt rest '/' with
+        | Some i when i > 0 ->
+            let tail = String.sub rest i (String.length rest - i) in
+            tail = "/view"
+            || (String.length tail >= 6
+                && String.sub tail 0 6 = "/view/")
+        | _ -> false
+      then false
+      else if header request "sec-fetch-mode" = Some "navigate" then
+        true
+      else
+        (match header request "origin" with
+         | None -> false
+         | Some origin ->
+             let same_host =
+               match header request "host" with
+               | Some host ->
+                   let authority =
+                     match String.index_opt origin ':' with
+                     | Some i
+                       when String.length origin >= i + 3
+                            && String.sub origin i 3 = "://" ->
+                         let rest =
+                           String.sub origin (i + 3)
+                             (String.length origin - i - 3)
+                         in
+                         (match String.index_opt rest '/' with
+                          | Some j -> String.sub rest 0 j
+                          | None -> rest)
+                     | _ -> ""
+                   in
+                   authority = host
+               | None -> false
+             in
+             not (same_host || cors_origin_allowed origin))
+  | _ -> false
+
 (* Effect HttpApi payload decode: a body whose content-type is
    not application/json is a plain-text 415. Raw-body routes
    (blob upload) accept any content-type; bodyless routes
@@ -792,6 +1142,7 @@ let unsupported_content_type request route =
         || route.Protocol.operation = "experimental.blob.create"
         || route.Protocol.operation = "experimental.fs.write"
         || request.body = ""
+        || not (route_has_payload route.Protocol.operation)
       then None
       else
         Some
@@ -923,23 +1274,157 @@ let handle_inner ?password ~(handler : handler) request =
                     ("allow", String.concat ", " methods) :: base.headers;
                 })
 
+(* HttpMiddleware.compression: gzip when the client accepts it
+   (brotli has no compressor here; identity stays valid), never
+   for no-transform / already-encoded / tiny / empty responses. *)
+let gzip_body body =
+  try
+    let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
+    let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
+    let pid =
+      Unix.create_process "gzip" [| "gzip"; "-cn" |] stdin_read
+        stdout_write Unix.stderr
+    in
+    Unix.close stdin_read;
+    Unix.close stdout_write;
+    let writer =
+      Thread.create
+        (fun () ->
+          (try
+             let bytes = Bytes.of_string body in
+             let rec go offset =
+               if offset < Bytes.length bytes then
+                 let n =
+                   Unix.write stdin_write bytes offset
+                     (Bytes.length bytes - offset)
+                 in
+                 go (offset + n)
+             in
+             go 0
+           with _ -> ());
+          try Unix.close stdin_write with _ -> ())
+        ()
+    in
+    let buf = Buffer.create (String.length body / 2) in
+    let chunk = Bytes.create 16384 in
+    let rec read_all () =
+      let n = Unix.read stdout_read chunk 0 (Bytes.length chunk) in
+      if n > 0 then begin
+        Buffer.add_subbytes buf chunk 0 n;
+        read_all ()
+      end
+    in
+    read_all ();
+    Unix.close stdout_read;
+    Thread.join writer;
+    (match Unix.waitpid [] pid with
+     | _, Unix.WEXITED 0 -> Some (Buffer.contents buf)
+     | _ -> None)
+  with _ -> None
+
+let accepts_gzip request =
+  match header request "accept-encoding" with
+  | None -> false
+  | Some value ->
+      String.split_on_char ',' value
+      |> List.exists (fun part ->
+             let part = trim (String.lowercase_ascii part) in
+             part = "gzip"
+             || (String.length part > 5
+                 && String.sub part 0 5 = "gzip;"
+                 && not
+                      (let q = trim (String.sub part 5 (String.length part - 5)) in
+                       q = "q=0" || q = "q=0.0" || q = "q=0.00"
+                       || q = "q=0.000")))
+
+let compress_response request response =
+  let cache_control =
+    Option.value (List.assoc_opt "cache-control" response.headers)
+      ~default:""
+  in
+  let no_transform =
+    let lower = String.lowercase_ascii cache_control in
+    let rec find i =
+      i + 12 <= String.length lower
+      && (String.sub lower i 12 = "no-transform" || find (i + 1))
+    in
+    find 0
+  in
+  if
+    response.status = 204 || response.status = 304
+    || String.length response.body < 1024
+    || List.mem_assoc "content-encoding" response.headers
+    || no_transform
+    || not (accepts_gzip request)
+  then response
+  else
+    match gzip_body response.body with
+    | None -> response
+    | Some compressed ->
+        {
+          response with
+          headers =
+            ("content-encoding", "gzip")
+            :: List.filter
+                 (fun (name, _) -> name <> "content-length")
+                 response.headers;
+          body = compressed;
+        }
+
 let handle ?password ~(handler : handler) request =
   if request.method_ = "OPTIONS" then preflight_response request
+  else if request_site_rejected request then
+    let response =
+      error_response "ForbiddenError" "Cross-site requests to the API are not allowed"
+    in
+    {
+      response with
+      headers =
+        response.headers
+        @ [ ("vary", "Origin, Accept-Encoding") ]
+        @ cors_headers request;
+    }
   else
-    (* HEAD routes as GET; the body is stripped but its length
-       stays in content-length (Effect/Bun server semantics). *)
+    (* HEAD routes as GET; the original method rides along so
+       fs Range (GET-only in the original) and the web shell
+       can tell. The body is stripped but its length stays in
+       content-length, except the shell whose HEAD response is
+       empty with no synthesized length. *)
     let head = request.method_ = "HEAD" in
     let request =
-      if head then { request with method_ = "GET" } else request
+      if head then
+        {
+          request with
+          method_ = "GET";
+          headers = ("x-original-method", "HEAD") :: request.headers;
+        }
+      else request
     in
     let response = handle_inner ?password ~handler request in
+    let response = if head then response else compress_response request response in
+    let shell_head =
+      head
+      && (match Protocol.match_route ~method_:"GET" ~path:request.path with
+          | None -> true
+          | Some _ -> false)
+      && not
+           (String.length request.path >= 5
+            && String.sub request.path 0 5 = "/api/")
+    in
     let response =
       if head && response.body <> "" then
         {
           response with
           headers =
-            ("content-length", string_of_int (String.length response.body))
-            :: response.headers;
+            (if shell_head then
+               List.filter
+                 (fun (name, _) -> name <> "content-length")
+                 response.headers
+             else
+               ("content-length", string_of_int (String.length response.body))
+               :: List.filter
+                    (fun (name, _) -> name <> "content-length")
+                    response.headers);
           body = "";
         }
       else response
@@ -948,15 +1433,25 @@ let handle ?password ~(handler : handler) request =
       if List.mem_assoc "vary" response.headers then []
       else [ ("vary", "Origin, Accept-Encoding") ]
     in
-    {
-      response with
-      headers = response.headers @ vary @ cors_headers request;
-    }
+    (* cors middleware overwrites, never duplicates, ACAO *)
+    let headers =
+      match cors_headers request with
+      | [] -> response.headers
+      | cors ->
+          List.filter
+            (fun (name, _) ->
+              name <> "access-control-allow-origin")
+            response.headers
+          @ cors
+    in
+    { response with headers = headers @ vary }
 
 let reason = function
+  | 100 -> "Continue"
   | 200 -> "OK"
   | 201 -> "Created"
   | 204 -> "No Content"
+  | 206 -> "Partial Content"
   | 301 -> "Moved Permanently"
   | 302 -> "Found"
   | 304 -> "Not Modified"
@@ -968,47 +1463,109 @@ let reason = function
   | 404 -> "Not Found"
   | 405 -> "Method Not Allowed"
   | 409 -> "Conflict"
+  | 413 -> "Payload Too Large"
   | 415 -> "Unsupported Media Type"
+  | 416 -> "Range Not Satisfiable"
   | 422 -> "Unprocessable Entity"
+  | 431 -> "Request Header Fields Too Large"
   | 500 -> "Internal Server Error"
   | 501 -> "Not Implemented"
   | 502 -> "Bad Gateway"
   | 503 -> "Service Unavailable"
   | _ -> "Unknown"
 
-let render_response response =
+let http_date_now () =
+  let tm = Unix.gmtime (Unix.time ()) in
+  let days = [| "Sun"; "Mon"; "Tue"; "Wed"; "Thu"; "Fri"; "Sat" |] in
+  let months =
+    [|
+      "Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep";
+      "Oct"; "Nov"; "Dec";
+    |]
+  in
+  Printf.sprintf "%s, %02d %s %04d %02d:%02d:%02d GMT" days.(tm.tm_wday)
+    tm.tm_mday months.(tm.tm_mon) (tm.tm_year + 1900) tm.tm_hour
+    tm.tm_min tm.tm_sec
+
+(* Node keep-alive: HTTP/1.1 stays open unless Connection: close,
+   HTTP/1.0 closes unless Connection: keep-alive. *)
+let keep_alive_of_request request =
+  let tokens =
+    match header request "connection" with
+    | Some value ->
+        String.split_on_char ',' value
+        |> List.map (fun part -> trim (String.lowercase_ascii part))
+    | None -> []
+  in
+  if List.mem "close" tokens then false
+  else if header request "x-http-version" = Some "HTTP/1.0" then
+    List.mem "keep-alive" tokens
+  else true
+
+let render_response ?(keep_alive = false) response =
   let buf = Buffer.create 256 in
   Printf.bprintf buf "HTTP/1.1 %d %s\r\n" response.status
     (reason response.status);
   List.iter
-    (fun (name, value) -> Printf.bprintf buf "%s: %s\r\n" name value)
+    (fun (name, value) ->
+      if name <> "x-http-version" && name <> "x-original-method" then
+        Printf.bprintf buf "%s: %s\r\n" name value)
     response.headers;
+  if not (List.mem_assoc "date" response.headers) then
+    Printf.bprintf buf "date: %s\r\n" (http_date_now ());
   if not (List.mem_assoc "content-length" response.headers) then
-    Printf.bprintf buf "content-length: %d\r\n" (String.length response.body);
-  Buffer.add_string buf "connection: close\r\n\r\n";
+    Printf.bprintf buf "content-length: %d\r\n"
+      (String.length response.body);
+  Buffer.add_string buf
+    (if keep_alive then "connection: keep-alive\r\n\r\n"
+     else "connection: close\r\n\r\n");
   Buffer.add_string buf response.body;
   Buffer.contents buf
 
-(* Audit S2/P5: header block capped at 64KiB, terminator scan
-   only over newly arrived bytes (the old rescan + Buffer.contents
-   per chunk was O(n^2): 4MiB header ~30s), and the socket carries
-   a read timeout so a slowloris connection dies on its own. *)
-let max_header_bytes = 64 * 1024
-let read_timeout_seconds = 10.0
+(* Node defaults: maxHeaderSize 16KiB (431 beyond), headersTimeout
+   60s, requestTimeout 300s. Leftover pipelined bytes stash per fd
+   for the next keep-alive request. *)
+let max_header_bytes = 16 * 1024
+let headers_timeout_seconds = 60.0
+let request_timeout_seconds = 300.0
 
 exception Header_too_large
 
+let leftover : (Unix.file_descr, string) Hashtbl.t = Hashtbl.create 16
+let leftover_mutex = Mutex.create ()
+
+let take_leftover fd =
+  Mutex.lock leftover_mutex;
+  let value = Hashtbl.find_opt leftover fd in
+  Hashtbl.remove leftover fd;
+  Mutex.unlock leftover_mutex;
+  Option.value value ~default:""
+
+let stash_leftover fd value =
+  Mutex.lock leftover_mutex;
+  if value = "" then Hashtbl.remove leftover fd
+  else Hashtbl.replace leftover fd value;
+  Mutex.unlock leftover_mutex
+
 let read_request fd =
-  (try
-     Unix.setsockopt_float fd Unix.SO_RCVTIMEO read_timeout_seconds;
-     Unix.setsockopt_float fd Unix.SO_SNDTIMEO read_timeout_seconds
-   with Unix.Unix_error _ -> ());
+  let started = Unix.gettimeofday () in
   let buf = Buffer.create 4096 in
+  Buffer.add_string buf (take_leftover fd);
   let chunk = Bytes.create 16384 in
-  (* scan position: bytes before it are known terminator-free *)
-  let scan = ref 0 in
-  let find_terminator () =
-    let raw = Buffer.contents buf in
+  let read_more deadline =
+    let remaining = deadline -. Unix.gettimeofday () in
+    if remaining <= 0. then raise (Unix.Unix_error (Unix.ETIMEDOUT, "read", ""));
+    let readable, _, _ = Unix.select [ fd ] [] [] remaining in
+    if readable = [] then
+      raise (Unix.Unix_error (Unix.ETIMEDOUT, "read", ""));
+    let n = Unix.read fd chunk 0 (Bytes.length chunk) in
+    if n = 0 then false
+    else begin
+      Buffer.add_subbytes buf chunk 0 n;
+      true
+    end
+  in
+  let find_terminator raw =
     let n = String.length raw in
     let rec find i =
       if i >= n then None
@@ -1020,49 +1577,140 @@ let read_request fd =
         Some (i + 2)
       else find (i + 1)
     in
-    match find !scan with
-    | Some _ as hit -> hit
-    | None ->
-        scan := max 0 (n - 3);
-        None
-  in
-  let read_more () =
-    let n = Unix.read fd chunk 0 (Bytes.length chunk) in
-    if n = 0 then false
-    else begin
-      Buffer.add_subbytes buf chunk 0 n;
-      true
-    end
+    find 0
   in
   let rec await_headers () =
-    match find_terminator () with
-    | Some head_len -> head_len
+    let raw = Buffer.contents buf in
+    match find_terminator raw with
+    | Some head_len ->
+        if head_len > max_header_bytes then raise Header_too_large
+        else head_len
     | None ->
         if Buffer.length buf > max_header_bytes then
           raise Header_too_large
-        else if read_more () then await_headers ()
+        else if read_more (started +. headers_timeout_seconds) then
+          await_headers ()
+        else if Buffer.length buf = 0 then raise End_of_file
         else Buffer.length buf
   in
   let head_len = await_headers () in
-  if head_len > max_header_bytes then raise Header_too_large;
   let raw = Buffer.contents buf in
-  match parse_request raw with
-  | Error _ -> raw
-  | Ok request ->
-      let needed =
-        match header request "content-length" with
-        | Some value -> (
-            match int_of_string_opt (trim value) with
-            | Some n when n > 0 -> head_len + n
-            | _ -> head_len)
-        | None -> head_len
-      in
-      let rec await_body () =
-        if Buffer.length buf >= needed then Buffer.contents buf
-        else if read_more () then await_body ()
-        else Buffer.contents buf
-      in
-      await_body ()
+  (* Expect: 100-continue is answered before the body is read. *)
+  let head_lower =
+    String.lowercase_ascii (String.sub raw 0 (min head_len (String.length raw)))
+  in
+  let contains needle =
+    let ln = String.length needle and lh = String.length head_lower in
+    let rec go i = i + ln <= lh && (String.sub head_lower i ln = needle || go (i + 1)) in
+    go 0
+  in
+  if contains "expect:" && contains "100-continue" then begin
+    let interim = "HTTP/1.1 100 Continue\r\n\r\n" in
+    let bytes = Bytes.of_string interim in
+    let rec write_all offset =
+      if offset < Bytes.length bytes then
+        let n = Unix.write fd bytes offset (Bytes.length bytes - offset) in
+        write_all (offset + n)
+    in
+    try write_all 0 with _ -> ()
+  end;
+  (* Framing from the head alone: parse_request needs the whole
+     body, so read the head fields directly here. *)
+  let head = String.sub raw 0 head_len in
+  let field name =
+    String.split_on_char '\n' head
+    |> List.find_map (fun line ->
+           match String.index_opt line ':' with
+           | Some i
+             when String.lowercase_ascii (trim (String.sub line 0 i))
+                  = name ->
+               Some
+                 (trim
+                    (String.sub line (i + 1)
+                       (String.length line - i - 1)))
+           | _ -> None)
+  in
+  let chunked =
+    match field "transfer-encoding" with
+    | Some value ->
+        let lower = String.lowercase_ascii value in
+        lower = "chunked"
+        || (String.length lower > 8
+            && String.sub lower (String.length lower - 8) 8 = ",chunked")
+        || (String.length lower > 9
+            && String.sub lower (String.length lower - 9) 9 = ", chunked")
+    | None -> false
+  in
+  let content_length =
+    match field "content-length" with
+    | Some value -> Option.value (int_of_string_opt (trim value)) ~default:0
+    | None -> 0
+  in
+  let chunked_end raw =
+    let n = String.length raw in
+    let rec line_end i =
+      if i >= n then None
+      else if raw.[i] = '\n' then Some i
+      else line_end (i + 1)
+    in
+    let rec go pos =
+      match line_end pos with
+      | None -> None
+      | Some eol -> (
+          let line = trim (String.sub raw pos (eol - pos)) in
+          let size_text =
+            match String.index_opt line ';' with
+            | Some i -> trim (String.sub line 0 i)
+            | None -> line
+          in
+          match int_of_string_opt ("0x" ^ size_text) with
+          | None -> Some pos (* malformed: hand to parse_request *)
+          | Some 0 ->
+              (* trailers until a blank line *)
+              let rec trailers pos =
+                match line_end pos with
+                | None -> None
+                | Some eol ->
+                    if trim (String.sub raw pos (eol - pos)) = "" then
+                      Some (eol + 1)
+                    else trailers (eol + 1)
+              in
+              trailers (eol + 1)
+          | Some size ->
+              let start = eol + 1 in
+              if start + size > n then None
+              else
+                let after = start + size in
+                let after =
+                  if after + 1 < n && raw.[after] = '\r'
+                     && raw.[after + 1] = '\n'
+                  then after + 2
+                  else if after < n && raw.[after] = '\n' then after + 1
+                  else after
+                in
+                go after)
+    in
+    go head_len
+  in
+  let rec await_body () =
+    let raw = Buffer.contents buf in
+    let complete_end =
+      if chunked then chunked_end raw
+      else if String.length raw >= head_len + content_length then
+        Some (head_len + content_length)
+      else None
+    in
+    match complete_end with
+    | Some total ->
+        stash_leftover fd
+          (String.sub raw total (String.length raw - total));
+        String.sub raw 0 total
+    | None ->
+        if read_more (started +. request_timeout_seconds) then
+          await_body ()
+        else raw (* truncated: parse_request reports it *)
+  in
+  await_body ()
 
 let write_all fd s =
   let bytes = Bytes.of_string s in
@@ -1073,13 +1721,32 @@ let write_all fd s =
   in
   go 0
 
+(* Node binds by hostname: localhost and IPv6 literals resolve. *)
 let listen ?(host = "127.0.0.1") ~port () =
-  let fd = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
-  Unix.set_close_on_exec fd;
-  Unix.setsockopt fd Unix.SO_REUSEADDR true;
-  Unix.bind fd (Unix.ADDR_INET (Unix.inet_addr_of_string host, port));
-  Unix.listen fd 128;
-  fd
+  let host =
+    if
+      String.length host >= 2
+      && host.[0] = '['
+      && host.[String.length host - 1] = ']'
+    then String.sub host 1 (String.length host - 2)
+    else host
+  in
+  let infos =
+    Unix.getaddrinfo host (string_of_int port)
+      [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
+  in
+  match infos with
+  | [] -> failwith ("cannot resolve host: " ^ host)
+  | info :: _ ->
+      let fd = Unix.socket info.Unix.ai_family Unix.SOCK_STREAM 0 in
+      Unix.set_close_on_exec fd;
+      Unix.setsockopt fd Unix.SO_REUSEADDR true;
+      (try
+         Unix.setsockopt fd Unix.IPV6_ONLY false
+       with _ -> ());
+      Unix.bind fd info.Unix.ai_addr;
+      Unix.listen fd 128;
+      fd
 
 let port_of_socket fd =
   match Unix.getsockname fd with
@@ -1092,28 +1759,36 @@ let port_of_socket fd =
 let upgrade_hook : (request -> Unix.file_descr -> bool) ref =
   ref (fun _ _ -> false)
 
-(* One thread per connection (audit S2): an idle/slow client
-   blocks only its own thread, and its socket timeout reaps it. *)
+(* One thread per connection; keep-alive loops until the client
+   closes or asks to close. Parse failures are Node's bare 400,
+   oversized headers its bare 431. *)
 let handle_client ?password ~(handler : handler) client =
   let upgraded = ref false in
   (try
-     let raw = read_request client in
-     match parse_request raw with
-     | Ok request when !upgrade_hook request client -> upgraded := true
-     | Ok request ->
-         write_all client
-           (render_response (handle ?password ~handler request))
-     | Error message ->
-         write_all client
-           (render_response (error_response "InvalidRequestError" message))
+     let rec loop () =
+       let raw = read_request client in
+       match parse_request raw with
+       | Ok request when !upgrade_hook request client ->
+           upgraded := true
+       | Ok request ->
+           let keep_alive = keep_alive_of_request request in
+           write_all client
+             (render_response ~keep_alive
+                (handle ?password ~handler request));
+           if keep_alive then loop ()
+       | Error _ ->
+           write_all client
+             (render_response
+                { status = 400; headers = []; body = "" })
+     in
+     loop ()
    with
    | Header_too_large ->
        (try
           write_all client
-            (render_response
-               (error_response "InvalidRequestError"
-                  "request headers too large"))
+            (render_response { status = 431; headers = []; body = "" })
         with _ -> ())
+   | End_of_file -> ()
    | Unix.Unix_error _ -> () (* timeout / reset: drop the client *)
    | exn ->
        (try
@@ -1129,6 +1804,7 @@ let handle_client ?password ~(handler : handler) client =
                   }
                   exn))
         with _ -> ()));
+  stash_leftover client "";
   if not !upgraded then try Unix.close client with _ -> ()
 
 let accept_one_async ?password ~(handler : handler) fd =

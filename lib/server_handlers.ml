@@ -3592,7 +3592,7 @@ let session_export ctx request params =
     | Some _ ->
         Error
           (kind_error "Query"
-             "Expected a boolean\n  at [\"sanitize\"]")
+             "Expected \"true\" | \"false\"\n  at [\"sanitize\"]")
   in
   let* sanitize = sanitize in
   with_session ctx params (fun _session_id session ->
@@ -4144,6 +4144,54 @@ let pv_prompt_attachments payload =
    schema field order. [None] = operation has no payload schema
    checked here (or the payload decoded cleanly). *)
 let pv_validate operation (request : Http_server.request) =
+  let q name = Http_server.query_param request name in
+  let q_error message = Some (kind_error "Query" message) in
+  let q_dup name =
+    if List.length (List.filter (fun (n, _) -> n = name) request.query) > 1
+    then q_error (Printf.sprintf "Expected string\n  at [%S]" name)
+    else None
+  in
+  let q_enum name expected values =
+    match q name with
+    | None -> None
+    | Some value when List.mem value values -> None
+    | Some _ ->
+        q_error (Printf.sprintf "Expected %s\n  at [%S]" expected name)
+  in
+  let q_bool name =
+    q_enum name "\"true\" | \"false\"" [ "true"; "false" ]
+  in
+  let q_int_range name ~min ~max =
+    match q name with
+    | None -> None
+    | Some raw -> (
+        match Http_server.js_number_of_string raw with
+        | Some value when value = Float.floor value && Float.is_finite value ->
+            if value < float_of_int min then
+              q_error
+                (Printf.sprintf
+                   "Expected a value greater than or equal to %d\n  at [%S]"
+                   min name)
+            else if value > float_of_int max then
+              q_error
+                (Printf.sprintf
+                   "Expected a value less than or equal to %d\n  at [%S]"
+                   max name)
+            else None
+        | _ ->
+            q_error (Printf.sprintf "Expected an integer\n  at [%S]" name))
+  in
+  let q_prefix name prefix =
+    match q name with
+    | None -> None
+    | Some value
+      when String.length value >= String.length prefix
+           && String.sub value 0 (String.length prefix) = prefix -> None
+    | Some _ ->
+        q_error
+          (Printf.sprintf "Expected a string starting with %S\n  at [%S]"
+             prefix name)
+  in
   let with_payload checks =
     match pv_payload request with
     | None, error -> error
@@ -4216,7 +4264,8 @@ let pv_validate operation (request : Http_server.request) =
             pv_delivery p ])
   | "session.revert.stage" ->
       with_payload (fun p ->
-          [ pv_req_string ~expected:"Session.Message.ID" p "messageID" ])
+          [ pv_req_string ~expected:"Session.Message.ID" p "messageID";
+            pv_opt_bool ~null_ok:true p "files" ])
   | "session.inbox.update" ->
       with_payload (fun p -> [ pv_delivery ~required:true p ])
   | "session.form.create" ->
@@ -4283,15 +4332,107 @@ let pv_validate operation (request : Http_server.request) =
   | "worktree.create" ->
       with_payload (fun p ->
           [ pv_req_string ~expected:"Project.ID" p "projectID";
-            pv_opt_string p "name"; pv_opt_string p "branch";
-            pv_opt_string ~expected:"AbsolutePath" p "directory" ])
+            pv_opt_string ~expected:"AbsolutePath" p "from";
+            (match Json.find "branch" p with
+             | None -> None
+             | Some (Json.String branch)
+               when String.trim branch <> "" -> None
+             | Some (Json.String _) ->
+                 pv_expected "a non-empty string" [ pv_k "branch" ]
+             | Some _ -> pv_expected "string" [ pv_k "branch" ]);
+            pv_opt_string ~expected:"AbsolutePath" p "directory";
+            pv_opt_string p "name" ])
   | "worktree.remove" ->
       with_payload (fun p ->
           [ pv_req_string ~expected:"Project.ID" p "projectID";
-            pv_req_string ~expected:"AbsolutePath" p "directory" ])
+            pv_req_string ~expected:"AbsolutePath" p "directory";
+            pv_req_bool p "force" ])
   | "worktree.refresh" ->
       with_payload (fun p ->
           [ pv_req_string ~expected:"Project.ID" p "projectID" ])
+  | "experimental.session.asset" ->
+      pv_first
+        [
+          (request.query
+           |> List.filter (fun (name, _) -> name = "type")
+           |> List.find_map (fun (_, value) ->
+                  if
+                    List.mem value
+                      [ "image"; "video"; "audio"; "document" ]
+                  then None
+                  else
+                    q_error
+                      "Expected \"image\" | \"video\" | \"audio\" | \
+                       \"document\"\n  at [\"type\"]"));
+          q_enum "order" "\"asc\" | \"desc\"" [ "asc"; "desc" ];
+          q_bool "counts";
+          q_bool "distinct";
+          q_enum "source"
+            "\"user\" | \"tool\" | \"generated\" | \"reply\" | \
+             \"written\""
+            [ "user"; "tool"; "generated"; "reply"; "written" ];
+          q_prefix "messageID" "msg_";
+          q_int_range "limit" ~min:1 ~max:max_int;
+          (match q "cursor" with
+           | None -> None
+           | Some cursor ->
+               let valid =
+                 match String.split_on_char '.' cursor with
+                 | [ a; b ] ->
+                     a <> "" && b <> ""
+                     && String.for_all
+                          (fun c -> c >= '0' && c <= '9')
+                          (a ^ b)
+                 | _ -> false
+               in
+               if valid then None
+               else
+                 q_error
+                   "Expected a string matching the RegExp ^\\d+\\.\\d+$\n\
+                   \  at [\"cursor\"]");
+        ]
+  | "experimental.session.contextUsage" ->
+      pv_first
+        [ q_int_range "topItems" ~min:1 ~max:50; q_bool "includeText" ]
+  | "experimental.session.contextRaw" -> q_bool "includePrompt"
+  | "experimental.session.log" ->
+      pv_first [ q_int_range "after" ~min:0 ~max:max_int; q_bool "follow" ]
+  | "session.diff" ->
+      pv_first
+        [
+          q_prefix "from" "msg_";
+          q_prefix "to" "msg_";
+          q_int_range "context" ~min:0 ~max:max_int;
+        ]
+  | "experimental.session.stats" ->
+      pv_first
+        [
+          (match q "from" with
+           | None -> None
+           | Some raw -> (
+               match Http_server.js_number_of_string raw with
+               | Some value when Float.is_finite value -> None
+               | _ ->
+                   q_error
+                     "Expected a string representing a finite number\n\
+                     \  at [\"from\"]"));
+          (match q "to" with
+           | None -> None
+           | Some raw -> (
+               match Http_server.js_number_of_string raw with
+               | Some value when Float.is_finite value -> None
+               | _ ->
+                   q_error
+                     "Expected a string representing a finite number\n\
+                     \  at [\"to\"]"));
+          q_enum "tools" "\"none\" | \"summary\" | \"detail\""
+            [ "none"; "summary"; "detail" ];
+        ]
+  | "plugin.gui" -> q_dup "id"
+  | "worktree.list" -> q_dup "projectID"
+  | "fs.list" -> q_dup "path"
+  | "debug.heapDump" -> q_dup "directory"
+  | "vcs.init" -> q_dup "provider"
   | _ -> None
 
 (* Session-location middleware routes decode the payload only after

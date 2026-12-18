@@ -1682,7 +1682,7 @@ let pump conn =
   let rec go () =
     match Server_sse.poll conn.sub with
     | Some (Ok text) ->
-        queue_out conn text;
+        queue_out conn (Server_sse.chunk_frame text);
         go ()
     | Some (Error _) -> conn.done_ <- true
     | None -> ()
@@ -1756,8 +1756,9 @@ let log_poll conn =
              List.iter
                (fun event ->
                  log_queue conn
-                   (Server_handlers.session_log_frame conn.session_id
-                      event);
+                   (Server_sse.chunk_frame
+                      (Server_handlers.session_log_frame conn.session_id
+                         event));
                  conn.cursor <- event.Sqlite_store.seq)
                page;
              if List.length page = 512 then read ()
@@ -1771,24 +1772,31 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
   let connections = ref [] in
   let sockets = ref [] in
   let log_connections = ref [] in
-  (* Automation scheduler loop (automation.ts run): doorbell +
-     nextWake sleeps, leader heartbeat, watch reconcile; runs
-     beside the serve loop for its lifetime. *)
+  let list_mutex = Mutex.create () in
+  let handler_mutex = Mutex.create () in
+  let with_list f =
+    Mutex.lock list_mutex;
+    Fun.protect ~finally:(fun () -> Mutex.unlock list_mutex) f
+  in
   Server_gap.automation_start_scheduler Server_gap.default_state
     ~should_stop:stopped;
   let drop conn =
     Server_sse.close producer.bus conn.sub;
     (try Unix.close conn.fd with _ -> ());
-    connections := List.filter (fun other -> other != conn) !connections
+    with_list (fun () ->
+        connections :=
+          List.filter (fun other -> other != conn) !connections)
   in
   let drop_socket conn =
     Pty_socket.close conn;
-    sockets := List.filter (fun other -> other != conn) !sockets
+    with_list (fun () ->
+        sockets := List.filter (fun other -> other != conn) !sockets)
   in
   let drop_log conn =
     (try Unix.close conn.fd with _ -> ());
-    log_connections :=
-      List.filter (fun other -> other != conn) !log_connections
+    with_list (fun () ->
+        log_connections :=
+          List.filter (fun other -> other != conn) !log_connections)
   in
   let publish_registry_events () =
     Server_gap.poll_registries Server_gap.default_state;
@@ -1796,154 +1804,221 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
       (fun (type_, data) -> publish producer ~type_ ~data)
       (Server_gap.drain_events Server_gap.default_state)
   in
+  (* One thread per accepted connection: a trickling client blocks
+     only itself (Node async semantics). Handler execution stays
+     serialized on handler_mutex, preserving the single-threaded
+     handler discipline; SSE/WS/log connections register with the
+     select loop below. Keep-alive loops on the connection thread. *)
+  let handle_accept client =
+    let owned = ref false in
+    (try
+       let rec loop () =
+         let raw = Http_server.read_request client in
+         match Http_server.parse_request raw with
+         | Error _ ->
+             Http_server.write_all client
+               (Http_server.render_response
+                  { Http_server.status = 400; headers = []; body = "" })
+         | Ok request -> (
+             let matched =
+               Protocol.match_route ~method_:request.method_
+                 ~path:request.path
+             in
+             let is_event =
+               match matched with
+               | Some (route, _) -> route.operation = "event.subscribe"
+               | None -> false
+             in
+             let socket_result =
+               match matched with
+               | Some (route, params)
+                 when route.operation = "pty.connect"
+                      || route.operation
+                         = "experimental.persistentPty.connect"
+                      || route.operation = "experimental.browser.tunnel"
+                      || route.operation = "experimental.mcp.client" ->
+                   Mutex.lock handler_mutex;
+                   Fun.protect
+                     ~finally:(fun () -> Mutex.unlock handler_mutex)
+                     (fun () ->
+                       Server_gap.socket_connect
+                         Server_gap.default_state ~password request route
+                         (List.map
+                            (fun (k, v) ->
+                              (k, Http_server.percent_decode v))
+                            params)
+                         client)
+               | _ -> None
+             in
+             match socket_result with
+             | Some (Ok conn) ->
+                 owned := true;
+                 with_list (fun () -> sockets := conn :: !sockets)
+             | Some (Error response) ->
+                 let keep_alive =
+                   Http_server.keep_alive_of_request request
+                 in
+                 Http_server.write_all client
+                   (Http_server.render_response ~keep_alive response);
+                 if keep_alive then loop ()
+             | None ->
+                 let log_follow =
+                   match matched with
+                   | Some (route, params)
+                     when route.operation = "experimental.session.log"
+                          && Http_server.query_param request "follow"
+                             = Some "true"
+                          && Http_server.authorized ?password request
+                          && not (Http_server.request_site_rejected request)
+                     ->
+                       let session_id =
+                         Option.value
+                           (List.assoc_opt "sessionID" params)
+                           ~default:""
+                         |> Http_server.percent_decode
+                       in
+                       if
+                         Session_store.get ctx.Server_handlers.store
+                           session_id
+                         = None
+                       then None
+                       else
+                         let after =
+                           Option.value
+                             (Option.bind
+                                (Http_server.query_param request "after")
+                                int_of_string_opt)
+                             ~default:(-1)
+                         in
+                         let events, watermark =
+                           Server_handlers.session_log_replay session_id
+                             after
+                         in
+                         Unix.set_nonblock client;
+                         let conn =
+                           {
+                             fd = client;
+                             session_id;
+                             cursor =
+                               (match watermark with
+                                | Some seq -> seq
+                                | None -> after);
+                             out = "";
+                             out_offset = 0;
+                             done_ = false;
+                           }
+                         in
+                         log_queue conn
+                           ("HTTP/1.1 200 OK\r\n"
+                            ^ "content-type: text/event-stream\r\n"
+                            ^ "cache-control: no-cache, no-transform\r\n"
+                            ^ "date: " ^ Http_server.http_date_now ()
+                            ^ "\r\n"
+                            ^ "connection: keep-alive\r\n"
+                            ^ "transfer-encoding: chunked\r\n\r\n");
+                         List.iter
+                           (fun event ->
+                             log_queue conn
+                               (Server_sse.chunk_frame
+                                  (Server_handlers.session_log_frame
+                                     session_id event)))
+                           events;
+                         log_queue conn
+                           (Server_sse.chunk_frame
+                              (Server_handlers.session_log_synced_frame
+                                 session_id watermark));
+                         log_flush conn;
+                         with_list (fun () ->
+                             log_connections := conn :: !log_connections);
+                         Some ()
+                   | _ -> None
+                 in
+                 if log_follow <> None then owned := true
+                 else if
+                   is_event
+                   && Http_server.authorized ?password request
+                   && not (Http_server.request_site_rejected request)
+                 then
+                   match Server_sse.types_of_request request with
+                   | Some types
+                     when Server_sse.invalid_types types <> [] ->
+                       let keep_alive =
+                         Http_server.keep_alive_of_request request
+                       in
+                       Http_server.write_all client
+                         (Http_server.render_response ~keep_alive
+                            (Server_sse.invalid_types_response request));
+                       if keep_alive then loop ()
+                   | types ->
+                       owned := true;
+                       let sub =
+                         Server_sse.subscribe producer.bus ?types ()
+                       in
+                       Unix.set_nonblock client;
+                       let conn =
+                         {
+                           fd = client;
+                           sub;
+                           out = "";
+                           out_offset = 0;
+                           next_heartbeat =
+                             Unix.gettimeofday () +. heartbeat;
+                           done_ = false;
+                         }
+                       in
+                       queue_out conn
+                         (Server_sse.response_head_for request);
+                       queue_out conn
+                         (Server_sse.chunk_frame
+                            (Server_sse.connected_frame sub));
+                       queue_out conn
+                         (Server_sse.chunk_frame
+                            Server_sse.heartbeat_frame);
+                       with_list (fun () ->
+                           connections := conn :: !connections)
+                 else begin
+                   let keep_alive =
+                     Http_server.keep_alive_of_request request
+                   in
+                   let response =
+                     Mutex.lock handler_mutex;
+                     Fun.protect
+                       ~finally:(fun () -> Mutex.unlock handler_mutex)
+                       (fun () ->
+                         Http_server.handle ?password
+                           ~handler:(handler ctx producer) request)
+                   in
+                   Http_server.write_all client
+                     (Http_server.render_response ~keep_alive response);
+                   if keep_alive then loop ()
+                 end)
+       in
+       loop ()
+     with
+     | Http_server.Header_too_large ->
+         (try
+            Http_server.write_all client
+              (Http_server.render_response
+                 { Http_server.status = 431; headers = []; body = "" })
+          with _ -> ())
+     | End_of_file -> ()
+     | _ -> ());
+    Http_server.stash_leftover client "";
+    if not !owned then try Unix.close client with _ -> ()
+  in
   while not (stopped ()) do
+    let current_connections, current_sockets, current_logs =
+      with_list (fun () -> (!connections, !sockets, !log_connections))
+    in
     let fds =
-      fd :: List.map (fun (conn : connection) -> conn.fd) !connections
-      @ List.map Pty_socket.fd !sockets
-      @ List.map (fun (conn : log_connection) -> conn.fd) !log_connections
+      fd :: List.map (fun (conn : connection) -> conn.fd) current_connections
+      @ List.map Pty_socket.fd current_sockets
+      @ List.map (fun (conn : log_connection) -> conn.fd) current_logs
     in
     let readable, _, _ = Unix.select fds [] [] 0.02 in
     if List.mem fd readable then begin
       let client, _ = Unix.accept ~cloexec:true fd in
-      try
-        let raw = Http_server.read_request client in
-        match Http_server.parse_request raw with
-        | Ok request -> (
-            let matched =
-              Protocol.match_route ~method_:request.method_
-                ~path:request.path
-            in
-            let is_event =
-              match matched with
-              | Some (route, _) -> route.operation = "event.subscribe"
-              | None -> false
-            in
-            let socket_result =
-              match matched with
-              | Some (route, params)
-                when route.operation = "pty.connect"
-                     || route.operation
-                        = "experimental.persistentPty.connect"
-                     || route.operation = "experimental.browser.tunnel"
-                     || route.operation = "experimental.mcp.client" ->
-                  Server_gap.socket_connect Server_gap.default_state
-                    ~password request route
-                    (List.map
-                       (fun (k, v) -> (k, Http_server.percent_decode v))
-                       params)
-                    client
-              | _ -> None
-            in
-            match socket_result with
-            | Some (Ok conn) -> sockets := conn :: !sockets
-            | Some (Error response) ->
-                Http_server.write_all client
-                  (Http_server.render_response response);
-                Unix.close client
-            | None ->
-            let log_follow =
-              match matched with
-              | Some (route, params)
-                when route.operation = "experimental.session.log"
-                     && Http_server.query_param request "follow"
-                        = Some "true"
-                     && Http_server.authorized ?password request ->
-                  let session_id =
-                    Option.value
-                      (List.assoc_opt "sessionID" params)
-                      ~default:""
-                    |> Http_server.percent_decode
-                  in
-                  if
-                    Session_store.get ctx.Server_handlers.store
-                      session_id
-                    = None
-                  then None
-                  else
-                    let after =
-                      Option.value
-                        (Option.bind
-                           (Http_server.query_param request "after")
-                           int_of_string_opt)
-                        ~default:(-1)
-                    in
-                    let events, watermark =
-                      Server_handlers.session_log_replay session_id
-                        after
-                    in
-                    Unix.set_nonblock client;
-                    let conn =
-                      {
-                        fd = client;
-                        session_id;
-                        cursor =
-                          (match watermark with
-                           | Some seq -> seq
-                           | None -> after);
-                        out = "";
-                        out_offset = 0;
-                        done_ = false;
-                      }
-                    in
-                    log_queue conn
-                      ("HTTP/1.1 200 OK\r\n"
-                       ^ "content-type: text/event-stream\r\n"
-                       ^ "cache-control: no-cache\r\n"
-                       ^ "connection: close\r\n\r\n");
-                    List.iter
-                      (fun event ->
-                        log_queue conn
-                          (Server_handlers.session_log_frame
-                             session_id event))
-                      events;
-                    log_queue conn
-                      (Server_handlers.session_log_synced_frame
-                         session_id watermark);
-                    log_flush conn;
-                    log_connections := conn :: !log_connections;
-                    Some ()
-              | _ -> None
-            in
-            if log_follow <> None then ()
-            else if is_event && Http_server.authorized ?password request then
-              match Server_sse.types_of_request request with
-              | Some types when Server_sse.invalid_types types <> [] ->
-                  Http_server.write_all client
-                    (Http_server.render_response
-                       (Server_sse.invalid_types_response request));
-                  Unix.close client
-              | types ->
-                  let sub = Server_sse.subscribe producer.bus ?types () in
-                  Unix.set_nonblock client;
-                  let conn =
-                    {
-                      fd = client;
-                      sub;
-                      out = "";
-                      out_offset = 0;
-                      next_heartbeat = Unix.gettimeofday () +. heartbeat;
-                      done_ = false;
-                    }
-                  in
-                  queue_out conn (Server_sse.response_head_for request);
-                  queue_out conn (Server_sse.connected_frame sub);
-                  queue_out conn Server_sse.heartbeat_frame;
-                  connections := conn :: !connections
-            else begin
-              let response =
-                Http_server.handle ?password ~handler:(handler ctx producer)
-                  request
-              in
-              Http_server.write_all client
-                (Http_server.render_response response);
-              Unix.close client
-            end)
-        | Error message ->
-            Http_server.write_all client
-              (Http_server.render_response
-                 (Http_server.error_response "InvalidRequestError" message));
-            Unix.close client
-      with _ -> (try Unix.close client with _ -> ())
+      ignore (Thread.create handle_accept client)
     end;
     publish_registry_events ();
     List.iter
@@ -1953,7 +2028,7 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
         Pty_socket.tick conn;
         if Pty_socket.is_closed conn && not (Pty_socket.wants_write conn)
         then drop_socket conn)
-      !sockets;
+      current_sockets;
     publish_registry_events ();
     let now = Unix.gettimeofday () in
     List.iter
@@ -1964,11 +2039,11 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
            && conn.out_offset >= String.length conn.out)
           || (List.mem conn.fd readable && client_gone_fd conn.fd)
         then drop_log conn)
-      !log_connections;
+      current_logs;
     List.iter
       (fun conn ->
         if now >= conn.next_heartbeat && not conn.done_ then begin
-          queue_out conn Server_sse.heartbeat_frame;
+          queue_out conn (Server_sse.chunk_frame Server_sse.heartbeat_frame);
           conn.next_heartbeat <- now +. heartbeat
         end;
         pump conn;
@@ -1977,7 +2052,7 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
           (conn.done_ && conn.out_offset >= String.length conn.out)
           || (List.mem conn.fd readable && client_gone_fd conn.fd)
         then drop conn)
-      !connections
+      current_connections
   done;
   List.iter drop_socket !sockets;
   List.iter drop_log !log_connections;

@@ -2047,7 +2047,64 @@ let crud state request route params ~wrap =
     | None -> operation
   in
   match suffix with
-  | "list" | "providers" -> Some (wrap (Json.Array !items))
+  | "list" | "providers" ->
+      (* ManagedPolicy: earliest-loaded statement wins (seeded
+         policies are entry order); skill.use deny removes the
+         skill, integration.connect deny hides the integration
+         except MCP rows. *)
+      let wildcard_match pattern value =
+        let lp = String.length pattern and lv = String.length value in
+        let rec go pi vi =
+          if pi = lp then vi = lv
+          else if pattern.[pi] = '*' then
+            go (pi + 1) vi || (vi < lv && go pi (vi + 1))
+          else if vi < lv && (pattern.[pi] = '?' || pattern.[pi] = value.[vi])
+          then go (pi + 1) (vi + 1)
+          else false
+        in
+        go 0 0
+      in
+      let denied action resource =
+        state.policies
+        |> List.find_map (fun policy ->
+               match
+                 ( string_field policy "action",
+                   string_field policy "resource",
+                   string_field policy "effect" )
+               with
+               | Some a, Some r, Some effect
+                 when a = action && wildcard_match r resource ->
+                   Some effect
+               | _ -> None)
+        = Some "deny"
+      in
+      let items =
+        match operation with
+        | "skill.list" ->
+            List.filter
+              (fun item ->
+                match item_id item with
+                | Some id -> not (denied "skill.use" id)
+                | None -> true)
+              !items
+        | "integration.list" ->
+            List.filter
+              (fun item ->
+                let is_mcp =
+                  match Json.find "metadata" item with
+                  | Some metadata ->
+                      string_field metadata "source" = Some "mcp"
+                  | None -> false
+                in
+                is_mcp
+                ||
+                match item_id item with
+                | Some id -> not (denied "integration.connect" id)
+                | None -> true)
+              !items
+        | _ -> !items
+      in
+      Some (wrap (Json.Array items))
   | "create" | "add" -> (
       match parse_body request with
       | Error response -> Some response
@@ -2959,6 +3016,74 @@ let http_date time =
     tm.tm_mday months.(tm.tm_mon) (tm.tm_year + 1900) tm.tm_hour tm.tm_min
     tm.tm_sec
 
+(* range.ts Number(): huge digit strings saturate instead of
+   overflowing int_of_string into a 500. *)
+let range_int text =
+  match int_of_string_opt text with
+  | Some n -> n
+  | None -> max_int
+
+(* Date.parse for HTTP dates (IMF-fixdate + RFC850 + asctime). *)
+let parse_http_date text =
+  let months =
+    [
+      ("Jan", 0); ("Feb", 1); ("Mar", 2); ("Apr", 3); ("May", 4);
+      ("Jun", 5); ("Jul", 6); ("Aug", 7); ("Sep", 8); ("Oct", 9);
+      ("Nov", 10); ("Dec", 11);
+    ]
+  in
+  let parts =
+    String.split_on_char ' ' (Http_server.trim text)
+    |> List.filter (fun part -> part <> "")
+  in
+  let to_epoch day month year time =
+    match String.split_on_char ':' time with
+    | [ h; m; sec ] -> (
+        match
+          ( int_of_string_opt day,
+            List.assoc_opt month months,
+            int_of_string_opt year,
+            int_of_string_opt h,
+            int_of_string_opt m,
+            int_of_string_opt sec )
+        with
+        | Some d, Some mon, Some y, Some hh, Some mm, Some ss ->
+            let y = if y < 100 then y + 1900 else y in
+            let tm =
+              {
+                Unix.tm_sec = ss;
+                tm_min = mm;
+                tm_hour = hh;
+                tm_mday = d;
+                tm_mon = mon;
+                tm_year = y - 1900;
+                tm_wday = 0;
+                tm_yday = 0;
+                tm_isdst = false;
+              }
+            in
+            (* mktime is local; correct by the local offset *)
+            let local, _ = Unix.mktime tm in
+            let utc_tm = Unix.gmtime local in
+            let as_utc, _ =
+              Unix.mktime { utc_tm with Unix.tm_isdst = false }
+            in
+            Some (local +. (local -. as_utc))
+        | _ -> None)
+    | _ -> None
+  in
+  match parts with
+  | [ _weekday; day; month; year; time; _zone ] ->
+      to_epoch day month year time
+  | [ _weekday; rest; time; _zone ]
+    when String.contains rest '-' -> (
+      match String.split_on_char '-' rest with
+      | [ day; month; year ] -> to_epoch day month year time
+      | _ -> None)
+  | [ _weekday; month; day; time; year ] ->
+      to_epoch day month year time
+  | _ -> None
+
 (* handlers/fs.ts serveFile: ETag/Last-Modified validators, 304,
    single-range 206/416 (server/src/range.ts). *)
 let serve_file_bytes request ~path ~mime ~mtime body =
@@ -2998,19 +3123,40 @@ let serve_file_bytes request ~path ~mime ~mtime body =
           (String.split_on_char ',' value)
     | None -> (
         match
-          ( Http_server.header request "if-modified-since",
-            last_modified )
+          ( Http_server.header request "if-modified-since", mtime )
         with
-        | Some since, Some modified -> modified <= since
+        | Some since, Some modified -> (
+            match parse_http_date since with
+            | Some since_epoch ->
+                (* HTTP dates are second-granular *)
+                Float.floor modified <= since_epoch
+            | None -> false)
         | _ -> false)
   in
   if not_modified then
     { Http_server.status = 304; headers = validators @ content; body = "" }
   else
+    let if_range_ok =
+      match Http_server.header request "if-range" with
+      | None -> true
+      | Some value ->
+          let value = Http_server.trim value in
+          strip_weak value = strip_weak etag
+          ||
+          (match (parse_http_date value, mtime) with
+           | Some epoch, Some modified ->
+               Float.floor modified <= epoch
+           | _ -> false)
+    in
     let range =
-      match Http_server.header request "range" with
-      | None -> `Whole
-      | Some header -> (
+      match
+        ( Http_server.header request "x-original-method",
+          Http_server.header request "range" )
+      with
+      | Some "HEAD", _ -> `Whole
+      | _, None -> `Whole
+      | _, Some _header when not if_range_ok -> `Whole
+      | _, Some header -> (
           let header = Http_server.trim header in
           let parse () =
             if
@@ -3039,13 +3185,13 @@ let serve_file_bytes request ~path ~mime ~mtime body =
           match parse () with
           | None | Some ("", "") -> `Whole
           | Some ("", suffix) ->
-              let suffix = int_of_string suffix in
+              let suffix = range_int suffix in
               if suffix = 0 || size = 0 then `Unsatisfiable
               else `Range (max (size - suffix) 0, size - 1)
           | Some (start, finish) ->
-              let start = int_of_string start in
+              let start = range_int start in
               let finish =
-                if finish = "" then size - 1 else int_of_string finish
+                if finish = "" then size - 1 else range_int finish
               in
               if start > finish || start >= size then `Unsatisfiable
               else `Range (start, min finish (size - 1)))
@@ -5820,13 +5966,13 @@ let plugin_handler state request operation params =
               Some
                 (error "PluginNotFoundError"
                    [ ("pluginID", Json.String id) ]
-                   ("No active plugin with a ./gui-experimental bundle: "
+                   ("No active plugin with a ./gui-experimental manifest: "
                    ^ id)))
       | None ->
           Some
             (error "PluginNotFoundError"
               [ ("pluginID", Json.String id) ]
-              ("No active plugin with a ./gui-experimental bundle: " ^ id)))
+              ("No active plugin with a ./gui-experimental manifest: " ^ id)))
   | "plugin.check" -> (
       match parse_body request with
       | Error response -> Some response
@@ -9900,14 +10046,14 @@ let blob_handler state request operation params =
                           if not (digits start && digits finish) then `Whole
                           else if start = "" && finish = "" then `Whole
                           else if start = "" then
-                            let suffix = int_of_string finish in
+                            let suffix = range_int finish in
                             if suffix = 0 || size = 0 then `Unsatisfiable
                             else `Range (max (size - suffix) 0, size - 1)
                           else
-                            let start = int_of_string start in
+                            let start = range_int start in
                             let finish =
                               if finish = "" then size - 1
-                              else int_of_string finish
+                              else range_int finish
                             in
                             if start > finish || start >= size then
                               `Unsatisfiable
@@ -10859,6 +11005,38 @@ let pv_config_patch payload =
                  experimental "env_secrets" ]
        | Some _ -> pv_expected "object" [ pv_k "experimental" ]) ]
 
+let pv_opt_nonnegative_int ?(prefix = []) payload name =
+  match Json.find name payload with
+  | None -> None
+  | Some (Json.Number text) -> (
+      match float_of_string_opt text with
+      | Some value when value = Float.floor value && value >= 0.0 -> None
+      | Some value when value = Float.floor value ->
+          pv_expected "a value greater than or equal to 0"
+            (prefix @ [ pv_k name ])
+      | _ -> pv_expected "an integer" (prefix @ [ pv_k name ]))
+  | Some _ -> pv_expected "an integer" (prefix @ [ pv_k name ])
+
+let pv_size payload =
+  match Json.find "size" payload with
+  | None -> None
+  | Some (Json.Object _ as size) ->
+      let positive name =
+        match Json.find name size with
+        | None -> pv_missing [ pv_k "size"; pv_k name ]
+        | Some (Json.Number text) -> (
+            match float_of_string_opt text with
+            | Some value when value = Float.floor value && value > 0.0 ->
+                None
+            | Some value when value = Float.floor value ->
+                pv_expected "a value greater than 0"
+                  [ pv_k "size"; pv_k name ]
+            | _ -> pv_expected "an integer" [ pv_k "size"; pv_k name ])
+        | Some _ -> pv_expected "an integer" [ pv_k "size"; pv_k name ]
+      in
+      pv_first [ positive "rows"; positive "cols" ]
+  | Some _ -> pv_expected "object" [ pv_k "size" ]
+
 (* Payload decode table for the operations this module owns, in
    schema field order. *)
 let pv_validate operation (request : Http_server.request) params =
@@ -10910,23 +11088,31 @@ let pv_validate operation (request : Http_server.request) params =
     match q name with
     | None -> None
     | Some raw -> (
-        match int_of_string_opt raw with
-        | None ->
+        match Http_server.js_number_of_string raw with
+        | Some value
+          when Float.is_finite value && value = Float.floor value ->
+            if value < float_of_int min then
+              Some
+                (pv_kind_error "Query"
+                   (Printf.sprintf "%s\n  at [%S]" min_message name))
+            else None
+        | _ ->
             Some
               (pv_kind_error "Query"
-                 (Printf.sprintf "Expected an integer\n  at [%S]" name))
-        | Some value when value < min ->
-            Some
-              (pv_kind_error "Query"
-                 (Printf.sprintf "%s\n  at [%S]" min_message name))
-        | Some _ -> None)
+                 (Printf.sprintf "Expected an integer\n  at [%S]" name)))
   in
   let q_number name =
     match q name with
     | None -> None
     | Some raw -> (
-        match float_of_string_opt raw with
+        match Http_server.js_number_of_string raw with
         | None ->
+            Some
+              (pv_kind_error "Query"
+                 (Printf.sprintf
+                    "Expected a string representing a finite number\n  at [%S]"
+                    name))
+        | Some value when not (Float.is_finite value) ->
             Some
               (pv_kind_error "Query"
                  (Printf.sprintf
@@ -10998,34 +11184,66 @@ let pv_validate operation (request : Http_server.request) params =
           [ pv_req_string ~expected:"Session.ID" p "sessionID";
             pv_req_string p "name";
             pv_opt_object ~null_ok:true p "arguments" ])
-  | "experimental.mcp.clientToken" ->
-      if Http_server.query_param request "name" = None then
-        Some (pv_kind_error "Query" "Missing key\n  at [\"name\"]")
-      else None
+  | "experimental.mcp.clientToken" | "experimental.mcp.client" -> (
+      match q "name" with
+      | None ->
+          Some (pv_kind_error "Query" "Missing key\n  at [\"name\"]")
+      | Some name
+        when name <> ""
+             && String.for_all
+                  (fun c ->
+                    (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c = '_' || c = '-')
+                  name -> None
+      | Some _ ->
+          Some
+            (pv_kind_error "Query"
+               "Expected a string matching the RegExp ^[a-zA-Z0-9_-]+$\n\
+               \  at [\"name\"]"))
   | "pty.create" ->
       with_payload (fun p ->
           [ pv_opt_string p "command";
             pv_array ~elem_string:true p "args"; pv_opt_string p "cwd";
             pv_opt_string p "title"; pv_record p "env" ])
   | "pty.update" ->
-      with_payload (fun p ->
-          [ pv_opt_string p "title";
-            (match Json.find "size" p with
-             | None -> None
-             | Some (Json.Object _ as size) ->
-                 pv_first
-                   [ pv_req_number ~prefix:[ pv_k "size" ] size "rows";
-                     pv_req_number ~prefix:[ pv_k "size" ] size "cols" ]
-             | Some _ -> pv_expected "object" [ pv_k "size" ]) ])
+      with_payload (fun p -> [ pv_opt_string p "title"; pv_size p ])
   | "experimental.persistentPty.create" ->
       with_payload (fun p ->
           [ pv_opt_string p "command";
             pv_array ~required:true ~elem_string:true p "args";
-            pv_opt_string p "cwd"; pv_opt_string p "title" ])
+            pv_opt_string p "cwd"; pv_req_string p "title";
+            pv_record ~required:true p "env"; pv_size p ])
+  | "experimental.persistentPty.update" ->
+      with_payload (fun p ->
+          [ pv_size p; pv_opt_string p "attachmentID";
+            pv_opt_string ~null_ok:true p "title" ])
+  | "experimental.persistentPty.read" -> (
+      match q "lines" with
+      | None -> None
+      | Some raw -> (
+          match Http_server.js_number_of_string raw with
+          | Some value
+            when Float.is_finite value && value = Float.floor value
+                 && value >= 1.0 && value <= 65535.0 -> None
+          | Some value
+            when Float.is_finite value && value = Float.floor value ->
+              Some
+                (pv_kind_error "Query"
+                   (if value < 1.0 then
+                      "Expected a value greater than 0\n  at [\"lines\"]"
+                    else
+                      "Expected a value less than or equal to 65535\n\
+                      \  at [\"lines\"]"))
+          | _ ->
+              Some
+                (pv_kind_error "Query"
+                   "Expected an integer\n  at [\"lines\"]")))
   | "shell.create" ->
       with_payload (fun p ->
           [ pv_req_string p "command"; pv_opt_string p "cwd";
-            pv_opt_number p "timeout"; pv_opt_object p "metadata" ])
+            pv_opt_nonnegative_int p "timeout";
+            pv_opt_object p "metadata" ])
   | "websearch.query" ->
       with_payload (fun p ->
           [ pv_req_string p "query";
@@ -11061,18 +11279,45 @@ let pv_validate operation (request : Http_server.request) params =
       with_payload (fun p ->
           [ pv_req_enum ~expected:"Push.Level"
               [ "all"; "attention"; "none" ] p "level" ])
-  | "experimental.automation.create" ->
+  | "experimental.automation.create"
+  | "experimental.automation.update" ->
+      let creating = operation = "experimental.automation.create" in
       with_payload (fun p ->
-          [ pv_req_string p "name";
+          [
+            (match Json.find "sessionID" p with
+             | None -> None
+             | Some (Json.String id)
+               when String.length id >= 3
+                    && String.sub id 0 3 = "ses" -> None
+             | Some _ ->
+                 pv_expected "Session.ID" [ pv_k "sessionID" ]);
+            pv_opt_string ~expected:"AbsolutePath" p "directory";
+            (if creating then pv_req_string p "name"
+             else pv_opt_string p "name");
             (match Json.find "trigger" p with
-             | None -> pv_missing [ pv_k "trigger" ]
+             | None ->
+                 if creating then pv_missing [ pv_k "trigger" ] else None
              | Some (Json.Object _ as trigger) -> (
                  match Json.find "type" trigger with
                  | Some (Json.String _) -> None
                  | _ ->
                      pv_expected "Automation.Trigger" [ pv_k "trigger" ])
              | Some _ ->
-                 pv_expected "Automation.Trigger" [ pv_k "trigger" ]) ])
+                 pv_expected "Automation.Trigger" [ pv_k "trigger" ]);
+            (match Json.find "action" p with
+             | None ->
+                 if creating then pv_missing [ pv_k "action" ] else None
+             | Some (Json.Object _) -> None
+             | Some _ -> pv_expected "Automation.Action" [ pv_k "action" ]);
+            (match Json.find "expires" p with
+             | None | Some (Json.String _) -> None
+             | Some (Json.Bool false) when not creating -> None
+             | Some _ -> pv_expected "string" [ pv_k "expires" ]);
+            (match Json.find "timeout" p with
+             | None | Some (Json.String _) -> None
+             | Some (Json.Bool false) when not creating -> None
+             | Some _ -> pv_expected "string" [ pv_k "timeout" ]);
+          ])
   | "experimental.artifacts.create" ->
       with_payload (fun p ->
           [ pv_req_string p "title"; pv_req_object p "files" ])
@@ -11090,9 +11335,38 @@ let pv_validate operation (request : Http_server.request) params =
               p "scope";
             pv_opt_string ~expected:"Project.ID" p "projectID" ])
   | "experimental.secret.remove" ->
-      if Http_server.query_param request "name" = None then
-        Some (pv_kind_error "Query" "Missing key\n  at [\"name\"]")
-      else None
+      pv_first
+        [
+          q_dup "name";
+          (match q "name" with
+           | None ->
+               Some (pv_kind_error "Query" "Missing key\n  at [\"name\"]")
+           | Some name ->
+               let valid =
+                 String.length name >= 1 && String.length name <= 128
+                 && (let c = name.[0] in
+                     (c >= 'A' && c <= 'Z') || c = '_')
+                 && String.for_all
+                      (fun c ->
+                        (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9') || c = '_')
+                      name
+               in
+               if valid then None
+               else
+                 Some
+                   (pv_kind_error "Query"
+                      "Expected EnvSecret.Name\n  at [\"name\"]"));
+          q_dup "scope";
+          (match q "scope" with
+           | None ->
+               Some (pv_kind_error "Query" "Missing key\n  at [\"scope\"]")
+           | Some ("global" | "project") -> None
+           | Some _ ->
+               Some
+                 (pv_kind_error "Query"
+                    "Expected EnvSecret.Scope\n  at [\"scope\"]"));
+        ]
   | "experimental.blob.update" -> (
       match param "blobID" with
       | Some id
@@ -11143,7 +11417,41 @@ let pv_validate operation (request : Http_server.request) params =
   | "shell.output" -> pv_first [ q_number "cursor"; q_number "limit" ]
   | "experimental.secret.list" ->
       q_enum "scope" "EnvSecret.Scope" [ "global"; "project" ]
+  | "experimental.machine.file.ticket"
+  | "experimental.machine.file.read"
+  | "experimental.machine.file.list" ->
+      pv_first
+        [
+          q_dup "path";
+          (match q "path" with
+           | None ->
+               Some (pv_kind_error "Query" "Missing key\n  at [\"path\"]")
+           | Some _ -> None);
+        ]
+  | "experimental.machine.update" ->
+      with_payload (fun p ->
+          [ pv_opt_string p "version";
+            pv_opt_enum ~expected:"Machine.UpdateMode" [ "drain"; "force" ]
+              p "mode" ])
   | "project.list" -> q_bool "archived"
+  | "experimental.blob.list" | "experimental.automation.list"
+  | "experimental.artifacts.list" -> (
+      match q "sessionID" with
+      | None -> None
+      | Some id
+        when String.length id >= 3 && String.sub id 0 3 = "ses" -> None
+      | Some _ ->
+          Some
+            (pv_kind_error "Query"
+               "Expected a string starting with \"ses\"\n\
+               \  at [\"sessionID\"]"))
+  | "form.cancel" -> q_dup "message"
+  | "usage.limits" | "pty.list" | "shell.list" | "model.list"
+  | "provider.list" | "agent.list" | "command.list" | "skill.list"
+  | "plugin.list" | "integration.list" | "mcp.list" | "reference.list"
+  | "permission.list" | "form.list" | "config.get" | "location.get"
+  | "websearch.providers" | "experimental.flag.get" ->
+      q_dup "location[directory]"
   | _ -> None
 
 

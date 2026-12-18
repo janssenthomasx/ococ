@@ -39,7 +39,7 @@ let () =
     let request =
       match
         Http_server.parse_request
-          (Printf.sprintf "GET %s HTTP/1.1\r\ncontent-length: 0\r\n\r\n" path)
+          (Printf.sprintf "GET %s HTTP/1.1\r\nhost: localhost\r\nhost: localhost\r\ncontent-length: 0\r\n\r\n" path)
       with
       | Ok request -> request
       | Error message -> failwith message
@@ -111,7 +111,7 @@ let () =
     let request =
       match
         Http_server.parse_request
-          (Printf.sprintf "GET %s HTTP/1.1\r\ncontent-length: 0\r\n\r\n" path)
+          (Printf.sprintf "GET %s HTTP/1.1\r\nhost: localhost\r\nhost: localhost\r\ncontent-length: 0\r\n\r\n" path)
       with
       | Ok request -> request
       | Error message -> failwith message

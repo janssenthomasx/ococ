@@ -113,9 +113,9 @@ let () =
   in
   let idle = connect port in
   (* partial header, then silence: slowloris *)
-  ignore (Unix.write idle (Bytes.of_string "GET / HTTP/1.1\r\n") 0 16);
+  ignore (Unix.write idle (Bytes.of_string "GET / HTTP/1.1\r\nhost: localhost\r\n") 0 16);
   let client = connect port in
-  let request = "GET /openapi.json HTTP/1.1\r\nhost: x\r\n\r\n" in
+  let request = "GET /openapi.json HTTP/1.1\r\nhost: localhost\r\nhost: x\r\n\r\n" in
   ignore
     (Unix.write client (Bytes.of_string request) 0 (String.length request));
   let buf = Bytes.create 4096 in
@@ -136,7 +136,7 @@ let () =
   in
   let client = connect port in
   let big =
-    "GET / HTTP/1.1\r\nx-pad: " ^ String.make (128 * 1024) 'a' ^ "\r\n\r\n"
+    "GET / HTTP/1.1\r\nhost: localhost\r\nx-pad: " ^ String.make (128 * 1024) 'a' ^ "\r\n\r\n"
   in
   (try
      ignore (Unix.write client (Bytes.of_string big) 0 (String.length big))
@@ -147,8 +147,8 @@ let () =
   in
   check "oversized header answered or dropped" (n >= 0);
   if n > 0 then
-    check "oversized header 400"
-      (String.sub (Bytes.to_string buf) 0 12 = "HTTP/1.1 400");
+    check "oversized header 431"
+      (String.sub (Bytes.to_string buf) 0 12 = "HTTP/1.1 431");
   Unix.close client;
   Thread.join serve_thread;
   Unix.close server;

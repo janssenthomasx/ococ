@@ -275,7 +275,7 @@ let () =
       (String.length callback - String.length "http://" - String.length host_port)
   in
   let request =
-    Printf.sprintf "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" path
+    Printf.sprintf "GET %s HTTP/1.1\r\nhost: localhost\r\nHost: 127.0.0.1\r\n\r\n" path
   in
   ignore (Unix.write sock (Bytes.of_string request) 0 (String.length request));
   (* status poll drives the exchange and answers the browser *)

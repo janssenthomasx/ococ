@@ -473,7 +473,7 @@ let () =
   (* cli/test/auth-login-choices.test.ts: both cases *)
   let integration ?(metadata_source = None) ?(methods = [ Auth_login.Key_method { label = None; form = None } ])
       ?(connections = []) id name =
-    { Auth_login.id; name; metadata_source; methods; connections }
+    { Auth_login.id; name; metadata_source; methods; connections; experimental_status = None }
   in
   let credential id =
     Auth_models.Credential_connection

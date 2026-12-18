@@ -138,7 +138,7 @@ let () =
   let request =
     match
       Http_server.parse_request
-        "GET /api/event?types=session.created&types=rpc.x HTTP/1.1\r\n\
+        "GET /api/event?types=session.created&types=rpc.x HTTP/1.1\r\nhost: localhost\r\n\
          Host: x\r\n\r\n"
     with
     | Ok r -> r
@@ -180,7 +180,7 @@ let () =
        (* ordinary handler still answers while the stream is open *)
        let fd = connect port in
        Http_server.write_all fd
-         "GET /api/event?types=session.created HTTP/1.1\r\nHost: x\r\n\
+         "GET /api/event?types=session.created HTTP/1.1\r\nhost: localhost\r\nHost: x\r\n\
           Authorization: Basic b3BlbmNvZGU6c2VjcmV0\r\n\r\n";
        let received = read_until fd ": heartbeat" 5.0 in
        assert (contains received "200 OK");
@@ -192,7 +192,7 @@ let () =
        assert (contains received ": heartbeat\n\n");
        let info = connect port in
        Http_server.write_all info
-         "GET /api/info HTTP/1.1\r\nHost: x\r\n\
+         "GET /api/info HTTP/1.1\r\nhost: localhost\r\nHost: x\r\n\
           Authorization: Basic b3BlbmNvZGU6c2VjcmV0\r\n\r\n";
        let received = read_until info "\"version\":\"2.5.1\"" 5.0 in
        assert (contains received "200 OK");
@@ -201,14 +201,14 @@ let () =
        (* unauthenticated event subscribe is rejected, not streamed *)
        let fd = connect port in
        Http_server.write_all fd
-         "GET /api/event HTTP/1.1\r\nHost: x\r\n\r\n";
+         "GET /api/event HTTP/1.1\r\nhost: localhost\r\nHost: x\r\n\r\n";
        let received = read_until fd "Authentication required" 5.0 in
        assert (contains received "401");
        Unix.close fd;
        (* unknown event type is rejected *)
        let fd = connect port in
        Http_server.write_all fd
-         "GET /api/event?types=bogus HTTP/1.1\r\nHost: x\r\n\
+         "GET /api/event?types=bogus HTTP/1.1\r\nhost: localhost\r\nHost: x\r\n\
           Authorization: Basic b3BlbmNvZGU6c2VjcmV0\r\n\r\n";
        let received = read_until fd "Unknown event type: bogus" 5.0 in
        assert (contains received "400");

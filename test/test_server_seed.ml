@@ -31,12 +31,13 @@ let () =
     }
   in
   let commands = Server_seed.commands config in
-  assert (List.length commands = 4);
+  assert (List.length commands = 5);
   assert (contains (json_text (List.nth commands 0)) "\"name\":\"init\"");
   assert (contains (json_text (List.nth commands 0)) "\"description\":\"Mine\"");
   assert (contains (json_text (List.nth commands 1)) "\"name\":\"review\"");
   assert (contains (json_text (List.nth commands 2)) "\"name\":\"goal\"");
-  assert (contains (json_text (List.nth commands 3)) "\"name\":\"deploy\"");
+  assert (contains (json_text (List.nth commands 3)) "\"name\":\"automation\"");
+  assert (contains (json_text (List.nth commands 4)) "\"name\":\"deploy\"");
 
   (* reference.list: local path resolution, git cache path, invalid
      alias dropped, hidden/description carried. *)
@@ -123,6 +124,7 @@ let () =
           Auth_login.id = "acme";
           name = "Acme";
           metadata_source = None;
+          experimental_status = None;
           methods =
             [
               Auth_login.Key_method { label = None; form = None };

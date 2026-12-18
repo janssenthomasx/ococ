@@ -48,7 +48,7 @@ let () =
   (* Auth semantics from middleware/authorization.ts *)
   let req =
     match
-      Http_server.parse_request "GET /api/info HTTP/1.1\r\nHost: x\r\n\r\n"
+      Http_server.parse_request "GET /api/info HTTP/1.1\r\nhost: localhost\r\nHost: x\r\n\r\n"
     with
     | Ok r -> r
     | Error e -> failwith e
@@ -61,7 +61,7 @@ let () =
   let authed_req =
     match
       Http_server.parse_request
-        "GET /api/info?auth_token=b3BlbmNvZGU6c2VjcmV0 HTTP/1.1\r\nHost: x\r\n\r\n"
+        "GET /api/info?auth_token=b3BlbmNvZGU6c2VjcmV0 HTTP/1.1\r\nhost: localhost\r\nHost: x\r\n\r\n"
     with
     | Ok r -> r
     | Error e -> failwith e
@@ -78,21 +78,21 @@ let () =
       exit 0
   | pid ->
       let info =
-        request port "GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        request port "GET /api/info HTTP/1.1\r\nhost: localhost\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
       in
       assert (contains info "HTTP/1.1 200 OK");
       assert (contains info "\"healthy\":true");
       let missing =
-        request port "GET /api/nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        request port "GET /api/nope HTTP/1.1\r\nhost: localhost\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
       in
       assert (contains missing "HTTP/1.1 404 Not Found");
       let wrong_method =
         request port
-          "DELETE /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n"
+          "DELETE /api/info HTTP/1.1\r\nhost: localhost\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
       in
       assert (contains wrong_method "HTTP/1.1 404 Not Found");
       let event =
-        request port "GET /api/event HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        request port "GET /api/event HTTP/1.1\r\nhost: localhost\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
       in
       assert (contains event "content-type: text/event-stream");
       assert (contains event "cache-control: no-cache, no-transform");

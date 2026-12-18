@@ -44,7 +44,7 @@ let of_auth_login (item : Auth_login.integration) =
     metadata_source = item.metadata_source;
     methods = item.methods;
     connections = item.connections;
-    experimental_status = None;
+    experimental_status = item.experimental_status;
   }
 
 let to_auth_login item : Auth_login.integration =
@@ -54,6 +54,7 @@ let to_auth_login item : Auth_login.integration =
     metadata_source = item.metadata_source;
     methods = item.methods;
     connections = item.connections;
+    experimental_status = item.experimental_status;
   }
 
 (* dialog-integration.tsx INTEGRATION_PRIORITY / LISTED_UNDER.

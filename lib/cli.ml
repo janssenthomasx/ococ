@@ -5522,23 +5522,31 @@ let skills_of ?directory ctx =
       ~configured:(Option.value ctx.config.Config.skills ~default:[])
       ~home:paths.home ~location:directory
   in
+  (* Activation order: builtin, compatibility (.claude/.agents
+     roots), config/discovered, MCP. Later sources override by id
+     keeping the first position. *)
+  let compat =
+    Instructions.compatibility_directories
+      ~claude:
+        [
+          Filename.concat paths.home ".claude";
+          Filename.concat directory ".claude";
+        ]
+      ~agents:
+        [
+          Filename.concat paths.home ".agents";
+          Filename.concat directory ".agents";
+        ]
+    |> List.concat_map Instructions.load_skill_directory
+  in
   let local =
     Instructions.merge_skills
-      [ builtin_skills ctx; Instructions.load_skills sources ]
+      [ builtin_skills ctx; compat; Instructions.load_skills sources ]
   in
   match mcp_skill_registry () with
   | None -> local
   | Some registry ->
-      let mcp =
-        Mcp_skill.skills registry
-        |> List.filter (fun (skill : Instructions.skill) ->
-               not
-                 (List.exists
-                    (fun (existing : Instructions.skill) ->
-                      existing.id = skill.id)
-                    local))
-      in
-      local @ mcp
+      Instructions.merge_skills [ local; Mcp_skill.skills registry ]
 
 let skill_resolve_of ctx ~session =
   fun id ->
@@ -11870,13 +11878,28 @@ let auth_connections ctx id =
 let auth_integrations_of ~activated ~config ~entries ~catalog ~credentials :
     Auth_login.integration list =
   let configured = Option.value config.Config.providers ~default:[] in
+  let snapshot_of id =
+    List.find_opt
+      (fun (snap : Models_catalog.snapshot) -> snap.provider.id = id)
+      catalog
+  in
   let env_names id =
     let configured_env =
       match List.assoc_opt id configured with
       | Some provider -> provider.Config.env
       | None -> None
     in
-    Provider_env.env_names ?configured:configured_env id
+    match id with
+    | "amazon-bedrock" -> [ "AWS_BEARER_TOKEN_BEDROCK" ]
+    | "google-vertex" -> [ "GOOGLE_VERTEX_API_KEY" ]
+    | _ -> (
+        let known = Provider_env.env_names ?configured:configured_env id in
+        if known <> [] then known
+        else
+          (* models-dev.ts: env names are the catalog environment *)
+          match snapshot_of id with
+          | Some snap -> snap.environment
+          | None -> [])
   in
   let connections id =
     Auth_models.connections ~store:credentials ~integration_id:id
@@ -11895,7 +11918,15 @@ let auth_integrations_of ~activated ~config ~entries ~catalog ~credentials :
   let name_of id =
     match List.assoc_opt id configured with
     | Some { Config.name = Some name; _ } -> name
-    | _ -> Option.value (catalog_name id) ~default:id
+    | _ -> (
+        (* provider plugin integration transforms rename these *)
+        match id with
+        | "xai" -> "xAI"
+        | "bifrost" -> "Bifrost"
+        | "kong" -> "Kong AI Gateway"
+        | "litellm" -> "LiteLLM"
+        | "portkey" -> "Portkey"
+        | _ -> Option.value (catalog_name id) ~default:id)
   in
   let builtin =
     Connect.builtin_integrations ~connections_of:connections
@@ -11915,10 +11946,7 @@ let auth_integrations_of ~activated ~config ~entries ~catalog ~credentials :
                 snapshot.provider.id)
               catalog
         else [])
-      @ List.map fst configured
-      @ List.map
-          (fun (entry : Credential.entry) -> entry.integration_id)
-          (Credential.all credentials))
+      @ List.map fst configured)
     |> List.filter (fun id -> not (List.mem id known))
   in
   (* models-dev.ts: every catalog provider with environment
@@ -12043,23 +12071,82 @@ let auth_integrations_of ~activated ~config ~entries ~catalog ~credentials :
     in
     { item with Auth_login.name; methods }
   in
-  Cli_wire.auth_integrations ~entries ~credentials
-    (List.map merge_catalog_methods
-       (builtin
-       @ List.map
-        (fun id ->
-          {
-            Auth_login.id;
-            name = name_of id;
-            metadata_source = None;
-            methods =
-              [
-                Auth_login.Key_method { label = None; form = None };
-                Auth_login.Env_method { names = env_names id };
-              ];
-            connections = connections id;
-          })
-          extra_ids))
+  let extra_row id =
+    let catalog_env =
+      match snapshot_of id with
+      | Some snap -> snap.environment
+      | None -> []
+    in
+    let is_configured = List.mem_assoc id configured in
+    let methods =
+      if catalog_env <> [] then
+        [
+          Auth_login.Key_method { label = None; form = None };
+          Auth_login.Env_method { names = env_names id };
+        ]
+      else if is_configured then
+        (* config/plugin/provider.ts: configured providers get a
+           manual key entry; env only when env is configured *)
+        Auth_login.Key_method
+          { label = Some "Manually enter API Key"; form = None }
+        ::
+        (match env_names id with
+         | [] -> []
+         | names -> [ Auth_login.Env_method { names } ])
+      else
+        [ Auth_login.Key_method { label = None; form = None } ]
+    in
+    {
+      Auth_login.id;
+      name = name_of id;
+      metadata_source = None;
+      experimental_status = None;
+      methods;
+      connections = connections id;
+    }
+  in
+  (* plugin/websearch: five key+env integrations *)
+  let websearch_rows =
+    [
+      ("exa", "Exa", "EXA_API_KEY");
+      ("firecrawl", "Firecrawl", "FIRECRAWL_API_KEY");
+      ("parallel", "Parallel", "PARALLEL_API_KEY");
+      ("tavily", "Tavily", "TAVILY_API_KEY");
+      ("tinyfish", "TinyFish", "TINYFISH_API_KEY");
+    ]
+    |> List.filter (fun (id, _, _) -> not (List.mem id known))
+    |> List.map (fun (id, name, env_name) ->
+           {
+             Auth_login.id;
+             name;
+             metadata_source = None;
+             experimental_status = None;
+             methods =
+               [
+                 Auth_login.Key_method { label = None; form = None };
+                 Auth_login.Env_method { names = [ env_name ] };
+               ];
+             connections =
+               Auth_models.connections ~store:credentials
+                 ~integration_id:id ~env_names:[ env_name ]
+                 ~getenv:Sys.getenv_opt ();
+           })
+  in
+  let rows =
+    Cli_wire.auth_integrations ~entries ~credentials
+      (List.map merge_catalog_methods
+         (builtin @ List.map extra_row extra_ids @ websearch_rows))
+  in
+  (* integration.ts list: name.localeCompare order *)
+  List.stable_sort
+    (fun (a : Auth_login.integration) (b : Auth_login.integration) ->
+      let by_lower =
+        String.compare
+          (String.lowercase_ascii a.name)
+          (String.lowercase_ascii b.name)
+      in
+      if by_lower <> 0 then by_lower else String.compare a.name b.name)
+    rows
 
 let auth_integrations ctx =
   refresh_connected ctx;
@@ -15031,19 +15118,7 @@ let server_agent_json (agent : Agent.info) =
                agent.permissions) );
       ])
 
-let seed_server_lists ctx paths directory =
-  let skills =
-    let sources =
-      Instructions.resolve_sources
-        ~config_directories:
-          [ paths.Global_paths.config;
-            Filename.concat directory ".opencode" ]
-        ~configured:(Option.value ctx.config.Config.skills ~default:[])
-        ~home:paths.home ~location:directory
-    in
-    Instructions.merge_skills
-      [ builtin_skills ctx; Instructions.load_skills sources ]
-  in
+let seed_server_lists ctx (paths : Global_paths.t) directory =
   let mcp_registry =
     Mcp_wiring.of_config ~directory ~version
       ~apps:(flag_enabled ctx "mcp_apps") ~form_state:ctx.deep
@@ -15059,6 +15134,8 @@ let seed_server_lists ctx paths directory =
   (* Location load connects MCP servers; failures are statuses,
      prompts then feed command.list. *)
   ignore (Mcp_wiring.connect_all mcp_registry);
+  namespace_mcp_registry := Some mcp_registry;
+  let skills = skills_of ~directory ctx in
   let mcp_statuses =
     List.map
       (fun (server : Mcp_wiring.server_state) ->
@@ -15073,36 +15150,100 @@ let seed_server_lists ctx paths directory =
   let plugin_infos =
     let entries, _diagnostics = Plugin.entries_of_config ctx.config in
     let operations =
+      entries
+      |> List.filter_map (fun entry ->
+             match Plugin.operation_of_entry entry with
+             | Ok operation -> Some operation
+             | Error _ -> None)
+    in
+    let removes =
       List.filter_map
-        (fun entry ->
-          match Plugin.operation_of_entry entry with
-          | Ok (Plugin.Add { target; _ })
-            when not (Plugin.is_skipped_target target) ->
-              Some target
-          | _ -> None)
-        entries
+        (function Plugin.Remove target -> Some target | Plugin.Add _ -> None)
+        operations
+    in
+    let targets =
+      operations
+      |> Plugin.apply_operations
+      |> List.filter_map (function
+           | Plugin.Add { target; _ }
+             when not (Plugin.is_skipped_target target) ->
+               Some target
+           | _ -> None)
+      |> dedup_targets
+    in
+    let info_of_local path =
+      if is_directory path then
+        {
+          Plugin.id = Some (Plugin.package_id path);
+          source = Plugin.Local path;
+          features =
+            Plugin.features_of_entrypoints
+              (Plugin.resolve_entrypoints path);
+          state = Plugin.Active;
+        }
+      else
+        {
+          Plugin.id = None;
+          source = Plugin.Local path;
+          features = { Plugin.no_features with server = true };
+          state = Plugin.Active;
+        }
     in
     let info_of_target target =
       let resolved =
         Plugin.resolve_target ~config_directory:paths.config target
       in
-      let source =
-        if is_directory resolved || Sys.file_exists resolved then
-          Plugin.Local resolved
-        else
-          Plugin.Package
-            { target; version = None; outdated = false; updating = false }
-      in
-      { Plugin.id = None; source; features = Plugin.no_features;
-        state = Plugin.Active }
+      if is_directory resolved || Sys.file_exists resolved then
+        info_of_local resolved
+      else
+        {
+          Plugin.id = Some target;
+          source =
+            Plugin.Package
+              { target; version = None; outdated = false; updating = false };
+          features = { Plugin.no_features with server = true };
+          state = Plugin.Active;
+        }
     in
-    List.map info_of_target operations
+    let external_rows =
+      List.map info_of_target targets
+      @ List.map info_of_local
+          (Plugin.discover_in paths.config
+          @ Plugin.discover_in (Filename.concat directory ".opencode"))
+    in
+    (* supervisor.ts: pre builtins, package plugins, post builtins;
+       a duplicate id becomes a failed row after the active rows *)
+    let pre, post = Plugin.builtin_infos ~removes in
+    let rows = pre @ external_rows @ post in
+    let seen = Hashtbl.create 128 in
+    let active, failed =
+      List.partition
+        (fun (info : Plugin.info) ->
+          match info.id with
+          | None -> true
+          | Some id ->
+              if Hashtbl.mem seen id then false
+              else begin
+                Hashtbl.add seen id ();
+                true
+              end)
+        rows
+    in
+    active
     @ List.map
-        (fun path ->
-          { Plugin.id = None; source = Plugin.Local path;
-            features = Plugin.no_features; state = Plugin.Active })
-        (Plugin.discover_in paths.config
-        @ Plugin.discover_in (Filename.concat directory ".opencode"))
+        (fun (info : Plugin.info) ->
+          {
+            info with
+            Plugin.state =
+              Plugin.Failed
+                {
+                  error =
+                    "Duplicate plugin ID: "
+                    ^ Option.value info.id ~default:"";
+                  ref_ = None;
+                };
+          })
+        failed
   in
   Server_seed.seed_with_mcp_prompts
     ~plugin_commands:ctx.plugin_commands Server_gap.default_state
@@ -15117,7 +15258,39 @@ let seed_server_lists ctx paths directory =
       skills;
       mcp_statuses;
       plugin_infos;
-      integrations = auth_integrations ctx;
+      integrations =
+        (* MCP remote servers register OAuth integrations with
+           metadata.source=mcp (core mcp/index.ts register) *)
+        (let mcp_rows =
+          List.filter_map
+            (fun ((server : Mcp.server_status), integration_id) ->
+              Option.map
+                (fun id ->
+                  {
+                    Auth_login.id;
+                    name = server.name;
+                    metadata_source = Some "mcp";
+                    experimental_status = None;
+                    methods =
+                      [
+                        Auth_login.OAuth_method
+                          { id; label = server.name; form = None };
+                      ];
+                    connections =
+                      Auth_models.connections ~store:ctx.credentials
+                        ~integration_id:id ~env_names:[]
+                        ~getenv:Sys.getenv_opt ();
+                  })
+                integration_id)
+            mcp_statuses
+        in
+        List.stable_sort
+          (fun (a : Auth_login.integration)
+               (b : Auth_login.integration) ->
+            String.compare
+              (String.lowercase_ascii a.name)
+              (String.lowercase_ascii b.name))
+          (auth_integrations ctx @ mcp_rows));
       permission_saved = [];
       permission_requests = [];
       forms = [];

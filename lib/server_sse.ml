@@ -317,7 +317,13 @@ let response_head_for request =
          (Http_server.sse_headers
          @ [ ("vary", "Origin") ]
          @ Http_server.cors_headers request))
-  ^ "connection: close\r\n\r\n"
+  ^ "date: " ^ Http_server.http_date_now () ^ "\r\n"
+  ^ "connection: keep-alive\r\n"
+  ^ "transfer-encoding: chunked\r\n\r\n"
+
+(* Node streams chunked: each SSE frame is one chunk. *)
+let chunk_frame text =
+  Printf.sprintf "%x\r\n%s\r\n" (String.length text) text
 
 let response_head =
   response_head_for
@@ -367,7 +373,7 @@ let pump conn =
   let rec go () =
     match poll conn.sub with
     | Some (Ok text) ->
-        queue_out conn text;
+        queue_out conn (chunk_frame text);
         go ()
     | Some (Error _) -> conn.done_ <- true
     | None -> ()
@@ -407,8 +413,8 @@ let serve_connection ?(heartbeat = heartbeat_interval) ?should_stop bus fd
         }
       in
       queue_out conn (response_head_for request);
-      queue_out conn (connected_frame sub);
-      queue_out conn heartbeat_frame;
+      queue_out conn (chunk_frame (connected_frame sub));
+      queue_out conn (chunk_frame heartbeat_frame);
       let stopped () =
         match should_stop with Some f -> f () | None -> false
       in
@@ -420,7 +426,7 @@ let serve_connection ?(heartbeat = heartbeat_interval) ?should_stop bus fd
         else begin
           let now = Unix.gettimeofday () in
           if now >= conn.next_heartbeat then begin
-            queue_out conn heartbeat_frame;
+            queue_out conn (chunk_frame heartbeat_frame);
             conn.next_heartbeat <- now +. heartbeat;
             flush conn
           end;
@@ -516,8 +522,8 @@ let serve_fd ?password ?(heartbeat = heartbeat_interval) ?should_stop ~bus
                     }
                   in
                   queue_out conn (response_head_for request);
-                  queue_out conn (connected_frame sub);
-                  queue_out conn heartbeat_frame;
+                  queue_out conn (chunk_frame (connected_frame sub));
+                  queue_out conn (chunk_frame heartbeat_frame);
                   connections := conn :: !connections
             else begin
               ignore
@@ -536,7 +542,7 @@ let serve_fd ?password ?(heartbeat = heartbeat_interval) ?should_stop ~bus
     List.iter
       (fun conn ->
         if now >= conn.next_heartbeat && not conn.done_ then begin
-          queue_out conn heartbeat_frame;
+          queue_out conn (chunk_frame heartbeat_frame);
           conn.next_heartbeat <- now +. heartbeat
         end;
         pump conn;

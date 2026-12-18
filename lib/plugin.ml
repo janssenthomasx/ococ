@@ -800,6 +800,167 @@ let info_to_json info =
         ("state", state_to_json info.state);
       ])
 
+
+(* core/plugin/internal.ts pre/post builtin plugins, in activation
+   order; package plugins activate between the two lists. *)
+let builtin_pre_ids =
+  [
+    "opencode.tool.input.repair";
+    "opencode.config.worktree";
+    "opencode.config.mcp";
+    "opencode.mcp.codemode.defaults";
+    "opencode.wellknown";
+    "opencode.vcs.git";
+    "opencode.agent";
+    "opencode.fork-notice";
+    "opencode.home-memory";
+    "opencode.plan";
+    "opencode.command";
+    "opencode.goal";
+    "opencode.skill";
+    "opencode.vcs.hg";
+    "opencode.models.dev";
+    "opencode.provider.amazon.bedrock";
+    "opencode.provider.azure";
+    "opencode.provider.bifrost";
+    "opencode.provider.cerebras";
+    "opencode.provider.chatgpt";
+    "opencode.provider.cloudflare.ai.gateway";
+    "opencode.provider.cloudflare.workers.ai";
+    "opencode.provider.databricks";
+    "opencode.provider.digitalocean";
+    "opencode.provider.github.copilot";
+    "opencode.provider.gitlab";
+    "opencode.provider.google-ai-plan";
+    "opencode.provider.google.vertex";
+    "opencode.provider.kilo";
+    "opencode.provider.kong";
+    "opencode.provider.litellm";
+    "opencode.provider.llmgateway";
+    "opencode.provider.lmstudio";
+    "opencode.provider.modal";
+    "opencode.provider.neon";
+    "opencode.provider.nvidia";
+    "opencode.provider.ollama";
+    "opencode.provider.opencode";
+    "opencode.provider.snowflake.cortex";
+    "opencode.provider.openai";
+    "opencode.provider.openai.persistent-reminders";
+    "opencode.provider.openai-context-caps";
+    "opencode.provider.openrouter";
+    "opencode.provider.poe";
+    "opencode.provider.portkey";
+    "opencode.provider.prompt-cache-key";
+    "opencode.provider.sap.ai.core";
+    "opencode.provider.vllm";
+    "opencode.provider.xai";
+    "opencode.provider.zenmux";
+    "opencode.provider.claude-context-caps";
+    "opencode.provider.claude-agent";
+    "opencode.websearch.exa";
+    "opencode.websearch.firecrawl";
+    "opencode.websearch.parallel";
+    "opencode.websearch.tavily";
+    "opencode.websearch.tinyfish";
+    "opencode.tool.patch";
+    "opencode.prompt.openai";
+    "opencode.prompt.anthropic";
+    "opencode.prompt.arcee";
+    "opencode.prompt.meta";
+    "opencode.prompt.kimi";
+    "opencode.prompt.verbosity";
+    "opencode.prompt.identity";
+    "opencode.tool.edit";
+    "opencode.tool.env-secret";
+    "opencode.tool.glob";
+    "opencode.tool.grep";
+    "opencode.tool.image-generate";
+    "opencode.tool.video-generate";
+    "opencode.tool.classify";
+    "opencode.tools";
+    "opencode.tools.mcp-events";
+    "opencode.tools.mcp-resources";
+    "opencode.tool.question";
+    "opencode.tool.read";
+    "opencode.tool.artifact";
+    "opencode.tool.automation";
+    "opencode.tool.cancel";
+    "opencode.tool.wait";
+    "opencode.tool.cd";
+    "opencode.tool.machine";
+    "opencode.tool.cross-session";
+    "opencode.tool.session-interrupt";
+    "opencode.tool.session-search";
+    "opencode.tool.shell";
+    "opencode.tool.skill";
+    "opencode.tool.subagent";
+    "opencode.tool.codemode-agents";
+    "opencode.tool.todo";
+    "opencode.tool.webfetch";
+    "opencode.tool.websearch";
+    "opencode.tool.write";
+    "opencode.warming";
+  ]
+let builtin_post_ids =
+  [
+    "opencode.config.instruction";
+    "opencode.config.reference";
+    "opencode.config.agent";
+    "opencode.browser";
+    "opencode.config.command";
+    "opencode.config.compaction";
+    "opencode.config.formatter";
+    "opencode.config.image";
+    "opencode.config.location-watcher";
+    "opencode.config.shell";
+    "opencode.config.session-search";
+    "opencode.config.snapshot";
+    "opencode.config.tool-output";
+    "opencode.config.compatibility";
+    "opencode.config.skill";
+    "opencode.mcp.skill";
+    "opencode.config.identity";
+    "opencode.config.provider";
+    "opencode.provider.discovery";
+    "opencode.provider.dynamic";
+    "opencode.config.websearch";
+    "opencode.config.policy";
+  ]
+
+let builtin_ids = builtin_pre_ids @ builtin_post_ids
+
+(* Guarded builtins cannot be removed by -target operations. *)
+let guarded_builtin_ids =
+  [ "opencode.provider.opencode"; "opencode.config.policy" ]
+
+let builtin_info id =
+  {
+    id = Some id;
+    source = Builtin;
+    features = { no_features with server = true };
+    state = Active;
+  }
+
+(* supervisor.ts remove matching: exact id, "<prefix>.*" wildcard,
+   or "*" for all (guarded builtins survive). *)
+let remove_matches target id =
+  if List.mem id guarded_builtin_ids then false
+  else if target = "*" then true
+  else if String.ends_with ~suffix:".*" target then
+    let prefix = String.sub target 0 (String.length target - 1) in
+    String.starts_with ~prefix id
+  else target = id
+
+let builtin_infos ~removes =
+  let kept ids =
+    List.filter
+      (fun id ->
+        not (List.exists (fun target -> remove_matches target id) removes))
+      ids
+  in
+  (List.map builtin_info (kept builtin_pre_ids),
+   List.map builtin_info (kept builtin_post_ids))
+
 let updated_event_type = "plugin.updated"
 
 (* --- load diagnostics (core/plugin/module.ts) --- *)

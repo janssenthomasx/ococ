@@ -157,7 +157,7 @@ let static_asset_files =
   [
     "LICENSE"; "THIRD_PARTY_NOTICES.md"; "app.js"; "app_bg.wasm";
     "boot.js"; "highlights.wasm"; "manifest.webmanifest";
-    "mermaid.wasm"; "spell.wasm"; "sw.js"; "themes.json"; "warm.js";
+    "mermaid.wasm"; "spell.wasm"; "sw.js"; "themes.json"; "warm.js"; "favicon.ico";
   ]
 
 let is_static_asset_path key =
@@ -195,14 +195,26 @@ let asset_content_type path =
   else if ends ".jpg" || ends ".jpeg" then "image/jpeg"
   else if ends ".gif" then "image/gif"
   else if ends ".webp" then "image/webp"
-  else if ends ".ico" then "image/x-icon"
+  else if ends ".ico" then "image/vnd.microsoft.icon"
   else if ends ".woff2" then "font/woff2"
   else if ends ".woff" then "font/woff"
   else if ends ".ttf" then "font/ttf"
-  else if ends ".md" || ends ".txt" || ends "LICENSE" then
-    "text/plain; charset=utf-8"
+  else if ends ".md" then "text/markdown; charset=utf-8"
+  else if ends ".txt" then "text/plain; charset=utf-8"
   else if ends ".mp3" then "audio/mpeg"
   else if ends ".wav" then "audio/wav"
+  else if ends ".mp4" then "video/mp4"
+  else if ends ".webm" then "video/webm"
+  else if ends ".opus" then "audio/opus"
+  else if ends ".ogg" then "audio/ogg"
+  else if ends ".flac" then "audio/flac"
+  else if ends ".pdf" then "application/pdf"
+  else if ends ".avif" then "image/avif"
+  else if ends ".bmp" then "image/bmp"
+  else if ends ".csv" then "text/csv; charset=utf-8"
+  else if ends ".xml" then "application/xml"
+  else if ends ".otf" then "font/otf"
+  else if ends ".eot" then "application/vnd.ms-fontobject"
   else "application/octet-stream"
 
 (* web-ui csp()/cspForHtml: hash is the base64 sha256 of the

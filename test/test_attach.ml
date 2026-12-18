@@ -149,7 +149,7 @@ let () =
   let request =
     match
       Http_server.parse_request
-        "POST /api/session/ses_1/compact HTTP/1.1\r\ncontent-length: \
+        "POST /api/session/ses_1/compact HTTP/1.1\r\nhost: localhost\r\ncontent-length: \
          2\r\n\r\n{}"
     with
     | Ok request -> request
