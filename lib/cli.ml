@@ -17613,6 +17613,382 @@ let known_commands =
    subcommand) followed by a help/version token reports the
    missing value instead. Flags before a known command are
    hoisted into it (--log-level info run, --prompt x run). *)
+(* --wizard: interactive command builder (wizard.rs semantics).
+   Spec is derived from the command's help text: FLAGS/ARGUMENTS are
+   prompted (optional ones behind a Set? confirm), SUBCOMMANDS via
+   a select, then "Run this command?" and exec of the built line.
+   EOF/Ctrl-C cancels with exit 0. *)
+exception Wizard_quit
+
+let wizard_read_char () =
+  let buf = Bytes.create 1 in
+  match Unix.read Unix.stdin buf 0 1 with
+  | 0 -> raise Wizard_quit
+  | _ -> Bytes.get buf 0
+  | exception Unix.Unix_error (Unix.EINTR, _, _) -> raise Wizard_quit
+
+let wizard_read_line () =
+  let buf = Buffer.create 64 in
+  let rec go () =
+    match wizard_read_char () with
+    | '\n' | '\r' -> Buffer.contents buf
+    | '\003' -> raise Wizard_quit
+    | '\127' | '\008' ->
+        let s = Buffer.contents buf in
+        Buffer.clear buf;
+        if String.length s > 0 then
+          Buffer.add_string buf (String.sub s 0 (String.length s - 1));
+        go ()
+    | c ->
+        Buffer.add_char buf c;
+        go ()
+  in
+  go ()
+
+let wizard_confirm message =
+  Printf.printf "? %s? › (y/N)%!" message;
+  let answer =
+    if Unix.isatty Unix.stdin then begin
+      match wizard_read_char () with
+      | 'y' | 'Y' -> true
+      | '\003' -> raise Wizard_quit
+      | _ -> false
+    end
+    else
+      match String.trim (wizard_read_line ()) with
+      | "y" | "Y" | "yes" -> true
+      | _ -> false
+  in
+  print_newline ();
+  answer
+
+let wizard_text message =
+  Printf.printf "? %s › %!" message;
+  let value = wizard_read_line () in
+  value
+
+let wizard_select message choices =
+  Printf.printf "? %s ›\n" message;
+  List.iteri
+    (fun i (name, desc) ->
+      Printf.printf "  %d) %s%s\n" (i + 1) name
+        (match desc with Some d when d <> "" -> " - " ^ d | _ -> ""))
+    choices;
+  Printf.printf "› %!";
+  let answer = String.trim (wizard_read_line ()) in
+  match int_of_string_opt answer with
+  | Some n when n >= 1 && n <= List.length choices -> n - 1
+  | _ -> (
+      let rec find i = function
+        | [] -> raise Wizard_quit
+        | (name, _) :: _ when name = answer -> i
+        | _ :: rest -> find (i + 1) rest
+      in
+      find 0 choices)
+
+type wizard_param = {
+  wname : string;
+  wdesc : string;
+  wflag : bool;
+  wtype : string option;
+  wchoices : string list;
+  woptional : bool;
+  wvariadic : bool;
+}
+
+let wizard_parse_help help =
+  let section = ref "" in
+  let flags = ref [] in
+  let args = ref [] in
+  let subs = ref [] in
+  let description = ref "" in
+  let lines = String.split_on_char '\n' help in
+  let starts s prefix =
+    String.length s >= String.length prefix
+    && String.sub s 0 (String.length prefix) = prefix
+  in
+  let contains s sub =
+    let n = String.length s and m = String.length sub in
+    let rec go i = i + m <= n && (String.sub s i m = sub || go (i + 1)) in
+    m = 0 || go 0
+  in
+  let choices_of desc typ =
+    let from_choices =
+      match String.index_opt desc '(' with
+      | Some i when contains desc "(choices:" ->
+          let j = i + String.length "(choices:" in
+          let k =
+            match String.index_from_opt desc j ')' with
+            | Some k -> k
+            | None -> String.length desc
+          in
+          String.split_on_char ',' (String.sub desc j (k - j))
+          |> List.map String.trim
+      | _ -> []
+    in
+    if from_choices <> [] then from_choices
+    else
+      match typ with
+      | Some t when starts t "<" ->
+          String.sub t 1 (String.length t - 2)
+          |> String.split_on_char '|' |> List.map String.trim
+      | _ -> []
+  in
+  List.iter
+    (fun line ->
+      let trimmed = String.trim line in
+      if
+        List.mem trimmed
+          [ "DESCRIPTION"; "USAGE"; "ARGUMENTS"; "FLAGS"; "GLOBAL FLAGS";
+            "SUBCOMMANDS" ]
+      then section := trimmed
+      else if starts line "  " && trimmed <> "" then begin
+        (* split name part / description on 2+ spaces *)
+        let rec find_gap i =
+          if i + 1 >= String.length line then None
+          else if line.[i] = ' ' && line.[i + 1] = ' ' && i > 2 then Some i
+          else find_gap (i + 1)
+        in
+        let name_part, desc =
+          match find_gap 2 with
+          | Some i ->
+              ( String.trim (String.sub line 0 i),
+                String.trim
+                  (String.sub line i (String.length line - i)) )
+          | None -> (trimmed, "")
+        in
+        match !section with
+        | "DESCRIPTION" -> if !description = "" then description := trimmed
+        | "FLAGS" when starts name_part "--" ->
+            let tokens = String.split_on_char ' ' name_part in
+            let flag =
+              match tokens with
+              | first :: _ ->
+                  let first =
+                    match String.index_opt first ',' with
+                    | Some i -> String.sub first 0 i
+                    | None -> first
+                  in
+                  String.sub first 2 (String.length first - 2)
+              | [] -> ""
+            in
+            let typ =
+              tokens
+              |> List.filter (fun t ->
+                     not (starts t "--") && not (starts t "-")
+                     && t <> ",")
+              |> (function [] -> None | t :: _ -> Some t)
+            in
+            flags :=
+              {
+                wname = flag;
+                wdesc = desc;
+                wflag = true;
+                wtype = typ;
+                wchoices = choices_of desc typ;
+                woptional = true;
+                wvariadic = contains name_part "...";
+              }
+              :: !flags
+        | "ARGUMENTS" ->
+            let tokens = String.split_on_char ' ' name_part in
+            (match tokens with
+            | name :: rest ->
+                let typ = match rest with t :: _ -> Some t | [] -> None in
+                args :=
+                  {
+                    wname = name;
+                    wdesc = desc;
+                    wflag = false;
+                    wtype = typ;
+                    wchoices = choices_of desc typ;
+                    woptional =
+                      contains desc "(optional)" || contains name "...";
+                    wvariadic = contains name "...";
+                  }
+                  :: !args
+            | [] -> ())
+        | "SUBCOMMANDS" ->
+            let name =
+              match String.split_on_char ' ' name_part with
+              | first :: _ -> (
+                  match String.index_opt first ',' with
+                  | Some i -> String.sub first 0 i
+                  | None -> first)
+              | [] -> ""
+            in
+            if name <> "" then subs := (name, desc) :: !subs
+        | _ -> ()
+      end)
+    lines;
+  ( !description,
+    List.rev !flags,
+    List.rev !args,
+    List.rev !subs )
+
+let wizard_label param =
+  let desc = String.trim param.wdesc in
+  let base =
+    if param.wflag && desc <> "" && String.length desc <= 32 then desc
+    else
+      let words =
+        String.split_on_char '-' param.wname
+        |> List.concat_map (String.split_on_char '_')
+        |> List.filter (fun w -> w <> "")
+      in
+      match words with
+      | [] -> param.wname
+      | first :: rest ->
+          String.capitalize_ascii first
+          ^ (if rest = [] then "" else " " ^ String.concat " " rest)
+  in
+  if param.wflag then Printf.sprintf "%s (--%s)" base param.wname else base
+
+let wizard_shell_word arg =
+  let plain =
+    arg <> ""
+    && String.for_all
+         (fun c ->
+           (c >= 'a' && c <= 'z')
+           || (c >= 'A' && c <= 'Z')
+           || (c >= '0' && c <= '9')
+           || String.contains "_./:@%+=,-" c)
+         arg
+  in
+  if plain then arg
+  else "'" ^ String.concat "'\"'\"'" (String.split_on_char '\'' arg) ^ "'"
+
+let wizard_log_command label line =
+  Printf.printf "%s\n  $ %s\n\n%!" label
+    (String.concat " " (List.map wizard_shell_word line))
+
+let rec wizard_prompt_command ~help_for path line =
+  let help = help_for path in
+  let _desc, flags, args, subs = wizard_parse_help help in
+  let section =
+    match List.rev path with [] -> "ROOT" | name :: _ -> String.uppercase_ascii name
+  in
+  let prompt_param param =
+    let label = wizard_label param in
+    if param.woptional && not (wizard_confirm (Printf.sprintf "Set %s" label))
+    then begin
+      print_newline ();
+      []
+    end
+    else begin
+      let count =
+        if param.wvariadic then begin
+          let answer =
+            wizard_text (Printf.sprintf "%s count" label)
+          in
+          match int_of_string_opt (String.trim answer) with
+          | Some n when n >= 0 -> n
+          | _ -> 1
+        end
+        else 1
+      in
+      let values =
+        List.init count (fun _ ->
+            if param.wchoices <> [] then begin
+              let index =
+                wizard_select label
+                  (List.map (fun c -> (c, None)) param.wchoices)
+              in
+              List.nth param.wchoices index
+            end
+            else if param.wflag && param.wtype = None then
+              if wizard_confirm label then "true" else "false"
+            else wizard_text label)
+      in
+      print_newline ();
+      if not param.wflag then values
+      else if param.wtype = None then
+        (* boolean flag: only emit when true *)
+        if values = [ "true" ] then [ "--" ^ param.wname ] else []
+      else
+        List.concat_map
+          (fun value ->
+            if String.length value > 1 && value.[0] = '-' then
+              [ Printf.sprintf "--%s=%s" param.wname value ]
+            else [ "--" ^ param.wname; value ])
+          values
+    end
+  in
+  let line = ref line in
+  if subs = [] && flags <> [] then begin
+    Printf.printf "%s · FLAGS\n%!" section;
+    List.iter (fun p -> line := !line @ prompt_param p) flags;
+    if args <> [] then wizard_log_command "Current command" !line
+  end;
+  if subs = [] && args <> [] then begin
+    Printf.printf "%s · ARGUMENTS\n%!" section;
+    List.iter (fun p -> line := !line @ prompt_param p) args
+  end;
+  if subs <> [] then begin
+    let index =
+      wizard_select "Command"
+        (List.map (fun (name, desc) -> (name, Some desc)) subs)
+    in
+    print_newline ();
+    let child, _ = List.nth subs index in
+    line := !line @ [ child ];
+    wizard_log_command "Current command" !line;
+    line := wizard_prompt_command ~help_for (path @ [ child ]) !line
+  end;
+  !line
+
+let wizard_run ~help_for args =
+  let path =
+    let rec take acc = function
+      | [] -> List.rev acc
+      | arg :: rest
+        when not (String.length arg > 0 && arg.[0] = '-')
+             && List.length acc < 2 ->
+          take (arg :: acc) rest
+      | _ :: rest -> take acc rest
+    in
+    take [] args
+  in
+  let base_args =
+    List.filter
+      (fun arg ->
+        arg <> "--wizard"
+        && not
+             (String.length arg >= 9
+             && String.sub arg 0 9 = "--wizard="))
+      args
+  in
+  let description, _, _, _ = wizard_parse_help (help_for path) in
+  Printf.printf "opencode v%s · Command wizard\n" version;
+  if description <> "" then Printf.printf "%s\n" description;
+  Printf.printf "Build a command interactively. Press Ctrl+C to cancel.\n\n%!";
+  try
+    let line = "opencode" :: base_args in
+    wizard_log_command "Current command" line;
+    let line = wizard_prompt_command ~help_for path line in
+    wizard_log_command "Command ready" line;
+    Printf.printf "? Run this command? › (Y/n)%!";
+    let run =
+      if Unix.isatty Unix.stdin then
+        match wizard_read_char () with
+        | 'n' | 'N' -> false
+        | '\003' -> raise Wizard_quit
+        | _ -> true
+      else
+        match String.trim (wizard_read_line ()) with
+        | "n" | "N" | "no" -> false
+        | _ -> true
+    in
+    print_newline ();
+    if not run then 0
+    else begin
+      let argv = Array.of_list (Sys.executable_name :: List.tl line) in
+      Unix.execv Sys.executable_name argv
+    end
+  with Wizard_quit ->
+    Printf.printf "\nWizard cancelled.\n%!";
+    0
+
 let dispatch_with_precheck dispatch args =
   let leading, unknowns, rest =
     scan_leading_flags
@@ -17680,6 +18056,15 @@ let dispatch_with_precheck dispatch args =
       else
         match completions_command effective with
         | Some code -> code
+        | None
+          when help_valid = 0 && version_valid = 0
+               && List.exists
+                    (fun arg ->
+                      arg = "--wizard"
+                      || (String.length arg >= 9
+                         && String.sub arg 0 9 = "--wizard="))
+                    effective ->
+            wizard_run ~help_for:completions_help_for effective
         | None ->
             if help_valid = 0 && version_valid = 1 then print_version ()
             else if hoisted && unknowns <> [] && help_valid = 0 then
@@ -17745,6 +18130,26 @@ let rec run argv =
           a = "--help" || a = "-h" || a = "--version" || a = "-v"
           || a = "--completions")
         args
+      ||
+      (* unknown root flag/command: parse error surface only, no
+         first-run dependency notice (original prints just help) *)
+      match args with
+      | first :: _
+        when String.length first > 0 && first.[0] = '-'
+             && not
+                  (List.mem first
+                     [
+                       "--standalone"; "--server"; "--auto"; "--continue";
+                       "-c"; "--session"; "-s"; "--prompt"; "-p"; "--wizard";
+                       "--log-level"; "--print-logs";
+                     ]) ->
+          true
+      | first :: _
+        when (not (String.length first > 0 && first.[0] = '-'))
+             && not (List.mem first known_commands)
+             && not (is_directory first) ->
+          true
+      | _ -> false
     in
     if exempt then None
     else begin
@@ -17772,7 +18177,8 @@ let rec run argv =
            | [] | "run" :: _ | "mini" :: _ | "serve" :: _ | "acp" :: _ ->
                prerr_endline warning
            | first :: _
-             when not
+             when (not (String.length first > 0 && first.[0] = '-'))
+                  && not
                     (List.mem first
                        [
                          "auth"; "models"; "session"; "debug"; "stats";
