@@ -64,7 +64,7 @@ let () =
        in
        let job = wait () in
        assert (job.status = Background_jobs.Completed);
-       assert (contains job.body "Command timed out after 0 seconds");
+       assert (contains job.body "Command timed out after 0.3 seconds");
        assert (contains job.body "bg")
    | Error message -> failwith message);
   (* background non-zero exit: completed + Exit code notice *)

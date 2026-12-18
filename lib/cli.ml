@@ -4335,6 +4335,15 @@ let session_directory (session : Session.t) =
   if directory <> "" && Sys.file_exists directory then directory
   else Sys.getcwd ()
 
+(* The session's working directory (cd): the stored cwd when set
+   and present, else the Location directory. *)
+let session_cwd_directory (session : Session.t) =
+  match Session.cwd session with
+  | Some (absolute, "local")
+    when absolute <> "" && Sys.file_exists absolute ->
+      absolute
+  | _ -> session_directory session
+
 let runner_config ?session ?tools ?kind ?output_cap ctx =
   let recent =
     Option.map
@@ -8169,62 +8178,109 @@ let media_handler_of ctx ~session ~agent =
     else generate_video input
 
 
-(* cd tool host (tool/plugin/cd.ts): local paths only here; a
-   non-local computer prefix settles with the unable wording.
-   Takes effect from the next step: the session location moves,
-   the running step's context cwd is untouched. *)
-let cd_handler_of _ctx ~session path =
+(* cd tool host (tool/plugin/cd.ts): local paths here; a machine
+   path settles with the unable wording (no paired-machine tool
+   environment in this replica yet). External targets authorize
+   before probing, project worktrees exempt; takes effect from
+   the next step via the stored session cwd, location untouched. *)
+let cd_handler_of ctx ~session authorize path =
   let module Cd = Tool_cd_classify.Cd in
   match path with
   | None ->
+      Session.set_cwd session None;
+      persist_session ctx session;
       Ok
         ( Cd.reset_content,
           Some
             (Message.Object
                [ ("cwd", Message.Null); ("environment", Message.Null) ]),
           None )
-  | Some trimmed ->
-      let local =
-        if String.starts_with ~prefix:"local:" trimmed then
-          Some (String.sub trimmed 6 (String.length trimmed - 6))
-        else if
-          String.contains trimmed ':'
-          && not (String.starts_with ~prefix:"/" trimmed)
-          && not (String.starts_with ~prefix:"~" trimmed)
-          && not (String.starts_with ~prefix:"." trimmed)
-        then None
-        else Some trimmed
-      in
-      (match local with
-      | None -> Error (Cd.unable (Some trimmed))
-      | Some raw ->
+  | Some trimmed -> (
+      match Cd.classify trimmed with
+      | Cd.Machine _ -> Error (Cd.unable (Some trimmed))
+      | Cd.Refused message ->
+          Error (Cd.unable (Some trimmed) ^ ": " ^ message)
+      | Cd.Local raw ->
+          let cwd = session_cwd_directory session in
+          let location = session_directory session in
           let expanded =
-            if raw = "~" then Sys.getenv_opt "HOME" |> Option.value ~default:raw
-            else if String.starts_with ~prefix:"~/" raw then
-              Filename.concat
-                (Option.value (Sys.getenv_opt "HOME") ~default:"")
-                (String.sub raw 2 (String.length raw - 2))
-            else if Filename.is_relative raw then
-              Filename.concat (session_directory session) raw
-            else raw
+            File_access.resolve_path
+              ~home:(Option.value (Sys.getenv_opt "HOME") ~default:"")
+              cwd raw
           in
-          if not (Sys.file_exists expanded) then
-            Error (Cd.not_exist trimmed)
-          else if not (Sys.is_directory expanded) then
-            Error (Cd.not_directory trimmed)
-          else begin
-            session.Session.location <-
-              { session.Session.location with directory = expanded };
-            Ok
-              ( Cd.set_content expanded,
-                Some
-                  (Message.Object
-                     [
-                       ("cwd", Message.String expanded);
-                       ("environment", Message.String "local");
-                     ]),
-                None )
-          end)
+          let access : File_access.context =
+            {
+              directory = cwd;
+              project_directory =
+                System_prompt.project_directory location;
+              home = Option.value (Sys.getenv_opt "HOME") ~default:"";
+              environment_id = "local";
+              type_following =
+                (fun path ->
+                  try
+                    match (Unix.stat path).Unix.st_kind with
+                    | Unix.S_DIR -> Some File_access.Directory
+                    | _ -> Some File_access.File
+                  with _ -> None);
+              exists = Sys.file_exists;
+              ready = true;
+            }
+          in
+          let target =
+            File_access.resolve access ~kind:File_access.Directory expanded
+          in
+          let worktrees =
+            match ctx.wired with
+            | Some wired -> (
+                match
+                  Sqlite_store.worktree_list (Store_wiring.db wired)
+                    ~project_id:session.Session.projectID
+                with
+                | Ok entries ->
+                    List.map
+                      (fun (entry : Sqlite_store.worktree_entry) ->
+                        entry.directory)
+                      entries
+                | Error _ -> [])
+            | None -> []
+          in
+          let authorized =
+            match target.File_access.external_directory with
+            | None -> Ok ()
+            | Some _
+              when List.exists
+                     (fun worktree ->
+                       File_access.contains worktree expanded)
+                     worktrees ->
+                Ok ()
+            | Some external_ ->
+                authorize ~action:"external_directory"
+                  ~resources:[ external_.File_access.resource ]
+                  ~save:
+                    (Option.map (fun save -> [ save ])
+                       external_.File_access.save)
+                  ~metadata:[ ("cd", Message.Bool true) ]
+          in
+          (match authorized with
+           | Error _ as error -> error
+           | Ok () ->
+               if not (Sys.file_exists expanded) then
+                 Error (Cd.not_exist trimmed)
+               else if not (Sys.is_directory expanded) then
+                 Error (Cd.not_directory trimmed)
+               else begin
+                 Session.set_cwd session (Some (expanded, "local"));
+                 persist_session ctx session;
+                 Ok
+                   ( Cd.set_content expanded,
+                     Some
+                       (Message.Object
+                          [
+                            ("cwd", Message.String expanded);
+                            ("environment", Message.String "local");
+                          ]),
+                     None )
+               end))
 
 (* classify tool host (tool/plugin/classify.ts): resolve the
    decision model (session provider first, else first available),
@@ -9256,7 +9312,13 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         ~on_save:(permission_saved_persist ctx session) ()
     in
     let context =
-      Tool_loop.make_context ~cwd:(session_directory session)
+      Tool_loop.make_context ~cwd:(session_cwd_directory session)
+        ~location:(session_directory session)
+        ~project_directory:
+          (System_prompt.project_directory (session_directory session))
+        ~subagent_join:(flag_of ctx "subagent_join")
+        ~codemode_shell_timeout:(flag_of ctx "codemode_shell_timeout")
+        ~wait_offered:wait
         ~session_id:session.id
         ~policy:(policy_of (agent_info ctx agent_id) session)
         ~managed_fn:(fun () ->
@@ -9397,6 +9459,13 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         ~entries:
           (Codemode_exec.registry_entries ~mode
              ~input_schemas:Runner_provider.tool_schemas
+             ~output_schemas:Runner_provider.tool_output_schemas
+             ~subagent_join:(flag_of ctx "subagent_join")
+             ~codemode_shell_timeout:(flag_of ctx "codemode_shell_timeout")
+             ~shell_name:
+               (Shell_select.name
+                  (Shell_select.resolve_service
+                     ctx.config_wire.Config_wire.shell Shell_select.Compat))
              ~gates:(namespace_gates ctx)
              ~artifact_description:
                (artifact_description_of ctx)
@@ -9466,8 +9535,24 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
            | exception Tool_loop.Corrected_call feedback -> Error feedback
            | exception Tool_loop.Declined_call ->
                Error Permission.permission_rejected_feedback)
-         ~cwd:(session_directory session) ~session_id:session.id
-         ~codemode_timeout:mode.full ());
+         ~cwd:(session_cwd_directory session) ~session_id:session.id
+         ~codemode_timeout:(flag_of ctx "codemode_shell_timeout")
+         ~subagent_join:(flag_of ctx "subagent_join")
+         ~shell:
+           (Shell_select.resolve_service ctx.config_wire.Config_wire.shell
+              Shell_select.Compat)
+         ~max_lines:
+           ctx.config_wire.Config_wire.tool_output.Tool_output.limits
+             .max_lines
+         ~max_bytes:
+           (min
+              ctx.config_wire.Config_wire.tool_output.Tool_output.limits
+                .max_bytes (64 * 1024 * 1024))
+         ~extra_env:
+           (if flag_of ctx "env_secrets" then
+              env_secret_resolved ~session ctx
+            else [])
+         ());
     Codemode_exec.set_fetch_permission host
       ~authorize:(fun ~url ~save ->
         match
@@ -9678,7 +9763,13 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
       ~image:(media_available ctx "image")
       ~video:(media_available ctx "video")
       ~machines:(flag "machines")
-      ~decision:(media_models ctx "decision" <> []) ()
+      ~decision:(media_models ctx "decision" <> [])
+      ~codemode_shell_timeout:(flag "codemode_shell_timeout")
+      ~shell_name:
+        (Shell_select.name
+           (Shell_select.resolve_service ctx.config_wire.Config_wire.shell
+              Shell_select.Compat))
+      ()
   in
   (* History is loaded fresh at every step (advanceToStep), not
      snapshotted at turn start: messages admitted mid-turn (steer
@@ -10042,7 +10133,14 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
             let progress_by_id = Hashtbl.create 8 in
             let progress_mutex = Mutex.create () in
             let context =
-              Tool_loop.make_context ~cwd:(session_directory session)
+              Tool_loop.make_context ~cwd:(session_cwd_directory session)
+                ~location:(session_directory session)
+                ~project_directory:
+                  (System_prompt.project_directory
+                     (session_directory session))
+                ~subagent_join:(flag "subagent_join")
+                ~codemode_shell_timeout:(flag "codemode_shell_timeout")
+                ~wait_offered:wait
                 ~session_id:session.Session.id
                 ~policy:
                   (policy_of agent session)
@@ -10822,9 +10920,11 @@ let () =
         | None -> ()
         | Some ctx ->
             let state = Background_jobs.status_to_string job.status in
+            let command = Option.value job.command ~default:"" in
             let text =
-              Tool_media.background_notice ~kind:"shell" ~id:job.id
-                ~state job.body
+              Printf.sprintf
+                "<background-result kind=\"shell\" id=\"%s\" state=\"%s\" command=\"%s\">\n%s\n</background-result>"
+                job.id state command job.body
             in
             ignore
               (Session_deep.admit ctx.deep ~session_id:job.session_id
@@ -10839,11 +10939,13 @@ let () =
                             (Option.value job.command ~default:"") );
                         ( "metadata",
                           Json.Object
-                            [
-                              ("source", Json.String "shell");
-                              ("jobID", Json.String job.id);
-                              ("state", Json.String state);
-                            ] );
+                            ([
+                               ("source", Json.String "shell");
+                               ("shellID", Json.String job.id);
+                               ("jobID", Json.String job.id);
+                               ("state", Json.String state);
+                             ]
+                            @ !(job.notice_metadata)) );
                       ])
                  ~delivery:"steer" ~admitted_after:0);
             wake_for_notice ctx job.session_id);
@@ -18083,6 +18185,7 @@ let configure_automation_hooks ctx ~mcp_registry =
                   message = None;
                   required = false;
                   metadata = [];
+                  metadata_json = None;
                   tool_name = None;
                   tool_input = None;
                   files = None;

@@ -10691,7 +10691,7 @@ let permission_request_list state =
             | None -> [])
           @
           let metadata_fields =
-            List.map (fun (k, v) -> (k, Json.String v)) request.metadata
+            Permission.metadata_json_of_request request
             @ (if request.required then [ ("required", Json.Bool true) ]
                else [])
           in

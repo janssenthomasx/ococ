@@ -236,6 +236,11 @@ let dismissed_error : Message.error =
 
 type context = {
   cwd : string;
+  (* Location directory + project worktree: structured search
+     paths are Location-relative, external boundaries treat the
+     worktree as internal. Default to [cwd]. *)
+  location : string;
+  project_directory : string;
   session_id : string;
   (* One step's calls run concurrently; asks (permission footer,
      question form) present one at a time like the original's
@@ -346,11 +351,19 @@ type context = {
   (* cd host: receives the decoded path (None resets), validates
      and persists the session cwd, returns content/output. *)
   cd_handler :
-    (string option ->
+    (Tool_cd_classify.Cd.authorize ->
+    string option ->
     (string * Message.json option * (string * Message.json) list option,
      string)
     result)
     option;
+  (* Flag-shaped execution context (shell.ts start): automation
+     calls, subagent_join persistent shells, codemode_shell_timeout,
+     and whether wait is offered. *)
+  automation : bool;
+  subagent_join : bool;
+  codemode_shell_timeout : bool;
+  wait_offered : bool;
   (* classify host: receives the normalized payload, resolves the
      decision model and generates answers. *)
   classify_handler :
@@ -394,7 +407,7 @@ type context = {
     option;
 }
 
-let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
+let make_context ~cwd ?location ?project_directory ~session_id ?message_id ?(policy = Permission.empty)
     ?(saved = ref []) ?unattended ?(managed = []) ?managed_fn
     ?(ask =
       fun _ -> (Permission.Reject, Some Permission.permission_rejected_feedback))
@@ -404,11 +417,15 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     ?skill_resolve ?instruction_discover ?wait_handler ?cancel_handler
     ?env_secret_handler
     ?shell_env ?redactor ?media_handler ?cd_handler ?classify_handler
-    ?tool_output ?shell_select ?progress
+    ?tool_output ?shell_select ?progress ?(automation = false)
+    ?(subagent_join = false) ?(codemode_shell_timeout = false)
+    ?(wait_offered = false)
     ?agent_id ?home ?(simulated_tools = []) ?simulated_handler
     ?(on_save = fun _ _ -> ()) () =
   {
     cwd;
+    location = Option.value location ~default:cwd;
+    project_directory = Option.value project_directory ~default:cwd;
     session_id;
     ask_mutex = Mutex.create ();
     question_mutex = Mutex.create ();
@@ -441,6 +458,10 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     media_handler;
     cd_handler;
     classify_handler;
+    automation;
+    subagent_join;
+    codemode_shell_timeout;
+    wait_offered;
     tool_output;
     shell_select;
     progress;
@@ -525,6 +546,35 @@ let failed call type_ message =
   settle call
     (Failed { Message.type_; message; status = None; retryAfterMs = None })
 
+(* A failure carrying metadata (shell interrupted): the outcome
+   stays Failed, the persisted state carries the metadata. *)
+let failed_with_metadata call type_ message metadata =
+  let error = { Message.type_; message; status = None; retryAfterMs = None } in
+  let now = Message.now_ms () in
+  {
+    call;
+    outcome = Failed error;
+    content =
+      Message.Tool
+        {
+          id = call.id;
+          name = call.name;
+          executed = (if call.provider_executed then Some true else None);
+          native = None;
+          state =
+            Message.Error
+              {
+                input = input_record call.input;
+                error;
+                content = None;
+                metadata = Some metadata;
+              };
+          time_created = now;
+          time_ran = Some now;
+          time_completed = Some now;
+        };
+  }
+
 (* ---------- permission authorize wiring ---------- *)
 
 exception Blocked_call of Permission.blocked
@@ -539,7 +589,7 @@ exception Interrupted_call
    strings from replacing the policy settlement, matching
    tool/runtime.ts settleError unwrapping. *)
 let authorize_with_metadata_locked context call ~action ~resources ~metadata
-    ?files ~save () =
+    ?metadata_json ?files ~save () =
   if !(context.declined) then raise Interrupted_call;
   let source =
     Option.map
@@ -548,8 +598,8 @@ let authorize_with_metadata_locked context call ~action ~resources ~metadata
   in
   let request =
     Permission.make_request ~session_id:context.session_id ~action ~resources
-      ?save ?source ~metadata ~tool_name:call.name ~tool_input:call.input
-      ?files ()
+      ?save ?source ~metadata ?metadata_json ~tool_name:call.name
+      ~tool_input:call.input ?files ()
   in
   match
     Permission.decide ?unattended:context.unattended ~managed:(context.managed ()) ~policy:context.policy
@@ -582,14 +632,14 @@ let authorize_with_metadata_locked context call ~action ~resources ~metadata
    pending permission at a time (permission.ts pending list, the
    TUI footer shows the head), and a saved Always from one call
    must be visible to the next call's decide. *)
-let authorize_with_metadata context call ~action ~resources ~metadata ?files
-    ~save () =
+let authorize_with_metadata context call ~action ~resources ~metadata
+    ?metadata_json ?files ~save () =
   Mutex.lock context.ask_mutex;
   Fun.protect
     ~finally:(fun () -> Mutex.unlock context.ask_mutex)
     (fun () ->
       authorize_with_metadata_locked context call ~action ~resources
-        ~metadata ?files ~save ())
+        ~metadata ?metadata_json ?files ~save ())
 
 let authorize context call ~action ~resources ~save =
   authorize_with_metadata context call ~action ~resources ~metadata:[] ~save ()
@@ -666,7 +716,10 @@ let json_to_string ?(indent = None) json =
   in
   go 0 json
 
-let invalid_arguments name issues input =
+(* tool/runtime.ts formatInputIssues; Code Mode calls also name
+   the expected input signature. shell/glob/grep/cd share this
+   wording on both surfaces. *)
+let invalid_arguments ?signature name issues input =
   let shown = List.filteri (fun i _ -> i < 5) issues in
   let details =
     List.map (fun (path, message) -> "- " ^ path ^ ": " ^ message) shown
@@ -682,22 +735,46 @@ let invalid_arguments name issues input =
     else details
   in
   Printf.sprintf
-    "Invalid arguments for tool \"%s\":\n%s\n\nArguments provided:\n%s\n\n\
+    "Invalid arguments for tool \"%s\":\n%s%s\n\nArguments provided:\n%s\n\n\
      Update the arguments and call the tool again."
     name (String.concat "\n" details)
+    (match signature with
+     | Some signature -> "\n\nExpected input: " ^ signature
+     | None -> "")
     (json_to_string ~indent:(Some 2) input)
+
+let expected_input_signature context name =
+  match name with
+  | "shell" ->
+      if context.codemode then
+        "{ command: string; workdir?: string"
+        ^ (if context.codemode_shell_timeout then "; timeout?: number"
+           else "")
+        ^ (if context.subagent_join then "; persistent?: boolean" else "")
+        ^ " }"
+      else
+        "{ command: string; workdir?: string; timeout?: number; background?: boolean"
+        ^ (if context.subagent_join then "; persistent?: boolean" else "")
+        ^ " }"
+  | "glob" ->
+      "{ pattern: string; path?: string; hidden?: boolean; limit?: number }"
+  | "grep" ->
+      "{ pattern: string; path?: string; include?: string; literal?: boolean; caseSensitive?: boolean; limit?: number }"
+  | "cd" -> "{ path: string | null }"
+  | _ -> "{}"
 
 type decoder = {
   fields : (string * Message.json) list;
   mutable issues : (string * string) list;
 }
 
-let decoder_of name input =
+let decoder_of ?signature name input =
   match input with
   | Message.Object fields -> Ok { fields; issues = [] }
   | _ ->
       Error
-        (invalid_arguments name [ ("root", "Expected an object") ] input)
+        (invalid_arguments ?signature name
+           [ ("root", "Expected an object") ] input)
 
 let issue decoder path message =
   decoder.issues <- decoder.issues @ [ (path, message) ]
@@ -745,9 +822,9 @@ let opt_int ?min ?(min_message = "Expected a value greater than or equal to 0") 
       issue decoder field "Expected integer";
       None
 
-let finish_decode name input decoder build =
+let finish_decode ?signature name input decoder build =
   if decoder.issues = [] then Ok (build ())
-  else Error (invalid_arguments name decoder.issues input)
+  else Error (invalid_arguments ?signature name decoder.issues input)
 
 (* ---------- per-tool dispatch ---------- *)
 
@@ -923,7 +1000,8 @@ let execute_read context call input =
                     })))
 
 let execute_glob context call input =
-  match decoder_of call.name input with
+  let signature = expected_input_signature context call.name in
+  match decoder_of ~signature call.name input with
   | Error message -> failed call "tool.execution" message
   | Ok decoder ->
       let pattern = req_string decoder "pattern" in
@@ -934,17 +1012,21 @@ let execute_glob context call input =
           "limit"
       in
       (match
-         finish_decode call.name input decoder (fun () ->
+         finish_decode ~signature call.name input decoder (fun () ->
              { Tool_glob.pattern; path; hidden; limit })
        with
        | Error message -> failed call "tool.execution" message
        | Ok tool_input -> (
            let authorize (request : Tool_glob.permission_request) =
              authorize_with_metadata context call ~action:request.action
-               ~resources:request.resources ~metadata:request.metadata
-               ~save:(Some request.save) ()
+               ~resources:request.resources ~metadata:[]
+               ~metadata_json:request.metadata ~save:request.save ()
            in
-           match Tool_glob.execute ~cwd:context.cwd ~authorize tool_input with
+           match
+             Tool_glob.execute ~location:context.location
+               ~project_directory:context.project_directory ~cwd:context.cwd
+               ~authorize tool_input
+           with
            | Error message -> failed call "tool.execution" message
            | Ok result ->
                settle call
@@ -952,7 +1034,7 @@ let execute_glob context call input =
                     {
                       content =
                         text_content
-                          (Tool_glob.to_model_content ~cwd:context.cwd
+                          (Tool_glob.to_model_content ~cwd:context.location
                              result.entries result.truncated);
                       metadata =
                         Some
@@ -974,7 +1056,8 @@ let execute_glob context call input =
                     })))
 
 let execute_grep context call input =
-  match decoder_of call.name input with
+  let signature = expected_input_signature context call.name in
+  match decoder_of ~signature call.name input with
   | Error message -> failed call "tool.execution" message
   | Ok decoder ->
       let pattern = req_string decoder "pattern" in
@@ -989,7 +1072,7 @@ let execute_grep context call input =
           "limit"
       in
       (match
-         finish_decode call.name input decoder (fun () ->
+         finish_decode ~signature call.name input decoder (fun () ->
              {
                Tool_grep.pattern;
                path;
@@ -1003,8 +1086,8 @@ let execute_grep context call input =
        | Ok tool_input -> (
            let authorize (request : Tool_grep.permission_request) =
              authorize_with_metadata context call ~action:request.action
-               ~resources:request.resources ~metadata:request.metadata
-               ~save:(Some request.save) ()
+               ~resources:request.resources ~metadata:[]
+               ~metadata_json:request.metadata ~save:request.save ()
            in
            match
              Tool_grep.execute
@@ -1012,7 +1095,9 @@ let execute_grep context call input =
                  (Option.map
                     (fun (output : Tool_output.t) -> output.limits.max_bytes)
                     context.tool_output)
-               ~cwd:context.cwd ~authorize tool_input
+               ~location:context.location
+               ~project_directory:context.project_directory ~cwd:context.cwd
+               ~authorize tool_input
            with
            | Error message -> failed call "tool.execution" message
            | Ok result ->
@@ -1207,15 +1292,17 @@ let execute_patch context call input =
                     })))
 
 let execute_shell context call input =
-  match decoder_of call.name input with
+  let signature = expected_input_signature context call.name in
+  match decoder_of ~signature call.name input with
   | Error message -> failed call "tool.execution" message
   | Ok decoder ->
       let command = req_string decoder "command" in
       let workdir = opt_string decoder "workdir" in
       let timeout = opt_int ~min:0 decoder "timeout" in
       let background = opt_bool decoder "background" in
+      let persistent = opt_bool decoder "persistent" in
       (match
-         finish_decode call.name input decoder (fun () ->
+         finish_decode ~signature call.name input decoder (fun () ->
              { Tool_bash.command; workdir; timeout; background })
        with
        | Error message -> failed call "tool.execution" message
@@ -1228,9 +1315,31 @@ let execute_shell context call input =
              then Ok ()
              else Error ("Permission denied: " ^ request.action)
            in
+           let interrupted_metadata = ref None in
+           let limits =
+             Option.map
+               (fun (output : Tool_output.t) -> output.limits)
+               context.tool_output
+           in
            match
              Tool_bash.execute ~authorize ~cwd:context.cwd
                ~has_shell_deny:(Permission.has_deny context.policy "shell")
+               ~persistent:(Option.value persistent ~default:false)
+               ~subagent_join:context.subagent_join
+               ~automation:context.automation ~codemode:context.codemode
+               ~codemode_timeout:context.codemode_shell_timeout
+               ~wait:context.wait_offered
+               ?max_lines:
+                 (Option.map
+                    (fun (limits : Tool_output.limits) -> limits.max_lines)
+                    limits)
+               ?max_bytes:
+                 (Option.map
+                    (fun (limits : Tool_output.limits) ->
+                      min limits.max_bytes (64 * 1024 * 1024))
+                    limits)
+               ~on_interrupted:(fun metadata ->
+                 interrupted_metadata := Some metadata)
                ~cancelled:(fun () ->
                  Provider_transport.interrupted ()
                  || Session_execution.is_interrupted context.session_id)
@@ -1238,8 +1347,7 @@ let execute_shell context call input =
                ?shell:
                  (Option.map
                     (fun select ->
-                      Shell_select.resolve_service select
-                        Shell_select.Config)
+                      Shell_select.resolve_service select Shell_select.Compat)
                     context.shell_select)
                ~extra_env:
                  (match context.shell_env with
@@ -1247,18 +1355,36 @@ let execute_shell context call input =
                  | None -> [])
                tool_input
            with
-           | Error message -> failed call "tool.execution" message
+           | Error message -> (
+               match !interrupted_metadata with
+               | Some metadata ->
+                   failed_with_metadata call "tool.execution" message metadata
+               | None -> failed call "tool.execution" message)
            | Ok output ->
                let timeout_ms =
-                 match timeout with
-                 | Some value when value > 0 ->
-                     min value Tool_bash.max_timeout_ms
-                 | _ -> Tool_bash.default_timeout_ms
+                 if context.subagent_join
+                    && Option.value persistent ~default:false
+                 then 0
+                 else
+                   match timeout with
+                   | Some value when value > 0 ->
+                       if context.codemode && context.codemode_shell_timeout
+                       then min value Tool_bash.codemode_max_timeout_ms
+                       else if
+                         context.codemode || context.automation
+                         || Option.value background ~default:false
+                       then value
+                       else min value Tool_bash.max_timeout_ms
+                   | _ ->
+                       if context.codemode && context.codemode_shell_timeout
+                       then Tool_bash.codemode_timeout_ms
+                       else Tool_bash.default_timeout_ms
                in
                let content =
                  List.map
                    (fun text -> Message.ToolText { text })
-                   (Tool_bash.to_model_content output timeout_ms)
+                   (Tool_bash.to_model_content ~wait:context.wait_offered
+                      output timeout_ms)
                in
                let structured =
                  Message.Object
@@ -1288,6 +1414,9 @@ let execute_shell context call input =
                  (Completed
                     {
                       content;
+                      (* toolResult metadata order:
+                         {status, truncated, exit, signal, timeout,
+                         killed, shellID, pid} *)
                       metadata =
                         Some
                           ([
@@ -1296,7 +1425,15 @@ let execute_shell context call input =
                                  (match output.status with
                                   | Tool_bash.Completed -> "completed"
                                   | Tool_bash.Running -> "running") );
+                             ("truncated", Message.Bool output.truncated);
                            ]
+                           @ opt_field "exit"
+                               (Option.map (fun c -> Message.Int c) output.exit_code)
+                           @ opt_field "signal"
+                               (Option.map (fun s -> Message.String s) output.signal)
+                           @ (if output.timeout
+                              then [ ("timeout", Message.Bool true) ]
+                              else [])
                            @ opt_field "shellID"
                                (Option.map
                                   (fun id -> Message.String id)
@@ -1304,13 +1441,7 @@ let execute_shell context call input =
                            @ opt_field "pid"
                                (Option.map
                                   (fun pid -> Message.Int pid)
-                                  output.pid)
-                           @ [ ("truncated", Message.Bool output.truncated) ]
-                           @ opt_field "exit"
-                               (Option.map (fun c -> Message.Int c) output.exit_code)
-                           @ opt_field "signal"
-                               (Option.map (fun s -> Message.String s) output.signal)
-                           @ (if output.timeout then [ ("timeout", Message.Bool true) ] else []));
+                                  output.pid));
                       output = Some structured;
                     })))
 
@@ -1756,18 +1887,33 @@ let execute_call_inner context call =
               | Ok (content, output, metadata) ->
                   completed_text call ~content ~metadata ~output))
       | "cd" -> (
-          match Tool_cd_classify.Cd.decode call.input with
-          | Error message -> failed call "tool.execution" message
-          | Ok path -> (
-              match context.cd_handler with
-              | None ->
-                  failed call "tool.execution"
-                    (Tool_cd_classify.Cd.unable path)
-              | Some handler -> (
-                  match handler path with
-                  | Error message -> failed call "tool.execution" message
-                  | Ok (content, output, metadata) ->
-                      completed_text call ~content ~metadata ~output)))
+          match Tool_cd_classify.Cd.decode_issues call.input with
+          | Error issues ->
+              failed call "tool.execution"
+                (invalid_arguments
+                   ~signature:(expected_input_signature context "cd")
+                   "cd" issues call.input)
+          | Ok (Some path) when String.trim path = "" ->
+              failed call "tool.execution"
+                "Working directory path must not be empty."
+          | Ok path ->
+              let path = Option.map String.trim path in
+              (match context.cd_handler with
+               | None ->
+                   failed call "tool.execution"
+                     (Tool_cd_classify.Cd.unable path)
+               | Some handler -> (
+                   let authorize ~action ~resources ~save ~metadata =
+                     if
+                       authorize_with_metadata context call ~action ~resources
+                         ~metadata:[] ~metadata_json:metadata ~save ()
+                     then Ok ()
+                     else Error ("Permission denied: " ^ action)
+                   in
+                   match handler authorize path with
+                   | Error message -> failed call "tool.execution" message
+                   | Ok (content, output, metadata) ->
+                       completed_text call ~content ~metadata ~output)))
       | "classify" -> (
           match Tool_cd_classify.Classify.decode call.input with
           | Error message -> failed call "tool.execution" message

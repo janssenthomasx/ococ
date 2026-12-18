@@ -32,8 +32,9 @@ type result = { entries : entry list; truncated : bool; count : int }
 type permission_request = {
   action : string;
   resources : string list;
-  save : string list;
-  metadata : (string * string) list;
+  save : string list option;
+  (* Native-typed assert metadata; undefined fields are omitted. *)
+  metadata : (string * Message.json) list;
 }
 
 (* ---------- path handling (shared with Tool_grep) ---------- *)
@@ -105,54 +106,71 @@ let path_type absolute =
   | _ -> Some "other"
   | exception Unix.Unix_error _ -> None
 
-(* External targets ask external_directory first. The boundary is the
-   target itself for directories, its parent for files, with a trailing
-   [/*], as in FileAccess.externalBoundary. *)
-let external_request ~cwd ~kind absolute =
-  if contains ~root:cwd absolute then []
-  else
-    let directory =
-      match kind with
-      | Some "directory" -> absolute
-      | _ -> (
-          match path_type absolute with
-          | Some "directory" -> absolute
-          | _ -> dirname absolute)
-    in
-    [
-      {
-        action = "external_directory";
-        resources = [ directory ^ "/*" ];
-        save = [ directory ^ "/*" ];
-        metadata = [];
-      };
-    ]
+(* External targets ask external_directory first (FileAccess.
+   resolve): internal is inside the session cwd or the project
+   worktree; the boundary is the target itself for directories,
+   its parent for files, and "always" saves the project root
+   glob when one is found upward. *)
+let external_request ?project_directory ~cwd ~kind absolute =
+  let access : File_access.context =
+    {
+      directory = cwd;
+      project_directory = Option.value project_directory ~default:cwd;
+      home = Option.value (Sys.getenv_opt "HOME") ~default:"";
+      environment_id = "local";
+      type_following =
+        (fun path ->
+          match path_type path with
+          | Some "directory" -> Some File_access.Directory
+          | Some _ -> Some File_access.File
+          | None -> None);
+      exists = Sys.file_exists;
+      ready = true;
+    }
+  in
+  let target =
+    File_access.resolve access ?kind absolute
+  in
+  match target.File_access.external_directory with
+  | None -> []
+  | Some external_ ->
+      [
+        {
+          action = "external_directory";
+          resources = [ external_.File_access.resource ];
+          save =
+            Option.map (fun save -> [ save ]) external_.File_access.save;
+          metadata = [];
+        };
+      ]
 
-let opt_text = function None -> "undefined" | Some value -> value
+let opt_field name value =
+  match value with None -> [] | Some value -> [ (name, value) ]
 
-let opt_bool = function
-  | None -> "undefined"
-  | Some true -> "true"
-  | Some false -> "false"
+let opt_text name value =
+  opt_field name (Option.map (fun v -> Message.String v) value)
 
-let opt_int = function None -> "undefined" | Some value -> string_of_int value
+let opt_bool name value =
+  opt_field name (Option.map (fun v -> Message.Bool v) value)
 
-let permission_requests ~cwd (input : input) =
+let opt_int name value =
+  opt_field name (Option.map (fun v -> Message.Int v) value)
+
+let permission_requests ?project_directory ~cwd (input : input) =
   let search_path = Option.value input.path ~default:"." in
   let absolute = resolve ~cwd search_path in
-  external_request ~cwd ~kind:(Some "directory") absolute
+  external_request ?project_directory ~cwd
+    ~kind:(Some File_access.Directory) absolute
   @ [
       {
         action = name;
         resources = [ input.pattern ];
-        save = [ "*" ];
+        save = Some [ "*" ];
         metadata =
-          [
-            ("root", search_path);
-            ("path", opt_text input.path);
-            ("hidden", opt_bool input.hidden);
-            ("limit", opt_int input.limit);
-          ];
+          [ ("root", Message.String search_path) ]
+          @ opt_text "path" input.path
+          @ opt_bool "hidden" input.hidden
+          @ opt_int "limit" input.limit;
       };
     ]
 
@@ -269,6 +287,7 @@ let run_rg ~cwd ~args ~max_items ~is_item =
           let lines =
             Buffer.contents out_buf |> String.split_on_char '\n'
             |> List.filter (fun line -> line <> "")
+            |> List.map Tool_bash.utf8_lossy
           in
           Ok
             {
@@ -327,11 +346,16 @@ let normalize_entry_path line =
 
 (* ---------- execute ---------- *)
 
-let execute ~cwd ~authorize (input : input) =
+let execute ?location ?project_directory ~cwd ~authorize (input : input) =
   match input.limit with
   | Some limit when limit <= 0 -> Error "Limit must be a positive integer"
   | _ ->
-      let requests = permission_requests ~cwd input in
+      (* glob.ts order: ripgrep availability, external directory,
+         the glob permission, then search-path existence. *)
+      if find_rg () = None then
+        Error "Search is not available on local yet."
+      else
+      let requests = permission_requests ?project_directory ~cwd input in
       if not (List.for_all authorize requests) then
         Error
           (Printf.sprintf "Permission denied: %s %s" name input.pattern)
@@ -386,8 +410,11 @@ let execute ~cwd ~authorize (input : input) =
                        (fun line ->
                          let relative = normalize_entry_path line in
                          {
+                           (* Structured paths are relative to the
+                              Location, not the session cwd. *)
                            path =
-                             relative_to ~from:cwd
+                             relative_to
+                               ~from:(Option.value location ~default:cwd)
                                (normalize (root ^ "/" ^ relative));
                            entry_type = "file";
                          })

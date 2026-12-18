@@ -6032,11 +6032,84 @@ let input_schema ?(mode = Codemode.plain_mode) () =
 (* Entries for the built-in registry; input/output JSON Schemas
    (name -> schema) generate the exact signatures and searchable
    parameter names. Patch is freeform, as in the original. *)
+(* JSON-schema property surgery for the shell Code Mode variants. *)
+let schema_properties schema =
+  match schema with
+  | Message.Object fields -> (
+      match List.assoc_opt "properties" fields with
+      | Some (Message.Object properties) -> properties
+      | _ -> [])
+  | _ -> []
+
+let schema_with_properties schema properties =
+  match schema with
+  | Message.Object fields ->
+      Message.Object
+        (List.map
+           (fun (key, value) ->
+             if key = "properties" then (key, Message.Object properties)
+             else (key, value))
+           fields)
+  | other -> other
+
 let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
     ?(output_schemas = []) ?(gates = Tool_namespace.all_gates)
     ?artifact_description ?(image = false) ?(video = false)
     ?(machines = false) ?(decision = false) ?(hidden = [])
-    ?(denied_actions = []) ?(extra_entries = []) () =
+    ?(denied_actions = []) ?(extra_entries = [])
+    ?(subagent_join = false) ?(codemode_shell_timeout = false) ?shell_name
+    () =
+  (* shell.ts Code Mode registration: input drops background (and
+     timeout unless codemode_shell_timeout, which re-describes it);
+     persistent joins under subagent_join; output drops
+     shellID/pid unless persistent can background it. *)
+  let shell_input schema =
+    let properties =
+      schema_properties schema
+      |> List.filter (fun (name, _) ->
+             name <> "background"
+             && (codemode_shell_timeout || name <> "timeout")
+             && name <> "persistent")
+      |> List.map (fun (name, value) ->
+             if name = "timeout" then
+               ( name,
+                 Message.Object
+                   [
+                     ("type", Message.String "integer");
+                     ("minimum", Message.Int 0);
+                     ( "description",
+                       Message.String
+                         (Printf.sprintf
+                            "Stops the command and throws after this many milliseconds (default %d, max %d)."
+                            Tool_bash.codemode_timeout_ms
+                            Tool_bash.codemode_max_timeout_ms) );
+                   ] )
+             else (name, value))
+    in
+    let properties =
+      if subagent_join then
+        properties
+        @ [
+            ( "persistent",
+              Message.Object
+                [
+                  ("type", Message.String "boolean");
+                  ( "description",
+                    Message.String Tool_bash.persistent_marker );
+                ] );
+          ]
+      else properties
+    in
+    schema_with_properties schema properties
+  in
+  let shell_output schema =
+    if subagent_join then schema
+    else
+      schema_with_properties schema
+        (List.filter
+           (fun (name, _) -> name <> "shellID" && name <> "pid")
+           (schema_properties schema))
+  in
   (* tool.ts snapshot: hidden tools and whole-tool permission-denied
      actions never enter the Code Mode inventory, so they appear in
      neither the catalog instructions nor the runtime search. *)
@@ -6062,7 +6135,15 @@ let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
     (fun (d : Tool_loop.definition) ->
       entry ~path:(Tool_loop.qualified_path d)
         ~description:
-          (if d.name = "opencode_artifact_create" then
+          (if d.name = "shell" then
+             Tool_bash.codemode_description
+               ~shell:
+                 (Option.value shell_name
+                    ~default:
+                      (Shell_select.name (Tool_bash.select_shell ())))
+               ~timeout:codemode_shell_timeout
+               ~persistent:subagent_join ()
+           else if d.name = "opencode_artifact_create" then
              Option.value artifact_description ~default:d.description
            else Option.value d.codemode_description ~default:d.description)
         ~namespace_description:
@@ -6078,8 +6159,16 @@ let registry_entries ?(mode = Codemode.plain_mode) ?(input_schemas = [])
                 Tool_namespace.namespace_descriptions
           | None -> [])
         ~freeform:(d.name = "patch")
-        ?input_schema:(List.assoc_opt d.name input_schemas)
-        ?output_schema:(List.assoc_opt d.name output_schemas)
+        ?input_schema:
+          (Option.map
+             (fun schema ->
+               if d.name = "shell" then shell_input schema else schema)
+             (List.assoc_opt d.name input_schemas))
+        ?output_schema:
+          (Option.map
+             (fun schema ->
+               if d.name = "shell" then shell_output schema else schema)
+             (List.assoc_opt d.name output_schemas))
         ~pinned:d.pinned ())) @ extra_entries
 
 (* Entries from arbitrary tool schemas (MCP/plugin tools):
@@ -6103,8 +6192,10 @@ let codemode_shell_timeout_ms = 10 * 60 * 1000
 let codemode_shell_max_timeout_ms = 2 * 60 * 60 * 1000
 
 let shell_durable_phases ~registry ~authorize ~cwd ?session_id
-    ?(codemode_timeout = false) () : durable_phases =
-  let output_json (info : Shell_registry.info) ~running =
+    ?(codemode_timeout = false) ?(subagent_join = false)
+    ?(automation = false) ?shell ?max_lines ?max_bytes
+    ?(extra_env = []) () : durable_phases =
+  let output_json (info : Shell_registry.info) ~running ~background =
     let raw =
       match
         Shell_registry.output registry info.id ~cursor:(Some 0)
@@ -6117,27 +6208,45 @@ let shell_durable_phases ~registry ~authorize ~cwd ?session_id
       | None -> ""
     in
     let text, truncated =
-      if running then (raw, false)
-      else Tool_bash.truncate_output ~full_output_path:info.file raw
+      if running && background then
+        (* backgroundResult: the notice, output streams to file. *)
+        ( String.concat "\n"
+            ([
+               Printf.sprintf
+                 "Command moved to the background (shell ID: %s)." info.id;
+             ]
+            @ (match info.pid with
+               | Some pid -> [ Printf.sprintf "PID: %d" pid ]
+               | None -> [])
+            @ [ Printf.sprintf "Output is streaming to: %s" info.file ]),
+          false )
+      else if running then (raw, false)
+      else
+        Tool_bash.truncate_output ?max_lines ?max_bytes
+          ~full_output_path:info.file raw
     in
     ( Message.Object
-        ([
-           ("shellID", Message.String info.id);
-           ( "exitCode",
-             match info.exit with
-             | Some code -> Message.Int code
-             | None -> Message.Null );
-         ]
+        ((if background then [ ("shellID", Message.String info.id) ]
+          else [])
+        @ [
+            ( "exitCode",
+              match info.exit with
+              | Some code -> Message.Int code
+              | None -> Message.Null );
+          ]
         @ (match info.signal with
            | Some signal -> [ ("signal", Message.String signal) ]
            | None -> [])
+        @ (match info.killed with
+           | Some killed -> [ ("killed", Message.String killed) ]
+           | None -> [])
         @ [ ("truncated", Message.Bool truncated) ]
-        @ (if truncated then
+        @ (if truncated || running then
              [ ("fullOutputPath", Message.String info.file) ]
            else [])
-        @ (match info.pid with
-           | Some pid -> [ ("pid", Message.Int pid) ]
-           | None -> [])
+        @ (match (background, info.pid) with
+           | true, Some pid -> [ ("pid", Message.Int pid) ]
+           | _ -> [])
         @ [
             ( "wallTimeSeconds",
               Message.Float
@@ -6152,42 +6261,8 @@ let shell_durable_phases ~registry ~authorize ~cwd ?session_id
       truncated )
   in
   let timed_out_message ~command ~timeout ~output ~full_output_path =
-    let line =
-      match String.split_on_char '\n' (Codemode.trim command) with
-      | first :: _ -> first
-      | [] -> ""
-    in
-    let shown =
-      if Tui_util.utf8_length line > 80 then Tui_util.utf8_prefix line 80 ^ "\xe2\x80\xa6"
-      else line
-    in
-    String.concat "\n\n"
-      ([
-         (if not codemode_timeout then
-            Printf.sprintf
-              "`%s` was stopped at its %d-second timeout. If it needs \
-               longer, pass a larger timeout."
-              shown (timeout / 1000)
-          else if timeout >= codemode_shell_max_timeout_ms then
-            Printf.sprintf
-              "`%s` was stopped at its %d-second timeout, the maximum."
-              shown (timeout / 1000)
-          else
-            Printf.sprintf
-              "`%s` was stopped at its %d-second timeout. If it needs \
-               longer, pass a larger timeout (max %d)."
-              shown (timeout / 1000) codemode_shell_max_timeout_ms);
-         (if output <> "" then
-            "Output so far:\n"
-            ^ (if output.[String.length output - 1] = '\n' then
-                 String.sub output 0 (String.length output - 1)
-               else output)
-          else "It printed nothing.");
-       ]
-      @
-      match full_output_path with
-      | Some path -> [ "Full output: " ^ path ]
-      | None -> [])
+    Tool_bash.timed_out_message ~command ~timeout ~output ~full_output_path
+      ~capped:codemode_timeout
   in
   {
     start =
@@ -6204,11 +6279,15 @@ let shell_durable_phases ~registry ~authorize ~cwd ?session_id
           | Some (Message.Float f) -> Some (int_of_float f)
           | _ -> None
         in
-        let background =
-          match field_of input "background" with
-          | Some (Message.Bool b) -> b
-          | _ -> false
+        (* Code Mode has no background parameter: a stray one is
+           not honored. Persistent (subagent_join) implies it. *)
+        let persistent =
+          subagent_join
+          && (match field_of input "persistent" with
+              | Some (Message.Bool b) -> b
+              | _ -> false)
         in
+        let background = persistent in
         let tool_input : Tool_bash.input =
           { command; workdir; timeout = requested; background = Some background }
         in
@@ -6219,13 +6298,20 @@ let shell_durable_phases ~registry ~authorize ~cwd ?session_id
               | Ok () -> authorize_all rest
               | Error _ as error -> error)
         in
+        if subagent_join && automation && persistent then
+          Error
+            (diagnostic "ToolFailure"
+               Tool_bash.persistent_automation_error)
+        else
         match authorize_all (Tool_bash.permission_requests ~cwd tool_input) with
         | Error message -> Error (diagnostic "ToolFailure" message)
         | Ok () ->
             (* A Code Mode command's timeout stops it; only the
-               script's own timeout moves it to the background. *)
+               script's own timeout moves it to the background.
+               Persistent shells have no timeout. *)
             let timeout =
-              if codemode_timeout then
+              if persistent then 0
+              else if codemode_timeout then
                 min
                   (match requested with
                   | Some t when t > 0 -> t
@@ -6236,8 +6322,23 @@ let shell_durable_phases ~registry ~authorize ~cwd ?session_id
             let resolved_workdir =
               Tool_bash.resolve ~cwd (Option.value workdir ~default:cwd)
             in
+            if not (Sys.file_exists resolved_workdir) then
+              Error
+                (diagnostic "ToolFailure"
+                   (Printf.sprintf "Working directory does not exist: %s"
+                      resolved_workdir))
+            else if not (Sys.is_directory resolved_workdir) then
+              Error
+                (diagnostic "ToolFailure"
+                   (Printf.sprintf
+                      "Working directory is not a directory: %s"
+                      resolved_workdir))
+            else
             (match
-               Shell_registry.create registry
+               Shell_registry.create ?shell
+                 ~env:
+                   (Tool_bash.shell_environment ?session_id ~extra_env ())
+                 registry
                  {
                    command;
                    cwd = Some resolved_workdir;
@@ -6250,9 +6351,13 @@ let shell_durable_phases ~registry ~authorize ~cwd ?session_id
                        @ (match session_id with
                           | Some id -> [ ("sessionID", Json.String id) ]
                           | None -> [])
-                       @ if background then
-                           [ ("background", Json.Bool true) ]
-                         else []);
+                       @ (if background then
+                            [ ("background", Json.Bool true) ]
+                          else [])
+                       @
+                       if persistent then
+                         [ ("persistent", Json.Bool true) ]
+                       else []);
                  }
              with
             | Error message ->
@@ -6267,7 +6372,8 @@ let shell_durable_phases ~registry ~authorize ~cwd ?session_id
                        ("command", Message.String command);
                        ("timeout", Message.Int timeout);
                        ("background", Message.Bool background);
-                       ("automation", Message.Bool false);
+                       ("persistent", Message.Bool persistent);
+                       ("automation", Message.Bool automation);
                        ("timeoutBackgrounds", Message.Bool false);
                      ])));
     wait =
@@ -6307,6 +6413,7 @@ let shell_durable_phases ~registry ~authorize ~cwd ?session_id
                     if background || info.status <> "running" then
                       let json, text, truncated =
                         output_json info ~running:(info.status = "running")
+                          ~background
                       in
                       if info.status = "timeout" then
                         Error

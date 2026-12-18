@@ -30,6 +30,9 @@ type info = {
   mutable pid : int option;
   mutable exit : int option;
   mutable signal : string option;
+  (* Why the command was killed when no exit/signal tells
+     (daemon stopped / worker lost), ShellResult capture.killed. *)
+  mutable killed : string option;
   metadata : Json.t;
   started : int;
   mutable completed : int option;
@@ -91,13 +94,8 @@ let make ?(on_event = fun _ _ -> ()) ~output_dir ~directory () =
 let find registry id =
   List.find_opt (fun run -> run.info.id = id) registry.runs
 
-let signal_name = function
-  | 1 -> "SIGHUP"
-  | 2 -> "SIGINT"
-  | 6 -> "SIGABRT"
-  | 9 -> "SIGKILL"
-  | 15 -> "SIGTERM"
-  | n -> Printf.sprintf "SIG%d" n
+(* WSIGNALED carries OCaml Sys codes; name them like the tool. *)
+let signal_name = Tool_bash.signal_name
 
 let forget registry run ~remove_file =
   registry.runs <-
@@ -191,6 +189,9 @@ let poll registry =
               ~exit:None ~signal:(Some (signal_name signal))
         | _, Unix.WSTOPPED _ -> ()
         | exception Unix.Unix_error (Unix.ECHILD, _, _) ->
+            if run.stop_reason = None then
+              run.info.killed <-
+                Some "Command was killed: the process daemon stopped";
             finish registry run
               ~status:(Option.value run.stop_reason ~default:"killed")
               ~exit:None ~signal:None
@@ -224,7 +225,7 @@ type create_input = {
   metadata : Json.t;
 }
 
-let create registry input =
+let create ?shell ?env registry input =
   let cwd =
     match input.cwd with
     | Some cwd when cwd <> "" ->
@@ -232,7 +233,9 @@ let create registry input =
         else cwd
     | _ -> registry.directory
   in
-  let shell = Tool_bash.select_shell () in
+  let shell =
+    Option.value shell ~default:(Shell_select.environment ())
+  in
   let id = "sh_" ^ Message.Identifier.ascending () in
   try
     mkdir_p registry.output_dir;
@@ -243,7 +246,8 @@ let create registry input =
     in
     let devnull = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
     let env =
-      Pty.environment_with [] |> Array.of_list
+      Option.value env
+        ~default:(Pty.environment_with [] |> Array.of_list)
     in
     let pid =
       match Unix.fork () with
@@ -272,6 +276,7 @@ let create registry input =
         pid = Some pid;
         exit = None;
         signal = None;
+        killed = None;
         metadata = input.metadata;
         started = Pty.now_ms ();
         completed = None;

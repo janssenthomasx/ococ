@@ -101,7 +101,7 @@ let () =
   assert (List.length requests = 1);
   assert ((List.hd requests).action = "glob");
   assert ((List.hd requests).resources = [ "**/*.ts" ]);
-  assert ((List.hd requests).save = [ "*" ]);
+  assert ((List.hd requests).save = Some [ "*" ]);
   (* Grep over a directory, explicit file, case and literal modes. *)
   (match grep ~path:"src/visible.ts" "needle" with
    | Ok result ->

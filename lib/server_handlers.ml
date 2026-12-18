@@ -840,7 +840,12 @@ let session_update ctx request params =
        | _ -> ());
       (match Json.find "metadata" payload with
        | Some (Json.Object fields) ->
-           session.Session.metadata <- Some fields;
+           (* cwd-store writeStored: a metadata update preserves
+              the stored session cwd. *)
+           let cwd = Session.cwd session in
+           session.Session.metadata <-
+             (if fields = [] then None else Some fields);
+           Session.set_cwd session cwd;
            changed := true
        | _ -> ());
       if !changed then begin
@@ -1943,7 +1948,7 @@ let permission_request_json (request : Permission.request) =
       | None -> [])
     @
     let metadata_fields =
-      List.map (fun (key, value) -> (key, Json.String value)) request.metadata
+      Permission.metadata_json_of_request request
       @ (if request.required then [ ("required", Json.Bool true) ] else [])
     in
     match metadata_fields with
@@ -2329,55 +2334,35 @@ let session_synthetic ctx request params =
 (* ShellResult.userNotification (core/shell/result.ts): the
    synthetic text/metadata recorded when a user shell command ends,
    and the failed-to-start synthetic. *)
-let shell_user_notification (info : Shell_registry.info) output_text =
-  let exit = info.Shell_registry.exit in
-  let no_output =
-    if exit = Some 0 then "(no output, exit code 0)" else "(no output)"
+let shell_user_notification (info : Shell_registry.info) _output_text =
+  let text, truncated =
+    Tool_bash.truncate_file ~full_output_path:info.Shell_registry.file
+      info.Shell_registry.file
   in
-  let status =
-    if info.Shell_registry.status = "killed" then Some "Cancelled"
-    else if exit = Some 0 then None
-    else
-      Some
-        (match (exit, info.Shell_registry.signal) with
-         | Some code, _ -> "Exit code: " ^ string_of_int code
-         | None, Some signal -> "Exit code: unknown (" ^ signal ^ ")"
-         | None, None -> "Exit code: unknown")
+  let notification =
+    Shell_result.user_notification
+      {
+        Shell_result.info =
+          {
+            id = info.Shell_registry.id;
+            status = info.Shell_registry.status;
+            command = info.Shell_registry.command;
+            cwd = info.Shell_registry.cwd;
+            shell = info.Shell_registry.shell;
+            file = info.Shell_registry.file;
+            exit = info.Shell_registry.exit;
+            signal = info.Shell_registry.signal;
+          };
+        capture =
+          Some
+            {
+              output = text;
+              truncated;
+              killed = info.Shell_registry.killed;
+            };
+      }
   in
-  let body =
-    [ (if output_text = "" then no_output else output_text) ]
-    @ (match status with Some status -> [ status ] | None -> [])
-    |> String.concat "\n\n"
-  in
-  let state =
-    if info.Shell_registry.status = "killed" then "cancelled"
-    else "completed"
-  in
-  let text =
-    "The following shell command was executed by the user:\n"
-    ^ Printf.sprintf
-        "<background-result kind=\"shell\" id=\"%s\" state=\"%s\" \
-         command=\"%s\">\n%s\n</background-result>"
-        info.Shell_registry.id state info.Shell_registry.command body
-  in
-  let metadata =
-    Json.Object
-      ([
-         ("source", Json.String "shell");
-         ("shellID", Json.String info.Shell_registry.id);
-         ("state", Json.String state);
-         ("truncated", Json.Bool false);
-       ]
-      @ (match exit with
-         | Some code -> [ ("exit", Json.Number (string_of_int code)) ]
-         | None -> [])
-      @
-      match info.Shell_registry.signal with
-      | Some signal -> [ ("signal", Json.String signal) ]
-      | None -> [])
-  in
-  (text, metadata)
-
+  (notification.text, Json.Object notification.metadata)
 let session_shell ctx request params =
   with_session ctx params (fun session_id session ->
       if session.Session.time_archived <> None then

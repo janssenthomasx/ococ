@@ -36,6 +36,10 @@ type job = {
   mutable completed_at : float option;
   cancel : unit -> unit;
   poll : unit -> (status * string) option;
+  (* ShellResult.notification metadata entries the poll settles
+     with (truncated/exit/signal/timeout/killed/outputLength);
+     the notice hook merges them after source/shellID/jobID/state. *)
+  notice_metadata : (string * Json.t) list ref;
 }
 
 let jobs : job list ref = ref []
@@ -55,7 +59,8 @@ let with_lock f =
   Fun.protect ~finally:(fun () -> Mutex.unlock mutex) f
 
 let register ~session_id ~kind ?command ?path ?model ?id
-    ?(cancel = fun () -> ()) ?(poll = fun () -> None) () =
+    ?(cancel = fun () -> ()) ?(poll = fun () -> None)
+    ?(notice_metadata = ref []) () =
   with_lock (fun () ->
       let id =
         match id with
@@ -80,6 +85,7 @@ let register ~session_id ~kind ?command ?path ?model ?id
           completed_at = None;
           cancel;
           poll;
+          notice_metadata;
         }
       in
       jobs := job :: List.filter (fun j -> j.id <> id) !jobs;

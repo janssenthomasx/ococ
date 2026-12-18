@@ -43,6 +43,10 @@ type request = {
   (* Permission.assert metadata (artifact_publish carries title,
      provider, destination, visibility for the prompt). *)
   metadata : (string * string) list;
+  (* Native-typed metadata (glob/grep assert booleans/numbers,
+     omitting undefined); when present it replaces [metadata] on
+     the wire. *)
+  metadata_json : (string * Message.json) list option;
   (* The invoking tool call (acp/permission.ts Input.tool): ACP
      permission previews/title/locations/rawInput derive from it.
      None for asks raised outside a tool call. *)
@@ -67,7 +71,7 @@ let publish_authorizer : (publish_target -> (unit, string) result) option ref =
   ref None
 
 let make_request ?id ?save ?source ?message ?(required = false)
-    ?(metadata = []) ?tool_name ?tool_input ?files ~session_id ~action
+    ?(metadata = []) ?metadata_json ?tool_name ?tool_input ?files ~session_id ~action
     ~resources
     () =
   {
@@ -80,10 +84,30 @@ let make_request ?id ?save ?source ?message ?(required = false)
     message;
     required;
     metadata;
+    metadata_json;
     tool_name;
     tool_input;
     files;
   }
+
+(* The metadata as it goes on the wire: native entries when the
+   leaf asserted them, else the string pairs. *)
+let metadata_json_of_request request =
+  match request.metadata_json with
+  | Some entries ->
+      List.map
+        (fun (key, value) ->
+          ( key,
+            match value with
+            | Message.Null -> Json.Null
+            | Message.Bool b -> Json.Bool b
+            | Message.Int i -> Json.Number (string_of_int i)
+            | Message.Float f -> Json.Number (Printf.sprintf "%g" f)
+            | Message.String s -> Json.String s
+            | Message.Array _ | Message.Object _ -> Json.String "" ))
+        entries
+  | None ->
+      List.map (fun (key, value) -> (key, Json.String value)) request.metadata
 
 (* ---------- Wildcard.match ---------- *)
 

@@ -1105,15 +1105,13 @@ let json_to_sql = function
   | None -> "NULL"
   | Some json -> sql_text (Json.to_string json)
 
-(* metadata column: SessionCwdStore strips the experimental cwd key
-   from public metadata (cwd-store.ts readStored). *)
+(* metadata column: the experimental cwd key stays in the stored
+   record (cwd-store.ts writeStored preserves it across metadata
+   updates); Session.public_metadata strips it from Session.Info. *)
 let metadata_of_sql value =
   let* json = json_of_sql value in
   match json with
   | Some (Json.Object fields) ->
-      let fields =
-        List.filter (fun (k, _) -> k <> "$opencode_experimental_cwd") fields
-      in
       Ok (if fields = [] then None else Some fields)
   | _ -> Ok None
 

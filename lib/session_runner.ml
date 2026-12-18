@@ -137,7 +137,8 @@ type tool_hooks = {
     result)
     option;
   cd_handler :
-    (string option ->
+    (Tool_cd_classify.Cd.authorize ->
+    string option ->
     (string * Message.json option * (string * Message.json) list option,
      string)
     result)

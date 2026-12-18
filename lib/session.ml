@@ -100,6 +100,62 @@ let create_new ?parentID ?fork ?projectID ?agent ?model ?cost ?tokens
 
 let id session = session.id
 
+(* session/cwd-store.ts: the session cwd lives in metadata under
+   $opencode_experimental_cwd as an Environment.Place
+   {absolute, environment:{id}}; public metadata strips it. *)
+let cwd_metadata_key = "$opencode_experimental_cwd"
+
+let cwd session =
+  match session.metadata with
+  | Some fields -> (
+      match List.assoc_opt cwd_metadata_key fields with
+      | Some (Json.Object place) -> (
+          match
+            ( List.assoc_opt "absolute" place,
+              List.assoc_opt "environment" place )
+          with
+          | Some (Json.String absolute), Some (Json.Object env) -> (
+              match List.assoc_opt "id" env with
+              | Some (Json.String id) -> Some (absolute, id)
+              | _ -> None)
+          | _ -> None)
+      | _ -> None)
+  | None -> None
+
+let set_cwd session place =
+  let clean =
+    match session.metadata with
+    | Some fields ->
+        List.filter (fun (key, _) -> key <> cwd_metadata_key) fields
+    | None -> []
+  in
+  let fields =
+    match place with
+    | None -> clean
+    | Some (absolute, environment_id) ->
+        clean
+        @ [
+            ( cwd_metadata_key,
+              Json.Object
+                [
+                  ("absolute", Json.String absolute);
+                  ( "environment",
+                    Json.Object [ ("id", Json.String environment_id) ] );
+                ] );
+          ]
+  in
+  session.metadata <- (if fields = [] then None else Some fields)
+
+let public_metadata session =
+  match session.metadata with
+  | Some fields -> (
+      match
+        List.filter (fun (key, _) -> key <> cwd_metadata_key) fields
+      with
+      | [] -> None
+      | fields -> Some fields)
+  | None -> None
+
 (* util/session-title-fallback.ts isExactRootFallback: no title, or
    exactly "New session - <created as ISO8601 UTC with millis>".
    A user title merely starting with that prefix is a real title. *)
@@ -353,7 +409,7 @@ let info_json ?project_id ?directory session =
   in
   let fields =
     opt "metadata"
-      (Option.map (fun v -> Json.Object v) session.metadata)
+      (Option.map (fun v -> Json.Object v) (public_metadata session))
       fields
   in
   let fields = opt "permissions" session.permissions fields in

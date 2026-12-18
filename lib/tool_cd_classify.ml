@@ -37,20 +37,126 @@ module Cd = struct
        this step still use the previous working directory."
       formatted
 
-  (* Input decode: { path: string | null } required. *)
-  let decode (input : Message.json) : (string option, string) result =
+  (* The host authorizer cd asks through: external_directory
+     with metadata {cd: true} (cd.ts authorizeExternal). *)
+  type authorize =
+    action:string ->
+    resources:string list ->
+    save:string list option ->
+    metadata:(string * Message.json) list ->
+    (unit, string) result
+
+  (* environment/path.ts typed: split prefix:rest only when the
+     prefix has 2+ chars and rest is not //...; a plain relative
+     directory whose name contains a colon (foo:bar, a:b, ./x:y)
+     stays local, a machine-like rooted prefix (gpu:/x, GPU:/x)
+     is a machine path, local:/x and local:~/x are this host. *)
+  type target =
+    | Local of string
+    | Machine of string * string
+    | Refused of string
+
+  let is_machine_name name =
+    let len = String.length name in
+    len >= 2 && len <= 63 && name <> "local"
+    && name.[0] >= 'a' && name.[0] <= 'z'
+    &&
+    let rec go i =
+      i >= len
+      || ((name.[i] >= 'a' && name.[i] <= 'z')
+          || (name.[i] >= '0' && name.[i] <= '9')
+          || name.[i] = '-')
+         && go (i + 1)
+    in
+    go 1
+
+  let is_workspace_id name =
+    String.length name > 4 && String.sub name 0 4 = "wrk_"
+
+  let classify text =
+    match String.index_opt text ':' with
+    | None -> Local text
+    | Some colon when colon <= 1 -> Local text
+    | Some colon ->
+        let prefix = String.sub text 0 colon in
+        let rest =
+          String.sub text (colon + 1) (String.length text - colon - 1)
+        in
+        if String.length rest >= 2 && String.sub rest 0 2 = "//" then
+          Local text
+        else if prefix = "local" || is_workspace_id prefix
+                || is_machine_name prefix
+        then
+          if rest <> "" && (rest.[0] = '/' || rest.[0] = '~') then
+            if prefix = "local" then Local rest
+            else Machine (prefix, rest)
+          else if prefix = "local" || is_workspace_id prefix then
+            (* Reserved prefixes are known environments: a
+               non-rooted rest is NotAbsolute, never local. *)
+            Refused
+              (Printf.sprintf
+                 "Machine paths are absolute or start with ~/: write %s:/\xe2\x80\xa6 or %s:~/\xe2\x80\xa6 (for a local folder with that name, start with ./)"
+                 prefix prefix)
+          else
+            (* An unknown machine name with a relative rest is a
+               plain local directory (typed: has() is false). *)
+            Local text
+        else
+          (* Machine-like typo prefix with a rooted rest is
+             refused so it never resolves locally. *)
+          let machine_like =
+            let len = String.length prefix in
+            len >= 2 && len <= 63
+            && ((prefix.[0] >= 'A' && prefix.[0] <= 'Z')
+                || (prefix.[0] >= 'a' && prefix.[0] <= 'z'))
+            &&
+            let rec go i =
+              i >= len
+              || ((prefix.[i] >= 'A' && prefix.[i] <= 'Z')
+                  || (prefix.[i] >= 'a' && prefix.[i] <= 'z')
+                  || (prefix.[i] >= '0' && prefix.[i] <= '9')
+                  || prefix.[i] = '.' || prefix.[i] = '_'
+                  || prefix.[i] = '-')
+                 && go (i + 1)
+            in
+            go 1
+          in
+          let rooted_rest =
+            rest <> ""
+            && (rest.[0] = '~'
+                || (rest.[0] = '/'
+                    && not
+                         (String.length rest >= 2
+                          && rest.[1] = '/')))
+          in
+          if machine_like && rooted_rest then
+            Refused (Printf.sprintf "No machine named \"%s\"." prefix)
+          else Local text
+
+  (* Input decode: { path: string | null } required. Issues are
+     (path, message) pairs for the shared invalid-arguments
+     wording; an empty path is the leaf's own failure. *)
+  let decode_issues (input : Message.json) :
+      (string option, (string * string) list) result =
     match input with
     | Message.Object fields -> (
         match List.assoc_opt "path" fields with
         | Some Message.Null -> Ok None
-        | Some (Message.String path) ->
-            let trimmed = String.trim path in
-            if trimmed = "" then
-              Error "Working directory path must not be empty."
-            else Ok (Some trimmed)
-        | Some _ -> Error "Expected path to be a string or null."
-        | None -> Error "Missing required field: path")
-    | _ -> Error "Expected an object with a path field."
+        | Some (Message.String path) -> Ok (Some path)
+        | Some _ -> Error [ ("path", "Expected string | null") ]
+        | None -> Error [ ("path", "Missing key") ])
+    | _ -> Error [ ("root", "Expected an object") ]
+
+  let decode (input : Message.json) : (string option, string) result =
+    match decode_issues input with
+    | Error ((_, message) :: _) -> Error message
+    | Error [] -> Error "Expected an object"
+    | Ok (Some path) ->
+        let trimmed = String.trim path in
+        if trimmed = "" then
+          Error "Working directory path must not be empty."
+        else Ok (Some trimmed)
+    | Ok None -> Ok None
 
   let not_exist trimmed =
     Printf.sprintf "Working directory does not exist: %s" trimmed
@@ -61,6 +167,7 @@ module Cd = struct
   let unable path =
     Printf.sprintf "Unable to change working directory to %s"
       (Option.value path ~default:"default")
+
 end
 
 module Classify = struct

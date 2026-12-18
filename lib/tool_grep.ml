@@ -51,24 +51,22 @@ type result = {
 
 type permission_request = Tool_glob.permission_request
 
-let permission_requests ~cwd (input : input) =
+let permission_requests ?project_directory ~cwd (input : input) =
   let search_path = Option.value input.path ~default:"." in
   let absolute = Tool_glob.resolve ~cwd search_path in
-  Tool_glob.external_request ~cwd ~kind:None absolute
+  Tool_glob.external_request ?project_directory ~cwd ~kind:None absolute
   @ [
       {
         Tool_glob.action = name;
         resources = [ input.pattern ];
-        save = [ "*" ];
+        save = Some [ "*" ];
         metadata =
-          [
-            ("root", ".");
-            ("path", Tool_glob.opt_text input.path);
-            ("include", Tool_glob.opt_text input.include_);
-            ("literal", Tool_glob.opt_bool input.literal);
-            ("caseSensitive", Tool_glob.opt_bool input.case_sensitive);
-            ("limit", Tool_glob.opt_int input.limit);
-          ];
+          [ ("root", Message.String ".") ]
+          @ Tool_glob.opt_text "path" input.path
+          @ Tool_glob.opt_text "include" input.include_
+          @ Tool_glob.opt_bool "literal" input.literal
+          @ Tool_glob.opt_bool "caseSensitive" input.case_sensitive
+          @ Tool_glob.opt_int "limit" input.limit;
       };
     ]
 
@@ -287,51 +285,80 @@ let base64_decode text =
   Buffer.contents buf
 
 (* rg reports non-UTF-8 data as base64 [bytes] instead of [text]. *)
+(* Non-UTF-8 data arrives base64; decoding it as UTF-8 replaces
+   invalid sequences with U+FFFD, as Buffer.toString does. *)
 let raw_text data =
   match field "text" data with
   | Some (String value) -> value
   | _ -> (
       match field "bytes" data with
-      | Some (String value) -> base64_decode value
+      | Some (String value) -> Tool_bash.utf8_lossy (base64_decode value)
       | _ -> "")
 
 (* ---------- long-line preview ---------- *)
 
-(* UTF-8 code point boundaries, approximating the original text-boundary
-   slicing. *)
-let char_offsets text =
+(* Long-line preview counts UTF-16 code units (JS .length), with
+   TextBoundary head/tail: cuts never split a surrogate pair. *)
+let codepoints text =
+  (* (byte offset, byte length, utf16 units) per code point *)
   let n = String.length text in
   let rec go i acc =
-    if i >= n then List.rev (n :: acc)
+    if i >= n then List.rev acc
     else
       let c = Char.code text.[i] in
-      let step =
+      let len =
         if c < 0x80 then 1
-        else if c < 0xe0 then 2
-        else if c < 0xf0 then 3
+        else if c < 0xE0 then 2
+        else if c < 0xF0 then 3
         else 4
       in
-      go (min n (i + step)) (i :: acc)
+      let len = min len (n - i) in
+      go (i + len) ((i, len, if len = 4 then 2 else 1) :: acc)
   in
-  Array.of_list (go 0 [])
+  go 0 []
+
+let utf16_length text =
+  List.fold_left (fun total (_, _, units) -> total + units) 0
+    (codepoints text)
 
 let preview text match_byte =
-  let offsets = char_offsets text in
-  let chars = Array.length offsets - 1 in
-  if chars <= max_line_chars then text
+  let total = utf16_length text in
+  if total <= max_line_chars then text
   else
-    (* Byte offset of the match to a character index. *)
+    let points = codepoints text in
+    (* Match byte offset to a UTF-16 index: whole code points
+       fitting in [match_byte] bytes (encodeInto read). *)
     let at =
-      let rec find i =
-        if i >= chars || offsets.(i + 1) > match_byte then i else find (i + 1)
-      in
-      find 0
+      List.fold_left
+        (fun units (offset, len, u) ->
+          if offset + len <= match_byte then units + u else units)
+        0 points
     in
-    let start = max 0 (min (at - (max_line_chars / 2)) (chars - max_line_chars)) in
-    let stop = min chars (start + max_line_chars) in
+    let start =
+      max 0 (min (at - (max_line_chars / 2)) (total - max_line_chars))
+    in
+    (* Byte offset of a UTF-16 unit index, snapping a cut inside
+       a surrogate pair to the pair's far side for the start
+       (tail) and near side for the end (head). *)
+    let byte_at_unit unit ~snap_forward =
+      let rec go units = function
+        | [] -> String.length text
+        | (offset, len, u) :: rest ->
+            if unit < units + u then
+              if unit = units then offset
+              else if snap_forward then offset + len
+              else offset
+            else go (units + u) rest
+      in
+      go 0 points
+    in
+    let from = byte_at_unit start ~snap_forward:true in
+    let upto =
+      byte_at_unit (start + max_line_chars) ~snap_forward:false
+    in
     (if start > 0 then "..." else "")
-    ^ String.sub text offsets.(start) (offsets.(stop) - offsets.(start))
-    ^ (if stop < chars then "..." else "")
+    ^ String.sub text from (max 0 (upto - from))
+    ^ (if total - start > max_line_chars then "..." else "")
 
 let parse_match ~cwd ~search_cwd line =
   match parse_json line with
@@ -400,7 +427,7 @@ let note match_ =
   let count = List.length match_.submatches in
   (* The original counts submatches before the 100 cap in the note only
      through the capped list, and shows [count+] at the cap. *)
-  if count < 2 || String.length match_.text <= max_line_chars then ""
+  if count < 2 || utf16_length match_.text <= max_line_chars then ""
   else
     Printf.sprintf " (%s matches, showing the first)"
       (if count < max_submatches then string_of_int count
@@ -464,13 +491,19 @@ let contains_sub haystack needle =
   in
   n = 0 || go 0
 
-let execute ?max_bytes ~cwd ~authorize (input : input) =
+let execute ?max_bytes ?location ?project_directory ~cwd ~authorize
+    (input : input) =
   if input.pattern = "" then Error "Pattern must not be empty"
   else
     match input.limit with
     | Some limit when limit <= 0 -> Error "Limit must be a positive integer"
     | _ ->
-        let requests = permission_requests ~cwd input in
+        (* grep.ts order: ripgrep availability, external
+           directory, the grep permission, then existence. *)
+        if Tool_glob.find_rg () = None then
+          Error "Search is not available on local yet."
+        else
+        let requests = permission_requests ?project_directory ~cwd input in
         if not (List.for_all authorize requests) then
           Error (Printf.sprintf "Permission denied: %s %s" name input.pattern)
         else
@@ -493,8 +526,11 @@ let execute ?max_bytes ~cwd ~authorize (input : input) =
                      [ "--ignore-case" ]
                    else [])
                 @ (match input.include_ with
-                   | Some include_ -> [ "--glob=" ^ include_ ]
-                   | None -> [])
+                   (* include: "" is falsy in the original and
+                      adds no glob. *)
+                   | Some include_ when include_ <> "" ->
+                       [ "--glob=" ^ include_ ]
+                   | _ -> [])
                 @ [
                     "--glob=!**/.git/**";
                     "--";
@@ -525,7 +561,7 @@ let execute ?max_bytes ~cwd ~authorize (input : input) =
                          (* exit 2 partial results, as original *)
                          let rows =
                            List.filter_map
-                             (parse_match ~cwd ~search_cwd) outcome.lines
+                             (parse_match ~cwd:(Option.value location ~default:cwd) ~search_cwd) outcome.lines
                          in
                          let truncated = List.length rows > limit in
                          let matches =
@@ -538,7 +574,9 @@ let execute ?max_bytes ~cwd ~authorize (input : input) =
                                  match_ with
                                  entry_path =
                                    Tool_glob.normalize
-                                     (Tool_glob.resolve ~cwd match_.entry_path);
+                                     (Tool_glob.resolve
+                                        ~cwd:(Option.value location ~default:cwd)
+                                        match_.entry_path);
                                })
                              matches
                          in
@@ -559,7 +597,7 @@ let execute ?max_bytes ~cwd ~authorize (input : input) =
                        if outcome.code = 1 then []
                        else
                          List.filter_map
-                           (parse_match ~cwd ~search_cwd)
+                           (parse_match ~cwd:(Option.value location ~default:cwd) ~search_cwd)
                            outcome.lines
                      in
                      let truncated = List.length rows > limit in

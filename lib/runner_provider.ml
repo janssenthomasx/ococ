@@ -241,6 +241,52 @@ let media_schema fields =
     (List.map (fun (name, description) -> (name, media_field name description)) fields)
     [ "prompt" ]
 
+(* shell.ts input variants: direct (timeout/background, wait
+   wording, persistent under subagent_join) and Code Mode (no
+   background; timeout only under codemode_shell_timeout, with
+   its own description; persistent under subagent_join). *)
+let shell_input_schema ?(wait = false) ?(persistent = false)
+    ?(codemode = false) ?(codemode_timeout = false) () =
+  let timeout_field description =
+    Message.Object
+      [
+        ("type", Message.String "integer");
+        ("minimum", Message.Int 0);
+        ("description", Message.String description);
+      ]
+  in
+  schema
+    ([
+       ("command", string_schema "Shell command string to execute");
+       ( "workdir",
+         string_schema
+           "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead." );
+     ]
+    @ (if codemode then
+         if codemode_timeout then
+           [
+             ( "timeout",
+               timeout_field
+                 (Printf.sprintf
+                    "Stops the command and throws after this many milliseconds (default %d, max %d)."
+                    Tool_bash.codemode_timeout_ms
+                    Tool_bash.codemode_max_timeout_ms) );
+           ]
+         else []
+       else
+         [
+           ( "timeout",
+             timeout_field
+               "Optional timeout in milliseconds. The foreground wait defaults to 120000 and is capped at 600000 (10 minutes). After that, the command moves to the background and you will be notified when it finishes. With background: true, an explicit timeout stops the command." );
+           ( "background",
+             boolean_schema (Tool_bash.background_parameter ~wait ()) );
+         ])
+    @
+    if persistent then
+      [ ("persistent", boolean_schema Tool_bash.persistent_marker) ]
+    else [])
+    [ "command" ]
+
 let tool_schemas =
   [
     ( "read",
@@ -334,32 +380,7 @@ let tool_schemas =
               "The full patch text describing add, update, and delete operations" );
         ]
         [ "patchText" ] );
-    ( "shell",
-      schema
-        [
-          ("command", string_schema "Shell command string to execute");
-          ("workdir",
-            string_schema
-              "Working directory to execute the command in. Defaults to the \
-               current working directory. When possible, avoid changing \
-               directories in the command and set the working directory here \
-               instead.");
-          ("timeout",
-            integer_schema
-              "Optional timeout in milliseconds. The foreground wait defaults \
-               to 120000 and is capped at 600000 (10 minutes). After that, the \
-               command moves to the background and you will be notified when it \
-               finishes. With background: true, an explicit timeout stops the \
-               command.");
-          ("background",
-            boolean_schema
-              "Run the command in the background and return immediately \
-               (useful for dev servers and long-running builds). You do not \
-               need to use '&' at the end of the command when using this \
-               parameter. You will be notified when it completes. DO NOT poll \
-               for completion.");
-        ]
-        [ "command" ] );
+    ("shell", shell_input_schema ());
     ( "question",
       schema
         [
@@ -1115,7 +1136,25 @@ let tool_output_schemas =
                   [ "type"; "uri"; "mime"; "name" ];
               ] );
         ] );
-    ("glob", arr (obj [ ("path", str); ("type", str) ] [ "path" ]));
+    ( "glob",
+      arr
+        (obj
+           [
+             ("path", str);
+             ( "type",
+               Message.Object
+                 [
+                   ( "anyOf",
+                     Message.Array
+                       [
+                         Message.Object
+                           [ ("const", Message.String "file") ];
+                         Message.Object
+                           [ ("const", Message.String "directory") ];
+                       ] );
+                 ] );
+           ]
+           [ "path"; "type" ]) );
     ( "grep",
       arr
         (obj
@@ -1256,8 +1295,8 @@ let tool_output_schemas =
   ]
 
 
-let direct_tool ?description (definition : Tool_loop.definition) :
-    Provider_openai.tool =
+let direct_tool ?description ?(wait = false) ?(subagent_join = false)
+    ?shell_name (definition : Tool_loop.definition) : Provider_openai.tool =
   let wire =
     List.find_opt (fun (name, _, _) -> name = definition.name) Tool_wire.overrides
   in
@@ -1266,15 +1305,26 @@ let direct_tool ?description (definition : Tool_loop.definition) :
     description =
       (match (description, wire) with
       | Some description, _ -> description
+      | None, _ when definition.name = "shell" ->
+          (* Named for the selected compatible shell and OS;
+             persistent adds the cleanup sentence. *)
+          Tool_bash.description
+            ~shell:
+              (Option.value shell_name
+                 ~default:(Shell_select.name (Tool_bash.select_shell ())))
+            ~persistent:subagent_join ()
       | None, Some (_, description, _) -> description
       | None, None -> definition.description);
     input_schema =
-      (match wire with
-      | Some (_, _, schema) -> schema
-      | None ->
-          Option.value
-            (List.assoc_opt definition.name tool_schemas)
-            ~default:(schema [] []));
+      (if definition.name = "shell" then
+         shell_input_schema ~wait ~persistent:subagent_join ()
+       else
+         match wire with
+         | Some (_, _, schema) -> schema
+         | None ->
+             Option.value
+               (List.assoc_opt definition.name tool_schemas)
+               ~default:(schema [] []));
     async_ = definition.async_;
     native = definition.native;
     freeform = definition.freeform;
@@ -1286,12 +1336,13 @@ let execute_tool ?(mode = Codemode.plain_mode) ?(wait = false)
     ?(gates = Tool_namespace.all_gates) ?artifact_description
     ?(image = false) ?(video = false) ?(machines = false)
     ?(decision = false) ?(hidden = []) ?(denied_actions = [])
-    ?(extra_entries = []) () : Provider_openai.tool =
+    ?(extra_entries = []) ?(subagent_join = false)
+    ?(codemode_shell_timeout = false) ?shell_name () : Provider_openai.tool =
   let entries =
     Codemode_exec.registry_entries ~mode ~input_schemas:tool_schemas
       ~output_schemas:tool_output_schemas ~gates ?artifact_description
       ~image ~video ~machines ~decision ~hidden ~denied_actions
-      ~extra_entries ()
+      ~extra_entries ~subagent_join ~codemode_shell_timeout ?shell_name ()
   in
   let definition = Codemode_exec.definition ~mode ~wait ~entries () in
   if mode = Codemode.plain_mode && not wait then
@@ -1370,7 +1421,8 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     ?subagent_description ?model ?(delegate = true) ?(hidden = [])
     ?(denied_actions = []) ?(gates = Tool_namespace.all_gates)
     ?artifact_description ?(image = false) ?(video = false)
-    ?(machines = false) ?(decision = false) ?(simulated = []) () =
+    ?(machines = false) ?(decision = false) ?(simulated = [])
+    ?(codemode_shell_timeout = false) ?shell_name () =
   let policy_hidden =
     Codemode.model_tools_hidden ?model ~websearch ~full_codemode:mode.full ()
   in
@@ -1423,7 +1475,8 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
                          ~join:subagent_join ()))
              else None
            in
-           direct_tool ?description definition)
+           direct_tool ?description ~wait ~subagent_join ?shell_name
+             definition)
   in
   (* Simulated tools (tool.snapshot): codemode tools join the
      execute catalog unless execute is denied (then direct);
@@ -1482,7 +1535,8 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
     @ [
         execute_tool ~mode ~wait ~gates ?artifact_description ~image ~video
           ~machines ~decision ~hidden ~denied_actions
-          ~extra_entries:simulated_entries ();
+          ~extra_entries:simulated_entries ~subagent_join
+          ~codemode_shell_timeout ?shell_name ();
       ]
 
 let default_tools = model_tools ()
