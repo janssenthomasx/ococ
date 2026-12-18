@@ -1823,35 +1823,56 @@ let x509_time (el : der) : int64 option =
           else year
         in
         let rest = year_digits + 8 in
-        let sec, rest =
+        (* UTCTime (RFC 5280) requires seconds and Z; GeneralizedTime
+           allows omitted seconds / fractional seconds / offsets.
+           Reject out-of-range fields instead of rolling over into a
+           neighbouring date (Feb 30, hour 25, ...), and require the
+           whole string to be consumed. *)
+        let sec, rest, sec_ok =
           match digits_from rest 2 with
-          | Some sec -> (sec, rest + 2)
-          | None -> (0, rest)
+          | Some sec -> (sec, rest + 2, true)
+          | None -> (0, rest, year_digits = 4)
         in
-        (* fractional seconds in GeneralizedTime *)
-        let rest =
+        let rest, frac_ok =
           if rest < String.length s && (s.[rest] = '.' || s.[rest] = ',')
           then begin
             let i = ref (rest + 1) in
             while !i < String.length s && s.[!i] >= '0' && s.[!i] <= '9' do
               incr i
             done;
-            !i
-          end else rest
+            (!i, year_digits = 4 && !i > rest + 1)
+          end else (rest, true)
         in
         let offset_min =
-          if rest >= String.length s then Some 0
-          else if s.[rest] = 'Z' then Some 0
-          else if s.[rest] = '+' || s.[rest] = '-' then begin
+          if rest + 1 = String.length s && s.[rest] = 'Z' then Some 0
+          else if
+            year_digits = 4 && rest + 5 = String.length s
+            && (s.[rest] = '+' || s.[rest] = '-')
+          then begin
             match (digits_from (rest + 1) 2, digits_from (rest + 3) 2) with
-            | Some hh, Some mm ->
+            | Some hh, Some mm when hh <= 23 && mm <= 59 ->
                 let v = (hh * 60) + mm in
                 Some (if s.[rest] = '+' then v else -v)
             | _ -> None
           end else None
         in
+        let leap =
+          year mod 4 = 0 && (year mod 100 <> 0 || year mod 400 = 0)
+        in
+        let days_in_month =
+          match mon with
+          | 1 | 3 | 5 | 7 | 8 | 10 | 12 -> 31
+          | 4 | 6 | 9 | 11 -> 30
+          | 2 -> if leap then 29 else 28
+          | _ -> 0
+        in
+        let fields_ok =
+          sec_ok && frac_ok && mon >= 1 && mon <= 12 && day >= 1
+          && day <= days_in_month && hour <= 23 && min <= 59 && sec <= 60
+        in
         (match offset_min with
          | None -> None
+         | Some _ when not fields_ok -> None
          | Some offset ->
              (* days since epoch, Howard Hinnant's algorithm *)
              let y = if mon <= 2 then year - 1 else year in
@@ -1874,6 +1895,13 @@ let x509_time (el : der) : int64 option =
   | 0x18 -> parse 4
   | _ -> None
 
+type name_constraints = {
+  nc_permitted_dns : string list;
+  nc_excluded_dns : string list;
+  nc_permitted_ip : (string * string) list; (* address, mask *)
+  nc_excluded_ip : (string * string) list;
+}
+
 type cert = {
   cert_der : string;
   cert_tbs : string;
@@ -1894,6 +1922,8 @@ type cert = {
   cert_is_ca : bool;
   cert_path_len : int option;
   cert_eku : int list list option;
+  cert_ku : int option; (* KeyUsage bitmask, bit i = usage i *)
+  cert_nc : name_constraints option;
   cert_ext_bad : bool;
 }
 
@@ -2061,24 +2091,40 @@ let parse_cert (der_bytes : string) : cert option =
           match (der_children alg.d_content, der_children tbs.d_content) with
           | Some (alg_oid :: alg_rest), Some kids
             when alg_oid.d_tag = 0x06 -> (
-              let kids =
+              let version, kids =
                 match kids with
-                | v :: rest when v.d_tag = 0xa0 -> rest
-                | _ -> kids
+                | v :: rest when v.d_tag = 0xa0 -> (
+                    match der_children v.d_content with
+                    | Some [ n ] when n.d_tag = 0x02 ->
+                        let c = n.d_content in
+                        if String.length c = 1 then (Char.code c.[0], rest)
+                        else (-1, rest)
+                    | _ -> (-1, rest))
+                | _ -> (0, kids)
               in
               match kids with
-              | serial :: _tbsalg :: issuer :: validity :: subject :: spki
+              | serial :: tbsalg :: issuer :: validity :: subject :: spki
                 :: rest -> (
+                  (* tbs signature algorithm must equal the outer one
+                     (RFC 5280 4.1.1.2); Bun/BoringSSL rejects a
+                     mismatch instead of verifying under the outer. *)
+                  let tbs_alg_ok =
+                    match der_children tbsalg.d_content with
+                    | Some (o :: params) ->
+                        o.d_tag = 0x06
+                        && o.d_content = alg_oid.d_content
+                        && List.map (fun p -> p.d_full) params
+                           = List.map (fun p -> p.d_full) alg_rest
+                    | _ -> false
+                  in
                   match
                     ( der_children validity.d_content,
                       der_children spki.d_content,
                       oid_decode alg_oid.d_content )
                   with
                   | Some [ nb; na ], Some [ spki_alg_seq; spki_bits ],
-                    Some sig_alg -> (
-                      (* SPKI ::= SEQUENCE { AlgorithmIdentifier,
-                         BIT STRING }; the identifier is a SEQUENCE
-                         { OID, params OPTIONAL } *)
+                    Some sig_alg
+                    when tbs_alg_ok && version >= 0 && version <= 2 -> (
                       let spki_oid, spki_params =
                         match der_children spki_alg_seq.d_content with
                         | Some (oid_el :: params) -> (oid_el, params)
@@ -2104,100 +2150,267 @@ let parse_cert (der_bytes : string) : cert option =
                           let is_ca = ref false in
                           let path_len = ref None in
                           let eku = ref None in
+                          let ku = ref None in
+                          let nc = ref None in
                           let ext_bad = ref false in
-                          let seen_bc = ref false in
-                          let seen_eku = ref false in
+                          let seen_oids = ref [] in
+                          (* Extensions Bun/BoringSSL understands; a
+                             critical extension outside this set is
+                             rejected (UNHANDLED_CRITICAL_EXTENSION). *)
+                          let known_ext oid =
+                            match oid with
+                            | [ 2; 5; 29; n ] ->
+                                List.mem n
+                                  [ 9; 14; 15; 17; 18; 19; 20; 28; 29;
+                                    30; 31; 32; 33; 35; 36; 37; 46; 54 ]
+                            | [ 1; 3; 6; 1; 5; 5; 7; 1; n ] ->
+                                List.mem n [ 1; 11; 24 ]
+                            | [ 1; 3; 6; 1; 5; 5; 7; 48; 1; 5 ] -> true
+                            | [ 1; 3; 6; 1; 4; 1; 11129; 2; 4; n ] ->
+                                n = 2 || n = 3
+                            | [ 2; 16; 840; 1; 113730; 1; 1 ] -> true
+                            | _ -> false
+                          in
+                          let parse_nc v =
+                            let perm_dns = ref [] in
+                            let excl_dns = ref [] in
+                            let perm_ip = ref [] in
+                            let excl_ip = ref [] in
+                            let subtree dns ip st =
+                              match der_children st.d_content with
+                              | Some (base :: opts) ->
+                                  List.iter
+                                    (fun o ->
+                                       (* minimum [0] must be 0,
+                                          maximum [1] must be absent *)
+                                       if o.d_tag = 0x80 then begin
+                                         if o.d_content <> "\000" then
+                                           ext_bad := true
+                                       end else ext_bad := true)
+                                    opts;
+                                  if base.d_tag = 0x82 then
+                                    dns := base.d_content :: !dns
+                                  else if base.d_tag = 0x87 then begin
+                                    let c = base.d_content in
+                                    let n = String.length c in
+                                    if n = 8 || n = 32 then
+                                      ip :=
+                                        ( String.sub c 0 (n / 2),
+                                          String.sub c (n / 2) (n / 2) )
+                                        :: !ip
+                                    else ext_bad := true
+                                  end
+                                  (* other name forms constrain only
+                                     names of that form; DNS/IP
+                                     identity is what we check *)
+                              | _ -> ext_bad := true
+                            in
+                            (match der_top v 0x30 with
+                             | Some seq -> (
+                                 match der_children seq.d_content with
+                                 | Some ((_ :: _) as parts) ->
+                                     List.iter
+                                       (fun part ->
+                                          match
+                                            der_children part.d_content
+                                          with
+                                          | Some subtrees
+                                            when part.d_tag = 0xa0 ->
+                                              List.iter
+                                                (subtree perm_dns perm_ip)
+                                                subtrees
+                                          | Some subtrees
+                                            when part.d_tag = 0xa1 ->
+                                              List.iter
+                                                (subtree excl_dns excl_ip)
+                                                subtrees
+                                          | _ -> ext_bad := true)
+                                       parts
+                                 | _ -> ext_bad := true)
+                             | None -> ext_bad := true);
+                            nc :=
+                              Some
+                                { nc_permitted_dns = !perm_dns;
+                                  nc_excluded_dns = !excl_dns;
+                                  nc_permitted_ip = !perm_ip;
+                                  nc_excluded_ip = !excl_ip }
+                          in
+                          let handle_ext oid critical v =
+                            if critical && not (known_ext oid) then
+                              ext_bad := true;
+                            match oid with
+                            | [ 2; 5; 29; 19 ] -> (
+                                match der_top v 0x30 with
+                                | Some seq -> (
+                                    match der_children seq.d_content with
+                                    | Some kids ->
+                                        List.iter
+                                          (fun k ->
+                                             if k.d_tag = 0x01 then
+                                               is_ca :=
+                                                 k.d_content <> "\000"
+                                             else if k.d_tag = 0x02 then begin
+                                               let c = k.d_content in
+                                               if
+                                                 c = ""
+                                                 || Char.code c.[0] >= 0x80
+                                                 || String.length c > 4
+                                               then ext_bad := true
+                                               else begin
+                                                 let vv = ref 0 in
+                                                 String.iter
+                                                   (fun ch ->
+                                                      vv :=
+                                                        (!vv lsl 8)
+                                                        lor Char.code ch)
+                                                   c;
+                                                 path_len := Some !vv
+                                               end
+                                             end else ext_bad := true)
+                                          kids
+                                    | None -> ext_bad := true)
+                                | None -> ext_bad := true)
+                            | [ 2; 5; 29; 37 ] -> (
+                                match der_top v 0x30 with
+                                | Some seq -> (
+                                    match der_children seq.d_content with
+                                    | Some ((_ :: _) as oids) ->
+                                        let dec =
+                                          List.map
+                                            (fun o ->
+                                               if o.d_tag = 0x06 then
+                                                 oid_decode o.d_content
+                                               else None)
+                                            oids
+                                        in
+                                        if
+                                          List.exists
+                                            (fun d -> d = None)
+                                            dec
+                                        then ext_bad := true
+                                        else
+                                          eku :=
+                                            Some (List.map Option.get dec)
+                                    | _ -> ext_bad := true)
+                                | None -> ext_bad := true)
+                            | [ 2; 5; 29; 15 ] -> (
+                                match der_top v 0x03 with
+                                | Some bits
+                                  when String.length bits.d_content >= 2
+                                       && Char.code bits.d_content.[0] <= 7
+                                  ->
+                                    let mask = ref 0 in
+                                    for i = 1 to String.length bits.d_content - 1 do
+                                      let byte =
+                                        Char.code bits.d_content.[i]
+                                      in
+                                      for b = 0 to 7 do
+                                        if byte land (0x80 lsr b) <> 0 then
+                                          mask :=
+                                            !mask
+                                            lor (1 lsl (((i - 1) * 8) + b))
+                                      done
+                                    done;
+                                    ku := Some !mask
+                                | _ -> ext_bad := true)
+                            | [ 2; 5; 29; 17 ] -> (
+                                match der_top v 0x30 with
+                                | Some names_seq -> (
+                                    match
+                                      der_children names_seq.d_content
+                                    with
+                                    | Some ((_ :: _) as names) ->
+                                        List.iter
+                                          (fun gn ->
+                                             if gn.d_tag = 0x82 then begin
+                                               if gn.d_content = "" then
+                                                 ext_bad := true
+                                               else
+                                                 san_dns :=
+                                                   gn.d_content :: !san_dns
+                                             end else if gn.d_tag = 0x87 then begin
+                                               let n =
+                                                 String.length gn.d_content
+                                               in
+                                               if n = 4 || n = 16 then
+                                                 san_ip :=
+                                                   gn.d_content :: !san_ip
+                                               else ext_bad := true
+                                             end)
+                                          names
+                                    | _ -> ext_bad := true)
+                                | None -> ext_bad := true)
+                            | [ 2; 5; 29; 30 ] -> parse_nc v
+                            | _ -> ()
+                          in
                           List.iter
                             (fun e ->
-                               if e.d_tag = 0xa3 then
+                               if e.d_tag = 0xa3 then begin
+                                 if version <> 2 then ext_bad := true;
                                  match der_children e.d_content with
                                  | Some [ exts ] -> (
                                      match der_children exts.d_content with
-                                     | Some ext_list ->
+                                     | Some ((_ :: _) as ext_list) ->
                                          List.iter
                                            (fun ext ->
                                               match
                                                 der_children ext.d_content
                                               with
-                                              | Some (oid_el :: vals) ->
-                                                  (match
-                                                     List.find_opt
-                                                       (fun v ->
-                                                          v.d_tag = 0x04)
-                                                       vals
-                                                   with
-                                                   | Some v
-                                                     when oid_decode oid_el.d_content = Some [2;5;29;19] -> (
-                                                       if !seen_bc then ext_bad := true;
-                                                       seen_bc := true;
-                                                       match der_top v.d_content 0x30 with
-                                                       | Some seq -> (
-                                                           match der_children seq.d_content with
-                                                           | Some kids ->
-                                                               List.iter (fun k ->
-                                                                 if k.d_tag = 0x01 then is_ca := k.d_content <> "\000"
-                                                                 else if k.d_tag = 0x02 then begin
-                                                                   let c = k.d_content in
-                                                                   if c = "" || Char.code c.[0] >= 0x80 || String.length c > 4 then ext_bad := true
-                                                                   else begin let vv = ref 0 in String.iter (fun ch -> vv := (!vv lsl 8) lor Char.code ch) c; path_len := Some !vv end
-                                                                 end else ext_bad := true) kids
-                                                           | None -> ext_bad := true)
-                                                       | None -> ext_bad := true)
-                                                   | Some v
-                                                     when oid_decode oid_el.d_content = Some [2;5;29;37] -> (
-                                                       if !seen_eku then ext_bad := true;
-                                                       seen_eku := true;
-                                                       match der_top v.d_content 0x30 with
-                                                       | Some seq -> (
-                                                           match der_children seq.d_content with
-                                                           | Some ((_ :: _) as oids) ->
-                                                               let dec = List.map (fun o -> if o.d_tag = 0x06 then oid_decode o.d_content else None) oids in
-                                                               if List.exists (fun d -> d = None) dec then ext_bad := true
-                                                               else eku := Some (List.map Option.get dec)
-                                                           | _ -> ext_bad := true)
-                                                       | None -> ext_bad := true)
-                                                   | Some v
-                                                     when oid_decode oid_el.d_content = Some [2;5;29;17] -> (
-                                                       match
-                                                         der_top v.d_content
-                                                           0x30
-                                                       with
-                                                       | Some names_seq -> (
-                                                           match
-                                                             der_children
-                                                               names_seq
-                                                                 .d_content
-                                                           with
-                                                           | Some names ->
-                                                               List.iter
-                                                                 (fun gn ->
-                                                                    if
-                                                                      gn.d_tag
-                                                                      = 0x82
-                                                                    then
-                                                                      san_dns
-                                                                      :=
-                                                                        gn
-                                                                          .d_content
-                                                                        :: !san_dns
-                                                                    else if
-                                                                      gn.d_tag
-                                                                      = 0x87
-                                                                    then
-                                                                      san_ip
-                                                                      :=
-                                                                        gn
-                                                                          .d_content
-                                                                        :: !san_ip)
-                                                                 names
-                                                           | None -> ())
-                                                       | None -> ())
-                                                   | Some _ -> ()
-                                                   | None -> ())
-                                              | _ -> ())
+                                              | Some [ oid_el; value ]
+                                                when oid_el.d_tag = 0x06
+                                                     && value.d_tag = 0x04 -> (
+                                                  match
+                                                    oid_decode
+                                                      oid_el.d_content
+                                                  with
+                                                  | Some oid ->
+                                                      if
+                                                        List.mem oid
+                                                          !seen_oids
+                                                      then
+                                                        ext_bad := true;
+                                                      seen_oids :=
+                                                        oid :: !seen_oids;
+                                                      handle_ext oid false
+                                                        value.d_content
+                                                  | None ->
+                                                      ext_bad := true)
+                                              | Some [ oid_el; crit; value ]
+                                                when oid_el.d_tag = 0x06
+                                                     && crit.d_tag = 0x01
+                                                     && value.d_tag = 0x04 -> (
+                                                  match
+                                                    oid_decode
+                                                      oid_el.d_content
+                                                  with
+                                                  | Some oid ->
+                                                      if
+                                                        List.mem oid
+                                                          !seen_oids
+                                                      then
+                                                        ext_bad := true;
+                                                      seen_oids :=
+                                                        oid :: !seen_oids;
+                                                      (* DER: critical
+                                                         FALSE must be
+                                                         omitted *)
+                                                      if crit.d_content = "\000"
+                                                      then
+                                                        ext_bad := true;
+                                                      handle_ext oid
+                                                        (crit.d_content
+                                                         <> "\000")
+                                                        value.d_content
+                                                  | None ->
+                                                      ext_bad := true)
+                                              | _ -> ext_bad := true)
                                            ext_list
-                                     | None -> ())
-                                 | _ -> ())
+                                     | _ -> ext_bad := true)
+                                 | _ -> ext_bad := true
+                               end else if e.d_tag = 0xa1 || e.d_tag = 0xa2
+                               then
+                                 (* issuer/subject unique IDs: v2/v3 *)
+                                 if version = 0 then ext_bad := true)
                             rest;
                           Some
                             { cert_der = der_bytes;
@@ -2227,6 +2440,8 @@ let parse_cert (der_bytes : string) : cert option =
                               cert_is_ca = !is_ca;
                               cert_path_len = !path_len;
                               cert_eku = !eku;
+                              cert_ku = !ku;
+                              cert_nc = !nc;
                               cert_ext_bad = !ext_bad }
                       | _ -> None)
                   | _ -> None)
@@ -3296,6 +3511,64 @@ let split_handshake_messages data =
 let transcript_hash cipher msgs =
   (hash_of_code (cipher_hash_code cipher)) (String.concat "" msgs)
 
+(* NameConstraints (RFC 5280 4.2.1.10) over the DNS/IP SANs of a
+   cert below the issuing CA. Returns 0, 47 (excluded) or 48
+   (permitted). Other name forms are not identity-checked here. *)
+let nc_code (nc : name_constraints) (cert : cert) =
+  let dns_within name constraint_ =
+    let name = String.lowercase_ascii name in
+    let c = String.lowercase_ascii constraint_ in
+    if c = "" then true
+    else if c.[0] = '.' then
+      let nl = String.length name and cl = String.length c in
+      nl > cl && String.sub name (nl - cl) cl = c
+    else
+      name = c
+      || (let nl = String.length name and cl = String.length c in
+          nl > cl + 1
+          && String.sub name (nl - cl) cl = c
+          && name.[nl - cl - 1] = '.')
+  in
+  let ip_within ip (addr, mask) =
+    String.length ip = String.length addr
+    &&
+    let ok = ref true in
+    for i = 0 to String.length ip - 1 do
+      if
+        Char.code ip.[i] land Char.code mask.[i]
+        <> Char.code addr.[i] land Char.code mask.[i]
+      then ok := false
+    done;
+    !ok
+  in
+  if
+    List.exists
+      (fun name ->
+         List.exists (dns_within name) nc.nc_excluded_dns)
+      cert.cert_san_dns
+    || List.exists
+         (fun ip -> List.exists (ip_within ip) nc.nc_excluded_ip)
+         cert.cert_san_ip
+  then 47
+  else if
+    (nc.nc_permitted_dns <> []
+     && List.exists
+          (fun name ->
+             not (List.exists (dns_within name) nc.nc_permitted_dns))
+          cert.cert_san_dns)
+    || (nc.nc_permitted_ip <> []
+        && List.exists
+             (fun ip ->
+                not (List.exists (ip_within ip) nc.nc_permitted_ip))
+             cert.cert_san_ip)
+  then 48
+  else 0
+
+let ku_has cert bit =
+  match cert.cert_ku with
+  | None -> true
+  | Some mask -> mask land (1 lsl bit) <> 0
+
 (* client chain verification; returns an X509_V_ERR_* code, 0 = ok *)
 let verify_client_chain anchors ders =
   let certs = List.map parse_cert ders in
@@ -3303,17 +3576,12 @@ let verify_client_chain anchors ders =
   else begin
     let certs = List.map Option.get certs in
     let now = Int64.of_float (Unix.time ()) in
-    let validity_code =
-      List.fold_left
-        (fun acc cert ->
-           if acc <> 0 then acc
-           else if now < cert.cert_not_before then 9
-           else if now > cert.cert_not_after then 10
-           else 0)
-        0 certs
+    let validity_of cert =
+      if now < cert.cert_not_before then 9
+      else if now > cert.cert_not_after then 10
+      else 0
     in
-    if validity_code <> 0 then validity_code
-    else begin
+    begin
       (* path building: issuer among anchors or presented certs *)
       let eku_ok c =
         (not c.cert_ext_bad)
@@ -3324,9 +3592,10 @@ let verify_client_chain anchors ders =
       let ca_code c below =
         if not (eku_ok c) then 26
         else if not c.cert_is_ca then 79
+        else if not (ku_has c 5) then 26
         else match c.cert_path_len with Some n when n < below -> 25 | _ -> 0
       in
-      let rec build cert presented depth =
+      let rec build cert below presented depth =
         if depth > 10 then 20
         else if
           List.exists (fun a -> a.cert_der = cert.cert_der) anchors
@@ -3347,7 +3616,18 @@ let verify_client_chain anchors ders =
           in
           let try_issuer issuer is_anchor =
             let cc = ca_code issuer depth in
+            let vc = validity_of issuer in
+            let ncc =
+              match issuer.cert_nc with
+              | None -> 0
+              | Some nc ->
+                  List.fold_left
+                    (fun acc c -> if acc <> 0 then acc else nc_code nc c)
+                    0 below
+            in
             if cc <> 0 then Some cc
+            else if vc <> 0 then Some vc
+            else if ncc <> 0 then Some ncc
             else match public_key_of_cert issuer with
             | None -> Some 21
             | Some pub ->
@@ -3358,7 +3638,7 @@ let verify_client_chain anchors ders =
                   if is_anchor then Some 0
                   else
                     Some
-                      (build issuer
+                      (build issuer (below @ [ issuer ])
                          (List.filter
                             (fun c -> c.cert_der <> issuer.cert_der)
                             presented)
@@ -3382,7 +3662,12 @@ let verify_client_chain anchors ders =
       in
       match certs with
       | [] -> 21
-      | leaf :: rest -> if eku_ok leaf then build leaf rest 0 else 26
+      | leaf :: rest ->
+          let vc = validity_of leaf in
+          if vc <> 0 then vc
+          else if eku_ok leaf && ku_has leaf 0 then
+            build leaf [ leaf ] rest 0
+          else 26
     end
   end
 
@@ -3998,17 +4283,12 @@ let verify_chain_eku eku_oid anchors ders =
   else begin
     let certs = List.map Option.get certs in
     let now = Int64.of_float (Unix.time ()) in
-    let validity_code =
-      List.fold_left
-        (fun acc cert ->
-           if acc <> 0 then acc
-           else if now < cert.cert_not_before then 9
-           else if now > cert.cert_not_after then 10
-           else 0)
-        0 certs
+    let validity_of cert =
+      if now < cert.cert_not_before then 9
+      else if now > cert.cert_not_after then 10
+      else 0
     in
-    if validity_code <> 0 then validity_code
-    else begin
+    begin
       let eku_ok c =
         (not c.cert_ext_bad)
         && (match c.cert_eku with
@@ -4019,11 +4299,12 @@ let verify_chain_eku eku_oid anchors ders =
       let ca_code c below =
         if not (eku_ok c) then 26
         else if not c.cert_is_ca then 79
+        else if not (ku_has c 5) then 26
         else match c.cert_path_len with
           | Some n when n < below -> 25
           | _ -> 0
       in
-      let rec build cert presented depth =
+      let rec build cert below presented depth =
         if depth > 10 then 20
         else if
           List.exists (fun a -> a.cert_der = cert.cert_der) anchors
@@ -4042,7 +4323,18 @@ let verify_chain_eku eku_oid anchors ders =
           in
           let try_issuer issuer is_anchor =
             let cc = ca_code issuer depth in
+            let vc = validity_of issuer in
+            let ncc =
+              match issuer.cert_nc with
+              | None -> 0
+              | Some nc ->
+                  List.fold_left
+                    (fun acc c -> if acc <> 0 then acc else nc_code nc c)
+                    0 below
+            in
             if cc <> 0 then Some cc
+            else if vc <> 0 then Some vc
+            else if ncc <> 0 then Some ncc
             else
               match public_key_of_cert issuer with
               | None -> Some 21
@@ -4054,7 +4346,7 @@ let verify_chain_eku eku_oid anchors ders =
                     if is_anchor then Some 0
                     else
                       Some
-                        (build issuer
+                        (build issuer (below @ [ issuer ])
                            (List.filter
                               (fun c -> c.cert_der <> issuer.cert_der)
                               presented)
@@ -4078,58 +4370,331 @@ let verify_chain_eku eku_oid anchors ders =
       in
       match certs with
       | [] -> 21
-      | leaf :: rest -> if eku_ok leaf then build leaf rest 0 else 26
+      | leaf :: rest ->
+          let vc = validity_of leaf in
+          if vc <> 0 then vc
+          else if eku_ok leaf && ku_has leaf 0 then
+            build leaf [ leaf ] rest 0
+          else 26
     end
   end
 
-let hostname_matches ~host leaf =
-  let host = String.lowercase_ascii host in
-  let is_ip =
-    let ok = ref (String.length host > 0) in
-    String.iter
-      (fun c ->
-         if not ((c >= '0' && c <= '9') || c = '.' || c = ':') then
-           ok := false)
-      host;
-    !ok
+(* Host identity, Bun/Node checkServerIdentity semantics (measured
+   against Bun 1.4.4): IP hosts match only SAN iPAddress (exact
+   bytes, v4-mapped is not v4), DNS hosts match only SAN dNSName,
+   no CN fallback, trailing dot ignored, IDN host converted to
+   punycode, wildcard only in the leftmost label (partial allowed,
+   e.g. f-star.example.com), wildcard patterns need >= 3 labels
+   (star-dot-com and star-dot-localhost never match). *)
+let parse_ipv4 s =
+  let part p =
+    let n = String.length p in
+    if n = 0 || n > 3 then None
+    else if n > 1 && p.[0] = '0' then None (* no leading zeros *)
+    else begin
+      let v = ref 0 and ok = ref true in
+      String.iter
+        (fun c ->
+           if c >= '0' && c <= '9' then
+             v := (!v * 10) + (Char.code c - Char.code '0')
+           else ok := false)
+        p;
+      if !ok && !v <= 255 then Some !v else None
+    end
   in
-  if is_ip then begin
-    (* compare against SAN iPAddress raw bytes *)
-    let parse_v4 s =
-      match String.split_on_char '.' s with
-      | [ a; b; c; d ] -> (
-          match
-            ( int_of_string_opt a, int_of_string_opt b,
-              int_of_string_opt c, int_of_string_opt d )
-          with
-          | Some a, Some b, Some c, Some d
-            when List.for_all (fun n -> n >= 0 && n <= 255) [ a; b; c; d ] ->
-              Some
-                (String.init 4 (fun i ->
-                     Char.chr [| a; b; c; d |].(i)))
-          | _ -> None)
-      | _ -> None
+  match String.split_on_char '.' s with
+  | [ a; b; c; d ] -> (
+      match (part a, part b, part c, part d) with
+      | Some a, Some b, Some c, Some d ->
+          Some (String.init 4 (fun i -> Char.chr [| a; b; c; d |].(i)))
+      | _ -> None)
+  | _ -> None
+
+let parse_ipv6 s =
+  (* strip zone id, as Node does *)
+  let s =
+    match String.index_opt s '%' with
+    | Some i -> String.sub s 0 i
+    | None -> s
+  in
+  let group g =
+    let n = String.length g in
+    if n = 0 || n > 4 then None
+    else begin
+      let v = ref 0 and ok = ref true in
+      String.iter
+        (fun c ->
+           let d =
+             if c >= '0' && c <= '9' then Char.code c - Char.code '0'
+             else if c >= 'a' && c <= 'f' then Char.code c - Char.code 'a' + 10
+             else if c >= 'A' && c <= 'F' then Char.code c - Char.code 'A' + 10
+             else -1
+           in
+           if d < 0 then ok := false else v := (!v lsl 4) lor d)
+        g;
+      if !ok then Some !v else None
+    end
+  in
+  (* split off an embedded IPv4 tail, rewritten as two groups *)
+  let expand_tail parts =
+    match List.rev parts with
+    | last :: rest when String.contains last '.' -> (
+        match parse_ipv4 last with
+        | Some raw ->
+            let hi = (Char.code raw.[0] lsl 8) lor Char.code raw.[1] in
+            let lo = (Char.code raw.[2] lsl 8) lor Char.code raw.[3] in
+            Some (List.rev rest @ [ Printf.sprintf "%x" hi; Printf.sprintf "%x" lo ])
+        | None -> None)
+    | _ -> Some parts
+  in
+  let groups_of parts =
+    let rec go acc = function
+      | [] -> Some (List.rev acc)
+      | p :: rest -> (
+          match group p with
+          | Some v -> go (v :: acc) rest
+          | None -> None)
     in
-    match parse_v4 host with
-    | Some raw -> List.mem raw leaf.cert_san_ip
-    | None -> false (* IPv6 SAN matching not yet; fail closed *)
-  end
-  else
-    List.exists
-      (fun pat ->
-         let pat = String.lowercase_ascii pat in
-         if String.length pat > 2 && String.sub pat 0 2 = "*." then begin
-           let suffix = String.sub pat 1 (String.length pat - 1) in
-           let hl = String.length host and sl = String.length suffix in
-           hl > sl
-           && String.sub host (hl - sl) sl = suffix
-           && not
-                (String.contains
-                   (String.sub host 0 (hl - sl))
-                   '.')
-         end
-         else pat = host)
-      leaf.cert_san_dns
+    go [] parts
+  in
+  let find_double_colon =
+    let n = String.length s in
+    let rec go i acc =
+      if i + 1 >= n then List.rev acc
+      else if s.[i] = ':' && s.[i + 1] = ':' then go (i + 2) (i :: acc)
+      else go (i + 1) acc
+    in
+    go 0 []
+  in
+  let to_bytes groups =
+    if List.length groups <> 8 then None
+    else
+      Some
+        (String.init 16 (fun i ->
+             let g = List.nth groups (i / 2) in
+             Char.chr (if i mod 2 = 0 then g lsr 8 else g land 0xff)))
+  in
+  match find_double_colon with
+  | [] -> (
+      (* no compression: exactly 8 groups (v4 tail counts as 2) *)
+      match expand_tail (String.split_on_char ':' s) with
+      | Some parts -> (
+          match groups_of parts with
+          | Some groups -> to_bytes groups
+          | None -> None)
+      | None -> None)
+  | [ i ] -> (
+      let left = String.sub s 0 i in
+      let right = String.sub s (i + 2) (String.length s - i - 2) in
+      let left_parts =
+        if left = "" then [] else String.split_on_char ':' left
+      in
+      let right_parts =
+        if right = "" then [] else String.split_on_char ':' right
+      in
+      match expand_tail right_parts with
+      | None -> None
+      | Some right_parts -> (
+          match (groups_of left_parts, groups_of right_parts) with
+          | Some lg, Some rg ->
+              let zeros = 8 - List.length lg - List.length rg in
+              if zeros < 1 then None
+              else
+                to_bytes
+                  (lg @ List.init zeros (fun _ -> 0) @ rg)
+          | _ -> None))
+  | _ -> None
+
+(* UTF-8 decode; None on invalid sequences *)
+let utf8_codepoints s =
+  let n = String.length s in
+  let rec go i acc =
+    if i >= n then Some (List.rev acc)
+    else begin
+      let b = Char.code s.[i] in
+      if b < 0x80 then go (i + 1) (b :: acc)
+      else begin
+        let len, cp0 =
+          if b >= 0xc2 && b <= 0xdf then (2, b land 0x1f)
+          else if b >= 0xe0 && b <= 0xef then (3, b land 0x0f)
+          else if b >= 0xf0 && b <= 0xf4 then (4, b land 0x07)
+          else (0, 0)
+        in
+        if len = 0 || i + len > n then None
+        else begin
+          let cp = ref cp0 and ok = ref true in
+          for j = 1 to len - 1 do
+            let cb = Char.code s.[i + j] in
+            if cb land 0xc0 <> 0x80 then ok := false
+            else cp := (!cp lsl 6) lor (cb land 0x3f)
+          done;
+          let min_cp = [| 0; 0; 0x80; 0x800; 0x10000 |].(len) in
+          if
+            (not !ok) || !cp < min_cp || !cp > 0x10ffff
+            || (!cp >= 0xd800 && !cp <= 0xdfff)
+          then None
+          else go (i + len) (!cp :: acc)
+        end
+      end
+    end
+  in
+  go 0 []
+
+(* RFC 3492 punycode for one label; basic lowercase folding for the
+   common scripts (full UTS46 mapping is out of scope: URL parsers
+   upstream normally hand us the A-label already). *)
+let idna_label label =
+  match utf8_codepoints label with
+  | None -> label
+  | Some cps ->
+      if List.for_all (fun cp -> cp < 0x80) cps then
+        String.lowercase_ascii label
+      else begin
+        let lower cp =
+          if cp >= 0x41 && cp <= 0x5a then cp + 32
+          else if cp >= 0xc0 && cp <= 0xde && cp <> 0xd7 then cp + 32
+          else if cp >= 0x391 && cp <= 0x3a1 then cp + 32
+          else if cp >= 0x3a3 && cp <= 0x3ab then cp + 32
+          else if cp >= 0x410 && cp <= 0x42f then cp + 32
+          else cp
+        in
+        let cps = List.map lower cps in
+        let buf = Buffer.create (String.length label + 8) in
+        Buffer.add_string buf "xn--";
+        let basic =
+          List.filter (fun cp -> cp < 0x80) cps
+        in
+        List.iter (fun cp -> Buffer.add_char buf (Char.chr cp)) basic;
+        let b = List.length basic in
+        if b > 0 then Buffer.add_char buf '-';
+        let adapt delta numpoints first =
+          let delta = if first then delta / 700 else delta / 2 in
+          let delta = delta + (delta / numpoints) in
+          let k = ref 0 in
+          let d = ref delta in
+          while !d > 455 do
+            d := !d / 35;
+            k := !k + 36
+          done;
+          !k + (37 * !d / (!d + 38))
+        in
+        let digit d =
+          Char.chr (if d < 26 then Char.code 'a' + d else Char.code '0' + d - 26)
+        in
+        let n = ref 128 and delta = ref 0 and bias = ref 72 in
+        let h = ref b in
+        let total = List.length cps in
+        while !h < total do
+          let m =
+            List.fold_left
+              (fun acc cp -> if cp >= !n && cp < acc then cp else acc)
+              max_int cps
+          in
+          delta := !delta + ((m - !n) * (!h + 1));
+          n := m;
+          List.iter
+            (fun cp ->
+               if cp < !n then incr delta
+               else if cp = !n then begin
+                 let q = ref !delta in
+                 let k = ref 36 in
+                 let rec emit () =
+                   let t =
+                     if !k <= !bias then 1
+                     else if !k >= !bias + 26 then 26
+                     else !k - !bias
+                   in
+                   if !q >= t then begin
+                     Buffer.add_char buf (digit (t + ((!q - t) mod (36 - t))));
+                     q := (!q - t) / (36 - t);
+                     k := !k + 36;
+                     emit ()
+                   end
+                 in
+                 emit ();
+                 Buffer.add_char buf (digit !q);
+                 bias := adapt !delta (!h + 1) (!h = b);
+                 delta := 0;
+                 incr h
+               end)
+            cps;
+          incr delta;
+          incr n
+        done;
+        Buffer.contents buf
+      end
+
+let hostname_matches ~host leaf =
+  let host =
+    let h = String.trim host in
+    let h =
+      if
+        String.length h >= 2 && h.[0] = '['
+        && h.[String.length h - 1] = ']'
+      then String.sub h 1 (String.length h - 2)
+      else h
+    in
+    if String.length h > 1 && h.[String.length h - 1] = '.' then
+      String.sub h 0 (String.length h - 1)
+    else h
+  in
+  let ip =
+    if String.contains host ':' then parse_ipv6 host else parse_ipv4 host
+  in
+  match ip with
+  | Some raw -> List.mem raw leaf.cert_san_ip
+  | None ->
+      if String.contains host ':' then false
+      else begin
+        let host =
+          String.concat "."
+            (List.map idna_label (String.split_on_char '.' host))
+        in
+        let host_labels = String.split_on_char '.' host in
+        if List.exists (fun l -> l = "") host_labels then false
+        else
+          List.exists
+            (fun pat ->
+               let pat = String.lowercase_ascii pat in
+               let pat =
+                 if
+                   String.length pat > 1
+                   && pat.[String.length pat - 1] = '.'
+                 then String.sub pat 0 (String.length pat - 1)
+                 else pat
+               in
+               let labels = String.split_on_char '.' pat in
+               if List.exists (fun l -> l = "") labels then false
+               else if not (String.contains pat '*') then pat = host
+               else begin
+                 (* wildcard: leftmost label only, >= 3 labels,
+                    same label count, '*' glob within the label *)
+                 match (labels, host_labels) with
+                 | first :: rest, hfirst :: hrest
+                   when List.length labels >= 3
+                        && List.length labels = List.length host_labels
+                        && rest = hrest
+                        && List.for_all
+                             (fun l -> not (String.contains l '*'))
+                             rest ->
+                     let glob pat s =
+                       let lp = String.length pat and ls = String.length s in
+                       let rec go pi si =
+                         if pi = lp then si = ls
+                         else if pat.[pi] = '*' then
+                           go (pi + 1) si
+                           || (si < ls && go pi (si + 1))
+                         else
+                           si < ls && pat.[pi] = s.[si]
+                           && go (pi + 1) (si + 1)
+                       in
+                       go 0 0
+                     in
+                     glob first hfirst
+                 | _ -> false
+               end)
+            leaf.cert_san_dns
+      end
 
 let load_anchors_pem pem =
   match pem_blocks ~label:"CERTIFICATE" pem with

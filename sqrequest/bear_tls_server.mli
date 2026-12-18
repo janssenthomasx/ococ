@@ -406,10 +406,13 @@ val verify_server_chain :
   string list ->
   (unit, string) result
 (** Verify a server certificate chain (DER, leaf first): validity
-    window, path building to an anchor (system CA bundle when
-    [anchors_pem] is [None]), CA basic-constraints/path-len,
-    serverAuth EKU, and [host] against SAN dNSName (single-label
-    wildcard) or SAN iPAddress (IPv4). Fails closed with a loud
+    window of every path cert including the anchor, path building
+    to an anchor (system CA bundle when [anchors_pem] is [None]),
+    CA basic-constraints/path-len, KeyUsage (leaf digitalSignature,
+    issuer keyCertSign), serverAuth EKU, NameConstraints over
+    DNS/IP SANs, duplicate/unknown-critical extension rejection,
+    and [host] against SAN dNSName (Bun/Node wildcard + IDN rules)
+    or SAN iPAddress (IPv4 and IPv6). Fails closed with a loud
     message; no CN fallback. *)
 
 val verify_certificate_verify :

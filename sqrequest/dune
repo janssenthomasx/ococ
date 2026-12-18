@@ -6,3 +6,8 @@
   (language c)
   (names sq_stubs)
   (flags -D_GNU_SOURCE -fPIC)))
+
+(test
+ (name test_tls3)
+ (modules test_tls3 bear_tls_server bear_chacha bear_mlkem)
+ (libraries unix threads))
