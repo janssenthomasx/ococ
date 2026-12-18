@@ -2183,8 +2183,8 @@ let session_command ctx request params =
         match
           Goal_wire.execute_server_command ~session_id ~name ~text ~payload
         with
-        | Some (Ok ()) ->
-            wake ();
+        | Some (Ok drives) ->
+            if drives then wake ();
             Ok no_content
         | Some (Error message) -> command_execution_error name message
         | None -> command_not_found name

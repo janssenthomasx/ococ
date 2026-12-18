@@ -355,7 +355,10 @@ let sweep t =
 
 let is_root_fallback = Session.is_exact_root_fallback
 
-let execute t ~session_id (input : prompt_input) =
+(* Ok true = a kickoff/resume synthetic (or attached prompt) was
+   admitted and drives a turn; Ok false = pause/clear wrote state
+   only, no turn (goal.ts: those branches return after write). *)
+let execute_outcome t ~session_id (input : prompt_input) =
   let goal = read t session_id in
   match
     Goal.command ~goal ~text:input.text ~id:(t.ops.new_id ())
@@ -364,12 +367,15 @@ let execute t ~session_id (input : prompt_input) =
   | Goal.Command_error message -> Error message
   | Goal.Write next ->
       write t session_id next;
-      Ok ()
+      Ok false
   | Goal.Resume resumed ->
       write t session_id (Some resumed);
+      (* goal.ts resume synthetic carries no delivery: steer,
+         even when the command arrived queued *)
       t.ops.synthetic ~session_id ~text:(Goal.resume_text resumed)
-        ~description:None ~metadata:(metadata resumed.id) ~delivery:input.delivery;
-      Ok ()
+        ~description:None ~metadata:(metadata resumed.id)
+        ~delivery:Session_runner.Steer;
+      Ok true
   | Goal.Create created ->
       write t session_id (Some created);
       (match t.ops.get_session session_id with
@@ -388,7 +394,10 @@ let execute t ~session_id (input : prompt_input) =
         t.ops.synthetic ~session_id ~text:kickoff
           ~description:(Some (Goal.kickoff_description created.objective))
           ~metadata:(metadata created.id) ~delivery:input.delivery;
-      Ok ()
+      Ok true
+
+let execute t ~session_id input =
+  Result.map (fun _ -> ()) (execute_outcome t ~session_id input)
 
 (* Command registration shape for the server command list the TUI
    completes from (ctx.command.transform editor.add). *)
@@ -433,5 +442,5 @@ let notify_deleted session_id =
 let execute_server_command ~session_id ~name ~text ~payload =
   match !current with
   | Some t when name = Goal.command_name ->
-      Some (execute t ~session_id (prompt_input_of_payload ~text payload))
+      Some (execute_outcome t ~session_id (prompt_input_of_payload ~text payload))
   | _ -> None

@@ -164,6 +164,15 @@ let is_compact_command input = lower (trim input) = "/compact"
 let is_settings_command input = lower (trim input) = "/settings"
 let is_editor_command input = lower (trim input) = "/editor"
 
+(* /goal server command (parseSlashHead, case-sensitive) *)
+let is_goal_command input =
+  let text = trim input in
+  text = "/goal"
+  || (String.length text > 6
+      && String.sub text 0 5 = "/goal"
+      && (text.[5] = ' ' || text.[5] = '\t' || text.[5] = '\n'
+         || text.[5] = '\r'))
+
 let take_last limit list =
   let len = List.length list in
   if len <= limit then list
@@ -795,6 +804,21 @@ let submit state =
   else if state.mode <> Shell && is_compact_command text then
     ( push_history { state with input = ""; cursor = 0 } text,
       Compact )
+  else if state.mode <> Shell && is_goal_command text then
+    (* server command: no user message; transport executes the
+       goal command, kickoff synthetic drives the turn *)
+    let state =
+      push_history
+        {
+          state with
+          input = "";
+          cursor = 0;
+          first = false;
+          notice = "";
+        }
+        text
+    in
+    (state, Submit text)
   else if state.mode = Shell then
     (* Shell turns are not user prompts: no add_user (the command
        must never reach the model as a prompt); scrollback shows

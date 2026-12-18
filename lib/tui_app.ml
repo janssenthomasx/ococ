@@ -479,6 +479,17 @@ let server_command_hook :
      (string option, string) result option)
     ref =
   ref (fun ~session_id:_ ~name:_ ~args:_ -> None)
+
+(* Busy /goal executes at once (session.command delivery steer:
+   pause/clear land immediately, kickoff/resume synthetic steers
+   into the running turn), never as a pending user prompt. The
+   cli fills this with the goal plugin execute; Ok true = a
+   synthetic was admitted. *)
+let goal_command_hook :
+    (session_id:string -> text:string -> (bool, string) result) option ref =
+  ref None
+
+let set_goal_command_hook hook = goal_command_hook := Some hook
 let debug_fps_is_enabled () = !debug_fps_enabled
 let set_frame_stats ~fps ~frame_ms = debug_fps_stats := (fps, frame_ms)
 
@@ -2983,6 +2994,17 @@ let commit_staged_revert (session : Session.t) =
       session.Session.revert <- None;
       Session.touch session
 
+(* typed /goal server command (parseSlashHead name goal) *)
+let is_goal_command_text text =
+  let trimmed = String.trim text in
+  trimmed = "/goal"
+  || (String.length trimmed > 6
+      && String.sub trimmed 0 6 = "/goal "
+      || String.length trimmed > 6
+         && String.sub trimmed 0 5 = "/goal"
+         && (trimmed.[5] = '\t' || trimmed.[5] = '\n'
+            || trimmed.[5] = '\r'))
+
 let admit_user ?id ?files ?time_created state text =
   let session = (tui state).Tui.session in
   commit_staged_revert session;
@@ -3944,7 +3966,9 @@ let rec dispatch_command state command =
           (* idle boundary: the queued prompt is picked up at
              once (inbox plan reach "input") *)
           let entry = List.hd (List.rev state.queued) in
-          admit_user ~id:entry.pending_id ~files state text;
+          if not (is_goal_command_text text) then
+            admit_user ~id:entry.pending_id ~files
+              ~time_created:entry.pending_admitted_at state text;
           let live = Tui_live.begin_turn state.live text in
           ({ state with live }, Submit text)
         end
@@ -5075,7 +5099,7 @@ let open_after_sign_in state integration_id =
 
 (* --- submit / turn passthrough --- *)
 
-let submit_prompt_inner ?(files = []) state text =
+let submit_prompt_inner ?(files = []) ?(admit = true) state text =
   (* /secret <NAME> [discarded...]: masked write-only entry; only
      the name token is read so a typed value is never echoed or
      stored. /secret remove <NAME> removes. *)
@@ -5133,7 +5157,7 @@ let submit_prompt_inner ?(files = []) state text =
     (admit_pending state ~delivery:Steer ~text ~files, Continue)
   else begin
     commit_model_selection state;
-    admit_user ~files state text;
+    if admit then admit_user ~files state text;
     let app = state.live.app in
     let tui =
       { app.tui with placeholder_index = app.tui.placeholder_index + 1 }
@@ -5254,8 +5278,32 @@ let submit_prompt ?(files = []) state text =
                      it as a bare Command only wrote the kickoff
                      into history and never started the turn, so
                      the next ordinary prompt answered
-                     kickoff+prompt together. *)
-                  submit_prompt_inner ~files state text
+                     kickoff+prompt together. Busy: execute at
+                     once via the goal hook (pause/clear land
+                     immediately, kickoff/resume synthetic steers
+                     into the running turn), never as a pending
+                     user prompt. Idle: no /goal user message is
+                     admitted (goal.ts synthetic notice row only),
+                     and pause/clear/status drive no turn. *)
+                  if is_running state then
+                    match !goal_command_hook with
+                    | Some hook -> (
+                        match
+                          hook
+                            ~session_id:
+                              (Session.id (tui state).Tui.session)
+                            ~text:args
+                        with
+                        | Ok _ -> (state, Continue)
+                        | Error message ->
+                            ( show_toast state
+                                (Tui_screens.toast_make
+                                   ~title:"Failed to run command"
+                                   ~variant:Tui_screens.Toast_error
+                                   message),
+                              Continue ))
+                    | None -> submit_prompt_inner ~files state text
+                  else submit_prompt_inner ~files ~admit:false state text
               | None -> submit_prompt_inner ~files state text)))
   | None -> submit_prompt_inner ~files state text
 
@@ -5562,8 +5610,10 @@ let dequeue state =
   let session_id = Session.id (tui state).Tui.session in
   match next_pending state session_id with
   | state, Some entry ->
-      admit_user ~id:entry.pending_id ~files:entry.pending_files
-        ~time_created:entry.pending_admitted_at state entry.pending_text;
+      if not (is_goal_command_text entry.pending_text) then
+        admit_user ~id:entry.pending_id ~files:entry.pending_files
+          ~time_created:entry.pending_admitted_at state
+          entry.pending_text;
       let live = Tui_live.begin_turn state.live entry.pending_text in
       ({ state with live }, Submit entry.pending_text)
   | state, None -> (state, Continue)
@@ -5965,10 +6015,12 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
                             };
                         }
                       in
-                      admit_user ~id:entry.pending_id
-                        ~files:entry.pending_files
-                        ~time_created:entry.pending_admitted_at admit_state
-                        entry.pending_text;
+                      if not (is_goal_command_text entry.pending_text)
+                      then
+                        admit_user ~id:entry.pending_id
+                          ~files:entry.pending_files
+                          ~time_created:entry.pending_admitted_at
+                          admit_state entry.pending_text;
                       Some entry
                   | next_state, None ->
                       state := next_state;
@@ -8533,6 +8585,32 @@ let content_lines_inner ?color ~width ~height state =
               :: rest
           | [] -> [ Tui.truncate prompt_width inline ]
       in
+      (* footer.tsx GoalStatus: ◎ goal[/paused|/met] left of
+         usage, colored by status; click opens GoalDialog *)
+      let prompt_footer =
+        match state.goal_view with
+        | None -> prompt_footer
+        | Some goal ->
+            let theme = (tui state).Tui.theme in
+            let fg =
+              match goal.Tui_screens.goal_status with
+              | Tui_screens.Goal_paused ->
+                  theme.text_feedback_warning.base
+              | Goal_complete -> theme.text_feedback_success.base
+              | Goal_active -> theme.text_muted
+            in
+            let label =
+              Tui_screens.goal_footer_label goal.goal_status
+            in
+            (match prompt_footer with
+             | first :: rest ->
+                 Tui.truncate prompt_width
+                   (styled ?color state ~fg label
+                    ^ styled ?color state ~fg:theme.text_muted " · "
+                    ^ first)
+                 :: rest
+             | [] -> [ styled ?color state ~fg label ])
+      in
       center_prompt (slot_compose state "prompt.footer" prompt_footer)
     in
     if home then
@@ -10174,7 +10252,35 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
               steer
         else None
       in
-      if state.tab_menu <> None then
+      let goal_click =
+        plain_click && state.dialog = None && state.panel = None
+        && state.connect_view = None && state.goal_view <> None
+        &&
+        let label =
+          Tui_screens.goal_footer_label
+            (Option.get state.goal_view).goal_status
+        in
+        let lines = render_lines ~color:false ~width:w ~height:h state in
+        match List.nth_opt lines y with
+        | None -> false
+        | Some line ->
+            let rec find j =
+              j + String.length label <= String.length line
+              && (String.sub line j (String.length label) = label
+                  || find (j + 1))
+            in
+            let rec start j =
+              if j + String.length label > String.length line then -1
+              else if String.sub line j (String.length label) = label
+              then j
+              else start (j + 1)
+            in
+            find 0
+            && x >= start 0
+            && x < start 0 + Tui.text_width label + 2
+      in
+      if goal_click then (open_goal state state.goal_view, Continue)
+      else if state.tab_menu <> None then
         (* TabContextMenu portal: backdrop mouseDown closes,
            hover highlights actionable rows, mouseUp runs *)
         match tab_menu_geometry state with

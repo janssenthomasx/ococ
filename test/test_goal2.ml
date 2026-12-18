@@ -65,13 +65,13 @@ let () =
      Goal_wire.execute_server_command ~session_id:"ses_1" ~name:"goal"
        ~text:"Ship it" ~payload:(Json.Object [])
    with
-   | Some (Ok ()) -> ()
+   | Some (Ok true) -> ()
    | _ -> assert false);
   (match
      Goal_wire.execute_server_command ~session_id:"ses_1" ~name:"goal"
        ~text:"pause" ~payload:(Json.Object [])
    with
-   | Some (Ok ()) -> ()
+   | Some (Ok false) -> ()
    | _ -> assert false);
   assert (
     Goal_wire.execute_server_command ~session_id:"ses_1" ~name:"other"

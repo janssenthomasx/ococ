@@ -49,6 +49,7 @@ type data = {
   (* default model (provider, id) once the catalog has landed;
      fills an empty first-frame selection on refresh *)
   default_model : (string * string) option;
+  goal : Tui_screens.goal_view option;
 }
 
 let empty_data =
@@ -79,6 +80,7 @@ let empty_data =
     plugin_commands = [];
     workspace_name = None;
     default_model = None;
+    goal = None;
   }
 
 (* dialog-model.tsx entries from the usable catalog: enabled chat
@@ -729,7 +731,7 @@ let tabs_scope_of settings_stored =
 
 let data_of ?commands ?(plugin_commands = []) ?(server_commands = [])
     ?(plugin_slot_texts = []) ?plugin_panel
-    ?default_model
+    ?default_model ?goal
     ?workspace_name
     ?themes ?theme_name ?theme_mode ?screens
     ?(usage_lines = []) ?usage_view
@@ -876,6 +878,7 @@ let data_of ?commands ?(plugin_commands = []) ?(server_commands = [])
     plugin_commands;
     workspace_name;
     default_model;
+    goal;
   }
 
 (* sidebar/footer.tsx: getting-started card while no provider is
@@ -1085,6 +1088,7 @@ let refresh_data state data =
     |> fun s -> Tui_app.set_plugin_failed s data.plugin_failed
     |> fun s -> Tui_app.set_skills s data.skills
     |> fun s -> Tui_app.set_debug_entries s data.debug_entries
+    |> fun s -> Tui_app.set_goal s data.goal
     |> fun s ->
     (* catalog landing after first frame must also sync the
        current model's variant list, or ctrl+t stays a no-op
@@ -3774,7 +3778,31 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                        ~variant:Tui_screens.Toast_error
                        "Failed to export session"));
              loop ()
-         | Go_upsell_action _ | Go_connect_cancel | Goal_command _
+         | Goal_command text -> (
+             (* GoalDialog pause/resume/clear via session.command;
+                failure toast Failed to update the goal *)
+             (match !Tui_app.goal_command_hook with
+              | Some hook -> (
+                  match
+                    hook
+                      ~session_id:
+                        (Session.id (Tui_app.tui !state).Tui.session)
+                      ~text
+                  with
+                  | Ok _ -> ()
+                  | Error message ->
+                      state :=
+                        Tui_app.show_toast !state
+                          (Tui_screens.toast_make
+                             ~title:"Failed to update the goal"
+                             ~variant:Tui_screens.Toast_error message))
+              | None -> ());
+             (match hooks.on_refresh_data () with
+              | Some data -> state := refresh_data !state data
+              | None -> ());
+             draw ~force:true ();
+             loop ())
+         | Go_upsell_action _ | Go_connect_cancel
          | Alert_confirm | Export_result_close
          | Workspace_changes_choice _ | Workspace_changes_cancel ->
              loop ()

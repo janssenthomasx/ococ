@@ -1416,6 +1416,12 @@ type goal_view = {
 
 let goal_title = "Goal"
 
+(* footer.tsx GoalStatus label *)
+let goal_footer_label = function
+  | Goal_active -> "◎ goal"
+  | Goal_paused -> "◎ goal paused"
+  | Goal_complete -> "◎ goal met"
+
 let goal_status_label = function
   | Goal_active -> "Active"
   | Goal_paused -> "Paused"

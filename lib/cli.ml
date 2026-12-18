@@ -34,7 +34,7 @@ let root_help =
   String.concat "\n"
     [
       "DESCRIPTION";
-      "  OpenCode command line interface (opencode-fast 0.1.31)";
+      "  OpenCode command line interface (opencode-fast 0.1.32)";
       "";
       "USAGE";
       "  opencode <subcommand> [flags] [<directory>]";
@@ -5145,6 +5145,11 @@ let acp_ask_hook :
     (Permission.request -> Permission.reply * string option) option ref =
   ref None
 
+(* ACP goal changed -> session_info_update _meta opencode/goal *)
+let acp_goal_hook :
+    (session_id:string -> Goal.state option -> unit) option ref =
+  ref None
+
 (* ACP slash command execution (turn.ts submit -> session.command):
    execute_server_command is defined with the serve section below;
    filled at module load. Returns Error message on failure. *)
@@ -5154,7 +5159,7 @@ let acp_command_hook :
      session_id:string ->
      name:string ->
      text:string ->
-     (unit, string) result)
+     (bool, string) result)
     option
     ref =
   ref None
@@ -8747,6 +8752,9 @@ let rec stream_turn ?ask ?on_retry ?(settle_final = false) ctx ~session
         goal_event `Step_ended;
         (match result with
          | Ok () -> goal_event `Execution_succeeded
+         | Error _
+           when Session_execution.is_interrupted session.Session.id ->
+             goal_event (`Execution_interrupted "user")
          | Error message -> goal_event (`Execution_failed message));
         result)
 
@@ -10164,8 +10172,48 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
       (match goal_of ctx with
        | Some goal when depth < Goal.max_rounds ->
            let before = Session.count session in
+           let background =
+             (* experimental.idle background: own running
+                shell/image/video jobs + own active child
+                sessions (subagent); descendants excluded *)
+             let jobs =
+               Background_jobs.list session.Session.id
+               |> List.filter_map
+                    (fun (job : Background_jobs.job) ->
+                      if job.status <> Background_jobs.Running then None
+                      else
+                        Some
+                          {
+                            Goal.kind =
+                              (match job.kind with
+                               | Background_jobs.Shell -> Goal.Shell
+                               | Image -> Goal.Image
+                               | Video -> Goal.Video);
+                            session_id = session.Session.id;
+                            command =
+                              Option.value job.command ~default:"";
+                          })
+             in
+             let children =
+               Session_store.list ctx.store ~limit:500 ()
+               |> List.filter_map (fun (child : Session.t) ->
+                      if
+                        child.parentID = Some session.Session.id
+                        && (Session_execution.is_active child.id
+                           || Session_deep.is_active ctx.deep child.id)
+                      then
+                        Some
+                          {
+                            Goal.kind = Goal.Subagent;
+                            session_id = session.Session.id;
+                            command = "";
+                          }
+                      else None)
+             in
+             jobs @ children
+           in
            Goal_wire.idle goal ~session_id:session.Session.id
-             ~background:[];
+             ~background;
            if Session.count session > before then
              stream_turn_depth ?ask ?on_retry ctx ~depth:(depth + 1)
               ~overflow_recovered:false ~session ~agent_id ~model ~emit
@@ -10807,9 +10855,12 @@ let build_goal ctx =
     ~db:(Option.map Store_wiring.db ctx.wired)
     ~generate
     ~emit_changed:(fun ~session_id goal ->
+      (match !acp_goal_hook with
+       | Some hook -> hook ~session_id goal
+       | None -> ());
       match !goal_event_producer with
       | Some producer ->
-          Server_events.publish producer ~type_:"goal.changed"
+          Server_events.publish producer ~type_:"rpc.opencode.goal.changed"
             ~data:
               (Json.Object
                  [
@@ -11816,9 +11867,42 @@ let mini_live_terminal ctx ~options session =
             session.Session.agent <- Some request.agent;
             (if request.Mini_live.model.Message.id <> "" then
                session.Session.model <- Some request.Mini_live.model);
+            let prompt = String.trim request.prompt in
+            let goal_text =
+              if prompt = "/goal" then Some ""
+              else if
+                String.length prompt > 6
+                && String.sub prompt 0 5 = "/goal"
+                && (prompt.[5] = ' ' || prompt.[5] = '\t'
+                   || prompt.[5] = '\n' || prompt.[5] = '\r')
+              then
+                Some (String.sub prompt 6 (String.length prompt - 6))
+              else None
+            in
             let result =
-              stream_turn ~ask ctx ~session ~agent_id:request.agent
-                ~model:request.Mini_live.model ~emit
+              match (goal_text, goal_of ctx) with
+              | Some text, Some goal -> (
+                  match
+                    Goal_wire.execute_outcome goal
+                      ~session_id:session.Session.id
+                      {
+                        Goal_wire.text;
+                        files = [];
+                        agents = [];
+                        skills = [];
+                        delivery = Session_runner.Steer;
+                      }
+                  with
+                  | Error message -> Error message
+                  | Ok false -> Ok ()
+                  | Ok true ->
+                      stream_turn ~ask ctx ~session
+                        ~agent_id:request.agent
+                        ~model:request.Mini_live.model ~emit)
+              | _ ->
+                  stream_turn ~ask ctx ~session
+                    ~agent_id:request.agent
+                    ~model:request.Mini_live.model ~emit
             in
             persist_session ctx session;
             match result with
@@ -12589,6 +12673,18 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       (string * string option * Message.model_ref option) option ref =
     ref None
   in
+  Tui_app.set_goal_command_hook (fun ~session_id ~text ->
+      match goal_of ctx with
+      | Some goal ->
+          Goal_wire.execute_outcome goal ~session_id
+            {
+              Goal_wire.text;
+              files = [];
+              agents = [];
+              skills = [];
+              delivery = Session_runner.Steer;
+            }
+      | None -> Error "Command not found: goal");
   let transport (request : Tui_live.request) emit ask =
     (* The turn runs against the session the prompt was admitted
        to: session.new/session.clear and tab switches replace the
@@ -12627,27 +12723,34 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
     let goal_text =
       if prompt = "/goal" then Some ""
       else if
-        String.length prompt > 6 && String.sub prompt 0 6 = "/goal "
+        String.length prompt > 6
+        && String.sub prompt 0 5 = "/goal"
+        && (prompt.[5] = ' ' || prompt.[5] = '\t' || prompt.[5] = '\n'
+           || prompt.[5] = '\r')
       then Some (String.sub prompt 6 (String.length prompt - 6))
       else None
     in
-    (match (goal_text, goal_of ctx) with
-     | Some text, Some goal -> (
-         match
-           Goal_wire.execute goal ~session_id:session.Session.id
-             {
-               Goal_wire.text;
-               files = [];
-               agents = [];
-               skills = [];
-               delivery = Session_runner.Steer;
-             }
-         with
-         | Ok () -> ()
-         | Error message ->
-             Session.record_turn_failure session message;
-             persist_session ctx session)
-     | _ -> ());
+    (* /goal command: pause/clear/status/error drive no model
+       turn; create/resume synthetic drives it (goal.ts) *)
+    let goal_outcome =
+      match (goal_text, goal_of ctx) with
+      | Some text, Some goal ->
+          Some
+            (Goal_wire.execute_outcome goal
+               ~session_id:session.Session.id
+               {
+                 Goal_wire.text;
+                 files = [];
+                 agents = [];
+                 skills = [];
+                 delivery = Session_runner.Steer;
+               })
+      | _ -> None
+    in
+    match goal_outcome with
+    | Some (Error message) -> Error message
+    | Some (Ok false) -> Ok ()
+    | _ ->
     (* --auto auto-accepts non-required asks once; required asks
        still go through the permission footer. *)
     let ask request =
@@ -12901,6 +13004,25 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         (Option.map
            (fun (ref : Message.model_ref) -> (ref.providerID, ref.id))
            (default_model_ref ctx))
+      ?goal:
+        (match goal_of ctx with
+         | Some goal -> (
+             match
+               Goal_wire.rpc_get goal !current_session.Session.id
+             with
+             | Some state ->
+                 Some
+                   {
+                     Tui_screens.goal_objective = state.Goal.objective;
+                     goal_status =
+                       (match state.Goal.status with
+                        | Goal.Active -> Tui_screens.Goal_active
+                        | Goal.Paused -> Tui_screens.Goal_paused
+                        | Goal.Complete -> Tui_screens.Goal_complete);
+                     goal_reason = state.Goal.reason;
+                   }
+             | None -> None)
+         | None -> None)
       ~plugin_commands:
         (match !tui_plugin_commands_hook with
          | Some commands -> commands ()
@@ -15485,7 +15607,8 @@ let acp_command args =
                             hook ctx ~directory:cwd ~session_id ~name
                               ~text:args
                           with
-                          | Ok () -> `Command
+                          | Ok true -> `Command
+                          | Ok false -> `Done
                           | Error message -> `Error message)
                       | None -> `Prompt)
                   | _ -> `Prompt
@@ -15779,6 +15902,20 @@ let acp_command args =
                 in
                 Some emit_event);
           acp_ask_hook := Some acp_ask;
+          acp_goal_hook :=
+            Some
+              (fun ~session_id goal ->
+                Acp.emit_session_update server ~session_id
+                  (Acp.session_info_update
+                     ~meta:
+                       (Json.Object
+                          [
+                            ( "opencode/goal",
+                              match goal with
+                              | Some state -> Goal.state_to_json state
+                              | None -> Json.Null );
+                          ])
+                     ()));
           acp_wake_emit_hook :=
             Some
               (fun ~session_id ~cwd ->
@@ -15835,6 +15972,7 @@ let acp_command args =
           acp_child_sink := None;
           acp_child_emit_hook := None;
           acp_ask_hook := None;
+          acp_goal_hook := None;
           acp_wake_emit_hook := None;
           acp_elicit_hook := None;
           close_context ctx;
@@ -17613,7 +17751,17 @@ let () =
             ~session_id ~name ~text
             ~payload:(Json.Object [ ("delivery", Json.String "steer") ])
         with
-        | Ok _ -> Ok ()
+        | Ok _ -> Ok true
+        | Error ("not_found", _) -> (
+            (* builtin goal plugin command, as in serve *)
+            ignore (goal_of ctx);
+            match
+              Goal_wire.execute_server_command ~session_id ~name ~text
+                ~payload:
+                  (Json.Object [ ("delivery", Json.String "steer") ])
+            with
+            | Some result -> result
+            | None -> Error ("Command not found: " ^ name))
         | Error (_, message) -> Error message);
   tui_server_command_hook :=
     Some
@@ -17975,6 +18123,32 @@ let configure_server_hooks ctx ~directory ~mcp_registry =
   Server_gap.rpc_handler_hook :=
     Some
       (fun ~rpc_id ~method_ ~input ->
+        (* builtin goal plugin RPC (schema/goal.ts Definition):
+           get -> State | null *)
+        if rpc_id = Goal.plugin_id && method_ = "get" then
+          match
+            Option.bind input (fun input ->
+                Option.bind (Json.find "sessionID" input) Json.as_string)
+          with
+          | Some session_id -> (
+              match goal_of ctx with
+              | Some goal ->
+                  Ok
+                    (Some
+                       (match Goal_wire.rpc_get goal session_id with
+                        | Some state -> Goal.state_to_json state
+                        | None -> Json.Null))
+              | None ->
+                  Error
+                    ( "rpc.unavailable",
+                      "RPC is unavailable: " ^ rpc_id,
+                      None ))
+          | None ->
+              Error
+                ( "rpc.invalid_input",
+                  "Invalid RPC input",
+                  None )
+        else
         match
           Option.bind ctx.plugin_wiring (fun wiring ->
               Plugin_wiring.host_for_rpc wiring ~rpc_id)
