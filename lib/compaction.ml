@@ -1204,9 +1204,7 @@ let split_conversation entries keep =
         last_index_where (fun (entry, _) -> is_task_input entry) rendered
       in
       let start =
-        if start > 0 then
-          if latest_input > 0 && start > latest_input then latest_input
-          else start
+        if start > 0 then start
         else
           (* Everything fits: keep only the latest exchange rather
              than duplicating the whole conversation. *)
@@ -1242,13 +1240,6 @@ let recent_user_messages entries keep =
   let users = entries |> List.filter is_task_input |> List.map strip_skills in
   let sizes = List.map estimate_entry users in
   let start = oldest_to_drop sizes keep in
-  (* Keep the latest user whole even over budget (see
-     split_conversation). *)
-  let start =
-    if users <> [] && start >= List.length users then
-      List.length users - 1
-    else start
-  in
   List.filteri (fun index _ -> index >= start) users
 
 (* One retained entry as a canonical LLM message (toLLMMessages over

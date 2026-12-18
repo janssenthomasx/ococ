@@ -2193,6 +2193,8 @@ type context = {
   config_wire : Config_wire.t;
 }
 
+let shell_notice_ctx : context option ref = ref None
+
 (* Package plugin installer (plugin/module.ts Npm.add branch),
    filled after plugin_install below; load_context passes it to
    Cli_wire.load_plugins so configured package specifiers install
@@ -2796,6 +2798,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
       merged_base := base;
       ctx.catalog <- finalize_catalog base);
   ctx_ref := Some ctx;
+  shell_notice_ctx := Some ctx;
   let apply_server_plugins () =
     let agents, catalog, plugin_commands, plugin_default_model, plugin_wiring =
       load_server_plugins agents !catalog_base
@@ -3928,9 +3931,12 @@ let last_assistant_text (session : Session.t) =
    inbox (filled where wake_session is defined). *)
 let notice_wake_hook : (context -> string -> unit) option ref = ref None
 
+
 let wake_for_notice ctx session_id =
-  if not (Session_execution.is_active session_id) then
-    Option.iter (fun wake -> wake ctx session_id) !notice_wake_hook
+  (* synthetic.ts: admit + unconditional wake; an active drain
+     coalesces into pendingWake and a successor drain runs after
+     settle, so a notice landing in the final step is not lost. *)
+  Option.iter (fun wake -> wake ctx session_id) !notice_wake_hook
 
 (* background-result notice for a settled subagent
    (subagent-completion.ts deliver): admitted into the parent
@@ -6931,7 +6937,8 @@ and wake_session_ids ctx ?current_session_id ~inbox_ids session_id =
         Option.value (Hashtbl.find_opt wake_pending_inbox session_id)
           ~default:[]
       in
-      Hashtbl.replace wake_pending_inbox session_id (pending @ inbox_ids);
+      Hashtbl.replace wake_pending_inbox session_id
+        (pending @ if inbox_ids = [] then [ "" ] else inbox_ids);
       Mutex.unlock wake_mutex
     end;
     if not already then
@@ -7678,18 +7685,20 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
      intermediate assistant settled below is already in the
      session, so it appears exactly once. A snapshot made the
      model answer without the newest instruction. *)
-  let load_history () =
-    ignore (Session_deep.promote_inbox ctx.deep session);
+  let load_history_count () =
+    let promoted = Session_deep.promote_inbox ctx.deep session in
     (* Window first, then the goal reminder: inserting the
        reminder into the full history put it before the
        compaction checkpoint, where the downstream window
        cut it -- after compaction the model forgot the goal. *)
     let windowed = Compaction.window_history (Session.history session) in
-    match goal_of ctx with
-    | Some goal ->
-        Goal_wire.context goal ~session_id:session.Session.id windowed
-    | None -> windowed
+    ( (match goal_of ctx with
+       | Some goal ->
+           Goal_wire.context goal ~session_id:session.Session.id windowed
+       | None -> windowed),
+      promoted )
   in
+  let load_history () = fst (load_history_count ()) in
   (* Multi-step tool loop (runner/llm.ts): each provider step's
      tool calls settle through Tool_loop (permission asks go to
      the surface [ask]: TUI footer, run noninteractive, serve
@@ -7746,7 +7755,10 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
         stash_turn_error session.Session.id error;
         Error (Session_runner.provider_error error)
     | None ->
-    let history = load_history () in
+    let history, promoted = load_history_count () in
+    (* runner/llm.ts: promoting new input resets the step
+       allowance (a steer batch resets it once). *)
+    let step = if promoted > 0 && step > 1 then 1 else step in
     let last_step =
       match agent.Agent.steps with
       | Some max -> step >= max
@@ -7761,7 +7773,19 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
         attempt = 1;
         last_step;
         system;
-        history;
+        history =
+          (if last_step then
+             history
+             @ [
+                 Message.assistant_text ~agent:agent_id ~model
+                   (match Codemode_agents_wire.expected_output session with
+                    | Some _ ->
+                        "This is your last step: only structured_output \
+                         will run. Call structured_output now with your \
+                         result."
+                    | None -> Tool_loop.max_steps_prompt);
+               ]
+           else history);
       }
     in
     let events = ref [] in
@@ -7913,7 +7937,54 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
     | Error _ as error -> error
     | Ok _ -> (
         match Turn.complete (Turn.fold (List.rev !events)) with
-        | Error _ -> Ok ()
+        | Error message ->
+            (* step.ts: no terminal finish is an incomplete-stream
+               provider failure, never a silent success. *)
+            Error
+              (Session_runner.provider_error ~retryable:true
+                 {
+                   Message.type_ = "incomplete-stream";
+                   message;
+                   status = None;
+                   retryAfterMs = None;
+                 })
+        | Ok turn
+          when turn.finish.reason = Turn.Content_filter
+               || turn.finish.reason = Turn.Unknown ->
+            (* step.ts: content-filter / unknown finish never run
+               tools; unsettled calls settle interrupted and the
+               step fails (unknown is incomplete-stream). *)
+            let error : Message.error =
+              if turn.finish.reason = Turn.Content_filter then
+                {
+                  type_ = "provider.content-filter";
+                  message =
+                    Option.value turn.finish.detail
+                      ~default:"The provider response was filtered.";
+                  status = None;
+                  retryAfterMs = None;
+                }
+              else
+                {
+                  type_ = "incomplete-stream";
+                  message =
+                    "The provider response ended with an unknown finish \
+                     reason.";
+                  status = None;
+                  retryAfterMs = None;
+                }
+            in
+            ignore
+              (Session.add_message session
+                 (Message.assistant ~agent:agent_id ~model
+                    ~time_completed:(Message.now_ms ()) ~finish:"error"
+                    ~error:(session_error error)
+                    (Message.fail_unsettled_tools turn.content)));
+            persist_session ctx session;
+            Error
+              (Session_runner.provider_error
+                 ~retryable:(turn.finish.reason = Turn.Unknown)
+                 error)
         | Ok turn ->
             let structured =
               Codemode_agents_wire.expected_output session
@@ -8049,6 +8120,55 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
               ignore (Session.add_message session assistant);
               persist_session ctx session;
               step_loop (step + 1)
+            else if turn.finish.reason = Turn.Length then
+              (* runner/llm.ts OutputLimit: length without tool
+                 continuation injects the synthetic continue prompt
+                 and reruns the same step; three length finishes in
+                 a row fail output-limit. *)
+              let recent =
+                Session.history session
+                |> List.filter_map (function
+                     | Message.User _ -> Some `User
+                     | Message.Assistant { finish; _ } ->
+                         Some (`Assistant finish)
+                     | _ -> None)
+                |> List.rev
+              in
+              let streak =
+                match recent with
+                | `Assistant (Some "length")
+                  :: `Assistant (Some "length") :: _ -> 2
+                | `Assistant (Some "length") :: _ -> 1
+                | _ -> 0
+              in
+              if streak >= 2 then
+                Error
+                  (Session_runner.provider_error
+                     {
+                       Message.type_ = "output-limit";
+                       message =
+                         "Response still truncated after two output \
+                          token limit continuations";
+                       status = None;
+                       retryAfterMs = None;
+                     })
+              else begin
+                ignore
+                  (Session.add_message session
+                     (Message.assistant ~agent:agent.id ~model
+                        ~time_completed:(Message.now_ms ())
+                        ~finish:"length" ~tokens:turn.tokens
+                        turn.content));
+                ignore
+                  (Session.add_message session
+                     (Message.synthetic
+                        "Your last response hit the output token limit \
+                         (stop reason: length). Do not apologize, \
+                         recap, or repeat yourself. Break the \
+                         remaining work into smaller pieces."));
+                persist_session ctx session;
+                step_loop step
+              end
             else Ok ())
   in
   match step_loop 1 with
@@ -8572,6 +8692,35 @@ and build_compaction_executor ctx =
       }
 
 let () =
+  Background_jobs.notify_hook :=
+    Some
+      (fun job ->
+        match !shell_notice_ctx with
+        | None -> ()
+        | Some ctx ->
+            let state = Background_jobs.status_to_string job.status in
+            let text =
+              Tool_media.background_notice ~kind:"shell" ~id:job.id
+                ~state job.body
+            in
+            ignore
+              (Session_deep.admit ctx.deep ~session_id:job.session_id
+                 ~id:("msg_" ^ Message.Identifier.ascending ())
+                 ~kind:"synthetic"
+                 ~payload:
+                   (Json.Object
+                      [
+                        ("text", Json.String text);
+                        ( "metadata",
+                          Json.Object
+                            [
+                              ("source", Json.String "shell");
+                              ("jobID", Json.String job.id);
+                              ("state", Json.String state);
+                            ] );
+                      ])
+                 ~delivery:"steer" ~admitted_after:0);
+            wake_for_notice ctx job.session_id);
   notice_wake_hook :=
     Some (fun ctx session_id -> wake_session ctx session_id);
   compaction_wake_ctx_hook :=
@@ -12185,6 +12334,31 @@ let acp_command args =
           let server =
             Acp.create_server ~version ~turn ~catalog:acp_catalog ()
           in
+          server.Acp.steer_handler <-
+            Some
+              (fun session_id prepared ->
+                if not (Session_execution.is_active session_id) then false
+                else begin
+                  List.iter
+                    (fun text ->
+                      ignore
+                        (Session_deep.admit ctx.deep ~session_id
+                           ~id:("msg_" ^ Message.Identifier.ascending ())
+                           ~kind:"synthetic"
+                           ~payload:
+                             (Json.Object [ ("text", Json.String text) ])
+                           ~delivery:"steer" ~admitted_after:0))
+                    prepared.Acp.synthetic;
+                  ignore
+                    (Session_deep.admit ctx.deep ~session_id
+                       ~id:("msg_" ^ Message.Identifier.ascending ())
+                       ~kind:"user"
+                       ~payload:
+                         (Json.Object
+                            [ ("text", Json.String prepared.Acp.text) ])
+                       ~delivery:"steer" ~admitted_after:0);
+                  true
+                end);
           acp_store := Some server.Acp.store;
           acp_server := Some server;
           acp_child_sink :=

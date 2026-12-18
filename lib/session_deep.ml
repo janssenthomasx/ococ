@@ -63,6 +63,7 @@ type state = {
   reverts : (string, revert) Hashtbl.t;
   active : (string, bool) Hashtbl.t;
   snapshot : Snapshot.t option ref;
+  inbox_mutex : Mutex.t;
 }
 
 let db_of state = !(state.db)
@@ -81,6 +82,7 @@ let make_state () =
     reverts = Hashtbl.create 16;
     active = Hashtbl.create 16;
     snapshot = ref None;
+    inbox_mutex = Mutex.create ();
   } in
   all_states := state :: !all_states;
   state
@@ -375,7 +377,7 @@ let rec message_json_of_json = function
    steers only -- queued prompts stay parked; the idle boundary
    ([`Input]) also promotes one queued prompt when no steers
    are waiting. *)
-let promote_inbox ?(reach = `Steer) state (session : Session.t) =
+let promote_inbox_locked ?(reach = `Steer) state (session : Session.t) =
   let pending =
     inbox_list state session.Session.id
     |> List.filter (fun item ->
@@ -462,7 +464,7 @@ let promote_inbox ?(reach = `Steer) state (session : Session.t) =
     items;
   !promoted
 
-let admit state ~session_id ~id ~kind ~payload ~delivery ~admitted_after =
+let admit_locked state ~session_id ~id ~kind ~payload ~delivery ~admitted_after =
   let enqueued_seq = !(state.next_seq) in
   state.next_seq := enqueued_seq + 1;
   let item =
@@ -480,6 +482,22 @@ let admit state ~session_id ~id ~kind ~payload ~delivery ~admitted_after =
   state.inbox := !(state.inbox) @ [ item ];
   persist_inbox_insert state item;
   item
+
+(* inbox.ts serialized: admit/promote/cancel/change are atomic
+   per session; a global lock is the conservative equivalent. *)
+let with_inbox_lock state f =
+  Mutex.lock state.inbox_mutex;
+  match f () with
+  | result -> Mutex.unlock state.inbox_mutex; result
+  | exception exn -> Mutex.unlock state.inbox_mutex; raise exn
+
+let promote_inbox ?reach state session =
+  with_inbox_lock state (fun () -> promote_inbox_locked ?reach state session)
+
+let admit state ~session_id ~id ~kind ~payload ~delivery ~admitted_after =
+  with_inbox_lock state (fun () ->
+      admit_locked state ~session_id ~id ~kind ~payload ~delivery
+        ~admitted_after)
 
 (* Cancel: unavailable items are a no-op (the handler swallows
    InboxConflictError); only an own pending item is removed. *)

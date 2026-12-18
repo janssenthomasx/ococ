@@ -122,6 +122,38 @@ let claimable session_id =
 
 let claim job = with_lock (fun () -> job.claimed <- true)
 
+(* shell.ts: a settled background shell sends its background-result
+   notice without waiting for a wait/list poll. The host installs
+   [notify]; the watch thread claims atomically so wait-inline and
+   notice never both deliver. *)
+let notify_hook : (job -> unit) option ref = ref None
+
+let watch job =
+  ignore
+    (Thread.create
+       (fun () ->
+         let rec loop () =
+           let settled =
+             with_lock (fun () ->
+                 refresh job;
+                 if job.status <> Running && not job.claimed
+                    && not job.quiet_cancelled
+                 then begin
+                   job.claimed <- true;
+                   true
+                 end
+                 else false)
+           in
+           if settled then
+             Option.iter (fun notify -> try notify job with _ -> ()) !notify_hook
+           else if job.status = Running then begin
+             Thread.delay 0.2;
+             loop ()
+           end
+         in
+         loop ())
+       ())
+
 let clear () = with_lock (fun () -> jobs := [])
 
 let settle_by_id id status body =

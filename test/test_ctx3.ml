@@ -102,7 +102,7 @@ let () =
   in
   assert (texts window = [ "q1"; "q2" ]);
 
-  (* --- split keeps the latest prompt verbatim even over budget --- *)
+  (* --- split: newest larger than keep is summarized (recentStart) --- *)
   let giant = Message.user (String.make 40000 'g') in
   let entries =
     Compaction.entries_of_history
@@ -114,14 +114,11 @@ let () =
   in
   (match Compaction.split_conversation entries 100 with
    | Some split ->
-       assert (split.keep_id = Some (Message.id giant));
-       assert (contains split.kept_text "gggg")
+       assert (split.keep_id = None);
+       assert (not (contains split.kept_text "gggg"))
    | None -> assert false);
   let retained = Compaction.recent_user_messages entries 100 in
-  assert (
-    List.exists
-      (fun entry -> Compaction.entry_id entry = Message.id giant)
-      retained);
+  assert (retained = []);
 
   (* --- goal reminder: after the checkpoint, objective once;
      kickoff synthetic counts as visible --- *)

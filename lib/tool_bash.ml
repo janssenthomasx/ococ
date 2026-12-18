@@ -599,7 +599,7 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input)
              under its shell ID for this session. *)
           (match session_id with
            | Some session_id ->
-               ignore
+               Background_jobs.watch
                  (Background_jobs.register ~session_id
                     ~kind:Background_jobs.Shell ~id:shell_id
                     ~command:input.command ~path:output_path

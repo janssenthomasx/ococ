@@ -798,6 +798,10 @@ type server = {
   (* Notifications the original sends after the response
      (available_commands_update / config_option_update on attach). *)
   mutable after_response : Json.t list;
+  (* _session/steering handler installed by the host: admit the
+     prepared prompt as a steer inbox item (resume:false);
+     returns false when no turn is running. *)
+  mutable steer_handler : (string -> prompt_content -> bool) option;
 }
 
 let create_server ?(version = default_version) ?(config_options = fun _ -> [])
@@ -816,6 +820,7 @@ let create_server ?(version = default_version) ?(config_options = fun _ -> [])
     emit_mutex = Mutex.create ();
     next_request_id = 1;
     after_response = [];
+    steer_handler = None;
   }
 
 (* elicitation/create round trip (acp/elicitation.ts ask): only
@@ -2866,16 +2871,20 @@ let steer server params =
         (invalid_params
            ~data:(obj [ ("details", str "sessionId and prompt are required") ])
            "Invalid steering request")
-  | Some session_id, Some _ ->
-  match Hashtbl.find_opt server.attached session_id with
-  | Some _ -> Ok (obj [ ("outcome", str "injected") ])
-  | None ->
-      Ok
-        (obj
-           [
-             ("outcome", str "promptRequired");
-             ("reason", str "noRunningTurn");
-           ])
+  | Some session_id, Some blocks -> (
+      match prepare_prompt blocks with
+      | Error e -> Error e
+      | Ok prepared -> (
+          match server.steer_handler with
+          | Some handler when handler session_id prepared ->
+              Ok (obj [ ("outcome", str "injected") ])
+          | _ ->
+              Ok
+                (obj
+                   [
+                     ("outcome", str "promptRequired");
+                     ("reason", str "noRunningTurn");
+                   ])))
 
 (* --- JSON-RPC framing --- *)
 
