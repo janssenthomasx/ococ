@@ -3461,6 +3461,15 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
           let live =
             {
               live with
+              (* esc arm lives in the drive state (poller); the
+                 stream copy never sees it, so a render between
+                 the two esc presses must not disarm, or the
+                 second press re-arms forever and esc never
+                 interrupts while tokens flow *)
+              Tui_live.interrupt_armed_at =
+                (if live.Tui_live.phase = Tui_live.Running then
+                   !state.live.Tui_live.interrupt_armed_at
+                 else None);
               Tui_live.app =
                 {
                   app with

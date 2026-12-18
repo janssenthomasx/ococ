@@ -1467,9 +1467,18 @@ let take_resize reader term : term_event option =
 let reader_pending reader =
   decoder_pending reader.decoder || reader.resized
   ||
-  match Notty_unix.winsize Unix.stdout with
-  | Some size -> size <> reader.last_size
-  | None -> false
+  (match Notty_unix.winsize Unix.stdout with
+   | Some size -> size <> reader.last_size
+   | None -> false)
+  ||
+  (* stdin readable: without this the mid-turn poller never
+     consumes terminal input at all (esc/mouse sat in the tty
+     buffer until the turn ended) *)
+  (try
+     match Unix.select [ Unix.stdin ] [] [] 0. with
+     | [], _, _ -> false
+     | _ -> true
+   with Unix.Unix_error _ -> false)
 
 let reader_event ?timeout reader term : term_event option =
   let rec loop deadline =
