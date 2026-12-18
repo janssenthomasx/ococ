@@ -2492,6 +2492,27 @@ let simulated_permission_list tools =
       else [ (name, permission); (catalog_path, permission) ])
     tools
 
+(* Process-wide catalog fetch singleton (memory red line): every
+   load_context / config reload used to build a fresh
+   Catalog_fetch.t, re-decode the whole catalog into a new copy,
+   and spawn another immortal refresh thread whose closure kept
+   that copy resident forever. Fresh-dir first run (config watcher
+   reloads while cache files appear) stacked copies toward GBs.
+   One fetch object + one refresh thread per (cache, source, file)
+   key; refresh callbacks accumulate so every live context still
+   re-finalizes on a refreshed catalog. *)
+type catalog_singleton = {
+  fetch : Catalog_fetch.t;
+  options : Catalog_fetch.options;
+  callbacks : (Models_catalog.catalog -> unit) list ref;
+  mutable thread_started : bool;
+}
+
+let catalog_singletons : (string, catalog_singleton) Hashtbl.t =
+  Hashtbl.create 4
+
+let catalog_singleton_mutex = Mutex.create ()
+
 let catalog_fetch_of (paths : Global_paths.t) =
   let options =
     {
@@ -2504,7 +2525,32 @@ let catalog_fetch_of (paths : Global_paths.t) =
       fetch_enabled = not (truthy_env "OPENCODE_DISABLE_MODELS_FETCH");
     }
   in
-  (options, Catalog_fetch.create options)
+  let key =
+    String.concat "\n"
+      [
+        options.cache_dir;
+        options.source;
+        Option.value options.file ~default:"";
+        string_of_bool options.fetch_enabled;
+      ]
+  in
+  Mutex.lock catalog_singleton_mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock catalog_singleton_mutex)
+    (fun () ->
+      match Hashtbl.find_opt catalog_singletons key with
+      | Some singleton -> singleton
+      | None ->
+          let singleton =
+            {
+              fetch = Catalog_fetch.create options;
+              options;
+              callbacks = ref [];
+              thread_started = false;
+            }
+          in
+          Hashtbl.replace catalog_singletons key singleton;
+          singleton)
 
 let load_catalog ?on_refresh (paths : Global_paths.t) =
   (* Simulation backend (simulation/src/backend): the models route
@@ -2521,11 +2567,19 @@ let load_catalog ?on_refresh (paths : Global_paths.t) =
     []
   end
   else
-  let options, fetch = catalog_fetch_of paths in
+  let singleton = catalog_fetch_of paths in
+  let options = singleton.options and fetch = singleton.fetch in
+  (match on_refresh with
+   | Some apply -> singleton.callbacks := apply :: !(singleton.callbacks)
+   | None -> ());
   match Catalog_fetch.get fetch with
   | Error _ -> []
   | Ok base ->
-      if options.file = None && options.fetch_enabled && base <> [] then begin
+      if
+        options.file = None && options.fetch_enabled && base <> []
+        && not singleton.thread_started
+      then begin
+        singleton.thread_started <- true;
         (* Original refreshes in the background (TTL); doing it
            inline blocked TUI startup for the full curl timeout on
            a fresh machine. The refreshed catalog lands in the
@@ -2542,14 +2596,21 @@ let load_catalog ?on_refresh (paths : Global_paths.t) =
                let rec loop () =
                  (match Catalog_fetch.refresh fetch with
                   | Catalog_fetch.Refreshed_catalog raw ->
-                      (match on_refresh with
-                       | Some apply -> (try apply raw with _ -> ())
-                       | None -> ())
+                      List.iter
+                        (fun apply -> try apply raw with _ -> ())
+                        !(singleton.callbacks);
+                      (* Raw pending/bundled copies are duplicates
+                         once applied; do not keep them resident. *)
+                      Catalog_fetch.release_transient fetch
                   | _ -> ());
                  (* catalog JSON parse churn leaves the major heap
                     mostly empty; compact so idle RSS returns the
-                    pages instead of holding ~70MB *)
-                 Gc.compact ();
+                    pages instead of holding ~70MB. Only when the
+                    heap is actually bloated: compacting with two
+                    catalogs live transiently doubles the copy. *)
+                 let stat = Gc.quick_stat () in
+                 if stat.Gc.heap_words > 2 * stat.Gc.live_words then
+                   Gc.compact ();
                  Thread.delay
                    (float_of_int Models_catalog.cache_ttl_ms /. 1000.);
                  loop ()
@@ -2566,8 +2627,10 @@ let load_catalog ?on_refresh (paths : Global_paths.t) =
 let load_catalog_cached (paths : Global_paths.t) =
   if simulation_enabled () then []
   else
-    let _options, fetch = catalog_fetch_of paths in
-    match Catalog_fetch.get fetch with Error _ -> [] | Ok base -> base
+    let singleton = catalog_fetch_of paths in
+    match Catalog_fetch.get singleton.fetch with
+    | Error _ -> []
+    | Ok base -> base
 
 (* Config discovery/load only, without store/catalog/plugins:
    for flag checks the original resolves before starting or

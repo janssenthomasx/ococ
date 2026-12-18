@@ -291,7 +291,23 @@ let decoded_cache_write options payload catalog =
         output_string channel "ocaml-opencode-catalog-v1\n";
         Marshal.to_channel channel catalog [];
         flush channel);
-    Unix.rename tmp path
+    Unix.rename tmp path;
+    (* Retention: only the current payload's decoded cache is
+       useful; older digests/days/versions otherwise accumulate
+       multi-MB marshal files forever. *)
+    (try
+       Array.iter
+         (fun name ->
+           if
+             name <> Filename.basename path
+             && String.length name > 16
+             && String.sub name 0 16 = "catalog-decoded-"
+             && Filename.check_suffix name ".marshal"
+           then
+             try Sys.remove (Filename.concat options.cache_dir name)
+             with _ -> ())
+         (Sys.readdir options.cache_dir)
+     with _ -> ())
   with _ -> ()
 
 (* decode_base through the decoded cache: warm starts skip
@@ -435,6 +451,10 @@ let write_cache ?(date_costs = []) t ~now_ms catalog ~etag ~digest =
     && kv_set t.options (meta_key t.options)
          (Json.to_string (Models_catalog.cache_meta_to_json meta))
   in
+  (* Next start loads from KV before bundled; without this it
+     gunzips + re-decodes the whole catalog once more before the
+     decoded marshal cache exists. *)
+  if ok then decoded_cache_write t.options entry.base catalog;
   t.memory_meta <- (if ok then None else Some meta);
   ok
 
@@ -790,6 +810,15 @@ let get ?now_ms t =
 
 let invalidate t = t.cached <- None
 
+(* After a refreshed catalog has been applied by the caller, the
+   raw pending copy and the bundled decode are duplicate full
+   catalogs held only by this fetch object (the refresh thread
+   closure keeps it alive for the process lifetime). Dropping
+   them keeps steady-state at one raw catalog (cached). *)
+let release_transient t =
+  t.pending <- None;
+  t.bundled_cache <- None
+
 (* --- refresh --- *)
 
 type refresh_outcome =
@@ -874,6 +903,9 @@ let refresh ?(force = false) ?(now_ms = now_ms ()) ?on_event t =
                   ignore
                     (write_cache ~date_costs t ~now_ms catalog ~etag ~digest);
                   t.pending <- Some (catalog, date_costs);
+                  (* The refreshed catalog supersedes the bundled
+                     decode; do not keep both raw copies resident. *)
+                  t.bundled_cache <- None;
                   invalidate t;
                   (match on_event with
                    | Some publish -> publish Refreshed

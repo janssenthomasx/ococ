@@ -156,4 +156,32 @@ let () =
   (* keep catalog resident like the real ctx does *)
   Printf.printf "catalog kept providers=%d prepared=%d\n%!"
     (List.length catalog) (List.length prepared);
+  (* fresh-dir stacking guard: repeated get on one fetch object
+     returns the same shared catalog (no re-decode copy), and
+     release_transient drops pending/bundled duplicates without
+     losing the cached catalog. *)
+  let fetch = Catalog_fetch.create opts in
+  let first =
+    match Catalog_fetch.get fetch with
+    | Ok catalog -> catalog
+    | Error e -> failwith e.Catalog_fetch.message
+  in
+  for _ = 1 to 5 do
+    match Catalog_fetch.get fetch with
+    | Ok again -> assert (again == first)
+    | Error e -> failwith e.Catalog_fetch.message
+  done;
+  Catalog_fetch.release_transient fetch;
+  (match Catalog_fetch.get fetch with
+   | Ok again -> assert (again == first)
+   | Error e -> failwith e.Catalog_fetch.message);
+  ignore (stage "catalog shared x6");
+  (* decoded marshal retention: at most one catalog-decoded file *)
+  let decoded_files =
+    Sys.readdir cache_dir |> Array.to_list
+    |> List.filter (fun name ->
+           String.length name > 16
+           && String.sub name 0 16 = "catalog-decoded-")
+  in
+  assert (List.length decoded_files <= 1);
   print_endline "test_rss ok"
