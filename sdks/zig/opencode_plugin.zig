@@ -18,12 +18,12 @@ fn fail(message: []const u8) error{PluginError} {
     return error.PluginError;
 }
 
-pub fn obj(alloc: Allocator) !Json {
-    return .{ .object = std.json.ObjectMap.init(alloc) };
+pub fn obj() Json {
+    return .{ .object = .empty };
 }
 
-pub fn put(value: *Json, key: []const u8, field: Json) !void {
-    try value.object.put(key, field);
+pub fn put(alloc: Allocator, value: *Json, key: []const u8, field: Json) !void {
+    try value.object.put(alloc, key, field);
 }
 
 pub fn get(value: Json, key: []const u8) ?Json {
@@ -91,24 +91,48 @@ fn writeString(writer: anytype, s: []const u8) !void {
     try writer.writeAll("\"");
 }
 
+var host_io: std.Io = undefined;
+
 fn emit(alloc: Allocator, value: Json) !void {
-    var buffer = std.ArrayList(u8).init(alloc);
-    try writeJson(buffer.writer(), value);
-    try buffer.append('\n');
-    try std.io.getStdOut().writeAll(buffer.items);
+    var buffer: std.Io.Writer.Allocating = .init(alloc);
+    defer buffer.deinit();
+    try writeJson(&buffer.writer, value);
+    try buffer.writer.writeByte('\n');
+    try std.Io.File.stdout().writeStreamingAll(host_io, buffer.writer.buffered());
 }
 
-var stashed: std.ArrayList(Json) = undefined;
-var stashed_ready = false;
+var stashed: std.ArrayList(Json) = .empty;
 var next_reverse_id: i64 = 1;
+var stdin_buffer: [8192]u8 = undefined;
+var stdin_reader: ?std.Io.File.Reader = null;
 
 fn readLine(alloc: Allocator) !?[]u8 {
-    const stdin = std.io.getStdIn().reader();
-    return stdin.readUntilDelimiterOrEofAlloc(alloc, '\n', 64 * 1024 * 1024);
+    if (stdin_reader == null) {
+        stdin_reader = std.Io.File.stdin().readerStreaming(host_io, &stdin_buffer);
+    }
+    const reader = &stdin_reader.?.interface;
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    errdefer line.deinit();
+    _ = reader.streamDelimiterLimit(&line.writer, '\n', .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+        error.StreamTooLong => return error.StreamTooLong,
+        else => |e| return e,
+    };
+    if (reader.seek == reader.end) {
+        // EOF: a final unterminated line is still a message;
+        // no bytes at all means the host closed the pipe.
+        if (line.writer.end == 0) {
+            line.deinit();
+            return null;
+        }
+        return try line.toOwnedSlice();
+    }
+    // streamDelimiterLimit leaves the delimiter buffered.
+    reader.toss(1);
+    return try line.toOwnedSlice();
 }
 
 fn nextMessage(alloc: Allocator) !?Json {
-    if (stashed_ready and stashed.items.len > 0) {
+    if (stashed.items.len > 0) {
         return stashed.orderedRemove(0);
     }
     while (true) {
@@ -119,12 +143,12 @@ fn nextMessage(alloc: Allocator) !?Json {
 }
 
 pub fn emitRpcEvent(alloc: Allocator, rpc_id: []const u8, name: []const u8, data: Json) !void {
-    var event = try obj(alloc);
-    try put(&event, "event", .{ .string = "rpc.event" });
-    try put(&event, "rpcID", .{ .string = rpc_id });
-    try put(&event, "name", .{ .string = name });
-    try put(&event, "type", .{ .string = try std.fmt.allocPrint(alloc, "rpc.{s}.{s}", .{ rpc_id, name }) });
-    try put(&event, "data", data);
+    var event = obj();
+    try put(alloc, &event, "event", .{ .string = "rpc.event" });
+    try put(alloc, &event, "rpcID", .{ .string = rpc_id });
+    try put(alloc, &event, "name", .{ .string = name });
+    try put(alloc, &event, "type", .{ .string = try std.fmt.allocPrint(alloc, "rpc.{s}.{s}", .{ rpc_id, name }) });
+    try put(alloc, &event, "data", data);
     try emit(alloc, event);
 }
 
@@ -133,10 +157,10 @@ pub fn emitRpcEvent(alloc: Allocator, rpc_id: []const u8, name: []const u8, data
 pub fn callHost(alloc: Allocator, method: []const u8, params: Json) !Json {
     const id = next_reverse_id;
     next_reverse_id += 1;
-    var request = try obj(alloc);
-    try put(&request, "reverse_id", .{ .integer = id });
-    try put(&request, "method", .{ .string = method });
-    try put(&request, "params", params);
+    var request = obj();
+    try put(alloc, &request, "reverse_id", .{ .integer = id });
+    try put(alloc, &request, "method", .{ .string = method });
+    try put(alloc, &request, "params", params);
     try emit(alloc, request);
     while (true) {
         const line = (try readLine(alloc)) orelse return fail("host closed");
@@ -150,11 +174,7 @@ pub fn callHost(alloc: Allocator, method: []const u8, params: Json) !Json {
                 return get(msg, "result") orelse .null;
             }
         }
-        if (!stashed_ready) {
-            stashed = std.ArrayList(Json).init(std.heap.page_allocator);
-            stashed_ready = true;
-        }
-        try stashed.append(msg);
+        try stashed.append(std.heap.page_allocator, msg);
     }
 }
 
@@ -186,49 +206,49 @@ fn values(alloc: Allocator, value: ?Json) !Json {
 
 /// Canonical transform snapshot for a seeded registry state.
 pub fn snapshotOfSeed(alloc: Allocator, state: Json) !Json {
-    const agent = get(state, "agent") orelse try obj(alloc);
-    const model = get(state, "model") orelse try obj(alloc);
-    var snap = try obj(alloc);
+    const agent = get(state, "agent") orelse obj();
+    const model = get(state, "model") orelse obj();
+    var snap = obj();
 
-    var snap_agent = try obj(alloc);
-    try put(&snap_agent, "agents", try values(alloc, get(agent, "agents")));
-    if (get(agent, "default")) |d| try put(&snap_agent, "default", d);
-    try put(&snap, "agent", snap_agent);
+    var snap_agent = obj();
+    try put(alloc, &snap_agent, "agents", try values(alloc, get(agent, "agents")));
+    if (get(agent, "default")) |d| try put(alloc, &snap_agent, "default", d);
+    try put(alloc, &snap, "agent", snap_agent);
 
     var commands = Json{ .array = std.json.Array.init(alloc) };
     const seed_commands = try values(alloc, get(state, "command"));
     for (seed_commands.array.items) |cmd| {
-        var entry = try obj(alloc);
-        try put(&entry, "name", get(cmd, "name") orelse try obj(alloc));
-        if (get(cmd, "description")) |d| try put(&entry, "description", d);
+        var entry = obj();
+        try put(alloc, &entry, "name", get(cmd, "name") orelse obj());
+        if (get(cmd, "description")) |d| try put(alloc, &entry, "description", d);
         try commands.array.append(entry);
     }
-    try put(&snap, "command", commands);
+    try put(alloc, &snap, "command", commands);
 
     var providers = Json{ .array = std.json.Array.init(alloc) };
     const seed_providers = try values(alloc, get(state, "provider"));
     for (seed_providers.array.items) |rec| {
-        var entry = try obj(alloc);
-        try put(&entry, "provider", get(rec, "provider") orelse try obj(alloc));
-        try put(&entry, "models", try values(alloc, get(rec, "models")));
-        if (get(rec, "sourceConnection")) |c| try put(&entry, "sourceConnection", c);
+        var entry = obj();
+        try put(alloc, &entry, "provider", get(rec, "provider") orelse obj());
+        try put(alloc, &entry, "models", try values(alloc, get(rec, "models")));
+        if (get(rec, "sourceConnection")) |c| try put(alloc, &entry, "sourceConnection", c);
         try providers.array.append(entry);
     }
-    try put(&snap, "provider", providers);
+    try put(alloc, &snap, "provider", providers);
 
-    var snap_model = try obj(alloc);
-    var models = try obj(alloc);
+    var snap_model = obj();
+    var models = obj();
     if (get(model, "models")) |seed_models| {
         if (seed_models == .object) {
             var it = seed_models.object.iterator();
             while (it.next()) |entry| {
-                try put(&models, entry.key_ptr.*, try values(alloc, entry.value_ptr.*));
+                try put(alloc, &models, entry.key_ptr.*, try values(alloc, entry.value_ptr.*));
             }
         }
     }
-    try put(&snap_model, "models", models);
-    if (get(model, "defaultModel")) |d| try put(&snap_model, "defaultModel", d);
-    try put(&snap, "model", snap_model);
+    try put(alloc, &snap_model, "models", models);
+    if (get(model, "defaultModel")) |d| try put(alloc, &snap_model, "defaultModel", d);
+    try put(alloc, &snap, "model", snap_model);
     return snap;
 }
 
@@ -312,96 +332,97 @@ fn stringArray(alloc: Allocator, values_: []const []const u8) !Json {
 }
 
 fn loadResult(alloc: Allocator, plugin: ServerPlugin) !Json {
-    var result = try obj(alloc);
-    try put(&result, "id", .{ .string = plugin.id });
+    var result = obj();
+    try put(alloc, &result, "id", .{ .string = plugin.id });
     var hooks = Json{ .array = std.json.Array.init(alloc) };
     for (plugin.hooks) |h| {
-        var entry = try obj(alloc);
-        try put(&entry, "domain", .{ .string = h.domain });
-        try put(&entry, "name", .{ .string = h.name });
-        if (h.provider_id) |pid| try put(&entry, "providerID", .{ .string = pid });
+        var entry = obj();
+        try put(alloc, &entry, "domain", .{ .string = h.domain });
+        try put(alloc, &entry, "name", .{ .string = h.name });
+        if (h.provider_id) |pid| try put(alloc, &entry, "providerID", .{ .string = pid });
         try hooks.array.append(entry);
     }
-    try put(&result, "hooks", hooks);
+    try put(alloc, &result, "hooks", hooks);
     var tools = Json{ .array = std.json.Array.init(alloc) };
     for (plugin.tools) |t| {
-        var entry = try obj(alloc);
-        try put(&entry, "name", .{ .string = t.name });
-        try put(&entry, "description", .{ .string = t.description });
-        if (t.input) |input| try put(&entry, "input", input);
+        var entry = obj();
+        try put(alloc, &entry, "name", .{ .string = t.name });
+        try put(alloc, &entry, "description", .{ .string = t.description });
+        if (t.input) |input| try put(alloc, &entry, "input", input);
         try tools.array.append(entry);
     }
-    try put(&result, "tools", tools);
+    try put(alloc, &result, "tools", tools);
     var commands = Json{ .array = std.json.Array.init(alloc) };
     for (plugin.commands) |c| {
-        var entry = try obj(alloc);
-        try put(&entry, "name", .{ .string = c.name });
-        if (c.description) |d| try put(&entry, "description", .{ .string = d });
+        var entry = obj();
+        try put(alloc, &entry, "name", .{ .string = c.name });
+        if (c.description) |d| try put(alloc, &entry, "description", .{ .string = d });
         try commands.array.append(entry);
     }
-    try put(&result, "commands", commands);
+    try put(alloc, &result, "commands", commands);
     var rpcs = Json{ .array = std.json.Array.init(alloc) };
     for (plugin.rpcs) |r| try rpcs.array.append(.{ .string = r.id });
-    try put(&result, "rpcs", rpcs);
-    try put(&result, "transforms", if (plugin.transforms) |f| try f(alloc) else try obj(alloc));
+    try put(alloc, &result, "rpcs", rpcs);
+    try put(alloc, &result, "transforms", if (plugin.transforms) |f| try f(alloc) else obj());
     var artifacts = Json{ .array = std.json.Array.init(alloc) };
     for (plugin.artifact_providers) |a| {
-        var entry = try obj(alloc);
-        try put(&entry, "id", .{ .string = a.id });
-        try put(&entry, "name", .{ .string = a.name });
-        try put(&entry, "capabilities", try stringArray(alloc, a.capabilities));
-        try put(&entry, "audiences", try stringArray(alloc, a.audiences));
-        try put(&entry, "defaultAudience", .{ .string = a.default_audience });
-        try put(&entry, "prompt", .{ .string = a.prompt });
-        try put(&entry, "hasRead", .{ .bool = a.has_read });
+        var entry = obj();
+        try put(alloc, &entry, "id", .{ .string = a.id });
+        try put(alloc, &entry, "name", .{ .string = a.name });
+        try put(alloc, &entry, "capabilities", try stringArray(alloc, a.capabilities));
+        try put(alloc, &entry, "audiences", try stringArray(alloc, a.audiences));
+        try put(alloc, &entry, "defaultAudience", .{ .string = a.default_audience });
+        try put(alloc, &entry, "prompt", .{ .string = a.prompt });
+        try put(alloc, &entry, "hasRead", .{ .bool = a.has_read });
         try artifacts.array.append(entry);
     }
-    try put(&result, "artifactProviders", artifacts);
+    try put(alloc, &result, "artifactProviders", artifacts);
     inline for (.{ "vcsProviders", "worktreeProviders" }) |key| {
         const table = if (std.mem.eql(u8, key, "vcsProviders")) plugin.vcs_providers else plugin.worktree_providers;
         var out = Json{ .array = std.json.Array.init(alloc) };
         for (table) |c| {
-            var entry = try obj(alloc);
-            try put(&entry, "id", .{ .string = c.id });
-            try put(&entry, "hasInit", .{ .bool = c.has_init });
-            try put(&entry, "hasBase", .{ .bool = c.has_base });
-            if (c.name) |name| try put(&entry, "name", .{ .string = name });
+            var entry = obj();
+            try put(alloc, &entry, "id", .{ .string = c.id });
+            try put(alloc, &entry, "hasInit", .{ .bool = c.has_init });
+            try put(alloc, &entry, "hasBase", .{ .bool = c.has_base });
+            if (c.name) |name| try put(alloc, &entry, "name", .{ .string = name });
             try out.array.append(entry);
         }
-        try put(&result, key, out);
+        try put(alloc, &result, key, out);
     }
-    if (plugin.artifact_default) |d| try put(&result, "artifactDefault", .{ .string = d });
-    if (plugin.vcs_default) |d| try put(&result, "vcsDefault", .{ .string = d });
-    if (plugin.worktree_default) |d| try put(&result, "worktreeDefault", .{ .string = d });
+    if (plugin.artifact_default) |d| try put(alloc, &result, "artifactDefault", .{ .string = d });
+    if (plugin.vcs_default) |d| try put(alloc, &result, "vcsDefault", .{ .string = d });
+    if (plugin.worktree_default) |d| try put(alloc, &result, "worktreeDefault", .{ .string = d });
     return result;
 }
 
 fn reply(alloc: Allocator, id: Json, result: Json) !void {
-    var msg = try obj(alloc);
-    try put(&msg, "id", id);
-    try put(&msg, "result", result);
+    var msg = obj();
+    try put(alloc, &msg, "id", id);
+    try put(alloc, &msg, "result", result);
     try emit(alloc, msg);
 }
 
 fn replyError(alloc: Allocator, id: Json, message: []const u8) !void {
-    var msg = try obj(alloc);
-    try put(&msg, "id", id);
-    try put(&msg, "error", .{ .string = message });
+    var msg = obj();
+    try put(alloc, &msg, "id", id);
+    try put(alloc, &msg, "error", .{ .string = message });
     try emit(alloc, msg);
 }
 
-pub fn serveServer(plugin: ServerPlugin) !void {
+pub fn serveServer(io: std.Io, plugin: ServerPlugin) !void {
+    host_io = io;
     var disposed = false;
     while (true) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
         const msg = (try nextMessage(alloc)) orelse {
-            if (stashed_ready and stashed.items.len > 0) continue;
+            if (stashed.items.len > 0) continue;
             return;
         };
         const id = get(msg, "id") orelse .null;
-        const params = get(msg, "params") orelse try obj(alloc);
+        const params = get(msg, "params") orelse obj();
         const input = get(params, "input") orelse .null;
         const method = getString(msg, "method");
         if (std.mem.eql(u8, method, "load")) {
@@ -415,7 +436,7 @@ pub fn serveServer(plugin: ServerPlugin) !void {
         } else if (std.mem.eql(u8, method, "ping")) {
             try reply(alloc, id, .null);
         } else if (std.mem.eql(u8, method, "hook")) {
-            var event = get(params, "event") orelse try obj(alloc);
+            var event = get(params, "event") orelse obj();
             var failed = false;
             for (plugin.hooks) |hook| {
                 const provider_ok = hook.provider_id == null or
@@ -437,7 +458,7 @@ pub fn serveServer(plugin: ServerPlugin) !void {
             for (plugin.tools) |tool| {
                 if (std.mem.eql(u8, tool.name, name)) {
                     found = true;
-                    const context = get(params, "context") orelse try obj(alloc);
+                    const context = get(params, "context") orelse obj();
                     if (tool.run(alloc, input, context)) |result| {
                         try reply(alloc, id, result);
                     } else |_| {
@@ -453,7 +474,7 @@ pub fn serveServer(plugin: ServerPlugin) !void {
             for (plugin.commands) |command| {
                 if (std.mem.eql(u8, command.name, name)) {
                     found = true;
-                    const invocation = get(params, "invocation") orelse try obj(alloc);
+                    const invocation = get(params, "invocation") orelse obj();
                     if (command.run(alloc, invocation)) {
                         try reply(alloc, id, .null);
                     } else |_| {
@@ -507,13 +528,13 @@ pub fn serveServer(plugin: ServerPlugin) !void {
             }
             const failure = struct {
                 fn send(a: Allocator, rid: Json, e: RpcError) !void {
-                    var body = try obj(a);
-                    try put(&body, "type", .{ .string = e.type });
-                    try put(&body, "message", .{ .string = e.message });
-                    if (e.data) |data| try put(&body, "data", data);
-                    var out = try obj(a);
-                    try put(&out, "ok", .{ .bool = false });
-                    try put(&out, "failure", body);
+                    var body = obj();
+                    try put(a, &body, "type", .{ .string = e.type });
+                    try put(a, &body, "message", .{ .string = e.message });
+                    if (e.data) |data| try put(a, &body, "data", data);
+                    var out = obj();
+                    try put(a, &out, "ok", .{ .bool = false });
+                    try put(a, &out, "failure", body);
                     try reply(a, rid, out);
                 }
             }.send;
@@ -529,9 +550,9 @@ pub fn serveServer(plugin: ServerPlugin) !void {
                 });
             } else if (plugin.on_rpc) |on_rpc| {
                 if (on_rpc(alloc, rpc_id, name, input)) |result| {
-                    var out = try obj(alloc);
-                    try put(&out, "ok", .{ .bool = true });
-                    try put(&out, "result", result);
+                    var out = obj();
+                    try put(alloc, &out, "ok", .{ .bool = true });
+                    try put(alloc, &out, "result", result);
                     try reply(alloc, id, out);
                 } else |_| {
                     try failure(alloc, id, last_rpc_error);
@@ -556,8 +577,8 @@ pub fn serveServer(plugin: ServerPlugin) !void {
     }
 }
 
-fn contains(values: []const []const u8, want: []const u8) bool {
-    for (values) |v| {
+fn contains(items: []const []const u8, want: []const u8) bool {
+    for (items) |v| {
         if (std.mem.eql(u8, v, want)) return true;
     }
     return false;
@@ -592,46 +613,47 @@ pub const TuiPlugin = struct {
 fn slotTextsJson(alloc: Allocator, plugin: TuiPlugin) !Json {
     var out = Json{ .array = std.json.Array.init(alloc) };
     for (plugin.slot_texts) |s| {
-        var entry = try obj(alloc);
-        try put(&entry, "placement", .{ .string = s.placement });
-        try put(&entry, "path", .{ .string = s.path });
-        try put(&entry, "text", .{ .string = s.text });
+        var entry = obj();
+        try put(alloc, &entry, "placement", .{ .string = s.placement });
+        try put(alloc, &entry, "path", .{ .string = s.path });
+        try put(alloc, &entry, "text", .{ .string = s.text });
         try out.array.append(entry);
     }
     return out;
 }
 
-pub fn serveTui(plugin: TuiPlugin) !void {
+pub fn serveTui(io: std.Io, plugin: TuiPlugin) !void {
+    host_io = io;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     const slot_texts = try slotTextsJson(alloc, plugin);
-    var ready = try obj(alloc);
-    try put(&ready, "type", .{ .string = "ready" });
-    try put(&ready, "id", .{ .string = plugin.id });
+    var ready = obj();
+    try put(alloc, &ready, "type", .{ .string = "ready" });
+    try put(alloc, &ready, "id", .{ .string = plugin.id });
     var commands = Json{ .array = std.json.Array.init(alloc) };
     for (plugin.commands) |c| {
-        var entry = try obj(alloc);
-        try put(&entry, "key", .{ .string = c.key });
-        try put(&entry, "id", if (c.id) |v| Json{ .string = v } else .null);
-        try put(&entry, "title", if (c.title) |v| Json{ .string = v } else .null);
-        try put(&entry, "description", if (c.description) |v| Json{ .string = v } else .null);
-        if (c.slash) |slash| try put(&entry, "slash", .{ .string = slash });
+        var entry = obj();
+        try put(alloc, &entry, "key", .{ .string = c.key });
+        try put(alloc, &entry, "id", if (c.id) |v| Json{ .string = v } else .null);
+        try put(alloc, &entry, "title", if (c.title) |v| Json{ .string = v } else .null);
+        try put(alloc, &entry, "description", if (c.description) |v| Json{ .string = v } else .null);
+        if (c.slash) |slash| try put(alloc, &entry, "slash", .{ .string = slash });
         try commands.array.append(entry);
     }
-    try put(&ready, "commands", commands);
-    try put(&ready, "bindings", Json{ .array = std.json.Array.init(alloc) });
-    try put(&ready, "modes", Json{ .array = std.json.Array.init(alloc) });
+    try put(alloc, &ready, "commands", commands);
+    try put(alloc, &ready, "bindings", Json{ .array = std.json.Array.init(alloc) });
+    try put(alloc, &ready, "modes", Json{ .array = std.json.Array.init(alloc) });
     var toasts = Json{ .array = std.json.Array.init(alloc) };
     for (plugin.toasts) |message| {
-        var entry = try obj(alloc);
-        try put(&entry, "message", .{ .string = message });
+        var entry = obj();
+        try put(alloc, &entry, "message", .{ .string = message });
         try toasts.array.append(entry);
     }
-    try put(&ready, "toasts", toasts);
-    try put(&ready, "slots", try stringArray(alloc, plugin.slots));
-    try put(&ready, "slotTexts", slot_texts);
-    try put(&ready, "pages", Json{ .array = std.json.Array.init(alloc) });
+    try put(alloc, &ready, "toasts", toasts);
+    try put(alloc, &ready, "slots", try stringArray(alloc, plugin.slots));
+    try put(alloc, &ready, "slotTexts", slot_texts);
+    try put(alloc, &ready, "pages", Json{ .array = std.json.Array.init(alloc) });
     try emit(alloc, ready);
 
     while (true) {
@@ -643,8 +665,8 @@ pub fn serveTui(plugin: TuiPlugin) !void {
                 (if (v == .string) v.string else null)
             else
                 null;
-            var out = try obj(alloc);
-            try put(&out, "type", .{ .string = "dispatch_result" });
+            var out = obj();
+            try put(alloc, &out, "type", .{ .string = "dispatch_result" });
             var found = false;
             for (plugin.commands) |command| {
                 const matches = std.mem.eql(u8, cid, command.key) or
@@ -655,32 +677,32 @@ pub fn serveTui(plugin: TuiPlugin) !void {
                     if (command.run(alloc, input)) |messages| {
                         var toast_json = Json{ .array = std.json.Array.init(alloc) };
                         for (messages) |message| {
-                            var entry = try obj(alloc);
-                            try put(&entry, "message", .{ .string = message });
+                            var entry = obj();
+                            try put(alloc, &entry, "message", .{ .string = message });
                             try toast_json.array.append(entry);
                         }
-                        try put(&out, "toasts", toast_json);
+                        try put(alloc, &out, "toasts", toast_json);
                     } else |_| {
-                        try put(&out, "error", .{ .string = last_error });
-                        try put(&out, "toasts", Json{ .array = std.json.Array.init(alloc) });
+                        try put(alloc, &out, "error", .{ .string = last_error });
+                        try put(alloc, &out, "toasts", Json{ .array = std.json.Array.init(alloc) });
                     }
                 }
             }
             if (!found) {
-                try put(&out, "error", .{ .string = try std.fmt.allocPrint(alloc, "Unknown command: {s}", .{cid}) });
-                try put(&out, "toasts", Json{ .array = std.json.Array.init(alloc) });
+                try put(alloc, &out, "error", .{ .string = try std.fmt.allocPrint(alloc, "Unknown command: {s}", .{cid}) });
+                try put(alloc, &out, "toasts", Json{ .array = std.json.Array.init(alloc) });
             }
-            try put(&out, "slotTexts", slot_texts);
+            try put(alloc, &out, "slotTexts", slot_texts);
             try emit(alloc, out);
         } else if (std.mem.eql(u8, kind, "slot_render")) {
-            var out = try obj(alloc);
-            try put(&out, "type", .{ .string = "slot_render_result" });
-            try put(&out, "slotTexts", slot_texts);
+            var out = obj();
+            try put(alloc, &out, "type", .{ .string = "slot_render_result" });
+            try put(alloc, &out, "slotTexts", slot_texts);
             try emit(alloc, out);
         } else if (std.mem.eql(u8, kind, "cleanup")) {
             if (plugin.on_cleanup) |on_cleanup| on_cleanup();
-            var out = try obj(alloc);
-            try put(&out, "type", .{ .string = "cleanup_result" });
+            var out = obj();
+            try put(alloc, &out, "type", .{ .string = "cleanup_result" });
             try emit(alloc, out);
             return;
         }

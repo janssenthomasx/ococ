@@ -1,11 +1,11 @@
 const std = @import("std");
-const oc = @import("../opencode_plugin.zig");
+const oc = @import("opencode_plugin");
 
 fn promptHook(alloc: oc.Allocator, event: oc.Json) !oc.Json {
     var out = event;
     if (oc.get(event, "text")) |text| {
         if (text == .string) {
-            try oc.put(&out, "text", .{
+            try oc.put(alloc, &out, "text", .{
                 .string = try std.fmt.allocPrint(alloc, "{s} [zig-plugin]", .{text.string}),
             });
         }
@@ -15,18 +15,18 @@ fn promptHook(alloc: oc.Allocator, event: oc.Json) !oc.Json {
 
 fn echoTool(alloc: oc.Allocator, input: oc.Json, context: oc.Json) !oc.Json {
     _ = context;
-    var out = try oc.obj(alloc);
-    try oc.put(&out, "output", input);
-    try oc.put(&out, "content", .{
+    var out = oc.obj();
+    try oc.put(alloc, &out, "output", input);
+    try oc.put(alloc, &out, "content", .{
         .string = try std.fmt.allocPrint(alloc, "echo:{s}", .{oc.getString(input, "text")}),
     });
     return out;
 }
 
-pub fn main() !void {
-    var schema = try oc.obj(std.heap.page_allocator);
-    try oc.put(&schema, "type", .{ .string = "object" });
-    try oc.serveServer(.{
+pub fn main(init: std.process.Init) !void {
+    var schema = oc.obj();
+    try oc.put(std.heap.page_allocator, &schema, "type", .{ .string = "object" });
+    try oc.serveServer(init.io, .{
         .id = "example.zig",
         .hooks = &.{.{ .domain = "session", .name = "prompt", .run = promptHook }},
         .tools = &.{.{

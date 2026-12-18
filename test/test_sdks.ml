@@ -55,6 +55,37 @@ let () =
             failwith (lang ^ " SDK missing " ^ needle))
         [ "load"; "hook"; "tool"; "rpc"; "dispose"; "dispatch" ])
     languages;
+  (* zig SDK: 0.17.0 std.Io API, named-module import/build
+     (a relative ../ import is outside the example module
+     path, and pre-0.17 std.io/std.fs.File entry points and
+     managed ObjectMap are gone) *)
+  let zig_dir = Filename.concat sdks "zig" in
+  let zig_readme = read_file (Filename.concat zig_dir "README.md") in
+  List.iter
+    (fun needle ->
+      if not (contains needle zig_readme) then
+        failwith ("sdks/zig/README.md missing " ^ needle))
+    [ "Zig 0.17.0"; "--dep opencode_plugin";
+      "-Mroot=example/server.zig"; "-Mroot=example/tui.zig";
+      "-Mopencode_plugin=opencode_plugin.zig" ];
+  List.iter
+    (fun example ->
+      let text =
+        read_file
+          (Filename.concat (Filename.concat zig_dir "example") example)
+      in
+      if not (contains "@import(\"opencode_plugin\")" text) then
+        failwith ("sdks/zig/example/" ^ example ^ " must import the named module");
+      if contains "../opencode_plugin.zig" text then
+        failwith ("sdks/zig/example/" ^ example ^ " imports outside its module path"))
+    [ "server.zig"; "tui.zig" ];
+  let zig_sdk = read_file (Filename.concat zig_dir "opencode_plugin.zig") in
+  List.iter
+    (fun needle ->
+      if contains needle zig_sdk then
+        failwith ("sdks/zig/opencode_plugin.zig still uses " ^ needle))
+    [ "std.io.getStdIn"; "std.io.getStdOut"; "std.fs.File";
+      "ObjectMap.init"; "contains(values" ];
   (* top-level README documents the wire protocol *)
   let readme = read_file (Filename.concat sdks "README.md") in
   List.iter
