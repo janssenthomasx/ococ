@@ -1199,7 +1199,28 @@ let toast_empty =
 
 (* show(): replace current unless paused or a queue already formed *)
 let toast_show ~now_ms state toast =
+  (* Identical toasts coalesce instead of queueing: repeated
+     copies while the clipboard toast is hover-paused used to
+     stack a backlog that flashed one after another at the
+     top-right when the pointer moved away. A repeat of the
+     current toast refreshes its timer; a repeat of a queued
+     toast adds nothing. *)
+  let same (a : toast) (b : toast) =
+    a.toast_title = b.toast_title && a.message = b.message
+    && a.variant = b.variant
+    && a.action_label = b.action_label
+  in
   match state.current with
+  | Some current when same current toast ->
+      {
+        state with
+        current = Some toast;
+        queue =
+          List.filter (fun queued -> not (same queued toast)) state.queue;
+        remaining_ms = toast.duration_ms;
+        started_at_ms = now_ms;
+      }
+  | Some _ when List.exists (same toast) state.queue -> state
   | Some _ when state.paused || state.queue <> [] ->
       { state with queue = state.queue @ [ toast ] }
   | _ ->

@@ -8440,8 +8440,8 @@ let copy_icon_hit state ~x ~y =
 
 (* --- main step --- *)
 
-let rec step_term_event ?(now = Unix.gettimeofday ()) state
-    (event : Tui_notty.term_event) =
+let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
+    state (event : Tui_notty.term_event) =
   match event with
   | `Resize (width, height) ->
       let width, height = Tui_util.clamp_terminal_size width height in
@@ -8505,13 +8505,19 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         }
       in
       let next, action =
-        step_term_event ~now sanitized (`Mouse (`Drag, (x, y), []))
+        step_term_event ~now ~hover:true sanitized
+          (`Mouse (`Drag, (x, y), []))
       in
       let unchanged =
         action = Continue
         && next.tab_hovered = state.tab_hovered
         && next.footer_hover = state.footer_hover
         && next.toast_hovered = state.toast_hovered
+        (* the queue itself: a pause/resume transition under a
+           stale hovered flag was discarded here, so the toast
+           expired under the pointer and the next queued toast
+           flashed in its place *)
+        && next.toast_queue == state.toast_queue
         && next.update_hovered = state.update_hovered
         && next.go_selected = state.go_selected
         && next.workspace_changes_active
@@ -8531,6 +8537,17 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         && sanitized.sel_autoscroll = state.sel_autoscroll
       in
       if unchanged then (state, Continue) else (next, action)
+  | `Mouse (kind, (x, y), _)
+    when (not hover)
+         && (kind = `Drag || kind = `Release)
+         && state.mouse_press = None && state.tab_dragging = None
+         && state.scrollbar_drag = None && not state.text_selecting ->
+      (* Motion/release with no press behind it: the release was
+         lost outside the window or the terminal reports plain
+         movement as button-held. It is hover, never a selection
+         copy or a dialog/toast activation — moving the mouse
+         over the transcript must not flash the clipboard toast. *)
+      step_term_event ~now state (`Hover (x, y))
   | `Mouse (kind, (x, y), _) ->
       (* Mouse layer (dialog-select onMouseMove/Down/Up, dialog.tsx
          backdrop/esc/footer hover+click, toast hover/activate).
