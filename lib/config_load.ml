@@ -1846,19 +1846,57 @@ let normalize_legacy value =
              "skipped malformed recognized value";
            remove "formatter"
        | None -> ());
+      (* schema/config/lsp.ts: Info = boolean | record of Entry;
+         Entry = {disabled:true} | Server{command:string[],
+         extensions?:string[], disabled?:boolean,
+         env?:record<string,string>, initialization?:record}.
+         normalizeSelection drops malformed entries, and a
+         non-boolean non-record value entirely. *)
       (match get "lsp" with
-       | Some (Json.Object entries) when entries <> [] ->
-           let valid_entry value =
-             match value with
-             | Json.Object fields -> (
-                 match List.assoc_opt "command" fields with
-                 | Some (Json.Array items) ->
-                     List.for_all
-                       (function Json.String _ -> true | _ -> false)
-                       items
-                 | Some _ -> false
-                 | None -> true)
-             | Json.Bool _ -> true
+       | Some (Json.Bool _) -> ()
+       | Some (Json.Object entries) ->
+           let string_list = function
+             | Json.Array items ->
+                 List.for_all
+                   (function Json.String _ -> true | _ -> false)
+                   items
+             | _ -> false
+           in
+           let valid_entry = function
+             | Json.Object fields ->
+                 let disabled_only =
+                   fields = [ ("disabled", Json.Bool true) ]
+                 in
+                 let server =
+                   match List.assoc_opt "command" fields with
+                   | Some command when string_list command ->
+                       List.for_all
+                         (fun (key, value) ->
+                           match key with
+                           | "command" -> true
+                           | "extensions" -> string_list value
+                           | "disabled" -> (
+                               match value with
+                               | Json.Bool _ -> true
+                               | _ -> false)
+                           | "env" -> (
+                               match value with
+                               | Json.Object env ->
+                                   List.for_all
+                                     (function
+                                       | _, Json.String _ -> true
+                                       | _ -> false)
+                                     env
+                               | _ -> false)
+                           | "initialization" -> (
+                               match value with
+                               | Json.Object _ -> true
+                               | _ -> false)
+                           | _ -> true)
+                         fields
+                   | _ -> false
+                 in
+                 disabled_only || server
              | _ -> false
            in
            let kept =
@@ -1872,8 +1910,12 @@ let normalize_legacy value =
                  end)
                entries
            in
-           if kept = [] then remove "lsp" else set "lsp" (Json.Object kept)
-       | _ -> ());
+           if entries <> [] && kept = [] then remove "lsp"
+           else set "lsp" (Json.Object kept)
+       | Some _ ->
+           diagnose Invalid [ "lsp" ] "skipped malformed recognized value";
+           remove "lsp"
+       | None -> ());
       (* --- experimental / watcher / identities / roots --- *)
       (match get "experimental" with
        | Some (Json.Object experimental) ->

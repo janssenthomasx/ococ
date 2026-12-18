@@ -166,7 +166,15 @@ let initialize_result ?(version = default_version) params =
   let client = field "clientCapabilities" params in
   let auth_terminal =
     match Option.bind client (field "auth") with
-    | Some auth -> present (field "terminal" auth)
+    | Some auth -> (
+        (* JS truthiness: auth.terminal false/null/0/"" adds nothing *)
+        match field "terminal" auth with
+        | Some (Json.Bool true) | Some (Json.Object _) | Some (Json.Array _)
+          ->
+            true
+        | Some (Json.String value) -> value <> ""
+        | Some (Json.Number value) -> value <> "0" && value <> "0.0"
+        | _ -> false)
     | None -> false
   in
   let terminal_auth_meta =
@@ -272,10 +280,29 @@ let parse_directories ~cwd additional =
       with
       | Some invalid -> Error (invalid_additional_directory invalid)
       | None ->
+          (* directories.ts: resolve each (., .., trailing slash),
+             dedupe, drop the cwd root itself *)
+          let resolve path =
+            let parts =
+              String.split_on_char '/' path
+              |> List.fold_left
+                   (fun acc part ->
+                     match part with
+                     | "" | "." -> acc
+                     | ".." -> (
+                         match acc with _ :: rest -> rest | [] -> [])
+                     | part -> part :: acc)
+                   []
+              |> List.rev
+            in
+            "/" ^ String.concat "/" parts
+          in
+          let root = resolve cwd in
           let dedup =
             List.fold_left
               (fun acc d ->
-                if d = cwd || List.mem d acc then acc else acc @ [ d ])
+                let d = resolve d in
+                if d = root || List.mem d acc then acc else acc @ [ d ])
               [] additional
           in
           Ok dedup)
@@ -300,67 +327,281 @@ let supported_mcp_servers params =
 type prompt_content = {
   text : string;
   files : (string * string option) list; (* uri, name *)
+  synthetic : string list;
   slash : (string * string) option; (* name, args *)
 }
 
+(* prompt.ts detectSlashCommand: trim, split on any whitespace;
+   "/ name" has an empty name and is not a command. *)
 let detect_slash text =
   let trimmed = String.trim text in
-  if String.length trimmed < 2 || trimmed.[0] <> '/' then None
+  if trimmed = "" || trimmed.[0] <> '/' then None
   else
     let rest = String.sub trimmed 1 (String.length trimmed - 1) in
     let parts =
-      String.split_on_char ' ' rest
-      |> List.filter (fun p -> p <> "")
+      let buf = Buffer.create 16 in
+      let acc = ref [] in
+      String.iter
+        (fun c ->
+          if c = ' ' || c = '\t' || c = '\n' || c = '\r' then begin
+            acc := Buffer.contents buf :: !acc;
+            Buffer.clear buf
+          end
+          else Buffer.add_char buf c)
+        rest;
+      List.rev (Buffer.contents buf :: !acc)
+      |> List.filter (fun part -> part <> "")
     in
-    match parts with
-    | [] -> None
-    | name :: args -> Some (name, String.concat " " args)
+    if rest <> "" && (rest.[0] = ' ' || rest.[0] = '\t' || rest.[0] = '\n')
+    then None
+    else
+      match parts with
+      | [] -> None
+      | name :: args -> Some (name, String.concat " " args)
 
+(* content.ts promptContentToParts + prompt.ts prepare: audience
+   assistant = synthetic (hidden from visible text), audience user
+   = ignored; image data becomes a data: file; resource text is
+   inlined as [path:line] + text; resource blob becomes a data:
+   file; resource_link file:/zed: becomes a file, anything else a
+   markdown link reference in the text; an unreadable file://
+   reference degrades to the link reference. *)
 let prepare_prompt blocks =
+  let nonempty = function Some value when value <> "" -> Some value | _ -> None in
   let image_without_data =
     List.exists
       (fun block ->
         string_field "type" block = Some "image"
-        && string_field "data" block = None
-        && string_field "uri" block = None)
+        && nonempty (string_field "data" block) = None
+        && nonempty (string_field "uri" block) = None)
       blocks
   in
   if image_without_data then
     Error
       (invalid_request ~field:"prompt" "image content has no data or uri")
   else
-    let texts =
-      List.filter_map
-        (fun block ->
-          match string_field "type" block with
-          | Some "text" -> string_field "text" block
-          | _ -> None)
-        blocks
+    let basename path =
+      match String.rindex_opt path '/' with
+      | Some index ->
+          String.sub path (index + 1) (String.length path - index - 1)
+      | None -> path
     in
-    let files =
-      List.filter_map
-        (fun block ->
-          match string_field "type" block with
-          | Some "resource_link" ->
-              Option.map
-                (fun uri -> (uri, string_field "name" block))
-                (string_field "uri" block)
-          | Some "resource" -> (
-              match field "resource" block with
-              | Some resource ->
-                  Option.map
-                    (fun uri -> (uri, string_field "name" resource))
-                    (string_field "uri" resource)
-              | None -> None)
-          | Some "image" ->
-              Option.map
-                (fun uri -> (uri, None))
-                (string_field "uri" block)
-          | _ -> None)
-        blocks
+    let filename_from_uri uri =
+      match uri with
+      | None -> None
+      | Some uri when String.length uri >= 5 && String.sub uri 0 5 = "data:" ->
+          None
+      | Some uri ->
+          let path =
+            match String.index_opt uri '?' with
+            | Some index -> String.sub uri 0 index
+            | None -> uri
+          in
+          let path =
+            match String.index_opt path '#' with
+            | Some index -> String.sub path 0 index
+            | None -> path
+          in
+          let name = basename path in
+          if name = "" then None else Some name
     in
-    let text = String.concat "\n" texts in
-    Ok { text; files; slash = detect_slash text }
+    let link_reference name uri =
+      match name with
+      | Some name when name <> "" -> "[" ^ name ^ "](" ^ uri ^ ")"
+      | _ -> uri
+    in
+    let texts = ref [] in
+    let files = ref [] in
+    let synthetic = ref [] in
+    let add_text text = texts := text :: !texts in
+    let add_file uri name = files := (uri, name) :: !files in
+    let resource_link uri name =
+      let starts prefix =
+        String.length uri >= String.length prefix
+        && String.sub uri 0 (String.length prefix) = prefix
+      in
+      if starts "file:" then begin
+        let normalized =
+          if starts "file://" then uri
+          else "file://" ^ String.sub uri 5 (String.length uri - 5)
+        in
+        let path =
+          String.sub normalized 7 (String.length normalized - 7)
+        in
+        let readable =
+          try
+            Unix.access path [ Unix.R_OK ];
+            true
+          with _ -> false
+        in
+        if readable then
+          add_file normalized
+            (Some
+               (match name with
+                | Some name when name <> "" -> name
+                | _ ->
+                    Option.value (filename_from_uri (Some uri))
+                      ~default:"file"))
+        else add_text (link_reference name uri)
+      end
+      else if starts "zed:" then begin
+        (* zed://...?path=<decoded path> *)
+        let query =
+          match String.index_opt uri '?' with
+          | Some index ->
+              String.sub uri (index + 1) (String.length uri - index - 1)
+          | None -> ""
+        in
+        let path =
+          String.split_on_char '&' query
+          |> List.find_map (fun pair ->
+                 match String.index_opt pair '=' with
+                 | Some index
+                   when String.sub pair 0 index = "path" ->
+                     Some
+                       (String.sub pair (index + 1)
+                          (String.length pair - index - 1))
+                 | _ -> None)
+        in
+        match path with
+        | Some path when path <> "" ->
+            add_file ("file://" ^ path)
+              (Some
+                 (match name with
+                  | Some name when name <> "" -> name
+                  | _ ->
+                      let base = basename path in
+                      if base = "" then "file" else base))
+        | _ -> add_text (link_reference name uri)
+      end
+      else add_text (link_reference name uri)
+    in
+    List.iter
+      (fun block ->
+        match string_field "type" block with
+        | Some "text" -> (
+            match string_field "text" block with
+            | None -> ()
+            | Some text ->
+                let audience =
+                  match field "annotations" block with
+                  | Some annotations -> array_field "audience" annotations
+                  | None -> None
+                in
+                (match audience with
+                 | Some [ Json.String "assistant" ] ->
+                     synthetic := text :: !synthetic
+                 | Some [ Json.String "user" ] -> ()
+                 | _ -> add_text text))
+        | Some "image" -> (
+            let mime =
+              Option.value (string_field "mimeType" block)
+                ~default:"image/png"
+            in
+            match nonempty (string_field "data" block) with
+            | Some data ->
+                add_file
+                  ("data:" ^ mime ^ ";base64," ^ data)
+                  (Some
+                     (Option.value
+                        (filename_from_uri (string_field "uri" block))
+                        ~default:"image"))
+            | None -> (
+                match nonempty (string_field "uri" block) with
+                | Some uri ->
+                    resource_link uri
+                      (Some
+                         (Option.value (filename_from_uri (Some uri))
+                            ~default:"image"))
+                | None -> ()))
+        | Some "resource_link" -> (
+            match string_field "uri" block with
+            | Some uri -> resource_link uri (string_field "name" block)
+            | None -> ())
+        | Some "resource" -> (
+            match field "resource" block with
+            | None -> ()
+            | Some resource -> (
+                let uri =
+                  Option.value (string_field "uri" resource) ~default:""
+                in
+                match string_field "text" resource with
+                | Some text ->
+                    let label =
+                      if
+                        String.length uri >= 7
+                        && String.sub uri 0 7 = "file://"
+                      then
+                        let rest =
+                          String.sub uri 7 (String.length uri - 7)
+                        in
+                        let path, line =
+                          match String.index_opt rest '#' with
+                          | Some index ->
+                              let frag =
+                                String.sub rest (index + 1)
+                                  (String.length rest - index - 1)
+                              in
+                              let line =
+                                if
+                                  String.length frag >= 2
+                                  && frag.[0] = 'L'
+                                then
+                                  let digits =
+                                    let i = ref 1 in
+                                    while
+                                      !i < String.length frag
+                                      && frag.[!i] >= '0'
+                                      && frag.[!i] <= '9'
+                                    do
+                                      incr i
+                                    done;
+                                    String.sub frag 1 (!i - 1)
+                                  in
+                                  if digits = "" then None else Some digits
+                                else None
+                              in
+                              (String.sub rest 0 index, line)
+                          | None -> (rest, None)
+                        in
+                        path
+                        ^ (match line with
+                           | Some line -> ":" ^ line
+                           | None -> "")
+                      else uri
+                    in
+                    add_text ("[" ^ label ^ "]\n" ^ text)
+                | None -> (
+                    match string_field "blob" resource with
+                    | Some blob ->
+                        let filename =
+                          Option.value (filename_from_uri (Some uri))
+                            ~default:"file"
+                        in
+                        let mime =
+                          match nonempty (string_field "mimeType" resource) with
+                          | Some mime -> mime
+                          | None -> "application/octet-stream"
+                        in
+                        let url =
+                          if
+                            String.length uri >= 5
+                            && String.sub uri 0 5 = "data:"
+                          then uri
+                          else "data:" ^ mime ^ ";base64," ^ blob
+                        in
+                        add_file url (Some filename)
+                    | None -> ())))
+        | _ -> ())
+      blocks;
+    let text = String.concat "\n" (List.rev !texts) in
+    Ok
+      {
+        text;
+        files = List.rev !files;
+        synthetic = List.rev !synthetic;
+        slash = detect_slash text;
+      }
 
 (* --- session/update notifications (acp/translate.ts, replay.ts) --- *)
 
@@ -2375,7 +2616,9 @@ let list_sessions server params =
                  Hashtbl.find_opt server.attached session.Session.id
                in
                let cwd =
-                 match attached with Some a -> a.cwd | None -> ""
+                 match attached with
+                 | Some a -> a.cwd
+                 | None -> session.Session.location.directory
                in
                let additional =
                  match attached with
@@ -2395,10 +2638,33 @@ let list_sessions server params =
                  @ [
                      ( "title",
                        str
-                         (Option.value session.Session.title
-                            ~default:"Untitled session") );
+                         (match session.Session.title with
+                          | Some title when title <> "" -> title
+                          | _ ->
+                              (* session-title-fallback.ts *)
+                              (if session.Session.parentID <> None then
+                                 "Child session - "
+                               else "New session - ")
+                              ^ iso_of_ms session.Session.time_created) );
                      ("updatedAt", str (iso_of_ms session.Session.time_updated));
-                   ]))
+                   ]
+                 |> opt_field "_meta"
+                      (match session.Session.parentID with
+                       | None -> None
+                       | Some parent_id ->
+                           Some
+                             (obj
+                                [
+                                  ( child_meta_key,
+                                    obj
+                                      ([
+                                         ("id", str session.Session.id);
+                                         ("parentID", str parent_id);
+                                       ]
+                                      |> opt_field "title"
+                                           (Option.map str
+                                              session.Session.title)) );
+                                ]))))
       in
       Ok (obj [ ("sessions", arr sessions) ])
 
@@ -2464,7 +2730,17 @@ let set_config_option server params =
           else
             match config_id with
             | "model" -> (
-                let provider_id, model_id =
+                (* config-option.ts parseModelSelection: exact
+                   provider/model, else provider/model/variant by
+                   last separator when that variant exists *)
+                let find provider_id model_id =
+                  List.find_opt
+                    (fun (item : catalog_model) ->
+                      item.provider_id = provider_id
+                      && item.model_id = model_id)
+                    catalog.models
+                in
+                let split_first value =
                   match String.index_opt value '/' with
                   | Some index ->
                       ( String.sub value 0 index,
@@ -2472,29 +2748,51 @@ let set_config_option server params =
                           (String.length value - index - 1) )
                   | None -> (value, "")
                 in
-                match
-                  List.find_opt
-                    (fun (item : catalog_model) ->
-                      item.provider_id = provider_id
-                      && item.model_id = model_id)
-                    catalog.models
-                with
+                let provider_id, model_id = split_first value in
+                let exact = find provider_id model_id in
+                let base, variant =
+                  match exact with
+                  | Some item -> (Some item, None)
+                  | None -> (
+                      match String.rindex_opt value '/' with
+                      | Some index ->
+                          let base_value = String.sub value 0 index in
+                          let variant =
+                            String.sub value (index + 1)
+                              (String.length value - index - 1)
+                          in
+                          let bp, bm = split_first base_value in
+                          (match find bp bm with
+                           | Some item when List.mem variant item.variants ->
+                               (Some item, Some variant)
+                           | _ -> (None, None))
+                      | None -> (None, None))
+                in
+                match base with
                 | None ->
                     Error (invalid_model ~provider_id ~model_id:value)
-                | Some _ ->
+                | Some item ->
                     let variant =
-                      match session.Session.model with
-                      | Some model
-                        when model.Message.providerID = provider_id
-                             && model.Message.id = model_id ->
-                          model.Message.variant
-                      | _ -> None
+                      match variant with
+                      | Some _ -> variant
+                      | None -> (
+                          match session.Session.model with
+                          | Some model
+                            when model.Message.providerID = item.provider_id
+                                 && model.Message.id = item.model_id
+                                 && (model.Message.variant = Some "default"
+                                     || (match model.Message.variant with
+                                         | Some v ->
+                                             List.mem v item.variants
+                                         | None -> false)) ->
+                              model.Message.variant
+                          | _ -> None)
                     in
                     session.Session.model <-
                       Some
                         {
-                          Message.id = model_id;
-                          providerID = provider_id;
+                          Message.id = item.model_id;
+                          providerID = item.provider_id;
                           variant;
                         };
                     reply ())
@@ -2561,7 +2859,14 @@ let cancel server params =
   ()
 
 let steer server params =
-  let session_id = Option.value (string_field "sessionId" params) ~default:"" in
+  (* agent.ts parseSteering: sessionId string + prompt array *)
+  match (string_field "sessionId" params, array_field "prompt" params) with
+  | None, _ | _, None ->
+      Error
+        (invalid_params
+           ~data:(obj [ ("details", str "sessionId and prompt are required") ])
+           "Invalid steering request")
+  | Some session_id, Some _ ->
   match Hashtbl.find_opt server.attached session_id with
   | Some _ -> Ok (obj [ ("outcome", str "injected") ])
   | None ->
