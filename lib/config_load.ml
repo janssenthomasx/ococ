@@ -1423,6 +1423,14 @@ let normalize_legacy value =
       let normalize_server name value =
         match value with
         | Json.Object server -> (
+            (* migrateMcp: legacy [enabled] becomes [disabled]. *)
+            let server =
+              match List.assoc_opt "enabled" server with
+              | Some (Json.Bool enabled) ->
+                  ("disabled", Json.Bool (not enabled))
+                  :: List.remove_assoc "enabled" server
+              | _ -> server
+            in
             let server = normalize_oauth server in
             match List.assoc_opt "timeout" server with
             | Some timeout -> (
