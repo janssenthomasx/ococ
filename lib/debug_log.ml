@@ -232,7 +232,12 @@ let init ?(args = []) ?(version = "?") () =
               message
         | oc ->
             state := `On (oc, file);
-            Printf.eprintf "opencode: debug log: %s\n%!" file;
+            (* Announce only the explicit env opt-in: --log-level
+               debug|all must stay byte-identical to the original
+               (e.g. --log-level debug --help prints no extra
+               line). *)
+            if env_enabled () then
+              Printf.eprintf "opencode: debug log: %s\n%!" file;
             logf "debug log started version=%s exe=%s pid=%d" version
               Sys.executable_name (Unix.getpid ());
             log (os_description ());

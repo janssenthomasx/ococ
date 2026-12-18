@@ -585,6 +585,27 @@ run_case api-param-keyvalue api GET /x --param bad
 run_case_env root-version-env-ignored "OPENCODE_VERSION=9.9.9" --version
 run_case_env root-channel-env-ignored "OPENCODE_CHANNEL=beta" --version
 
+# par33 deep scan: cluster occurrences/inline, wizard bool
+# validation and --no-wizard presence, parent [--] positionals,
+# root --session schema, --log-level debug announcement.
+run_case root-hh -hh
+run_case root-vv -vv
+run_case root-hv-equals -hv=true
+run_case run-vh-bogus run -vh=bogus
+run_case root-hc-bogus -hc=bogus
+run_case wizard-bogus --wizard=bogus
+run_case wizard-empty --wizard=
+run_case wizard-duplicate --wizard --wizard
+run_case wizard-no-value --no-wizard=true
+run_case run-wizard-bogus run --wizard=bogus
+run_case auth-dashdash-list auth -- list
+run_case auth-dashdash auth --
+run_case auth-dashdash-extra auth -- a b
+run_case debug-dashdash-help debug -- --help
+run_case root-session-foo -s foo
+run_case root-session-empty --session=
+run_case root-log-level-debug-help --log-level debug --help
+
 echo "----"
 echo "pass=$pass fail=$fail"
 if [ "$fail" -gt 0 ]; then

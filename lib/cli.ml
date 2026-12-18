@@ -1013,15 +1013,44 @@ let help_version_token kind arg =
         | None -> `Invalid value)
   else
     match cluster_chars arg with
-    | Some chars when List.mem short chars && inline = None -> `Valid
+    | Some chars when List.mem short chars -> (
+        (* Cluster: the inline value belongs to the last char
+           (-hv=true is help, -vh=bogus invalid help, -hc=bogus
+           valid help); earlier chars are bare occurrences. *)
+        let last = List.nth chars (List.length chars - 1) in
+        let single =
+          List.length (List.filter (( = ) short) chars) = 1
+        in
+        match inline with
+        | Some "" when last = short && single -> `Missing
+        | Some value
+          when last = short && single && bool_of_string_opt value = None ->
+            `Invalid value
+        | _ -> `Valid)
     | _ -> `No
 
 let scan_help_version kind args =
+  let short = if kind = `Help then 'h' else 'v' in
   let rec go valid invalid = function
     | [] | "--" :: _ -> (valid, invalid)
     | arg :: rest -> (
         match help_version_token kind arg with
-        | `Valid -> go (valid + 1) invalid rest
+        | `Valid ->
+            (* Each cluster char is an occurrence: -hh and
+               -hv=false --help are duplicate help. *)
+            let occurrences =
+              let name, _ = split_eq arg in
+              if
+                List.mem name
+                  [ "--help"; "--version"; "--h"; "--v"; "-h"; "-v" ]
+              then 1
+              else
+                match cluster_chars arg with
+                | Some chars ->
+                    List.length (List.filter (( = ) short) chars)
+                | None -> 1
+            in
+            go (valid + occurrences) invalid rest
         | `Missing ->
             go valid
               (invalid
@@ -2093,6 +2122,16 @@ let parent_dispatch ~help ~command ~subs args =
         | Ok _ ->
             print_string help;
             0)
+  | "--" :: extras ->
+      (* After [--] every token is a positional, never a
+         subcommand: auth -- list / auth -- --help are unexpected
+         positionals, bare auth -- prints the parent help. *)
+      if unknowns <> [] then error_exit help (unknown_errors ())
+      else if extras = [] then begin
+        print_string help;
+        0
+      end
+      else error_exit help (unexpected_positionals extras)
   | arg :: _ ->
       if has_help args then begin
         print_string help;
@@ -2100,7 +2139,6 @@ let parent_dispatch ~help ~command ~subs args =
       end
       else if unknowns <> [] then error_exit help (unknown_errors ())
       else
-        let arg = if arg = "--" then match rest with _ :: a :: _ -> a | _ -> arg else arg in
         error_exit help (unknown_subcommand ~command ~candidates:known arg)
 
 (* --- runtime context: config + sqlite-backed stores --- *)
@@ -18195,7 +18233,27 @@ let root_command args =
     with
     | Error message -> error_exit root_help message
     | Ok parsed -> (
+        (* Session ID schema (starts with "ses") is checked after
+           positional validation, before the TUI starts; an empty
+           id reaches the server and fails there. *)
+        let session_error =
+          match value_of parsed "--session" with
+          | Some "" -> Some "Error: UnexpectedStatus: 500"
+          | Some id
+            when String.length id < 3 || String.sub id 0 3 <> "ses" ->
+              Some
+                "Error: Expected a string starting with \"ses\"\n  at \
+                 [\"sessionID\"]"
+          | _ -> None
+        in
         match parsed.positionals with
+        | [] when session_error <> None ->
+            prerr_endline (Option.get session_error);
+            1
+        | [ directory ]
+          when is_directory directory && session_error <> None ->
+            prerr_endline (Option.get session_error);
+            1
         | [] ->
             root_tui ~auto:(has_bool parsed "--auto")
               ~directory:(Sys.getcwd ())
@@ -18244,32 +18302,13 @@ let wizard_read_char () =
   | _ -> Bytes.get buf 0
   | exception Unix.Unix_error (Unix.EINTR, _, _) -> raise Wizard_quit
 
-let wizard_read_line () =
-  let buf = Buffer.create 64 in
-  let rec go () =
-    match wizard_read_char () with
-    | '\n' | '\r' -> Buffer.contents buf
-    | '\003' -> raise Wizard_quit
-    | '\127' | '\008' ->
-        let s = Buffer.contents buf in
-        Buffer.clear buf;
-        if String.length s > 0 then
-          Buffer.add_string buf (String.sub s 0 (String.length s - 1));
-        go ()
-    | c ->
-        Buffer.add_char buf c;
-        go ()
-  in
-  go ()
-
 (* Arrow-key prompt rendering, following wizard/prompt.rs
    (Effect CLI prompts): hide cursor, ❯ pointer with underline
    primary title, paging arrows at 10 per page, ✔ … submitted
    line, beep on unhandled keys, Esc/Ctrl-C/Ctrl-D quit.
    Colors only when stdout is a terminal and NO_COLOR is unset
-   or empty. A non-tty stdin keeps the line-input fallback so
-   piped scripts still work; the original reads keys even from
-   a pipe. *)
+   or empty. Keys are read even from a pipe (no line-input
+   fallback), as in the original. *)
 let wizard_colors () =
   Unix.isatty Unix.stdout
   &&
@@ -18457,7 +18496,8 @@ let wizard_read_key () =
 
 (* Raw mode as Node setRawMode: no echo/canon/signals, CR kept. *)
 let wizard_with_raw f =
-  if not (Unix.isatty Unix.stdin) then f ()
+  if not (Unix.isatty Unix.stdin) then
+    Fun.protect ~finally:(fun () -> wizard_write "\027[?25h") f
   else
     let saved = Unix.tcgetattr Unix.stdin in
     Unix.tcsetattr Unix.stdin Unix.TCSANOW
@@ -18552,30 +18592,8 @@ let wizard_select_frame message choices cursor =
   ^ "\n" ^ wizard_select_choices choices cursor false
 
 let wizard_select message choices =
-  if not (Unix.isatty Unix.stdin) then begin
-    Printf.printf "? %s ›\n" message;
-    List.iteri
-      (fun i (name, desc) ->
-        Printf.printf "  %d) %s%s\n" (i + 1) name
-          (match desc with
-          | Some d when d <> "" -> " - " ^ d
-          | _ -> ""))
-      choices;
-    Printf.printf "› %!";
-    let answer = String.trim (wizard_read_line ()) in
-    match int_of_string_opt answer with
-    | Some n when n >= 1 && n <= List.length choices -> n - 1
-    | _ ->
-        let rec find i = function
-          | [] -> raise Wizard_quit
-          | (name, _) :: _ when name = answer -> i
-          | _ :: rest -> find (i + 1) rest
-        in
-        find 0 choices
-  end
-  else
-    let total = List.length choices in
-    wizard_run_prompt ~initial:0
+  let total = List.length choices in
+  wizard_run_prompt ~initial:0
       ~frame:(wizard_select_frame message choices)
       ~submitted:(fun cursor _ ->
         let leading, trailing = wizard_submitted_symbols () in
@@ -18612,16 +18630,7 @@ let wizard_confirm_frame message placeholders state =
       ~message ~leading ~trailing ~plain:false
 
 let wizard_confirm_gen message labels placeholders =
-  if not (Unix.isatty Unix.stdin) then begin
-    Printf.printf "? %s › %s%!" message (snd placeholders);
-    match
-      String.lowercase_ascii (String.trim (wizard_read_line ()))
-    with
-    | "y" | "yes" | "t" | "true" -> true
-    | _ -> false
-  end
-  else
-    wizard_run_prompt ~initial:false
+  wizard_run_prompt ~initial:false
       ~frame:(wizard_confirm_frame message placeholders)
       ~submitted:(fun _ value ->
         let leading, trailing = wizard_submitted_symbols () in
@@ -18677,16 +18686,7 @@ let wizard_toggle_frame message active inactive value =
       ~message ~leading ~trailing ~plain:false
 
 let wizard_toggle message active inactive =
-  if not (Unix.isatty Unix.stdin) then begin
-    Printf.printf "? %s › (Y/n)%!" message;
-    match
-      String.lowercase_ascii (String.trim (wizard_read_line ()))
-    with
-    | "n" | "no" -> false
-    | _ -> true
-  end
-  else
-    wizard_run_prompt ~initial:true
+  wizard_run_prompt ~initial:true
       ~frame:(wizard_toggle_frame message active inactive)
       ~submitted:(fun state _ ->
         let leading, trailing = wizard_submitted_symbols () in
@@ -18802,12 +18802,7 @@ let wizard_field_clear message field columns =
       ^ "\027[2K\027[G"
 
 let wizard_text message =
-  if not (Unix.isatty Unix.stdin) then begin
-    Printf.printf "? %s › %!" message;
-    wizard_read_line ()
-  end
-  else
-    wizard_run_prompt
+  wizard_run_prompt
       ~initial:(wizard_field_of_string "")
       ~frame:(fun field -> wizard_field_frame message field ~submitted:false)
       ~submitted:(fun field _ ->
@@ -18888,14 +18883,7 @@ let wizard_parse_int text =
   else int_of_string_opt (sign ^ String.sub rest 0 count)
 
 let wizard_int ~message ~default ~min_value ~max_value =
-  if not (Unix.isatty Unix.stdin) then begin
-    Printf.printf "? %s › %!" message;
-    match wizard_parse_int (wizard_read_line ()) with
-    | Some value -> value
-    | None -> default
-  end
-  else
-    wizard_run_prompt
+  wizard_run_prompt
       ~initial:(wizard_field_of_string (string_of_int default))
       ~frame:(fun field -> wizard_field_frame message field ~submitted:false)
       ~submitted:(fun field _ ->
@@ -19272,7 +19260,9 @@ let wizard_run ~help_for args =
              && String.sub arg 0 9 = "--wizard="))
       args
   in
-  let description, _, _, _ = wizard_parse_help (help_for path) in
+  (* Header description is always the root command's, even for
+     a subcommand wizard (verified against the original). *)
+  let description, _, _, _ = wizard_parse_help root_help in
   Printf.printf "%s %s %s\n"
     (wizard_annotate "opencode" [ wizard_bold; wizard_primary ])
     (wizard_annotate ("v" ^ version) [ wizard_white ])
@@ -19365,15 +19355,64 @@ let dispatch_with_precheck dispatch args =
       else
         match completions_command effective with
         | Some code -> code
-        | None
-          when help_valid = 0 && version_valid = 0
-               && List.exists
-                    (fun arg ->
-                      arg = "--wizard"
-                      || (String.length arg >= 9
-                         && String.sub arg 0 9 = "--wizard="))
-                    effective ->
-            wizard_run ~help_for:completions_help_for effective
+        | None when help_valid = 0 && version_valid = 0 -> (
+            (* Wizard presence (even --wizard=false / --no-wizard)
+               starts the builder, but its bool value and
+               occurrence count are validated first; help/version
+               above win over both. Tokens after [--] do not
+               count. *)
+            let wizard_tokens =
+              let rec take acc = function
+                | [] | "--" :: _ -> List.rev acc
+                | arg :: rest ->
+                    let name, _ = split_eq arg in
+                    if name = "--wizard" || name = "--no-wizard" then
+                      take (arg :: acc) rest
+                    else take acc rest
+              in
+              take [] effective
+            in
+            match wizard_tokens with
+            | [] ->
+                if help_valid = 0 && version_valid = 1 then
+                  print_version ()
+                else if hoisted && unknowns <> [] && help_valid = 0 then
+                  error_exit help
+                    (format_errors
+                       (List.map
+                          (unrecognized_flag ~command:"opencode"
+                             ~candidates:
+                               [ "--auto"; "--continue"; "-c";
+                                 "--session"; "-s"; "--prompt"; "-p" ])
+                          unknowns))
+                else dispatch effective
+            | _ :: _ :: _ ->
+                error_exit help
+                  (duplicate "--wizard" (List.length wizard_tokens))
+            | [ token ] -> (
+                let name, inline = split_eq token in
+                match (name, inline) with
+                | "--no-wizard", Some value ->
+                    error_exit help
+                      (Printf.sprintf
+                         "Invalid value for flag --wizard: %S. \
+                          Expected: omit the value and use \
+                          --no-wizard=%s by itself to set --wizard to \
+                          false"
+                         value value)
+                | "--wizard", Some "" ->
+                    error_exit help
+                      (Printf.sprintf
+                         "Missing value for flag --wizard. Expected %s"
+                         bool_expected)
+                | "--wizard", Some value
+                  when bool_of_string_opt value = None ->
+                    error_exit help
+                      (Printf.sprintf
+                         "Invalid value for flag --wizard: %S. \
+                          Expected %s"
+                         value bool_expected)
+                | _ -> wizard_run ~help_for:completions_help_for effective))
         | None ->
             if help_valid = 0 && version_valid = 1 then print_version ()
             else if hoisted && unknowns <> [] && help_valid = 0 then
