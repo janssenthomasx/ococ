@@ -883,21 +883,9 @@ let session_switch_model ctx request params =
       let* model = model_ref_field payload in
       match model with
       | Some model ->
-          let same =
-            match session.Session.model with
-            | Some current ->
-                current.Message.providerID = model.Message.providerID
-                && current.Message.id = model.Message.id
-                && Option.value current.Message.variant ~default:"default"
-                   = Option.value model.Message.variant ~default:"default"
-            | None -> false
-          in
-          if not same then begin
-            session.Session.model <- Some model;
-            Session.touch session;
+          if Session.switch_model session model then
             Option.iter (fun persist -> persist session)
-              ctx.persist_session
-          end;
+              ctx.persist_session;
           Ok no_content
       | None ->
           Error (invalid_request ~field:"model" "model is required"))

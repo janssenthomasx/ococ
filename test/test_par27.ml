@@ -112,6 +112,7 @@ let () =
       pending_text = text;
       pending_files = [];
       pending_delivery = Tui_app.Queue;
+      pending_admitted_at = Message.now_ms ();
     }
   in
   let state =

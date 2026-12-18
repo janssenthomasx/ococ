@@ -1805,7 +1805,49 @@ let overlay_model ?provider_package provider_id id base (config : Json.t) =
         |> List.map (fun (v : Variant.variant) ->
                ({ id = v.id; settings = v.settings; headers = None; body = v.body }
                  : variant))
-    | None -> model.variants
+    | None ->
+        (* provider.ts late transform: a custom model (no catalog
+           base, no variants) or a repackaged base respells the
+           default effort variants for the final package, so
+           ctrl+t cycles low/medium/high even with no configured
+           variants/reasoning. Configured variants alone do not
+           trigger the respell. *)
+        let final_package =
+          match field_string "package" config with
+          | Some _ as value -> value
+          | None -> (
+              match model.package with
+              | Some _ as value -> value
+              | None -> provider_package)
+        in
+        let respell =
+          field "variants" config = None
+          && ((base = None && model.variants = [])
+             || match base with
+                | Some base_model ->
+                    base_model.variants <> []
+                    && final_package <> base_model.package
+                | None -> false)
+        in
+        if not respell then model.variants
+        else
+          Variant.resolve
+            {
+              Variant.provider_id;
+              id;
+              model_id =
+                Some
+                  (Option.value (field_string "modelID" config)
+                     ~default:model.model_id);
+              package = final_package;
+              limit_output =
+                Option.value
+                  (Option.bind limit (field_int "output"))
+                  ~default:model.limit_output;
+            }
+          |> List.map (fun (v : Variant.variant) ->
+                 ({ id = v.id; settings = v.settings; headers = None; body = v.body }
+                   : variant))
   in
   let variants : variant list =
     match field "variants" config with

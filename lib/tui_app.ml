@@ -112,6 +112,7 @@ type pending_prompt = {
   pending_text : string;
   pending_files : Tui_input.file_chip list;
   pending_delivery : delivery;
+  pending_admitted_at : int64;
 }
 
 type state = {
@@ -1260,6 +1261,22 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
 (* --- data setters (caller-fed snapshots) --- *)
 
 let set_candidates state candidates = { state with candidates }
+
+(* autocomplete candidates for the current route: session-route
+   slash commands are absent on home (keymap layers register per
+   route in the original) *)
+let candidates_for state =
+  if not (is_home state) then state.candidates
+  else
+    {
+      state.candidates with
+      Tui_input.commands =
+        List.filter
+          (fun (o : Tui_input.completion_option) ->
+            o.queueable || o.command_id <> None
+            || not (Tui_slash.is_session_command_name o.value))
+          state.candidates.commands;
+    }
 let set_commands state commands = { state with commands }
 let set_models state models = { state with models }
 
@@ -1276,8 +1293,24 @@ let set_model_labels state ~provider ~model ~model_label ~provider_label
       Tui.model = (if tui.Tui.model = "" then model else tui.Tui.model);
       provider =
         (if tui.Tui.provider = "" then provider else tui.Tui.provider);
-      model_label;
-      provider_label;
+      (* a stale/light catalog snapshot whose entry name fell
+         back to the model id must not clobber the display label
+         already resolved (busy composer showed the lowercase id
+         while idle showed the configured name) *)
+      model_label =
+        (if
+           tui.Tui.model_label <> ""
+           && (model_label = "" || model_label = tui.Tui.model)
+           && tui.Tui.model_label <> model_label
+         then tui.Tui.model_label
+         else model_label);
+      provider_label =
+        (if
+           tui.Tui.provider_label <> ""
+           && (provider_label = "" || provider_label = tui.Tui.provider)
+           && tui.Tui.provider_label <> provider_label
+         then tui.Tui.provider_label
+         else provider_label);
       context_limit =
         (match context_limit with
          | Some _ -> context_limit
@@ -1560,11 +1593,32 @@ let switch_session state (session : Session.t) =
     in
     match session.model with
     | Some (model : Message.model_ref) ->
+        let entry =
+          List.find_opt
+            (fun (e : Tui_dialog.model_entry) ->
+              e.provider_id = model.providerID && e.model_id = model.id)
+            state.models
+        in
         {
           tui with
           Tui.provider = model.providerID;
           model = model.id;
           variant = model.variant;
+          model_label =
+            (match entry with
+             | Some e -> e.name
+             | None ->
+                 if tui.Tui.provider = model.providerID
+                    && tui.Tui.model = model.id
+                 then tui.Tui.model_label
+                 else "");
+          provider_label =
+            (match entry with
+             | Some e -> e.provider_name
+             | None ->
+                 if tui.Tui.provider = model.providerID then
+                   tui.Tui.provider_label
+                 else "");
         }
     | None -> tui
   in
@@ -2769,7 +2823,7 @@ let commit_staged_revert (session : Session.t) =
       session.Session.revert <- None;
       Session.touch session
 
-let admit_user ?id ?files state text =
+let admit_user ?id ?files ?time_created state text =
   let session = (tui state).Tui.session in
   commit_staged_revert session;
   let already =
@@ -2782,14 +2836,29 @@ let admit_user ?id ?files state text =
   if not already then
     ignore
       (Session.add_message session
-         (Message.user ?id
+         (Message.user ?id ?time_created
             ?files:(Prompt_attach.files_json (Option.value files ~default:[]))
             text))
 
 (* Admit a mid-turn prompt: pending entry for the UI (steer row /
    queued dock) plus host inbox admission, so a steer promotes
    before the next model call and a queue stays parked. *)
+(* prompt/index.tsx commitModel: selection commits before the
+   prompt admission, so a variant/model change lands its
+   model-switched line ahead of the user message. *)
+let commit_model_selection state =
+  let tui = tui state in
+  if tui.Tui.provider <> "" && tui.Tui.model <> "" then
+    ignore
+      (Session.switch_model tui.Tui.session
+         {
+           Message.id = tui.Tui.model;
+           providerID = tui.Tui.provider;
+           variant = tui.Tui.variant;
+         })
+
 let admit_pending state ~delivery ~text ~files =
+  commit_model_selection state;
   let entry =
     {
       pending_session_id = Session.id (tui state).Tui.session;
@@ -2797,6 +2866,7 @@ let admit_pending state ~delivery ~text ~files =
       pending_text = text;
       pending_files = files;
       pending_delivery = delivery;
+      pending_admitted_at = Message.now_ms ();
     }
   in
   !pending_admit_hook entry;
@@ -4550,9 +4620,20 @@ let select_dialog state kind value =
           model;
           variant;
           model_label =
-            (match entry with Some e -> e.name | None -> "");
+            (match entry with
+             | Some e -> e.name
+             | None ->
+                 if app.tui.Tui.provider = provider
+                    && app.tui.Tui.model = model
+                 then app.tui.Tui.model_label
+                 else "");
           provider_label =
-            (match entry with Some e -> e.provider_name | None -> "");
+            (match entry with
+             | Some e -> e.provider_name
+             | None ->
+                 if app.tui.Tui.provider = provider then
+                   app.tui.Tui.provider_label
+                 else "");
         }
       in
       let state =
@@ -4854,6 +4935,7 @@ let submit_prompt_inner ?(files = []) state text =
        parked until the turn ends (that is leader+return queue) *)
     (admit_pending state ~delivery:Steer ~text ~files, Continue)
   else begin
+    commit_model_selection state;
     admit_user ~files state text;
     let app = state.live.app in
     let tui =
@@ -5283,8 +5365,8 @@ let dequeue state =
   let session_id = Session.id (tui state).Tui.session in
   match next_pending state session_id with
   | state, Some entry ->
-      admit_user ~id:entry.pending_id ~files:entry.pending_files state
-        entry.pending_text;
+      admit_user ~id:entry.pending_id ~files:entry.pending_files
+        ~time_created:entry.pending_admitted_at state entry.pending_text;
       let live = Tui_live.begin_turn state.live entry.pending_text in
       ({ state with live }, Submit entry.pending_text)
   | state, None -> (state, Continue)
@@ -5398,15 +5480,15 @@ let terminal_ask_active () =
    owning drive drains it without duplicating the message. *)
 let queue_submitted state text =
   let session = (tui state).Tui.session in
-  let id =
+  let id, admitted_at =
     match
       Session.history session |> List.rev
       |> List.find_opt (fun message ->
              Message.type_name message = "user"
              && Message.text_of message = text)
     with
-    | Some message -> Message.id message
-    | None -> Message.create_id ()
+    | Some message -> (Message.id message, Message.time_created message)
+    | None -> (Message.create_id (), Message.now_ms ())
   in
   let entry =
     {
@@ -5415,6 +5497,7 @@ let queue_submitted state text =
       pending_text = text;
       pending_files = [];
       pending_delivery = Steer;
+      pending_admitted_at = admitted_at;
     }
   in
   !pending_admit_hook entry;
@@ -5519,7 +5602,11 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
                      | Submit text when current_id <> session_id ->
                          spawn_concurrent text
                      | Submit text -> state := queue_submitted !state text
-                     | Activate_session _ -> (
+                     | Activate_session _ | Shell_command _ -> (
+                         (* busy !shell runs at once like the
+                            original's async session.shell send;
+                            deferring to settle put it after the
+                            queued prompt and out of its context *)
                          match on_pending_action with
                          | Some apply -> state := apply action !state
                          | None -> ())
@@ -5545,6 +5632,8 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
                                            backgrounded;
                                        pending_files = [];
                                        pending_delivery = Steer;
+                                       pending_admitted_at =
+                                         Message.now_ms ();
                                      };
                                    ];
                              }
@@ -5680,7 +5769,8 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
                         }
                       in
                       admit_user ~id:entry.pending_id
-                        ~files:entry.pending_files admit_state
+                        ~files:entry.pending_files
+                        ~time_created:entry.pending_admitted_at admit_state
                         entry.pending_text;
                       Some entry
                   | next_state, None ->
@@ -5784,7 +5874,7 @@ let input_key_of_event (event : Notty.Unescape.event) : Tui_input.key =
       else if ctrl 'd' then Tui_input.Delete
       else
         match event with
-        | `Key (`Escape, _) -> Tui_input.Escape
+        | `Key (`Escape, []) -> Tui_input.Escape
         | `Key (`Backspace, mods) ->
             if has mods `Meta || has mods `Ctrl then
               Tui_input.Delete_word_backward
@@ -5829,7 +5919,7 @@ let composer_key_of_event (event : Notty.Unescape.event) =
   else if Tui_notty.is_ctrl 'c' event then Tui_sidebar.Composer_ctrl_c
   else
     match event with
-    | `Key (`Escape, _) -> Tui_sidebar.Composer_escape
+    | `Key (`Escape, []) -> Tui_sidebar.Composer_escape
     | `Key (`Arrow `Left, _) -> Tui_sidebar.Left
     | `Key (`Arrow `Right, _) -> Tui_sidebar.Right
     | `Key (`Arrow `Up, _) -> Tui_sidebar.Up
@@ -6127,7 +6217,7 @@ let rec apply_paste_text state text =
          step_input (Paste) re-enters apply_paste_text and loops
          forever (test_tui_app hang, plain bracketed paste). *)
       let input, _ =
-        Tui_input.step_with_candidates state.input state.candidates
+        Tui_input.step_with_candidates state.input (candidates_for state)
           (Tui_input.Paste text)
       in
       (sync_input { state with input }, Continue)
@@ -6183,7 +6273,7 @@ and step_input state key =
       ({ state with queued }, Continue)
   | _ ->
   let input, action =
-    Tui_input.step_with_candidates state.input state.candidates key
+    Tui_input.step_with_candidates state.input (candidates_for state) key
   in
   let state = sync_input { state with input } in
   match action with
@@ -8130,6 +8220,7 @@ let steer_pending_lines ?color ~width state =
            ~color:(Option.value color ~default:(tui state).Tui.color_enabled)
            ~theme:(tui state).Tui.theme ~pending:true ~width
            (Message.user ~id:entry.pending_id
+              ~time_created:entry.pending_admitted_at
               ?files:
                 (Prompt_attach.files_json entry.pending_files)
               entry.pending_text))

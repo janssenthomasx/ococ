@@ -546,7 +546,8 @@ let promote_inbox_locked ?(reach = `Steer) state (session : Session.t) =
     items;
   !promoted
 
-let admit_locked state ~session_id ~id ~kind ~payload ~delivery ~admitted_after =
+let admit_locked state ~time_created ~session_id ~id ~kind ~payload ~delivery
+    ~admitted_after =
   let enqueued_seq = !(state.next_seq) in
   state.next_seq := enqueued_seq + 1;
   let item =
@@ -556,7 +557,7 @@ let admit_locked state ~session_id ~id ~kind ~payload ~delivery ~admitted_after 
       kind;
       payload;
       delivery;
-      time_created = Message.now_ms ();
+      time_created;
       admitted_after;
       enqueued_seq;
     }
@@ -578,8 +579,16 @@ let promote_inbox ?reach state session =
 
 let admit state ~session_id ~id ~kind ~payload ~delivery ~admitted_after =
   with_inbox_lock state (fun () ->
-      admit_locked state ~session_id ~id ~kind ~payload ~delivery
-        ~admitted_after)
+      admit_locked state ~time_created:(Message.now_ms ()) ~session_id ~id
+        ~kind ~payload ~delivery ~admitted_after)
+
+(* TUI pending admission already stamped the entry; the inbox item
+   carries that same admit time so promote/dequeue agree. *)
+let admit_at state ~time_created ~session_id ~id ~kind ~payload ~delivery
+    ~admitted_after =
+  with_inbox_lock state (fun () ->
+      admit_locked state ~time_created ~session_id ~id ~kind ~payload
+        ~delivery ~admitted_after)
 
 (* Cancel: unavailable items are a no-op (the handler swallows
    InboxConflictError); only an own pending item is removed. *)

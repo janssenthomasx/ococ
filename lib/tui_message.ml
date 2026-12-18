@@ -310,8 +310,14 @@ let turn_metrics_map_uncached messages =
             reset ()
           end
       | Message.User _ | Message.Synthetic _ ->
-          input_time := Some (Message.time_created message);
-          reset ()
+          (* session-turn.ts inputIndex: marker-era turns anchor
+             on the first input after idle; a steer does not reset
+             duration/tps aggregation. Legacy histories (no idle
+             marker) anchor on the most recent input. *)
+          if legacy || !input_time = None then begin
+            input_time := Some (Message.time_created message);
+            reset ()
+          end
       | Message.Assistant
           {
             base;
@@ -3157,9 +3163,11 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                  let output_lines =
                    if out = "" then []
                    else
-                     collapse_output out 10
-                     |> plain_body ~color ~theme
-                          ~fg:theme.Tui_theme.text_muted
+                     (* ShellDisplay box gap=1 *)
+                     ("", "")
+                     :: (collapse_output out 10
+                         |> plain_body ~color ~theme
+                              ~fg:theme.Tui_theme.text_muted)
                  in
                  append_tail command_lines output_lines
            in
@@ -4002,8 +4010,9 @@ let message_lines_flat ?(color = true) ?(theme = Tui_theme.default)
       let output_lines =
         if out = "" then []
         else
-          collapse_output out 10
-          |> plain_body ~color ~theme ~fg:theme.Tui_theme.text_muted
+          ("", "")
+          :: (collapse_output out 10
+              |> plain_body ~color ~theme ~fg:theme.Tui_theme.text_muted)
       in
       let error_lines =
         match error with

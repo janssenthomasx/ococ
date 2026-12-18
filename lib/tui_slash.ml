@@ -124,6 +124,15 @@ let resolve name =
 
 let is_slash_name name = resolve name <> None
 
+(* routes/session baseCommands register only on the session
+   route; the home prompt's autocomplete must not offer them
+   (they otherwise crowd /mo ranking: timeline/rename/compact
+   ahead of automation/btw/review). *)
+let is_session_command_name name =
+  match resolve name with
+  | Some c -> c.context = Session
+  | None -> false
+
 (* autocomplete.tsx commands(): keymap slash commands + server
    commands, sorted by display, padded to longest display/alias + 2. *)
 type server_command = {

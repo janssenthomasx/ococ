@@ -1150,7 +1150,7 @@ let parse_key s =
                | _ -> Other),
               3 )
       else if s.[1] = '\r' || s.[1] = '\n' then Some (Newline, 2)
-      else if s.[1] = '\027' then Some (Escape, 1)
+      else if s.[1] = '\027' then Some (Other, 2) (* alt+escape: one event *)
       else Some (Other, 2) (* alt+key: consumed, nothing inserted *)
     else if Char.code c < 0x20 || c = '\127' then
       Some (key_of_control (Char.code c), 1)

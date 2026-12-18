@@ -1232,7 +1232,7 @@ let step_term_event ?(now = Unix.gettimeofday ()) state
       | _ -> (state, Continue))
   | None -> (
       match event with
-      | `Key (`Escape, _) when state.phase = Running -> (
+      | `Key (`Escape, []) when state.phase = Running -> (
           match state.interrupt_armed_at with
           | Some armed when now -. armed <= interrupt_window_s ->
               ({ state with interrupt_armed_at = None }, Interrupt)

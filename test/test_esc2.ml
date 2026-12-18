@@ -1,8 +1,9 @@
 open Ocaml_opencode_lib
 
 (* Double-esc interrupt + unsettled tool output.
-   - ESC ESC in one read decodes as two Escape events (not
-     Alt+Escape), so the 5s arm + second press lands.
+   - ESC ESC in one read is Alt+Escape (one event), matching
+     the original: double-esc interrupt needs two independent
+     presses.
    - Interrupting with a running tool call settles it as
      aborted "Tool execution interrupted" in history.
    - History lowering synthesizes that output for unsettled
@@ -20,7 +21,9 @@ let () =
   (* decoder: pair in one read *)
   let d = Tui_notty.create_input_decoder () in
   Tui_notty.decoder_feed d "\027\027";
-  assert (drain d = [ `Key (`Escape, []); `Key (`Escape, []) ]);
+  (match drain d with
+   | [ `Key (`Escape, mods) ] -> assert (List.mem `Meta mods)
+   | _ -> assert false);
   (* decoder: separate reads *)
   let d = Tui_notty.create_input_decoder () in
   Tui_notty.decoder_feed d "\027";

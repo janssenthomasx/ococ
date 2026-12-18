@@ -440,8 +440,11 @@ let id message = (base_of message).id
 
 let time_created message = (base_of message).time_created
 
-let user ?id ?metadata ?files ?agents ?skills text =
-  User { base = base ?id ?metadata (); text; files; agents; skills }
+let user ?id ?metadata ?files ?agents ?skills ?time_created text =
+  User { base = base ?id ?metadata ?time_created (); text; files; agents; skills }
+
+let model_selected ?previous model =
+  ModelSelected { base = base (); model; previous }
 
 let system ?metadata ?description text =
   System { base = base ?metadata (); text; description }
@@ -487,11 +490,11 @@ let location_switched ?metadata ?projectID ?subpath ?previous location =
 let skill ?metadata ~skill ~name text =
   Skill { base = base ?metadata (); skill; name; text }
 
-let shell ?metadata ?exit ?output ?time_completed ~shellID ~command ~status
-    () =
+let shell ?id ?metadata ?exit ?output ?time_completed ?time_created ~shellID
+    ~command ~status () =
   Shell
     {
-      base = base ?metadata ();
+      base = base ?id ?metadata ?time_created ();
       shellID;
       command;
       status;

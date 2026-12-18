@@ -8358,12 +8358,23 @@ let rec stream_turn ?ask ?on_retry ?(settle_final = false) ctx ~session
             ~overflow_recovered:false ~session ~agent_id ~model ~emit
         in
         (match result with
-         | Ok () when settle_final -> (
+         | (Ok () | Error "Step interrupted") when settle_final -> (
              match Turn.complete (Turn.fold (List.rev !collected)) with
              | Ok turn when turn.Turn.content <> [] ->
                  ignore
                    (Session.add_message session
                       (Message.assistant ~agent:agent_id ~model
+                         ?error:
+                           (match result with
+                            | Error _ ->
+                                Some
+                                  {
+                                    Message.type_ = "aborted";
+                                    message = "Step interrupted";
+                                    status = None;
+                                    retryAfterMs = None;
+                                  }
+                            | Ok () -> None)
                          ?time_first_token:turn.Turn.time_first_token
                          ?time_streamed:turn.Turn.time_streamed
                          ~time_completed:(Message.now_ms ())
@@ -9628,7 +9639,18 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                                 @ own));
                      }))
               result.settled;
-            if result.declined then Ok ()
+            if result.declined then
+              (* step.ts: a declined tool fails the step with
+                 STEP_INTERRUPTED; the footer renders
+                 "· interrupted" and suppresses the Error row. *)
+              Error
+                (Session_runner.provider_error
+                   {
+                     Message.type_ = "aborted";
+                     message = "Step interrupted";
+                     status = None;
+                     retryAfterMs = None;
+                   })
             else if result.needs_continuation then
               (* Consume settled results in order: duplicate call
                  ids in one step must not all take the first
@@ -12681,7 +12703,8 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                   | None -> [])
               in
               ignore
-                (Session_deep.admit ctx.deep
+                (Session_deep.admit_at ctx.deep
+                   ~time_created:entry.pending_admitted_at
                    ~session_id:entry.pending_session_id
                    ~id:entry.pending_id ~kind:"user" ~payload
                    ~delivery:
@@ -12705,36 +12728,48 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                        ~inbox_id ~delivery:"queue"));
           on_shell =
             (fun command ->
-              (* prompt shell mode -> session.shell: run in the
-                 session directory, append the Shell message to
-                 history (transcript ShellMessage + next-turn
-                 context via Message.llm_user_text), persist.
-                 This hook was never wired: !command silently did
-                 nothing. *)
+              (* prompt shell mode -> session.shell: the original
+                 sends async; the Shell message lands in history
+                 at submit (running) in transcript order, then
+                 settles in place, so a busy turn and the next
+                 queued prompt both see it in context. *)
               let session = !current_session in
               let directory = session_directory session in
-              let result =
-                Mini_live.run_shell_command ~directory command
-              in
-              let output = result.Mini_live.output in
+              let id = Message.create_id () in
+              let shell_id = Message.create_id () in
+              let created = Message.now_ms () in
               ignore
                 (Session.add_message session
-                   (Message.shell
-                      ~shellID:(Message.create_id ())
-                      ~command ~status:"exited"
-                      ~exit:(float_of_int result.Mini_live.exit_code)
-                      ~output:
-                        {
-                          Message.output;
-                          cursor = String.length output;
-                          size = String.length output;
-                          truncated = false;
-                        }
-                      ()));
+                   (Message.shell ~id ~time_created:created
+                      ~shellID:shell_id ~command ~status:"running" ()));
               (match Session_store.get ctx.store session.Session.id with
                | Some recorded when recorded == session -> ()
                | _ -> ignore (Session_store.put ctx.store session));
               persist_session ctx session;
+              ignore
+                (Thread.create
+                   (fun () ->
+                     let result =
+                       Mini_live.run_shell_command ~directory command
+                     in
+                     let output = result.Mini_live.output in
+                     ignore
+                       (Session.replace_message session
+                          (Message.shell ~id ~time_created:created
+                             ~shellID:shell_id ~command ~status:"exited"
+                             ~exit:
+                               (float_of_int result.Mini_live.exit_code)
+                             ~time_completed:(Message.now_ms ())
+                             ~output:
+                               {
+                                 Message.output;
+                                 cursor = String.length output;
+                                 size = String.length output;
+                                 truncated = false;
+                               }
+                             ()));
+                     persist_session ctx session)
+                   ());
               Ok ());
           on_session_changed =
             (fun session ->

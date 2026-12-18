@@ -123,6 +123,36 @@ let add_message session message =
   touch session;
   message
 
+let replace_message session message =
+  let id = Message.id message in
+  session.messages_rev <-
+    List.map
+      (fun existing -> if Message.id existing = id then message else existing)
+      session.messages_rev;
+  touch session;
+  message
+
+(* session.switchModel: unchanged selection is a no-op; a change
+   lands a model-switched message (Switched variant/model line)
+   before the prompt that commits it. First selection on a fresh
+   session only records the model. *)
+let switch_model session (model : Message.model_ref) =
+  let norm variant = Option.value variant ~default:"default" in
+  match session.model with
+  | Some current
+    when current.providerID = model.providerID && current.id = model.id
+         && norm current.variant = norm model.variant ->
+      false
+  | previous ->
+      session.model <- Some model;
+      (match previous with
+       | Some _ ->
+           ignore
+             (add_message session
+                (Message.model_selected ?previous model))
+       | None -> touch session);
+      true
+
 let add_user session text = ignore (add_message session (Message.user text))
 
 let add_system session text =

@@ -1257,7 +1257,7 @@ let tui_key_of_event (event : Notty.Unescape.event) : Tui.key option =
       else if is_ctrl 'l' event then Some Tui.Ctrl_l
       else
         match event with
-        | `Key (`Escape, _) -> Some Tui.Escape
+        | `Key (`Escape, []) -> Some Tui.Escape
         | `Key (`Backspace, _) -> Some Tui.Backspace
         | _ -> (
             match text_of_event event with
@@ -1277,7 +1277,7 @@ let dialog_key_of_event (event : Notty.Unescape.event) : Tui_dialog.key =
   else
     match event with
     | `Key (`Tab, _) -> Tui_dialog.Tab
-    | `Key (`Escape, _) -> Tui_dialog.Escape
+    | `Key (`Escape, []) -> Tui_dialog.Escape
     | `Key (`Arrow `Up, _) -> Tui_dialog.Up
     | `Key (`Arrow `Down, _) -> Tui_dialog.Down
     | `Key (`Arrow `Left, _) -> Tui_dialog.Left
@@ -1716,20 +1716,11 @@ let decoder_feed decoder bytes =
     end
   in
   while !i < n do
+    (* ESC ESC in one read is Alt+Escape (one event), as in the
+       original's input parser: the double-esc interrupt needs
+       two independent presses, so a same-read pair must not
+       arm+fire. Let notty decode the pair as meta-escape. *)
     if
-      text.[!i] = '\027' && !i + 1 < n && text.[!i + 1] = '\027'
-    then begin
-      (* ESC ESC in one read is two escape presses (the double-esc
-         interrupt), not Alt+Escape: notty decodes the pair as a
-         single meta-escape, so the second press never landed and
-         esc-esc could not interrupt. Emit the first escape and
-         let the second decode normally. *)
-      flush_plain !i;
-      decoder_enqueue decoder (`Key (`Escape, []));
-      i := !i + 1;
-      plain_start := !i
-    end
-    else if
       text.[!i] = '\027' && !i + 1 < n
       && (text.[!i + 1] = 'P' || text.[!i + 1] = '_')
     then begin

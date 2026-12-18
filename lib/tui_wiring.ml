@@ -1085,7 +1085,20 @@ let refresh_data state data =
     |> fun s -> Tui_app.set_plugin_failed s data.plugin_failed
     |> fun s -> Tui_app.set_skills s data.skills
     |> fun s -> Tui_app.set_debug_entries s data.debug_entries
-    |> fun s -> { s with Tui_app.model_variants = data.model_variants }
+    |> fun s ->
+    (* catalog landing after first frame must also sync the
+       current model's variant list, or ctrl+t stays a no-op
+       while the palette already shows Switch model variant *)
+    let tui = Tui_app.tui s in
+    let variants =
+      Option.value
+        (List.assoc_opt (tui.Tui.provider ^ "/" ^ tui.Tui.model)
+           data.model_variants)
+        ~default:[]
+    in
+    Tui_app.set_variants
+      { s with Tui_app.model_variants = data.model_variants }
+      variants tui.Tui.variant
     |> fun s ->
     let tui = Tui_app.tui s in
     (* session tab follows the live session: draft becomes real
