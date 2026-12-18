@@ -20,7 +20,8 @@
      body streamed on stdout; stderr + exit 1 on transport error.
 
    Fetch semantics reproduced from the Bun host: redirects followed
-   (301/302/303 -> GET, 307/308 preserve, max 20), response body
+   (301/302/303 -> GET, 307/308 preserve, max 20; credential
+   headers stripped on cross-origin hops), response body
    dechunked AND decompressed here (fetch decompresses
    transparently; the caller transport never sees encoded bytes,
    while content-encoding/content-length headers are retained
@@ -1873,6 +1874,65 @@ let drop_headers names headers =
       not (List.mem (String.lowercase_ascii k) names))
     headers
 
+(* Credential-bearing header names, stripped when a redirect
+   crosses origin. The fetch standard only mandates deleting
+   Authorization, but sqrequest is the provider transport:
+   providers authenticate with api-key style headers (Anthropic
+   x-api-key, Azure api-key, Google x-goog-api-key, ElevenLabs
+   xi-api-key, Portkey x-portkey-api-key, Cloudflare
+   cf-aig-authorization, Bifrost x-bf-vk, OpenRouter
+   X-Provider-API-Keys, ...) and forwarding any of them to a
+   redirect target on another origin leaks the key. Matching is
+   by exact name plus narrow suffix/pattern rules below, so
+   ordinary headers (content-type, x-request-id, accept, ...)
+   are never dropped. A user-configured custom header with an
+   unrecognised name cannot be classified here and still
+   follows plain fetch semantics. *)
+let header_name_is_credential name =
+  let n = String.lowercase_ascii name in
+  let len = String.length n in
+  let ends_with suffix =
+    let ls = String.length suffix in
+    len >= ls && String.sub n (len - ls) ls = suffix
+  in
+  let starts_with prefix =
+    let lp = String.length prefix in
+    len >= lp && String.sub n 0 lp = prefix
+  in
+  let contains sub =
+    let ls = String.length sub in
+    let rec go i =
+      i + ls <= len && (String.sub n i ls = sub || go (i + 1))
+    in
+    ls = 0 || go 0
+  in
+  List.mem n
+    [ "authorization"; "proxy-authorization"; "cookie";
+      "cookie2"; "api-key"; "apikey"; "api_key"; "x-api-key";
+      "x-goog-api-key"; "ocp-apim-subscription-key";
+      "x-amz-security-token"; "auth-token"; "x-bf-vk" ]
+  (* *-api-key / *-api-keys / *-apikey: x-api-key,
+     x-goog-api-key, xi-api-key, x-portkey-api-key,
+     X-Provider-API-Keys, any x-<provider>-api-key *)
+  || ends_with "-api-key" || ends_with "-api-keys"
+  || ends_with "-apikey"
+  (* cf-aig-authorization and friends *)
+  || ends_with "authorization"
+  (* token headers: x-auth-token, x-api-token,
+     x-access-token, x-amz-security-token, x-session-token *)
+  || ends_with "-auth-token" || ends_with "-api-token"
+  || ends_with "-access-token" || ends_with "-security-token"
+  || ends_with "-session-token"
+  (* Azure APIM subscription keys *)
+  || contains "subscription-key"
+  (* x-azure-*key spellings *)
+  || (starts_with "x-azure-" && ends_with "key")
+
+let drop_credential_headers headers =
+  List.filter
+    (fun (k, _) -> not (header_name_is_credential k))
+    headers
+
 let rec perform ~meth ~url_s ~headers ~body ~redirects cb =
   check_cancelled cb;
   let meth = normalize_method meth in
@@ -1945,18 +2005,24 @@ let rec perform ~meth ~url_s ~headers ~body ~redirects cb =
       in
       (* Fetch redirect rules: Authorization is deleted when
          the hop crosses origin (scheme/host/port), so a token
-         never leaks to the redirect target; when the body is
+         never leaks to the redirect target; sqrequest extends
+         that to every credential header providers use
+         (header_name_is_credential: Cookie, x-api-key,
+         api-key, x-goog-api-key, ...). Same-origin hops keep
+         all headers, and 307/308 keep method and body even
+         cross-origin, per fetch semantics. When the body is
          dropped for GET the content headers go with it.
          Proxy-Authorization belongs to the proxy leg only and
-         is re-derived per hop, never forwarded. *)
+         is re-derived per hop, never forwarded. An
+         unparseable target fails closed (credentials dropped;
+         the hop then errors in perform before connecting). *)
       let headers =
         drop_headers [ "proxy-authorization" ] headers
       in
       let headers =
         match parse_url next_url_s with
-        | Ok next when not (same_origin url next) ->
-            drop_headers [ "authorization" ] headers
-        | _ -> headers
+        | Ok next when same_origin url next -> headers
+        | _ -> drop_credential_headers headers
       in
       let headers =
         if meth' = "GET" && meth <> "GET" then
