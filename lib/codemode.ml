@@ -55,7 +55,7 @@ let run_extensions mode =
   @ (if mode.full then [ "path"; "bun" ] else [])
   @ if mode.agents then [ "agents" ] else []
 
-let execute_description ~full ~repl ~wait =
+let execute_description_with_agents ~agents ~full ~repl ~wait =
   String.concat "\n"
     ([
        (if full then
@@ -68,13 +68,19 @@ let execute_description ~full ~repl ~wait =
           "Persistent REPL: top-level variables persist across calls (redeclarable); keep reused data in variables instead of re-reading files or re-running commands."
         else "Each call is a fresh program; nothing carries over from earlier calls.");
        (if full then
-          "`fetch` does HTTP via tools; file access is via tools (read/write/glob). No imports or timers. All other external access is via `tools`."
+          "`fetch` does HTTP: let r = fetch { url = \"https://..\"; method = \"POST\"; headers = {..}; body = \"..\" } in return r.body (r.status/r.ok/r.headers/r.url/r.redirected too; fetch \"https://..\" for a plain GET). `Bun.file_text \"path\"`, `Bun.write { path = ..; data = .. }`, `Bun.glob { cwd = .. }`, `Bun.file_exists`, `Bun.delete` access files. No imports or timers. All other external access is via `tools`."
         else
-          "No imports, direct filesystem access or timers. All external access is via `tools`.");
+          "`fetch` does HTTP: let r = fetch { url = \"https://..\"; method = \"POST\"; body = \"..\" } in return r.body (fetch \"https://..\" for a plain GET). No imports, direct filesystem access or timers. All other external access is via `tools`.");
        "Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>.[\"tool-name\"] input`. Input is a JSON literal {|..|}, a record { field = value }, or a value.";
        "Prefer an explicit `return`; if omitted, the final expression becomes the result. Bind steps with let .. in, access fields with x.field, index with x.(i), concatenate strings with ^.";
        "Every call completes before the next binding runs; dependent steps in order. Independent calls together with all [fun () -> tools.a ..; fun () -> tools.b ..]. Do as much as you can in one program.";
      ]
+     @
+     if agents then
+       [
+         "`agent { prompt = ..; agent = \"explore\"; schema = {..} }` starts a subagent and returns its result; `llm { prompt = .. }` makes one fast model call; `agent_start { agent = .. }` returns { id } for `worker_ask { id = w.id; prompt = .. }`, `worker_jobs { id = w.id }`, `worker_stop`, `worker_close`.";
+       ]
+     else []
     @
     if full then
       [
@@ -90,6 +96,9 @@ let execute_description ~full ~repl ~wait =
         "A multi-line command works the same way: `tools.shell { command = inputs.cmd }`.";
       ]
     else [])
+
+let execute_description ~full ~repl ~wait =
+  execute_description_with_agents ~agents:false ~full ~repl ~wait
 
 let full_input_timeout_description =
   "Optional time in milliseconds to wait for the script before moving it to the background (default 120000). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead."

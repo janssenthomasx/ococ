@@ -27,12 +27,13 @@
    repl bindings do become LostNative placeholders, and per-function
    snapshot hooks encode/decode journaled extension results). The
    cli wires durable shell/agent phases and plugin execute hooks
-   into the execute host (ensure_codemode); program suspend from
-   the cli surface remains unwired. The OCaml evaluator exposes
-   tools/search/inputs/session_id/log only, so fetch/agent/llm and
-   Bun.* guest globals have no OCaml surface yet; their host-call
-   authorization, permission rows and journal kinds are retained
-   below so wiring them into the evaluator needs no new plumbing. *)
+   into the execute host (ensure_codemode). The OCaml evaluator
+   exposes tools/search/inputs/session_id/log plus the extension
+   globals (fetch always; agent/agent_start/worker_*/llm under
+   codemode_agents; Bun.* under full codemode), journaled through
+   the same reverse calls. Repl mode persists top-level let
+   bindings per session on the host (snapshot/restore below);
+   closures saved into a snapshot become LostNative placeholders. *)
 
 (* ---------- diagnostics / result (codemode.ts Result) ---------- *)
 
@@ -1533,6 +1534,11 @@ type host = {
   (* diffs.ts collector for the current execute run; reset by
      execute_tool, read back into the result metadata.files. *)
   mutable diffs : diff_collector;
+  (* repl.ts warm sessions: top-level bindings per session, kept
+     in memory on the host (the cli host lives per session). *)
+  mutable repl_bindings :
+    (string, (string * Codemode_ocaml.value) list) Hashtbl.t;
+  repl_mutex : Mutex.t;
 }
 
 (* Tool kinds by path: read and websearch are idempotent in the
@@ -1563,6 +1569,31 @@ let set_fetch_permission host ~authorize ~assert_not_denied ?api_authorize () =
 
 let set_file_authorize host authorize = host.file_authorize <- Some authorize
 
+let repl_get host ~session_id =
+  Mutex.lock host.repl_mutex;
+  let bindings =
+    Option.value (Hashtbl.find_opt host.repl_bindings session_id) ~default:[]
+  in
+  Mutex.unlock host.repl_mutex;
+  bindings
+
+let binding_to_json = function
+  | Codemode_ocaml.Json json -> json
+  | Codemode_ocaml.Closure _ | Codemode_ocaml.Builtin _ ->
+      Message.Object [ ("$lostNative", Message.Bool true) ]
+
+let repl_put host ~session_id bindings =
+  Mutex.lock host.repl_mutex;
+  let merged =
+    List.fold_left
+      (fun acc (name, value) -> (name, value) :: List.remove_assoc name acc)
+      (Option.value (Hashtbl.find_opt host.repl_bindings session_id)
+         ~default:[])
+      bindings
+  in
+  Hashtbl.replace host.repl_bindings session_id (List.rev merged);
+  Mutex.unlock host.repl_mutex
+
 (* OCaml codemode only: creating a host never spawns Bun/Node.
    [?runtime] is accepted and ignored for call-site compatibility
    (it named the deleted JS host executable). *)
@@ -1586,6 +1617,8 @@ let spawn ?runtime:_ ~entries ~handler ?(limits = no_limits) ?api () =
     api_authorize = None;
     file_authorize = None;
     diffs = make_diff_collector ();
+    repl_bindings = Hashtbl.create 4;
+    repl_mutex = Mutex.create ();
   }
 
 (* No host process to stop; kept for call-site compatibility. *)
@@ -2698,10 +2731,331 @@ let seed_of_run_id run_id =
 
 (* ---------- OCaml codemode ---------- *)
 
+
+(* ---------- extension globals (fetch / agents / bun) ---------- *)
+
+(* fetch.ts response shape for the OCaml surface: the streaming
+   response's data fields plus the body text (json_of_string it). *)
+let fetch_response_json ~status ~headers ~url ~redirected ~body =
+  Message.Object
+    [
+      ("status", Message.Int status);
+      ("statusText", Message.String (Http_server.reason status));
+      ("ok", Message.Bool (status >= 200 && status < 300));
+      ( "headers",
+        Message.Object
+          (List.map (fun (name, value) -> (name, Message.String value)) headers) );
+      ("url", Message.String url);
+      ("redirected", Message.Bool redirected);
+      ("body", Message.String body);
+    ]
+
+let fetch_init args =
+  let url, init =
+    match args with
+    | Message.String url :: init :: _ -> (url, init)
+    | [ Message.String url ] -> (url, Message.Object [])
+    | _ -> ("", Message.Object [])
+  in
+  let field name = field_of init name in
+  let method_ =
+    match field "method" with
+    | None -> Ok "GET"
+    | Some (Message.String m) -> Ok (String.uppercase_ascii m)
+    | Some _ -> Error "fetch method must be a string"
+  in
+  let headers =
+    match field "headers" with
+    | Some (Message.Object fields) ->
+        List.filter_map
+          (fun (name, value) ->
+            match value with
+            | Message.String value -> Some (name, value)
+            | _ -> None)
+          fields
+    | Some (Message.Array pairs) ->
+        List.filter_map
+          (function
+            | Message.Array [ Message.String name; Message.String value ] ->
+                Some (name, value)
+            | _ -> None)
+          pairs
+    | _ -> []
+  in
+  let body =
+    match field "body" with
+    | Some (Message.String body) -> Some body
+    | Some other -> Some (Codemode.json_compact other)
+    | None -> None
+  in
+  let redirect =
+    match field "redirect" with
+    | Some (Message.String r) -> r
+    | _ -> "follow"
+  in
+  match method_ with
+  | Error message -> Error message
+  | Ok method_ -> Ok (url, method_, headers, body, redirect)
+
+(* Resolve a redirect Location against the current URL (RFC 3986
+   subset: absolute, scheme-relative, absolute-path, relative). *)
+let resolve_location base location =
+  if Codemode_fetch.scheme_of location <> None then location
+  else
+    let origin = Codemode_fetch.origin_of base in
+    if String.length location >= 2 && String.sub location 0 2 = "//" then
+      let scheme =
+        match String.index_opt base ':' with
+        | Some i -> String.sub base 0 i
+        | None -> "https"
+      in
+      scheme ^ ":" ^ location
+    else if location <> "" && location.[0] = '/' then origin ^ location
+    else
+      let path =
+        let after_origin =
+          String.sub base (String.length origin)
+            (String.length base - String.length origin)
+        in
+        match String.rindex_opt after_origin '/' with
+        | Some i -> String.sub after_origin 0 (i + 1)
+        | None -> "/"
+      in
+      origin ^ path ^ location
+
+(* fetch.ts request loop: manual redirects, each hop checked
+   (assertNotDenied), 30s timeout, redirected() method/header
+   rules. [check ~url ~redirected_from] is the per-hop gate. *)
+let perform_fetch
+    ~(check : url:string -> redirected_from:string -> (unit, string) result)
+    ~(url : string) ~(method_ : string)
+    ~(headers : (string * string) list) ~(body : string option)
+    ~(redirect : string) : (Message.json, diagnostic) result =
+  let deadline =
+    Unix.gettimeofday () +. (float_of_int Codemode_fetch.timeout_ms /. 1000.)
+  in
+  let rec loop ~redirects ~target ~method_ ~headers ~body =
+    let curl_argv _config =
+      [ "curl"; "-q"; "-sS"; "-i"; "--max-redirs"; "0"; "-X"; method_ ]
+      @ List.concat_map (fun (name, value) -> [ "-H"; name ^ ": " ^ value ]) headers
+      @ (match body with Some _ -> [ "--data-binary"; "@-" ] | None -> [])
+      @ [ "--"; target ]
+    in
+    match
+      Http_engine.request ~method_ ~url:target ~headers ~body ~redirects:0
+        ~curl_argv ~deadline ~cap:(64 * 1024 * 1024) ()
+    with
+    | Error message -> Error (diagnostic "ExecutionFailure" message)
+    | Ok collected ->
+        if collected.Http_engine.timed_out then
+          Error
+            (diagnostic "ExecutionFailure"
+               (Printf.sprintf "fetch timed out after %dms"
+                  Codemode_fetch.timeout_ms))
+        else
+          match Http_engine.split_head collected.Http_engine.raw with
+          | None ->
+              let detail = String.trim collected.Http_engine.stderr in
+              Error
+                (diagnostic "ExecutionFailure"
+                   (if detail <> "" then detail
+                    else
+                      Printf.sprintf "fetch failed with exit code %d"
+                        (Http_engine.exit_code collected.Http_engine.status)))
+          | Some (status, response_headers, response_body) -> (
+              let location = List.assoc_opt "location" response_headers in
+              if
+                (not (Codemode_fetch.is_redirect_status status))
+                || location = None || redirect = "manual"
+              then
+                Ok
+                  (fetch_response_json ~status ~headers:response_headers
+                     ~url:target ~redirected:(redirects > 0)
+                     ~body:response_body)
+              else if redirect = "error" then
+                Error
+                  (diagnostic "ExecutionFailure"
+                     (Printf.sprintf
+                        "fetch got a redirect from %s with redirect: \"error\"."
+                        target))
+              else if redirects >= Codemode_fetch.max_redirects then
+                Error
+                  (diagnostic "ExecutionFailure"
+                     (Printf.sprintf "Too many redirects (more than %d)"
+                        Codemode_fetch.max_redirects))
+              else
+                let next =
+                  Codemode_fetch.strip_fragment
+                    (resolve_location target (Option.get location))
+                in
+                match
+                  Codemode_fetch.validate_redirect ~from:target next
+                with
+                | Error message -> Error (diagnostic "ExecutionFailure" message)
+                | Ok next -> (
+                    match check ~url:next ~redirected_from:target with
+                    | Error message ->
+                        Error (diagnostic "ExecutionFailure" message)
+                    | Ok () ->
+                        let method_, to_get =
+                          Codemode_fetch.redirected_method ~status ~method_
+                        in
+                        let headers =
+                          let headers =
+                            if to_get then
+                              List.filter
+                                (fun (name, _) ->
+                                  not
+                                    (List.mem
+                                       (String.lowercase_ascii name)
+                                       [
+                                         "content-type";
+                                         "content-length";
+                                         "content-encoding";
+                                         "content-language";
+                                         "content-location";
+                                       ]))
+                                headers
+                            else headers
+                          in
+                          if
+                            Codemode_fetch.origin_of target
+                            <> Codemode_fetch.origin_of next
+                          then
+                            List.filter
+                              (fun (name, _) ->
+                                not
+                                  (List.mem (String.lowercase_ascii name)
+                                     [
+                                       "authorization";
+                                       "cookie";
+                                       "proxy-authorization";
+                                     ]))
+                              headers
+                          else headers
+                        in
+                        loop ~redirects:(redirects + 1) ~target:next ~method_
+                          ~headers ~body:(if to_get then None else body)))
+  in
+  loop ~redirects:0 ~target:url ~method_ ~headers ~body
+
+(* Bun.* argument -> bun_call params. *)
+let bun_params method_name args =
+  match args with
+  | [ Message.String path ] -> Message.Object [ ("path", Message.String path) ]
+  | [ Message.Object fields ] -> Message.Object fields
+  | [ Message.Null ] -> Message.Object []
+  | _ -> Message.Object [ ("path", Message.String "") ]
+  |> fun params ->
+  if method_name = "bun_glob" && field_of params "cwd" = None then
+    match params with
+    | Message.Object fields ->
+        Message.Object
+          (fields
+          @ [
+              ( "cwd",
+                Option.value (field_of params "path")
+                  ~default:(Message.String ".") );
+            ])
+    | other -> other
+  else params
+
+let agents_unavailable =
+  Error "agent() and llm() are not available in this session."
+
+(* Direct (non-journaled) extension call for the execute path. *)
+let direct_host_call host method_name args =
+  let diag_result :
+      (Message.json, diagnostic) result -> (Message.json, string) result =
+    function
+    | Ok json -> Ok json
+    | Error d -> Error d.message
+  in
+  match method_name with
+  | "fetch" -> (
+      match fetch_init args with
+      | Error message -> Error message
+      | Ok (url, method_, headers, body, redirect) -> (
+          let url = Codemode_fetch.strip_fragment url in
+          if String.length url >= 11 && String.sub url 0 11 = "opencode://" then
+            match Codemode.api_path url with
+            | Error message -> Error message
+            | Ok path -> (
+                let authorized =
+                  match host.api_authorize with
+                  | None -> Ok ()
+                  | Some authorize -> authorize ~url ~method_ ~path
+                in
+                match authorized with
+                | Error message -> Error message
+                | Ok () -> (
+                    match host.api with
+                    | None -> Error Codemode.api_unavailable_message
+                    | Some api -> (
+                        match
+                          api
+                            {
+                              api_method = method_;
+                              api_path = path;
+                              api_headers = headers;
+                              api_body =
+                                (if method_ = "GET" || method_ = "HEAD"
+                                 then None
+                                 else body);
+                            }
+                        with
+                        | Ok response ->
+                            Ok
+                              (fetch_response_json
+                                 ~status:response.api_status
+                                 ~headers:response.api_response_headers ~url
+                                 ~redirected:false
+                                 ~body:response.api_response_body)
+                        | Error d -> Error d.message)))
+          else
+            match Codemode_fetch.validate_initial url with
+            | Error message -> Error message
+            | Ok url -> (
+                let authorized =
+                  match host.fetch_authorize with
+                  | Some authorize ->
+                      authorize ~url ~save:(Permission.site url)
+                  | None -> Ok ()
+                in
+                match authorized with
+                | Error message -> Error message
+                | Ok () ->
+                    diag_result
+                      (perform_fetch
+                         ~check:(fun ~url ~redirected_from ->
+                           match host.fetch_assert_not_denied with
+                           | Some assert_not_denied ->
+                               assert_not_denied ~url ~redirected_from
+                           | None -> Ok ())
+                         ~url ~method_ ~headers ~body ~redirect))))
+  | ("agent" | "llm" | "agent_start") as kind -> (
+      match host.handler.agents with
+      | None -> agents_unavailable
+      | Some agents ->
+          if kind = "agent" then agents.agent args
+          else if kind = "llm" then agents.llm args
+          else agents.agent_start args)
+  | ("worker_ask" | "worker_jobs" | "worker_stop" | "worker_close") as kind
+    -> (
+      match host.handler.agents with
+      | None -> agents_unavailable
+      | Some agents ->
+          let op = String.sub kind 7 (String.length kind - 7) in
+          agents.worker op args)
+  | _ when String.length method_name > 4 && String.sub method_name 0 4 = "bun_"
+    ->
+      diag_result (bun_call host method_name (bun_params method_name args))
+  | other -> Error ("unknown extension global " ^ other)
+
 (* Run an OCaml tool-call program in-process (execute path). Same
    handler, catalog, limits and call records as before; no Bun/Node
    process is spawned. *)
-let execute_ocaml host ~session_id parsed =
+let execute_ocaml host ~session_id ~mode parsed =
   let logs = ref [] in
   let calls = ref [] in
   let call_mutex = Mutex.create () in
@@ -2751,14 +3105,18 @@ let execute_ocaml host ~session_id parsed =
          | None -> []);
       session_id;
       log = (fun message -> logs := !logs @ [ message ]);
+      extensions = Codemode.run_extensions mode;
+      host_call = direct_host_call host;
+      bindings = (if mode.repl then repl_get host ~session_id else []);
     }
   in
   host.calls <- [];
   match
     with_collector host.diffs (fun () ->
-        Codemode_ocaml.run ctx parsed.Codemode.code)
+        Codemode_ocaml.run_with_bindings ctx parsed.Codemode.code)
   with
-  | Ok value ->
+  | Ok (value, made) ->
+      if mode.repl then repl_put host ~session_id made;
       let value, logs, truncated =
         truncate_output host.limits value !logs
       in
@@ -2783,12 +3141,12 @@ let execute_ocaml host ~session_id parsed =
    reconnect through wait(data)). [timeout_ms] is the remaining
    active-time budget; it is checked before each host call (a pure
    OCaml computation cannot be preempted in-process). *)
-let execute_ocaml_journaled host run ~session_id ~timeout_ms parsed =
+let execute_ocaml_journaled host run ~session_id ~mode ~timeout_ms parsed =
   let logs = ref [] in
   let last_diagnostic = ref None in
   let mutex = Mutex.create () in
   let started = Unix.gettimeofday () in
-  let call method_name params =
+  let call_entry method_name params =
     let timed_out =
       match timeout_ms with
       | Some budget
@@ -2803,25 +3161,146 @@ let execute_ocaml_journaled host run ~session_id ~timeout_ms parsed =
                | None -> "Code Mode execution timed out."))
       | _ -> None
     in
-    let outcome =
-      match timed_out with
-      | Some d -> Error d
-      | None ->
-          let entry = admit host run method_name params in
+    match timed_out with
+    | Some d ->
+        Mutex.lock mutex;
+        last_diagnostic := Some d;
+        Mutex.unlock mutex;
+        (None, Error d)
+    | None ->
+        let entry = admit host run method_name params in
+        let outcome =
           if over_limit host run entry then
             Error
               (diagnostic "ToolCallLimitExceeded"
                  (Printf.sprintf "Tool call limit of %d exceeded."
                     (Option.value host.limits.max_tool_calls ~default:0)))
           else reverse_call host run entry method_name params
+        in
+        (match outcome with
+        | Error d ->
+            Mutex.lock mutex;
+            last_diagnostic := Some d;
+            Mutex.unlock mutex
+        | Ok _ -> ());
+        (Some entry, outcome)
+  in
+  let call method_name params = snd (call_entry method_name params) in
+  (* Extension globals through the journal: fetch is admitted at
+     fetch_begin (permission + api), the request runs here, and
+     fetch_end settles the entry with the final response so a
+     suspend/resume replays it instead of refetching. *)
+  let host_call method_name args =
+    let diag_result :
+        (Message.json, diagnostic) result -> (Message.json, string) result =
+      function
+      | Ok json -> Ok json
+      | Error d -> Error d.message
     in
-    (match outcome with
-    | Error d ->
-        Mutex.lock mutex;
-        last_diagnostic := Some d;
-        Mutex.unlock mutex
-    | Ok _ -> ());
-    outcome
+    match method_name with
+    | "fetch" -> (
+        match fetch_init args with
+        | Error message -> Error message
+        | Ok (url, method_, headers, body, redirect) -> (
+            let params =
+              Message.Object
+                [
+                  ("url", Message.String url);
+                  ("method", Message.String method_);
+                  ( "headers",
+                    Message.Array
+                      (List.map
+                         (fun (name, value) ->
+                           Message.Array
+                             [ Message.String name; Message.String value ])
+                         headers) );
+                  ( "body",
+                    match body with
+                    | Some body -> Message.String body
+                    | None -> Message.Null );
+                  ("redirect", Message.String redirect);
+                  ("args", Message.Array args);
+                ]
+            in
+            match call_entry "fetch_begin" params with
+            | _, Error d -> Error d.message
+            | _, Ok (Message.Object fields)
+              when List.mem_assoc "api" fields -> (
+                match List.assoc_opt "api" fields with
+                | Some (Message.Object api) ->
+                    let get name = List.assoc_opt name api in
+                    Ok
+                      (fetch_response_json
+                         ~status:
+                           (match get "status" with
+                            | Some (Message.Int n) -> n
+                            | _ -> 0)
+                         ~headers:
+                           (match get "headers" with
+                            | Some (Message.Array pairs) ->
+                                List.filter_map
+                                  (function
+                                    | Message.Array
+                                        [ Message.String n; Message.String v ] ->
+                                        Some (n, v)
+                                    | _ -> None)
+                                  pairs
+                            | _ -> [])
+                         ~url
+                         ~redirected:false
+                         ~body:
+                           (match get "body" with
+                            | Some (Message.String b) -> b
+                            | _ -> ""))
+                | _ -> Error "fetch: malformed api response")
+            | _, Ok (Message.Object fields)
+              when List.mem_assoc "replayed" fields -> (
+                match List.assoc_opt "replayed" fields with
+                | Some final -> Ok final
+                | None -> Error "fetch: malformed replay")
+            | Some entry, Ok _ ->
+                let outcome =
+                  perform_fetch
+                    ~check:(fun ~url ~redirected_from ->
+                      diag_result
+                        (call "fetch_check"
+                           (Message.Object
+                              [
+                                ("url", Message.String url);
+                                ( "redirectedFrom",
+                                  Message.String redirected_from );
+                              ]))
+                      |> Result.map (fun _ -> ()))
+                    ~url:(Codemode_fetch.strip_fragment url) ~method_
+                    ~headers ~body ~redirect
+                in
+                settle host run entry outcome;
+                diag_result outcome
+            | None, Ok _ -> Error "fetch: not admitted"))
+    | ("agent" | "llm" | "agent_start") as kind ->
+        diag_result
+          (call kind (Message.Object [ ("args", Message.Array args) ]))
+    | ("worker_ask" | "worker_jobs" | "worker_stop" | "worker_close") as kind
+      ->
+        let op = String.sub kind 7 (String.length kind - 7) in
+        let id, rest =
+          match args with
+          | Message.String id :: rest -> (id, rest)
+          | _ -> ("", args)
+        in
+        diag_result
+          (call "worker"
+             (Message.Object
+                [
+                  ("op", Message.String op);
+                  ("id", Message.String id);
+                  ("args", Message.Array rest);
+                ]))
+    | _ when
+        String.length method_name > 4
+        && String.sub method_name 0 4 = "bun_" ->
+        diag_result (call method_name (bun_params method_name args))
+    | other -> Error ("unknown extension global " ^ other)
   in
   let ctx : Codemode_ocaml.context =
     {
@@ -2847,13 +3326,17 @@ let execute_ocaml_journaled host run ~session_id ~timeout_ms parsed =
           Mutex.lock mutex;
           logs := !logs @ [ message ];
           Mutex.unlock mutex);
+      extensions = Codemode.run_extensions mode;
+      host_call;
+      bindings = (if mode.repl then repl_get host ~session_id else []);
     }
   in
   match
     with_collector host.diffs (fun () ->
-        Codemode_ocaml.run ctx parsed.Codemode.code)
+        Codemode_ocaml.run_with_bindings ctx parsed.Codemode.code)
   with
-  | Ok value ->
+  | Ok (value, made) ->
+      if mode.repl then repl_put host ~session_id made;
       let value, logs, truncated = truncate_output host.limits value !logs in
       host.calls <- calls_of_run run;
       Success
@@ -2867,9 +3350,13 @@ let execute_ocaml_journaled host run ~session_id ~timeout_ms parsed =
       in
       Failure { error; logs = !logs; truncated = false; tool_calls = host.calls }
 
-let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings:_ ?diffs
+let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings ?diffs
     code =
-  ignore mode;
+  (match bindings with
+  | Some (Message.Object fields) when mode.repl ->
+      repl_put host ~session_id
+        (List.map (fun (name, json) -> (name, Codemode_ocaml.Json json)) fields)
+  | _ -> ());
   (match diffs with Some collector -> host.diffs <- collector | None -> ());
   host.diffs.diff_calls <-
     Some
@@ -2889,7 +3376,7 @@ let execute host ~session_id ?(mode = Codemode.plain_mode) ?bindings:_ ?diffs
           tool_calls = [];
         }
   | Ok parsed when codemode_language parsed.Codemode.code = `Ocaml ->
-      execute_ocaml host ~session_id parsed
+      execute_ocaml host ~session_id ~mode parsed
   | Ok _parsed -> js_migration_failure
 
 (* ---------- program / suspend / resume ---------- *)
@@ -2941,6 +3428,23 @@ type program = {
   snapshot_hooks : (string, snapshot_hook) Hashtbl.t;
   agent_durable : agent_durable option;
   diffs : diff_collector;
+  (* Permission gates + repl store of the owning host, carried
+     into the program's spawned host (fetch/bun authorization and
+     repl persistence must not reset per program). *)
+  fetch_authorize :
+    (url:string -> save:string list -> (unit, string) result) option;
+  fetch_assert_not_denied :
+    (url:string -> redirected_from:string -> (unit, string) result) option;
+  api_authorize :
+    (url:string ->
+    method_:string ->
+    path:string ->
+    (unit, string) result)
+    option;
+  file_authorize :
+    (action:string -> path:string -> (unit, string) result) option;
+  repl_store :
+    (string, (string * Codemode_ocaml.value) list) Hashtbl.t option;
   resume_state : suspended_state option;
   mutex : Mutex.t;
   cond : Condition.t;
@@ -2951,7 +3455,8 @@ type program = {
 let make_program ~entries ~handler ?api ?(mode = Codemode.plain_mode)
     ?(session_id = "") ?run_id ?(limits = no_limits) ?bindings
     ?(hooks = no_hooks) ?(snapshot_hooks = []) ?agent_durable
-    ?(diffs = make_diff_collector ()) code =
+    ?fetch_authorize ?fetch_assert_not_denied ?api_authorize ?file_authorize
+    ?repl_store ?(diffs = make_diff_collector ()) code =
   validate_limits limits;
   let run_id = Option.value run_id ~default:(new_run_id ()) in
   {
@@ -2974,6 +3479,11 @@ let make_program ~entries ~handler ?api ?(mode = Codemode.plain_mode)
        table);
     agent_durable;
     diffs;
+    fetch_authorize;
+    fetch_assert_not_denied;
+    api_authorize;
+    file_authorize;
+    repl_store;
     resume_state = None;
     mutex = Mutex.create ();
     cond = Condition.create ();
@@ -2990,7 +3500,9 @@ let program_tool_kind program path =
   | None -> default_tool_kind path
 
 let resume_program ~entries ~handler ?api ?mode ?(hooks = no_hooks)
-    ?(snapshot_hooks = []) ?agent_durable (state : suspended_state) =
+    ?(snapshot_hooks = []) ?agent_durable ?fetch_authorize
+    ?fetch_assert_not_denied ?api_authorize ?file_authorize ?repl_store
+    (state : suspended_state) =
   {
     entries;
     handler;
@@ -3011,6 +3523,11 @@ let resume_program ~entries ~handler ?api ?mode ?(hooks = no_hooks)
        table);
     agent_durable;
     diffs = restore_diff_collector state.diffs;
+    fetch_authorize;
+    fetch_assert_not_denied;
+    api_authorize;
+    file_authorize;
+    repl_store;
     resume_state = Some state;
     mutex = Mutex.create ();
     cond = Condition.create ();
@@ -3134,6 +3651,20 @@ and run_program_started program state =
       host.hooks <- program.hooks;
       Hashtbl.iter (set_snapshot_hook host) program.snapshot_hooks;
       host.agent_durable <- program.agent_durable;
+      host.fetch_authorize <- program.fetch_authorize;
+      host.fetch_assert_not_denied <- program.fetch_assert_not_denied;
+      host.api_authorize <- program.api_authorize;
+      host.file_authorize <- program.file_authorize;
+      (match program.repl_store with
+      | Some store -> host.repl_bindings <- store
+      | None -> ());
+      (match program.bindings with
+      | Some (Message.Object fields) when program.mode.repl ->
+          repl_put host ~session_id:program.session_id
+            (List.map
+               (fun (name, json) -> (name, Codemode_ocaml.Json json))
+               fields)
+      | _ -> ());
       host.diffs <- program.diffs;
       program.diffs.diff_calls <-
         Some
@@ -3198,8 +3729,8 @@ and run_program_started program state =
                let outcome =
                  try
                    execute_ocaml_journaled host run
-                     ~session_id:program.session_id ~timeout_ms:remaining_ms
-                     parsed
+                     ~session_id:program.session_id ~mode:program.mode
+                     ~timeout_ms:remaining_ms parsed
                  with exn ->
                    Failure
                      {
@@ -3292,7 +3823,14 @@ let state_of_run (program : program) (host : host) (run : run_state) started
     session_id = program.session_id;
     code = program.code;
     source_hash = source_hash program.code;
-    bindings = program.bindings;
+    bindings =
+      (if program.mode.repl then
+         Some
+           (Message.Object
+              (List.map
+                 (fun (name, value) -> (name, binding_to_json value))
+                 (repl_get host ~session_id:program.session_id)))
+       else program.bindings);
     mode = program.mode;
     extensions = Codemode.run_extensions program.mode;
     limits = host.limits;
@@ -3758,12 +4296,20 @@ type snapshot = {
 
 type binding_info = { binding_name : string; binding_kind : string; binding_bytes : int }
 
-(* OCaml codemode has no persistent repl bindings (each program is
-   fresh; JS repl programs get the migration error), so snapshots
-   are empty and restore/trim/drop are no-ops. The types and JSON
-   shape are kept for call-site compatibility. *)
-let snapshot _host ~session_id =
-  { session_id; bindings = Message.Object []; blobs = Message.Object [] }
+(* Repl bindings snapshot: data bindings serialize as JSON;
+   closure/builtin bindings become LostNative placeholders (the
+   original saves functions the same way), restored as a marker
+   object that errors when called through json_of_value paths. *)
+let snapshot host ~session_id =
+  {
+    session_id;
+    bindings =
+      Message.Object
+        (List.map
+           (fun (name, value) -> (name, binding_to_json value))
+           (repl_get host ~session_id));
+    blobs = Message.Object [];
+  }
 
 let snapshot_to_json snap =
   Message.Object
@@ -3806,11 +4352,34 @@ let session_save host ~session_id ?max_bytes () =
         }
   | _ -> Ok snap
 
-let restore _host ?mode:_ _snap = ()
+let restore host ?mode:_ snap =
+  match snap.bindings with
+  | Message.Object fields ->
+      repl_put host ~session_id:snap.session_id
+        (List.map
+           (fun (name, json) -> (name, Codemode_ocaml.Json json))
+           fields)
+  | _ -> ()
 
-let bindings _host ~session_id:_ = []
+let bindings host ~session_id =
+  List.map
+    (fun (name, value) -> (name, binding_to_json value))
+    (repl_get host ~session_id)
 
-let session_bindings_info _host ~session_id:_ = []
+let session_bindings_info host ~session_id =
+  List.map
+    (fun (name, value) ->
+      {
+        binding_name = name;
+        binding_kind =
+          (match value with
+          | Codemode_ocaml.Json _ -> "data"
+          | Codemode_ocaml.Closure _ | Codemode_ocaml.Builtin _ ->
+              "lostNative");
+        binding_bytes =
+          String.length (Codemode.json_compact (binding_to_json value));
+      })
+    (repl_get host ~session_id)
 
 type trim_group = { trim_name : string; trim_bytes : int }
 
@@ -3823,7 +4392,10 @@ type trim_result = {
 let session_trim _host ~session_id:_ ?all:_ () =
   { unloaded = []; skipped = []; reloads = 0 }
 
-let drop_session _host ~session_id:_ = ()
+let drop_session host ~session_id =
+  Mutex.lock host.repl_mutex;
+  Hashtbl.remove host.repl_bindings session_id;
+  Mutex.unlock host.repl_mutex
 
 (* ---------- handoff signal + snapshot store ----------
 
@@ -4127,6 +4699,11 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) ?diffs cod
                 spawn ~entries:host.entries
                   ~handler:host.handler ~limits:host.limits ?api:host.api ()
               in
+              clone.repl_bindings <- host.repl_bindings;
+              clone.fetch_authorize <- host.fetch_authorize;
+              clone.fetch_assert_not_denied <- host.fetch_assert_not_denied;
+              clone.api_authorize <- host.api_authorize;
+              clone.file_authorize <- host.file_authorize;
               (match bindings with
               | Some snap -> restore clone ~mode snap
               | None -> ());
@@ -4141,6 +4718,11 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) ?diffs cod
                 make_program ~entries:host.entries ~handler:host.handler
                   ?api:host.api ~mode ~session_id ~run_id:id
                   ~limits:host.limits ~hooks:host.hooks
+                  ?fetch_authorize:host.fetch_authorize
+                  ?fetch_assert_not_denied:host.fetch_assert_not_denied
+                  ?api_authorize:host.api_authorize
+                  ?file_authorize:host.file_authorize
+                  ~repl_store:host.repl_bindings
                   ~snapshot_hooks:
                     (Hashtbl.fold
                        (fun name hook acc -> (name, hook) :: acc)
@@ -4486,7 +5068,9 @@ let definition ?(mode = Codemode.plain_mode) ?(wait = false) ?entries:_ () :
     name = tool_name;
     id = tool_id;
     description =
-      Codemode.execute_description ~full:mode.full ~repl:mode.repl ~wait;
+      Codemode.execute_description_with_agents ~agents:mode.agents
+        ~full:mode.full
+        ~repl:mode.repl ~wait;
     permission_action = "execute";
     codemode = Tool_loop.Direct;
     namespace = None;
@@ -5157,7 +5741,11 @@ let execute_tool_full (host : host) ~session_id ?(mode = Codemode.plain_mode)
         let program =
           make_program ~entries:host.entries ~handler:host.handler
             ?api:host.api ~mode ~session_id ~limits:host.limits
-            ~hooks:host.hooks
+            ~hooks:host.hooks ?fetch_authorize:host.fetch_authorize
+            ?fetch_assert_not_denied:host.fetch_assert_not_denied
+            ?api_authorize:host.api_authorize
+            ?file_authorize:host.file_authorize
+            ~repl_store:host.repl_bindings
             ~snapshot_hooks:
               (Hashtbl.fold
                  (fun name hook acc -> (name, hook) :: acc)
@@ -5302,6 +5890,11 @@ let resume_job (host : host) ~session_id ~job_id =
             let program =
               resume_program ~entries:host.entries ~handler:host.handler
                 ?api:host.api ~hooks:host.hooks
+                ?fetch_authorize:host.fetch_authorize
+                ?fetch_assert_not_denied:host.fetch_assert_not_denied
+                ?api_authorize:host.api_authorize
+                ?file_authorize:host.file_authorize
+                ~repl_store:host.repl_bindings
                 ~snapshot_hooks:
                   (Hashtbl.fold
                      (fun name hook acc -> (name, hook) :: acc)

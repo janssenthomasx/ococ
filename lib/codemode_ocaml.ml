@@ -14,6 +14,23 @@
      input is a JSON value ({|..|} literal, record {k = v; ..},
      list, string, number, bool, variable, field access).
    - search "query": catalog search, same result as the JS host.
+   - fetch "url" / fetch { url = ..; method = ..; headers = ..;
+     body = ..; redirect = .. }: fetch extension (always on);
+     returns { status; statusText; ok; headers; url; redirected;
+     body }.
+   - agent { prompt = ..; agent?; model?; label?; schema?;
+     retries? }, agent_start { agent?; model?; label? } ->
+     { id }, worker_ask { id; prompt; schema?; retries? },
+     worker_jobs/worker_stop/worker_close { id }, llm { prompt;
+     model?; system?; label?; schema?; retries? }: agents
+     extension (codemode_agents), same host calls as agent()/
+     agent.start()/llm() in the original.
+   - Bun.file_text/Bun.file_bytes/Bun.file_exists/Bun.file_stat/
+     Bun.delete "path", Bun.write { path; data; append?;
+     createPath? }, Bun.glob { cwd?; dot? }: bun extension
+     (full codemode).
+   - repl mode: top-level let bindings persist across calls
+     (redeclarable), seeded from [context.bindings].
    - inputs.<name>, session_id: input blocks / calling session.
    - let/if/fun, lists, tuples, ^ + - * / mod, comparisons,
      && || not, field x.f, index x.(i) / x.[i], List.map/filter/
@@ -375,6 +392,9 @@ and parse_postfix p =
              | Var "Tools" -> go (Tool field)
              | Var (("List" | "String" | "Json") as m) ->
                  go (Builtin_expr (m ^ "." ^ field))
+             | Var "Bun" -> go (Builtin_expr ("bun_" ^ field))
+             | Var "agent" when field = "start" ->
+                 go (Builtin_expr "agent_start")
              | _ -> go (Field (e, field)))
         | _ -> error "expected field after .")
     | TSymbol ".(" ->
@@ -515,8 +535,16 @@ let looks_like_ocaml src =
      quoted JSON literals, let..in bindings, session_id/inputs.
      field access, string concat. Bare [let] is JS too. *)
   contains "{|"
+  || contains " ;;"
   || (contains "let " && (contains " in\n" || contains " in " ))
   || contains "session_id"
+  || contains "fetch {"
+  || contains "fetch \""
+  || contains "agent {"
+  || contains "llm {"
+  || contains "agent_start"
+  || contains "Bun.file_" || contains "Bun.write {"
+  || contains "Bun.glob {" || contains "Bun.delete "
   || contains "inputs."
   || contains " ^ "
 
@@ -528,6 +556,18 @@ type context = {
   inputs : (string * string) list;
   session_id : string;
   log : string -> unit;
+  (* Extension globals present (Codemode.run_extensions): "fetch"
+     always, "agents" / "bun" / "path" by mode. A global whose
+     extension is absent is unbound, as in the original. *)
+  extensions : string list;
+  (* Host extension call: method ("fetch" | "agent" | "llm" |
+     "agent_start" | "worker_ask" | "worker_jobs" | "worker_stop" |
+     "worker_close" | "bun_*") and its argument list, journaled by
+     the caller exactly like the original reverse calls. *)
+  host_call : string -> Message.json list -> (Message.json, string) result;
+  (* Repl bindings carried in from earlier calls (empty when the
+     repl extension is off). *)
+  bindings : (string * value) list;
 }
 
 let json_of_value = function
@@ -562,6 +602,11 @@ let rec eval ctx env = function
           match name with
           | "search" | "all" | "log" | "json_of_string"
           | "string_of_json" ->
+              Builtin name
+          | "fetch" when List.mem "fetch" ctx.extensions -> Builtin name
+          | ("agent" | "llm" | "agent_start" | "worker_ask" | "worker_jobs"
+            | "worker_stop" | "worker_close")
+            when List.mem "agents" ctx.extensions ->
               Builtin name
           | "session_id" -> Json (Message.String ctx.session_id)
           | "inputs" ->
@@ -728,6 +773,60 @@ and apply_builtin ctx env name arg_expr =
              | Some message -> error "%s" message
              | None -> Json (Message.Array (Array.to_list results)))
         | _ -> error "all takes a list of fun () -> .. thunks")
+    | "fetch" | "agent" | "llm" | "agent_start" | "worker_ask"
+    | "worker_jobs" | "worker_stop" | "worker_close" ->
+        let args =
+          match (name, arg_json ()) with
+          | "fetch", Message.String url -> [ Message.String url ]
+          | "fetch", Message.Object fields -> (
+              match List.assoc_opt "url" fields with
+              | Some (Message.String url) ->
+                  [
+                    Message.String url;
+                    Message.Object (List.remove_assoc "url" fields);
+                  ]
+              | _ -> error "fetch needs a url string")
+          | ("agent" | "llm"), Message.String prompt ->
+              [ Message.String prompt ]
+          | ("agent" | "llm"), Message.Object fields -> (
+              match List.assoc_opt "prompt" fields with
+              | Some (Message.String prompt) ->
+                  [
+                    Message.String prompt;
+                    Message.Object (List.remove_assoc "prompt" fields);
+                  ]
+              | _ -> error "%s needs a prompt string" name)
+          | "agent_start", Message.Null -> [ Message.Object [] ]
+          | "agent_start", (Message.Object _ as options) -> [ options ]
+          | ( ("worker_ask" | "worker_jobs" | "worker_stop" | "worker_close"),
+              Message.Object fields ) -> (
+              match List.assoc_opt "id" fields with
+              | Some (Message.String id) ->
+                  let rest = List.remove_assoc "id" fields in
+                  if name = "worker_ask" then
+                    match List.assoc_opt "prompt" rest with
+                    | Some (Message.String prompt) ->
+                        [
+                          Message.String id;
+                          Message.String prompt;
+                          Message.Object (List.remove_assoc "prompt" rest);
+                        ]
+                    | _ -> error "worker_ask needs a prompt string"
+                  else [ Message.String id ]
+              | _ -> error "%s needs an id string" name)
+          | _ -> error "%s: invalid argument" name
+        in
+        (match ctx.host_call name args with
+         | Ok json -> Json json
+         | Error message -> error "%s" message)
+    | _
+      when String.length name > 4 && String.sub name 0 4 = "bun_" ->
+        if not (List.mem "bun" ctx.extensions) then
+          error "unbound value Bun"
+        else
+          (match ctx.host_call name [ arg_json () ] with
+           | Ok json -> Json json
+           | Error message -> error "%s" message)
     | "List.length" -> (
         match arg_json () with
         | Message.Array items -> Json (Message.Int (List.length items))
@@ -784,8 +883,31 @@ and partial_concat sep =
       App (Builtin_expr "__apply_concat", Var "__items"),
       [ ("__sep", Json (Message.String sep)) ] )
 
-let run ctx code =
+(* Run a program seeded with [ctx.bindings]; returns the result and
+   the top-level let bindings the program made (redeclaration
+   replaces, later wins), for the repl to persist. A binding whose
+   value is a closure/builtin is returned as-is; the caller turns
+   it into a LostNative placeholder when saving. *)
+let run_with_bindings ctx code =
   try
     let program = parse code in
-    Ok (json_of_value (eval ctx [] program))
+    let collected = ref [] in
+    let rec top env = function
+      | Let (name, bound, body) ->
+          let value = eval ctx env bound in
+          collected :=
+            (name, value) :: List.remove_assoc name !collected;
+          top ((name, value) :: env) body
+      | Seq (first, rest) ->
+          ignore (eval ctx env first);
+          top env rest
+      | expr -> eval ctx env expr
+    in
+    let value = top ctx.bindings program in
+    Ok (json_of_value value, List.rev !collected)
   with Eval_error message -> Error message
+
+let run ctx code =
+  match run_with_bindings ctx code with
+  | Ok (value, _bindings) -> Ok value
+  | Error message -> Error message
