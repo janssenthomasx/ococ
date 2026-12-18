@@ -366,13 +366,54 @@ let turn_metrics_map_uncached messages =
     messages;
   map
 
+(* Small multi-entry cache: tab switches alternate between two
+   histories, and a single-entry cache recomputed the whole
+   metrics pass on every switch. Keyed by list identity plus a
+   cheap shape (length, first/last id) so a reloaded equal
+   history also hits; metrics only depend on ids/times/tokens,
+   and a same-shape different history would need identical
+   first/last ids, which session ids make impossible in
+   practice. Bounded to 8 histories. *)
+let turn_metrics_cache_multi :
+    (string * (string, int option * float option) Hashtbl.t) list ref =
+  ref []
+
 let turn_metrics_map messages =
   match !turn_metrics_cache with
   | Some (cached, map) when cached == messages -> map
-  | _ ->
-      let map = turn_metrics_map_uncached messages in
-      turn_metrics_cache := Some (messages, map);
-      map
+  | _ -> (
+      let shape =
+        match messages with
+        | [] -> "0"
+        | first :: _ ->
+            let digest =
+              List.fold_left
+                (fun acc message ->
+                  acc lxor Hashtbl.hash (Message.id message)
+                  lxor Int64.to_int (Message.time_created message))
+                0 messages
+            in
+            Printf.sprintf "%d|%s|%s|%d" (List.length messages)
+              (Message.id first)
+              (Message.id (List.hd (List.rev messages)))
+              digest
+      in
+      match List.assoc_opt shape !turn_metrics_cache_multi with
+      | Some map ->
+          turn_metrics_cache := Some (messages, map);
+          map
+      | None ->
+          let map = turn_metrics_map_uncached messages in
+          turn_metrics_cache := Some (messages, map);
+          turn_metrics_cache_multi :=
+            (shape, map)
+            :: (let rec take n = function
+                  | [] -> []
+                  | _ when n <= 0 -> []
+                  | x :: rest -> x :: take (n - 1) rest
+                in
+                take 7 !turn_metrics_cache_multi);
+          map)
 
 let styled ~color theme = Tui_theme.style ~enabled:color ~fg:theme
 
@@ -2420,7 +2461,14 @@ let reasoning_group_keys messages =
    entries / 24MB (clear-all cliffed long sessions). Render
    caches total 32MB, down from 48MB. *)
 type message_cache_entry = {
-  cached_message : Message.t;
+  (* Content fingerprint, not physical identity: switching tabs
+     reloads sessions from the store, so equal messages arrive as
+     fresh objects and a physical check missed every entry,
+     re-rendering the whole history (markdown included) on every
+     tab switch back. Completed messages are immutable, so a
+     digest of the marshaled value is a sound equality check. *)
+  mutable cached_message : Message.t;
+  cached_fingerprint : string;
   cached_theme : Tui_theme.t;
   cached_params : string;
   cached_metric : int option * float option;
@@ -2559,18 +2607,27 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
            if not (message_static message) then render_one message
            else begin
              let key = message_cache_id message in
+             (* physical hit first (steady-state frames pay
+                nothing); fingerprint only when the object is
+                fresh, i.e. right after a tab switch reload *)
+             let fingerprint_of () =
+               Digest.string (Marshal.to_string message [])
+             in
              match cache_find message_cache key with
              | Some entry
-               when entry.cached_message == message
+               when (entry.cached_message == message
+                    || entry.cached_fingerprint = fingerprint_of ())
                     && entry.cached_theme == theme_value
                     && entry.cached_params = params
                     && entry.cached_metric = metric ->
+                 entry.cached_message <- message;
                  entry.cached_lines
              | _ ->
                  let lines = render_one message in
                  cache_put message_cache key
                    {
                      cached_message = message;
+                     cached_fingerprint = fingerprint_of ();
                      cached_theme = theme_value;
                      cached_params = params;
                      cached_metric = metric;

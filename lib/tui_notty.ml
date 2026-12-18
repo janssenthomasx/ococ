@@ -308,8 +308,20 @@ let image_of_line ?default_bg line =
     | Some (cached_bg, image) when cached_bg = default_bg -> image
     | _ ->
         let image = image_of_line_uncached ?default_bg line in
-        if Hashtbl.length line_image_cache >= 4096 then
-          Hashtbl.clear line_image_cache;
+        (* evict half instead of clear-all: switching between two
+           long sessions alternates two row sets, and clear-all
+           made every switch re-parse every row's ANSI *)
+        if Hashtbl.length line_image_cache >= 4096 then begin
+          let drop = ref 2048 in
+          Hashtbl.filter_map_inplace
+            (fun _ value ->
+              if !drop > 0 then begin
+                decr drop;
+                None
+              end
+              else Some value)
+            line_image_cache
+        end;
         Hashtbl.replace line_image_cache line (default_bg, image);
         image
 
