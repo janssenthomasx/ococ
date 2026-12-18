@@ -730,14 +730,16 @@ and openapi_generated_response () =
    gets the sign-in screen); /api, /api/*, /auth/* and
    /openapi.json go to the API. Missing static assets 404
    no-store; other paths fall back to index.html with ETag
-   revalidation, CSP and nosniff. The embedded bundle bytes
-   beyond the shell snapshot are not carried; OPENCODE_WEB_DIR
-   disk assets (app-assets.ts) fill them in on demand. *)
+   revalidation, CSP and nosniff. The complete web bundle is
+   embedded in the binary (lib/web_bundle.ml, generated from
+   web/), so serve opens a working UI with no sibling files and
+   no runtime download; OPENCODE_WEB_DIR disk assets
+   (app-assets.ts) override it on demand. *)
 (* Embedded web assets (cli app-assets.ts): raw files plus their
-   brotli-compressed variants as embedded at build time. Only the
-   shell snapshot is carried by default; register_web_assets
-   installs a fuller bundle when one is available. *)
-let web_assets : (string * string) list ref = ref []
+   brotli-compressed variants as embedded at build time. The
+   default is the full bundle from web/; register_web_assets
+   replaces it (tests, alternate bundles). *)
+let web_assets : (string * string) list ref = ref Web_bundle.files
 let web_brotli_assets : (string * string) list ref = ref []
 
 let register_web_assets ~files ~brotli =
@@ -748,8 +750,10 @@ let register_web_assets ~files ~brotli =
    demand, so a running server picks up the first build, newly
    generated snippets, removed files and overwritten bytes
    without restarting. .br/.map never serve from disk, and the
-   target must stay under the root. Registered (embedded) assets
-   win over disk, as the embedded archive wins in load(). *)
+   target must stay under the root. An explicitly configured disk
+   bundle (OPENCODE_WEB_DIR / registered root) wins over the
+   embedded bytes so a custom UI can be dropped in without
+   rebuilding; a sibling web/ directory only fills gaps. *)
 let web_disk_root : string option ref = ref None
 
 let register_web_disk_root root =
@@ -787,16 +791,16 @@ let web_default_roots () =
   dirs_of Sys.executable_name
   @ (if Array.length Sys.argv > 0 then dirs_of Sys.argv.(0) else [])
 
+let web_explicit_roots () =
+  match !web_disk_root with
+  | Some root -> [ root ]
+  | None -> (
+      match Sys.getenv_opt "OPENCODE_WEB_DIR" with
+      | Some root when String.trim root <> "" -> [ String.trim root ]
+      | _ -> [])
+
 let web_disk_roots () =
-  let explicit =
-    match !web_disk_root with
-    | Some root -> [ root ]
-    | None -> (
-        match Sys.getenv_opt "OPENCODE_WEB_DIR" with
-        | Some root when String.trim root <> "" -> [ String.trim root ]
-        | _ -> [])
-  in
-  explicit
+  web_explicit_roots ()
   @ List.filter
       (fun root ->
         try (Unix.stat root).Unix.st_kind = Unix.S_DIR with _ -> false)
@@ -840,9 +844,13 @@ let web_disk_asset_in root key =
 let web_disk_asset key =
   List.find_map (fun root -> web_disk_asset_in root key) (web_disk_roots ())
 
-(* A bundle is usable only when its index.html is present; the
-   embedded shell snapshot alone references assets that are not
-   carried, so serving it would white-screen the browser. *)
+let web_explicit_disk_asset key =
+  List.find_map (fun root -> web_disk_asset_in root key) (web_explicit_roots ())
+
+(* A bundle is usable only when its index.html is present. The
+   embedded bundle always carries one; the check still guards
+   register_web_assets [] and disk-only configurations, where
+   serving a shell whose assets 404 would white-screen. *)
 let web_bundle_available () =
   List.mem_assoc "index.html" !web_assets
   || web_disk_asset "index.html" <> None
@@ -909,30 +917,46 @@ let web_ui_response request =
            id=\"root\"></div>\n<script>window.__OPENCODE_API__ \
            = \"/api\";</script>\n</body>\n</html>\n"
     in
+    (* Bundle precedence: an explicitly configured disk bundle
+       (OPENCODE_WEB_DIR / registered root with an index.html) is
+       served whole — its missing assets 404 rather than mixing
+       with embedded bytes. Otherwise the embedded bundle wins,
+       and a sibling web/ directory fills any gaps. *)
+    let explicit_index = web_explicit_disk_asset "index.html" in
+    let index_html =
+      match explicit_index with
+      | Some _ as hit -> hit
+      | None -> (
+          match List.assoc_opt "index.html" !web_assets with
+          | Some _ as hit -> hit
+          | None -> (
+              match web_disk_asset "index.html" with
+              | Some _ as hit -> hit
+              | None -> Some shell))
+    in
     let files =
-      if List.mem_assoc "index.html" !web_assets then !web_assets
-      else
-        ( "index.html",
-          Option.value (web_disk_asset "index.html") ~default:shell )
-        :: !web_assets
+      ("index.html", Option.value index_html ~default:shell)
+      :: List.remove_assoc "index.html" !web_assets
     in
     (* serveUI: a browser that takes brotli gets the embedded
        bytes as they are; the HTML stays decoded so CSP
        inspection can read the document directly. *)
     let encoded =
       if
-        key <> "index.html"
+        explicit_index = None && key <> "index.html"
         && Server9.accepts_brotli (header request "accept-encoding")
       then List.assoc_opt key !web_brotli_assets
       else None
     in
     let requested =
-      match encoded with
-      | Some _ as hit -> hit
-      | None -> (
-          match List.assoc_opt key files with
-          | Some _ as hit -> hit
-          | None -> web_disk_asset key)
+      if explicit_index <> None then web_explicit_disk_asset key
+      else
+        match encoded with
+        | Some _ as hit -> hit
+        | None -> (
+            match List.assoc_opt key files with
+            | Some _ as hit -> hit
+            | None -> web_disk_asset key)
     in
     if Server9.is_static_asset_path key && requested = None then
       Some

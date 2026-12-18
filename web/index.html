@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0b0d10" />
+    <title>OpenCode</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icons/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/assets/app.css" />
+  </head>
+  <body>
+    <div id="root">
+      <div class="preload" role="status" aria-live="polite" aria-label="Loading OpenCode">
+        <div class="preload-panel">
+          <img class="preload-icon" src="/icons/icon.svg" alt="" />
+          <p class="preload-title">OpenCode</p>
+          <p class="preload-status">Connecting to the local server…</p>
+          <div class="preload-bar"><span></span></div>
+        </div>
+      </div>
+    </div>
+    <noscript>OpenCode requires JavaScript to run.</noscript>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>
