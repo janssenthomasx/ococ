@@ -1207,6 +1207,20 @@ let simulation_enabled () =
    transport-level failure. [abort] stops the transfer (kills
    the child); [finish] reaps and returns the exit status plus
    captured stderr. *)
+(* Esc interrupt latency: the TUI drive registers a check while
+   a turn runs; run_source consults it on every poll slice
+   (capped at 50ms while registered) instead of only when the
+   next stream chunk arrives, so esc-esc aborts a silent /
+   thinking stream at once like the original's async abort.
+   Raising unwinds through the caller's retry layers to the
+   drive, which settles interrupted; abort() cancels the
+   transfer (pool cancel frame / kill spawn). *)
+exception Interrupted_stream
+
+let interrupt_check : (unit -> bool) option ref = ref None
+
+let set_interrupt_check check = interrupt_check := check
+
 let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
   let started = Unix.gettimeofday () in
   let deadline_of = function
@@ -1379,8 +1393,12 @@ let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
            (fun (wait, expired) (deadline, scope) ->
              if deadline <= now then (wait, Some scope)
              else (min wait (deadline -. now), expired))
-           (1.0, None) deadlines
+           ((if !interrupt_check = None then 1.0 else 0.05), None)
+           deadlines
        in
+       (match !interrupt_check with
+        | Some check when check () -> raise Interrupted_stream
+        | _ -> ());
        match expired with
        | Some scope ->
            let message, ms =

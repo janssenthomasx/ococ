@@ -1418,7 +1418,11 @@ let drive ?(on_render = fun _ -> ()) ?(ask = fun _ -> (Permission.Reject, None))
   in
   let result =
     try transport request on_event ask_with_footer
-    with Interrupted -> Error "interrupted"
+    with
+    | Interrupted -> Error "interrupted"
+    | Provider_transport.Interrupted_stream ->
+        interrupted := true;
+        Error "interrupted"
   in
   if !interrupted then begin
     state := interrupt_turn !state;

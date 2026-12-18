@@ -225,6 +225,17 @@ type state = {
      anchor/end cells, kept after release (copy never clears) *)
   text_selection : ((int * int) * (int * int)) option;
   text_selecting : bool;
+  (* opentui multi-click: (time, x, y, count) of last press;
+     count 2 = word behavior, 3 = line, then cycles. Kept
+     across copy-on-select release (clearing it would reset
+     multi-click history, util/selection.ts). *)
+  click_history : (float * int * int * int) option;
+  sel_behavior : [ `Cell | `Word | `Line ];
+  sel_anchor_span : ((int * int) * (int * int)) option;
+  (* drag-selection edge autoscroll: (direction, pointer x,
+     last step time); tick scrolls while pointer held beyond
+     the transcript viewport edge *)
+  sel_autoscroll : (int * int * float) option;
   scrollbar_drag : int option;
   (* transcript scrollbar thumb drag: grab offset within thumb *)
   tab_hovered : string option;
@@ -375,7 +386,8 @@ let set_frame_stats ~fps ~frame_ms = debug_fps_stats := (fps, frame_ms)
    marquee stepped twice a second and the FPS overlay read
    2.0fps on the home screen. *)
 let animation_active state =
-  state.tab_hovered <> None
+  state.sel_autoscroll <> None
+  || state.tab_hovered <> None
   || state.screens.plugin_panel <> None
   || state.screens.plugin_slot_texts <> []
   || Tui_live.is_running state.live
@@ -586,6 +598,119 @@ let apply_selection_highlight ?(clip_lo = 0) ?(clip_hi = max_int) state lines =
               (max clip_lo (if y = y1 then x1 else clip_lo))
               (min clip_hi (if y = y2 then x2 + 1 else clip_hi)))
         lines
+
+(* --- multi-click word/line spans (opentui SelectionBehavior
+   "word" / "line"): span of the word or trimmed line under a
+   cell in plain rendered lines, clipped to the content
+   column. Clicking whitespace / past the text gives no word
+   span (original: empty word selection, triple click still
+   selects the line). --- *)
+let cell_class g =
+  if g = " " || g = "\t" then `Space
+  else if String.length g = 1 then
+    let c = g.[0] in
+    if
+      (c >= 'a' && c <= 'z')
+      || (c >= 'A' && c <= 'Z')
+      || (c >= '0' && c <= '9')
+      || c = '_'
+    then `Word
+    else `Punct
+  else `Word
+
+(* (cell, width, grapheme) triples for a plain line *)
+let line_cell_spans line =
+  let cell = ref 0 in
+  List.map
+    (fun g ->
+      let w = max 1 (Tui_util.grapheme_width g) in
+      let at = !cell in
+      cell := !cell + w;
+      (at, w, g))
+    (Tui_util.graphemes line)
+
+let word_span_at ~clip_lo ~clip_hi lines x y =
+  match List.nth_opt lines y with
+  | None -> None
+  | Some line -> (
+      let spans = line_cell_spans line in
+      match
+        List.find_opt (fun (at, w, _) -> x >= at && x < at + w) spans
+      with
+      | None -> None
+      | Some (_, _, g) when cell_class g = `Space -> None
+      | Some (at, _, g) ->
+          let cls = cell_class g in
+          let same (a, _, gg) =
+            a >= clip_lo && a < clip_hi && cell_class gg = cls
+          in
+          let before =
+            spans |> List.filter (fun (a, _, _) -> a < at) |> List.rev
+          in
+          let rec take_same acc = function
+            | ((a, w, _) as span) :: rest when same span ->
+                take_same ((a, w) :: acc) rest
+            | _ -> acc
+          in
+          let left = take_same [] before in
+          let right =
+            take_same []
+              (List.filter (fun (a, _, _) -> a > at) spans)
+          in
+          let lo =
+            match left with (a, _) :: _ -> a | [] -> at
+          in
+          let hi =
+            match right with
+            | (a, w) :: _ -> a + w - 1
+            | [] ->
+                let w =
+                  match
+                    List.find_opt (fun (a, _, _) -> a = at) spans
+                  with
+                  | Some (_, w, _) -> w
+                  | None -> 1
+                in
+                at + w - 1
+          in
+          if lo < clip_lo || lo >= clip_hi then None
+          else Some ((max clip_lo lo, y), (min (clip_hi - 1) hi, y)))
+
+let line_span_at ~clip_lo ~clip_hi lines y =
+  match List.nth_opt lines y with
+  | None -> None
+  | Some line ->
+      let spans =
+        line_cell_spans line
+        |> List.filter (fun (at, _, g) ->
+               at >= clip_lo && at < clip_hi && cell_class g <> `Space)
+      in
+      (match (spans, List.rev spans) with
+       | (lo, _, _) :: _, (at, w, _) :: _ ->
+           Some ((lo, y), (min (clip_hi - 1) (at + w - 1), y))
+       | _ -> None)
+
+(* extend a word/line anchor span to the span under (x, y) *)
+let extend_span ~clip_lo ~clip_hi lines behavior anchor x y =
+  let target =
+    match behavior with
+    | `Word -> word_span_at ~clip_lo ~clip_hi lines x y
+    | `Line -> line_span_at ~clip_lo ~clip_hi lines y
+    | `Cell -> None
+  in
+  let (ax1, ay1), (ax2, ay2) = anchor in
+  let earlier (x1, y1) (x2, y2) =
+    if y1 < y2 || (y1 = y2 && x1 <= x2) then (x1, y1) else (x2, y2)
+  in
+  let later (x1, y1) (x2, y2) =
+    if y1 > y2 || (y1 = y2 && x1 >= x2) then (x1, y1) else (x2, y2)
+  in
+  match target with
+  | None ->
+      (* whitespace / past text: extend to the cell itself *)
+      (earlier (ax1, ay1) (x, y), later (ax2, ay2) (x, y))
+  | Some ((tx1, ty1), (tx2, ty2)) ->
+      (earlier (ax1, ay1) (tx1, ty1), later (ax2, ay2) (tx2, ty2))
 
 let is_home state =
   Session.history (tui state).Tui.session = []
@@ -942,6 +1067,10 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       mouse_press = None;
       text_selection = None;
       text_selecting = false;
+      click_history = None;
+      sel_behavior = `Cell;
+      sel_anchor_span = None;
+      sel_autoscroll = None;
       scrollbar_drag = None;
       tab_hovered = None;
       tab_marquee_offset = 0;
@@ -1152,6 +1281,10 @@ let switch_session state (session : Session.t) =
          newly shown session *)
       text_selection = None;
       text_selecting = false;
+      click_history = None;
+      sel_behavior = `Cell;
+      sel_anchor_span = None;
+      sel_autoscroll = None;
       mouse_press = None;
       scrollbar_drag = None;
       tab_dragging = None;
@@ -3547,6 +3680,40 @@ let tick ?now state =
     else if live == state.live then state
     else { state with live }
   in
+  let state =
+    (* drag-selection edge autoscroll: pointer held beyond the
+       transcript edge scrolls one line per 50ms step and the
+       selection end stays pinned to the edge row; the anchor
+       shifts with the content. Identity when not due / at the
+       scroll limit so idle frames still skip. *)
+    match state.sel_autoscroll with
+    | Some (dir, px, last) when state.text_selecting && now -. last >= 0.05 ->
+        let _, view, _, offset = transcript_metrics state in
+        let strip = if (layout state).tabs_horizontal then 1 else 0 in
+        let next = set_transcript_offset state (offset + dir) in
+        let _, _, _, offset' = transcript_metrics next in
+        let moved = offset' - offset in
+        if moved = 0 then
+          { state with sel_autoscroll = Some (dir, px, now) }
+        else
+          let shift (x, y) = (x, y - moved) in
+          let edge_y = if dir < 0 then strip else strip + view - 1 in
+          let selection =
+            match state.text_selection with
+            | Some (anchor, _) -> Some (shift anchor, (px, edge_y))
+            | None -> None
+          in
+          {
+            next with
+            text_selection = selection;
+            sel_anchor_span =
+              Option.map
+                (fun (a, b) -> (shift a, shift b))
+                state.sel_anchor_span;
+            sel_autoscroll = Some (dir, px, now);
+          }
+    | _ -> state
+  in
   (* DiffBaseDialog debounce/resource phases *)
   match (state.dialog, state.diff_base_due) with
   | Some (Diff_base, dialog), Some (due, query, execute) when now >= due ->
@@ -3804,9 +3971,12 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
                  done)
                ())
     in
+    Provider_transport.set_interrupt_check
+      (Some (fun () -> !pending_interrupt));
     let live, result =
       Fun.protect
         ~finally:(fun () ->
+          Provider_transport.set_interrupt_check None;
           poller_stop := true;
           match poller with
           | Some thread -> Thread.join thread
@@ -7184,6 +7354,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
           tab_preview = None;
           tab_did_drag = false;
           scrollbar_drag = None;
+          sel_autoscroll = None;
           text_selecting = false;
           (* a selection still marked selecting when no button
              is held means its release was lost; drop it rather
@@ -7216,6 +7387,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         && sanitized.tab_dragging = state.tab_dragging
         && sanitized.scrollbar_drag = state.scrollbar_drag
         && sanitized.text_selecting = state.text_selecting
+        && sanitized.sel_autoscroll = state.sel_autoscroll
       in
       if unchanged then (state, Continue) else (next, action)
   | `Mouse (kind, (x, y), _) ->
@@ -7232,7 +7404,71 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
       let state =
         match kind with
         | `Press `Left ->
-            { state with mouse_press = Some (x, y); text_selection = None }
+            (* multi-click (opentui): press 2 in the transcript
+               selects the word, press 3 the line, within 500ms
+               near the same cell; the span then drag-extends by
+               word/line. Presses elsewhere reset the history
+               (clearSelection resets multi-click). *)
+            let layout = layout_of ~width:(width state) state in
+            let strip = if layout.tabs_horizontal then 1 else 0 in
+            let _, view, _, _ = transcript_metrics state in
+            let in_transcript =
+              state.dialog = None && state.panel = None
+              && state.connect_view = None
+              && not state.terminal_active
+              && x >= layout.tabs_width
+              && x < layout.tabs_width + layout.content_width
+              && y >= strip && y < strip + view
+            in
+            if not in_transcript then
+              {
+                state with
+                mouse_press = Some (x, y);
+                text_selection = None;
+                click_history = None;
+                sel_behavior = `Cell;
+                sel_anchor_span = None;
+                sel_autoscroll = None;
+              }
+            else
+              let count =
+                match state.click_history with
+                | Some (at, px, py, n)
+                  when now -. at <= 0.5 && abs (x - px) <= 2
+                       && abs (y - py) <= 1 ->
+                    if n >= 3 then 1 else n + 1
+                | _ -> 1
+              in
+              let behavior =
+                match count with 2 -> `Word | 3 -> `Line | _ -> `Cell
+              in
+              let span =
+                match behavior with
+                | `Cell -> None
+                | (`Word | `Line) as behavior ->
+                    let lines =
+                      render_lines ~color:false
+                        ~width:(width state) ~height:(height state)
+                        state
+                    in
+                    let clip_lo = layout.tabs_width in
+                    let clip_hi =
+                      layout.tabs_width + layout.content_width
+                    in
+                    if behavior = `Word then
+                      word_span_at ~clip_lo ~clip_hi lines x y
+                    else line_span_at ~clip_lo ~clip_hi lines y
+              in
+              {
+                state with
+                mouse_press = Some (x, y);
+                click_history = Some (now, x, y, count);
+                sel_behavior = behavior;
+                sel_anchor_span = span;
+                sel_autoscroll = None;
+                text_selection = span;
+                text_selecting = span <> None;
+              }
         | _ -> state
       in
       let state =
@@ -7320,24 +7556,71 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         sel_ok && kind = `Drag
         &&
         match state.mouse_press with
-        | Some (px, py) -> abs (x - px) > 2 || abs (y - py) > 1
+        | Some (px, py) ->
+            state.sel_anchor_span <> None
+            || abs (x - px) > 2 || abs (y - py) > 1
         | None -> false
+      in
+      (* pointer beyond the transcript edge while selecting:
+         arm autoscroll (tick steps it); back inside disarms *)
+      let autoscroll =
+        if sel_dragging || (sel_ok && kind = `Drag && state.text_selecting)
+        then
+          let layout = layout_of ~width:w state in
+          let strip = if layout.tabs_horizontal then 1 else 0 in
+          let _, view, _, _ = transcript_metrics state in
+          if y <= strip then Some (-1, x, now -. 0.05)
+          else if y >= strip + view then Some (1, x, now -. 0.05)
+          else None
+        else state.sel_autoscroll
       in
       if sel_dragging then
         let anchor = Option.get state.mouse_press in
+        let selection =
+          match (state.sel_behavior, state.sel_anchor_span) with
+          | (`Word | `Line) as behavior, Some span ->
+              let layout = layout_of ~width:w state in
+              Some
+                (extend_span ~clip_lo:layout.tabs_width
+                   ~clip_hi:(layout.tabs_width + layout.content_width)
+                   (render_lines ~color:false ~width:w ~height:h state)
+                   behavior span x y)
+          | _ -> Some (anchor, (x, y))
+        in
         ( { state with
-            text_selection = Some (anchor, (x, y));
+            text_selection = selection;
             text_selecting = true;
+            sel_autoscroll = autoscroll;
           },
           Continue )
       else if sel_ok && kind = `Release && state.text_selecting then
         let selection =
-          match state.text_selection with
-          | Some (anchor, _) -> Some (anchor, (x, y))
-          | None -> None
+          match (state.sel_behavior, state.sel_anchor_span) with
+          | (`Word | `Line) as behavior, Some span
+            when state.mouse_press = None
+                 || (match state.mouse_press with
+                     | Some (px, py) ->
+                         abs (x - px) > 2 || abs (y - py) > 1
+                     | None -> false) ->
+              let layout = layout_of ~width:w state in
+              Some
+                (extend_span ~clip_lo:layout.tabs_width
+                   ~clip_hi:(layout.tabs_width + layout.content_width)
+                   (render_lines ~color:false ~width:w ~height:h state)
+                   behavior span x y)
+          | (`Word | `Line), Some span -> Some span
+          | _ -> (
+              match state.text_selection with
+              | Some (anchor, _) -> Some (anchor, (x, y))
+              | None -> None)
         in
         let state =
-          { state with text_selection = selection; text_selecting = false }
+          {
+            state with
+            text_selection = selection;
+            text_selecting = false;
+            sel_autoscroll = None;
+          }
         in
         if copy_on_select_enabled state then
           match selection with
