@@ -10676,8 +10676,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                   else if bound state "open.menu" event then
                     dispatch_command state "open.menu"
                   else if
-                    event = `Key (`Escape, [])
+                    bound state "session.interrupt" event
                     && state.input.autocomplete = None
+                    && state.input.mode = Tui_input.Normal
                     && is_running state
                   then
                     let live, action =

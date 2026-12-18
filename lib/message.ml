@@ -258,6 +258,55 @@ let base ?id ?metadata ?time_created () =
     time_created = Option.value time_created ~default:(now_ms ());
   }
 
+(* publish-stream-event.ts failUnsettledTools: a tool call left
+   streaming/running when the step settles (interrupt, provider
+   failure) fails with the aborted error, so history always
+   carries a tool output for every call -- otherwise the next
+   request is rejected ("No tool output found for function
+   call ..."). *)
+let tools_interrupted_error : error =
+  {
+    type_ = "aborted";
+    message = "Tool execution interrupted";
+    status = None;
+    retryAfterMs = None;
+  }
+
+let fail_unsettled_tools content =
+  List.map
+    (function
+      | Tool ({ state = Streaming _; _ } as tool) ->
+          Tool
+            {
+              tool with
+              state =
+                Error
+                  {
+                    input = [];
+                    error = tools_interrupted_error;
+                    content = None;
+                    metadata = None;
+                  };
+              time_completed = Some (now_ms ());
+            }
+      | Tool ({ state = Running { input; metadata; _ }; _ } as tool) ->
+          Tool
+            {
+              tool with
+              state =
+                Error
+                  {
+                    input;
+                    error = tools_interrupted_error;
+                    content = None;
+                    metadata =
+                      (if metadata = [] then None else Some metadata);
+                  };
+              time_completed = Some (now_ms ());
+            }
+      | other -> other)
+    content
+
 (* Location.Ref (schema/src/location.ts) *)
 type location_ref = { directory : string; workspaceID : string option }
 

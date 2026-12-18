@@ -211,7 +211,7 @@ let finish_turn state =
               ?time_streamed:turn.Turn.time_streamed
               ~time_completed:(Message.now_ms ())
               ~agent:state.turn_agent ~model:state.turn_model
-              (Turn.content turn)
+              (Message.fail_unsettled_tools (Turn.content turn))
           in
           ({ (settle state assistant) with last_error = Some message },
            Some message)
@@ -258,7 +258,7 @@ let fail_turn state message =
           ?time_streamed:turn.Turn.time_streamed
           ~time_completed:(Message.now_ms ())
           ~agent:state.turn_agent ~model:state.turn_model
-          (Turn.content turn)
+          (Message.fail_unsettled_tools (Turn.content turn))
       in
       ({ (settle state assistant) with last_error = Some message },
        Some message)
@@ -284,7 +284,7 @@ let interrupt_turn state =
           ?time_streamed:turn.Turn.time_streamed
           ~time_completed:(Message.now_ms ())
           ~agent:state.turn_agent ~model:state.turn_model
-          (Turn.content turn)
+          (Message.fail_unsettled_tools (Turn.content turn))
       in
       settle state assistant
 

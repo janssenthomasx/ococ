@@ -2639,7 +2639,12 @@ let tool_parts_of_content content =
   then Some (Media_lowering.tool_content_parts content)
   else None
 
-let tool_result_of_content = function
+(* History lowering backfill: an unsettled call in settled
+   history (interrupted before failUnsettledTools landed, or
+   imported) still needs a tool output, or the provider rejects
+   the request ("No tool output found for function call ...").
+   Async-enabled routes keep a still-running call resultless. *)
+let tool_result_of_content ?(async_enabled = false) = function
   | Message.Tool
       {
         id;
@@ -2664,9 +2669,18 @@ let tool_result_of_content = function
         | None -> None
       in
       Some (id, text, true, parts)
+  | Message.Tool
+      {
+        id;
+        executed;
+        state = Message.Streaming _ | Message.Running _;
+        _;
+      }
+    when (not async_enabled) && executed <> Some true ->
+      Some (id, "Tool execution interrupted", true, None)
   | _ -> None
 
-let assistant_parts content =
+let assistant_parts ?(async_enabled = false) content =
   let text =
     List.filter_map
       (function Message.Text { text; _ } -> Some text | _ -> None)
@@ -2706,7 +2720,9 @@ let assistant_parts content =
         | _ -> None)
       content
   in
-  let results = List.filter_map tool_result_of_content content in
+  let results =
+    List.filter_map (tool_result_of_content ~async_enabled) content
+  in
   (text, (if reasoning = "" then None else Some reasoning), signature, calls, results)
 
 (* Canonical compaction parts in an assistant message (native
@@ -2865,7 +2881,7 @@ let openai_messages ?paths ?(exclude_result_ids = [])
         | Message.System { text; _ } -> [ Provider_openai.System text ]
         | Message.Assistant { content; _ } ->
             let text, reasoning, _signature, calls, results =
-              assistant_parts content
+              assistant_parts ~async_enabled content
             in
             let results =
               List.filter

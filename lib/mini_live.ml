@@ -258,6 +258,7 @@ let settle state ?error () =
                          (match structured with
                           | Some error -> error
                           | None -> Message.error_of_message text);
+                     content = Message.fail_unsettled_tools m.content;
                    }
              | other -> other)
        in

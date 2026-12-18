@@ -7851,8 +7851,9 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                             ~time_completed:(Message.now_ms ())
                             ~finish:"error"
                             ~error:(session_error error.error)
-                            (Turn.content
-                               (Turn.fold (List.rev !events)))
+                            (Message.fail_unsettled_tools
+                               (Turn.content
+                                  (Turn.fold (List.rev !events))))
                         in
                         ignore (Session.add_message session partial);
                         persist_session ctx session;

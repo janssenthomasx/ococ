@@ -1693,6 +1693,19 @@ let decoder_feed decoder bytes =
   in
   while !i < n do
     if
+      text.[!i] = '\027' && !i + 1 < n && text.[!i + 1] = '\027'
+    then begin
+      (* ESC ESC in one read is two escape presses (the double-esc
+         interrupt), not Alt+Escape: notty decodes the pair as a
+         single meta-escape, so the second press never landed and
+         esc-esc could not interrupt. Emit the first escape and
+         let the second decode normally. *)
+      flush_plain !i;
+      decoder_enqueue decoder (`Key (`Escape, []));
+      i := !i + 1;
+      plain_start := !i
+    end
+    else if
       text.[!i] = '\027' && !i + 1 < n
       && (text.[!i + 1] = 'P' || text.[!i + 1] = '_')
     then begin
