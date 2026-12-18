@@ -160,7 +160,7 @@ let () =
   let state, _ = step state esc in
   assert (panel_kind state = None);
   let state, _ = Tui_app.dispatch_command state "plugins.list" in
-  assert (panel_kind state = Some Tui_app.Plugins);
+  assert (dialog_kind state = Some Tui_app.Plugins_list);
   assert (contains (lines_text state) "Plugins");
   let state, _ = step state esc in
   let state, _ = Tui_app.dispatch_command state "stats.open" in

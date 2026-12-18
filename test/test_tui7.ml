@@ -265,7 +265,7 @@ let () =
   in
   let state = make_state ~screens () in
   let state, _ = Tui_app.dispatch_command state "plugins.list" in
-  assert (panel_kind state = Some Tui_app.Plugins);
+  assert (dialog_kind state = Some Tui_app.Plugins_list);
   let text = lines_text state in
   assert (contains text "Plugins");
   assert (contains text "acme");
@@ -328,8 +328,7 @@ let () =
   (match first_tui with
    | Some index ->
        let state =
-         { state with plugin_selected = index }
-         |> fun s -> Tui_app.open_panel s Tui_app.Plugins
+         Tui_app.open_plugins_dialog ~selected:index state
        in
        let state, action = step state enter in
        (match action with

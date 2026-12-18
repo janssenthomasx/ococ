@@ -27,7 +27,7 @@ type dialog_kind =
   | Variants | Mcps | Skills | Settings
   | Open | Workspaces | Experiments | Stash | Usage_select
   | Timeline | Fork | Message_actions | Diff_source | Diff_base
-  | Queued_prompts | Pending_steer | Plugin_dialog
+  | Queued_prompts | Pending_steer | Plugin_dialog | Plugins_list
 
 type panel_kind =
   | Help | Status | Debug | Usage | Rename | Mcp_detail
@@ -1883,6 +1883,10 @@ let open_dialog state kind =
   let theme = tui.Tui.theme and color_enabled = tui.Tui.color_enabled in
   let dialog =
     match kind with
+    | Plugins_list ->
+        (* built by open_plugins_dialog below (needs entries) *)
+        Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
+          ~title:"Plugins" ~title_placeholder:"Search" []
     | Plugin_dialog ->
         (* built by the caller (open_plugin_dialog) *)
         Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
@@ -2150,9 +2154,6 @@ let open_panel state kind =
           diff_selected = None;
           diff_hunk = None;
         }
-    | Plugins
-      when not (match state.panel with Some (Plugins, _) -> true | _ -> false) ->
-        { state with plugin_detail = None; plugin_selected = 0 }
     | Stats
       when not (match state.panel with Some (Stats, _) -> true | _ -> false) ->
         { state with screen_scroll = 0 }
@@ -2780,6 +2781,165 @@ let plugin_entries state =
 let visible_plugin_entries state =
   Tui_feature.visible_plugin_entries
     ~show_internal:state.plugin_show_internal (plugin_entries state)
+
+(* plugins.tsx PluginsDialog: DialogSelect, dialog size large,
+   title Plugins, search placeholder "Search", TUI/Server
+   categories, failed gutter x + error footer, footerHints
+   view error (enter, server error only) + show/hide internal
+   (ctrl+a), actions check (ctrl+r) / view error (space, TUI) /
+   toggle (return, TUI) / update (ctrl+u). *)
+let plugin_display_target (entry : Tui_feature.plugin_entry) =
+  (* source(): local paths through ui.format.path (home -> ~) *)
+  let target = entry.target in
+  match Sys.getenv_opt "HOME" with
+  | Some home
+    when home <> "" && String.length target > String.length home
+         && String.sub target 0 (String.length home) = home
+         && target.[String.length home] = '/' ->
+      "~" ^ String.sub target (String.length home)
+              (String.length target - String.length home)
+  | _ -> target
+
+let plugin_display_label entry =
+  match entry.Tui_feature.id with
+  | Some id -> id
+  | None -> plugin_display_target entry
+
+let plugins_dialog state ?filter ?selected () =
+  let tui = tui state in
+  let entries = visible_plugin_entries state in
+  let selected =
+    match selected with
+    | Some index -> max 0 (min index (max 0 (List.length entries - 1)))
+    | None -> 0
+  in
+  let focused = List.nth_opt entries selected in
+  let footer_actions =
+    (match focused with
+     | Some entry when entry.error <> None && entry.runtime <> `Tui ->
+         [ ("view error", "enter") ]
+     | _ -> [])
+    @ [
+        ( (if state.plugin_show_internal then "hide" else "show")
+          ^ " internal",
+          "ctrl+a" );
+      ]
+    @ (if
+         List.exists
+           (fun (e : Tui_feature.plugin_entry) ->
+             e.runtime = `Server && e.package_target <> None)
+           (plugin_entries state)
+       then
+         [
+           ( (if state.plugin_checking then "checking for updates"
+              else "check for updates"),
+             "ctrl+r" );
+         ]
+       else [])
+    @ (match focused with
+       | Some entry when entry.runtime = `Tui && entry.error <> None ->
+           [ ("view error", "space") ]
+       | _ -> [])
+    @ (match focused with
+       | Some entry when entry.runtime = `Tui && entry.id <> None ->
+           [
+             ( (if entry.status = "active" then "disable" else "enable"),
+               "enter" );
+           ]
+       | _ -> [])
+    @
+    match focused with
+    | Some entry when Tui_feature.plugin_updatable entry ->
+        [ ("update", "ctrl+u") ]
+    | _ -> []
+  in
+  let options =
+    List.map
+      (fun (entry : Tui_feature.plugin_entry) ->
+        Tui_dialog.make_item ~value:entry.key
+          ~title:(plugin_display_label entry)
+          ~category:(match entry.runtime with `Tui -> "TUI" | `Server -> "Server")
+          ~search_text:(plugin_display_target entry)
+          ?footer:
+            (if entry.updating then Some "updating"
+             else Tui_feature.plugin_footer entry)
+          ~footer_danger:(entry.status = "failed")
+          ?gutter:(if entry.status = "failed" then Some "x" else None)
+          ())
+      entries
+  in
+  let dialog =
+    Tui_dialog.create ~theme:tui.Tui.theme
+      ~color_enabled:tui.Tui.color_enabled ~kind:Tui_dialog.Commands
+      ~title:"Plugins" ~title_placeholder:"Search"
+      ~size:Tui_dialog.Large ~footer_actions
+      ~footer_secondary:(List.length footer_actions) options
+  in
+  {
+    dialog with
+    Tui_dialog.filter = Option.value filter ~default:"";
+    selected;
+    navigated = selected <> 0 || filter <> None;
+  }
+
+let open_plugins_dialog ?selected state =
+  let state =
+    {
+      state with
+      plugin_detail = None;
+      plugin_selected = Option.value selected ~default:0;
+    }
+  in
+  {
+    state with
+    dialog =
+      Some (Plugins_list, plugins_dialog state ?selected ());
+    panel = None;
+    footer_hover = None;
+  }
+
+(* Rebuild after move/filter/toggle so footerHints follow the
+   focused entry (plugins.tsx focusedEntry memo); selection is
+   preserved by entry key like DialogSelect preserveSelection. *)
+let rebuild_plugins_dialog state dialog =
+  let entries = visible_plugin_entries state in
+  let selected_key =
+    match Tui_dialog.selected_option dialog with
+    | Some item -> Some item.Tui_dialog.value
+    | None -> None
+  in
+  let selected =
+    match selected_key with
+    | Some key ->
+        let rec find i = function
+          | [] -> min dialog.Tui_dialog.selected
+                    (max 0 (List.length entries - 1))
+          | (entry : Tui_feature.plugin_entry) :: _
+            when entry.key = key -> i
+          | _ :: rest -> find (i + 1) rest
+        in
+        find 0 entries
+    | None -> 0
+  in
+  {
+    state with
+    plugin_selected = selected;
+    dialog =
+      Some
+        ( Plugins_list,
+          plugins_dialog state ~filter:dialog.Tui_dialog.filter
+            ~selected () );
+    panel = None;
+  }
+
+let focused_plugin_entry state dialog =
+  match Tui_dialog.selected_option dialog with
+  | None -> None
+  | Some item ->
+      List.find_opt
+        (fun (entry : Tui_feature.plugin_entry) ->
+          entry.key = item.Tui_dialog.value)
+        (plugin_entries state)
 
 let set_plugin_checking state checking =
   { state with plugin_checking = checking }
@@ -3622,7 +3782,7 @@ let rec dispatch_command state command =
       if List.mem "opencode.diff" state.plugin_disabled then
         (state, Continue)
       else (open_panel state Diff, Continue)
-  | "plugins.list" -> (open_panel state Plugins, Continue)
+  | "plugins.list" -> (open_plugins_dialog state, Continue)
   | "stats.open" ->
       if List.mem "opencode.stats" state.plugin_disabled then
         (state, Continue)
@@ -4516,8 +4676,45 @@ let open_connect_auto state integration_id =
   | Some _integration -> open_connect_integration state integration_id
 
 let select_dialog state kind value =
+  let prior_dialog = state.dialog in
   let state = close_dialog state in
   match kind with
+  | Plugins_list -> (
+      (* plugins.tsx onSelect: registered TUI plugin toggles in
+         place, an errored entry opens the error detail *)
+      match
+        List.find_opt
+          (fun (entry : Tui_feature.plugin_entry) -> entry.key = value)
+          (plugin_entries state)
+      with
+      | Some entry when entry.runtime = `Tui && entry.id <> None ->
+          let id = Option.get entry.id in
+          let disabled =
+            if List.mem id state.plugin_disabled then
+              List.filter (fun x -> x <> id) state.plugin_disabled
+            else id :: state.plugin_disabled
+          in
+          let state = { state with plugin_disabled = disabled } in
+          ( (match prior_dialog with
+             | Some (Plugins_list, dialog) ->
+                 rebuild_plugins_dialog state dialog
+             | _ -> open_plugins_dialog state),
+            Command ("plugins.toggle:" ^ id) )
+      | Some entry when entry.error <> None ->
+          let index =
+            let rec find i = function
+              | [] -> 0
+              | (e : Tui_feature.plugin_entry) :: _
+                when e.key = entry.key -> i
+              | _ :: rest -> find (i + 1) rest
+            in
+            find 0 (visible_plugin_entries state)
+          in
+          ( open_panel
+              { state with plugin_detail = Some entry; plugin_selected = index }
+              Plugins,
+            Continue )
+      | _ -> (open_plugins_dialog state, Continue))
   | Plugin_dialog -> (state, Continue)
   | Queued_prompts -> (
       (* onSelect steer: the chosen prompt runs next *)
@@ -12604,7 +12801,11 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                 | Some _ -> (
                     match key with
                     | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
-                        ( reopen { state with plugin_detail = None },
+                        (* DialogErrorDetails onBack: back to the
+                           large Plugins dialog *)
+                        ( open_plugins_dialog
+                            ~selected:state.plugin_selected
+                            { state with plugin_detail = None },
                           Continue )
                     | _ -> (state, Continue))
                 | None -> (
@@ -12881,6 +13082,61 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                         }
                         Stash,
                       Stash_delete id )))
+        | Some (Plugins_list, dialog) when Tui_notty.is_ctrl 'a' event ->
+            (* plugins.tsx ctrl+a binding: toggle internal *)
+            ( rebuild_plugins_dialog
+                {
+                  state with
+                  plugin_show_internal = not state.plugin_show_internal;
+                }
+                dialog,
+              Continue )
+        | Some (Plugins_list, dialog)
+          when bound state "dialog.plugins.check" event ->
+            if state.plugin_checking then (state, Continue)
+            else
+              ( rebuild_plugins_dialog
+                  { state with plugin_checking = true } dialog,
+                Command "dialog.plugins.check" )
+        | Some (Plugins_list, dialog)
+          when bound state "dialog.plugins.update" event -> (
+            match focused_plugin_entry state dialog with
+            | Some entry when Tui_feature.plugin_updatable entry ->
+                ( rebuild_plugins_dialog
+                    {
+                      state with
+                      plugin_updating =
+                        entry.key :: state.plugin_updating;
+                    }
+                    dialog,
+                  Command
+                    ("dialog.plugins.update:"
+                    ^ Option.value entry.package_target ~default:"") )
+            | _ -> (state, Continue))
+        | Some (Plugins_list, dialog)
+          when bound state "dialog.plugins.error" event -> (
+            (* space: view error action, TUI entries (server
+               errors open on enter) *)
+            match focused_plugin_entry state dialog with
+            | Some entry when entry.error <> None ->
+                let index =
+                  let rec find i = function
+                    | [] -> 0
+                    | (e : Tui_feature.plugin_entry) :: _
+                      when e.key = entry.key -> i
+                    | _ :: rest -> find (i + 1) rest
+                  in
+                  find 0 (visible_plugin_entries state)
+                in
+                ( open_panel
+                    {
+                      state with
+                      plugin_detail = Some entry;
+                      plugin_selected = index;
+                    }
+                    Plugins,
+                  Continue )
+            | _ -> (state, Continue))
         | Some (Sessions, _dialog) when Tui_notty.is_ctrl 'a' event ->
             let all_projects = not state.session_all_projects in
             ( rebuild_sessions_dialog
@@ -13065,7 +13321,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                     kind dialog
                 in
                 let state =
-                  if kind = Sessions then
+                  if kind = Plugins_list then
+                    rebuild_plugins_dialog state dialog
+                  else if kind = Sessions then
                     (* search/scope rebuild; moving selection
                        disarms delete (dialog-session-list.tsx
                        onMove) *)
