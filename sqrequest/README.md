@@ -31,7 +31,16 @@ Request header order reproduces Bun fetch: caller headers, then
 Connection / User-Agent: Bun/1.4.4 / Accept / Host /
 Accept-Encoding / Content-Length. Redirects follow fetch semantics
 (301/302/303 -> GET, 307/308 preserve), max 20; redirect bodies
-are drained streaming, never buffered.
+are drained streaming, never buffered. Authorization is stripped
+on cross-origin redirect hops (kept same-origin), and a non-empty
+GET/HEAD body is rejected, as fetch does. The proxy environment
+is honored per fetch hop like Bun: http_proxy/https_proxy/
+all_proxy (either case, ALL as fallback, non-http(s) values such
+as socks5:// ignored), no_proxy/NO_PROXY bypass (suffix, IP,
+CIDR, :port, *), absolute-form for http targets, CONNECT tunnel
+for https targets (non-2xx fails with ERR_PROXY_TUNNEL), https
+proxies included. The WebSocket mode does not read the proxy
+environment, matching Bun.
 
 ## Streaming + decompression contract
 

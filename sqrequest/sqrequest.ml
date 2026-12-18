@@ -249,6 +249,10 @@ type url = {
   port : int;
   path : string;
   host_header : string;
+  (* raw userinfo (percent-encoded), if the URL carried one:
+     target URLs become a Basic Authorization header (Bun
+     fetch), proxy URLs a Proxy-Authorization header *)
+  userinfo : string option;
 }
 
 let parse_url s =
@@ -266,18 +270,37 @@ let parse_url s =
   | Some i ->
       let scheme = String.lowercase_ascii (String.sub s 0 i) in
       let rest = String.sub s (i + 3) (String.length s - i - 3) in
+      (* fragment is never sent; ?query without a path is /?query *)
+      let rest =
+        match String.index_opt rest '#' with
+        | Some j -> String.sub rest 0 j
+        | None -> rest
+      in
       let authority, path =
-        match String.index_opt rest '/' with
+        let cut =
+          [ String.index_opt rest '/'; String.index_opt rest '?' ]
+          |> List.filter_map (fun x -> x)
+          |> List.fold_left
+               (fun acc j ->
+                 match acc with
+                 | None -> Some j
+                 | Some a -> Some (min a j))
+               None
+        in
+        match cut with
         | Some j ->
+            let p = String.sub rest j (String.length rest - j) in
             ( String.sub rest 0 j,
-              String.sub rest j (String.length rest - j) )
+              if p <> "" && p.[0] = '?' then "/" ^ p else p )
         | None -> (rest, "/")
       in
-      let authority =
+      let userinfo, authority =
         match String.rindex_opt authority '@' with
         | Some j ->
-            String.sub authority (j + 1) (String.length authority - j - 1)
-        | None -> authority
+            ( Some (String.sub authority 0 j),
+              String.sub authority (j + 1)
+                (String.length authority - j - 1) )
+        | None -> (None, authority)
       in
       let default_port = if scheme = "https" || scheme = "wss" then 443 else 80 in
       let host, port =
@@ -320,6 +343,7 @@ let parse_url s =
               (if port = default_port then
                  if String.contains host ':' then "[" ^ host ^ "]" else host
                else authority);
+            userinfo;
           }
 
 (* ---------- transport channel ---------- *)
@@ -374,17 +398,18 @@ let connect_plain ~host ~port =
       (fun () -> try Unix.shutdown fd Unix.SHUTDOWN_ALL with _ -> ());
   }
 
+let channel_of_tls c =
+  {
+    read = c.Tls.read;
+    write_all = c.Tls.write_all;
+    close = c.Tls.close;
+    shutdown = c.Tls.close;
+  }
+
 let connect url =
   if url.scheme = "https" || url.scheme = "wss" then
     match Tls.connect ~host:url.host ~port:url.port with
-    | Ok c ->
-        Ok
-          {
-            read = c.Tls.read;
-            write_all = c.Tls.write_all;
-            close = c.Tls.close;
-            shutdown = c.Tls.close;
-          }
+    | Ok c -> Ok (channel_of_tls c)
     | Error e -> Error e
   else if url.scheme = "http" || url.scheme = "ws" then
     Ok (connect_plain ~host:url.host ~port:url.port)
@@ -444,7 +469,7 @@ let bun_canonical_headers =
     ("user-agent", "User-Agent"); ("vary", "Vary");
     ("via", "Via") ]
 
-let build_request ~meth ~url ~headers ~body =
+let build_request ~meth ~url ~target ~headers ~body =
   (* merge duplicates case-insensitively, first casing wins for
      unknown names, canonical casing for known ones *)
   let merged = ref [] in
@@ -487,7 +512,7 @@ let build_request ~meth ~url ~headers ~body =
   let buf = Buffer.create (1024 + String.length body) in
   Buffer.add_string buf meth;
   Buffer.add_char buf ' ';
-  Buffer.add_string buf url.path;
+  Buffer.add_string buf target;
   Buffer.add_string buf " HTTP/1.1\r\n";
   let emit name value =
     Buffer.add_string buf name;
@@ -655,6 +680,488 @@ let parse_head head =
           lines
       in
       (status, text, headers)
+
+(* ---------- proxy environment (Bun fetch semantics) ---------- *)
+
+(* Bun fetch reads HTTP_PROXY / HTTPS_PROXY / ALL_PROXY (upper or
+   lower case) on every fetch, ALL_PROXY as fallback when the
+   scheme variable is unset; a value naming another kind of
+   proxy (socks5://...) is ignored. no_proxy lists bypass hosts,
+   NO_PROXY is read when no_proxy is unset or empty. Entries are
+   comma/whitespace separated: *, example.com / .example.com /
+   *.example.com (host + subdomains), IPs, CIDR blocks, and any
+   of those with :port. WebSocket mode does not use the proxy
+   environment (Bun applies it to fetch only), so this is wired
+   into [perform] only, re-resolved on every redirect hop. *)
+
+let base64_encode s =
+  let alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  in
+  let buf = Buffer.create ((String.length s + 2) / 3 * 4) in
+  let rec go i =
+    if i < String.length s then begin
+      let a = Char.code s.[i] in
+      let b =
+        if i + 1 < String.length s then Char.code s.[i + 1] else 0
+      in
+      let c =
+        if i + 2 < String.length s then Char.code s.[i + 2] else 0
+      in
+      Buffer.add_char buf alphabet.[a lsr 2];
+      Buffer.add_char buf alphabet.[((a land 3) lsl 4) lor (b lsr 4)];
+      Buffer.add_char buf
+        (if i + 1 < String.length s then
+           alphabet.[((b land 15) lsl 2) lor (c lsr 6)]
+         else '=');
+      Buffer.add_char buf
+        (if i + 2 < String.length s then alphabet.[c land 63]
+         else '=');
+      go (i + 3)
+    end
+  in
+  go 0;
+  Buffer.contents buf
+
+let percent_decode s =
+  let hex c =
+    match c with
+    | '0' .. '9' -> Char.code c - Char.code '0'
+    | 'a' .. 'f' -> Char.code c - Char.code 'a' + 10
+    | 'A' .. 'F' -> Char.code c - Char.code 'A' + 10
+    | _ -> -1
+  in
+  let buf = Buffer.create (String.length s) in
+  let rec go i =
+    if i < String.length s then begin
+      if
+        s.[i] = '%' && i + 2 < String.length s
+        && hex s.[i + 1] >= 0 && hex s.[i + 2] >= 0
+      then begin
+        Buffer.add_char buf
+          (Char.chr ((hex s.[i + 1] lsl 4) lor hex s.[i + 2]));
+        go (i + 3)
+      end
+      else begin
+        Buffer.add_char buf s.[i];
+        go (i + 1)
+      end
+    end
+  in
+  go 0;
+  Buffer.contents buf
+
+(* Basic credentials from a URL userinfo, percent-decoded.
+   [None] when the URL carried no userinfo. *)
+let basic_auth_of_userinfo = function
+  | None -> None
+  | Some ui ->
+      let decoded = percent_decode ui in
+      let pair =
+        if String.contains decoded ':' then decoded
+        else decoded ^ ":"
+      in
+      Some ("Basic " ^ base64_encode pair)
+
+let env_first_nonempty names =
+  List.find_map
+    (fun name ->
+      match Sys.getenv_opt name with
+      | Some v when String.trim v <> "" -> Some (String.trim v)
+      | _ -> None)
+    names
+
+let parse_ipv4 s =
+  match String.split_on_char '.' s with
+  | [ a; b; c; d ] ->
+      let part x =
+        if
+          x <> ""
+          && String.for_all (fun ch -> ch >= '0' && ch <= '9') x
+        then
+          match int_of_string_opt x with
+          | Some n when n <= 255 -> Some n
+          | _ -> None
+        else None
+      in
+      (match (part a, part b, part c, part d) with
+       | Some a, Some b, Some c, Some d -> Some [ a; b; c; d ]
+       | _ -> None)
+  | _ -> None
+
+let parse_ipv6 s =
+  let group g =
+    if
+      g <> "" && String.length g <= 4
+      && String.for_all
+           (fun ch ->
+             (ch >= '0' && ch <= '9')
+             || (ch >= 'a' && ch <= 'f')
+             || (ch >= 'A' && ch <= 'F'))
+           g
+    then int_of_string_opt ("0x" ^ g)
+    else None
+  in
+  let split_dc s =
+    let n = String.length s in
+    let rec find i =
+      if i + 1 >= n then None
+      else if s.[i] = ':' && s.[i + 1] = ':' then Some i
+      else find (i + 1)
+    in
+    match find 0 with
+    | None -> None
+    | Some i ->
+        Some (String.sub s 0 i, String.sub s (i + 2) (n - i - 2))
+  in
+  let groups_of part =
+    if part = "" then Some []
+    else
+      let parts = String.split_on_char ':' part in
+      let head_parts, tail_words =
+        match List.rev parts with
+        | last :: rest when String.contains last '.' -> (
+            match parse_ipv4 last with
+            | Some [ a; b; c; d ] ->
+                (List.rev rest, [ (a lsl 8) lor b; (c lsl 8) lor d ])
+            | _ -> (parts, []))
+        | _ -> (parts, [])
+      in
+      if tail_words = [] && List.exists (fun x -> String.contains x '.') parts
+      then None
+      else
+        match
+          List.fold_right
+            (fun g acc ->
+              match (group g, acc) with
+              | Some v, Some vs -> Some (v :: vs)
+              | _ -> None)
+            head_parts (Some [])
+        with
+        | Some ws -> Some (ws @ tail_words)
+        | None -> None
+  in
+  let words =
+    match split_dc s with
+    | Some (left, right) -> (
+        match (groups_of left, groups_of right) with
+        | Some l, Some r when List.length l + List.length r <= 8 ->
+            Some
+              (l
+               @ List.init (8 - List.length l - List.length r)
+                   (fun _ -> 0)
+               @ r)
+        | _ -> None)
+    | None -> (
+        match groups_of s with
+        | Some ws when List.length ws = 8 -> Some ws
+        | _ -> None)
+  in
+  match words with
+  | None -> None
+  | Some ws ->
+      Some
+        (List.concat_map (fun w -> [ w lsr 8; w land 0xff ]) ws)
+
+let parse_ip s =
+  match parse_ipv4 s with
+  | Some _ as v -> v
+  | None -> parse_ipv6 s
+
+let ip_in_cidr ip network prefix_len =
+  if List.length ip <> List.length network then false
+  else if prefix_len < 0 || prefix_len > List.length ip * 8 then
+    false
+  else begin
+    let rec go i ip network =
+      match (ip, network) with
+      | [], [] -> true
+      | a :: ip', b :: network' ->
+          let bits = prefix_len - (i * 8) in
+          if bits <= 0 then true
+          else if bits >= 8 then a = b && go (i + 1) ip' network'
+          else
+            let mask = (0xff lsl (8 - bits)) land 0xff in
+            a land mask = b land mask
+      | _ -> false
+    in
+    go 0 ip network
+  end
+
+let strip_trailing_dot s =
+  let n = String.length s in
+  if n > 1 && s.[n - 1] = '.' then String.sub s 0 (n - 1) else s
+
+let no_proxy_matches url =
+  match env_first_nonempty [ "no_proxy"; "NO_PROXY" ] with
+  | None -> false
+  | Some value ->
+      let host = strip_trailing_dot (String.lowercase_ascii url.host) in
+      let entries =
+        value
+        |> String.map (fun c ->
+               if c = ',' || c = ' ' || c = '\t' then '\n' else c)
+        |> String.split_on_char '\n'
+        |> List.map String.trim
+        |> List.filter (fun e -> e <> "")
+      in
+      List.exists
+        (fun raw_entry ->
+          let entry = String.lowercase_ascii raw_entry in
+          if entry = "*" then true
+          else begin
+            (* tolerate a scheme prefix on an entry *)
+            let entry =
+              match String.index_opt entry '/' with
+              | Some i
+                when i + 2 < String.length entry
+                     && entry.[i + 1] = '/' && entry.[i + 2] = '/' ->
+                  String.sub entry (i + 3)
+                    (String.length entry - i - 3)
+              | _ -> entry
+            in
+            (* CIDR entry, optionally the whole entry *)
+            let cidr =
+              match String.rindex_opt entry '/' with
+              | Some i -> (
+                  let net = String.sub entry 0 i in
+                  let bits =
+                    String.sub entry (i + 1)
+                      (String.length entry - i - 1)
+                  in
+                  match (parse_ip net, int_of_string_opt bits) with
+                  | Some network, Some prefix_len ->
+                      Some (network, prefix_len)
+                  | _ -> None)
+              | None -> None
+            in
+            match cidr with
+            | Some (network, prefix_len) -> (
+                match parse_ip host with
+                | Some ip -> ip_in_cidr ip network prefix_len
+                | None -> false)
+            | None ->
+                let entry_host, entry_port =
+                  if
+                    String.length entry > 0 && entry.[0] = '['
+                  then
+                    match String.index_opt entry ']' with
+                    | Some j ->
+                        let h = String.sub entry 1 (j - 1) in
+                        let p =
+                          if
+                            j + 2 < String.length entry
+                            && entry.[j + 1] = ':'
+                          then
+                            int_of_string_opt
+                              (String.sub entry (j + 2)
+                                 (String.length entry - j - 2))
+                          else None
+                        in
+                        (h, p)
+                    | None -> (entry, None)
+                  else
+                    match String.split_on_char ':' entry with
+                    | [ h; p ] -> (
+                        match int_of_string_opt p with
+                        | Some port -> (h, Some port)
+                        | None -> (entry, None))
+                    | _ -> (entry, None)
+                in
+                if
+                  match entry_port with
+                  | Some p -> p <> url.port
+                  | None -> false
+                then false
+                else begin
+                  let entry_host =
+                    let h = strip_trailing_dot entry_host in
+                    if
+                      String.length h >= 2
+                      && String.sub h 0 2 = "*."
+                    then String.sub h 2 (String.length h - 2)
+                    else if String.length h > 0 && h.[0] = '.' then
+                      String.sub h 1 (String.length h - 1)
+                    else h
+                  in
+                  match (parse_ip entry_host, parse_ip host) with
+                  | Some a, Some b -> a = b
+                  | Some _, None -> false
+                  | None, _ ->
+                      host = entry_host
+                      || (String.length host
+                          > String.length entry_host
+                          && String.sub host
+                               (String.length host
+                                - String.length entry_host
+                                - 1)
+                               (String.length entry_host + 1)
+                             = "." ^ entry_host)
+                end
+          end)
+        entries
+
+type proxy = { proxy_url : url; proxy_auth : string option }
+
+let proxy_for url =
+  if url.scheme <> "http" && url.scheme <> "https" then None
+  else if no_proxy_matches url then None
+  else
+    let specific =
+      if url.scheme = "https" then [ "https_proxy"; "HTTPS_PROXY" ]
+      else [ "http_proxy"; "HTTP_PROXY" ]
+    in
+    let value =
+      match env_first_nonempty specific with
+      | Some _ as v -> v
+      | None -> env_first_nonempty [ "all_proxy"; "ALL_PROXY" ]
+    in
+    match value with
+    | None -> None
+    | Some value -> (
+        let with_scheme =
+          if String.contains value ':' then
+            (* scheme present only if it is followed by ://;
+               a bare host:port gets http:// like curl *)
+            let rec has_scheme i =
+              if i + 2 >= String.length value then false
+              else if
+                value.[i] = ':' && value.[i + 1] = '/'
+                && value.[i + 2] = '/'
+              then true
+              else has_scheme (i + 1)
+            in
+            if has_scheme 0 then value else "http://" ^ value
+          else "http://" ^ value
+        in
+        match parse_url with_scheme with
+        | Ok proxy_url
+          when proxy_url.scheme = "http"
+               || proxy_url.scheme = "https" ->
+            Some
+              {
+                proxy_url;
+                proxy_auth =
+                  basic_auth_of_userinfo proxy_url.userinfo;
+              }
+        | Ok _ ->
+            (* another kind of proxy (socks5://...): Bun ignores
+               the value and connects directly *)
+            None
+        | Error _ ->
+            (* never echo the value: it may carry credentials *)
+            failwith
+              "sqrequest: invalid proxy URL in environment")
+
+(* Channel that first drains [prefix] (bytes a buffered reader
+   already pulled past a CONNECT response head), then the
+   underlying channel. *)
+let channel_with_prefix prefix ch =
+  if prefix = "" then ch
+  else begin
+    let pos = ref 0 in
+    {
+      ch with
+      read =
+        (fun buf off len ->
+          if !pos < String.length prefix then begin
+            let take = min len (String.length prefix - !pos) in
+            Bytes.blit_string prefix !pos buf off take;
+            pos := !pos + take;
+            take
+          end
+          else ch.read buf off len);
+    }
+  end
+
+let authority_of url =
+  if String.contains url.host ':' then
+    Printf.sprintf "[%s]:%d" url.host url.port
+  else Printf.sprintf "%s:%d" url.host url.port
+
+(* Connect for one fetch hop, through the environment proxy
+   when one applies. Returns the channel, the request target
+   (origin-form direct / through CONNECT, absolute-form for a
+   plain-http target via proxy), and extra headers for the
+   proxy leg (Proxy-Authorization on the absolute-form leg;
+   the CONNECT leg carries it in the CONNECT request itself). *)
+let connect_target url =
+  match proxy_for url with
+  | None -> (
+      match connect url with
+      | Ok ch -> (ch, url.path, [])
+      | Error e -> failwith e)
+  | Some { proxy_url; proxy_auth } ->
+      let proxy_ch =
+        if proxy_url.scheme = "https" then
+          match
+            Tls.connect ~host:proxy_url.host ~port:proxy_url.port
+          with
+          | Ok c -> channel_of_tls c
+          | Error e -> failwith e
+        else connect_plain ~host:proxy_url.host ~port:proxy_url.port
+      in
+      let auth_headers =
+        match proxy_auth with
+        | Some auth -> [ ("Proxy-Authorization", auth) ]
+        | None -> []
+      in
+      if url.scheme = "https" then begin
+        let authority = authority_of url in
+        let request =
+          let buf = Buffer.create 256 in
+          Buffer.add_string buf
+            ("CONNECT " ^ authority ^ " HTTP/1.1\r\n");
+          Buffer.add_string buf ("Host: " ^ authority ^ "\r\n");
+          List.iter
+            (fun (k, v) ->
+              Buffer.add_string buf (k ^ ": " ^ v ^ "\r\n"))
+            auth_headers;
+          Buffer.add_string buf "Proxy-Connection: Keep-Alive\r\n";
+          Buffer.add_string buf "\r\n";
+          Buffer.contents buf
+        in
+        (try
+           proxy_ch.write_all request;
+           let r = make_reader proxy_ch in
+           let rec read_connect_head () =
+             let head = read_head r in
+             if head = "" then
+               failwith
+                 "ERR_PROXY_TUNNEL: proxy closed the CONNECT \
+                  tunnel";
+             let status, text, _headers = parse_head head in
+             if status >= 100 && status < 200 && status <> 101 then
+               read_connect_head ()
+             else (status, text, r)
+           in
+           let status, text, r = read_connect_head () in
+           if status < 200 || status >= 300 then
+             failwith
+               (Printf.sprintf
+                  "ERR_PROXY_TUNNEL: proxy CONNECT to %s failed \
+                   with status %d %s"
+                  authority status text);
+           let prefix =
+             Bytes.sub_string r.buf r.start r.len
+           in
+           let tunnel = channel_with_prefix prefix proxy_ch in
+           match
+             Tls.connect_over ~host:url.host ~port:url.port
+               ~raw_read:tunnel.read
+               ~raw_write_all:tunnel.write_all
+               ~raw_close:tunnel.close
+           with
+           | Ok c -> (channel_of_tls c, url.path, [])
+           | Error e -> failwith e
+         with e ->
+           (try proxy_ch.close () with _ -> ());
+           raise e)
+      end
+      else
+        ( proxy_ch,
+          url.scheme ^ "://" ^ url.host_header ^ url.path,
+          auth_headers )
 
 (* ---------- pull source: framed response body ---------- *)
 
@@ -1253,20 +1760,158 @@ let stream_source cb src =
   in
   go ()
 
+(* Fetch normalizes the standard methods to uppercase; custom
+   methods keep their case. *)
+let normalize_method meth =
+  let upper = String.uppercase_ascii meth in
+  if
+    List.mem upper
+      [ "DELETE"; "GET"; "HEAD"; "OPTIONS"; "POST"; "PUT" ]
+  then upper
+  else meth
+
+let remove_dot_segments path =
+  let query, path =
+    match String.index_opt path '?' with
+    | Some i ->
+        ( String.sub path i (String.length path - i),
+          String.sub path 0 i )
+    | None -> ("", path)
+  in
+  let trailing_slash =
+    String.length path > 0 && path.[String.length path - 1] = '/'
+  in
+  let segments =
+    List.fold_left
+      (fun acc seg ->
+        match seg with
+        | "" | "." -> acc
+        | ".." -> (match acc with [] -> [] | _ :: rest -> rest)
+        | seg -> seg :: acc)
+      [] (String.split_on_char '/' path)
+    |> List.rev
+  in
+  let joined = "/" ^ String.concat "/" segments in
+  let joined =
+    if trailing_slash && joined <> "/" then joined ^ "/" else joined
+  in
+  joined ^ query
+
+(* Resolve a redirect Location against the current URL
+   (RFC 3986 5.3, the shapes servers actually send). *)
+let resolve_location url loc =
+  let loc = String.trim loc in
+  let loc =
+    match String.index_opt loc '#' with
+    | Some i -> String.sub loc 0 i
+    | None -> loc
+  in
+  let origin_prefix = url.scheme ^ "://" ^ url.host_header in
+  if loc = "" then origin_prefix ^ url.path
+  else if
+    String.length loc >= 2 && String.sub loc 0 2 = "//"
+  then url.scheme ^ ":" ^ loc
+  else if loc.[0] = '/' then
+    origin_prefix ^ remove_dot_segments loc
+  else if loc.[0] = '?' then begin
+    let base_path =
+      match String.index_opt url.path '?' with
+      | Some i -> String.sub url.path 0 i
+      | None -> url.path
+    in
+    origin_prefix ^ base_path ^ loc
+  end
+  else begin
+    (* absolute URI with a scheme, or a relative path *)
+    let scheme_end =
+      let rec go i =
+        if i >= String.length loc then None
+        else
+          match loc.[i] with
+          | ':' -> Some i
+          | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '+' | '-'
+          | '.' ->
+              go (i + 1)
+          | _ -> None
+      in
+      if
+        (loc.[0] >= 'a' && loc.[0] <= 'z')
+        || (loc.[0] >= 'A' && loc.[0] <= 'Z')
+      then go 1
+      else None
+    in
+    match scheme_end with
+    | Some _ -> loc
+    | None ->
+        let base_path =
+          match String.index_opt url.path '?' with
+          | Some i -> String.sub url.path 0 i
+          | None -> url.path
+        in
+        let dir =
+          match String.rindex_opt base_path '/' with
+          | Some i -> String.sub base_path 0 (i + 1)
+          | None -> "/"
+        in
+        origin_prefix ^ remove_dot_segments (dir ^ loc)
+  end
+
+let same_origin a b =
+  a.scheme = b.scheme
+  && String.lowercase_ascii a.host
+     = String.lowercase_ascii b.host
+  && a.port = b.port
+
+let drop_headers names headers =
+  List.filter
+    (fun (k, _) ->
+      not (List.mem (String.lowercase_ascii k) names))
+    headers
+
 let rec perform ~meth ~url_s ~headers ~body ~redirects cb =
   check_cancelled cb;
+  let meth = normalize_method meth in
+  (* fetch rejects a body on GET/HEAD outright (TypeError in
+     Bun); silently dropping it would send a different request
+     than the caller asked for. An empty body is the protocol's
+     spelling of no body and stays allowed. *)
+  if (meth = "GET" || meth = "HEAD") && body <> "" then
+    failwith "Request with GET/HEAD method cannot have body";
   let url =
     match parse_url url_s with
     | Ok u -> u
     | Error e -> failwith e
   in
-  let ch = match connect url with Ok c -> c | Error e -> failwith e in
+  (* URL credentials become Basic Authorization unless the
+     caller set the header (Bun fetch). *)
+  let headers =
+    match basic_auth_of_userinfo url.userinfo with
+    | Some auth
+      when not
+             (List.exists
+                (fun (k, _) ->
+                  String.lowercase_ascii k = "authorization")
+                headers) ->
+        headers @ [ ("Authorization", auth) ]
+    | _ -> headers
+  in
+  let ch, target, proxy_headers = connect_target url in
+  let headers =
+    (* a caller Proxy-Authorization wins over the proxy URL's *)
+    if
+      List.exists
+        (fun (k, _) ->
+          String.lowercase_ascii k = "proxy-authorization")
+        headers
+    then headers
+    else headers @ proxy_headers
+  in
   cb.register_close (fun () ->
       ch.shutdown ();
       ch.close ());
   let close () = ch.close () in
   try
-    ch.write_all (build_request ~meth ~url ~headers ~body);
+    ch.write_all (build_request ~meth ~url ~target ~headers ~body);
     let r = make_reader ch in
     let rec read_final_head () =
       let head = read_head r in
@@ -1287,24 +1932,36 @@ let rec perform ~meth ~url_s ~headers ~body ~redirects cb =
       let loc = List.assoc "location" resp_headers in
       drain_source cb src;
       close ();
-      let next_url =
-        if
-          (String.length loc >= 7 && String.sub loc 0 7 = "http://")
-          || (String.length loc >= 8
-              && String.sub loc 0 8 = "https://")
-        then loc
-        else if String.length loc > 0 && loc.[0] = '/' then
-          url.scheme ^ "://" ^ url.host_header ^ loc
-        else if String.length loc >= 2 && String.sub loc 0 2 = "//"
-        then url.scheme ^ ":" ^ loc
-        else url.scheme ^ "://" ^ url.host_header ^ "/" ^ loc
-      in
+      let next_url_s = resolve_location url loc in
       let meth', body' =
         if List.mem status [ 307; 308 ] || meth = "HEAD" then
           (meth, body)
         else ("GET", "")
       in
-      perform ~meth:meth' ~url_s:next_url ~headers ~body:body'
+      (* Fetch redirect rules: Authorization is deleted when
+         the hop crosses origin (scheme/host/port), so a token
+         never leaks to the redirect target; when the body is
+         dropped for GET the content headers go with it.
+         Proxy-Authorization belongs to the proxy leg only and
+         is re-derived per hop, never forwarded. *)
+      let headers =
+        drop_headers [ "proxy-authorization" ] headers
+      in
+      let headers =
+        match parse_url next_url_s with
+        | Ok next when not (same_origin url next) ->
+            drop_headers [ "authorization" ] headers
+        | _ -> headers
+      in
+      let headers =
+        if meth' = "GET" && meth <> "GET" then
+          drop_headers
+            [ "content-encoding"; "content-language";
+              "content-location"; "content-type" ]
+            headers
+        else headers
+      in
+      perform ~meth:meth' ~url_s:next_url_s ~headers ~body:body'
         ~redirects:(redirects - 1) cb
     end
     else begin
@@ -1350,6 +2007,10 @@ let error_message_of = function
   | e -> Printexc.to_string e
 
 let error_code_of = function
+  | Failure msg
+    when String.length msg >= 16
+         && String.sub msg 0 16 = "ERR_PROXY_TUNNEL" ->
+      Some "ERR_PROXY_TUNNEL"
   | Unix.Unix_error (err, _, _) -> (
       match err with
       | Unix.ECONNREFUSED -> Some "ECONNREFUSED"

@@ -382,7 +382,7 @@ let handle_new_session_ticket ~host ~port ~cipher ~resumption_master
    without the PSK binders list, for binder computation; equal to
    the message when no PSK is offered. [psk] carries the ticket
    and the binder to embed (zero placeholder while computing). *)
-let build_client_hello ~host ~shares ~psk =
+let build_client_hello ~host ~shares ~psk ~session_id ~cookie =
   let is_ip =
     String.length host > 0
     && (let ok = ref true in
@@ -421,7 +421,15 @@ let build_client_hello ~host ~shares ~psk =
         ext 18 "";
         key_share;
         ext 45 (vec8 "\x01");
-        ext 43 (vec8 (u16 772 ^ u16 771)) ]
+        ext 43 (vec8 (u16 772 ^ u16 771));
+        (* HelloRetryRequest cookie (RFC 8446 4.2.2): echoed
+           verbatim (the vec16 payload from the HRR) in the
+           second ClientHello; absent on the first, so the Bun
+           hello shape is unchanged. pre_shared_key still goes
+           last, after this. *)
+        (match cookie with
+         | None -> ""
+         | Some data -> ext 44 data) ]
   in
   let client_random = random_bytes 32 in
   (* pre_shared_key MUST be the last extension (RFC 8446 4.2.11) *)
@@ -437,7 +445,7 @@ let build_client_hello ~host ~shares ~psk =
           String.length binders )
   in
   let body =
-    u16 771 ^ client_random ^ vec8 (random_bytes 32)
+    u16 771 ^ client_random ^ vec8 session_id
     ^ list16 bun_ciphers ^ vec8 "\x00" ^ vec16 extensions
   in
   let msg = "\x01" ^ u24 (String.length body) ^ body in
@@ -470,7 +478,12 @@ let nonce_of iv seq =
   Bytes.to_string b
 
 type state = {
-  fd : Unix.file_descr;
+  (* Raw transport: a plain socket, a proxy CONNECT tunnel, or
+     a TLS-to-proxy channel (https proxy) carrying this TLS
+     session inside it. *)
+  raw_read : Bytes.t -> int -> int -> int;
+  raw_write_all : string -> unit;
+  raw_close : unit -> unit;
   cipher : int;
   mutable send_aead : aead option;
   mutable recv_aead : aead option;
@@ -500,19 +513,13 @@ let hash cipher s =
 
 let transcript_hash cipher msgs = hash cipher (String.concat "" msgs)
 
-let write_raw st s =
-  let b = Bytes.unsafe_of_string s in
-  let rec go off =
-    if off < Bytes.length b then
-      go (off + Unix.write st.fd b off (Bytes.length b - off))
-  in
-  go 0
+let write_raw st s = st.raw_write_all s
 
 let read_exact_fd st n =
   let b = Bytes.create n in
   let rec go off =
     if off < n then begin
-      let r = Unix.read st.fd b off (n - off) in
+      let r = st.raw_read b off (n - off) in
       if r = 0 then fail "sqrequest: connection closed by peer";
       go (off + r)
     end
@@ -738,6 +745,7 @@ type server_hello = {
   sh_random : string;
   sh_extensions : (int * string) list;
   sh_psk_index : int option;
+  sh_session_id : string;
 }
 
 let hrr_random =
@@ -752,6 +760,9 @@ let parse_server_hello msg =
   let random = String.sub body 2 32 in
   let pos = ref 34 in
   let sid_len = Char.code body.[!pos] in
+  if !pos + 1 + sid_len > String.length body then
+    fail "sqrequest: short ServerHello";
+  let session_id = String.sub body (!pos + 1) sid_len in
   pos := !pos + 1 + sid_len;
   if !pos + 3 > String.length body then
     fail "sqrequest: short ServerHello";
@@ -840,6 +851,7 @@ let parse_server_hello msg =
     sh_random = random;
     sh_extensions = List.rev !extensions;
     sh_psk_index = !psk_index;
+    sh_session_id = session_id;
   }
 
 let parse_extensions body pos =
@@ -1261,7 +1273,7 @@ let handshake_tls12 st ~host ~sh ~client_random ~transcript =
    version). TLS 1.3 post-handshake KeyUpdate/NewSessionTicket are
    handled here; TLS 1.2 post-handshake messages (ticket,
    HelloRequest renegotiation) are ignored. *)
-let conn_of_state ?(resumed = false) ?(on_ticket = fun _ -> ()) st fd =
+let conn_of_state ?(resumed = false) ?(on_ticket = fun _ -> ()) st =
   let update_keys secret =
     let next =
       Bear_tls_server.hkdf_expand_label ~cipher:st.cipher ~secret
@@ -1369,38 +1381,24 @@ let conn_of_state ?(resumed = false) ?(on_ticket = fun _ -> ()) st fd =
            st.closed <- true;
            (* Bun/BoringSSL fetch closes with a plain FIN, no
               close_notify record (measured). Match it. *)
-           try Unix.close fd with _ -> ()
+           try st.raw_close () with _ -> ()
          end);
   }
 
 (* ---------- connect ---------- *)
 
-let connect ~host ~port =
+(* TLS over an already-connected raw transport: a direct socket
+   ([connect] below), a proxy CONNECT tunnel, or a TLS channel
+   to an https proxy. [host]/[port] are the origin's, for SNI,
+   certificate verification and the PSK ticket store. On error
+   the raw transport is closed. *)
+let connect_over ~host ~port ~raw_read ~raw_write_all ~raw_close =
   try
-    let addrs =
-      Unix.getaddrinfo host (string_of_int port)
-        [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
-    in
-    if addrs = [] then fail "sqrequest: cannot resolve %s" host;
-    let rec try_connect = function
-      | [] -> fail "sqrequest: cannot connect to %s" host
-      | { Unix.ai_addr; _ } :: rest ->
-          let fd =
-            Unix.socket (Unix.domain_of_sockaddr ai_addr)
-              Unix.SOCK_STREAM 0
-          in
-          Unix.set_close_on_exec fd;
-          (try
-             Unix.connect fd ai_addr;
-             fd
-           with Unix.Unix_error _ ->
-             Unix.close fd;
-             try_connect rest)
-    in
-    let fd = try_connect addrs in
     let st =
       {
-        fd;
+        raw_read;
+        raw_write_all;
+        raw_close;
         cipher = 0x1301;
         send_aead = None;
         recv_aead = None;
@@ -1419,11 +1417,16 @@ let connect ~host ~port =
        First connection to a host offers none: hello shape is the
        measured Bun shape, unchanged. *)
     let offered = take_ticket host port in
-    let build_ch shares binder_prefix =
+    (* legacy_session_id is fixed for the connection: the second
+       ClientHello after a HelloRetryRequest MUST reuse it
+       (RFC 8446 4.1.2), and the HRR echoes it back. *)
+    let session_id = random_bytes 32 in
+    let build_ch shares binder_prefix cookie =
       match offered with
       | None ->
           let msg, _truncated, client_random =
-            build_client_hello ~host ~shares ~psk:None
+            build_client_hello ~host ~shares ~psk:None ~session_id
+              ~cookie
           in
           (msg, client_random)
       | Some t ->
@@ -1432,7 +1435,7 @@ let connect ~host ~port =
           in
           let msg, truncated, client_random =
             build_client_hello ~host ~shares
-              ~psk:(Some (t, placeholder))
+              ~psk:(Some (t, placeholder)) ~session_id ~cookie
           in
           let binder = psk_binder t binder_prefix truncated in
           (* binder is the last field of the message *)
@@ -1443,14 +1446,14 @@ let connect ~host ~port =
     in
     (* ClientHello with MLKEM + X25519 shares (Bun shape). *)
     let shares = [ make_mlkem_share (); make_x25519_share () ] in
-    let ch, client_random = build_ch shares "" in
+    let ch, client_random = build_ch shares "" None in
     add_transcript ch;
     send_client_hello st ch;
     (* ServerHello, with one HelloRetryRequest round if demanded. *)
-    let rec read_server_hello shares =
+    let rec read_server_hello shares retried =
       let typ, payload = read_record st in
       match typ with
-      | 20 -> read_server_hello shares
+      | 20 -> read_server_hello shares retried
       | 21 ->
           if String.length payload >= 2 then
             fail "sqrequest: TLS alert from server: %s"
@@ -1459,10 +1462,34 @@ let connect ~host ~port =
       | 22 -> (
           let msgs, _ = split_handshake payload in
           match msgs with
-          | [] -> read_server_hello shares
+          | [] -> read_server_hello shares retried
           | msg :: _ ->
               let sh = parse_server_hello msg in
               if sh.sh_is_hrr then begin
+                (* A second HelloRetryRequest MUST abort the
+                   handshake (RFC 8446 4.1.4). *)
+                if retried then
+                  fail
+                    "sqrequest: second HelloRetryRequest                      (unexpected_message)";
+                if sh.sh_version <> 772 then
+                  fail
+                    "sqrequest: HelloRetryRequest without                      TLS 1.3 supported_versions";
+                if sh.sh_session_id <> session_id then
+                  fail
+                    "sqrequest: HelloRetryRequest session id                      echo mismatch";
+                (* Cookie extension payload is cookie<1..2^16-1>
+                   (vec16); echo it verbatim in CH2. Servers
+                   that send one (stateless HRR) reject a CH2
+                   without it. *)
+                (match sh.sh_cookie with
+                 | None -> ()
+                 | Some data ->
+                     if
+                       String.length data < 3
+                       || get16 data 0 <> String.length data - 2
+                     then
+                       fail
+                         "sqrequest: malformed HelloRetryRequest                           cookie");
                 (* transcript becomes message_hash(CH) || HRR || CH2 *)
                 let cipher = sh.sh_cipher in
                 let ch_hash = transcript_hash cipher !transcript in
@@ -1474,20 +1501,21 @@ let connect ~host ~port =
                 (* binder transcript includes the HRR prefix *)
                 let ch2, _client_random2 =
                   build_ch [ share ] (message_hash ^ msg)
+                    sh.sh_cookie
                 in
                 add_transcript ch2;
                 send_client_hello st ch2;
-                read_server_hello [ share ]
+                read_server_hello [ share ] true
               end
               else (sh, msg, shares))
       | _ -> fail "sqrequest: unexpected record type %d" typ
     in
-    let sh, sh_msg, shares = read_server_hello shares in
+    let sh, sh_msg, shares = read_server_hello shares false in
     let st = { st with cipher = sh.sh_cipher } in
     add_transcript sh_msg;
     if sh.sh_version = 771 then begin
       handshake_tls12 st ~host ~sh ~client_random ~transcript;
-      Ok (conn_of_state st fd)
+      Ok (conn_of_state st)
     end
     else begin
     let share =
@@ -1714,11 +1742,60 @@ let connect ~host ~port =
          ~on_ticket:
            (handle_new_session_ticket ~host ~port ~cipher:st.cipher
               ~resumption_master)
-         st fd)
+         st)
     end
+  with e ->
+    (try raw_close () with _ -> ());
+    (match e with
+     | Tls_error msg -> Error msg
+     | Unix.Unix_error (err, _, _) ->
+         Error ("sqrequest: " ^ Unix.error_message err)
+     | Failure msg -> Error ("sqrequest: " ^ msg)
+     | Invalid_argument msg -> Error ("sqrequest: " ^ msg)
+     | e -> raise e)
+
+(* Direct TCP + TLS to [host:port]. *)
+let connect ~host ~port =
+  try
+    let addrs =
+      Unix.getaddrinfo host (string_of_int port)
+        [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
+    in
+    if addrs = [] then fail "sqrequest: cannot resolve %s" host;
+    let rec try_connect = function
+      | [] -> fail "sqrequest: cannot connect to %s" host
+      | { Unix.ai_addr; _ } :: rest ->
+          let fd =
+            Unix.socket (Unix.domain_of_sockaddr ai_addr)
+              Unix.SOCK_STREAM 0
+          in
+          Unix.set_close_on_exec fd;
+          (try
+             Unix.connect fd ai_addr;
+             fd
+           with Unix.Unix_error _ ->
+             Unix.close fd;
+             try_connect rest)
+    in
+    let fd = try_connect addrs in
+    let closed = ref false in
+    connect_over ~host ~port
+      ~raw_read:(fun buf off len -> Unix.read fd buf off len)
+      ~raw_write_all:
+        (fun s ->
+          let b = Bytes.unsafe_of_string s in
+          let rec go off =
+            if off < Bytes.length b then
+              go (off + Unix.write fd b off (Bytes.length b - off))
+          in
+          go 0)
+      ~raw_close:
+        (fun () ->
+          if not !closed then begin
+            closed := true;
+            try Unix.close fd with _ -> ()
+          end)
   with
   | Tls_error msg -> Error msg
   | Unix.Unix_error (err, _, _) ->
       Error ("sqrequest: " ^ Unix.error_message err)
-  | Failure msg -> Error ("sqrequest: " ^ msg)
-  | Invalid_argument msg -> Error ("sqrequest: " ^ msg)

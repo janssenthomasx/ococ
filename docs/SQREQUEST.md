@@ -43,10 +43,13 @@ cli.ml 里 `/$bunfs/` 等是原版错误文案复刻字符串，不是运行时�
 - 通用 HTTP（tls4）：`lib/http_engine.ml` 是非 provider 调用点
   的唯一 seam（spawn/collect、deadline、响应 cap、split_head）；
   调用点保留原响应解析与错误分类，curl argv 经回调原样保留。
-  已知差距：sqrequest 不读 http_proxy 等代理环境变量（curl
-  回退路径读）、跨 host 重定向不剥 Authorization（fetch 会；
-  带 auth 的调用点均为 redirects=0）、GET/HEAD body 不发送
-  （fetch 语义）。
+  par26 已补齐 Bun fetch 语义：proxy 环境变量
+  （http/https/all_proxy 大小写、ALL 兜底、no_proxy/NO_PROXY
+  含 CIDR/:port、socks 值忽略、http 目标 absolute-form、
+  https 目标 CONNECT 隧道、https 代理、ERR_PROXY_TUNNEL）、
+  跨 origin 重定向剥 Authorization（同源保留）、GET/HEAD
+  非空 body 拒绝（fetch TypeError 语义）、HRR cookie 回送
+  + session_id 复用。WebSocket 不读 proxy 环境（同 Bun）。
 
 ## 0.1.13 去 Bun 验收标准
 
