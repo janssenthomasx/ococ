@@ -15,3 +15,9 @@ region + focus switching + per-pane input routing would be the
 work), but it would be original design beyond the 1:1 target.
 Do not start without explicit user direction; revisit after
 public 1:1 parity is settled.
+
+User clarified (2026-12-18): right-click context menu, then split
+the currently open session (Split left/right/up/down from the
+menu, as in their web terminal screenshots). Same feasibility
+note applies; menu + split of current session is the requested
+shape if/when directed.
