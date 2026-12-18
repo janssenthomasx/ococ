@@ -2653,11 +2653,434 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
   in
   Session_deep.attach_snapshot deep config_wire.Config_wire.snapshot;
   let connected_ids_of () =
-    List.sort_uniq String.compare
-      (List.map
-         (fun (entry : Credential.entry) -> entry.integration_id)
-         (Credential.all credentials))
+    (* Integration connections (core/integration.ts resolveConnections):
+       stored credentials plus env connections from provider plugin
+       descriptors (e.g. COPILOT_GITHUB_TOKEN, GITLAB_TOKEN), which
+       catalog environment lists do not always carry. Without the env
+       half, /model stayed free-only for env-connected providers. *)
+    let stored =
+      List.map
+        (fun (entry : Credential.entry) -> entry.integration_id)
+        (Credential.all credentials)
+    in
+    let from_env =
+      Provider_plugins.all
+      |> List.filter (fun (plugin : Provider_plugins.plugin) ->
+             plugin.methods
+             |> List.exists (fun (method_ : Provider_plugins.auth_method) ->
+                    method_.kind = Provider_plugins.Env
+                    && Provider_env.lookup ~getenv:Sys.getenv_opt
+                         method_.env_names
+                       <> None))
+      |> List.map (fun (plugin : Provider_plugins.plugin) ->
+             plugin.integration_id)
+    in
+    List.sort_uniq String.compare (stored @ from_env)
   in
+  (* Model discovery wiring (plugin/provider/local.ts +
+     discovery.ts): the pure decoders in Provider_plugins were never
+     called, so ollama/lmstudio/vllm and gateway-discovery providers
+     never contributed models to /model. Runs inside compute_catalog
+     (deferred off the first frame in the TUI); localhost refusals
+     fail fast, each request is deadline-bounded. *)
+  let discovery_http ~method_ ~url ~headers ~body =
+    let curl_argv _config =
+      [ "curl"; "-fsSL"; "--max-time"; "15"; "-X"; method_ ]
+      @ List.concat_map
+          (fun (name, value) -> [ "-H"; name ^ ": " ^ value ])
+          headers
+      @ (match body with
+         | Some text -> [ "--data-binary"; text ]
+         | None -> [])
+      @ [ url ]
+    in
+    match
+      Http_engine.request ~method_ ~url ~headers ~body ~redirects:5
+        ~curl_argv
+        ~deadline:(Unix.gettimeofday () +. 15.0)
+        ()
+    with
+    | Error _ -> None
+    | Ok collected -> (
+        let text =
+          match collected.engine with
+          | Sqrequest.Curl -> collected.raw
+          | Sqrequest.Sqrequest _ -> (
+              match Http_engine.split_head collected.raw with
+              | Some (code, _headers, body) when code >= 200 && code < 300 ->
+                  body
+              | _ -> "")
+        in
+        match collected.status with
+        | Unix.WEXITED 0 -> (
+            match Json.parse text with Ok json -> Some json | Error _ -> None)
+        | _ -> None)
+  in
+  let discovery_api_key provider_id snapshot =
+    let stored =
+      Credential.all credentials
+      |> List.find_map (fun (entry : Credential.entry) ->
+             if entry.integration_id = provider_id then
+               match entry.value with
+               | Credential.Key { key; _ } when key <> "" -> Some key
+               | Credential.OAuth { access; _ } when access <> "" ->
+                   Some access
+               | _ -> None
+             else None)
+    in
+    match stored with
+    | Some _ as found -> found
+    | None -> (
+        match Models_catalog.configured_api_key snapshot.Models_catalog.provider with
+        | Some _ as found -> found
+        | None ->
+            Option.map snd
+              (Provider_env.lookup ~getenv:Sys.getenv_opt
+                 snapshot.environment))
+  in
+  let discovery_model provider_id (item : Provider_plugins.local_model) =
+    let base = Models_catalog.empty_model provider_id item.id in
+    {
+      base with
+      Models_catalog.name = item.name;
+      family = item.family;
+      type_ = (if item.decision then "decision" else "chat");
+      package =
+        Some
+          (if item.decision then Provider_plugins.Local.decision_package
+           else Provider_plugins.Local.package);
+      capabilities =
+        {
+          base.capabilities with
+          tools = item.tools;
+          input = "text" :: (if item.vision then [ "image" ] else []);
+          output = (if item.decision then [ "decision" ] else [ "text" ]);
+        };
+      limit_context =
+        (match item.context with
+         | Some context when context > 0 -> context
+         | _ -> base.limit_context);
+    }
+  in
+  let discover_local catalog =
+    let locals =
+      [
+        ("ollama", "Ollama", Provider_plugins.Ollama.origin,
+         Provider_plugins.Ollama.strip_suffixes);
+        ("lmstudio", "LM Studio", Provider_plugins.Lmstudio.origin,
+         Provider_plugins.Lmstudio.strip_suffixes);
+        ("vllm", "vLLM", Provider_plugins.Vllm.origin, [ "/v1" ]);
+      ]
+    in
+    List.fold_left
+      (fun catalog (provider_id, name, origin, suffixes) ->
+        (* Local plugins register their provider even when the
+           catalog has no entry for it (ollama/lmstudio/vllm are
+           absent from the models.dev chat catalog). *)
+        let snapshot =
+          match
+            List.find_opt
+              (fun (snap : Models_catalog.snapshot) ->
+                snap.provider.id = provider_id)
+              catalog
+          with
+          | Some snapshot -> snapshot
+          | None ->
+              {
+                Models_catalog.provider =
+                  { (Models_catalog.empty_provider provider_id) with name };
+                models = [];
+                environment = [];
+              }
+        in
+            if snapshot.provider.activation = Models_catalog.Disabled then
+              catalog
+            else
+              let configured_base =
+                Option.bind snapshot.provider.settings
+                  (Models_catalog.field_string "baseURL")
+              in
+              let base_url =
+                Provider_plugins.strip_trailing_slashes
+                  (Option.value configured_base ~default:(origin ^ "/v1"))
+              in
+              let root =
+                Provider_plugins.Local.root_of ~suffixes base_url
+              in
+              let api_key = discovery_api_key provider_id snapshot in
+              let headers =
+                ("accept", "application/json")
+                :: (match api_key with
+                    | Some key -> [ ("authorization", "Bearer " ^ key) ]
+                    | None -> [])
+              in
+              let get path =
+                discovery_http ~method_:"GET" ~url:(root ^ path) ~headers
+                  ~body:None
+              in
+              let models =
+                match provider_id with
+                | "ollama" -> (
+                    match get "/api/tags" with
+                    | None -> []
+                    | Some tags ->
+                        Provider_plugins.Ollama.decode ~tags
+                          ~show:(fun model ->
+                            discovery_http ~method_:"POST"
+                              ~url:(root ^ "/api/show")
+                              ~headers:
+                                (("content-type", "application/json")
+                                :: headers)
+                              ~body:
+                                (Some
+                                   (Json.to_string
+                                      (Json.Object
+                                         [ ("model", Json.String model) ])))))
+                | "lmstudio" -> (
+                    match get "/api/v1/models" with
+                    | None -> []
+                    | Some json -> Provider_plugins.Lmstudio.decode json)
+                | _ -> (
+                    match get "/v1/models" with
+                    | None -> []
+                    | Some json -> Provider_plugins.Vllm.decode json)
+              in
+              if models = [] then catalog
+              else
+                let settings =
+                  Json.Object
+                    ([ ("baseURL", Json.String base_url);
+                       ("provider", Json.String provider_id) ]
+                    @ (match api_key with
+                       | Some key -> [ ("apiKey", Json.String key) ]
+                       | None -> []))
+                in
+                let updated =
+                  {
+                    snapshot with
+                    Models_catalog.provider =
+                      {
+                        snapshot.provider with
+                        name;
+                        activation = Models_catalog.Enabled;
+                        package = Provider_plugins.Local.package;
+                        settings = Some settings;
+                      };
+                    models = List.map (discovery_model provider_id) models;
+                  }
+                in
+                if
+                  List.exists
+                    (fun (snap : Models_catalog.snapshot) ->
+                      snap.provider.id = provider_id)
+                    catalog
+                then
+                  List.map
+                    (fun (snap : Models_catalog.snapshot) ->
+                      if snap.provider.id = provider_id then updated else snap)
+                    catalog
+                else catalog @ [ updated ])
+      catalog locals
+  in
+  let discover_gateway catalog =
+    let enabled =
+      Server_seed.resolve_flags ~channel:app_channel config_entries
+      |> List.assoc_opt "gateway_discovery"
+      |> Option.map (fun (state : Server_seed.flag_state) -> state.enabled)
+      |> Option.value ~default:false
+    in
+    if not enabled then catalog
+    else
+      let configured = Option.value config.providers ~default:[] in
+      List.fold_left
+        (fun catalog (provider_id, (item : Config.provider)) ->
+          match item.discovery with
+          | None -> catalog
+          | Some discovery -> (
+              let format =
+                Option.bind (Json.find "format" discovery) Json.as_string
+              in
+              let path =
+                Option.bind (Json.find "path" discovery) Json.as_string
+              in
+              match
+                ( format,
+                  List.find_opt
+                    (fun (snap : Models_catalog.snapshot) ->
+                      snap.provider.id = provider_id)
+                    catalog )
+              with
+              | Some format, Some snapshot
+                when List.mem format [ "openai"; "openrouter"; "litellm" ] -> (
+                  let base_url =
+                    Option.bind snapshot.provider.settings
+                      (Models_catalog.field_string "baseURL")
+                  in
+                  match base_url with
+                  | None -> catalog
+                  | Some base_url ->
+                      let base_url =
+                        Provider_plugins.strip_trailing_slashes
+                          (String.trim base_url)
+                      in
+                      (* listURL: path on the base host, else base
+                         path + /models (litellm: /v1/model/info). *)
+                      let origin, base_path =
+                        let scheme_end =
+                          match String.index_opt base_url ':' with
+                          | Some i -> i + 3
+                          | None -> 0
+                        in
+                        match
+                          String.index_from_opt base_url scheme_end '/'
+                        with
+                        | Some i ->
+                            ( String.sub base_url 0 i,
+                              String.sub base_url i
+                                (String.length base_url - i) )
+                        | None -> (base_url, "")
+                      in
+                      let list_path =
+                        match path with
+                        | Some path -> path
+                        | None ->
+                            if format = "litellm" then
+                              let stripped =
+                                if
+                                  Provider_plugins.ends_with ~suffix:"/v1"
+                                    base_path
+                                then
+                                  String.sub base_path 0
+                                    (String.length base_path - 3)
+                                else base_path
+                              in
+                              stripped ^ "/v1/model/info"
+                            else base_path ^ "/models"
+                      in
+                      let api_key = discovery_api_key provider_id snapshot in
+                      let headers =
+                        ("accept", "application/json")
+                        :: ("user-agent", user_agent ())
+                        :: (match api_key with
+                            | Some key ->
+                                [ ("authorization", "Bearer " ^ key) ]
+                            | None -> [])
+                        @ Option.value snapshot.provider.headers ~default:[]
+                      in
+                      let rec pages url cursor acc count =
+                        if count >= 50 then acc
+                        else
+                          let url =
+                            match cursor with
+                            | None -> url
+                            | Some cursor ->
+                                url
+                                ^ (if String.contains url '?' then "&"
+                                   else "?")
+                                ^ (if format = "openrouter" then
+                                     "page_token="
+                                   else "after=")
+                                ^ cursor
+                          in
+                          match
+                            discovery_http ~method_:"GET" ~url ~headers
+                              ~body:None
+                          with
+                          | None -> acc
+                          | Some json ->
+                              let items =
+                                match Json.find "data" json with
+                                | Some (Json.Array items) -> items
+                                | _ -> []
+                              in
+                              let ids =
+                                items
+                                |> List.filter_map (fun item ->
+                                       let id =
+                                         Option.bind (Json.find "id" item)
+                                           Json.as_string
+                                         |> Option.fold
+                                              ~none:
+                                                (Option.bind
+                                                   (Json.find "model_name"
+                                                      item)
+                                                   Json.as_string)
+                                              ~some:(fun id -> Some id)
+                                       in
+                                       match id with
+                                       | Some id when id <> "" -> Some id
+                                       | _ -> None)
+                                |> List.filter (fun id ->
+                                       not (List.mem id acc))
+                              in
+                              let acc = acc @ ids in
+                              let next =
+                                if format = "litellm" then None
+                                else
+                                  match
+                                    Option.bind
+                                      (Json.find
+                                         (if format = "openrouter" then
+                                            "next_page_token"
+                                          else "last_id")
+                                         json)
+                                      Json.as_string
+                                  with
+                                  | Some next when next <> "" && ids <> [] ->
+                                      Some next
+                                  | _ -> None
+                              in
+                              (match next with
+                               | None -> acc
+                               | Some next -> pages url (Some next) acc (count + 1))
+                      in
+                      let ids = pages (origin ^ list_path) None [] 0 in
+                      if ids = [] then catalog
+                      else
+                        let known id =
+                          List.find_opt
+                            (fun (model : Models_catalog.model_info) ->
+                              model.id = id)
+                            snapshot.models
+                        in
+                        let models =
+                          List.map
+                            (fun id ->
+                              match known id with
+                              | Some model -> model
+                              | None ->
+                                  discovery_model provider_id
+                                    {
+                                      Provider_plugins.id;
+                                      name = id;
+                                      family = None;
+                                      tools = true;
+                                      vision = false;
+                                      context = None;
+                                      decision = false;
+                                    })
+                            ids
+                        in
+                        let updated =
+                          {
+                            snapshot with
+                            Models_catalog.provider =
+                              {
+                                snapshot.provider with
+                                activation = Models_catalog.Enabled;
+                              };
+                            models;
+                          }
+                        in
+                        List.map
+                          (fun (snap : Models_catalog.snapshot) ->
+                            if snap.provider.id = provider_id then updated
+                            else snap)
+                          catalog)
+              | _ -> catalog))
+        catalog configured
+  in
+  let discover_models catalog = discover_gateway (discover_local catalog) in
   let connected_ids = ref (connected_ids_of ()) in
   let connected = ref (List.mem Free_models.provider_id !connected_ids) in
   (* Catalog: models.dev base through Catalog_fetch (populate /
@@ -2685,6 +3108,9 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
     let started = Unix.gettimeofday () in
     let overlaid, _configured = Models_catalog.apply_config base config in
     Tui_wiring.timing_log "catalog.apply_config" started;
+    let started = Unix.gettimeofday () in
+    let overlaid = discover_models overlaid in
+    Tui_wiring.timing_log "catalog.discovery" started;
     overlaid
   in
   (* pre-finalize catalog the plugin transforms load over *)
@@ -2791,8 +3217,9 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
   catalog_refresh_apply :=
     (fun raw ->
       let base =
-        fst
-          (Models_catalog.apply_config (Models_catalog.prepare raw) config)
+        discover_models
+          (fst
+             (Models_catalog.apply_config (Models_catalog.prepare raw) config))
       in
       catalog_base := base;
       merged_base := base;

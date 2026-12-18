@@ -2141,6 +2141,9 @@ let provider_available ~getenv ~connected_ids (snapshot : snapshot) =
   | Enabled -> true
   | Auto ->
       List.mem snapshot.provider.id connected_ids
+      || (match snapshot.provider.integration_id with
+          | Some integration_id -> List.mem integration_id connected_ids
+          | None -> false)
       || configured_api_key snapshot.provider <> None
       || Provider_env.lookup ~getenv snapshot.environment <> None
 
