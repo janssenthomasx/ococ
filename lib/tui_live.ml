@@ -993,6 +993,31 @@ let permission_option_at ~width state x =
         ignore width;
         go 3 options
 
+(* bracketed paste into the reject-stage message; the options
+   stage has no text field, so paste goes nowhere there *)
+let permission_paste state text =
+  match state.permission with
+  | Some ({ footer; _ } as pending)
+    when footer.stage = Mini_service.Reject_stage ->
+      {
+        state with
+        permission =
+          Some
+            {
+              pending with
+              footer =
+                {
+                  footer with
+                  message =
+                    footer.message
+                    ^ String.map
+                        (fun c -> if c = '\n' || c = '\r' then ' ' else c)
+                        text;
+                };
+            };
+      }
+  | _ -> state
+
 let permission_select state option =
   match state.permission with
   | None -> state

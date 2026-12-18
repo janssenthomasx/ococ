@@ -2140,6 +2140,13 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          user replies (once/always/reject), exactly as the
          original replaces the prompt footer with the blocker. *)
       let ask _request =
+        (* pending per session like the form: tab switches and
+           dialogs stay live while the ask blocks, switching
+           away hides the footer and returning re-shows it;
+           view/setting actions execute, submits wait *)
+        state :=
+          Tui_app.set_permission_owner !state
+            (Some (Session.id (Tui_app.tui !state).Tui.session));
         let rec wait () =
           draw ~force:true ();
           let event = next_event () in
@@ -2147,7 +2154,29 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
           state := next;
           match action with
           | Tui_app.Permission_reply reply ->
+              state := Tui_app.set_permission_owner !state None;
               (reply.Mini_service.decision, reply.Mini_service.message)
+          | Tui_app.Activate_session session_id -> (
+              (match hooks.on_activate_session !state session_id with
+               | Some session ->
+                   state := Tui_app.switch_session !state session
+               | None -> ());
+              wait ())
+          | Tui_app.Model_selected value ->
+              hooks.on_model_selected value;
+              wait ()
+          | Tui_app.Agent_selected value ->
+              hooks.on_agent_selected value;
+              wait ()
+          | Tui_app.Theme_selected value ->
+              hooks.on_theme_selected value;
+              wait ()
+          | Tui_app.Setting_changed (id, value) ->
+              hooks.on_setting_changed id value;
+              wait ()
+          | Tui_app.Copy_selection text ->
+              ignore (Tui_effects.copy_to_clipboard text);
+              wait ()
           | _ -> wait ()
         in
         wait ()
@@ -2601,6 +2630,8 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
           timeout_ms
       in
       let view = ref (Form_present.create_view ~title ~fields) in
+      let pasting = ref false in
+      let paste_buffer = ref "" in
       state := Tui_app.set_form_prompt !state (Some !view);
       (* Pending per session: navigation (tab switch, leader
          dialogs) stays live while the form waits; switching
@@ -2709,6 +2740,41 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               (match outcome with
                | Some outcome -> finish outcome
                | None -> wait ())
+          | Some (`Paste `Start) when in_owner () && not (overlay_open ()) ->
+              pasting := true;
+              paste_buffer := "";
+              wait ()
+          | Some (`Paste `End) when !pasting ->
+              pasting := false;
+              let text = !paste_buffer in
+              paste_buffer := "";
+              if text = "" then wait ()
+              else
+                let next, outcome =
+                  Form_present.step_view !view
+                    (Form_present.Char_key text)
+                in
+                view := next;
+                (match outcome with
+                 | Some outcome -> finish outcome
+                 | None -> wait ())
+          | Some (#Notty.Unescape.event as event) when !pasting -> (
+              (* literal paste text: a newline inside the paste
+                 must not submit the form mid-paste *)
+              (match event with
+               | `Paste _ -> ()
+               | _ ->
+                   let text =
+                     if
+                       Tui_notty.is_return event
+                       || Tui_notty.is_newline event
+                     then Some " "
+                     else Tui_notty.text_of_event event
+                   in
+                   match text with
+                   | Some text -> paste_buffer := !paste_buffer ^ text
+                   | None -> ());
+              wait ())
           | Some (#Notty.Unescape.event as event)
             when (not (in_owner ())) || overlay_open ()
                  || Tui_app.form_navigation_key !state event ->

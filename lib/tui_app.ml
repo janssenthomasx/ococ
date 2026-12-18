@@ -135,6 +135,12 @@ type state = {
      is per session): switching tabs hides it, returning
      re-shows it; it is never cleared by navigation *)
   form_owner : string option;
+  (* session that was current when the permission ask was
+     raised (routes/session/index.tsx permissions() is scoped
+     to the route session plus descendants): switching tabs
+     hides the footer, returning re-shows it, exactly like
+     the form; the ask stays pending meanwhile *)
+  permission_owner : string option;
   usage_lines : string list;
   usage_view : Tui_dialogs.usage_view;
   usage_model : Tui_dialogs.usage_model_detail option;
@@ -267,6 +273,10 @@ type state = {
   tab_did_drag : bool;
   (* per-tab prompt draft, restored on tab switch *)
   tab_drafts : (string * Tui_input.state) list;
+  (* per-tab transcript scroll (context/session-tabs.tsx
+     scrollAnchors): leaving a tab scrolled up and returning
+     must land back at the same place, not sticky-bottom *)
+  tab_scroll : (string * int option) list;
   plugin_panel_focused : bool;
   (* copy glyph at an assistant answer's end: (message id,
      check expiry) after a click copied its text *)
@@ -1014,6 +1024,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       settings_current = None;
       form_prompt = None;
       form_owner = None;
+      permission_owner = None;
       usage_lines;
       usage_view =
         Option.value usage_view
@@ -1142,6 +1153,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       tab_preview = None;
       tab_did_drag = false;
       tab_drafts = [];
+      tab_scroll = [];
       plugin_panel_focused = false;
       copy_icon_copied = None;
     }
@@ -1249,6 +1261,42 @@ let visible_form state =
       Some view
   | Some view, None -> Some view
   | _ -> None
+(* The pending permission renders only in its owning session
+   (or an ancestor of the requesting child session, matching
+   permissions() = route + descendants). *)
+let visible_permission state =
+  match state.live.Tui_live.permission with
+  | None -> None
+  | Some pending ->
+      let current = Session.id (tui state).Tui.session in
+      let request = pending.Tui_live.request in
+      let rec descendant id =
+        id = current
+        ||
+        match
+          List.find_opt
+            (fun (entry : Tui_dialog.session_entry) -> entry.id = id)
+            state.sessions
+        with
+        | Some entry -> (
+            match entry.parent_id with
+            | Some parent -> descendant parent
+            | None -> false)
+        | None -> false
+      in
+      if
+        current = request.session_id
+        || state.permission_owner = Some current
+        || descendant request.session_id
+      then Some pending
+      else None
+
+let awaiting_visible_permission state =
+  visible_permission state <> None
+
+let set_permission_owner state permission_owner =
+  { state with permission_owner }
+
 let set_usage_lines state usage_lines =
   { state with usage_lines; usage_view = Tui_dialogs.Usage_lines_view usage_lines }
 
@@ -1343,6 +1391,17 @@ let switch_session state (session : Session.t) =
     (outgoing, state.input)
     :: List.filter (fun (id, _) -> id <> outgoing) state.tab_drafts
   in
+  let tab_scroll =
+    (outgoing, state.transcript_offset)
+    :: List.filter (fun (id, _) -> id <> outgoing) state.tab_scroll
+  in
+  let transcript_offset =
+    if Session.id session = outgoing then state.transcript_offset
+    else
+      match List.assoc_opt (Session.id session) tab_scroll with
+      | Some offset -> offset
+      | None -> None
+  in
   let input =
     match List.assoc_opt (Session.id session) tab_drafts with
     | Some draft when Session.id session <> outgoing ->
@@ -1356,13 +1415,31 @@ let switch_session state (session : Session.t) =
       state with
       live =
         {
-          (Tui_live.of_app { app with tui; dialog = None }) with
+          (Tui_live.of_app
+             {
+               app with
+               tui;
+               dialog = None;
+               leader = Tui_dialog.Idle;
+             })
+          with
           last_error = state.live.last_error;
+          (* a pending permission survives the switch hidden
+             and re-shows on return (per-session pending) *)
+          permission = state.live.Tui_live.permission;
         };
       input;
       tab_drafts;
-      dialog = None;
-      panel = None;
+      tab_scroll;
+      (* the dialog stack is app-level (ui/dialog.tsx): a
+         route/tab change under it keeps it open, except the
+         session-scoped queued/sessions snapshots *)
+      dialog =
+        (match state.dialog with
+         | Some ((Queued_prompts | Sessions), _) -> None
+         | dialog -> dialog);
+      panel = state.panel;
+      connect_view = state.connect_view;
       (* selection / button state never survives a tab switch:
          a stale anchor made hover motion select text in the
          newly shown session *)
@@ -1377,7 +1454,7 @@ let switch_session state (session : Session.t) =
       tab_dragging = None;
       tab_preview = None;
       tab_did_drag = false;
-      transcript_offset = None;
+      transcript_offset;
       debug_copied = false;
       rename_text = "";
       rename_cursor = 0;
@@ -3977,7 +4054,11 @@ let on_turn_event state event =
   { state with live = Tui_live.on_turn_event state.live event }
 
 let request_permission state request =
-  { state with live = Tui_live.request_permission state.live request }
+  {
+    state with
+    live = Tui_live.request_permission state.live request;
+    permission_owner = Some (Session.id (tui state).Tui.session);
+  }
 
 let tick ?now state =
   let now = Option.value now ~default:(Unix.gettimeofday ()) in
@@ -4712,6 +4793,26 @@ let bound state name event =
 let form_navigation_key state event =
   leader_pending state
   || bound state "leader" event
+  || List.exists
+       (fun name -> bound state name event)
+       [
+         "command.palette.show";
+         "session.list";
+         "session.new";
+         "open.menu";
+         "session.page.up";
+         "session.page.down";
+         "session.line.up";
+         "session.line.down";
+         "session.half.page.up";
+         "session.half.page.down";
+         "session.first";
+         "session.last";
+         "model.cycle_recent";
+         "model.cycle_recent_reverse";
+         "model.cycle_favorite";
+         "model.cycle_favorite_reverse";
+       ]
   || List.exists
        (fun name -> bound state name event)
        [
@@ -6708,10 +6809,23 @@ let content_lines_inner ?color ~width ~height state =
             ^ String.make (max 0 (width - prompt_left - prompt_width)) ' ')
           lines
     in
+    (* prompt unmounted under form/permission/dialog: a stale
+       autocomplete must not overlay the transcript *)
     let autocomplete =
-      center_prompt (autocomplete_lines ?color ~width:prompt_width state)
+      if
+        visible_form state <> None
+        || awaiting_visible_permission state
+        || state.dialog <> None || state.panel <> None
+        || state.connect_view <> None
+      then []
+      else
+        center_prompt (autocomplete_lines ?color ~width:prompt_width state)
     in
-    let composer = Tui_sidebar.render_composer ?color ~width state.composer in
+    (* composerVisible(): hidden while a permission prompts *)
+    let composer =
+      if awaiting_visible_permission state then []
+      else Tui_sidebar.render_composer ?color ~width state.composer
+    in
     let prompt =
       center_prompt (prompt_lines ?color ~width:prompt_width ~height state)
     in
@@ -6980,17 +7094,17 @@ let content_lines_inner ?color ~width ~height state =
       let composer_top = slot_compose state "session.composer.top" [] in
       let dock = queued_dock_lines ?color ~width state in
       let bottom =
-        if visible_form state <> None then
-          List.map (Tui.pad width) composer_top
-          @ composer
-          @ form_lines ?color ~width state
-              (Option.get (visible_form state))
-          @ [ Tui.pad width "" ]
-        else if Tui_live.awaiting_permission state.live then
+        if awaiting_visible_permission state then
           List.map (Tui.pad width) composer_top
           @ composer
           @ Tui_live.permission_lines ?color ~diff_view:(diff_view_setting state)
             ~diff_wrap:(diff_wrap_of_setting state) ~width state.live
+          @ [ Tui.pad width "" ]
+        else if visible_form state <> None then
+          List.map (Tui.pad width) composer_top
+          @ composer
+          @ form_lines ?color ~width state
+              (Option.get (visible_form state))
           @ [ Tui.pad width "" ]
         else
           List.map (Tui.pad width) composer_top
@@ -8253,8 +8367,31 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         ( scrollbar_to { state with scrollbar_drag = Some grab } grab y,
           Continue )
       else if
-        Tui_live.awaiting_permission state.live && not (is_home state)
+        awaiting_visible_permission state && not (is_home state)
         && state.dialog = None && state.panel = None
+        && state.connect_view = None
+        &&
+        (* only the actions row belongs to the footer; wheel,
+           tab clicks, selection and copy keep working over
+           the transcript while the ask is pending *)
+        (match kind with
+         | `Drag | `Release ->
+             let layout = layout_of ~width:w state in
+             let pad = if layout.content_width < 44 then 1 else 2 in
+             let inner = max 1 (layout.content_width - (2 * pad)) in
+             let box =
+               Tui_live.permission_lines ~color:false
+                 ~diff_view:(diff_view_setting state)
+                 ~diff_wrap:(diff_wrap_of_setting state) ~width:inner
+                 state.live
+             in
+             let box_top = h - 1 - List.length box in
+             let actions_y = box_top + List.length box - 2 in
+             y = actions_y
+             && Tui_live.permission_option_at ~width:inner state.live
+                  (x - (layout.tabs_width + pad))
+                <> None
+         | _ -> false)
       then
         (* permission.tsx actions: hover selects, mouseUp confirms;
            box sits above the bottom pad row, actions row is
@@ -8288,7 +8425,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
             let state = { state with live } in
             (match action with
              | Tui_live.Permission_reply reply ->
-                 (state, Permission_reply reply)
+                 ( { state with permission_owner = None },
+                   Permission_reply reply )
              | _ -> (state, Continue))
         | _ -> (state, Continue)
       else
@@ -9217,20 +9355,50 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
       let text = state.paste_buffer in
       let state = { state with paste_buffer = "" } in
       if text = "" then (state, Continue)
+      else if awaiting_visible_permission state then
+        (* prompt is replaced by the footer: paste lands in
+           the reject message, never the hidden composer *)
+        ( { state with live = Tui_live.permission_paste state.live text },
+          Continue )
+      else if visible_form state <> None then
+        (* the form presenter accumulates its own paste *)
+        (state, Continue)
       else
-        (match state.dialog with
-         | Some (kind, dialog) ->
+        (match (state.connect_view, state.panel, state.dialog) with
+         | Some view, _, _ ->
+             step_connect_view state view (Tui_dialog.Char text)
+         | None, Some ((Rename | Secret), _), _ ->
+             let cursor =
+               max 0
+                 (min state.rename_cursor
+                    (String.length state.rename_text))
+             in
+             let text =
+               String.map
+                 (fun c -> if c = '\n' || c = '\r' then ' ' else c)
+                 text
+             in
+             ( {
+                 state with
+                 rename_text =
+                   String.sub state.rename_text 0 cursor ^ text
+                   ^ String.sub state.rename_text cursor
+                       (String.length state.rename_text - cursor);
+                 rename_cursor = cursor + String.length text;
+               },
+               Continue )
+         | None, Some _, _ -> (state, Continue)
+         | None, None, Some (kind, dialog) ->
              let dialog, _ =
                Tui_dialog.step dialog (Tui_dialog.Char text)
              in
              ({ state with dialog = Some (kind, dialog); panel = None; footer_hover = None }, Continue)
-         | None -> step_input state (Tui_input.Paste text))
+         | None, None, None -> step_input state (Tui_input.Paste text))
   | `Key _ as event ->
       if
         (* util/selection.ts handleSelectionKey: Ctrl+C copies in
            manual mode, clears in select mode; Escape clears *)
         state.text_selection <> None
-        && state.dialog = None && state.panel = None
         &&
         match event with
         | `Key (`ASCII 'c', mods) -> Tui_notty.has_mod mods `Ctrl
@@ -9280,6 +9448,11 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         (match Tui_input.selected_text state.input with
          | "" -> (state, Continue)
          | text -> (state, Copy_selection text))
+      else if tab_key_of_event event <> None then
+        (* session tab bindings are global-mode (app.tsx):
+           they switch tabs under a dialog, permission footer,
+           form or terminal pane alike *)
+        step_tabs_key state (Option.get (tab_key_of_event event))
       else if
         state.terminal_active && state.panel = None && state.dialog = None
         && state.connect_view = None
@@ -9335,11 +9508,18 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
           in
           if bytes = "" then (state, Continue)
           else (state, Terminal_input bytes)
-      else if Tui_live.awaiting_permission state.live then
+      else if
+        awaiting_visible_permission state
+        && state.dialog = None && state.panel = None
+        && state.connect_view = None
+        && not (form_navigation_key state event)
+      then
         let live, action = Tui_live.step_term_event ~now state.live event in
         let state = { state with live } in
         (match action with
-         | Tui_live.Permission_reply reply -> (state, Permission_reply reply)
+         | Tui_live.Permission_reply reply ->
+             ( { state with permission_owner = None },
+               Permission_reply reply )
          | Tui_live.Exit -> (state, Exit)
          | _ -> (state, Continue))
       else if state.connect_view <> None then
@@ -10787,7 +10967,11 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
             | Tui_dialog.Close -> (close_dialog state, Continue)
             | Tui_dialog.Select value -> select_dialog state kind value)
         | None ->
-            if state.composer.open_ then
+            if
+              state.composer.open_
+              && not (awaiting_visible_permission state)
+              && visible_form state = None
+            then
               let composer, action =
                 Tui_sidebar.step_composer state.composer
                   (composer_key_of_event event)
@@ -11378,8 +11562,7 @@ let cursor_style_param state =
   | _, false -> Some 2
 
 let cursor_of_state state =
-  if Tui_live.awaiting_permission state.live then None
-  else if match state.panel with Some ((Rename | Secret), _) -> true | _ -> false then
+  if match state.panel with Some ((Rename | Secret), _) -> true | _ -> false then
     Some
       (Tui_pixel.prompt_cursor ~width:(width state)
          ~height:(height state) ~value:state.rename_text
@@ -11467,6 +11650,7 @@ let cursor_of_state state =
             + Tui.text_width dialog.filter,
             y )
     | None -> None
+  else if awaiting_visible_permission state then None
   else if visible_form state <> None then form_cursor state
   else
     (* Geometry shared with render_lines/content_lines_inner:
