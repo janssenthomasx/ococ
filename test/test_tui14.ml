@@ -94,7 +94,7 @@ let () =
     }
   in
   let assistant =
-    Message.assistant ~agent:"build" ~model ~tokens
+    Message.assistant ~finish:"stop" ~agent:"build" ~model ~tokens
       ~time_created:1_100L ~time_first_token:1_200L
       ~time_streamed:1_300L ~time_completed:1_429L
       [ Message.Text { text = "ok"; native = None } ]

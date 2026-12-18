@@ -10,14 +10,14 @@ let state () =
   Session.add_user session "question one";
   ignore
     (Session.add_message session
-       (Message.assistant_text ~agent:"build"
+       (Message.assistant_text ~finish:"stop" ~agent:"build"
           ~model:
             { Message.id = "m"; providerID = "test"; variant = None }
           "first answer body"));
   Session.add_user session "question two";
   ignore
     (Session.add_message session
-       (Message.assistant_text ~agent:"build"
+       (Message.assistant_text ~finish:"stop" ~agent:"build"
           ~model:
             { Message.id = "m"; providerID = "test"; variant = None }
           "second answer body\nwith two lines"));

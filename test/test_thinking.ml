@@ -36,8 +36,15 @@ let () =
         Message.Text { text = "42"; native = None };
       ]
   in
-  let text = join (Tui_message.message_lines ~color:false ~width:80 msg) in
+  let text =
+    join
+      (Tui_message.message_lines ~color:false ~width:80
+         ~verbosity:Tui_message.Medium msg)
+  in
   assert (contains text "+ Thought: Adding numbers · 470ms");
+  (* default low folds the thought into the activity summary *)
+  let text = join (Tui_message.message_lines ~color:false ~width:80 msg) in
+  assert (contains text "+ 1 thought");
   assert (not (contains text "17 plus 25"));
   assert (contains text "42");
   (* consecutive reasoning parts group: latest title, steps, summed
@@ -50,7 +57,11 @@ let () =
         Message.Text { text = "done"; native = None };
       ]
   in
-  let text = join (Tui_message.message_lines ~color:false ~width:80 msg) in
+  let text =
+    join
+      (Tui_message.message_lines ~color:false ~width:80
+         ~verbosity:Tui_message.Medium msg)
+  in
   assert (contains text "+ Thought: Second · 2 steps · 2.5s");
   assert (not (contains text "body one"));
   (* streaming: spinner with title *)
@@ -58,9 +69,16 @@ let () =
     assistant [ reasoning "**Working**\n\npartial" 1000L None ]
   in
   let text =
-    join (Tui_message.message_lines ~color:false ~width:80 ~frame:1 msg)
+    join
+      (Tui_message.message_lines ~color:false ~width:80 ~frame:1
+         ~verbosity:Tui_message.Medium msg)
   in
   assert (contains text "Thinking: Working");
+  (* low: busy label without title (activity-summary busyLabel) *)
+  let text =
+    join (Tui_message.message_lines ~color:false ~width:80 ~frame:1 msg)
+  in
+  assert (contains text "Thinking\u{2026}");
   assert (not (contains text "partial"));
   (* show mode: open block, Thought header, muted body *)
   let msg =
@@ -74,7 +92,7 @@ let () =
   let text =
     join
       (Tui_message.message_lines ~color:false ~width:80
-         ~thinking:Tui_message.Show msg)
+         ~verbosity:Tui_message.Medium ~thinking:Tui_message.Show msg)
   in
   assert (contains text "┃ Thought: 470ms");
   assert (contains text "17 plus 25 is 42.");

@@ -23,6 +23,28 @@
 
 type thinking_mode = Show | Hide
 type markdown_mode = Rendered | Source
+
+(* config session.verbosity (grouping/session.ts Verbosity):
+   low wraps every run of tools/thoughts in one activity summary,
+   medium shows exploration/reasoning/instruction groups folded,
+   high opens exploration/instruction groups by default.
+   Default low (defaultVerbosity). *)
+type verbosity = Low | Medium | High
+
+(* config session.grouping: auto groups exploration tools
+   (read/glob/grep/webfetch/websearch), none shows them
+   individually. Default auto (grouping !== "none"). *)
+type grouping_mode = Grouping_auto | Grouping_none
+
+let verbosity_of_string = function
+  | "medium" -> Medium
+  | "high" -> High
+  | _ -> Low
+
+let string_of_verbosity = function
+  | Low -> "low"
+  | Medium -> "medium"
+  | High -> "high"
 type diff_view = Auto | Unified | Split
 (* config diffs.wrap (config/index.tsx): "word" default, "none" truncates *)
 type diff_wrap = Wrap_word | Wrap_none
@@ -3799,7 +3821,7 @@ let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
 let reasoning_group_key message_id index =
   message_id ^ ":" ^ string_of_int index
 
-let message_lines ?(color = true) ?(theme = Tui_theme.default)
+let message_lines_flat ?(color = true) ?(theme = Tui_theme.default)
     ?(thinking = Hide) ?(tps = true) ?(expanded_reasoning = false)
     ?(expanded_groups = []) ?(markdown = Rendered)
     ?(animations = true) ?(frame = 0) ?(agent_index = 0) ?model_name
@@ -4090,6 +4112,773 @@ let reasoning_group_keys messages =
     messages;
   List.rev !keys
 
+(* --- transcript grouping / verbosity projection
+   (routes/session/grouping/session.ts + group-view.tsx +
+   activity-summary.ts + rows.ts reduceSessionRows) ---
+   Entries flatten across messages: adjacent reasoning groups,
+   exploration tools (read/glob/grep/webfetch/websearch) group,
+   instruction loads group, and low verbosity wraps every run of
+   tools/thoughts/instructions in one activity summary. Text and
+   question tools always stand alone and close the run. *)
+
+type group_kind = GActivity | GReasoning | GExploration | GInstructions
+
+type transcript_entry = {
+  te_message : Message.t;
+  te_part_index : int;
+  te_part : Message.assistant_content option;
+  te_footer : bool;
+}
+
+type transcript_node =
+  | TEntry of transcript_entry
+  | TGroup of {
+      kind : group_kind;
+      children : transcript_node list;
+      completed : bool;
+      key : string;
+    }
+
+let exploration_tool name =
+  match String.lowercase_ascii name with
+  | "read" | "glob" | "grep" | "webfetch" | "websearch" -> true
+  | _ -> false
+
+(* grouping/session.ts instructionPaths: synthetic message
+   metadata.instruction.paths *)
+let instruction_paths_of_message = function
+  | Message.Synthetic { base; _ } -> (
+      match base.Message.metadata with
+      | Some metadata -> (
+          match List.assoc_opt "instruction" metadata with
+          | Some (Message.Object fields) -> (
+              match List.assoc_opt "paths" fields with
+              | Some (Message.Array items) ->
+                  filter_map_tail
+                    (function Message.String path -> Some path | _ -> None)
+                    items
+              | _ -> [])
+          | _ -> [])
+      | None -> [])
+  | _ -> []
+
+let part_group_path ~verbosity (part : Message.assistant_content) =
+  match part with
+  | Message.Text _ | Message.Compaction_part _ -> []
+  | Message.Tool { name; _ }
+    when String.lowercase_ascii name = "question" ->
+      []
+  | Message.Reasoning _ ->
+      if verbosity = Low then [ GActivity; GReasoning ] else [ GReasoning ]
+  | Message.Tool { name; _ } when exploration_tool name ->
+      if verbosity = Low then [ GActivity; GExploration ]
+      else [ GExploration ]
+  | Message.Tool _ -> if verbosity = Low then [ GActivity ] else []
+
+let entries_of_messages ~verbosity messages =
+  let entries = ref [] in
+  let push entry path = entries := (entry, path) :: !entries in
+  List.iter
+    (fun message ->
+      match message with
+      | Message.Assistant { content; finish; error; retry; _ } ->
+          List.iteri
+            (fun index part ->
+              let skip =
+                match part with
+                | Message.Text { text; _ } -> trim text = ""
+                | Message.Reasoning { text; _ } -> trim text = ""
+                | Message.Compaction_part _ -> true
+                | Message.Tool _ -> false
+              in
+              if not skip then
+                push
+                  {
+                    te_message = message;
+                    te_part_index = index;
+                    te_part = Some part;
+                    te_footer = false;
+                  }
+                  (part_group_path ~verbosity part))
+            content;
+          let terminal =
+            error <> None
+            || match finish with
+               | Some ("tool-calls" | "unknown") -> false
+               | Some _ -> true
+               | None -> false
+          in
+          if terminal || retry <> None then
+            push
+              {
+                te_message = message;
+                te_part_index = -1;
+                te_part = None;
+                te_footer = true;
+              }
+              []
+      | Message.Synthetic { description; _ } ->
+          (* rows.ts: synthetic without a description is dropped *)
+          let described =
+            match description with
+            | Some text -> trim text <> ""
+            | None -> false
+          in
+          if described then
+            let path =
+              if instruction_paths_of_message message = [] then []
+              else if verbosity = Low then [ GActivity; GInstructions ]
+              else [ GInstructions ]
+            in
+            push
+              {
+                te_message = message;
+                te_part_index = -1;
+                te_part = None;
+                te_footer = false;
+              }
+              path
+      | _ ->
+          push
+            {
+              te_message = message;
+              te_part_index = -1;
+              te_part = None;
+              te_footer = false;
+            }
+            [])
+    messages;
+  List.rev !entries
+
+(* anchors.ts groupID: [first ref, kind, level] -- disclosure
+   state does not carry across verbosity levels *)
+let group_key_of ~level kind entry =
+  let base =
+    Message.id entry.te_message ^ ":" ^ string_of_int entry.te_part_index
+  in
+  match kind with
+  | GReasoning -> if level = 0 then base else "reasoning:" ^ base
+  | GActivity -> "activity:" ^ base
+  | GExploration -> "exploration:" ^ base
+  | GInstructions -> "instructions:" ^ Message.id entry.te_message
+
+let rec build_nodes ?(level = 0) entries =
+  match entries with
+  | [] -> []
+  | (entry, []) :: rest -> TEntry entry :: build_nodes ~level rest
+  | (entry, kind :: _) :: _ ->
+      let rec take acc = function
+        | (e, k :: path) :: rest when k = kind -> take ((e, path) :: acc) rest
+        | rest -> (List.rev acc, rest)
+      in
+      let group, rest = take [] entries in
+      let children = build_nodes ~level:(level + 1) group in
+      let completed =
+        rest <> []
+        ||
+        kind = GReasoning
+        && List.for_all
+             (fun (e, _) ->
+               match e.te_part with
+               | Some (Message.Reasoning { time_completed; _ }) ->
+                   time_completed <> None
+               | _ -> false)
+             group
+      in
+      TGroup
+        { kind; children; completed; key = group_key_of ~level kind entry }
+      :: build_nodes ~level rest
+
+let rec node_entries = function
+  | TEntry entry -> [ entry ]
+  | TGroup { children; _ } -> concat_map_tail node_entries children
+
+type render_ctx = {
+  rc_color : bool;
+  rc_theme : Tui_theme.t;
+  rc_thinking : thinking_mode;
+  rc_tps : bool;
+  rc_expanded_reasoning : bool;
+  rc_expanded_groups : string list;
+  rc_markdown : markdown_mode;
+  rc_animations : bool;
+  rc_frame : int;
+  rc_agent_index : int;
+  rc_model_name : string option;
+  rc_duration : int option;
+  rc_copy_icons : bool;
+  rc_copied_id : string option;
+  rc_diff_view : diff_view option;
+  rc_diff_wrap : diff_wrap option;
+  rc_pending : bool;
+  rc_width : int;
+  rc_verbosity : verbosity;
+  rc_grouping : grouping_mode;
+  rc_metrics : (string, int option * float option) Hashtbl.t;
+}
+
+let group_expanded ctx kind key =
+  let default =
+    ctx.rc_verbosity = High
+    && (kind = GExploration || kind = GInstructions)
+  in
+  default <> List.mem key ctx.rc_expanded_groups
+
+let message_completed_of = function
+  | Message.Assistant { time_completed; _ } -> time_completed
+  | _ -> None
+
+let render_entry ctx entry =
+  let color = ctx.rc_color and theme = ctx.rc_theme and width = ctx.rc_width in
+  if entry.te_footer then
+    let message = entry.te_message in
+    let metric_duration, tokens_per_second =
+      Option.value
+        (Hashtbl.find_opt ctx.rc_metrics (Message.id message))
+        ~default:(None, None)
+    in
+    let duration =
+      match ctx.rc_duration with
+      | Some _ as d -> d
+      | None -> (
+          match metric_duration with
+          | Some _ as d -> d
+          | None -> (
+              match message with
+              | Message.Assistant { base; time_completed = Some done_; _ } ->
+                  Some
+                    (max 0
+                       (Int64.to_int (Int64.sub done_ base.Message.time_created)))
+              | _ -> None))
+    in
+    let copy_icon =
+      if not ctx.rc_copy_icons then None
+      else
+        Some
+          (if ctx.rc_copied_id = Some (Message.id message) then `Check
+           else `Copy)
+    in
+    assistant_footer_lines ~color ~theme ~agent_index:ctx.rc_agent_index
+      ?model_name:ctx.rc_model_name ?duration
+      ?tokens_per_second:(if ctx.rc_tps then tokens_per_second else None)
+      ?copy_icon ~width message
+  else
+    match entry.te_part with
+    | Some (Message.Text { text; _ }) ->
+        text_part_lines ~color ~theme ~mode:ctx.rc_markdown ~width text
+    | Some (Message.Reasoning _ as part) ->
+        reasoning_part_lines ~color ~theme ~thinking:ctx.rc_thinking
+          ~expanded:ctx.rc_expanded_reasoning ~markdown:ctx.rc_markdown
+          ~animations:ctx.rc_animations ~frame:ctx.rc_frame
+          ?message_completed:(message_completed_of entry.te_message)
+          ~message_created:(Message.time_created entry.te_message)
+          ~width part
+    | Some (Message.Tool _ as part) ->
+        tool_part_lines ~color ~theme ~animations:ctx.rc_animations
+          ~frame:ctx.rc_frame ?diff_view:ctx.rc_diff_view
+          ?diff_wrap:ctx.rc_diff_wrap ~width part
+    | _ ->
+        message_lines_flat ~color ~theme ~thinking:ctx.rc_thinking
+          ~tps:ctx.rc_tps ~expanded_reasoning:ctx.rc_expanded_reasoning
+          ~expanded_groups:ctx.rc_expanded_groups ~markdown:ctx.rc_markdown
+          ~animations:ctx.rc_animations ~frame:ctx.rc_frame
+          ~agent_index:ctx.rc_agent_index ?model_name:ctx.rc_model_name
+          ?duration:ctx.rc_duration ?diff_view:ctx.rc_diff_view
+          ?diff_wrap:ctx.rc_diff_wrap ~pending:ctx.rc_pending ~width
+          entry.te_message
+
+(* activity-summary.ts activitySummary + busyLabel *)
+let tool_is_active (part : Message.assistant_content) =
+  match part with
+  | Message.Tool { state; _ } -> (
+      match state with
+      | Message.Streaming _ | Message.Running _ -> true
+      | Message.Completed _ | Message.Error _ -> false)
+  | _ -> false
+
+let busy_label (part : Message.assistant_content) =
+  match part with
+  | Message.Reasoning _ -> "Thinking\u{2026}"
+  | Message.Tool { name; state; _ } ->
+      let canonical = canonical_tool_name name in
+      let noun =
+        if canonical = "shell" then "command"
+        else if canonical = "execute" then "code"
+        else canonical
+      in
+      (match state with
+       | Message.Streaming _ -> "Preparing "
+       | _ -> "Running ")
+      ^ noun ^ "\u{2026}"
+  | _ -> ""
+
+let activity_summary entries closed =
+  let command = ref 0 and edit = ref 0 and thought = ref 0 in
+  let read = ref 0 and tool = ref 0 in
+  let files = ref [] in
+  let active = ref false in
+  let first_active = ref None in
+  List.iter
+    (fun entry ->
+      List.iter
+        (fun path ->
+          if not (List.mem path !files) then files := path :: !files)
+        (instruction_paths_of_message entry.te_message);
+      match entry.te_part with
+      | Some (Message.Reasoning { text; time_completed; _ }) ->
+          let is_active =
+            (not closed) && time_completed = None
+            && message_completed_of entry.te_message = None
+          in
+          if is_active then begin
+            active := true;
+            if !first_active = None then first_active := entry.te_part
+          end
+          else if reasoning_content text <> "" then incr thought
+      | Some (Message.Tool { name; state; _ } as part) ->
+          let is_active = tool_is_active part in
+          if is_active then begin
+            active := true;
+            if !first_active = None then first_active := entry.te_part
+          end;
+          let canonical = canonical_tool_name name in
+          if canonical = "execute" then begin
+            let metadata =
+              match state with
+              | Message.Streaming _ -> []
+              | Message.Running { metadata; _ } -> metadata
+              | Message.Completed { metadata; _ } ->
+                  Option.value metadata ~default:[]
+              | Message.Error { metadata; _ } ->
+                  Option.value metadata ~default:[]
+            in
+            let calls =
+              match List.assoc_opt "toolCalls" metadata with
+              | Some (Message.Array items) ->
+                  filter_map_tail
+                    (function
+                      | Message.Object fields -> (
+                          match
+                            ( json_string fields "tool",
+                              json_string fields "status" )
+                          with
+                          | Some tool_name, Some status
+                            when status <> "running" ->
+                              Some tool_name
+                          | _ -> None)
+                      | _ -> None)
+                    items
+              | _ -> []
+            in
+            List.iter
+              (fun tool_name ->
+                if canonical_tool_name tool_name = "read" then incr read
+                else incr tool)
+              calls;
+            if calls = [] && not is_active then incr tool
+          end
+          else if not is_active then
+            if canonical = "shell" then incr command
+            else if canonical = "read" then incr read
+            else if
+              canonical = "edit" || canonical = "write"
+              || canonical = "patch"
+            then incr edit
+            else incr tool
+      | _ -> ())
+    entries;
+  let counts =
+    [
+      ("command", !command);
+      ("edit", !edit);
+      ("thought", !thought);
+      ("read", !read);
+      ("tool", !tool);
+      ("instruction", List.length !files);
+    ]
+  in
+  let label =
+    counts
+    |> List.filter (fun (_, count) -> count > 0)
+    |> List.map (fun (name, count) ->
+           Printf.sprintf "%d %s%s" count name
+             (if count = 1 then "" else "s"))
+    |> String.concat ", "
+  in
+  let label =
+    if label <> "" then label
+    else
+      match !first_active with
+      | Some part -> busy_label part
+      | None -> ""
+  in
+  (label, !active)
+
+(* group-view.tsx exploration label: Explored/Exploring counts by
+   display name, insertion order *)
+let exploration_label entries completed =
+  let counts = ref [] in
+  List.iter
+    (fun entry ->
+      match entry.te_part with
+      | Some (Message.Tool { name; _ }) ->
+          let display = tool_display name in
+          let label =
+            match display with
+            | "grep" | "glob" | "websearch" -> "search"
+            | "webfetch" -> "fetch"
+            | other -> other
+          in
+          let rec bump = function
+            | [] -> [ (label, 1) ]
+            | (name, count) :: rest when name = label ->
+                (name, count + 1) :: rest
+            | item :: rest -> item :: bump rest
+          in
+          counts := bump !counts
+      | _ -> ())
+    entries;
+  let names =
+    List.map
+      (fun (name, count) ->
+        Printf.sprintf "%d %s" count
+          (if count = 1 then name
+           else if name = "search" || name = "fetch" then name ^ "es"
+           else name ^ "s"))
+      !counts
+  in
+  (if completed then "Explored: " else "Exploring: ")
+  ^ String.concat ", " names
+
+let rec render_node ctx node =
+  match node with
+  | TEntry entry -> (render_entry ctx entry, [])
+  | TGroup { kind; children; completed; key } -> (
+      let entries = concat_map_tail node_entries children in
+      let expanded = group_expanded ctx kind key in
+      let render_children () =
+        let lines, summaries =
+          List.fold_left
+            (fun (lines, summaries) child ->
+              let child_lines, child_summaries = render_node ctx child in
+              let offset = List.length lines in
+              ( append_tail lines child_lines,
+                append_tail summaries
+                  (List.map
+                     (fun (k, o) -> (k, o + offset))
+                     child_summaries) ))
+            ([], []) children
+        in
+        (lines, summaries)
+      in
+      match kind with
+      | GReasoning ->
+          if ctx.rc_thinking = Show then render_children ()
+          else
+            let parts =
+              filter_map_tail (fun entry -> entry.te_part) entries
+            in
+            let thoughts =
+              List.filter
+                (function
+                  | Message.Reasoning { text; _ } ->
+                      reasoning_content text <> ""
+                  | _ -> false)
+                parts
+            in
+            if thoughts = [] then ([], [])
+            else if not expanded && not ctx.rc_expanded_reasoning then
+              let message_completed =
+                if completed then Some 0L else None
+              in
+              ( reasoning_group_lines ~color:ctx.rc_color
+                  ~theme:ctx.rc_theme ~animations:ctx.rc_animations
+                  ~frame:ctx.rc_frame ?message_completed
+                  ~width:ctx.rc_width parts,
+                [ (key, 0) ] )
+            else
+              (* expanded: "- Thought..." row, bodies in a
+                 paddingLeft-3 box (group-view.tsx) *)
+              let message_completed =
+                if completed then Some 0L else None
+              in
+              let header =
+                reasoning_group_lines ~color:ctx.rc_color
+                  ~theme:ctx.rc_theme ~animations:ctx.rc_animations
+                  ~frame:ctx.rc_frame ?message_completed
+                  ~width:ctx.rc_width parts
+                |> List.map (fun line ->
+                       (* swap the collapsed + for the expanded - *)
+                       let rec swap i =
+                         if i + 2 > String.length line then line
+                         else if String.sub line i 2 = "+ " then
+                           String.sub line 0 i ^ "- "
+                           ^ String.sub line (i + 2)
+                               (String.length line - i - 2)
+                         else swap (i + 1)
+                       in
+                       swap 0)
+              in
+              let bodies =
+                concat_map_tail
+                  (fun entry ->
+                    match entry.te_part with
+                    | Some (Message.Reasoning { text; time_completed; _ }) ->
+                        let content = reasoning_content text in
+                        if content = "" then []
+                        else
+                          let border_fg =
+                            Tui_theme.decrease ctx.rc_theme
+                              ctx.rc_theme.Tui_theme.background_base 1
+                          in
+                          ""
+                          :: (markdown_lines ~color:ctx.rc_color
+                                ~theme:ctx.rc_theme ~mode:ctx.rc_markdown
+                                ~fg:ctx.rc_theme.Tui_theme.text_muted
+                                ~width:(max 1 (ctx.rc_width - 8)) content
+                              |> map_tail (fun line ->
+                                     "      "
+                                     ^ styled ~color:ctx.rc_color border_fg
+                                         "\u{2503}"
+                                     ^ " " ^ line))
+                          |> fun lines ->
+                          ignore time_completed;
+                          lines
+                    | _ -> [])
+                  entries
+              in
+              (append_tail header bodies, [ (key, 0) ])
+      | GExploration ->
+          let tools =
+            List.filter
+              (fun entry ->
+                match entry.te_part with
+                | Some (Message.Tool _) -> true
+                | _ -> false)
+              entries
+          in
+          if tools = [] then ([], [])
+          else if ctx.rc_grouping = Grouping_none then render_children ()
+          else
+            let all_done =
+              List.for_all
+                (fun entry ->
+                  match entry.te_part with
+                  | Some (Message.Tool { time_completed; _ }) ->
+                      time_completed <> None
+                  | _ -> true)
+                tools
+            in
+            let done_ = completed || all_done in
+            let label = exploration_label entries done_ in
+            let row =
+              inline_tool_row ~color:ctx.rc_color ~theme:ctx.rc_theme
+                ~animations:ctx.rc_animations ~frame:ctx.rc_frame
+                ~spinner:(not done_)
+                ~icon:(if done_ then "\u{2192}" else "\u{2731}")
+                ~pending:label ~complete:done_ label
+            in
+            if expanded then
+              let child_lines, child_summaries = render_children () in
+              ( append_tail row child_lines,
+                (key, 0)
+                :: List.map
+                     (fun (k, o) -> (k, o + List.length row))
+                     child_summaries )
+            else (row, [ (key, 0) ])
+      | GInstructions ->
+          let files =
+            List.fold_left
+              (fun acc entry ->
+                List.fold_left
+                  (fun acc path ->
+                    if List.mem path acc then acc else path :: acc)
+                  acc
+                  (instruction_paths_of_message entry.te_message))
+              [] entries
+          in
+          let count = List.length files in
+          if count = 0 then render_children ()
+          else
+            let label =
+              Printf.sprintf "Instructions: %d %s" count
+                (if count = 1 then "file" else "files")
+            in
+            let row =
+              inline_tool_row ~color:ctx.rc_color ~theme:ctx.rc_theme
+                ~icon:"\u{25c8}" ~pending:"" ~complete:true label
+            in
+            if expanded then
+              let child_lines, child_summaries = render_children () in
+              ( append_tail row child_lines,
+                (key, 0)
+                :: List.map
+                     (fun (k, o) -> (k, o + List.length row))
+                     child_summaries )
+            else (row, [ (key, 0) ])
+      | GActivity ->
+          let label, active = activity_summary entries completed in
+          if label = "" then ([], [])
+          else
+            let row =
+              inline_tool_row ~color:ctx.rc_color ~theme:ctx.rc_theme
+                ~animations:ctx.rc_animations ~frame:ctx.rc_frame
+                ~spinner:((not expanded) && active)
+                ~icon:(if expanded then "\u{2212}" else "+")
+                ~pending:label ~complete:true label
+            in
+            if expanded then
+              (* box gap 1 marginTop 1 between summary and each
+                 child group/entry *)
+              let child_blocks =
+                List.map (render_node ctx) children
+                |> List.filter (fun (lines, _) -> lines <> [])
+              in
+              let lines, summaries =
+                List.fold_left
+                  (fun (lines, summaries) (child_lines, child_summaries) ->
+                    let offset = List.length lines + 1 in
+                    ( append_tail lines ("" :: child_lines),
+                      append_tail summaries
+                        (List.map
+                           (fun (k, o) -> (k, o + offset))
+                           child_summaries) ))
+                  (row, [ (key, 0) ]) child_blocks
+              in
+              (lines, summaries)
+            else (row, [ (key, 0) ]))
+
+(* Render the projection into per-message chunks (summary lines
+   land in the chunk of the group's first entry; a footer keeps
+   its blank separator when its chunk already has lines).
+   Returns chunks in message order plus summary rows as
+   (key, chunk_index, offset_in_chunk). *)
+let render_projection ctx messages =
+  let entries = entries_of_messages ~verbosity:ctx.rc_verbosity messages in
+  let nodes = build_nodes entries in
+  let chunk_of_message =
+    let table = Hashtbl.create 64 in
+    List.iteri
+      (fun index message -> Hashtbl.replace table (Message.id message) index)
+      messages;
+    fun message ->
+      Option.value (Hashtbl.find_opt table (Message.id message)) ~default:0
+  in
+  let chunks = Array.make (List.length messages) [] in
+  let summaries = ref [] in
+  List.iter
+    (fun node ->
+      let lines, node_summaries = render_node ctx node in
+      if lines <> [] then begin
+        let first_entry =
+          match node_entries node with
+          | entry :: _ -> entry
+          | [] -> assert false
+        in
+        let chunk_index = chunk_of_message first_entry.te_message in
+        let lines =
+          if first_entry.te_footer && chunks.(chunk_index) <> [] then
+            "" :: lines
+          else lines
+        in
+        let offset = List.length chunks.(chunk_index) in
+        chunks.(chunk_index) <- append_tail chunks.(chunk_index) lines;
+        List.iter
+          (fun (key, line_offset) ->
+            summaries :=
+              (key, chunk_index, offset + line_offset) :: !summaries)
+          node_summaries
+      end)
+    nodes;
+  (Array.to_list chunks, List.rev !summaries)
+
+let make_render_ctx ?(color = true) ?(theme = Tui_theme.default)
+    ?(thinking = Hide) ?(tps = true) ?(expanded_reasoning = false)
+    ?(expanded_groups = []) ?(markdown = Rendered) ?(animations = true)
+    ?(frame = 0) ?(agent_index = 0) ?model_name ?duration
+    ?(copy_icons = false) ?copied_id ?diff_view ?diff_wrap ?(pending = false)
+    ?(verbosity = Low) ?(grouping = Grouping_auto) ~width messages =
+  {
+    rc_color = color;
+    rc_theme = theme;
+    rc_thinking = thinking;
+    rc_tps = tps;
+    rc_expanded_reasoning = expanded_reasoning;
+    rc_expanded_groups = expanded_groups;
+    rc_markdown = markdown;
+    rc_animations = animations;
+    rc_frame = frame;
+    rc_agent_index = agent_index;
+    rc_model_name = model_name;
+    rc_duration = duration;
+    rc_copy_icons = copy_icons;
+    rc_copied_id = copied_id;
+    rc_diff_view = diff_view;
+    rc_diff_wrap = diff_wrap;
+    rc_pending = pending;
+    rc_width = width;
+    rc_verbosity = verbosity;
+    rc_grouping = grouping;
+    rc_metrics = turn_metrics_map messages;
+  }
+
+let message_lines ?color ?theme ?thinking ?tps ?expanded_reasoning
+    ?expanded_groups ?markdown ?animations ?frame ?agent_index ?model_name
+    ?duration ?tokens_per_second ?copy_icon ?diff_view ?diff_wrap ?pending
+    ?verbosity ?grouping ~width (message : Message.t) =
+  let ctx =
+    make_render_ctx ?color ?theme ?thinking ?tps ?expanded_reasoning
+      ?expanded_groups ?markdown ?animations ?frame ?agent_index ?model_name
+      ?duration ~copy_icons:(copy_icon <> None)
+      ?copied_id:
+        (match copy_icon with
+         | Some `Check -> Some (Message.id message)
+         | _ -> None)
+      ?diff_view ?diff_wrap ?pending ?verbosity ?grouping ~width [ message ]
+  in
+  let ctx =
+    match tokens_per_second with
+    | None -> ctx
+    | Some value ->
+        let metrics = Hashtbl.copy ctx.rc_metrics in
+        let duration, _ =
+          Option.value
+            (Hashtbl.find_opt metrics (Message.id message))
+            ~default:(None, None)
+        in
+        Hashtbl.replace metrics (Message.id message) (duration, Some value);
+        { ctx with rc_metrics = metrics }
+  in
+  match render_projection ctx [ message ] with
+  | [ lines ], _ -> lines
+  | _ -> []
+
+(* Summary rows in history-body coordinates (each chunk followed
+   by one blank separator): (group key, row). The app maps a
+   click on a summary row back to its disclosure key. *)
+let group_summary_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
+    ?expanded_groups ?markdown ?animations ?frame ?agent_index ?model_name
+    ?duration ?diff_view ?diff_wrap ?verbosity ?grouping ~width messages =
+  let ctx =
+    make_render_ctx ?color ?theme ?thinking ?tps ?expanded_reasoning
+      ?expanded_groups ?markdown ?animations ?frame ?agent_index ?model_name
+      ?duration ?diff_view ?diff_wrap ?verbosity ?grouping ~width messages
+  in
+  let chunks, summaries = render_projection ctx messages in
+  let starts =
+    let _, starts =
+      List.fold_left
+        (fun (offset, acc) lines ->
+          (offset + List.length lines + 1, offset :: acc))
+        (0, []) chunks
+    in
+    Array.of_list (List.rev starts)
+  in
+  List.map
+    (fun (key, chunk_index, offset) -> (key, starts.(chunk_index) + offset))
+    summaries
+
+
 (* Completed-message render cache: history messages are immutable
    and physically identical across frames, so their laid-out
    lines (markdown parse + wrap + syntax highlight) are computed
@@ -4110,6 +4899,7 @@ type message_cache_entry = {
   cached_fingerprint : string;
   cached_theme : Tui_theme.t;
   cached_params : string;
+  cached_context : string;
   cached_metric : int option * float option;
   cached_lines : string list;
 }
@@ -4140,58 +4930,32 @@ let message_cache_id = Message.id
 (* Per-message rendered chunks (separator blank line not
    included); windowed rendering slices these so a frame only
    concatenates visible lines, not the whole history. *)
+(* Projection structure cache: history lists are physically
+   stable across frames (Session.history cache), so nodes/chunk
+   assignment/signatures are built once per (messages, verbosity).
+   Disclosure state rides in the per-chunk cache params. *)
+let projection_cache :
+    (Message.t list * verbosity * transcript_node list array * string list array
+     * bool array)
+    option
+    ref =
+  ref None
+
 let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
     ?expanded_reasoning
     ?(expanded_groups = []) ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?(copy_icons = false) ?copied_id ?diff_view ?diff_wrap ~width messages =
+    ?model_name ?duration ?(copy_icons = false) ?copied_id ?diff_view ?diff_wrap
+    ?(verbosity = Low) ?(grouping = Grouping_auto) ~width messages =
   let thinking_mode = Option.value thinking ~default:Hide in
-  (* Global grouping: an assistant message ending in reasoning
-     followed by one starting with reasoning is one group; render
-     the merged run once (in the first message) and drop the
-     continuation run from the next. *)
-  let rec merge acc = function
-    | Message.Assistant a :: (Message.Assistant b :: rest as tail)
-      when thinking_mode = Hide
-           && (match List.rev a.content with
-               | Message.Reasoning _ :: _ -> true
-               | _ -> false)
-           && (match b.content with
-               | Message.Reasoning _ :: _ -> true
-               | _ -> false) ->
-        let rec take group = function
-          | (Message.Reasoning _ as part) :: tail -> take (part :: group) tail
-          | tail -> (List.rev group, tail)
-        in
-        let group, b_rest = take [] b.content in
-        let merged =
-          Message.Assistant { a with content = append_tail a.content group }
-        in
-        let b' = Message.Assistant { b with content = b_rest } in
-        ignore tail;
-        merge acc (merged :: b' :: rest)
-    | message :: rest -> merge (message :: acc) rest
-    | [] -> List.rev acc
-  in
-  let messages =
-    if thinking_mode <> Hide then messages
-    else
-      let rec needs_merge = function
-        | Message.Assistant a :: (Message.Assistant b :: _ as tail) ->
-            ((match List.rev a.content with
-              | Message.Reasoning _ :: _ -> true
-              | _ -> false)
-            && (match b.content with
-                | Message.Reasoning _ :: _ -> true
-                | _ -> false))
-            || needs_merge tail
-        | _ :: tail -> needs_merge tail
-        | [] -> false
-      in
-      if needs_merge messages then merge [] messages else messages
-  in
   let theme_value = Option.value theme ~default:Tui_theme.default in
+  let ctx =
+    make_render_ctx ?color ?theme ?thinking ~tps ?expanded_reasoning
+      ~expanded_groups ?markdown ?animations ?frame ?agent_index ?model_name
+      ?duration ~copy_icons ?copied_id ?diff_view ?diff_wrap ~verbosity
+      ~grouping ~width messages
+  in
   let params =
-    Printf.sprintf "%d|%b|%s|%b|%b|%s|%s|%b|%d|%s|%s" width
+    Printf.sprintf "%d|%b|%s|%b|%b|%s|%s|%b|%d|%s|%s|%s|%s" width
       (Option.value color ~default:true)
       (match thinking_mode with Show -> "show" | Hide -> "hide")
       tps
@@ -4202,98 +4966,199 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
       (Option.value agent_index ~default:0)
       (Option.value model_name ~default:"")
       (match duration with Some d -> string_of_int d | None -> "")
-      ^ "|"
-      ^ (match diff_view with
-         | Some Split -> "split"
-         | Some Unified -> "unified"
-         | _ -> "auto")
-      ^ "|"
-      ^ (match diff_wrap with Some Wrap_none -> "nowrap" | _ -> "wrap")
+      (string_of_verbosity verbosity)
+      (match grouping with Grouping_auto -> "auto" | Grouping_none -> "none")
+    ^ "|"
+    ^ (match diff_view with
+       | Some Split -> "split"
+       | Some Unified -> "unified"
+       | _ -> "auto")
+    ^ "|"
+    ^ (match diff_wrap with Some Wrap_none -> "nowrap" | _ -> "wrap")
   in
-  let metrics = turn_metrics_map messages in
   let metric_of message =
-    Option.value (Hashtbl.find_opt metrics (Message.id message))
+    Option.value
+      (Hashtbl.find_opt ctx.rc_metrics (Message.id message))
       ~default:(None, None)
   in
-  let copy_icon_of message =
-    if not copy_icons then None
+  let copy_state_of message =
+    if not copy_icons then ""
     else
       match message with
       | Message.Assistant _ ->
-          Some
-            (if copied_id = Some (Message.id message) then `Check
-             else `Copy)
-      | _ -> None
+          if copied_id = Some (Message.id message) then "|check" else "|copy"
+      | _ -> ""
   in
-  let render_one message =
-    let metric_duration, tokens_per_second = metric_of message in
-    let duration =
-      match duration with
-      | Some _ as duration -> duration
-      | None -> metric_duration
+  (* Projection nodes assigned to the chunk of their first entry;
+     a chunk's lines also depend on grouped neighbours, so the
+     cache signature covers every node touching the chunk. *)
+  let chunk_index_of =
+    let table = Hashtbl.create 64 in
+    List.iteri
+      (fun index message -> Hashtbl.replace table (Message.id message) index)
+      messages;
+    fun message ->
+      Option.value (Hashtbl.find_opt table (Message.id message)) ~default:0
+  in
+  let entry_signature entry =
+    let part_sig =
+      match entry.te_part with
+      | Some (Message.Tool { id; name; state; time_completed; _ }) ->
+          Printf.sprintf "tool:%s:%s:%s:%b" id name
+            (Message.tool_state_status state)
+            (time_completed <> None)
+      | Some (Message.Reasoning { text; time_completed; _ }) ->
+          Printf.sprintf "reasoning:%b:%s" (time_completed <> None)
+            (Option.value (fst (reasoning_summary (reasoning_content text)))
+               ~default:"")
+      | Some (Message.Text _) -> "text"
+      | _ -> "message"
     in
-    message_lines ?color ?theme ?thinking ~tps ?expanded_reasoning
-      ~expanded_groups ?markdown ?animations ?frame ?agent_index
-      ?model_name ?duration ?tokens_per_second
-      ?copy_icon:(copy_icon_of message) ?diff_view ?diff_wrap ~width message
+    Printf.sprintf "%s:%d:%b:%s:%s" (Message.id entry.te_message)
+      entry.te_part_index entry.te_footer part_sig
+      (String.concat "," (instruction_paths_of_message entry.te_message))
   in
-  messages
-  |> map_tail (fun message ->
-         let metric = metric_of message in
-         (* the copy/check glyph is part of the cached lines, so
-            its state joins the per-message cache params *)
-         let params =
-           params
-           ^ (match copy_icon_of message with
-              | Some `Copy -> "|copy"
-              | Some `Check -> "|check"
-              | None -> "")
-         in
-         let lines =
-           if not (message_static message) then render_one message
-           else begin
-             (* params in the key: metrics (no copy icons) and
-                body (copy icons) alternate every frame, and a
-                single entry per message made each call evict
-                and re-render the whole history *)
-             let key = message_cache_id message ^ "|" ^ params in
-             (* physical hit first (steady-state frames pay
-                nothing); fingerprint only when the object is
-                fresh, i.e. right after a tab switch reload *)
-             let fingerprint_of () =
-               Digest.string (Marshal.to_string message [])
-             in
-             match cache_find message_cache key with
-             | Some entry
-               when (entry.cached_message == message
-                    || entry.cached_fingerprint = fingerprint_of ())
-                    && entry.cached_theme == theme_value
-                    && entry.cached_params = params
-                    && entry.cached_metric = metric ->
-                 entry.cached_message <- message;
-                 entry.cached_lines
-             | _ ->
-                 let lines = render_one message in
-                 cache_put message_cache key
-                   {
-                     cached_message = message;
-                     cached_fingerprint = fingerprint_of ();
-                     cached_theme = theme_value;
-                     cached_params = params;
-                     cached_metric = metric;
-                     cached_lines = lines;
-                   };
-                 lines
-           end
-         in
-         (message, lines))
+  let node_signature node =
+    match node with
+    | TEntry entry -> "entry:" ^ entry_signature entry
+    | TGroup { kind; children; completed; key } ->
+        let kind_name =
+          match kind with
+          | GActivity -> "activity"
+          | GReasoning -> "reasoning"
+          | GExploration -> "exploration"
+          | GInstructions -> "instructions"
+        in
+        Printf.sprintf "group:%s:%s:%b:%s" kind_name key completed
+          (concat_map_tail node_entries children
+           |> List.map entry_signature |> String.concat ";")
+  in
+  let chunk_nodes, chunk_signatures, chunk_static =
+    match !projection_cache with
+    | Some (cached_messages, cached_verbosity, nodes, signatures, static)
+      when cached_messages == messages && cached_verbosity = verbosity
+           && Array.length nodes = List.length messages ->
+        (nodes, signatures, static)
+    | _ ->
+        let entries = entries_of_messages ~verbosity messages in
+        let nodes = build_nodes entries in
+        let chunk_nodes = Array.make (List.length messages) [] in
+        let chunk_signatures = Array.make (List.length messages) [] in
+        let chunk_static = Array.make (List.length messages) true in
+        List.iter
+          (fun node ->
+            match node with
+            | TEntry entry ->
+                let owner = chunk_index_of entry.te_message in
+                chunk_nodes.(owner) <- node :: chunk_nodes.(owner);
+                if not (message_static entry.te_message) then
+                  chunk_static.(owner) <- false
+            | TGroup _ ->
+                let node_entries_list = node_entries node in
+                (match node_entries_list with
+                 | [] -> ()
+                 | first :: _ ->
+                     let owner = chunk_index_of first.te_message in
+                     chunk_nodes.(owner) <- node :: chunk_nodes.(owner);
+                     let signature = node_signature node in
+                     let static =
+                       List.for_all
+                         (fun entry -> message_static entry.te_message)
+                         node_entries_list
+                     in
+                     let touched =
+                       List.fold_left
+                         (fun acc entry ->
+                           let index = chunk_index_of entry.te_message in
+                           if List.mem index acc then acc else index :: acc)
+                         [] node_entries_list
+                     in
+                     List.iter
+                       (fun index ->
+                         chunk_signatures.(index) <-
+                           signature :: chunk_signatures.(index);
+                         if not static then chunk_static.(index) <- false)
+                       touched))
+          nodes;
+        Array.iteri
+          (fun index nodes -> chunk_nodes.(index) <- List.rev nodes)
+          chunk_nodes;
+        projection_cache :=
+          Some
+            (messages, verbosity, chunk_nodes, chunk_signatures, chunk_static);
+        (chunk_nodes, chunk_signatures, chunk_static)
+  in
+  List.mapi
+    (fun index message ->
+      let metric = metric_of message in
+      let params = params ^ copy_state_of message in
+      let context =
+        String.concat "|" (List.rev chunk_signatures.(index))
+      in
+      let render_chunk () =
+        let lines = ref [] in
+        List.iter
+          (fun node ->
+            let node_lines, _ = render_node ctx node in
+            if node_lines <> [] then begin
+              let first_entry =
+                match node_entries node with
+                | entry :: _ -> entry
+                | [] -> assert false
+              in
+              let node_lines =
+                if first_entry.te_footer && !lines <> [] then
+                  "" :: node_lines
+                else node_lines
+              in
+              lines := append_tail !lines node_lines
+            end)
+          chunk_nodes.(index);
+        !lines
+      in
+      let lines =
+        if not chunk_static.(index) then render_chunk ()
+        else begin
+          let key = message_cache_id message ^ "|" ^ params in
+          let fingerprint_of () =
+            Digest.string (Marshal.to_string message [])
+          in
+          match cache_find message_cache key with
+          | Some entry
+            when (entry.cached_message == message
+                 || entry.cached_fingerprint = fingerprint_of ())
+                 && entry.cached_theme == theme_value
+                 && entry.cached_params = params
+                 && entry.cached_context = context
+                 && entry.cached_metric = metric ->
+              entry.cached_message <- message;
+              entry.cached_lines
+          | _ ->
+              let lines = render_chunk () in
+              cache_put message_cache key
+                {
+                  cached_message = message;
+                  cached_fingerprint = fingerprint_of ();
+                  cached_theme = theme_value;
+                  cached_params = params;
+                  cached_context = context;
+                  cached_metric = metric;
+                  cached_lines = lines;
+                };
+              lines
+        end
+      in
+      (message, lines))
+    messages
 
 let message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap ~width messages =
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
+    ?verbosity ?grouping ~width messages =
   message_chunks_tagged ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap ~width messages
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
+    ?verbosity ?grouping ~width messages
   |> map_tail snd
 
 (* (message id, footer row) for every assistant chunk, rows
@@ -4302,11 +5167,13 @@ let message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
    glyph back to its message with this. *)
 let assistant_footer_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?diff_view ?diff_wrap ~width messages =
+    ?model_name ?duration ?diff_view ?diff_wrap ?verbosity ?grouping ~width
+    messages =
   let chunks =
     message_chunks_tagged ?color ?theme ?thinking ?tps ?expanded_reasoning
       ?expanded_groups ?markdown ?animations ?frame ?agent_index
-      ?model_name ?duration ~copy_icons:true ?diff_view ?diff_wrap ~width messages
+      ?model_name ?duration ~copy_icons:true ?diff_view ?diff_wrap ?verbosity
+      ?grouping ~width messages
   in
   let _, rows =
     List.fold_left
@@ -4324,11 +5191,14 @@ let assistant_footer_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
 
 let render_messages ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap ~width messages =
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
+    ?verbosity ?grouping ~width messages =
   message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap ~width messages
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
+    ?verbosity ?grouping ~width messages
   |> concat_map_tail (fun lines -> append_tail lines [ "" ])
+
 
 (* Window over the chunk stream (each chunk followed by one
    blank separator line): returns (total_lines, offset_used,
@@ -4338,12 +5208,13 @@ let render_messages ?color ?theme ?thinking ?tps ?expanded_reasoning
 let render_messages_window ?color ?theme ?thinking ?tps
     ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
-    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap ~width ~height ~offset
-    messages =
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
+    ?verbosity ?grouping ~width ~height ~offset messages =
   let chunks =
     message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
       ?expanded_groups ?markdown ?animations ?frame ?agent_index
-      ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap ~width messages
+      ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
+      ?verbosity ?grouping ~width messages
   in
   let total =
     List.fold_left (fun acc lines -> acc + List.length lines + 1) 0 chunks

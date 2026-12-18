@@ -1262,6 +1262,15 @@ let tick ?(now = Unix.gettimeofday ()) state =
    every history message plus the live turn, unsliced. The app
    layer windows these by its independent transcript scroll
    offset; [render_lines] below keeps the sticky-bottom slice. *)
+let verbosity_of_tui (tui : Tui.state) = Tui_message.verbosity_of_string tui.session_verbosity
+
+let grouping_of_tui (tui : Tui.state) =
+  if tui.session_grouping_auto then Tui_message.Grouping_auto
+  else Tui_message.Grouping_none
+
+let markdown_of_tui (tui : Tui.state) =
+  if tui.session_markdown_source then Tui_message.Source else Tui_message.Rendered
+
 let transcript_lines ?color ?diff_view ?diff_wrap ~width ~height state =
   let width = max 1 width and height = max 1 height in
   let tui = state.app.tui in
@@ -1276,6 +1285,8 @@ let transcript_lines ?color ?diff_view ?diff_wrap ~width ~height state =
       ?model_name:
         (if tui.model_label <> "" then Some tui.model_label else None)
       ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
+      ~verbosity:(verbosity_of_tui tui) ~grouping:(grouping_of_tui tui)
+      ~markdown:(markdown_of_tui tui)
       ~tps:tui.tps_show
       ~expanded_groups:state.expanded_reasoning_groups
       ~frame:(state.frame / 2) ?diff_view ?diff_wrap ~width history
@@ -1290,6 +1301,9 @@ let transcript_lines ?color ?diff_view ?diff_wrap ~width ~height state =
              Tui_message.message_lines ~color ~theme:tui.theme
                ~thinking:
                  (if tui.thinking_show then Tui_message.Show else Hide)
+               ~verbosity:(verbosity_of_tui tui)
+               ~grouping:(grouping_of_tui tui)
+               ~markdown:(markdown_of_tui tui)
                ~frame:(state.frame / 2) ?diff_view ?diff_wrap ~width message
            in
            (* no footer on a live (non-terminal) message and no
@@ -1317,6 +1331,8 @@ let transcript_total ?color ?diff_view ?diff_wrap ~width ~height state =
         ?model_name:
           (if tui.model_label <> "" then Some tui.model_label else None)
         ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
+      ~verbosity:(verbosity_of_tui tui) ~grouping:(grouping_of_tui tui)
+      ~markdown:(markdown_of_tui tui)
         ~tps:tui.tps_show
         ~expanded_groups:state.expanded_reasoning_groups
         (* same copy-icons variant as the body window, or the
@@ -1334,6 +1350,9 @@ let transcript_total ?color ?diff_view ?diff_wrap ~width ~height state =
             Tui_message.message_lines ~color ~theme:tui.theme
               ~thinking:
                 (if tui.thinking_show then Tui_message.Show else Hide)
+              ~verbosity:(verbosity_of_tui tui)
+              ~grouping:(grouping_of_tui tui)
+              ~markdown:(markdown_of_tui tui)
               ~frame:(state.frame / 2) ?diff_view ?diff_wrap ~width message
           in
           List.length lines
@@ -1356,6 +1375,8 @@ let transcript_body_window ?color ?copied_id ?diff_view ?diff_wrap ?(pending_lin
         let lines =
           Tui_message.message_lines ~color ~theme:tui.theme
             ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
+      ~verbosity:(verbosity_of_tui tui) ~grouping:(grouping_of_tui tui)
+      ~markdown:(markdown_of_tui tui)
             ~frame:state.frame ?diff_view ?diff_wrap ~width message
         in
         lines
@@ -1368,6 +1389,8 @@ let transcript_body_window ?color ?copied_id ?diff_view ?diff_wrap ?(pending_lin
       ?model_name:
         (if tui.model_label <> "" then Some tui.model_label else None)
       ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
+      ~verbosity:(verbosity_of_tui tui) ~grouping:(grouping_of_tui tui)
+      ~markdown:(markdown_of_tui tui)
       ~tps:tui.tps_show
       ~expanded_groups:state.expanded_reasoning_groups ~frame:state.frame
       ~copy_icons:true ?copied_id ?diff_view ?diff_wrap

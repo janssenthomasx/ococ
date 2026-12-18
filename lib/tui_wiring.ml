@@ -938,6 +938,9 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
                data.context_limits
          | _ -> None)
       ~thinking_show:data.screens.session_thinking_show
+      ~session_grouping_auto:data.screens.session_grouping_auto
+      ~session_verbosity:data.screens.session_verbosity
+      ~session_markdown_source:data.screens.session_markdown_source
       ~tps_show:data.screens.session_tps session
   in
   let sidebar =

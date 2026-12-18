@@ -1714,6 +1714,9 @@ type data = {
   session_scrollbar : bool; (* config session.scrollbar, default false *)
   mouse_enabled : bool; (* config mouse, default true *)
   session_thinking_show : bool; (* config session.thinking, default hide *)
+  session_grouping_auto : bool; (* config session.grouping, default auto *)
+  session_verbosity : string; (* config session.verbosity, default low *)
+  session_markdown_source : bool; (* config session.markdown, default rendered *)
   session_tps : bool; (* config session.tps, default true *)
   experiments_flag_enabled : string -> bool;
   experiments_flag_source_env : string -> bool;
@@ -1777,6 +1780,9 @@ let default_data =
     session_scrollbar = false;
     mouse_enabled = true;
     session_thinking_show = false;
+    session_grouping_auto = true;
+    session_verbosity = "low";
+    session_markdown_source = false;
     session_tps = true;
     experiments_flag_enabled = (fun _ -> false);
     experiments_flag_source_env = (fun _ -> false);

@@ -84,6 +84,11 @@ let () =
     |> List.filteri (fun i _ -> i < 24)
     |> List.map (fun line -> contains line "█")
   in
+  (* scrollbar hidden by default (original session.scrollbar) *)
+  assert (List.for_all (fun b -> not b) (bar_rows state));
+  let state =
+    fst (Tui_app.dispatch_command state "session.toggle.scrollbar")
+  in
   assert (List.exists (fun b -> b) (bar_rows state));
   let state =
     fst (Tui_app.dispatch_command state "session.toggle.scrollbar")

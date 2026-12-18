@@ -286,7 +286,9 @@ let () =
     ]
   in
   let text =
-    join (Tui_message.render_messages ~color:false ~width:80 messages)
+    join
+      (Tui_message.render_messages ~color:false ~width:80
+         ~verbosity:Tui_message.Medium messages)
   in
   assert (contains text "+ Thought: Second · 2 steps · 2.5s");
   assert (not (contains text "body one"));
@@ -296,7 +298,7 @@ let () =
   let text =
     join
       (Tui_message.render_messages ~color:false ~width:80
-         ~expanded_groups:keys messages)
+         ~verbosity:Tui_message.Medium ~expanded_groups:keys messages)
   in
   assert (contains text "body one");
   assert (contains text "body two");
@@ -304,7 +306,15 @@ let () =
   let session = Session.create_new ~title:"t" () in
   Session.add_user session "hi";
   List.iter (fun m -> ignore (Session.add_message session m)) messages;
-  let state = make_state ~width:80 ~height:24 session in
+  let state =
+    make_state ~width:80 ~height:24
+      ~screens:
+        {
+          Tui_screens.default_data with
+          session_verbosity = "medium";
+        }
+      session
+  in
   let lines =
     Tui_app.render_lines ~color:false ~width:80 ~height:24 state
   in

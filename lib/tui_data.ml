@@ -1244,6 +1244,18 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
       (match Tui_effects.get_path config [ "session"; "thinking" ] with
        | Some (Json.String "show") -> true
        | _ -> false);
+    session_grouping_auto =
+      (match Tui_effects.get_path config [ "session"; "grouping" ] with
+       | Some (Json.String "none") -> false
+       | _ -> true);
+    session_verbosity =
+      (match Tui_effects.get_path config [ "session"; "verbosity" ] with
+       | Some (Json.String ("low" | "medium" | "high" as value)) -> value
+       | _ -> "low");
+    session_markdown_source =
+      (match Tui_effects.get_path config [ "session"; "markdown" ] with
+       | Some (Json.String "source") -> true
+       | _ -> false);
     session_tps =
       (match Tui_effects.get_path config [ "session"; "tps" ] with
        | Some (Json.Bool value) -> value

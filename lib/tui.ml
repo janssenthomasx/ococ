@@ -22,6 +22,12 @@ type state = {
   color_enabled : bool;
   (* config session.thinking: true = "show", default "hide" *)
   thinking_show : bool;
+  (* config session.grouping: true = "auto", default auto *)
+  session_grouping_auto : bool;
+  (* config session.verbosity: low|medium|high, default low *)
+  session_verbosity : string;
+  (* config session.markdown: true = "source", default rendered *)
+  session_markdown_source : bool;
   (* config session.tps: default true (AssistantFooter tok/s) *)
   tps_show : bool;
   (* context/local.tsx agent color: config color override (hex)
@@ -128,7 +134,9 @@ let metadata_line state =
 let create ?(agent = "build") ?(model = "") ?(provider = "")
     ?(model_label = "") ?(provider_label = "") ?variant
     ?(directory = "") ?(theme = Tui_theme.default) ?(color_enabled = true)
-    ?(thinking_show = false) ?(tps_show = true) ?agent_color_override
+    ?(thinking_show = false) ?(session_grouping_auto = true)
+    ?(session_verbosity = "low") ?(session_markdown_source = false)
+    ?(tps_show = true) ?agent_color_override
     ?agent_index
     ?(auto = false) ?context_limit session =
   {
@@ -149,6 +157,9 @@ let create ?(agent = "build") ?(model = "") ?(provider = "")
     theme;
     color_enabled;
     thinking_show;
+    session_grouping_auto;
+    session_verbosity;
+    session_markdown_source;
     tps_show;
     agent_color_override;
     agent_index =

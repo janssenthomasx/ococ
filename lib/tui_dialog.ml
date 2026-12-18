@@ -331,6 +331,10 @@ let default_commands =
     cmd ~palette:false ~shortcut:"ctrl+alt+g" "session.last" "Last message" "Session";
     cmd ~palette:false "session.toggle.scrollbar" "Toggle session scrollbar" "Session";
     cmd ~palette:false "session.toggle.thinking" "Toggle thinking" "Session";
+    (* palette: undefined in the original: keybind-only *)
+    cmd ~palette:false "session.toggle.exploration_grouping"
+      "Show tool calls individually" "Session";
+    cmd "session.verbosity.cycle" "Verbosity: Low" "Session";
   ]
 
 let session_only_commands =
@@ -343,6 +347,7 @@ let session_only_commands =
     "session.line.down"; "session.half.page.up"; "session.half.page.down";
     "session.first"; "session.last"; "session.toggle.scrollbar";
     "session.toggle.thinking";
+    "session.toggle.exploration_grouping"; "session.verbosity.cycle";
   ]
 
 (* command-palette.tsx settingOptions: every DialogConfig setting

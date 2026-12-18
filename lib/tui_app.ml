@@ -1464,7 +1464,13 @@ let set_usage_model state usage_model = { state with usage_model }
 let set_screens state (screens : Tui_screens.data) =
   let app = state.live.app in
   let tui =
-    { app.tui with Tui.thinking_show = screens.session_thinking_show }
+    {
+      app.tui with
+      Tui.thinking_show = screens.session_thinking_show;
+      session_grouping_auto = screens.session_grouping_auto;
+      session_verbosity = screens.session_verbosity;
+      session_markdown_source = screens.session_markdown_source;
+    }
   in
   {
     state with
@@ -2528,6 +2534,16 @@ let message_line_offset state message_id =
           let lines =
             Tui_message.message_lines ~color:tui.Tui.color_enabled
               ~theme:tui.Tui.theme ~frame:(state.live.frame / 2)
+              ~thinking:
+                (if tui.Tui.thinking_show then Tui_message.Show else Hide)
+              ~verbosity:(Tui_message.verbosity_of_string tui.Tui.session_verbosity)
+              ~grouping:
+                (if tui.Tui.session_grouping_auto then Tui_message.Grouping_auto
+                 else Tui_message.Grouping_none)
+              ~markdown:
+                (if tui.Tui.session_markdown_source then Tui_message.Source
+                 else Tui_message.Rendered)
+              ~expanded_groups:state.live.expanded_reasoning_groups
               ~diff_view:(diff_view_of_setting state)
               ~diff_wrap:(diff_wrap_of_setting state) ~width message
           in
@@ -3862,6 +3878,40 @@ let rec dispatch_command state command =
         Setting_changed
           ( "session.thinking",
             Tui_dialogs.SString (if next then "show" else "hide") ) )
+  | "session.toggle.exploration_grouping" ->
+      (* session.toggle.exploration_grouping (routes/session
+         command): flip config session.grouping auto/none *)
+      let next = not state.screens.session_grouping_auto in
+      let app = state.live.app in
+      let tui = { app.tui with Tui.session_grouping_auto = next } in
+      ( close_dialog
+          {
+            state with
+            screens =
+              { state.screens with session_grouping_auto = next };
+            live = { state.live with app = { app with tui } };
+          },
+        Setting_changed
+          ( "session.grouping",
+            Tui_dialogs.SString (if next then "auto" else "none") ) )
+  | "session.verbosity.cycle" ->
+      (* session.verbosity.cycle: low -> medium -> high *)
+      let next =
+        match state.screens.session_verbosity with
+        | "low" -> "medium"
+        | "medium" -> "high"
+        | _ -> "low"
+      in
+      let app = state.live.app in
+      let tui = { app.tui with Tui.session_verbosity = next } in
+      ( close_dialog
+          {
+            state with
+            screens = { state.screens with session_verbosity = next };
+            live = { state.live with app = { app with tui } };
+          },
+        Setting_changed
+          ("session.verbosity", Tui_dialogs.SString next) )
   | "session.page.up" ->
       let _, view, _, _ = transcript_metrics state in
       (move_transcript state (-(max 1 (view / 2))), Continue)
@@ -3958,6 +4008,67 @@ let change_setting state dialog direction =
                          state with
                          screens =
                            { state.screens with session_tps = value };
+                         live =
+                           { state.live with app = { app with tui } };
+                       }
+                   | "session.thinking", Tui_dialogs.SString value ->
+                       let show = value = "show" in
+                       let app = state.live.app in
+                       let tui =
+                         { app.tui with Tui.thinking_show = show }
+                       in
+                       {
+                         state with
+                         screens =
+                           {
+                             state.screens with
+                             session_thinking_show = show;
+                           };
+                         live =
+                           { state.live with app = { app with tui } };
+                       }
+                   | "session.grouping", Tui_dialogs.SString value ->
+                       let auto = value <> "none" in
+                       let app = state.live.app in
+                       let tui =
+                         { app.tui with Tui.session_grouping_auto = auto }
+                       in
+                       {
+                         state with
+                         screens =
+                           {
+                             state.screens with
+                             session_grouping_auto = auto;
+                           };
+                         live =
+                           { state.live with app = { app with tui } };
+                       }
+                   | "session.verbosity", Tui_dialogs.SString value ->
+                       let app = state.live.app in
+                       let tui = { app.tui with Tui.session_verbosity = value } in
+                       {
+                         state with
+                         screens =
+                           {
+                             state.screens with
+                             session_verbosity = value;
+                           };
+                         live =
+                           { state.live with app = { app with tui } };
+                       }
+                   | "session.markdown", Tui_dialogs.SString value ->
+                       let source = value = "source" in
+                       let app = state.live.app in
+                       let tui =
+                         { app.tui with Tui.session_markdown_source = source }
+                       in
+                       {
+                         state with
+                         screens =
+                           {
+                             state.screens with
+                             session_markdown_source = source;
+                           };
                          live =
                            { state.live with app = { app with tui } };
                        }
@@ -9147,6 +9258,13 @@ let copy_icon_hit state ~x ~y =
                 (if tui.Tui.thinking_show then Tui_message.Show
                  else Hide)
               ~tps:tui.Tui.tps_show
+              ~verbosity:(Tui_message.verbosity_of_string tui.Tui.session_verbosity)
+              ~grouping:
+                (if tui.Tui.session_grouping_auto then Tui_message.Grouping_auto
+                 else Tui_message.Grouping_none)
+              ~markdown:
+                (if tui.Tui.session_markdown_source then Tui_message.Source
+                 else Tui_message.Rendered)
               ~expanded_groups:state.live.expanded_reasoning_groups
               ~frame:state.live.frame
               ~diff_view:(diff_view_of_setting state)
@@ -10650,40 +10768,46 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                  if update_click <> None then None
                  else copy_icon_hit state ~x ~y
                in
-               (* reasoning group onMouseUp toggle
-                  (group-view.tsx): click the collapsed/expanded
-                  Thought row to flip its disclosure *)
+               (* group summary onMouseUp toggle (group-view.tsx
+                  disclosure): click an activity / exploration /
+                  instructions / Thought summary row to flip it *)
                let thought_click =
                  if update_click <> None || copy_click <> None then None
                  else
-                   let lines =
-                     render_lines ~color:false ~width:w ~height:h state
-                   in
-                   let is_thought line =
-                     let rec contains j =
-                       j + 9 <= String.length line
-                       && (String.sub line j 9 = "+ Thought"
-                           || String.sub line j 9 = "- Thought"
-                           || contains (j + 1))
-                     in
-                     contains 0
-                   in
+                   let layout = layout_of ~width:w state in
+                   let strip = if layout.tabs_horizontal then 1 else 0 in
+                   let _, _, _, offset = transcript_metrics state in
+                   let history_row = offset + (y - strip) - 1 in
+                   let tui = tui state in
                    let rows =
-                     List.mapi (fun i line -> (i, line)) lines
-                     |> List.filter (fun (_, line) -> is_thought line)
-                     |> List.map fst
+                     Tui_message.group_summary_rows ~color:false
+                       ~theme:tui.Tui.theme
+                       ?model_name:
+                         (if tui.Tui.model_label <> "" then
+                            Some tui.Tui.model_label
+                          else None)
+                       ~thinking:
+                         (if tui.Tui.thinking_show then Tui_message.Show
+                          else Hide)
+                       ~tps:tui.Tui.tps_show
+                       ~verbosity:
+                         (Tui_message.verbosity_of_string tui.Tui.session_verbosity)
+                       ~grouping:
+                         (if tui.Tui.session_grouping_auto then
+                            Tui_message.Grouping_auto
+                          else Tui_message.Grouping_none)
+                       ~markdown:
+                         (if tui.Tui.session_markdown_source then Tui_message.Source
+                          else Tui_message.Rendered)
+                       ~expanded_groups:state.live.expanded_reasoning_groups
+                       ~frame:state.live.frame
+                       ~diff_view:(diff_view_of_setting state)
+                       ~diff_wrap:(diff_wrap_of_setting state)
+                       ~width:(transcript_inner_width state)
+                       (Session.history tui.Tui.session)
                    in
-                   match
-                     List.mapi (fun i row -> (i, row)) rows
-                     |> List.find_opt (fun (_, row) -> row = y)
-                     |> Option.map fst
-                   with
-                   | None -> None
-                   | Some ordinal ->
-                       List.nth_opt
-                         (Tui_message.reasoning_group_keys
-                            (Session.history (tui state).Tui.session))
-                         ordinal
+                   List.find_opt (fun (_, row) -> row = history_row) rows
+                   |> Option.map fst
                in
                match copy_click with
                | Some message -> (
