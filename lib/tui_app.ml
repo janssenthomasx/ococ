@@ -3282,6 +3282,41 @@ let request_permission state request =
 let tick ?now state =
   let now = Option.value now ~default:(Unix.gettimeofday ()) in
   let state =
+    (* Title generation lands on the session object beside the
+       turn (session/title.ts); the tab is a snapshot, so fold
+       the generated title in here and keep the current tab
+       first (2.6.3 rail). Identity when nothing changed, so
+       the idle loop still skips the frame. *)
+    let session = (tui state).Tui.session in
+    let tabs =
+      if
+        List.exists
+          (fun (tab : Tui_sidebar.tab) ->
+            tab.session_id = Session.id session
+            && session.title <> None && tab.title <> session.title)
+          state.tabs.Tui_sidebar.tabs
+      then
+        List.map
+          (fun (tab : Tui_sidebar.tab) ->
+            if
+              tab.session_id = Session.id session
+              && session.title <> None && tab.title <> session.title
+            then { tab with title = session.title; draft = false }
+            else tab)
+          state.tabs.Tui_sidebar.tabs
+      else state.tabs.Tui_sidebar.tabs
+    in
+    let tabs =
+      Tui_sidebar.pin_active tabs state.tabs.Tui_sidebar.active
+    in
+    if tabs == state.tabs.Tui_sidebar.tabs then state
+    else
+      {
+        state with
+        tabs = { state.tabs with Tui_sidebar.tabs };
+      }
+  in
+  let state =
     (* copy glyph check flips back after its window *)
     match state.copy_icon_copied with
     | Some (_, expiry) when now >= expiry ->

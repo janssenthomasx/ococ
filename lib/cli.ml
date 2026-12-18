@@ -6317,7 +6317,7 @@ let maybe_generate_title ctx ~session ~model =
                         |> List.find_opt (fun line -> line <> "")
                     | Error _ -> None
                   in
-                  let title =
+                  let once () =
                     match preferred with
                     | Some ref when ref <> primary -> (
                         match attempt ref with
@@ -6325,6 +6325,29 @@ let maybe_generate_title ctx ~session ~model =
                         | None -> attempt primary)
                     | _ -> attempt primary
                   in
+                  (* The free gateway refuses a second concurrent
+                     request beside the turn (429 quota shape), so
+                     a failed title attempt retries after the turn
+                     settles instead of giving up untitled. *)
+                  let rec retry delays =
+                    match once () with
+                    | Some _ as title -> title
+                    | None -> (
+                        match delays with
+                        | [] -> None
+                        | delay :: rest ->
+                            Unix.sleepf delay;
+                            if session.Session.title <> None
+                               && not
+                                    (match session.Session.title with
+                                     | Some current ->
+                                         String.starts_with
+                                           ~prefix:"New session - " current
+                                     | None -> false)
+                            then None
+                            else retry rest)
+                  in
+                  let title = retry [ 5.; 10.; 20. ] in
                   match title with
                   | Some raw ->
                       let title =

@@ -1020,10 +1020,18 @@ let close_tab_by_id state session_id =
         },
         Closed session_id )
 
+(* 2.6.3 tab rail: the current session's tab always sits
+   first; the rest keep their relative order. *)
+let pin_active tabs active =
+  match List.partition (fun t -> t.session_id = active) tabs with
+  | [ _ ] as head, rest when tabs = head @ rest -> tabs
+  | head, rest -> head @ rest
+
 let activate state session_id =
   if List.exists (fun t -> t.session_id = session_id) state.tabs then
     ( {
         state with
+        tabs = pin_active state.tabs session_id;
         active = session_id;
         history = record_history state.history session_id;
       },
