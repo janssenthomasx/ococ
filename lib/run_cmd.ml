@@ -496,7 +496,9 @@ let parse args =
 (* run.ts validation order: fork, then worktree combination, then
    the merged message must be non-blank. *)
 let validate (options : options) =
-  if
+  if options.server <> None && options.standalone then
+    Error "--server and --standalone cannot be combined"
+  else if
     options.fork && not options.continue_
     && (options.session = None || options.session = Some "")
   then
@@ -849,6 +851,12 @@ let structured_error : Message.error option ref = ref None
 
 let set_structured_error error = structured_error := error
 
+(* SIGINT/SIGTERM (run.ts signal): the run cancels its session and
+   returns without an error line; exit code comes from the signal. *)
+let cancelled = ref false
+let set_cancelled value = cancelled := value
+let is_cancelled () = !cancelled
+
 let take_structured_error message =
   let error = !structured_error in
   structured_error := None;
@@ -1146,7 +1154,8 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                                        ^ text_normal)
                           end
                       in
-                      let step_started = ref false in
+                      let steps_started = Hashtbl.create 4 in
+                      let tool_progress = Hashtbl.create 4 in
                       let ordinals = Hashtbl.create 4 in
                       let next_ordinal kind =
                         let n =
@@ -1165,7 +1174,7 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                       let tool_inputs = Hashtbl.create 4 in
                       let tool_names = Hashtbl.create 4 in
                       let tool_started = Hashtbl.create 4 in
-                      let render_tool ~id ~name ~input ~result ~timestamp =
+                      let render_tool ~id ~name ~input ~result ~metadata ~timestamp =
                         if Hashtbl.mem printed ("tool\000" ^ id) then ()
                         else begin
                           Hashtbl.replace printed ("tool\000" ^ id) "";
@@ -1196,7 +1205,7 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                                       ("status", Json.String "error");
                                       ("input", json_of_message input);
                                       ("error", Json.String message);
-                                      ("metadata", Json.Object []);
+                                      ("metadata", metadata);
                                       ("time", time);
                                     ],
                                   "",
@@ -1208,7 +1217,7 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                                       ("input", json_of_message input);
                                       ("output", Json.String text);
                                       ("title", Json.String name);
-                                      ("metadata", Json.Object []);
+                                      ("metadata", metadata);
                                       ("time", time);
                                     ],
                                   text,
@@ -1221,7 +1230,7 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                                       ("input", json_of_message input);
                                       ("output", Json.String text);
                                       ("title", Json.String name);
-                                      ("metadata", Json.Object []);
+                                      ("metadata", metadata);
                                       ("time", time);
                                     ],
                                   text,
@@ -1281,13 +1290,20 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                         let timestamp = now () in
                         ignore (Turn.reduce state event);
                         match event with
-                        | Turn.Step_start _ ->
-                            if not !step_started then begin
-                              step_started := true;
+                        | Turn.Step_start { index } ->
+                            (* noninteractive.ts: every step (incl.
+                               retries/multi-step tool loops) emits
+                               its own step_start / header. *)
+                            if not (Hashtbl.mem steps_started index) then begin
+                              Hashtbl.replace steps_started index ();
                               let part =
                                 Json.Object
                                   [
-                                    ("id", Json.String (part_id "step-start"));
+                                    ( "id",
+                                      Json.String
+                                        (part_id
+                                           (Printf.sprintf "step-start-%d"
+                                              index)) );
                                     ("sessionID", Json.String session_id);
                                     ("messageID", Json.String assistant_id);
                                     ("type", Json.String "step-start");
@@ -1304,7 +1320,7 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                                       ~some:(fun (m : Message.model_ref) -> m.id)
                                       target.model)
                             end
-                        | Turn.Step_finish { finish; usage; _ } ->
+                        | Turn.Step_finish { index; finish; usage; _ } ->
                             let tokens = Turn.tokens_of_usage usage in
                             let cost =
                               Option.bind usage (fun u -> u.Turn.cost_usd)
@@ -1313,7 +1329,11 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                             let part =
                               Json.Object
                                 [
-                                  ("id", Json.String (part_id "step-finish"));
+                                  ( "id",
+                                    Json.String
+                                      (part_id
+                                         (Printf.sprintf "step-finish-%d"
+                                            index)) );
                                   ("sessionID", Json.String session_id);
                                   ("messageID", Json.String assistant_id);
                                   ("type", Json.String "step-finish");
@@ -1364,8 +1384,18 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                             Hashtbl.replace tool_inputs id input;
                             if not (Hashtbl.mem tool_started id) then
                               Hashtbl.replace tool_started id timestamp
-                        | Turn.Tool_result { id; name; result; _ } ->
-                            render_tool ~id
+                        | Turn.Tool_result { id; name; result; metadata; _ } ->
+                            let metadata =
+                              match metadata with
+                              | Some fields ->
+                                  json_of_message (Message.Object fields)
+                              | None -> (
+                                  match Hashtbl.find_opt tool_progress id with
+                                  | Some fields ->
+                                      json_of_message (Message.Object fields)
+                                  | None -> Json.Object [])
+                            in
+                            render_tool ~metadata ~id
                               ~name:
                                 (Option.value (Hashtbl.find_opt tool_names id)
                                    ~default:name)
@@ -1373,7 +1403,9 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                                 (Option.value (Hashtbl.find_opt tool_inputs id)
                                    ~default:(Message.Object []))
                               ~result ~timestamp
-                        | Turn.Finish _ | Turn.Raw _ | Turn.Compaction _ | Turn.Tool_progress _
+                        | Turn.Tool_progress { id; metadata } ->
+                            Hashtbl.replace tool_progress id metadata
+                        | Turn.Finish _ | Turn.Raw _ | Turn.Compaction _
                         | Turn.Tool_input_delta _
                         | Turn.Tool_input_end _ | Turn.Tool_input_error _ ->
                             ()
@@ -1405,8 +1437,9 @@ let execute ~store ~transport ~sink ?piped ?(directory = Sys.getcwd ())
                       | Error message ->
                           let error = take_structured_error message in
                           Session.record_turn_failure ?error session message;
-                          report_error ~sink ~format:options.format
-                            ~session_id ?error message;
+                          if not !cancelled then
+                            report_error ~sink ~format:options.format
+                              ~session_id ?error message;
                           { base_outcome with exit_code = 1 }
                       | Ok () -> (
                           match Turn.complete state with

@@ -4368,6 +4368,11 @@ let acp_command_hook :
     ref =
   ref None
 
+(* run (noninteractive.ts): forms are never shown on a TTY; a
+   question cancels with feedback, any other input request cancels
+   and fails the run. Set for the duration of [run]. *)
+let noninteractive_forms = ref false
+
 let question_cancelled_feedback =
   "This non-interactive run cannot ask the user questions, so the question \
    was cancelled. Continue without an answer; make reasonable assumptions \
@@ -4515,6 +4520,14 @@ let form_ask ctx ~session_id ~title ~metadata ~fields ?timeout_ms
               (Session_deep.form_cancel ctx.deep ~id:entry.form_id ~message));
         outcome
       in
+      if !noninteractive_forms then
+        settle
+          (Form_cancelled
+             (match Json.find "kind" metadata with
+              | Some (Json.String "question") ->
+                  Some question_cancelled_feedback
+              | _ -> cancel_message))
+      else
       match !acp_elicit_hook with
       | Some elicit -> (
           match
@@ -9958,8 +9971,18 @@ let run_transport ctx (request : Run_cmd.request) emit =
       match
         stream_turn
           ~ask:(fun permission_request ->
-            Permission.noninteractive_reply ~auto:request.auto
-              permission_request)
+            let reply =
+              Permission.noninteractive_reply ~auto:request.auto
+                permission_request
+            in
+            (match reply with
+             | Permission.Reject, _ ->
+                 prerr_endline
+                   ("\x1b[93m\x1b[1m! \x1b[0m"
+                   ^ Permission.noninteractive_requested_message
+                       permission_request)
+             | _ -> ());
+            reply)
           ctx ~session ~agent_id:request.agent
           ~model:(Option.value request.model ~default:empty_model_ref)
           ~emit
@@ -10122,6 +10145,387 @@ let move_session_to ctx (session : Session.t) directory =
       move_one session;
       Ok session
 
+(* run --server (run.ts execute over the client): prompt admitted
+   on the server session, permission asks auto-replied, question
+   forms cancelled with feedback, messages polled until the idle
+   marker after our prompt, then rendered. *)
+let run_signal_exit = ref 0
+
+let run_remote ~endpoint ~(options : Run_cmd.options) ~sink ~directory ~piped =
+  let base =
+    let url = endpoint.Service.url in
+    if String.length url > 0 && url.[String.length url - 1] = '/' then
+      String.sub url 0 (String.length url - 1)
+    else url
+  in
+  let headers =
+    Service.auth_headers endpoint
+    @ [ ("content-type", "application/json");
+        ("x-opencode-directory", directory) ]
+  in
+  let request ~method_ path body =
+    let curl_argv _config =
+      [ "curl"; "-sS"; "-i"; "--max-time"; "30"; "-X"; method_ ]
+      @ List.concat_map
+          (fun (name, value) -> [ "-H"; name ^ ": " ^ value ])
+          headers
+      @ (match body with
+         | Some _ -> [ "--data-binary"; "@-" ]
+         | None -> [])
+      @ [ base ^ path ]
+    in
+    match
+      Http_engine.request ~method_ ~url:(base ^ path) ~headers ~body
+        ~redirects:0 ~curl_argv
+        ~deadline:(Unix.gettimeofday () +. 30.0)
+        ()
+    with
+    | Error _ -> None
+    | Ok collected -> (
+        match Http_engine.split_head collected.raw with
+        | Some (code, _headers, text) -> Some (code, text)
+        | None -> None)
+  in
+  let json_request ~method_ path body =
+    match request ~method_ path body with
+    | Some (code, text) when code >= 200 && code < 300 ->
+        if String.trim text = "" then Some Json.Null
+        else (match Json.parse text with Ok json -> Some json | Error _ -> None)
+    | _ -> None
+  in
+  let data_of json =
+    match Json.find "data" json with Some data -> data | None -> json
+  in
+  let fail ?session_id message =
+    Run_cmd.report_error ~sink ~format:options.Run_cmd.format ?session_id
+      message;
+    1
+  in
+  match Run_cmd.prepare_message options piped with
+  | Error message -> fail message
+  | Ok message -> (
+      match Run_cmd.prepare_files ~directory options.Run_cmd.files with
+      | Error message -> fail message
+      | Ok file_parts ->
+          let prompt_text =
+            String.concat "\n\n"
+              (message
+              :: List.filter_map
+                   (function
+                     | Run_cmd.Text_file text -> Some text
+                     | Run_cmd.Attachment _ -> None)
+                   file_parts)
+          in
+          let files =
+            List.filter_map
+              (function
+                | Run_cmd.Attachment { uri; name } ->
+                    Some
+                      (Json.Object
+                         [ ("uri", Json.String uri);
+                           ("name", Json.String name) ])
+                | Run_cmd.Text_file _ -> None)
+              file_parts
+          in
+          let session_id =
+            match options.Run_cmd.session with
+            | Some id when id <> "" -> Some id
+            | _ ->
+                if options.Run_cmd.continue_ then
+                  match
+                    json_request ~method_:"GET"
+                      "/api/session?limit=50&order=desc" None
+                  with
+                  | Some json -> (
+                      match data_of json with
+                      | Json.Array (first :: _) -> (
+                          match Json.find "id" first with
+                          | Some (Json.String id) -> Some id
+                          | _ -> None)
+                      | _ -> None)
+                  | None -> None
+                else None
+          in
+          let session_id =
+            match session_id with
+            | Some id when not options.Run_cmd.fork -> Some id
+            | Some id ->
+                (match
+                   json_request ~method_:"POST"
+                     ("/api/session/" ^ id ^ "/fork")
+                     (Some "{}")
+                 with
+                 | Some json -> (
+                     match Json.find "id" (data_of json) with
+                     | Some (Json.String forked) -> Some forked
+                     | _ -> Some id)
+                 | None -> Some id)
+            | None -> (
+                let payload =
+                  Json.Object
+                    ([ ("location",
+                         Json.Object
+                           [ ("directory", Json.String directory) ]) ]
+                    @ (match options.Run_cmd.agent with
+                       | Some agent -> [ ("agent", Json.String agent) ]
+                       | None -> [])
+                    @
+                    match options.Run_cmd.title with
+                    | Some title -> [ ("title", Json.String title) ]
+                    | None -> [])
+                in
+                match
+                  json_request ~method_:"POST" "/api/session"
+                    (Some (Json.to_string payload))
+                with
+                | Some json -> (
+                    match Json.find "id" (data_of json) with
+                    | Some (Json.String id) -> Some id
+                    | _ -> None)
+                | None -> None)
+          in
+          match session_id with
+          | None -> fail "Session not found"
+          | Some session_id ->
+              let message_id = Message.create_id () in
+              let payload =
+                Json.Object
+                  [ ("id", Json.String message_id);
+                    ("text", Json.String prompt_text);
+                    ("files", Json.Array files);
+                    ("delivery", Json.String "steer") ]
+              in
+              (match
+                 json_request ~method_:"POST"
+                   ("/api/session/" ^ session_id ^ "/prompt")
+                   (Some (Json.to_string payload))
+               with
+               | None -> fail ~session_id "Prompt was not promoted"
+               | Some _ ->
+                   let replied = Hashtbl.create 8 in
+                   let rec poll () =
+                     if !run_signal_exit <> 0 then begin
+                       ignore
+                         (request ~method_:"POST"
+                            ("/api/session/" ^ session_id ^ "/interrupt")
+                            (Some "{}"));
+                       !run_signal_exit
+                     end
+                     else begin
+                       (* permission asks: auto once / reject+warning *)
+                       (match
+                          json_request ~method_:"GET"
+                            ("/api/session/" ^ session_id ^ "/permission")
+                            None
+                        with
+                        | Some json -> (
+                            match data_of json with
+                            | Json.Array asks ->
+                                List.iter
+                                  (fun ask ->
+                                    match Json.find "id" ask with
+                                    | Some (Json.String id)
+                                      when not (Hashtbl.mem replied id) ->
+                                        Hashtbl.replace replied id ();
+                                        let required =
+                                          match Json.find "metadata" ask with
+                                          | Some metadata ->
+                                              Json.find "required" metadata
+                                              = Some (Json.Bool true)
+                                          | None -> false
+                                        in
+                                        let approve =
+                                          options.Run_cmd.auto && not required
+                                        in
+                                        if not approve then begin
+                                          let action =
+                                            match Json.find "action" ask with
+                                            | Some (Json.String a) -> a
+                                            | _ -> ""
+                                          in
+                                          let resources =
+                                            match Json.find "resources" ask with
+                                            | Some (Json.Array items) ->
+                                                String.concat ", "
+                                                  (List.filter_map
+                                                     Json.as_string items)
+                                            | _ -> ""
+                                          in
+                                          sink.Run_cmd.stderr
+                                            ("\x1b[93m\x1b[1m! \x1b[0mpermission \
+                                              requested: "
+                                            ^ action ^ " (" ^ resources
+                                            ^ "); auto-rejecting\n")
+                                        end;
+                                        ignore
+                                          (request ~method_:"POST"
+                                             ("/api/session/" ^ session_id
+                                             ^ "/permission/" ^ id ^ "/reply")
+                                             (Some
+                                                (Json.to_string
+                                                   (Json.Object
+                                                      ([ ("decision",
+                                                           Json.String
+                                                             (if approve
+                                                              then "once"
+                                                              else "reject")) ]
+                                                      @
+                                                      if approve then []
+                                                      else
+                                                        [ ("message",
+                                                           Json.String
+                                                             Permission
+                                                             .permission_rejected_feedback)
+                                                        ])))))
+                                    | _ -> ())
+                                  asks
+                            | _ -> ())
+                        | None -> ());
+                       (* question forms: cancel with feedback *)
+                       (match
+                          json_request ~method_:"GET"
+                            ("/api/session/" ^ session_id ^ "/form") None
+                        with
+                        | Some json -> (
+                            match data_of json with
+                            | Json.Array forms ->
+                                List.iter
+                                  (fun form ->
+                                    match Json.find "id" form with
+                                    | Some (Json.String id)
+                                      when not (Hashtbl.mem replied id) ->
+                                        Hashtbl.replace replied id ();
+                                        let question =
+                                          match Json.find "metadata" form with
+                                          | Some metadata ->
+                                              Json.find "kind" metadata
+                                              = Some (Json.String "question")
+                                          | None -> false
+                                        in
+                                        ignore
+                                          (request ~method_:"DELETE"
+                                             ("/api/session/" ^ session_id
+                                             ^ "/form/" ^ id
+                                             ^ if question then
+                                                 "?message="
+                                                 ^ question_cancelled_feedback
+                                               else "")
+                                             None)
+                                    | _ -> ())
+                                  forms
+                            | _ -> ())
+                        | None -> ());
+                       match
+                         json_request ~method_:"GET"
+                           ("/api/session/" ^ session_id
+                           ^ "/message?limit=200&order=asc")
+                           None
+                       with
+                       | Some json -> (
+                           match data_of json with
+                           | Json.Array messages ->
+                               let after =
+                                 let rec go seen = function
+                                   | [] -> []
+                                   | m :: rest ->
+                                       if seen then m :: go true rest
+                                       else if
+                                         Json.find "id" m
+                                         = Some (Json.String message_id)
+                                       then go true rest
+                                       else go false rest
+                                 in
+                                 go false messages
+                               in
+                               let idle =
+                                 List.find_opt
+                                   (fun m ->
+                                     Json.find "type" m
+                                     = Some (Json.String "idle"))
+                                   after
+                               in
+                               (match idle with
+                                | None ->
+                                    Thread.delay 0.2;
+                                    poll ()
+                                | Some idle ->
+                                    let outcome =
+                                      match Json.find "outcome" idle with
+                                      | Some (Json.String o) -> o
+                                      | _ -> "succeeded"
+                                    in
+                                    List.iter
+                                      (fun m ->
+                                        if
+                                          Json.find "type" m
+                                          = Some (Json.String "assistant")
+                                        then
+                                          match Json.find "content" m with
+                                          | Some (Json.Array parts) ->
+                                              List.iter
+                                                (fun part ->
+                                                  match
+                                                    ( Json.find "type" part,
+                                                      Json.find "text" part )
+                                                  with
+                                                  | Some (Json.String "text"),
+                                                    Some (Json.String text)
+                                                    when String.trim text <> ""
+                                                    ->
+                                                      if
+                                                        options.Run_cmd.format
+                                                        = Run_cmd.Json
+                                                      then
+                                                        sink.Run_cmd.stdout
+                                                          (Json.to_string
+                                                             (Json.Object
+                                                                [ ("type",
+                                                                   Json.String
+                                                                     "text");
+                                                                  ("timestamp",
+                                                                   Json.Number
+                                                                     (Int64
+                                                                      .to_string
+                                                                        (Message
+                                                                         .now_ms
+                                                                           ())));
+                                                                  ("sessionID",
+                                                                   Json.String
+                                                                     session_id);
+                                                                  ("part",
+                                                                   part) ])
+                                                          ^ "\n")
+                                                      else
+                                                        sink.Run_cmd.stdout
+                                                          (String.trim text
+                                                          ^ "\n")
+                                                  | _ -> ())
+                                                parts
+                                          | _ -> ())
+                                      after;
+                                    if outcome = "succeeded" then 0
+                                    else begin
+                                      let message =
+                                        match Json.find "error" idle with
+                                        | Some error -> (
+                                            match Json.find "message" error with
+                                            | Some (Json.String m) -> m
+                                            | _ -> "Session " ^ outcome)
+                                        | None -> "Session " ^ outcome
+                                      in
+                                      fail ~session_id message
+                                    end)
+                           | _ ->
+                               Thread.delay 0.2;
+                               poll ())
+                       | None ->
+                           Thread.delay 0.2;
+                           poll ()
+                     end
+                   in
+                   poll ()))
+
+
 let run_command args =
   if has_help args then begin
     print_string run_help;
@@ -10145,12 +10549,36 @@ let run_command args =
             is_tty = Unix.isatty Unix.stdout;
           }
         in
+        (* SIGINT/SIGTERM/SIGHUP (index.ts + shutdown-deadline):
+           cancel the session, persist, exit 130/143. *)
+        run_signal_exit := 0;
+        Run_cmd.set_cancelled false;
+        noninteractive_forms := true;
+        let on_signal code _ =
+          run_signal_exit := code;
+          Run_cmd.set_cancelled true;
+          List.iter
+            (fun id -> ignore (Session_execution.interrupt id))
+            (Session_execution.active ())
+        in
+        let old_int = Sys.signal Sys.sigint (Sys.Signal_handle (on_signal 130)) in
+        let old_term =
+          Sys.signal Sys.sigterm (Sys.Signal_handle (on_signal 143))
+        in
+        let old_hup = Sys.signal Sys.sighup (Sys.Signal_handle (on_signal 143)) in
+        let restore_signals () =
+          ignore (Sys.signal Sys.sigint old_int);
+          ignore (Sys.signal Sys.sigterm old_term);
+          ignore (Sys.signal Sys.sighup old_hup);
+          noninteractive_forms := false
+        in
         (* run.ts validates fork/worktree before reading stdin: a
            bad combination must not block on an open pipe. *)
         match Run_cmd.validate options with
         | Error message ->
             Run_cmd.report_error ~sink ~format:options.Run_cmd.format
               message;
+            restore_signals ();
             close_context ctx;
             1
         | Ok () ->
@@ -10203,7 +10631,41 @@ let run_command args =
                    Ok location.directory
                | Error error -> Error (Worktree.error_message error)))
         in
+        let server_outcome =
+          match (worktree_directory, options.Run_cmd.server) with
+          | Ok directory, Some _ -> (
+              if options.Run_cmd.standalone then
+                Some
+                  (Run_cmd.report_error ~sink
+                     ~format:options.Run_cmd.format
+                     "--server and --standalone cannot be combined";
+                   1)
+              else
+                match
+                  Service.resolve_connection
+                    ?server:options.Run_cmd.server ~standalone:false
+                    ~autostart:false ~mismatch:`Ignore ~version
+                    (Global_paths.current ()) ()
+                with
+                | Error message ->
+                    Some
+                      (Run_cmd.report_error ~sink
+                         ~format:options.Run_cmd.format message;
+                       1)
+                | Ok connection ->
+                    Some
+                      (run_remote
+                         ~endpoint:(Service.connection_endpoint connection)
+                         ~options ~sink ~directory ~piped))
+          | _ -> None
+        in
         let outcome =
+          match server_outcome with
+          | Some code ->
+              { Run_cmd.exit_code = code; session_id = None; resume = false;
+                forked_from = None; title = None; archived = false;
+                worktree = options.worktree }
+          | None -> (
           match worktree_directory with
           | Error message ->
               Run_cmd.report_error ~sink ~format:options.Run_cmd.format
@@ -10225,7 +10687,7 @@ let run_command args =
                   | Some _ -> Ok ()
                   | None ->
                       Error (Printf.sprintf "Agent not found: %S" agent))
-                options
+                options)
         in
         (match outcome.Run_cmd.session_id with
          | Some session_id -> (
@@ -10233,8 +10695,9 @@ let run_command args =
              | Some session -> persist_session ctx session
              | None -> ())
          | None -> ());
+        restore_signals ();
         close_context ctx;
-        outcome.exit_code
+        if !run_signal_exit <> 0 then !run_signal_exit else outcome.exit_code
 
 (* --- mini / root TUI --- *)
 
