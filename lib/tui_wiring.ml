@@ -1996,6 +1996,10 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
            | Tui_app.Connect_oauth_copy _
            | Tui_app.Connect_oauth_complete _
            | Tui_app.Connect_form_answer _ ) as connect_action ->
+             (* paint the Starting authorization panel before the
+                executor's synchronous device-code request, like
+                the original's async authorize *)
+             draw ~force:true ();
              state := hooks.on_connect_action !state connect_action
          | _ -> ());
         !state
@@ -3046,6 +3050,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
            | Connect_account_delete _ | Connect_oauth_open _
            | Connect_oauth_copy _ | Connect_oauth_complete _
            | Connect_form_answer _ ) as action ->
+             draw ~force:true ();
              state := hooks.on_connect_action !state action;
              let next, active = hooks.on_connect_poll !state in
              state := next;

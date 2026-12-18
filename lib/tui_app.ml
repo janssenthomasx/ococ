@@ -2686,6 +2686,31 @@ let rec open_connect_method state (choice : Connect.choice) =
     | _ -> None
   in
   match form with
+  | Some fields
+    when fields <> []
+         && not
+              (List.exists
+                 (function `Ask _ -> true | `Default _ -> false)
+                 (Connect.form_plan fields [])) ->
+      (* Hidden-only form (the OpenCode account server field):
+         the original submits the defaults immediately instead
+         of showing a form. Parking in Connect_form rendered
+         "Connecting..." and only finished on the next keypress,
+         so the login panel appeared seconds late (or never
+         until input). Open the method view now and hand the
+         executor the default answers, exactly as
+         connect_form_finish does after the last field. *)
+      let answers =
+        Connect.form_plan fields []
+        |> List.filter_map (function
+             | `Default field ->
+                 Option.map (fun value -> (field.Auth_login.key, value)) field.default
+             | `Ask _ -> None)
+      in
+      let state, _action = open_connect_method_direct state choice in
+      ( state,
+        Connect_form_answer
+          (integration.id, Connect.method_value method_, answers) )
   | Some fields when fields <> [] ->
       let title =
         match method_ with

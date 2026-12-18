@@ -10054,25 +10054,36 @@ let auth_http_body ~method_ ~url ~headers ~body ~curl_argv =
           | Error _ -> Error text)
       | _ -> Error (if text = "" then "request failed" else text))
 
+(* provider/opencode.ts send(): acceptJson + schemaBodyJson, and
+   every Console request carries App.useragent via mapRequest.
+   The replica sent neither accept nor User-Agent on the device
+   flow, so the request shape differed from the original. *)
 let auth_http_json ~url ~body ~headers =
+  let headers =
+    ("accept", "application/json")
+    :: ("content-type", "application/json")
+    :: ("user-agent", user_agent ())
+    :: headers
+  in
   let curl_argv _config =
-    [ "curl"; "-sS"; "--max-time"; "30"; "-X"; "POST"; url;
-      "-H"; "content-type: application/json" ]
+    [ "curl"; "-sS"; "--max-time"; "30"; "-X"; "POST"; url ]
     @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) headers
     @ [ "--data-binary"; "@-" ]
   in
-  auth_http_body ~method_:"POST" ~url
-    ~headers:(("content-type", "application/json") :: headers)
+  auth_http_body ~method_:"POST" ~url ~headers
     ~body:(Some (Json.to_string body)) ~curl_argv
 
 let auth_http_get_json ~url ~headers =
+  let headers =
+    ("accept", "application/json")
+    :: ("user-agent", user_agent ())
+    :: headers
+  in
   let curl_argv _config =
-    [ "curl"; "-sS"; "--max-time"; "30"; url; "-H"; "accept: application/json" ]
+    [ "curl"; "-sS"; "--max-time"; "30"; url ]
     @ List.concat_map (fun (k, v) -> [ "-H"; k ^ ": " ^ v ]) headers
   in
-  auth_http_body ~method_:"GET" ~url
-    ~headers:(("accept", "application/json") :: headers)
-    ~body:None ~curl_argv
+  auth_http_body ~method_:"GET" ~url ~headers ~body:None ~curl_argv
 
 (* Oauth_exec transport: the shared Http_engine transport in
    Oauth_exec (status/headers/body, no redirect following --
@@ -10394,15 +10405,28 @@ let auth_client ctx : Auth_login.client =
                         let headers =
                           [ ("authorization", "Bearer " ^ access) ]
                         in
-                        let user =
-                          auth_http_get_json
-                            ~url:(Connect.console_user_url ~server)
-                            ~headers
+                        (* credential(): user + orgs concurrent
+                           (Effect.all concurrency 2), not serial *)
+                        let user_slot = ref None in
+                        let user_thread =
+                          Thread.create
+                            (fun () ->
+                              user_slot :=
+                                Some
+                                  (auth_http_get_json
+                                     ~url:(Connect.console_user_url ~server)
+                                     ~headers))
+                            ()
                         in
                         let orgs_json =
                           auth_http_get_json
                             ~url:(Connect.console_orgs_url ~server)
                             ~headers
+                        in
+                        Thread.join user_thread;
+                        let user =
+                          Option.value !user_slot
+                            ~default:(Error "request failed")
                         in
                         let orgs =
                           match orgs_json with
