@@ -2065,7 +2065,23 @@ let session_wait ctx params =
       Ok no_content)
 
 let session_background ctx params =
-  with_session ctx params (fun _session_id _session -> Ok no_content)
+  with_session ctx params (fun session_id session ->
+      let backgrounded = Background_jobs.background_all session_id in
+      if backgrounded <> [] then
+        ignore
+          (Session_deep.admit ctx.deep ~session_id
+             ~id:(Message.create_id ()) ~kind:"synthetic"
+             ~payload:
+               (Json.Object
+                  [
+                    ( "text",
+                      Json.String
+                        (Background_jobs.background_synthetic_text
+                           backgrounded) );
+                  ])
+             ~delivery:"steer"
+             ~admitted_after:(List.length (Session.history session)));
+      Ok no_content)
 
 (* SessionEnvironment global service; cleared on session remove. *)
 

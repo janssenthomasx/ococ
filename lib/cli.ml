@@ -5168,13 +5168,9 @@ let wait_handler_of ctx ~session =
       | _ -> false
     in
     let collect claimable running_ids cap_ms steer_check =
-      List.iter (fun id -> ignore (Codemode_exec.claim_job id)) claimable;
-      List.iter
-        (fun id ->
-          match Background_jobs.find session.Session.id id with
-          | Some job -> Background_jobs.claim job
-          | None -> ())
-        claimable;
+      (* Job.collect: claim only jobs already finished when the
+         wait ends; still-running jobs keep their completion
+         notice. *)
       let deadline =
         Unix.gettimeofday () +. (float_of_int cap_ms /. 1000.)
       in
@@ -5239,6 +5235,13 @@ let wait_handler_of ctx ~session =
                         output_length = None;
                       })))
       in
+      List.iter
+        (fun (entry : Tool_hooks.Wait.finished) ->
+          ignore (Codemode_exec.claim_job entry.id);
+          match Background_jobs.find session.Session.id entry.id with
+          | Some job -> Background_jobs.claim job
+          | None -> ())
+        finished;
       (woke_by, finished)
     in
     let get id =

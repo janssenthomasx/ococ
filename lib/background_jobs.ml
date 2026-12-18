@@ -177,3 +177,79 @@ let cancel_session session_id =
   List.iter
     (fun job -> if job.status = Running then ignore (cancel session_id job.id))
     (list session_id)
+
+(* jobs.block/backgroundAll: foreground shell and codemode execute
+   register as blocking; session.background (ctrl+b) flips every
+   blocking entry for the session, the waiter polls and returns its
+   background result. *)
+type blocking = {
+  b_session_id : string;
+  b_id : string;
+  b_type : string;
+  b_title : string;
+  b_flag : bool ref;
+  b_started : float;
+}
+
+let blocking_entries : blocking list ref = ref []
+
+let register_blocking ~session_id ~id ~type_ ~title =
+  let flag = ref false in
+  with_lock (fun () ->
+      blocking_entries :=
+        { b_session_id = session_id; b_id = id; b_type = type_;
+          b_title = title; b_flag = flag;
+          b_started = Unix.gettimeofday () }
+        :: List.filter (fun b -> b.b_id <> id) !blocking_entries);
+  flag
+
+let unregister_blocking id =
+  with_lock (fun () ->
+      blocking_entries :=
+        List.filter (fun b -> b.b_id <> id) !blocking_entries)
+
+let background_all session_id =
+  with_lock (fun () ->
+      let mine, rest =
+        List.partition
+          (fun b -> b.b_session_id = session_id && not !(b.b_flag))
+          !blocking_entries
+      in
+      List.iter (fun b -> b.b_flag := true) mine;
+      blocking_entries := rest @ mine;
+      List.rev mine
+      |> List.map (fun b ->
+             (b.b_type, if b.b_title = "" then b.b_id else b.b_title)))
+
+let background_synthetic_text backgrounded =
+  String.concat "\n"
+    ([
+       "User requested that active blocking work be moved to the background.";
+       "";
+       "Backgrounded work:";
+     ]
+    @ List.map (fun (type_, title) -> "- " ^ type_ ^ ": " ^ title) backgrounded
+    @ [
+        "";
+        "The backgrounded work is still unfinished. Move on to other work if you can. If there is nothing else useful to do, finish your response. Do not wait, sleep, poll, or report the backgrounded work as complete until a later completion notification is added to the conversation.";
+      ])
+
+let all_jobs () =
+  with_lock (fun () ->
+      let all = List.rev !jobs in
+      List.iter refresh all;
+      all)
+
+let cancel_any id =
+  match List.find_opt (fun j -> j.id = id) (all_jobs ()) with
+  | None -> Missing
+  | Some job -> cancel job.session_id id
+
+let blocking_hint session_id =
+  with_lock (fun () ->
+      List.find_opt
+        (fun b ->
+          b.b_session_id = session_id && not !(b.b_flag)
+          && Unix.gettimeofday () -. b.b_started >= 3.0)
+        !blocking_entries
+      |> Option.map (fun b -> b.b_id))

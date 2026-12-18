@@ -3003,7 +3003,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
           | _ -> ());
          match action with
          | Tui_app.Exit -> ()
-         | Continue | Interrupt | Permission_reply _ -> loop ()
+         | Continue | Interrupt | Background | Permission_reply _ -> loop ()
          | Submit prompt ->
              (* user message enters the transcript waterfall before
                 the (blocking) transport drive starts *)

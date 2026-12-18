@@ -728,6 +728,14 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell
         in
         if background then background_result false
         else
+          let bg_flag =
+            match session_id with
+            | Some session_id ->
+                Some
+                  (Background_jobs.register_blocking ~session_id
+                     ~id:shell_id ~type_:"shell" ~title:input.command)
+            | None -> None
+          in
           let deadline = started +. (float_of_int timeout_ms /. 1000.) in
           let rec wait () =
             match Unix.waitpid [ Unix.WNOHANG ] pid with
@@ -752,6 +760,9 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell
                   reap ();
                   `Interrupted
                 end
+                else if
+                  match bg_flag with Some flag -> !flag | None -> false
+                then `Backgrounded
                 else if Unix.gettimeofday () >= deadline then `Timeout
                 else begin
                   Unix.sleepf 0.02;
@@ -762,7 +773,10 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell
                 `Exited (None, Some (signal_name signal))
             | _, Unix.WSTOPPED _ -> wait ()
           in
-          match wait () with
+          let wait_result = wait () in
+          Background_jobs.unregister_blocking shell_id;
+          match wait_result with
+          | `Backgrounded -> background_result false
           | `Interrupted ->
               let text, truncated =
                 truncate_file ~full_output_path:output_path output_path

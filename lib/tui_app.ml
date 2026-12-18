@@ -290,6 +290,7 @@ type action =
   | Shell_command of string
   | Command of string
   | Interrupt
+  | Background
   | Permission_reply of Mini_service.permission_reply
   | Activate_session of string
   | Model_selected of string
@@ -4415,6 +4416,30 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
           let next =
             match action with
             | Continue | Interrupt | Permission_reply _ -> next
+            | Background ->
+                let session_id = (tui before).Tui.session.Session.id in
+                let backgrounded =
+                  Background_jobs.background_all session_id
+                in
+                if backgrounded = [] then next
+                else
+                  {
+                    next with
+                    queued =
+                      next.queued
+                      @ [
+                          {
+                            pending_session_id = session_id;
+                            pending_id =
+                              "msg_" ^ Message.Identifier.ascending ();
+                            pending_text =
+                              Background_jobs.background_synthetic_text
+                                backgrounded;
+                            pending_files = [];
+                            pending_delivery = Steer;
+                          };
+                        ];
+                  }
             | Activate_session session_id ->
                 pending := !pending @ [ `Action action ];
                 switch_target := Some session_id;
@@ -7109,6 +7134,38 @@ let content_lines_inner ?color ~width ~height state =
     else
       let composer_top = slot_compose state "session.composer.top" [] in
       let dock = queued_dock_lines ?color ~width state in
+      let dock =
+        (* BackgroundToolHint: after 3s of a blocking shell/
+           execute, muted hint above the composer. *)
+        match
+          Background_jobs.blocking_hint
+            (tui state).Tui.session.Session.id
+        with
+        | None -> dock
+        | Some _ ->
+            let theme = (tui state).Tui.theme in
+            let shortcut =
+              match
+                Tui_keybind.keys_for state.screens.keybinds "session.background"
+              with
+              | key :: _ -> Some key
+              | [] -> None
+            in
+            (match shortcut with
+             | None -> dock
+             | Some shortcut ->
+                 [
+                   Tui.pad width "";
+                   "   "
+                   ^ styled ?color state ~fg:theme.Tui_theme.text_muted
+                       "Press "
+                   ^ styled ?color state ~fg:theme.Tui_theme.text_base
+                       shortcut
+                   ^ styled ?color state ~fg:theme.Tui_theme.text_muted
+                       " to move running work to the background";
+                 ]
+                 @ dock)
+      in
       let bottom =
         if awaiting_visible_permission state then
           List.map (Tui.pad width) composer_top
@@ -11163,6 +11220,11 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     dispatch_command state "terminal.suspend"
                   else if bound state "open.menu" event then
                     dispatch_command state "open.menu"
+                  else if
+                    bound state "session.background" event
+                    && state.input.autocomplete = None
+                    && is_running state
+                  then (state, Background)
                   else if
                     bound state "session.interrupt" event
                     && state.input.autocomplete = None

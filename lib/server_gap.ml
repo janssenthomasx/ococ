@@ -4124,18 +4124,28 @@ let rpc_call state request params =
 (* --- job.cancel (handlers/job.ts): cancelling a finished or
    unknown job does nothing. --- *)
 
-let job_cancel state params =
+let job_json (job : Background_jobs.job) =
+  Json.Object
+    ([
+       ("id", Json.String job.id);
+       ("kind", Json.String (Background_jobs.kind_to_string job.kind));
+       ("sessionID", Json.String job.session_id);
+       ( "status",
+         Json.String (Background_jobs.status_to_string job.status) );
+     ]
+    @ (match job.command with
+       | Some command -> [ ("command", Json.String command) ]
+       | None -> [])
+    @ (match job.path with
+       | Some path -> [ ("path", Json.String path) ]
+       | None -> [])
+    @ match job.model with
+      | Some model -> [ ("model", Json.String model) ]
+      | None -> [])
+
+let job_cancel _state params =
   let id = Option.value (List.assoc_opt "id" params) ~default:"" in
-  let jobs = collection state "job" in
-  jobs :=
-    List.map
-      (fun item ->
-        if item_id item = Some id then
-          merge
-            (Json.Object [ ("status", Json.String "cancelled") ])
-            item
-        else item)
-      !jobs;
+  ignore (Background_jobs.cancel_any id);
   no_content
 
 (* --- skill.file (handlers/skill.ts) --- *)
@@ -11083,21 +11093,26 @@ let handler state (request : Http_server.request)
   | "rpc.call" -> Some (rpc_call state request params)
   | "experimental.job.cancel" -> Some (job_cancel state params)
   | "experimental.job.list" ->
-      let jobs = !(collection state "job") in
-      let filter name field =
-        match Http_server.query_param request name with
-        | None -> fun _ -> true
-        | Some value -> fun item -> string_field item field = Some value
+      let session_filter = Http_server.query_param request "sessionID" in
+      let kind_filter = Http_server.query_param request "kind" in
+      let status_filter = Http_server.query_param request "status" in
+      let jobs =
+        Background_jobs.all_jobs ()
+        |> List.filter (fun (job : Background_jobs.job) ->
+               (match session_filter with
+                | None -> true
+                | Some id -> job.session_id = id)
+               && (match kind_filter with
+                   | None -> true
+                   | Some kind ->
+                       Background_jobs.kind_to_string job.kind = kind)
+               && match status_filter with
+                  | None -> true
+                  | Some status ->
+                      Background_jobs.status_to_string job.status = status)
+        |> List.map job_json
       in
-      Some
-        (plain
-           (Json.Array
-              (List.filter
-                 (fun item ->
-                   filter "sessionID" "sessionID" item
-                   && filter "kind" "kind" item
-                   && filter "status" "status" item)
-                 jobs)))
+      Some (plain (Json.Array jobs))
   | "experimental.skill.file" -> Some (skill_file state request params)
   | "integration.get" | "experimental.integration.wellknown.add"
   | "integration.connect.key" | "integration.connect.external"

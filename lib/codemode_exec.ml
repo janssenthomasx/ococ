@@ -4958,7 +4958,7 @@ let cancel_job id =
   cancelled
 
 (* Blocks until the job settles (or timeout_ms passes) *)
-let wait_job ?timeout_ms id =
+let wait_job ?timeout_ms ?background_flag id =
   let deadline =
     Option.map
       (fun timeout -> Unix.gettimeofday () +. (float_of_int timeout /. 1000.))
@@ -4977,6 +4977,9 @@ let wait_job ?timeout_ms id =
     | Some outcome -> Some outcome
     | None ->
         if not known then None
+        else if
+          match background_flag with Some flag -> !flag | None -> false
+        then None
         else if
           match deadline with
           | Some deadline -> Unix.gettimeofday () >= deadline
@@ -5784,11 +5787,17 @@ let execute_tool_full (host : host) ~session_id ?(mode = Codemode.plain_mode)
           | _ -> None
         in
         let job = start_job host ~session_id ~mode ~diffs:collector code in
-        (match
-           wait_job
-             ~timeout_ms:(Option.value timeout_ms ~default:block_timeout_ms)
-             job.id
-         with
+        let bg_flag =
+          Background_jobs.register_blocking ~session_id ~id:job.id
+            ~type_:"codemode" ~title:""
+        in
+        let wait_result =
+          wait_job
+            ~timeout_ms:(Option.value timeout_ms ~default:block_timeout_ms)
+            ~background_flag:bg_flag job.id
+        in
+        Background_jobs.unregister_blocking job.id;
+        (match wait_result with
          | Some outcome ->
              ignore (claim_job job.id);
              settled outcome
