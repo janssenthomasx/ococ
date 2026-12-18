@@ -43,7 +43,9 @@ let () =
   in
   assert ok;
   assert (!emitted = [ "\027]52;c;aGVsbG8=\007" ]);
-  assert (List.length !ran = 1);
+  (* wl-copy/xclip/xsel skipped without WAYLAND_DISPLAY/DISPLAY;
+     pbcopy and clip.exe are tried and fail, copy still ok. *)
+  assert (List.length !ran = 2);
   (* Remote SSH: host skipped, terminal only. *)
   emitted := [];
   ran := [];
@@ -55,7 +57,8 @@ let () =
   assert ok;
   assert (!ran = []);
   assert (!emitted = [ "\027]52;c;aGVsbG8=\007" ]);
-  (* tmux: OSC 52 rides DCS passthrough. *)
+  (* tmux: raw OSC 52 plus DCS passthrough (either may be the
+     one the setup honors; see test_copyfix). *)
   emitted := [];
   let ok =
     Tui_effects.copy_to_clipboard ~emit ~run
@@ -63,7 +66,9 @@ let () =
       ~exists:(fun _ -> false) "hi"
   in
   assert ok;
-  assert (!emitted = [ "\027Ptmux;\027\027]52;c;aGk=\007\027\\" ]);
+  assert (
+    !emitted
+    = [ "\027]52;c;aGk=\007\027Ptmux;\027\027]52;c;aGk=\007\027\\" ]);
   (* NUL stripped before both routes; astral plane surrogate pair. *)
   assert (Tui_effects.utf16le_bom "😀" = "\xff\xfe\x3d\xd8\x00\xde");
   emitted := [];

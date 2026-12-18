@@ -243,14 +243,31 @@ let base64 alphabet_input =
 
 let osc52 text = "\027]52;c;" ^ base64 text ^ "\007"
 
-(* Inside tmux/screen the sequence must ride the DCS passthrough
-   or the multiplexer swallows it and the outer terminal (the one
-   owning the clipboard) never sees it. *)
+(* Inside tmux/screen the sequence can ride the DCS passthrough
+   to the outer terminal (the one owning the clipboard). *)
 let osc52_wrapped ~env text =
   let seq = osc52 text in
   if env "TMUX" <> None then
     "\027Ptmux;\027" ^ seq ^ "\027\\"
   else if env "STY" <> None then "\027P" ^ seq ^ "\027\\"
+  else seq
+
+(* Every terminal route at once (same payload, idempotent):
+   Google Cloud Shell runs the shell inside tmux, where the DCS
+   passthrough alone is silently dropped -- tmux >= 3.3 defaults
+   allow-passthrough off, and raw OSC 52 is only forwarded when
+   set-clipboard plus the outer Ms capability line up, which the
+   stock xterm-256color terminfo lacks. That left the copy glyph
+   and drag-select copy dead in Cloud Shell (xclip has no
+   DISPLAY there either). So inside a multiplexer emit raw AND
+   DCS-wrapped, and copy_to_clipboard additionally routes
+   through tmux itself (load-buffer -w), which makes the tmux
+   server emit OSC 52 to the attached client under stock
+   defaults. Whichever route the setup honors lands the copy. *)
+let osc52_sequences ~env text =
+  let seq = osc52 text in
+  if env "TMUX" <> None || env "STY" <> None then
+    seq ^ osc52_wrapped ~env text
   else seq
 
 (* clip.exe decodes stdin in the console ANSI/OEM codepage unless
@@ -316,10 +333,23 @@ let command_exists command =
 let copy_to_clipboard
     ?(emit =
       fun text ->
-        if Unix.isatty Unix.stdout then begin
-          output_string stdout text;
-          flush stdout
-        end)
+        (* Raw fd write loop, like Tui_notty.write_frame: the
+           OCaml stdout channel buffers and chunks large payloads,
+           so a concurrent frame write could interleave inside
+           the OSC 52 sequence and corrupt it. *)
+        if Unix.isatty Unix.stdout then
+          try
+            let bytes = Bytes.of_string text in
+            let rec go offset =
+              if offset < Bytes.length bytes then
+                let written =
+                  Unix.write Unix.stdout bytes offset
+                    (Bytes.length bytes - offset)
+                in
+                if written > 0 then go (offset + written)
+            in
+            go 0
+          with Unix.Unix_error _ -> ())
     ?(env = Sys.getenv_opt) ?(exists = command_exists)
     ?(run = fun command text ->
       (* Not open_process_out: its parent write end is not
@@ -345,7 +375,15 @@ let copy_to_clipboard
     text =
   (* Original strips NUL before any destination. *)
   let text = String.concat "" (String.split_on_char '\000' text) in
-  emit (osc52_wrapped ~env text);
+  emit (osc52_sequences ~env text);
+  (* tmux route: load-buffer -w makes the tmux server send the
+     buffer to the attached client's clipboard (OSC 52) even
+     under stock defaults where both raw OSC 52 forwarding and
+     DCS passthrough are off -- the Google Cloud Shell setup.
+     This is a terminal route, not a host route, so it runs in
+     remote sessions too. *)
+  if env "TMUX" <> None && exists "tmux load-buffer -w -" then
+    ignore (try run "tmux load-buffer -w -" text with _ -> false);
   let remote =
     env "SSH_CONNECTION" <> None || env "SSH_CLIENT" <> None
     || env "SSH_TTY" <> None || env "MOSH_CONNECTION" <> None
@@ -356,18 +394,36 @@ let copy_to_clipboard
        bridges (xclip/wl-copy) sync unreliably and garble. *)
     let wsl = env "WSL_DISTRO_NAME" <> None || env "WSL_INTEROP" <> None in
     let commands =
-      if wsl then [ "clip.exe" ] else clipboard_commands
+      if wsl then [ "clip.exe" ]
+      else
+        (* A display tool without its display can only fail (and
+           used to shadow working later candidates); skip it and
+           try each remaining candidate until one accepts. *)
+        List.filter
+          (fun command ->
+            if command = "wl-copy" then env "WAYLAND_DISPLAY" <> None
+            else if
+              command = "xclip -selection clipboard"
+              || command = "xsel --clipboard --input"
+            then env "DISPLAY" <> None
+            else true)
+          clipboard_commands
     in
-    match List.find_opt exists commands with
-    | Some command ->
-        let payload =
-          if command = "clip.exe" then utf16le_bom text else text
-        in
-        (* Terminal route already attempted; host failure (tool
-           present but no display) must not fail the copy. *)
-        ignore (try run command payload with _ -> false);
-        true
-    | None -> true
+    let rec try_commands = function
+      | [] -> ()
+      | command :: rest ->
+          if not (exists command) then try_commands rest
+          else
+            let payload =
+              if command = "clip.exe" then utf16le_bom text else text
+            in
+            (* Terminal routes already attempted; host failure
+               must not fail the copy. *)
+            if try run command payload with _ -> false then ()
+            else try_commands rest
+    in
+    try_commands commands;
+    true
 
 (* util/open openUrl: platform opener, best effort *)
 let open_url url =
