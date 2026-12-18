@@ -305,6 +305,7 @@ let commands_with ?(plugin_commands = []) ~entries ~mcp_prompts (config : Config
       (function
         | Config_load.Document { info; _ } -> configured_of info
         | Config_load.Integration { info; _ } -> configured_of info
+        | Config_load.Wellknown { info; _ } -> configured_of info
         | Config_load.Directory directory ->
             scan_markdown_commands directory
             |> List.map (fun command -> (command.name, command.description)))
@@ -381,11 +382,22 @@ let repository_cache_path ~repos repository branch =
   | _ -> None
 
 let references ~directory ~home ~repos entries =
+  (* Well-known documents are documents without a path
+     (config/plugin/reference.ts): base is the location. *)
+  let entries =
+    List.map
+      (function
+        | Config_load.Wellknown { info; _ } ->
+            Config_load.Document { path = None; info }
+        | entry -> entry)
+      entries
+  in
   List.concat_map
     (fun entry ->
       match entry with
       | Config_load.Directory _ -> []
       | Config_load.Integration _ -> []
+      | Config_load.Wellknown _ -> []
       | Config_load.Document { path; info } -> (
           let base =
             match path with
@@ -799,6 +811,9 @@ let policies entries =
                         | None -> Some "")))
       | Config_load.Document { info; _ } ->
           Option.value info.Config.policies ~default:[]
+          |> List.filter_map normalize_policy
+      | Config_load.Wellknown { info; _ } ->
+          Option.value info.Config.policies ~default:[]
           |> List.filter_map normalize_policy)
     entries
 
@@ -860,6 +875,8 @@ let resolve_flags ?(getenv = Sys.getenv_opt) ~channel entries =
     | Config_load.Document { info; _ } ->
         List.assoc_opt "experimental" info.Config.extra
     | Config_load.Integration { info; _ } ->
+        List.assoc_opt "experimental" info.Config.extra
+    | Config_load.Wellknown { info; _ } ->
         List.assoc_opt "experimental" info.Config.extra
     | Config_load.Directory _ -> None
   in
@@ -973,6 +990,10 @@ let policies_evaluation entries =
       | Config_load.Document { info; _ } ->
           List.rev
             (Option.value info.Config.policies ~default:[]
+            |> List.filter_map normalize_policy)
+      | Config_load.Wellknown { info; _ } ->
+          List.rev
+            (Option.value info.Config.policies ~default:[]
             |> List.filter_map normalize_policy))
     entries
 
@@ -1023,6 +1044,8 @@ let entry_json = function
       obj [ ("type", str "directory"); ("path", str path) ]
   | Config_load.Integration { info; _ } ->
       (* Wire Entry schema strips organization (schema/config.ts). *)
+      obj [ ("type", str "document"); ("info", Config.info_to_json info) ]
+  | Config_load.Wellknown { info; _ } ->
       obj [ ("type", str "document"); ("info", Config.info_to_json info) ]
 
 let entries_json entries = List.map entry_json entries

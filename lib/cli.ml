@@ -2649,32 +2649,178 @@ let load_config_only () =
    defect 500 shape. CLI commands keep raising. *)
 let serve_config_defect : string option ref = ref None
 
-(* Console integration document (plugin/provider/opencode.ts):
-   policies + organization from credential metadata orgName,
-   inserted after managed policies in config entries. *)
+(* Console integration document (plugin/provider/opencode.ts) and
+   well-known documents (config.ts loadWellknown): both load right
+   after managed policies, so user/project config overrides their
+   settings while their policies outrank user/project policies. *)
 let console_entry : Config_load.entry option ref = ref None
+let console_connection : string option ref = ref None
+let wellknown_entries : Config_load.entry list ref = ref []
 
-let insert_console_entry entries =
-  match !console_entry with
-  | None -> entries
-  | Some entry ->
-      let entries =
-        List.filter
-          (function
-            | Config_load.Integration { integration_id; _ } ->
-                integration_id <> "opencode"
-            | _ -> true)
-          entries
+let insert_remote_entries entries =
+  let remote = Option.to_list !console_entry @ !wellknown_entries in
+  let entries =
+    List.filter
+      (function
+        | Config_load.Integration _ -> false
+        | Config_load.Wellknown _ -> false
+        | _ -> true)
+      entries
+  in
+  if remote = [] then entries
+  else
+    let rec go acc = function
+      | [] -> List.rev acc @ remote
+      | (Config_load.Document { info; _ } as head) :: rest
+        when info.Config.policies <> None
+             && info = { Config.empty with Config.policies = info.policies } ->
+          go (head :: acc) rest
+      | rest -> List.rev acc @ remote @ rest
+    in
+    go [] entries
+
+let insert_console_entry = insert_remote_entries
+
+(* Managed-policy lockdown statements (config.ts supplies): only
+   managed policies can withhold an integration document. *)
+let lockdown_statements entries =
+  let rec take acc = function
+    | (Config_load.Document { info; _ } as head) :: rest
+      when info.Config.policies <> None
+           && info = { Config.empty with Config.policies = info.policies } ->
+        take (head :: acc) rest
+    | _ -> List.rev acc
+  in
+  Managed_policy.statements_of_entries (take [] entries)
+
+(* --- WellKnown service wiring (wellknown.ts + wellknown/plugin.ts) --- *)
+
+(* Set by load_context: reload well-known (and Console) documents
+   into the live context. WellKnown.Event.Updated and credential
+   switches for a well-known origin both land here. *)
+let wellknown_reload_hook : (unit -> unit) option ref = ref None
+let wellknown_polling = ref false
+
+let wellknown_http : Wellknown.http =
+  {
+    Wellknown.get =
+      (fun ~url ~headers ->
+        let curl_argv _config =
+          [ "curl"; "-sSL"; "-i"; "--max-time"; "15" ]
+          @ List.concat_map
+              (fun (name, value) -> [ "-H"; name ^ ": " ^ value ])
+              headers
+          @ [ url ]
+        in
+        match
+          Http_engine.request ~method_:"GET" ~url ~headers ~body:None
+            ~redirects:5 ~curl_argv
+            ~deadline:(Unix.gettimeofday () +. 15.0)
+            ()
+        with
+        | Error message -> Error message
+        | Ok collected -> (
+            (* curl -L -i stacks one head per redirect hop. *)
+            let rec final raw =
+              match Http_engine.split_head raw with
+              | Some (status, _headers, body)
+                when status >= 300 && status < 400
+                     && String.length body >= 5
+                     && String.sub body 0 5 = "HTTP/" ->
+                  final body
+              | other -> other
+            in
+            match final collected.raw with
+            | Some (status, _headers, body) -> Ok (status, body)
+            | None -> (
+                match collected.status with
+                | Unix.WEXITED 0 -> Ok (200, collected.raw)
+                | _ ->
+                    Error
+                      (let message = Http_server.trim collected.stderr in
+                       if message = "" then "request failed" else message))));
+  }
+
+let wellknown_memory : (string, Json.t) Hashtbl.t = Hashtbl.create 8
+
+let wellknown_service_cache : (string * Wellknown.service) option ref =
+  ref None
+
+let wellknown_service_of_db (db : Sqlite_store.t option) =
+  let key =
+    match db with
+    | Some db -> db.Sqlite_store.path
+    | None -> ":memory:"
+  in
+  match !wellknown_service_cache with
+  | Some (cached, service) when cached = key -> service
+  | _ ->
+      let kv : Wellknown.kv =
+        match db with
+        | Some db ->
+            {
+              Wellknown.get = (fun key -> Kv.get db key);
+              set = (fun key value -> Kv.set db key value);
+              remove = (fun key -> Kv.remove db key);
+            }
+        | None ->
+            {
+              Wellknown.get = (fun key -> Hashtbl.find_opt wellknown_memory key);
+              set =
+                (fun key value -> Hashtbl.replace wellknown_memory key value);
+              remove = (fun key -> Hashtbl.remove wellknown_memory key);
+            }
       in
-      let rec go acc = function
-        | [] -> List.rev (entry :: acc)
-        | (Config_load.Document { info; _ } as head) :: rest
-          when info.Config.policies <> None
-               && info = { Config.empty with Config.policies = info.policies } ->
-            go (head :: acc) rest
-        | rest -> List.rev acc @ (entry :: rest)
+      let service =
+        Wellknown.make_service ~http:wellknown_http ~kv
+          ~publish:(fun () ->
+            match !wellknown_reload_hook with
+            | Some reload -> (try reload () with _ -> ())
+            | None -> ())
       in
-      go [] entries
+      wellknown_service_cache := Some (key, service);
+      service
+
+let wellknown_service ctx =
+  wellknown_service_of_db (Option.map Store_wiring.db ctx.wired)
+
+(* wellknown/plugin.ts integration rows: hostname name, one command
+   method "login" / "Log in". Snapshot only; discovery (entries)
+   runs in load_context / add, not on every list. *)
+let wellknown_integration_rows ctx =
+  let service = wellknown_service ctx in
+  (* A source added through the server API lands in KV first; pick
+     it up when the registered origins moved. *)
+  let snapshot = Wellknown.snapshot service in
+  let entries =
+    if
+      List.sort String.compare (Wellknown.origins service)
+      = List.sort String.compare
+          (List.map (fun (e : Wellknown.entry) -> e.origin) snapshot)
+    then snapshot
+    else try Wellknown.entries service with _ -> snapshot
+  in
+  List.filter_map
+    (fun (entry : Wellknown.entry) ->
+      Option.map
+        (fun (auth : Wellknown.auth) ->
+          {
+            Auth_login.id = entry.integration_id;
+            name = Wellknown.hostname_of_origin entry.origin;
+            metadata_source = None;
+            experimental_status = None;
+            methods =
+              [
+                Auth_login.Command_method
+                  { id = "login"; label = "Log in"; command = auth.command };
+              ];
+            connections =
+              Auth_models.connections ~store:ctx.credentials
+                ~integration_id:entry.integration_id ~env_names:[]
+                ~getenv:Sys.getenv_opt ();
+          })
+        entry.manifest.auth)
+    entries
 
 (* Agent documents in config entry order: JSON documents plus
    agent/mode markdown files from each Directory entry. *)
@@ -2683,6 +2829,7 @@ let agent_documents entries =
     (function
       | Config_load.Document { info; _ } -> [ info ]
       | Config_load.Integration { info; _ } -> [ info ]
+      | Config_load.Wellknown { info; _ } -> [ info ]
       | Config_load.Directory path -> Agent.documents_of_directory path)
     entries
 
@@ -3453,61 +3600,196 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
           (Subscription_models.google_plan_snapshot google)
   in
   let discover_console catalog =
-    match credential_for "opencode" with
-    | Some { value; _ } -> (
+    let credential =
+      match Credential.active_entry credentials "opencode" with
+      | Some _ as found -> found
+      | None -> credential_for "opencode"
+    in
+    match credential with
+    | None ->
+        console_entry := None;
+        console_connection := None;
+        catalog
+    | Some ({ id = connection_id; value; _ } : Credential.entry) -> (
         let access, metadata =
           match value with
           | Credential.OAuth { access; metadata; _ } -> (access, metadata)
           | Credential.Key { key; metadata } -> (key, metadata)
           | Credential.External _ -> ("", None)
         in
-        if access = "" then catalog
+        if access = "" then begin
+          console_entry := None;
+          console_connection := None;
+          catalog
+        end
         else
           let server =
             Connect.console_server (Option.value metadata ~default:[])
           in
+          (* A load that fails for the connection already in place
+             keeps its last config: dropping it would lift
+             organization policy while the credential keeps
+             working. A different connection, a 404 (no document
+             in the workspace) or a signed-out/SSO answer clears
+             it (plugin/provider/opencode.ts). *)
+          let keep_last () =
+            if !console_connection = Some connection_id then
+              match !console_entry with
+              | Some entry -> (
+                  match Config_load.entry_info entry with
+                  | Some info ->
+                      fst (Models_catalog.apply_config catalog info)
+                  | None -> catalog)
+              | None -> catalog
+            else begin
+              console_entry := None;
+              console_connection := Some connection_id;
+              catalog
+            end
+          in
           match
-            discovery_http ~method_:"GET"
+            wellknown_http.Wellknown.get
               ~url:(Connect.console_config_url ~server)
               ~headers:
                 (("user-agent", user_agent ())
+                :: ("accept", "application/json")
                 :: Connect.console_headers ~access
                      ~metadata:(Option.value metadata ~default:[]))
-              ~body:None
           with
-          | Some (Json.Object _ as remote) -> (
-              (* Console document merges as config: its providers
-                 overlay the catalog (ConfigProviderPlugin.integrate). *)
-              match
-                Config_load.parse_document ~home:paths.home ~dir:start
-                  ~source:"console" (Json.to_string remote)
-              with
-              | Some remote_config, _, _ ->
-                  console_entry :=
-                    Some
-                      (Config_load.Integration
-                         {
-                           integration_id = "opencode";
-                           organization =
-                             (match metadata with
-                              | Some fields -> (
-                                  match List.assoc_opt "orgName" fields with
-                                  | Some (Json.String name) -> Some name
-                                  | _ -> None)
-                              | None -> None);
-                           info = remote_config;
-                         });
-                  let merged, _ =
-                    Models_catalog.apply_config catalog remote_config
-                  in
-                  merged
-              | None, _, _ -> catalog)
-          | _ -> catalog)
-    | None -> catalog
+          | Ok (404, _) | Ok (401, _) | Ok (403, _) ->
+              console_entry := None;
+              console_connection := Some connection_id;
+              catalog
+          | Ok (status, body) when status >= 200 && status < 300 -> (
+              match Json.parse body with
+              | Ok remote -> (
+                  (* ConfigIntegration.Remote + make: only the
+                     allow-listed, sanitized keys enter config
+                     entries; a strict-key malformation rejects
+                     the document and keeps the last one. *)
+                  match Config_load.remote_document remote with
+                  | Some remote_config ->
+                      let entry =
+                        Config_load.Integration
+                          {
+                            integration_id = "opencode";
+                            organization =
+                              (match metadata with
+                               | Some fields -> (
+                                   match List.assoc_opt "orgName" fields with
+                                   | Some (Json.String name) -> Some name
+                                   | _ -> None)
+                               | None -> None);
+                            info = remote_config;
+                          }
+                      in
+                      let entry =
+                        if
+                          Managed_policy.integration_denied
+                            (lockdown_statements config_entries)
+                            credentials "opencode"
+                        then Config_load.withhold entry
+                        else entry
+                      in
+                      console_entry := Some entry;
+                      console_connection := Some connection_id;
+                      let info =
+                        Option.value (Config_load.entry_info entry)
+                          ~default:Config.empty
+                      in
+                      fst (Models_catalog.apply_config catalog info)
+                  | None -> keep_last ())
+              | Error _ -> keep_last ())
+          | _ -> keep_last ())
+  in
+  (* config.ts loadWellknown: each registered source whose auth
+     credential is a key resolves its embedded + remote config
+     (failure keeps the last resolved config; logging out drops
+     it). Documents enter entries after the Console document;
+     managed integration.use deny withholds all but policies. *)
+  let discover_wellknown catalog =
+    let service =
+      wellknown_service_of_db (Option.map Store_wiring.db wired)
+    in
+    if Wellknown.origins service = [] then begin
+      wellknown_entries := [];
+      catalog
+    end
+    else
+      let lockdown = lockdown_statements config_entries in
+      let documents = ref [] in
+      let catalog =
+        List.fold_left
+          (fun catalog (entry : Wellknown.entry) ->
+            let variables =
+              match entry.manifest.auth with
+              | Some auth -> (
+                  (* credentials.list(...).at(-1): the last, i.e.
+                     active/newest, credential decides. *)
+                  match
+                    List.rev
+                      (Credential.list credentials entry.integration_id)
+                  with
+                  | { Credential.value = Credential.Key { key; _ }; _ }
+                    :: _ ->
+                      Some [ (auth.Wellknown.env, key) ]
+                  | _ -> None)
+              | None -> None
+            in
+            match variables with
+            | None ->
+                Wellknown.clear_cached service entry.origin;
+                catalog
+            | Some variables ->
+                let configs =
+                  match
+                    Wellknown.resolve_service service entry variables
+                  with
+                  | Ok configs -> configs
+                  | Error _ -> Wellknown.cached service entry.origin
+                in
+                List.fold_left
+                  (fun catalog config ->
+                    match
+                      Config_load.parse_document
+                        ~getenv:(fun name ->
+                          match List.assoc_opt name variables with
+                          | Some _ as value -> value
+                          | None -> Sys.getenv_opt name)
+                        ~home:paths.home ~dir:entry.origin
+                        ~source:entry.origin (Json.to_string config)
+                    with
+                    | Some info, _, _ ->
+                        let document =
+                          Config_load.Wellknown
+                            { integration_id = entry.integration_id; info }
+                        in
+                        let document =
+                          if
+                            Managed_policy.denied lockdown
+                              "integration.use" entry.integration_id
+                          then Config_load.withhold document
+                          else document
+                        in
+                        documents := !documents @ [ document ];
+                        let info =
+                          Option.value
+                            (Config_load.entry_info document)
+                            ~default:Config.empty
+                        in
+                        fst (Models_catalog.apply_config catalog info)
+                    | None, _, _ -> catalog)
+                  catalog configs)
+          catalog
+          (try Wellknown.entries service with _ -> [])
+      in
+      wellknown_entries := !documents;
+      catalog
   in
   let discover_subscription catalog =
     catalog |> discover_google_plan |> discover_copilot
     |> discover_digitalocean |> discover_litellm |> discover_console
+    |> discover_wellknown
   in
   let discover_models catalog =
     discover_subscription (discover_gateway (discover_local catalog))
@@ -3703,6 +3985,70 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
       ctx.catalog <- finalize_catalog base);
   ctx_ref := Some ctx;
   shell_notice_ctx := Some ctx;
+  (* Remote documents reload (config.ts): WellKnown.Event.Updated,
+     a credential switch for a well-known origin (or the Console
+     connection), and the 10-minute well-known manifest poll all
+     re-resolve the documents into entries/catalog/agents. A failed
+     refresh keeps the last resolved config (discover_wellknown /
+     discover_console). *)
+  let reload_remote () =
+    let base = discover_wellknown (discover_console !merged_base) in
+    merged_base := base;
+    ctx.config_entries <- insert_remote_entries ctx.config_entries;
+    ctx.catalog <- finalize_catalog base;
+    ctx.agents <-
+      Agent.apply_documents ~home:paths.home
+        (Agent.registry_of
+           (Agent.builtins ~home:paths.home
+              ~full_codemode:
+                (Server_seed.resolve_flags ~channel:app_channel
+                   ctx.config_entries
+                |> List.assoc_opt "full_codemode"
+                |> Option.map (fun (state : Server_seed.flag_state) ->
+                       state.enabled)
+                |> Option.value ~default:false)
+              ()))
+        (agent_documents ctx.config_entries)
+  in
+  wellknown_reload_hook := Some reload_remote;
+  Credential.subscribe_switched credentials
+    (fun ~integration_id _ ->
+      let service =
+        wellknown_service_of_db (Option.map Store_wiring.db wired)
+      in
+      if
+        integration_id = "opencode"
+        || List.mem integration_id (Wellknown.origins service)
+      then try reload_remote () with _ -> ());
+  (let service =
+     wellknown_service_of_db (Option.map Store_wiring.db wired)
+   in
+   if Wellknown.snapshot service <> [] && not !wellknown_polling then begin
+     wellknown_polling := true;
+     ignore
+       (Thread.create
+          (fun () ->
+            let rec loop () =
+              Thread.delay 600.0;
+              if Wellknown.snapshot service = [] then
+                wellknown_polling := false
+              else begin
+                (* refresh publishes Updated when manifests moved
+                   (the hook reloads); unchanged still re-resolves
+                   the remote configs, as in config.ts. *)
+                let changed =
+                  try Wellknown.refresh service with _ -> false
+                in
+                if not changed then
+                  (match !wellknown_reload_hook with
+                   | Some reload -> (try reload () with _ -> ())
+                   | None -> ());
+                loop ()
+              end
+            in
+            loop ())
+          ())
+   end);
   let apply_server_plugins () =
     let agents, catalog, plugin_commands, plugin_default_model, plugin_wiring =
       load_server_plugins agents !catalog_base
@@ -4692,6 +5038,12 @@ let subagent_depth_limit ctx =
                 Some value
             | _ -> acc)
         | Config_load.Integration { info; _ } -> (
+            match List.assoc_opt "experimental" info.Config.extra with
+            | Some (Json.Object fields as value)
+              when List.mem_assoc "subagent_depth" fields ->
+                Some value
+            | _ -> acc)
+        | Config_load.Wellknown { info; _ } -> (
             match List.assoc_opt "experimental" info.Config.extra with
             | Some (Json.Object fields as value)
               when List.mem_assoc "subagent_depth" fields ->
@@ -6683,6 +7035,13 @@ let media_setting ctx kind =
                 | None -> acc)
             | _ -> acc)
         | Config_load.Integration { info; _ } -> (
+            match List.assoc_opt "experimental" info.Config.extra with
+            | Some (Json.Object experimental) -> (
+                match List.assoc_opt key experimental with
+                | Some _ as value -> value
+                | None -> acc)
+            | _ -> acc)
+        | Config_load.Wellknown { info; _ } -> (
             match List.assoc_opt "experimental" info.Config.extra with
             | Some (Json.Object experimental) -> (
                 match List.assoc_opt key experimental with
@@ -13432,8 +13791,29 @@ let auth_integrations_of ~activated ~config ~entries ~catalog ~credentials :
 
 let auth_integrations ctx =
   refresh_connected ctx;
-  auth_integrations_of ~activated:!integrations_activated ~config:ctx.config ~entries:ctx.config_entries
-    ~catalog:ctx.catalog ~credentials:ctx.credentials
+  let rows =
+    auth_integrations_of ~activated:!integrations_activated ~config:ctx.config
+      ~entries:ctx.config_entries ~catalog:ctx.catalog
+      ~credentials:ctx.credentials
+  in
+  (* wellknown/plugin.ts rows join the integration list. *)
+  let known = List.map (fun (row : Auth_login.integration) -> row.id) rows in
+  let extra =
+    List.filter
+      (fun (row : Auth_login.integration) -> not (List.mem row.id known))
+      (wellknown_integration_rows ctx)
+  in
+  if extra = [] then rows
+  else
+    List.stable_sort
+      (fun (a : Auth_login.integration) (b : Auth_login.integration) ->
+        let by_lower =
+          String.compare
+            (String.lowercase_ascii a.name)
+            (String.lowercase_ascii b.name)
+        in
+        if by_lower <> 0 then by_lower else String.compare a.name b.name)
+      (rows @ extra)
 
 let auth_credential_create ctx ?label ?activate ~integration_id value =
   let label =
@@ -13781,13 +14161,12 @@ let auth_client ctx : Auth_login.client =
     Auth_login.load_integrations = (fun () -> Ok (auth_integrations ctx));
     wellknown_add =
       (fun url ->
-        (* Discovery registers the provider server-side in the
-           original; locally we only verify reachability, then
-           resolution proceeds against known integrations. *)
-        match
-          auth_http_json ~url ~body:(Json.Object []) ~headers:[]
-        with
-        | Ok _ -> Ok ()
+        (* WellKnown.add: fetch + persist the manifest and source;
+           the Updated publish reloads its config document, and
+           the integration row (hostname + command login) joins
+           load_integrations for resolution. *)
+        match Wellknown.add (wellknown_service ctx) url with
+        | Ok _entry -> Ok ()
         | Error message -> Error message);
     connect_key =
       (fun ~integration_id ~key ~answer ->
@@ -15967,7 +16346,8 @@ let reload_config_now ctx ~paths ~directory =
                    replays the domain services; plugin transforms
                    are not re-run) *)
                 ctx.config <- loaded.Config_load.config;
-                ctx.config_entries <- loaded.Config_load.entries;
+                ctx.config_entries <-
+                  insert_remote_entries loaded.Config_load.entries;
                 let base =
                   Models_catalog.prepare (load_catalog paths)
                 in
@@ -16006,9 +16386,8 @@ let reload_config_now ctx ~paths ~directory =
                        (Agent.builtins ~home:paths.home
                           ~full_codemode:(flag_of ctx "full_codemode")
                           ()))
-                    (agent_documents loaded.Config_load.entries);
-                Config_wire.reload ctx.config_wire
-                  loaded.Config_load.entries;
+                    (agent_documents ctx.config_entries);
+                Config_wire.reload ctx.config_wire ctx.config_entries;
                 List.iter
                   (fun (cached, directory, service) ->
                     if cached == ctx then
@@ -16905,6 +17284,29 @@ let server_command_registry ctx ~directory ~mcp_registry =
                        }))
             (Option.value info.Config.commands ~default:[])
       | Config_load.Integration { info; _ } ->
+          List.iter
+            (fun (name, command) ->
+              match json_string_field command "template" with
+              | None -> ()
+              | Some template ->
+                  add name
+                    (Command_template
+                       {
+                         template;
+                         agent = json_string_field command "agent";
+                         model =
+                           command_model_of_json (Json.find "model" command);
+                         subagent =
+                           (match Json.find "subagent" command with
+                           | Some (Json.Bool flag) -> Some flag
+                           | _ -> (
+                               match Json.find "subtask" command with
+                               | Some (Json.Bool flag) -> Some flag
+                               | _ -> None));
+                         description = json_string_field command "description";
+                       }))
+            (Option.value info.Config.commands ~default:[])
+      | Config_load.Wellknown { info; _ } ->
           List.iter
             (fun (name, command) ->
               match json_string_field command "template" with
@@ -19711,6 +20113,10 @@ let config_entry_json = function
       Json.Object
         [ ("type", Json.String "directory"); ("path", Json.String path) ]
   | Config_load.Integration { info; _ } ->
+      Json.Object
+        [ ("type", Json.String "document");
+          ("info", Config.info_to_json info) ]
+  | Config_load.Wellknown { info; _ } ->
       Json.Object
         [ ("type", Json.String "document");
           ("info", Config.info_to_json info) ]

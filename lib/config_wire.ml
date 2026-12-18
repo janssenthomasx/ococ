@@ -29,6 +29,7 @@ let observer_entries entries =
     (function
       | Config_load.Document { info; _ } -> Config_observers.Document info
       | Config_load.Integration { info; _ } -> Config_observers.Document info
+      | Config_load.Wellknown { info; _ } -> Config_observers.Document info
       | Config_load.Directory path -> Config_observers.Directory path)
     entries
 

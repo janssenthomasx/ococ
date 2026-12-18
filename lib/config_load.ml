@@ -2,8 +2,10 @@
    (load / loadFile / loadDirectory / parseInfo), config/variable.ts
    ({env:VAR} and {file:path} substitution) and the legacy half of
    config/normalize.ts. Linux only: no macOS MDM preferences, no
-   Windows registry, no wellknown/integration documents, no
-   watching. The project overlay (config/discovery.ts overlay)
+   Windows registry, no watching. Wellknown/integration documents
+   are built by the caller (cli.ml) and spliced into the entry
+   list after managed policies, as in the original. The project
+   overlay (config/discovery.ts overlay)
    loads after the repo project directories when the
    project_overlay flag resolves on from everything but itself.
 
@@ -23,6 +25,31 @@ type entry =
       organization : string option;
       info : Config.t;
     }
+  (* ConfigIntegration.WellKnownDocument: a document a well-known
+     origin delivers; integration_id is the origin, so
+     integration.use decides its providers by origin. *)
+  | Wellknown of { integration_id : string; info : Config.t }
+
+let entry_info = function
+  | Document { info; _ } -> Some info
+  | Integration { info; _ } -> Some info
+  | Wellknown { info; _ } -> Some info
+  | Directory _ -> None
+
+(* ConfigIntegration.suppliers: the well-known origin whose
+   document last defines each provider. *)
+let suppliers entries =
+  List.fold_left
+    (fun acc entry ->
+      match entry with
+      | Wellknown { integration_id; info } ->
+          List.fold_left
+            (fun acc (provider_id, _) ->
+              (provider_id, integration_id) :: List.remove_assoc provider_id acc)
+            acc
+            (Option.value info.Config.providers ~default:[])
+      | _ -> acc)
+    [] entries
 
 type sourced_diagnostic = { source : string; diagnostic : Config.diagnostic }
 
@@ -3681,6 +3708,8 @@ let project_overlay_enabled ?getenv entries =
     | Document { info; _ } -> List.assoc_opt "experimental" info.Config.extra
     | Integration { info; _ } ->
         List.assoc_opt "experimental" info.Config.extra
+    | Wellknown { info; _ } ->
+        List.assoc_opt "experimental" info.Config.extra
     | Directory _ -> None
   in
   let last_experimental =
@@ -3752,6 +3781,7 @@ let load ?getenv ?content ~(paths : Global_paths.t)
                       })
              | None -> None)
          | Integration _ -> None
+         | Wellknown _ -> None
          | Directory _ -> None)
     |> List.rev
   in
@@ -3762,6 +3792,7 @@ let load ?getenv ?content ~(paths : Global_paths.t)
             Document
               { path; info = { info with Config.policies = None } }
         | Integration _ as entry -> entry
+        | Wellknown _ as entry -> entry
         | Directory _ as entry -> entry)
       managed
   in
@@ -3835,6 +3866,7 @@ let load ?getenv ?content ~(paths : Global_paths.t)
          (function
            | Document { info; _ } -> Some info
            | Integration { info; _ } -> Some info
+           | Wellknown { info; _ } -> Some info
            | Directory _ -> None)
          entries)
   in
@@ -3844,3 +3876,398 @@ let load ?getenv ?content ~(paths : Global_paths.t)
     diagnostics = !diagnostics;
     references = Config_discovery.dedup !references;
   }
+
+(* --- Remote integration documents (config/integration.ts) --- *)
+
+(* ConfigPolicy.Action / Effect literals. *)
+let policy_actions =
+  [
+    "provider.use";
+    "tool.use";
+    "experimental.tool.auto";
+    "experimental.permission.save";
+    "experimental.server.pair";
+    "integration.connect";
+    "integration.use";
+    "mcp.use";
+    "skill.use";
+    "plugin.use";
+    "websearch.use";
+  ]
+
+(* ConfigIntegration.Remote + make: the allow-listed keys of a
+   remote config (Console), sanitized before it enters config
+   entries. Only providers, the default model/agent, agents,
+   compaction, tool output and media limits, session warming,
+   remote MCP servers, policies and the web search selection are
+   read; keys which run programs or loosen permissions on this
+   machine (plugins, commands, shell, permissions, ...) stay out,
+   and a newer remote source's other keys can never reject the
+   document. Providers/mcp/websearch/policies are strict: a
+   malformed value rejects the whole document (None). The lenient
+   keys drop only themselves, an unparseable agent drops only
+   that agent, and a policy statement whose action/effect this
+   version does not know is dropped so a newer source can extend
+   either enum (malformed statements still reject). *)
+let sanitize_remote (remote : Json.t) : Json.t option =
+  let fields_of = function Json.Object fields -> Some fields | _ -> None in
+  let without_credentials = function
+    | Json.Object fields ->
+        Json.Object
+          (List.filter
+             (fun (key, _) ->
+               not (List.mem key [ "apiKey"; "authToken"; "accessToken" ]))
+             fields)
+    | other -> other
+  in
+  (* The connection supplies credentials; [env] would read local
+     variables as this provider's key, and settings must not carry
+     credential keys at provider, model or variant level. *)
+  let sanitize_settings fields =
+    List.map
+      (fun (key, value) ->
+        if key = "settings" then (key, without_credentials value)
+        else (key, value))
+      fields
+  in
+  let sanitize_model = function
+    | Json.Object fields ->
+        let fields = sanitize_settings fields in
+        let fields =
+          List.map
+            (fun (key, value) ->
+              match (key, value) with
+              | "variants", Json.Array variants ->
+                  ( key,
+                    Json.Array
+                      (List.map
+                         (function
+                           | Json.Object variant ->
+                               Json.Object (sanitize_settings variant)
+                           | other -> other)
+                         variants) )
+              | _ -> (key, value))
+            fields
+        in
+        Some (Json.Object fields)
+    | _ -> None
+  in
+  let sanitize_provider = function
+    | Json.Object fields ->
+        let fields =
+          List.filter (fun (key, _) -> key <> "env") fields
+          |> sanitize_settings
+        in
+        let models =
+          match List.assoc_opt "models" fields with
+          | None -> Some fields
+          | Some (Json.Object models) ->
+              let rec go acc = function
+                | [] -> Some (List.rev acc)
+                | (id, model) :: rest -> (
+                    match sanitize_model model with
+                    | Some model -> go ((id, model) :: acc) rest
+                    | None -> None)
+              in
+              Option.map
+                (fun models ->
+                  List.map
+                    (fun (key, value) ->
+                      if key = "models" then (key, Json.Object models)
+                      else (key, value))
+                    fields)
+                (go [] models)
+          | Some _ -> None
+        in
+        Option.map (fun fields -> Json.Object fields) models
+    | _ -> None
+  in
+  (* ConfigModel.Selection: "provider/model[#variant]" or
+     {providerID, model, variant?}. Returns the provider ID. *)
+  let model_provider = function
+    | Json.String text -> (
+        match String.index_opt text '/' with
+        | Some slash when slash > 0 && slash < String.length text - 1 ->
+            let provider = String.sub text 0 slash in
+            if String.contains provider '#' then None else Some provider
+        | _ -> None)
+    | Json.Object fields -> (
+        match
+          ( Option.bind (List.assoc_opt "providerID" fields) Json.as_string,
+            Option.bind (List.assoc_opt "model" fields) Json.as_string )
+        with
+        | Some provider, Some model
+          when provider <> "" && model <> ""
+               && (not (String.contains provider '/'))
+               && (not (String.contains provider '#'))
+               && not (String.contains model '#') -> (
+            match List.assoc_opt "variant" fields with
+            | None -> Some provider
+            | Some (Json.String variant)
+              when variant <> "" && not (String.contains variant '#') ->
+                Some provider
+            | Some _ -> None)
+        | _ -> None)
+    | _ -> None
+  in
+  match fields_of remote with
+  | None -> None
+  | Some fields -> (
+      let get key = List.assoc_opt key fields in
+      (* Strict: providers. *)
+      let providers =
+        match get "providers" with
+        | None -> Some None
+        | Some (Json.Object providers) ->
+            let rec go acc = function
+              | [] -> Some (Some (List.rev acc))
+              | (id, provider) :: rest -> (
+                  match sanitize_provider provider with
+                  | Some provider -> go ((id, provider) :: acc) rest
+                  | None -> None)
+            in
+            go [] providers
+        | Some _ -> None
+      in
+      (* Strict: mcp, remote servers only (local servers would run
+         a command on this machine); the timeout does not carry. *)
+      let mcp =
+        match get "mcp" with
+        | None -> Some None
+        | Some (Json.Object mcp_fields) -> (
+            match List.assoc_opt "servers" mcp_fields with
+            | None -> Some None
+            | Some (Json.Object servers) ->
+                let rec go acc = function
+                  | [] -> Some (Some (List.rev acc))
+                  | (name, (Json.Object server as value)) :: rest -> (
+                      match
+                        Option.bind (List.assoc_opt "type" server)
+                          Json.as_string
+                      with
+                      | Some "remote" ->
+                          if
+                            Option.bind (List.assoc_opt "url" server)
+                              Json.as_string
+                            = None
+                          then None
+                          else go ((name, value) :: acc) rest
+                      | Some "local" -> go acc rest
+                      | _ -> None)
+                  | _ :: _ -> None
+                in
+                Option.map
+                  (Option.map (fun servers ->
+                       Json.Object [ ("servers", Json.Object servers) ]))
+                  (go [] servers)
+            | Some _ -> None)
+        | Some _ -> None
+      in
+      (* Strict: websearch selection (false or {provider}). *)
+      let websearch =
+        match get "websearch" with
+        | None -> Some None
+        | Some (Json.Bool false as value) -> Some (Some value)
+        | Some (Json.Object selection as value) ->
+            if
+              Option.bind (List.assoc_opt "provider" selection)
+                Json.as_string
+              <> None
+            then Some (Some value)
+            else None
+        | Some _ -> None
+      in
+      (* Policies: unknown action/effect statements drop; a
+         malformed remaining statement rejects the document. *)
+      let policies =
+        match get "policies" with
+        | None -> Some None
+        | Some (Json.Array statements) ->
+            let known key allowed statement =
+              match Json.find key statement with
+              | Some (Json.String value) -> List.mem value allowed
+              | _ -> true
+            in
+            let kept =
+              List.filter
+                (fun statement ->
+                  known "action" policy_actions statement
+                  && known "effect" [ "allow"; "deny" ] statement)
+                statements
+            in
+            if
+              List.for_all
+                (fun statement ->
+                  match
+                    ( Option.bind (Json.find "action" statement)
+                        Json.as_string,
+                      Option.bind (Json.find "resource" statement)
+                        Json.as_string,
+                      Option.bind (Json.find "effect" statement)
+                        Json.as_string )
+                  with
+                  | Some action, Some _, Some effect ->
+                      List.mem action policy_actions
+                      && (effect = "allow" || effect = "deny")
+                  | _ -> false)
+                kept
+            then Some (Some kept)
+            else None
+        | Some _ -> None
+      in
+      match (providers, mcp, websearch, policies) with
+      | Some providers, Some mcp, Some websearch, Some policies ->
+          let provider_ids =
+            Option.value providers ~default:[] |> List.map fst
+          in
+          (* Only a model of the document's own providers, so it
+             can't pick one of the person's own providers. *)
+          let own_model value =
+            match model_provider value with
+            | Some provider when List.mem provider provider_ids -> Some value
+            | _ -> None
+          in
+          (* RemoteAgent: [request] is left out (its headers/body
+             would ride on calls made with the person's own keys);
+             [allow] permission rules would loosen permissions. *)
+          let sanitize_agent = function
+            | Json.Object agent ->
+                let keep key valid =
+                  match List.assoc_opt key agent with
+                  | Some value when valid value -> [ (key, value) ]
+                  | _ -> []
+                in
+                let is_string = function Json.String _ -> true | _ -> false in
+                let is_bool = function Json.Bool _ -> true | _ -> false in
+                let model =
+                  match List.assoc_opt "model" agent with
+                  | Some value -> (
+                      match own_model value with
+                      | Some value -> [ ("model", value) ]
+                      | None -> [])
+                  | None -> []
+                in
+                let permissions =
+                  match List.assoc_opt "permissions" agent with
+                  | Some (Json.Array rules) ->
+                      let rules =
+                        List.filter
+                          (fun rule ->
+                            match
+                              ( Option.bind (Json.find "action" rule)
+                                  Json.as_string,
+                                Option.bind (Json.find "resource" rule)
+                                  Json.as_string,
+                                Option.bind (Json.find "effect" rule)
+                                  Json.as_string )
+                            with
+                            | Some _, Some _, Some effect ->
+                                List.mem effect [ "deny"; "ask" ]
+                            | _ -> false)
+                          rules
+                      in
+                      if rules = [] then []
+                      else [ ("permissions", Json.Array rules) ]
+                  | _ -> []
+                in
+                Some
+                  (Json.Object
+                     (model
+                     @ keep "system" is_string
+                     @ keep "description" is_string
+                     @ keep "mode" (function
+                         | Json.String mode ->
+                             List.mem mode [ "subagent"; "primary"; "all" ]
+                         | _ -> false)
+                     @ keep "hidden" is_bool
+                     @ keep "color" (function
+                         | Json.String color ->
+                             String.length color = 7 && color.[0] = '#'
+                         | _ -> false)
+                     @ keep "steps" (fun value ->
+                           match Json.as_int value with
+                           | Some steps -> steps > 0
+                           | None -> false)
+                     @ keep "disabled" is_bool @ permissions))
+            | _ -> None
+          in
+          let agents =
+            match get "agents" with
+            | Some (Json.Object agents) ->
+                Some
+                  (Json.Object
+                     (List.filter_map
+                        (fun (id, agent) ->
+                          Option.map
+                            (fun agent -> (id, agent))
+                            (sanitize_agent agent))
+                        agents))
+            | _ -> None
+          in
+          let lenient_object key =
+            match get key with
+            | Some (Json.Object _ as value) -> [ (key, value) ]
+            | _ -> []
+          in
+          let warming =
+            match get "warming" with
+            | Some (Json.Bool _ as value) -> [ ("warming", value) ]
+            | _ -> lenient_object "warming"
+          in
+          Some
+            (Json.Object
+               ((match providers with
+                 | Some providers -> [ ("providers", Json.Object providers) ]
+                 | None -> [])
+               @ (match get "model" with
+                  | Some value -> (
+                      match own_model value with
+                      | Some value -> [ ("model", value) ]
+                      | None -> [])
+                  | None -> [])
+               @ (match get "default_agent" with
+                  | Some (Json.String _ as value) ->
+                      [ ("default_agent", value) ]
+                  | _ -> [])
+               @ lenient_object "compaction"
+               @ lenient_object "tool_output" @ lenient_object "media"
+               @ warming
+               @ (match agents with
+                  | Some agents -> [ ("agents", agents) ]
+                  | None -> [])
+               @ (match mcp with
+                  | Some mcp -> [ ("mcp", mcp) ]
+                  | None -> [])
+               @ (match policies with
+                  | Some policies -> [ ("policies", Json.Array policies) ]
+                  | None -> [])
+               @
+               match websearch with
+               | Some websearch -> [ ("websearch", websearch) ]
+               | None -> []))
+      | _ -> None)
+
+(* A sanitized remote document decoded as config; None when the
+   remote document is malformed in a strict key. No {env:}/{file:}
+   substitution: the document arrives as JSON, not as a file. *)
+let remote_document remote =
+  match sanitize_remote remote with
+  | None -> None
+  | Some sanitized -> (
+      match Config.decode sanitized with
+      | Ok (info, _) -> Some info
+      | Error _ -> None)
+
+(* ConfigIntegration.result withheld form: only the policies
+   survive, so denying an integration never lifts the restrictions
+   its document carries. *)
+let withhold entry =
+  let policies_only info =
+    { Config.empty with Config.policies = info.Config.policies }
+  in
+  match entry with
+  | Integration ({ info; _ } as document) ->
+      Integration { document with info = policies_only info }
+  | Wellknown ({ info; _ } as document) ->
+      Wellknown { document with info = policies_only info }
+  | entry -> entry

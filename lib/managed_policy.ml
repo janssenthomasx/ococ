@@ -48,6 +48,10 @@ let statements_of_entries entries =
                      | Some _ as org -> org
                      | None -> Some ""))
                (Option.value info.Config.policies ~default:[]))
+      | Config_load.Wellknown { info; _ } ->
+          List.rev
+            (statements_of_json
+               (Option.value info.Config.policies ~default:[]))
       | Config_load.Document { info; _ } ->
           (* Earliest-loaded document wins; within a document the
              last statement wins (managed-policy.ts findLast over

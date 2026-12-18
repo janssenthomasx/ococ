@@ -5294,6 +5294,10 @@ let integration_connect_denied state integration_id =
            (message ^ ": connecting " ^ integration_id ^ " is not allowed"))
   | _ -> None
 
+(* Well-known sources when no database is attached: process-level
+   KV so add/list survive across requests. *)
+let wellknown_memory : (string, Json.t) Hashtbl.t = Hashtbl.create 8
+
 let integration_handler state request operation params =
   let directory = location_directory state request in
   let loc value = location_data_at directory value in
@@ -5315,60 +5319,152 @@ let integration_handler state request operation params =
           match string_field payload "url" with
           | None -> Some (invalid ~field:"url" "url is required")
           | Some url ->
-              (* Discovery fetches <url>/.well-known/opencode; without
-                 a reachable document this is the discovery failure
-                 the handler maps to kind well_known_discovery. *)
-              let trimmed =
-                let rec strip s =
-                  if s <> "" && s.[String.length s - 1] = '/' then
-                    strip (String.sub s 0 (String.length s - 1))
-                  else s
-                in
-                strip url
-              in
+              (* handlers/integration.ts: requireConnectable on the
+                 origin as entered, WellKnown.add (fetch + persist
+                 manifest/source), integration.reload. The row
+                 joins the integration collection so list/get and
+                 command connect see it in this process; the
+                 config document loads through cli's reload hook
+                 when a context is live, else on next load. *)
+              let trimmed = Wellknown.strip_trailing_slashes url in
               match integration_connect_denied state trimmed with
               | Some response -> Some response
               | None ->
-              let wellknown_url = trimmed ^ "/.well-known/opencode" in
-              let curl_argv _config =
-                [ "curl"; "-fsSL"; "--max-time"; "10"; wellknown_url ]
-              in
-              let fetched =
-                Http_engine.request ~method_:"GET" ~url:wellknown_url
-                  ~headers:[] ~body:None ~redirects:20 ~curl_argv
-                  ~deadline:(Unix.gettimeofday () +. 10.0)
-                  ()
-              in
-              let code, stderr =
-                match fetched with
-                | Error message -> (1, message)
-                | Ok collected -> (
-                    match collected.engine with
-                    | Sqrequest.Curl ->
-                        ( Http_engine.exit_code collected.status,
-                          collected.stderr )
-                    | Sqrequest.Sqrequest _ -> (
-                        match Http_engine.split_head collected.raw with
-                        | Some (status, _headers, _body)
-                          when status >= 200 && status < 300 ->
-                            (0, "")
-                        | Some (status, _headers, _body) ->
-                            ( 1,
-                              Printf.sprintf
-                                "curl: (22) The requested URL returned \
-                                 error: %d"
-                                status )
-                        | None -> (1, collected.stderr)))
-              in
-              if code = 0 then Some no_content
-              else
-                Some
-                  (invalid ~kind:"well_known_discovery"
-                     (let message = Http_server.trim stderr in
-                      if message = "" then
-                        "Failed to fetch well-known configuration from "
-                        ^ trimmed
-                      else message))))
+                  let http : Wellknown.http =
+                    {
+                      Wellknown.get =
+                        (fun ~url ~headers ->
+                          let curl_argv _config =
+                            [ "curl"; "-sSL"; "-i"; "--max-time"; "15" ]
+                            @ List.concat_map
+                                (fun (name, value) ->
+                                  [ "-H"; name ^ ": " ^ value ])
+                                headers
+                            @ [ url ]
+                          in
+                          match
+                            Http_engine.request ~method_:"GET" ~url
+                              ~headers ~body:None ~redirects:5 ~curl_argv
+                              ~deadline:(Unix.gettimeofday () +. 15.0)
+                              ()
+                          with
+                          | Error message -> Error message
+                          | Ok collected -> (
+                              let rec final raw =
+                                match Http_engine.split_head raw with
+                                | Some (status, _headers, body)
+                                  when status >= 300 && status < 400
+                                       && String.length body >= 5
+                                       && String.sub body 0 5 = "HTTP/" ->
+                                    final body
+                                | other -> other
+                              in
+                              match final collected.raw with
+                              | Some (status, _headers, body) ->
+                                  Ok (status, body)
+                              | None -> (
+                                  match collected.status with
+                                  | Unix.WEXITED 0 ->
+                                      Ok (200, collected.raw)
+                                  | _ ->
+                                      Error
+                                        (let message =
+                                           Http_server.trim collected.stderr
+                                         in
+                                         if message = "" then
+                                           "request failed"
+                                         else message))));
+                    }
+                  in
+                  let memory = wellknown_memory in
+                  let kv : Wellknown.kv =
+                    match state.db with
+                    | Some db ->
+                        {
+                          Wellknown.get = (fun key -> Kv.get db key);
+                          set = (fun key value -> Kv.set db key value);
+                          remove = (fun key -> Kv.remove db key);
+                        }
+                    | None ->
+                        {
+                          Wellknown.get =
+                            (fun key -> Hashtbl.find_opt memory key);
+                          set =
+                            (fun key value ->
+                              Hashtbl.replace memory key value);
+                          remove = (fun key -> Hashtbl.remove memory key);
+                        }
+                  in
+                  let service =
+                    Wellknown.make_service ~http ~kv ~publish:(fun () -> ())
+                  in
+                  (match Wellknown.add service url with
+                   | Error message ->
+                       Some
+                         (invalid ~kind:"well_known_discovery" message)
+                   | Ok entry ->
+                       let integrations = collection state "integration" in
+                       let existing =
+                         List.find_opt
+                           (fun item ->
+                             string_field item "id"
+                             = Some entry.integration_id)
+                           !integrations
+                       in
+                       let connections =
+                         match existing with
+                         | Some item -> (
+                             match Json.find "connections" item with
+                             | Some _ as value -> value
+                             | None -> Some (Json.Array []))
+                         | None -> Some (Json.Array [])
+                       in
+                       let command =
+                         match entry.manifest.auth with
+                         | Some auth -> auth.Wellknown.command
+                         | None -> []
+                       in
+                       let row =
+                         Json.Object
+                           [
+                             ("id", Json.String entry.integration_id);
+                             ( "name",
+                               Json.String
+                                 (Wellknown.hostname_of_origin entry.origin)
+                             );
+                             ( "methods",
+                               Json.Array
+                                 [
+                                   Json.Object
+                                     [
+                                       ("id", Json.String "login");
+                                       ("type", Json.String "command");
+                                       ("label", Json.String "Log in");
+                                       ( "command",
+                                         Json.Array
+                                           (List.map
+                                              (fun part -> Json.String part)
+                                              command) );
+                                     ];
+                                 ] );
+                             ( "connections",
+                               Option.value connections
+                                 ~default:(Json.Array []) );
+                           ]
+                       in
+                       integrations :=
+                         (match existing with
+                          | Some _ ->
+                              List.map
+                                (fun item ->
+                                  if
+                                    string_field item "id"
+                                    = Some entry.integration_id
+                                  then row
+                                  else item)
+                                !integrations
+                          | None -> !integrations @ [ row ]);
+                       Some no_content)))
   | "integration.connect.key" | "integration.connect.external" -> (
       match integration_connect_denied state integration_id with
       | Some response -> Some response

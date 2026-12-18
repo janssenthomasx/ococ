@@ -13,6 +13,7 @@ let entries_configs (entries : Config_load.entry list) : Config.t list =
     (function
       | Config_load.Document { info; _ } -> Some info
       | Config_load.Integration { info; _ } -> Some info
+      | Config_load.Wellknown { info; _ } -> Some info
       | Config_load.Directory _ -> None)
     entries
 
@@ -989,6 +990,16 @@ let machine_relays_of_entries (entries : Config_load.entry list) :
             | None -> last rest)
         | _ -> last rest)
     | Config_load.Integration { info; _ } :: rest -> (
+        match List.assoc_opt "experimental" info.Config.extra with
+        | Some (Json.Object experimental) -> (
+            match List.assoc_opt "machine_relays" experimental with
+            | Some value -> (
+                match last rest with
+                | Some _ as later -> later
+                | None -> Some value)
+            | None -> last rest)
+        | _ -> last rest)
+    | Config_load.Wellknown { info; _ } :: rest -> (
         match List.assoc_opt "experimental" info.Config.extra with
         | Some (Json.Object experimental) -> (
             match List.assoc_opt "machine_relays" experimental with

@@ -384,3 +384,32 @@ let cached service origin =
   | _ -> []
 
 let clear_cached service origin = service.kv.remove (config_key origin)
+
+let origins service = read_origins service
+
+(* wellknown/plugin.ts: the integration is named by the origin's
+   hostname (new URL(origin).hostname). *)
+let hostname_of_origin origin =
+  let rest =
+    match String.index_opt origin ':' with
+    | Some colon
+      when colon + 2 < String.length origin
+           && String.sub origin (colon + 1) 2 = "//" ->
+        String.sub origin (colon + 3) (String.length origin - colon - 3)
+    | _ -> origin
+  in
+  let stop =
+    List.fold_left
+      (fun acc char ->
+        match (String.index_opt rest char, acc) with
+        | Some index, Some current -> Some (min index current)
+        | Some index, None -> Some index
+        | None, current -> current)
+      None [ '/'; ':'; '?'; '#' ]
+  in
+  let host =
+    match stop with
+    | Some index -> String.sub rest 0 index
+    | None -> rest
+  in
+  if host = "" then origin else host
