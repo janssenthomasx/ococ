@@ -148,13 +148,29 @@ let route_of_package_model package model_id =
 (* ---------- errors ---------- *)
 
 let error_of_provider (e : Provider_openai.error) =
-  RP.make_provider_error ?code:e.code
-    ~retryable:
-      (Provider_transport.retryable_of ~problem:e.problem ~status:e.status
-         ~headers:(match e.http with Some http -> http.headers | None -> [])
-         ~message:e.message ~code:e.code)
-    ~type_:e.problem ~message:e.message ?status:e.status
-    ?retry_after_ms:e.retry_after_ms ?body:e.body ?http:e.http ()
+  (* to-session-error.ts: the free-usage refusal is its own
+     non-retryable session error on every route, not a quota
+     retry; provider.free-limit drives the FreeLimitNotice and
+     the Go upsell dialog. *)
+  if
+    e.code = Some "FreeUsageLimitError"
+    || Provider_openai.contains_ci e.message "FreeUsageLimitError"
+    || (match e.body with
+        | Some body -> Provider_openai.contains_ci body "FreeUsageLimitError"
+        | None -> false)
+  then
+    RP.make_provider_error ?code:e.code ~raw_message:e.message
+      ~retryable:false ~type_:"provider.free-limit"
+      ~message:RP.free_usage_limit_message ?status:e.status
+      ?retry_after_ms:e.retry_after_ms ?body:e.body ?http:e.http ()
+  else
+    RP.make_provider_error ?code:e.code
+      ~retryable:
+        (Provider_transport.retryable_of ~problem:e.problem ~status:e.status
+           ~headers:(match e.http with Some http -> http.headers | None -> [])
+           ~message:e.message ~code:e.code)
+      ~type_:e.problem ~message:e.message ?status:e.status
+      ?retry_after_ms:e.retry_after_ms ?body:e.body ?http:e.http ()
 
 let auth_error message =
   RP.make_provider_error ~type_:"provider.auth" ~message ()

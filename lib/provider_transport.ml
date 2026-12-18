@@ -288,8 +288,25 @@ let certificate_failure message code =
       "unknown_ca";
     ]
 
-let retryable_of ~problem ~status ~headers ~message ~code =
+(* schema/errors.ts isRetryable per reason tag: RateLimit and
+   Provider (internal/unknown/incomplete-stream) default true,
+   Timeout/Network true; QuotaExceeded (incl. the free-limit
+   refusal), ContextOverflow, PayloadTooLarge, MediaLimit,
+   InvalidReasoning, InvalidRequest, Authentication,
+   ContentFilter, InvalidOutput, Unsupported and Incomplete
+   default false. The x-should-retry hint overrides either way,
+   except QuotaExceeded's FreeLimitGoActiveError refusal, which
+   never retries. Status alone never makes a quota refusal
+   retryable: a 429 FreeUsageLimitError settles immediately so
+   the session error (and the Go upsell) surfaces at once. *)
+let retryable_of ~problem ~status:_ ~headers ~message ~code =
   if certificate_failure message code then false
+  else if
+    Provider_openai.contains_ci message "FreeLimitGoActiveError"
+    || (match code with
+        | Some c -> Provider_openai.contains_ci c "FreeLimitGoActiveError"
+        | None -> false)
+  then false
   else
     match header_value "x-should-retry" headers with
     | Some "true" -> true
@@ -299,10 +316,7 @@ let retryable_of ~problem ~status ~headers ~message ~code =
         | "rate-limit" | "internal" | "incomplete-stream" | "unknown"
         | "network" | "timeout" ->
             true
-        | _ -> (
-            match status with
-            | Some s -> s = 408 || s = 409 || s = 429 || s >= 500
-            | None -> false))
+        | _ -> false)
 
 (* Exponential from 2s capped at 10s per gap; a provider
    retry-after (rate-limit / internal only) raises the gap, itself
