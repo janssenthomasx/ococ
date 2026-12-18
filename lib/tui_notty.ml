@@ -609,15 +609,107 @@ let multiplexer_session () =
 let sync_reported : bool option ref = ref None
 let caps_answered = ref false
 
+(* Replies to the rest of the startup batch, recorded as they
+   arrive: DECRPM mode support (1016 SGR pixel mouse, 2027
+   grapheme clustering, 2031 color-scheme notifications, 1004
+   focus tracking, 2004 bracketed paste), XTGETTCAP RGB/Tc and
+   XTVERSION (truecolor), kitty keyboard flags and graphics.
+   Focus (CSI I/O) and color-scheme reports (CSI ?997;Ps n)
+   are consumed here too so they never reach the key decoder. *)
+let caps_modes : (int, bool) Hashtbl.t = Hashtbl.create 8
+let caps_mode_supported mode =
+  Hashtbl.find_opt caps_modes mode |> Option.value ~default:false
+
+let truecolor_reported = ref false
+let terminal_version : string option ref = ref None
+let kitty_keyboard_flags : int option ref = ref None
+let kitty_graphics_reported = ref false
+let terminal_focused = ref true
+let color_scheme_reported : int option ref = ref None
+
+let note_caps_mode mode ps =
+  let supported = ps <> 0 in
+  Hashtbl.replace caps_modes mode supported;
+  caps_answered := true;
+  if mode = 2026 then sync_reported := Some supported
+
 let note_sync_reported supported =
   sync_reported := Some supported;
   caps_answered := true
 
 let note_caps_answered () = caps_answered := true
 
-(* Startup query batch for the sync capability: DECRQM 2026,
-   then DA1 as the terminator every terminal answers. *)
-let caps_query = "\027[?2026$p\027[c"
+let hex_decode text =
+  let value c =
+    if c >= '0' && c <= '9' then Char.code c - Char.code '0'
+    else if c >= 'a' && c <= 'f' then Char.code c - Char.code 'a' + 10
+    else if c >= 'A' && c <= 'F' then Char.code c - Char.code 'A' + 10
+    else -1
+  in
+  let buf = Buffer.create (String.length text / 2) in
+  let rec go i =
+    if i + 1 < String.length text then begin
+      let hi = value text.[i] and lo = value text.[i + 1] in
+      if hi >= 0 && lo >= 0 then
+        Buffer.add_char buf (Char.chr ((hi * 16) + lo));
+      go (i + 2)
+    end
+  in
+  go 0;
+  Buffer.contents buf
+
+(* DCS 1 + r <hex key> = <hex value> ; ... : RGB or Tc present
+   means 24-bit color. *)
+let note_xtgettcap body =
+  caps_answered := true;
+  if String.length body > 3 && String.sub body 0 3 = "1+r" then
+    String.sub body 3 (String.length body - 3)
+    |> String.split_on_char ';'
+    |> List.iter (fun entry ->
+           let key =
+             match String.index_opt entry '=' with
+             | Some i -> String.sub entry 0 i
+             | None -> entry
+           in
+           match hex_decode key with
+           | "RGB" | "Tc" -> truecolor_reported := true
+           | _ -> ())
+
+(* DCS > | <name> <version>: the terminals the original trusts
+   for truecolor by name. *)
+let note_xtversion body =
+  caps_answered := true;
+  if String.length body > 2 && String.sub body 0 2 = ">|" then begin
+    let name = String.sub body 2 (String.length body - 2) in
+    terminal_version := Some name;
+    let lower = String.lowercase_ascii name in
+    let contains sub =
+      let n = String.length lower and m = String.length sub in
+      let rec go i =
+        i + m <= n && (String.sub lower i m = sub || go (i + 1))
+      in
+      go 0
+    in
+    if
+      List.exists contains
+        [ "kitty"; "ghostty"; "wezterm"; "foot"; "xterm"; "iterm";
+          "tmux"; "contour"; "rio"; "alacritty"; "tabby" ]
+    then truecolor_reported := true
+  end
+
+(* Startup capability query batch, as the original sends it:
+   DECRQM 1016/2027/2031/1004/2004/2026, XTGETTCAP RGB/Tc,
+   XTVERSION, kitty keyboard + graphics queries, DA1 last as
+   the terminator every terminal answers. Replies are consumed
+   by the input decoder whenever they arrive. *)
+let caps_query =
+  "\027[?1016$p\027[?2027$p\027[?2031$p\027[?1004$p\027[?2004$p\
+   \027[?2026$p"
+  ^ "\027P+q524742;5463\027\\"
+  ^ "\027[>q"
+  ^ "\027[?u"
+  ^ "\027_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\027\\"
+  ^ "\027[c"
 
 let synchronized_output () =
   match Sys.getenv_opt "OPENCODE_SYNC_OUTPUT" with
@@ -667,6 +759,7 @@ let truecolor_terminal () =
   then true
   else if (env_set "STY" || term_has "screen") && not (env_set "TMUX") then
     false
+  else if !truecolor_reported then true
   else
     match Sys.getenv_opt "COLORTERM" with
     | Some ("truecolor" | "24bit" | "yes") -> true
@@ -844,90 +937,108 @@ let row_tokens row =
   in
   go 0 []
 
+(* Cell-level diff within a changed row, as the original
+   renderer does: parse both rows into cells (text + absolute
+   SGR state; a wide glyph occupies its cell plus a
+   continuation), then emit only the runs of differing cells,
+   cursor-addressed, merging runs separated by a gap shorter
+   than a cursor move. Two edits at opposite ends of a wide
+   row no longer repaint everything between them. Falls back
+   to the full row when token widths do not sum to the frame
+   width (grapheme clusters split per codepoint). *)
+type row_cell = { ctext : string; cstyle : string; cwide : bool }
+
+let row_cells row width =
+  let tokens = row_tokens row in
+  let cells = Array.make width { ctext = " "; cstyle = ""; cwide = false } in
+  let style = ref "" in
+  let x = ref 0 in
+  let ok = ref true in
+  List.iter
+    (fun token ->
+      if token.escape then style := token.text
+      else if token.cells = 0 then begin
+        (* combining mark: attach to the previous cell *)
+        if !x > 0 then
+          let prev = cells.(!x - 1) in
+          cells.(!x - 1) <- { prev with ctext = prev.ctext ^ token.text }
+        else ok := false
+      end
+      else if !x + token.cells > width then ok := false
+      else begin
+        cells.(!x) <-
+          { ctext = token.text; cstyle = !style; cwide = token.cells > 1 };
+        if token.cells > 1 then
+          cells.(!x + 1) <-
+            { ctext = ""; cstyle = !style; cwide = true };
+        x := !x + token.cells
+      end)
+    tokens;
+  if !ok && !x = width then Some cells else None
+
 let row_span_output ~width ~y prev row =
-  let full_row () =
-    Printf.sprintf "\027[%d;1H" (y + 1) ^ row
-  in
-  let prev_tokens = Array.of_list (row_tokens prev) in
-  let tokens = Array.of_list (row_tokens row) in
-  let total tokens =
-    Array.fold_left (fun acc t -> acc + t.cells) 0 tokens
-  in
-  if total prev_tokens <> width || total tokens <> width then full_row ()
-  else begin
-    let np = Array.length prev_tokens and nn = Array.length tokens in
-    let prefix = ref 0 in
-    while
-      !prefix < np && !prefix < nn
-      && prev_tokens.(!prefix).text = tokens.(!prefix).text
-    do
-      incr prefix
-    done;
-    let suffix = ref 0 in
-    while
-      !suffix < np - !prefix && !suffix < nn - !prefix
-      && prev_tokens.(np - 1 - !suffix).text
-         = tokens.(nn - 1 - !suffix).text
-    do
-      incr suffix
-    done;
-    let span_stop = nn - !suffix in
-    (* A style change inside the span restyles the suffix already
-       on screen unless the SGR state at the suffix start is the
-       same as it was in the previous row. Notty SGR sequences are
-       absolute (0;...), so the last escape before the suffix
-       determines the state; the common typing case (text segment
-       then the same padding-background escape as before) keeps
-       the span small. *)
-    let last_escape tokens stop =
-      let rec go i =
-        if i < 0 then None
-        else if tokens.(i).escape then Some tokens.(i).text
-        else go (i - 1)
+  let full_row () = Printf.sprintf "\027[%d;1H" (y + 1) ^ row in
+  match (row_cells prev width, row_cells row width) with
+  | Some prev_cells, Some cells ->
+      let changed x =
+        prev_cells.(x).ctext <> cells.(x).ctext
+        || prev_cells.(x).cstyle <> cells.(x).cstyle
       in
-      go (stop - 1)
-    in
-    let span_stop =
-      if
-        last_escape tokens span_stop
-        = last_escape prev_tokens (np - !suffix)
-      then span_stop
-      else nn
-    in
-    let prefix_cells =
-      let acc = ref 0 in
-      for i = 0 to !prefix - 1 do
-        acc := !acc + tokens.(i).cells
+      (* runs of changed cells; merge across an unchanged gap
+         of at most 4 cells (cheaper than a cursor move) *)
+      let runs = ref [] in
+      let x = ref 0 in
+      while !x < width do
+        if changed !x then begin
+          let start = !x in
+          let stop = ref (!x + 1) in
+          let gap = ref 0 in
+          while !stop < width && !gap <= 4 do
+            if changed !stop then gap := 0 else incr gap;
+            incr stop
+          done;
+          let stop = !stop - !gap in
+          (* never split a wide glyph at a run edge *)
+          let start =
+            if start > 0 && cells.(start).ctext = "" then start - 1
+            else start
+          in
+          let stop =
+            if stop < width && cells.(stop).ctext = "" then stop + 1
+            else stop
+          in
+          runs := (start, stop) :: !runs;
+          x := stop
+        end
+        else incr x
       done;
-      !acc
-    in
-    let buf = Buffer.create 256 in
-    Buffer.add_string buf
-      (Printf.sprintf "\027[%d;%dH" (y + 1) (prefix_cells + 1));
-    (* replay style state: notty SGR is absolute, so only the
-       escapes from the last reset onward matter *)
-    let replay_from =
-      let rec go i =
-        if i < 0 then 0
-        else if
-          tokens.(i).escape
-          && (tokens.(i).text = "\027[0m"
-              || (String.length tokens.(i).text > 4
-                  && String.sub tokens.(i).text 0 4 = "\027[0;"))
-        then i
-        else go (i - 1)
-      in
-      go (!prefix - 1)
-    in
-    for i = replay_from to !prefix - 1 do
-      if tokens.(i).escape then Buffer.add_string buf tokens.(i).text
-    done;
-    for i = !prefix to span_stop - 1 do
-      Buffer.add_string buf tokens.(i).text
-    done;
-    let span = Buffer.contents buf in
-    if String.length span < String.length row then span else full_row ()
-  end
+      (match List.rev !runs with
+      | [] -> ""
+      | runs ->
+          let buf = Buffer.create 256 in
+          List.iter
+            (fun (start, stop) ->
+              Buffer.add_string buf
+                (Printf.sprintf "\027[%d;%dH" (y + 1) (start + 1));
+              let style = ref "" in
+              for x = start to stop - 1 do
+                let cell = cells.(x) in
+                if cell.ctext <> "" then begin
+                  if cell.cstyle <> !style then begin
+                    Buffer.add_string buf cell.cstyle;
+                    style := cell.cstyle
+                  end;
+                  Buffer.add_string buf cell.ctext
+                end
+              done;
+              (* restore the style of the unchanged suffix *)
+              if stop < width && cells.(stop).cstyle <> !style then
+                Buffer.add_string buf cells.(stop).cstyle)
+            runs;
+          let output = Buffer.contents buf in
+          if String.length output < String.length row then output
+          else full_row ())
+  | _ -> full_row ()
 
 let diff_frame_output diff ~width ~height image ~cursor =
   let rows = frame_rows ~width ~height image in
@@ -1556,6 +1667,44 @@ let decoder_feed decoder bytes =
   in
   while !i < n do
     if
+      text.[!i] = '\027' && !i + 1 < n
+      && (text.[!i + 1] = 'P' || text.[!i + 1] = '_')
+    then begin
+      (* DCS (XTGETTCAP/XTVERSION replies) and APC (kitty
+         graphics reply), ST-terminated; consume so the reply
+         bytes never reach the key decoder. An unterminated
+         tail waits in pending for the rest of the reply. *)
+      let kind = text.[!i + 1] in
+      let rec find_st j =
+        if j + 1 >= n then None
+        else if text.[j] = '\027' && text.[j + 1] = '\\' then Some j
+        else find_st (j + 1)
+      in
+      match find_st (!i + 2) with
+      | None ->
+          flush_plain !i;
+          decoder.pending <- String.sub text !i (n - !i);
+          plain_start := n;
+          i := n
+      | Some stop ->
+          flush_plain !i;
+          let body = String.sub text (!i + 2) (stop - !i - 2) in
+          if kind = 'P' then begin
+            if
+              String.length body > 2
+              && (String.sub body 0 3 = "1+r"
+                 || String.sub body 0 3 = "0+r")
+            then note_xtgettcap body
+            else note_xtversion body
+          end
+          else if String.length body > 0 && body.[0] = 'G' then begin
+            kitty_graphics_reported := true;
+            caps_answered := true
+          end;
+          i := stop + 2;
+          plain_start := !i
+    end
+    else if
       text.[!i] = '\027' && !i + 1 < n && text.[!i + 1] = '['
     then begin
       let j = ref (!i + 2) in
@@ -1576,9 +1725,32 @@ let decoder_feed decoder bytes =
            key decoder as garbage input. *)
         let is_caps_reply =
           let blen = String.length body in
-          if blen > 0 && body.[0] = '?' then
+          if body = "" && (text.[!j] = 'I' || text.[!j] = 'O') then begin
+            (* focus in/out (mode 1004) *)
+            terminal_focused := text.[!j] = 'I';
+            true
+          end
+          else if blen > 0 && body.[0] = '?' then
             if text.[!j] = 'c' then begin
               note_caps_answered ();
+              true
+            end
+            else if text.[!j] = 'u' then begin
+              (* kitty keyboard flags reply CSI ? flags u *)
+              kitty_keyboard_flags :=
+                int_of_string_opt (String.sub body 1 (blen - 1));
+              caps_answered := true;
+              true
+            end
+            else if text.[!j] = 'n' then begin
+              (* color-scheme report CSI ?997;1/2 n *)
+              (match
+                 String.split_on_char ';'
+                   (String.sub body 1 (blen - 1))
+               with
+              | [ "997"; ps ] ->
+                  color_scheme_reported := int_of_string_opt ps
+              | _ -> ());
               true
             end
             else if
@@ -1588,10 +1760,13 @@ let decoder_feed decoder bytes =
                  String.split_on_char ';'
                    (String.sub body 1 (blen - 2))
                with
-              | [ "2026"; ps ] ->
+              | [ mode; ps ] -> (
                   (* 0 = not recognized, 1/2 = set/reset,
                      3/4 = permanently set/reset *)
-                  note_sync_reported (ps <> "0")
+                  match (int_of_string_opt mode, int_of_string_opt ps)
+                  with
+                  | Some mode, Some ps -> note_caps_mode mode ps
+                  | _ -> note_caps_answered ())
               | _ -> note_caps_answered ());
               true
             end

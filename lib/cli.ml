@@ -17998,46 +17998,713 @@ let wizard_read_line () =
   in
   go ()
 
-let wizard_confirm message =
-  Printf.printf "? %s? › (y/N)%!" message;
-  let answer =
-    if Unix.isatty Unix.stdin then begin
-      match wizard_read_char () with
-      | 'y' | 'Y' -> true
-      | '\003' -> raise Wizard_quit
-      | _ -> false
-    end
-    else
-      match String.trim (wizard_read_line ()) with
-      | "y" | "Y" | "yes" -> true
-      | _ -> false
-  in
-  print_newline ();
-  answer
+(* Arrow-key prompt rendering, following wizard/prompt.rs
+   (Effect CLI prompts): hide cursor, ❯ pointer with underline
+   primary title, paging arrows at 10 per page, ✔ … submitted
+   line, beep on unhandled keys, Esc/Ctrl-C/Ctrl-D quit.
+   Colors only when stdout is a terminal and NO_COLOR is unset
+   or empty. A non-tty stdin keeps the line-input fallback so
+   piped scripts still work; the original reads keys even from
+   a pipe. *)
+let wizard_colors () =
+  Unix.isatty Unix.stdout
+  &&
+  match Sys.getenv_opt "NO_COLOR" with
+  | None | Some "" -> true
+  | Some _ -> false
 
-let wizard_text message =
-  Printf.printf "? %s › %!" message;
-  let value = wizard_read_line () in
-  value
+let wizard_annotate text styles =
+  if wizard_colors () then String.concat "" styles ^ text ^ "\027[0m"
+  else text
+
+let wizard_bold = "\027[1m"
+let wizard_italic = "\027[3m"
+let wizard_underline = "\027[4m"
+let wizard_red = "\027[31m"
+let wizard_green = "\027[32m"
+let wizard_magenta = "\027[35m"
+let wizard_white = "\027[37m"
+let wizard_muted = "\027[90m"
+let wizard_primary = "\027[96m"
+
+let wizard_write text =
+  Printf.printf "%s%!" text
+
+let wizard_columns () =
+  match Notty_unix.winsize Unix.stdout with
+  | Some (width, _) -> width
+  | None -> 0
+
+(* JavaScript string length, in UTF-16 units. *)
+let wizard_utf16_length text =
+  let rec go i acc =
+    if i >= String.length text then acc
+    else
+      let lead = Char.code text.[i] in
+      let size, units =
+        if lead < 0x80 then (1, 1)
+        else if lead >= 0xF0 then (4, 2)
+        else if lead >= 0xE0 then (3, 1)
+        else if lead >= 0xC0 then (2, 1)
+        else (1, 1)
+      in
+      go (i + size) (acc + units)
+  in
+  go 0 0
+
+let wizard_render_prompt ~value ~message ~leading ~trailing ~plain =
+  let lines =
+    String.split_on_char '\n' message
+    |> List.map (fun line ->
+           let line =
+             if
+               String.length line > 0
+               && line.[String.length line - 1] = '\r'
+             then String.sub line 0 (String.length line - 1)
+             else line
+           in
+           if plain then line else wizard_annotate line [ wizard_bold ])
+  in
+  let output = if leading = "" then "" else leading ^ " " in
+  let output = output ^ String.concat "\n" lines in
+  let output =
+    if trailing <> "" then output ^ " " ^ trailing else output
+  in
+  if value <> "" then output ^ " " ^ value
+  else if trailing <> "" then output ^ " "
+  else output
+
+let wizard_symbol symbol styles =
+  if symbol = "" then "" else wizard_annotate symbol styles
+
+let wizard_active_symbols () =
+  ( wizard_symbol "?" [ wizard_primary ],
+    wizard_symbol "›" [ wizard_muted ] )
+
+let wizard_submitted_symbols () =
+  ( wizard_symbol "✔" [ wizard_green ],
+    wizard_symbol "…" [ wizard_muted ] )
+
+let wizard_erase_lines rows =
+  let buf = Buffer.create 32 in
+  for index = 0 to rows - 1 do
+    Buffer.add_string buf "\027[2K";
+    if index + 1 < rows then Buffer.add_string buf "\027[1A"
+  done;
+  if rows > 0 then Buffer.add_string buf "\027[G";
+  Buffer.contents buf
+
+let wizard_erase_text text columns =
+  if columns = 0 then "\027[2K\027[1G"
+  else
+    let rows =
+      String.split_on_char '\n' text
+      |> List.fold_left
+           (fun acc line ->
+             acc + 1 + (max 0 (wizard_utf16_length line - 1) / columns))
+           0
+    in
+    wizard_erase_lines rows
+
+let wizard_entries_to_display cursor total max_per_page =
+  let start =
+    min (total - max_per_page) (cursor - (max_per_page / 2)) |> max 0
+  in
+  (start, min (start + max_per_page) total)
+
+type wizard_key =
+  | WUp
+  | WDown
+  | WLeft
+  | WRight
+  | WHome
+  | WEnd
+  | WDelete
+  | WEnter
+  | WTab
+  | WBackspace
+  | WCtrl_a
+  | WCtrl_e
+  | WCtrl_u
+  | WChar of string
+  | WOther
+
+let wizard_read_key () =
+  match wizard_read_char () with
+  | '\003' | '\004' -> raise Wizard_quit
+  | '\r' | '\n' -> WEnter
+  | '\t' -> WTab
+  | '\127' | '\008' -> WBackspace
+  | '\001' -> WCtrl_a
+  | '\005' -> WCtrl_e
+  | '\021' -> WCtrl_u
+  | '\027' -> (
+      (* Esc alone quits; an escape sequence is an arrow etc.
+         Sequences arrive in one read on a tty, so a short
+         select separates them. *)
+      match Unix.select [ Unix.stdin ] [] [] 0.05 with
+      | [], _, _ -> raise Wizard_quit
+      | _ -> (
+          match wizard_read_char () with
+          | '[' -> (
+              let rec params acc =
+                match wizard_read_char () with
+                | ('A' | 'B' | 'C' | 'D' | 'H' | 'F' | '~') as final ->
+                    (acc, final)
+                | c -> params (acc ^ String.make 1 c)
+              in
+              match params "" with
+              | _, 'A' -> WUp
+              | _, 'B' -> WDown
+              | _, 'C' -> WRight
+              | _, 'D' -> WLeft
+              | _, 'H' -> WHome
+              | _, 'F' -> WEnd
+              | ("1" | "7"), '~' -> WHome
+              | ("4" | "8"), '~' -> WEnd
+              | "3", '~' -> WDelete
+              | _ -> WOther)
+          | 'O' -> (
+              match wizard_read_char () with
+              | 'A' -> WUp
+              | 'B' -> WDown
+              | 'C' -> WRight
+              | 'D' -> WLeft
+              | 'H' -> WHome
+              | 'F' -> WEnd
+              | _ -> WOther)
+          | _ -> WOther)
+      | exception Unix.Unix_error _ -> raise Wizard_quit)
+  | c when Char.code c < 0x20 -> WOther
+  | c ->
+      let lead = Char.code c in
+      let size =
+        if lead >= 0xF0 then 3
+        else if lead >= 0xE0 then 2
+        else if lead >= 0xC0 then 1
+        else 0
+      in
+      let buf = Buffer.create 4 in
+      Buffer.add_char buf c;
+      for _ = 1 to size do
+        Buffer.add_char buf (wizard_read_char ())
+      done;
+      WChar (Buffer.contents buf)
+
+(* Raw mode as Node setRawMode: no echo/canon/signals, CR kept. *)
+let wizard_with_raw f =
+  if not (Unix.isatty Unix.stdin) then f ()
+  else
+    let saved = Unix.tcgetattr Unix.stdin in
+    Unix.tcsetattr Unix.stdin Unix.TCSANOW
+      {
+        saved with
+        Unix.c_icanon = false;
+        c_echo = false;
+        c_isig = false;
+        c_icrnl = false;
+        c_inlcr = false;
+        c_igncr = false;
+        c_ixon = false;
+      };
+    Fun.protect
+      ~finally:(fun () ->
+        (try Unix.tcsetattr Unix.stdin Unix.TCSANOW saved
+         with Unix.Unix_error _ -> ());
+        wizard_write "\027[?25h")
+      f
+
+type ('state, 'output) wizard_action =
+  | WBeep
+  | WNext of 'state
+  | WSubmit of 'output
+
+(* runLoop: draw, read a key, clear + redraw, submit line. *)
+let wizard_run_prompt ~initial ~frame ~submitted ~clear ~process =
+  wizard_with_raw (fun () ->
+      let state = ref initial in
+      wizard_write (frame !state);
+      let rec loop () =
+        let key = wizard_read_key () in
+        match process key !state with
+        | WBeep ->
+            wizard_write "\007";
+            loop ()
+        | WNext next ->
+            let erase = clear !state (wizard_columns ()) in
+            state := next;
+            wizard_write (erase ^ frame !state);
+            loop ()
+        | WSubmit value ->
+            let erase = clear !state (wizard_columns ()) in
+            wizard_write (erase ^ submitted !state value);
+            value
+      in
+      loop ())
+
+let wizard_clear_of plain_text columns =
+  wizard_erase_text plain_text columns ^ "\027[2K\027[G"
+
+(* --- Select --- *)
+
+let wizard_select_choices choices cursor plain =
+  let total = List.length choices in
+  let start, stop = wizard_entries_to_display cursor total 10 in
+  let lines = ref [] in
+  for index = stop - 1 downto start do
+    let paging =
+      if index = start && start > 0 then "↑"
+      else if index + 1 = stop && stop < total then "↓"
+      else " "
+    in
+    let selected = index = cursor in
+    let prefix =
+      if selected && plain then "❯" ^ paging
+      else if selected then wizard_symbol "❯" [ wizard_primary ] ^ paging
+      else paging ^ " "
+    in
+    let title, description = List.nth choices index in
+    let title =
+      if selected && not plain then
+        wizard_annotate title [ wizard_underline; wizard_primary ]
+      else title
+    in
+    let description =
+      match description with
+      | Some desc when selected ->
+          let text = "- " ^ desc in
+          if plain then text else wizard_annotate text [ wizard_muted ]
+      | _ -> ""
+    in
+    lines := Printf.sprintf "%s%s %s" prefix title description :: !lines
+  done;
+  String.concat "\n" !lines
+
+let wizard_select_frame message choices cursor =
+  let leading, trailing = wizard_active_symbols () in
+  "\027[?25l"
+  ^ wizard_render_prompt ~value:"" ~message ~leading ~trailing
+      ~plain:false
+  ^ "\n" ^ wizard_select_choices choices cursor false
 
 let wizard_select message choices =
-  Printf.printf "? %s ›\n" message;
-  List.iteri
-    (fun i (name, desc) ->
-      Printf.printf "  %d) %s%s\n" (i + 1) name
-        (match desc with Some d when d <> "" -> " - " ^ d | _ -> ""))
-    choices;
-  Printf.printf "› %!";
-  let answer = String.trim (wizard_read_line ()) in
-  match int_of_string_opt answer with
-  | Some n when n >= 1 && n <= List.length choices -> n - 1
-  | _ -> (
-      let rec find i = function
-        | [] -> raise Wizard_quit
-        | (name, _) :: _ when name = answer -> i
-        | _ :: rest -> find (i + 1) rest
+  if not (Unix.isatty Unix.stdin) then begin
+    Printf.printf "? %s ›\n" message;
+    List.iteri
+      (fun i (name, desc) ->
+        Printf.printf "  %d) %s%s\n" (i + 1) name
+          (match desc with
+          | Some d when d <> "" -> " - " ^ d
+          | _ -> ""))
+      choices;
+    Printf.printf "› %!";
+    let answer = String.trim (wizard_read_line ()) in
+    match int_of_string_opt answer with
+    | Some n when n >= 1 && n <= List.length choices -> n - 1
+    | _ ->
+        let rec find i = function
+          | [] -> raise Wizard_quit
+          | (name, _) :: _ when name = answer -> i
+          | _ :: rest -> find (i + 1) rest
+        in
+        find 0 choices
+  end
+  else
+    let total = List.length choices in
+    wizard_run_prompt ~initial:0
+      ~frame:(wizard_select_frame message choices)
+      ~submitted:(fun cursor _ ->
+        let leading, trailing = wizard_submitted_symbols () in
+        wizard_render_prompt ~value:"" ~message ~leading ~trailing
+          ~plain:false
+        ^ " "
+        ^ wizard_annotate (fst (List.nth choices cursor))
+            [ wizard_white ]
+        ^ "\n")
+      ~clear:(fun cursor columns ->
+        wizard_clear_of
+          (wizard_render_prompt ~value:"" ~message ~leading:"?"
+             ~trailing:"›" ~plain:true
+          ^ "\n" ^ wizard_select_choices choices cursor true)
+          columns)
+      ~process:(fun key cursor ->
+        match key with
+        | WChar "k" | WUp ->
+            WNext (if cursor = 0 then total - 1 else cursor - 1)
+        | WChar "j" | WDown ->
+            WNext (if cursor + 1 = total then 0 else cursor + 1)
+        | WTab -> WNext ((cursor + 1) mod total)
+        | WEnter -> WSubmit cursor
+        | _ -> WBeep)
+
+(* --- Confirm / Toggle --- *)
+
+let wizard_confirm_frame message placeholders state =
+  let leading, trailing = wizard_active_symbols () in
+  let placeholder = if state then fst placeholders else snd placeholders in
+  "\027[?25l"
+  ^ wizard_render_prompt
+      ~value:(wizard_annotate placeholder [ wizard_muted ])
+      ~message ~leading ~trailing ~plain:false
+
+let wizard_confirm_gen message labels placeholders =
+  if not (Unix.isatty Unix.stdin) then begin
+    Printf.printf "? %s › %s%!" message (snd placeholders);
+    match
+      String.lowercase_ascii (String.trim (wizard_read_line ()))
+    with
+    | "y" | "yes" | "t" | "true" -> true
+    | _ -> false
+  end
+  else
+    wizard_run_prompt ~initial:false
+      ~frame:(wizard_confirm_frame message placeholders)
+      ~submitted:(fun _ value ->
+        let leading, trailing = wizard_submitted_symbols () in
+        wizard_render_prompt
+          ~value:(if value then fst labels else snd labels)
+          ~message ~leading ~trailing ~plain:false
+        ^ "\n")
+      ~clear:(fun state columns ->
+        wizard_clear_of
+          (wizard_render_prompt
+             ~value:(if state then fst placeholders else snd placeholders)
+             ~message ~leading:"?" ~trailing:"›" ~plain:true)
+          columns)
+      ~process:(fun key state ->
+        match key with
+        | WEnter -> WSubmit state
+        | WChar text ->
+            let value = String.lowercase_ascii text in
+            let starts c =
+              String.length value > 0 && value.[0] = c
+            in
+            let ends c =
+              String.length value > 0
+              && value.[String.length value - 1] = c
+            in
+            if starts 'y' || ends 't' then WSubmit true
+            else if starts 'n' || ends 'f' then WSubmit false
+            else WBeep
+        | _ -> WBeep)
+
+let wizard_confirm message =
+  wizard_confirm_gen message ("yes", "no") ("(Y/n)", "(y/N)")
+
+let wizard_confirm_bool message =
+  wizard_confirm_gen message ("true", "false") ("(T/f)", "(t/F)")
+
+let wizard_toggle_text active inactive value submitted =
+  let separator = wizard_symbol "/" [ wizard_muted ] in
+  let selected =
+    [ wizard_underline; if submitted then wizard_white else wizard_primary ]
+  in
+  let active, inactive =
+    if value then (wizard_annotate active selected, inactive)
+    else (active, wizard_annotate inactive selected)
+  in
+  Printf.sprintf "%s %s %s" active separator inactive
+
+let wizard_toggle_frame message active inactive value =
+  let leading, trailing = wizard_active_symbols () in
+  "\027[?25l"
+  ^ wizard_render_prompt
+      ~value:(wizard_toggle_text active inactive value false)
+      ~message ~leading ~trailing ~plain:false
+
+let wizard_toggle message active inactive =
+  if not (Unix.isatty Unix.stdin) then begin
+    Printf.printf "? %s › (Y/n)%!" message;
+    match
+      String.lowercase_ascii (String.trim (wizard_read_line ()))
+    with
+    | "n" | "no" -> false
+    | _ -> true
+  end
+  else
+    wizard_run_prompt ~initial:true
+      ~frame:(wizard_toggle_frame message active inactive)
+      ~submitted:(fun state _ ->
+        let leading, trailing = wizard_submitted_symbols () in
+        wizard_render_prompt
+          ~value:(wizard_toggle_text active inactive state true)
+          ~message ~leading ~trailing ~plain:false
+        ^ "\n")
+      ~clear:(fun _ columns ->
+        wizard_clear_of
+          (wizard_render_prompt
+             ~value:(Printf.sprintf "%s / %s" active inactive)
+             ~message ~leading:"?" ~trailing:"›" ~plain:true)
+          columns)
+      ~process:(fun key _state ->
+        match key with
+        | WChar ("0" | "j") | WDelete | WRight | WDown -> WNext false
+        | WChar ("1" | "k") | WLeft | WUp -> WNext true
+        | WTab -> WNext (not _state)
+        | WEnter -> WSubmit _state
+        | _ -> WBeep)
+
+(* --- Text / Int fields --- *)
+
+type wizard_field = {
+  wcursor : int;
+  wvalue : string list;
+  werror : string option;
+}
+
+let wizard_field_of_string value =
+  let rec go i acc =
+    if i >= String.length value then List.rev acc
+    else
+      let lead = Char.code value.[i] in
+      let size =
+        if lead >= 0xF0 then 4
+        else if lead >= 0xE0 then 3
+        else if lead >= 0xC0 then 2
+        else 1
       in
-      find 0 choices)
+      let size = min size (String.length value - i) in
+      go (i + size) (String.sub value i size :: acc)
+  in
+  let chars = go 0 [] in
+  { wcursor = List.length chars; wvalue = chars; werror = None }
+
+let wizard_field_text field = String.concat "" field.wvalue
+
+let wizard_render_error error plain =
+  match error with
+  | None -> ""
+  | Some error ->
+      if plain then "› " ^ error
+      else
+        "\027[s\n"
+        ^ wizard_symbol "›" [ wizard_red ]
+        ^ " "
+        ^ wizard_annotate error [ wizard_italic; wizard_red ]
+        ^ "\027[u"
+
+let wizard_field_frame message field ~submitted =
+  let leading, trailing =
+    if submitted then wizard_submitted_symbols ()
+    else wizard_active_symbols ()
+  in
+  let text = wizard_field_text field in
+  let value =
+    if text = "" then ""
+    else if field.werror <> None && not submitted then
+      wizard_annotate text [ wizard_red ]
+    else if submitted then wizard_annotate text [ wizard_white ]
+    else wizard_annotate text [ wizard_underline; wizard_primary ]
+  in
+  let output =
+    wizard_render_prompt ~value ~message ~leading ~trailing
+      ~plain:false
+  in
+  if submitted then output ^ "\n"
+  else
+    let offset = field.wcursor - List.length field.wvalue in
+    let moved =
+      if offset = 0 then ""
+      else if offset > 0 then Printf.sprintf "\027[%dC" offset
+      else Printf.sprintf "\027[%dD" (-offset)
+    in
+    output ^ wizard_render_error field.werror false ^ moved
+
+let wizard_field_clear message field columns =
+  let output =
+    wizard_render_prompt ~value:(wizard_field_text field) ~message
+      ~leading:"?" ~trailing:"›" ~plain:true
+  in
+  match field.werror with
+  | None -> wizard_clear_of output columns
+  | Some error ->
+      let error_text = wizard_render_error (Some error) true in
+      let lines =
+        if columns = 0 then
+          List.length (String.split_on_char '\n' error_text)
+        else
+          String.split_on_char '\n' error_text
+          |> List.fold_left
+               (fun acc line ->
+                 acc
+                 + max 1
+                     ((wizard_utf16_length line + columns - 1)
+                     / columns))
+               0
+      in
+      Printf.sprintf "\027[%dB" lines
+      ^ wizard_erase_text ("\n" ^ error_text) columns
+      ^ wizard_erase_text output columns
+      ^ "\027[2K\027[G"
+
+let wizard_text message =
+  if not (Unix.isatty Unix.stdin) then begin
+    Printf.printf "? %s › %!" message;
+    wizard_read_line ()
+  end
+  else
+    wizard_run_prompt
+      ~initial:(wizard_field_of_string "")
+      ~frame:(fun field -> wizard_field_frame message field ~submitted:false)
+      ~submitted:(fun field _ ->
+        wizard_field_frame message field ~submitted:true)
+      ~clear:(wizard_field_clear message)
+      ~process:(fun key field ->
+        let length = List.length field.wvalue in
+        let at cursor = { field with wcursor = cursor; werror = None } in
+        match key with
+        | WCtrl_u -> WNext (wizard_field_of_string "")
+        | WCtrl_a -> WNext (at 0)
+        | WCtrl_e -> WNext (at length)
+        | WBackspace ->
+            if field.wcursor = 0 then WBeep
+            else
+              let rec remove i = function
+                | [] -> []
+                | _ :: rest when i = 0 -> rest
+                | head :: rest -> head :: remove (i - 1) rest
+              in
+              WNext
+                {
+                  wcursor = field.wcursor - 1;
+                  wvalue = remove (field.wcursor - 1) field.wvalue;
+                  werror = None;
+                }
+        | WLeft ->
+            if field.wcursor = 0 then WBeep
+            else WNext (at (field.wcursor - 1))
+        | WRight ->
+            if field.wcursor >= length then WBeep
+            else WNext (at (field.wcursor + 1))
+        | WHome -> WNext (at 0)
+        | WEnd -> WNext (at length)
+        | WEnter -> WSubmit (wizard_field_text field)
+        | WTab ->
+            if field.wvalue = [] then WBeep else WNext (at length)
+        | WChar text ->
+            let before, after =
+              let rec split i acc = function
+                | rest when i = 0 -> (List.rev acc, rest)
+                | head :: rest -> split (i - 1) (head :: acc) rest
+                | [] -> (List.rev acc, [])
+              in
+              split field.wcursor [] field.wvalue
+            in
+            WNext
+              {
+                wcursor = field.wcursor + 1;
+                wvalue = before @ [ text ] @ after;
+                werror = None;
+              }
+        | _ -> WBeep)
+
+(* JavaScript parseInt: optional sign, then leading digits. *)
+let wizard_parse_int text =
+  let text =
+    let rec trim i =
+      if i < String.length text && text.[i] = ' ' then trim (i + 1)
+      else String.sub text i (String.length text - i)
+    in
+    trim 0
+  in
+  let sign, rest =
+    if String.length text > 0 && text.[0] = '-' then
+      ("-", String.sub text 1 (String.length text - 1))
+    else if String.length text > 0 && text.[0] = '+' then
+      ("", String.sub text 1 (String.length text - 1))
+    else ("", text)
+  in
+  let rec digits i =
+    if i < String.length rest && rest.[i] >= '0' && rest.[i] <= '9'
+    then digits (i + 1)
+    else i
+  in
+  let count = digits 0 in
+  if count = 0 then None
+  else int_of_string_opt (sign ^ String.sub rest 0 count)
+
+let wizard_int ~message ~default ~min_value ~max_value =
+  if not (Unix.isatty Unix.stdin) then begin
+    Printf.printf "? %s › %!" message;
+    match wizard_parse_int (wizard_read_line ()) with
+    | Some value -> value
+    | None -> default
+  end
+  else
+    wizard_run_prompt
+      ~initial:(wizard_field_of_string (string_of_int default))
+      ~frame:(fun field -> wizard_field_frame message field ~submitted:false)
+      ~submitted:(fun field _ ->
+        wizard_field_frame message field ~submitted:true)
+      ~clear:(wizard_field_clear message)
+      ~process:(fun key field ->
+        let text = wizard_field_text field in
+        let with_text value =
+          { (wizard_field_of_string value) with werror = None }
+        in
+        match key with
+        | WCtrl_u -> WNext (wizard_field_of_string "")
+        | WBackspace ->
+            if text = "" then WBeep
+            else
+              WNext
+                (with_text
+                   (String.sub text 0 (String.length text - 1)))
+        | WChar "k" | WUp ->
+            WNext
+              (with_text
+                 (string_of_int
+                    (match text with
+                    | "" | "-" -> 1
+                    | _ ->
+                        Option.value (wizard_parse_int text) ~default:0
+                        + 1)))
+        | WChar "j" | WDown ->
+            WNext
+              (with_text
+                 (string_of_int
+                    (match text with
+                    | "" | "-" -> -1
+                    | _ ->
+                        Option.value (wizard_parse_int text) ~default:0
+                        - 1)))
+        | WEnter -> (
+            match wizard_parse_int text with
+            | None ->
+                WNext
+                  { field with werror = Some "Must provide an integer value" }
+            | Some value when value < min_value ->
+                WNext
+                  {
+                    field with
+                    werror =
+                      Some
+                        (Printf.sprintf
+                           "%d must be greater than or equal to %d"
+                           value min_value);
+                  }
+            | Some value
+              when Option.value max_value ~default:max_int < value ->
+                WNext
+                  {
+                    field with
+                    werror =
+                      Some
+                        (Printf.sprintf
+                           "%d must be less than or equal to %d" value
+                           (Option.value max_value ~default:0));
+                  }
+            | Some value -> WSubmit value)
+        | WChar input ->
+            if text = "" && input = "-" then WNext (with_text "-")
+            else begin
+              match wizard_parse_int (text ^ input) with
+              | Some value -> WNext (with_text (string_of_int value))
+              | None -> WBeep
+            end
+        | WLeft | WRight | WHome | WEnd | WDelete | WTab | WCtrl_a
+        | WCtrl_e | WOther ->
+            WBeep)
 
 type wizard_param = {
   wname : string;
@@ -18211,9 +18878,44 @@ let wizard_shell_word arg =
   if plain then arg
   else "'" ^ String.concat "'\"'\"'" (String.split_on_char '\'' arg) ^ "'"
 
-let wizard_log_command label line =
-  Printf.printf "%s\n  $ %s\n\n%!" label
-    (String.concat " " (List.map wizard_shell_word line))
+(* wrapCommand: shell words on lines of at most 88 columns,
+   continued with a backslash. *)
+let wizard_wrap_command line =
+  let width = 88 in
+  let first = "  $ " in
+  let continuation = "    " in
+  let lines = ref [] in
+  let current = ref first in
+  List.iter
+    (fun arg ->
+      let arg = wizard_shell_word arg in
+      let separator =
+        if !current = first || !current = continuation then "" else " "
+      in
+      if
+        wizard_utf16_length !current + String.length separator
+        + wizard_utf16_length arg
+        > width
+        && !current <> first
+      then begin
+        lines := (!current ^ " \\") :: !lines;
+        current := continuation ^ arg
+      end
+      else current := !current ^ separator ^ arg)
+    line;
+  if !current <> first then lines := !current :: !lines;
+  List.rev !lines
+
+let wizard_log_command ?(color = wizard_magenta)
+    ?(label_color = wizard_white) label line =
+  let lines =
+    wizard_annotate label [ wizard_bold; label_color ]
+    :: List.map
+         (fun wrapped -> wizard_annotate wrapped [ color ])
+         (wizard_wrap_command line)
+    @ [ "" ]
+  in
+  Printf.printf "%s\n%!" (String.concat "\n" lines)
 
 let rec wizard_prompt_command ~help_for path line =
   let help = help_for path in
@@ -18223,21 +18925,16 @@ let rec wizard_prompt_command ~help_for path line =
   in
   let prompt_param param =
     let label = wizard_label param in
-    if param.woptional && not (wizard_confirm (Printf.sprintf "Set %s" label))
+    if param.woptional && not (wizard_confirm (Printf.sprintf "Set %s?" label))
     then begin
       print_newline ();
       []
     end
     else begin
       let count =
-        if param.wvariadic then begin
-          let answer =
-            wizard_text (Printf.sprintf "%s count" label)
-          in
-          match int_of_string_opt (String.trim answer) with
-          | Some n when n >= 0 -> n
-          | _ -> 1
-        end
+        if param.wvariadic then
+          wizard_int ~message:(Printf.sprintf "%s count" label)
+            ~default:0 ~min_value:0 ~max_value:None
         else 1
       in
       let values =
@@ -18250,7 +18947,7 @@ let rec wizard_prompt_command ~help_for path line =
               List.nth param.wchoices index
             end
             else if param.wflag && param.wtype = None then
-              if wizard_confirm label then "true" else "false"
+              if wizard_confirm_bool label then "true" else "false"
             else wizard_text label)
       in
       print_newline ();
@@ -18269,12 +18966,12 @@ let rec wizard_prompt_command ~help_for path line =
   in
   let line = ref line in
   if subs = [] && flags <> [] then begin
-    Printf.printf "%s · FLAGS\n%!" section;
+    Printf.printf "%s %s %s\n%!" (wizard_annotate (String.uppercase_ascii section) [ wizard_bold; wizard_primary ]) (wizard_annotate "·" [ wizard_muted ]) (wizard_annotate "FLAGS" [ wizard_bold; wizard_white ]);
     List.iter (fun p -> line := !line @ prompt_param p) flags;
     if args <> [] then wizard_log_command "Current command" !line
   end;
   if subs = [] && args <> [] then begin
-    Printf.printf "%s · ARGUMENTS\n%!" section;
+    Printf.printf "%s %s %s\n%!" (wizard_annotate (String.uppercase_ascii section) [ wizard_bold; wizard_primary ]) (wizard_annotate "·" [ wizard_muted ]) (wizard_annotate "ARGUMENTS" [ wizard_bold; wizard_white ]);
     List.iter (fun p -> line := !line @ prompt_param p) args
   end;
   if subs <> [] then begin
@@ -18312,26 +19009,21 @@ let wizard_run ~help_for args =
       args
   in
   let description, _, _, _ = wizard_parse_help (help_for path) in
-  Printf.printf "opencode v%s · Command wizard\n" version;
+  Printf.printf "%s %s %s\n"
+    (wizard_annotate "opencode" [ wizard_bold; wizard_primary ])
+    (wizard_annotate ("v" ^ version) [ wizard_white ])
+    (wizard_annotate "· Command wizard" [ wizard_bold; wizard_white ]);
   if description <> "" then Printf.printf "%s\n" description;
-  Printf.printf "Build a command interactively. Press Ctrl+C to cancel.\n\n%!";
+  Printf.printf "%s\n\n%!"
+    (wizard_annotate
+       "Build a command interactively. Press Ctrl+C to cancel."
+       [ wizard_muted ]);
   try
     let line = "opencode" :: base_args in
     wizard_log_command "Current command" line;
     let line = wizard_prompt_command ~help_for path line in
-    wizard_log_command "Command ready" line;
-    Printf.printf "? Run this command? › (Y/n)%!";
-    let run =
-      if Unix.isatty Unix.stdin then
-        match wizard_read_char () with
-        | 'n' | 'N' -> false
-        | '\003' -> raise Wizard_quit
-        | _ -> true
-      else
-        match String.trim (wizard_read_line ()) with
-        | "n" | "N" | "no" -> false
-        | _ -> true
-    in
+    wizard_log_command ~color:wizard_primary ~label_color:wizard_green "Command ready" line;
+    let run = wizard_toggle "Run this command?" "yes" "no" in
     print_newline ();
     if not run then 0
     else begin
@@ -18339,7 +19031,7 @@ let wizard_run ~help_for args =
       Unix.execv Sys.executable_name argv
     end
   with Wizard_quit ->
-    Printf.printf "\nWizard cancelled.\n%!";
+    Printf.printf "\n%s\n%!" (wizard_annotate "Wizard cancelled." [ wizard_red ]);
     0
 
 let dispatch_with_precheck dispatch args =
