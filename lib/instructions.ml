@@ -348,15 +348,74 @@ let is_safe_segment value =
   value <> "" && value <> "." && value <> ".."
   && not (String.exists (fun c -> c = '/' || c = '\\' || c = '\000') value)
 
+(* decodeURIComponent: a malformed [%] escape throws, which the
+   original treats as an unsafe segment. *)
+let decode_uri_component value =
+  let hex c =
+    match c with
+    | '0' .. '9' -> Some (Char.code c - Char.code '0')
+    | 'a' .. 'f' -> Some (Char.code c - Char.code 'a' + 10)
+    | 'A' .. 'F' -> Some (Char.code c - Char.code 'A' + 10)
+    | _ -> None
+  in
+  let buffer = Buffer.create (String.length value) in
+  let rec go index =
+    if index >= String.length value then Some (Buffer.contents buffer)
+    else if value.[index] = '%' then
+      if index + 2 < String.length value then
+        match (hex value.[index + 1], hex value.[index + 2]) with
+        | Some high, Some low ->
+            Buffer.add_char buffer (Char.chr ((high * 16) + low));
+            go (index + 3)
+        | _ -> None
+      else None
+    else begin
+      Buffer.add_char buffer value.[index];
+      go (index + 1)
+    end
+  in
+  go 0
+
+(* URL.canParse: any [scheme:] prefix parses as an absolute URL, so
+   [a:b] is not a relative path either. *)
+let has_url_scheme value =
+  match String.index_opt value ':' with
+  | Some colon when colon > 0 ->
+      let scheme = String.sub value 0 colon in
+      let alpha c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') in
+      alpha scheme.[0]
+      && String.for_all
+           (fun c ->
+             alpha c || (c >= '0' && c <= '9') || c = '+' || c = '-'
+             || c = '.')
+           scheme
+  | _ -> false
+
+(* path.win32.isAbsolute, for the spelling without a backslash
+   (that one is already rejected): [C:/x]. The drive-relative [C:x]
+   is not absolute, but URL.canParse claims it as a scheme anyway. *)
+let is_win32_absolute value =
+  String.length value >= 3
+  && value.[1] = ':'
+  && value.[2] = '/'
+  && ((value.[0] >= 'a' && value.[0] <= 'z')
+      || (value.[0] >= 'A' && value.[0] <= 'Z'))
+
 let is_safe_relative_path value =
   value <> ""
   && not
        (String.exists
           (fun c -> c = '\\' || c = '\000' || c = '?' || c = '#')
           value)
-  && not (is_url value)
+  && not (has_url_scheme value)
+  && not (is_win32_absolute value)
   && not (String.length value > 0 && value.[0] = '/')
-  && List.for_all is_safe_segment (String.split_on_char '/' value)
+  && List.for_all
+       (fun segment ->
+         match decode_uri_component segment with
+         | Some decoded -> is_safe_segment decoded
+         | None -> false)
+       (String.split_on_char '/' value)
 
 let uri ?file id =
   match file with None -> "skill://" ^ id | Some file -> "skill://" ^ id ^ "/" ^ file
@@ -1628,7 +1687,7 @@ let load_skill_directory directory =
   List.filter_map
     (fun filepath ->
       match (try Some (read_bytes filepath) with Sys_error _ -> None) with
-      | None | Some "" -> None
+      | None -> None
       | Some content -> (
           match parse_skill_file ~directory ~filepath content with
           | Parsed skill -> Some skill
@@ -2217,4 +2276,119 @@ let reference_guidance_source references =
     ~removed:(fun _ ->
       Some
         "Project reference guidance is no longer available. Do not use previously listed references.")
+    ()
+
+(* --- MCP server guidance source (mcp/instructions.ts) --- *)
+
+type mcp_summary = {
+  mcp_server : string;
+  mcp_instructions : string;
+  (* [Some false] when the server's tools are direct in the snapshot;
+     absent when they are reached through [execute]. *)
+  mcp_codemode : bool option;
+}
+
+(* tool/runtime.ts normalizedName, as Mcp.namespace computes it;
+   duplicated here because Mcp_skill already depends on this module. *)
+let mcp_namespace server =
+  String.map
+    (fun c ->
+      if
+        (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c = '_' || c = '-'
+      then c
+      else '_')
+    server
+
+let mcp_entries summaries =
+  List.concat_map
+    (fun summary ->
+      [ "  <server name=\"" ^ summary.mcp_server ^ "\">" ]
+      @ (if summary.mcp_codemode = Some false then []
+         else
+           [
+             "    Use tools from this server through `execute` under `tools["
+             ^ Json.to_string (Json.String (mcp_namespace summary.mcp_server))
+             ^ "]`.";
+           ])
+      @ List.map
+          (fun line -> "    " ^ line)
+          (String.split_on_char '\n' summary.mcp_instructions)
+      @ [ "  </server>" ])
+    summaries
+
+let render_mcp_summaries summaries =
+  String.concat "\n"
+    ([ "<mcp_instructions>" ] @ mcp_entries summaries
+     @ [ "</mcp_instructions>" ])
+
+let render_mcp_update previous current =
+  list_update
+    ~key:(fun summary -> summary.mcp_server)
+    ~changed:(fun before after ->
+      before.mcp_instructions <> after.mcp_instructions
+      || before.mcp_codemode <> after.mcp_codemode)
+    ~entries:mcp_entries ~render:render_mcp_summaries
+    ~replaced:
+      "The available MCP server instructions have changed. This list supersedes the previous one."
+    ~added_text:"New MCP server instructions are available in addition to those previously listed:"
+    ~changed_text:
+      "The following MCP server instructions have changed. Each entry replaces the previously listed server with the same name:"
+    ~removed_text:(fun names ->
+      "Instructions for the following MCP servers are no longer available: "
+      ^ names ^ ".")
+    previous current
+
+let mcp_summary_to_json summary =
+  Json.Object
+    ([ ("server", Json.String summary.mcp_server);
+       ("instructions", Json.String summary.mcp_instructions) ]
+    @
+    match summary.mcp_codemode with
+    | Some false -> [ ("codemode", Json.Bool false) ]
+    | _ -> [])
+
+let mcp_summary_of_json value =
+  match
+    ( Option.bind (Json.find "server" value) Json.as_string,
+      Option.bind (Json.find "instructions" value) Json.as_string )
+  with
+  | Some mcp_server, Some mcp_instructions ->
+      Some
+        {
+          mcp_server;
+          mcp_instructions;
+          mcp_codemode =
+            (match Json.find "codemode" value with
+             | Some (Json.Bool false) -> Some false
+             | _ -> None);
+        }
+  | _ -> None
+
+(* Summaries sorted by server, as the original load sorts them; an
+   empty visible list is an observed removal. *)
+let mcp_guidance_source summaries =
+  let summaries =
+    List.sort
+      (fun a b -> String.compare a.mcp_server b.mcp_server)
+      summaries
+  in
+  make_source ~key:"core/mcp-guidance"
+    ~encode:(fun summaries ->
+      Json.Array (List.map mcp_summary_to_json summaries))
+    ~decode:(function
+      | Json.Array items ->
+          let decoded = List.map mcp_summary_of_json items in
+          if List.for_all Option.is_some decoded then
+            Some (List.filter_map Fun.id decoded)
+          else None
+      | _ -> None)
+    ~read:(fun () ->
+      if summaries = [] then Input_removed else Input_value summaries)
+    ~initial:render_mcp_summaries
+    ~changed:(fun previous current ->
+      Some (render_mcp_update previous current))
+    ~removed:(fun _ -> Some "MCP server instructions are no longer available.")
     ()

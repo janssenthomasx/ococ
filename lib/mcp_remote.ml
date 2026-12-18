@@ -73,7 +73,9 @@ let error_to_string = function
         "MCP request to %s was interrupted when the connection was replaced"
         server
   | Reply_lost { server } ->
-      Printf.sprintf "MCP reply from %s was lost when the response stream ended"
+      Printf.sprintf
+        "MCP request to %s lost its reply: the response stream ended and \
+         could not be resumed"
         server
   | Http { status; message } -> Printf.sprintf "HTTP %d: %s" status message
   | Rpc message -> message
@@ -203,6 +205,121 @@ let parse_url url =
 
 let origin_of parts = parts.scheme ^ "://" ^ parts.authority
 
+(* mcp/target.ts dialUrl: servers that bundle their own Code Mode
+   expose raw tools when dialed with ?codemode=false, which is what
+   ours wants. [None] dials the configured URL as is; the configured
+   URL stays the OAuth identity. *)
+let hostname_of authority =
+  let hostport =
+    match String.rindex_opt authority '@' with
+    | Some at ->
+        String.sub authority (at + 1) (String.length authority - at - 1)
+    | None -> authority
+  in
+  if String.length hostport > 0 && hostport.[0] = '[' then
+    match String.index_opt hostport ']' with
+    | Some close -> String.sub hostport 0 (close + 1)
+    | None -> hostport
+  else
+    match String.index_opt hostport ':' with
+    | Some colon -> String.sub hostport 0 colon
+    | None -> hostport
+
+(* These servers reject any unknown query parameter and have no Code
+   Mode of their own, so adding ?codemode=false only costs a failed
+   request before the retry at the configured URL. *)
+let rejects_unknown_query hostname =
+  let ends_with suffix =
+    String.length hostname >= String.length suffix
+    && String.sub hostname
+         (String.length hostname - String.length suffix)
+         (String.length suffix)
+       = suffix
+  in
+  (* Google Workspace MCP (gmailmcp, drivemcp, calendarmcp, ...)
+     returns 404. *)
+  ends_with ".googleapis.com"
+  (* Zoho MCP gateways (zohomcp.com, zohomcp.eu, ...) return 400. *)
+  || (let labels = String.split_on_char '.' hostname in
+      match labels with
+      | "zohomcp" :: rest -> rest <> []
+      | _ :: "zohomcp" :: rest -> rest <> []
+      | _ -> false)
+  (* Dropbox MCP returns 429, which the configured-URL retry does
+     not cover. *)
+  || hostname = "mcp.dropbox.com"
+  (* Loopback servers run on this machine (Figma Desktop's Dev Mode
+     MCP returns 404), so they are not hosted Code Mode servers. *)
+  || hostname = "localhost" || hostname = "[::1]"
+  || (match String.split_on_char '.' hostname with
+      | [ "127"; a; b; c ] ->
+          List.for_all
+            (fun part ->
+              part <> ""
+              && String.for_all (fun ch -> ch >= '0' && ch <= '9') part)
+            [ a; b; c ]
+      | _ -> false)
+
+let dial_url ~codemode url =
+  if codemode = Some false then None
+  else
+    match parse_url url with
+    | None -> None
+    | Some parts ->
+        if
+          (match parts.query with Some q -> List.exists (fun pair -> pair = "codemode" || (String.length pair > 9 && String.sub pair 0 9 = "codemode=")) (String.split_on_char '&' q) | None -> false)
+          || rejects_unknown_query (hostname_of parts.authority)
+        then None
+        else
+          let base, fragment =
+            match String.index_opt url '#' with
+            | Some i ->
+                ( String.sub url 0 i,
+                  String.sub url i (String.length url - i) )
+            | None -> (url, "")
+          in
+          Some
+            (base
+            ^ (if String.contains base '?' then "&" else "?")
+            ^ "codemode=false" ^ fragment)
+
+(* Some servers echo the ?codemode=false a connection dialed with
+   back as their protected resource. Drops only that parameter, so a
+   refresh names the same resource the login did. *)
+let without_dial_params ~resource ~configured =
+  match (parse_url resource, parse_url configured) with
+  | Some resource_parts, Some configured_parts
+    when origin_of resource_parts = origin_of configured_parts
+         && resource_parts.path = configured_parts.path
+         && (match configured_parts.query with Some q -> not (List.exists (fun pair -> pair = "codemode" || (String.length pair > 9 && String.sub pair 0 9 = "codemode=")) (String.split_on_char '&' q)) | None -> true) ->
+      let kept =
+        match resource_parts.query with
+        | None -> []
+        | Some query ->
+            query |> String.split_on_char '&'
+            |> List.filter_map (fun pair ->
+                   match String.index_opt pair '=' with
+                   | Some i ->
+                       let key = String.sub pair 0 i in
+                       if key = "codemode" then None
+                       else
+                         Some
+                           ( key,
+                             String.sub pair (i + 1)
+                               (String.length pair - i - 1) )
+                   | None -> if pair = "codemode" then None else Some (pair, ""))
+      in
+      origin_of resource_parts ^ resource_parts.path
+      ^
+      (match kept with
+       | [] -> ""
+       | pairs ->
+           "?"
+           ^ String.concat "&"
+               (List.map (fun (key, value) -> key ^ "=" ^ value) pairs))
+  | _ -> resource
+
+
 let strip_trailing_slash text =
   let n = String.length text in
   if n > 0 && text.[n - 1] = '/' then String.sub text 0 (n - 1) else text
@@ -240,13 +357,16 @@ let select_resource ~configured ~published =
   match published with
   | None -> Ok identity
   | Some resource ->
+      (* A resource echoing the dialed ?codemode=false covers the
+         configured identity once that parameter is dropped. *)
+      let stripped = without_dial_params ~resource ~configured:identity in
       let covers =
-        resource = identity
-        || (String.length identity > String.length resource
-           && String.sub identity 0 (String.length resource) = resource
-           && identity.[String.length resource] = '/')
+        stripped = identity
+        || (String.length identity > String.length stripped
+           && String.sub identity 0 (String.length stripped) = stripped
+           && identity.[String.length stripped] = '/')
       in
-      if covers then Ok resource
+      if covers then Ok stripped
       else
         Error
           (Printf.sprintf "Protected resource %s does not cover %s" resource
@@ -1330,6 +1450,9 @@ type client = {
   version : string;
   roots : bool;
   config : Mcp.remote;
+  (* The URL actually dialed (?codemode=false added), when it
+     differs from the configured URL, which stays the identity. *)
+  mutable dial_url : string option;
   provider : auth_provider;
   mutable session_id : string option;
   mutable next_id : int;
@@ -1361,6 +1484,9 @@ type client = {
 }
 
 let terminate_timeout_ms = 1_000
+
+let client_url client =
+  Option.value client.dial_url ~default:client.config.url
 
 let request_headers client =
   let base =
@@ -1452,7 +1578,7 @@ let messages_of_response response =
 
 let post client ~timeout_ms body =
   let attempt () =
-    http_request ~method_name:"POST" ~url:client.config.url
+    http_request ~method_name:"POST" ~url:(client_url client)
       ~headers:(request_headers client) ~body ~timeout_ms ()
   in
   match attempt () with
@@ -1678,10 +1804,10 @@ let spawn_stream ?(extra_headers = []) client ~method_name ~body =
     [ "curl"; "-sS"; "-N"; "--no-buffer"; "-i"; "-X"; method_name; "-K";
       config ]
     @ (if method_name = "POST" then [ "--data-binary"; "@-" ] else [])
-    @ [ client.config.url ]
+    @ [ client_url client ]
   in
   match
-    Http_engine.spawn ~method_:method_name ~url:client.config.url ~headers
+    Http_engine.spawn ~method_:method_name ~url:(client_url client) ~headers
       ~body:(Some body) ~redirects:0 ~curl_argv ()
   with
   | Error message -> Error (Transport message)
@@ -2369,6 +2495,7 @@ let connect_remote_ex ?(version = "unknown") ?(provider = anonymous_provider)
         version;
         roots;
         config;
+        dial_url = dial_url ~codemode:config.codemode config.url;
         provider;
         session_id = None;
         next_id = 1;
@@ -2453,6 +2580,18 @@ let connect_remote_ex ?(version = "unknown") ?(provider = anonymous_provider)
     (* Connect is retrying() in the original: transient failures
        get two more attempts inside the startup deadline. *)
     let deadline = Unix.gettimeofday () +. (float_of_int startup /. 1000.0) in
+    (* Servers that reject unknown query params get one retry at
+       the configured URL (client.ts negotiate catch). *)
+    let dispatch () =
+      match dispatch () with
+      | Error { error = Http { status; _ }; _ }
+        when client.dial_url <> None && (status = 400 || status = 404) ->
+          client.dial_url <- None;
+          client.session_id <- None;
+          client.session_reported <- false;
+          dispatch ()
+      | result -> result
+    in
     let rec attempt delays =
       match dispatch () with
       | Error { error; _ } as failure when is_transient error -> (
@@ -2620,7 +2759,7 @@ let close client =
     match client.session_id with
     | Some _ when not client.session_reported ->
         ignore
-          (http_request ~method_name:"DELETE" ~url:client.config.url
+          (http_request ~method_name:"DELETE" ~url:(client_url client)
              ~headers:(request_headers client) ~body:""
              ~timeout_ms:terminate_timeout_ms ())
     | _ -> ()

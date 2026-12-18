@@ -3336,6 +3336,8 @@ let reference_service_of ?directory ctx =
       register_reference_config ~directory ctx service;
       service
 
+let namespace_mcp_registry : Mcp_wiring.t option ref = ref None
+
 let system_parts_for ?directory ctx agent =
   let paths = Global_paths.current () in
   let directory = Option.value directory ~default:(Sys.getcwd ()) in
@@ -3350,6 +3352,22 @@ let system_parts_for ?directory ctx agent =
     Instructions.load_skills sources
     |> Instructions.available
          (Permission.from_rules [ agent.Agent.permissions ])
+  in
+  (* mcp/instructions.ts: server instructions for servers with a
+     reachable tool, first in session/context.ts order. The registry
+     is the one the tool namespace connected; guidance never forces
+     a connect of its own. *)
+  let mcp_instructions =
+    match !namespace_mcp_registry with
+    | None -> []
+    | Some registry -> (
+        match
+          Mcp_wiring.guidance_summaries
+            ~policy:(Permission.from_rules [ agent.Agent.permissions ])
+            registry
+        with
+        | [] -> []
+        | summaries -> [ Instructions.render_mcp_summaries summaries ])
   in
   (* reference/instructions.ts: described project references from
      config, ahead of skills (session/context.ts order). *)
@@ -3395,8 +3413,8 @@ let system_parts_for ?directory ctx agent =
     ~default_prompt:(System_prompt.make Tool_loop.names)
     agent
     ~initial_instructions:
-      (reference_instructions @ skill_instructions @ discovery @ builtins
-       @ agent_instructions)
+      (mcp_instructions @ reference_instructions @ skill_instructions
+       @ discovery @ builtins @ agent_instructions)
 
 (* One provider turn through Runner_routing: model selection
    (explicit, agent, history, configured, free default), credential
@@ -3432,8 +3450,6 @@ let worktree_wiring_hook :
     option
     ref =
   ref None
-
-let namespace_mcp_registry : Mcp_wiring.t option ref = ref None
 
 (* Compaction wiring hooks (runner/llm.ts advanceToStep boundary +
    runStep auto/overflow), filled where compaction_executor is

@@ -451,6 +451,42 @@ let instructions registry =
       Option.map (fun text -> (server.name, text)) server.instructions)
     registry.servers
 
+(* mcp/instructions.ts load, as far as this registry can see it:
+   instructions are useful only when the session can reach at least
+   one of the server's tools, so a server with no listed tool, or
+   whose tools the policy all denies, is left out. A server whose
+   tools are direct (codemode off in config) gets no execute line. *)
+let guidance_summaries ?policy registry =
+  List.filter_map
+    (fun server ->
+      match server.instructions with
+      | None -> None
+      | Some text ->
+          let reachable =
+            List.exists
+              (fun (tool : Mcp.tool) ->
+                match policy with
+                | None -> true
+                | Some policy ->
+                    (Permission.evaluate policy
+                       (Mcp.tool_name server.name tool.name)
+                       "*")
+                      .Permission.effect
+                    <> Permission.Deny)
+              server.tools
+          in
+          if not reachable then None
+          else
+            Some
+              {
+                Instructions.mcp_server = server.name;
+                mcp_instructions = text;
+                mcp_codemode =
+                  (if Mcp.server_codemode server.config then None
+                   else Some false);
+              })
+    registry.servers
+
 (* The credential a start connects with: the integration's latest
    row (credentials.list order, last wins). *)
 let latest_credential registry integration_id =
