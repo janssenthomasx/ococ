@@ -484,51 +484,73 @@ let rtrim s =
   while !n > 0 && s.[!n - 1] = ' ' do decr n done;
   String.sub s 0 !n
 
-let selection_text lines selection =
+(* Selection is clipped to the transcript/content column
+   [clip_lo, clip_hi): the sidebar (and tab strip) never
+   highlight and never enter the copied text. *)
+let selection_text ?(clip_lo = 0) ?(clip_hi = max_int) lines selection =
   let (x1, y1), (x2, y2) = selection_bounds selection in
   lines
   |> List.mapi (fun y line -> (y, line))
   |> List.filter (fun (y, _) -> y >= y1 && y <= y2)
   |> List.map (fun (y, line) ->
-         let lo = if y = y1 then x1 else 0 in
-         let hi = if y = y2 then x2 + 1 else max_int in
+         let lo = max clip_lo (if y = y1 then x1 else clip_lo) in
+         let hi = min clip_hi (if y = y2 then x2 + 1 else clip_hi) in
          rtrim (line_cells line lo hi))
   |> String.concat "\n"
 
-(* reverse-video the selected cells, ANSI-aware *)
+(* reverse-video the selected cells, ANSI-aware. Plain segments
+   are grapheme-split once (O(n) per line); splitting the whole
+   remaining suffix per grapheme made large selections freeze. *)
 let highlight_selection_line line lo hi =
   let buf = Buffer.create (String.length line + 16) in
   let cell = ref 0 in
   let on = ref false in
   let n = String.length line in
-  let i = ref 0 in
-  while !i < n do
-    if line.[!i] = '\027' && !i + 1 < n && line.[!i + 1] = '[' then begin
-      let j = ref (!i + 2) in
-      while !j < n && not (Char.code line.[!j] >= 0x40 && Char.code line.[!j] <= 0x7e) do
-        incr j
-      done;
-      let stop = min n (!j + 1) in
-      Buffer.add_substring buf line !i (stop - !i);
-      if !on then Buffer.add_string buf "\027[7m";
-      i := stop
-    end else begin
-      (* one grapheme *)
-      let rest = String.sub line !i (n - !i) in
-      let g = match Tui_util.graphemes rest with g :: _ -> g | [] -> "" in
-      let w = max 1 (Tui_util.grapheme_width g) in
-      let sel = !cell + w > lo && !cell < hi in
-      if sel && not !on then (Buffer.add_string buf "\027[7m"; on := true);
-      if (not sel) && !on then (Buffer.add_string buf "\027[27m"; on := false);
-      Buffer.add_string buf g;
-      cell := !cell + w;
-      i := !i + String.length g
-    end
-  done;
+  let emit_plain segment =
+    List.iter
+      (fun g ->
+        let w = max 1 (Tui_util.grapheme_width g) in
+        let sel = !cell + w > lo && !cell < hi in
+        if sel && not !on then (Buffer.add_string buf "\027[7m"; on := true);
+        if (not sel) && !on then
+          (Buffer.add_string buf "\027[27m"; on := false);
+        Buffer.add_string buf g;
+        cell := !cell + w)
+      (Tui_util.graphemes segment)
+  in
+  let rec go i =
+    if i < n then
+      if line.[i] = '\027' && i + 1 < n && line.[i + 1] = '[' then begin
+        let j = ref (i + 2) in
+        while
+          !j < n
+          && not (Char.code line.[!j] >= 0x40 && Char.code line.[!j] <= 0x7e)
+        do
+          incr j
+        done;
+        let stop = min n (!j + 1) in
+        Buffer.add_substring buf line i (stop - i);
+        if !on then Buffer.add_string buf "\027[7m";
+        go stop
+      end
+      else begin
+        let j = ref i in
+        while
+          !j < n
+          && not
+               (line.[!j] = '\027' && !j + 1 < n && line.[!j + 1] = '[')
+        do
+          incr j
+        done;
+        emit_plain (String.sub line i (!j - i));
+        go !j
+      end
+  in
+  go 0;
   if !on then Buffer.add_string buf "\027[27m";
   Buffer.contents buf
 
-let apply_selection_highlight state lines =
+let apply_selection_highlight ?(clip_lo = 0) ?(clip_hi = max_int) state lines =
   match state.text_selection with
   | None -> lines
   | Some selection ->
@@ -538,8 +560,8 @@ let apply_selection_highlight state lines =
           if y < y1 || y > y2 then line
           else
             highlight_selection_line line
-              (if y = y1 then x1 else 0)
-              (if y = y2 then x2 + 1 else max_int))
+              (max clip_lo (if y = y1 then x1 else clip_lo))
+              (min clip_hi (if y = y2 then x2 + 1 else clip_hi)))
         lines
 
 let is_home state =
@@ -6517,7 +6539,11 @@ let render_lines_base ?color ~width ~height state =
 let render_lines ?color ~width ~height state =
   let lines = render_lines_base ?color ~width ~height state in
   if color = Some false then lines
-  else apply_selection_highlight state lines
+  else
+    let layout = layout_of ~width state in
+    apply_selection_highlight ~clip_lo:layout.tabs_width
+      ~clip_hi:(layout.tabs_width + layout.content_width)
+      state lines
 
 (* Cell-exact notty image: every panel and select dialog renders
    through Tui_pixel (dialog columns, button row, toast box,
@@ -6750,11 +6776,14 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         if copy_on_select_enabled state then
           match selection with
           | Some sel ->
+              let layout = layout_of ~width:w state in
               let text =
-                selection_text
+                selection_text ~clip_lo:layout.tabs_width
+                  ~clip_hi:(layout.tabs_width + layout.content_width)
                   (render_lines ~color:false ~width:w ~height:h state)
                   sel
               in
+              let state = { state with text_selection = None } in
               if text = "" then (state, Continue)
               else
                 ( show_toast state
@@ -6769,11 +6798,14 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         && not (copy_on_select_enabled state)
         && state.text_selection <> None
       then
+        let layout = layout_of ~width:w state in
         let text =
-          selection_text
+          selection_text ~clip_lo:layout.tabs_width
+            ~clip_hi:(layout.tabs_width + layout.content_width)
             (render_lines ~color:false ~width:w ~height:h state)
             (Option.get state.text_selection)
         in
+        let state = { state with text_selection = None } in
         if text = "" then (state, Continue)
         else
           ( show_toast state
@@ -7711,8 +7743,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         match event with
         | `Key (`ASCII 'c', _)
           when not (copy_on_select_enabled state) ->
+            let layout = layout state in
             let text =
-              selection_text
+              selection_text ~clip_lo:layout.tabs_width
+                ~clip_hi:(layout.tabs_width + layout.content_width)
                 (render_lines ~color:false ~width:(width state)
                    ~height:(height state) state)
                 (Option.get state.text_selection)
@@ -7720,7 +7754,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
             if text = "" then
               ({ state with text_selection = None }, Continue)
             else
-              ( show_toast state
+              ( show_toast { state with text_selection = None }
                   (Tui_screens.toast_make
                      ~variant:Tui_screens.Toast_info
                      "Copied to clipboard"),

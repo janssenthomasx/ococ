@@ -37,8 +37,15 @@ let () =
        assert (contains text "delta echo");
        assert (contains text "golf hotel")
    | _ -> assert false);
-  assert (st.Tui_app.text_selection <> None);
-  (* highlight: reverse video in colored render, plain untouched *)
+  (* release copies and clears at once: frame restored, as the
+     original; highlight only shows while dragging *)
+  assert (st.Tui_app.text_selection = None);
+  let colored =
+    Tui_app.render_lines ~width:80 ~height:30 st |> String.concat "\n"
+  in
+  assert (not (contains colored "\027[7m"));
+  let st, _ = step (state ()) (mouse (`Press `Left) 2 2) in
+  let st, _ = step st (mouse `Drag 40 20) in
   let colored =
     Tui_app.render_lines ~width:80 ~height:30 st |> String.concat "\n"
   in
