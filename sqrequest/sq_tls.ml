@@ -1,4 +1,6 @@
-(* sqrequest TLS 1.3 client — pure OCaml, Bun-shaped ClientHello.
+(* sqrequest TLS client — pure OCaml, Bun-shaped ClientHello.
+   TLS 1.3 primary; TLS 1.2 ECDHE+AEAD fallback when the server
+   does not negotiate 1.3 (no CBC, no static RSA).
    Replaces the Bun fetch host's TLS stack (0.1.13: no Bun installed).
    Fingerprint shape measured from Bun 1.4.4 (docs/OCAML-FETCH.md,
    docs/SQPROBE.md): 17 ciphers, extensions
@@ -130,10 +132,27 @@ let make_p256_share () =
             | None -> fail "sqrequest: bad P-256 server share");
       }
 
+let make_p384_share () =
+  match
+    Bear_tls_server.ecdhe_p384_keypair ~rng:random_bytes
+  with
+  | None -> fail "sqrequest: P-384 keypair failed"
+  | Some (priv, public) ->
+      {
+        group = 24;
+        public;
+        agree =
+          (fun peer ->
+            match Bear_tls_server.ecdhe_p384_shared ~priv peer with
+            | Some ss -> ss
+            | None -> fail "sqrequest: bad P-384 server share");
+      }
+
 let make_share = function
   | 4588 -> make_mlkem_share ()
   | 29 -> make_x25519_share ()
   | 23 -> make_p256_share ()
+  | 24 -> make_p384_share ()
   | g -> fail "sqrequest: unsupported key_share group %d" g
 
 (* ---------- ClientHello (Bun shape) ---------- *)
@@ -179,11 +198,12 @@ let build_client_hello ~host ~shares =
         ext 45 (vec8 "\x01");
         ext 43 (vec8 (u16 772 ^ u16 771)) ]
   in
+  let client_random = random_bytes 32 in
   let body =
-    u16 771 ^ random_bytes 32 ^ vec8 (random_bytes 32)
+    u16 771 ^ client_random ^ vec8 (random_bytes 32)
     ^ list16 bun_ciphers ^ vec8 "\x00" ^ vec16 extensions
   in
-  "\x01" ^ u24 (String.length body) ^ body
+  ("\x01" ^ u24 (String.length body) ^ body, client_random)
 
 (* ---------- record layer ---------- *)
 
@@ -222,6 +242,12 @@ type state = {
      ClientHello alone, then CCS+Finished+request together;
      sqrequest previously sent CCS right after ClientHello). *)
   mutable pending_flight : string;
+  (* TLS 1.2 fallback: AEAD record layer differs (explicit GCM
+     nonce / RFC 7905 ChaCha nonce, seq in AAD, no inner type)
+     and encrypted records keep their real type (22 Finished,
+     21 alert) instead of arriving as 23. *)
+  mutable tls12 : bool;
+  mutable recv_encrypted : bool;
 }
 
 let hash_len cipher = if cipher = 0x1302 then 48 else 32
@@ -263,26 +289,107 @@ let send_client_hello st ch =
 
 let ccs_record = record_bytes 20 "\x01"
 
+let seq_be seq =
+  String.init 8 (fun i ->
+      Char.chr
+        (Int64.to_int (Int64.shift_right_logical seq (8 * (7 - i)))
+         land 0xff))
+
+(* TLS 1.2 AEAD suites in the Bun cipher list. ChaCha20-Poly1305
+   (RFC 7905) has a 12-byte IV and no explicit nonce; AES-GCM
+   (RFC 5288) has a 4-byte salt and an 8-byte explicit nonce. *)
+let is_chacha12 cipher = cipher = 0xcca8 || cipher = 0xcca9
+
 let encrypted_record st typ plaintext =
   match st.send_aead with
   | None -> fail "sqrequest: encrypt before keys"
   | Some a ->
-      let inner = plaintext ^ String.make 1 (Char.chr typ) in
-      let cipher_len = String.length inner + 16 in
-      let header = "\x17" ^ u16 0x0303 ^ u16 cipher_len in
-      let nonce = nonce_of a.iv a.seq in
-      a.seq <- Int64.succ a.seq;
-      let ct, tag =
-        if st.cipher = 0x1303 then
-          Bear_chacha.aead_encrypt ~key:a.key ~nonce ~aad:header inner
-        else
-          Bear_tls_server.aes_gcm_encrypt ~key:a.key ~nonce ~aad:header
-            inner
-      in
-      header ^ ct ^ tag
+      if st.tls12 then begin
+        let seq = a.seq in
+        a.seq <- Int64.succ a.seq;
+        let aad =
+          seq_be seq ^ String.make 1 (Char.chr typ) ^ u16 0x0303
+          ^ u16 (String.length plaintext)
+        in
+        if is_chacha12 st.cipher then begin
+          let nonce = nonce_of a.iv seq in
+          let ct, tag =
+            Bear_chacha.aead_encrypt ~key:a.key ~nonce ~aad plaintext
+          in
+          String.make 1 (Char.chr typ) ^ u16 0x0303
+          ^ u16 (String.length ct + 16) ^ ct ^ tag
+        end
+        else begin
+          (* explicit nonce = sequence number: unique per record
+             under this key, as RFC 5288 requires *)
+          let explicit = seq_be seq in
+          let nonce = a.iv ^ explicit in
+          let ct, tag =
+            Bear_tls_server.aes_gcm_encrypt ~key:a.key ~nonce ~aad
+              plaintext
+          in
+          String.make 1 (Char.chr typ) ^ u16 0x0303
+          ^ u16 (8 + String.length ct + 16)
+          ^ explicit ^ ct ^ tag
+        end
+      end
+      else begin
+        let inner = plaintext ^ String.make 1 (Char.chr typ) in
+        let cipher_len = String.length inner + 16 in
+        let header = "\x17" ^ u16 0x0303 ^ u16 cipher_len in
+        let nonce = nonce_of a.iv a.seq in
+        a.seq <- Int64.succ a.seq;
+        let ct, tag =
+          if st.cipher = 0x1303 then
+            Bear_chacha.aead_encrypt ~key:a.key ~nonce ~aad:header inner
+          else
+            Bear_tls_server.aes_gcm_encrypt ~key:a.key ~nonce
+              ~aad:header inner
+        in
+        header ^ ct ^ tag
+      end
 
 let encrypt_record st typ plaintext =
   write_raw st (encrypted_record st typ plaintext)
+
+let decrypt_record12 st typ payload =
+  match st.recv_aead with
+  | None -> fail "sqrequest: encrypted record before keys"
+  | Some a ->
+      let seq = a.seq in
+      a.seq <- Int64.succ a.seq;
+      let explicit_len = if is_chacha12 st.cipher then 0 else 8 in
+      if String.length payload < explicit_len + 16 then
+        fail "sqrequest: short encrypted record";
+      let plain_len =
+        String.length payload - explicit_len - 16
+      in
+      let aad =
+        seq_be seq ^ String.make 1 (Char.chr typ) ^ u16 0x0303
+        ^ u16 plain_len
+      in
+      let nonce =
+        if is_chacha12 st.cipher then nonce_of a.iv seq
+        else a.iv ^ String.sub payload 0 8
+      in
+      let ct = String.sub payload explicit_len plain_len in
+      let tag =
+        String.sub payload (explicit_len + plain_len) 16
+      in
+      let plain =
+        if is_chacha12 st.cipher then begin
+          let pt, expected =
+            Bear_chacha.aead_decrypt ~key:a.key ~nonce ~aad ct
+          in
+          if ct_equal expected tag then Some pt else None
+        end
+        else
+          Bear_tls_server.aes_gcm_decrypt ~key:a.key ~nonce ~aad
+            ~ciphertext:ct ~tag
+      in
+      (match plain with
+       | None -> fail "sqrequest: record authentication failed"
+       | Some pt -> (typ, pt))
 
 let decrypt_record st header payload =
   match st.recv_aead with
@@ -325,7 +432,9 @@ let read_record st =
   let len = get16 header 3 in
   if len > 18432 then fail "sqrequest: oversized TLS record";
   let payload = read_exact_fd st len in
-  if typ = 23 && st.recv_aead <> None then
+  if st.tls12 && st.recv_encrypted && typ <> 20 then
+    decrypt_record12 st typ payload
+  else if typ = 23 && st.recv_aead <> None then
     decrypt_record st header payload
   else (typ, payload)
 
@@ -381,6 +490,11 @@ type server_hello = {
   sh_share : string;
   sh_is_hrr : bool;
   sh_cookie : string option;
+  (* 772 when supported_versions negotiated TLS 1.3, else the
+     legacy version (771 = TLS 1.2 fallback) *)
+  sh_version : int;
+  sh_random : string;
+  sh_extensions : (int * string) list;
 }
 
 let hrr_random =
@@ -400,21 +514,28 @@ let parse_server_hello msg =
     fail "sqrequest: short ServerHello";
   let cipher = get16 body !pos in
   pos := !pos + 2;
+  if body.[!pos] <> '\x00' then
+    fail "sqrequest: server chose TLS compression";
   incr pos (* compression *);
-  if not (List.mem cipher [ 0x1301; 0x1302; 0x1303 ]) then
-    fail "sqrequest: server chose non-TLS1.3 cipher 0x%04x" cipher;
-  let ext_len = get16 body !pos in
+  let ext_len =
+    if !pos + 2 <= String.length body then get16 body !pos else 0
+  in
   pos := !pos + 2;
   let stop = min (String.length body) (!pos + ext_len) in
   let group = ref 0 and share = ref "" and cookie = ref None in
-  let version_ok = ref false in
+  let negotiated = ref None in
+  let extensions = ref [] in
   while !pos + 4 <= stop do
     let ty = get16 body !pos in
     let len = get16 body (!pos + 2) in
+    if !pos + 4 + len > stop then
+      fail "sqrequest: truncated ServerHello extension";
     let data = String.sub body (!pos + 4) len in
+    extensions := (ty, data) :: !extensions;
     (match ty with
      | 43 ->
-         if len = 2 && get16 data 0 = 772 then version_ok := true
+         if len = 2 then negotiated := Some (get16 data 0)
+         else fail "sqrequest: bad supported_versions in ServerHello"
      | 51 ->
          (* ServerHello: group + vec16 share. HelloRetryRequest:
             group only (2 bytes), no share. *)
@@ -428,14 +549,49 @@ let parse_server_hello msg =
      | _ -> ());
     pos := !pos + 4 + len
   done;
-  if not !version_ok then
-    fail "sqrequest: server did not negotiate TLS 1.3";
+  let legacy_version = get16 body 0 in
+  let version =
+    match !negotiated with
+    | Some 772 ->
+        if not (List.mem cipher [ 0x1301; 0x1302; 0x1303 ]) then
+          fail "sqrequest: TLS 1.3 with non-TLS1.3 cipher 0x%04x"
+            cipher;
+        772
+    | Some v ->
+        fail "sqrequest: server negotiated unsupported TLS version %d" v
+    | None ->
+        (* No supported_versions: TLS 1.2 (or older) fallback. *)
+        if legacy_version <> 771 then
+          fail
+            "sqrequest: server negotiated legacy TLS version 0x%04x \
+             (only TLS 1.2 fallback is supported)"
+            legacy_version;
+        if List.mem cipher [ 0x1301; 0x1302; 0x1303 ] then
+          fail "sqrequest: TLS 1.2 with TLS1.3 cipher 0x%04x" cipher;
+        if not (List.mem cipher bun_ciphers) then
+          fail "sqrequest: server chose cipher 0x%04x we did not offer"
+            cipher;
+        (* RFC 8446 downgrade sentinel: a 1.3-capable server that
+           negotiates 1.2 stamps the random; abort if seen, since
+           we offered 1.3. *)
+        let suffix =
+          String.sub random 24 8
+        in
+        if suffix = "DOWNGRD\x01" || suffix = "DOWNGRD\x00" then
+          fail
+            "sqrequest: TLS downgrade sentinel in ServerHello \
+             (possible downgrade attack)";
+        771
+  in
   {
     sh_cipher = cipher;
     sh_group = !group;
     sh_share = !share;
     sh_is_hrr = ct_equal random hrr_random;
     sh_cookie = !cookie;
+    sh_version = version;
+    sh_random = random;
+    sh_extensions = List.rev !extensions;
   }
 
 let parse_extensions body pos =
@@ -501,6 +657,473 @@ let ca_anchors_pem () =
       | Some path -> read_file path
       | None -> None)
 
+(* ---------- TLS 1.2 fallback (ECDHE + AEAD only) ----------
+   The Bun ClientHello already offers the TLS 1.2 suites and
+   groups; when a server does not negotiate 1.3 (no
+   supported_versions in ServerHello) we complete a 1.2 handshake
+   instead of failing. Only the ECDHE+AEAD suites are implemented:
+   ECDHE-RSA/ECDSA with AES-128/256-GCM or ChaCha20-Poly1305,
+   groups X25519/P-256/P-384. CBC and static-RSA suites in the
+   offered list are rejected with an explicit error. Certificate
+   chain + hostname verification is the same strict path as 1.3;
+   ServerKeyExchange signature is verified against the leaf.
+   Extended master secret is honoured when the server echoes it. *)
+
+type suite12 = {
+  s12_key_len : int;
+  s12_iv_len : int;
+  s12_sha384 : bool;
+  s12_ecdsa_auth : bool;
+}
+
+let suite12_of_cipher = function
+  | 0xc02b ->
+      Some
+        { s12_key_len = 16; s12_iv_len = 4; s12_sha384 = false;
+          s12_ecdsa_auth = true }
+  | 0xc02f ->
+      Some
+        { s12_key_len = 16; s12_iv_len = 4; s12_sha384 = false;
+          s12_ecdsa_auth = false }
+  | 0xc02c ->
+      Some
+        { s12_key_len = 32; s12_iv_len = 4; s12_sha384 = true;
+          s12_ecdsa_auth = true }
+  | 0xc030 ->
+      Some
+        { s12_key_len = 32; s12_iv_len = 4; s12_sha384 = true;
+          s12_ecdsa_auth = false }
+  | 0xcca9 ->
+      Some
+        { s12_key_len = 32; s12_iv_len = 12; s12_sha384 = false;
+          s12_ecdsa_auth = true }
+  | 0xcca8 ->
+      Some
+        { s12_key_len = 32; s12_iv_len = 12; s12_sha384 = false;
+          s12_ecdsa_auth = false }
+  | _ -> None
+
+let hash12 suite s =
+  if suite.s12_sha384 then Bear_tls_server.sha384 s
+  else Bear_tls_server.sha256 s
+
+let hmac12 suite key msg =
+  let block = if suite.s12_sha384 then 128 else 64 in
+  let key =
+    if String.length key > block then hash12 suite key else key
+  in
+  let key =
+    key ^ String.make (block - String.length key) '\x00'
+  in
+  let xor_with byte =
+    String.map (fun c -> Char.chr (Char.code c lxor byte)) key
+  in
+  hash12 suite
+    (xor_with 0x5c ^ hash12 suite (xor_with 0x36 ^ msg))
+
+(* TLS 1.2 PRF (RFC 5246 5): P_hash with the suite hash. *)
+let prf12 suite secret label seed len =
+  let seed = label ^ seed in
+  let rec go a acc have =
+    if have >= len then String.sub (String.concat "" (List.rev acc)) 0 len
+    else
+      let a = hmac12 suite secret a in
+      let out = hmac12 suite secret (a ^ seed) in
+      go a (out :: acc) (have + String.length out)
+  in
+  go seed [] 0
+
+let parse_certificate12 msg =
+  (* TLS 1.2 Certificate: vec24 of vec24 DER, leaf first *)
+  let body = String.sub msg 4 (String.length msg - 4) in
+  if String.length body < 3 then fail "sqrequest: short Certificate";
+  let list_len = get24 body 0 in
+  let stop = min (String.length body) (3 + list_len) in
+  let pos = ref 3 in
+  let ders = ref [] in
+  while !pos + 3 <= stop do
+    let cert_len = get24 body !pos in
+    pos := !pos + 3;
+    if !pos + cert_len > String.length body then
+      fail "sqrequest: truncated certificate";
+    ders := String.sub body !pos cert_len :: !ders;
+    pos := !pos + cert_len
+  done;
+  List.rev !ders
+
+let handshake_tls12 st ~host ~sh ~client_random ~transcript =
+  let suite =
+    match suite12_of_cipher sh.sh_cipher with
+    | Some suite -> suite
+    | None ->
+        fail
+          "sqrequest: server chose TLS 1.2 cipher 0x%04x; only \
+           ECDHE+AEAD suites are supported (no CBC, no static RSA)"
+          sh.sh_cipher
+  in
+  st.tls12 <- true;
+  let add_transcript msg = transcript := !transcript @ [ msg ] in
+  let transcript_hash12 () =
+    hash12 suite (String.concat "" !transcript)
+  in
+  (* ServerHello extensions we care about. *)
+  let extended_master_secret = ref false in
+  List.iter
+    (fun (ty, data) ->
+       match ty with
+       | 23 -> extended_master_secret := true
+       | 16 ->
+           if
+             String.length data < 3
+             || String.sub data 3 (Char.code data.[2]) <> "http/1.1"
+           then fail "sqrequest: server ALPN is not http/1.1"
+       | 65281 ->
+           if data <> "\x00" then
+             fail "sqrequest: bad renegotiation_info in ServerHello"
+       | _ -> ())
+    sh.sh_extensions;
+  (* Buffered handshake-message reader over plaintext records. *)
+  let hs_buf = ref "" in
+  let hs_queue = ref [] in
+  let alert_fail payload =
+    if String.length payload >= 2 then
+      fail "sqrequest: TLS alert from server: %s"
+        (alert_name (Char.code payload.[1]))
+    else fail "sqrequest: TLS alert from server"
+  in
+  let rec next_msg () =
+    match !hs_queue with
+    | msg :: rest ->
+        hs_queue := rest;
+        msg
+    | [] -> (
+        let typ, payload = read_record st in
+        match typ with
+        | 22 ->
+            let msgs, leftover = split_handshake (!hs_buf ^ payload) in
+            hs_buf := leftover;
+            hs_queue := msgs;
+            next_msg ()
+        | 21 -> alert_fail payload
+        | 20 -> fail "sqrequest: unexpected ChangeCipherSpec"
+        | _ -> fail "sqrequest: unexpected record type %d" typ)
+  in
+  (* Server flight: Certificate, ServerKeyExchange,
+     [CertificateRequest], ServerHelloDone. *)
+  let cert_ders = ref [] in
+  let ske = ref None in
+  let cert_requested = ref false in
+  let server_hello_done = ref false in
+  while not !server_hello_done do
+    let msg = next_msg () in
+    if String.length msg < 4 then
+      fail "sqrequest: short handshake message";
+    match Char.code msg.[0] with
+    | 11 ->
+        cert_ders := parse_certificate12 msg;
+        add_transcript msg
+    | 12 ->
+        ske := Some msg;
+        add_transcript msg
+    | 13 ->
+        cert_requested := true;
+        add_transcript msg
+    | 22 ->
+        (* CertificateStatus (OCSP stapling): accepted, not
+           verified, same posture as TLS 1.3 status_request *)
+        add_transcript msg
+    | 14 ->
+        add_transcript msg;
+        server_hello_done := true
+    | other ->
+        fail "sqrequest: unexpected TLS 1.2 handshake type %d" other
+  done;
+  let leaf =
+    match !cert_ders with
+    | [] -> fail "sqrequest: server sent no certificate"
+    | leaf :: _ -> leaf
+  in
+  (* Certificate chain + hostname, strict (same as TLS 1.3). *)
+  (match
+     Bear_tls_server.verify_server_chain
+       ~anchors_pem:(ca_anchors_pem ()) ~host !cert_ders
+   with
+   | Ok () -> ()
+   | Error e -> raise (Tls_error e));
+  (* ServerKeyExchange: named-curve ECDHE params + signature over
+     client_random || server_random || params. *)
+  let ske_msg =
+    match !ske with
+    | Some msg -> msg
+    | None ->
+        fail "sqrequest: ECDHE suite without ServerKeyExchange"
+  in
+  let ske_body = String.sub ske_msg 4 (String.length ske_msg - 4) in
+  if String.length ske_body < 4 || ske_body.[0] <> '\x03' then
+    fail "sqrequest: unsupported ServerKeyExchange curve type";
+  let group = get16 ske_body 1 in
+  if not (List.mem group [ 29; 23; 24 ]) then
+    fail
+      "sqrequest: server chose TLS 1.2 group %d; only \
+       X25519/P-256/P-384 are supported"
+      group;
+  let pub_len = Char.code ske_body.[3] in
+  if String.length ske_body < 4 + pub_len + 4 then
+    fail "sqrequest: short ServerKeyExchange";
+  let server_public = String.sub ske_body 4 pub_len in
+  let params = String.sub ske_body 0 (4 + pub_len) in
+  let sigalg = get16 ske_body (4 + pub_len) in
+  let sig_len = get16 ske_body (6 + pub_len) in
+  if String.length ske_body < 8 + pub_len + sig_len then
+    fail "sqrequest: short ServerKeyExchange signature";
+  let signature = String.sub ske_body (8 + pub_len) sig_len in
+  if sigalg = 0x0201 then
+    fail
+      "sqrequest: server signed ServerKeyExchange with \
+       rsa_pkcs1_sha1, which is not supported";
+  if not (List.mem sigalg bun_sigalgs) then
+    fail
+      "sqrequest: server signed ServerKeyExchange with sigalg \
+       0x%04x we did not offer"
+      sigalg;
+  let rsa_sigalg =
+    List.mem sigalg [ 0x0401; 0x0501; 0x0601; 0x0804; 0x0805; 0x0806 ]
+  in
+  if suite.s12_ecdsa_auth = rsa_sigalg then
+    fail
+      "sqrequest: ServerKeyExchange sigalg 0x%04x does not match \
+       cipher 0x%04x authentication"
+      sigalg sh.sh_cipher;
+  if
+    not
+      (Bear_tls_server.verify_tls12_signature ~leaf_der:leaf ~sigalg
+         ~msg:(client_random ^ sh.sh_random ^ params) ~signature)
+  then fail "sqrequest: ServerKeyExchange signature invalid";
+  (* ClientKeyExchange with a fresh ephemeral for the group. *)
+  let share = make_share group in
+  let shared = share.agree server_public in
+  let pre_master =
+    if group = 29 then shared
+    else begin
+      (* RFC 4492 5.10: EC premaster is the x-coordinate with
+         leading zero bytes stripped *)
+      let i = ref 0 in
+      while !i < String.length shared - 1 && shared.[!i] = '\x00' do
+        incr i
+      done;
+      String.sub shared !i (String.length shared - !i)
+    end
+  in
+  let flight = Buffer.create 256 in
+  if !cert_requested then begin
+    (* empty Certificate: we have no client cert *)
+    let cert_msg = "\x0b\x00\x00\x03\x00\x00\x00" in
+    Buffer.add_string flight (record_bytes 22 cert_msg);
+    add_transcript cert_msg
+  end;
+  let cke_body = vec8 share.public in
+  let cke_msg = "\x10" ^ u24 (String.length cke_body) ^ cke_body in
+  Buffer.add_string flight (record_bytes 22 cke_msg);
+  add_transcript cke_msg;
+  (* Master secret: extended (RFC 7627) when echoed, else classic. *)
+  let master_secret =
+    if !extended_master_secret then
+      prf12 suite pre_master "extended master secret"
+        (transcript_hash12 ()) 48
+    else
+      prf12 suite pre_master "master secret"
+        (client_random ^ sh.sh_random) 48
+  in
+  let key_block =
+    prf12 suite master_secret "key expansion"
+      (sh.sh_random ^ client_random)
+      (2 * (suite.s12_key_len + suite.s12_iv_len))
+  in
+  let client_key = String.sub key_block 0 suite.s12_key_len in
+  let server_key =
+    String.sub key_block suite.s12_key_len suite.s12_key_len
+  in
+  let client_iv =
+    String.sub key_block (2 * suite.s12_key_len) suite.s12_iv_len
+  in
+  let server_iv =
+    String.sub key_block
+      ((2 * suite.s12_key_len) + suite.s12_iv_len)
+      suite.s12_iv_len
+  in
+  (* CCS + Finished under the new keys (seq 0, then app data
+     continues the sequence). Unlike TLS 1.3 this flight cannot
+     wait for the first write: the server Finished depends on it. *)
+  Buffer.add_string flight ccs_record;
+  st.send_aead <- Some { key = client_key; iv = client_iv; seq = 0L };
+  let client_verify =
+    prf12 suite master_secret "client finished" (transcript_hash12 ())
+      12
+  in
+  let client_finished = "\x14" ^ u24 12 ^ client_verify in
+  Buffer.add_string flight (encrypted_record st 22 client_finished);
+  add_transcript client_finished;
+  write_raw st (Buffer.contents flight);
+  (* Server flight 2: [NewSessionTicket] CCS Finished. The ticket
+     is ignored (no resumption yet). *)
+  let server_finished = ref false in
+  while not !server_finished do
+    match !hs_queue with
+    | msg :: rest ->
+        hs_queue := rest;
+        (match Char.code msg.[0] with
+         | 4 ->
+             (* NewSessionTicket: ignored (no resumption yet) but
+                part of the Finished transcript as sent *)
+             add_transcript msg
+         | 20 ->
+             if not st.recv_encrypted then
+               fail "sqrequest: server Finished before ChangeCipherSpec";
+             let expected =
+               prf12 suite master_secret "server finished"
+                 (transcript_hash12 ()) 12
+             in
+             let body = String.sub msg 4 (String.length msg - 4) in
+             if not (ct_equal body expected) then
+               fail "sqrequest: server Finished verify failed";
+             server_finished := true
+         | other ->
+             fail "sqrequest: unexpected TLS 1.2 handshake type %d"
+               other)
+    | [] -> (
+        let typ, payload = read_record st in
+        match typ with
+        | 20 ->
+            if st.recv_encrypted then
+              fail "sqrequest: duplicate ChangeCipherSpec";
+            if payload <> "\x01" then
+              fail "sqrequest: bad ChangeCipherSpec";
+            st.recv_aead <-
+              Some { key = server_key; iv = server_iv; seq = 0L };
+            st.recv_encrypted <- true
+        | 22 ->
+            let msgs, leftover = split_handshake (!hs_buf ^ payload) in
+            hs_buf := leftover;
+            hs_queue := msgs
+        | 21 -> alert_fail payload
+        | _ -> fail "sqrequest: unexpected record type %d" typ)
+  done
+
+(* Application-data conn over an established state (either
+   version). TLS 1.3 post-handshake KeyUpdate/NewSessionTicket are
+   handled here; TLS 1.2 post-handshake messages (ticket,
+   HelloRequest renegotiation) are ignored. *)
+let conn_of_state st fd =
+  let update_keys secret =
+    let next =
+      Bear_tls_server.hkdf_expand_label ~cipher:st.cipher ~secret
+        ~label:"traffic upd" ~context:"" ~len:(hash_len st.cipher)
+    in
+    let key_len = match st.cipher with 0x1301 -> 16 | _ -> 32 in
+    let key =
+      Bear_tls_server.hkdf_expand_label ~cipher:st.cipher ~secret:next
+        ~label:"key" ~context:"" ~len:key_len
+    in
+    let iv =
+      Bear_tls_server.hkdf_expand_label ~cipher:st.cipher ~secret:next
+        ~label:"iv" ~context:"" ~len:12
+    in
+    (next, { key; iv; seq = 0L })
+  in
+  let flush_flight () =
+    if st.pending_flight <> "" then begin
+      let flight = st.pending_flight in
+      st.pending_flight <- "";
+      write_raw st flight
+    end
+  in
+  let rec read_app buf off len =
+    if st.pending_flight <> "" then flush_flight ();
+    if st.recv_plain <> "" then begin
+      let n = min len (String.length st.recv_plain) in
+      Bytes.blit_string st.recv_plain 0 buf off n;
+      st.recv_plain <-
+        String.sub st.recv_plain n (String.length st.recv_plain - n);
+      n
+    end
+    else if st.closed then 0
+    else begin
+      (* Abrupt TCP close without close_notify is EOF at the
+         application layer (close-delimited HTTP bodies rely on
+         it; truncation is judged by HTTP framing above). *)
+      let typ, payload =
+        try read_record st
+        with Tls_error _ ->
+          st.closed <- true;
+          (21, "")
+      in
+      match typ with
+      | 23 ->
+          st.recv_plain <- payload;
+          read_app buf off len
+      | 20 -> read_app buf off len
+      | 21 ->
+          st.closed <- true;
+          0
+      | 22 ->
+          (* post-handshake: NewSessionTicket (ignore, no PSK
+             resumption yet), KeyUpdate (1.3 only; rotate + ack
+             if asked) *)
+          let msgs, _ = split_handshake payload in
+          List.iter
+            (fun msg ->
+               match Char.code msg.[0] with
+               | 4 -> () (* NewSessionTicket *)
+               | 24 when not st.tls12 ->
+                   let next, aead = update_keys st.server_app_secret in
+                   st.server_app_secret <- next;
+                   st.recv_aead <- Some aead;
+                   if String.length msg >= 5 && msg.[4] = '\x01' then begin
+                     encrypt_record st 22 "\x18\x00\x00\x01\x00";
+                     let next, aead = update_keys st.client_app_secret in
+                     st.client_app_secret <- next;
+                     st.send_aead <- Some aead
+                   end
+               | _ -> ())
+            msgs;
+          read_app buf off len
+      | _ -> fail "sqrequest: unexpected record type %d" typ
+    end
+  in
+  {
+    read = read_app;
+    write_all =
+      (fun s ->
+         (* One write for the whole flight: pending CCS+Finished
+            plus every application record, like BoringSSL's
+            buffered BIO (record fragmentation at 16384 is
+            unchanged; only TCP write coalescing matches). *)
+         let buf = Buffer.create (String.length s + 1024) in
+         if st.pending_flight <> "" then begin
+           Buffer.add_string buf st.pending_flight;
+           st.pending_flight <- ""
+         end;
+         let rec go off =
+           if off < String.length s then begin
+             let n = min 16384 (String.length s - off) in
+             Buffer.add_string buf
+               (encrypted_record st 23 (String.sub s off n));
+             go (off + n)
+           end
+         in
+         go 0;
+         if Buffer.length buf > 0 then
+           write_raw st (Buffer.contents buf));
+    close =
+      (fun () ->
+         if not st.closed then begin
+           st.closed <- true;
+           (* Bun/BoringSSL fetch closes with a plain FIN, no
+              close_notify record (measured). Match it. *)
+           try Unix.close fd with _ -> ()
+         end);
+  }
+
 (* ---------- connect ---------- *)
 
 let connect ~host ~port =
@@ -537,13 +1160,15 @@ let connect ~host ~port =
         server_app_secret = "";
         client_app_secret = "";
         pending_flight = "";
+        tls12 = false;
+        recv_encrypted = false;
       }
     in
     let transcript = ref [] in
     let add_transcript msg = transcript := !transcript @ [ msg ] in
     (* ClientHello with MLKEM + X25519 shares (Bun shape). *)
     let shares = [ make_mlkem_share (); make_x25519_share () ] in
-    let ch = build_client_hello ~host ~shares in
+    let ch, client_random = build_client_hello ~host ~shares in
     add_transcript ch;
     send_client_hello st ch;
     (* ServerHello, with one HelloRetryRequest round if demanded. *)
@@ -571,7 +1196,7 @@ let connect ~host ~port =
                 in
                 transcript := [ message_hash; msg ];
                 let share = make_share sh.sh_group in
-                let ch2 =
+                let ch2, _client_random2 =
                   build_client_hello ~host ~shares:[ share ]
                 in
                 add_transcript ch2;
@@ -584,6 +1209,11 @@ let connect ~host ~port =
     let sh, sh_msg, shares = read_server_hello shares in
     let st = { st with cipher = sh.sh_cipher } in
     add_transcript sh_msg;
+    if sh.sh_version = 771 then begin
+      handshake_tls12 st ~host ~sh ~client_random ~transcript;
+      Ok (conn_of_state st fd)
+    end
+    else begin
     let share =
       match List.find_opt (fun s -> s.group = sh.sh_group) shares with
       | Some s -> s
@@ -761,122 +1391,8 @@ let connect ~host ~port =
           iv = app_keys.server_app_iv;
           seq = 0L;
         };
-    let update_keys secret =
-      let next =
-        Bear_tls_server.hkdf_expand_label ~cipher:st.cipher ~secret
-          ~label:"traffic upd" ~context:"" ~len:(hash_len st.cipher)
-      in
-      let key_len =
-        match st.cipher with 0x1301 -> 16 | _ -> 32
-      in
-      let key =
-        Bear_tls_server.hkdf_expand_label ~cipher:st.cipher
-          ~secret:next ~label:"key" ~context:"" ~len:key_len
-      in
-      let iv =
-        Bear_tls_server.hkdf_expand_label ~cipher:st.cipher
-          ~secret:next ~label:"iv" ~context:"" ~len:12
-      in
-      (next, { key; iv; seq = 0L })
-    in
-    let flush_flight () =
-      if st.pending_flight <> "" then begin
-        let flight = st.pending_flight in
-        st.pending_flight <- "";
-        write_raw st flight
-      end
-    in
-    let rec read_app buf off len =
-      if st.pending_flight <> "" then flush_flight ();
-      if st.recv_plain <> "" then begin
-        let n = min len (String.length st.recv_plain) in
-        Bytes.blit_string st.recv_plain 0 buf off n;
-        st.recv_plain <-
-          String.sub st.recv_plain n
-            (String.length st.recv_plain - n);
-        n
-      end
-      else if st.closed then 0
-      else begin
-        (* Abrupt TCP close without close_notify is EOF at the
-           application layer (close-delimited HTTP bodies rely on
-           it; truncation is judged by HTTP framing above). *)
-        let typ, payload =
-          try read_record st
-          with Tls_error _ ->
-            st.closed <- true;
-            (21, "")
-        in
-        match typ with
-        | 23 ->
-            st.recv_plain <- payload;
-            read_app buf off len
-        | 20 -> read_app buf off len
-        | 21 ->
-            st.closed <- true;
-            0
-        | 22 ->
-            (* post-handshake: NewSessionTicket (ignore, no PSK
-               resumption yet), KeyUpdate (rotate + ack if asked) *)
-            let msgs, _ = split_handshake payload in
-            List.iter
-              (fun msg ->
-                 match Char.code msg.[0] with
-                 | 4 -> () (* NewSessionTicket *)
-                 | 24 ->
-                     let next, aead = update_keys st.server_app_secret in
-                     st.server_app_secret <- next;
-                     st.recv_aead <- Some aead;
-                     if
-                       String.length msg >= 5 && msg.[4] = '\x01'
-                     then begin
-                       encrypt_record st 22 "\x18\x00\x00\x01\x00";
-                       let next, aead =
-                         update_keys st.client_app_secret
-                       in
-                       st.client_app_secret <- next;
-                       st.send_aead <- Some aead
-                     end
-                 | _ -> ())
-              msgs;
-            read_app buf off len
-        | _ -> fail "sqrequest: unexpected record type %d" typ
-      end
-    in
-    Ok
-      {
-        read = read_app;
-        write_all =
-          (fun s ->
-             (* One write for the whole flight: pending CCS+Finished
-                plus every application record, like BoringSSL's
-                buffered BIO (record fragmentation at 16384 is
-                unchanged; only TCP write coalescing matches). *)
-             let buf = Buffer.create (String.length s + 1024) in
-             if st.pending_flight <> "" then begin
-               Buffer.add_string buf st.pending_flight;
-               st.pending_flight <- ""
-             end;
-             let rec go off =
-               if off < String.length s then begin
-                 let n = min 16384 (String.length s - off) in
-                 Buffer.add_string buf
-                   (encrypted_record st 23 (String.sub s off n));
-                 go (off + n)
-               end
-             in
-             go 0;
-             if Buffer.length buf > 0 then
-               write_raw st (Buffer.contents buf));
-        close =
-          (fun () ->
-             if not st.closed then begin
-               st.closed <- true;
-               (* Bun/BoringSSL fetch closes with a plain FIN, no
-                  close_notify record (measured). Match it. *)
-               try Unix.close fd with _ -> ()
-             end);
-      }
+    Ok (conn_of_state st fd)
+    end
   with
   | Tls_error msg -> Error msg
   | Unix.Unix_error (err, _, _) ->

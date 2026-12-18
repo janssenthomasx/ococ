@@ -63,7 +63,9 @@ four:
 
 - HTTP/1.1 plain: done, end-to-end tested against a local server
   (POST echo, chunked response, 307 redirect preserving body).
-- HTTPS: pure-OCaml TLS 1.3 client in sq_tls.ml with Bun's
+- HTTPS: pure-OCaml TLS client in sq_tls.ml (TLS 1.3 primary,
+  TLS 1.2 ECDHE+AEAD fallback when the server does not negotiate
+  1.3; CBC/static-RSA suites rejected explicitly) with Bun's
   ClientHello shape (17 ciphers, extension order, groups
   4588/29/23/24, X25519MLKEM768 + X25519 key shares, ALPN
   http/1.1 only), HelloRetryRequest, AES-GCM/ChaCha20-Poly1305
@@ -75,7 +77,9 @@ four:
   `SQREQUEST_CA_FILE` / `SSL_CERT_FILE` override the CA bundle
   (for local test CAs); there is no insecure mode. Verified
   end-to-end against openssl s_server (RSA + ECDSA leaves, all
-  three TLS 1.3 ciphers, forced P-256 HRR, wrong-CA rejection)
+  three TLS 1.3 ciphers, forced P-256 HRR, wrong-CA rejection;
+  TLS 1.2 ECDHE-RSA/ECDSA AES-GCM/ChaCha20 over X25519/P-256/P-384
+  via s_server -tls1_2, test/test_tls12.ml)
   and a local HTTPS POST echo. MLKEM hybrid agree path is not yet
   exercised against a live MLKEM server (local OpenSSL 3.0 has
   none; the free-model gateway is the real test). No PSK/session

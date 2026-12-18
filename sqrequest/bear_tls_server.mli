@@ -423,3 +423,22 @@ val verify_certificate_verify :
     rsa_pss_rsae_sha256/384/512, rsa_pss_pss_sha256/384/512,
     ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
     ecdsa_secp521r1_sha512 (curve permitting), ed25519. *)
+
+(** {1 [sqrequest] TLS 1.2 client additions} *)
+
+val ecdhe_p384_keypair :
+  rng:(int -> string) -> (string * string) option
+(** [(private scalar, uncompressed public point)], as P-256. *)
+
+val ecdhe_p384_shared : priv:string -> string -> string option
+(** X coordinate (48 bytes) of the shared point; [None] on an
+    invalid peer point or scalar. *)
+
+val verify_tls12_signature :
+  leaf_der:string -> sigalg:int -> msg:string -> signature:string -> bool
+(** Verify a TLS 1.2 ServerKeyExchange signature ([msg] =
+    client_random || server_random || ECParameters) with the leaf
+    public key. Supported: rsa_pkcs1_sha256/384/512,
+    rsa_pss_rsae_sha256/384/512, rsa_pss_pss_sha256/384/512
+    (PSS key), ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
+    ed25519. rsa_pkcs1_sha1 is not verified (no SHA-1 here). *)

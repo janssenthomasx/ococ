@@ -38,7 +38,8 @@
    decodable.
 
    Plain HTTP/1.1 is implemented here. HTTPS goes through [Sq_tls]:
-   pure-OCaml TLS 1.3 with Bun's ClientHello shape, using bear's
+   pure-OCaml TLS 1.3 (TLS 1.2 ECDHE+AEAD fallback) with Bun's
+   ClientHello shape, using bear's
    ocaml-sci components vendored beside this file. SA is reserved
    for crypto/ASM hot paths only if profiling shows a need. *)
 

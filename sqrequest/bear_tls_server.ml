@@ -4218,3 +4218,83 @@ let verify_certificate_verify ~leaf_der ~sigalg ~transcript_hash
                ecdsa_verify curve point 2 content signature
            | Ed_pub pk, 0x0807 -> ed_verify pk content signature
            | _ -> false))
+
+(* ---------- [sqrequest] TLS 1.2 client additions ----------
+   P-384 ECDHE (groups 29/23/24 are in the Bun ClientHello) and
+   ServerKeyExchange signature verification against the leaf key.
+   Same internals as the TLS 1.3 CertificateVerify path. *)
+
+let ecdhe_keypair_of_curve c nbytes ~rng =
+  let rec attempt tries =
+    if tries <= 0 then None
+    else
+      let d_bytes = rng nbytes in
+      let d = bn_of_bytes_be d_bytes c.cn.ml in
+      if bn_is_zero d || bn_cmp d c.cn.mn >= 0 then attempt (tries - 1)
+      else
+        match ec_pub_of_priv c d_bytes with
+        | None -> attempt (tries - 1)
+        | Some pub -> Some (d_bytes, pub)
+  in
+  attempt 100
+
+let ecdhe_shared_of_curve c nbytes ~priv peer_pub =
+  match ec_parse_pub c peer_pub with
+  | None -> None
+  | Some q -> (
+      let d = bn_of_bytes_be priv c.cn.ml in
+      if bn_is_zero d || bn_cmp d c.cn.mn >= 0 then None
+      else
+        match ec_to_affine c (ec_mul c d q) with
+        | None -> None
+        | Some (x, _) -> Some (bn_to_bytes_be x nbytes))
+
+let ecdhe_p384_keypair ~rng =
+  ecdhe_keypair_of_curve (Lazy.force curve_p384) 48 ~rng
+
+let ecdhe_p384_shared ~priv peer_pub =
+  ecdhe_shared_of_curve (Lazy.force curve_p384) 48 ~priv peer_pub
+
+(* Verify a TLS 1.2 ServerKeyExchange signature: [msg] is
+   client_random || server_random || ECParameters. Sigalgs are the
+   ones the Bun ClientHello offers (rsa_pkcs1_sha256/384/512,
+   rsa_pss_rsae_sha256/384/512, ecdsa_secp256r1_sha256,
+   ecdsa_secp384r1_sha384, ed25519); rsa_pkcs1_sha1 (0x0201) is
+   deliberately not verified (no SHA-1 in this stack) and returns
+   [false]. *)
+let verify_tls12_signature ~leaf_der ~sigalg ~msg ~signature =
+  match parse_cert leaf_der with
+  | None -> false
+  | Some leaf -> (
+      match public_key_of_cert leaf with
+      | None -> false
+      | Some pub ->
+          (match (pub, sigalg) with
+           | Rsa_pub (n, e, false), 0x0401 ->
+               rsa_pkcs1_verify n e 0 msg signature
+           | Rsa_pub (n, e, false), 0x0501 ->
+               rsa_pkcs1_verify n e 1 msg signature
+           | Rsa_pub (n, e, false), 0x0601 ->
+               rsa_pkcs1_verify n e 2 msg signature
+           | Rsa_pub (n, e, false), 0x0804 ->
+               rsa_pss_verify n e 0 msg signature
+           | Rsa_pub (n, e, false), 0x0805 ->
+               rsa_pss_verify n e 1 msg signature
+           | Rsa_pub (n, e, false), 0x0806 ->
+               rsa_pss_verify n e 2 msg signature
+           | Rsa_pub (n, e, true), 0x0809 ->
+               rsa_pss_verify n e 0 msg signature
+           | Rsa_pub (n, e, true), 0x080a ->
+               rsa_pss_verify n e 1 msg signature
+           | Rsa_pub (n, e, true), 0x080b ->
+               rsa_pss_verify n e 2 msg signature
+           (* TLS 1.2 sigalg names bind hash only in practice:
+              a P-384 leaf may sign ecdsa_secp256r1_sha256 *)
+           | Ec_pub (curve, point), 0x0403 ->
+               ecdsa_verify curve point 0 msg signature
+           | Ec_pub (curve, point), 0x0503 ->
+               ecdsa_verify curve point 1 msg signature
+           | Ec_pub (curve, point), 0x0603 ->
+               ecdsa_verify curve point 2 msg signature
+           | Ed_pub pk, 0x0807 -> ed_verify pk msg signature
+           | _ -> false))
