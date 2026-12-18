@@ -78,7 +78,7 @@ type context = {
 
 let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(version = "unknown") ?(urls = []) ?(tmp = "/tmp/opencode") ?hostname
-    ?(models = []) ?default_model ?(providers = []) ?(all_providers = [])
+    ?(models = []) ?default_model ?(providers = []) ?all_providers
     ?(agents = [])
     ?(config_entries = []) ?worktree ?(deep = Session_deep.make_state ())
     ?compaction_wake ?prompt_wake ?on_inbox_enqueued ?prompt_wake_inbox
@@ -94,7 +94,9 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     models;
     default_model;
     providers;
-    all_providers;
+    (* provider.get searches the full catalog; callers that only
+       supply the available list get it as the catalog too. *)
+    all_providers = Option.value all_providers ~default:providers;
     agents;
     config_entries;
     worktree;
@@ -720,15 +722,41 @@ let session_create ctx request =
   let* agent =
     string_field ~expected:"Agent.ID | null" payload "agent"
   in
-  let* _location =
+  let* location =
     match Json.find "location" payload with
-    | None | Some Json.Null | Some (Json.Object _) -> Ok ()
+    | None | Some Json.Null -> Ok None
+    | Some (Json.Object _ as loc) ->
+        Ok
+          (Some
+             {
+               Session.directory =
+                 (match Json.find "directory" loc with
+                  | Some (Json.String directory) -> directory
+                  | _ -> (ctx : context).directory);
+               workspaceID =
+                 (match Json.find "workspaceID" loc with
+                  | Some (Json.String workspace) -> Some workspace
+                  | _ -> None);
+             })
     | Some _ ->
         Error (payload_expected "Location.PublicRef | null" [ "location" ])
   in
   let* model = model_ref_field payload in
+  (* No explicit location: the session row takes the server location
+     (info_json reads the row, par52), not the process cwd. Parent
+     inheritance in the store still wins for children. *)
+  let location =
+    match (location, parentID) with
+    | Some _, _ | None, Some _ -> location
+    | None, None ->
+        Some { Session.directory = (ctx : context).directory; workspaceID = None }
+  in
+  let projectID =
+    if ctx.project_id = "" then None else Some ctx.project_id
+  in
   match
-    Session_store.create ctx.store ?id ?parentID ?agent ?model ?title ()
+    Session_store.create ctx.store ?id ?parentID ?projectID ?agent ?model
+      ?title ?location ()
   with
   | Ok session ->
       Option.iter (fun persist -> persist session) ctx.persist_session;

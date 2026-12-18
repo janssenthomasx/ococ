@@ -88,7 +88,9 @@ let split_target target =
   | None -> (target, [])
 
 let percent_decode_path s =
-  (* URL pathname decoding: %XX only, '+' stays literal. *)
+  (* URL pathname decoding: %XX only, '+' stays literal. Encoded
+     separators (%2F/%5C) stay encoded so segment boundaries survive
+     (new URL().pathname keeps them; fs/read decodes verbatim). *)
   let buf = Buffer.create (String.length s) in
   let hex c =
     match c with
@@ -101,8 +103,13 @@ let percent_decode_path s =
     if i < String.length s then
       if s.[i] = '%' && i + 2 < String.length s then
         let hi = hex s.[i + 1] and lo = hex s.[i + 2] in
-        if hi >= 0 && lo >= 0 then begin
+        if hi >= 0 && lo >= 0 && (hi * 16) + lo <> 0x2f
+           && (hi * 16) + lo <> 0x5c then begin
           Buffer.add_char buf (Char.chr ((hi * 16) + lo));
+          go (i + 3)
+        end
+        else if hi >= 0 && lo >= 0 then begin
+          Buffer.add_substring buf s i 3;
           go (i + 3)
         end
         else begin
