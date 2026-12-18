@@ -112,24 +112,12 @@ let path_type absolute =
    its parent for files, and "always" saves the project root
    glob when one is found upward. *)
 let external_request ?project_directory ~cwd ~kind absolute =
-  let access : File_access.context =
-    {
-      directory = cwd;
-      project_directory = Option.value project_directory ~default:cwd;
-      home = Option.value (Sys.getenv_opt "HOME") ~default:"";
-      environment_id = "local";
-      type_following =
-        (fun path ->
-          match path_type path with
-          | Some "directory" -> Some File_access.Directory
-          | Some _ -> Some File_access.File
-          | None -> None);
-      exists = Sys.file_exists;
-      ready = true;
-    }
-  in
+  (* Same FileAccess context as read/edit/write/patch (project
+     directory defaults to the nearest .git/.hg ancestor of the
+     cwd), so every file tool draws the internal boundary in the
+     same place instead of glob/grep narrowing it to the cwd. *)
   let target =
-    File_access.resolve access ?kind absolute
+    Tool_read.resolve_target ~cwd ?project_directory ?kind absolute
   in
   match target.File_access.external_directory with
   | None -> []

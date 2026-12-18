@@ -1379,9 +1379,27 @@ let execute ~cwd ~authorize ?project_directory ?home ?skill_lookup
                          Ok { output; path = input.path; truncated }))
     else
       let target = resolve_target ~cwd ?project_directory ?home input.path in
-      let authorize_target ?(sibling = false) (target : File_access.target) =
+      let authorize_target ?sibling_of (target : File_access.target) =
+        (* Filename recovery shares the requested file's directory
+           approval (authorizeRead siblingOf), but only when that
+           approval actually covers the recovered file: a sibling
+           symlink landing outside the workspace has its own
+           external boundary and must ask for it, even though the
+           requested path was internal. *)
+        let shared =
+          match sibling_of with
+          | None -> false
+          | Some (requested : File_access.target) -> (
+              match
+                (requested.external_directory, target.external_directory)
+              with
+              | _, None -> true
+              | Some requested_external, Some external_ ->
+                  requested_external.resource = external_.resource
+              | None, Some _ -> false)
+        in
         let external_ok =
-          if sibling then Ok ()
+          if shared then Ok ()
           else
             match external_request target with
             | None -> Ok ()
@@ -1565,7 +1583,9 @@ let execute ~cwd ~authorize ?project_directory ?home ?skill_lookup
                       resolve_target ~cwd ?project_directory ?home
                         ~kind:File_access.File alternate
                     in
-                    match authorize_target ~sibling:true alternate_target with
+                    match
+                      authorize_target ~sibling_of:target alternate_target
+                    with
                     | Error message -> Error message
                     | Ok () -> (
                         effective := alternate_target;

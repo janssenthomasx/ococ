@@ -931,6 +931,35 @@ let read_folder env directory =
       if not (is_dir root) then
         Error (Printf.sprintf "%s is not a folder" (resource_of folder))
       else begin
+        (* The folder approval in Tool_namespace.permission_requests
+           is lexical on the written directory; a symlinked folder
+           landing outside also needs the external_directory
+           approval the file tools ask for (artifact.ts realFolder
+           authorizeRead), not only a read assert on the real root. *)
+        (if Tool_read.contains ~root:env.directory folder then
+           let target =
+             Tool_read.resolve_target ~cwd:env.directory
+               ~kind:File_access.Directory root
+           in
+           match target.external_directory with
+           | None -> ()
+           | Some external_ -> (
+               match
+                 Permission.assert_leaf
+                   {
+                     Permission.action = "external_directory";
+                     resources = [ external_.resource ];
+                     save =
+                       Some
+                         [
+                           Option.value external_.save
+                             ~default:external_.resource;
+                         ];
+                     metadata = [];
+                   }
+               with
+               | Ok () -> ()
+               | Error message -> raise (Failure message)));
         (if
            root <> folder
            && not (Tool_read.contains ~root:env.directory root)
@@ -995,10 +1024,55 @@ let read_folder env directory =
                               bindings
                         | _ -> []
                       in
+                      (* artifact.ts normalizePath: a declared path
+                         must stay relative inside the folder; a
+                         ../ segment would otherwise publish files
+                         outside it (symlinks are refused below, but
+                         a declared traversal is not a symlink). *)
+                      let normalize_declared raw =
+                        let trimmed =
+                          String.map
+                            (fun c -> if c = '\\' then '/' else c)
+                            raw
+                        in
+                        let rec strip value =
+                          if String.starts_with ~prefix:"./" value then
+                            strip
+                              (String.sub value 2
+                                 (String.length value - 2))
+                          else if String.starts_with ~prefix:"/" value
+                          then
+                            strip
+                              (String.sub value 1
+                                 (String.length value - 1))
+                          else value
+                        in
+                        let trimmed = strip trimmed in
+                        if trimmed = "" || String.contains trimmed '\000'
+                        then
+                          raise
+                            (Failure
+                               (Printf.sprintf
+                                  "Invalid artifact file path: %S" raw));
+                        let segments = String.split_on_char '/' trimmed in
+                        if
+                          List.exists
+                            (fun part ->
+                              part = "" || part = "." || part = "..")
+                            segments
+                        then
+                          raise
+                            (Failure
+                               (Printf.sprintf
+                                  "Artifact file path must stay relative: %S"
+                                  raw));
+                        String.concat "/" segments
+                      in
                       Some
-                        (List.filter_map Fun.id
-                           [ path "assets"; path "server" ]
-                        @ migrations)
+                        (List.map normalize_declared
+                           (List.filter_map Fun.id
+                              [ path "assets"; path "server" ]
+                           @ migrations))
                   | _ -> Some [])
             in
             (* Collect first (declared paths only with a manifest),

@@ -2464,13 +2464,23 @@ let rec bun_mkdir_p dir =
     try Unix.mkdir dir 0o777 with Unix.Unix_error (Unix.EEXIST, _, _) -> ())
 
 let bun_call host method_name params =
-  let path = string_field params "path" in
+  let written = string_field params "path" in
+  (* Authorization resolves the written path against the session
+     directory (cli file_authorize, bun.ts authorizeRead target);
+     the filesystem work must land on that same target, not on the
+     process cwd.  Resolve once here and use the absolute path for
+     every open/stat/unlink/write below, keeping the written form
+     for authorization and error messages. *)
+  let base =
+    if host.directory = "" then Sys.getcwd () else host.directory
+  in
+  let path = Tool_read.resolve ~cwd:base written in
   let run ~action ~syscall body =
-    match bun_authorize host ~action ~path with
+    match bun_authorize host ~action ~path:written with
     | Error message -> Error (diagnostic "ExecutionFailure" message)
     | Ok () -> (
         try Ok (body ())
-        with exn -> Error (bun_node_error syscall path exn))
+        with exn -> Error (bun_node_error syscall written exn))
   in
   match method_name with
   | "bun_file_text" ->
@@ -2629,9 +2639,12 @@ let bun_call host method_name params =
                   "A Bun.Glob scan does not support the \"%s\" option in Code Mode. Supported options: cwd, dot, absolute, onlyFiles."
                   name))
       | None ->
-          let cwd = string_field params "cwd" in
-          let cwd = if cwd = "" then "." else cwd in
-          (match bun_authorize host ~action:"read" ~path:cwd with
+          let written_cwd = string_field params "cwd" in
+          let written_cwd = if written_cwd = "" then "." else written_cwd in
+          (* Same session-directory base as authorization, as for
+             the file operations above. *)
+          let cwd = Tool_read.resolve ~cwd:base written_cwd in
+          (match bun_authorize host ~action:"read" ~path:written_cwd with
            | Error message -> Error (diagnostic "ExecutionFailure" message)
            | Ok () -> (
                try
@@ -2692,7 +2705,7 @@ let bun_call host method_name params =
                                 Message.String
                                   (if absolute then
                                      Codemode_path.resolve Codemode_path.Posix
-                                       ~base:(Sys.getcwd ()) [ cwd; rel ]
+                                       ~base [ cwd; rel ]
                                    else rel)
                                 :: !entries);
                        if type_ = "directory" && (dot || not hidden) then
@@ -2701,7 +2714,7 @@ let bun_call host method_name params =
                  in
                  walk cwd "";
                  Ok (Message.Array (List.rev !entries))
-               with exn -> Error (bun_node_error "scandir" cwd exn))))
+               with exn -> Error (bun_node_error "scandir" written_cwd exn))))
   | other ->
       Error (diagnostic "ExecutionFailure" ("unknown reverse method " ^ other))
 

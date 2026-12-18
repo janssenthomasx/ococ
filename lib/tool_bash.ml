@@ -228,17 +228,28 @@ let save_pattern resource =
 
 let permission_requests_result ?(has_shell_deny = false) ~cwd (input : input) =
   let workdir = resolve ~cwd (Option.value input.workdir ~default:cwd) in
+  (* The workdir target resolves through FileAccess like the file
+     tools (shell.ts resolve + ShellPermissions): internal is the
+     session cwd or the project worktree, and a workdir symlink
+     landing outside asks external_directory.  Command operands
+     keep the original's lexical directory analysis below. *)
   let external_req =
-    if contains ~root:(normalize cwd) workdir then []
-    else
-      [
-        {
-          action = "external_directory";
-          resources = [ workdir ^ "/*" ];
-          save = Some [ workdir ^ "/*" ];
-          metadata = [];
-        };
-      ]
+    let target =
+      Tool_read.resolve_target ~cwd ~kind:File_access.Directory workdir
+    in
+    match target.external_directory with
+    | None -> []
+    | Some external_ ->
+        [
+          {
+            action = "external_directory";
+            resources = [ external_.resource ];
+            save =
+              Some
+                [ Option.value external_.save ~default:external_.resource ];
+            metadata = [];
+          };
+        ]
   in
   (* Static analysis (shell/scan+parse+permissions): nested
      substitutions and redirect targets are resources, declarations

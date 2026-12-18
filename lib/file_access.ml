@@ -227,33 +227,55 @@ let external_boundary context ~absolute ~kind =
    suffix, so a symlink inside the project pointing outside is
    judged by where it actually lands (audit S3). Nonexistent
    (memory-driver) paths fall back to the lexical form. *)
-let real_prefix path =
+let rec real_prefix_depth depth path =
   let path = normalize_absolute path in
   let rec go current suffix =
-    let exists =
-      try
-        ignore (Unix.lstat current);
-        true
-      with Unix.Unix_error _ -> false
+    let stat =
+      try Some (Unix.lstat current) with Unix.Unix_error _ -> None
     in
-    if exists then
-      let real =
-        try Unix.realpath current with Unix.Unix_error _ -> current
-      in
-      normalize_absolute
-        (List.fold_left Filename.concat real suffix)
-    else
-      let parent = dirname current in
-      if parent = current then path
-      else
-        go parent
-          (String.sub current
-             (String.length parent + if parent = "/" then 0 else 1)
-             (String.length current - String.length parent
-              - if parent = "/" then 0 else 1)
-           :: suffix)
+    match stat with
+    | Some stat -> (
+        match
+          (try Some (Unix.realpath current)
+           with Unix.Unix_error _ -> None)
+        with
+        | Some real ->
+            normalize_absolute
+              (List.fold_left Filename.concat real suffix)
+        | None ->
+            (* A dangling symlink (or a chain ending in one):
+               realpath fails, but a write through the link still
+               lands where it points, so judge by the link target
+               resolved against its own directory, not by the
+               lexical path inside the workspace.  Loops give up
+               at the depth cap and keep the lexical form; the
+               eventual open fails with ELOOP either way. *)
+            if stat.Unix.st_kind = Unix.S_LNK && depth < 40 then
+              match
+                (try Some (Unix.readlink current)
+                 with Unix.Unix_error _ -> None)
+              with
+              | Some target ->
+                  real_prefix_depth (depth + 1)
+                    (List.fold_left Filename.concat
+                       (resolve_lexical (dirname current) target)
+                       suffix)
+              | None -> path
+            else path)
+    | None ->
+        let parent = dirname current in
+        if parent = current then path
+        else
+          go parent
+            (String.sub current
+               (String.length parent + if parent = "/" then 0 else 1)
+               (String.length current - String.length parent
+                - if parent = "/" then 0 else 1)
+             :: suffix)
   in
   go path []
+
+let real_prefix path = real_prefix_depth 0 path
 
 let resolve context ?kind ?working_directory input =
   let working =

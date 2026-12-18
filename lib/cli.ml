@@ -9905,7 +9905,9 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         let access : File_access.context =
           {
             directory = cwd;
-            project_directory = cwd;
+            (* Same internal boundary as the file tools: the cwd
+               or the project worktree, not the cwd alone. *)
+            project_directory = System_prompt.project_directory cwd;
             home = (Global_paths.current ()).home;
             environment_id = "local";
             type_following =

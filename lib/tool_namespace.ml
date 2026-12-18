@@ -774,7 +774,8 @@ type permission_request = {
 type perm_target = {
   resource : string;
   always : string;
-  external_resource : string option; (* external_directory resource+save *)
+  external_resource : string option; (* external_directory resource *)
+  external_save : string option; (* external_directory save *)
 }
 
 let perm_target ~cwd ~directory path =
@@ -787,10 +788,12 @@ let perm_target ~cwd ~directory path =
       let boundary =
         if directory then rest else Tool_read.dirname rest
       in
+      let external_resource = machine ^ ":" ^ boundary ^ "/*" in
       {
         resource = machine ^ ":" ^ rest;
         always = machine ^ ":*";
-        external_resource = Some (machine ^ ":" ^ boundary ^ "/*");
+        external_resource = Some external_resource;
+        external_save = Some external_resource;
       }
   | None ->
       let path =
@@ -798,35 +801,59 @@ let perm_target ~cwd ~directory path =
           String.sub path 6 (String.length path - 6)
         else path
       in
-      let absolute = Tool_read.resolve ~cwd path in
+      (* The same FileAccess resolution as the file tools: internal
+         is the cwd or the project worktree, and a symlink landing
+         outside is external even when its lexical path is inside.
+         A purely lexical contains check here let session.move,
+         machine.copy/move and artifact directory sources reach
+         outside through an in-workspace link without the
+         external_directory approval read/write would ask for. *)
+      let target =
+        Tool_read.resolve_target ~cwd
+          ~kind:
+            (if directory then File_access.Directory
+             else File_access.File)
+          path
+      in
       {
-        resource = Tool_read.resource_of ~cwd absolute;
+        resource = target.resource;
         always = "*";
         external_resource =
-          (if Tool_read.contains ~root:cwd absolute then None
-           else
-             Some
-               ((if directory then absolute
-                 else Tool_read.dirname absolute)
-               ^ "/*"));
+          Option.map
+            (fun (external_ : File_access.external_directory) ->
+              external_.resource)
+            target.external_directory;
+        external_save =
+          Option.bind target.external_directory
+            (fun (external_ : File_access.external_directory) ->
+              external_.save);
       }
 
 let external_request targets =
-  let resources =
-    List.filter_map (fun target -> target.external_resource) targets
+  let pairs =
+    List.filter_map
+      (fun target ->
+        Option.map
+          (fun resource -> (resource, target.external_save))
+          target.external_resource)
+      targets
     |> List.fold_left
-         (fun acc resource ->
-           if List.mem resource acc then acc else acc @ [ resource ])
+         (fun acc ((resource, _) as pair) ->
+           if List.exists (fun (seen, _) -> seen = resource) acc then acc
+           else acc @ [ pair ])
          []
   in
-  match resources with
+  match pairs with
   | [] -> []
   | _ ->
       [
         {
           action = "external_directory";
-          resources;
-          save = Some resources;
+          resources = List.map fst pairs;
+          save =
+            (if List.for_all (fun (_, save) -> save <> None) pairs then
+               Some (List.filter_map snd pairs)
+             else None);
           metadata = [];
         };
       ]
