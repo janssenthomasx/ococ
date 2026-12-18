@@ -9273,7 +9273,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         current_session_id = Some !current_session.Session.id;
       }
     in
-    Tui_wiring.data_of ~directory ~mcp_servers:(mcp_servers ())
+    Tui_wiring.data_of ~light ~directory ~mcp_servers:(mcp_servers ())
       ?default_model:
         (Option.map
            (fun (ref : Message.model_ref) -> (ref.providerID, ref.id))

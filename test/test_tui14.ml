@@ -45,7 +45,7 @@ let () =
       palette);
   let candidates =
     Tui_wiring.candidates_of ~plugin_commands:[ plugin_command ]
-      ~directory:"/tmp" ~agents:[] ~commands:palette
+      ~directory:"/tmp" ~agents:[] ~commands:palette ()
   in
   let hello =
     List.find

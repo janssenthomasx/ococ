@@ -331,8 +331,14 @@ let tabs_enabled_of settings_stored =
 let file_candidates ?(cap = 2000) directory =
   let skip = [ ".git"; "node_modules"; "_build"; ".opencode" ] in
   let found = ref [] in
+  let count = ref 0 in
+  (* Slow mounts (WSL /mnt) can make each stat tens of ms; bound
+     the walk so @file completion degrades to a partial list
+     instead of pinning the startup thread for tens of seconds. *)
+  let deadline = Unix.gettimeofday () +. 2. in
+  let expired () = Unix.gettimeofday () > deadline in
   let rec walk depth relative =
-    if List.length !found < cap && depth <= 8 then begin
+    if !count < cap && depth <= 8 && not (expired ()) then begin
       let absolute =
         if relative = "" then directory
         else Filename.concat directory relative
@@ -343,7 +349,10 @@ let file_candidates ?(cap = 2000) directory =
           Array.sort String.compare entries;
           Array.iter
             (fun entry ->
-              if List.length !found < cap && not (List.mem entry skip)
+              if
+                !count < cap && not (List.mem entry skip)
+                && (!count land 63 <> 0 || not (expired ()))
+              
               then begin
                 let rel =
                   if relative = "" then entry else relative ^ "/" ^ entry
@@ -351,7 +360,8 @@ let file_candidates ?(cap = 2000) directory =
                 let path = Filename.concat directory rel in
                 if try Sys.is_directory path with Sys_error _ -> false
                 then walk (depth + 1) rel
-                else
+                else begin
+                  incr count;
                   found :=
                     {
                       Tui_input.display = rel;
@@ -365,6 +375,7 @@ let file_candidates ?(cap = 2000) directory =
                       command_id = None;
                     }
                     :: !found
+                end
               end)
             entries
     end
@@ -372,10 +383,15 @@ let file_candidates ?(cap = 2000) directory =
   walk 0 "";
   List.rev !found
 
-let candidates_of ~plugin_commands ~directory ~agents ~commands =
+let candidates_of ?(files = true) ~plugin_commands ~directory ~agents
+    ~commands () =
   ignore commands;
   {
-    Tui_input.files = file_candidates directory;
+    (* The @file walk stats the whole tree (seconds on a large
+       home directory or a slow WSL mount); the original searches
+       files on demand, so the light first-frame build skips it
+       and the startup-thread full build fills it in. *)
+    Tui_input.files = (if files then file_candidates directory else []);
     agents =
       List.map
         (fun (id, description) ->
@@ -634,7 +650,8 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_
     ?(usage_lines = []) ?usage_view
     ?(settings_stored = fun _ -> None) ?(integrations = [])
     ?(mcp_servers = []) ?plugin_failed ?(skills = Tui_dialogs.Loaded [])
-    ?(debug_entries = []) ~directory ~catalog ~agents ~store () =
+    ?(debug_entries = []) ?(light = false) ~directory ~catalog ~agents
+    ~store () =
   (* context/theme.tsx: active theme is config.theme.name or
      "opencode"; mode is config.theme.mode when dark/light. The
      settings store carries the same cli.json values, so a theme
@@ -704,8 +721,8 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_
     candidates =
       (let t = Unix.gettimeofday () in
        let result =
-         candidates_of ~plugin_commands ~directory ~agents:agent_list
-           ~commands
+         candidates_of ~files:(not light) ~plugin_commands ~directory
+           ~agents:agent_list ~commands ()
        in
        timing_log "data_of.candidates" t;
        result);
