@@ -518,14 +518,26 @@ let pasted ~state text =
   if not (contains ~needle:"://" text) then
     Error "Paste the full URL from the browser's address bar"
   else
-    let params = query_params text in
+    (* oauth/redirect.ts reads searchParams only: fragment params
+       (implicit flow) do not count for a pasted redirect. *)
+    let params =
+      let text =
+        match String.index_opt text '#' with
+        | Some i -> String.sub text 0 i
+        | None -> text
+      in
+      query_params text
+    in
     if param params "state" <> Some state then
       Error "This URL belongs to a different sign-in"
     else
       match
         (match param params "error_description" with
-         | Some _ as error -> error
-         | None -> param params "error")
+         | Some error when error <> "" -> Some error
+         | _ -> (
+             match param params "error" with
+             | Some error when error <> "" -> Some error
+             | _ -> None))
       with
       | Some error -> Ok (`Provider_error (params, error))
       | None -> (
@@ -811,6 +823,9 @@ let verify_rs256 ~jwks ~token =
   match String.split_on_char '.' token with
   | [ header; payload; signature ] -> (
       let header_json = json_of_body (base64url_decode header) in
+      let alg = Option.bind header_json (fun json -> jstring json "alg") in
+      if alg <> Some "RS256" then Error "alg"
+      else
       let kid = Option.bind header_json (fun json -> jstring json "kid") in
       let keys =
         match Json.find "keys" jwks with
@@ -820,8 +835,18 @@ let verify_rs256 ~jwks ~token =
       let key =
         List.find_opt
           (fun key ->
+            (match jstring key "kty" with
+             | None | Some "RSA" -> true
+             | Some _ -> false)
+            && (match jstring key "use" with
+                | None | Some "sig" -> true
+                | Some _ -> false)
+            && (match jstring key "alg" with
+                | None | Some "RS256" -> true
+                | Some _ -> false)
+            &&
             match kid with
-            | None -> true
+            | None -> List.length keys = 1
             | Some kid -> jstring key "kid" = Some kid)
           keys
       in
@@ -874,8 +899,11 @@ let oauth_error_fields body =
   | Some json ->
       ( jstring json "error",
         match jstring json "error_description" with
-        | Some _ as detail -> detail
-        | None -> jstring json "detail" )
+        | Some detail when detail <> "" -> Some detail
+        | _ -> (
+            match jstring json "error" with
+            | Some error when error <> "" -> Some error
+            | _ -> jstring json "detail") )
   | None -> (None, None)
 
 type authorization = {
@@ -898,7 +926,7 @@ let authorization ?notice ?(paste = false) ?expires_at ~url ~instructions
 let copilot_authorize env answer =
   let enterprise = answer_string answer "deploymentType" = Some "enterprise" in
   let enterprise_url = answer_string answer "enterpriseUrl" in
-  if enterprise && enterprise_url = None then
+  if enterprise && (enterprise_url = None || enterprise_url = Some "") then
     Error "Enterprise URL is required"
   else
     let domain =
@@ -925,6 +953,8 @@ let copilot_authorize env answer =
            ])
     with
     | Error _ as error -> error
+    | Ok response when response.status < 200 || response.status >= 300 ->
+        Error (Printf.sprintf "Request failed: %d" response.status)
     | Ok response -> (
         match json_of_body response.body with
         | Some json -> (
@@ -936,13 +966,16 @@ let copilot_authorize env answer =
             | Some verification_uri, Some user_code, Some device_code ->
                 let interval =
                   ref
-                    (max
-                       (Option.value (jint json "interval") ~default:5)
-                       1
-                    * 1000)
+                    (match jfloat json "interval" with
+                     | Some seconds -> max (int_of_float (seconds *. 1000.)) 1
+                     | None -> 5000)
                 in
+                let first_poll = ref true in
                 let poll () =
-                  env.sleep_ms (!interval + polling_safety_margin_ms);
+                  (* github-copilot.ts polls immediately; only
+                     pending/slow_down waits interval+3s. *)
+                  if !first_poll then first_poll := false
+                  else env.sleep_ms (!interval + polling_safety_margin_ms);
                   match
                     post_json env
                       ~url:(Provider_plugins.Copilot.token_url domain)
@@ -959,12 +992,20 @@ let copilot_authorize env answer =
                          ])
                   with
                   | Error message -> Some (Failed message)
+                  | Ok response
+                    when response.status < 200 || response.status >= 300 ->
+                      (* request() throws on non-2xx before decoding;
+                         pending/slow_down arrive as 200 bodies. *)
+                      Some
+                        (Failed
+                           (Printf.sprintf "Request failed: %d"
+                              response.status))
                   | Ok response -> (
                       match json_of_body response.body with
                       | None -> Some (Failed "Device authorization failed")
                       | Some json -> (
                           match jstring json "access_token" with
-                          | Some access ->
+                          | Some access when access <> "" ->
                               let user =
                                 match
                                   get env
@@ -983,8 +1024,11 @@ let copilot_authorize env answer =
                                           .user_api_version );
                                       ]
                                 with
-                                | Ok response -> json_of_body response.body
-                                | Error _ -> None
+                                | Ok response
+                                  when response.status >= 200
+                                       && response.status < 300 ->
+                                    json_of_body response.body
+                                | _ -> None
                               in
                               let denied =
                                 match user with
@@ -1013,9 +1057,13 @@ let copilot_authorize env answer =
                                      | Some user -> (
                                          match Json.find "endpoints" user with
                                          | Some endpoints ->
-                                             Option.map
-                                               strip_trailing_slashes
-                                               (jstring endpoints "api")
+                                             (match jstring endpoints "api" with
+                                              | Some endpoint
+                                                when endpoint <> "" ->
+                                                  Some
+                                                    (strip_trailing_slashes
+                                                       endpoint)
+                                              | _ -> None)
                                          | None -> None)
                                      | None -> None
                                    in
@@ -1035,14 +1083,14 @@ let copilot_authorize env answer =
                                           oauth_credential ~method_id:"device"
                                             ~refresh:access ~access ~expires:0
                                             ~metadata:(metadata_of metadata) )))
-                          | None -> (
+                          | _ -> (
                               match jstring json "error" with
                               | Some "authorization_pending" -> None
                               | Some "slow_down" ->
                                   interval :=
-                                    (match jint json "interval" with
-                                     | Some seconds when seconds > 0 ->
-                                         seconds * 1000
+                                    (match jfloat json "interval" with
+                                     | Some seconds when seconds > 0. ->
+                                         int_of_float (seconds *. 1000.)
                                      | _ -> !interval + 5000);
                                   None
                               | error ->
@@ -1069,23 +1117,20 @@ let xai_credential env ~method_id json ~current_refresh ~metadata =
   | Some access -> (
       let refresh =
         match jstring json "refresh_token" with
-        | Some _ as refresh -> refresh
+        | Some refresh when refresh <> "" -> Some refresh
+        | Some _ -> None
         | None -> current_refresh
       in
       match refresh with
       | None -> Error "xAI token response is missing refresh_token"
       | Some refresh ->
+          (* xai.ts positiveSeconds: expires_in <= 0 or absent
+             falls back to 3600s (no JWT exp read). *)
           let expires =
-            match jint json "expires_in" with
-            | Some seconds when seconds > 0 ->
-                env.now_ms () + (seconds * 1000)
-            | _ -> (
-                match jwt_claims access with
-                | Some claims -> (
-                    match jint claims "exp" with
-                    | Some exp -> exp * 1000
-                    | None -> env.now_ms () + 3600_000)
-                | None -> env.now_ms () + 3600_000)
+            match jfloat json "expires_in" with
+            | Some seconds when seconds > 0. ->
+                env.now_ms () + int_of_float (seconds *. 1000.)
+            | _ -> env.now_ms () + 3600_000
           in
           Ok
             (oauth_credential ~method_id ~refresh ~access ~expires ~metadata))
@@ -1232,7 +1277,10 @@ let openai_account_id json =
             | Some auth -> (
                 match jstring auth "chatgpt_account_id" with
                 | Some _ as id -> id
-                | None -> None)
+                | None -> (
+                    match Json.find "organizations" claims with
+                    | Some (Json.Array (first :: _)) -> jstring first "id"
+                    | _ -> None))
             | None -> (
                 match Json.find "organizations" claims with
                 | Some (Json.Array (first :: _)) -> jstring first "id"
@@ -1247,10 +1295,11 @@ let openai_account_id json =
 
 let openai_credential env ~method_id json =
   match (jstring json "access_token", jstring json "refresh_token") with
-  | Some access, Some refresh ->
+  | Some access, Some refresh when access <> "" && refresh <> "" ->
       let expires =
         env.now_ms ()
-        + ((Option.value (jint json "expires_in") ~default:3600) * 1000)
+        + int_of_float
+            (Option.value (jfloat json "expires_in") ~default:3600. *. 1000.)
       in
       let metadata =
         match openai_account_id json with
@@ -1713,10 +1762,7 @@ let poe_authorize env =
              match
                post_form env ~url:Provider_plugins.Poe.token_url
                  ~headers:
-                   [
-                     ("Content-Type", "application/x-www-form-urlencoded");
-                     ("Accept", "application/json");
-                   ]
+                   [ ("Content-Type", "application/x-www-form-urlencoded") ]
                  [
                    ("grant_type", "authorization_code");
                    ("client_id", Provider_plugins.Poe.client_id);
@@ -1742,7 +1788,12 @@ let poe_authorize env =
                    match json_of_body response.body with
                    | Some json -> (
                        match jstring json "api_key" with
-                       | Some access -> (
+                       | Some access
+                         when trim access <> ""
+                              && not
+                                   (String.exists
+                                      (fun c -> c = ' ' || c = '\t' || c = '\n')
+                                      access) -> (
                            let expires_in =
                              match Json.find "api_key_expires_in" json with
                              | Some Json.Null | None -> None
@@ -1759,7 +1810,7 @@ let poe_authorize env =
                                      ~refresh:"" ~access ~expires
                                      ~metadata:None )
                            | Error _ as error -> error)
-                       | None -> Error "Invalid Poe token response")
+                       | _ -> Error "Invalid Poe token response")
                    | None -> Error "Invalid Poe token response")
            ~check_error:poe_callback_error ())
 
@@ -1767,10 +1818,11 @@ let poe_authorize env =
 
 let snowflake_normalize_account value =
   let value = trim value in
+  let lower = String.lowercase_ascii value in
   let value =
-    if starts_with ~prefix:"https://" value then
+    if starts_with ~prefix:"https://" lower then
       String.sub value 8 (String.length value - 8)
-    else if starts_with ~prefix:"http://" value then
+    else if starts_with ~prefix:"http://" lower then
       String.sub value 7 (String.length value - 7)
     else value
   in
@@ -1798,7 +1850,8 @@ let snowflake_token env ~account fields =
             ( "Authorization",
               "Basic "
               ^ base64_encode
-                  (Provider_plugins.Snowflake.client_id ^ ":") );
+                  (Provider_plugins.Snowflake.client_id ^ ":"
+                   ^ Provider_plugins.Snowflake.client_id) );
             ("Content-Type", "application/x-www-form-urlencoded");
           ]
         (fields @ [ ("client_id", Provider_plugins.Snowflake.client_id) ])
@@ -1813,7 +1866,7 @@ let snowflake_token env ~account fields =
           match json_of_body response.body with
           | Some json -> (
               match jstring json "access_token" with
-              | Some access ->
+              | Some access when access <> "" ->
                   let refresh =
                     match jstring json "refresh_token" with
                     | Some refresh when refresh <> "" -> Some refresh
@@ -1836,7 +1889,7 @@ let snowflake_token env ~account fields =
                              ~access ~expires
                              ~metadata:
                                (Some [ ("account", Json.String account) ]) ))
-              | None -> Error "Snowflake token response did not include refresh_token")
+              | _ -> Error "Snowflake token response did not include refresh_token")
           | None -> Error "Snowflake token response did not include refresh_token"
 
 let snowflake_authorize env answer =
@@ -1868,14 +1921,14 @@ let snowflake_authorize env answer =
                 Some "Invalid OAuth state"
               else
                 match param request.params "error_description" with
-                | Some _ as error -> error
-                | None -> (
+                | Some error when error <> "" -> Some error
+                | _ -> (
                     match param request.params "error" with
-                    | Some _ as error -> error
-                    | None -> (
+                    | Some error when error <> "" -> Some error
+                    | _ -> (
                         match value with
-                        | Some _ -> None
-                        | None -> Some "Missing authorization code"))
+                        | Some code when code <> "" -> None
+                        | _ -> Some "Missing authorization code"))
             in
             match error with
             | Some error ->
@@ -1887,8 +1940,12 @@ let snowflake_authorize env answer =
                    else page_error (Some "Snowflake") error);
                 if !received = None then received := Some (Error error)
             | None ->
-                held := Some request.respond;
-                received := Some (Ok (Option.value value ~default:""))
+                (* First settlement wins (Deferred in the original). *)
+                if !received = None then begin
+                  held := Some request.respond;
+                  received := Some (Ok (Option.value value ~default:""))
+                end
+                else request.respond 409 "text/plain" ""
         in
         let scope =
           if role = "" then "refresh_token"
@@ -2149,13 +2206,20 @@ let chatgpt_authorize env =
                               ~url:
                                 (Provider_plugins.Chatgpt.issuer
                                ^ "/.well-known/jwks.json")
-                              ~headers:[ ("Accept", "application/json") ]
+                              ~headers:
+                                [
+                                  ("Accept", "application/json");
+                                  ("User-Agent", env.user_agent);
+                                ]
                           with
-                          | Ok response -> (
+                          | Ok response
+                            when response.status >= 200
+                                 && response.status < 300 -> (
                               match json_of_body response.body with
                               | Some jwks ->
                                   verify_rs256 ~jwks ~token:id_token
                               | None -> Error "jwks")
+                          | Ok _ -> Error "jwks"
                           | Error _ as error -> error
                         in
                         match verified with
@@ -2165,11 +2229,28 @@ let chatgpt_authorize env =
                             match jwt_claims id_token with
                             | Some claims ->
                                 let sub = jstring claims "sub" in
+                                let aud_ok =
+                                  match Json.find "aud" claims with
+                                  | Some (Json.String aud) -> aud = client_id
+                                  | Some (Json.Array items) ->
+                                      List.exists
+                                        (fun item ->
+                                          Json.as_string item
+                                          = Some client_id)
+                                        items
+                                  | _ -> false
+                                in
+                                let now_s = env.now_ms () / 1000 in
                                 if
                                   jstring claims "iss"
                                   <> Some Provider_plugins.Chatgpt.issuer
-                                  || jstring claims "aud" <> Some client_id
-                                  || jint claims "exp" = None
+                                  || not aud_ok
+                                  || (match jint claims "exp" with
+                                      | Some exp -> exp <= now_s
+                                      | None -> true)
+                                  || (match jint claims "nbf" with
+                                      | Some nbf -> nbf > now_s
+                                      | None -> false)
                                   || sub = None
                                   || trim (Option.value sub ~default:"") = ""
                                   || jstring claims "nonce" <> Some nonce
@@ -2183,7 +2264,8 @@ let chatgpt_authorize env =
                                      ( jstring json "access_token",
                                        jstring json "refresh_token" )
                                    with
-                                   | Some access, Some refresh ->
+                                   | Some access, Some refresh
+                                     when access <> "" && refresh <> "" ->
                                        let stale =
                                          match
                                            env.storage_get
@@ -2207,10 +2289,11 @@ let chatgpt_authorize env =
                                                     stale)));
                                        let expires =
                                          env.now_ms ()
-                                         + ((Option.value
-                                               (jint json "expires_in")
-                                               ~default:3600)
-                                            * 1000)
+                                         + int_of_float
+                                             (Option.value
+                                                (jfloat json "expires_in")
+                                                ~default:3600.
+                                             *. 1000.)
                                        in
                                        let scopes =
                                          scope |> String.split_on_char ' '
@@ -2236,9 +2319,10 @@ let chatgpt_authorize env =
                                                    ]
                                                   @
                                                   match email with
-                                                  | Some email ->
+                                                  | Some email
+                                                    when email <> "" ->
                                                       [ ("email", Json.String email) ]
-                                                  | None -> [])) )
+                                                  | _ -> [])) )
                                    | _ ->
                                        Error
                                          (Printf.sprintf "Request failed: %d"
@@ -2496,7 +2580,67 @@ let google_post env ~form ~key ~jti ~nonce ~iat =
                  else None);
               error;
               nonce = header response "dpop-nonce";
-              server_time = None;
+              server_time =
+                (match header response "date" with
+                 | None -> None
+                 | Some date -> (
+                     (* IMF-fixdate: Wed, 21 Oct 2015 07:28:00 GMT *)
+                     try
+                       let months =
+                         [ "Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul";
+                           "Aug"; "Sep"; "Oct"; "Nov"; "Dec" ]
+                       in
+                       let parts =
+                         String.split_on_char ' ' (trim date)
+                         |> List.filter (fun part -> part <> "")
+                       in
+                       match parts with
+                       | _ :: day :: month :: year :: time :: _ ->
+                           let month =
+                             let rec find index = function
+                               | [] -> raise Not_found
+                               | name :: rest ->
+                                   if name = month then index + 1
+                                   else find (index + 1) rest
+                             in
+                             find 0 months
+                           in
+                           let day = int_of_string day in
+                           let year = int_of_string year in
+                           let hour, minute, second =
+                             match String.split_on_char ':' time with
+                             | [ h; m; sec ] ->
+                                 ( int_of_string h, int_of_string m,
+                                   int_of_string sec )
+                             | _ -> raise Not_found
+                           in
+                           let days_before_year y =
+                             let y = y - 1 in
+                             (y * 365) + (y / 4) - (y / 100) + (y / 400)
+                           in
+                           let leap =
+                             year mod 4 = 0
+                             && (year mod 100 <> 0 || year mod 400 = 0)
+                           in
+                           let month_days =
+                             [ 31; (if leap then 29 else 28); 31; 30; 31; 30;
+                               31; 31; 30; 31; 30; 31 ]
+                           in
+                           let days_before_month =
+                             List.fold_left ( + ) 0
+                               (List.filteri
+                                  (fun index _ -> index < month - 1)
+                                  month_days)
+                           in
+                           let days =
+                             days_before_year year - days_before_year 1970
+                             + days_before_month + day - 1
+                           in
+                           Some
+                             ((days * 86400) + (hour * 3600)
+                             + (minute * 60) + second)
+                       | _ -> None
+                     with _ -> None));
             })
 
 let google_refresh env value =
@@ -3216,12 +3360,16 @@ let digitalocean_authorize env =
         else if request.meth = "POST" && request.path = "/auth/token" then
           let body = json_of_body request.body in
           let field key = Option.bind body (fun json -> jstring json key) in
-          let error =
-            match field "error_description" with
-            | Some _ as error -> error
-            | None -> field "error"
+          let nonempty = function
+            | Some value when value <> "" -> Some value
+            | _ -> None
           in
-          let access = field "access_token" in
+          let error =
+            match nonempty (field "error_description") with
+            | Some _ as error -> error
+            | None -> nonempty (field "error")
+          in
+          let access = nonempty (field "access_token") in
           if error <> None || access = None || field "state" <> Some state
           then begin
             let message =
@@ -3238,7 +3386,21 @@ let digitalocean_authorize env =
           end
           else begin
             let expires =
-              match Option.bind (field "expires_in") int_of_string_opt with
+              (* parseInt semantics: leading integer prefix. *)
+              let parse_int value =
+                let value = trim value in
+                let n = String.length value in
+                let i = ref 0 in
+                if n > 0 && (value.[0] = '-' || value.[0] = '+') then
+                  i := 1;
+                let start = !i in
+                while !i < n && value.[!i] >= '0' && value.[!i] <= '9' do
+                  incr i
+                done;
+                if !i = start then None
+                else int_of_string_opt (String.sub value 0 !i)
+              in
+              match Option.bind (field "expires_in") parse_int with
               | Some seconds when seconds > 0 -> seconds
               | _ -> 60 * 60 * 24 * 30
             in
@@ -3276,7 +3438,9 @@ let digitalocean_authorize env =
         drain ();
         match !received with
         | None -> None
-        | Some (Error message) -> Some (Failed message)
+        | Some (Error message) ->
+            close_loopback server;
+            Some (Failed message)
         | Some (Ok (access, expires_in)) ->
             close_loopback server;
             Some
@@ -3293,6 +3457,220 @@ let digitalocean_authorize env =
               close automatically."
            ~poll ~cancel:(fun () -> close_loopback server) ())
 
+(* --- opencode console device (opencode.ts) --- *)
+
+let console_authorize env answer =
+  let server =
+    Option.value (answer_string answer "server")
+      ~default:Connect.console_default_server
+  in
+  match Connect.normalize_server server with
+  | Error _ as error -> error
+  | Ok server -> (
+      let url, body = Connect.console_device_code_request ~server in
+      match post_json env ~url ~headers:(json_headers env) body with
+      | Error _ as error -> error
+      | Ok response
+        when response.status < 200 || response.status >= 300 ->
+          Error (Printf.sprintf "Request failed: %d" response.status)
+      | Ok response -> (
+          match json_of_body response.body with
+          | Some json -> (
+              match
+                ( jstring json "device_code",
+                  jstring json "user_code",
+                  jstring json "verification_uri_complete",
+                  jfloat json "interval",
+                  jfloat json "expires_in" )
+              with
+              | Some device_code, Some user_code, Some verification,
+                Some interval_s, Some _expires_s
+                when device_code <> "" && user_code <> "" -> (
+                  match
+                    Connect.console_verification_url ~server verification
+                  with
+                  | Error _ as error -> error
+                  | Ok url ->
+                      let interval =
+                        ref (max (int_of_float (interval_s *. 1000.)) 1)
+                      in
+                      (* First token request waits one interval. *)
+                      let next_poll = ref (env.now_ms () + !interval) in
+                      let poll () =
+                        if env.now_ms () < !next_poll then None
+                        else begin
+                          next_poll := env.now_ms () + !interval;
+                          let url, body =
+                            Connect.console_device_token_request ~server
+                              ~device_code
+                          in
+                          match
+                            post_json env ~url
+                              ~headers:(json_headers env) body
+                          with
+                          | Error message -> Some (Failed message)
+                          | Ok response -> (
+                              match json_of_body response.body with
+                              | None ->
+                                  Some
+                                    (Failed "Device authorization failed")
+                              | Some json -> (
+                                  match jstring json "error" with
+                                  | Some error -> (
+                                      match
+                                        Connect.device_poll_step
+                                          (`Error error)
+                                      with
+                                      | Connect.Device_pending -> None
+                                      | Connect.Device_slow_down ->
+                                          interval :=
+                                            Connect.device_next_interval_ms
+                                              ~interval_ms:!interval
+                                              Connect.Device_slow_down;
+                                          next_poll :=
+                                            env.now_ms () + !interval;
+                                          None
+                                      | Connect.Device_failed message ->
+                                          Some (Failed message)
+                                      | Connect.Device_token -> None)
+                                  | None -> (
+                                      match
+                                        ( jstring json "access_token",
+                                          jstring json "refresh_token",
+                                          jfloat json "expires_in" )
+                                      with
+                                      | Some access, Some refresh,
+                                        Some expires_s
+                                        when access <> ""
+                                             && refresh <> "" ->
+                                          let headers =
+                                            [
+                                              ( "authorization",
+                                                "Bearer " ^ access );
+                                              ( "User-Agent",
+                                                env.user_agent );
+                                            ]
+                                          in
+                                          let user =
+                                            get env
+                                              ~url:
+                                                (Connect.console_user_url
+                                                   ~server)
+                                              ~headers
+                                          in
+                                          let orgs =
+                                            get env
+                                              ~url:
+                                                (Connect.console_orgs_url
+                                                   ~server)
+                                              ~headers
+                                          in
+                                          (match (user, orgs) with
+                                           | Ok user, Ok orgs
+                                             when user.status >= 200
+                                                  && user.status < 300
+                                                  && orgs.status >= 200
+                                                  && orgs.status < 300 -> (
+                                               match
+                                                 ( json_of_body user.body,
+                                                   json_of_body orgs.body )
+                                               with
+                                               | Some user,
+                                                 Some (Json.Array items) -> (
+                                                   let org_list =
+                                                     List.filter_map
+                                                       (fun item ->
+                                                         match
+                                                           ( jstring item
+                                                               "id",
+                                                             jstring item
+                                                               "name" )
+                                                         with
+                                                         | Some id, Some name
+                                                           ->
+                                                             Some (id, name)
+                                                         | _ -> None)
+                                                       items
+                                                   in
+                                                   match
+                                                     ( jstring user "id",
+                                                       jstring user "email" )
+                                                   with
+                                                   | Some account_id,
+                                                     Some email -> (
+                                                       match
+                                                         Connect
+                                                         .console_choose_org
+                                                           ~org_id:
+                                                             (jstring json
+                                                                "org_id")
+                                                           org_list
+                                                       with
+                                                       | Error message ->
+                                                           Some
+                                                             (Failed message)
+                                                       | Ok org ->
+                                                           let metadata =
+                                                             Connect
+                                                             .console_credential_metadata
+                                                               ~server
+                                                               ~account_id
+                                                               ~email ~org
+                                                           in
+                                                           Some
+                                                             (Settled
+                                                                ( Connect
+                                                                  .console_label
+                                                                    metadata,
+                                                                  oauth_credential
+                                                                    ~method_id:
+                                                                      Connect
+                                                                      .console_method_id
+                                                                    ~refresh
+                                                                    ~access
+                                                                    ~expires:
+                                                                      (env
+                                                                       .now_ms
+                                                                         ()
+                                                                      + int_of_float
+                                                                          (expires_s
+                                                                          *. 1000.))
+                                                                    ~metadata:
+                                                                      (Some
+                                                                         metadata)
+                                                                )))
+                                                   | _ ->
+                                                       Some
+                                                         (Failed
+                                                            "Device \
+                                                             authorization \
+                                                             failed"))
+                                               | _ ->
+                                                   Some
+                                                     (Failed
+                                                        "Device \
+                                                         authorization \
+                                                         failed"))
+                                           | _ ->
+                                               Some
+                                                 (Failed
+                                                    "Device authorization \
+                                                     failed"))
+                                      | _ ->
+                                          Some
+                                            (Failed
+                                               "Device authorization \
+                                                failed"))))
+                        end
+                      in
+                      Ok
+                        (authorization ~url
+                           ~instructions:
+                             (Connect.console_instructions user_code)
+                           ~poll ()))
+              | _ -> Error "Device authorization failed")
+          | None -> Error "Device authorization failed"))
+
 (* --- dispatch --- *)
 
 let authorize env ~integration_id ~method_id ~answer =
@@ -3308,6 +3686,7 @@ let authorize env ~integration_id ~method_id ~answer =
   | "snowflake-cortex", "browser" -> snowflake_authorize env answer
   | "litellm", "browser" -> litellm_authorize env answer
   | "digitalocean", "browser" -> digitalocean_authorize env
+  | "opencode", "device" -> console_authorize env answer
   | _ ->
       Error
         (Printf.sprintf "OAuth method not found: %s/%s" integration_id
@@ -3323,7 +3702,8 @@ let supported ~integration_id ~method_id =
   | "poe", "browser"
   | "snowflake-cortex", "browser"
   | "litellm", "browser"
-  | "digitalocean", "browser" ->
+  | "digitalocean", "browser"
+  | "opencode", "device" ->
       true
   | _ -> false
 
@@ -3432,6 +3812,10 @@ let create env =
               | None -> Ok Auth_login.Pending
               | Some outcome ->
                   pending.outcome <- Some outcome;
+                  (* Attempt scope closes on settlement: a failed
+                     callback must not leak its loopback listener
+                     (fixed ports like DigitalOcean 1456). *)
+                  pending.cancel ();
                   Ok (settle pending outcome))
   in
   let oauth_complete ~integration_id ~attempt_id ~code =
@@ -3452,7 +3836,7 @@ let create env =
   in
   let oauth_cancel ~integration_id ~attempt_id =
     match find_attempt ~integration_id ~attempt_id with
-    | Some pending when pending.outcome = None ->
+    | Some pending ->
         pending.cancel ();
         Hashtbl.remove attempts attempt_id
     | _ -> ()
@@ -3685,16 +4069,16 @@ let xai_revoke env value =
 
 let gitlab_instance_url env metadata =
   match metadata_string metadata "instanceUrl" with
-  | Some url -> url
-  | None -> (
+  | Some url when trim url <> "" -> trim url
+  | _ -> (
       match env.getenv "GITLAB_INSTANCE_URL" with
       | Some url when trim url <> "" -> trim url
       | _ -> "https://gitlab.com")
 
 let gitlab_client_id env metadata =
   match metadata_string metadata "clientID" with
-  | Some client_id -> client_id
-  | None -> (
+  | Some client_id when trim client_id <> "" -> trim client_id
+  | _ -> (
       match env.getenv "GITLAB_OAUTH_CLIENT_ID" with
       | Some client_id when trim client_id <> "" -> trim client_id
       | _ -> Provider_plugins.Gitlab.legacy_client_id)
@@ -3719,6 +4103,10 @@ let gitlab_refresh env value =
       let instance_url = gitlab_instance_url env metadata in
       let client_id = gitlab_client_id env metadata in
       let key = instance_url ^ "\000" ^ refresh in
+      Hashtbl.filter_map_inplace
+        (fun _ (cached, until) ->
+          if env.now_ms () < until then Some (cached, until) else None)
+        gitlab_refresh_cache;
       (match Hashtbl.find_opt gitlab_refresh_cache key with
       | Some (cached, until) when env.now_ms () < until -> Ok cached
       | _ -> (
@@ -3814,27 +4202,48 @@ let chatgpt_refresh env value =
                       ( jstring json "access_token",
                         jstring json "refresh_token" )
                     with
-                    | Some access, Some refresh ->
+                    | Some access, Some refresh
+                      when access <> "" && refresh <> "" ->
                         let expires =
                           env.now_ms ()
-                          + ((Option.value (jint json "expires_in")
-                                ~default:3600)
-                             * 1000)
+                          + int_of_float
+                              (Option.value (jfloat json "expires_in")
+                                 ~default:3600.
+                              *. 1000.)
                         in
+                        (* chatgpt.ts rebuilds metadata on refresh:
+                           clientID, scopes (new ?? old ?? []),
+                           email when non-empty; other fields drop. *)
+                        let old_scopes =
+                          match metadata with
+                          | Some fields -> (
+                              match List.assoc_opt "scopes" fields with
+                              | Some (Json.Array items) ->
+                                  List.filter_map Json.as_string items
+                              | _ -> [])
+                          | None -> []
+                        in
+                        let scopes =
+                          match jstring json "scope" with
+                          | Some scope ->
+                              scope |> String.split_on_char ' '
+                              |> List.filter (fun s -> s <> "")
+                          | None -> old_scopes
+                        in
+                        let email = metadata_string metadata "email" in
                         let metadata =
-                          match (metadata, jstring json "scope") with
-                          | Some fields, Some scope ->
-                              let scopes =
-                                scope |> String.split_on_char ' '
-                                |> List.filter (fun s -> s <> "")
-                                |> List.map (fun s -> Json.String s)
-                              in
-                              Some
-                                (List.filter
-                                   (fun (name, _) -> name <> "scopes")
-                                   fields
-                                @ [ ("scopes", Json.Array scopes) ])
-                          | _ -> metadata
+                          Some
+                            ([ ("clientID", Json.String client_id);
+                               ( "scopes",
+                                 Json.Array
+                                   (List.map
+                                      (fun s -> Json.String s)
+                                      scopes) ) ]
+                            @
+                            match email with
+                            | Some email when email <> "" ->
+                                [ ("email", Json.String email) ]
+                            | _ -> [])
                         in
                         Ok
                           (oauth_credential
@@ -3871,14 +4280,19 @@ let chatgpt_revoke env value =
       | _ -> Ok ())
 
 let litellm_sign metadata =
+  (* litellm.ts SignIn requires baseURL too; without it the
+     credential is not a browser sign-in and must not renew/revoke. *)
   match
     ( metadata_string metadata "clientID",
       metadata_string metadata "tokenEndpoint",
       metadata_string metadata "revocationEndpoint",
-      metadata_string metadata "resource" )
+      metadata_string metadata "resource",
+      metadata_string metadata "baseURL" )
   with
-  | Some client_id, Some token_endpoint, Some revocation_endpoint, Some resource
-    ->
+  | Some client_id, Some token_endpoint, Some revocation_endpoint, Some resource,
+    Some base_url
+    when client_id <> "" && token_endpoint <> "" && revocation_endpoint <> ""
+         && resource <> "" && base_url <> "" ->
       Some (client_id, token_endpoint, revocation_endpoint, resource)
   | _ -> None
 
@@ -3888,8 +4302,8 @@ let litellm_refresh env value =
       match litellm_sign metadata with
       | None ->
           Error
-            "LiteLLM sign-in renewal refused: the sign-in is missing its \
-             LiteLLM details"
+            "LiteLLM refused to renew your sign-in (the sign-in is \
+             missing its LiteLLM details). Sign in with LiteLLM again."
       | Some (client_id, token_endpoint, _revocation, resource) -> (
           match
             litellm_post env ~url:token_endpoint ~json:None
@@ -3902,7 +4316,16 @@ let litellm_refresh env value =
                      ("resource", resource);
                    ])
           with
-          | Error _ as error -> error
+          | Error message ->
+              (* invalid_grant renewal refusal (litellm.ts
+                 RenewalRefused); litellm_post surfaces the reason. *)
+              if contains ~needle:"invalid_grant" message then
+                Error
+                  (Printf.sprintf
+                     "LiteLLM refused to renew your sign-in (%s). Sign \
+                      in with LiteLLM again."
+                     message)
+              else Error message
           | Ok response -> (
               match json_of_body response.body with
               | Some json -> (
@@ -3911,27 +4334,28 @@ let litellm_refresh env value =
                       jstring json "refresh_token",
                       jint json "expires_in" )
                   with
-                  | Some access, Some refresh, Some expires_in ->
+                  | Some access, Some refresh, Some expires_in
+                    when access <> "" && refresh <> "" && expires_in > 0 ->
                       let fields =
                         Option.value metadata ~default:[]
                       in
                       let fields =
                         match jstring json "user_id" with
-                        | Some user_id ->
+                        | Some user_id when user_id <> "" ->
                             List.filter
                               (fun (name, _) -> name <> "userID")
                               fields
                             @ [ ("userID", Json.String user_id) ]
-                        | None -> fields
+                        | _ -> fields
                       in
                       let fields =
                         match jstring json "team_id" with
-                        | Some team_id ->
+                        | Some team_id when team_id <> "" ->
                             List.filter
                               (fun (name, _) -> name <> "teamID")
                               fields
                             @ [ ("teamID", Json.String team_id) ]
-                        | None -> fields
+                        | _ -> fields
                       in
                       Ok
                         (oauth_credential ~method_id:"browser" ~refresh
@@ -4046,6 +4470,96 @@ let console_revoke env value =
 
 (* implementationFor: refresh/revoke by (integrationID, methodID).
    None means no implementation registered, as in the original. *)
+let snowflake_refresh env value =
+  match value with
+  | Credential.OAuth { refresh; metadata; _ } ->
+      (* Env-token override must work even when the saved OAuth
+         login has expired (snowflake-cortex.ts refresh wrapper). *)
+      let env_token =
+        match env.getenv "SNOWFLAKE_CORTEX_TOKEN" with
+        | Some token when trim token <> "" -> true
+        | _ -> (
+            match env.getenv "SNOWFLAKE_CORTEX_PAT" with
+            | Some token when trim token <> "" -> true
+            | _ -> false)
+      in
+      if env_token then Ok value
+      else
+        let account =
+          snowflake_normalize_account
+            (Option.value (metadata_string metadata "account") ~default:"")
+        in
+        (match
+           snowflake_token env ~account
+             [ ("grant_type", "refresh_token"); ("refresh_token", refresh) ]
+         with
+        | Ok (_, credential) -> Ok credential
+        | Error _ as error -> error)
+  | _ -> Error "credential is not an OAuth credential"
+
+let poe_refresh env value =
+  match value with
+  | Credential.OAuth { expires; _ } ->
+      if expires > env.now_ms () then Ok value
+      else Error Provider_plugins.Poe.refresh_error
+  | _ -> Error "credential is not an OAuth credential"
+
+let digitalocean_revoke env value =
+  match value with
+  | Credential.OAuth { access; _ } ->
+      revoke_post env
+        ~url:"https://cloud.digitalocean.com/v1/oauth/revoke"
+        ~headers:
+          [
+            ("Authorization", "Bearer " ^ access);
+            ("Content-Type", "application/x-www-form-urlencoded");
+          ]
+        [ ("token", access) ]
+        ~failure:(fun _ -> "DigitalOcean revocation failed")
+  | _ -> Ok ()
+
+let openai_legacy_refresh env value =
+  match value with
+  | Credential.OAuth { method_id; refresh; metadata; _ } -> (
+      match
+        post_form env ~url:(openai_issuer ^ "/oauth/token")
+          ~headers:
+            [
+              ("Content-Type", "application/x-www-form-urlencoded");
+              ("User-Agent", env.user_agent);
+            ]
+          [
+            ("grant_type", "refresh_token");
+            ("refresh_token", refresh);
+            ("client_id", openai_client_id);
+          ]
+      with
+      | Error _ as error -> error
+      | Ok response ->
+          if response.status < 200 || response.status >= 300 then
+            Error (Printf.sprintf "Request failed: %d" response.status)
+          else
+            match json_of_body response.body with
+            | Some json -> (
+                match openai_credential env ~method_id json with
+                | Ok (Credential.OAuth next) ->
+                    (* Keep old metadata when the refreshed token
+                       carries no accountID (openai.ts refresh). *)
+                    Ok
+                      (Credential.OAuth
+                         {
+                           next with
+                           metadata =
+                             (match next.metadata with
+                              | Some _ as metadata -> metadata
+                              | None -> metadata);
+                         })
+                | Ok _ as ok -> ok
+                | Error _ as error -> error)
+            | None ->
+                Error (Printf.sprintf "Request failed: %d" response.status))
+  | _ -> Error "credential is not an OAuth credential"
+
 let refresh_impl env ~integration_id value =
   match (integration_id, value) with
   | "xai", Credential.OAuth { method_id = "device" | "browser"; _ } ->
@@ -4054,12 +4568,20 @@ let refresh_impl env ~integration_id value =
       Some (gitlab_refresh env value)
   | "openai", Credential.OAuth { method_id = "chatgpt-token-sharing"; _ } ->
       Some (chatgpt_refresh env value)
+  | "openai",
+    Credential.OAuth
+      { method_id = ("chatgpt-browser" | "chatgpt-headless"); _ } ->
+      Some (openai_legacy_refresh env value)
   | "litellm", Credential.OAuth { method_id = "browser"; _ } ->
       Some (litellm_refresh env value)
   | "google-ai-plan", Credential.OAuth { method_id = "google"; _ } ->
       Some (google_refresh env value)
   | "opencode", Credential.OAuth { method_id = "device"; _ } ->
       Some (console_refresh env value)
+  | "snowflake-cortex", Credential.OAuth { method_id = "browser"; _ } ->
+      Some (snowflake_refresh env value)
+  | "poe", Credential.OAuth { method_id = "browser"; _ } ->
+      Some (poe_refresh env value)
   | _ -> None
 
 let revoke_impl env ~integration_id value =
@@ -4076,6 +4598,8 @@ let revoke_impl env ~integration_id value =
       Some (google_revoke env value)
   | "opencode", Credential.OAuth { method_id = "device"; _ } ->
       Some (console_revoke env value)
+  | "digitalocean", Credential.OAuth { method_id = "browser"; _ } ->
+      Some (digitalocean_revoke env value)
   | _ -> None
 
 (* connection.resolve: refresh only when an implementation exists and
@@ -4098,9 +4622,13 @@ let resolve_credential env store ?lock_dir ~id () =
                        ("xai", "browser");
                        ("gitlab", "pkce");
                        ("openai", "chatgpt-token-sharing");
+                       ("openai", "chatgpt-browser");
+                       ("openai", "chatgpt-headless");
                        ("litellm", "browser");
                        ("google-ai-plan", "google");
                        ("opencode", "device");
+                       ("snowflake-cortex", "browser");
+                       ("poe", "browser");
                      ])
               then None
               else

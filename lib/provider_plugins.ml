@@ -184,15 +184,17 @@ module Copilot = struct
   let utility_title_models = [ "gpt-4o-mini" ]
 
   let normalize_domain input =
-    let s = trim input in
+    (* github-copilot.ts normalizeDomain: no trim, strip scheme,
+       remove exactly one trailing slash. *)
     let s =
-      if starts_with ~prefix:"https://" s then
-        String.sub s 8 (String.length s - 8)
-      else if starts_with ~prefix:"http://" s then
-        String.sub s 7 (String.length s - 7)
-      else s
+      if starts_with ~prefix:"https://" input then
+        String.sub input 8 (String.length input - 8)
+      else if starts_with ~prefix:"http://" input then
+        String.sub input 7 (String.length input - 7)
+      else input
     in
-    strip_trailing_slashes s
+    if ends_with ~suffix:"/" s then String.sub s 0 (String.length s - 1)
+    else s
 
   let device_url domain = "https://" ^ domain ^ "/login/device/code"
   let token_url domain = "https://" ^ domain ^ "/login/oauth/access_token"
@@ -231,6 +233,7 @@ module Copilot = struct
 
   let interaction_type ~kind ~is_child =
     match kind with
+    | "compaction" -> "conversation-compaction"
     | "title" -> "conversation-background"
     | _ when is_child -> "conversation-subagent"
     | _ -> "conversation-agent"

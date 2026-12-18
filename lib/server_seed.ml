@@ -574,9 +574,14 @@ let form_field_json (field : Auth_login.form_field) =
                Json.Array
                  (List.map
                     (fun (value, label) ->
-                      obj [ ("value", str value); ("label", str label) ])
+                      obj
+                        ([ ("value", str value); ("label", str label) ]
+                        @ opt_string "description"
+                            (List.assoc_opt value
+                               field.option_descriptions)))
                     options) );
            ])
+    @ opt_string "placeholder" field.placeholder
     @ (if field.custom then [ ("custom", Json.Bool true) ] else [])
     @ opt_field "default" field.default
     @ opt_string "url" field.url)

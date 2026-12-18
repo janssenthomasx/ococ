@@ -328,6 +328,26 @@ let set_active store integration_id active_id =
         else row)
       store.rows
 
+(* integration.ts createCredential label choice: the integration
+   name, then "<name> 2", "<name> 3", ... avoiding existing labels
+   for that integration. *)
+let unique_label store ~integration_id base =
+  let taken =
+    List.filter_map
+      (fun row ->
+        if row.entry.integration_id = integration_id then
+          Some row.entry.label
+        else None)
+      store.rows
+  in
+  if not (List.mem base taken) then base
+  else
+    let rec next n =
+      let candidate = Printf.sprintf "%s %d" base n in
+      if List.mem candidate taken then next (n + 1) else candidate
+    in
+    next 2
+
 (* create: label defaults to "default". The new credential becomes the
    selection unless activate is false and the integration already has
    a credential. *)

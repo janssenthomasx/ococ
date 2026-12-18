@@ -26,6 +26,8 @@ type form_field = {
   min_items : int option;
   max_items : int option;
   options : (string * string) list; (* value, label *)
+  option_descriptions : (string * string) list; (* value, description *)
+  placeholder : string option;
   custom : bool;
   default : Json.t option;
   url : string option; (* external fields *)
@@ -33,7 +35,8 @@ type form_field = {
 
 let form_field ?title ?description ?(required = false) ?(hidden = false)
     ?(when_ = []) ?format ?min_length ?max_length ?pattern ?minimum ?maximum
-    ?min_items ?max_items ?(options = []) ?(custom = false) ?default ?url
+    ?min_items ?max_items ?(options = []) ?(option_descriptions = [])
+    ?placeholder ?(custom = false) ?default ?url
     ~key field_type =
   {
     key;
@@ -52,6 +55,8 @@ let form_field ?title ?description ?(required = false) ?(hidden = false)
     min_items;
     max_items;
     options;
+    option_descriptions;
+    placeholder;
     custom;
     default;
     url;
@@ -284,91 +289,418 @@ let valid_date text =
   && text.[4] = '-' && text.[7] = '-'
   && List.for_all digit [ 0; 1; 2; 3; 5; 6; 8; 9 ]
   &&
+  let year = int_of_string (String.sub text 0 4) in
   let month = int_of_string (String.sub text 5 2) in
   let day = int_of_string (String.sub text 8 2) in
-  month >= 1 && month <= 12 && day >= 1 && day <= 31
+  let leap = year mod 4 = 0 && (year mod 100 <> 0 || year mod 400 = 0) in
+  let days =
+    match month with
+    | 1 | 3 | 5 | 7 | 8 | 10 | 12 -> 31
+    | 4 | 6 | 9 | 11 -> 30
+    | 2 -> if leap then 29 else 28
+    | _ -> 0
+  in
+  month >= 1 && month <= 12 && day >= 1 && day <= days
+
+let form_pattern_match pattern value =
+  (* Translate the JS pattern subset to a matcher over bytes:
+     ^ $ . * + ? {n} {n,} {n,m} [...] [^...] (?:...) (...) | \d \w
+     \s and escaped literals. Returns None for a pattern outside
+     the subset (the caller reports Invalid pattern). *)
+  let plen = String.length pattern in
+  let vlen = String.length value in
+  let pos = ref 0 in
+  let fail = ref false in
+  (* node: matcher list; each matcher is char -> bool, with
+     quantifier bounds; groups/alternation flatten to a choice of
+     sequences, so parse into (sequence list) alternatives. *)
+  let rec parse_alt () =
+    let first = parse_seq () in
+    if !pos < plen && pattern.[!pos] = '|' then (
+      incr pos;
+      first :: parse_alt ())
+    else [ first ]
+  and parse_seq () =
+    if !pos >= plen || pattern.[!pos] = '|' || pattern.[!pos] = ')' then []
+    else
+      let atom = parse_atom () in
+      let lo, hi = parse_quantifier () in
+      (atom, lo, hi) :: parse_seq ()
+  and parse_quantifier () =
+    if !pos >= plen then (1, 1)
+    else
+      match pattern.[!pos] with
+      | '*' ->
+          incr pos;
+          if !pos < plen && pattern.[!pos] = '?' then incr pos;
+          (0, max_int)
+      | '+' ->
+          incr pos;
+          if !pos < plen && pattern.[!pos] = '?' then incr pos;
+          (1, max_int)
+      | '?' ->
+          incr pos;
+          if !pos < plen && pattern.[!pos] = '?' then incr pos;
+          (0, 1)
+      | '{' -> (
+          let start = !pos in
+          incr pos;
+          let read_int () =
+            let n = ref None in
+            while
+              !pos < plen && pattern.[!pos] >= '0' && pattern.[!pos] <= '9'
+            do
+              n :=
+                Some
+                  ((Option.value !n ~default:0 * 10)
+                  + (Char.code pattern.[!pos] - Char.code '0'));
+              incr pos
+            done;
+            !n
+          in
+          match read_int () with
+          | Some lo when !pos < plen && pattern.[!pos] = '}' ->
+              incr pos;
+              (lo, lo)
+          | Some lo when !pos < plen && pattern.[!pos] = ',' -> (
+              incr pos;
+              match read_int () with
+              | hi when !pos < plen && pattern.[!pos] = '}' ->
+                  incr pos;
+                  (lo, Option.value hi ~default:max_int)
+              | _ ->
+                  pos := start;
+                  (1, 1))
+          | _ ->
+              pos := start;
+              (1, 1))
+      | _ -> (1, 1)
+  and parse_atom () =
+    if !pos >= plen then (
+      fail := true;
+      `Char (fun _ -> false))
+    else
+      match pattern.[!pos] with
+      | '^' ->
+          incr pos;
+          `Anchor_start
+      | '$' ->
+          incr pos;
+          `Anchor_end
+      | '.' ->
+          incr pos;
+          `Char (fun c -> c <> '\n')
+      | '(' ->
+          incr pos;
+          if !pos + 1 < plen && pattern.[!pos] = '?' && pattern.[!pos + 1] = ':'
+          then pos := !pos + 2
+          else if !pos < plen && pattern.[!pos] = '?' then fail := true;
+          let alternatives = parse_alt () in
+          if !pos < plen && pattern.[!pos] = ')' then incr pos
+          else fail := true;
+          `Group alternatives
+      | '[' ->
+          incr pos;
+          let negated =
+            if !pos < plen && pattern.[!pos] = '^' then (
+              incr pos;
+              true)
+            else false
+          in
+          let ranges = ref [] in
+          let first = ref true in
+          while
+            !pos < plen && (pattern.[!pos] <> ']' || !first)
+          do
+            first := false;
+            let lo = class_char () in
+            if
+              !pos + 1 < plen && pattern.[!pos] = '-'
+              && pattern.[!pos + 1] <> ']'
+            then (
+              incr pos;
+              let hi = class_char () in
+              ranges := (lo, hi) :: !ranges)
+            else ranges := (lo, lo) :: !ranges
+          done;
+          if !pos < plen && pattern.[!pos] = ']' then incr pos
+          else fail := true;
+          let ranges = !ranges in
+          `Char
+            (fun c ->
+              let inside =
+                List.exists (fun (lo, hi) -> c >= lo && c <= hi) ranges
+              in
+              if negated then not inside else inside)
+      | '\\' ->
+          incr pos;
+          if !pos >= plen then (
+            fail := true;
+            `Char (fun _ -> false))
+          else
+            let c = pattern.[!pos] in
+            incr pos;
+            (match c with
+             | 'd' -> `Char (fun c -> c >= '0' && c <= '9')
+             | 'D' -> `Char (fun c -> not (c >= '0' && c <= '9'))
+             | 'w' ->
+                 `Char
+                   (fun c ->
+                     (c >= 'a' && c <= 'z')
+                     || (c >= 'A' && c <= 'Z')
+                     || (c >= '0' && c <= '9')
+                     || c = '_')
+             | 'W' ->
+                 `Char
+                   (fun c ->
+                     not
+                       ((c >= 'a' && c <= 'z')
+                       || (c >= 'A' && c <= 'Z')
+                       || (c >= '0' && c <= '9')
+                       || c = '_'))
+             | 's' ->
+                 `Char
+                   (fun c ->
+                     c = ' ' || c = '\t' || c = '\n' || c = '\r'
+                     || c = '\012')
+             | 'S' ->
+                 `Char
+                   (fun c ->
+                     not
+                       (c = ' ' || c = '\t' || c = '\n' || c = '\r'
+                       || c = '\012'))
+             | 'n' -> `Char (fun c -> c = '\n')
+             | 'r' -> `Char (fun c -> c = '\r')
+             | 't' -> `Char (fun c -> c = '\t')
+             | other -> `Char (fun c -> c = other))
+      | c ->
+          incr pos;
+          `Char (fun x -> x = c)
+  and class_char () =
+    if !pos >= plen then (
+      fail := true;
+      '\000')
+    else
+      let c = pattern.[!pos] in
+      incr pos;
+      if c = '\\' && !pos < plen then (
+        let escaped = pattern.[!pos] in
+        incr pos;
+        match escaped with 'n' -> '\n' | 'r' -> '\r' | 't' -> '\t' | x -> x)
+      else c
+  in
+  let alternatives = parse_alt () in
+  if !fail || !pos <> plen then None
+  else
+    (* Backtracking match of one alternative sequence against the
+       value starting at [start]; JS RegExp.test is unanchored. *)
+    let rec match_seq seq index k =
+      match seq with
+      | [] -> k index
+      | (atom, lo, hi) :: rest ->
+          let rec repeat count index =
+            let can_more =
+              count < hi
+              &&
+              match atom with
+              | `Anchor_start -> index = 0 && count = 0
+              | `Anchor_end -> index = vlen && count = 0
+              | `Char test -> index < vlen && test value.[index]
+              | `Group _ -> true
+            in
+            let step () =
+              match atom with
+              | `Anchor_start | `Anchor_end -> repeat (count + 1) index
+              | `Char _ -> repeat (count + 1) (index + 1)
+              | `Group alternatives ->
+                  List.exists
+                    (fun alt ->
+                      match_seq alt index (fun next ->
+                          next > index && repeat (count + 1) next))
+                    alternatives
+            in
+            (count >= lo && match_seq rest index k)
+            || (can_more && step ())
+          in
+          repeat 0 index
+    in
+    let rec search start =
+      if start > vlen then false
+      else if
+        List.exists
+          (fun alt -> match_seq alt start (fun _ -> true))
+          alternatives
+      then true
+      else search (start + 1)
+    in
+    Some (search 0)
+
+let form_valid_url value =
+  (* validURL: new URL succeeds (any scheme with an authority or
+     opaque part); the replica accepts scheme:rest with a non-empty
+     rest and no whitespace. *)
+  let len = String.length value in
+  let rec scheme_end i =
+    if i >= len then None
+    else if value.[i] = ':' then Some i
+    else if
+      (value.[i] >= 'a' && value.[i] <= 'z')
+      || (value.[i] >= 'A' && value.[i] <= 'Z')
+      || (i > 0
+          && ((value.[i] >= '0' && value.[i] <= '9')
+             || value.[i] = '+' || value.[i] = '-' || value.[i] = '.'))
+    then scheme_end (i + 1)
+    else None
+  in
+  match scheme_end 0 with
+  | Some index when index > 0 && index + 1 < len ->
+      not
+        (String.exists
+           (fun c -> c = ' ' || c = '\t' || c = '\n')
+           value)
+  | _ -> false
+
+let form_valid_date_time value =
+  (* new Date(value) parses ISO-ish date-times; accept
+     YYYY-MM-DD with an optional time part. *)
+  String.length value >= 10
+  && valid_date (String.sub value 0 10)
+  && (String.length value = 10
+     || value.[10] = 'T' || value.[10] = ' ')
+
 
 (* form.ts validateText + formValidateValue essentials. Returns the
    bare message; callers prefix "<key>: ". *)
 let validate_value field value =
+  (* tui/src/util/form.ts formValidateValue, wording verbatim. *)
   match value with
-  | None -> if field.required then Some "Required" else None
-  | Some (Json.String "") when field.field_type = "string" ->
-      if field.required then Some "Required" else None
-  | Some value -> (
-      match field.field_type with
-      | "number" | "integer" -> (
-          match Json.as_float value with
-          | None -> Some "Expected a number"
-          | Some number ->
-              if field.field_type = "integer" && not (Float.is_integer number)
-              then Some "Expected an integer"
-              else if
-                match field.minimum with
-                | Some minimum -> number < minimum
-                | None -> false
-              then
-                Some
-                  (Printf.sprintf "Must be at least %g"
-                     (Option.get field.minimum))
-              else if
-                match field.maximum with
-                | Some maximum -> number > maximum
-                | None -> false
-              then
-                Some
-                  (Printf.sprintf "Must be at most %g"
-                     (Option.get field.maximum))
-              else None)
-      | "multiselect" -> (
-          match value with
-          | Json.Array items ->
-              if
-                match field.min_items with
-                | Some min_items -> List.length items < min_items
-                | None -> false
-              then
-                Some
-                  (Printf.sprintf "Select at least %d"
-                     (Option.get field.min_items))
-              else if
-                match field.max_items with
-                | Some max_items -> List.length items > max_items
-                | None -> false
-              then
-                Some
-                  (Printf.sprintf "Select at most %d"
-                     (Option.get field.max_items))
-              else None
-          | _ -> Some "Expected a list")
-      | "string" -> (
-          match value with
-          | Json.String text ->
-              if
-                match field.min_length with
-                | Some min_length -> String.length text < min_length
-                | None -> false
-              then
-                Some
-                  (Printf.sprintf "Must be at least %d characters"
-                     (Option.get field.min_length))
-              else if
-                match field.max_length with
-                | Some max_length -> String.length text > max_length
-                | None -> false
-              then
-                Some
-                  (Printf.sprintf "Must be at most %d characters"
-                     (Option.get field.max_length))
-              else if field.format = Some "uri" && not (is_url text) then
-                Some "Expected a URL"
-              else if field.format = Some "email" && not (valid_email text)
-              then Some "Expected an email address"
-              else if field.format = Some "date" && not (valid_date text) then
-                Some "Expected a date"
-              else None
-          | _ -> Some "Expected a string")
-      | _ -> None)
+  | None -> if field.required then Some "Answer required" else None
+  | Some value ->
+      if
+        field.required
+        && (value = Json.String "" || value = Json.Array [])
+      then
+        Some
+          (if field.field_type = "multiselect" then
+             "Select at least one option"
+           else "Answer required")
+      else
+        (match field.field_type with
+         | "string" -> (
+             match value with
+             | Json.String text ->
+                 if
+                   match field.min_length with
+                   | Some min -> String.length text < min
+                   | None -> false
+                 then
+                   Some
+                     (Printf.sprintf "Must be at least %d characters"
+                        (Option.get field.min_length))
+                 else if
+                   match field.max_length with
+                   | Some max -> String.length text > max
+                   | None -> false
+                 then
+                   Some
+                     (Printf.sprintf "Must be at most %d characters"
+                        (Option.get field.max_length))
+                 else if
+                   match field.pattern with
+                   | Some pattern -> form_pattern_match pattern text <> Some true
+                   | None -> false
+                 then
+                   let pattern = Option.get field.pattern in
+                   Some
+                     (match form_pattern_match pattern text with
+                      | None -> "Invalid pattern: " ^ pattern
+                      | _ -> "Must match pattern: " ^ pattern)
+                 else if
+                   field.format = Some "email" && not (valid_email text)
+                 then Some "Expected an email address"
+                 else if
+                   field.format = Some "uri" && not (form_valid_url text)
+                 then Some "Expected a URL"
+                 else if
+                   field.format = Some "date" && not (valid_date text)
+                 then Some "Expected a date (YYYY-MM-DD)"
+                 else if
+                   field.format = Some "date-time"
+                   && not (form_valid_date_time text)
+                 then Some "Expected a date and time"
+                 else if
+                   field.options <> [] && not field.custom
+                   && not
+                        (List.exists
+                           (fun (option, _) -> option = text)
+                           field.options)
+                 then Some "Select an available option"
+                 else None
+             | _ -> Some "Expected text")
+         | "number" | "integer" -> (
+             match Json.as_float value with
+             | None -> Some "Expected a number"
+             | Some number ->
+                 if not (Float.is_finite number) then
+                   Some "Expected a number"
+                 else if
+                   field.field_type = "integer"
+                   && not (Float.is_integer number)
+                 then Some "Expected an integer"
+                 else if
+                   match field.minimum with
+                   | Some minimum -> number < minimum
+                   | None -> false
+                 then
+                   Some
+                     (Printf.sprintf "Must be at least %g"
+                        (Option.get field.minimum))
+                 else if
+                   match field.maximum with
+                   | Some maximum -> number > maximum
+                   | None -> false
+                 then
+                   Some
+                     (Printf.sprintf "Must be at most %g"
+                        (Option.get field.maximum))
+                 else None)
+         | "boolean" -> (
+             match value with
+             | Json.Bool _ -> None
+             | _ -> Some "Expected yes or no")
+         | "multiselect" -> (
+             match value with
+             | Json.Array items ->
+                 if
+                   match field.min_items with
+                   | Some min -> List.length items < min
+                   | None -> false
+                 then
+                   Some
+                     (Printf.sprintf "Select at least %d"
+                        (Option.get field.min_items))
+                 else if
+                   match field.max_items with
+                   | Some max -> List.length items > max
+                   | None -> false
+                 then
+                   Some
+                     (Printf.sprintf "Select at most %d"
+                        (Option.get field.max_items))
+                 else if
+                   (not field.custom)
+                   && List.exists
+                        (fun item ->
+                          not
+                            (List.exists
+                               (fun (option, _) ->
+                                 Json.String option = item)
+                               field.options))
+                        items
+                 then Some "Select only available options"
+                 else None
+             | _ -> Some "Expected selections")
+         | _ -> None)
 
 (* answerForm: --answer key=value parsing, unknown/inactive/external
    errors verbatim; missing values come from [prompt_field] (the
@@ -1036,9 +1368,11 @@ let import_text store text =
     List.map (fun entry -> entry.Credential.integration_id) existing
   in
   let imported = ref 0 in
+  let seen_ids = ref existing_ids in
   List.iter
     (fun (entry : Credential.entry) ->
-      if not (List.mem entry.id existing_ids) then (
+      if not (List.mem entry.id !seen_ids) then (
+        seen_ids := entry.id :: !seen_ids;
         let activate =
           entry.active
           && not (List.mem entry.integration_id existing_integrations)

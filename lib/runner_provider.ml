@@ -2262,19 +2262,26 @@ let is_opencode_host base_url =
    decodes zstd, so an OAuth ChatGPT credential defaults encoding
    to zstd unless config set a custom baseURL (which may not decode
    it) or an explicit encoding. *)
+let openai_oauth_method config =
+  match Credential.active_entry config.credentials "openai" with
+  | Some { Credential.value = Credential.OAuth { method_id; metadata; _ }; _ }
+    ->
+      Some (method_id, metadata)
+  | _ -> None
+
 let chatgpt_credential config provider_id =
   provider_id = "openai"
   &&
-  match Credential.active_entry config.credentials "openai" with
-  | Some
-      {
-        Credential.value =
-          Credential.OAuth
-            { method_id = "chatgpt-browser" | "chatgpt-headless"; _ };
-        _;
-      } ->
+  match openai_oauth_method config with
+  | Some (("chatgpt-browser" | "chatgpt-headless" | "chatgpt-token-sharing"), _)
+    ->
       true
   | _ -> false
+
+let copilot_metadata config =
+  match Credential.active_entry config.credentials "github-copilot" with
+  | Some { Credential.value = Credential.OAuth { metadata; _ }; _ } -> metadata
+  | _ -> None
 
 let encoding_of config settings ~provider_id ~base_url =
   match
@@ -2556,6 +2563,47 @@ let resolve config (request : Session_runner.request) =
                        with
                        | Error _ as error -> error
                        | Ok base_url -> (
+                           let base_url =
+                             (* Credential-aware provider transforms:
+                                Codex legacy reroutes api.openai.com
+                                to the ChatGPT backend; token-sharing
+                                pins the resource; Copilot uses the
+                                account endpoint from metadata. *)
+                             match model.provider_id with
+                             | "openai" -> (
+                                 match openai_oauth_method config with
+                                 | Some
+                                     ( ("chatgpt-browser"
+                                       | "chatgpt-headless"),
+                                       _ )
+                                   when is_opencode_host base_url
+                                        || String.lowercase_ascii
+                                             (String.trim base_url)
+                                           = "https://api.openai.com"
+                                        || String.lowercase_ascii
+                                             (String.trim base_url)
+                                           = "https://api.openai.com/v1" ->
+                                     "https://chatgpt.com/backend-api/codex"
+                                 | Some ("chatgpt-token-sharing", _) ->
+                                     "https://api.openai.com/v1"
+                                 | _ -> base_url)
+                             | "github-copilot" -> (
+                                 match copilot_metadata config with
+                                 | Some fields ->
+                                     let field key =
+                                       match List.assoc_opt key fields with
+                                       | Some (Json.String value) ->
+                                           Some value
+                                       | _ -> None
+                                     in
+                                     Provider_plugins.Copilot
+                                     .base_url_of_metadata
+                                       ~api_endpoint:(field "apiEndpoint")
+                                       ~enterprise_url:
+                                         (field "enterpriseUrl")
+                                 | None -> base_url)
+                             | _ -> base_url
+                           in
                            let headers =
                              merge_header_options
                                [
@@ -2564,6 +2612,68 @@ let resolve config (request : Session_runner.request) =
                                  Option.bind variant (fun v -> v.headers);
                                  Some request.agent.request.headers;
                                ]
+                           in
+                           let headers =
+                             let add name value headers =
+                               if
+                                 List.exists
+                                   (fun (key, _) ->
+                                     String.lowercase_ascii key
+                                     = String.lowercase_ascii name)
+                                   headers
+                               then headers
+                               else headers @ [ (name, value) ]
+                             in
+                             match model.provider_id with
+                             | "openai" -> (
+                                 match openai_oauth_method config with
+                                 | Some
+                                     ( ("chatgpt-browser"
+                                       | "chatgpt-headless"),
+                                       metadata ) ->
+                                     let headers =
+                                       add "originator" "opencode" headers
+                                     in
+                                     let headers =
+                                       add "x-codex-beta-features"
+                                         "remote_compaction_v2" headers
+                                     in
+                                     (match metadata with
+                                      | Some fields -> (
+                                          match
+                                            List.assoc_opt "accountID" fields
+                                          with
+                                          | Some (Json.String account_id)
+                                            when account_id <> "" ->
+                                              add "chatgpt-account-id"
+                                                account_id headers
+                                          | _ -> headers)
+                                      | None -> headers)
+                                 | Some ("chatgpt-token-sharing", _) ->
+                                     headers
+                                 | _ -> headers)
+                             | "github-copilot" ->
+                                 let headers =
+                                   add "Openai-Intent" "conversation-edits"
+                                     headers
+                                 in
+                                 let headers =
+                                   add "X-GitHub-Api-Version"
+                                     Provider_plugins.Copilot.api_version
+                                     headers
+                                 in
+                                 let headers =
+                                   add "X-Interaction-Type"
+                                     (Provider_plugins.Copilot
+                                      .interaction_type
+                                        ~kind:config.request_kind
+                                        ~is_child:
+                                          (config.parent_session_id <> None))
+                                     headers
+                                 in
+                                 add "X-Interaction-Id" request.session_id
+                                   headers
+                             | _ -> headers
                            in
                            match identity_apply config snapshot headers with
                            | Error _ as error -> error
@@ -3591,6 +3701,17 @@ let session_headers config (request : Session_runner.request) =
       ("x-opencode-session", affinity);
       ("x-opencode-client", config.app_name);
     ]
+  @
+  (* chatgpt.ts model.request: session-id is the affinity id,
+     thread-id / x-client-request-id are this session. *)
+  match openai_oauth_method config with
+  | Some ("chatgpt-token-sharing", _) ->
+      [
+        ("session-id", affinity);
+        ("thread-id", request.session_id);
+        ("x-client-request-id", request.session_id);
+      ]
+  | _ -> []
 
 
 (* plugin/optimize.ts: provider prompt rules transform the first
@@ -3910,6 +4031,14 @@ let prepare_inner config (request : Session_runner.request) =
         else []
       in
       let max_tokens =
+        if
+          resolved.model.provider_id = "openai"
+          && (match openai_oauth_method config with
+              | Some (("chatgpt-browser" | "chatgpt-headless"), _) -> true
+              | _ -> false)
+          && List.mem config.request_kind [ "context"; "compaction" ]
+        then None
+        else
         apply_output_cap ~cap:config.output_cap
           (match
              generation_int [ "maxTokens"; "max_tokens"; "maxOutputTokens" ]

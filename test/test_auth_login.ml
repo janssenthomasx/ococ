@@ -143,7 +143,7 @@ let () =
     (Auth_login.answer_form (Some fields) [ "region=us"; "count=1"; "extra=yes" ]);
   expect_error "json answer" "Expected a JSON value for form field: count"
     (Auth_login.answer_form (Some fields) [ "region=eu"; "count=abc" ]);
-  expect_error "required" "region: Required"
+  expect_error "required" "region: Answer required"
     (Auth_login.answer_form
        ~prompt_field:(fun _ -> Ok None)
        (Some fields) []);

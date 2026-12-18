@@ -10429,6 +10429,22 @@ let auth_integrations ctx =
     ~catalog:ctx.catalog ~credentials:ctx.credentials
 
 let auth_credential_create ctx ?label ?activate ~integration_id value =
+  let label =
+    match label with
+    | Some _ as label -> label
+    | None ->
+        let base =
+          match
+            List.find_opt
+              (fun (integration : Auth_login.integration) ->
+                integration.id = integration_id)
+              (auth_integrations ctx)
+          with
+          | Some integration -> integration.name
+          | None -> integration_id
+        in
+        Some (Credential.unique_label ctx.credentials ~integration_id base)
+  in
   match ctx.wired with
   | Some wired ->
       Store_wiring.credential_create wired ?label ?activate ~integration_id

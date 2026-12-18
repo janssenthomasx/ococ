@@ -4259,13 +4259,11 @@ let oauth_answer payload =
   | Some (Json.Object fields) -> Some fields
   | _ -> None
 
-let oauth_executor state =
-  match state.oauth_executor with
-  | Some executor -> executor
-  | None ->
-      let storage : (string, Json.t) Hashtbl.t = Hashtbl.create 8 in
-      let env : Oauth_exec.env =
-        {
+let oauth_storage : (string, Json.t) Hashtbl.t = Hashtbl.create 8
+
+let oauth_env state : Oauth_exec.env =
+  let storage = oauth_storage in
+  {
           Oauth_exec.transport = Oauth_exec.curl_transport;
           user_agent = "opencode/latest/2.5.1/cli";
           now_ms;
@@ -4318,10 +4316,14 @@ let oauth_executor state =
                           else None)
                         methods
                   | _ -> None));
-          litellm_base_url = None;
-        }
-      in
-      let executor = Oauth_exec.create env in
+    litellm_base_url = None;
+  }
+
+let oauth_executor state =
+  match state.oauth_executor with
+  | Some executor -> executor
+  | None ->
+      let executor = Oauth_exec.create (oauth_env state) in
       state.oauth_executor <- Some executor;
       executor
 
@@ -10212,6 +10214,50 @@ let credential_handler state request operation params =
       let credential_id =
         Option.value (List.assoc_opt "credentialID" params) ~default:""
       in
+      (* connection.remove: revoke first (best-effort), then delete. *)
+      (let entry =
+         match state.db with
+         | Some db -> (
+             match Sqlite_store.credential_all db with
+             | Ok entries ->
+                 List.find_opt
+                   (fun (entry : Credential.entry) ->
+                     entry.id = credential_id)
+                   entries
+             | Error _ -> None)
+         | None ->
+             List.find_map
+               (fun item ->
+                 if string_field item "id" = Some credential_id then
+                   match
+                     ( string_field item "integrationID",
+                       Json.find "value" item )
+                   with
+                   | Some integration_id, Some value -> (
+                       match Credential.value_of_json value with
+                       | Ok value ->
+                           Some
+                             {
+                               Credential.id = credential_id;
+                               integration_id;
+                               label = "";
+                               active = false;
+                               value;
+                             }
+                       | Error _ -> None)
+                   | _ -> None
+                 else None)
+               !credentials
+       in
+       match entry with
+       | Some entry -> (
+           match entry.Credential.value with
+           | Credential.OAuth _ as value ->
+               ignore
+                 (Oauth_exec.revoke_impl (oauth_env state)
+                    ~integration_id:entry.integration_id value)
+           | _ -> ())
+       | None -> ());
       (match state.db with
       | Some db ->
           ignore (Sqlite_store.credential_remove db credential_id);
