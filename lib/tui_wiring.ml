@@ -335,7 +335,7 @@ let tabs_enabled_of settings_stored =
 (* @file candidates: walk the project directory, skipping VCS and
    dependency trees, capped so a huge tree cannot stall startup.
    Ranking stays with Tui_input's fuzzy filter over these. *)
-let file_candidates ?(cap = 2000) directory =
+let file_candidates ?(cap = 2000) ?(prefix = "") ?(kind = Tui_input.OFile) directory =
   let skip = [ ".git"; "node_modules"; "_build"; ".opencode" ] in
   let found = ref [] in
   let count = ref 0 in
@@ -365,16 +365,36 @@ let file_candidates ?(cap = 2000) directory =
                   if relative = "" then entry else relative ^ "/" ^ entry
                 in
                 let path = Filename.concat directory rel in
-                if try Sys.is_directory path with Sys_error _ -> false
-                then walk (depth + 1) rel
+                let is_dir =
+                  try Sys.is_directory path with Sys_error _ -> false
+                in
+                if is_dir then begin
+                  (* file.find entries include directories (value
+                     with trailing slash); tab expands them *)
+                  incr count;
+                  found :=
+                    {
+                      Tui_input.display = prefix ^ rel ^ "/";
+                      value = prefix ^ rel ^ "/";
+                      description = None;
+                      kind;
+                      is_directory = true;
+                      aliases = [];
+                      queueable = false;
+                      takes_arguments = false;
+                      command_id = None;
+                    }
+                    :: !found;
+                  walk (depth + 1) rel
+                end
                 else begin
                   incr count;
                   found :=
                     {
-                      Tui_input.display = rel;
-                      value = rel;
+                      Tui_input.display = prefix ^ rel;
+                      value = prefix ^ rel;
                       description = None;
-                      kind = Tui_input.OFile;
+                      kind;
                       is_directory = false;
                       aliases = [];
                       queueable = false;
@@ -390,15 +410,35 @@ let file_candidates ?(cap = 2000) directory =
   walk 0 "";
   List.rev !found
 
-let candidates_of ?(files = true) ~plugin_commands ~directory ~agents
-    ~commands () =
+(* reference.list entries for @ completion: (name, path,
+   description shown after a space, hidden) *)
+type reference_candidate = {
+  ref_name : string;
+  ref_path : string;
+  ref_description : string option;
+  ref_hidden : bool;
+}
+
+let candidates_of ?(files = true) ?(skills = []) ?(references = [])
+    ~plugin_commands ~directory ~agents ~commands () =
   ignore commands;
   {
     (* The @file walk stats the whole tree (seconds on a large
        home directory or a slow WSL mount); the original searches
        files on demand, so the light first-frame build skips it
        and the startup-thread full build fills it in. *)
-    Tui_input.files = (if files then file_candidates directory else []);
+    Tui_input.files =
+      (if files then
+         file_candidates directory
+         @ List.concat_map
+             (fun reference ->
+               if reference.ref_hidden then []
+               else
+                 file_candidates ~cap:500
+                   ~prefix:(reference.ref_name ^ "/")
+                   ~kind:Tui_input.OReference reference.ref_path)
+             references
+       else []);
     agents =
       List.map
         (fun (id, description) ->
@@ -414,8 +454,36 @@ let candidates_of ?(files = true) ~plugin_commands ~directory ~agents
                       command_id = None;
           })
         agents;
-    skills = [];
-    references = [];
+    skills =
+      List.map
+        (fun (skill : Tui_dialogs.skill) ->
+          {
+            Tui_input.display = "@" ^ skill.id;
+            value = skill.id;
+            description = skill.description;
+            kind = Tui_input.OSkill;
+            is_directory = false;
+            aliases = [];
+            queueable = false;
+            takes_arguments = false;
+            command_id = None;
+          })
+        skills;
+    references =
+      references
+      |> List.filter (fun reference -> not reference.ref_hidden)
+      |> List.map (fun reference ->
+             {
+               Tui_input.display = "@" ^ reference.ref_name;
+               value = reference.ref_name;
+               description = reference.ref_description;
+               kind = Tui_input.OReference;
+               is_directory = true;
+               aliases = [];
+               queueable = false;
+               takes_arguments = false;
+               command_id = None;
+             });
     commands =
       (* slash completion candidates are the Tui_slash registry
          (display "/name", padded, aliases, argument commands
@@ -657,6 +725,7 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_
     ?(usage_lines = []) ?usage_view
     ?(settings_stored = fun _ -> None) ?(integrations = [])
     ?(mcp_servers = []) ?plugin_failed ?(skills = Tui_dialogs.Loaded [])
+    ?(references = [])
     ?(debug_entries = []) ?(light = false) ~directory ~catalog ~agents
     ~store () =
   (* context/theme.tsx: active theme is config.theme.name or
@@ -729,6 +798,11 @@ let data_of ?commands ?(plugin_commands = []) ?(plugin_slot_texts = []) ?plugin_
       (let t = Unix.gettimeofday () in
        let result =
          candidates_of ~files:(not light) ~plugin_commands ~directory
+           ~skills:
+             (match skills with
+              | Tui_dialogs.Loaded loaded -> loaded
+              | Tui_dialogs.Loading | Tui_dialogs.Failed _ -> [])
+           ~references
            ~agents:(mention_agents_of_registry agents) ~commands ()
        in
        timing_log "data_of.candidates" t;

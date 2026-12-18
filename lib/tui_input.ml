@@ -755,67 +755,108 @@ let starts_with prefix s =
   String.length s >= String.length prefix
   && String.sub s 0 (String.length prefix) = prefix
 
+let matched_alias query (opt : completion_option) =
+  if starts_with ("/" ^ query) opt.display then None
+  else
+    match List.find_opt (fun alias -> alias = query) opt.aliases with
+    | Some _ as found -> found
+    | None -> List.find_opt (fun alias -> starts_with query alias) opt.aliases
+
 let filter_options mode query options =
   if query = "" then options
   else begin
     let arr = Array.of_list options in
     let threshold = match mode with Reference -> 0.5 | Command -> 0.0 in
     let prefix = match mode with Reference -> "@" | Command -> "/" in
+    (* autocomplete.tsx: search and target both strip a #line-range
+       suffix; the target is value ?? display (non-file options carry
+       no value, so "@agent" / "/command" with the prefix). *)
+    let search = Tui_util.strip_file_line_range query in
+    let target (opt : completion_option) =
+      Tui_util.strip_file_line_range
+        (trim_end
+           (if starts_with prefix opt.display then opt.display else opt.value))
+    in
     Fuzzy.go ~threshold ~limit:10
       ~keys:(fun (opt : completion_option) ->
         [
-          Some (trim_end opt.value);
+          Some (target opt);
           (match mode with Command -> opt.description | Reference -> None);
           Some (String.concat " " opt.aliases);
         ])
       ~score_fn:(fun _scores combined index ->
         let opt = arr.(index) in
         if
-          starts_with (prefix ^ query) opt.value
-          || starts_with query opt.value
-          || List.exists (fun alias -> starts_with query alias) opt.aliases
+          starts_with (prefix ^ query) (target opt)
+          || matched_alias query opt <> None
         then combined *. 2.0
         else combined)
-      query options
+      search options
     |> List.map (fun i -> arr.(i))
-    |> fun ranked ->
-    (* exact name/alias match ranks first: typing /exit + Enter must
-       run exit, not the fuzzy neighbour (editor/export) *)
-    let exact, rest =
-      List.partition
-        (fun (opt : completion_option) ->
-          opt.value = query || List.mem query opt.aliases)
-        ranked
-    in
-    (exact @ rest)
     |> List.map (fun (opt : completion_option) ->
-           (* autocomplete.tsx matchedAlias: row shows the alias
-              the search matched, padded to the display width *)
-           if starts_with ("/" ^ query) opt.display then opt
-           else
-             match
-               List.find_opt (fun alias -> alias = query) opt.aliases
-               |> Option.fold
-                    ~none:
-                      (List.find_opt
-                         (fun alias -> starts_with query alias)
-                         opt.aliases)
-                    ~some:(fun alias -> Some alias)
-             with
-             | None -> opt
-             | Some alias ->
-                 let shown = "/" ^ alias in
-                 {
-                   opt with
-                   display =
-                     shown
-                     ^ String.make
-                         (max 0
-                            (String.length opt.display
-                            - String.length shown))
-                         ' ';
-                 })
+           match matched_alias query opt with
+           | None -> opt
+           | Some alias ->
+               let shown = "/" ^ alias in
+               {
+                 opt with
+                 display =
+                   shown
+                   ^ String.make
+                       (max 0
+                          (String.length opt.display - String.length shown))
+                       ' ';
+               })
   end
+
+(* reference-completion.ts mentionSearchBase: strip a complete
+   #start(-end)? suffix and a bare trailing # while typing. *)
+let mention_search_base query =
+  let base = Tui_util.strip_file_line_range query in
+  if String.length base > 1 && String.ends_with ~suffix:"#" base then
+    String.sub base 0 (String.length base - 1)
+  else base
+
+(* File options come from file.find (limit 20, already fuzzy
+   ranked); candidates carry the walked index, so rank here.
+   Reference-directory entries (kind OReference in files) only
+   surface inside their alias, never in the project listing. *)
+let rank_files query files =
+  let project =
+    List.filter (fun (o : completion_option) -> o.kind <> OReference) files
+  in
+  let base = mention_search_base query in
+  if base = "" then List.filteri (fun i _ -> i < 20) project
+  else begin
+    let arr = Array.of_list project in
+    Fuzzy.go ~limit:20
+      ~keys:(fun (opt : completion_option) -> [ Some opt.value ])
+      ~score_fn:(fun _scores combined _index -> combined)
+      base project
+    |> List.map (fun i -> arr.(i))
+  end
+
+let with_line_range query options =
+  match (Tui_util.parse_file_line_range query).line_range with
+  | None -> options
+  | Some (start_line, end_line) ->
+      let suffix =
+        Printf.sprintf "#%d%s" start_line
+          (match end_line with
+           | None -> "-"
+           | Some e when e <> start_line -> Printf.sprintf "-%d" e
+           | Some _ -> "")
+      in
+      List.map
+        (fun (opt : completion_option) ->
+          if opt.is_directory then opt
+          else
+            {
+              opt with
+              value = opt.value ^ suffix;
+              display = opt.display ^ suffix;
+            })
+        options
 
 let take n list = List.filteri (fun i _ -> i < n) list
 
@@ -845,13 +886,84 @@ let refresh_autocomplete state candidates =
           in
           if query = "" then commands
           else take 10 (filter_options Command query commands)
-      | Reference ->
-          let non_file =
-            candidates.skills @ candidates.references @ candidates.agents
+      | Reference -> (
+          (* reference-completion.ts matchReferenceQuery: exact
+             @alias lists only that reference; @alias/... lists
+             direct entries inside it (leaf substring, limit 20). *)
+          let base = mention_search_base query in
+          let exact =
+            List.find_opt
+              (fun (o : completion_option) -> o.value = base)
+              candidates.references
           in
-          if query = "" then non_file @ candidates.files
-          else
-            take 10 (filter_options Reference query non_file @ candidates.files)
+          let nested =
+            candidates.references
+            |> List.filter (fun (o : completion_option) ->
+                   starts_with (o.value ^ "/") base)
+            |> List.sort (fun (a : completion_option) b ->
+                   compare (String.length b.value) (String.length a.value))
+            |> (function [] -> None | first :: _ -> Some first)
+          in
+          match (exact, nested) with
+          | Some reference, _ -> [ reference ]
+          | None, Some reference ->
+              let subquery =
+                String.sub base
+                  (String.length reference.value + 1)
+                  (String.length base - String.length reference.value - 1)
+              in
+              let dir, leaf =
+                match String.rindex_opt subquery '/' with
+                | None -> ("", subquery)
+                | Some slash ->
+                    ( String.sub subquery 0 slash,
+                      String.sub subquery (slash + 1)
+                        (String.length subquery - slash - 1) )
+              in
+              let leaf = String.lowercase_ascii leaf in
+              candidates.files
+              |> List.filter (fun (o : completion_option) ->
+                     o.kind = OReference
+                     && starts_with (reference.value ^ "/") o.value)
+              |> List.filter (fun (o : completion_option) ->
+                     let rest =
+                       String.sub o.value
+                         (String.length reference.value + 1)
+                         (String.length o.value
+                         - String.length reference.value - 1)
+                     in
+                     let rest =
+                       if String.ends_with ~suffix:"/" rest then
+                         String.sub rest 0 (String.length rest - 1)
+                       else rest
+                     in
+                     let parent, name =
+                       match String.rindex_opt rest '/' with
+                       | None -> ("", rest)
+                       | Some slash ->
+                           ( String.sub rest 0 slash,
+                             String.sub rest (slash + 1)
+                               (String.length rest - slash - 1) )
+                     in
+                     parent = dir
+                     && (leaf = ""
+                         || String.lowercase_ascii name
+                            |> fun lower ->
+                            let rec contains i =
+                              i + String.length leaf <= String.length lower
+                              && (String.sub lower i (String.length leaf)
+                                  = leaf
+                                  || contains (i + 1))
+                            in
+                            contains 0))
+              |> take 20 |> with_line_range query
+          | None, None ->
+              let non_file =
+                candidates.skills @ candidates.references @ candidates.agents
+              in
+              let files = with_line_range query (rank_files query candidates.files) in
+              if query = "" then non_file @ files
+              else take 10 (filter_options Reference query non_file @ files))
     in
     let span_has_ws index =
       let span = String.sub state.text index (state.cursor - index) in
@@ -1004,8 +1116,8 @@ let select_reference state ac opt =
 
 (* insertSlash: delete from line start to cursor, insert "/name ". *)
 let insert_slash state name =
-  let start = line_start state.text state.cursor in
-  let state = replace state start state.cursor ("/" ^ name ^ " ") in
+  (* insertSlash deletes (0,0)..cursor, not just the line start *)
+  let state = replace state 0 state.cursor ("/" ^ name ^ " ") in
   { state with autocomplete = None }
 
 let autocomplete_select state =
@@ -1042,6 +1154,8 @@ let autocomplete_complete state =
       | Some opt when opt.is_directory && ac.mode = Reference ->
           let path =
             if String.ends_with ~suffix:"/" opt.value then opt.value
+            else if String.ends_with ~suffix:"\\" opt.value then
+              String.sub opt.value 0 (String.length opt.value - 1) ^ "/"
             else opt.value ^ "/"
           in
           let state = replace state ac.index state.cursor ("@" ^ path) in

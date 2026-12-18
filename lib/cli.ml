@@ -9787,6 +9787,63 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       }
     in
     Tui_wiring.data_of ~light ~directory ~mcp_servers:(mcp_servers ())
+      ~skills:
+        (if light then Tui_dialogs.Loaded []
+         else
+           let paths = Global_paths.current () in
+           let sources =
+             Instructions.resolve_sources
+               ~config_directories:
+                 [ paths.config; Filename.concat directory ".opencode" ]
+               ~configured:
+                 (Option.value ctx.config.Config.skills ~default:[])
+               ~home:paths.home ~location:directory
+           in
+           Tui_dialogs.Loaded
+             (List.map
+                (fun (skill : Instructions.skill) ->
+                  {
+                    Tui_dialogs.id = skill.id;
+                    skill_name = skill.name;
+                    description = skill.description;
+                  })
+                (Instructions.load_skills sources)))
+      ~references:
+        (if light then []
+         else
+           let paths = Global_paths.current () in
+           Server_seed.references ~directory ~home:paths.home
+             ~repos:paths.repos ctx.config_entries
+           |> List.filter_map (fun item ->
+                  match
+                    ( Option.bind (Json.find "name" item) Json.as_string,
+                      Option.bind (Json.find "path" item) Json.as_string )
+                  with
+                  | Some name, Some path ->
+                      let source = Json.find "source" item in
+                      let field key =
+                        Option.bind source (fun source ->
+                            Option.bind (Json.find key source)
+                              Json.as_string)
+                      in
+                      Some
+                        {
+                          Tui_wiring.ref_name = name;
+                          ref_path = path;
+                          ref_description =
+                            Some
+                              (" "
+                              ^ Option.value
+                                  (match field "type" with
+                                   | Some "git" -> field "repository"
+                                   | _ -> field "path")
+                                  ~default:path);
+                          ref_hidden =
+                            (match Json.find "hidden" item with
+                             | Some (Json.Bool flag) -> flag
+                             | _ -> false);
+                        }
+                  | _ -> None))
       ?default_model:
         (Option.map
            (fun (ref : Message.model_ref) -> (ref.providerID, ref.id))
