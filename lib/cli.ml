@@ -6472,12 +6472,14 @@ let take_turn_error session_id message =
       Some error
   | _ -> None
 
-(* runner/retry.ts decide: the session.retry plugin hook may
-   refuse or override the delay. Shared by step retries and
+(* runner/retry.ts decide: the session.retry plugin hook sees
+   every policy decision, proposed or not, and may refuse it,
+   flip it, or override the delay. Shared by step retries and
    compaction deliver() retries (compaction.ts policy input:
    agent/model are the session context's). *)
 let retry_hook_decision ctx ~session_id ~agent_id ~model ~attempt ~error
-    ~delay_ms =
+    ~retry ~delay_ms =
+  let proposed = if retry then Some delay_ms else None in
   match ctx.plugin_wiring with
   | Some wiring
     when Plugin_wiring.has_hook_point wiring ~domain:"session"
@@ -6495,32 +6497,35 @@ let retry_hook_decision ctx ~session_id ~agent_id ~model ~attempt ~error
                 (Message_json.error_to_json (session_error error)) );
             ("attempt", Json.Number (string_of_int attempt));
             ( "decision",
-              Json.Object
-                [
-                  ("retry", Json.Bool true);
-                  ("delay", Json.Number (string_of_int delay_ms));
-                ] );
+              if retry then
+                Json.Object
+                  [
+                    ("retry", Json.Bool true);
+                    ("delay", Json.Number (string_of_int delay_ms));
+                  ]
+              else Json.Object [ ("retry", Json.Bool false) ] );
           ]
       in
       match
         Plugin_wiring.trigger wiring ~domain:"session" ~name:"retry" event
       with
-      | Error _ -> Some delay_ms
+      | Error _ -> proposed
       | Ok edited -> (
           match Json.find "decision" edited with
           | Some decision -> (
               match Json.find "retry" decision with
               | Some (Json.Bool false) -> None
-              | _ ->
+              | Some (Json.Bool true) ->
                   Session_runner.apply_retry_hook ~delay_ms
                     (Some
                        (match Json.find "delay" decision with
                         | Some (Json.Number text) ->
                             Option.value (float_of_string_opt text)
                               ~default:(float_of_int delay_ms)
-                        | _ -> float_of_int delay_ms)))
-          | None -> Some delay_ms))
-  | _ -> Some delay_ms
+                        | _ -> float_of_int delay_ms))
+              | _ -> proposed)
+          | None -> proposed))
+  | _ -> proposed
 
 let rec stream_turn ?ask ?on_retry ?(settle_final = false) ctx ~session
     ~agent_id ~model ~emit =
@@ -7390,6 +7395,9 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
   let system =
     system_parts_for ~directory:(session_directory session) ctx agent
   in
+  (* Whether the attempt that just failed had produced output;
+     overflow recovery is barred once it has (step.ts). *)
+  let last_attempt_output = ref false in
   let rec step_loop step =
     (* Step boundary after the first: a compaction control
        admitted during the previous step, and the auto check,
@@ -7399,7 +7407,7 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
         Some
           {
             Message.type_ = "aborted";
-            message = "The session was interrupted";
+            message = "Step interrupted";
             status = None;
             retryAfterMs = None;
           }
@@ -7471,9 +7479,9 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
     let retry_state : Session_runner.retry_state =
       { general = 0; timeouts = 0; unreachable_waited_ms = 0 }
     in
-    let retry_hook_decision ~attempt ~error ~delay_ms =
+    let retry_hook_decision ~attempt ~error ~retry ~delay_ms =
       retry_hook_decision ctx ~session_id:session.Session.id ~agent_id
-        ~model ~attempt ~error ~delay_ms
+        ~model ~attempt ~error ~retry ~delay_ms
     in
     let rec attempt_loop attempt history =
       events := [];
@@ -7484,9 +7492,12 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
           { request with attempt; history }
       with
       | Error error -> (
+          last_attempt_output := !output_started;
           (* step.ts: retry proposed when retryable, or after
              output on an interrupted stream; context-overflow /
-             payload / media failures never reach the hook. *)
+             payload / media failures never reach the hook. Every
+             other failure advances the policy schedule and reaches
+             the hook, which may flip an unproposed decision. *)
           let proposed =
             error.Session_runner.retryable
             || (!output_started
@@ -7496,18 +7507,19 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
             List.mem error.Session_runner.error.type_
               [ "context-overflow"; "payload-too-large"; "media-limit" ]
           in
-          if (not proposed) || excluded then Error error
+          if excluded then Error error
           else
             match
-              Session_runner.retry_decision retry_state
-                { error with Session_runner.retryable = true }
+              Session_runner.retry_policy_decision retry_state
+                { error with Session_runner.retryable = proposed }
             with
             | None -> Error error
-            | Some policy_delay -> (
+            | Some decision -> (
                 match
                   retry_hook_decision ~attempt:(attempt + 1)
                     ~error:error.Session_runner.error
-                    ~delay_ms:policy_delay
+                    ~retry:decision.Session_runner.retry
+                    ~delay_ms:decision.Session_runner.delay_ms
                 with
                 | None -> Error error
                 | Some delay_ms ->
@@ -7552,8 +7564,31 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                           ~error:(session_error error.error)
                           ~fresh_assistant)
                       on_retry;
-                    Thread.delay (float_of_int delay_ms /. 1000.);
-                    attempt_loop (attempt + 1) history))
+                    (* runner/llm.ts Retry wait: an interrupt during
+                       the wait settles the step instead of running
+                       the next attempt (a retry-after can be
+                       minutes). *)
+                    let rec wait remaining_ms =
+                      if Session_execution.is_interrupted session.Session.id
+                      then false
+                      else if remaining_ms <= 0 then true
+                      else begin
+                        Thread.delay
+                          (float_of_int (min 50 remaining_ms) /. 1000.);
+                        wait (remaining_ms - 50)
+                      end
+                    in
+                    if wait delay_ms then
+                      attempt_loop (attempt + 1) history
+                    else
+                      Error
+                        (Session_runner.provider_error
+                           {
+                             Message.type_ = "aborted";
+                             message = "Step interrupted";
+                             status = None;
+                             retryAfterMs = None;
+                           })))
       | result -> result
     in
     match attempt_loop 1 history with
@@ -7698,11 +7733,15 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
   in
   match step_loop 1 with
   | Error error
-    when error.Session_runner.error.type_ = "context-overflow"
+    when (error.Session_runner.error.type_ = "context-overflow"
+         || error.Session_runner.error.type_ = "payload-too-large")
+         && not !last_attempt_output
          && not overflow_recovered
          && Option.fold !compaction_overflow_hook ~none:false
               ~some:(fun recover -> recover ctx session.Session.id) ->
-      (* recoverOverflow: compacted, retry the step once. *)
+      (* step.ts recoverOverflow: context-overflow and
+         payload-too-large (after media trimming) compact and
+         retry the step once, only before any output. *)
       stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered:true
         ~session
         ~agent_id ~model ~emit
@@ -8139,8 +8178,11 @@ and build_compaction_executor ctx =
         output_cap;
         retry_hook =
           (fun ~session_id ~agent ~model ~attempt ~error ~delay_ms ->
+            (* compaction_exec encodes an unproposed decision as a
+               negative delay (see its retry_decision). *)
             retry_hook_decision ctx ~session_id ~agent_id:agent ~model
-              ~attempt ~error ~delay_ms);
+              ~attempt ~error ~retry:(delay_ms >= 0)
+              ~delay_ms:(abs delay_ms));
         (* Job.runningBackground: codemode + shell/image/video +
            subagent jobs, as OutstandingItem shapes. *)
         running_background =

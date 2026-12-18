@@ -265,6 +265,36 @@ let default_ops ~summarize =
     output_cap = Hashtbl.create 8;
   }
 
+(* deliver() retry decision (compaction.ts stream + runner/retry.ts
+   decide): the policy schedule advances on every failure but a
+   certificate failure, and the session.retry hook sees proposed
+   and unproposed decisions alike and may flip either. The hook
+   seam encodes an unproposed decision as a negative delay; a
+   hook that leaves it negative (or refuses) settles, a
+   non-negative answer retries after that delay. *)
+let retry_with_hook ops ~session_id ~agent ~model ~retry_state
+    ~retry_attempt error =
+  match
+    Session_runner.retry_policy_decision retry_state
+      (ops.classify_error error)
+  with
+  | None -> None
+  | Some decision ->
+      let attempt = !retry_attempt + 1 in
+      let delay = decision.Session_runner.delay_ms in
+      (match
+         ops.retry_hook ~session_id ~agent ~model ~attempt ~error
+           ~delay_ms:(if decision.Session_runner.retry then delay else -delay)
+       with
+       | None -> None
+       | Some override when decision.Session_runner.retry ->
+           retry_attempt := attempt;
+           Some (if override >= 0 then override else delay)
+       | Some override when override >= 0 ->
+           retry_attempt := attempt;
+           Some override
+       | Some _ -> None)
+
 (* ---------- summary execution (compaction.ts summarize) ---------- *)
 
 let entries_of session =
@@ -432,20 +462,8 @@ let run_summary ops ~session_id ~agent ~entries ~window ~keep_id ~prompt ~budget
                in
                let retry_attempt = ref 1 in
                let retry_decision error =
-                 match
-                   Session_runner.retry_decision retry_state
-                     (ops.classify_error error)
-                 with
-                 | None -> None
-                 | Some delay ->
-                     incr retry_attempt;
-                     (match
-                        ops.retry_hook ~session_id ~agent ~model
-                          ~attempt:!retry_attempt ~error ~delay_ms:delay
-                      with
-                      | None -> None
-                      | Some override ->
-                          Some (if override >= 0 then override else delay))
+                 retry_with_hook ops ~session_id ~agent ~model
+                   ~retry_state ~retry_attempt error
                in
                (* deliver(): unchanged when it fits, withoutTail
                   when that fits, else text aimed at target. A
@@ -638,20 +656,13 @@ let run_native ops ~session_id ~agent ~model ~entries ~window ~budget ~spend =
                     ~as_text:true)
         else
           match
-            Session_runner.retry_decision retry_state
-              (ops.classify_error error)
+            retry_with_hook ops ~session_id ~agent ~model ~retry_state
+              ~retry_attempt error
           with
           | None -> Error error
-          | Some delay -> (
-              incr retry_attempt;
-              match
-                ops.retry_hook ~session_id ~agent ~model
-                  ~attempt:!retry_attempt ~error ~delay_ms:delay
-              with
-              | None -> Error error
-              | Some override ->
-                  ops.retry_sleep (if override >= 0 then override else delay);
-                  attempt ~messages ~rejections ~rejected ~as_text))
+          | Some delay ->
+              ops.retry_sleep delay;
+              attempt ~messages ~rejections ~rejected ~as_text)
   in
   attempt ~messages:window ~rejections:0 ~rejected:None ~as_text:false
 

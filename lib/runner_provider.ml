@@ -1139,9 +1139,214 @@ let free_usage_limit_message =
   "Free usage limit reached. Connect a provider or subscribe to \
    OpenCode Go to keep going, or switch models."
 
-let is_free_usage_limit (error : Provider_transport.error) =
-  error.code = Some "FreeUsageLimitError"
-  || Provider_openai.contains_ci error.message "FreeUsageLimitError"
+(* to-session-error.ts tokenSharingMessages, verbatim. *)
+let token_sharing_messages =
+  [
+    ( "subscription_sharing_user_not_eligible",
+      "ChatGPT token sharing isn't available for this account. Connect \
+       with an API key or choose another provider." );
+    ( "subscription_sharing_usage_limit_exceeded",
+      "ChatGPT usage limit reached. Check ChatGPT Settings \xe2\x86\x92 Usage \
+       for details." );
+    ( "subscription_sharing_workplace_individual_usage_limit_exceeded",
+      "You've reached the usage limit your ChatGPT workspace admin set \
+       for you. Ask them to raise it in the OpenAI Admin Console." );
+    ( "subscription_sharing_usage_unavailable",
+      "ChatGPT usage can't be checked right now. Try again later." );
+    ( "subscription_sharing_unsupported_capability",
+      "This request uses a feature ChatGPT token sharing doesn't \
+       support. Remove the unsupported feature and try again." );
+    ( "subscription_sharing_route_not_supported",
+      "ChatGPT token sharing doesn't support this API route. Check the \
+       configured endpoint and HTTP method." );
+    ( "subscription_sharing_invalid_user",
+      "This ChatGPT connection is no longer valid. Reconnect to ChatGPT." );
+    ( "subscription_sharing_user_unavailable",
+      "Your ChatGPT account is temporarily unavailable. Try again later." );
+    ( "chatpass_v2_scope_not_authorized",
+      "This ChatGPT connection isn't authorized for this request. \
+       Reconnect to ChatGPT or choose another connection." );
+    ( "chatpass_v2_invalid_authorization_context",
+      "This ChatGPT connection isn't authorized for this request. \
+       Reconnect to ChatGPT or choose another connection." );
+  ]
+
+let certificate_hint =
+  "\n\nIf this certificate is trusted elsewhere, the OpenCode \
+   background service may have started before it changed. Set the CA \
+   with `opencode service set env NODE_EXTRA_CA_CERTS <pem>`, then run \
+   `opencode service restart`."
+
+let contains_exact haystack needle =
+  let hlen = String.length haystack and nlen = String.length needle in
+  let rec go i =
+    i + nlen <= hlen
+    && (String.sub haystack i nlen = needle || go (i + 1))
+  in
+  nlen = 0 || go 0
+
+(* The value of a JSON string field in a raw body, as the original's
+   limitName and coverage pattern checks read it. *)
+let body_string_field body name =
+  match body with
+  | None -> None
+  | Some body -> (
+      let needle = "\"" ^ name ^ "\"" in
+      let blen = String.length body and nlen = String.length needle in
+      let rec find i =
+        if i + nlen > blen then None
+        else if String.sub body i nlen = needle then Some (i + nlen)
+        else find (i + 1)
+      in
+      let skip_ws i =
+        let rec go i =
+          if
+            i < blen
+            && (body.[i] = ' ' || body.[i] = '\t' || body.[i] = '\n'
+               || body.[i] = '\r')
+          then go (i + 1)
+          else i
+        in
+        go i
+      in
+      match find 0 with
+      | None -> None
+      | Some after -> (
+          let colon = skip_ws after in
+          if colon >= blen || body.[colon] <> ':' then None
+          else
+            let quote = skip_ws (colon + 1) in
+            if quote >= blen || body.[quote] <> '"' then None
+            else
+              match String.index_from_opt body (quote + 1) '"' with
+              | Some close when close > quote + 1 ->
+                  Some (String.sub body (quote + 1) (close - quote - 1))
+              | _ -> None))
+
+let host_of_url url =
+  let authority =
+    match
+      let rec find i =
+        if i + 3 > String.length url then None
+        else if String.sub url i 3 = "://" then Some (i + 3)
+        else find (i + 1)
+      in
+      find 0
+    with
+    | None -> None
+    | Some start ->
+        let rest = String.sub url start (String.length url - start) in
+        let stop =
+          List.fold_left
+            (fun acc c ->
+              match String.index_opt rest c with
+              | Some i -> min acc i
+              | None -> acc)
+            (String.length rest) [ '/'; '?'; '#' ]
+        in
+        Some (String.sub rest 0 stop)
+  in
+  match authority with
+  | None | Some "" -> None
+  | Some authority ->
+      let authority =
+        match String.rindex_opt authority '@' with
+        | Some i ->
+            String.sub authority (i + 1) (String.length authority - i - 1)
+        | None -> authority
+      in
+      if authority = "" then None
+      else if authority.[0] = '[' then
+        match String.index_opt authority ']' with
+        | Some i -> Some (String.sub authority 0 (i + 1))
+        | None -> Some authority
+      else
+        match String.index_opt authority ':' with
+        | Some i -> Some (String.sub authority 0 i)
+        | None -> Some authority
+
+(* to-session-error.ts toSessionError for a provider failure: the
+   session error type and message. Body markers decide the ChatGPT
+   and Console quota refusals whatever the classified problem; a
+   403 Go refusal reads as Go's standing; an unreachable host names
+   the network; a certificate failure gains the CA hint. The
+   default keeps the flat problem as the type (normalized to the
+   provider.* session type downstream). *)
+let session_error_of ~problem ~message ~body ~status ~code ~http =
+  let body_has marker =
+    (match body with
+     | Some body -> contains_exact body marker
+     | None -> false)
+    || code = Some marker
+  in
+  let token_sharing =
+    List.find_map
+      (fun (marker, text) -> if body_has marker then Some text else None)
+      token_sharing_messages
+  in
+  let network_error =
+    Session_runner.provider_error ?code ~retryable:false ?body ?http
+      { Message.type_ = "network"; message; status; retryAfterMs = None }
+  in
+  let with_hint text =
+    if problem = "network" && Session_runner.is_certificate_failure network_error
+    then text ^ certificate_hint
+    else text
+  in
+  if body_has "subscription_sharing_usage_limit_exceeded" then
+    ( "provider.chatgpt-limit",
+      Option.value token_sharing ~default:message )
+  else if
+    body_has "subscription_sharing_workplace_individual_usage_limit_exceeded"
+  then
+    ( "provider.chatgpt-workspace-limit",
+      Option.value token_sharing ~default:message )
+  else if
+    problem = "auth" && status = Some 403
+    &&
+    match Schema_contracts.go_refusal_decode body with
+    | Some refusal -> refusal.reason <> None && refusal.workspace <> None
+    | None -> false
+  then ("provider.go-access", with_hint message)
+  else if body_has "FreeLimitGoActiveError" then
+    ( "provider.go-active",
+      "OpenCode Go is active. Switch to an OpenCode Go model to keep \
+       going." )
+  else if body_has "FreeUsageLimitError" then ("provider.free-limit", free_usage_limit_message)
+  else if body_has "BudgetLimitError" then
+    if body_string_field body "coverage" = Some "models" then
+      ( "provider.model-budget-limit",
+        "You've reached the spend limit for this model. Switch models \
+         to keep going." )
+    else
+      ( "provider.budget-limit",
+        "Workspace usage limit reached. Model use is paused until the \
+         limit resets." )
+  else if body_has "GoUsageLimitError" then
+    let name =
+      match body_string_field body "limitName" with
+      | Some name -> name ^ " "
+      | None -> ""
+    in
+    ( "provider.go-limit",
+      "OpenCode Go " ^ name
+      ^ "usage limit reached. Switch to a free model, or turn on Extra \
+         Usage on the Go page in OpenCode Console to keep going." )
+  else if problem = "network" && Session_runner.is_unreachable network_error
+  then
+    let host =
+      match Option.bind http (fun (h : Provider_error.http_context) ->
+          host_of_url h.url)
+      with
+      | Some host -> host
+      | None -> "the provider"
+    in
+    ( "provider.transport",
+      "Can't reach " ^ host
+      ^ ". Check the network connection. (" ^ message ^ ")" )
+  else
+    ( problem,
+      with_hint (Option.value token_sharing ~default:message) )
 
 let error_of_transport (error : Provider_transport.error) =
   (* to-session-error.ts providerError: status is reason.http.status
@@ -1153,15 +1358,21 @@ let error_of_transport (error : Provider_transport.error) =
     | _ -> None
   in
   let http = error.http in
-  if is_free_usage_limit error then
-    make_provider_error ?code:error.code ~raw_message:error.message
-      ~retryable:false ~type_:"provider.free-limit"
-      ~message:free_usage_limit_message
-      ?status:error.status ?retry_after_ms ?body:error.body ?http ()
-  else
-    make_provider_error ?code:error.code ~retryable:error.retryable
-      ~type_:error.problem ~message:error.message ?status:error.status
-      ?retry_after_ms ?body:error.body ?http ()
+  let type_, message =
+    session_error_of ~problem:error.problem ~message:error.message
+      ~body:error.body ~status:error.status ~code:error.code ~http
+  in
+  (* The free-usage and Go-active refusals settle at once so the
+     upsell surfaces; other quota refusals keep the transport's
+     retryable verdict (the x-should-retry hint). *)
+  let retryable =
+    if type_ = "provider.free-limit" || type_ = "provider.go-active"
+    then false
+    else error.retryable
+  in
+  make_provider_error ?code:error.code ~raw_message:error.message
+    ~retryable ~type_ ~message ?status:error.status ?retry_after_ms
+    ?body:error.body ?http ()
 
 (* ---------- JSON helpers ---------- *)
 

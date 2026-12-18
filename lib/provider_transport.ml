@@ -342,51 +342,120 @@ let retry_delay_ms ?(jitter = 1.0) ~attempt error =
 
 let max_body_chars = 2000
 
+(* executor.ts requestTarget: origin + pathname, so credentials,
+   query and fragment never reach the message; an unparseable URL
+   falls back to stripping query/fragment. *)
 let request_target url =
-  let strip suffix =
-    match String.index_opt url suffix with
-    | Some i -> String.sub url 0 i
-    | None -> url
+  let strip_query u =
+    let stop =
+      List.fold_left
+        (fun acc c ->
+          match String.index_opt u c with
+          | Some i -> min acc i
+          | None -> acc)
+        (String.length u) [ '?'; '#' ]
+    in
+    String.sub u 0 stop
   in
-  strip '?' |> fun u ->
-  match String.index_opt u '#' with
-  | Some i -> String.sub u 0 i
-  | None -> u
+  let scheme_end =
+    let rec find i =
+      if i + 3 > String.length url then None
+      else if String.sub url i 3 = "://" then Some i
+      else find (i + 1)
+    in
+    find 0
+  in
+  match scheme_end with
+  | None -> strip_query url
+  | Some i ->
+      let scheme = String.lowercase_ascii (String.sub url 0 i) in
+      let rest =
+        String.sub url (i + 3) (String.length url - i - 3)
+      in
+      let authority_end =
+        List.fold_left
+          (fun acc c ->
+            match String.index_opt rest c with
+            | Some j -> min acc j
+            | None -> acc)
+          (String.length rest) [ '/'; '?'; '#' ]
+      in
+      let authority = String.sub rest 0 authority_end in
+      let authority =
+        match String.rindex_opt authority '@' with
+        | Some at ->
+            String.sub authority (at + 1)
+              (String.length authority - at - 1)
+        | None -> authority
+      in
+      if authority = "" then strip_query url
+      else
+        let path =
+          if authority_end < String.length rest && rest.[authority_end] = '/'
+          then
+            strip_query
+              (String.sub rest authority_end
+                 (String.length rest - authority_end))
+          else "/"
+        in
+        scheme ^ "://" ^ authority ^ path
 
-let provider_message ~url ~status body =
+(* JS string length/slice count UTF-16 code units. *)
+let utf16_length text =
+  let length = String.length text in
+  let rec loop i units =
+    if i >= length then units
+    else
+      let byte = Char.code text.[i] in
+      if byte < 0x80 then loop (i + 1) (units + 1)
+      else if byte < 0xe0 then loop (i + 2) (units + 1)
+      else if byte < 0xf0 then loop (i + 3) (units + 1)
+      else loop (i + 4) (units + 2)
+  in
+  loop 0 0
+
+let utf16_slice text max_units =
+  let length = String.length text in
+  let rec loop i units =
+    if i >= length then text
+    else
+      let byte = Char.code text.[i] in
+      let width, cost =
+        if byte < 0x80 then (1, 1)
+        else if byte < 0xe0 then (2, 1)
+        else if byte < 0xf0 then (3, 1)
+        else (4, 2)
+      in
+      if units + cost > max_units then String.sub text 0 i
+      else loop (i + width) (units + cost)
+  in
+  loop 0 0
+
+let provider_message ?(method_ = "POST") ~url ~status body =
   let fallback = Printf.sprintf "Provider request failed with HTTP %d" status in
   let text = String.trim body in
-  let from_json =
-    match Stream.Json.parse_opt text with
-    | Some json -> (
-        let nested =
-          match Provider_openai.field "error" json with
-          | Some e -> Provider_openai.string_field "message" e
-          | None -> None
-        in
-        match nested with
-        | Some _ as m -> m
-        | None -> Provider_openai.string_field "message" json)
-    | None -> None
-  in
-  match from_json with
-  | Some message when message <> "" -> message
-  | _ ->
+  (* provider-error.ts providerErrorMessage: every common envelope
+     layout in priority order, blank messages skipped. *)
+  match Provider_error.provider_error_message text with
+  | Some message -> message
+  | None ->
       let lower = String.lowercase_ascii text in
-      if
-        text = ""
-        || Provider_openai.contains_ci
-             (String.sub lower 0 (min 15 (String.length lower)))
-             "<!doctype"
-        || (String.length lower >= 5 && String.sub lower 0 5 = "<html")
-      then Printf.sprintf "%s (POST %s)" fallback (request_target url)
-      else if String.length text > max_body_chars then
+      let starts prefix =
+        String.length lower >= String.length prefix
+        && String.sub lower 0 (String.length prefix) = prefix
+      in
+      if text = "" || starts "<!doctype" || starts "<html" then
+        if url = "" then fallback
+        else
+          Printf.sprintf "%s (%s %s)" fallback method_
+            (request_target url)
+      else if utf16_length text > max_body_chars then
         Printf.sprintf "%s: %s…" fallback
-          (String.sub text 0 max_body_chars)
+          (utf16_slice text max_body_chars)
       else Printf.sprintf "%s: %s" fallback text
 
-let error_of_response ~url ~status ~headers body =
-  let message = provider_message ~url ~status body in
+let error_of_response ?(method_ = "POST") ~url ~status ~headers body =
+  let message = provider_message ~method_ ~url ~status body in
   let code =
     match Stream.Json.parse_opt (String.trim body) with
     | Some json -> (
@@ -1355,7 +1424,8 @@ let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
           | Unix.WEXITED 0 ->
               if !status >= 400 then
                 Error
-                  (error_of_response ~url:request.url ~status:!status
+                  (error_of_response ~method_:request.method_ ~url:request.url
+                     ~status:!status
                      ~headers:!resp_headers (Buffer.contents error_body))
               else if !phase = Collecting_json then
                 let body = Buffer.contents error_body in
@@ -1366,7 +1436,8 @@ let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
                 in
                 if has_error then
                   Error
-                    (error_of_response ~url:request.url ~status:!status
+                    (error_of_response ~method_:request.method_ ~url:request.url
+                     ~status:!status
                        ~headers:!resp_headers body)
                 else begin
                   if body <> "" then on_chunk body;

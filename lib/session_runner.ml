@@ -438,31 +438,55 @@ type retry_state = {
   mutable unreachable_waited_ms : int;
 }
 
-(* Returns the delay before the next attempt, or None when the
-   failure must settle. Unreachable failures retry on their own
-   one-hour budget without spending the general allowance;
-   timeouts cap at three retries; certificate failures never
-   retry. *)
-let retry_decision state (error : provider_error) =
-  if (not error.retryable) || is_certificate_failure error then None
-  else if is_unreachable error then
+type retry_policy_decision = { delay_ms : int; retry : bool }
+
+(* Unreachable gaps: exponential from 2s capped at 30s per gap
+   (model-retry.ts unreachableSchedule). The waited total stands
+   in for the unreachable attempt count: 2+4+8+16 reaches the cap. *)
+let unreachable_delay_ms waited_ms =
+  if waited_ms < 2_000 then 2_000
+  else if waited_ms < 6_000 then 4_000
+  else if waited_ms < 14_000 then 8_000
+  else if waited_ms < 30_000 then 16_000
+  else unreachable_gap_max_ms
+
+(* model-retry.ts policy: every failure but a certificate failure
+   advances a schedule, retryable or not -- the session.retry hook
+   still sees the decision and may flip it. None only when the
+   schedule is exhausted (10 general retries, or the unreachable
+   hour), which is also when the hook is not called. Unreachable
+   failures retry on their own one-hour budget without spending
+   the general allowance, but only while retry is proposed; an
+   unproposed unreachable failure spends the general schedule.
+   Timeouts cap at three retries. *)
+let retry_policy_decision state (error : provider_error) =
+  if is_certificate_failure error then None
+  else if error.retryable && is_unreachable error then
     if state.unreachable_waited_ms >= unreachable_window_ms then None
     else
-      let delay =
-        min unreachable_gap_max_ms
-          (retry_delay_ms ~retry_index:state.general error)
-      in
+      let delay = unreachable_delay_ms state.unreachable_waited_ms in
       state.unreachable_waited_ms <-
         state.unreachable_waited_ms + delay;
-      Some delay
+      Some
+        { delay_ms = delay; retry = state.timeouts <= max_timeout_retries }
   else if state.general >= max_retries then None
   else begin
     state.general <- state.general + 1;
     if error.error.type_ = "timeout" then
       state.timeouts <- state.timeouts + 1;
-    if state.timeouts > max_timeout_retries then None
-    else Some (retry_delay_ms ~retry_index:(state.general - 1) error)
+    Some
+      {
+        delay_ms = retry_delay_ms ~retry_index:(state.general - 1) error;
+        retry = error.retryable && state.timeouts <= max_timeout_retries;
+      }
   end
+
+(* The delay before the next attempt, or None when the failure
+   must settle without a hook to consult. *)
+let retry_decision state (error : provider_error) =
+  match retry_policy_decision state error with
+  | Some { delay_ms; retry = true } -> Some delay_ms
+  | _ -> None
 
 (* runner/retry.ts decide: the session.retry hook may refuse
    (decision.retry false) or override the delay; a finite
