@@ -492,35 +492,66 @@ let spinner_line ?(color = true) ?(theme = Tui_theme.default)
    spinnerDef, marginLeft 1, gap 1 before esc interrupt) *)
 let knight_rider_width = 8
 let knight_rider_total_frames = 8 + 9 + 7 + 30
-let knight_rider_position frame =
+
+(* ui/spinner.ts getScannerState + calculateColorIndex +
+   deriveTrailColors/deriveInactiveColor, with prompt/index.tsx
+   inactiveFactor 0.6 and minAlpha 0.3: hold shifts the trail
+   index by holdProgress (trail fades out), trail alpha is 1,
+   0.9 with 1.15 bloom, then 0.65^(i-1); inactive alpha is
+   0.6 * fadeFactor (hold: linear to minAlpha, movement: linear
+   from minAlpha). Alpha composites over background.base. *)
+let knight_rider_state frame =
   let f =
     ((frame mod knight_rider_total_frames) + knight_rider_total_frames)
     mod knight_rider_total_frames
   in
-  if f < 8 then (f, true)
-  else if f < 17 then (7, true)
-  else if f < 24 then (7 - (f - 17) - 1, false)
-  else (0, false)
+  if f < 8 then (f, true, false, 0, 0, f, 8)
+  else if f < 17 then (7, true, true, f - 8, 9, 0, 0)
+  else if f < 24 then (6 - (f - 17), false, false, 0, 0, f - 17, 7)
+  else (0, false, true, f - 24, 30, 0, 0)
+
+let knight_rider_position frame =
+  let pos, forward, _, _, _, _, _ = knight_rider_state frame in
+  (pos, forward)
+
 let knight_rider_line ?(color = true) ?(theme = Tui_theme.default)
     ?(animations = true) ?(frame = 0) ?fg () =
   if not animations then styled ~color theme.Tui_theme.text_muted "[\u{22ef}]"
   else
     let fg = Option.value fg ~default:(agent_color theme 0) in
-    let pos, forward = knight_rider_position frame in
+    let pos, forward, holding, hold_progress, hold_total, move_progress,
+        move_total =
+      knight_rider_state frame
+    in
+    let fade =
+      if holding && hold_total > 0 then
+        max 0.3 (1. -. (float_of_int hold_progress /. float_of_int hold_total *. 0.7))
+      else if (not holding) && move_total > 0 then
+        0.3
+        +. (float_of_int move_progress
+            /. float_of_int (max 1 (move_total - 1))
+            *. 0.7)
+      else 1.
+    in
+    let composite alpha brightness =
+      let bright channel =
+        min 255 (int_of_float (Float.round (float_of_int channel *. brightness)))
+      in
+      Tui_theme.tint theme.Tui_theme.background_base
+        (Tui_theme.rgb (bright fg.r) (bright fg.g) (bright fg.b))
+        alpha
+    in
     List.init knight_rider_width (fun i ->
         let dist = if forward then pos - i else i - pos in
-        if dist >= 0 && dist < 6 then
-          let cell_fg =
-            if dist = 0 then fg
-            else
-              Tui_theme.tint theme.Tui_theme.background_base fg
-                (1. -. (float_of_int dist *. 0.15))
+        let index = if holding then dist + hold_progress else dist in
+        if index >= 0 && index < 6 then
+          let alpha, brightness =
+            if index = 0 then (1., 1.)
+            else if index = 1 then (0.9, 1.15)
+            else (Float.pow 0.65 (float_of_int (index - 1)), 1.)
           in
-          styled ~color cell_fg "\u{25a0}"
-        else
-          styled ~color
-            (Tui_theme.tint theme.Tui_theme.background_base fg 0.3)
-            "\u{2b1d}")
+          styled ~color (composite alpha brightness) "\u{25a0}"
+        else styled ~color (composite (0.6 *. fade) 1.) "\u{2b1d}")
     |> String.concat ""
 
 let interrupt_hint ?(color = true) ?(theme = Tui_theme.default) ~armed () =

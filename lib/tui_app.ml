@@ -5784,14 +5784,7 @@ let content_lines_inner ?color ~width ~height state =
          height-1 spacer, update slot, prompt (paddingTop 1),
          flexGrow spacer, footer. The logo+prompt block is
          vertically centered, not pinned to the bottom. *)
-      let logo =
-        if height < 12 then []
-        else
-          List.mapi
-            (fun index _ ->
-              Tui.logo_line ?color ~width (tui state) index)
-            Tui.logo_left
-      in
+      let logo = Tui.logo_block ?color ~width ~height (tui state) in
       (* UpdateNotification slot: one centered row under the
          logo gap when an update is available/installed and not
          dismissed (routes/home.tsx) *)

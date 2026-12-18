@@ -224,6 +224,39 @@ let logo_line ?color ~width state index =
   in
   rendered ^ String.make (max 0 (width - left_pad - visible)) ' '
 
+(* component/logo.tsx responsive forms: height < 12 no logo;
+   width < 22 only go.right (slice 1) in text.base bold;
+   width < 44 logo.left (slice 1, muted) stacked over logo.right
+   (base bold); otherwise side by side with gap 1. *)
+let go_right = [ "    "; "█▀▀█"; "█__█"; "▀▀▀▀" ]
+
+let logo_block ?color ~width ~height state =
+  if height < 12 then []
+  else if width < 22 then
+    List.tl go_right
+    |> List.map (fun segment ->
+           let visible = text_width segment in
+           let left_pad = max 0 ((width - visible + 1) / 2) in
+           String.make left_pad ' '
+           ^ logo_segment ?color state state.theme.text_base true segment
+           ^ String.make (max 0 (width - left_pad - visible)) ' ')
+  else if width < 44 then
+    let stacked segment fg bold =
+      let visible = text_width segment in
+      let left_pad = max 0 ((width - visible + 1) / 2) in
+      String.make left_pad ' '
+      ^ logo_segment ?color state fg bold segment
+      ^ String.make (max 0 (width - left_pad - visible)) ' '
+    in
+    List.map
+      (fun segment -> stacked segment state.theme.text_muted false)
+      (List.tl logo_left)
+    @ List.map
+        (fun segment -> stacked segment state.theme.text_base true)
+        logo_right
+  else
+    List.mapi (fun index _ -> logo_line ?color ~width state index) logo_left
+
 (* Prompt box: left border, padding 2 (1 under width 44), input line,
    metadata line, bottom-left ╹. See component/prompt/index.tsx. *)
 let metadata_segments ?color state =
@@ -481,10 +514,7 @@ let render_lines ?color ~width ~height state =
   let body =
     if Session.count state.session = 0 then begin
       (* routes/home.tsx: logo centered, prompt max width 75 centered *)
-      let logo =
-        if height < 12 then []
-        else List.mapi (fun index _ -> logo_line ?color ~width state index) logo_left
-      in
+      let logo = logo_block ?color ~width ~height state in
       let top = max 0 ((body_height - List.length logo) / 2) in
       List.init top (fun _ -> pad width "") @ logo
     end
