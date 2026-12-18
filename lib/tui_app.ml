@@ -2722,7 +2722,11 @@ let rec dispatch_command state command =
                     else None
         in
         (match last_user 0 history with
-         | None -> (state, Continue)
+         | None ->
+             ( show_toast state
+                 (Tui_screens.toast_make ~duration_ms:3000
+                    ~variant:Tui_screens.Toast_error "Nothing to undo"),
+               Continue )
          | Some message ->
              session.Session.revert <-
                Some
@@ -2899,8 +2903,10 @@ let rec dispatch_command state command =
   | "variant.cycle" -> cycle_variant state
   | "variant.list" ->
       if state.variants = [] then
-        ( set_toast state
-            (Some "The current model does not support any variants."),
+        ( show_toast state
+            (Tui_screens.toast_make ~title:"No variants available"
+               ~variant:Tui_screens.Toast_info
+               "The current model does not support any variants."),
           Continue )
       else (open_dialog state Variants, Continue)
   | "mcp.list" -> (open_dialog state Mcps, Continue)
@@ -3943,11 +3949,12 @@ let submit_prompt ?(files = []) state text =
   | Some ("session.rename", args) when args <> "" ->
       (state, Rename_submit (Session.id (tui state).Tui.session, args))
   | Some ("session.cd", args) ->
-      ( set_toast state
-          (Some
-             (if args = "" then "Usage: /cd <directory>"
-              else "Change working directory: " ^ args)),
-        Command ("session.cd:" ^ args) )
+      if String.trim args = "" then
+        ( show_toast state
+            (Tui_screens.toast_make ~variant:Tui_screens.Toast_error
+               "Directory is required"),
+          Continue )
+      else (state, Command ("session.cd:" ^ args))
   | Some ("session.aside", args) ->
       if args = "" then
         (set_toast state (Some "Usage: /btw <question>"), Continue)
