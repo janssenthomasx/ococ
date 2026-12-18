@@ -21,6 +21,7 @@ let () =
              {
                text = "calling";
                reasoning = Some "think";
+               reasoning_parts = [];
                tool_calls =
                  [
                    {

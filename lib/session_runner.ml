@@ -37,10 +37,12 @@ type provider_error = {
   body : string option;
   http : Provider_error.http_context option;
   raw_message : string option;
+  delivery : string option;
 }
 
-let provider_error ?code ?raw_message ?(retryable = false) ?body ?http error =
-  { error; retryable; code; body; http; raw_message }
+let provider_error ?code ?raw_message ?(retryable = false) ?body ?http
+    ?delivery error =
+  { error; retryable; code; body; http; raw_message; delivery }
 
 type request = {
   session_id : string;
@@ -432,12 +434,17 @@ let is_certificate_failure (error : provider_error) =
        ]
 
 (* Exponential from 2s capped at 10s per gap; a provider
-   retry-after raises the gap, bounded to 15 minutes. Jitter is
-   left to the caller's sleep in this synchronous runner. *)
-let retry_delay_ms ~retry_index (error : provider_error) =
-  let base = min 10_000 (2000 lsl min retry_index 3) in
-  let base =
-    if retry_index >= 3 then 10_000 else base
+   retry-after raises the gap, bounded to 15 minutes.
+   model-retry.ts schedule is jittered (x[0.8,1.2]) BEFORE the
+   retry-after max, so retry-after stays a hard floor; the
+   result is ceiled. [jitter] is injectable for tests. *)
+let default_jitter () = 0.8 +. Random.float 0.4
+
+let retry_delay_ms ?(jitter = default_jitter) ~retry_index
+    (error : provider_error) =
+  let base = if retry_index >= 3 then 10_000 else 2000 lsl retry_index in
+  let jittered =
+    int_of_float (Float.ceil (float_of_int base *. jitter ()))
   in
   (* model-retry.ts retryAfter: only RateLimit / Provider reasons
      raise the gap; a quota refusal keeps the plain backoff. *)
@@ -445,26 +452,46 @@ let retry_delay_ms ~retry_index (error : provider_error) =
   | ( ("rate-limit" | "provider.rate-limit" | "internal"
       | "provider.internal"),
       Some retry_after ) ->
-      max base (min retry_after retry_after_max_ms)
-  | _ -> base
+      max jittered (min retry_after retry_after_max_ms)
+  | _ -> jittered
 
 type retry_state = {
   mutable general : int;
   mutable timeouts : int;
   mutable unreachable_waited_ms : int;
+  (* Wall-clock start of the unreachable window (first proposed
+     unreachable failure) and its gap count; the window is
+     Schedule.during(1h) from that instant, attempt time and
+     hook-rewritten delays included. *)
+  mutable unreachable_started_ms : int option;
+  mutable unreachable_count : int;
+  jitter : unit -> float;
+  now_ms : unit -> int;
 }
+
+let fresh_retry_state ?(jitter = default_jitter)
+    ?(now_ms = fun () -> Int64.to_int (Message.now_ms ())) () =
+  {
+    general = 0;
+    timeouts = 0;
+    unreachable_waited_ms = 0;
+    unreachable_started_ms = None;
+    unreachable_count = 0;
+    jitter;
+    now_ms;
+  }
 
 type retry_policy_decision = { delay_ms : int; retry : bool }
 
 (* Unreachable gaps: exponential from 2s capped at 30s per gap
-   (model-retry.ts unreachableSchedule). The waited total stands
-   in for the unreachable attempt count: 2+4+8+16 reaches the cap. *)
-let unreachable_delay_ms waited_ms =
-  if waited_ms < 2_000 then 2_000
-  else if waited_ms < 6_000 then 4_000
-  else if waited_ms < 14_000 then 8_000
-  else if waited_ms < 30_000 then 16_000
-  else unreachable_gap_max_ms
+   (model-retry.ts unreachableSchedule), jittered then re-capped
+   at 30s (jitter scales the capped gap by up to 1.2). *)
+let unreachable_delay_ms ?(jitter = default_jitter) count =
+  let base =
+    if count >= 4 then unreachable_gap_max_ms else 2000 lsl count
+  in
+  min unreachable_gap_max_ms
+    (int_of_float (Float.ceil (float_of_int base *. jitter ())))
 
 (* model-retry.ts policy: every failure but a certificate failure
    advances a schedule, retryable or not -- the session.retry hook
@@ -478,9 +505,21 @@ let unreachable_delay_ms waited_ms =
 let retry_policy_decision state (error : provider_error) =
   if is_certificate_failure error then None
   else if error.retryable && is_unreachable error then
-    if state.unreachable_waited_ms >= unreachable_window_ms then None
+    let now = state.now_ms () in
+    let started =
+      match state.unreachable_started_ms with
+      | Some started -> started
+      | None ->
+          state.unreachable_started_ms <- Some now;
+          now
+    in
+    if now - started >= unreachable_window_ms then None
     else
-      let delay = unreachable_delay_ms state.unreachable_waited_ms in
+      let delay =
+        unreachable_delay_ms ~jitter:state.jitter
+          state.unreachable_count
+      in
+      state.unreachable_count <- state.unreachable_count + 1;
       state.unreachable_waited_ms <-
         state.unreachable_waited_ms + delay;
       Some
@@ -492,7 +531,9 @@ let retry_policy_decision state (error : provider_error) =
       state.timeouts <- state.timeouts + 1;
     Some
       {
-        delay_ms = retry_delay_ms ~retry_index:(state.general - 1) error;
+        delay_ms =
+          retry_delay_ms ~jitter:state.jitter
+            ~retry_index:(state.general - 1) error;
         retry = error.retryable && state.timeouts <= max_timeout_retries;
       }
   end
@@ -516,6 +557,63 @@ let apply_retry_hook ~delay_ms hook =
       if Float.is_finite delay && delay >= 0. then
         Some (int_of_float (Float.ceil delay))
       else Some delay_ms
+
+(* model-retry.ts notRun / retryOneShot: one-shot generations
+   retry only failures the provider never ran. An http status
+   >= 400 with an x-should-retry hint decides outright; else
+   RateLimit always, Provider only 503/529, Network only
+   not-sent delivery or pre-connection codes (ENETUNREACH /
+   ENETDOWN excluded: they can fail a response being read). *)
+let not_sent_codes = [ "ECONNREFUSED"; "ENOTFOUND"; "EAI_AGAIN" ]
+
+let not_run (error : provider_error) =
+  let hint =
+    match error.http with
+    | Some http when http.Provider_error.status >= 400 ->
+        List.assoc_opt "x-should-retry" http.Provider_error.headers
+    | _ -> None
+  in
+  match hint with
+  | Some "true" -> true
+  | Some "false" -> false
+  | _ -> (
+      match error.error.type_ with
+      | "rate-limit" | "provider.rate-limit" -> true
+      | "internal" | "provider.internal" -> (
+          match error.error.status with
+          | Some (503 | 529) -> true
+          | _ -> false)
+      | "network" ->
+          error.delivery = Some "not-sent"
+          ||
+          (match error.code with
+           | Some code -> List.mem code not_sent_codes
+           | None -> false)
+      | _ -> false)
+
+let one_shot_retries = 3
+
+(* Retry a one-shot call at most [one_shot_retries] times, only
+   on not-run failures, sharing the policy schedule (jitter,
+   retry-after, certificate refusal). [sleep_ms] is injectable. *)
+let retry_one_shot ?(sleep_ms = fun ms ->
+      Unix.sleepf (float_of_int ms /. 1000.)) run =
+  let state = fresh_retry_state () in
+  let rec go retries =
+    match run () with
+    | Ok _ as ok -> ok
+    | Error error -> (
+        match
+          retry_policy_decision state
+            { error with retryable = not_run error }
+        with
+        | Some { delay_ms; retry = true }
+          when retries < one_shot_retries ->
+            sleep_ms delay_ms;
+            go (retries + 1)
+        | _ -> Error error)
+  in
+  go 0
 
 (* ---------- title generation trigger (session/title.ts) ---------- *)
 
@@ -580,7 +678,7 @@ let append_idle runner session outcome error =
    Attempt numbering matches the original: the first retry is
    attempt 2. *)
 let call_provider runner ~session_id request =
-  let state = { general = 0; timeouts = 0; unreachable_waited_ms = 0 } in
+  let state = fresh_retry_state () in
   let rec go attempt =
     if interrupted runner session_id then `Interrupted
     else

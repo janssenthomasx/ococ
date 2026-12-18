@@ -156,9 +156,9 @@ let () =
     Session_runner.provider_error ~retryable
       { Message.type_ = type_; message = "m"; status = None; retryAfterMs = None }
   in
-  assert (Session_runner.retry_delay_ms ~retry_index:0 (err "x" true) = 2000);
-  assert (Session_runner.retry_delay_ms ~retry_index:1 (err "x" true) = 4000);
-  assert (Session_runner.retry_delay_ms ~retry_index:5 (err "x" true) = 10000);
+  assert (Session_runner.retry_delay_ms ~jitter:(fun () -> 1.0) ~retry_index:0 (err "x" true) = 2000);
+  assert (Session_runner.retry_delay_ms ~jitter:(fun () -> 1.0) ~retry_index:1 (err "x" true) = 4000);
+  assert (Session_runner.retry_delay_ms ~jitter:(fun () -> 1.0) ~retry_index:5 (err "x" true) = 10000);
   let cert =
     Session_runner.provider_error ~code:"CERT_HAS_EXPIRED" ~retryable:true
       {

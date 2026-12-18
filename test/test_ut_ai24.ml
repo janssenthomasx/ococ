@@ -209,7 +209,7 @@ let () =
          [
            Provider_openai.User "hello";
            Provider_openai.Assistant
-             { text = "hi"; reasoning = None; tool_calls = [] };
+             { text = "hi"; reasoning = None; reasoning_parts = []; tool_calls = [] };
          ])
       with
       system = [ "Keep the context" ];

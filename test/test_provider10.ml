@@ -51,6 +51,7 @@ let history =
       {
         text = "";
         reasoning = None;
+        reasoning_parts = [];
         tool_calls =
           [
             {

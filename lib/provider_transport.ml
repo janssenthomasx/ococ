@@ -112,11 +112,17 @@ type error = {
   body : string option;
   http : Provider_error.http_context option;
   cause : string option;
+  (* AIError.Network/Timeout transport annotation (schema/errors.ts):
+     delivery "not-sent" | "rejected" | "ambiguous" | "accepted",
+     operation "request" | "read" | "write". One-shot notRun and
+     media READ_RETRY isRetryable read these. *)
+  delivery : string option;
+  operation : string option;
 }
 
 let make_error ~message ~problem ?status ?code ?retry_after_ms
     ?(retryable = false) ?scope ?timeout_ms ?(headers = []) ?body ?http
-    ?cause () =
+    ?cause ?delivery ?operation () =
   {
     message;
     problem;
@@ -130,6 +136,8 @@ let make_error ~message ~problem ?status ?code ?retry_after_ms
     body;
     http;
     cause;
+    delivery;
+    operation;
   }
 
 type response_info = { status : int; headers : (string * string) list }
@@ -156,14 +164,14 @@ let auth_headers (request : request) =
     if key = "" then
       Some
         (make_error ~message:"Missing auth credential: apiKey"
-           ~problem:"auth" ())
+           ~problem:"auth" ~delivery:"not-sent" ~operation:"request" ())
     else if key = "<redacted>" then
       Some
         (make_error
            ~message:
              "The API key is the \"<redacted>\" placeholder a printed key \
               leaves"
-           ~problem:"auth" ())
+           ~problem:"auth" ~delivery:"not-sent" ~operation:"request" ())
     else None
   in
   let apply name value key =
@@ -505,7 +513,8 @@ let error_of_response ?(method_ = "POST") ~url ~status ~headers body =
         headers =
           List.map (fun (k, v) -> (String.lowercase_ascii k, v)) headers;
       }
-    ?cause:classified.cause ()
+    ?cause:classified.cause
+    ~operation:(if method_ = "GET" then "read" else "request") ()
 
 (* --- subprocess engines ---
 
@@ -1137,7 +1146,8 @@ let validate_timeouts timeouts =
   then
     Error
       (make_error ~message:"http.timeout is not a valid timeout"
-         ~problem:"invalid-request" ())
+         ~problem:"invalid-request" ~delivery:"not-sent"
+         ~operation:"request" ())
   else Ok ()
 
 let curl_config_escape value =
@@ -1400,7 +1410,10 @@ let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
     failure :=
       Some
         (make_error ~message ~problem:"timeout" ~retryable:true ~scope
-           ?timeout_ms:ms ~headers:!resp_headers ())
+           ?timeout_ms:ms ~headers:!resp_headers
+           ~operation:
+             (if !phase = Awaiting_headers then "request" else "read")
+           ())
   in
   (try
      while (not !eof) && !failure = None do
@@ -1488,6 +1501,12 @@ let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
                      status = !status;
                      headers = !resp_headers;
                    }
+                 ~delivery:
+                   (match code with
+                    | Some ("ECONNREFUSED" | "ENOTFOUND" | "EAI_AGAIN") ->
+                        "not-sent"
+                    | _ -> if !status > 0 then "accepted" else "ambiguous")
+                 ~operation:(if !status > 0 then "read" else "request")
                  ())
       | None -> (
           match wait_status with
@@ -1517,7 +1536,8 @@ let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
                 Error
                   (make_error
                      ~message:"Connection lost while reading the response"
-                     ~problem:"network" ~retryable:true ())
+                     ~problem:"network" ~retryable:true
+                     ~delivery:"ambiguous" ~operation:"read" ())
               else Ok { status = !status; headers = !resp_headers }
           | Unix.WEXITED code ->
               let detail =
@@ -1533,12 +1553,20 @@ let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
                    ~retryable:
                      (retryable_of ~problem ~status:None ~headers:[]
                         ~message:detail ~code:net_code)
+                   ~delivery:
+                     (match net_code with
+                      | Some ("ECONNREFUSED" | "ENOTFOUND" | "EAI_AGAIN") ->
+                          "not-sent"
+                      | _ ->
+                          if !status > 0 then "accepted" else "ambiguous")
+                   ~operation:(if !status > 0 then "read" else "request")
                    ())
           | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
               Error
                 (make_error
                    ~message:"Connection lost while reading the response"
-                   ~problem:"network" ~retryable:true ())))
+                   ~problem:"network" ~retryable:true
+                   ~delivery:"ambiguous" ~operation:"read" ())))
 
 (* Spawn engine: one sqrequest or curl process per request. *)
 let send_stream_spawn ?on_info ~engine (request : request) headers ~on_chunk =
@@ -1759,7 +1787,9 @@ let send_stream_once ?on_info (request : request) ~on_chunk =
       | Ok () ->
           Ok { status = 200; headers = [ ("content-type", "text/event-stream") ] }
       | Error message ->
-          Error (make_error ~message ~problem:"network" ~retryable:true ())
+          Error
+            (make_error ~message ~problem:"network" ~retryable:true
+               ~operation:"request" ())
     else
       Error
         (make_error
@@ -1767,7 +1797,8 @@ let send_stream_once ?on_info (request : request) ~on_chunk =
              (Printf.sprintf
                 "Simulation denied unregistered network destination: %s %s"
                 request.method_ request.url)
-           ~problem:"network" ~retryable:true ())
+           ~problem:"network" ~retryable:true ~delivery:"rejected"
+           ~operation:"request" ())
   else
     match prepare_request request with
     | Error e -> Error e
@@ -1794,7 +1825,8 @@ let send_stream_once ?on_info (request : request) ~on_chunk =
           let result =
             Error
               (make_error ~message:(Sqrequest.missing_message ())
-                 ~problem:"network" ~retryable:false ())
+                 ~problem:"network" ~retryable:false ~delivery:"rejected"
+                 ~operation:"request" ())
           in
           Debug_log.log
             "fallback: free model, sqrequest missing, refusing curl \
@@ -1844,26 +1876,72 @@ let send_stream ?on_info (request : request) ~on_chunk =
     Error
       (make_error
          ~message:(Printf.sprintf "%s: %s" program (Unix.error_message err))
-         ~problem:"network" ~retryable:true ())
+         ~problem:"network" ~retryable:true ~operation:"request" ())
+
+(* Terminal stop (route/client.ts Stream.takeUntil): once the
+   framing parser emits a payload satisfying [terminal] (or the
+   default sniffing in Stream when no predicate is given), the
+   rest of the chunk is ignored by the parser and raising
+   [Stop_stream] unwinds through run_source, whose exception path
+   aborts the transfer -- pool cancel frame for the resident
+   sqrequest host, kill for a spawned curl/sqrequest -- and reaps
+   it before re-raising. The upstream is not pulled further, so a
+   provider that keeps the connection open after its terminal
+   frame cannot stall the turn until a timeout. *)
+exception Stop_stream
 
 (* SSE over [send_stream]: chunks feed Stream framing incrementally,
-   payloads are delivered as each event completes. *)
-let send_sse ?include_done ?events ?on_info request ~on_payload =
-  let parser = Stream.create ?include_done ?events () in
-  match
-    send_stream ?on_info request ~on_chunk:(fun chunk ->
-        List.iter on_payload (Stream.feed parser chunk))
+   payloads are delivered as each event completes. EOF discards a
+   trailing incomplete event (Stream.finish), matching the
+   original decoder, which is fed but never flushed. *)
+let send_sse ?include_done ?events ?terminal ?on_info request ~on_payload =
+  let parser = Stream.create ?include_done ?events ?terminal () in
+  let info = ref None in
+  let on_info received =
+    info := Some received;
+    Option.iter (fun callback -> callback received) on_info
+  in
+  try
+    match
+      send_stream ~on_info request ~on_chunk:(fun chunk ->
+          List.iter on_payload (Stream.feed parser chunk);
+          if Stream.stopped parser then raise Stop_stream)
+    with
+    | Error e -> Error e
+    | Ok info ->
+        ignore (Stream.finish parser);
+        Ok info
   with
-  | Error e -> Error e
-  | Ok info ->
-      List.iter on_payload (Stream.finish parser);
-      Ok info
+  | Stop_stream ->
+      (* The terminal frame was delivered; the abort it triggered
+         is success, not a transport failure. [info] is always set
+         before the first payload on the real engines; the
+         simulation engine never calls on_info and answers 200
+         text/event-stream, which is the fallback here. *)
+      Ok
+        (Option.value !info
+           ~default:
+             { status = 200; headers = [ ("content-type", "text/event-stream") ] })
+  | Stream.Framing_error message ->
+      (* framing.ts decoder failure: InvalidOutput on route "sse". *)
+      Error
+        (make_error ~message ~problem:"invalid-output" ~retryable:false
+           ?http:
+             (Option.map
+                (fun (info : response_info) ->
+                  {
+                    Provider_error.url = request.url;
+                    status = info.status;
+                    headers = info.headers;
+                  })
+                !info)
+           ())
 
-let collect_sse ?include_done ?events request =
+let collect_sse ?include_done ?events ?terminal request =
   let payloads = ref [] in
   match
-    send_sse ?include_done ?events request ~on_payload:(fun payload ->
-        payloads := payload :: !payloads)
+    send_sse ?include_done ?events ?terminal request
+      ~on_payload:(fun payload -> payloads := payload :: !payloads)
   with
   | Error e -> Error e
   | Ok info -> Ok (info, List.rev !payloads)
@@ -1912,7 +1990,8 @@ let stream_openai ?metadata_key ?require_finish_reason ?include_raw
   in
   try
     match
-      send_sse ~include_done:true
+      (* openai-chat.ts terminal: the [DONE] sentinel. *)
+      send_sse ~include_done:true ~terminal:Stream.done_terminal
         ~on_info:(fun received -> info := Some received)
         request ~on_payload:step
     with
@@ -1942,12 +2021,15 @@ let stream_anthropic ?metadata_key ?include_raw request ~on_event =
   let info = ref None in
   let on_info received = info := Some received in
   try
-    (* includeRaw sees frames outside the named event set too. *)
+    (* includeRaw sees frames outside the named event set too.
+       anthropic-messages defines no terminal predicate in the
+       original; consume until EOF (an error frame fails in step). *)
     if Option.value include_raw ~default:false then
-      send_sse ~on_info request ~on_payload:step
-    else
-      send_sse ~events:Provider_anthropic.sse_events ~on_info request
+      send_sse ~terminal:Stream.never_terminal ~on_info request
         ~on_payload:step
+    else
+      send_sse ~events:Provider_anthropic.sse_events
+        ~terminal:Stream.never_terminal ~on_info request ~on_payload:step
   with Provider_error e ->
     Error
       (of_provider_error

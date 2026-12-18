@@ -1692,14 +1692,14 @@ let host_of_url url =
    provider.* session type downstream). *)
 let session_error_of ~problem ~message ~body ~status ~code ~http =
   let body_has marker =
-    (match body with
-     | Some body -> contains_exact body marker
-     | None -> false)
-    || code = Some marker
+    match body with
+    | Some body -> contains_exact body marker
+    | None -> false
   in
+  let body_or_code marker = body_has marker || code = Some marker in
   let token_sharing =
     List.find_map
-      (fun (marker, text) -> if body_has marker then Some text else None)
+      (fun (marker, text) -> if body_or_code marker then Some text else None)
       token_sharing_messages
   in
   let network_error =
@@ -1711,11 +1711,11 @@ let session_error_of ~problem ~message ~body ~status ~code ~http =
     then text ^ certificate_hint
     else text
   in
-  if body_has "subscription_sharing_usage_limit_exceeded" then
+  if body_or_code "subscription_sharing_usage_limit_exceeded" then
     ( "provider.chatgpt-limit",
       Option.value token_sharing ~default:message )
   else if
-    body_has "subscription_sharing_workplace_individual_usage_limit_exceeded"
+    body_or_code "subscription_sharing_workplace_individual_usage_limit_exceeded"
   then
     ( "provider.chatgpt-workspace-limit",
       Option.value token_sharing ~default:message )
@@ -1726,12 +1726,12 @@ let session_error_of ~problem ~message ~body ~status ~code ~http =
     | Some refusal -> refusal.reason <> None && refusal.workspace <> None
     | None -> false
   then ("provider.go-access", with_hint message)
-  else if body_has "FreeLimitGoActiveError" then
+  else if problem = "quota" && body_has "FreeLimitGoActiveError" then
     ( "provider.go-active",
       "OpenCode Go is active. Switch to an OpenCode Go model to keep \
        going." )
-  else if body_has "FreeUsageLimitError" then ("provider.free-limit", free_usage_limit_message)
-  else if body_has "BudgetLimitError" then
+  else if problem = "quota" && body_has "FreeUsageLimitError" then ("provider.free-limit", free_usage_limit_message)
+  else if problem = "quota" && body_has "BudgetLimitError" then
     if body_string_field body "coverage" = Some "models" then
       ( "provider.model-budget-limit",
         "You've reached the spend limit for this model. Switch models \
@@ -1740,7 +1740,7 @@ let session_error_of ~problem ~message ~body ~status ~code ~http =
       ( "provider.budget-limit",
         "Workspace usage limit reached. Model use is paused until the \
          limit resets." )
-  else if body_has "GoUsageLimitError" then
+  else if problem = "quota" && body_has "GoUsageLimitError" then
     let name =
       match body_string_field body "limitName" with
       | Some name -> name ^ " "
@@ -3132,10 +3132,19 @@ let openai_messages ?paths ?(exclude_result_ids = [])
             (match Message.llm_user_text message with
              | Some text -> [ Provider_openai.User text ]
              | None -> [])
-        | Message.System { text; _ } -> [ Provider_openai.System text ]
+        | Message.System { text; _ } ->
+            [ Provider_openai.System_update text ]
         | Message.Assistant { content; _ } ->
             let text, reasoning, _signature, calls, results =
               assistant_parts ~async_enabled content
+            in
+            let reasoning_parts =
+              List.filter_map
+                (function
+                  | Message.Reasoning { text; native; _ } ->
+                      Some (text, native)
+                  | _ -> None)
+                content
             in
             let results =
               List.filter
@@ -3144,11 +3153,14 @@ let openai_messages ?paths ?(exclude_result_ids = [])
                 results
             in
             let assistant =
-              if text = "" && reasoning = None && calls = [] then []
+              if
+                text = "" && reasoning = None && calls = []
+                && reasoning_parts = []
+              then []
               else
                 [
                   Provider_openai.Assistant
-                    { text; reasoning; tool_calls = calls };
+                    { text; reasoning; reasoning_parts; tool_calls = calls };
                 ]
             in
             List.map
@@ -3195,7 +3207,8 @@ let anthropic_messages ?paths ?(keep_effort_markers = false)
             (match Message.llm_user_text message with
              | Some text -> [ Provider_anthropic.User text ]
              | None -> [])
-      | Message.System _ -> []
+      | Message.System { text; _ } ->
+          [ Provider_anthropic.System_update text ]
       | Message.Assistant { content; model; _ } ->
           let text, thinking, signature, calls, results =
             assistant_parts content
@@ -3573,7 +3586,8 @@ let alibaba_chat_messages ?paths (request : Session_runner.request) =
             (match Message.llm_user_text message with
              | Some text -> [ Provider_alibaba.Chat_user text ]
              | None -> [])
-        | Message.System { text; _ } -> [ Provider_alibaba.Chat_system text ]
+        | Message.System { text; _ } ->
+            [ Provider_alibaba.Chat_system_update text ]
         | Message.Assistant { content; _ } ->
             reject_compaction ~route:"OpenAI Chat" content;
             let text, reasoning, _signature, calls, results =
@@ -3621,7 +3635,8 @@ let alibaba_messages_messages ?paths (request : Session_runner.request) =
             (match Message.llm_user_text message with
              | Some text -> [ Provider_alibaba.Messages_user text ]
              | None -> [])
-      | Message.System _ -> []
+      | Message.System { text; _ } ->
+          [ Provider_alibaba.Messages_system_update text ]
       | Message.Assistant { content; _ } ->
           let text, thinking, signature, calls, results =
             assistant_parts content
@@ -3661,13 +3676,10 @@ let alibaba_messages_messages ?paths (request : Session_runner.request) =
           [])
     (Compaction.window_history request.history)
 
+(* History System messages are chronological updates lowered in
+   place (native/wrapped), never hoisted into top-level system. *)
 let anthropic_system (request : Session_runner.request) =
-  let from_history =
-    List.filter_map
-      (function Message.System { text; _ } -> Some text | _ -> None)
-      request.history
-  in
-  List.filter (fun text -> text <> "") (request.system @ from_history)
+  List.filter (fun text -> text <> "") request.system
 
 (* ---------- request construction ---------- *)
 
@@ -4123,7 +4135,13 @@ let native_keys_of_route = function
       ]
   | Alibaba_messages ->
       [ "effort"; "thinking"; "region"; "workspaceID" ]
-  | Anthropic_messages -> [ "thinking"; "contextManagement" ]
+  | Anthropic_messages ->
+      [
+        "thinking"; "contextManagement"; "context_management"; "metadata";
+        "serviceTier"; "service_tier"; "speed"; "container";
+        "inferenceGeo"; "inference_geo"; "cacheControl"; "cache_control";
+        "outputConfig"; "output_config";
+      ]
   | Openai_chat -> []
 
 let body_or_fail = function
@@ -4362,17 +4380,54 @@ let prepare_inner config (request : Session_runner.request) =
                 native_context_management =
                   Option.map message_json_of_json
                     (first_some
-                       [ json_field "contextManagement" overlay;
-                         json_field "contextManagement" settings ]);
+                       [
+                         json_field "context_management" overlay;
+                         json_field "context_management" settings;
+                         json_field "contextManagement" overlay;
+                         json_field "contextManagement" settings;
+                       ]);
                 metadata =
                   Option.map message_json_of_json
                     (first_some
                        [ json_field "metadata" overlay;
                          json_field "metadata" settings ]);
                 service_tier =
-                  generation_string [ "serviceTier"; "service_tier" ]
+                  generation_string [ "service_tier"; "serviceTier" ]
                     settings overlay;
                 output_effort = frozen_effort;
+                speed = generation_string [ "speed" ] settings overlay;
+                container =
+                  Option.map message_json_of_json
+                    (first_some
+                       [ json_field "container" overlay;
+                         json_field "container" settings ]);
+                inference_geo =
+                  generation_string [ "inference_geo"; "inferenceGeo" ]
+                    settings overlay;
+                cache_control =
+                  Option.map message_json_of_json
+                    (first_some
+                       [
+                         json_field "cache_control" overlay;
+                         json_field "cache_control" settings;
+                         json_field "cacheControl" overlay;
+                         json_field "cacheControl" settings;
+                       ]);
+                output_format =
+                  Option.bind
+                    (first_some
+                       [
+                         json_field "output_config" overlay;
+                         json_field "output_config" settings;
+                         json_field "outputConfig" overlay;
+                         json_field "outputConfig" settings;
+                       ])
+                    (fun config ->
+                      Option.map message_json_of_json
+                        (json_field "format" (Some config)));
+                system_updates =
+                  resolved.model.capabilities.system_updates;
+                tool_updates = resolved.model.capabilities.tools_updates;
                 cache = cache_policy_of_settings settings;
                 cache_explicit = cache_explicit_of_settings settings;
               }

@@ -458,7 +458,7 @@ let run_summary ops ~session_id ~agent ~entries ~window ~keep_id ~prompt ~budget
                   session retry policy; a Failure (template) never
                   retries. *)
                let retry_state : Session_runner.retry_state =
-                 { general = 0; timeouts = 0; unreachable_waited_ms = 0 }
+                 Session_runner.fresh_retry_state ()
                in
                let retry_attempt = ref 1 in
                let retry_decision error =
@@ -605,7 +605,7 @@ let run_native ops ~session_id ~agent ~model ~entries ~window ~budget ~spend =
       (List.map Compaction.entry_of_message messages)
   in
   let retry_state : Session_runner.retry_state =
-    { general = 0; timeouts = 0; unreachable_waited_ms = 0 }
+    Session_runner.fresh_retry_state ()
   in
   let retry_attempt = ref 1 in
   let rec attempt ~messages ~rejections ~rejected ~as_text =

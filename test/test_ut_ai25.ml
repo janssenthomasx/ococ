@@ -316,7 +316,7 @@ let model ?(package = None) ?(settings = None) ~provider ~id () :
         reasoning_updates = None;
         reasoning_block_binding = None;
         tools_async = None;
-        tools_freeform = None;
+        tools_freeform = None; tools_updates = []; system_updates = None;
       };
     variants = [];
     released = 0.;

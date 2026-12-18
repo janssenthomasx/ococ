@@ -1043,7 +1043,7 @@ let bedrock_messages ?paths (request : Session_runner.request) =
             (match Message.llm_user_text message with
              | Some text -> [ Provider_bedrock.User text ]
              | None -> [])
-      | Message.System _ -> []
+      | Message.System { text; _ } -> [ Provider_bedrock.System text ]
       | Message.Assistant { content; model; _ } ->
           RP.reject_compaction ~route:"Bedrock Converse" content;
           let text, reasoning, signature, calls, results =
@@ -1378,6 +1378,10 @@ let body_of config (request : Session_runner.request) resolved =
             freeform_formats =
               Option.value resolved.model.capabilities.tools_freeform
                 ~default:[];
+            tool_updates = resolved.model.capabilities.tools_updates;
+            tool_update_extension =
+              List.mem resolved.model.provider_id
+                [ "openai"; "azure"; "opencode"; "cloudflare-ai-gateway" ];
             options;
           }
     | Gemini | Vertex_gemini ->
@@ -1971,8 +1975,8 @@ let prepare_inner config (request : Session_runner.request) =
 
 exception Provider_failure of Provider_openai.error
 
-let stream_sse_parser (transport_request : Provider_transport.request) ~step
-    ~finish ~on_event =
+let stream_sse_parser ?include_done ?terminal
+    (transport_request : Provider_transport.request) ~step ~finish ~on_event =
   let emit events = List.iter on_event events in
   let info = ref None in
   let attach (e : Provider_openai.error) =
@@ -1984,7 +1988,7 @@ let stream_sse_parser (transport_request : Provider_transport.request) ~step
   in
   try
     match
-      Provider_transport.send_sse
+      Provider_transport.send_sse ?include_done ?terminal
         ~on_info:(fun received -> info := Some received)
         transport_request ~on_payload:(fun payload ->
           match step payload with
@@ -2011,7 +2015,7 @@ let stream_responses ?(metadata_key = "openresponses") ?include_raw
     Provider_responses.create_parser ~metadata_key ?include_raw ~custom_tools
       ()
   in
-  stream_sse_parser transport_request
+  stream_sse_parser ~terminal:Stream.responses_terminal transport_request
     ~step:(Provider_responses.step parser)
     ~finish:(fun () ->
       if parser.finished then Ok []
@@ -2209,7 +2213,10 @@ let stream_gemini ?metadata_key ?route ?include_raw transport_request
     ~on_event =
   stream_gemini_with
     ~send_sse:(fun request ~on_payload ->
-      Provider_transport.send_sse request ~on_payload)
+      (* gemini defines no terminal predicate; continuation hops
+         are driven by finishReason, not by frame truncation. *)
+      Provider_transport.send_sse ~terminal:Stream.never_terminal request
+        ~on_payload)
     ?metadata_key ?route ?include_raw transport_request ~on_event
 
 let stream_bedrock ?include_raw transport_request ~on_event =
@@ -2256,10 +2263,11 @@ let stream_vertex_messages ?include_raw transport_request ~on_event =
   try
     match
       (if Option.value include_raw ~default:false then
-         Provider_transport.send_sse transport_request
+         Provider_transport.send_sse ~terminal:Stream.never_terminal
+           transport_request
        else
          Provider_transport.send_sse ~events:Provider_anthropic.sse_events
-           transport_request)
+           ~terminal:Stream.never_terminal transport_request)
         ~on_payload:(fun payload ->
           match Provider_anthropic.step parser payload with
           | Ok events -> List.iter on_event events
@@ -2338,7 +2346,9 @@ let stream ?on_event ?(include_raw = false) config request =
               ~on_event:emit
         | Vertex_mistral ->
             let parser = Provider_mistral.create_parser ~include_raw () in
-            stream_sse_parser transport_request
+            (* mistral-chat: sseWithDone framing, [DONE] terminal. *)
+            stream_sse_parser ~include_done:true
+              ~terminal:Stream.done_terminal transport_request
               ~step:(Provider_mistral.step parser)
               ~finish:(fun () -> Provider_mistral.finish_events parser)
               ~on_event:emit
@@ -2392,8 +2402,8 @@ let stream ?on_event ?(include_raw = false) config request =
              with
              | Some result -> result
              | None ->
-            stream_sse_parser transport_request
-              ~step:(Provider_meta.step parser)
+            stream_sse_parser ~terminal:Stream.responses_terminal
+              transport_request ~step:(Provider_meta.step parser)
               ~finish:(fun () ->
                 if parser.Provider_meta.inner.finished then Ok []
                 else
@@ -2413,8 +2423,8 @@ let stream ?on_event ?(include_raw = false) config request =
             let parser =
               Provider_meta.create_messages_parser ~include_raw ()
             in
-            stream_sse_parser transport_request
-              ~step:(Provider_meta.messages_step parser)
+            stream_sse_parser ~terminal:Stream.never_terminal
+              transport_request ~step:(Provider_meta.messages_step parser)
               ~finish:(fun () ->
                 if Provider_meta.messages_finished parser then Ok []
                 else
@@ -2448,8 +2458,8 @@ let stream ?on_event ?(include_raw = false) config request =
              with
              | Some result -> result
              | None ->
-            stream_sse_parser transport_request
-              ~step:(Provider_alibaba.responses_step parser)
+            stream_sse_parser ~terminal:Stream.responses_terminal
+              transport_request ~step:(Provider_alibaba.responses_step parser)
               ~finish:(fun () ->
                 if parser.Provider_alibaba.inner.finished then Ok []
                 else

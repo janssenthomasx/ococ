@@ -7827,7 +7827,106 @@ let take_turn_error session_id message =
    compaction deliver() retries (compaction.ts policy input:
    agent/model are the session context's). *)
 let retry_hook_decision ctx ~session_id ~agent_id ~model ~attempt ~error
-    ~retry ~delay_ms =
+    ?body ~retry ~delay_ms () =
+  (* Built-in provider retry hooks (plugin/provider/*.ts), applied
+     before external session.retry plugins as in the original
+     registration order: Claude Agent never replays a turn;
+     ChatGPT token-sharing refusal codes in the response body are
+     terminal; Google AI Plan transient 503/504 gets exactly two
+     retries at 2s/4s; Google/Snowflake 401 at the first retry
+     force-refreshes the saved OAuth credential and replays once
+     immediately (Snowflake refresh failure is fatal in the
+     original, so it propagates; Google's is swallowed). *)
+  let contains haystack needle =
+    let h = String.length haystack and n = String.length needle in
+    let rec go i = i + n <= h && (String.sub haystack i n = needle || go (i + 1)) in
+    n = 0 || go 0
+  in
+  let active_oauth integration_id method_id =
+    match Credential.active_entry ctx.credentials integration_id with
+    | Some ({ Credential.value = Credential.OAuth { method_id = actual; _ }; _ } as entry)
+      when actual = method_id ->
+        Some entry
+    | _ -> None
+  in
+  let force_refresh integration_id method_id ~fatal =
+    match (!oauth_env_hook, active_oauth integration_id method_id) with
+    | Some build, Some entry -> (
+        let rejected =
+          match entry.Credential.value with
+          | Credential.OAuth { access; _ } -> Some access
+          | _ -> None
+        in
+        (* Stale check: another process/turn may already have
+           refreshed past the rejected token. *)
+        match Credential.get ctx.credentials entry.id with
+        | Some current
+          when (match current.Credential.value with
+                | Credential.OAuth { access; _ } -> Some access <> rejected
+                | _ -> false) ->
+            true
+        | _ -> (
+            match
+              Oauth_exec.refresh_impl (build ctx) ~integration_id
+                entry.Credential.value
+            with
+            | Some (Ok value) ->
+                ignore
+                  (Credential.update ctx.credentials entry.id ~value ());
+                (match ctx.wired with
+                 | Some wired ->
+                     ignore
+                       (Store_wiring.credential_update wired entry.id
+                          ~value ())
+                 | None -> ());
+                true
+            | Some (Error message) ->
+                if fatal then failwith message else false
+            | None -> false))
+    | _ -> false
+  in
+  let provider_id = model.Message.providerID in
+  let retry, delay_ms =
+    if provider_id = "claude-agent" then (false, delay_ms)
+    else if
+      provider_id = "openai"
+      && Option.is_some (active_oauth "openai" "chatgpt-token-sharing")
+      &&
+      match body with
+      | Some body ->
+          List.exists (contains body)
+            [
+              "subscription_sharing_usage_limit_exceeded";
+              "subscription_sharing_workplace_individual_usage_limit_exceeded";
+              "subscription_sharing_user_not_eligible";
+              "subscription_sharing_unsupported_capability";
+              "subscription_sharing_route_not_supported";
+              "subscription_sharing_invalid_user";
+              "chatpass_v2_scope_not_authorized";
+              "chatpass_v2_invalid_authorization_context";
+            ]
+      | None -> false
+    then (false, delay_ms)
+    else if
+      provider_id = "google-ai-plan" && retry
+      && List.mem error.Message.status [ Some 503; Some 504 ]
+    then
+      if attempt > 3 then (false, delay_ms)
+      else (true, 2000 lsl (attempt - 2))
+    else if
+      provider_id = "google-ai-plan" && error.Message.status = Some 401
+      && attempt = 2
+      && force_refresh "google-ai-plan" "google" ~fatal:false
+    then (true, 0)
+    else if
+      provider_id = "snowflake-cortex" && error.Message.status = Some 401
+      && attempt = 2
+      && Sys.getenv_opt "SNOWFLAKE_CORTEX_TOKEN" = None
+      && Sys.getenv_opt "SNOWFLAKE_CORTEX_PAT" = None
+      && force_refresh "snowflake-cortex" "browser" ~fatal:true
+    then (true, 0)
+    else (retry, delay_ms)
+  in
   let proposed = if retry then Some delay_ms else None in
   match ctx.plugin_wiring with
   | Some wiring
@@ -7842,8 +7941,19 @@ let retry_hook_decision ctx ~session_id ~agent_id ~model ~attempt ~error
               Session_cmd.json_of_message_json
                 (Message_json.model_ref_to_json model) );
             ( "error",
-              Session_cmd.json_of_message_json
-                (Message_json.error_to_json (session_error error)) );
+              let base =
+                Session_cmd.json_of_message_json
+                  (Message_json.error_to_json (session_error error))
+              in
+              match (base, body) with
+              | Json.Object fields, Some body ->
+                  Json.Object
+                    (fields
+                    @ [
+                        ( "response",
+                          Json.Object [ ("body", Json.String body) ] );
+                      ])
+              | _ -> base );
             ("attempt", Json.Number (string_of_int attempt));
             ( "decision",
               if retry then
@@ -8864,11 +8974,11 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
        plugin hook may refuse or override the delay
        (retry.ts decide). *)
     let retry_state : Session_runner.retry_state =
-      { general = 0; timeouts = 0; unreachable_waited_ms = 0 }
+      Session_runner.fresh_retry_state ()
     in
-    let retry_hook_decision ~attempt ~error ~retry ~delay_ms =
+    let retry_hook_decision ~attempt ~error ?body ~retry ~delay_ms () =
       retry_hook_decision ctx ~session_id:session.Session.id ~agent_id
-        ~model ~attempt ~error ~retry ~delay_ms
+        ~model ~attempt ~error ?body ~retry ~delay_ms ()
     in
     let rec attempt_loop attempt history =
       events := [];
@@ -8904,9 +9014,9 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
             | Some decision -> (
                 match
                   retry_hook_decision ~attempt:(attempt + 1)
-                    ~error:error.Session_runner.error
+                    ~error:error.Session_runner.error ?body:error.body
                     ~retry:decision.Session_runner.retry
-                    ~delay_ms:decision.Session_runner.delay_ms
+                    ~delay_ms:decision.Session_runner.delay_ms ()
                 with
                 | None -> Error error
                 | Some delay_ms ->
@@ -9670,8 +9780,14 @@ and build_compaction_executor ctx =
             (* compaction_exec encodes an unproposed decision as a
                negative delay (see its retry_decision). *)
             retry_hook_decision ctx ~session_id ~agent_id:agent ~model
-              ~attempt ~error ~retry:(delay_ms >= 0)
-              ~delay_ms:(abs delay_ms));
+              ~attempt ~error
+              ?body:
+                (match !last_provider_error with
+                 | Some provider_error
+                   when provider_error.Session_runner.error == error ->
+                     provider_error.body
+                 | _ -> None)
+              ~retry:(delay_ms >= 0) ~delay_ms:(abs delay_ms) ());
         (* Job.runningBackground: codemode + shell/image/video +
            subagent jobs, as OutstandingItem shapes. *)
         running_background =
@@ -15452,12 +15568,17 @@ let configure_generate_ops ctx =
           }
         in
         (match
-           Runner_routing.stream
-             ~on_event:(function
-               | Turn.Text_delta { text = delta; _ } ->
-                   Buffer.add_string text delta
-               | _ -> ())
-             (runner_config ~tools:[] ~kind:"generate" ctx) request
+           (* model-retry.ts retryOneShot: text generation retries
+              only not-run failures, at most three times. Partial
+              text from a failed attempt is discarded. *)
+           Session_runner.retry_one_shot (fun () ->
+               Buffer.clear text;
+               Runner_routing.stream
+                 ~on_event:(function
+                   | Turn.Text_delta { text = delta; _ } ->
+                       Buffer.add_string text delta
+                   | _ -> ())
+                 (runner_config ~tools:[] ~kind:"generate" ctx) request)
          with
          | Ok _ -> Ok (Buffer.contents text)
          | Error error ->

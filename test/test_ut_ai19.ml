@@ -355,6 +355,7 @@ let () =
         {
           text = "";
           reasoning = None;
+          reasoning_parts = [];
           tool_calls =
             [
               {

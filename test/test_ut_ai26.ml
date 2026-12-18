@@ -112,10 +112,10 @@ let () =
       [
         Provider_openai.User "Think";
         Provider_openai.Assistant
-          { text = "Answer"; reasoning = Some "Thinking"; tool_calls = [] };
+          { text = "Answer"; reasoning = Some "Thinking"; reasoning_parts = []; tool_calls = [] };
         Provider_openai.User "Again";
         Provider_openai.Assistant
-          { text = "Answer only"; reasoning = None; tool_calls = [] };
+          { text = "Answer only"; reasoning = None; reasoning_parts = []; tool_calls = [] };
         Provider_openai.User "Continue";
       ]
   in
@@ -337,7 +337,7 @@ let model ?(package = None) ?(settings = None) ~provider ~id () :
         reasoning_updates = None;
         reasoning_block_binding = None;
         tools_async = None;
-        tools_freeform = None;
+        tools_freeform = None; tools_updates = []; system_updates = None;
       };
     variants = [];
     released = 0.;

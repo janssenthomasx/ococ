@@ -631,7 +631,15 @@ let map_usage usage_json =
           cacheReadInputTokens = cached;
           reasoningTokens = thoughts;
           totalTokens = total;
-          cost_usd = float_field "cost" usage;
+          cost_usd =
+            (match float_field "cost" usage with
+             | Some cost when Float.is_finite cost && cost >= 0. -> Some cost
+             | _ -> None);
+          cost_source =
+            (match float_field "cost" usage with
+             | Some cost when Float.is_finite cost && cost >= 0. ->
+                 Some "provider"
+             | _ -> None);
         }
 
 (* Continued requests retain the first request's input instead of

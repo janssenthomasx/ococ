@@ -166,7 +166,7 @@ let model ~provider ~id ~type_ ?package ?settings () :
         reasoning_updates = None;
         tools_async = None;
         reasoning_block_binding = None;
-        tools_freeform = None;
+        tools_freeform = None; tools_updates = []; system_updates = None;
       };
     variants = [];
     released = 0.;

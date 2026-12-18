@@ -14,7 +14,7 @@ let model_info ~id ~cost ~enabled ~type_ : Models_catalog.model_info =
     headers = None;
     body = None;
     capabilities =
-      { tools = true; input = [ "text" ]; output = [ "text" ]; temperature = None; reasoning_updates = None; tools_async = None; reasoning_block_binding = None; tools_freeform = None };
+      { tools = true; input = [ "text" ]; output = [ "text" ]; temperature = None; reasoning_updates = None; tools_async = None; reasoning_block_binding = None; tools_freeform = None; tools_updates = []; system_updates = None };
     variants = [];
     released = 0.;
     cost;

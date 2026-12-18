@@ -91,6 +91,13 @@ type request = {
      (openai-freeform.ts tools(request)); empty: freeform tools
      go out as JSON tools. *)
   freeform_formats : string list;
+  (* capabilities.tools.updates kinds + whether this route is
+     the OpenAI-extension Responses encoding (openai/azure/
+     opencode/cloudflare) that declares tools in place via a
+     leading additional_tools item. Generic open-responses
+     routes fold. *)
+  tool_updates : string list;
+  tool_update_extension : bool;
   options : options;
 }
 
@@ -120,6 +127,8 @@ let default_request ~provider ~model messages =
        | "meta" -> Some "meta"
        | _ -> Some "openai");
     freeform_formats = [];
+    tool_updates = [];
+    tool_update_extension = false;
     options = default_options;
   }
 
@@ -282,7 +291,7 @@ let lower_content_part ?(provider = "openai") = function
       lower_media_part ~provider ?native asset filename
 
 let lower_message ~provider ?(custom = []) ?(call_names = []) = function
-  | Provider_openai.System text ->
+  | Provider_openai.System text | Provider_openai.System_update text ->
       [
         obj
           [
@@ -304,27 +313,115 @@ let lower_message ~provider ?(custom = []) ?(call_names = []) = function
                   [ obj [ ("type", str "input_text"); ("text", str text) ] ] );
             ];
         ]
-  | Provider_openai.Assistant { text; reasoning; tool_calls } ->
+  | Provider_openai.Assistant
+      { text; reasoning; reasoning_parts; tool_calls } ->
+      (* open-responses.ts lowerReasoning: replay only parts whose
+         native metadata belongs to this route; valid itemId and
+         encrypted_content (string or null) survive, empty text
+         with encrypted still replays, same id merges summary and
+         a later string encrypted wins. Direct callers with no
+         parts keep the legacy single-item shape. *)
       let reasoning_items =
-        match reasoning with
-        | Some text when text <> "" ->
-            [
+        if reasoning_parts = [] then
+          match reasoning with
+          | Some text when text <> "" ->
+              [
+                obj
+                  [
+                    ("type", str "reasoning");
+                    ( "summary",
+                      Message.Array
+                        [
+                          obj
+                            [
+                              ("type", str "summary_text");
+                              ("text", str text);
+                            ];
+                        ] );
+                    ("encrypted_content", Message.Null);
+                  ];
+              ]
+          | _ -> []
+        else
+          let lowered =
+            List.filter_map
+              (fun (text, native) ->
+                let metadata =
+                  match native with
+                  | Some entries -> List.assoc_opt provider entries
+                  | None -> None
+                in
+                match metadata with
+                | Some (Message.Object _ as metadata) ->
+                    let id =
+                      match string_field "itemId" metadata with
+                      | Some id -> (
+                          match String.index_opt id '_' with
+                          | Some sep
+                            when sep > 0
+                                 && sep < String.length id - 1 ->
+                              Some id
+                          | _ -> None)
+                      | None -> None
+                    in
+                    let encrypted =
+                      match field "reasoningEncryptedContent" metadata with
+                      | Some (Message.String _ as value) -> Some value
+                      | Some Message.Null -> Some Message.Null
+                      | _ -> None
+                    in
+                    if text = "" && encrypted = None then None
+                    else if
+                      text = ""
+                      && encrypted = Some Message.Null
+                    then None
+                    else Some (id, text, encrypted)
+                | _ -> None)
+              reasoning_parts
+          in
+          let merged =
+            List.fold_left
+              (fun acc (id, text, encrypted) ->
+                match id with
+                | Some id
+                  when List.exists
+                         (fun (existing, _, _) -> existing = Some id)
+                         acc ->
+                    List.map
+                      (fun (existing, texts, old_encrypted) ->
+                        if existing = Some id then
+                          ( existing,
+                            texts @ [ text ],
+                            match encrypted with
+                            | Some (Message.String _) -> encrypted
+                            | _ -> old_encrypted )
+                        else (existing, texts, old_encrypted))
+                      acc
+                | _ -> acc @ [ (id, [ text ], encrypted) ])
+              [] lowered
+          in
+          List.map
+            (fun (id, texts, encrypted) ->
               obj
-                [
-                  ("type", str "reasoning");
-                  ( "summary",
-                    Message.Array
-                      [
-                        obj
-                          [
-                            ("type", str "summary_text");
-                            ("text", str text);
-                          ];
-                      ] );
-                  ("encrypted_content", Message.Null);
-                ];
-            ]
-        | _ -> []
+                ([ ("type", str "reasoning") ]
+                @ opt_field "id" (Option.map str id) []
+                @ [
+                    ( "summary",
+                      Message.Array
+                        (List.filter_map
+                           (fun text ->
+                             if text = "" then None
+                             else
+                               Some
+                                 (obj
+                                    [
+                                      ("type", str "summary_text");
+                                      ("text", str text);
+                                    ]))
+                           texts) );
+                  ]
+                @ opt_field "encrypted_content" encrypted []))
+            merged
       in
       let text_items =
         if text = "" then []
@@ -715,8 +812,45 @@ let body request =
         | _ -> [])
       request.messages
   in
+  (* openai-responses.ts lowerToolLayout: on extension routes
+     whose model tools.updates includes add (and no automatic
+     context_management), non-hosted tools declare in a leading
+     additional_tools item; hosted stay top-level. Declared
+     empty falls back to top-level for everything. *)
+  let declares_in_place =
+    request.tool_update_extension
+    && request.context_management = []
+    && List.mem "add" request.tool_updates
+  in
+  let declared_tools =
+    if declares_in_place then
+      List.filter (fun (tool : tool) -> tool.native = None) request.tools
+    else []
+  in
+  let top_tools =
+    if declared_tools = [] then request.tools
+    else List.filter (fun (tool : tool) -> tool.native <> None) request.tools
+  in
+  let lower_declared (tool : tool) =
+    lower_tool ~provider:request.provider
+      ~native_tool_key:request.native_tool_key
+      ?custom:(List.assoc_opt tool.name custom) tool
+  in
+  let head =
+    if declared_tools = [] then []
+    else
+      [
+        obj
+          [
+            ("type", str "additional_tools");
+            ("role", str "developer");
+            ( "tools",
+              Message.Array (List.map lower_declared declared_tools) );
+          ];
+      ]
+  in
   let input =
-    lower_system request.system
+    head @ lower_system request.system
     @ List.concat_map
         (lower_message ~provider:request.provider ~custom ~call_names)
         request.messages
@@ -868,7 +1002,7 @@ let body request =
   in
   let fields =
     if
-      request.tools = [] && request.hosted_tools = []
+      top_tools = [] && request.hosted_tools = []
       && request.persistent_deadline = None
     then fields
     else
@@ -876,12 +1010,7 @@ let body request =
       @ [
           ( "tools",
             Message.Array
-              (List.map
-                 (fun (tool : tool) ->
-                   lower_tool ~provider:request.provider
-                     ~native_tool_key:request.native_tool_key
-                     ?custom:(List.assoc_opt tool.name custom) tool)
-                 request.tools
+              (List.map lower_declared top_tools
               @ request.hosted_tools
               @
               if request.persistent_deadline <> None then
@@ -998,6 +1127,12 @@ let map_usage usage_json =
                        (Provider_openai.sum_tokens [ cached; cache_write ])
                        ~default:0.))
       in
+      let cost_usd, cost_source =
+        Turn.reported_billing ~cost:(float_field "cost" usage)
+          ~copilot_nano_aiu:
+            (Option.bind (field "copilot_usage" usage)
+               (float_field "total_nano_aiu"))
+      in
       Some
         {
           Turn.empty_usage with
@@ -1011,6 +1146,8 @@ let map_usage usage_json =
             (match float_field "total_tokens" usage with
              | Some _ as total -> total
              | None -> Provider_openai.sum_tokens [ input; output ]);
+          cost_usd;
+          cost_source;
         }
 
 (* --- stream parser --- *)

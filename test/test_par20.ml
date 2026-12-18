@@ -8,7 +8,8 @@ let err ?code ~type_ ~retryable message =
     { Message.type_; message; status = None; retryAfterMs = None }
 
 let fresh_state () : Session_runner.retry_state =
-  { general = 0; timeouts = 0; unreachable_waited_ms = 0 }
+  Session_runner.fresh_retry_state ~jitter:(fun () -> 1.0)
+    ~now_ms:(fun () -> 0) ()
 
 let decide state error =
   match Session_runner.retry_policy_decision state error with

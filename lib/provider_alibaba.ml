@@ -222,6 +222,7 @@ let body_fields = function Message.Object fields -> fields | _ -> []
 
 type chat_message =
   | Chat_system of string
+  | Chat_system_update of string
   | Chat_user of string
   | Chat_user_audio of { media_type : string; data : string }
   (* Canonical parts: Alibaba Chat extends OpenAI Chat lowering
@@ -287,6 +288,8 @@ let audio_format media_type =
 
 let lower_chat_message ?(custom = []) = function
   | Chat_system text -> Provider_openai.lower_message (System text)
+  | Chat_system_update text ->
+      Provider_openai.lower_message (System_update text)
   | Chat_user text -> Provider_openai.lower_message (User text)
   | Chat_user_audio { media_type; data } ->
       (* audioData: "data-url" *)
@@ -312,7 +315,7 @@ let lower_chat_message ?(custom = []) = function
   | Chat_user_content parts ->
       Provider_openai.lower_message (User_content parts)
   | Chat_assistant { text; reasoning; tool_calls } ->
-      Provider_openai.lower_message ~custom (Assistant { text; reasoning; tool_calls })
+      Provider_openai.lower_message ~custom (Assistant { text; reasoning; reasoning_parts = []; tool_calls })
   | Chat_assistant_content parts ->
       Provider_openai.lower_message (Assistant_content parts)
   | Chat_assistant_compaction { provider; id; encrypted; text } ->
@@ -326,13 +329,15 @@ let lower_chat_message ?(custom = []) = function
 let lower_chat_message_cached ?(custom = []) marker = function
   | Chat_system text ->
       Provider_openai.lower_message_cached marker (System text)
+  | Chat_system_update text ->
+      Provider_openai.lower_message_cached marker (System_update text)
   | Chat_user text -> Provider_openai.lower_message_cached marker (User text)
   | Chat_user_audio _ as message -> lower_chat_message ~custom message
   | Chat_user_content parts ->
       Provider_openai.lower_message_cached marker (User_content parts)
   | Chat_assistant { text; reasoning; tool_calls } ->
       Provider_openai.lower_message_cached ~custom marker
-        (Assistant { text; reasoning; tool_calls })
+        (Assistant { text; reasoning; reasoning_parts = []; tool_calls })
   | Chat_assistant_content parts ->
       Provider_openai.lower_message_cached marker (Assistant_content parts)
   | Chat_assistant_compaction { provider; id; encrypted; text } ->
@@ -377,13 +382,14 @@ let chat_body request =
      system+messages breakpoints, manual hints lower on any model. *)
   let placeholder = function
     | Chat_system text -> Provider_openai.System text
+    | Chat_system_update text -> Provider_openai.System_update text
     | Chat_user text -> Provider_openai.User text
     | Chat_user_audio _ ->
         Provider_openai.Assistant
-          { text = ""; reasoning = Some ""; tool_calls = [] }
+          { text = ""; reasoning = Some ""; reasoning_parts = []; tool_calls = [] }
     | Chat_user_content parts -> Provider_openai.User_content parts
     | Chat_assistant { text; reasoning; tool_calls } ->
-        Provider_openai.Assistant { text; reasoning; tool_calls }
+        Provider_openai.Assistant { text; reasoning; reasoning_parts = []; tool_calls }
     | Chat_assistant_content parts -> Provider_openai.Assistant_content parts
     | Chat_assistant_compaction { provider; id; encrypted; text } ->
         Provider_openai.Assistant_compaction
@@ -474,6 +480,7 @@ let chat_body request =
 type reasoning_part = { text : string; signature : string option }
 
 type messages_message =
+  | Messages_system_update of string
   | Messages_user of string
   | Messages_user_content of Ai_core.Content_part.t list
   | Messages_assistant of {
@@ -527,6 +534,8 @@ let default_messages_request ~model messages =
   }
 
 let _lower_messages_message = function
+  | Messages_system_update text ->
+      Provider_anthropic.lower_message (System_update text)
   | Messages_user text -> Provider_anthropic.lower_message (User text)
   | Messages_user_content parts ->
       Provider_anthropic.lower_message (User_content parts)
@@ -592,6 +601,7 @@ let messages_body request =
         Ok (type_, budget)
   in
   let placeholder = function
+    | Messages_system_update text -> Provider_anthropic.System_update text
     | Messages_user text -> Provider_anthropic.User text
     | Messages_user_content parts -> Provider_anthropic.User_content parts
     | Messages_assistant_content parts ->

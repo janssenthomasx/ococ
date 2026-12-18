@@ -52,6 +52,15 @@ type capabilities = {
      only), or config capabilities.freeform. None/empty: freeform
      tools go out as JSON tools. *)
   tools_freeform : string list option;
+  (* capabilities.tools.updates: bundled ai catalog
+     (providers/catalog/{anthropic,openai,opencode}.json) kinds
+     add/remove/replace; core models.dev does not read it. *)
+  tools_updates : string list;
+  (* capabilities.systemUpdates: models.dev
+     api.capabilities.system_updates === true, or config
+     compatibility.supportsSystemUpdates (may turn off). None
+     keeps protocol model-id detection. *)
+  system_updates : bool option;
 }
 
 type variant = {
@@ -168,7 +177,7 @@ let empty_model provider_id id =
     headers = None;
     body = None;
     capabilities =
-      { tools = true; input = [ "text"; "image" ]; output = [ "text" ]; temperature = None; reasoning_updates = None; reasoning_block_binding = None; tools_async = None; tools_freeform = None };
+      { tools = true; input = [ "text"; "image" ]; output = [ "text" ]; temperature = None; reasoning_updates = None; reasoning_block_binding = None; tools_async = None; tools_freeform = None; tools_updates = []; system_updates = None };
     variants = [];
     released = 0.;
     cost = [];
@@ -828,10 +837,55 @@ let mode_cost ~collect ~today ~provider_id ~model_id ~source_cost
               Option.bind now (fun item -> item.case_promotion),
               None ))
 
+(* Bundled ai catalog tool-update kinds by provider/model
+   (packages/ai/src/providers/catalog/*.json). Only these
+   provider routes carry them; other hosts of the same protocol
+   fold tool changes. *)
+let bundled_tool_updates provider_id model_id =
+  let all = [ "add"; "remove"; "replace" ] in
+  let anthropic_models =
+    [
+      "claude-fable-5"; "claude-fable-5-1"; "claude-fable-5-2";
+      "claude-haiku-5-5"; "claude-opus-4-8"; "claude-opus-5";
+      "claude-opus-5-5"; "claude-sonnet-5-5";
+    ]
+  in
+  let openai_models =
+    [
+      "gpt-5.6"; "gpt-5.6-cyber"; "gpt-5.6-luna"; "gpt-5.6-sol";
+      "gpt-5.6-terra"; "gpt-6-astra"; "gpt-6-astra-healthcare";
+      "gpt-6-cyber"; "gpt-6-luna"; "gpt-6-sol"; "gpt-6.1-sol";
+      "gpt-6.1-sol-healthcare"; "gpt-6.1-terra"; "gpt-6.2-astra";
+      "gpt-6.2-astra-healthcare"; "gpt-6.2-sol";
+      "gpt-6.2-sol-healthcare"; "gpt-6.3-astra";
+      "gpt-6.3-astra-healthcare"; "gpt-daybreak-blue-latest";
+      "gpt-daybreak-red-latest";
+    ]
+  in
+  match provider_id with
+  | "anthropic" when List.mem model_id anthropic_models -> all
+  | "openai" when List.mem model_id openai_models -> all
+  | "opencode" ->
+      if model_id = "kimi-k3" then [ "add" ]
+      else if
+        List.mem model_id anthropic_models
+        || List.mem model_id
+             [
+               "gpt-5.6-luna"; "gpt-5.6-sol"; "gpt-5.6-terra";
+               "gpt-6-astra"; "gpt-6-luna"; "gpt-6-sol"; "gpt-6.1-sol";
+               "gpt-6.2-astra"; "gpt-6.2-sol"; "gpt-6.3-astra";
+               "gemini-4-argon"; "gemini-4-carbon";
+               "gemini-4-hydrogen"; "gemini-4-neon";
+             ]
+      then all
+      else []
+  | _ -> []
+
 type route = {
   package : string option;
   base_url : string option;
   effort_updates : bool option;
+  system_updates : bool option;
   (* models-dev.ts route freeform: api.capabilities.tools.freeform
      filtered to known formats. *)
   freeform : string list option;
@@ -925,7 +979,7 @@ let decode_route ~provider_id ~model_id ~type_ ~recommended model =
            package so voice offered() can match engines. *)
         match entries with
         | (protocol, entry) :: _ ->
-            Some { package = Some protocol; base_url = base_url entry; effort_updates = None; freeform = None }
+            Some { package = Some protocol; base_url = base_url entry; effort_updates = None; system_updates = None; freeform = None }
         | [] -> None
       else
         let suffix = if type_ = "speech" then "/speech" else "/" ^ type_ ^ "s" in
@@ -963,6 +1017,13 @@ let decode_route ~provider_id ~model_id ~type_ ~recommended model =
                 (match
                    Option.bind (field "capabilities" entry)
                      (field_bool "effort_updates")
+                 with
+                 | Some true -> Some true
+                 | _ -> None);
+              system_updates =
+                (match
+                   Option.bind (field "capabilities" entry)
+                     (field_bool "system_updates")
                  with
                  | Some true -> Some true
                  | _ -> None);
@@ -1070,6 +1131,9 @@ let decode_source_model ~collect ~today ~provider_id value =
                            Option.bind (field "tools" capabilities_json)
                              (field_bool "async");
                          tools_freeform = route.freeform;
+                         tools_updates =
+                           bundled_tool_updates provider_id id;
+                         system_updates = route.system_updates;
                        };
                      variants;
                      released = released_ms release_date;
@@ -1670,6 +1734,8 @@ let overlay_model ?provider_package provider_id id base (config : Json.t) =
             (match field_string_list "freeform" caps with
              | Some formats -> Some (known_freeform_formats formats)
              | None -> model.capabilities.tools_freeform);
+          tools_updates = model.capabilities.tools_updates;
+          system_updates = model.capabilities.system_updates;
         }
     | None -> model.capabilities
   in
@@ -1698,6 +1764,14 @@ let overlay_model ?provider_package provider_id id base (config : Json.t) =
     with
     | Some _ as binding ->
         { capabilities with reasoning_block_binding = binding }
+    | None -> capabilities
+  in
+  let capabilities =
+    match
+      Option.bind (field "compatibility" config)
+        (field_bool "supportsSystemUpdates")
+    with
+    | Some _ as updates -> { capabilities with system_updates = updates }
     | None -> capabilities
   in
   let limit = field "limit" config in
@@ -2673,6 +2747,11 @@ let model_of_json value =
                 Option.map known_freeform_formats
                   (Option.bind capabilities
                      (field_string_list "freeform"));
+              tools_updates =
+                bundled_tool_updates provider_id id;
+              system_updates =
+                Option.bind (field "compatibility" value)
+                  (field_bool "supportsSystemUpdates");
             };
           variants =
             (match field "variants" value with

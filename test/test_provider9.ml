@@ -288,7 +288,7 @@ let model ~provider ~id ~type_ () : Models_catalog.model_info =
         reasoning_updates = None;
         tools_async = None;
         reasoning_block_binding = None;
-        tools_freeform = None;
+        tools_freeform = None; tools_updates = []; system_updates = None;
       };
     variants = [];
     released = 1_700_000_000_000.;

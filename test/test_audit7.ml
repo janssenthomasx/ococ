@@ -23,7 +23,7 @@ let () =
       reasoning_updates = None;
       tools_async = Some true;
       reasoning_block_binding = None;
-        tools_freeform = None;
+        tools_freeform = None; tools_updates = []; system_updates = None;
     }
   in
   assert (caps.tools_async = Some true);

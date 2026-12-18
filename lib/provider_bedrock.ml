@@ -778,7 +778,17 @@ let lower_content_blocks state parts =
     parts
 
 let lower_message_with state = function
-  | System _ -> None
+  | System text ->
+      if String.trim text = "" then None
+      else
+        Some
+          (obj
+             [
+               ("role", str "user");
+               ( "content",
+                 Message.Array
+                   [ text_block (Provider_openai.wrap_system_update text) ] );
+             ])
   | User text ->
       if String.trim text = "" then None
       else
@@ -1136,7 +1146,9 @@ let lower_message_cached state marker_of = function
              [
                ("role", str "user");
                ( "content",
-                 Message.Array (with_cache_point (marker_of 0) [ text_block text ]) );
+                 Message.Array
+                   (with_cache_point (marker_of 0)
+                      [ text_block (Provider_openai.wrap_system_update text) ]) );
              ])
   | User text ->
       if String.trim text = "" then None

@@ -140,6 +140,7 @@ let () =
         {
           text = "";
           reasoning = None;
+          reasoning_parts = [];
           tool_calls = [ { id = "call_1"; name = "lookup"; input; native = None } ];
         };
       Provider_openai.Tool_result { id = "call_1"; content = "Missing input" };

@@ -59,7 +59,7 @@ let make_model ~provider_id ~id ?package () : Models_catalog.model_info =
           reasoning_updates = None;
           tools_async = None;
       reasoning_block_binding = None;
-        tools_freeform = None;
+        tools_freeform = None; tools_updates = []; system_updates = None;
       };
     variants = [];
     released = 1.;

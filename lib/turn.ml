@@ -49,6 +49,19 @@ type usage = {
   cost_source : string option;
 }
 
+(* reportedBilling: a finite non-negative usage.cost is the
+   provider-reported charge; otherwise Copilot's
+   copilot_usage.total_nano_aiu / 1e11. *)
+let reported_billing ~cost ~copilot_nano_aiu =
+  match cost with
+  | Some cost when Float.is_finite cost && cost >= 0. ->
+      (Some cost, Some "provider")
+  | _ -> (
+      match copilot_nano_aiu with
+      | Some nano when Float.is_finite nano && nano >= 0. ->
+          (Some (nano /. 1e11), Some "provider")
+      | _ -> (None, None))
+
 let empty_usage =
   {
     contextTokens = None;

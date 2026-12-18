@@ -523,6 +523,242 @@ let provider_error provider (error : Provider_transport.error) =
              | _ -> None);
         }
 
+(* ---------- one-shot retry + media read retry ---------- *)
+
+(* One attempt of a one-shot generation (generate.ts
+   retryOneShot / retryBeforeSecondRequest): how many HTTP
+   requests it issued, and the transport failure it ended on.
+   post/get flatten failures to gen_error for the wire, which
+   drops the status/code/headers/body Session_runner.not_run
+   judges by, so the attempt keeps the transport error beside
+   the gen_error until the retry decision is made. A success
+   clears it: a later decode failure is then judged from the
+   gen_error alone, not from an earlier read that recovered. *)
+type attempt_state = {
+  mutable requests : int;
+  mutable transport_error : Provider_transport.error option;
+}
+
+let fresh_attempt () = { requests = 0; transport_error = None }
+
+let note_request = function
+  | Some attempt -> attempt.requests <- attempt.requests + 1
+  | None -> ()
+
+let note_transport_error attempt error =
+  match attempt with
+  | Some attempt -> attempt.transport_error <- Some error
+  | None -> ()
+
+let note_transport_ok = function
+  | Some attempt -> attempt.transport_error <- None
+  | None -> ()
+
+(* Issue one HTTP request inside an attempt: count it before it
+   is sent (the original middleware counts at send start, so a
+   second request that fails still trips the guard). *)
+let http_call env ?attempt request =
+  note_request attempt;
+  match env.http request with
+  | Ok _ as ok ->
+      note_transport_ok attempt;
+      ok
+  | Error error ->
+      note_transport_error attempt error;
+      Error error
+
+let normalize_headers headers =
+  List.map
+    (fun (name, value) -> (String.lowercase_ascii name, String.trim value))
+    headers
+
+(* Transport failure in Session_runner.provider_error shape for
+   not_run / the retry schedule: problem becomes the reason tag
+   (Provider's unknown/incomplete-stream read as internal, the
+   only Provider spelling not_run accepts), http carries the
+   status and x-should-retry hint (synthesized from the flat
+   status/headers when no http context was retained), and
+   code/body/delivery ride along. retryAfterMs survives only
+   on QuotaExceeded / RateLimit / Provider reasons. *)
+let provider_error_of_transport (error : Provider_transport.error) =
+  let type_ =
+    match error.problem with
+    | "unknown" | "incomplete-stream" -> "internal"
+    | problem -> problem
+  in
+  let http =
+    match (error.http, error.status) with
+    | Some http, _ ->
+        Some
+          {
+            http with
+            Provider_error.headers =
+              normalize_headers http.Provider_error.headers
+              @ normalize_headers error.headers;
+          }
+    | None, Some status ->
+        Some
+          {
+            Provider_error.url = "";
+            status;
+            headers = normalize_headers error.headers;
+          }
+    | None, None -> None
+  in
+  Session_runner.provider_error ?code:error.code
+    ~raw_message:error.message ~retryable:error.retryable ?body:error.body
+    ?http ?delivery:error.delivery
+    {
+      Message.type_;
+      message = error.message;
+      status = error.status;
+      retryAfterMs =
+        (match error.problem with
+         | "quota" | "rate-limit" | "internal" | "unknown"
+         | "incomplete-stream" ->
+             error.retry_after_ms
+         | _ -> None);
+    }
+
+(* A failure with no transport error behind it (resolution, body
+   build, decode of a settled job): judge it from the gen_error
+   reason the same way providerError derived it. *)
+let provider_error_of_gen (gen : SM.gen_error) =
+  let make type_ message status retry_after_ms =
+    Session_runner.provider_error
+      {
+        Message.type_;
+        message;
+        status;
+        retryAfterMs = retry_after_ms;
+      }
+  in
+  match gen with
+  | SM.Provider_request { reason; message; status; retry_after_ms; _ } ->
+      let type_ =
+        match reason with
+        | "rate_limit" -> "rate-limit"
+        | "overloaded" | "provider" -> "internal"
+        | "authentication" -> "auth"
+        | "content_filter" -> "content-policy"
+        | "invalid_request" -> "invalid-request"
+        | other -> other
+      in
+      make type_ message status retry_after_ms
+  | SM.Invalid_request { message; _ } ->
+      make "invalid-request" message None None
+  | SM.Unavailable { message; _ } -> make "unavailable" message None None
+  | SM.Model_not_found { message; _ } ->
+      make "unsupported" message None None
+  | SM.Unsupported_model { message; _ } ->
+      make "unsupported" message None None
+  | SM.Video_not_found { message; _ } ->
+      make "unsupported" message None None
+
+(* generate.ts retryOneShot, with retryBeforeSecondRequest when
+   [guarded]: once a second HTTP request has started inside an
+   attempt, its failure settles as-is and the initial request is
+   never resubmitted (a queued job would be double-billed).
+   Unguarded (decisions) retries on not_run alone. The final
+   failure maps back to the attempt's gen_error unchanged. *)
+let one_shot ~guarded run =
+  let last_gen = ref None in
+  let attempt_run () =
+    let attempt = fresh_attempt () in
+    match run attempt with
+    | Ok _ as ok -> Ok ok
+    | Error gen ->
+        last_gen := Some gen;
+        if guarded && attempt.requests > 1 then Ok (Error gen)
+        else
+          Error
+            (match attempt.transport_error with
+             | Some error -> provider_error_of_transport error
+             | None -> provider_error_of_gen gen)
+  in
+  match Session_runner.retry_one_shot attempt_run with
+  | Ok result -> result
+  | Error _ -> Error (Option.get !last_gen)
+
+(* route/media.ts READ_RETRY: status/result reads of a queued
+   job retry transient failures -- exponential from 1s, jittered,
+   capped at 30s a gap, at most 8 retries; a RateLimit/Provider
+   retryAfterMs raises the gap, still capped at 30s. Only the
+   GET exchange retries: decode and terminal-state judgement
+   stay with the caller, outside this wrapper. *)
+let read_retry_max = 8
+let read_retry_max_delay_ms = 30_000
+
+(* AIError.isRetryable (schema/errors.ts) from the retained
+   transport fields: the x-should-retry hint on a failed
+   response decides outright (except the Go-active quota
+   refusal), RateLimit/Provider always retry, Timeout unless
+   its scope is the poll deadline, Network unless delivery was
+   rejected or accepted outside a read. *)
+let read_retryable (error : Provider_transport.error) =
+  let hint =
+    match error.status with
+    | Some status when status >= 400 ->
+        let headers =
+          (match error.http with
+           | Some http -> http.Provider_error.headers
+           | None -> [])
+          @ error.headers
+        in
+        Provider_transport.header_value "x-should-retry" headers
+    | _ -> None
+  in
+  if
+    error.problem = "quota"
+    && (match error.body with
+        | Some body -> PM.contains_sub body "FreeLimitGoActiveError"
+        | None -> false)
+  then false
+  else
+    match hint with
+    | Some "true" -> true
+    | Some "false" -> false
+    | _ -> (
+        match error.problem with
+        | "rate-limit" | "internal" | "unknown" | "incomplete-stream" ->
+            true
+        | "timeout" -> error.scope <> Some "poll"
+        | "network" ->
+            error.delivery <> Some "rejected"
+            && (error.delivery <> Some "accepted"
+               || error.operation = Some "read")
+        | _ -> false)
+
+let read_retry_delay_ms ~retry_index (error : Provider_transport.error) =
+  let base = min read_retry_max_delay_ms (1000 lsl min 5 retry_index) in
+  let jittered =
+    int_of_float
+      (Float.ceil (float_of_int base *. Session_runner.default_jitter ()))
+  in
+  let raised =
+    match (error.problem, error.retry_after_ms) with
+    | ( ("rate-limit" | "internal" | "unknown" | "incomplete-stream"),
+        Some retry_after ) ->
+        max jittered retry_after
+    | _ -> jittered
+  in
+  min read_retry_max_delay_ms raised
+
+let read_retry_http env ?attempt request =
+  let rec go retries =
+    match http_call env ?attempt request with
+    | Ok _ as ok -> ok
+    | Error error ->
+        if retries < read_retry_max && read_retryable error then begin
+          Unix.sleepf
+            (float_of_int (read_retry_delay_ms ~retry_index:retries error)
+            /. 1000.);
+          go (retries + 1)
+        end
+        else Error error
+  in
+  go 0
+
 (* A decode failure after the response arrived keeps its http
    status (media-protocol.ts text(): InvalidOutput / ContentFilter
    carry http); a body-build failure before sending has none and
@@ -761,7 +997,7 @@ let is_openai_compatible resolved =
      | None -> false
 
 let post env resolved route ~path ~body ?(content_type = "application/json")
-    ?(headers = []) ?(overlay = true) secret =
+    ?(headers = []) ?(overlay = true) ?attempt secret =
   match base_url_of resolved route with
   | None when is_openai_compatible resolved ->
       (* Config settings may omit the required baseURL: fail before
@@ -814,11 +1050,15 @@ let post env resolved route ~path ~body ?(content_type = "application/json")
             :: headers_for resolved secret @ headers)
           ~auth:(auth_of resolved secret) ~content_type ()
       in
-      (match env.http request with
+      (match http_call env ?attempt request with
        | Ok (info, body) -> Ok (info, body)
        | Error error -> Error (provider_error resolved.model.provider_id error))
 
-let get env resolved route ~path secret =
+(* Every get here is a queued job's status/result read
+   (interactions polling, AssemblyAI polling, image/transcription
+   job read), so the exchange carries READ_RETRY; callers decode
+   and judge terminal states after it returns. *)
+let get env resolved route ~path ?attempt secret =
   match base_url_of resolved route with
   | None ->
       Error
@@ -831,7 +1071,7 @@ let get env resolved route ~path secret =
             (("User-Agent", env.user_agent) :: headers_for resolved secret)
           ~auth:(auth_of resolved secret) ~method_:"GET" ()
       in
-      (match env.http request with
+      (match read_retry_http env ?attempt request with
        | Ok (info, body) -> Ok (info, body)
        | Error error -> Error (provider_error resolved.model.provider_id error))
 
@@ -1033,7 +1273,7 @@ let data_uri_parts image =
     | None -> ("image/png", image)
   else ("image/png", image)
 
-let generate_image_inner env payload =
+let generate_image_inner env payload attempt =
   let ref = Option.get (SM.model_ref payload) in
   let* resolved = resolve env ref "image" in
   let* secret = require_secret resolved in
@@ -1212,7 +1452,7 @@ let generate_image_inner env payload =
                post env resolved route ~path ~body:multipart
                  ~headers:extra_headers
                  ~content_type:("multipart/form-data; boundary=" ^ boundary)
-                 secret
+                 ~attempt secret
              else if
                route.PM.id = "openai-images" && input = PM.Edits
                && images <> [] && List.for_all is_inline images
@@ -1253,10 +1493,10 @@ let generate_image_inner env payload =
                post env resolved route ~path ~body:multipart
                  ~headers:extra_headers
                  ~content_type:("multipart/form-data; boundary=" ^ boundary)
-                 secret
+                 ~attempt secret
              else
                post env resolved route ~path ~body:(Json.to_string body)
-                 ~headers:extra_headers secret
+                 ~headers:extra_headers ~attempt secret
            in
            (* Streaming image route (native stream): fold the SSE
               events through collectImageResponse; a stream without
@@ -1320,7 +1560,7 @@ let generate_image_inner env payload =
                        let* info, text =
                          get env resolved route
                            ~path:("/interactions/" ^ url_encode id)
-                           secret
+                           ~attempt secret
                        in
                        let* next =
                          parse_json_body ~status:info.status ref.provider
@@ -1439,7 +1679,7 @@ let generate_image_inner env payload =
                                 ~headers:(headers_for resolved secret)
                                 ~auth:(auth_of resolved secret) ()
                             in
-                            (match env.http request with
+                            (match http_call env ~attempt request with
                              | Ok (info, bytes) ->
                                  Ok
                                    (Json.Object
@@ -1539,7 +1779,7 @@ let generate_image_inner env payload =
                           Provider_transport.make_request ~url:value ~body:""
                             ~method_:"GET" ()
                         in
-                        (match env.http request with
+                        (match http_call env ~attempt request with
                          | Ok (info, bytes) ->
                              let mime =
                                Option.value
@@ -1595,7 +1835,9 @@ let generate_image_inner env payload =
 let generate_image env payload =
   let id = "img_" ^ Message.Identifier.ascending () in
   register_media_job payload Background_jobs.Image id;
-  match generate_image_inner env payload with
+  (* retryBeforeSecondRequest: a queued route's poll (or a result
+     download) is the second request; past it, never resubmit. *)
+  match one_shot ~guarded:true (generate_image_inner env payload) with
   | Ok _ as result ->
       Background_jobs.settle_by_id id Background_jobs.Completed
         (Option.value (string_field payload "path") ~default:"");
@@ -1774,7 +2016,7 @@ let decision_model_parts payload : Decision.part list =
         items
   | _ -> []
 
-let generate_decisions env payload =
+let generate_decisions_attempt env payload attempt =
   let ref = Option.get (SM.model_ref payload) in
   let* resolved = resolve env ref "decision" in
   let* secret = require_secret resolved in
@@ -1829,7 +2071,7 @@ let generate_decisions env payload =
             let path = path in
             match
               post env resolved route ~path ~headers
-                ~body:(Json.to_string body) secret
+                ~body:(Json.to_string body) ~attempt secret
             with
             | Error e ->
                 last_error := Some e;
@@ -1892,6 +2134,11 @@ let generate_decisions env payload =
                    match response.native with
                    | Some native -> [ ("native", native) ]
                    | None -> [])))
+
+(* Decisions is a single post: plain retryOneShot, no
+   second-request guard. *)
+let generate_decisions env payload =
+  one_shot ~guarded:false (generate_decisions_attempt env payload)
 
 (* ---------- embedding routing ---------- *)
 
@@ -2073,7 +2320,7 @@ let generate_embedding env payload =
 
 (* ---------- generate.transcription ---------- *)
 
-let generate_transcription env payload =
+let generate_transcription_attempt env payload attempt =
   let ref = Option.get (SM.model_ref payload) in
   let* resolved = resolve env ref "transcription" in
   let* secret = require_secret resolved in
@@ -2196,7 +2443,7 @@ let generate_transcription env payload =
            let* info, text =
              post env resolved route ~path ~body
                ~content_type:("multipart/form-data; boundary=" ^ boundary)
-               secret
+               ~attempt secret
            in
            finish ~status:info.status text
        | "google-transcription" ->
@@ -2211,7 +2458,8 @@ let generate_transcription env payload =
                }
            in
            let* info, text =
-             post env resolved route ~path ~body:(Json.to_string body) secret
+             post env resolved route ~path ~body:(Json.to_string body)
+               ~attempt secret
            in
            finish ~status:info.status text
        | "deepgram-transcription" ->
@@ -2219,7 +2467,7 @@ let generate_transcription env payload =
            let path = if query = "" then path else path ^ "?" ^ query in
            let* info, text =
              post env resolved route ~path ~body:audio_bytes
-               ~content_type:audio_mime secret
+               ~content_type:audio_mime ~attempt secret
            in
            finish ~status:info.status text
        | "assemblyai-transcription" ->
@@ -2227,7 +2475,7 @@ let generate_transcription env payload =
               job settles (retryBeforeSecondRequest: never resubmit). *)
            let* info, upload_text =
              post env resolved route ~path:"/v2/upload" ~body:audio_bytes
-               ~content_type:"application/octet-stream" secret
+               ~content_type:"application/octet-stream" ~attempt secret
            in
            let* upload_json =
              parse_json_body ~status:info.status ref.provider upload_text
@@ -2240,7 +2488,8 @@ let generate_transcription env payload =
                { request with audio_url = Some audio_url }
            in
            let* info, submit_text =
-             post env resolved route ~path ~body:(Json.to_string body) secret
+             post env resolved route ~path ~body:(Json.to_string body)
+               ~attempt secret
            in
            let* submit_json =
              parse_json_body ~status:info.status ref.provider submit_text
@@ -2248,7 +2497,8 @@ let generate_transcription env payload =
            let id = Option.value (string_field submit_json "id") ~default:"" in
            let rec poll attempts =
              let* info, text =
-               get env resolved route ~path:(path ^ "/" ^ url_encode id) secret
+               get env resolved route ~path:(path ^ "/" ^ url_encode id)
+                 ~attempt secret
              in
              let* json =
                parse_json_body ~status:info.status ref.provider text
@@ -2286,6 +2536,11 @@ let generate_transcription env payload =
            poll 600
        | _ ->
            Error (unsupported_route resolved PM.Transcription)))
+
+(* retryBeforeSecondRequest: AssemblyAI's submit is the second
+   request after the upload; past it, never resubmit. *)
+let generate_transcription env payload =
+  one_shot ~guarded:true (generate_transcription_attempt env payload)
 
 (* ---------- generate.speech ---------- *)
 
@@ -2911,11 +3166,19 @@ let video_get env id =
                 (("User-Agent", env.user_agent) :: headers_for resolved secret)
               ~auth:(auth_of resolved secret) ~method_:"GET" ()
           in
-          (match env.http request with
+          (* Status/result read: READ_RETRY on the GET exchange
+             only; the decoded terminal state below is judged
+             after it, never re-read. *)
+          (match read_retry_http env request with
            | Error error ->
-               (* A read the provider refuses fails the same way on
-                  the next poll: report failed, not an error. *)
-               if error.status <> None then
+               (* generate.ts video.status: a read the provider
+                  refuses (not retryable, not a timeout) settles
+                  as the job's failed status; a retryable read
+                  failure that outlived READ_RETRY, and any
+                  timeout, surface as the request error. *)
+               if error.problem = "timeout" || read_retryable error then
+                 Error (provider_error ref.provider error)
+               else
                  Ok
                    (Json.Object
                       [
@@ -2924,7 +3187,6 @@ let video_get env id =
                         ("reason", Json.String "failed");
                         ("error", Json.String error.message);
                       ])
-               else Error (provider_error ref.provider error)
            | Ok (info, text) ->
                let* json =
                  parse_json_body ~status:info.status ref.provider text
