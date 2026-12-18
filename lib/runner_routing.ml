@@ -1,11 +1,14 @@
 (* Runner protocol routing extension: the packages Runner_provider
    does not route (OpenAI Responses, Gemini generate-content, Amazon
-   Bedrock Converse, Google Vertex Gemini/Messages/Responses) wired
-   into the session runner with the same model selection, settings
-   merge, session headers, timeouts and error mapping, aligned with
-   opencode packages/ai/src/providers/{openai/responses,
-   openai-compatible/responses,google,amazon-bedrock,google-vertex}
-   and packages/core/src/model-resolver.ts. Chat Completions and
+   Bedrock Converse, Google Vertex Gemini/Messages/Responses, Google
+   and Vertex Interactions, Venice Chat/Responses, Cloudflare Workers
+   AI and AI Gateway) wired into the session runner with the same
+   model selection, settings merge, session headers, timeouts and
+   error mapping, aligned with opencode
+   packages/ai/src/providers/{openai/responses,
+   openai-compatible/responses,google,amazon-bedrock,google-vertex,
+   venice,cloudflare-ai-gateway,cloudflare-workers-ai} and
+   packages/core/src/model-resolver.ts. Other Chat Completions and
    Anthropic Messages packages keep delegating to Runner_provider
    unchanged; unknown packages keep its unsupported-package wording.
 
@@ -34,6 +37,14 @@ type route =
   | Vertex_messages
   | Vertex_mistral
   | Vertex_responses
+  | Google_interactions
+  | Vertex_interactions
+  | Venice_chat
+  | Venice_responses
+  | Cloudflare_workers_chat
+  | Cloudflare_gateway_chat
+  | Cloudflare_gateway_responses
+  | Cloudflare_gateway_messages
 
 let route_to_string = function
   | Openai_responses -> Provider_responses.adapter
@@ -49,6 +60,14 @@ let route_to_string = function
   | Vertex_messages -> "google-vertex/messages"
   | Vertex_mistral -> "google-vertex/mistral"
   | Vertex_responses -> "google-vertex/responses"
+  | Google_interactions -> Provider_google_inter.google_adapter
+  | Vertex_interactions -> "google-vertex/interactions"
+  | Venice_chat -> Provider_zai_venice.venice_adapter
+  | Venice_responses -> "venice/responses"
+  | Cloudflare_workers_chat -> "cloudflare-workers-ai/chat"
+  | Cloudflare_gateway_chat -> "cloudflare-ai-gateway/chat"
+  | Cloudflare_gateway_responses -> "cloudflare-ai-gateway/responses"
+  | Cloudflare_gateway_messages -> "cloudflare-ai-gateway/messages"
 
 let route_of_package package =
   let package = RP.normalize_package package in
@@ -125,6 +144,24 @@ let route_of_package package =
   else if List.mem package vertex_messages then Some Vertex_messages
   else if List.mem package vertex_mistral then Some Vertex_mistral
   else if List.mem package vertex_responses then Some Vertex_responses
+  else if package = "@opencode/ai/providers/google/interactions" then
+    Some Google_interactions
+  else if
+    package = "@opencode/ai/providers/google-vertex/interactions"
+    || package = "@opencode/ai/providers/google-vertex-interactions"
+  then Some Vertex_interactions
+  else if
+    package = "@opencode/ai/providers/venice"
+    || package = "venice-ai-sdk-provider"
+  then Some Venice_chat
+  else if package = "@opencode/ai/providers/venice/responses" then
+    Some Venice_responses
+  else if package = "@opencode/ai/providers/cloudflare-workers-ai" then
+    Some Cloudflare_workers_chat
+  else if
+    package = "@opencode/ai/providers/cloudflare-ai-gateway"
+    || package = "ai-gateway-provider"
+  then Some Cloudflare_gateway_chat
   else None
 
 (* Legacy/AI-SDK Mantle packages resolve by model id
@@ -133,6 +170,18 @@ let route_of_package package =
 let route_of_package_model package model_id =
   let package = RP.normalize_package package in
   if
+    package = "@opencode/ai/providers/cloudflare-ai-gateway"
+    || package = "ai-gateway-provider"
+  then
+    (* cloudflare-ai-gateway.ts model(): the upstream prefix selects
+       the protocol; workers-ai/ and every other model use Chat. *)
+    Some
+      (if RP.starts_with "openai/" model_id then
+         Cloudflare_gateway_responses
+       else if RP.starts_with "anthropic/" model_id then
+         Cloudflare_gateway_messages
+       else Cloudflare_gateway_chat)
+  else if
     package = "@opencode/ai/providers/amazon-bedrock-mantle"
     || package = "aisdk:@ai-sdk/amazon-bedrock/mantle"
     || package = "@ai-sdk/amazon-bedrock/mantle"
@@ -189,6 +238,10 @@ type resolved = {
   variant : Models_catalog.variant option;
   package : string;
   route : route;
+  (* Model id as it goes on the wire: Cloudflare Gateway strips or
+     rewrites the upstream prefix on its native endpoints and the
+     workers-ai/ prefix on Chat; every other route sends model_id. *)
+  wire_model_id : string;
   base_url : string;
   url : string;
   auth : Provider_transport.auth;
@@ -196,6 +249,10 @@ type resolved = {
   credential_id : string option;
   settings : Json.t option;
   headers : (string * string) list;
+  (* Provider-generated headers (cf-aig-*, Vertex service tier):
+     user/session headers override them, auth replaces its own. *)
+  route_headers : (string * string) list;
+  require_assistant_content : bool;
   body_overlay : Json.t option;
   timeouts : Provider_transport.timeouts;
   bedrock_auth : Provider_bedrock.auth_plan option;
@@ -217,6 +274,104 @@ let env_assoc config names =
 let setting_string settings names =
   match List.find_map (fun name -> RP.json_string_field name settings) names with
   | Some value when value <> "" -> Some value
+  | _ -> None
+
+(* settings.apiKey: false is explicit keyless (provider.ts): no
+   credential/env/configured secret is sent; caller headers stay.
+   A stored credential replaces the setting (model-resolver.ts). *)
+let explicit_keyless settings =
+  RP.json_field "apiKey" settings = Some (Json.Bool false)
+
+(* encodeURIComponent (Cloudflare account/gateway path segments). *)
+let encode_uri_component value =
+  let buf = Buffer.create (String.length value) in
+  String.iter
+    (fun c ->
+      if
+        (c >= 'A' && c <= 'Z')
+        || (c >= 'a' && c <= 'z')
+        || (c >= '0' && c <= '9')
+        || List.mem c [ '-'; '_'; '.'; '!'; '~'; '*'; '\''; '('; ')' ]
+      then Buffer.add_char buf c
+      else Buffer.add_string buf (Printf.sprintf "%%%02X" (Char.code c)))
+    value;
+  Buffer.contents buf
+
+(* URLSearchParams encoding (Endpoint.applyQuery): space is '+',
+   alphanumerics and *-._ stay, everything else percent-encodes. *)
+let encode_query_component value =
+  let buf = Buffer.create (String.length value) in
+  String.iter
+    (fun c ->
+      if
+        (c >= 'A' && c <= 'Z')
+        || (c >= 'a' && c <= 'z')
+        || (c >= '0' && c <= '9')
+        || List.mem c [ '*'; '-'; '.'; '_' ]
+      then Buffer.add_char buf c
+      else if c = ' ' then Buffer.add_char buf '+'
+      else Buffer.add_string buf (Printf.sprintf "%%%02X" (Char.code c)))
+    value;
+  Buffer.contents buf
+
+(* Endpoint.applyQuery: set each parameter, replacing any existing
+   values for the same key and keeping unrelated query pairs. *)
+let apply_query url pairs =
+  match pairs with
+  | [] -> url
+  | _ ->
+      let base, existing =
+        match String.index_opt url '?' with
+        | None -> (url, [])
+        | Some i ->
+            let query =
+              String.sub url (i + 1) (String.length url - i - 1)
+            in
+            ( String.sub url 0 i,
+              if query = "" then [] else String.split_on_char '&' query )
+      in
+      let key_of pair =
+        match String.index_opt pair '=' with
+        | Some i -> String.sub pair 0 i
+        | None -> pair
+      in
+      let kept =
+        List.filter
+          (fun pair ->
+            not
+              (List.exists
+                 (fun (name, _) -> encode_query_component name = key_of pair)
+                 pairs))
+          existing
+      in
+      base ^ "?"
+      ^ String.concat "&"
+          (kept
+          @ List.map
+              (fun (name, value) ->
+                encode_query_component name ^ "="
+                ^ encode_query_component value)
+              pairs)
+
+(* settings.queryParams: string values only, in declaration order. *)
+let query_params settings =
+  match RP.json_field "queryParams" settings with
+  | Some (Json.Object fields) ->
+      List.filter_map
+        (function name, Json.String value -> Some (name, value) | _ -> None)
+        fields
+  | _ -> []
+
+(* Key-method form answers ride credential metadata (Cloudflare
+   accountId/gatewayId, plugin/provider/credential-settings.ts). *)
+let credential_metadata_string config snapshot name =
+  match
+    Credential.active_entry config.RP.credentials (RP.integration_id snapshot)
+  with
+  | Some { value = Credential.Key { metadata = Some fields; _ }; _ } -> (
+      match List.assoc_opt name fields with
+      | Some (Json.String value) when value <> "" -> Some value
+      | _ -> None)
   | _ -> None
 
 (* Stored credential, then environment, then settings secrets, in the
@@ -251,6 +406,7 @@ let resolve_secret config snapshot (model : Models_catalog.model_info) settings
         when provider.activation = Models_catalog.Enabled ->
           Ok (None, RP.Keyless, Some entry.id)
       | _ -> Error (auth_error "Authorization failed")))
+  | None when explicit_keyless settings -> Ok (None, RP.Keyless, None)
   | None -> (
       match Provider_env.lookup ~getenv:config.RP.getenv env_names with
       | Some (name, secret) ->
@@ -407,7 +563,11 @@ let select_model config (request : Session_runner.request) =
                 let has_settings =
                   List.exists
                     (fun name -> RP.json_string_field name settings <> None)
-                    [ "apiKey"; "accessToken"; "authToken"; "project"; "profile" ]
+                    [
+                      "apiKey"; "gatewayApiKey"; "accessToken"; "authToken";
+                      "project"; "profile"; "accountId"; "baseURL";
+                    ]
+                  || explicit_keyless settings
                   || RP.json_field "credentials" settings <> None
                 in
                 let has_env =
@@ -424,6 +584,12 @@ let select_model config (request : Session_runner.request) =
                         "GOOGLE_GENERATIVE_AI_API_KEY";
                         "GEMINI_API_KEY";
                         "GOOGLE_API_KEY";
+                        "VENICE_API_KEY";
+                        "CLOUDFLARE_API_TOKEN";
+                        "CF_AIG_TOKEN";
+                        "CLOUDFLARE_API_KEY";
+                        "CLOUDFLARE_WORKERS_AI_TOKEN";
+                        "CLOUDFLARE_ACCOUNT_ID";
                       ])
                 in
                 let has_credential =
@@ -505,7 +671,10 @@ let resolve config (request : Session_runner.request) =
                     RP.identity_apply config snapshot headers
                   in
                   let finish ~base_url ~url ~auth ~auth_source ~credential_id
-                      ?bedrock_auth ?vertex_auth () =
+                      ?bedrock_auth ?vertex_auth
+                      ?(wire_model_id = model.model_id)
+                      ?(route_headers = [])
+                      ?(require_assistant_content = false) () =
                     match identity with
                     | Error _ as error -> error
                     | Ok (headers, identity_auth) ->
@@ -521,6 +690,7 @@ let resolve config (request : Session_runner.request) =
                         variant;
                         package;
                         route;
+                        wire_model_id;
                         base_url;
                         url;
                         auth;
@@ -528,18 +698,24 @@ let resolve config (request : Session_runner.request) =
                         credential_id;
                         settings;
                         headers;
+                        route_headers;
+                        require_assistant_content;
                         body_overlay;
                             timeouts = RP.timeouts_of config settings model;
                             bedrock_auth;
                             vertex_auth;
                           }
                   in
-                  let with_secret ~env_names ~make_auth ~base_url ~url =
+                  let with_secret ~env_names ~make_auth ~base_url ~url
+                      ?wire_model_id ?route_headers
+                      ?require_assistant_content () =
                     match identity with
                     | Ok (_, Some _) ->
                         finish ~base_url ~url
                           ~auth:Provider_transport.No_auth
-                          ~auth_source:RP.Keyless ~credential_id:None ()
+                          ~auth_source:RP.Keyless ~credential_id:None
+                          ?wire_model_id ?route_headers
+                          ?require_assistant_content ()
                     | _ -> (
                         match
                           resolve_secret config snapshot model settings
@@ -549,7 +725,8 @@ let resolve config (request : Session_runner.request) =
                     | Ok (secret, auth_source, credential_id) ->
                             finish ~base_url ~url
                               ~auth:(make_auth secret)
-                              ~auth_source ~credential_id ())
+                              ~auth_source ~credential_id ?wire_model_id
+                              ?route_headers ?require_assistant_content ())
                   in
                   (match route with
                    | Openai_responses -> (
@@ -581,7 +758,7 @@ let resolve config (request : Session_runner.request) =
                                        Provider_transport.openai_auth secret
                                    | None -> Provider_transport.No_auth)
                                  ~base_url
-                                 ~url:(join_path base_url Provider_responses.path)))
+                                 ~url:(join_path base_url Provider_responses.path) ()))
                    | Gemini -> (
                        let base =
                          Option.value configured_base
@@ -609,7 +786,7 @@ let resolve config (request : Session_runner.request) =
                              ~base_url
                              ~url:
                                (join_path base_url
-                                  (Provider_gemini.path model.model_id)))
+                                  (Provider_gemini.path model.model_id)) ())
                    | ( Bedrock_converse | Bedrock_mantle_responses
                      | Bedrock_mantle_chat | Bedrock_mantle_messages ) -> (
                        let env = env_assoc config bedrock_env_names in
@@ -743,7 +920,8 @@ let resolve config (request : Session_runner.request) =
                                  ~base_url
                                  ~url:
                                    (join_path base_url
-                                      Provider_responses.path)))
+                                      Provider_responses.path)
+                                 ()))
                    | Meta_responses | Meta_messages -> (
                        let base =
                          Option.value configured_base
@@ -767,8 +945,388 @@ let resolve config (request : Session_runner.request) =
                                   (match route with
                                    | Meta_messages ->
                                        Provider_meta.messages_path
-                                   | _ -> Provider_meta.responses_path)))
-                   | Vertex_gemini | Vertex_messages | Vertex_mistral | Vertex_responses -> (
+                                   | _ -> Provider_meta.responses_path)) ())
+                   | Google_interactions -> (
+                       let base =
+                         Option.value configured_base
+                           ~default:
+                             Provider_google_inter.google_default_base_url
+                       in
+                       match substitute base with
+                       | Error _ as error -> error
+                       | Ok base_url ->
+                           with_secret
+                             ~env_names:
+                               [
+                                 "GOOGLE_GENERATIVE_AI_API_KEY";
+                                 "GEMINI_API_KEY";
+                                 "GOOGLE_API_KEY";
+                               ]
+                             ~make_auth:(function
+                               | Some (secret, `Bearer) ->
+                                   Provider_transport.api_key secret
+                               | Some (secret, `Api_key) ->
+                                   Provider_transport.api_key
+                                     ~header:"x-goog-api-key" secret
+                               | None -> Provider_transport.No_auth)
+                             ~base_url
+                             ~url:
+                               (join_path base_url
+                                  Provider_google_inter.google_path)
+                             ())
+                   | Venice_chat | Venice_responses -> (
+                       let base =
+                         Option.value configured_base
+                           ~default:Provider_zai_venice.venice_base_url
+                       in
+                       match substitute base with
+                       | Error _ as error -> error
+                       | Ok base_url ->
+                           with_secret
+                             ~env_names:[ Provider_zai_venice.venice_env ]
+                             ~make_auth:(function
+                               | Some (secret, _) ->
+                                   Provider_transport.openai_auth secret
+                               | None -> Provider_transport.No_auth)
+                             ~base_url
+                             ~url:
+                               (apply_query
+                                  (join_path base_url
+                                     (match route with
+                                      | Venice_responses ->
+                                          Provider_responses.path
+                                      | _ -> Provider_zai_venice.venice_path))
+                                  (query_params settings))
+                             ())
+                   | Cloudflare_workers_chat | Cloudflare_gateway_chat
+                   | Cloudflare_gateway_responses
+                   | Cloudflare_gateway_messages -> (
+                       let gateway = route <> Cloudflare_workers_chat in
+                       let native = gateway && configured_base = None in
+                       let account_id =
+                         RP.first_some
+                           [
+                             credential_metadata_string config snapshot
+                               "accountId";
+                             setting_string settings [ "accountId" ];
+                             config.RP.getenv "CLOUDFLARE_ACCOUNT_ID";
+                           ]
+                       in
+                       let gateway_id =
+                         let raw =
+                           RP.first_some
+                             [
+                               credential_metadata_string config snapshot
+                                 "gatewayId";
+                               setting_string settings [ "gatewayId" ];
+                               config.RP.getenv "CLOUDFLARE_GATEWAY_ID";
+                             ]
+                         in
+                         match Option.map String.trim raw with
+                         | Some id when id <> "" -> id
+                         | _ -> "default"
+                       in
+                       let config_error message =
+                         Error
+                           (error_of_provider
+                              (Provider_openai.classify ~message ()))
+                       in
+                       let rest_base () =
+                         match configured_base with
+                         | Some base -> Ok base
+                         | None -> (
+                             match account_id with
+                             | Some account ->
+                                 Ok
+                                   (Printf.sprintf
+                                      "https://api.cloudflare.com/client/v4/accounts/%s/ai/v1"
+                                      (encode_uri_component account))
+                             | None ->
+                                 config_error
+                                   (if gateway then
+                                      "CloudflareAIGateway.configure \
+                                       requires accountId unless baseURL \
+                                       is supplied"
+                                    else
+                                      "CloudflareWorkersAI.configure \
+                                       requires accountId unless baseURL \
+                                       is supplied"))
+                       in
+                       let located =
+                         match route with
+                         | Cloudflare_gateway_responses
+                         | Cloudflare_gateway_messages
+                           when native -> (
+                             match account_id with
+                             | None ->
+                                 config_error
+                                   "CloudflareAIGateway.configure \
+                                    requires accountId unless baseURL is \
+                                    supplied"
+                             | Some account ->
+                                 let segment =
+                                   if
+                                     route
+                                     = Cloudflare_gateway_responses
+                                   then "openai"
+                                   else "anthropic/v1"
+                                 in
+                                 Ok
+                                   (Printf.sprintf
+                                      "https://gateway.ai.cloudflare.com/v1/%s/%s/%s"
+                                      (encode_uri_component account)
+                                      (encode_uri_component gateway_id)
+                                      segment))
+                         | _ -> rest_base ()
+                       in
+                       match located with
+                       | Error _ as error -> error
+                       | Ok base -> (
+                           match substitute base with
+                           | Error _ as error -> error
+                           | Ok base_url ->
+                               let strip_prefix prefix value =
+                                 if RP.starts_with prefix value then
+                                   String.sub value (String.length prefix)
+                                     (String.length value
+                                      - String.length prefix)
+                                 else value
+                               in
+                               let wire_model_id =
+                                 match route with
+                                 | Cloudflare_gateway_responses when native ->
+                                     strip_prefix "openai/" model.model_id
+                                 | Cloudflare_gateway_messages when native ->
+                                     strip_prefix "anthropic/"
+                                       model.model_id
+                                     |> String.map (function
+                                          | '.' -> '-'
+                                          | c -> c)
+                                 | Cloudflare_gateway_chat ->
+                                     strip_prefix "workers-ai/"
+                                       model.model_id
+                                 | _ -> model.model_id
+                               in
+                               let require_assistant_content =
+                                 route = Cloudflare_workers_chat
+                                 || (route = Cloudflare_gateway_chat
+                                     && RP.starts_with "workers-ai/"
+                                          model.model_id)
+                               in
+                               let option_headers =
+                                 if not gateway then []
+                                 else
+                                   let number_string = function
+                                     | Json.Number raw -> (
+                                         match float_of_string_opt raw with
+                                         | Some value
+                                           when Float.is_integer value ->
+                                             Some
+                                               (string_of_int
+                                                  (int_of_float value))
+                                         | Some value ->
+                                             Some (Printf.sprintf "%g" value)
+                                         | None -> None)
+                                     | _ -> None
+                                   in
+                                   let bool_string = function
+                                     | Json.Bool value ->
+                                         Some (string_of_bool value)
+                                     | _ -> None
+                                   in
+                                   List.filter_map
+                                     (fun (name, value) ->
+                                       Option.map
+                                         (fun value -> (name, value))
+                                         value)
+                                     [
+                                       ( "cf-aig-metadata",
+                                         Option.map Json.to_string
+                                           (RP.json_field "metadata" settings)
+                                       );
+                                       ( "cf-aig-cache-ttl",
+                                         Option.bind
+                                           (RP.json_field "cacheTtl" settings)
+                                           number_string );
+                                       ( "cf-aig-cache-key",
+                                         RP.json_string_field "cacheKey"
+                                           settings );
+                                       ( "cf-aig-skip-cache",
+                                         Option.bind
+                                           (RP.json_field "skipCache"
+                                              settings)
+                                           bool_string );
+                                       ( "cf-aig-collect-log",
+                                         Option.bind
+                                           (RP.json_field "collectLog"
+                                              settings)
+                                           bool_string );
+                                     ]
+                               in
+                               let route_headers =
+                                 option_headers
+                                 @
+                                 if
+                                   gateway
+                                   && not
+                                        (native
+                                        && (route
+                                            = Cloudflare_gateway_responses
+                                            || route
+                                               = Cloudflare_gateway_messages))
+                                 then [ ("cf-aig-gateway-id", gateway_id) ]
+                                 else []
+                               in
+                               let url =
+                                 join_path base_url
+                                   (match route with
+                                    | Cloudflare_gateway_responses ->
+                                        Provider_responses.path
+                                    | Cloudflare_gateway_messages ->
+                                        Provider_anthropic.path
+                                    | _ -> Provider_openai.path)
+                               in
+                               let env_names =
+                                 if gateway then
+                                   [ "CLOUDFLARE_API_TOKEN"; "CF_AIG_TOKEN" ]
+                                 else
+                                   [
+                                     "CLOUDFLARE_API_KEY";
+                                     "CLOUDFLARE_WORKERS_AI_TOKEN";
+                                     "CLOUDFLARE_API_TOKEN";
+                                   ]
+                               in
+                               let make_auth secret =
+                                 match secret with
+                                 | None -> Provider_transport.No_auth
+                                 | Some secret ->
+                                     if
+                                       native
+                                       && (route
+                                           = Cloudflare_gateway_responses
+                                           || route
+                                              = Cloudflare_gateway_messages)
+                                     then
+                                       Provider_transport.api_key
+                                         ~header:"cf-aig-authorization"
+                                         ~prefix:"Bearer " secret
+                                     else
+                                       Provider_transport.openai_auth secret
+                               in
+                               let finish_secret secret auth_source
+                                   credential_id =
+                                 finish ~base_url ~url
+                                   ~auth:(make_auth secret) ~auth_source
+                                   ~credential_id ~wire_model_id
+                                   ~route_headers ~require_assistant_content
+                                   ()
+                               in
+                               (match identity with
+                                | Ok (_, Some _) ->
+                                    finish_secret None RP.Keyless None
+                                | _ -> (
+                                    let stored =
+                                      Credential.active_entry
+                                        config.RP.credentials
+                                        (RP.integration_id snapshot)
+                                    in
+                                    let stored_id =
+                                      Option.map
+                                        (fun (entry : Credential.entry) ->
+                                          entry.id)
+                                        stored
+                                    in
+                                    (* gatewayApiKey ?? apiKey, and the
+                                       credential only replaces apiKey:
+                                       an explicit gatewayApiKey wins
+                                       over the stored credential too. *)
+                                    match
+                                      if gateway then
+                                        setting_string settings
+                                          [ "gatewayApiKey" ]
+                                      else None
+                                    with
+                                    | Some secret ->
+                                        finish_secret (Some secret)
+                                          RP.Configured_settings stored_id
+                                    | None -> (
+                                        match stored with
+                                        | Some entry -> (
+                                            match
+                                              RP.resolved_credential_value
+                                                config entry
+                                            with
+                                            | Error _ as error -> error
+                                            | Ok value -> (
+                                                match value with
+                                                | Credential.Key { key; _ }
+                                                  when key <> "" ->
+                                                    finish_secret (Some key)
+                                                      (RP.Stored_credential
+                                                         entry.id)
+                                                      (Some entry.id)
+                                                | Credential.OAuth
+                                                    { access; _ }
+                                                  when access <> "" ->
+                                                    finish_secret
+                                                      (Some access)
+                                                      (RP.Stored_credential
+                                                         entry.id)
+                                                      (Some entry.id)
+                                                | Credential.External _
+                                                  when
+                                                    snapshot.provider
+                                                      .activation
+                                                    = Models_catalog.Enabled
+                                                  ->
+                                                    finish_secret None
+                                                      RP.Keyless
+                                                      (Some entry.id)
+                                                | _ ->
+                                                    Error
+                                                      (auth_error
+                                                         "Authorization \
+                                                          failed")))
+                                        | None
+                                          when explicit_keyless settings ->
+                                            finish_secret None RP.Keyless None
+                                        | None -> (
+                                            match
+                                              Provider_env.lookup
+                                                ~getenv:config.RP.getenv
+                                                env_names
+                                            with
+                                            | Some (name, secret) ->
+                                                finish_secret (Some secret)
+                                                  (RP.Environment name) None
+                                            | None -> (
+                                                match
+                                                  setting_string settings
+                                                    [
+                                                      "apiKey"; "authToken";
+                                                      "accessToken";
+                                                    ]
+                                                with
+                                                | Some secret ->
+                                                    finish_secret
+                                                      (Some secret)
+                                                      RP.Configured_settings
+                                                      None
+                                                | None ->
+                                                    if
+                                                      snapshot.provider
+                                                        .activation
+                                                      = Models_catalog.Enabled
+                                                    then
+                                                      finish_secret None
+                                                        RP.Keyless None
+                                                    else
+                                                      Error
+                                                        (RP.model_unavailable
+                                                           model.provider_id
+                                                           model.id))))))))
+                   | Vertex_gemini | Vertex_messages | Vertex_mistral
+                   | Vertex_responses | Vertex_interactions -> (
                        let env =
                          env_assoc config
                            [
@@ -819,9 +1377,14 @@ let resolve config (request : Session_runner.request) =
                            ]
                        in
                        match
-                         Vertex.resolve_auth ?access_token ?api_key ?project
-                           ?location:(setting_string settings [ "location" ])
-                           ~env ()
+                         if
+                           explicit_keyless settings && stored = None
+                           && access_token = None
+                         then Ok Vertex.No_auth
+                         else
+                           Vertex.resolve_auth ?access_token ?api_key ?project
+                             ?location:(setting_string settings [ "location" ])
+                             ~env ()
                        with
                        | Error e -> Error (error_of_provider e)
                        | Ok plan -> (
@@ -904,6 +1467,27 @@ let resolve config (request : Session_runner.request) =
                                                     project when baseURL is \
                                                     not configured"
                                                  ()))))
+                             | Vertex_interactions -> (
+                                 let express_key =
+                                   match plan with
+                                   | Vertex.Express_api_key key -> Some key
+                                   | _ -> None
+                                 in
+                                 match
+                                   Vertex.interactions_base_url
+                                     ?base_url:configured_base
+                                     ?api_key:express_key ~project ~location
+                                     ()
+                                 with
+                                 | Error e -> Error (error_of_provider e)
+                                 | Ok base ->
+                                     Ok
+                                       ( base,
+                                         apply_query
+                                           (join_path base
+                                              Provider_google_inter
+                                              .google_path)
+                                           [ ("alt", "sse") ] ))
                              | _ -> assert false
                            in
                            match located with
@@ -920,7 +1504,23 @@ let resolve config (request : Session_runner.request) =
                                           (fun (entry : Credential.entry) ->
                                             entry.id)
                                           stored)
-                                     ~vertex_auth:plan ())))))))
+                                     ~vertex_auth:plan
+                                     ~route_headers:
+                                       (match route with
+                                        | Vertex_interactions -> (
+                                            match
+                                              RP.generation_string
+                                                [ "serviceTier" ] settings
+                                                body_overlay
+                                            with
+                                            | Some tier ->
+                                                [
+                                                  ( "x-vertex-ai-llm-shared-request-type",
+                                                    tier );
+                                                ]
+                                            | None -> [])
+                                        | _ -> [])
+                                     ())))))))
 
 (* model-resolver.ts Resolved.credentialID: the active
    connection's credential id when the connection is a stored
@@ -1082,6 +1682,344 @@ let bedrock_messages ?paths (request : Session_runner.request) =
           [])
     (Compaction.window_history request.history)
 
+let native_field native key field =
+  match native with
+  | Some fields -> (
+      match List.assoc_opt key fields with
+      | Some (Message.Object inner) -> List.assoc_opt field inner
+      | _ -> None)
+  | None -> None
+
+let native_string native key field =
+  match native_field native key field with
+  | Some (Message.String value) -> Some value
+  | _ -> None
+
+let affinity_of config (request : Session_runner.request) =
+  match config.RP.parent_session_id with
+  | Some parent -> parent
+  | None -> (
+      match config.RP.fork_session_id with
+      | Some fork -> fork
+      | None -> request.session_id)
+
+let google_messages ?paths ~metadata_key (request : Session_runner.request) =
+  let names = tool_names request in
+  List.concat_map
+    (function
+      | Message.User _ as message -> (
+          match RP.user_parts ?paths message with
+          | Some parts ->
+              [ Provider_google_inter.user_of_canonical parts ]
+          | None ->
+              let text = RP.user_text message in
+              if text = "" then []
+              else [ Provider_google_inter.user_text text ])
+      | Message.Synthetic { text; _ } ->
+          [ Provider_google_inter.user_text text ]
+      | (Message.LocationSwitched _ | Message.Skill _ | Message.Shell _)
+        as message -> (
+          match Message.llm_user_text message with
+          | Some text -> [ Provider_google_inter.user_text text ]
+          | None -> [])
+      | Message.System { text; _ } ->
+          [ Provider_google_inter.system_text text ]
+      | Message.Assistant { content; _ } ->
+          RP.reject_compaction ~route:"Google Interactions" content;
+          let parts =
+            List.filter_map
+              (function
+                | Message.Text { text; _ } ->
+                    if text = "" then None
+                    else Some (Provider_google_inter.Text_part text)
+                | Message.Reasoning { text; native; _ } ->
+                    Some
+                      (Provider_google_inter.Reasoning_part
+                         {
+                           text;
+                           signature =
+                             native_string native metadata_key
+                               "interactionSignature";
+                         })
+                | Message.Tool { id; name; executed; native; state; _ }
+                  when executed <> Some true ->
+                    Some
+                      (Provider_google_inter.Tool_call_part
+                         {
+                           id;
+                           name;
+                           input = RP.tool_input_of_state state;
+                           signature =
+                             native_string native metadata_key
+                               "interactionSignature";
+                         })
+                | _ -> None)
+              content
+          in
+          let local_names =
+            List.filter_map
+              (function
+                | Message.Tool { id; name; _ } -> Some (id, name)
+                | _ -> None)
+              content
+          in
+          let results =
+            List.filter_map RP.tool_result_of_content content
+          in
+          (if parts = [] then []
+           else [ Provider_google_inter.Assistant parts ])
+          @ List.map
+              (fun (id, text, is_error, media_parts) ->
+                let name =
+                  Option.value
+                    (match List.assoc_opt id local_names with
+                     | Some _ as name -> name
+                     | None -> List.assoc_opt id names)
+                    ~default:id
+                in
+                let result =
+                  match media_parts with
+                  | Some parts ->
+                      Provider_google_inter.Content_result
+                        (List.map
+                           (function
+                             | Ai_core.Content_part.Text text ->
+                                 Provider_google_inter.Text_content text
+                             | Ai_core.Content_part.Media
+                                 { asset; filename; _ } ->
+                                 Provider_google_inter.Media_content
+                                   (Provider_google_inter.media_of_asset
+                                      ?filename asset))
+                           parts)
+                  | None ->
+                      if is_error then
+                        Provider_google_inter.Error_result text
+                      else Provider_google_inter.Text_result text
+                in
+                Provider_google_inter.Tool
+                  [
+                    Provider_google_inter.Tool_result_part
+                      {
+                        id;
+                        name;
+                        result;
+                        provider_executed = false;
+                        native_item = None;
+                      };
+                  ])
+              results
+      | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _
+      | Message.Compaction _ ->
+          [])
+    (Compaction.window_history request.history)
+
+let venice_messages ?paths (request : Session_runner.request) =
+  let system =
+    match List.filter (fun text -> text <> "") request.system with
+    | [] -> []
+    | parts ->
+        [
+          Provider_zai_venice.Chat_message
+            (Provider_openai.System (String.concat "\n" parts));
+        ]
+  in
+  let history =
+    List.concat_map
+      (function
+        | Message.User _ as message -> (
+            match RP.user_parts ?paths message with
+            | Some parts ->
+                [
+                  Provider_zai_venice.Chat_message
+                    (Provider_openai.User_content parts);
+                ]
+            | None ->
+                let text = RP.user_text message in
+                if text = "" then []
+                else
+                  [
+                    Provider_zai_venice.Chat_message
+                      (Provider_openai.User text);
+                  ])
+        | Message.Synthetic { text; _ } ->
+            [
+              Provider_zai_venice.Chat_message (Provider_openai.User text);
+            ]
+        | (Message.LocationSwitched _ | Message.Skill _ | Message.Shell _)
+          as message -> (
+            match Message.llm_user_text message with
+            | Some text ->
+                [
+                  Provider_zai_venice.Chat_message
+                    (Provider_openai.User text);
+                ]
+            | None -> [])
+        | Message.System { text; _ } ->
+            [
+              Provider_zai_venice.Chat_message
+                (Provider_openai.System_update text);
+            ]
+        | Message.Assistant { content; _ } ->
+            RP.reject_compaction ~route:"Venice Chat" content;
+            let text, reasoning, _signature, calls, results =
+              RP.assistant_parts content
+            in
+            let first_native field =
+              List.find_map
+                (function
+                  | Message.Text { native; _ }
+                  | Message.Reasoning { native; _ }
+                  | Message.Tool { native; _ } ->
+                      native_field native "venice" field
+                  | _ -> None)
+                content
+            in
+            let encrypted =
+              match first_native "encryptedReasoningContent" with
+              | Some (Message.String value) -> Some value
+              | _ -> None
+            in
+            let details = first_native "reasoningDetails" in
+            let message_signature =
+              match first_native "messageThoughtSignature" with
+              | Some (Message.String value) -> Some value
+              | _ -> None
+            in
+            let tool_signatures =
+              List.filter_map
+                (function
+                  | Message.Tool { id; native; _ } ->
+                      Some
+                        ( id,
+                          native_string native "venice" "thoughtSignature"
+                        )
+                  | _ -> None)
+                content
+            in
+            [
+              Provider_zai_venice.Assistant
+                {
+                  text;
+                  reasoning;
+                  encrypted_reasoning = encrypted;
+                  reasoning_details = details;
+                  message_signature;
+                  tool_calls =
+                    List.map
+                      (fun (call : Provider_openai.tool_call) ->
+                        ( call,
+                          Option.value
+                            (List.assoc_opt call.id tool_signatures)
+                            ~default:None ))
+                      calls;
+                };
+            ]
+            @ List.map
+                (fun (id, text, _is_error, parts) ->
+                  Provider_zai_venice.Chat_message
+                    (match parts with
+                     | Some parts ->
+                         Provider_openai.Tool_result_content
+                           { id; content = parts }
+                     | None ->
+                         Provider_openai.Tool_result { id; content = text }))
+                results
+        | Message.AgentSelected _ | Message.ModelSelected _ | Message.Idle _
+        | Message.Compaction _ ->
+            [])
+      (Compaction.window_history request.history)
+  in
+  system @ history
+
+(* Cloudflare Chat replay: requireAssistantContent turns a null
+   assistant content into "", and reasoning_details / the observed
+   reasoning field replay from native metadata (openai-chat.ts). *)
+let cloudflare_chat_body ~provider_id ~require_content
+    (request : Session_runner.request) body =
+  let replay =
+    List.filter_map
+      (function
+        | Message.Assistant { content; _ } ->
+            let details =
+              List.find_map
+                (function
+                  | Message.Reasoning { native; _ } ->
+                      native_field native provider_id "reasoningDetails"
+                  | _ -> None)
+                content
+            in
+            let field =
+              List.find_map
+                (function
+                  | Message.Reasoning { native; _ } ->
+                      native_string native provider_id "reasoningField"
+                  | _ -> None)
+                content
+            in
+            let opaque =
+              List.find_map
+                (function
+                  | Message.Reasoning { native; _ } ->
+                      native_string native provider_id "reasoningOpaque"
+                  | _ -> None)
+                content
+            in
+            if details = None && field = None && opaque = None then None
+            else Some (details, field, opaque)
+        | _ -> None)
+      (Compaction.window_history request.history)
+  in
+  let queue = ref replay in
+  match body with
+  | Message.Object fields -> (
+      match List.assoc_opt "messages" fields with
+      | Some (Message.Array messages) ->
+          let messages =
+            List.map
+              (fun message ->
+                match message with
+                | Message.Object mfields
+                  when List.assoc_opt "role" mfields
+                       = Some (Message.String "assistant") ->
+                    let mfields =
+                      if
+                        require_content
+                        && (List.assoc_opt "content" mfields = Some Message.Null
+                            || List.assoc_opt "content" mfields = None)
+                      then
+                        ("content", Message.String "")
+                        :: List.remove_assoc "content" mfields
+                      else mfields
+                    in
+                    let mfields =
+                      match !queue with
+                      | [] -> mfields
+                      | (details, field, opaque) :: rest ->
+                          queue := rest;
+                          let mfields =
+                            match details with
+                            | Some details ->
+                                ("reasoning_details", details)
+                                :: List.remove_assoc "reasoning_details"
+                                     mfields
+                            | None -> mfields
+                          in
+                          (match (field, opaque) with
+                           | Some field, Some opaque ->
+                               (field, Message.String opaque)
+                               :: List.remove_assoc field mfields
+                           | _ -> mfields)
+                    in
+                    Message.Object mfields
+                | other -> other)
+              messages
+          in
+          Message.Object
+            (("messages", Message.Array messages)
+             :: List.remove_assoc "messages" fields)
+      | _ -> body)
+  | body -> body
+
 (* ---------- request construction ---------- *)
 
 let remove_fields names = function
@@ -1161,6 +2099,177 @@ let text_verbosity_of resolved settings overlay =
         ~variant_settings:
           (Option.bind resolved.variant (fun v -> v.settings))
 
+let venice_options_of settings overlay =
+  let native =
+    RP.native_json settings overlay Provider_zai_venice.venice_native_keys
+  in
+  let field name = Provider_openai.field name native in
+  let string name = Provider_openai.string_field name native in
+  let bool name =
+    match field name with Some (Message.Bool value) -> Some value | _ -> None
+  in
+  let int name =
+    match field name with Some (Message.Int value) -> Some value | _ -> None
+  in
+  let float name =
+    match field name with
+    | Some (Message.Float value) -> Some value
+    | Some (Message.Int value) -> Some (float_of_int value)
+    | _ -> None
+  in
+  let parameters =
+    match field "veniceParameters" with
+    | Some (Message.Object _ as params) ->
+        let pstring name = Provider_openai.string_field name params in
+        let pbool name =
+          match Provider_openai.field name params with
+          | Some (Message.Bool value) -> Some value
+          | _ -> None
+        in
+        {
+          Provider_zai_venice.enable_web_search =
+            (match pstring "enableWebSearch" with
+             | Some _ as value -> value
+             | None -> pstring "enable_web_search");
+          enable_web_scraping =
+            (match pbool "enableWebScraping" with
+             | Some _ as value -> value
+             | None -> pbool "enable_web_scraping");
+          enable_web_citations =
+            (match pbool "enableWebCitations" with
+             | Some _ as value -> value
+             | None -> pbool "enable_web_citations");
+          enable_x_search =
+            (match pbool "enableXSearch" with
+             | Some _ as value -> value
+             | None -> pbool "enable_x_search");
+          strip_thinking_response =
+            (match pbool "stripThinkingResponse" with
+             | Some _ as value -> value
+             | None -> pbool "strip_thinking_response");
+          disable_thinking =
+            (match pbool "disableThinking" with
+             | Some _ as value -> value
+             | None -> pbool "disable_thinking");
+          include_venice_system_prompt =
+            (match pbool "includeVeniceSystemPrompt" with
+             | Some _ as value -> value
+             | None -> pbool "include_venice_system_prompt");
+          character_slug =
+            (match pstring "characterSlug" with
+             | Some _ as value -> value
+             | None -> pstring "character_slug");
+          include_search_results_in_stream =
+            (match pbool "includeSearchResultsInStream" with
+             | Some _ as value -> value
+             | None -> pbool "include_search_results_in_stream");
+          return_search_results_as_documents =
+            (match pbool "returnSearchResultsAsDocuments" with
+             | Some _ as value -> value
+             | None -> pbool "return_search_results_as_documents");
+        }
+    | _ -> Provider_zai_venice.empty_venice_parameters
+  in
+  let reasoning =
+    match field "reasoning" with
+    | Some (Message.Object _ as value) ->
+        Some
+          {
+            Provider_zai_venice.effort =
+              Provider_openai.string_field "effort" value;
+            enabled =
+              (match Provider_openai.field "enabled" value with
+               | Some (Message.Bool enabled) -> Some enabled
+               | _ -> None);
+            summary = Provider_openai.string_field "summary" value;
+          }
+    | _ -> None
+  in
+  {
+    Provider_zai_venice.reasoning_effort = string "reasoningEffort";
+    reasoning;
+    parameters;
+    prompt_cache_key = string "promptCacheKey";
+    prompt_cache_retention = string "promptCacheRetention";
+    parallel_tool_calls = bool "parallelToolCalls";
+    max_completion_tokens = int "maxCompletionTokens";
+    max_tokens = int "maxTokens";
+    min_p = float "minP";
+    repetition_penalty = float "repetitionPenalty";
+    stop_token_ids =
+      (match field "stopTokenIds" with
+       | Some (Message.Array values) ->
+           Some
+             (List.filter_map
+                (function Message.Int value -> Some value | _ -> None)
+                values)
+       | _ -> None);
+    logprobs = bool "logprobs";
+    top_logprobs = int "topLogprobs";
+    max_temp = float "maxTemp";
+    min_temp = float "minTemp";
+    response_format = field "responseFormat";
+    user = string "user";
+  }
+
+let google_options_of resolved settings overlay =
+  let safety =
+    let from json =
+      match RP.json_field "safetySettings" json with
+      | Some (Json.Array items) ->
+          Some
+            (List.filter_map
+               (fun item ->
+                 match
+                   ( RP.json_string_field "category" (Some item),
+                     RP.json_string_field "threshold" (Some item) )
+                 with
+                 | Some category, Some threshold -> Some (category, threshold)
+                 | _ -> None)
+               items)
+      | Some (Json.Object fields) ->
+          Some
+            (List.filter_map
+               (fun (category, value) ->
+                 match value with
+                 | Json.String threshold -> Some (category, threshold)
+                 | _ -> None)
+               fields)
+      | _ -> None
+    in
+    match from overlay with Some _ as value -> value | None -> from settings
+  in
+  {
+    Provider_google_inter.previous_interaction_id =
+      RP.generation_string [ "previousInteractionId" ] settings overlay;
+    store =
+      RP.first_some
+        [ RP.json_bool_field "store" overlay;
+          RP.json_bool_field "store" settings ];
+    thinking_level =
+      (match
+         RP.generation_string [ "thinkingLevel" ] settings overlay
+       with
+       | Some _ as level -> level
+       | None -> (
+           match effort_of resolved settings overlay with
+           | Some (("minimal" | "low" | "medium" | "high") as level) ->
+               Some level
+           | _ -> None));
+    thinking_summaries =
+      RP.generation_string [ "thinkingSummaries" ] settings overlay;
+    service_tier = RP.generation_string [ "serviceTier" ] settings overlay;
+    safety_settings = safety;
+  }
+
+let strip_overlay_keys overlay keys =
+  match overlay with
+  | Some (Json.Object fields) ->
+      Some
+        (Json.Object
+           (List.filter (fun (name, _) -> not (List.mem name keys)) fields))
+  | other -> other
+
 let body_of config (request : Session_runner.request) resolved =
   let settings = resolved.settings in
   let overlay = resolved.body_overlay in
@@ -1205,13 +2314,25 @@ let body_of config (request : Session_runner.request) resolved =
   in
   let top_p = RP.generation_float [ "topP"; "top_p" ] settings overlay in
   let paths = config.RP.attachment_paths request.history in
+  let hosted_decls = hosted_declarations settings overlay in
+  (if
+     (resolved.route = Google_interactions
+      || resolved.route = Vertex_interactions)
+     && hosted_decls <> []
+   then failwith "Google Interactions hosted tools are not supported");
   let hosted_tools =
     Provider3_wire.validate_hosted
       ~kind:
         (match resolved.route with
-         | Openai_responses -> Provider3_wire.Hosted_responses
-         | Vertex_responses | Bedrock_mantle_responses ->
+         | Openai_responses | Cloudflare_gateway_responses ->
+             Provider3_wire.Hosted_responses
+         | Vertex_responses | Bedrock_mantle_responses | Venice_responses ->
              Provider3_wire.Hosted_open_responses
+         | Venice_chat | Cloudflare_workers_chat | Cloudflare_gateway_chat ->
+             Provider3_wire.Hosted_chat
+         | Cloudflare_gateway_messages -> Provider3_wire.Hosted_anthropic
+         | Google_interactions | Vertex_interactions ->
+             Provider3_wire.Hosted_chat
          | Alibaba_responses -> Provider3_wire.Hosted_alibaba_responses
          | Meta_responses -> Provider3_wire.Hosted_meta_responses
          | Meta_messages -> Provider3_wire.Hosted_meta_messages
@@ -1223,7 +2344,7 @@ let body_of config (request : Session_runner.request) resolved =
          | Bedrock_mantle_chat -> Provider3_wire.Hosted_chat)
       ~model_id:resolved.model.model_id
       ?sanitizer:(Provider3_wire.sanitizer_of_settings settings)
-      (hosted_declarations settings overlay)
+      hosted_decls
   in
   let hosted_items = RP.hosted_items request in
   let hosted_ids =
@@ -1242,20 +2363,23 @@ let body_of config (request : Session_runner.request) resolved =
       ~protocol_async_tools:
         (match resolved.route with
          | Openai_responses | Vertex_responses | Bedrock_mantle_responses
-         | Alibaba_responses | Meta_responses -> true
+         | Alibaba_responses | Meta_responses | Venice_responses
+         | Cloudflare_gateway_responses -> true
          | _ -> false)
       ~provider:resolved.model.provider_id
       ~model_id:resolved.model.model_id ~settings
   in
   let body =
     match resolved.route with
-    | Openai_responses | Vertex_responses | Bedrock_mantle_responses ->
+    | Openai_responses | Vertex_responses | Bedrock_mantle_responses
+    | Venice_responses | Cloudflare_gateway_responses ->
         let native = Provider3_wire.responses_native settings overlay in
         let keep_effort_markers, frozen_effort =
           Provider3_wire.effort_plan
             ~protocol:
               (match resolved.route with
-               | Openai_responses -> Effort_updates.Openai_responses
+               | Openai_responses | Cloudflare_gateway_responses ->
+                   Effort_updates.Openai_responses
                | _ -> Effort_updates.Open_responses)
             ~model_id:resolved.model.model_id
             ?updates_override:
@@ -1341,7 +2465,7 @@ let body_of config (request : Session_runner.request) resolved =
           {
             (Provider_responses.default_request
                ~provider:resolved.model.provider_id
-               ~model:resolved.model.model_id
+               ~model:resolved.wire_model_id
                (RP.openai_messages ?paths ~exclude_result_ids:hosted_ids
                   ~keep_effort_markers ~async_enabled request))
             with
@@ -1357,7 +2481,13 @@ let body_of config (request : Session_runner.request) resolved =
               RP.generation_float
                 [ "frequencyPenalty"; "frequency_penalty" ]
                 settings overlay;
-            prompt_cache_key = Some (RP.prompt_cache_key request.session_id);
+            prompt_cache_key =
+              Some
+                (RP.prompt_cache_key
+                   (Option.value
+                      (RP.generation_string [ "promptCacheKey" ] settings
+                         overlay)
+                      ~default:(affinity_of config request)));
             reasoning_mode = native.reasoning_mode;
             reasoning_context = native.reasoning_context;
             context_management = native.context_management;
@@ -1369,7 +2499,9 @@ let body_of config (request : Session_runner.request) resolved =
                definitions reject instead of lowering. *)
             native_tool_key =
               (match resolved.route with
-               | Vertex_responses | Bedrock_mantle_responses -> None
+               | Vertex_responses | Bedrock_mantle_responses
+               | Venice_responses ->
+                   None
                | _ -> (
                    match resolved.model.provider_id with
                    | "alibaba" -> Some "alibaba"
@@ -1750,11 +2882,171 @@ let body_of config (request : Session_runner.request) resolved =
             block_binding_capability =
               resolved.model.capabilities.reasoning_block_binding;
           }
+    | Google_interactions | Vertex_interactions -> (
+        let metadata_key =
+          if resolved.route = Vertex_interactions then "vertex" else "google"
+        in
+        match
+          Provider_google_inter.google_body
+            {
+              (Provider_google_inter.default_google_request
+                 ~provider:resolved.model.provider_id
+                 ~model:resolved.wire_model_id
+                 (google_messages ?paths ~metadata_key request))
+              with
+              Provider_google_inter.system =
+                List.filter (fun text -> text <> "") request.system;
+              tools =
+                List.map
+                  (fun (tool : Provider_openai.tool) ->
+                    Provider_google_inter.tool ?native:tool.native
+                      ~name:tool.name ~description:tool.description
+                      tool.input_schema)
+                  tools;
+              max_tokens;
+              temperature;
+              top_p;
+              top_k = RP.generation_int [ "topK"; "top_k" ] settings overlay;
+              frequency_penalty =
+                RP.generation_float
+                  [ "frequencyPenalty"; "frequency_penalty" ]
+                  settings overlay;
+              presence_penalty =
+                RP.generation_float
+                  [ "presencePenalty"; "presence_penalty" ]
+                  settings overlay;
+              seed = RP.generation_int [ "seed" ] settings overlay;
+              stop = RP.generation_stop settings overlay;
+              system_updates =
+                resolved.model.capabilities.system_updates = Some true;
+              options = google_options_of resolved settings overlay;
+            }
+        with
+        | Ok body -> body
+        | Error error -> failwith error.message)
+    | Venice_chat ->
+        let options = venice_options_of settings overlay in
+        let cache_none =
+          RP.json_bool_field "cache" settings = Some false
+          || RP.json_string_field "cache" settings = Some "none"
+        in
+        Provider_zai_venice.venice_body ~options
+          ~affinity:(affinity_of config request) ~cache_none
+          ?top_k:(RP.generation_int [ "topK"; "top_k" ] settings overlay)
+          {
+            (Provider_openai.default_request
+               ~provider:resolved.model.provider_id
+               ~model:resolved.wire_model_id
+               (RP.openai_messages ?paths request))
+            with
+            Provider_openai.base_url = resolved.base_url;
+            tools;
+            max_tokens;
+            temperature;
+            top_p;
+            frequency_penalty =
+              RP.generation_float
+                [ "frequencyPenalty"; "frequency_penalty" ]
+                settings overlay;
+            presence_penalty =
+              RP.generation_float
+                [ "presencePenalty"; "presence_penalty" ]
+                settings overlay;
+            seed = RP.generation_int [ "seed" ] settings overlay;
+            stop = RP.generation_stop settings overlay;
+            reasoning_effort = effort_of resolved settings overlay;
+            parallel_tool_calls =
+              RP.first_some
+                [ RP.json_bool_field "parallelToolCalls" overlay;
+                  RP.json_bool_field "parallelToolCalls" settings ];
+            metadata = RP.metadata_pairs settings overlay;
+            safety_identifier =
+              RP.generation_string [ "safetyIdentifier" ] settings overlay;
+            freeform_formats =
+              Option.value resolved.model.capabilities.tools_freeform
+                ~default:[];
+          }
+          (venice_messages ?paths request)
+    | Cloudflare_workers_chat | Cloudflare_gateway_chat ->
+        let body =
+          Provider_openai.body
+            {
+              (Provider_openai.default_request
+                 ~provider:resolved.model.provider_id
+                 ~model:resolved.wire_model_id
+                 (RP.openai_messages ?paths request))
+              with
+              Provider_openai.base_url = resolved.base_url;
+              tools;
+              max_tokens;
+              temperature;
+              top_p;
+              frequency_penalty =
+                RP.generation_float
+                  [ "frequencyPenalty"; "frequency_penalty" ]
+                  settings overlay;
+              presence_penalty =
+                RP.generation_float
+                  [ "presencePenalty"; "presence_penalty" ]
+                  settings overlay;
+              seed = RP.generation_int [ "seed" ] settings overlay;
+              stop = RP.generation_stop settings overlay;
+              reasoning_effort = effort_of resolved settings overlay;
+              service_tier =
+                RP.generation_string [ "serviceTier" ] settings overlay;
+              parallel_tool_calls =
+                RP.first_some
+                  [ RP.json_bool_field "parallelToolCalls" overlay;
+                    RP.json_bool_field "parallelToolCalls" settings ];
+              metadata = RP.metadata_pairs settings overlay;
+              safety_identifier =
+                RP.generation_string [ "safetyIdentifier" ] settings overlay;
+              verbosity = text_verbosity_of resolved settings overlay;
+              freeform_formats =
+                Option.value resolved.model.capabilities.tools_freeform
+                  ~default:[];
+            }
+        in
+        cloudflare_chat_body ~provider_id:resolved.model.provider_id
+          ~require_content:resolved.require_assistant_content request body
+    | Cloudflare_gateway_messages ->
+        let keep_effort_markers, frozen_effort =
+          Provider3_wire.effort_plan
+            ~protocol:Effort_updates.Anthropic_messages
+            ~model_id:resolved.model.model_id
+            ?updates_override:
+              (Provider3_wire.effort_override resolved.model settings)
+            ~current:(effort_of resolved settings overlay) request.history
+            request.model
+        in
+        Provider_anthropic.body
+          {
+            (Provider_anthropic.default_request
+               ~provider:resolved.model.provider_id
+               ~model:resolved.wire_model_id
+               (RP.anthropic_messages ?paths ~keep_effort_markers
+                  ~metadata_key:"cloudflare-ai-gateway" request))
+            with
+            Provider_anthropic.system = RP.anthropic_system request;
+            cache = RP.cache_policy_of_settings settings;
+            cache_explicit = RP.cache_explicit_of_settings settings;
+            tools;
+            max_tokens;
+            temperature;
+            top_p;
+            top_k = RP.generation_int [ "topK"; "top_k" ] settings overlay;
+            stop_sequences = RP.generation_stop settings overlay;
+            output_effort = frozen_effort;
+            block_binding_capability =
+              resolved.model.capabilities.reasoning_block_binding;
+          }
   in
   let body =
     match resolved.route with
     | Openai_responses | Vertex_responses | Bedrock_mantle_responses
-    | Alibaba_responses | Meta_responses ->
+    | Alibaba_responses | Meta_responses | Venice_responses
+    | Cloudflare_gateway_responses | Google_interactions
+    | Vertex_interactions ->
         body
     | Gemini | Vertex_gemini ->
         Provider3_wire.append_hosted Provider3_wire.Gemini_tools body
@@ -1763,11 +3055,25 @@ let body_of config (request : Session_runner.request) resolved =
         Provider3_wire.append_hosted Provider3_wire.Bedrock_tool_config body
           hosted_tools
     | Bedrock_mantle_chat | Bedrock_mantle_messages | Vertex_mistral
-    | Vertex_messages | Meta_messages ->
+    | Vertex_messages | Meta_messages | Venice_chat
+    | Cloudflare_workers_chat | Cloudflare_gateway_chat
+    | Cloudflare_gateway_messages ->
         Provider3_wire.append_hosted Provider3_wire.Tools_array body
           hosted_tools
   in
-  let body = RP.apply_body_overlay body (strip_hosted_overlay overlay) in
+  let overlay =
+    strip_overlay_keys (strip_hosted_overlay overlay)
+      ([
+         "accountId"; "gatewayId"; "gatewayApiKey"; "queryParams";
+         "project"; "location"; "metadata"; "cacheTtl"; "cacheKey";
+         "skipCache"; "collectLog"; "parallelToolCalls"; "serviceTier";
+         "promptCacheKey"; "previousInteractionId"; "thinkingLevel";
+         "thinkingSummaries"; "safetySettings";
+       ]
+       @ Provider_zai_venice.venice_native_keys
+       @ Provider_google_inter.google_native_keys)
+  in
+  let body = RP.apply_body_overlay body overlay in
   let body =
     if async_enabled then
       RP.mark_async_responses_body ~tools:config.RP.tools ~settings
@@ -1777,8 +3083,11 @@ let body_of config (request : Session_runner.request) resolved =
   match resolved.route with
   | Openai_responses | Vertex_responses | Bedrock_mantle_responses
   | Bedrock_mantle_chat | Bedrock_mantle_messages | Alibaba_responses
-  | Meta_responses | Meta_messages ->
-      RP.force_stream_and_model body resolved.model.model_id
+  | Meta_responses | Meta_messages | Venice_chat | Venice_responses
+  | Cloudflare_workers_chat | Cloudflare_gateway_chat
+  | Cloudflare_gateway_responses | Cloudflare_gateway_messages
+  | Google_interactions | Vertex_interactions ->
+      RP.force_stream_and_model body resolved.wire_model_id
   | Gemini | Vertex_gemini -> remove_fields [ "model"; "stream" ] body
   | Bedrock_converse ->
       body |> remove_fields [ "model"; "stream" ]
@@ -1806,12 +3115,17 @@ let prepare_extended config (request : Session_runner.request) resolved =
         (Some
            (match resolved.route with
             | Openai_responses | Vertex_responses
-            | Bedrock_mantle_responses | Alibaba_responses | Meta_responses ->
+            | Bedrock_mantle_responses | Alibaba_responses | Meta_responses
+            | Venice_responses | Cloudflare_gateway_responses ->
                 "responses"
             | Gemini | Vertex_gemini -> "generate-content"
+            | Google_interactions | Vertex_interactions -> "interactions"
             | Bedrock_converse -> "converse"
-            | Bedrock_mantle_chat | Vertex_mistral -> "chat-completions"
-            | Vertex_messages | Bedrock_mantle_messages | Meta_messages ->
+            | Bedrock_mantle_chat | Vertex_mistral | Venice_chat
+            | Cloudflare_workers_chat | Cloudflare_gateway_chat ->
+                "chat-completions"
+            | Vertex_messages | Bedrock_mantle_messages | Meta_messages
+            | Cloudflare_gateway_messages ->
                 "messages"))
       request.history
   in
@@ -1824,14 +3138,30 @@ let prepare_extended config (request : Session_runner.request) resolved =
   in
   let request = { request with history } in
   let body = Provider_openai.json_to_string (body_of config request resolved) in
+  let user_headers =
+    (* Native Cloudflare passthrough auth replaces caller auth
+       headers; keyless caller headers stay untouched. *)
+    match resolved.auth with
+    | Provider_transport.Api_key { header; _ }
+      when String.lowercase_ascii header = "cf-aig-authorization" ->
+        List.filter
+          (fun (name, _) ->
+            not
+              (List.mem (String.lowercase_ascii name)
+                 [ "authorization"; "x-api-key"; "cf-aig-authorization" ]))
+          resolved.headers
+    | _ -> resolved.headers
+  in
   let headers =
     RP.merge_header_options
       [
         (match resolved.route with
-         | Vertex_messages | Bedrock_mantle_messages ->
+         | Vertex_messages | Bedrock_mantle_messages
+         | Cloudflare_gateway_messages ->
              Some Provider_anthropic.headers
          | _ -> None);
-        Some resolved.headers;
+        Some resolved.route_headers;
+        Some user_headers;
         Some (RP.session_headers config request);
       ]
   in
@@ -1886,7 +3216,8 @@ let prepare_extended config (request : Session_runner.request) resolved =
         Some (Provider_bedrock.Default_chain _),
         _ ) ->
         (headers, Provider_transport.No_auth)
-    | (Vertex_gemini | Vertex_messages | Vertex_mistral | Vertex_responses), _, Some plan ->
+    | ( Vertex_gemini | Vertex_messages | Vertex_mistral | Vertex_responses
+      | Vertex_interactions ), _, Some plan ->
         ( RP.merge_header_options
             [ Some headers; Some (Vertex.auth_headers plan) ],
           Provider_transport.No_auth )
@@ -2277,6 +3608,336 @@ let stream_vertex_messages ?include_raw transport_request ~on_event =
     | Ok _ -> Ok ()
   with Provider_failure e -> Error (error_of_provider e)
 
+let google_error_of (e : Provider_google_inter.error) : Provider_openai.error =
+  {
+    message = e.message;
+    problem = e.problem;
+    status = e.status;
+    code = e.code;
+    retry_after_ms = e.retry_after_ms;
+    body = e.body;
+    http = e.http;
+    cause = e.cause;
+  }
+
+(* Google Interactions continuation transport: checkpoint token
+   tracking, content-since-token and pending-tool guards, reconnect
+   budget without progress, stored-owner continuation; HTTP errors
+   never resume (google-interactions.ts transport). *)
+let stream_google ?(metadata_key = "google") ?route ?(include_raw = false)
+    (transport_request : Provider_transport.request) ~on_event =
+  let parser =
+    Provider_google_inter.create_google_parser ~metadata_key ?route
+      ~include_raw ()
+  in
+  let initial_body =
+    match Json.parse transport_request.body with
+    | Ok json -> RP.message_json_of_json json
+    | Error _ -> Message.Object []
+  in
+  let stored =
+    Provider_openai.field "store" initial_body = Some (Message.Bool true)
+  in
+  let rec run body resume_token reconnects last_error =
+    let request =
+      {
+        transport_request with
+        Provider_transport.body = Provider_openai.json_to_string body;
+      }
+    in
+    let token = ref resume_token in
+    let owner = ref None in
+    let status = ref None in
+    let content_since_token = ref false in
+    let terminal = ref false in
+    let pending_tools = ref [] in
+    let step_error = ref None in
+    let info = ref None in
+    let result =
+      Provider_transport.send_sse
+        ~terminal:Stream.google_interactions_terminal
+        ~on_info:(fun received -> info := Some received)
+        request ~on_payload:(fun payload ->
+          if !step_error = None && not !terminal then
+            match Stream.Json.parse_opt payload with
+            | None ->
+                step_error :=
+                  Some
+                    (Provider_google_inter.event_error
+                       Provider_google_inter.google_adapter
+                       (Printf.sprintf "Invalid %s stream event" parser.route)
+                       payload)
+            | Some json -> (
+                (match Provider_openai.string_field "event_type" json with
+                 | Some "interaction.created" ->
+                     owner :=
+                       (match Provider_openai.field "interaction" json with
+                        | Some interaction ->
+                            Provider_openai.string_field "id" interaction
+                        | None -> None)
+                 | Some "interaction.status_update" ->
+                     status := Provider_openai.string_field "status" json;
+                     (match
+                        Provider_openai.string_field "interaction_id" json
+                      with
+                      | Some _ as id -> owner := id
+                      | None -> ());
+                     (match
+                        Provider_openai.string_field "continuation_token" json
+                      with
+                      | Some next when Some next <> !token ->
+                          token := Some next;
+                          content_since_token := false
+                      | _ -> ())
+                 | Some "interaction.completed" ->
+                     terminal := true;
+                     let interaction =
+                       Option.value
+                         (Provider_openai.field "interaction" json)
+                         ~default:(Message.Object [])
+                     in
+                     status :=
+                       Provider_openai.string_field "status" interaction;
+                     (match Provider_openai.string_field "id" interaction with
+                      | Some _ as id -> owner := id
+                      | None -> ());
+                     (match
+                        Provider_openai.string_field "continuation_token"
+                          interaction
+                      with
+                      | Some next ->
+                          token := Some next;
+                          content_since_token := false
+                      | None -> ())
+                 | Some "step.start" ->
+                     let index =
+                       Option.value
+                         (Provider_openai.int_field "index" json)
+                         ~default:0
+                     in
+                     let step =
+                       Option.value (Provider_openai.field "step" json)
+                         ~default:(Message.Object [])
+                     in
+                     if
+                       Provider_openai.string_field "type" step
+                       = Some "function_call"
+                     then pending_tools := index :: !pending_tools;
+                     if
+                       List.mem index !pending_tools
+                       || (match Provider_openai.field "content" step with
+                           | Some (Message.Array (_ :: _)) -> true
+                           | _ -> false)
+                       || (match Provider_openai.field "summary" step with
+                           | Some (Message.Array (_ :: _)) -> true
+                           | _ -> false)
+                       || Provider_openai.string_field "signature" step <> None
+                     then content_since_token := true
+                 | Some "step.delta" -> content_since_token := true
+                 | Some "step.stop" ->
+                     let index =
+                       Option.value
+                         (Provider_openai.int_field "index" json)
+                         ~default:0
+                     in
+                     if List.mem index !pending_tools then begin
+                       pending_tools :=
+                         List.filter (fun i -> i <> index) !pending_tools;
+                       content_since_token := true
+                     end
+                 | _ -> ());
+                match Provider_google_inter.google_step parser payload with
+                | Ok events -> List.iter on_event events
+                | Error e -> step_error := Some e))
+    in
+    match !step_error with
+    | Some e ->
+        let e = google_error_of e in
+        let e =
+          match (e.http, !info) with
+          | None, Some (info : Provider_transport.response_info) ->
+              Provider_openai.with_http e ~url:request.url
+                ~status:info.status ~headers:info.headers
+          | _ -> e
+        in
+        Error (error_of_provider e)
+    | None ->
+        let needs_continuation =
+          !status = Some Provider_google_inter.continuation_status
+        in
+        let resumable =
+          needs_continuation
+          || (not !terminal
+              && (!status = None || !status = Some "in_progress"))
+        in
+        let new_token = !token <> None && !token <> resume_token in
+        let dropped =
+          match result with
+          | Error error when error.Provider_transport.problem = "network" ->
+              Some error
+          | _ -> None
+        in
+        if
+          !token <> None && resumable && not !content_since_token
+          && (!terminal || !pending_tools = [])
+          && ((not needs_continuation) || new_token)
+          && (match result with
+              | Ok _ -> true
+              | Error _ -> dropped <> None)
+        then
+          let reconnects = if new_token then 0 else reconnects + 1 in
+          let last_error =
+            match dropped with
+            | Some _ as dropped -> dropped
+            | None -> if new_token then None else last_error
+          in
+          if
+            reconnects
+            > Provider_google_inter.max_stream_reconnects_without_progress
+          then
+            match last_error with
+            | None -> Error (incomplete_stream ())
+            | Some error -> Error (RP.error_of_transport error)
+          else begin
+            List.iter on_event
+              (Provider_google_inter.google_next_request parser);
+            let token_value = Option.get !token in
+            let next_body =
+              match initial_body with
+              | Message.Object fields ->
+                  let fields =
+                    List.filter
+                      (fun (k, _) ->
+                        k <> "continuation_token"
+                        && not
+                             (stored && !owner <> None
+                              && (k = "input"
+                                  || k = "previous_interaction_id")))
+                      fields
+                  in
+                  let fields =
+                    fields
+                    @ [ ("continuation_token", Message.String token_value) ]
+                  in
+                  let fields =
+                    if stored then
+                      match !owner with
+                      | Some owner ->
+                          fields
+                          @ [ ("previous_interaction_id", Message.String owner) ]
+                      | None -> fields
+                    else fields
+                  in
+                  Message.Object fields
+              | other -> other
+            in
+            run next_body !token reconnects last_error
+          end
+        else
+          match result with
+          | Error error -> Error (RP.error_of_transport error)
+          | Ok _ ->
+              if parser.finished then Ok ()
+              else Error (incomplete_stream ())
+  in
+  run initial_body None 0 None
+
+let stream_venice_chat ?(include_raw = false) transport_request ~on_event =
+  let parser =
+    Provider_zai_venice.create_venice_parser ~include_raw ()
+  in
+  stream_sse_parser ~include_done:true ~terminal:Stream.done_terminal
+    transport_request
+    ~step:(Provider_zai_venice.venice_step parser)
+    ~finish:(fun () -> Provider_zai_venice.venice_finish_events parser)
+    ~on_event
+
+(* Cloudflare Chat: capture reasoning_details and the observed
+   scalar reasoning field for native replay. *)
+let stream_cloudflare_chat ~metadata_key ?(include_raw = false) ?custom_tools
+    transport_request ~on_event =
+  let parser =
+    Provider_openai.create_parser ~metadata_key ~include_raw ?custom_tools ()
+  in
+  let details = ref [] in
+  let scalar_field = ref None in
+  let scalar_text = Buffer.create 64 in
+  let decorate events =
+    List.map
+      (function
+        | Turn.Reasoning_end r ->
+            let fields = [] in
+            let fields =
+              if !details = [] then fields
+              else
+                fields
+                @ [
+                    ( "reasoningDetails",
+                      Message.Array (List.rev !details) );
+                  ]
+            in
+            let fields =
+              match !scalar_field with
+              | Some field ->
+                  fields
+                  @ [
+                      ("reasoningField", Message.String field);
+                      ( "reasoningOpaque",
+                        Message.String (Buffer.contents scalar_text) );
+                    ]
+              | None -> fields
+            in
+            if fields = [] then Turn.Reasoning_end r
+            else
+              Turn.Reasoning_end
+                {
+                  r with
+                  native =
+                    Some
+                      ((metadata_key, Message.Object fields)
+                       :: List.filter
+                            (fun (k, _) -> k <> metadata_key)
+                            (Option.value r.native ~default:[]));
+                }
+        | event -> event)
+      events
+  in
+  let capture payload =
+    match Stream.Json.parse_opt payload with
+    | Some json -> (
+        match Provider_openai.field "choices" json with
+        | Some (Message.Array (choice :: _)) -> (
+            match Provider_openai.field "delta" choice with
+            | Some delta ->
+                (match Provider_openai.field "reasoning_details" delta with
+                 | Some (Message.Array items) ->
+                     details := List.rev_append items !details
+                 | _ -> ());
+                List.iter
+                  (fun field ->
+                    match Provider_openai.string_field field delta with
+                    | Some text when text <> "" ->
+                        scalar_field := Some field;
+                        Buffer.add_string scalar_text text
+                    | _ -> ())
+                  [ "reasoning_content"; "reasoning"; "reasoning_text" ]
+            | None -> ())
+        | _ -> ())
+    | None -> ()
+  in
+  stream_sse_parser ~include_done:true ~terminal:Stream.done_terminal
+    transport_request
+    ~step:(fun payload ->
+      capture payload;
+      match Provider_openai.step parser payload with
+      | Ok events -> Ok (decorate events)
+      | Error _ as error -> error)
+    ~finish:(fun () ->
+      match Provider_openai.finish_events parser with
+      | Ok events -> Ok (decorate events)
+      | Error _ as error -> error)
+    ~on_event
+
 (* Adapter media lowering raises Failure with the original
    invalidRequest wording. *)
 let prepare config request =
@@ -2440,6 +4101,56 @@ let stream ?on_event ?(include_raw = false) config request =
                       http = None; cause = None;
                     })
               ~on_event:emit
+        | Google_interactions ->
+            stream_google ~include_raw transport_request ~on_event:emit
+        | Vertex_interactions ->
+            stream_google ~metadata_key:"vertex"
+              ~route:"google-vertex/interactions" ~include_raw
+              transport_request ~on_event:emit
+        | Venice_chat ->
+            stream_venice_chat ~include_raw transport_request
+              ~on_event:emit
+        | Venice_responses -> (
+            match
+              if explicit_websocket resolved then
+                stream_responses_ws ~session_id:request.session_id
+                  ~name:"OpenAI Responses"
+                  ~rotate_after_ms:(websocket_rotate_after_ms resolved)
+                  ~metadata_key:"venice" ~include_raw ~custom_tools
+                  transport_request ~on_event:emit
+              else None
+            with
+            | Some result -> result
+            | None ->
+                stream_responses ~metadata_key:"venice" ~include_raw
+                  ~custom_tools transport_request ~on_event:emit)
+        | Cloudflare_workers_chat | Cloudflare_gateway_chat ->
+            stream_cloudflare_chat
+              ~metadata_key:resolved.model.provider_id ~include_raw
+              ~custom_tools transport_request ~on_event:emit
+        | Cloudflare_gateway_responses -> (
+            match
+              if explicit_websocket resolved then
+                stream_responses_ws ~session_id:request.session_id
+                  ~name:"OpenAI Responses"
+                  ~rotate_after_ms:(websocket_rotate_after_ms resolved)
+                  ~metadata_key:"cloudflare-ai-gateway" ~include_raw
+                  ~custom_tools transport_request ~on_event:emit
+              else None
+            with
+            | Some result -> result
+            | None ->
+                stream_responses ~metadata_key:"cloudflare-ai-gateway"
+                  ~include_raw ~custom_tools transport_request
+                  ~on_event:emit)
+        | Cloudflare_gateway_messages -> (
+            match
+              Provider_transport.stream_anthropic
+                ~metadata_key:"cloudflare-ai-gateway" ~include_raw
+                transport_request ~on_event:emit
+            with
+            | Ok _ -> Ok ()
+            | Error error -> Error (RP.error_of_transport error))
         | Alibaba_responses ->
             let parser =
               Provider_alibaba.create_responses_parser ~include_raw ~custom_tools ()

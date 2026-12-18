@@ -2554,6 +2554,33 @@ module Vertex = struct
       "https://aiplatform.googleapis.com/v1/projects/%s/locations/%s/endpoints/openapi"
       project location
 
+  (* Interactions (google-vertex.ts): Express Mode keys address the
+     location alone; project credentials address the project. The
+     caller appends /interactions?alt=sse. *)
+  let interactions_base_url ?base_url ?api_key ~project ~location () =
+    match base_url with
+    | Some url -> Ok url
+    | None -> (
+        match api_key with
+        | Some _ ->
+            Ok
+              (Printf.sprintf "https://%s/v1beta1/locations/%s" (host location)
+                 location)
+        | None -> (
+            match project with
+            | None ->
+                Error
+                  (Provider_openai.classify
+                     ~message:
+                       "Google Vertex requires a project when baseURL is \
+                        not configured"
+                     ())
+            | Some project ->
+                Ok
+                  (Printf.sprintf
+                     "https://%s/v1beta1/projects/%s/locations/%s"
+                     (host location) project location)))
+
   (* Anthropic Messages body without [model], plus anthropic_version. *)
   let messages_body (request : Provider_anthropic.request) =
     match Provider_anthropic.body request with
