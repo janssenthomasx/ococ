@@ -173,10 +173,8 @@ cp "$sq_binary" "$stage/package/bin/$sq_installed"
 chmod 755 "$stage/package/bin/$sq_installed"
 # Web UI bundle (serve mode): ship beside the binary as web/ when
 # a bundle is available (OPENCODE_WEB_DIR or ./web in the repo).
-# The same bundle is embedded in the binary (lib/web_bundle.ml,
-# generated from ./web by release/embed_web.ml), so serve opens a
-# complete UI even without the sibling directory; the shipped
-# web/ keeps the bundle inspectable/replaceable in the tarball.
+# The server discovers it by default; without it serve answers
+# an explicit assets-missing page and the API stays up.
 web_bundle=""
 if [ -n "${OPENCODE_WEB_DIR:-}" ] && [ -f "$OPENCODE_WEB_DIR/index.html" ]; then
     web_bundle="$OPENCODE_WEB_DIR"
@@ -186,10 +184,9 @@ fi
 if [ -n "$web_bundle" ]; then
     mkdir -p "$stage/package/bin/web"
     cp -R "$web_bundle"/. "$stage/package/bin/web/"
-    rm -f "$stage/package/bin/web/README.md"
     echo "Including web UI bundle from $web_bundle"
 else
-    echo "Warning: no web/ bundle found (set OPENCODE_WEB_DIR or add ./web); serve will use the embedded UI only" >&2
+    echo "Warning: no web UI bundle found (set OPENCODE_WEB_DIR or add ./web); serve will run API-only" >&2
 fi
 # Dune's release profile still compiles with -g and ocamlopt emits a
 # full symtab: debug_info + symtab/strtab are ~12MB of the 36.8MB

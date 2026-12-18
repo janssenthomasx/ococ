@@ -15878,8 +15878,7 @@ let serve_signal_exit_code = ref 0
 
 let serve_with_events paths (options : Service.serve_options) server_ctx =
   (* app-assets.ts load(): OPENCODE_WEB_DIR disk bundle registers
-     for serveUI and wins over the embedded web bundle
-     (lib/web_bundle.ml); without it the embedded UI serves. *)
+     for serveUI; embedded assets win when present. *)
   Http_server.load_web_bundle_from_env ();
   Http_server.set_cors_origins options.Service.cors;
   match Service.resolve_serve paths options with
