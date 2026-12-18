@@ -44,7 +44,7 @@ let () =
        let shell_id = Option.get output.Tool_bash.shell_id in
        let rec wait_pid_file tries =
          if Sys.file_exists pid_file then
-           int_of_string (String.trim (Tool_bash.read_file pid_file))
+           int_of_string (String.trim ((let ic = open_in pid_file in let v = really_input_string ic (in_channel_length ic) in close_in ic; v)))
          else if tries = 0 then failwith "child pid file never appeared"
          else begin
            Unix.sleepf 0.05;

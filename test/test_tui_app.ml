@@ -259,7 +259,7 @@ let () =
   let state = type_text state "again" in
   let state, action = Tui_app.step_term_event state enter in
   assert (action = Tui_app.Continue);
-  assert (state.queued = [ (Session.id session, "again") ]);
+  assert (state.queued = [ (Session.id session, "again", []) ]);
   let state, action = Tui_app.step_term_event state esc in
   assert (action = Tui_app.Continue);
   assert (contains (render state) "esc again to interrupt");
@@ -275,7 +275,7 @@ let () =
   let state, _ = Tui_app.step_term_event state enter in
   let state = type_text state "again" in
   let state, _ = Tui_app.step_term_event state enter in
-  assert (state.queued = [ (Session.id session, "again") ]);
+  assert (state.queued = [ (Session.id session, "again", []) ]);
   let calls = ref 0 in
   let transport _request on_event _ask =
     incr calls;
