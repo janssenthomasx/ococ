@@ -88,7 +88,7 @@ let () =
   assert (action = Tui_input.Continue);
   let s = type_text s "first prompt" in
   let s, action = Tui_input.step s Tui_input.Enter in
-  assert (action = Tui_input.Submit { text = "first prompt"; mode = Tui_input.Normal });
+  assert (action = Tui_input.Submit { text = "first prompt"; mode = Tui_input.Normal; files = [] });
   assert (s.text = "" && List.length s.history = 1);
   let s = type_text s "exit" in
   let _, action = Tui_input.step s Tui_input.Enter in

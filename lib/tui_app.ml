@@ -139,7 +139,7 @@ type state = {
   (* prompts queued mid-turn, tagged with the session they were
      typed for: a switch must neither drop them nor run them
      against the wrong session's history *)
-  queued : (string * string) list;
+  queued : (string * string * Tui_input.file_chip list) list;
   paste_buffer : string;
   debug_copied : bool;
   mcp_loading : string list;
@@ -306,6 +306,7 @@ type action =
   | Go_connect_cancel
   | Btw_copy of string
   | Copy_selection of string
+  | Paste_clipboard
   | Goal_command of string
   | Execute_copy of Tui_screens.execute_copy * string
   | Alert_confirm
@@ -786,7 +787,12 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
   let state =
     {
       live = Tui_live.create ~width ~height tui;
-      input = Tui_input.create ~width:(max 1 (width - 3)) ();
+      input =
+        Tui_input.create ~width:(max 1 (width - 3))
+          ~history:
+            (Prompt_attach.load_history
+               (Global_paths.current ()).Global_paths.state)
+          ();
       sidebar;
       tabs;
       composer;
@@ -2066,10 +2072,12 @@ let commit_staged_revert (session : Session.t) =
       session.Session.revert <- None;
       Session.touch session
 
-let admit_user state text =
+let admit_user ?files state text =
   let session = (tui state).Tui.session in
   commit_staged_revert session;
-  Session.add_user session text
+  ignore
+    (Session.add_message session
+       (Message.user ?files:(Prompt_attach.files_json (Option.value files ~default:[])) text))
 
 (* Command dispatch: commands this layer can perform itself
    (dialogs, sidebar, composer, theme, exit, editor) are done;
@@ -2227,7 +2235,7 @@ let rec dispatch_command state command =
         ( { state with
             queued =
               state.queued
-              @ [ (Session.id (tui state).Tui.session, text) ];
+              @ [ (Session.id (tui state).Tui.session, text, state.input.Tui_input.files) ];
             input = Tui_input.create ~width:state.input.Tui_input.width ();
           },
           Continue )
@@ -3128,7 +3136,7 @@ let open_after_sign_in state integration_id =
 
 (* --- submit / turn passthrough --- *)
 
-let submit_prompt_inner state text =
+let submit_prompt_inner ?(files = []) state text =
   (* /secret <NAME> [discarded...]: masked write-only entry; only
      the name token is read so a typed value is never echoed or
      stored. /secret remove <NAME> removes. *)
@@ -3183,12 +3191,12 @@ let submit_prompt_inner state text =
        not start a parallel turn *)
     ( { state with
         queued =
-          state.queued @ [ (Session.id (tui state).Tui.session, text) ];
+          state.queued @ [ (Session.id (tui state).Tui.session, text, files) ];
         transcript_offset = None;
       },
       Continue )
   else begin
-    admit_user state text;
+    admit_user ~files state text;
     let app = state.live.app in
     let tui =
       { app.tui with placeholder_index = app.tui.placeholder_index + 1 }
@@ -3205,7 +3213,7 @@ let submit_prompt_inner state text =
 
 (* typed slash command (autocomplete dismissed, pasted, or with
    arguments): dispatch, never send to the model as a prompt *)
-let submit_prompt state text =
+let submit_prompt ?(files = []) state text =
   let trimmed = String.trim text in
   let slash =
     if String.length trimmed > 1 && trimmed.[0] = '/' then
@@ -3267,13 +3275,13 @@ let submit_prompt state text =
          Dispatching it as a bare Command only wrote the kickoff
          into history and never started the turn, so the next
          ordinary prompt answered kickoff+prompt together. *)
-      submit_prompt_inner state text
+      submit_prompt_inner ~files state text
   | Some (id, args)
     when String.length id > 15
          && String.sub id 0 15 = "plugin.command:" ->
       (state, Command (id ^ "\n" ^ args))
   | Some (id, _) -> dispatch_command state id
-  | None -> submit_prompt_inner state text
+  | None -> submit_prompt_inner ~files state text
 
 let on_turn_event state event =
   { state with live = Tui_live.on_turn_event state.live event }
@@ -3422,9 +3430,9 @@ let diff_base_timeout state =
    until that session is current again. *)
 let dequeue state =
   match state.queued with
-  | (session_id, text) :: rest
+  | (session_id, text, files) :: rest
     when session_id = Session.id (tui state).Tui.session ->
-      submit_prompt { state with queued = rest } text
+      submit_prompt ~files { state with queued = rest } text
   | _ -> (state, Continue)
 
 let finish_turn state =
@@ -3484,9 +3492,9 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
         !state with
         queued =
           List.map
-            (fun (session_id, text) ->
-              if session_id = "" then (current, text)
-              else (session_id, text))
+            (fun (session_id, text, files) ->
+              if session_id = "" then (current, text, files)
+              else (session_id, text, files))
             !state.queued;
       }
   in
@@ -3564,9 +3572,9 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
                   next with
                   queued =
                     List.mapi
-                      (fun index (session_id, text) ->
-                        if index >= known then (target, text)
-                        else (session_id, text))
+                      (fun index (session_id, text, files) ->
+                        if index >= known then (target, text, files)
+                        else (session_id, text, files))
                       next.queued;
                 }
           in
@@ -3692,10 +3700,10 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
           };
       };
     match !state.queued with
-    | (session_id, text) :: rest
+    | (session_id, text, files) :: rest
       when session_id = Session.id drive_session ->
         state := { !state with queued = rest };
-        admit_user !state text;
+        admit_user ~files !state text;
         state :=
           { !state with live = Tui_live.begin_turn !state.live text };
         run text
@@ -3703,10 +3711,10 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
         if !pending <> [] then begin
           apply_pending ();
           match !state.queued with
-          | (session_id, text) :: rest
+          | (session_id, text, files) :: rest
             when session_id = Session.id (tui !state).Tui.session ->
               state := { !state with queued = rest };
-              admit_user !state text;
+              admit_user ~files !state text;
               state :=
                 {
                   !state with
@@ -3960,7 +3968,47 @@ let step_tabs_key state key =
       (state, Command ("session.tab.closed:" ^ session_id))
   | Tui_sidebar.No_tab_action -> (state, Continue)
 
-let step_input state key =
+(* bracketed paste / clipboard text: attachment paths become chips
+   (resolvePastedAttachments), SVG folds as pasted text *)
+let rec apply_paste_text state text =
+  match Prompt_attach.resolve_pasted text with
+  | None -> step_input state (Tui_input.Paste text)
+  | Some attachments ->
+      let input =
+        List.fold_left
+          (fun input attachment ->
+            match attachment with
+            | Prompt_attach.Svg_text { content; filename } ->
+                Tui_input.insert_pasted_chip input ~text:content
+                  ~label:("[SVG: " ^ filename ^ "]")
+            | Prompt_attach.File_data { uri; filename; path } -> (
+                match Prompt_attach.label_for input.Tui_input.files uri with
+                | Some label ->
+                    Tui_input.insert_file_chip input ~uri
+                      ~name:(Some filename) ~path:(Some path) ~label
+                | None -> input))
+          state.input attachments
+      in
+      (sync_input { state with input }, Continue)
+
+and apply_clipboard state content =
+  match content with
+  | Prompt_attach.Image (mime, data) ->
+      let uri = "data:" ^ mime ^ ";base64," ^ data in
+      (match Prompt_attach.label_for state.input.Tui_input.files uri with
+       | Some label ->
+           let input =
+             Tui_input.insert_file_chip state.input ~uri
+               ~name:(Some "clipboard") ~path:None ~label
+           in
+           (sync_input { state with input }, Continue)
+       | None -> (state, Continue))
+  | Prompt_attach.Text text -> apply_paste_text state text
+
+and step_input state key =
+  match key with
+  | Tui_input.Paste text -> apply_paste_text state text
+  | _ ->
   let input, action =
     Tui_input.step_with_candidates state.input state.candidates key
   in
@@ -3970,10 +4018,19 @@ let step_input state key =
   | Tui_input.Exit -> (state, Exit)
   | Tui_input.Open_editor text -> (state, Open_editor text)
   | Tui_input.Run_command name -> dispatch_slash state name
-  | Tui_input.Submit { text; mode } -> (
+  | Tui_input.Submit { text; mode; files } -> (
+      (* prompt-history.jsonl append (history.tsx append) *)
+      (match List.rev state.input.Tui_input.history with
+       | entry :: _ ->
+           ignore
+             (Prompt_attach.append_history
+                (Global_paths.current ()).Global_paths.state
+                (List.rev (List.tl (List.rev state.input.Tui_input.history)))
+                entry)
+       | [] -> ());
       match mode with
       | Tui_input.Shell -> (state, Shell_command text)
-      | Tui_input.Normal -> submit_prompt state text)
+      | Tui_input.Normal -> submit_prompt ~files state text)
 
 (* --- connect subview key handling --- *)
 
@@ -9675,6 +9732,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     && state.input.text = ""
                     && state.input.mode = Tui_input.Normal
                   then (state, Exit)
+                  else if bound state "prompt.paste" event then
+                    (state, Paste_clipboard)
                   else step_input state (input_key_of_event event))
 
 (* --- rendering --- *)

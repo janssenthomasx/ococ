@@ -3194,6 +3194,15 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          | Export_result_copy text | Execute_copy (_, text) ->
              ignore (Tui_effects.copy_to_clipboard text);
              loop ()
+         | Paste_clipboard ->
+             (* ctrl+v prompt.paste: bounded clipboard read, image
+                chip or text paste; never blocks past the timeout *)
+             (match Prompt_attach.read_clipboard () with
+              | Some content ->
+                  let next, _ = Tui_app.apply_clipboard !state content in
+                  state := next
+              | None -> ());
+             loop ()
          | Go_upsell_action "don't show again" ->
              (try
                 let path =

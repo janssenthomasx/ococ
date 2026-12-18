@@ -34,11 +34,23 @@ type mention = {
   text : string; (* "@name" as shown *)
 }
 
+(* Inline attachment chip (prompt/attachment.ts): [Image N]/[PDF N]
+   virtual text in the composer, uri carried to submit files. *)
+type file_chip = {
+  uri : string;
+  name : string option;
+  path : string option;
+  label : string;
+  start : int;
+  stop : int;
+}
+
 type history_entry = {
   text : string;
   mode : mode;
   pasted : pasted list;
   mentions : mention list;
+  files : file_chip list;
 }
 
 let max_history_entries = 50
@@ -104,6 +116,7 @@ type snapshot = {
   snap_cursor : int;
   snap_pasted : pasted list;
   snap_mentions : mention list;
+  snap_files : file_chip list;
 }
 
 type state = {
@@ -115,6 +128,7 @@ type state = {
   paste_full : bool; (* config prompt.paste = "full" *)
   pasted : pasted list;
   mentions : mention list;
+  files : file_chip list;
   history : history_entry list; (* chronological *)
   history_index : int; (* 0 = draft, negative = into history *)
   draft : history_entry option;
@@ -135,6 +149,7 @@ let create ?(width = 80) ?(paste_full = false) ?(history = []) () =
     paste_full;
     pasted = [];
     mentions = [];
+    files = [];
     history;
     history_index = 0;
     draft = None;
@@ -306,7 +321,15 @@ let adjust_chips state a b len =
         | None -> None)
       state.mentions
   in
-  (pasted, mentions)
+  let files =
+    List.filter_map
+      (fun (f : file_chip) ->
+        match adjust_range a b len (f.start, f.stop) with
+        | Some (start, stop) -> Some { f with start; stop }
+        | None -> None)
+      state.files
+  in
+  (pasted, mentions, files)
 
 (* --- core edit --- *)
 
@@ -328,6 +351,7 @@ let snapshot_of state =
     snap_cursor = state.cursor;
     snap_pasted = state.pasted;
     snap_mentions = state.mentions;
+    snap_files = state.files;
   }
 
 let replace state a b insert =
@@ -335,7 +359,7 @@ let replace state a b insert =
     String.sub state.text 0 a ^ insert
     ^ String.sub state.text b (String.length state.text - b)
   in
-  let pasted, mentions = adjust_chips state a b (String.length insert) in
+  let pasted, mentions, files = adjust_chips state a b (String.length insert) in
   {
     state with
     text;
@@ -343,6 +367,7 @@ let replace state a b insert =
     anchor = None;
     pasted;
     mentions;
+    files;
     undo = snapshot_of state :: state.undo;
     redo = [];
     goal_col = None;
@@ -404,6 +429,7 @@ let append_history state (entry : history_entry) =
         (* isDuplicateEntry: JSON.stringify of the whole entry *)
         last.text = entry.text && last.mode = entry.mode
         && last.pasted = entry.pasted && last.mentions = entry.mentions
+        && last.files = entry.files
     | [] -> false
   in
   if duplicate then { state with history_index = 0; draft = None }
@@ -440,6 +466,7 @@ let history_move state direction =
             mode = state.mode;
             pasted = state.pasted;
             mentions = state.mentions;
+            files = state.files;
           }
       else state.draft
     in
@@ -460,6 +487,7 @@ let apply_history_entry state (entry : history_entry) cursor_at_end =
     mode = entry.mode;
     pasted = entry.pasted;
     mentions = entry.mentions;
+    files = entry.files;
     cursor = (if cursor_at_end then String.length entry.text else 0);
     anchor = None;
     autocomplete = None;
@@ -622,6 +650,31 @@ let paste state raw =
             @ [ { text = content; label; start; stop = start + String.length label } ];
         }
   else insert_text state normalized
+
+(* pasteAttachment: insert [Image N] label + space, chip carries uri *)
+let insert_file_chip state ~uri ~name ~path ~label =
+  let start =
+    match selection_range state with Some (a, _) -> a | None -> state.cursor
+  in
+  let state = insert_text state (label ^ " ") in
+  {
+    state with
+    files =
+      state.files
+      @ [ { uri; name; path; label; start; stop = start + String.length label } ];
+  }
+
+(* pasteText for SVG: folded chip with [SVG: name] label *)
+let insert_pasted_chip state ~text ~label =
+  let start =
+    match selection_range state with Some (a, _) -> a | None -> state.cursor
+  in
+  let state = insert_text state (label ^ " ") in
+  {
+    state with
+    pasted =
+      state.pasted @ [ { text; label; start; stop = start + String.length label } ];
+  }
 
 (* expandTrackedPastedText: submission/editor text with chips expanded. *)
 let expanded_text state =
@@ -882,7 +935,7 @@ let autocomplete_move state direction =
 
 type action =
   | Continue
-  | Submit of { text : string; mode : mode }
+  | Submit of { text : string; mode : mode; files : file_chip list }
   | Run_command of string (* slash command without arguments *)
   | Open_editor of string (* expanded prompt text for the editor *)
   | Exit
@@ -1126,6 +1179,7 @@ let reset_composer state =
     anchor = None;
     pasted = [];
     mentions = [];
+    files = [];
     history_index = 0;
     draft = None;
     autocomplete = None;
@@ -1146,6 +1200,7 @@ let submit state =
           mode = state.mode;
           pasted = state.pasted;
           mentions = state.mentions;
+          files = state.files;
         }
       in
       let text = expanded_text state in
@@ -1154,7 +1209,7 @@ let submit state =
          (submitInner setStore("mode", "normal")); resetComposer
          alone keeps the mode, as clearPrompt does *)
       ( { (reset_composer state) with mode = Normal },
-        Submit { text; mode = entry.mode } )
+        Submit { text; mode = entry.mode; files = entry.files } )
 
 (* prompt.clear (ctrl+c): long drafts are kept in history first. *)
 let clear_prompt state =
@@ -1162,7 +1217,7 @@ let clear_prompt state =
      agents retain the draft; a skill-only mention does not *)
   let keep =
     utf16_length (String.trim state.text) >= draft_retention_min_chars
-    || state.pasted <> []
+    || state.pasted <> [] || state.files <> []
     || List.exists
          (fun (m : mention) -> m.kind = File || m.kind = Agent || m.kind = Reference)
          state.mentions
@@ -1175,6 +1230,7 @@ let clear_prompt state =
           mode = state.mode;
           pasted = state.pasted;
           mentions = state.mentions;
+          files = state.files;
         }
     else state
   in
@@ -1397,6 +1453,7 @@ let step state key =
                   cursor = snap.snap_cursor;
                   pasted = snap.snap_pasted;
                   mentions = snap.snap_mentions;
+                  files = snap.snap_files;
                   anchor = None;
                   undo;
                   redo = snapshot_of state :: state.redo;
@@ -1413,6 +1470,7 @@ let step state key =
                   cursor = snap.snap_cursor;
                   pasted = snap.snap_pasted;
                   mentions = snap.snap_mentions;
+                  files = snap.snap_files;
                   anchor = None;
                   redo;
                   undo = snapshot_of state :: state.undo;

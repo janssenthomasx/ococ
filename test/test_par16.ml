@@ -33,7 +33,7 @@ let () =
   let s = step (Tui_input.create ()) (Tui_input.Char "!") in
   let s = type_text s "ls -la" in
   let s, action = Tui_input.step s Tui_input.Enter in
-  assert (action = Tui_input.Submit { text = "ls -la"; mode = Tui_input.Shell });
+  assert (action = Tui_input.Submit { text = "ls -la"; mode = Tui_input.Shell; files = [] });
   assert (s.mode = Tui_input.Normal && s.text = "");
   let s = step (Tui_input.create ()) (Tui_input.Char "!") in
   let s = type_text s "ls" in
@@ -70,6 +70,7 @@ let () =
         mode = Tui_input.Normal;
         pasted = [];
         mentions = [];
+        files = [];
       };
     ]
   in
@@ -145,6 +146,7 @@ let () =
       mode = Tui_input.Normal;
       pasted;
       mentions = [];
+      files = [];
     }
   in
   let s = Tui_input.append_history (Tui_input.create ()) (entry []) in
