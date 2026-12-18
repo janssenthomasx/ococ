@@ -74,6 +74,8 @@ let () =
                      max_items = None;
                      default = None;
                      options = [];
+                     option_descriptions = [];
+                     placeholder = None;
                      custom = false;
                      url = None;
                    };

@@ -211,7 +211,7 @@ let () =
   let dropped = Session.add_message session2 (Message.user "drop") in
   (match
      Session_deep.stage_revert deep store ~session_id:"ses_2"
-       ~message_id:(Message.id dropped)
+       ~message_id:(Message.id dropped) ()
    with
    | Ok _ -> ()
    | Error _ -> check "stage revert" false);

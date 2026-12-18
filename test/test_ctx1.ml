@@ -392,7 +392,7 @@ let () =
   in
   (match
      Session_deep.stage_revert deep store
-       ~session_id:(Session.id session) ~message_id:(Message.id boundary)
+       ~session_id:(Session.id session) ~message_id:(Message.id boundary) ()
    with
    | Ok _ -> ()
    | Error _ -> assert false);
