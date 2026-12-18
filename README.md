@@ -360,4 +360,4 @@ reported; then the next batch opens automatically.
 
 ## System requirements
 
-Linux x64 with glibc >= 2.35 (Ubuntu 22.04+). The binary is built on Ubuntu 24.04 but pins the two post-2.35 glibc symbols (fmod, __isoc23_strtol, both from the OCaml runtime) back to old versions in lib/pty_stubs.c, and release/build.sh fails if any GLIBC symbol above 2.35 slips in. Other system dependencies are checked on first run and the app prompts to install them.
+Linux x64 with glibc >= 2.31 (Ubuntu 20.04 / Debian 11+). The binary is built on Ubuntu 24.04, but the post-2.31 glibc symbols pulled in by the OCaml runtime/crt are shimmed back to old versions in lib/pty_stubs.c, and release/build.sh fails if any GLIBC symbol above 2.31 slips in. Other system dependencies are checked on first run and the app prompts to install them.

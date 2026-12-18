@@ -583,11 +583,11 @@ let read_head r =
         if Buffer.length acc > 262144 then
           failwith "sqrequest: response headers too large";
         if fill r = 0 then begin
-          Buffer.add_substring acc
-            (Bytes.sub_string r.buf r.start r.len) 0 r.len;
-          r.len <- 0;
-          r.start <- 0;
-          Buffer.contents acc
+          (* EOF before the header terminator: a truncated head is
+             a transport error, not a response. An entirely empty
+             reply keeps returning "" for the caller's message. *)
+          if Buffer.length acc = 0 && r.len = 0 then ""
+          else failwith "sqrequest: truncated response headers"
         end
         else go ()
   in
@@ -617,7 +617,7 @@ let read_line r =
 
 let parse_head head =
   match String.split_on_char '\n' head with
-  | [] -> (0, "", [])
+  | [] -> failwith "sqrequest: missing response status line"
   | status_line :: lines ->
       let strip_cr s =
         let l = String.length s in
@@ -626,10 +626,18 @@ let parse_head head =
       let parts = String.split_on_char ' ' (strip_cr status_line) in
       let status, text =
         match parts with
-        | _ :: code :: rest ->
-            ( int_of_string_opt code |> Option.value ~default:0,
-              String.concat " " rest )
-        | _ -> (0, "")
+        | version :: code :: rest
+          when String.length version >= 8
+               && String.sub version 0 5 = "HTTP/"
+               && String.length code = 3
+               && code.[0] >= '1' && code.[0] <= '5'
+               && code.[1] >= '0' && code.[1] <= '9'
+               && code.[2] >= '0' && code.[2] <= '9' ->
+            (int_of_string code, String.concat " " rest)
+        | _ ->
+            failwith
+              ("sqrequest: invalid response status line: "
+              ^ strip_cr status_line)
       in
       let headers =
         List.filter_map
@@ -678,13 +686,26 @@ let body_source r ~meth ~status ~headers =
                 end;
                 if !remaining = 0 then begin
                   let line = read_line r in
+                  if line = "" && r.eof && r.len = 0 then
+                    failwith "sqrequest: truncated chunked response body";
                   let size_s =
                     match String.index_opt line ';' with
                     | Some i -> String.sub line 0 i
                     | None -> line
                   in
+                  let size_s = String.trim size_s in
+                  let valid_hex =
+                    size_s <> ""
+                    && String.for_all
+                         (fun c ->
+                           (c >= '0' && c <= '9')
+                           || (c >= 'a' && c <= 'f')
+                           || (c >= 'A' && c <= 'F'))
+                         size_s
+                  in
                   match
-                    int_of_string_opt ("0x" ^ String.trim size_s)
+                    if valid_hex then int_of_string_opt ("0x" ^ size_s)
+                    else None
                   with
                   | Some 0 ->
                       let rec trailers () =
@@ -700,10 +721,8 @@ let body_source r ~meth ~status ~headers =
                 else begin
                   let want = min len !remaining in
                   let n = reader_read r out off want in
-                  if n = 0 then begin
-                    finished := true;
-                    0
-                  end
+                  if n = 0 then
+                    failwith "sqrequest: truncated chunked response body"
                   else begin
                     remaining := !remaining - n;
                     if !remaining = 0 then need_crlf := true;
@@ -715,7 +734,12 @@ let body_source r ~meth ~status ~headers =
     | _ -> (
         match header "content-length" with
         | Some cl -> (
-            match int_of_string_opt (String.trim cl) with
+            let cl = String.trim cl in
+            let valid =
+              cl <> ""
+              && String.for_all (fun c -> c >= '0' && c <= '9') cl
+            in
+            match if valid then int_of_string_opt cl else None with
             | Some total ->
                 let remaining = ref total in
                 {
@@ -726,11 +750,19 @@ let body_source r ~meth ~status ~headers =
                         let n =
                           reader_read r out off (min len !remaining)
                         in
+                        if n = 0 then
+                          failwith
+                            (Printf.sprintf
+                               "sqrequest: truncated response body \
+                                (%d of %d bytes missing)"
+                               !remaining total);
                         remaining := !remaining - n;
                         n
                       end);
                 }
-            | None -> empty_source)
+            | None ->
+                failwith
+                  ("sqrequest: invalid content-length: " ^ cl))
         | None -> { read = (fun out off len -> reader_read r out off len) })
 
 (* ---------- pure-OCaml streaming inflate (gzip/deflate) ---------- *)

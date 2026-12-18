@@ -66,9 +66,16 @@
 #include <pthread.h>
 #include <sys/stat.h>
 
+/* GLIBC_2.2.5 exists only on x86_64; pinning it elsewhere
+   (aarch64) breaks the link. Other architectures use the plain
+   dlvsym reference and its default version. */
+#if defined(__x86_64__)
 extern void *ocaml_opencode_dlvsym(void *, const char *, const char *)
     __asm__("dlvsym");
 __asm__(".symver dlvsym,dlvsym@GLIBC_2.2.5");
+#else
+#define ocaml_opencode_dlvsym dlvsym
+#endif
 
 static void *ocaml_opencode_resolve(const char *name) {
   static const char *versions[] = {"GLIBC_2.2.5", "GLIBC_2.33",

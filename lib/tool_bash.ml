@@ -423,15 +423,71 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input)
           Unix.openfile output_path [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_TRUNC ] 0o600
         in
         let devnull = Unix.openfile "/dev/null" [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
+        (* Spawn in a forked child that setsid + chdir itself: the
+           parent process cwd is never touched (no restore to lose
+           on spawn failure, no process-wide chdir race), and the
+           shell leads its own process group so cancel can kill
+           the whole tree. Exec/chdir failures are reported back
+           over a close-on-exec pipe so they still raise here,
+           matching create_process_env. *)
         let pid =
-          let previous = Sys.getcwd () in
-          Sys.chdir workdir;
-          let pid =
-            Unix.create_process_env shell (shell_args shell input.command) env
-              devnull fd fd
-          in
-          Sys.chdir previous;
-          pid
+          let err_read, err_write = Unix.pipe ~cloexec:true () in
+          match Unix.fork () with
+          | 0 ->
+              Unix.close err_read;
+              (try
+                 ignore (Unix.setsid ());
+                 Unix.chdir workdir;
+                 Unix.dup2 devnull Unix.stdin;
+                 Unix.dup2 fd Unix.stdout;
+                 Unix.dup2 fd Unix.stderr;
+                 Unix.execve shell (shell_args shell input.command) env
+               with Unix.Unix_error (error, fn, arg) ->
+                 let message =
+                   Printf.sprintf "%s\t%s\t%s"
+                     (match error with
+                      | Unix.ENOENT -> "ENOENT"
+                      | Unix.EACCES -> "EACCES"
+                      | Unix.ENOTDIR -> "ENOTDIR"
+                      | Unix.EPERM -> "EPERM"
+                      | _ -> Unix.error_message error)
+                     fn arg
+                 in
+                 ignore
+                   (Unix.write err_write
+                      (Bytes.unsafe_of_string message) 0
+                      (String.length message)));
+              Unix._exit 127
+          | pid ->
+              Unix.close err_write;
+              let report =
+                let buf = Bytes.create 512 in
+                let rec read_all acc =
+                  match Unix.read err_read buf 0 (Bytes.length buf) with
+                  | 0 -> acc
+                  | n -> read_all (acc ^ Bytes.sub_string buf 0 n)
+                  | exception Unix.Unix_error (Unix.EINTR, _, _) ->
+                      read_all acc
+                in
+                read_all ""
+              in
+              Unix.close err_read;
+              if report <> "" then begin
+                ignore (Unix.waitpid [] pid);
+                Unix.close fd;
+                Unix.close devnull;
+                match String.split_on_char '\t' report with
+                | [ "ENOENT"; fn; arg ] ->
+                    raise (Unix.Unix_error (Unix.ENOENT, fn, arg))
+                | [ "EACCES"; fn; arg ] ->
+                    raise (Unix.Unix_error (Unix.EACCES, fn, arg))
+                | [ "ENOTDIR"; fn; arg ] ->
+                    raise (Unix.Unix_error (Unix.ENOTDIR, fn, arg))
+                | [ "EPERM"; fn; arg ] ->
+                    raise (Unix.Unix_error (Unix.EPERM, fn, arg))
+                | _ -> failwith ("shell spawn failed: " ^ report)
+              end;
+              pid
         in
         Unix.close fd;
         Unix.close devnull;
@@ -446,8 +502,14 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell (input : input)
                     ~kind:Background_jobs.Shell ~id:shell_id
                     ~command:input.command ~path:output_path
                     ~cancel:(fun () ->
+                      (* The shell leads its own session/process
+                         group (setsid at spawn): signal the group
+                         so children (dev servers, watchers, sleep)
+                         die with it instead of orphaning. *)
+                      (try Unix.kill (-pid) Sys.sigterm with _ -> ());
                       (try Unix.kill pid Sys.sigterm with _ -> ());
                       Unix.sleepf 0.05;
+                      (try Unix.kill (-pid) Sys.sigkill with _ -> ());
                       try Unix.kill pid Sys.sigkill with _ -> ())
                     ~poll:(fun () ->
                       match Unix.waitpid [ Unix.WNOHANG ] pid with
