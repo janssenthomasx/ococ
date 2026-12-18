@@ -655,6 +655,33 @@ let read_tabs_file path =
     (match Json.parse text with Ok json -> Some json | Error _ -> None)
   with _ -> None
 
+(* One tab per session, first occurrence wins. Stored files
+   written by older builds can carry duplicates; pinning the
+   active tab then surfaced the same tab twice at the front. *)
+let dedupe_tabs tabs =
+  let seen = Hashtbl.create 16 in
+  let has_dup =
+    List.exists
+      (fun tab ->
+        if Hashtbl.mem seen tab.session_id then true
+        else begin
+          Hashtbl.add seen tab.session_id ();
+          false
+        end)
+      tabs
+  in
+  if not has_dup then tabs
+  else
+    let seen = Hashtbl.create 16 in
+    List.filter
+    (fun tab ->
+      if Hashtbl.mem seen tab.session_id then false
+      else begin
+        Hashtbl.add seen tab.session_id ();
+        true
+      end)
+    tabs
+
 let tabs_of_json json =
   match json with
   | Some (Json.Array items) ->
@@ -669,6 +696,7 @@ let tabs_of_json json =
                    session_id)
           | _ -> None)
         items
+      |> dedupe_tabs
   | _ -> []
 
 let load_stored_tabs ?path ?(scope = "cwd") ~directory () =
@@ -703,7 +731,7 @@ let load_stored_tabs ?path ?(scope = "cwd") ~directory () =
 
 let save_stored_tabs ?path ?(scope = "cwd") ~directory tabs =
   let path = Option.value path ~default:(tabs_file_path ()) in
-  let stored = List.filter (fun tab -> not tab.draft) tabs in
+  let stored = dedupe_tabs (List.filter (fun tab -> not tab.draft) tabs) in
   let encode_tabs tabs =
     Json.Array
       (List.map
@@ -993,7 +1021,14 @@ type tabs_state = {
 
 let create_tabs ?(theme = Tui_theme.default) ?(color_enabled = true) tabs
     active =
-  { tabs; active; closed = []; history = empty_history; theme; color_enabled }
+  {
+    tabs = dedupe_tabs tabs;
+    active;
+    closed = [];
+    history = empty_history;
+    theme;
+    color_enabled;
+  }
 
 type tab_action =
   | Activate of string
@@ -1023,6 +1058,7 @@ let close_tab_by_id state session_id =
 (* 2.6.3 tab rail: the current session's tab always sits
    first; the rest keep their relative order. *)
 let pin_active tabs active =
+  let tabs = dedupe_tabs tabs in
   match List.partition (fun t -> t.session_id = active) tabs with
   | [ _ ] as head, rest when tabs = head @ rest -> tabs
   | head, rest -> head @ rest
@@ -1033,6 +1069,7 @@ let pin_active tabs active =
    second are unreachable by Ctrl+Tab. Rotating preserves the
    cyclic order with the active tab first. *)
 let rotate_to_front tabs session_id =
+  let tabs = dedupe_tabs tabs in
   let rec go acc = function
     | [] -> tabs
     | tab :: rest when tab.session_id = session_id ->

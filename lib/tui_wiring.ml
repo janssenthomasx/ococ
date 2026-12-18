@@ -1034,6 +1034,7 @@ let refresh_data state data =
         @ [ Tui_sidebar.make_tab ?title:session.Session.title session_id ]
       else tabs
     in
+    let tabs = Tui_sidebar.dedupe_tabs tabs in
     Tui_sidebar.save_stored_tabs
       ~scope:(tabs_scope_of data.settings_stored)
       ~directory:tui.Tui.directory tabs;
@@ -2341,6 +2342,15 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             let next, _ = Tui_app.step_term_event !state event in
             state := Tui_app.open_plugin_dialog next dialog;
             wait dialog
+        | `Hover (x, y) -> (
+            let dialog, action =
+              Tui_dialog.mouse_step ~width:(Tui_app.width !state)
+                ~height:(Tui_app.height !state) dialog
+                Tui_dialog.Mouse_move ~x ~y
+            in
+            match action with
+            | Tui_dialog.Mouse_continue -> wait dialog
+            | _ -> wait dialog)
         | `Mouse (kind, (x, y), _) -> (
             let mouse_kind =
               match kind with
@@ -2497,6 +2507,17 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               let next, _ = Tui_app.step_term_event !state event in
               state := next;
               wait ()
+          | Some (`Hover (x, y)) ->
+              let next, outcome =
+                Tui_app.form_mouse_step !state `Drag ~x ~y
+              in
+              state := next;
+              (match Tui_app.form_prompt_of !state with
+               | Some current -> view := current
+               | None -> ());
+              (match outcome with
+               | Some outcome -> finish outcome
+               | None -> wait ())
           | Some (`Mouse (kind, (x, y), _)) ->
               (* form.tsx mouse: option hover/down selects, up
                  confirms; tab up switches (see
@@ -2556,6 +2577,8 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
           (official idles ~1%). Events, animation, toast expiry,
           terminal output and landed async data mark dirty. *)
        let needs_draw = ref true in
+       (* one-event stash for motion coalescing below *)
+       let pending_event = ref None in
        let rec loop () =
          notify_session_changed ();
          let before_refresh = !state in
@@ -2608,18 +2631,51 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
            if !drive_active then Some 0.05 else timeout
          in
          let event =
-           Mutex.lock drive_mutex;
-           let queued =
-             match !drive_queue with
-             | event :: rest ->
-                 drive_queue := rest;
+           let raw =
+             match !pending_event with
+             | Some event ->
+                 pending_event := None;
                  Some event
-             | [] -> None
+             | None -> (
+                 Mutex.lock drive_mutex;
+                 let queued =
+                   match !drive_queue with
+                   | event :: rest ->
+                       drive_queue := rest;
+                       Some event
+                   | [] -> None
+                 in
+                 Mutex.unlock drive_mutex;
+                 match queued with
+                 | Some event -> Some event
+                 | None -> Tui_notty.reader_event ?timeout !reader !term)
            in
-           Mutex.unlock drive_mutex;
-           match queued with
-           | Some event -> Some event
-           | None -> Tui_notty.reader_event ?timeout !reader !term
+           (* Motion coalescing: any-event tracking reports far
+              faster than frames; stepping+painting every report
+              is a repaint storm (web terminals fragment the
+              frames into flicker). Keep only the latest of a
+              consecutive Hover/Drag run already queued. *)
+           let motion_kind = function
+             | `Hover _ -> Some `Hover
+             | `Mouse (`Drag, _, _) -> Some `Drag
+             | _ -> None
+           in
+           match raw with
+           | Some event when motion_kind event <> None ->
+               let kind = motion_kind event in
+               let rec drain latest =
+                 match
+                   Tui_notty.reader_event ~timeout:0. !reader !term
+                 with
+                 | Some next when motion_kind next = kind ->
+                     drain next
+                 | Some next ->
+                     pending_event := Some next;
+                     latest
+                 | None -> latest
+               in
+               Some (drain event)
+           | other -> other
          in
          match event with
          | None ->
@@ -2674,9 +2730,16 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              if !state != before_tick then needs_draw := true;
              loop ()
          | Some event ->
-         needs_draw := true;
+         let before_event = !state in
          let next, action = Tui_app.step_term_event !state event in
          state := next;
+         (* hover that changed nothing visible returns the same
+            state physically; do not repaint for it *)
+         if
+           match event with
+           | `Hover _ -> next != before_event
+           | _ -> true
+         then needs_draw := true;
          notify_session_changed ();
          (match event with
           | `Resize (width, height) when !state.Tui_app.terminal_active -> (

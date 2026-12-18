@@ -1529,7 +1529,7 @@ let run ?agent ?model ?provider ?variant ?directory ?theme ?color_enabled
        let rec loop () =
          draw ();
          let event = Notty_unix.Term.event term in
-         let next, action = step_term_event !state event in
+         let next, action = step_term_event !state (event :> Tui_notty.term_event) in
          state := next;
          match action with
          | Exit -> ()
@@ -1539,7 +1539,7 @@ let run ?agent ?model ?provider ?variant ?directory ?theme ?color_enabled
              let poll_interrupt _ =
                if Notty_unix.Term.pending term then begin
                  let event = Notty_unix.Term.event term in
-                 let next, action = step_term_event !state event in
+                 let next, action = step_term_event !state (event :> Tui_notty.term_event) in
                  state := next;
                  action = Interrupt
                end

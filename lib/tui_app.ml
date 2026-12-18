@@ -1147,6 +1147,16 @@ let switch_session state (session : Session.t) =
       tab_drafts;
       dialog = None;
       panel = None;
+      (* selection / button state never survives a tab switch:
+         a stale anchor made hover motion select text in the
+         newly shown session *)
+      text_selection = None;
+      text_selecting = false;
+      mouse_press = None;
+      scrollbar_drag = None;
+      tab_dragging = None;
+      tab_preview = None;
+      tab_did_drag = false;
       transcript_offset = None;
       debug_copied = false;
       rename_text = "";
@@ -1208,6 +1218,9 @@ let switch_session state (session : Session.t) =
           @ [ Tui_sidebar.make_tab ?title:session.title (Session.id session) ];
         active = Session.id session;
       }
+  in
+  let tabs =
+    { tabs with Tui_sidebar.tabs = Tui_sidebar.dedupe_tabs tabs.Tui_sidebar.tabs }
   in
   sync_agent_color { state with tabs }
 
@@ -7112,6 +7125,57 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
       in
       (state, Continue)
   | `End -> (state, Exit)
+  | `Hover (x, y) ->
+      (* No-button motion (1003 any-event). It must never act
+         like a held-button Drag: clear any stale drag state
+         first (a press anchor left over from a tab click made
+         plain mouse movement auto-select transcript text), then
+         run the hover paths. If nothing hover-visible changed,
+         return the original state physically so the wiring loop
+         can skip the repaint — motion reports arrive far faster
+         than frames should. *)
+      let sanitized =
+        {
+          state with
+          mouse_press = None;
+          tab_dragging = None;
+          tab_preview = None;
+          tab_did_drag = false;
+          scrollbar_drag = None;
+          text_selecting = false;
+          (* a selection still marked selecting when no button
+             is held means its release was lost; drop it rather
+             than leaving reverse-video stuck on screen *)
+          text_selection =
+            (if state.text_selecting then None
+             else state.text_selection);
+        }
+      in
+      let next, action =
+        step_term_event ~now sanitized (`Mouse (`Drag, (x, y), []))
+      in
+      let unchanged =
+        action = Continue
+        && next.tab_hovered = state.tab_hovered
+        && next.footer_hover = state.footer_hover
+        && next.toast_hovered = state.toast_hovered
+        && next.update_hovered = state.update_hovered
+        && next.go_selected = state.go_selected
+        && next.workspace_changes_active
+           = state.workspace_changes_active
+        && next.dialog == state.dialog
+        && next.panel == state.panel
+        && next.connect_view == state.connect_view
+        && next.live.Tui_live.permission
+           == state.live.Tui_live.permission
+        && next.live.Tui_live.phase = state.live.Tui_live.phase
+        && next.text_selection = state.text_selection
+        && sanitized.mouse_press = state.mouse_press
+        && sanitized.tab_dragging = state.tab_dragging
+        && sanitized.scrollbar_drag = state.scrollbar_drag
+        && sanitized.text_selecting = state.text_selecting
+      in
+      if unchanged then (state, Continue) else (next, action)
   | `Mouse (kind, (x, y), _) ->
       (* Mouse layer (dialog-select onMouseMove/Down/Up, dialog.tsx
          backdrop/esc/footer hover+click, toast hover/activate).
@@ -7149,6 +7213,12 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
         match state.mouse_press with
         | Some (px, py) -> abs (x - px) <= 2 && abs (y - py) <= 1
         | None -> false
+      in
+      (* the press anchor dies with the release; leaving it set
+         made later hover motion look like a selection drag *)
+      let state =
+        if kind = `Release then { state with mouse_press = None }
+        else state
       in
       let w = width state and h = height state in
       let theme = (tui state).Tui.theme in

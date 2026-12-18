@@ -1157,7 +1157,14 @@ type app_action =
   | Submit of string
   | Command of string
 
-type term_event = [ Notty.Unescape.event | `Resize of (int * int) | `End ]
+type term_event =
+  [ Notty.Unescape.event
+  | `Resize of (int * int)
+  | `End
+  | `Hover of (int * int)
+    (* SGR button-35 motion: no button held. Distinct from
+       notty Drag (button held) so hover can never start a
+       text selection / tab drag / scrollbar drag. *) ]
 
 let create_app ?(width = 80) ?(height = 24) tui =
   let width, height = Tui_util.clamp_terminal_size width height in
@@ -1186,6 +1193,7 @@ let step_app app (event : term_event) =
       ({ app with width = max 1 width; height = max 1 height }, Continue)
   | `End -> (app, Exit)
   | `Mouse (_, pos, _) -> ({ app with mouse = Some pos }, Continue)
+  | `Hover pos -> ({ app with mouse = Some pos }, Continue)
   | `Paste `Start -> ({ app with pasting = true }, Continue)
   | `Paste `End -> ({ app with pasting = false }, Continue)
   | `Key _ as event ->
@@ -1310,7 +1318,7 @@ let run ?agent ?model ?provider ?variant ?directory ?theme ?color_enabled
          Notty_unix.Term.image term (image_of_app !app);
          Notty_unix.Term.cursor term (cursor_of_app !app);
          let event = Notty_unix.Term.event term in
-         let next, action = step_app !app event in
+         let next, action = step_app !app (event :> term_event) in
          app := next;
          match action with
          | Exit -> ()
@@ -1499,11 +1507,26 @@ let is_release_sentinel = function
 type input_decoder = {
   filter : Notty.Unescape.t;
   mutable pending : string;
-  mutable queue : Notty.Unescape.event list;
+  mutable queue : term_event list;
 }
 
 let create_input_decoder () =
   { filter = Notty.Unescape.create (); pending = ""; queue = [] }
+
+let decoder_enqueue decoder event =
+  decoder.queue <- decoder.queue @ [ event ]
+
+(* Any-event tracking (1003) floods motion reports; only the
+   latest hover position matters. Replace a trailing queued
+   Hover instead of appending, so a motion burst in one read
+   becomes one event (and queue append stays O(1)-ish). *)
+let decoder_enqueue_hover decoder pos =
+  let rec replace_last = function
+    | [] -> [ `Hover pos ]
+    | [ `Hover _ ] -> [ `Hover pos ]
+    | event :: rest -> event :: replace_last rest
+  in
+  decoder.queue <- replace_last decoder.queue
 
 let decoder_feed decoder bytes =
   let text = decoder.pending ^ bytes in
@@ -1522,10 +1545,10 @@ let decoder_feed decoder bytes =
         match Notty.Unescape.next decoder.filter with
         | `Await -> ()
         | `End ->
-            decoder.queue <-
-              decoder.queue @ [ `Key (`ASCII '\004', [ `Ctrl ]) ]
+            decoder_enqueue decoder
+              (`Key (`ASCII '\004', [ `Ctrl ]))
         | #Notty.Unescape.event as event ->
-            decoder.queue <- decoder.queue @ [ event ];
+            decoder_enqueue decoder (event :> term_event);
             drain ()
       in
       drain ()
@@ -1586,7 +1609,11 @@ let decoder_feed decoder bytes =
         then begin
           (* SGR mouse: notty drops no-button motion (button 35),
              which is exactly the hover move opentui reports.
-             Map it to Drag; other buttons keep notty decoding. *)
+             Map it to Hover, NOT Drag: Drag means a button is
+             held, and conflating them made plain mouse movement
+             after a click start a text selection (stale press
+             anchor) and repaint per motion report. Other
+             buttons keep notty decoding. *)
           let fields =
             String.split_on_char ';'
               (String.sub body 1 (String.length body - 1))
@@ -1597,9 +1624,7 @@ let decoder_feed decoder bytes =
             when button land 32 <> 0 && button land 3 = 3
                  && button land 64 = 0 ->
               flush_plain !i;
-              decoder.queue <-
-                decoder.queue
-                @ [ `Mouse (`Drag, (x - 1, y - 1), []) ];
+              decoder_enqueue_hover decoder (x - 1, y - 1);
               i := !j + 1;
               plain_start := !i
           | _ -> i := !j + 1
@@ -1609,7 +1634,7 @@ let decoder_feed decoder bytes =
         | Some event ->
             flush_plain !i;
             if not (is_release_sentinel event) then
-              decoder.queue <- decoder.queue @ [ event ];
+              decoder_enqueue decoder (event :> term_event);
             i := !j + 1;
             plain_start := !i
         | None -> i := !j + 1
@@ -1635,7 +1660,7 @@ let decoder_next decoder =
       match Notty.Unescape.next decoder.filter with
       | `Await -> None
       | `End -> Some (`Key (`ASCII '\004', [ `Ctrl ]))
-      | #Notty.Unescape.event as event -> Some event)
+      | #Notty.Unescape.event as event -> Some (event :> term_event))
 
 let decoder_pending decoder =
   decoder.queue <> [] || Notty.Unescape.pending decoder.filter
@@ -1744,7 +1769,7 @@ let reader_pending reader =
 let reader_event ?timeout reader term : term_event option =
   let rec loop deadline =
     match decoder_next reader.decoder with
-    | Some event -> Some (event :> term_event)
+    | Some event -> Some event
     | None -> (
         match take_resize reader term with
         | Some _ as resize -> resize
