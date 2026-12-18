@@ -164,7 +164,8 @@ let () =
   assert_ (action = Tui_app.Continue && state.dialog = None)
     "empty queued no dialog";
 
-  (* session.media.view opens image preview from draft chips;
+  (* prompt.images.view opens image preview from draft chips;
+     session.media.view is the session gallery (rich-gated);
      no images is a no-op *)
   let _session, state = make_state () in
   let state, action = Tui_app.dispatch_command state "session.media.view" in
@@ -181,7 +182,7 @@ let () =
     }
   in
   let state = { state with input = { state.input with files = [ chip ] } } in
-  let state, _ = Tui_app.dispatch_command state "session.media.view" in
+  let state, _ = Tui_app.dispatch_command state "prompt.images.view" in
   assert_
     (match state.panel with
      | Some (Tui_app.Image_preview, _) ->

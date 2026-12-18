@@ -12,9 +12,9 @@ let sfield name body =
 let () =
   (* route registry: identities from protocols/*-{images,speech,
      transcription,embeddings,decisions}.ts *)
-  check "route count" (List.length M.routes = 57);
+  check "route count" (List.length M.routes = 58);
   check "images routes" (List.length (M.routes_of_kind M.Image) = 17);
-  check "speech routes" (List.length (M.routes_of_kind M.Speech) = 8);
+  check "speech routes" (List.length (M.routes_of_kind M.Speech) = 9);
   check "transcription routes"
     (List.length (M.routes_of_kind M.Transcription) = 7);
   check "embedding routes" (List.length (M.routes_of_kind M.Embedding) = 14);
@@ -111,7 +111,7 @@ let () =
        check "exact missed message"
          (String.length e.message > 0
          && e.message
-            = "Z.ai Images: can't render 8K; the closest size it takes is \
+            = "Z.ai Images can't render 8K; the closest size it takes is \
                1440x1440 (1:1). Change aspect or resolution, or set the \
                size in native")
    | Ok _ -> check "exact missed" false);
@@ -152,7 +152,7 @@ let () =
    | Error e ->
        check "google n message"
          (e.message
-         = "Google Images: generates one image per request; call it once \
+         = "Google Images generates one image per request; call it once \
             per image instead of n=3")
    | Ok _ -> check "google n" false);
   (match M.cloudflare_images_body (M.image_request ~model:"m" ~prompt:"p" ~images:[ "a"; "b" ] ()) with
@@ -216,7 +216,7 @@ let () =
    | Error e ->
        check "speech format message"
          (e.message
-         = "OpenAI Speech: supports the mp3, opus, aac, flac, wav, and pcm \
+         = "OpenAI Speech supports the mp3, opus, aac, flac, wav, and pcm \
             formats, not \"ogg\"")
    | Ok _ -> check "speech format" false);
   (match

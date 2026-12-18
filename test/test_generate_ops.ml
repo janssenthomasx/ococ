@@ -133,7 +133,7 @@ let mock_http (request : Provider_transport.request) =
     ok {|{"text":"hello world","language":"en","duration":1.5}|}
   else if contains url "/audio/speech" then ok "FAKEAUDIO"
   else if contains url "/videos/generations" then
-    ok {|{"id":"job-123","status":"pending"}|}
+    ok {|{"request_id":"job-123"}|}
   else if contains url "/videos/job-123" then
     ok {|{"status":"completed","video":{"url":"https://cdn.example/v.mp4"}}|}
   else if contains url "/live/sessions" then

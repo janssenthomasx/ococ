@@ -30,6 +30,8 @@ let attr ?fg ?bg ?(bold = false) () =
   let a = match bg with Some c -> A.(a ++ A.bg (color_attr c)) | None -> a in
   if bold then A.(a ++ A.st A.bold) else a
 
+let repeat_str s n = String.concat "" (List.init (max 0 n) (fun _ -> s))
+
 let fill ~width ~height bg =
   if width <= 0 || height <= 0 then I.void (max 0 width) (max 0 height)
   else I.char (attr ~bg ()) ' ' width height
@@ -976,7 +978,7 @@ let image_of_uri ~theme ~width ~height uri =
    (error-colored "No preview" on failure) and previous/next
    primary actions when there is more than one image. *)
 let image_preview_image ?base ?(new_designs = true) ~theme ~width ~height
-    ~failed ~index images =
+    ~failed ~index (images : Tui_screens.image_item list) =
   let bg = theme.Tui_theme.dialog_background_base in
   let count = List.length images in
   let index = Tui_screens.image_clamp_index ~count index in
@@ -1052,7 +1054,8 @@ let image_preview_image ?base ?(new_designs = true) ~theme ~width ~height
    body box (fit="fit"), centered horizontally. *)
 let kitty_image_id = 4242
 
-let image_preview_graphics ?protocol ~width ~height ~failed ~index images =
+let image_preview_graphics ?protocol ~width ~height ~failed ~index
+    (images : Tui_screens.image_item list) =
   let protocol =
     match protocol with Some p -> p | None -> Tui_graphics.protocol ()
   in
@@ -1136,6 +1139,553 @@ let image_preview_graphics ?protocol ~width ~height ~failed ~index images =
                       (Printf.sprintf "\x1b[s\x1b[%d;%dH%s\x1b[u" (y + 1)
                          (x + 1) escape)
             | _ -> None))
+
+(* ---------- rich media viewer / pip ----------
+   component/media/viewer.tsx: fullscreen opaque background.base,
+   header (name | "n of N" esc) paddingX 2, roomy (h>=22) margin
+   rows, stage flexGrow, transport row for a playable video,
+   filmstrip (count>1, h>=24) of 4-row cards + name. The cell
+   renderer has no video decoder: a playable video's stage is
+   its play mark and the transport carries the playback state
+   (position/playing/muted/loop) the keys drive. *)
+
+let media_transport_row ~(theme : Tui_theme.t) ~bg ~width ~gap ~playing ~position ~duration
+    ~muted ~loop ~has_audio =
+  let play = if playing then "⏸" else "▶" in
+  let elapsed = Tui_screens.media_format_timecode position in
+  let total = Tui_screens.media_format_duration duration in
+  let controls = (if has_audio then 1 else 0) + 1 in
+  (* play + elapsed + bar + [total] + controls, gap between each *)
+  let fixed =
+    1 + Tui.text_width elapsed + (controls * 1)
+    + (gap * (2 + controls))
+  in
+  let bar_w0 = max 4 (width - fixed) in
+  let show_total =
+    duration > 0.
+    && Tui_screens.media_show_total ~bar_width:bar_w0 ~total ~gap ~shown:false
+  in
+  let bar_w =
+    max 4 (width - fixed - if show_total then Tui.text_width total + gap else 0)
+  in
+  let head =
+    Tui_screens.media_seek_head ~width:bar_w ~position ~duration
+  in
+  let seg fg s =
+    if s = "" then blank ~width:0 ~height:1
+    else text ~fg ~bg ~width:(Tui.text_width s) s
+  in
+  let repeat s n = String.concat "" (List.init (max 0 n) (fun _ -> s)) in
+  let bar =
+    I.hcat
+      [
+        seg theme.text_formfield.selected (repeat "━" head);
+        seg theme.text_formfield.focused "●";
+        seg theme.text_muted (repeat "─" (bar_w - head - 1));
+      ]
+  in
+  let gap_img = fill ~width:gap ~height:1 bg in
+  let control on s =
+    seg (if on then theme.text_formfield.selected else theme.text_muted) s
+  in
+  row ~bg ~width
+    (I.hcat
+       ([
+          seg theme.text_base play;
+          gap_img;
+          seg theme.text_base elapsed;
+          gap_img;
+          bar;
+        ]
+       @ (if show_total then [ gap_img; seg theme.text_muted total ] else [])
+       @ (if has_audio then [ gap_img; control (not muted) "♪" ] else [])
+       @ [ gap_img; control loop "↻" ]))
+
+let media_failure_box ~(theme : Tui_theme.t) ~bg ~width ~height lines =
+  let inner = max 1 (min 64 width - 6) in
+  let body =
+    lines
+    |> List.mapi (fun i line ->
+           text
+             ~fg:
+               (if i = 0 then theme.text_feedback_error.base
+                else theme.text_muted)
+             ~bg ~width:(min inner (Tui.text_width line))
+             (Tui.truncate inner line))
+    |> List.concat_map (fun img -> [ img; fill ~width:inner ~height:1 bg ])
+  in
+  let body = match List.rev body with _ :: rest -> List.rev rest | [] -> [] in
+  let box_w = inner + 6 in
+  let top = "╭" ^ repeat_str "─" (box_w - 2) ^ "╮" in
+  let bottom = "╰" ^ repeat_str "─" (box_w - 2) ^ "╯" in
+  let side img =
+    I.hcat
+      [
+        text ~fg:theme.border_base ~bg ~width:1 "│";
+        fill ~width:2 ~height:1 bg;
+        exact ~bg ~width:inner ~height:1 img;
+        fill ~width:2 ~height:1 bg;
+        text ~fg:theme.border_base ~bg ~width:1 "│";
+      ]
+  in
+  let box =
+    I.vcat
+      (text ~fg:theme.border_base ~bg ~width:box_w top
+      :: side (fill ~width:inner ~height:1 bg)
+      :: List.map side body
+      @ [ side (fill ~width:inner ~height:1 bg);
+          text ~fg:theme.border_base ~bg ~width:box_w bottom ])
+  in
+  exact ~bg ~width ~height
+    (I.vsnap ~align:`Middle height (I.hsnap ~align:`Middle width box))
+
+let media_viewer_image ?(new_designs = true) ~(theme : Tui_theme.t) ~width ~height ~index
+    ~playing ~position ~duration ~muted ~volume ~loop ~info ~keys
+    ~keys_scroll ~osd ~zoom items =
+  let bg = theme.Tui_theme.background_base in
+  let count = List.length items in
+  let index = Tui_screens.image_clamp_index ~count index in
+  let item = List.nth_opt items index in
+  let roomy = Tui_screens.media_roomy ~height in
+  let margin = if roomy then 1 else 0 in
+  let name =
+    match item with Some item -> Tui_screens.media_name item | None -> ""
+  in
+  let right =
+    Printf.sprintf "%d of %d  esc" (index + 1) count
+  in
+  let name_w = max 0 (width - 4 - Tui.text_width right - 2) in
+  let header =
+    row ~bg ~width
+      (I.hcat
+         [
+           fill ~width:2 ~height:1 bg;
+           text ~fg:theme.text_base ~bg ~bold:(not new_designs)
+             ~width:(min name_w (Tui.text_width name))
+             (Tui.truncate name_w name);
+           fill
+             ~width:(max 0 (width - 4 - min name_w (Tui.text_width name) - Tui.text_width right))
+             ~height:1 bg;
+           text ~fg:theme.text_muted ~bg ~width:(Tui.text_width right) right;
+           fill ~width:2 ~height:1 bg;
+         ])
+  in
+  let playable =
+    match item with
+    | Some item ->
+        Tui_screens.media_is_playable item
+        && Tui_screens.media_unsupported item = None
+    | None -> false
+  in
+  let filmstrip = Tui_screens.media_filmstrip ~height ~count in
+  let controls_h = if playable then margin + 1 else 0 in
+  let strip_h = if filmstrip then 1 + 5 else 0 in
+  let stage_h =
+    max 1 (height - margin - 1 - margin - controls_h - strip_h - margin)
+  in
+  let failure =
+    match item with
+    | None -> Some [ "No preview for this file"; "" ]
+    | Some item -> (
+        match Tui_screens.media_unsupported item with
+        | Some _ as failure -> failure
+        | None ->
+            if item.kind = Tui_screens.Media_image then
+              match
+                image_of_uri ~theme ~width ~height:stage_h
+                  (Option.value item.path ~default:item.uri)
+              with
+              | Some _ -> None
+              | None -> Some [ "Couldn't load this image" ]
+            else None)
+  in
+  let stage =
+    match (item, failure) with
+    | _, Some lines -> media_failure_box ~theme ~bg ~width ~height:stage_h lines
+    | Some item, None when item.kind = Tui_screens.Media_image -> (
+        match
+          image_of_uri ~theme ~width ~height:stage_h
+            (Option.value item.path ~default:item.uri)
+        with
+        | Some img -> exact ~bg ~width ~height:stage_h img
+        | None -> fill ~width ~height:stage_h bg)
+    | Some _, None ->
+        (* playable video stage: play/pause mark, no decoder *)
+        exact ~bg ~width ~height:stage_h
+          (I.vsnap ~align:`Middle stage_h
+             (I.hsnap ~align:`Middle width
+                (text ~fg:theme.text_base ~bg ~width:1
+                   (if playing then "⏸" else "▶"))))
+    | None, None -> fill ~width ~height:stage_h bg
+  in
+  let stage =
+    match osd with
+    | None -> stage
+    | Some message ->
+        let w = Tui.text_width message + 4 in
+        overlay ~x:(max 0 ((width - w) / 2)) ~y:1
+          (row ~bg:theme.background_raised_high ~width:w
+             (I.hcat
+                [
+                  fill ~width:2 ~height:1 theme.background_raised_high;
+                  text ~fg:theme.text_base ~bg:theme.background_raised_high
+                    ~width:(Tui.text_width message) message;
+                  fill ~width:2 ~height:1 theme.background_raised_high;
+                ]))
+          stage
+  in
+  let stage =
+    if not info then stage
+    else
+      match item with
+      | None -> stage
+      | Some item ->
+          let dims =
+            match image_bytes_of_uri (Option.value item.path ~default:item.uri) with
+            | Some bytes -> Image_resize.dimensions bytes
+            | None -> None
+          in
+          let rows =
+            [
+              ("Name", Tui_util.truncate_middle name 40);
+              ("Type", if item.mime = "" then "file" else item.mime);
+              ( "Resolution",
+                match dims with
+                | Some (w, h) -> Printf.sprintf "%d×%d" w h
+                | None -> "…" );
+            ]
+            @ (if item.kind = Tui_screens.Media_video then
+                 [
+                   ( "Duration",
+                     if duration > 0. then
+                       Tui_screens.media_format_duration duration
+                     else "…" );
+                   ( "Sound",
+                     if muted then "muted"
+                     else Printf.sprintf "%d%%" (int_of_float (volume *. 100.)) );
+                   ("Quality", "full size");
+                 ]
+               else [])
+            @ [
+                ("Protocol", "blocks");
+                ( "Zoom",
+                  if zoom > 1. then
+                    Printf.sprintf "%d%%" (int_of_float (zoom *. 100.))
+                  else "fit" );
+              ]
+            @ (match Tui_screens.media_path item with
+               | Some path -> [ ("Path", Tui_util.truncate_middle path 40) ]
+               | None -> [])
+          in
+          let inner =
+            List.fold_left
+              (fun acc (_k, v) -> max acc (12 + Tui.text_width v))
+              0 rows
+          in
+          let inner = min inner (max 4 (width - 8)) in
+          let box_w = inner + 4 in
+          let line (k, v) =
+            I.hcat
+              [
+                text ~fg:theme.border_base ~bg:theme.background_raised_base
+                  ~width:1 "│";
+                fill ~width:1 ~height:1 theme.background_raised_base;
+                exact ~bg:theme.background_raised_base ~width:12 ~height:1
+                  (text ~fg:theme.text_muted
+                     ~bg:theme.background_raised_base ~width:12 k);
+                exact ~bg:theme.background_raised_base
+                  ~width:(max 0 (inner - 12)) ~height:1
+                  (text ~fg:theme.text_base
+                     ~bg:theme.background_raised_base
+                     ~width:(max 0 (inner - 12))
+                     (Tui.truncate (max 0 (inner - 12)) v));
+                fill ~width:1 ~height:1 theme.background_raised_base;
+                text ~fg:theme.border_base ~bg:theme.background_raised_base
+                  ~width:1 "│";
+              ]
+          in
+          let title = " Details " in
+          let top =
+            "╭─" ^ title
+            ^ repeat_str "─" (max 0 (box_w - 3 - Tui.text_width title))
+            ^ "╮"
+          in
+          let box =
+            I.vcat
+              (text ~fg:theme.border_base ~bg:theme.background_raised_base
+                 ~width:box_w top
+              :: List.map line rows
+              @ [
+                  text ~fg:theme.border_base
+                    ~bg:theme.background_raised_base ~width:box_w
+                    ("╰" ^ repeat_str "─" (box_w - 2) ^ "╯");
+                ])
+          in
+          overlay ~x:(max 0 (width - 2 - box_w)) ~y:0 box stage
+  in
+  let controls =
+    if not playable then []
+    else
+      (if roomy then [ fill ~width ~height:1 bg ] else [])
+      @ [
+          row ~bg ~width
+            (I.hcat
+               [
+                 fill ~width:2 ~height:1 bg;
+                 media_transport_row ~theme ~bg ~width:(max 0 (width - 4))
+                   ~gap:2 ~playing ~position ~duration ~muted ~loop
+                   ~has_audio:true;
+                 fill ~width:2 ~height:1 bg;
+               ]);
+        ]
+  in
+  let strip =
+    if not filmstrip then []
+    else
+      let card_w, first, shown =
+        Tui_screens.media_strip ~width ~count ~index
+      in
+      let cards =
+        List.init shown (fun offset ->
+            let i = first + offset in
+            let entry = List.nth items i in
+            let current = i = index in
+            let border =
+              if current then theme.text_formfield.selected
+              else theme.border_base
+            in
+            let style = if current then ("┏", "┓", "┗", "┛", "━", "┃")
+              else ("╭", "╮", "╰", "╯", "─", "│") in
+            let tl, tr, bl, br, hz, vt = style in
+            let inner_w = max 0 (card_w - 2) in
+            let thumb =
+              match entry.kind with
+              | Tui_screens.Media_image -> (
+                  match
+                    image_of_uri ~theme ~width:inner_w ~height:2
+                      (Option.value entry.path ~default:entry.uri)
+                  with
+                  | Some img -> exact ~bg ~width:inner_w ~height:2 img
+                  | None -> fill ~width:inner_w ~height:2 bg)
+              | _ ->
+                  exact ~bg ~width:inner_w ~height:2
+                    (I.vsnap ~align:`Middle 2
+                       (I.hsnap ~align:`Middle inner_w
+                          (text
+                             ~fg:
+                               (if Tui_screens.media_is_playable entry then
+                                  theme.text_base
+                                else theme.text_muted)
+                             ~bg ~width:1 "▶")))
+            in
+            let side img =
+              I.hcat
+                [
+                  text ~fg:border ~bg ~width:1 vt;
+                  exact ~bg ~width:inner_w ~height:1 img;
+                  text ~fg:border ~bg ~width:1 vt;
+                ]
+            in
+            I.vcat
+              [
+                text ~fg:border ~bg ~width:card_w
+                  (tl ^ repeat_str hz inner_w ^ tr);
+                side (exact ~bg ~width:inner_w ~height:1
+                        (I.vsnap ~align:`Top 1 thumb));
+                side (exact ~bg ~width:inner_w ~height:1
+                        (I.vcrop 1 0 thumb));
+                text ~fg:border ~bg ~width:card_w
+                  (bl ^ repeat_str hz inner_w ^ br);
+                exact ~bg ~width:card_w ~height:1
+                  (I.hsnap ~align:`Middle card_w
+                     (text
+                        ~fg:(if current then theme.text_base else theme.text_muted)
+                        ~bg
+                        ~width:
+                          (min card_w
+                             (Tui.text_width
+                                (Tui_util.truncate_middle
+                                   (Tui_screens.media_name entry) card_w)))
+                        (Tui_util.truncate_middle
+                           (Tui_screens.media_name entry) card_w)));
+              ])
+      in
+      let total_w = (shown * card_w) + ((shown - 1) * 2) in
+      let left = max 0 ((width - total_w) / 2) in
+      [
+        fill ~width ~height:1 bg;
+        exact ~bg ~width ~height:5
+          (I.pad ~l:left
+             (I.hcat
+                (List.concat_map
+                   (fun card -> [ card; fill ~width:2 ~height:5 bg ])
+                   cards)));
+      ]
+  in
+  let body =
+    I.vcat
+      ((if roomy then [ fill ~width ~height:1 bg ] else [])
+      @ [ header ]
+      @ (if roomy then [ fill ~width ~height:1 bg ] else [])
+      @ [ stage ] @ controls @ strip
+      @ if roomy then [ fill ~width ~height:1 bg ] else [])
+  in
+  let body = exact ~bg ~width ~height body in
+  if not keys then body
+  else
+    let groups =
+      Tui_screens.media_keys_groups
+      |> List.map (fun (title, entries) ->
+             let w =
+               List.fold_left
+                 (fun acc (_k, v) -> max acc (7 + Tui.text_width v))
+                 (Tui.text_width title) entries
+             in
+             ( w,
+               I.vcat
+                 (text ~fg:theme.text_base ~bg:theme.background_raised_base
+                    ~bold:true ~width:w title
+                 :: List.map
+                      (fun (k, v) ->
+                        I.hcat
+                          [
+                            exact ~bg:theme.background_raised_base ~width:7
+                              ~height:1
+                              (text ~fg:theme.text_base
+                                 ~bg:theme.background_raised_base ~width:7 k);
+                            text ~fg:theme.text_muted
+                              ~bg:theme.background_raised_base
+                              ~width:(Tui.text_width v) v;
+                          ])
+                      entries
+                 @ [ fill ~width:w ~height:1 theme.background_raised_base ]) ))
+    in
+    let inner =
+      List.fold_left (fun acc (w, _) -> acc + w) 0 groups
+      + (4 * (List.length groups - 1))
+    in
+    let inner = min inner (max 1 (width - 6)) in
+    let list_h =
+      List.fold_left (fun acc (_, img) -> max acc (I.height img)) 0 groups
+    in
+    let content =
+      exact ~bg:theme.background_raised_base ~width:inner ~height:list_h
+        (I.hcat
+           (List.concat_map
+              (fun (_, img) ->
+                [ img; fill ~width:4 ~height:list_h theme.background_raised_base ])
+              groups))
+    in
+    let pad_top = if roomy then 1 else 0 in
+    let box_w = inner + 6 in
+    let avail_h = max 1 (height - 2) in
+    let shown_h = min list_h (max 1 (avail_h - 2 - pad_top)) in
+    let scroll = max 0 (min keys_scroll (max 0 (list_h - shown_h))) in
+    let title = " Keys " in
+    let side img =
+      I.hcat
+        [
+          text ~fg:theme.border_base ~bg:theme.background_raised_base
+            ~width:1 "│";
+          fill ~width:2 ~height:1 theme.background_raised_base;
+          exact ~bg:theme.background_raised_base ~width:inner ~height:1 img;
+          fill ~width:2 ~height:1 theme.background_raised_base;
+          text ~fg:theme.border_base ~bg:theme.background_raised_base
+            ~width:1 "│";
+        ]
+    in
+    let rows =
+      List.init shown_h (fun r ->
+          side
+            (I.vcrop (scroll + r) (max 0 (list_h - scroll - r - 1)) content))
+    in
+    let box =
+      I.vcat
+        (text ~fg:theme.border_base ~bg:theme.background_raised_base
+           ~width:box_w
+           ("╭─" ^ title
+           ^ repeat_str "─" (max 0 (box_w - 3 - Tui.text_width title))
+           ^ "╮")
+        :: (if pad_top = 1 then
+              [ side (fill ~width:inner ~height:1 theme.background_raised_base) ]
+            else [])
+        @ rows
+        @ [
+            text ~fg:theme.border_base ~bg:theme.background_raised_base
+              ~width:box_w
+              ("╰" ^ repeat_str "─" (box_w - 2) ^ "╯");
+          ])
+    in
+    overlay
+      ~x:(max 0 ((width - box_w) / 2))
+      ~y:(max 0 ((height - I.height box) / 2))
+      box body
+
+(* pip.tsx: floating mini player, title row (⠿ name ⤢ ✕) on
+   raised.high, video area, transport row; raised.base body *)
+let media_pip_image ~(theme : Tui_theme.t) ~width ~height ~item ~playing ~position ~duration
+    ~muted ~loop ?moved () =
+  let pip_w = Tui_screens.media_pip_width ~width in
+  let video_h =
+    Tui_screens.media_pip_video_height ~width:pip_w ~height ()
+  in
+  let left, top =
+    Tui_screens.media_pip_place ~width ~height ~pip_width:pip_w
+      ~video_height:video_h ?moved ()
+  in
+  let bg = theme.Tui_theme.background_raised_base in
+  let title_bg = theme.Tui_theme.background_raised_high in
+  let name = Tui_screens.media_name item in
+  let name_w = max 0 (pip_w - 2 - 1 - 1 - 1 - 1 - 2) in
+  let title =
+    row ~bg:title_bg ~width:pip_w
+      (I.hcat
+         [
+           fill ~width:1 ~height:1 title_bg;
+           text ~fg:theme.text_muted ~bg:title_bg ~width:1 "⠿";
+           fill ~width:1 ~height:1 title_bg;
+           text ~fg:theme.text_base ~bg:title_bg
+             ~width:(min name_w (Tui.text_width name))
+             (Tui.truncate name_w name);
+           fill
+             ~width:(max 0 (name_w - min name_w (Tui.text_width name)))
+             ~height:1 title_bg;
+           fill ~width:1 ~height:1 title_bg;
+           text ~fg:theme.text_muted ~bg:title_bg ~width:1 "⤢";
+           fill ~width:1 ~height:1 title_bg;
+           text ~fg:theme.text_muted ~bg:title_bg ~width:1 "✕";
+           fill ~width:1 ~height:1 title_bg;
+         ])
+  in
+  let failed =
+    item.kind <> Tui_screens.Media_video
+    || not (Tui_screens.media_is_playable item)
+  in
+  let stage =
+    if failed then
+      exact ~bg ~width:pip_w ~height:video_h
+        (I.vsnap ~align:`Middle video_h
+           (I.hsnap ~align:`Middle pip_w
+              (text ~fg:theme.text_feedback_error.base ~bg
+                 ~width:(min pip_w 20) "Can't play this video")))
+    else
+      exact ~bg ~width:pip_w ~height:video_h
+        (I.vsnap ~align:`Middle video_h
+           (I.hsnap ~align:`Middle pip_w
+              (text ~fg:theme.text_base ~bg ~width:1
+                 (if playing then "⏸" else "▶"))))
+  in
+  let transport =
+    row ~bg ~width:pip_w
+      (I.hcat
+         [
+           fill ~width:1 ~height:1 bg;
+           media_transport_row ~theme ~bg ~width:(max 0 (pip_w - 2)) ~gap:1
+             ~playing ~position ~duration ~muted ~loop ~has_audio:true;
+           fill ~width:1 ~height:1 bg;
+         ])
+  in
+  (left, top, I.vcat [ title; stage; transport ])
 
 (* ---------- remaining info panels ----------
    ui/dialog-help.tsx, component/dialog-status.tsx,

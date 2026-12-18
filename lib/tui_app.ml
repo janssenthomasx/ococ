@@ -183,6 +183,34 @@ type state = {
   update_active : int;
   image_index : int;
   image_failed : bool;
+  (* rich media (component/media/viewer.tsx + pip.tsx): the
+     fullscreen viewer's gallery/playback and the floating pip.
+     [media_viewer] distinguishes it from the legacy
+     DialogImagePreview both sharing Image_preview. No video
+     decoder in the cell renderer: position/playing are the
+     transport state the keys and tick drive. *)
+  media_items : Tui_screens.media_item list;
+  media_viewer : bool;
+  media_info : bool;
+  media_keys : bool;
+  media_keys_scroll : int;
+  media_osd : (string * float) option; (* message, expiry epoch *)
+  media_playing : bool;
+  media_position : float;
+  media_duration : float;
+  media_muted : bool;
+  media_volume : float;
+  media_loop : bool;
+  media_zoom : float;
+  pip_item : Tui_screens.media_item option;
+  pip_playing : bool;
+  pip_position : float;
+  pip_duration : float;
+  pip_muted : bool;
+  pip_volume : float;
+  pip_loop : bool;
+  pip_moved : (int * int) option;
+  media_tick_at : float;
   shell_copied : Tui_screens.shell_copy option;
   error_copied : bool;
   stash_to_delete : string option;
@@ -1075,6 +1103,28 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       update_active = 0;
       image_index = 0;
       image_failed = false;
+      media_items = [];
+      media_viewer = false;
+      media_info = false;
+      media_keys = false;
+      media_keys_scroll = 0;
+      media_osd = None;
+      media_playing = false;
+      media_position = 0.;
+      media_duration = 0.;
+      media_muted = false;
+      media_volume = 1.;
+      media_loop = false;
+      media_zoom = 1.;
+      pip_item = None;
+      pip_playing = false;
+      pip_position = 0.;
+      pip_duration = 0.;
+      pip_muted = false;
+      pip_volume = 1.;
+      pip_loop = false;
+      pip_moved = None;
+      media_tick_at = 0.;
       shell_copied = None;
       error_copied = false;
       stash_to_delete = None;
@@ -2752,76 +2802,491 @@ let open_subagents_composer state =
       },
       Continue )
 
-(* session.media.view / prompt.images.view gallery: draft image
-   chips first, then session user-file and tool-file images in
-   history order (routes/session gallery + prompt draftMedia). *)
-let is_image_uri uri =
-  let lower = String.lowercase_ascii uri in
-  let has prefix =
-    String.length lower >= String.length prefix
-    && String.sub lower 0 (String.length prefix) = prefix
-  in
-  has "data:image/"
-  || List.exists
-       (fun ext -> Filename.check_suffix lower ext)
-       [ ".png"; ".jpg"; ".jpeg"; ".gif"; ".webp"; ".bmp"; ".svg" ]
+(* Rich media galleries (component/media/model.ts
+   collectSessionMedia, prompt/index.tsx draftMedia/
+   imageAttachments, routes/session/gallery.ts). The two
+   commands are distinct: prompt.images.view shows the draft's
+   attachments (legacy DialogImagePreview without rich_media,
+   the fullscreen viewer with it); session.media.view shows the
+   session gallery and is disabled without rich_media
+   (galleryMessages returns []), opening at the last item
+   (viewerMedia). <leader>i is shared: the prompt layer has
+   priority 1, so the draft wins when it has attachments. *)
 
-let collect_images state =
-  let draft =
-    state.input.files
-    |> List.filter (fun (f : Tui_input.file_chip) -> is_image_uri f.uri)
-    |> List.map (fun (f : Tui_input.file_chip) ->
-           { Tui_screens.uri = f.uri; mention = Some f.label })
+let rich_media state =
+  state.screens.experiments_flag_enabled "rich_media"
+
+let starts_with prefix text =
+  String.length text >= String.length prefix
+  && String.sub text 0 (String.length prefix) = prefix
+
+(* prompt/attachment.ts deduplicatePromptImages: same
+   name/description/mention + same data:image payload once *)
+let dedup_draft_files (files : Tui_input.file_chip list) =
+  if List.length files < 2 then files
+  else
+    let seen = ref [] in
+    List.filter
+      (fun (f : Tui_input.file_chip) ->
+        if starts_with "data:image/" f.uri then
+          let key =
+            ( Option.value f.name ~default:"",
+              f.label,
+              f.uri )
+          in
+          if List.mem key !seen then false
+          else begin
+            seen := key :: !seen;
+            true
+          end
+        else true)
+      files
+
+(* prompt/index.tsx imageAttachments (legacy): draft data:image *)
+let draft_images state =
+  dedup_draft_files state.input.files
+  |> List.filter (fun (f : Tui_input.file_chip) ->
+         starts_with "data:image/" f.uri)
+  |> List.map (fun (f : Tui_input.file_chip) ->
+         { Tui_screens.uri = f.uri; mention = Some f.label })
+
+(* prompt/index.tsx draftMedia (rich): image/video draft files
+   with a data: uri, a local path, or a file: uri *)
+let draft_media state =
+  dedup_draft_files state.input.files
+  |> List.mapi (fun index (f : Tui_input.file_chip) -> (index, f))
+  |> List.filter_map (fun (index, (f : Tui_input.file_chip)) ->
+         let mime =
+           if starts_with "data:" f.uri then
+             match String.index_opt f.uri ';' with
+             | Some i -> String.sub f.uri 5 (i - 5)
+             | None -> (
+                 match String.index_opt f.uri ',' with
+                 | Some i -> String.sub f.uri 5 (i - 5)
+                 | None -> "")
+           else
+             Option.value
+               (Tui_screens.media_mime_of_name
+                  (Option.value f.path ~default:f.uri))
+               ~default:""
+         in
+         let kind = Tui_screens.media_kind_of ~mime ?name:f.name () in
+         if
+           kind = Tui_screens.Media_other
+           || not
+                (starts_with "data:" f.uri || f.path <> None
+                || starts_with "file:" (String.lowercase_ascii f.uri))
+         then None
+         else
+           Some
+             (Tui_screens.media_make
+                ~id:("draft:" ^ f.label ^ ":" ^ string_of_int index)
+                ~kind ~mime ?name:f.name ?path:f.path
+                ~mention:f.label f.uri))
+
+let json_string fields key =
+  match List.assoc_opt key fields with
+  | Some (Message.String value) -> Some value
+  | _ -> None
+
+let json_mention fields =
+  match List.assoc_opt "mention" fields with
+  | Some (Message.Object mention) -> json_string mention "text"
+  | Some (Message.String text) -> Some text
+  | _ -> None
+
+(* model.ts mentionedVideos, simplified to the spans that name a
+   playable file plainly: backtick/quote/link-target/word tokens
+   ending .mp4/.mov/.m4v, resolved against the session directory
+   (~/ against $HOME), kept only when the file exists *)
+let mentioned_videos ~directory text =
+  let home = Option.value (Sys.getenv_opt "HOME") ~default:"" in
+  let tokens =
+    text
+    |> String.split_on_char '\n'
+    |> List.filter (fun line ->
+           let lower = String.lowercase_ascii line in
+           List.exists
+             (fun ext ->
+               let rec find i =
+                 i + String.length ext <= String.length lower
+                 && (String.sub lower i (String.length ext) = ext
+                    || find (i + 1))
+               in
+               find 0)
+             [ ".mp4"; ".mov"; ".m4v" ])
+    |> List.concat_map (fun line ->
+           String.split_on_char ' ' line
+           |> List.concat_map (String.split_on_char '\t'))
   in
-  let history =
-    Session.history (tui state).Tui.session
+  let clean token =
+    let token =
+      String.trim token
+      |> String.map (fun c ->
+             if c = '`' || c = '"' || c = '\'' || c = '(' || c = ')'
+                || c = '[' || c = ']'
+             then ' '
+             else c)
+      |> String.trim
+    in
+    (* link target ](path) and key=value spellings *)
+    let token =
+      match String.rindex_opt token '(' with
+      | Some i -> String.sub token (i + 1) (String.length token - i - 1)
+      | None -> token
+    in
+    let token =
+      match String.index_opt token '=' with
+      | Some i
+        when i > 0
+             && String.for_all
+                  (fun c ->
+                    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c = '_' || c = '-')
+                  (String.sub token 0 i) ->
+          String.sub token (i + 1) (String.length token - i - 1)
+      | _ -> token
+    in
+    let rec strip_end token =
+      let n = String.length token in
+      if n > 0 && List.mem token.[n - 1] [ '.'; ','; ';'; ':'; '!'; '?'; '*' ]
+         && not
+              (n >= 4
+              && List.exists
+                   (Filename.check_suffix (String.lowercase_ascii token))
+                   [ ".mp4"; ".mov"; ".m4v" ])
+      then strip_end (String.sub token 0 (n - 1))
+      else token
+    in
+    strip_end token
+  in
+  tokens
+  |> List.map clean
+  |> List.filter (fun token ->
+         token <> ""
+         && (not (String.contains token '*' || String.contains token '?'))
+         && List.exists
+              (Filename.check_suffix (String.lowercase_ascii token))
+              [ ".mp4"; ".mov"; ".m4v" ])
+  |> List.filter_map (fun token ->
+         let file =
+           if starts_with "file:" (String.lowercase_ascii token) then
+             Some
+               (Tui_screens.media_percent_decode
+                  (String.sub token 5 (String.length token - 5)
+                  |> fun rest ->
+                  if starts_with "//" rest then
+                    match String.index_opt (String.sub rest 2 (String.length rest - 2)) '/' with
+                    | Some i ->
+                        String.sub rest (2 + i) (String.length rest - 2 - i)
+                    | None -> rest
+                  else rest))
+           else if
+             String.contains token ':'
+             && not
+                  (String.length token >= 3 && token.[1] = ':'
+                  && (token.[2] = '/' || token.[2] = '\\'))
+           then None (* another scheme names no server file *)
+           else if starts_with "~/" token && home <> "" then
+             Some (Filename.concat home (String.sub token 2 (String.length token - 2)))
+           else if Filename.is_relative token then
+             Some (Filename.concat directory token)
+           else Some token
+         in
+         match file with
+         | Some file when Sys.file_exists file ->
+             Option.map
+               (fun mime -> (file, mime))
+               (Tui_screens.media_mime_of_name file)
+         | _ -> None)
+  |> List.fold_left
+       (fun acc entry ->
+         if List.mem_assoc (fst entry) acc then acc else acc @ [ entry ])
+       []
+
+(* model.ts collectSessionMedia over galleryMessages: rich only,
+   queued and reverted-away messages hidden *)
+let session_gallery state =
+  if not (rich_media state) then []
+  else
+    let session = (tui state).Tui.session in
+    let directory = session.Session.location.directory in
+    let queued_ids = List.map (fun p -> p.pending_id) state.queued in
+    let revert_id =
+      Option.map (fun r -> r.Session.messageID) session.Session.revert
+    in
+    Session.history session
+    |> List.filter (fun message ->
+           (not (List.mem (Message.id message) queued_ids))
+           && (match revert_id with
+               | None -> true
+               | Some revert -> Message.id message < revert))
     |> List.concat_map (function
-         | Message.User { files = Some files; _ } ->
-             List.filter_map
-               (function
-                 | Message.Object fields -> (
-                     match List.assoc_opt "uri" fields with
-                     | Some (Message.String uri) when is_image_uri uri ->
-                         let mention =
-                           match List.assoc_opt "name" fields with
-                           | Some (Message.String name) -> Some name
-                           | _ -> None
-                         in
-                         Some { Tui_screens.uri; mention }
-                     | _ -> None)
-                 | _ -> None)
-               files
-         | Message.Assistant { content; _ } ->
-             List.concat_map
-               (function
-                 | Message.Tool { state = Message.Completed { content; _ }; _ } ->
-                     List.filter_map
-                       (function
-                         | Message.ToolFile { uri; mime; name }
-                           when String.length mime >= 6
-                                && String.sub mime 0 6 = "image/" ->
-                             Some { Tui_screens.uri; mention = name }
-                         | _ -> None)
-                       content
-                 | _ -> [])
-               content
+         | Message.User { base; files = Some files; _ } ->
+             (* deduplicateVisibleImages + item(): other kinds out *)
+             let seen = ref [] in
+             files
+             |> List.mapi (fun index file -> (index, file))
+             |> List.filter_map (fun (index, file) ->
+                    match file with
+                    | Message.Object fields -> (
+                        let mime =
+                          Option.value (json_string fields "mime") ~default:""
+                        in
+                        let name = json_string fields "name" in
+                        let mention = json_mention fields in
+                        let uri =
+                          match json_string fields "uri" with
+                          | Some uri -> Some uri
+                          | None ->
+                              Option.map
+                                (fun data ->
+                                  "data:" ^ mime ^ ";base64," ^ data)
+                                (json_string fields "data")
+                        in
+                        let source =
+                          match List.assoc_opt "source" fields with
+                          | Some (Message.Object source)
+                            when json_string source "type" = Some "uri" -> (
+                              match json_string source "uri" with
+                              | Some uri
+                                when starts_with "file:"
+                                       (String.lowercase_ascii uri) ->
+                                  Some uri
+                              | _ -> None)
+                          | _ -> None
+                        in
+                        let source_type =
+                          match List.assoc_opt "source" fields with
+                          | Some (Message.Object source) ->
+                              json_string source "type"
+                          | _ -> None
+                        in
+                        match uri with
+                        | None -> None
+                        | Some uri ->
+                            let duplicate =
+                              starts_with "image/" mime
+                              && source_type = Some "inline"
+                              && mention <> None
+                              &&
+                              let key =
+                                ( mime,
+                                  Option.value name ~default:"",
+                                  Option.value mention ~default:"",
+                                  uri )
+                              in
+                              if List.mem key !seen then true
+                              else begin
+                                seen := key :: !seen;
+                                false
+                              end
+                            in
+                            if duplicate then None
+                            else
+                              let kind =
+                                Tui_screens.media_kind_of ~mime ?name ()
+                              in
+                              if kind = Tui_screens.Media_other then None
+                              else
+                                Some
+                                  (Tui_screens.media_make
+                                     ~id:
+                                       (Printf.sprintf "%s:file:%d" base.id
+                                          index)
+                                     ~kind ~mime ?name ?source ?mention uri))
+                    | _ -> None)
+         | Message.Assistant { base; content; time_completed; _ } ->
+             let named = ref [] in
+             let text_index = ref (-1) in
+             content
+             |> List.concat_map (function
+                  | Message.Text { text; _ } ->
+                      incr text_index;
+                      if time_completed = None then []
+                      else
+                        mentioned_videos ~directory text
+                        |> List.mapi (fun index (file, mime) ->
+                               (index, file, mime))
+                        |> List.filter_map (fun (index, file, mime) ->
+                               if List.mem file !named then None
+                               else begin
+                                 named := file :: !named;
+                                 Some
+                                   (Tui_screens.media_make
+                                      ~id:
+                                        (Printf.sprintf "%s:text:%d:%d"
+                                           base.id !text_index index)
+                                      ~kind:Tui_screens.Media_video ~mime
+                                      ~name:(Filename.basename file)
+                                      ~path:file
+                                      ("file://" ^ file))
+                               end)
+                  | Message.Tool { id; state = tool_state; _ } ->
+                      (* toolDisplayContent: completed and error
+                         states carry content; an emptied data:
+                         uri (payload dropped) is skipped *)
+                      let contents =
+                        match tool_state with
+                        | Message.Completed { content; _ } -> content
+                        | Message.Error { content = Some content; _ } ->
+                            content
+                        | _ -> []
+                      in
+                      contents
+                      |> List.mapi (fun index content -> (index, content))
+                      |> List.filter_map (function
+                           | index, Message.ToolFile { uri; mime; name }
+                             when (starts_with "data:" uri
+                                  && not (Filename.check_suffix uri ","))
+                                  || starts_with "media:" uri ->
+                               let kind =
+                                 Tui_screens.media_kind_of ~mime ?name ()
+                               in
+                               if kind = Tui_screens.Media_other then None
+                               else
+                                 Some
+                                   (Tui_screens.media_make
+                                      ~id:
+                                        (Printf.sprintf "%s:tool:%s:%d"
+                                           base.id id index)
+                                      ~kind ~mime ?name ?mention:name uri)
+                           | _ -> None)
+                  | _ -> [])
+         | Message.Synthetic { base; text; _ } ->
+             (* finished image-generation notice: "Saved image:
+                <abs path> (<model>)." *)
+             let metadata = base.metadata in
+             let field key =
+               Option.bind metadata (fun fields ->
+                   match List.assoc_opt key fields with
+                   | Some (Message.String value) -> Some value
+                   | _ -> None)
+             in
+             if
+               field "source" <> Some "experimental_image_generate"
+               || field "state" <> Some "completed"
+             then []
+             else
+               let prefix = "Saved image: " in
+               let rec find i =
+                 if i + String.length prefix > String.length text then None
+                 else if String.sub text i (String.length prefix) = prefix
+                 then Some (i + String.length prefix)
+                 else find (i + 1)
+               in
+               (match find 0 with
+                | None -> []
+                | Some start -> (
+                    let rest =
+                      String.sub text start (String.length text - start)
+                    in
+                    (* up to " (<model>)." *)
+                    let rec cut i =
+                      if i + 2 >= String.length rest then None
+                      else if
+                        rest.[i] = ' ' && rest.[i + 1] = '('
+                      then Some (String.sub rest 0 i)
+                      else cut (i + 1)
+                    in
+                    match cut 0 with
+                    | Some file
+                      when Filename.is_relative file = false
+                           || (String.length file >= 3 && file.[1] = ':') ->
+                        [
+                          Tui_screens.media_make
+                            ~id:(base.id ^ ":generated")
+                            ~kind:Tui_screens.Media_image
+                            ~mime:
+                              (Option.value
+                                 (Tui_screens.media_mime_of_name file)
+                                 ~default:"image/png")
+                            ~name:(Tui_screens.media_basename file)
+                            ~path:file ("file://" ^ file);
+                        ]
+                    | _ -> []))
          | _ -> [])
-  in
-  draft @ history
 
-let open_image_preview state =
-  match collect_images state with
+let open_media_viewer state items index ?(playing = true) ?(position = 0.)
+    ?(muted = false) ?(volume = 1.) ?(loop = false) () =
+  match items with
   | [] -> (state, Continue)
-  | images ->
+  | _ ->
+      (* dialog.clear() before openViewer; the pip keeps playing
+         underneath in the original and pauses while covered *)
       ( open_panel
           {
-            state with
-            screens = { state.screens with images };
-            image_index = 0;
+            (close_dialog state) with
+            media_items = items;
+            media_viewer = true;
+            media_info = false;
+            media_keys = false;
+            media_keys_scroll = 0;
+            media_osd = None;
+            media_playing = playing;
+            media_position = position;
+            media_duration = 0.;
+            media_muted = muted;
+            media_volume = volume;
+            media_loop = loop;
+            media_zoom = 1.;
+            image_index =
+              Tui_screens.image_clamp_index ~count:(List.length items) index;
             image_failed = false;
           }
           Image_preview,
         Continue )
+
+let open_prompt_images state =
+  if rich_media state then open_media_viewer state (draft_media state) 0 ()
+  else
+    match draft_images state with
+    | [] -> (state, Continue)
+    | images ->
+        ( open_panel
+            {
+              state with
+              screens = { state.screens with images };
+              media_viewer = false;
+              image_index = 0;
+              image_failed = false;
+            }
+            Image_preview,
+          Continue )
+
+let open_session_media state =
+  let items, index = Tui_screens.media_viewer_items (session_gallery state) in
+  open_media_viewer state items index ()
+
+(* viewer.tsx pip(): only a playable video moves to pip,
+   carrying time/playing/muted/volume/loop *)
+let media_to_pip state =
+  match List.nth_opt state.media_items state.image_index with
+  | Some item when Tui_screens.media_is_playable item ->
+      ( {
+          (close_dialog state) with
+          media_viewer = false;
+          pip_item = Some item;
+          pip_playing = state.media_playing;
+          pip_position = state.media_position;
+          pip_duration = state.media_duration;
+          pip_muted = state.media_muted;
+          pip_volume = state.media_volume;
+          pip_loop = state.media_loop;
+          pip_moved = None;
+        },
+        Continue )
+  | _ -> (state, Continue)
+
+(* pip.tsx expand(): closePip + openViewer([item], 0, playback) *)
+let pip_expand state =
+  match state.pip_item with
+  | None -> (state, Continue)
+  | Some item ->
+      let state = { state with pip_item = None } in
+      open_media_viewer state [ item ] 0 ~playing:state.pip_playing
+        ~position:state.pip_position ~muted:state.pip_muted
+        ~volume:state.pip_volume ~loop:state.pip_loop ()
 
 (* local.tsx model.cycle / cycleFavorite: walk the recent /
    favorite preference order (recent_rank / favorite_rank on the
@@ -3054,13 +3519,26 @@ let rec dispatch_command state command =
           Terminal,
         Continue )
   | "terminal.suspend" -> (state, Command "terminal.suspend")
-  | "session.media.view" | "prompt.images.view" ->
-      open_image_preview state
-  | "media.pip.expand" -> open_image_preview state
-  | "media.pip.toggle" | "media.pip.close" ->
-      (* no picture-in-picture surface in the cell renderer;
-         the binding is consumed, not leaked as a command *)
-      (state, Continue)
+  | "session.media.view" -> open_session_media state
+  | "prompt.images.view" -> open_prompt_images state
+  | "media.pip.expand" ->
+      (* pip.tsx registers these only while a pip is mounted *)
+      pip_expand state
+  | "media.pip.toggle" ->
+      if state.pip_item = None then (state, Continue)
+      else
+        ( {
+            state with
+            pip_playing = not state.pip_playing;
+            pip_position =
+              (if
+                 (not state.pip_playing) && state.pip_duration > 0.
+                 && state.pip_position >= state.pip_duration
+               then 0.
+               else state.pip_position);
+          },
+          Continue )
+  | "media.pip.close" -> ({ state with pip_item = None }, Continue)
   | "session.queued_prompts" ->
       if queued_for_current state = [] then (state, Continue)
       else (open_dialog state Queued_prompts, Continue)
@@ -4351,6 +4829,65 @@ let tick ?now state =
     | Some (_, expiry) when now >= expiry ->
         { state with copy_icon_copied = None }
     | _ -> state
+  in
+  let state =
+    (* media transport: playing position advances with the
+       clock, ends pause (or loop), the OSD flash expires after
+       1200ms (viewer.tsx OSD_MS). Identity when idle. *)
+    let dt =
+      if state.media_tick_at <= 0. then 0.
+      else max 0. (min 1. (now -. state.media_tick_at))
+    in
+    let advance playing position duration loop =
+      if not playing || dt = 0. then (playing, position)
+      else
+        let next = position +. dt in
+        if duration > 0. && next >= duration then
+          if loop then (true, next -. duration) else (false, duration)
+        else (true, next)
+    in
+    let media_playing, media_position =
+      advance
+        (state.media_viewer && state.media_playing)
+        state.media_position state.media_duration state.media_loop
+    in
+    let media_playing =
+      if state.media_viewer then media_playing else state.media_playing
+    in
+    let pip_playing, pip_position =
+      advance
+        (state.pip_item <> None && not state.media_viewer
+        && state.pip_playing)
+        state.pip_position state.pip_duration state.pip_loop
+    in
+    let pip_playing =
+      if state.pip_item <> None && not state.media_viewer then pip_playing
+      else state.pip_playing
+    in
+    let media_osd =
+      match state.media_osd with
+      | Some (_, expiry) when now >= expiry -> None
+      | osd -> osd
+    in
+    if
+      media_playing = state.media_playing
+      && media_position = state.media_position
+      && pip_playing = state.pip_playing
+      && pip_position = state.pip_position
+      && media_osd = state.media_osd
+    then
+      if state.media_tick_at = now then state
+      else { state with media_tick_at = now }
+    else
+      {
+        state with
+        media_playing;
+        media_position;
+        pip_playing;
+        pip_position;
+        media_osd;
+        media_tick_at = now;
+      }
   in
   let state =
     (* timed leader expiry (registerTimedLeader timeoutMs) *)
@@ -8553,6 +9090,83 @@ let copy_icon_hit state ~x ~y =
 
 (* --- main step --- *)
 
+(* viewer.tsx/pip.tsx mouse: header esc closes, a filmstrip card
+   opens its item, a stage click toggles a playable video; the
+   pip title's ⤢ expands and ✕ closes, its stage toggles.
+   Plain click = release near the press anchor. *)
+let media_mouse_click (state : state) kind x y =
+  let plain =
+    kind = `Release
+    &&
+    match state.mouse_press with
+    | Some (px, py) -> abs (x - px) <= 2 && abs (y - py) <= 1
+    | None -> false
+  in
+  if not plain then None
+  else
+    let w = width state and h = height state in
+    let state = { state with mouse_press = None } in
+    match state.panel with
+    | Some (Image_preview, _) when state.media_viewer ->
+        let margin = if Tui_screens.media_roomy ~height:h then 1 else 0 in
+        let count = List.length state.media_items in
+        if y = margin && x >= w - 5 then
+          Some ({ (close_dialog state) with media_viewer = false }, Continue)
+        else if
+          Tui_screens.media_filmstrip ~height:h ~count
+          && y >= h - margin - 5 && y < h - margin
+        then
+          let card_w, first, shown =
+            Tui_screens.media_strip ~width:w ~count ~index:state.image_index
+          in
+          let total_w = (shown * card_w) + ((shown - 1) * 2) in
+          let left = max 0 ((w - total_w) / 2) in
+          let offset = (x - left) / (card_w + 2) in
+          if
+            x >= left && offset < shown
+            && x - left - (offset * (card_w + 2)) < card_w
+          then
+            Some
+              ( open_panel
+                  {
+                    state with
+                    image_index = first + offset;
+                    media_position = 0.;
+                    media_playing = true;
+                    media_zoom = 1.;
+                  }
+                  Image_preview,
+                Continue )
+          else Some (state, Continue)
+        else
+          (* stage click toggles a playable video (drag pans) *)
+          (match List.nth_opt state.media_items state.image_index with
+           | Some item when Tui_screens.media_is_playable item ->
+               Some
+                 ( open_panel
+                     { state with media_playing = not state.media_playing }
+                     Image_preview,
+                   Continue )
+           | _ -> Some (state, Continue))
+    | None when state.dialog = None && state.pip_item <> None ->
+        let pip_w = Tui_screens.media_pip_width ~width:w in
+        let video_h =
+          Tui_screens.media_pip_video_height ~width:pip_w ~height:h ()
+        in
+        let left, top =
+          Tui_screens.media_pip_place ~width:w ~height:h ~pip_width:pip_w
+            ~video_height:video_h ?moved:state.pip_moved ()
+        in
+        if x < left || x >= left + pip_w || y < top || y >= top + video_h + 2
+        then None
+        else if y = top && x = left + pip_w - 2 then
+          Some ({ state with pip_item = None }, Continue)
+        else if y = top && x = left + pip_w - 4 then Some (pip_expand state)
+        else if y > top && y <= top + video_h then
+          Some ({ state with pip_playing = not state.pip_playing }, Continue)
+        else Some (state, Continue)
+    | _ -> None
+
 let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
     state (event : Tui_notty.term_event) =
   match event with
@@ -8661,6 +9275,11 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
          copy or a dialog/toast activation — moving the mouse
          over the transcript must not flash the clipboard toast. *)
       step_term_event ~now state (`Hover (x, y))
+  | `Mouse (kind, (x, y), _)
+    when media_mouse_click state kind x y <> None -> (
+      match media_mouse_click state kind x y with
+      | Some result -> result
+      | None -> (state, Continue))
   | `Mouse (kind, (x, y), _) ->
       (* Mouse layer (dialog-select onMouseMove/Down/Up, dialog.tsx
          backdrop/esc/footer hover+click, toast hover/activate).
@@ -10859,32 +11478,257 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                       Continue )
                 | _ -> (state, Continue))
             | Image_preview -> (
-                match key with
-                | Tui_dialog.Escape | Tui_dialog.Ctrl_c | Tui_dialog.Enter ->
-                    (close_dialog state, Continue)
-                | Tui_dialog.Left ->
-                    ( open_panel
+                if not state.media_viewer then
+                  (* DialogImagePreview: left/right only; the
+                     dialog shell closes on esc/ctrl+c *)
+                  match key with
+                  | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
+                      (close_dialog state, Continue)
+                  | Tui_dialog.Left ->
+                      ( open_panel
+                          {
+                            state with
+                            image_index =
+                              Tui_screens.image_move
+                                ~count:(List.length state.screens.images)
+                                state.image_index (-1);
+                          }
+                          Image_preview,
+                        Continue )
+                  | Tui_dialog.Right ->
+                      ( open_panel
+                          {
+                            state with
+                            image_index =
+                              Tui_screens.image_move
+                                ~count:(List.length state.screens.images)
+                                state.image_index 1;
+                          }
+                          Image_preview,
+                        Continue )
+                  | _ -> (state, Continue)
+                else
+                  (* component/media/viewer.tsx modal layer *)
+                  let item =
+                    List.nth_opt state.media_items state.image_index
+                  in
+                  let playable =
+                    match item with
+                    | Some item -> Tui_screens.media_is_playable item
+                    | None -> false
+                  in
+                  let shift =
+                    match event with
+                    | `Key (`Arrow _, mods) ->
+                        Tui_notty.has_mod mods `Shift
+                    | _ -> false
+                  in
+                  let flash state message =
+                    {
+                      state with
+                      media_osd = Some (message, now +. 1.2);
+                    }
+                  in
+                  let keep state = (open_panel state Image_preview, Continue) in
+                  let go direction =
+                    let count = List.length state.media_items in
+                    if count < 2 then (state, Continue)
+                    else
+                      keep
                         {
                           state with
                           image_index =
-                            Tui_screens.image_move
-                              ~count:(List.length state.screens.images)
-                              state.image_index (-1);
+                            Tui_screens.image_move ~count state.image_index
+                              direction;
+                          media_position = 0.;
+                          media_playing = true;
+                          media_zoom = 1.;
+                          media_osd = None;
                         }
-                        Image_preview,
-                      Continue )
-                | Tui_dialog.Right ->
-                    ( open_panel
+                  in
+                  let seek target message =
+                    if not playable then (state, Continue)
+                    else
+                      let target =
+                        max 0.
+                          (if state.media_duration > 0. then
+                             min state.media_duration target
+                           else target)
+                      in
+                      keep
+                        (flash
+                           { state with media_position = target }
+                           message)
+                  in
+                  let arrow dx dy =
+                    if state.media_keys && dy <> 0 then
+                      keep
                         {
                           state with
-                          image_index =
-                            Tui_screens.image_move
-                              ~count:(List.length state.screens.images)
-                              state.image_index 1;
+                          media_keys_scroll =
+                            max 0 (state.media_keys_scroll + dy);
                         }
-                        Image_preview,
-                      Continue )
-                | _ -> (state, Continue))
+                    else if
+                      match item with
+                      | Some item ->
+                          item.kind = Tui_screens.Media_image
+                          && state.media_zoom <= 1.
+                      | None -> true
+                    then (state, Continue)
+                    else if
+                      match item with
+                      | Some item -> item.kind = Tui_screens.Media_image
+                      | None -> false
+                    then (state, Continue) (* pan: no crop surface *)
+                    else if dx <> 0 then
+                      seek
+                        (state.media_position +. (float_of_int dx *. 5.))
+                        (if dx > 0 then "+5s" else "−5s")
+                    else if not playable then (state, Continue)
+                    else
+                      let volume =
+                        Float.round
+                          (max 0.
+                             (min 1.
+                                (state.media_volume
+                                -. (float_of_int dy *. 0.1)))
+                          *. 10.)
+                        /. 10.
+                      in
+                      keep
+                        (flash
+                           { state with media_volume = volume }
+                           (Printf.sprintf "Volume %d%%"
+                              (int_of_float (volume *. 100.))))
+                  in
+                  match key with
+                  | Tui_dialog.Escape | Tui_dialog.Ctrl_c
+                  | Tui_dialog.Char "q" ->
+                      if state.media_keys || state.media_info then
+                        keep
+                          {
+                            state with
+                            media_keys = false;
+                            media_info = false;
+                          }
+                      else
+                        ( { (close_dialog state) with media_viewer = false },
+                          Continue )
+                  | Tui_dialog.Left when shift -> arrow (-1) 0
+                  | Tui_dialog.Right when shift -> arrow 1 0
+                  | Tui_dialog.Up when shift -> arrow 0 (-1)
+                  | Tui_dialog.Down when shift -> arrow 0 1
+                  | Tui_dialog.Left | Tui_dialog.Page_up
+                  | Tui_dialog.Char "[" ->
+                      go (-1)
+                  | Tui_dialog.Right | Tui_dialog.Page_down
+                  | Tui_dialog.Char "]" ->
+                      go 1
+                  | Tui_dialog.Up -> arrow 0 (-1)
+                  | Tui_dialog.Down -> arrow 0 1
+                  | Tui_dialog.Char " " ->
+                      if not playable then (state, Continue)
+                      else
+                        keep
+                          {
+                            state with
+                            media_playing = not state.media_playing;
+                            media_position =
+                              (if
+                                 (not state.media_playing)
+                                 && state.media_duration > 0.
+                                 && state.media_position
+                                    >= state.media_duration
+                               then 0.
+                               else state.media_position);
+                          }
+                  | Tui_dialog.Char "." ->
+                      if not playable then (state, Continue)
+                      else
+                        seek
+                          (state.media_position +. (1. /. 30.))
+                          "Next frame"
+                        |> fun (state, action) ->
+                        ( { state with media_playing = false }, action )
+                  | Tui_dialog.Char "," ->
+                      if not playable then (state, Continue)
+                      else
+                        seek
+                          (state.media_position -. (1. /. 30.))
+                          "Previous frame"
+                        |> fun (state, action) ->
+                        ( { state with media_playing = false }, action )
+                  | Tui_dialog.Char digit
+                    when String.length digit = 1
+                         && digit.[0] >= '0' && digit.[0] <= '9' ->
+                      let n = Char.code digit.[0] - Char.code '0' in
+                      if not playable then (state, Continue)
+                      else
+                        keep
+                          {
+                            state with
+                            media_position =
+                              state.media_duration *. float_of_int n /. 10.;
+                          }
+                  | Tui_dialog.Char "m" ->
+                      let muted = not state.media_muted in
+                      keep
+                        (flash
+                           { state with media_muted = muted }
+                           (if muted then "Muted"
+                            else
+                              Printf.sprintf "Volume %d%%"
+                                (int_of_float (state.media_volume *. 100.))))
+                  | Tui_dialog.Char "l" ->
+                      let loop = not state.media_loop in
+                      keep
+                        (flash
+                           { state with media_loop = loop }
+                           (if loop then "Loop on" else "Loop off"))
+                  | Tui_dialog.Char ("+" | "=") ->
+                      let zoom = min 32. (state.media_zoom *. 1.5) in
+                      keep
+                        (flash
+                           { state with media_zoom = zoom }
+                           (Printf.sprintf "Zoom %d%%"
+                              (int_of_float (zoom *. 100.))))
+                  | Tui_dialog.Char "-" ->
+                      let zoom = max 1. (state.media_zoom /. 1.5) in
+                      keep
+                        (flash
+                           { state with media_zoom = zoom }
+                           (if zoom <= 1. then "Fit"
+                            else
+                              Printf.sprintf "Zoom %d%%"
+                                (int_of_float (zoom *. 100.))))
+                  | Tui_dialog.Char "r" ->
+                      keep
+                        (flash { state with media_zoom = 1. } "Fit")
+                  | Tui_dialog.Char "f" ->
+                      (* fit -> fill -> actual cycle, approximated
+                         by the zoom ladder the cell stage shows *)
+                      let zoom, label =
+                        if state.media_zoom <= 1. then (1.5, "Fill")
+                        else if state.media_zoom < 3. then
+                          (3., "Actual size")
+                        else (1., "Fit")
+                      in
+                      keep (flash { state with media_zoom = zoom } label)
+                  | Tui_dialog.Char "i" ->
+                      keep { state with media_info = not state.media_info }
+                  | Tui_dialog.Char "c" -> (
+                      match Option.bind item Tui_screens.media_path with
+                      | Some path -> (state, Copy_selection path)
+                      | None -> keep (flash state "No file to copy"))
+                  | Tui_dialog.Char "?" ->
+                      keep
+                        {
+                          state with
+                          media_keys = not state.media_keys;
+                          media_keys_scroll = 0;
+                        }
+                  | Tui_dialog.Char "p" -> media_to_pip state
+                  | _ -> (state, Continue))
             | Shell_output -> (
                 match key with
                 | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
@@ -11876,7 +12720,20 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                          Tui_keybind.leader_command
                            state.screens.keybinds key
                        with
-                       | Some command -> dispatch_command state command
+                       | Some command ->
+                           (* prompt/index.tsx: prompt.images.view
+                              shares <leader>i at priority 1; the
+                              draft's attachments come first *)
+                           let command =
+                             if
+                               command = "session.media.view"
+                               && (if rich_media state then
+                                     draft_media state <> []
+                                   else draft_images state <> [])
+                             then "prompt.images.view"
+                             else command
+                           in
+                           dispatch_command state command
                        | None -> (state, Continue)))
                | None -> (state, Continue))
             else
@@ -12140,13 +12997,27 @@ let image_of_state state =
       Tui_pixel.update_image ~base:(base ()) ~theme ~width ~height
         ~active:state.update_active state.screens.update_state
   | Some (Image_preview, _) ->
-      (* media viewer zIndex 2500 < toast 2600 (ui/toast.tsx) *)
+      (* media viewer zIndex 2500 < toast 2600 (ui/toast.tsx);
+         pip zIndex 2000 draws under the viewer *)
+      let viewer =
+        if state.media_viewer then
+          Tui_pixel.media_viewer_image
+            ~new_designs:(new_designs state) ~theme ~width ~height
+            ~index:state.image_index ~playing:state.media_playing
+            ~position:state.media_position ~duration:state.media_duration
+            ~muted:state.media_muted ~volume:state.media_volume
+            ~loop:state.media_loop ~info:state.media_info
+            ~keys:state.media_keys ~keys_scroll:state.media_keys_scroll
+            ~osd:(Option.map fst state.media_osd) ~zoom:state.media_zoom
+            state.media_items
+        else
+          Tui_pixel.image_preview_image ~base:(base ())
+            ~new_designs:(new_designs state) ~theme ~width ~height
+            ~failed:state.image_failed ~index:state.image_index
+            state.screens.images
+      in
       Tui_pixel.overlay_toast_image ~hovered:state.toast_hovered ~theme
-        ~width ~height state.toast_queue
-        (Tui_pixel.image_preview_image ~base:(base ())
-           ~new_designs:(new_designs state) ~theme ~width ~height
-           ~failed:state.image_failed ~index:state.image_index
-           state.screens.images)
+        ~width ~height state.toast_queue viewer
   | Some (Help, _) ->
       Tui_pixel.help_image ~base:(base ())
         ~new_designs:(new_designs state) ~theme ~width ~height "ctrl+p"
@@ -12312,6 +13183,21 @@ let image_of_state state =
                      ~view ~offset)
                   base
           in
+          (* pip zIndex 2000: under dialogs (3000) and toast,
+             over the session; it never takes keyboard focus *)
+          let base =
+            match state.pip_item with
+            | None -> base
+            | Some item ->
+                let x, y, pip =
+                  Tui_pixel.media_pip_image ~theme ~width ~height ~item
+                    ~playing:state.pip_playing
+                    ~position:state.pip_position
+                    ~duration:state.pip_duration ~muted:state.pip_muted
+                    ~loop:state.pip_loop ?moved:state.pip_moved ()
+                in
+                Tui_pixel.overlay ~x ~y pip base
+          in
           Tui_pixel.overlay_toast_image ~hovered:state.toast_hovered
             ~theme ~width ~height state.toast_queue base))
 
@@ -12320,7 +13206,7 @@ let image_of_state state =
    when no preview is open. *)
 let graphics_overlay state =
   match state.panel with
-  | Some (Image_preview, _) ->
+  | Some (Image_preview, _) when not state.media_viewer ->
       Tui_pixel.image_preview_graphics ~width:(width state)
         ~height:(height state) ~failed:state.image_failed
         ~index:state.image_index state.screens.images

@@ -83,7 +83,7 @@ let () =
          (opts ~provider:"google" ~model
             ~start_frame:(V.frame_url "data:image/png;base64,AQID")
             ~end_frame:
-              (V.frame_url ~media_type:"image/jpeg"
+              (V.frame_ref ~media_type:"image/jpeg" ~provider:"google"
                  "https://generativelanguage.googleapis.com/v1beta/files/last")
             "Morph"))
   in

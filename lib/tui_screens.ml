@@ -801,6 +801,315 @@ let image_panel ?theme ?color_enabled ~failed ~index images =
     ~footer_actions:footer
     [ (match item with Some item -> item.uri | None -> ""); label ]
 
+(* ---------- rich media: component/media/{model,viewer,pip,
+   seek-bar}.tsx + context/media.tsx (rich_media flag) ---------- *)
+
+type media_kind = Media_image | Media_video | Media_other
+
+type media_item = {
+  media_id : string;
+  kind : media_kind;
+  mime : string;
+  uri : string;
+  name : string option;
+  path : string option; (* absolute path on this terminal's machine *)
+  source : string option; (* file:// the sent copy was read from *)
+  mention : string option;
+}
+
+let media_make ?name ?path ?source ?mention ~id ~kind ~mime uri =
+  { media_id = id; kind; mime; uri; name; path; source; mention }
+
+(* model.ts MEDIA_EXTENSIONS: note .bmp/.svg/.avif are absent *)
+let media_mime_of_name name =
+  let lower = String.lowercase_ascii name in
+  List.find_map
+    (fun (ext, mime) ->
+      if Filename.check_suffix lower ext then Some mime else None)
+    [
+      (".gif", "image/gif");
+      (".jpeg", "image/jpeg");
+      (".jpg", "image/jpeg");
+      (".png", "image/png");
+      (".webp", "image/webp");
+      (".mp4", "video/mp4");
+      (".mov", "video/quicktime");
+      (".m4v", "video/x-m4v");
+    ]
+
+(* model.ts mediaKind: mime wins; a missing/generic mime sniffs the
+   name's extension; any other concrete mime is "other" *)
+let media_kind_of ~mime ?name () =
+  let type_ = String.lowercase_ascii mime in
+  let starts prefix =
+    String.length type_ >= String.length prefix
+    && String.sub type_ 0 (String.length prefix) = prefix
+  in
+  if starts "image/" then Media_image
+  else if starts "video/" then Media_video
+  else if type_ <> "" && type_ <> "application/octet-stream" then Media_other
+  else
+    match Option.bind name media_mime_of_name with
+    | Some sniffed ->
+        if String.sub sniffed 0 6 = "image/" then Media_image else Media_video
+    | None -> Media_other
+
+let media_playable_mimes = [ "video/mp4"; "video/quicktime"; "video/x-m4v" ]
+
+(* model.ts isPlayableVideo: container only, codec unknown till open *)
+let media_is_playable item =
+  item.kind = Media_video
+  && List.exists
+       (fun mime -> List.mem mime media_playable_mimes)
+       (String.lowercase_ascii item.mime
+       :: (match media_mime_of_name (Option.value item.path ~default:(Option.value item.name ~default:"")) with
+           | Some mime -> [ mime ]
+           | None -> []))
+
+let media_basename name =
+  (* a backslash separates only in a Windows path (model.ts
+     mediaName via pathFlavor) *)
+  let windows =
+    String.length name >= 3
+    && ((name.[1] = ':' && (name.[2] = '\\' || name.[2] = '/'))
+       || (String.length name >= 2 && name.[0] = '\\' && name.[1] = '\\'))
+  in
+  let sep = if windows then '\\' else '/' in
+  match String.rindex_opt name sep with
+  | Some i when windows || true ->
+      let base = String.sub name (i + 1) (String.length name - i - 1) in
+      if windows then
+        match String.rindex_opt base '/' with
+        | Some j -> String.sub base (j + 1) (String.length base - j - 1)
+        | None -> base
+      else base
+  | _ -> name
+
+let media_name item =
+  match item.name with
+  | Some name when media_basename name <> "" -> media_basename name
+  | _ -> (
+      match item.kind with
+      | Media_image -> "Image"
+      | Media_video -> "Video"
+      | Media_other -> "File")
+
+let media_percent_decode text =
+  let hex c =
+    if c >= '0' && c <= '9' then Some (Char.code c - Char.code '0')
+    else if c >= 'a' && c <= 'f' then Some (Char.code c - Char.code 'a' + 10)
+    else if c >= 'A' && c <= 'F' then Some (Char.code c - Char.code 'A' + 10)
+    else None
+  in
+  let buffer = Buffer.create (String.length text) in
+  let rec go i =
+    if i < String.length text then
+      if
+        text.[i] = '%' && i + 2 < String.length text
+        && hex text.[i + 1] <> None && hex text.[i + 2] <> None
+      then begin
+        Buffer.add_char buffer
+          (Char.chr
+             ((Option.get (hex text.[i + 1]) * 16)
+             + Option.get (hex text.[i + 2])));
+        go (i + 3)
+      end
+      else begin
+        Buffer.add_char buffer text.[i];
+        go (i + 1)
+      end
+  in
+  go 0;
+  Buffer.contents buffer
+
+(* model.ts mediaPath: local path, else the file: URL's path
+   (uri first, then source); Windows drive/UNC keep backslashes *)
+let media_path item =
+  match item.path with
+  | Some _ as path -> path
+  | None ->
+      let url =
+        let lower = String.lowercase_ascii item.uri in
+        if String.length lower >= 5 && String.sub lower 0 5 = "file:" then
+          Some item.uri
+        else item.source
+      in
+      (match url with
+       | None -> None
+       | Some url ->
+           let lower = String.lowercase_ascii url in
+           if not (String.length lower >= 5 && String.sub lower 0 5 = "file:")
+           then None
+           else
+             let rest = String.sub url 5 (String.length url - 5) in
+             let host, pathname =
+               if String.length rest >= 2 && String.sub rest 0 2 = "//" then
+                 let after = String.sub rest 2 (String.length rest - 2) in
+                 match String.index_opt after '/' with
+                 | Some i ->
+                     ( String.sub after 0 i,
+                       String.sub after i (String.length after - i) )
+                 | None -> (after, "")
+               else ("", rest)
+             in
+             let pathname = media_percent_decode pathname in
+             if host <> "" then
+               Some
+                 ("\\\\" ^ host
+                 ^ String.map (fun c -> if c = '/' then '\\' else c) pathname)
+             else if
+               String.length pathname >= 3
+               && pathname.[0] = '/'
+               && ((pathname.[1] >= 'a' && pathname.[1] <= 'z')
+                  || (pathname.[1] >= 'A' && pathname.[1] <= 'Z'))
+               && pathname.[2] = ':'
+             then
+               Some
+                 (String.map
+                    (fun c -> if c = '/' then '\\' else c)
+                    (String.sub pathname 1 (String.length pathname - 1)))
+             else Some pathname)
+
+(* model.ts mediaSource/mediaFileKey: a file spelling names the
+   file (drive letter upper-cased), other URIs name their content *)
+let media_source_key item =
+  match media_path item with
+  | Some path ->
+      if
+        String.length path >= 2
+        && path.[1] = ':'
+        && path.[0] >= 'a' && path.[0] <= 'z'
+      then String.make 1 (Char.uppercase_ascii path.[0])
+           ^ String.sub path 1 (String.length path - 1)
+      else path
+  | None -> item.uri
+
+(* model.ts viewerMedia: each file once at first appearance; the
+   index is [item]'s file, or the last item without one *)
+let media_viewer_items ?item items =
+  let seen = ref [] in
+  let unique =
+    List.filter
+      (fun entry ->
+        let key = media_source_key entry in
+        if List.mem_assoc key !seen then false
+        else begin
+          seen := (key, List.length !seen) :: !seen;
+          true
+        end)
+      items
+  in
+  let index =
+    match item with
+    | Some item -> Option.value (List.assoc_opt (media_source_key item) !seen) ~default:0
+    | None -> List.length unique - 1
+  in
+  (unique, max 0 index)
+
+(* viewer.tsx unsupported() *)
+let media_playable_hint =
+  "The viewer plays MP4, MOV and M4V files with H.264 video and AAC audio."
+
+let media_unsupported item =
+  match item.kind with
+  | Media_other -> Some [ "No preview for this file"; item.mime ]
+  | Media_video when not (media_is_playable item) ->
+      Some
+        [
+          "Can't play " ^ (if item.mime = "" then "this video" else item.mime);
+          media_playable_hint;
+        ]
+  | _ -> None
+
+(* tile.tsx formatDuration / seek-bar.tsx formatTimecode *)
+let media_format_duration seconds =
+  let total = max 0 (int_of_float (Float.round seconds)) in
+  let minutes = total / 60 in
+  let clock = Printf.sprintf "%d:%02d" (minutes mod 60) (total mod 60) in
+  if total >= 3600 then
+    Printf.sprintf "%d:%s" (total / 3600)
+      (if String.length clock < 5 then "0" ^ clock else clock)
+  else clock
+
+let media_format_timecode seconds =
+  media_format_duration (Float.floor (max 0. seconds))
+
+(* viewer.tsx geometry: roomy at height >= 22 (header/stage/
+   controls gain a margin row), filmstrip over 1 item at
+   height >= 24 (CARD_HEIGHT 4 + name row, marginTop 1) *)
+let media_roomy ~height = height >= 22
+let media_filmstrip ~height ~count = count > 1 && height >= 24
+
+(* viewer.tsx strip(): cards share the width evenly within
+   [12,18], the window keeps the current item near its middle *)
+let media_strip ~width ~count ~index =
+  if count <= 0 then (12, 0, 0)
+  else
+    let room = width - 4 + 2 in
+    let card = max 12 (min 18 (room / count - 2)) in
+    let shown = max 1 (min count (room / (card + 2))) in
+    let first = max 0 (min (count - shown) (index - (shown / 2))) in
+    (card, first, shown)
+
+(* pip.tsx geometry: width clamp(round(w/3), min(24,w), 48);
+   video height from aspect (16/9 until metadata), at most half
+   the terminal; until dragged it sits right, above the prompt
+   (top = h - videoHeight - 10), clamped on screen *)
+let media_pip_width ~width = max (min 24 width) (min 48 ((width + 1) / 3))
+
+let media_pip_video_height ~width ~height ?aspect () =
+  let aspect = Option.value aspect ~default:(16. /. 9.) in
+  (* cellAspect defaults to 2 without a pixel resolution *)
+  max 2 (min (int_of_float (Float.round (float_of_int width /. (aspect *. 2.)))) (height / 2))
+
+let media_pip_place ~width ~height ~pip_width ~video_height ?moved () =
+  let left, top =
+    match moved with
+    | Some place -> place
+    | None -> (width - pip_width - 2, height - video_height - 10)
+  in
+  ( max 0 (min (width - pip_width) left),
+    max 0 (min (height - video_height - 2) top) )
+
+(* seek-bar.tsx TransportControls: the total goes before the bar
+   would shrink below 10 cells (gap 2 viewer / 1 pip) *)
+let media_show_total ~bar_width ~total ~gap ~shown =
+  bar_width >= 10 + (if shown then 0 else String.length total + gap)
+
+(* seek-bar.tsx SeekBar head column *)
+let media_seek_head ~width ~position ~duration =
+  if duration > 0. && width > 1 then
+    int_of_float
+      (Float.round (min duration position /. duration *. float_of_int (width - 1)))
+  else 0
+
+(* viewer.tsx KEYS panel content *)
+let media_keys_groups =
+  [
+    ( "Playback",
+      [
+        ("space", "Play or pause");
+        ("⇧← ⇧→", "Seek 5 seconds");
+        (", .", "Step one frame");
+        ("0–9", "Jump to 0–90%");
+        ("↑ ↓", "Volume");
+        ("m", "Mute");
+        ("l", "Loop");
+      ] );
+    ("Navigate", [ ("← →", "Previous or next"); ("p", "Picture-in-picture"); ("esc", "Close") ]);
+    ( "View",
+      [
+        ("+ -", "Zoom");
+        ("f", "Fit, fill, actual size");
+        ("r", "Reset zoom");
+        ("⇧← ⇧→", "Pan a zoomed picture");
+        ("drag", "Pan a zoomed picture");
+        ("i", "Details");
+        ("c", "Copy path");
+        ("?", "Keys");
+      ] );
+  ]
+
 (* ---------- DialogShellOutput ---------- *)
 
 type shell_status =

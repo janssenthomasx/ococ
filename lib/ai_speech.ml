@@ -44,61 +44,107 @@ let describe_openai ~format ~native_format =
         Some { format; encoding = None; sample_rate = None; channels = None };
     }
 
-(* Deepgram raw encodings ride in a default WAV container; headerless
-   (container=none) PCM always carries a sample rate (8000 default). *)
+(* Deepgram (deepgram-speech.ts finish): headerless encodings are
+   linear16 (24000 default), mulaw/alaw (8000); raw encodings ride in
+   a default WAV container; default encoding is MP3. *)
 let describe_deepgram ~encoding ~container ~sample_rate =
-  match (encoding, container) with
-  | Some enc, Some "none" ->
-      let codec =
-        match enc with
-        | "mulaw" -> "pcm_mulaw"
-        | "alaw" -> "pcm_alaw"
-        | other -> "pcm_" ^ other
-      in
+  let headerless =
+    match encoding with
+    | Some "linear16" -> Some ("pcm_s16le", "audio/pcm", 24000)
+    | Some "mulaw" -> Some ("pcm_mulaw", "audio/mulaw", 8000)
+    | Some "alaw" -> Some ("pcm_alaw", "audio/alaw", 8000)
+    | _ -> None
+  in
+  let container =
+    match container with
+    | Some _ as container -> container
+    | None -> if headerless = None then None else Some "wav"
+  in
+  match (headerless, container) with
+  | Some (codec, media_type, default_rate), Some "none" ->
       {
-        media_type = "audio/pcm";
+        media_type;
         info =
           Some
             {
               format = "pcm";
               encoding = Some codec;
-              sample_rate = Some (Option.value sample_rate ~default:8000);
+              sample_rate = Some (Option.value sample_rate ~default:default_rate);
               channels = Some 1;
             };
       }
-  | Some _, _ ->
+  | _ ->
+      let format =
+        if container = Some "wav" then "wav"
+        else Option.value encoding ~default:"mp3"
+      in
       {
-        media_type = "audio/wav";
+        media_type = mime_of_format format;
         info =
           Some
-            { format = "wav"; encoding = None; sample_rate = None; channels = None };
+            { format; encoding = None; sample_rate = None; channels = None };
       }
-  | None, _ -> { media_type = "audio/mpeg"; info = None }
 
-(* Google: preserve the returned mime (WAV stays WAV, not raw PCM). *)
+let sample_rate_of_mime mime =
+  match mime with
+  | None -> None
+  | Some mime -> (
+      let lower = String.lowercase_ascii mime in
+      let rec find i =
+        if i + 5 > String.length lower then None
+        else if String.sub lower i 5 = "rate=" then
+          let digits = Buffer.create 8 in
+          let rec take j =
+            if j < String.length lower && lower.[j] >= '0' && lower.[j] <= '9'
+            then begin
+              Buffer.add_char digits lower.[j];
+              take (j + 1)
+            end
+          in
+          take (i + 5);
+          int_of_string_opt (Buffer.contents digits)
+        else find (i + 1)
+      in
+      find 0)
+
+(* Google (google-speech.ts finish): WAV stays WAV; anything else is
+   raw PCM at the mime's rate (24000 default), mediaType preserved. *)
 let describe_google ~mime_type =
-  match mime_type with
-  | Some "audio/wav" ->
-      {
-        media_type = "audio/wav";
-        info =
-          Some
-            { format = "wav"; encoding = None; sample_rate = None; channels = None };
-      }
-  | Some mime when String.length mime >= 9 && String.sub mime 0 9 = "audio/L16" ->
-      {
-        media_type = "audio/pcm";
-        info =
-          Some
-            {
-              format = "pcm";
-              encoding = Some "pcm_s16le";
-              sample_rate = Some 24000;
-              channels = Some 1;
-            };
-      }
-  | Some mime -> { media_type = mime; info = None }
-  | None -> { media_type = "audio/pcm"; info = None }
+  let sample_rate = Option.value (sample_rate_of_mime mime_type) ~default:24000 in
+  let base =
+    match mime_type with
+    | Some mime -> (
+        match String.index_opt mime ';' with
+        | Some i -> String.lowercase_ascii (String.trim (String.sub mime 0 i))
+        | None -> String.lowercase_ascii (String.trim mime))
+    | None -> ""
+  in
+  if base = "audio/wav" then
+    {
+      media_type = "audio/wav";
+      info =
+        Some
+          {
+            format = "wav";
+            encoding = None;
+            sample_rate = Some sample_rate;
+            channels = None;
+          };
+    }
+  else
+    {
+      media_type =
+        Option.value mime_type
+          ~default:(Printf.sprintf "audio/L16;codec=pcm;rate=%d" sample_rate);
+      info =
+        Some
+          {
+            format = "pcm";
+            encoding = Some "pcm_s16le";
+            sample_rate = Some sample_rate;
+            channels = Some 1;
+          };
+    }
 
 (* ---------- unsupported pre-flight ---------- *)
 
@@ -113,44 +159,95 @@ let provider_of_route = function
   | "xai-speech" -> "xai"
   | other -> other
 
-let is_gemini_38 model =
-  let starts prefix =
-    String.length model >= String.length prefix
-    && String.sub model 0 (String.length prefix) = prefix
-  in
-  starts "gemini-3.8-"
+(* /^gemini-3\.8-.*-tts(?:-|$)/ *)
+let is_gemini_38_tts model =
+  let prefix = "gemini-3.8-" in
+  let n = String.length model and p = String.length prefix in
+  if n < p || String.sub model 0 p <> prefix then false
+  else
+    let rec go i =
+      if i + 4 > n then false
+      else if
+        String.sub model i 4 = "-tts"
+        && (i + 4 = n || model.[i + 4] = '-')
+      then true
+      else go (i + 1)
+    in
+    go p
+
+let is_gemini_38 = is_gemini_38_tts
 
 (* Returns Some unsupported when the route cannot produce the request;
-   checked before any network I/O. timestamps=false never asks. *)
+   checked before any network I/O. timestamps=false never asks.
+   Field order follows each protocol's `unsupported` list
+   (route/media.ts rejectUnsupported runs before body.from). *)
+let check_unsupported_full ?speed ?language ?provider
+    ?(language_allowed = false) ~route ~model ~format ~timestamps
+    ~instructions ~voice ~stream () =
+  (* ?speed/?language wrap the request's own option values. *)
+  let speed = Option.join speed in
+  let language = Option.join language in
+  let provider =
+    match provider with Some provider -> provider | None -> provider_of_route route
+  in
+  let mk operation = Some { operation; provider; route } in
+  let present value = value <> None in
+  match route with
+  | "openai-speech" ->
+      if present language && not language_allowed then mk "media.language"
+      else if timestamps then mk "media.timestamps"
+      else if
+        match format with
+        | Some f ->
+            not (List.mem f [ "mp3"; "opus"; "aac"; "flac"; "wav"; "pcm" ])
+        | None -> false
+      then mk "media.format"
+      else None
+  | "google-speech" ->
+      if present instructions then mk "media.instructions"
+      else if present speed then mk "media.speed"
+      else if timestamps then mk "media.timestamps"
+      else if format = Some "pcm" && is_gemini_38_tts model && not stream
+      then mk "media.format"
+      else if
+        match format with Some f -> f <> "pcm" | None -> false
+      then mk "media.format"
+      else None
+  | "elevenlabs-speech" ->
+      if present instructions then mk "media.instructions"
+      else if stream && format = Some "wav" then mk "media.format"
+      else None
+  | "cartesia-speech" ->
+      if present instructions then mk "media.instructions"
+      else if
+        match format with
+        | Some f -> not (List.mem f [ "pcm"; "wav"; "mp3" ])
+        | None -> false
+      then mk "media.format"
+      else if (stream || timestamps) && format <> None && format <> Some "pcm"
+      then mk "media.format"
+      else None
+  | "deepgram-speech" ->
+      if present voice then mk "media.voice"
+      else if present language then mk "media.language"
+      else if present instructions then mk "media.instructions"
+      else if timestamps then mk "media.timestamps"
+      else None
+  | "xai-speech" ->
+      if present instructions then mk "media.instructions"
+      else if
+        match format with
+        | Some f ->
+            not (List.mem f [ "mp3"; "wav"; "pcm"; "mulaw"; "alaw" ])
+        | None -> false
+      then mk "media.format"
+      else None
+  | _ -> None
+
 let check_unsupported ~route ~model ~format ~timestamps ~instructions ~voice
     ~stream =
-  let mk operation = Some { operation; provider = provider_of_route route; route } in
-  if timestamps && List.mem route [ "openai-speech"; "google-speech"; "deepgram-speech" ]
-  then mk "media.timestamps"
-  else
-    match route with
-    | "openai-speech" -> (
-        match format with
-        | Some f
-          when not
-                 (List.mem f [ "mp3"; "opus"; "aac"; "flac"; "wav"; "pcm" ]) ->
-            mk "media.format"
-        | _ -> None)
-    | "google-speech" ->
-        if format = Some "pcm" && is_gemini_38 model && not stream then
-          mk "media.format"
-        else if
-          match format with Some f -> f <> "pcm" && f <> "wav" | None -> false
-        then mk "media.format"
-        else if instructions <> None then mk "media.instructions"
-        else None
-    | "elevenlabs-speech" ->
-        if stream && format = Some "wav" then mk "media.format" else None
-    | "cartesia-speech" ->
-        if stream && format = Some "mp3" then mk "media.format" else None
-    | "deepgram-speech" ->
-        if voice <> None then mk "media.voice" else None
-    | _ -> None
+  check_unsupported_full ~route ~model ~format ~timestamps ~instructions
+    ~voice ~stream ()
 
 let valid_speed = function
   | None -> true

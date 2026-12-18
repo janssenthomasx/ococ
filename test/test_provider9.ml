@@ -423,7 +423,7 @@ let () =
    | Error _ -> check "e2e speech ok" false);
   (* Video create + get end-to-end (switchable mock by URL). *)
   let video_id =
-    response_body := {|{"id":"job-123","status":"pending"}|};
+    response_body := {|{"request_id":"job-123"}|};
     match
       ops.video_create
         (payload

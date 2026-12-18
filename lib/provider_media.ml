@@ -91,6 +91,8 @@ let routes =
       "/v1/text-to-speech/{voice}";
     route ~base_url:google_base "google-speech" "Google Speech" "google"
       Speech "/models/{model}:generateContent";
+    route "google-speech" "Google Speech" "google-vertex" Speech
+      "/models/{model}:generateContent";
     route ~base_url:openai_base ~streaming:true "openai-speech"
       "OpenAI Speech" "openai" Speech "/audio/speech";
     route ~streaming:true "openai-speech" "OpenAI Speech"
@@ -206,8 +208,9 @@ let path_of route ~model ~voice ~edit =
 
 type error = { operation : string; message : string }
 
-let unsupported route operation message =
-  Error { operation; message = Printf.sprintf "%s: %s" route.name message }
+(* route.unsupported (route/media-protocol.ts) carries the message
+   verbatim; callers include the route name as the original does. *)
+let unsupported _route operation message = Error { operation; message }
 
 let invalid _route message =
   Error { operation = "media.invalid"; message }
@@ -228,11 +231,32 @@ let int_ i = Some (Json.Number (string_of_int i))
 let opt_int = Option.map (fun i -> Json.Number (string_of_int i))
 let bool_ b = Some (Json.Bool b)
 
-let merge base overlay =
+(* mergeJsonRecords (schema/options.ts): later records win, nested
+   records merge recursively, arrays/primitives/null replace. *)
+let rec merge base overlay =
   match (base, overlay) with
   | Json.Object xs, Json.Object ys ->
       Json.Object
-        (List.filter (fun (k, _) -> not (List.mem_assoc k ys)) xs @ ys)
+        (List.fold_left
+           (fun acc (k, v) ->
+             match List.assoc_opt k acc with
+             | Some (Json.Object _ as existing) -> (
+                 match v with
+                 | Json.Object _ ->
+                     List.map
+                       (fun (k', v') ->
+                         if k' = k then (k, merge existing v) else (k', v'))
+                       acc
+                 | _ ->
+                     List.map
+                       (fun (k', v') -> if k' = k then (k, v) else (k', v'))
+                       acc)
+             | Some _ ->
+                 List.map
+                   (fun (k', v') -> if k' = k then (k, v) else (k', v'))
+                   acc
+             | None -> acc @ [ (k, v) ])
+           xs ys)
   | _, Json.Object _ -> overlay
   | _ -> base
 
@@ -395,9 +419,9 @@ let exact route shape limits =
         (if shape.resolution = None then "media.aspect"
          else "media.resolution")
         (Printf.sprintf
-           "can't render %s; the closest size it takes is %s. Change aspect \
-            or resolution, or set the size in native"
-           requested (describe_size size))
+           "%s can't render %s; the closest size it takes is %s. Change \
+            aspect or resolution, or set the size in native"
+           route.name requested (describe_size size))
 
 (* ---------- images ---------- *)
 
@@ -427,27 +451,34 @@ let native_fields r =
 let native_has r key = List.mem_assoc key (native_fields r)
 
 (* Typed native aliases lower to snake_case and are consumed; every
-   other native key passes through as written. *)
+   other native key passes through as written. A raw snake_case key
+   wins over its alias ({ output_format: alias, ...native }). *)
 let lower_native r aliases =
   match r.native with
   | Some (Json.Object fields) ->
       Some
         (Json.Object
-           (List.map
+           (List.filter_map
               (fun (k, v) ->
-                (Option.value (List.assoc_opt k aliases) ~default:k, v))
+                match List.assoc_opt k aliases with
+                | Some target when List.mem_assoc target fields -> None
+                | Some target -> Some (target, v)
+                | None -> Some (k, v))
               fields))
   | other -> other
 
-let one_per_request route (r : image_request) =
+(* Google/Z.ai/Interactions n guard; Z.ai rejects any n <> 1
+   ("returns"), the Google routes only n > 1 ("generates"). *)
+let one_per_request ?(verb = "generates") ?(any = false) route
+    (r : image_request) =
   match r.n with
-  | None | Some 1 -> Ok ()
-  | Some n ->
+  | Some n when (if any then n <> 1 else n > 1) ->
       unsupported route "media.n"
         (Printf.sprintf
-           "generates one image per request; call it once per image instead \
-            of n=%d"
-           n)
+           "%s %s one image per request; call it once per image instead of \
+            n=%d"
+           route.name verb n)
+  | _ -> Ok ()
 
 (* OpenAI Images (protocols/openai-images.ts): fixed size lists for
    dall-e/gpt-image-1/chatgpt-image, free limits for later gpt-image,
@@ -491,58 +522,218 @@ let openai_reference value =
     obj [ ("file_id", str value) ]
   else obj [ ("image_url", str value) ]
 
-let openai_images_body r =
+(* Effective mask: the request field, else native.mask as a string
+   reference or an asset object ({data,mime} / {url} / {uri}). *)
+let image_mask r =
+  match r.mask with
+  | Some _ as m -> m
+  | None -> (
+      match List.assoc_opt "mask" (native_fields r) with
+      | Some (Json.String m) -> Some m
+      | Some (Json.Object _ as asset) -> (
+          match
+            ( Json.find "data" asset,
+              Json.find "url" asset,
+              Json.find "uri" asset )
+          with
+          | Some (Json.String data), _, _ ->
+              let mime =
+                match
+                  (Json.find "mime" asset, Json.find "mediaType" asset)
+                with
+                | Some (Json.String mime), _ -> mime
+                | _, Some (Json.String mime) -> mime
+                | _ -> "image/png"
+              in
+              Some ("data:" ^ mime ^ ";base64," ^ data)
+          | _, Some (Json.String url), _ -> Some url
+          | _, _, Some (Json.String uri) -> Some uri
+          | _ -> None)
+      | _ -> None)
+
+(* How input images travel (openai-images.ts OpenAIImageInput):
+   OpenRouter keeps edits on /images/generations as input_references
+   (providers/openrouter.ts); the ChatGPT backend (baseURL under
+   https://chatgpt.com/, providers/openai.ts) rejects multipart, so
+   edits go as JSON; every other host uploads owned bytes multipart
+   and sends references as JSON. *)
+type openai_image_input = Edits | Json_edits | References
+
+let openai_image_input ~provider ~base_url =
+  if provider = "openrouter" then References
+  else if
+    provider = "openai"
+    &&
+    match base_url with
+    | Some url ->
+        let prefix = "https://chatgpt.com/" in
+        String.length url >= String.length prefix
+        && String.sub url 0 (String.length prefix) = prefix
+    | None -> false
+  then Json_edits
+  else Edits
+
+let starts_with prefix s =
+  String.length s >= String.length prefix
+  && String.sub s 0 (String.length prefix) = prefix
+
+let openai_images_body ?(provider = "openai") ?base_url
+    ?default_response_format r =
   let route = Option.get (find_route "openai-images") in
-  let mask =
-    match r.mask with
-    | Some _ as m -> m
-    | None -> (
-        match List.assoc_opt "mask" (native_fields r) with
-        | Some (Json.String m) -> Some m
-        | _ -> None)
-  in
-  if mask <> None && r.images = [] then
+  let input = openai_image_input ~provider ~base_url in
+  let mask = image_mask r in
+  if input = References && mask <> None then
+    unsupported route "media.mask"
+      (Printf.sprintf "%s image edits take no mask" provider)
+  else if mask <> None && r.images = [] then
     invalid route "An OpenAI image mask requires at least one input image"
+  else if provider = "deepinfra" && List.length r.images > 1 then
+    (* DeepInfra's single `image` upload field keeps only one image. *)
+    unsupported route "media.images"
+      "deepinfra image edits take one input image"
   else if native_has r "size" && is_requested (shape_of r) then
     invalid route
       "OpenAI native.size replaces aspect and resolution; set one or the other"
   else
-    let size =
-      if not (is_requested (shape_of r)) then None
+    (* Sizing lowering per host: OpenRouter takes aspect_ratio plus a
+       resolution tier (providers/openrouter.ts imageSizing), Vercel's
+       Grok models read providerOptions.xai (vercel-ai-gateway.ts),
+       everyone else a pixel size. *)
+    let sizing =
+      if provider = "openrouter" then
+        let resolution =
+          match r.resolution with
+          | None -> None
+          | Some res ->
+              let upper = String.uppercase_ascii res in
+              let mapped =
+                if upper = "0.5K" then "512"
+                else if upper = "0.75K" then "768"
+                else upper
+              in
+              if
+                List.mem mapped [ "512"; "768"; "1K"; "1.5K"; "2K"; "4K" ]
+              then Some mapped
+              else None
+        in
+        [
+          ("aspect_ratio", opt_str r.aspect);
+          ("resolution", opt_str resolution);
+        ]
+      else if
+        provider = "vercel-ai-gateway"
+        && (starts_with "spacexai/" r.model || starts_with "xai/" r.model)
+      then
+        if r.aspect = None && r.resolution = None then []
+        else
+          [
+            ( "providerOptions",
+              Some
+                (obj
+                   [
+                     ( "xai",
+                       Some
+                         (obj
+                            [
+                              ("aspect_ratio", opt_str r.aspect);
+                              ( "resolution",
+                                opt_str
+                                  (Option.map
+                                     (fun res ->
+                                       if
+                                         Option.value (tier res) ~default:1.
+                                         < 1.5
+                                       then "1k"
+                                       else "2k")
+                                     r.resolution) );
+                            ]) );
+                   ]) );
+          ]
       else
-        Some
-          (size_string
-             (match openai_sizes r.model with
-              | `Fixed sizes ->
-                  Option.get (nearest (shape_of r) sizes)
-              | `Limits lim -> fit (shape_of r) lim))
+        let size =
+          if not (is_requested (shape_of r)) then None
+          else
+            Some
+              (size_string
+                 (match openai_sizes r.model with
+                  | `Fixed sizes ->
+                      Option.get (nearest (shape_of r) sizes)
+                  | `Limits lim -> fit (shape_of r) lim))
+        in
+        [ ("size", opt_str size) ]
+    in
+    (* nativeOptions: response_format: null drops a provider default
+       (openai-compatible hosts); partialImages/mask are consumed. *)
+    let drop_response_format =
+      List.assoc_opt "response_format" (native_fields r) = Some Json.Null
     in
     let native =
-      match lower_native r [ ("outputFormat", "output_format");
-                             ("outputCompression", "output_compression") ] with
+      match
+        lower_native r
+          [
+            ("outputFormat", "output_format");
+            ("outputCompression", "output_compression");
+          ]
+      with
       | Some (Json.Object fields) ->
           Some
             (Json.Object
                (List.filter
-                  (fun (k, _) -> k <> "partialImages" && k <> "mask")
+                  (fun (k, _) ->
+                    k <> "partialImages" && k <> "mask"
+                    && not (drop_response_format && k = "response_format"))
                   fields))
       | other -> other
+    in
+    let references =
+      match input with
+      | References ->
+          [
+            ( "input_references",
+              match r.images with
+              | [] -> None
+              | images ->
+                  Some
+                    (Json.Array
+                       (List.map
+                          (fun image ->
+                            obj
+                              [
+                                ("type", str "image_url");
+                                ( "image_url",
+                                  Some (obj [ ("url", str image) ]) );
+                              ])
+                          images)) );
+          ]
+      | Edits | Json_edits ->
+          [
+            ( "images",
+              match r.images with
+              | [] -> None
+              | images ->
+                  Some (Json.Array (List.map openai_reference images)) );
+            ("mask", Option.map openai_reference mask);
+          ]
     in
     Ok
       (merge_native
          (obj
-            [
-              ("model", str r.model);
-              ("prompt", str r.prompt);
-              ( "images",
-                match r.images with
-                | [] -> None
-                | images ->
-                    Some (Json.Array (List.map openai_reference images)) );
-              ("mask", Option.map openai_reference mask);
-              ("n", opt_int r.n);
-              ("size", opt_str size);
-            ])
+            ([
+               ("model", str r.model);
+               ("prompt", str r.prompt);
+             ]
+            @ references
+            @ [ ("n", opt_int r.n) ]
+            @ sizing
+            @
+            if drop_response_format then []
+            else
+              [
+                ( "response_format",
+                  opt_str
+                    (if native_has r "response_format" then None
+                     else default_response_format) );
+              ]))
          native)
 
 let xai_resolution r =
@@ -557,6 +748,17 @@ let xai_images_body r =
     else obj [ ("url", str value); ("type", str "image_url") ]
   in
   let refs = List.map reference r.images in
+  (* nativeOptions: responseFormat alias, raw response_format wins,
+     b64_json default. *)
+  let native =
+    match lower_native r [ ("responseFormat", "response_format") ] with
+    | Some (Json.Object fields) ->
+        Some
+          (Json.Object
+             (if List.mem_assoc "response_format" fields then fields
+              else fields @ [ ("response_format", Json.String "b64_json") ]))
+    | _ -> Some (obj [ ("response_format", str "b64_json") ])
+  in
   merge_native
     (obj
        [
@@ -571,9 +773,8 @@ let xai_images_body r =
          ("n", opt_int r.n);
          ("aspect_ratio", opt_str r.aspect);
          ("resolution", opt_str (xai_resolution r));
-         ("response_format", str "b64_json");
        ])
-    r.native
+    native
 
 let zai_limits model =
   if String.length model >= 9 && String.sub model 0 9 = "glm-image" then
@@ -582,7 +783,11 @@ let zai_limits model =
 
 let zai_images_body r =
   let route = Option.get (find_route "zai-images") in
-  match one_per_request route r with
+  (* protocol unsupported: ["images"] rejects before body.from *)
+  if r.images <> [] then
+    unsupported route "media.images" "zai/zai-images does not support images"
+  else
+  match one_per_request ~verb:"returns" ~any:true route r with
   | Error e -> Error e
   | Ok () -> (
       match exact route (shape_of r) (zai_limits r.model) with
@@ -618,39 +823,131 @@ let google_images_body r =
   let route = Option.get (find_route "google-images") in
   match one_per_request route r with
   | Error e -> Error e
-  | Ok () ->
-      let parts =
-        Json.Array
-          (obj [ ("text", str r.prompt) ]
-           :: List.map
-                (fun image ->
-                  obj [ ("inlineData", Some (obj [ ("data", str image) ])) ])
-                r.images)
+  | Ok () -> (
+      (* mediaPart: owned bytes inline; a url/ref source must be
+         materialized first (requireInlineMedia). *)
+      let part image =
+        if starts_with "data:" image then
+          match String.index_opt image ',' with
+          | Some comma ->
+              let header = String.sub image 5 (comma - 5) in
+              let mime =
+                match String.split_on_char ';' header with
+                | mime :: _ when mime <> "" -> mime
+                | _ -> "image/png"
+              in
+              Ok
+                (obj
+                   [
+                     ( "inlineData",
+                       Some
+                         (obj
+                            [
+                              ("mimeType", str mime);
+                              ( "data",
+                                str
+                                  (String.sub image (comma + 1)
+                                     (String.length image - comma - 1)) );
+                            ]) );
+                   ])
+          | None ->
+              Error
+                {
+                  operation = "media.invalid";
+                  message =
+                    "Google Images requires inline media (bytes or \
+                     base64); url sources must be materialized first";
+                }
+        else
+          Error
+            {
+              operation = "media.invalid";
+              message =
+                Printf.sprintf
+                  "Google Images requires inline media (bytes or base64); \
+                   %s sources must be materialized first"
+                  (if starts_with "file_" image then "ref" else "url");
+            }
       in
-      Ok
-        (merge_native
-           (obj
+      match
+        List.fold_left
+          (fun acc image ->
+            match (acc, part image) with
+            | Ok parts, Ok part -> Ok (parts @ [ part ])
+            | Error e, _ -> Error e
+            | _, Error e -> Error e)
+          (Ok []) r.images
+      with
+      | Error e -> Error e
+      | Ok image_parts ->
+          (* Native options are generationConfig fields;
+             thinkingLevel/includeThoughts nest in thinkingConfig.
+             Google names the half tier 512 and rejects 0.5K. *)
+          let fields = native_fields r in
+          let thinking =
+            obj
               [
-                ( "contents",
-                  Some
-                    (Json.Array
-                       [ obj [ ("role", str "user"); ("parts", Some parts) ] ])
-                );
-                ( "generationConfig",
-                  Some
-                    (obj
-                       [
-                         ("responseModalities", Some (Json.Array [ Json.String "IMAGE" ]));
-                         ( "imageConfig",
-                           Some
-                             (obj
-                                [
-                                  ("aspectRatio", opt_str r.aspect);
-                                  ("imageSize", opt_str r.resolution);
-                                ]) );
-                       ]) );
-              ])
-           r.native)
+                ("thinkingLevel", List.assoc_opt "thinkingLevel" fields);
+                ("includeThoughts", List.assoc_opt "includeThoughts" fields);
+              ]
+          in
+          let native =
+            Json.Object
+              (List.filter
+                 (fun (k, _) ->
+                   k <> "thinkingLevel" && k <> "includeThoughts")
+                 fields)
+          in
+          let image_size =
+            Option.map
+              (fun resolution ->
+                let upper = String.uppercase_ascii resolution in
+                if upper = "0.5K" then "512" else upper)
+              r.resolution
+          in
+          let image_config =
+            if r.aspect = None && image_size = None then None
+            else
+              Some
+                (obj
+                   [
+                     ("aspectRatio", opt_str r.aspect);
+                     ("imageSize", opt_str image_size);
+                   ])
+          in
+          let generation_config =
+            merge
+              (obj
+                 [
+                   ( "responseModalities",
+                     Some (Json.Array [ Json.String "IMAGE" ]) );
+                   ("imageConfig", image_config);
+                   ( "thinkingConfig",
+                     match thinking with
+                     | Json.Object [] -> None
+                     | _ -> Some thinking );
+                 ])
+              native
+          in
+          Ok
+            (obj
+               [
+                 ( "contents",
+                   Some
+                     (Json.Array
+                        [
+                          obj
+                            [
+                              ("role", str "user");
+                              ( "parts",
+                                Some
+                                  (Json.Array
+                                     (obj [ ("text", str r.prompt) ]
+                                      :: image_parts)) );
+                            ];
+                        ]) );
+                 ("generationConfig", Some generation_config);
+               ]))
 
 (* MiniMax Images (protocols/minimax-images.ts): aspect presets,
    free width/height only on image-01, one character subject. *)
@@ -674,7 +971,7 @@ let minimax_images_body r =
   let route = Option.get (find_route "minimax-images") in
   if List.length r.images > 1 then
     unsupported route "media.images"
-      "takes one subject reference image"
+      "MiniMax Images takes one subject reference image"
   else if
     (native_has r "aspect_ratio" || native_has r "width"
    || native_has r "height")
@@ -826,13 +1123,24 @@ let alibaba_images_body r =
       let parameters =
         match r.native with
         | Some (Json.Object fields) ->
-            let alias = function
-              | "negativePrompt" -> "negative_prompt"
-              | "thinkingMode" -> "thinking_mode"
-              | key -> key
+            let aliases =
+              [
+                ("negativePrompt", "negative_prompt");
+                ("promptExtend", "prompt_extend");
+                ("thinkingMode", "thinking_mode");
+                ("enableSequential", "enable_sequential");
+              ]
             in
             merge parameters
-              (Json.Object (List.map (fun (k, v) -> (alias k, v)) fields))
+              (Json.Object
+                 (List.filter_map
+                    (fun (k, v) ->
+                      match List.assoc_opt k aliases with
+                      | Some target when List.mem_assoc target fields ->
+                          None
+                      | Some target -> Some (target, v)
+                      | None -> Some (k, v))
+                    fields))
         | _ -> parameters
       in
       Ok
@@ -861,7 +1169,10 @@ let alibaba_images_body r =
                                  ];
                              ]) );
                     ]) );
-             ("parameters", Some parameters);
+             ( "parameters",
+               match parameters with
+               | Json.Object [] -> None
+               | _ -> Some parameters );
            ])
 
 let contains_sub haystack needle =
@@ -869,53 +1180,90 @@ let contains_sub haystack needle =
   let rec go i = i + ln <= lh && (String.sub haystack i ln = needle || go (i + 1)) in
   ln = 0 || go 0
 
+(* FLUX.2 models only accept multipart form fields, even for a
+   prompt alone (cloudflare-workers-ai-images.ts). *)
+let cloudflare_flux2 model =
+  starts_with "@cf/black-forest-labs/flux-2-" model
+
 let cloudflare_images_body r =
   let route = Option.get (find_route "cloudflare-workers-ai-images") in
-  let flux2 = contains_sub (String.lowercase_ascii r.model) "flux-2" in
+  let flux2 = cloudflare_flux2 r.model in
   match r.n with
-  | Some n when n <> 1 ->
+  | Some n when n > 1 ->
       unsupported route "media.n"
-        "generates one image per request; call it once per image"
+        "Cloudflare Workers AI generates one image per request; call it \
+         once per image"
   | _ -> (
-      match r.images with
-      | _ :: _ :: _ when not flux2 ->
-          unsupported route "media.images"
-            (Printf.sprintf "%s takes one input image as image_b64" r.model)
-      | images ->
-          let size =
-            match
-              exact route (shape_of r)
-                (limits ~min_edge:256 ~max_edge:2048 16)
-            with
-            | Ok s -> s
-            | Error _ -> None
-          in
-          let image_b64 =
-            match images with
-            | [ image ] when not flux2 ->
-                Some
-                  (if
-                     String.length image > 5
-                     && String.sub image 0 5 = "data:"
-                   then
-                     match String.index_opt image ',' with
-                     | Some comma ->
-                         String.sub image (comma + 1)
-                           (String.length image - comma - 1)
-                     | None -> image
-                   else image)
-            | _ -> None
-          in
-          Ok
-            (merge_native
-               (obj
-                  [
-                    ("prompt", str r.prompt);
-                    ("image_b64", opt_str image_b64);
-                    ("width", opt_int (Option.map (fun s -> s.width) size));
-                    ("height", opt_int (Option.map (fun s -> s.height) size));
-                  ])
-               r.native))
+      match exact route (shape_of r) (limits ~min_edge:256 ~max_edge:2048 16) with
+      | Error e -> Error e
+      | Ok size -> (
+          match r.images with
+          | _ :: _ :: _ when not flux2 ->
+              unsupported route "media.images"
+                (Printf.sprintf "%s takes one input image as image_b64"
+                   r.model)
+          | images ->
+              let inline image =
+                if starts_with "data:" image then
+                  match String.index_opt image ',' with
+                  | Some comma ->
+                      Ok
+                        (String.sub image (comma + 1)
+                           (String.length image - comma - 1))
+                  | None -> Error image
+                else Error image
+              in
+              let inline_required image =
+                Error
+                  {
+                    operation = "media.invalid";
+                    message =
+                      Printf.sprintf
+                        "cloudflare-workers-ai-images requires inline media \
+                         (bytes or base64); %s sources must be materialized \
+                         first"
+                        (if starts_with "file_" image then "ref" else "url");
+                  }
+              in
+              (* Flux uploads ride multipart (caller); the JSON body
+                 here carries the scalar form fields. Non-flux takes
+                 one inline image as image_b64. *)
+              match
+                if flux2 then
+                  match
+                    List.find_map
+                      (fun image ->
+                        match inline image with
+                        | Ok _ -> None
+                        | Error _ -> Some image)
+                      images
+                  with
+                  | Some image -> inline_required image
+                  | None -> Ok None
+                else
+                  match images with
+                  | [] -> Ok None
+                  | [ image ] -> (
+                      match inline image with
+                      | Ok b64 -> Ok (Some b64)
+                      | Error _ -> inline_required image)
+                  | _ -> Ok None
+              with
+              | Error e -> Error e
+              | Ok image_b64 ->
+                  Ok
+                    (merge_native
+                       (obj
+                          [
+                            ("prompt", str r.prompt);
+                            ("image_b64", opt_str image_b64);
+                            ( "width",
+                              opt_int (Option.map (fun s -> s.width) size) );
+                            ( "height",
+                              opt_int (Option.map (fun s -> s.height) size)
+                            );
+                          ])
+                       r.native)))
 
 (* Google Interactions Images (protocols/google-interactions-images.ts):
    queued job on /interactions; native mask/imageAnnotations are
@@ -965,9 +1313,9 @@ let interactions_images_body r =
   | Some n when n > 1 ->
       unsupported route "media.n"
         (Printf.sprintf
-           "generates one image per request; call it once per image instead \
-            of n=%d"
-           n)
+           "%s generates one image per request; call it once per image \
+            instead of n=%d"
+           route.name n)
   | _ -> (
       let native_fields =
         match r.native with Some (Json.Object fields) -> fields | _ -> []
@@ -1370,22 +1718,126 @@ let decode_interactions_images ~metadata_key route body =
 (* image response decoding: data[] with b64_json / url *)
 
 type image_result = {
-  images : (string * string) list; (* (kind, value): b64|url *)
+  images : (string * string * string option) list;
+      (* (kind, value, mime): b64|url *)
   revised_prompt : string option;
   warnings : string list;
   native : Json.t option;
 }
 
-let decode_images route body =
+let valid_base64 s =
+  let n = String.length s in
+  let pad =
+    if n >= 2 && s.[n - 1] = '=' && s.[n - 2] = '=' then 2
+    else if n >= 1 && s.[n - 1] = '=' then 1
+    else 0
+  in
+  n > 0 && n mod 4 = 0
+  &&
+  let rec go i =
+    i >= n - pad
+    ||
+    (match s.[i] with
+     | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '+' | '/' -> go (i + 1)
+     | _ -> false)
+  in
+  go 0
+
+(* Magic-byte sniff for undeclared types (utils/media-type.ts). *)
+let sniff_image_mime b64 =
+  let table =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  in
+  let head = String.sub b64 0 (min 24 (String.length b64)) in
+  let buf = Buffer.create 18 in
+  let acc = ref 0 and bits = ref 0 in
+  String.iter
+    (fun c ->
+      match String.index_opt table c with
+      | Some v ->
+          acc := (!acc lsl 6) lor v;
+          bits := !bits + 6;
+          if !bits >= 8 then begin
+            bits := !bits - 8;
+            Buffer.add_char buf (Char.chr ((!acc lsr !bits) land 0xff))
+          end
+      | None -> ())
+    head;
+  let bytes = Buffer.contents buf in
+  let starts prefix =
+    String.length bytes >= String.length prefix
+    && String.sub bytes 0 (String.length prefix) = prefix
+  in
+  if starts "\x89PNG\r\n\x1a\n" then Some "image/png"
+  else if starts "\xff\xd8\xff" then Some "image/jpeg"
+  else if starts "GIF8" then Some "image/gif"
+  else if
+    String.length bytes >= 12
+    && String.sub bytes 0 4 = "RIFF"
+    && String.sub bytes 8 4 = "WEBP"
+  then Some "image/webp"
+  else None
+
+let decode_images ?requested_format route body =
+  let invalid_output message =
+    Error { operation = "media.invalid_output"; message }
+  in
+  (* One data[] item (MediaInput.imageOutput): b64_json wins, a data:
+     URL decodes inline, any other URL stays a URL; neither fails. *)
+  let data_item index item mime =
+    let label = Printf.sprintf "%s result %d" route.name index in
+    match (Json.find "b64_json" item, Json.find "url" item) with
+    | Some (Json.String b64), _ when b64 <> "" ->
+        if valid_base64 b64 then
+          Ok
+            ( "b64",
+              b64,
+              match mime with
+              | Some _ as mime -> mime
+              | None -> sniff_image_mime b64 )
+        else invalid_output (label ^ " contains invalid base64 data")
+    | _, Some (Json.String url) when starts_with "data:" url -> (
+        match String.index_opt url ',' with
+        | Some comma ->
+            let header = String.sub url 5 (comma - 5) in
+            let data_mime =
+              match String.split_on_char ';' header with
+              | mime :: _ when mime <> "" -> Some mime
+              | _ -> None
+            in
+            let data =
+              String.sub url (comma + 1) (String.length url - comma - 1)
+            in
+            if data_mime = None then
+              invalid_output (label ^ " has an invalid data URL")
+            else Ok ("b64", data, data_mime)
+        | None -> invalid_output (label ^ " has an invalid data URL"))
+    | _, Some (Json.String url) when url <> "" -> Ok ("url", url, mime)
+    | _ -> invalid_output (label ^ " has neither image data nor a URL")
+  in
+  let collect results =
+    List.fold_left
+      (fun acc result ->
+        match (acc, result) with
+        | Ok items, Ok item -> Ok (items @ [ item ])
+        | Error e, _ -> Error e
+        | _, Error e -> Error e)
+      (Ok []) results
+  in
   match Json.find "data" body with
-  | Some (Json.Array items) ->
+  | Some (Json.Array items) -> (
+      (* respect_moderation / revised_prompt are xAI fields; the
+         OpenAI/Meta/Z.ai schemas ignore them. *)
+      let xai = route.id = "xai-images" in
       let withheld =
-        List.filter_map
-          (fun (i, item) ->
-            match Json.find "respect_moderation" item with
-            | Some (Json.Bool false) -> Some (i + 1)
-            | _ -> None)
-          (List.mapi (fun i x -> (i, x)) items)
+        if not xai then []
+        else
+          List.filter_map
+            (fun (i, item) ->
+              match Json.find "respect_moderation" item with
+              | Some (Json.Bool false) -> Some (i + 1)
+              | _ -> None)
+            (List.mapi (fun i x -> (i, x)) items)
       in
       if items <> [] && List.length withheld = List.length items then
         Error
@@ -1396,24 +1848,8 @@ let decode_images route body =
                 route.name;
           }
       else
-        let images =
-          List.filter_map
-            (fun item ->
-              if Json.find "respect_moderation" item = Some (Json.Bool false)
-              then None
-              else
-                match
-                  ( Json.find "b64_json" item,
-                    Json.find "url" item )
-                with
-                | Some (Json.String b64), _ -> Some ("b64", b64)
-                | _, Some (Json.String url) -> Some ("url", url)
-                | _ -> None)
-            items
-        in
-        (* Z.ai Images decode is strict (zai-images.test.ts): every
-           item carries a url string and content_filter entries are
-           {role:string, level:number}; anything else InvalidOutput. *)
+        (* Z.ai: every item carries a url string; content_filter
+           entries are objects with optional role/level. *)
         let zai_invalid =
           route.id = "zai-images"
           && (List.exists
@@ -1427,59 +1863,123 @@ let decode_images route body =
              | Some (Json.Array entries) ->
                  List.exists
                    (fun entry ->
-                     match (Json.find "role" entry, Json.find "level" entry) with
-                     | Some (Json.String _), Some (Json.Number _) -> false
+                     match entry with
+                     | Json.Object _ ->
+                         (match Json.find "role" entry with
+                          | Some (Json.String _) | None -> false
+                          | Some _ -> true)
+                         ||
+                         (match Json.find "level" entry with
+                          | Some (Json.Number _) | None -> false
+                          | Some _ -> true)
                      | _ -> true)
                    entries
              | Some _ -> true
              | None -> false)
         in
-        if zai_invalid || images = [] then
-          invalid route (Printf.sprintf "%s returned no images" route.name)
+        if zai_invalid then
+          invalid_output
+            (Printf.sprintf "%s returned an invalid response" route.name)
         else
-          let revised =
-            match items with
-            | first :: _ -> (
-                match Json.find "revised_prompt" first with
-                | Some (Json.String s) -> Some s
+          let mime =
+            match route.id with
+            | "meta-images" ->
+                (* output_format, else the requested one, else webp *)
+                let format =
+                  match Json.find "output_format" body with
+                  | Some (Json.String format) -> format
+                  | _ -> Option.value requested_format ~default:"webp"
+                in
+                Some ("image/" ^ format)
+            | "openai-images" -> (
+                match Json.find "output_format" body with
+                | Some (Json.String format) -> Some ("image/" ^ format)
                 | _ -> None)
-            | [] -> None
+            | _ -> None
           in
-          let warnings =
-            if withheld = [] then []
-            else
-              [
-                Printf.sprintf
-                  "%s %s of %d %s withheld by xAI moderation"
-                  (if List.length withheld = 1 then "Image" else "Images")
-                  (String.concat ", " (List.map string_of_int withheld))
-                  (List.length items)
-                  (if List.length withheld = 1 then "was" else "were");
-              ]
+          let delivered =
+            List.filter
+              (fun (i, _) -> not (List.mem (i + 1) withheld))
+              (List.mapi (fun i x -> (i, x)) items)
           in
-          Ok
-            {
-              images;
-              revised_prompt = revised;
-              warnings;
-              native =
-                (if route.id = "zai-images" then
-                   Some
-                     (obj
-                        [
-                          ( "zai",
-                            Some
-                              (obj
-                                 [
-                                   ("created", Json.find "created" body);
-                                   ("id", Json.find "id" body);
-                                   ("requestID", Json.find "request_id" body);
-                                   ( "contentFilter",
-                                     Json.find "content_filter" body );
-                                 ]) );
-                        ])
-                 else None);
-            }
+          match
+            collect
+              (List.map
+                 (fun (index, item) ->
+                   let item_mime =
+                     if xai then
+                       match Json.find "mime_type" item with
+                       | Some (Json.String mime) -> Some mime
+                       | _ -> None
+                     else mime
+                   in
+                   data_item index item item_mime)
+                 delivered)
+          with
+          | Error e -> Error e
+          | Ok [] ->
+              invalid_output
+                (Printf.sprintf "%s returned no images" route.name)
+          | Ok images ->
+              let revised =
+                if not xai then None
+                else
+                  match items with
+                  | first :: _ -> (
+                      match Json.find "revised_prompt" first with
+                      | Some (Json.String s) -> Some s
+                      | _ -> None)
+                  | [] -> None
+              in
+              let warnings =
+                if withheld = [] then []
+                else
+                  let list =
+                    match List.map string_of_int withheld with
+                    | [ one ] -> one
+                    | many ->
+                        let rec split = function
+                          | [ last ] -> ([], last)
+                          | x :: rest ->
+                              let init, last = split rest in
+                              (x :: init, last)
+                          | [] -> ([], "")
+                        in
+                        let init, last = split many in
+                        String.concat ", " init ^ " and " ^ last
+                  in
+                  [
+                    Printf.sprintf
+                      "%s %s of %d %s withheld by xAI moderation"
+                      (if List.length withheld = 1 then "Image" else "Images")
+                      list (List.length items)
+                      (if List.length withheld = 1 then "was" else "were");
+                  ]
+              in
+              Ok
+                {
+                  images;
+                  revised_prompt = revised;
+                  warnings;
+                  native =
+                    (if route.id = "zai-images" then
+                       Some
+                         (obj
+                            [
+                              ( "zai",
+                                Some
+                                  (obj
+                                     [
+                                       ("created", Json.find "created" body);
+                                       ("id", Json.find "id" body);
+                                       ( "requestID",
+                                         Json.find "request_id" body );
+                                       ( "contentFilter",
+                                         Json.find "content_filter" body );
+                                     ]) );
+                            ])
+                     else None);
+                })
   | _ -> (
       (* Native shapes: Google generateContent inlineData, MiniMax
          data.image_base64/image_urls (data is an object there),
@@ -1492,110 +1992,326 @@ let decode_images route body =
               items
         | _ -> []
       in
-      let images =
-        match route.id with
-        | "google-images" -> (
-            match Json.find "candidates" body with
-            | Some (Json.Array candidates) ->
-                List.concat_map
-                  (fun candidate ->
-                    match
-                      Option.bind (Json.find "content" candidate)
-                        (Json.find "parts")
-                    with
-                    | Some (Json.Array parts) ->
-                        List.filter_map
-                          (fun part ->
-                            match Json.find "inlineData" part with
-                            | Some inline -> (
-                                match Json.find "data" inline with
-                                | Some (Json.String data) ->
-                                    Some ("b64", data)
-                                | _ -> None)
-                            | None -> (
-                                match Json.find "fileData" part with
-                                | Some file -> (
-                                    match Json.find "fileUri" file with
-                                    | Some (Json.String uri) ->
-                                        Some ("url", uri)
-                                    | _ -> None)
-                                | None -> None))
-                          parts
-                    | _ -> [])
-                  candidates
-            | _ -> [])
-        | "minimax-images" -> (
-            match Json.find "data" body with
-            | Some data ->
-                List.map (fun value -> ("b64", value))
-                  (strings "image_base64" data)
-                @ List.map (fun value -> ("url", value))
-                    (strings "image_urls" data)
-            | None -> [])
-        | "alibaba-images" -> (
-            match
-              Option.bind (Json.find "output" body) (Json.find "choices")
-            with
-            | Some (Json.Array choices) ->
-                List.concat_map
-                  (fun choice ->
-                    match
-                      Option.bind (Json.find "message" choice)
-                        (Json.find "content")
-                    with
-                    | Some (Json.Array content) ->
-                        List.filter_map
-                          (fun item ->
-                            match Json.find "image" item with
-                            | Some (Json.String url) -> Some ("url", url)
-                            | _ -> None)
-                          content
-                    | _ -> [])
-                  choices
-            | _ -> [])
-        | "cloudflare-workers-ai-images" -> (
-            match Json.find "result" body with
-            | Some (Json.Object _ as result) -> (
-                match Json.find "image" result with
-                | Some (Json.String data) -> [ ("b64", data) ]
-                | _ -> [])
-            | Some (Json.String data) -> [ ("b64", data) ]
-            | _ -> [])
-        | _ -> []
+      (* MiniMax answers errors with HTTP 200 and a non-zero
+         base_resp.status_code (minimax-images.ts FAILURE table). *)
+      let minimax_error =
+        if route.id <> "minimax-images" then None
+        else
+          match Json.find "base_resp" body with
+          | Some base_resp -> (
+              match
+                Option.bind (Json.find "status_code" base_resp) Json.as_float
+              with
+              | Some code when code <> 0. ->
+                  let code = int_of_float code in
+                  let message =
+                    Printf.sprintf "%s failed (%d): %s" route.name code
+                      (match Json.find "status_msg" base_resp with
+                       | Some (Json.String msg) -> msg
+                       | _ -> "unknown error")
+                  in
+                  let operation =
+                    match code with
+                    | 1026 -> "media.content_policy"
+                    | 1008 -> "media.quota"
+                    | 1002 -> "media.rate_limit"
+                    | 1004 | 2049 -> "media.authentication"
+                    | 2013 -> "media.invalid_request"
+                    | _ -> "media.provider"
+                  in
+                  Some (Error { operation; message })
+              | _ -> None)
+          | None -> None
       in
-      if images = [] then
-        invalid route (Printf.sprintf "%s returned no images" route.name)
-      else
-        let native =
-          match route.id with
-          | "cloudflare-workers-ai-images" -> (
-              match Json.find "result" body with
-              | Some result -> (
-                  match Json.find "usage" result with
-                  | Some usage ->
-                      Some
-                        (obj
-                           [
-                             ( "cloudflare-workers-ai",
-                               Some (obj [ ("usage", Some usage) ]) );
-                           ])
-                  | None -> None)
-              | None -> None)
-          | "alibaba-images" ->
-              Some
-                (obj
-                   [
-                     ( "alibaba",
-                       Some
-                         (obj
-                            [
-                              ("requestID", Json.find "request_id" body);
-                              ("usage", Json.find "usage" body);
-                            ]) );
-                   ])
-          | _ -> None
-        in
-        Ok { images; revised_prompt = None; warnings = []; native })
+      match minimax_error with
+      | Some error -> error
+      | None -> (
+          let images_result =
+            match route.id with
+            | "google-images" -> (
+                match Json.find "candidates" body with
+                | Some (Json.Array candidates) ->
+                    (* Thought parts are drafts; only non-thought
+                       inlineData is a final image. *)
+                    Ok
+                      (List.concat_map
+                         (fun candidate ->
+                           match
+                             Option.bind (Json.find "content" candidate)
+                               (Json.find "parts")
+                           with
+                           | Some (Json.Array parts) ->
+                               List.filter_map
+                                 (fun part ->
+                                   if
+                                     Json.find "thought" part
+                                     = Some (Json.Bool true)
+                                   then None
+                                   else
+                                     match Json.find "inlineData" part with
+                                     | Some inline -> (
+                                         match Json.find "data" inline with
+                                         | Some (Json.String data) ->
+                                             Some
+                                               ( "b64",
+                                                 data,
+                                                 match
+                                                   Json.find "mimeType" inline
+                                                 with
+                                                 | Some (Json.String mime) ->
+                                                     Some mime
+                                                 | _ -> sniff_image_mime data )
+                                         | _ -> None)
+                                     | None -> None)
+                                 parts
+                           | _ -> [])
+                         candidates)
+                | _ -> Ok [])
+            | "minimax-images" -> (
+                match Json.find "data" body with
+                | Some data ->
+                    collect
+                      (List.mapi
+                         (fun index value ->
+                           if valid_base64 value then
+                             Ok ("b64", value, sniff_image_mime value)
+                           else
+                             invalid_output
+                               (Printf.sprintf
+                                  "%s result %d contains invalid base64 data"
+                                  route.name index))
+                         (strings "image_base64" data))
+                    |> Result.map (fun b64 ->
+                           b64
+                           @ List.map
+                               (fun value -> ("url", value, None))
+                               (strings "image_urls" data))
+                | None -> Ok [])
+            | "alibaba-images" -> (
+                match
+                  Option.bind (Json.find "output" body) (Json.find "choices")
+                with
+                | Some (Json.Array choices) ->
+                    Ok
+                      (List.concat_map
+                         (fun choice ->
+                           match
+                             Option.bind (Json.find "message" choice)
+                               (Json.find "content")
+                           with
+                           | Some (Json.Array content) ->
+                               List.filter_map
+                                 (fun item ->
+                                   match Json.find "image" item with
+                                   | Some (Json.String url) ->
+                                       Some ("url", url, None)
+                                   | _ -> None)
+                                 content
+                           | _ -> [])
+                         choices)
+                | _ -> Ok [])
+            | "cloudflare-workers-ai-images" -> (
+                match Json.find "result" body with
+                | Some (Json.Object _ as result) -> (
+                    match Json.find "image" result with
+                    | Some (Json.String data) ->
+                        if valid_base64 data then
+                          Ok [ ("b64", data, sniff_image_mime data) ]
+                        else
+                          invalid_output
+                            (route.name
+                           ^ " result contains invalid base64 data")
+                    | _ -> Ok [])
+                | Some (Json.String data) ->
+                    Ok [ ("b64", data, sniff_image_mime data) ]
+                | _ -> Ok [])
+            | _ -> Ok []
+          in
+          match images_result with
+          | Error e -> Error e
+          | Ok [] ->
+              if route.id = "google-images" then
+                let candidates =
+                  match Json.find "candidates" body with
+                  | Some (Json.Array candidates) -> candidates
+                  | _ -> []
+                in
+                let finish_reasons =
+                  List.filter_map
+                    (fun candidate ->
+                      match Json.find "finishReason" candidate with
+                      | Some (Json.String reason) -> Some reason
+                      | _ -> None)
+                    candidates
+                in
+                let content_filtered =
+                  [
+                    "IMAGE_SAFETY";
+                    "RECITATION";
+                    "SAFETY";
+                    "BLOCKLIST";
+                    "PROHIBITED_CONTENT";
+                    "SPII";
+                    "MODEL_ARMOR";
+                    "IMAGE_PROHIBITED_CONTENT";
+                    "IMAGE_RECITATION";
+                    "LANGUAGE";
+                  ]
+                in
+                if
+                  List.exists
+                    (fun reason -> List.mem reason content_filtered)
+                    finish_reasons
+                then
+                  Error
+                    {
+                      operation = "media.content_policy";
+                      message =
+                        Printf.sprintf
+                          "%s withheld its images (finish reasons: %s)"
+                          route.name
+                          (String.concat ", " finish_reasons);
+                    }
+                else
+                  match
+                    Option.bind (Json.find "promptFeedback" body)
+                      (Json.find "blockReason")
+                  with
+                  | Some (Json.String reason) ->
+                      Error
+                        {
+                          operation = "media.content_policy";
+                          message =
+                            Printf.sprintf "%s blocked the request (%s)%s"
+                              route.name reason
+                              (match
+                                 Option.bind
+                                   (Json.find "promptFeedback" body)
+                                   (Json.find "blockReasonMessage")
+                               with
+                               | Some (Json.String msg) -> ": " ^ msg
+                               | _ -> "");
+                        }
+                  | _ ->
+                      let reply =
+                        List.find_map
+                          (fun candidate ->
+                            match
+                              Option.bind (Json.find "content" candidate)
+                                (Json.find "parts")
+                            with
+                            | Some (Json.Array parts) ->
+                                List.find_map
+                                  (fun part ->
+                                    if
+                                      Json.find "thought" part
+                                      = Some (Json.Bool true)
+                                    then None
+                                    else
+                                      match Json.find "text" part with
+                                      | Some (Json.String text)
+                                        when String.trim text <> "" ->
+                                          Some (String.trim text)
+                                      | _ -> None)
+                                  parts
+                            | _ -> None)
+                          candidates
+                      in
+                      invalid_output
+                        (Printf.sprintf "%s returned no final images%s%s"
+                           route.name
+                           (if finish_reasons = [] then ""
+                            else
+                              Printf.sprintf " (finish reasons: %s)"
+                                (String.concat ", " finish_reasons))
+                           (match reply with
+                            | None ->
+                                "; inspect body for prompt feedback and \
+                                 candidate details"
+                            | Some reply -> ": " ^ reply))
+              else if route.id = "minimax-images" then
+                let failed =
+                  match
+                    Option.bind (Json.find "metadata" body)
+                      (Json.find "failed_count")
+                  with
+                  | Some (Json.Number n) ->
+                      Option.value (float_of_string_opt n) ~default:0.
+                  | Some (Json.String n) ->
+                      Option.value (float_of_string_opt n) ~default:0.
+                  | _ -> 0.
+                in
+                if failed > 0. then
+                  Error
+                    {
+                      operation = "media.content_policy";
+                      message =
+                        Printf.sprintf
+                          "%s blocked %d image(s) for content safety"
+                          route.name (int_of_float failed);
+                    }
+                else
+                  invalid_output
+                    (Printf.sprintf "%s returned no images" route.name)
+              else if route.id = "cloudflare-workers-ai-images" then
+                invalid_output
+                  (Printf.sprintf "%s returned no image" route.name)
+              else
+                invalid_output
+                  (Printf.sprintf "%s returned no images" route.name)
+          | Ok images ->
+              let native =
+                match route.id with
+                | "cloudflare-workers-ai-images" -> (
+                    match Json.find "result" body with
+                    | Some result -> (
+                        match Json.find "usage" result with
+                        | Some usage ->
+                            Some
+                              (obj
+                                 [
+                                   ( "cloudflare-workers-ai",
+                                     Some (obj [ ("usage", Some usage) ]) );
+                                 ])
+                        | None -> None)
+                    | None -> None)
+                | "alibaba-images" ->
+                    Some
+                      (obj
+                         [
+                           ( "alibaba",
+                             Some
+                               (obj
+                                  [
+                                    ( "requestID",
+                                      Json.find "request_id" body );
+                                    ("usage", Json.find "usage" body);
+                                  ]) );
+                         ])
+                | "minimax-images" ->
+                    let metadata = Json.find "metadata" body in
+                    Some
+                      (obj
+                         [
+                           ( "minimax",
+                             Some
+                               (obj
+                                  [
+                                    ( "id",
+                                      match Json.find "id" body with
+                                      | Some Json.Null -> None
+                                      | other -> other );
+                                    ( "successCount",
+                                      Option.bind metadata
+                                        (Json.find "success_count") );
+                                    ( "failedCount",
+                                      Option.bind metadata
+                                        (Json.find "failed_count") );
+                                  ]) );
+                         ])
+                | _ -> None
+              in
+              Ok { images; revised_prompt = None; warnings = []; native }))
 
 (* ---------- speech ---------- *)
 
@@ -1603,6 +2319,9 @@ type speech_request = {
   model : string;
   text : string;
   voice : string option;
+  (* OpenAI custom voice `{ id }` passes through as written; the
+     other routes take [voice] (SpeechStream.voiceID). *)
+  voice_json : Json.t option;
   instructions : string option;
   format : string option;
   speed : float option;
@@ -1610,44 +2329,93 @@ type speech_request = {
   timestamps : bool;
   stream : bool;
   native : Json.t option;
+  http_body : Json.t option;
 }
 
-let speech_request ~model ~text ?voice ?instructions ?format ?speed
-    ?language ?(timestamps = false) ?(stream = false) ?native () =
-  { model; text; voice; instructions; format; speed; language; timestamps;
-    stream; native }
+let speech_request ~model ~text ?voice ?voice_json ?instructions ?format
+    ?speed ?language ?(timestamps = false) ?(stream = false) ?native
+    ?http_body () =
+  {
+    model;
+    text;
+    voice;
+    voice_json;
+    instructions;
+    format;
+    speed;
+    language;
+    timestamps;
+    stream;
+    native;
+    http_body;
+  }
+
+let native_fields_of = function
+  | Some (Json.Object fields) -> fields
+  | _ -> []
+
+let native_without r keys =
+  match
+    List.filter (fun (k, _) -> not (List.mem k keys)) (native_fields_of r.native)
+  with
+  | [] -> None
+  | fields -> Some (Json.Object fields)
+
+let native_string r key =
+  match Option.bind r.native (Json.find key) with
+  | Some (Json.String value) -> Some value
+  | _ -> None
+
+let native_number r key =
+  Option.bind (Option.bind r.native (Json.find key)) Json.as_float
+
+(* Body layering (route/media.ts + each protocol): generated fields,
+   then native, then http.body, deep-merged. *)
+let speech_merge body native http_body =
+  merge_native (merge_native body native) http_body
+
+let speech_route id = Option.get (find_route id)
 
 let openai_speech_formats = [ "mp3"; "opus"; "aac"; "flac"; "wav"; "pcm" ]
 let openai_pcm_sample_rate = 24000
 
-(* sse is not supported for tts-1 / tts-1-hd *)
+(* sse is not supported for tts-1 / tts-1-hd: /^tts-1(-hd)?(-|$)/ *)
 let openai_speech_supports_sse model =
+  let starts prefix =
+    String.length model >= String.length prefix
+    && String.sub model 0 (String.length prefix) = prefix
+  in
   not
-    (model = "tts-1" || model = "tts-1-hd"
-    || (String.length model > 6 && String.sub model 0 6 = "tts-1-"))
+    (model = "tts-1" || model = "tts-1-hd" || starts "tts-1-"
+    || starts "tts-1-hd-")
 
 let openai_speech_body ?(language_allowed = false) r =
-  let route = Option.get (find_route "openai-speech") in
+  let route = speech_route "openai-speech" in
   if r.language <> None && not language_allowed then
-    unsupported route "media.language" "does not take a language"
+    unsupported route "media.language"
+      (Printf.sprintf "openai/openai-speech does not support language")
   else if r.timestamps then
-    unsupported route "media.timestamps" "does not return timestamps"
+    unsupported route "media.timestamps"
+      (route.name ^ " does not return timestamps")
   else
     match r.format with
     | Some f when not (List.mem f openai_speech_formats) ->
         unsupported route "media.format"
           (Printf.sprintf
-             "supports the mp3, opus, aac, flac, wav, and pcm formats, not \
-              \"%s\""
-             f)
+             "%s supports the mp3, opus, aac, flac, wav, and pcm formats, \
+              not \"%s\""
+             route.name f)
     | _ ->
         Ok
-          (merge_native
+          (speech_merge
              (obj
                 [
                   ("model", str r.model);
                   ("input", str r.text);
-                  ("voice", opt_str r.voice);
+                  ( "voice",
+                    match r.voice_json with
+                    | Some _ as voice -> voice
+                    | None -> opt_str r.voice );
                   ("instructions", opt_str r.instructions);
                   ("response_format", opt_str r.format);
                   ("speed", opt_num r.speed);
@@ -1657,106 +2425,401 @@ let openai_speech_body ?(language_allowed = false) r =
                       str "sse"
                     else None );
                 ])
-             r.native)
+             r.native r.http_body)
+
+(* Cartesia (cartesia-speech.ts): SSE endpoint for stream and for
+   timestamps; only raw PCM streams. *)
+let cartesia_api_version = "2026-08-14"
+
+let cartesia_uses_sse r = r.stream || r.timestamps
+
+let cartesia_speech_path r =
+  if cartesia_uses_sse r then "/tts/sse" else "/tts/bytes"
+
+let cartesia_output_format r =
+  let route = speech_route "cartesia-speech" in
+  let sse = cartesia_uses_sse r in
+  let format = Option.value r.format ~default:(if sse then "pcm" else "mp3") in
+  let container =
+    match format with
+    | "pcm" -> Some "raw"
+    | "wav" -> Some "wav"
+    | "mp3" -> Some "mp3"
+    | _ -> None
+  in
+  match container with
+  | None ->
+      unsupported route "media.format"
+        (Printf.sprintf "%s supports the pcm, wav, and mp3 formats, not \"%s\""
+           route.name format)
+  | Some container when sse && container <> "raw" ->
+      unsupported route "media.format"
+        (Printf.sprintf
+           "%s streams and timestamps only raw PCM; request format \"pcm\" \
+            instead of \"%s\""
+           route.name format)
+  | Some container ->
+      let sample_rate =
+        Option.value (native_number r "sampleRate") ~default:44100.
+      in
+      Ok
+        (obj
+           [
+             ("container", str container);
+             ( "encoding",
+               if container = "mp3" then None
+               else
+                 str
+                   (Option.value (native_string r "encoding")
+                      ~default:"pcm_s16le") );
+             ("sample_rate", num sample_rate);
+             ( "bit_rate",
+               if container = "mp3" then
+                 num (Option.value (native_number r "bitRate") ~default:128000.)
+               else None );
+           ])
 
 let cartesia_speech_body r =
-  merge_native
-    (obj
-       [
-         ("model_id", str r.model);
-         ("transcript", str r.text);
-         ( "voice",
-           Option.map
-             (fun v -> obj [ ("mode", str "id"); ("id", str v) ])
-             r.voice );
-         ("language", opt_str r.language);
-         ( "output_format",
-           Some
-             (obj
-                [
-                  ("container", str (Option.value r.format ~default:"mp3"));
-                  ("sample_rate", int_ 44100);
-                ]) );
-       ])
-    r.native
+  let route = speech_route "cartesia-speech" in
+  match r.voice with
+  | None ->
+      Error
+        {
+          operation = "media.invalid";
+          message = "Cartesia requires a voice id; pass it as `voice`";
+        }
+  | Some voice -> (
+      match cartesia_output_format r with
+      | Error _ as error -> error
+      | Ok output_format ->
+          ignore route;
+          Ok
+            (speech_merge
+               (obj
+                  [
+                    ("model_id", str r.model);
+                    ("transcript", str r.text);
+                    ( "voice",
+                      Some
+                        (obj [ ("mode", str "id"); ("id", str voice) ]) );
+                    ("output_format", Some output_format);
+                    ("language", opt_str r.language);
+                    ( "generation_config",
+                      Option.map
+                        (fun s -> obj [ ("speed", num s) ])
+                        r.speed );
+                    ( "add_timestamps",
+                      if r.timestamps then bool_ true else None );
+                  ])
+               (native_without r [ "sampleRate"; "bitRate"; "encoding" ])
+               r.http_body))
+
+(* Deepgram (deepgram-speech.ts): native options ride the query, not
+   the body; format maps to encoding/container. *)
+let deepgram_format_map = function
+  | "mp3" -> Some ("mp3", None)
+  | "wav" -> Some ("linear16", Some "wav")
+  | "pcm" -> Some ("linear16", Some "none")
+  | "opus" -> Some ("opus", None)
+  | "flac" -> Some ("flac", None)
+  | "aac" -> Some ("aac", None)
+  | _ -> None
+
+let deepgram_audio_format r =
+  let mapped = Option.bind r.format deepgram_format_map in
+  ( (match native_string r "encoding" with
+     | Some _ as encoding -> encoding
+     | None -> Option.map fst mapped),
+    match native_string r "container" with
+    | Some _ as container -> container
+    | None -> Option.bind mapped snd )
 
 let deepgram_speech_body r =
-  merge_native (obj [ ("text", str r.text) ]) r.native
+  let route = speech_route "deepgram-speech" in
+  if r.timestamps then
+    unsupported route "media.timestamps"
+      (route.name ^ " does not return timestamps")
+  else if
+    r.format <> None
+    && deepgram_format_map (Option.value r.format ~default:"") = None
+    && native_string r "encoding" = None
+  then
+    unsupported route "media.format"
+      (Printf.sprintf "%s has no encoding for format \"%s\"; pass native.encoding"
+         route.name (Option.value r.format ~default:""))
+  else
+    Ok (merge_native (obj [ ("text", str r.text) ]) r.http_body)
+
+let query_scalar = function
+  | Json.String value -> Some value
+  | Json.Number raw -> (
+      match float_of_string_opt raw with
+      | Some value when Float.is_integer value && abs_float value < 1e15 ->
+          Some (Printf.sprintf "%.0f" value)
+      | _ -> Some raw)
+  | Json.Bool value -> Some (if value then "true" else "false")
+  | _ -> None
+
+(* MediaInput.query: scalars (or scalar arrays) only, String(value);
+   JS object spread keeps first key position, later value wins. *)
+let query_of_fields route_id fields =
+  let rec go acc = function
+    | [] -> Ok (List.rev acc)
+    | (_, Json.Null) :: rest -> go acc rest
+    | (key, Json.Array items) :: rest -> (
+        let values = List.map query_scalar items in
+        if List.exists (fun value -> value = None) values then
+          Error
+            {
+              operation = "media.invalid";
+              message =
+                Printf.sprintf "%s cannot send \"%s\" as a query parameter"
+                  route_id key;
+            }
+        else
+          go
+            ((key, List.filter_map (fun value -> value) values)
+            :: List.remove_assoc key acc)
+            rest)
+    | (key, value) :: rest -> (
+        match query_scalar value with
+        | Some scalar -> go ((key, [ scalar ]) :: List.remove_assoc key acc) rest
+        | None ->
+            Error
+              {
+                operation = "media.invalid";
+                message =
+                  Printf.sprintf "%s cannot send \"%s\" as a query parameter"
+                    route_id key;
+              })
+  in
+  (* remove_assoc + prepend would reorder; rebuild in first-seen order *)
+  match go [] fields with
+  | Error _ as error -> error
+  | Ok reversed ->
+      let order =
+        List.fold_left
+          (fun acc (key, _) ->
+            if List.mem key acc then acc else acc @ [ key ])
+          [] fields
+      in
+      Ok
+        (List.filter_map
+           (fun key ->
+             Option.map (fun values -> (key, values)) (List.assoc_opt key reversed))
+           order)
 
 let deepgram_speech_query r =
-  "model=" ^ r.model
-  ^ (match r.format with Some f -> "&encoding=" ^ f | None -> "")
+  let encoding, container = deepgram_audio_format r in
+  let native =
+    List.filter
+      (fun (k, _) ->
+        not (List.mem k [ "encoding"; "container"; "sampleRate"; "bitRate" ]))
+      (native_fields_of r.native)
+  in
+  let fields =
+    native
+    @ [ ("model", Json.String r.model) ]
+    @ (match encoding with
+       | Some encoding -> [ ("encoding", Json.String encoding) ]
+       | None -> [])
+    @ (match container with
+       | Some container -> [ ("container", Json.String container) ]
+       | None -> [])
+    @ (match Option.bind r.native (Json.find "sampleRate") with
+       | Some value -> [ ("sample_rate", value) ]
+       | None -> [])
+    @ (match Option.bind r.native (Json.find "bitRate") with
+       | Some value -> [ ("bit_rate", value) ]
+       | None -> [])
+    @ (match r.speed with
+       | Some speed -> [ ("speed", Json.Number (Printf.sprintf "%g" speed)) ]
+       | None -> [])
+  in
+  query_of_fields "deepgram-speech" fields
+
+(* ElevenLabs (elevenlabs-speech.ts): output_format is a query
+   parameter; voice id in the path; /stream and /with-timestamps
+   suffixes. *)
+let elevenlabs_output_format r =
+  let route = speech_route "elevenlabs-speech" in
+  let format =
+    match native_string r "outputFormat" with
+    | Some _ as format -> format
+    | None -> (
+        match Option.value r.format ~default:"mp3" with
+        | "mp3" -> Some "mp3_44100_128"
+        | "pcm" -> Some "pcm_24000"
+        | "wav" -> Some "wav_24000"
+        | "opus" -> Some "opus_48000_64"
+        | _ -> None)
+  in
+  match format with
+  | None ->
+      unsupported route "media.format"
+        (Printf.sprintf
+           "%s has no default output format for \"%s\"; pass native.outputFormat"
+           route.name (Option.value r.format ~default:""))
+  | Some format
+    when r.stream
+         && String.length format >= 4
+         && String.sub format 0 4 = "wav_" ->
+      unsupported route "media.format"
+        (Printf.sprintf
+           "%s streams mp3, pcm, opus, ulaw, and alaw but not \"%s\"; use \
+            generate for WAV"
+           route.name format)
+  | Some format -> Ok format
+
+let elevenlabs_speech_query r =
+  match elevenlabs_output_format r with
+  | Ok format -> Ok [ ("output_format", [ format ]) ]
+  | Error _ as error -> error
+
+let encode_uri_component value =
+  let buf = Buffer.create (String.length value) in
+  String.iter
+    (fun c ->
+      match c with
+      | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' | '_' | '.' | '~'
+      | '!' | '\'' | '(' | ')' | '*' ->
+          Buffer.add_char buf c
+      | c -> Buffer.add_string buf (Printf.sprintf "%%%02X" (Char.code c)))
+    value;
+  Buffer.contents buf
+
+let elevenlabs_speech_path r =
+  "/v1/text-to-speech/"
+  ^ encode_uri_component (Option.value r.voice ~default:"")
+  ^ (if r.stream then "/stream" else "")
+  ^ if r.timestamps then "/with-timestamps" else ""
 
 let elevenlabs_speech_body r =
-  merge_native
-    (obj
-       [
-         ("text", str r.text);
-         ("model_id", str r.model);
-         ("language_code", opt_str r.language);
-         ( "voice_settings",
-           Option.map
-             (fun s -> obj [ ("speed", num s) ])
-             r.speed );
-       ])
-    r.native
+  match r.voice with
+  | None ->
+      Error
+        {
+          operation = "media.invalid";
+          message = "ElevenLabs requires a voice id; pass it as `voice`";
+        }
+  | Some _ -> (
+      match elevenlabs_output_format r with
+      | Error _ as error -> error
+      | Ok _ ->
+          Ok
+            (speech_merge
+               (obj
+                  [
+                    ("text", str r.text);
+                    ("model_id", str r.model);
+                    ("language_code", opt_str r.language);
+                    ( "voice_settings",
+                      Option.map (fun s -> obj [ ("speed", num s) ]) r.speed
+                    );
+                  ])
+               (native_without r [ "outputFormat" ])
+               r.http_body))
 
+(* xAI (xai-speech.ts): no model field; voice/language defaults;
+   output_format always carries codec + sample_rate. *)
 let xai_speech_body r =
-  merge_native
-    (obj
-       [
-         ("model", str r.model);
-         ("text", str r.text);
-         ("voice_id", opt_str r.voice);
-         ("language", opt_str r.language);
-         ("speed", opt_num r.speed);
-         ( "output_format",
-           Option.map
-             (fun f -> obj [ ("codec", str f) ])
-             r.format );
-       ])
-    r.native
+  let route = speech_route "xai-speech" in
+  let format = Option.value r.format ~default:"mp3" in
+  if not (List.mem format [ "mp3"; "wav"; "pcm"; "mulaw"; "alaw" ]) then
+    unsupported route "media.format"
+      (Printf.sprintf
+         "%s supports the mp3, wav, pcm, mulaw, and alaw formats, not \"%s\""
+         route.name format)
+  else
+    Ok
+      (speech_merge
+         (obj
+            [
+              ("text", str r.text);
+              ("voice_id", str (Option.value r.voice ~default:"eve"));
+              ("language", str (Option.value r.language ~default:"auto"));
+              ( "output_format",
+                Some
+                  (obj
+                     [
+                       ("codec", str format);
+                       ( "sample_rate",
+                         num
+                           (Option.value (native_number r "sampleRate")
+                              ~default:24000.) );
+                       ( "bit_rate",
+                         if format = "mp3" then
+                           Option.map num (native_number r "bitRate")
+                           |> Option.join
+                         else None );
+                     ]) );
+              ("speed", opt_num r.speed);
+              ( "with_timestamps",
+                if r.timestamps then bool_ true else None );
+            ])
+         (native_without r [ "sampleRate"; "bitRate" ])
+         r.http_body)
 
+(* Google (google-speech.ts): native merges into generationConfig,
+   http.body over the whole document; only explicit pcm format. *)
 let google_speech_body r =
-  merge_native
-    (obj
-       [
-         ( "contents",
-           Some
-             (Json.Array
-                [
-                  obj
+  let route = speech_route "google-speech" in
+  if r.timestamps then
+    unsupported route "media.timestamps"
+      (route.name ^ " does not return timestamps")
+  else if r.format <> None && r.format <> Some "pcm" then
+    unsupported route "media.format"
+      (route.name
+       ^ " only accepts raw PCM as an explicit format; omit it to accept \
+          the provider's default output")
+  else
+    let generation_config =
+      merge_native
+        (obj
+           [
+             ( "responseModalities",
+               Some (Json.Array [ Json.String "AUDIO" ]) );
+             ( "speechConfig",
+               Some
+                 (obj
                     [
-                      ( "parts",
-                        Some
-                          (Json.Array [ obj [ ("text", str r.text) ] ]) );
-                    ];
-                ]) );
-         ( "generationConfig",
-           Some
-             (obj
-                [
-                  ( "responseModalities",
-                    Some (Json.Array [ Json.String "AUDIO" ]) );
-                  ( "speechConfig",
-                    Some
-                      (obj
+                      ( "voiceConfig",
+                        Option.map
+                          (fun v ->
+                            obj
+                              [
+                                ( "prebuiltVoiceConfig",
+                                  Some (obj [ ("voiceName", str v) ]) );
+                              ])
+                          r.voice );
+                      ("languageCode", opt_str r.language);
+                    ]) );
+           ])
+        r.native
+    in
+    Ok
+      (merge_native
+         (obj
+            [
+              ( "contents",
+                Some
+                  (Json.Array
+                     [
+                       obj
                          [
-                           ( "voiceConfig",
-                             Option.map
-                               (fun v ->
-                                 obj
-                                   [
-                                     ( "prebuiltVoiceConfig",
-                                       Some (obj [ ("voiceName", str v) ]) );
-                                   ])
-                               r.voice );
-                           ("languageCode", opt_str r.language);
-                         ]) );
-                ]) );
-       ])
-    r.native
+                           ("role", str "user");
+                           ( "parts",
+                             Some
+                               (Json.Array [ obj [ ("text", str r.text) ] ]) );
+                         ];
+                     ]) );
+              ("generationConfig", Some generation_config);
+            ])
+         r.http_body)
 
+let google_speech_path ~model ~stream =
+  if stream then "/models/" ^ model ^ ":streamGenerateContent?alt=sse"
+  else "/models/" ^ model ^ ":generateContent"
 (* OpenAI speech SSE events *)
 type speech_event =
   | Speech_delta of string (* base64 audio *)

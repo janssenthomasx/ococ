@@ -7005,8 +7005,27 @@ let media_handler_of ctx ~session ~agent =
                                          [ ("variant", Json.String variant) ]
                                      | None -> []) );
                                  ("prompt", Json.String prompt);
-                                 ("media", Json.Array loaded);
                                ]
+                              @ (let start_media, rest =
+                                   match (start, loaded) with
+                                   | Some _, first :: rest ->
+                                       ([ ("start", first) ], rest)
+                                   | _ -> ([], loaded)
+                                 in
+                                 let end_media, references_media =
+                                   match (finish, rest) with
+                                   | Some _, first :: rest ->
+                                       ([ ("end", first) ], rest)
+                                   | _ -> ([], rest)
+                                 in
+                                 start_media @ end_media
+                                 @
+                                 if references_media = [] then []
+                                 else
+                                   [
+                                     ( "references",
+                                       Json.Array references_media );
+                                   ])
                               @ (match duration with
                                  | Some duration ->
                                      [
@@ -7147,18 +7166,60 @@ let media_handler_of ctx ~session ~agent =
                                                                   (Printexc
                                                                    .to_string
                                                                      error))
-                                                        | None, Some url -> (
-                                                            let request =
-                                                              Provider_transport
-                                                              .make_request
-                                                                ~url ~body:""
-                                                                ~method_:"GET"
-                                                                ()
-                                                            in
+                                                        | None, Some url
+                                                          when String.length
+                                                                 url
+                                                               >= 5
+                                                               && String.sub
+                                                                    url 0 5
+                                                                  = "data:" -> (
                                                             match
-                                                              Provider_transport
-                                                              .send_collect
-                                                                request
+                                                              String.index_opt
+                                                                url ','
+                                                            with
+                                                            | Some comma -> (
+                                                                try
+                                                                  media_write_file
+                                                                    target
+                                                                    (Provider_media
+                                                                     .base64_decode
+                                                                       (String
+                                                                        .sub
+                                                                          url
+                                                                          (comma
+                                                                         + 1)
+                                                                          (String
+                                                                           .length
+                                                                             url
+                                                                          - comma
+                                                                          - 1)));
+                                                                  written :=
+                                                                    !written
+                                                                    @ [ target ]
+                                                                with error ->
+                                                                  failure :=
+                                                                    Some
+                                                                      (Printexc
+                                                                       .to_string
+                                                                         error))
+                                                            | None ->
+                                                                failure :=
+                                                                  Some
+                                                                    "no video \
+                                                                     data")
+                                                        | None, Some url -> (
+                                                            (* Provider-origin
+                                                               URLs download
+                                                               with the API
+                                                               key; cross-origin
+                                                               hops strip it
+                                                               (media-io.ts). *)
+                                                            match
+                                                              Generate_ops
+                                                              .video_download_url
+                                                                env
+                                                                provider_id
+                                                                url
                                                             with
                                                             | Ok (_info, bytes)
                                                               -> (
@@ -7178,9 +7239,8 @@ let media_handler_of ctx ~session ~agent =
                                                             | Error error ->
                                                                 failure :=
                                                                   Some
-                                                                    error
-                                                                    .Provider_transport
-                                                                    .message)
+                                                                    (media_gen_error_message
+                                                                       error))
                                                         | None, None ->
                                                             failure :=
                                                               Some

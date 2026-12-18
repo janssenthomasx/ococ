@@ -388,8 +388,8 @@ let setting_headers resolved =
                setting_string resolved.snapshot.provider.settings setting;
              ]))
       [
-        ("organization", "openai-organization");
-        ("project", "openai-project");
+        ("organization", "OpenAI-Organization");
+        ("project", "OpenAI-Project");
         ("gatewayId", "cf-aig-gateway-id");
       ]
   in
@@ -437,7 +437,8 @@ let settings_native resolved =
       "apiKey"; "accessToken"; "authToken"; "gatewayApiKey"; "baseURL";
       "headers"; "body"; "organization"; "project"; "location";
       "accountId"; "gatewayId"; "resourceName"; "region"; "model";
-      "prompt";
+      "prompt"; "queryParams"; "apiVersion"; "useDeploymentBasedUrls";
+      "workspaceID";
     ]
   in
   let fields = function
@@ -527,7 +528,23 @@ let provider_error provider (error : Provider_transport.error) =
    carry http); a body-build failure before sending has none and
    is the caller's invalid request. *)
 let media_error ?status provider (error : PM.error) =
-  if error.operation = "media.content_policy" then
+  let mapped_reason =
+    match error.operation with
+    | "media.quota" | "media.rate_limit" -> Some "rate_limit"
+    | "media.authentication" -> Some "authentication"
+    | "media.invalid_request" -> Some "invalid_request"
+    | _ -> None
+  in
+  if mapped_reason <> None && status <> None then
+    SM.Provider_request
+      {
+        provider;
+        reason = Option.get mapped_reason;
+        message = error.message;
+        status;
+        retry_after_ms = None;
+      }
+  else if error.operation = "media.content_policy" then
     SM.Provider_request
       {
         provider;
@@ -577,7 +594,104 @@ let google_outcome_error ?status provider modality json =
              retry_after_ms = None;
            })
 
+(* Azure (providers/azure.ts): resourceName builds
+   https://<resource>.openai.azure.com/openai, a baseURL is the root
+   as given; deployment URLs serve each model under
+   /deployments/<model>, a proxy baseURL (non-Azure host) is used
+   bare, otherwise /v1 is appended. Query is api-version (default
+   v1) under queryParams, except a proxy takes queryParams alone. *)
+let trim_trailing_slash url =
+  let n = String.length url in
+  if n > 1 && url.[n - 1] = '/' then String.sub url 0 (n - 1) else url
+
+let azure_root resolved =
+  match setting_of resolved "baseURL" with
+  | Some url -> Some (trim_trailing_slash (String.trim url))
+  | None ->
+      Option.map
+        (fun resource ->
+          "https://" ^ String.trim resource ^ ".openai.azure.com/openai")
+        (setting_of resolved "resourceName")
+
+let azure_proxy resolved =
+  match setting_of resolved "baseURL" with
+  | None -> false
+  | Some url ->
+      let host =
+        match String.index_opt url ':' with
+        | Some colon ->
+            let rest =
+              String.sub url (colon + 1) (String.length url - colon - 1)
+            in
+            let rest =
+              if String.length rest >= 2 && String.sub rest 0 2 = "//"
+              then String.sub rest 2 (String.length rest - 2)
+              else rest
+            in
+            (match String.index_opt rest '/' with
+             | Some slash -> String.sub rest 0 slash
+             | None -> rest)
+        | None -> url
+      in
+      not (Filename.check_suffix host ".openai.azure.com")
+
+let azure_deployment resolved =
+  let flag settings =
+    match settings with
+    | Some settings ->
+        Json.find "useDeploymentBasedUrls" settings = Some (Json.Bool true)
+    | None -> false
+  in
+  flag resolved.model.settings || flag resolved.snapshot.provider.settings
+
+let azure_query resolved =
+  let params =
+    let pick settings =
+      match settings with
+      | Some settings -> (
+          match Json.find "queryParams" settings with
+          | Some (Json.Object fields) ->
+              List.filter_map
+                (function
+                  | name, Json.String value -> Some (name, value)
+                  | _ -> None)
+                fields
+          | _ -> [])
+      | None -> []
+    in
+    pick resolved.snapshot.provider.settings @ pick resolved.model.settings
+  in
+  let base =
+    if azure_proxy resolved && not (azure_deployment resolved) then []
+    else
+      [
+        ( "api-version",
+          Option.value (setting_of resolved "apiVersion") ~default:"v1" );
+      ]
+  in
+  List.filter (fun (name, _) -> not (List.mem_assoc name params)) base
+  @ params
+
 let base_url_of resolved route =
+  if resolved.model.provider_id = "azure" then
+    Option.map
+      (fun root ->
+        if azure_deployment resolved then
+          root ^ "/deployments/" ^ resolved.model.model_id
+        else if azure_proxy resolved then root
+        else root ^ "/v1")
+      (azure_root resolved)
+  else if resolved.model.provider_id = "deepinfra" then
+    (* DeepInfra serves the OpenAI API under /openai; a custom
+       baseURL lacking it gets it appended (providers/deepinfra.ts). *)
+    match setting_of resolved "baseURL" with
+    | Some url ->
+        let root = trim_trailing_slash url in
+        Some
+          (if Filename.check_suffix root "/openai" then root
+           else root ^ "/openai")
+    | None -> route.PM.base_url
+  else
   match setting_of resolved "baseURL" with
   | Some url
     when route.PM.id = "cloudflare-workers-ai-images"
@@ -587,11 +701,6 @@ let base_url_of resolved route =
   | None -> (
       let provider = resolved.model.provider_id in
       match (provider, route.PM.id) with
-      | "azure", _ ->
-          Option.map
-            (fun resource ->
-              "https://" ^ resource ^ ".openai.azure.com/openai/v1")
-            (setting_of resolved "resourceName")
       | ("cloudflare-workers-ai" | "cloudflare-ai-gateway"), _ ->
           Option.map
             (fun account ->
@@ -652,7 +761,7 @@ let is_openai_compatible resolved =
      | None -> false
 
 let post env resolved route ~path ~body ?(content_type = "application/json")
-    ?(headers = []) secret =
+    ?(headers = []) ?(overlay = true) secret =
   match base_url_of resolved route with
   | None when is_openai_compatible resolved ->
       (* Config settings may omit the required baseURL: fail before
@@ -680,14 +789,21 @@ let post env resolved route ~path ~body ?(content_type = "application/json")
            })
   | Some base ->
       let path =
-        if
-          resolved.model.provider_id = "azure"
-          && not (String.contains path '?')
-        then path ^ "?api-version=v1"
+        if resolved.model.provider_id = "azure" then
+          match azure_query resolved with
+          | [] -> path
+          | params ->
+              path
+              ^ (if String.contains path '?' then "&" else "?")
+              ^ String.concat "&"
+                  (List.map
+                     (fun (name, value) ->
+                       url_encode name ^ "=" ^ url_encode value)
+                     params)
         else path
       in
       let body =
-        if content_type = "application/json" then
+        if overlay && content_type = "application/json" then
           merge_body_overlay resolved route body
         else body
       in
@@ -825,9 +941,12 @@ let ( let* ) = Result.bind
 
 (* ---------- generate.image ---------- *)
 
-let image_body route (request : PM.image_request) =
+let image_body ~provider ~base_url ~default_response_format route
+    (request : PM.image_request) =
   match route.PM.id with
-  | "openai-images" -> PM.openai_images_body request
+  | "openai-images" ->
+      PM.openai_images_body ~provider ?base_url ?default_response_format
+        request
   | "meta-images" -> PM.meta_images_body request
   | "xai-images" -> Ok (PM.xai_images_body request)
   | "zai-images" -> PM.zai_images_body request
@@ -836,7 +955,9 @@ let image_body route (request : PM.image_request) =
   | "alibaba-images" -> PM.alibaba_images_body request
   | "cloudflare-workers-ai-images" -> PM.cloudflare_images_body request
   | "interactions-images" -> PM.interactions_images_body request
-  | _ -> PM.openai_images_body request
+  | _ ->
+      PM.openai_images_body ~provider ?base_url ?default_response_format
+        request
 
 (* wait/cancel coverage: image/video generation registers a
    session background job when the payload names a session. *)
@@ -936,29 +1057,65 @@ let generate_image_inner env payload =
               items
         | _ -> []
       in
+      let mask =
+        match Json.find "mask" payload with
+        | Some (Json.String mask) -> Some mask
+        | Some (Json.Object _ as asset) -> (
+            match
+              ( string_field asset "data",
+                string_field asset "mime",
+                string_field asset "url" )
+            with
+            | Some data, Some mime, _ ->
+                Some (Printf.sprintf "data:%s;base64,%s" mime data)
+            | _, _, Some url -> Some url
+            | _ -> None)
+        | _ -> None
+      in
       let request =
         PM.image_request ~model:resolved.model.model_id
           ~prompt:(Option.value (string_field payload "prompt") ~default:"")
           ?n:(int_field payload "n") ?aspect:(string_field payload "aspect")
-          ?resolution:(string_field payload "resolution") ~images
-          ?mask:(string_field payload "mask")
+          ?resolution:(string_field payload "resolution") ~images ?mask
           ?native:(Json.find "native" payload) ()
       in
-      (* DeepInfra edits upload the single input image in an image
-         multipart field (image[] fails as missing); several images
-         are unsupported rather than silently dropped. *)
-      if ref.provider = "deepinfra" && List.length images > 1 then
-        Error
-          (SM.Unsupported_model
-             {
-               provider = ref.provider;
-               model = ref.id;
-               capability = "image";
-               message =
-                 "deepinfra image edits take one input image";
-             })
-      else
-      (match image_body route request with
+      (* The hosting provider picks the OpenAI Images variant
+         (openrouter references, ChatGPT json-edits, deepinfra image
+         field, vercel sizing); the package names it when the
+         catalog provider id differs. *)
+      let provider =
+        let package = Option.value resolved.model.package ~default:"" in
+        let contains needle = PM.contains_sub package needle in
+        if contains "/openrouter/" then "openrouter"
+        else if contains "/vercel-ai-gateway/" then "vercel-ai-gateway"
+        else if contains "/deepinfra/" then "deepinfra"
+        else if contains "/openai-compatible/" then "openai-compatible"
+        else ref.provider
+      in
+      let base_url = base_url_of resolved route in
+      (* openai-compatible/images entrypoint: compatible hosts
+         default to hosted URLs, so response_format defaults to
+         b64_json except on GPT Image models, which reject it;
+         settings override, native response_format: null drops it. *)
+      let default_response_format =
+        if
+          provider = "openai-compatible"
+          && not
+               (PM.contains_sub resolved.model.model_id "gpt-image"
+               || PM.contains_sub resolved.model.model_id "chatgpt-image")
+        then
+          Some
+            (match settings_native resolved with
+             | Some native -> (
+                 match Json.find "response_format" native with
+                 | Some (Json.String format) -> format
+                 | _ -> "b64_json")
+             | None -> "b64_json")
+        else None
+      in
+      (match
+         image_body ~provider ~base_url ~default_response_format route request
+       with
        | Error error -> Error (media_error ref.provider error)
        | Ok body ->
            (* http.headers/body/query overlay (xai-images.test.ts):
@@ -1000,147 +1157,106 @@ let generate_image_inner env payload =
                    fields
              | _ -> []
            in
+           let input =
+             PM.openai_image_input ~provider ~base_url
+           in
            let path =
              PM.path_of route ~model:resolved.model.model_id ~voice:""
-               ~edit:(images <> [])
+               ~edit:(images <> [] && input <> PM.References)
              ^ if query = [] then "" else "?" ^ String.concat "&" query
            in
-           let* info, text =
-             match (ref.provider, images) with
-             | "cloudflare-workers-ai", _ :: _
-               when PM.contains_sub
-                      (String.lowercase_ascii resolved.model.model_id)
-                      "flux-2" ->
-                 let files =
-                   List.mapi
-                     (fun index image ->
-                       let mime, bytes = data_uri_parts image in
-                       ( Printf.sprintf "input_image_%d" index,
-                         Printf.sprintf "image-%d" index,
-                         mime,
-                         bytes ))
-                     images
-                 in
-                 let boundary, multipart =
-                   multipart_files
-                     [
-                       ( "prompt",
-                         Option.value (string_field payload "prompt")
-                           ~default:"" );
-                     ]
-                     files
-                 in
-                 post env resolved route ~path ~body:multipart
-                   ~headers:extra_headers
-                   ~content_type:
-                     ("multipart/form-data; boundary=" ^ boundary)
-                   secret
-             | _, _ :: _
-               when route.PM.id = "openai-images"
-                    && List.for_all
-                         (fun image ->
-                           String.length image > 5
-                           && String.sub image 0 5 = "data:")
-                         images ->
-                 (* Owned bytes upload as multipart image[] parts
-                    (deepinfra takes the single image field above);
-                    scalar body fields ride as form fields. *)
-                 let files =
-                   List.mapi
-                     (fun index image ->
-                       let mime, bytes = data_uri_parts image in
-                       ( (if ref.provider = "deepinfra" then "image"
-                          else "image[]"),
-                         Printf.sprintf "image-%d" index,
-                         mime,
-                         bytes ))
-                     images
-                 in
-                 let fields =
-                   match body with
-                   | Json.Object fields ->
-                       List.filter_map
-                         (fun (k, v) ->
+           let is_inline image =
+             String.length image > 5 && String.sub image 0 5 = "data:"
+           in
+           (* Multipart text fields (MediaInput.appendFields):
+              strings as-is, every other value JSON-encoded;
+              reserved route-owned fields cannot be overlaid. *)
+           let form_fields reserved body =
+             match body with
+             | Json.Object fields ->
+                 List.filter_map
+                   (fun (k, v) ->
+                     if List.mem k reserved then None
+                     else
+                       Some
+                         ( k,
                            match v with
-                           | Json.String value
-                             when not
-                                    (List.mem k
-                                       [ "model"; "prompt"; "image";
-                                         "image[]"; "images"; "mask" ]) ->
-                               Some (k, value)
-                           | Json.Number value
-                             when not
-                                    (List.mem k
-                                       [ "model"; "prompt"; "image";
-                                         "image[]"; "images"; "mask" ]) ->
-                               Some (k, value)
-                           | Json.Bool value
-                             when not
-                                    (List.mem k
-                                       [ "model"; "prompt"; "image";
-                                         "image[]"; "images"; "mask" ]) ->
-                               Some (k, string_of_bool value)
-                           | _ -> None)
-                         fields
-                   | _ -> []
-                 in
-                 let boundary, multipart =
-                   multipart_files
-                     ([
-                        ("model", resolved.model.model_id);
-                        ( "prompt",
-                          Option.value (string_field payload "prompt")
-                            ~default:"" );
-                      ]
-                     @ fields)
-                     files
-                 in
-                 post env resolved route ~path ~body:multipart
-                   ~headers:extra_headers
-                   ~content_type:
-                     ("multipart/form-data; boundary=" ^ boundary)
-                   secret
-             | "deepinfra", [ image ] ->
-                 let mime, bytes =
-                   if
-                     String.length image > 5
-                     && String.sub image 0 5 = "data:"
-                   then
-                     match String.index_opt image ',' with
-                     | Some comma ->
-                         let header = String.sub image 5 (comma - 5) in
-                         let mime =
-                           match String.split_on_char ';' header with
-                           | mime :: _ when mime <> "" -> mime
-                           | _ -> "image/png"
-                         in
-                         ( mime,
-                           PM.base64_decode
-                             (String.sub image (comma + 1)
-                                (String.length image - comma - 1)) )
-                     | None -> ("image/png", image)
-                   else ("image/png", image)
-                 in
-                 let fields =
-                   [
-                     ("model", resolved.model.model_id);
-                     ( "prompt",
-                       Option.value (string_field payload "prompt")
-                         ~default:"" );
-                   ]
-                 in
-                 let boundary, multipart =
-                   multipart_body fields
-                     (Some ("image", "image-0", mime, bytes))
-                 in
-                 post env resolved route ~path ~body:multipart
-                   ~headers:extra_headers
-                   ~content_type:
-                     ("multipart/form-data; boundary=" ^ boundary)
-                   secret
-             | _ ->
-                 post env resolved route ~path ~body:(Json.to_string body)
-                   ~headers:extra_headers secret
+                           | Json.String value -> value
+                           | other -> Json.to_string other ))
+                   fields
+             | _ -> []
+           in
+           let effective_mask = PM.image_mask request in
+           let* info, text =
+             if
+               ref.provider = "cloudflare-workers-ai"
+               && PM.cloudflare_flux2 resolved.model.model_id
+             then
+               (* FLUX.2 only accepts multipart, even prompt alone;
+                  prompt is reserved, scalar fields ride along. *)
+               let files =
+                 List.mapi
+                   (fun index image ->
+                     let mime, bytes = data_uri_parts image in
+                     ( Printf.sprintf "input_image_%d" index,
+                       Printf.sprintf "image_%d" index,
+                       mime,
+                       bytes ))
+                   images
+               in
+               let fields =
+                 ("prompt", Option.value (string_field payload "prompt") ~default:"")
+                 :: form_fields [ "prompt"; "image_b64" ] body
+               in
+               let boundary, multipart = multipart_files fields files in
+               post env resolved route ~path ~body:multipart
+                 ~headers:extra_headers
+                 ~content_type:("multipart/form-data; boundary=" ^ boundary)
+                 secret
+             else if
+               route.PM.id = "openai-images" && input = PM.Edits
+               && images <> [] && List.for_all is_inline images
+               && (effective_mask = None
+                  || Option.fold ~none:true ~some:is_inline effective_mask)
+             then
+               (* Owned bytes upload as multipart image[] parts
+                  (deepinfra takes the single image field), the mask
+                  as a mask part; remote references and the ChatGPT
+                  json-edits variant stay on the JSON edits body. *)
+               let files =
+                 List.mapi
+                   (fun index image ->
+                     let mime, bytes = data_uri_parts image in
+                     ( (if provider = "deepinfra" then "image" else "image[]"),
+                       Printf.sprintf "image-%d" index,
+                       mime,
+                       bytes ))
+                   images
+                 @
+                 match effective_mask with
+                 | Some mask ->
+                     let mime, bytes = data_uri_parts mask in
+                     [ ("mask", "mask", mime, bytes) ]
+                 | None -> []
+               in
+               let fields =
+                 [
+                   ("model", resolved.model.model_id);
+                   ( "prompt",
+                     Option.value (string_field payload "prompt") ~default:"" );
+                 ]
+                 @ form_fields
+                     [ "model"; "prompt"; "image"; "image[]"; "images"; "mask" ]
+                     body
+               in
+               let boundary, multipart = multipart_files fields files in
+               post env resolved route ~path ~body:multipart
+                 ~headers:extra_headers
+                 ~content_type:("multipart/form-data; boundary=" ^ boundary)
+                 secret
+             else
+               post env resolved route ~path ~body:(Json.to_string body)
+                 ~headers:extra_headers secret
            in
            (* Streaming image route (native stream): fold the SSE
               events through collectImageResponse; a stream without
@@ -1379,7 +1495,12 @@ let generate_image_inner env payload =
                             [
                               ("type", Json.String "image");
                               ("data", Json.String (base64_encode text));
-                              ("mime", Json.String "image/png");
+                              ( "mime",
+                                Json.String
+                                  (Option.value
+                                     (PM.sniff_image_mime
+                                        (base64_encode text))
+                                     ~default:"image/png") );
                             ];
                         ] );
                   ])
@@ -1387,7 +1508,14 @@ let generate_image_inner env payload =
            let* json =
              parse_json_body ~status:info.status ref.provider text
            in
-           (match PM.decode_images route json with
+           (match
+              PM.decode_images
+                ?requested_format:
+                  (match Json.find "output_format" body with
+                   | Some (Json.String format) -> Some format
+                   | _ -> None)
+                route json
+            with
             | Error error ->
                 Error (media_error ~status:info.status ref.provider error)
             | Ok result ->
@@ -1395,14 +1523,16 @@ let generate_image_inner env payload =
                    back inline. *)
                 let outputs =
                   List.map
-                    (fun (kind, value) ->
+                    (fun (kind, value, mime) ->
                       if kind = "b64" then
                         Ok
                           (Json.Object
                              [
                                ("type", Json.String "image");
                                ("data", Json.String value);
-                               ("mime", Json.String "image/png");
+                               ( "mime",
+                                 Json.String
+                                   (Option.value mime ~default:"image/png") );
                              ])
                       else
                         let request =
@@ -1415,7 +1545,8 @@ let generate_image_inner env payload =
                                Option.value
                                  (Provider_transport.header_value
                                     "content-type" info.headers)
-                                 ~default:"image/png"
+                                 ~default:
+                                   (Option.value mime ~default:"image/png")
                              in
                              Ok
                                (Json.Object
@@ -2158,17 +2289,90 @@ let generate_transcription env payload =
 
 (* ---------- generate.speech ---------- *)
 
+(* http overlay (schema/options.ts mergeTransport): headers/query
+   records, body deep-merged last by each protocol. *)
+let http_headers_of payload =
+  match Option.bind (Json.find "http" payload) (Json.find "headers") with
+  | Some (Json.Object fields) ->
+      List.filter_map
+        (function name, Json.String value -> Some (name, value) | _ -> None)
+        fields
+  | _ -> []
+
+let http_query_of payload =
+  match Option.bind (Json.find "http" payload) (Json.find "query") with
+  | Some (Json.Object fields) ->
+      List.filter_map
+        (function
+          | name, Json.String value -> Some (name, [ value ])
+          | name, Json.Array items ->
+              let values =
+                List.filter_map
+                  (function Json.String value -> Some value | _ -> None)
+                  items
+              in
+              if values = [] then None else Some (name, values)
+          | _ -> None)
+        fields
+  | _ -> []
+
+let http_body_of payload =
+  Option.bind (Json.find "http" payload) (Json.find "body")
+
+let query_string fields =
+  String.concat "&"
+    (List.concat_map
+       (fun (name, values) ->
+         List.map
+           (fun value -> url_encode name ^ "=" ^ url_encode value)
+           values)
+       fields)
+
+(* Endpoint.applyQuery: later query wins by name (searchParams.set),
+   array values append. *)
+let apply_query_fields base overlay =
+  List.fold_left
+    (fun acc (name, values) ->
+      List.filter (fun (name', _) -> name' <> name) acc @ [ (name, values) ])
+    base overlay
+
+let append_query path fields =
+  match fields with
+  | [] -> path
+  | fields ->
+      path
+      ^ (if String.contains path '?' then "&" else "?")
+      ^ query_string fields
+
+let merge_opt base overlay =
+  match (base, overlay) with
+  | Some base, Some overlay -> Some (PM.merge base overlay)
+  | Some _ as base, None -> base
+  | None, overlay -> overlay
+
 let speech_body ?(provider = "") route (request : PM.speech_request) =
   match route.PM.id with
   | "openai-speech" ->
       PM.openai_speech_body ~language_allowed:(provider = "opencode") request
-  | "cartesia-speech" -> Ok (PM.cartesia_speech_body request)
-  | "deepgram-speech" -> Ok (PM.deepgram_speech_body request)
-  | "elevenlabs-speech" -> Ok (PM.elevenlabs_speech_body request)
-  | "xai-speech" -> Ok (PM.xai_speech_body request)
-  | "google-speech" -> Ok (PM.google_speech_body request)
+  | "cartesia-speech" -> PM.cartesia_speech_body request
+  | "deepgram-speech" -> PM.deepgram_speech_body request
+  | "elevenlabs-speech" -> PM.elevenlabs_speech_body request
+  | "xai-speech" -> PM.xai_speech_body request
+  | "google-speech" -> PM.google_speech_body request
   | _ -> PM.openai_speech_body request
 
+let speech_provider_error provider status message =
+  SM.Provider_request
+    {
+      provider;
+      reason = "provider";
+      message;
+      status = Some status;
+      retry_after_ms = None;
+    }
+
+(* Core Generate.speech streams (core/generate.ts): mode is stream on
+   every route, mime comes from the requested format. *)
 let generate_speech env payload =
   let ref = Option.get (SM.model_ref payload) in
   let* resolved = resolve env ref "speech" in
@@ -2180,6 +2384,13 @@ let generate_speech env payload =
       let timestamps =
         Json.find "timestamps" payload = Some (Json.Bool true)
       in
+      let voice, voice_json =
+        match Json.find "voice" payload with
+        | Some (Json.String voice) -> (Some voice, None)
+        | Some (Json.Object _ as voice) ->
+            (string_field voice "id", Some voice)
+        | _ -> (None, None)
+      in
       let precheck =
         if not (Ai_speech.valid_speed (float_field payload "speed")) then
           Error
@@ -2187,12 +2398,26 @@ let generate_speech env payload =
                { message = "speech speed must be positive"; field = None })
         else
           match
-            Ai_speech.check_unsupported ~route:route.PM.id
+            Ai_speech.check_unsupported_full ~route:route.PM.id
+              ~provider:ref.provider
+              ~language_allowed:(ref.provider = "opencode")
+              ~speed:(float_field payload "speed")
+              ~language:(string_field payload "language")
               ~model:resolved.model.model_id ~format ~timestamps
-              ~instructions:(string_field payload "instructions")
-              ~voice:(string_field payload "voice") ~stream:false
+              ~instructions:(string_field payload "instructions") ~voice
+              ~stream:true ()
           with
           | Some u ->
+              let field =
+                let prefix = "media." in
+                if
+                  String.length u.operation > String.length prefix
+                  && String.sub u.operation 0 (String.length prefix) = prefix
+                then
+                  String.sub u.operation (String.length prefix)
+                    (String.length u.operation - String.length prefix)
+                else u.operation
+              in
               Error
                 (SM.Unsupported_model
                    {
@@ -2200,127 +2425,264 @@ let generate_speech env payload =
                      model = resolved.model.model_id;
                      capability = u.operation;
                      message =
-                       Printf.sprintf "%s does not support %s" u.route
-                         u.operation;
+                       Printf.sprintf "%s/%s does not support %s" u.provider
+                         u.route field;
                    })
           | None -> Ok ()
       in
       (match precheck with
        | Error error -> Error error
        | Ok () ->
-      let request =
-        PM.speech_request ~model:resolved.model.model_id ~timestamps
-          ~text:(Option.value (string_field payload "text") ~default:"")
-          ?voice:(string_field payload "voice")
-          ?instructions:(string_field payload "instructions") ?format
-          ?speed:(float_field payload "speed")
-          ?language:(string_field payload "language")
-          ?native:(Json.find "native" payload) ()
-      in
-      (match speech_body ~provider:ref.provider route request with
-       | Error error -> Error (media_error ref.provider error)
-       | Ok body ->
-           let path =
-             PM.path_of route ~model:resolved.model.model_id
-               ~voice:(Option.value request.voice ~default:"") ~edit:false
+           (* Model native defaults under request native; settings
+              body under request http.body (mergeTransport). *)
+           let native =
+             merge_opt (settings_native resolved)
+               (Json.find "native" payload)
            in
-           let path =
-             if route.PM.id = "deepgram-speech" then
-               let query = PM.deepgram_speech_query request in
-               if query = "" then path else path ^ "?" ^ query
-             else path
+           let http_body =
+             merge_opt (body_overlay resolved) (http_body_of payload)
            in
-           let headers =
-             if route.PM.id = "cartesia-speech" then
-               [ ("Cartesia-Version", "2025-04-16") ]
-             else []
+           let request =
+             PM.speech_request ~model:resolved.model.model_id ~timestamps
+               ~stream:true
+               ~text:(Option.value (string_field payload "text") ~default:"")
+               ?voice ?voice_json
+               ?instructions:(string_field payload "instructions") ?format
+               ?speed:(float_field payload "speed")
+               ?language:(string_field payload "language") ?native ?http_body
+               ()
            in
-           let* info, bytes =
-             post env resolved route ~path ~body:(Json.to_string body)
-               ~headers secret
-           in
-           (* Google media finish outcome gates success. *)
-           let* () =
-             if route.PM.id = "google-speech" then
-               match Json.parse bytes with
-               | Ok json -> (
-                   match
-                     google_outcome_error ~status:info.status ref.provider "speech" json
-                   with
-                   | Some error -> Error error
-                   | None -> Ok ())
-               | Error _ -> Ok ()
-             else Ok ()
-           in
-           (* Google returns base64 audio in JSON. *)
-           let bytes =
-             if route.PM.id = "google-speech" then
-               match Json.parse bytes with
-               | Ok json -> (
-                   match
-                     Option.bind (Json.find "candidates" json) (function
-                       | Json.Array (first :: _) ->
-                           Option.bind (Json.find "content" first) (fun c ->
-                               Json.find "parts" c)
-                       | _ -> None)
-                   with
-                   | Some (Json.Array parts) ->
-                       List.fold_left
-                         (fun acc part ->
-                           match Json.find "inlineData" part with
-                           | Some inline ->
-                               acc
-                               ^ PM.base64_decode
-                                   (Option.value
-                                      (string_field inline "data")
-                                      ~default:"")
-                           | None -> acc)
-                         "" parts
-                   | _ -> bytes)
-               | Error _ -> bytes
-             else bytes
-           in
-           (* ElevenLabs timestamped speech streams NDJSON records;
-              collecting without a complete record/finish is the
-              retryable incomplete-stream failure, never empty
-              audio success (collectSpeechResponse). *)
-           let* bytes =
-             if route.PM.id = "elevenlabs-speech" && timestamps then
-               let records = Ai_speech.records_of_chunks [ bytes ] in
-               let events =
-                 if records = [] then []
-                 else Ai_speech.event_types_of_records records
-               in
-               match
-                 Ai_media_outcomes.collect_response ~modality:"speech" events
-               with
-               | Ok _ ->
-                   Ok
-                     (String.concat ""
-                        (List.map
-                           (fun (record : Ai_speech.record) ->
-                             PM.base64_decode record.audio_base64)
-                           records))
-               | Error error ->
-                   Error
-                     (SM.Provider_request
-                        {
-                          provider = ref.provider;
-                          reason = "provider";
-                          message = error.problem;
-                          status = Some info.status;
-                          retry_after_ms = None;
-                        })
-             else Ok bytes
-           in
-           let mime =
-             match
-               Provider_transport.header_value "content-type" info.headers
-             with
-             | Some mime when route.PM.id <> "google-speech" -> mime
-             | _ -> SM.speech_mime format
-           in
-           Ok (mime, bytes)))
+           (match speech_body ~provider:ref.provider route request with
+            | Error error -> Error (media_error ref.provider error)
+            | Ok body -> (
+                let query_result =
+                  match route.PM.id with
+                  | "deepgram-speech" -> PM.deepgram_speech_query request
+                  | "elevenlabs-speech" -> PM.elevenlabs_speech_query request
+                  | _ -> Ok []
+                in
+                match query_result with
+                | Error error -> Error (media_error ref.provider error)
+                | Ok body_query ->
+                    let path =
+                      match route.PM.id with
+                      | "cartesia-speech" -> PM.cartesia_speech_path request
+                      | "elevenlabs-speech" ->
+                          PM.elevenlabs_speech_path request
+                      | "google-speech" ->
+                          PM.google_speech_path
+                            ~model:resolved.model.model_id ~stream:true
+                      | _ ->
+                          PM.path_of route ~model:resolved.model.model_id
+                            ~voice:(Option.value request.voice ~default:"")
+                            ~edit:false
+                    in
+                    let path =
+                      append_query path
+                        (apply_query_fields body_query
+                           (http_query_of payload))
+                    in
+                    let headers =
+                      (if route.PM.id = "cartesia-speech" then
+                         [ ("Cartesia-Version", PM.cartesia_api_version) ]
+                       else [])
+                      @ http_headers_of payload
+                    in
+                    let* info, bytes =
+                      post env resolved route ~path
+                        ~body:(Json.to_string body) ~headers ~overlay:false
+                        secret
+                    in
+                    let status = info.status in
+                    let incomplete message =
+                      Error (speech_provider_error ref.provider status message)
+                    in
+                    let* bytes =
+                      match route.PM.id with
+                      | "openai-speech"
+                        when PM.openai_speech_supports_sse
+                               resolved.model.model_id
+                             && not
+                                  (match
+                                     Option.bind http_body
+                                       (Json.find "stream_format")
+                                   with
+                                   | Some (Json.String "audio") -> true
+                                   | _ -> false) ->
+                          (* SSE delta frames; speech.audio.done required. *)
+                          let frames = Stream.parse_all bytes in
+                          let rec go audio done_ = function
+                            | [] ->
+                                if done_ then Ok audio
+                                else
+                                  incomplete
+                                    "The speech stream completed without a \
+                                     finish event"
+                            | frame :: rest -> (
+                                match Ai_speech.classify_openai_frame frame with
+                                | Some (Ai_speech.Invalid_output _) ->
+                                    incomplete
+                                      (Printf.sprintf
+                                         "OpenAI Speech returned an invalid \
+                                          stream frame: %s"
+                                         frame)
+                                | _ -> (
+                                    match Json.parse frame with
+                                    | Ok json -> (
+                                        match string_field json "type" with
+                                        | Some "speech.audio.delta" ->
+                                            go
+                                              (audio
+                                              ^ PM.base64_decode
+                                                  (Option.value
+                                                     (string_field json
+                                                        "audio")
+                                                     ~default:""))
+                                              done_ rest
+                                        | Some "speech.audio.done" ->
+                                            go audio true rest
+                                        | _ -> go audio done_ rest)
+                                    | Error _ -> go audio done_ rest))
+                          in
+                          go "" false frames
+                      | "cartesia-speech" ->
+                          let frames = Stream.parse_all bytes in
+                          let rec go audio done_ = function
+                            | [] ->
+                                if done_ then Ok audio
+                                else
+                                  incomplete
+                                    "The speech stream completed without a \
+                                     finish event"
+                            | frame :: rest -> (
+                                match Ai_speech.classify_cartesia_frame frame with
+                                | Some (Ai_speech.Invalid_request message) ->
+                                    incomplete message
+                                | _ -> (
+                                    match Json.parse frame with
+                                    | Ok json -> (
+                                        match string_field json "type" with
+                                        | Some "chunk" ->
+                                            go
+                                              (audio
+                                              ^ PM.base64_decode
+                                                  (Option.value
+                                                     (string_field json "data")
+                                                     ~default:""))
+                                              done_ rest
+                                        | Some "done" -> go audio true rest
+                                        | _ -> go audio done_ rest)
+                                    | Error _ -> go audio done_ rest))
+                          in
+                          go "" false frames
+                      | "google-speech" ->
+                          (* streamGenerateContent?alt=sse chunks; a
+                             finishReason is required, blocked fails. *)
+                          let frames = Stream.parse_all bytes in
+                          let documents =
+                            if frames = [] then [ bytes ] else frames
+                          in
+                          let rec go audio finished = function
+                            | [] ->
+                                if finished then Ok audio
+                                else
+                                  incomplete
+                                    "The speech stream completed without a \
+                                     finish event"
+                            | frame :: rest -> (
+                                match Json.parse frame with
+                                | Error _ -> go audio finished rest
+                                | Ok json -> (
+                                    match
+                                      google_outcome_error ~status
+                                        ref.provider "speech" json
+                                    with
+                                    | Some error
+                                      when Ai_speech.classify_google_body
+                                             frame
+                                           <> None
+                                           || Option.bind
+                                                (match
+                                                   Json.find "candidates" json
+                                                 with
+                                                 | Some (Json.Array (c :: _)) ->
+                                                     Some c
+                                                 | _ -> None)
+                                                (fun c ->
+                                                  string_field c
+                                                    "finishReason")
+                                              <> None ->
+                                        Error error
+                                    | _ ->
+                                        let parts =
+                                          match Json.find "candidates" json with
+                                          | Some (Json.Array (first :: _)) -> (
+                                              match
+                                                Option.bind
+                                                  (Json.find "content" first)
+                                                  (Json.find "parts")
+                                              with
+                                              | Some (Json.Array parts) -> parts
+                                              | _ -> [])
+                                          | _ -> []
+                                        in
+                                        let audio =
+                                          List.fold_left
+                                            (fun acc part ->
+                                              match
+                                                Json.find "inlineData" part
+                                              with
+                                              | Some inline ->
+                                                  acc
+                                                  ^ PM.base64_decode
+                                                      (Option.value
+                                                         (string_field inline
+                                                            "data")
+                                                         ~default:"")
+                                              | None -> acc)
+                                            audio parts
+                                        in
+                                        let finished =
+                                          finished
+                                          ||
+                                          match Json.find "candidates" json with
+                                          | Some (Json.Array (first :: _)) ->
+                                              string_field first
+                                                "finishReason"
+                                              <> None
+                                          | _ -> false
+                                        in
+                                        go audio finished rest))
+                          in
+                          go "" false documents
+                      | "elevenlabs-speech" when timestamps ->
+                          let records = Ai_speech.records_of_chunks [ bytes ] in
+                          if records = [] then
+                            incomplete
+                              "The speech stream completed without a finish \
+                               event"
+                          else
+                            Ok
+                              (String.concat ""
+                                 (List.map
+                                    (fun (record : Ai_speech.record) ->
+                                      PM.base64_decode record.audio_base64)
+                                    records))
+                      | "xai-speech" when timestamps -> (
+                          match Json.parse bytes with
+                          | Ok json -> (
+                              match string_field json "audio" with
+                              | Some audio -> Ok (PM.base64_decode audio)
+                              | None ->
+                                  incomplete
+                                    "xAI Speech returned no audio")
+                          | Error _ ->
+                              incomplete "xAI Speech returned no audio")
+                      | _ -> Ok bytes
+                    in
+                    if bytes = "" then
+                      incomplete "The provider returned no audio"
+                    else Ok (SM.speech_mime format, bytes))))
 
 (* ---------- generate.video ---------- *)
 
@@ -2367,42 +2729,46 @@ let video_create env payload =
         if ref.provider = "minimax" then Ai_media_jobs.minimax_video_base base
         else base
       in
-      let frame_of name =
-        match Json.find name payload with
-        | Some (Json.String url) -> Some (Ai_media_jobs.frame_url url)
-        | Some (Json.Object _ as obj) ->
+      let frame_of_json = function
+        | Json.String url -> Some (Ai_media_jobs.frame_url url)
+        | Json.Object _ as obj ->
+            let mime =
+              match string_field obj "mediaType" with
+              | Some _ as t -> t
+              | None -> string_field obj "mime"
+            in
+            let url =
+              match (string_field obj "url", string_field obj "data") with
+              | Some _ as url, _ -> url
+              | None, Some data ->
+                  Some
+                    (Printf.sprintf "data:%s;base64,%s"
+                       (Option.value mime ~default:"application/octet-stream")
+                       data)
+              | None, None -> None
+            in
             Some
               {
-                Ai_media_jobs.url = string_field obj "url";
-                file_id = string_field obj "file_id";
-                media_type =
-                  (match string_field obj "mediaType" with
-                   | Some _ as t -> t
-                   | None -> string_field obj "mime");
+                Ai_media_jobs.url;
+                file_id =
+                  (match string_field obj "file_id" with
+                   | Some _ as id -> id
+                   | None -> string_field obj "id");
+                media_type = mime;
                 provider = string_field obj "provider";
               }
         | _ -> None
       in
+      let frame_of name =
+        Option.bind (Json.find name payload) frame_of_json
+      in
       let references =
         match Json.find "references" payload with
-        | Some (Json.Array items) ->
-            List.filter_map
-              (function
-                | Json.String url -> Some (Ai_media_jobs.frame_url url)
-                | Json.Object _ as obj ->
-                    Some
-                      {
-                        Ai_media_jobs.url = string_field obj "url";
-                        file_id = string_field obj "file_id";
-                        media_type =
-                          (match string_field obj "mediaType" with
-                           | Some _ as t -> t
-                           | None -> string_field obj "mime");
-                        provider = string_field obj "provider";
-                      }
-                | _ -> None)
-              items
+        | Some (Json.Array items) -> List.filter_map frame_of_json items
         | _ -> []
+      in
+      let native =
+        merge_opt (settings_native resolved) (Json.find "native" payload)
       in
       let body_result =
         Ai_media_jobs.video_body
@@ -2419,54 +2785,29 @@ let video_create env payload =
                (match Json.find "sound" payload with
                 | Some (Json.Bool sound) -> Some sound
                 | _ -> None)
-             ?native:(Json.find "native" payload)
-             ())
+             ?native ())
       in
       match body_result with
       | Error e ->
           Error (SM.Invalid_request { message = e.message; field = None })
       | Ok body ->
       let body =
-        let overlay =
-          match (settings_native resolved, body_overlay resolved) with
-          | Some native, Some overlay -> Some (PM.merge native overlay)
-          | Some _ as native, None -> native
-          | None, overlay -> overlay
-        in
-        match overlay with
+        match merge_opt (body_overlay resolved) (http_body_of payload) with
         | Some overlay -> PM.merge body overlay
         | None -> body
       in
-      let http = Json.find "http" payload in
-      let extra_headers =
-        match Option.bind http (fun h -> Json.find "headers" h) with
-        | Some (Json.Object fields) ->
-            List.filter_map
-              (function
-                | name, Json.String value -> Some (name, value) | _ -> None)
-              fields
-        | _ -> []
-      in
-      let query =
-        match Option.bind http (fun h -> Json.find "query" h) with
-        | Some (Json.Object fields) ->
-            List.filter_map
-              (function
-                | name, Json.String value ->
-                    Some (url_encode name ^ "=" ^ url_encode value)
-                | _ -> None)
-              fields
-        | _ -> []
+      let start_path =
+        if ref.provider = "xai" then Ai_media_jobs.xai_video_path native
+        else start_path
       in
       let url =
-        join_url base start_path
-        ^ if query = [] then "" else "?" ^ String.concat "&" query
+        append_query (join_url base start_path) (http_query_of payload)
       in
       let request =
         Provider_transport.make_request ~url ~body:(Json.to_string body)
           ~headers:
             (("User-Agent", env.user_agent)
-            :: headers_for resolved secret @ extra_headers)
+            :: headers_for resolved secret @ http_headers_of payload)
           ~auth:(auth_of resolved secret) ()
       in
       (match env.http request with
@@ -2476,9 +2817,21 @@ let video_create env payload =
              parse_json_body ~status:info.status ref.provider text
            in
            let provider_id =
-             match string_field json "id" with
-             | Some id -> Some id
-             | None -> string_field json "task_id"
+             match ref.provider with
+             | "xai" -> string_field json "request_id"
+             | "minimax" -> string_field json "task_id"
+             | _ -> string_field json "id"
+           in
+           let start_status =
+             let doc =
+               if ref.provider = "minimax" then
+                 match Json.find "task" json with
+                 | Some (Json.Object _ as task) -> task
+                 | _ -> json
+               else json
+             in
+             Option.bind (string_field doc "status")
+               (Ai_media_jobs.video_status_of ~provider:ref.provider)
            in
            (match provider_id with
             | None ->
@@ -2490,6 +2843,27 @@ let video_create env payload =
                        message =
                          Printf.sprintf "%s/%s returned no video job"
                            ref.provider ref.id;
+                       status = Some info.status;
+                       retry_after_ms = None;
+                     })
+            | Some provider_id
+              when match start_status with
+                   | Some ("failed" | "cancelled" | "expired") -> true
+                   | _ -> false ->
+                let message =
+                  match
+                    Ai_media_jobs.video_result_of ~provider:ref.provider
+                      ~id:provider_id json
+                  with
+                  | Error e -> e.message
+                  | Ok _ -> "Video generation failed"
+                in
+                Error
+                  (SM.Provider_request
+                     {
+                       provider = ref.provider;
+                       reason = "provider";
+                       message;
                        status = Some info.status;
                        retry_after_ms = None;
                      })
@@ -2547,6 +2921,7 @@ let video_get env id =
                       [
                         ("id", Json.String id);
                         ("status", Json.String "error");
+                        ("reason", Json.String "failed");
                         ("error", Json.String error.message);
                       ])
                else Error (provider_error ref.provider error)
@@ -2556,7 +2931,9 @@ let video_get env id =
                in
                let doc =
                  if ref.provider = "minimax" then
-                   Option.value (Json.find "task" json) ~default:json
+                   match Json.find "task" json with
+                   | Some (Json.Object _ as task) -> task
+                   | _ -> json
                  else json
                in
                let raw_status =
@@ -2578,6 +2955,7 @@ let video_get env id =
                             [
                               ("id", Json.String id);
                               ("status", Json.String "error");
+                              ("reason", Json.String "failed");
                               ("error", Json.String e.message);
                             ])
                    | Ok result ->
@@ -2647,11 +3025,17 @@ let video_get env id =
                      | Error e -> e.message
                      | Ok _ -> "Video generation failed"
                    in
+                   let reason =
+                     match status with
+                     | Some ("cancelled" | "expired" as reason) -> reason
+                     | _ -> "failed"
+                   in
                    Ok
                      (Json.Object
                         [
                           ("id", Json.String id);
                           ("status", Json.String "error");
+                          ("reason", Json.String reason);
                           ("error", Json.String message);
                         ])))
 (* ---------- media job ops + Files API ---------- *)
@@ -2705,7 +3089,11 @@ let image_job_start env payload =
       ?resolution:(string_field payload "resolution") ~images
       ?native:(Json.find "native" payload) ()
   in
-  match image_body route request with
+  match
+    image_body ~provider:ref.provider
+      ~base_url:(base_url_of resolved route) ~default_response_format:None
+      route request
+  with
   | Error error -> Error (media_error ref.provider error)
   | Ok body ->
       let path =
@@ -2824,67 +3212,191 @@ let image_job_cancel env payload = image_job_read env payload "cancel"
    file_id a Media.ref carries; download carries the provider
    credential only on the provider origin and follows redirects
    by hand so it never leaks cross-origin (media-io.ts). *)
+(* URL.origin: scheme/host lowercased, default port dropped,
+   userinfo/query/fragment never part of it. *)
 let origin_of url =
   match String.index_opt url ':' with
   | None -> url
   | Some colon -> (
+      let scheme = String.lowercase_ascii (String.sub url 0 colon) in
       let rest =
         String.sub url (colon + 1) (String.length url - colon - 1)
       in
       if String.length rest >= 2 && String.sub rest 0 2 = "//" then
-        let host = String.sub rest 2 (String.length rest - 2) in
-        let host =
-          match String.index_opt host '/' with
-          | Some slash -> String.sub host 0 slash
-          | None -> host
+        let authority = String.sub rest 2 (String.length rest - 2) in
+        let authority =
+          let stop =
+            List.fold_left
+              (fun acc c ->
+                match String.index_opt authority c with
+                | Some i -> min acc i
+                | None -> acc)
+              (String.length authority) [ '/'; '?'; '#' ]
+          in
+          String.sub authority 0 stop
         in
-        String.sub url 0 colon ^ "://" ^ host
-      else url)
+        let authority =
+          match String.rindex_opt authority '@' with
+          | Some at ->
+              String.sub authority (at + 1)
+                (String.length authority - at - 1)
+          | None -> authority
+        in
+        let host, port =
+          if String.length authority > 0 && authority.[0] = '[' then
+            match String.index_opt authority ']' with
+            | Some close ->
+                let host = String.sub authority 0 (close + 1) in
+                let port =
+                  if
+                    close + 1 < String.length authority
+                    && authority.[close + 1] = ':'
+                  then
+                    Some
+                      (String.sub authority (close + 2)
+                         (String.length authority - close - 2))
+                  else None
+                in
+                (host, port)
+            | None -> (authority, None)
+          else
+            match String.rindex_opt authority ':' with
+            | Some i ->
+                ( String.sub authority 0 i,
+                  Some
+                    (String.sub authority (i + 1)
+                       (String.length authority - i - 1)) )
+            | None -> (authority, None)
+        in
+        let port =
+          match (scheme, port) with
+          | "http", Some "80" | "https", Some "443" | _, Some "" -> None
+          | _, port -> port
+        in
+        scheme ^ "://" ^ String.lowercase_ascii host
+        ^ match port with Some port -> ":" ^ port | None -> ""
+      else scheme ^ ":")
 
+(* URL.parse(location, current): absolute, scheme-relative,
+   root-relative, and path-relative locations. *)
+let resolve_location current location =
+  let has_scheme =
+    match String.index_opt location ':' with
+    | Some colon ->
+        colon > 0
+        && String.for_all
+             (fun c ->
+               (c >= 'A' && c <= 'Z')
+               || (c >= 'a' && c <= 'z')
+               || (c >= '0' && c <= '9')
+               || c = '+' || c = '-' || c = '.')
+             (String.sub location 0 colon)
+    | None -> false
+  in
+  if has_scheme then Some location
+  else if String.length location >= 2 && String.sub location 0 2 = "//" then
+    match String.index_opt current ':' with
+    | Some colon -> Some (String.sub current 0 colon ^ ":" ^ location)
+    | None -> None
+  else if location <> "" && location.[0] = '/' then
+    Some (origin_of current ^ location)
+  else if location = "" then None
+  else
+    (* relative to the current path's directory, dot segments folded *)
+    let base =
+      match String.index_opt current '?' with
+      | Some i -> String.sub current 0 i
+      | None -> current
+    in
+    let base =
+      match String.index_opt base '#' with
+      | Some i -> String.sub base 0 i
+      | None -> base
+    in
+    match String.rindex_opt base '/' with
+    | None -> None
+    | Some slash ->
+        let dir = String.sub base 0 (slash + 1) in
+        let joined = dir ^ location in
+        let origin = origin_of joined in
+        let path =
+          String.sub joined (String.length origin)
+            (String.length joined - String.length origin)
+        in
+        let segments =
+          List.fold_left
+            (fun acc segment ->
+              match segment with
+              | "" | "." -> acc
+              | ".." -> ( match acc with _ :: rest -> rest | [] -> [])
+              | segment -> segment :: acc)
+            [] (String.split_on_char '/' path)
+        in
+        Some
+          (origin ^ "/"
+          ^ String.concat "/" (List.rev segments))
+
+(* media-io.ts download: credentials ride only while every hop stays
+   on the origin they were issued for; a cross-origin hop goes out
+   bare and never regains them, even back on the provider origin. *)
 let download_asset ?provider_origin env resolved secret url =
   let provider_origin =
     match provider_origin with
-    | Some origin -> origin
+    | Some origin -> origin_of origin
     | None -> (
         match setting_of resolved "baseURL" with
         | Some base -> origin_of base
         | None -> origin_of url)
   in
-  let rec go url redirects =
-    if redirects > 10 then
-      Error
-        (SM.Invalid_request
-           {
-             message =
-               Printf.sprintf
-                 "Media download from %s exceeded 10 redirects" url;
-             field = None;
-           })
-    else
-      let same_origin = origin_of url = provider_origin in
-      let request =
-        Provider_transport.make_request ~url ~body:"" ~method_:"GET"
-          ~headers:
-            (if same_origin then headers_for resolved secret else [])
-          ~auth:(if same_origin then auth_of resolved secret else No_auth)
-          ()
-      in
-      match env.http request with
-      | Error error -> Error (provider_error resolved.model.provider_id error)
-      | Ok (info, bytes) -> (
-          match
-            ( info.status,
-              Provider_transport.header_value "location" info.headers )
-          with
-          | (301 | 302 | 303 | 307 | 308), Some location ->
-              go location (redirects + 1)
-          | _ -> Ok (info, bytes))
+  let rec go current redirects credentialed =
+    let credentialed =
+      credentialed && origin_of current = provider_origin
+    in
+    let request =
+      Provider_transport.make_request ~url:current ~body:"" ~method_:"GET"
+        ~headers:
+          (if credentialed then headers_for resolved secret else [])
+        ~auth:(if credentialed then auth_of resolved secret else No_auth)
+        ()
+    in
+    match env.http request with
+    | Error error -> Error (provider_error resolved.model.provider_id error)
+    | Ok (info, bytes) -> (
+        match
+          ( info.status,
+            Provider_transport.header_value "location" info.headers )
+        with
+        | (301 | 302 | 303 | 307 | 308), Some location ->
+            if redirects >= 10 then
+              Error
+                (SM.Invalid_request
+                   {
+                     message =
+                       Printf.sprintf
+                         "Media download from %s exceeded 10 redirects" url;
+                     field = None;
+                   })
+            else
+              (match resolve_location current location with
+               | None ->
+                   Error
+                     (SM.Invalid_request
+                        {
+                          message =
+                            Printf.sprintf
+                              "Media download from %s redirected to invalid                                location %s"
+                              url location;
+                          field = None;
+                        })
+               | Some next -> go next (redirects + 1) credentialed)
+        | _ -> Ok (info, bytes))
   in
-  go url 0
+  go url 0 true
 
 (* Video cancel per protocol spec: google POST .../cancel,
-   seedance/minimax DELETE the task, openrouter/xai Unsupported
-   (ai_media_jobs.video_cancel_spec). *)
+   seedance/minimax/xai DELETE the job, openrouter has no cancel
+   endpoint (ai_media_jobs.video_cancel_spec). Unsupported maps to
+   InvalidRequest (core/generate.ts providerError). *)
 let video_cancel env id =
   match Hashtbl.find_opt env.video_jobs id with
   | None ->
@@ -2900,14 +3412,7 @@ let video_cancel env id =
           video_route ref.provider )
       with
       | Error e, _ ->
-          Error
-            (SM.Unsupported_model
-               {
-                 provider = ref.provider;
-                 model = ref.id;
-                 capability = "video";
-                 message = e.message;
-               })
+          Error (SM.Invalid_request { message = e.message; field = None })
       | Ok (method_, path), Some (default_base, _start, _status) ->
           let base =
             let base =
@@ -2944,6 +3449,27 @@ let video_cancel env id =
 (* Video download: result URLs on the provider origin (OpenRouter
    content URLs, Google uri delivery) only download with the API
    key (route/media.ts headers); cross-origin redirects strip it. *)
+(* Download one result URL of a known job with the provider
+   credential scoped to the provider origin (media-io.ts). *)
+let video_download_url env id url =
+  match Hashtbl.find_opt env.video_jobs id with
+  | None ->
+      Error
+        (SM.Video_not_found
+           { id; message = Printf.sprintf "Video not found: %s" id })
+  | Some (ref, _provider_id) ->
+      let* resolved = resolve env ref "video" in
+      let* secret = require_secret resolved in
+      let provider_origin =
+        match video_route ref.provider with
+        | Some (default_base, _, _) ->
+            origin_of
+              (Option.value (setting_of resolved "baseURL")
+                 ~default:default_base)
+        | None -> origin_of url
+      in
+      download_asset ~provider_origin env resolved secret url
+
 let video_download env id =
   let* json = video_get env id in
   match string_field json "status" with
