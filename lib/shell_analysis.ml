@@ -3492,7 +3492,7 @@ let requests ?home ?shell ?(once = false) ~cwd ~has_shell_deny command =
             {
               action = "external_directory";
               resources = external_resources;
-              save = (if once then None else Some [ "*" ]);
+              save = (if once then None else Some external_resources);
               reason = None;
             };
           ]

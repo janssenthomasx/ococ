@@ -1617,7 +1617,8 @@ let handler ctx producer (request : Http_server.request)
            | None -> ())
        | "session.switchAgent", Some id -> (
            match Session_store.get ctx.store id with
-           | Some { Session.agent = Some agent; _ } ->
+           | Some { Session.agent = Some agent; _ }
+             when previous_agent <> Some agent ->
                session_agent_selected producer ~session_id:id ~agent
                  ?previous:previous_agent ()
            | _ -> ())

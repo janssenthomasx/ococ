@@ -754,9 +754,19 @@ let session_create ctx request =
   let projectID =
     if ctx.project_id = "" then None else Some ctx.project_id
   in
+  let permissions =
+    match Json.find "permissions" payload with
+    | Some (Json.Array _ as value) -> Some value
+    | _ -> None
+  in
+  let metadata =
+    match Json.find "metadata" payload with
+    | Some (Json.Object fields) -> Some fields
+    | _ -> None
+  in
   match
     Session_store.create ctx.store ?id ?parentID ?projectID ?agent ?model
-      ?title ?location ()
+      ?title ?location ?metadata ?permissions ()
   with
   | Ok session ->
       Option.iter (fun persist -> persist session) ctx.persist_session;
@@ -801,13 +811,26 @@ let session_update ctx request params =
   with_session ctx params (fun _ session ->
       let* payload = parse_body request in
       let* title = string_field payload "title" in
+      let changed = ref false in
       (match title with
        | Some title when title <> "" ->
            session.Session.title <- Some title;
-           Session.touch session;
-           Option.iter (fun persist -> persist session)
-             ctx.persist_session
+           changed := true
        | _ -> ());
+      (match Json.find "permissions" payload with
+       | Some (Json.Array _ as value) ->
+           session.Session.permissions <- Some value;
+           changed := true
+       | _ -> ());
+      (match Json.find "metadata" payload with
+       | Some (Json.Object fields) ->
+           session.Session.metadata <- Some fields;
+           changed := true
+       | _ -> ());
+      if !changed then begin
+        Session.touch session;
+        Option.iter (fun persist -> persist session) ctx.persist_session
+      end;
       Ok no_content)
 
 let session_switch_agent ctx request params =
@@ -816,10 +839,24 @@ let session_switch_agent ctx request params =
       let* agent = string_field payload "agent" in
       match agent with
       | Some agent ->
-          session.Session.agent <- Some agent;
-          Session.touch session;
-          Option.iter (fun persist -> persist session)
-            ctx.persist_session;
+          (* switchAgent: same agent (stored, or last assistant's
+             when unset) is a no-op: no write, no event. *)
+          let current =
+            match session.Session.agent with
+            | Some _ as value -> value
+            | None ->
+                Session.history session
+                |> List.rev
+                |> List.find_map (function
+                     | Message.Assistant { agent; _ } -> Some agent
+                     | _ -> None)
+          in
+          if current <> Some agent then begin
+            session.Session.agent <- Some agent;
+            Session.touch session;
+            Option.iter (fun persist -> persist session)
+              ctx.persist_session
+          end;
           Ok no_content
       | None ->
           Error (invalid_request ~field:"agent" "agent is required"))
@@ -830,10 +867,21 @@ let session_switch_model ctx request params =
       let* model = model_ref_field payload in
       match model with
       | Some model ->
-          session.Session.model <- Some model;
-          Session.touch session;
-          Option.iter (fun persist -> persist session)
-            ctx.persist_session;
+          let same =
+            match session.Session.model with
+            | Some current ->
+                current.Message.providerID = model.Message.providerID
+                && current.Message.id = model.Message.id
+                && Option.value current.Message.variant ~default:"default"
+                   = Option.value model.Message.variant ~default:"default"
+            | None -> false
+          in
+          if not same then begin
+            session.Session.model <- Some model;
+            Session.touch session;
+            Option.iter (fun persist -> persist session)
+              ctx.persist_session
+          end;
           Ok no_content
       | None ->
           Error (invalid_request ~field:"model" "model is required"))

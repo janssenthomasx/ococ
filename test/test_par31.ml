@@ -236,15 +236,12 @@ let () =
   check "native permissions diag" (has_diag diags Config.Invalid [ "permissions" ]);
   let _, diags = normalize {|{"plugin":["pkg"],"plugins":"x"}|} in
   check "native plugins diag" (has_diag diags Config.Invalid [ "plugins" ]);
-  (* enabled_providers non-array still denies *)
+  (* enabled_providers non-array: present+nonEmpty, no values, so
+     normalizePolicies generates no deny (normalize.ts:458) *)
   let json, diags = normalize {|{"enabled_providers":"x"}|} in
   check "enabled non-array diag"
     (has_diag diags Config.Invalid [ "enabled_providers" ]);
-  check "enabled non-array deny"
-    (match field json [ "policies" ] with
-     | Some (Json.Array [ Json.Object policy ]) ->
-         List.assoc_opt "effect" policy = Some (Json.String "deny")
-     | _ -> false);
+  check "enabled non-array no deny" (field json [ "policies" ] = None);
   (* policies non-array diagnosed *)
   let _, diags = normalize {|{"policies":"x"}|} in
   check "policies non-array diag" (has_diag diags Config.Invalid [ "policies" ]);

@@ -182,7 +182,7 @@ let save_pattern resource =
   in
   first ^ " *"
 
-let permission_requests ~cwd (input : input) =
+let permission_requests_result ?(has_shell_deny = false) ~cwd (input : input) =
   let workdir = resolve ~cwd (Option.value input.workdir ~default:cwd) in
   let external_req =
     if contains ~root:(normalize cwd) workdir then []
@@ -190,8 +190,8 @@ let permission_requests ~cwd (input : input) =
       [
         {
           action = "external_directory";
-          resources = [ dirname workdir ^ "/*" ];
-          save = Some [ "*" ];
+          resources = [ workdir ^ "/*" ];
+          save = Some [ workdir ^ "/*" ];
         };
       ]
   in
@@ -201,22 +201,30 @@ let permission_requests ~cwd (input : input) =
      the exact command and any directory without saving. *)
   let home = Sys.getenv_opt "HOME" in
   match
-    Shell_analysis.requests ?home ~cwd:workdir ~has_shell_deny:false
-      input.command
+    Shell_analysis.requests ?home ~cwd:workdir ~has_shell_deny input.command
   with
-  | Shell_analysis.Unverifiable _ ->
-      external_req
-      @ [ { action = "shell"; resources = [ input.command ]; save = None } ]
+  | Shell_analysis.Unverifiable message -> Error message
   | Shell_analysis.Requests requests ->
-      external_req
-      @ List.map
-          (fun (request : Shell_analysis.request) ->
-            {
-              action = request.action;
-              resources = request.resources;
-              save = request.save;
-            })
-          requests
+      Ok
+        (external_req
+        @ List.map
+            (fun (request : Shell_analysis.request) ->
+              {
+                action = request.action;
+                resources = request.resources;
+                save = request.save;
+              })
+            requests)
+
+let permission_requests ?has_shell_deny ~cwd input =
+  match permission_requests_result ?has_shell_deny ~cwd input with
+  | Ok requests -> requests
+  | Error _ ->
+      (* Callers without an error channel keep the ask-exact shape. *)
+      [
+        { action = "external_directory"; resources = [ "*" ]; save = None };
+        { action = "shell"; resources = [ input.command ]; save = None };
+      ]
 
 (* ---------- shell selection (shell/select.ts, Linux) ---------- *)
 
@@ -476,6 +484,7 @@ let shell_id_of_pid pid =
   Printf.sprintf "sh_%012x" (pid land 0xffffffffffff)
 
 let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell
+    ?(has_shell_deny = false)
     ?(cancelled = fun () -> false) (input : input) =
   let workdir = resolve ~cwd (Option.value input.workdir ~default:cwd) in
   let rec authorize_all = function
@@ -485,7 +494,11 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell
         | Ok () -> authorize_all rest
         | Error _ as error -> error)
   in
-  match authorize_all (permission_requests ~cwd input) with
+  match
+    match permission_requests_result ~has_shell_deny ~cwd input with
+    | Error _ as error -> error
+    | Ok requests -> authorize_all requests
+  with
   | Error _ as error -> error
   | Ok () ->
       if cancelled () then

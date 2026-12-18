@@ -455,7 +455,7 @@ let substitute_env ?(getenv = Sys.getenv_opt) text =
         i + 5 <= len && String.sub text i 5 = "{env:"
       then
         match String.index_from_opt text i '}' with
-        | Some close ->
+        | Some close when close > i + 5 ->
             let name = String.sub text (i + 5) (close - i - 5) in
             let value = Option.value (getenv name) ~default:"" in
             let value =
@@ -466,7 +466,7 @@ let substitute_env ?(getenv = Sys.getenv_opt) text =
             in
             Buffer.add_string buf value;
             loop (close + 1)
-        | None ->
+        | Some _ | None ->
             Buffer.add_char buf text.[i];
             loop (i + 1)
       else begin
@@ -511,30 +511,57 @@ let concat pick entries =
   if items = [] && List.for_all (fun entry -> pick entry = None) entries then None
   else Some items
 
+(* JS object semantics: an overwritten key keeps its first-insertion
+   position; new keys append. *)
+let assoc_overlay merge acc (name, value) =
+  match List.assoc_opt name acc with
+  | Some existing ->
+      List.map
+        (fun (key, item) -> if key = name then (key, merge existing value) else (key, item))
+        acc
+  | None -> acc @ [ (name, value) ]
+
 let overlay_map merge entries pick =
   let merged =
     List.fold_left
       (fun acc entry ->
-        List.fold_left
-          (fun acc (name, value) ->
-            match List.assoc_opt name acc with
-            | Some existing ->
-                (name, merge existing value)
-                :: List.remove_assoc name acc
-            | None -> (name, value) :: acc)
-          acc
+        List.fold_left (assoc_overlay merge) acc
           (Option.value (pick entry) ~default:[]))
       [] entries
   in
   if merged = [] && List.for_all (fun entry -> pick entry = None) entries then None
-  else Some (List.rev merged)
+  else Some merged
 
 let prefer newer older = match newer with Some _ -> newer | None -> older
+
+(* config/plugin/agent.ts applies documents in order: permissions
+   push-append, request.headers/body Object.assign per key. *)
+let merge_request older newer =
+  match (older, newer) with
+  | None, value | value, None -> value
+  | Some (Json.Object a), Some (Json.Object b) ->
+      let assign key =
+        match (List.assoc_opt key a, List.assoc_opt key b) with
+        | Some (Json.Object x), Some (Json.Object y) ->
+            Some
+              ( key,
+                Json.Object
+                  (List.fold_left (assoc_overlay (fun _ v -> v)) x y) )
+        | _, Some v -> Some (key, v)
+        | Some v, None -> Some (key, v)
+        | None, None -> None
+      in
+      let keys =
+        List.map fst a
+        @ List.filter (fun k -> not (List.mem_assoc k a)) (List.map fst b)
+      in
+      Some (Json.Object (List.filter_map assign keys))
+  | Some _, (Some _ as value) -> value
 
 let merge_agent (older : agent) (newer : agent) =
   {
     model = prefer newer.model older.model;
-    request = prefer newer.request older.request;
+    request = merge_request older.request newer.request;
     system = prefer newer.system older.system;
     description = prefer newer.description older.description;
     mode = prefer newer.mode older.mode;
@@ -542,7 +569,10 @@ let merge_agent (older : agent) (newer : agent) =
     color = prefer newer.color older.color;
     steps = prefer newer.steps older.steps;
     disabled = prefer newer.disabled older.disabled;
-    permissions = prefer newer.permissions older.permissions;
+    permissions =
+      (match (older.permissions, newer.permissions) with
+       | None, value | value, None -> value
+       | Some a, Some b -> Some (a @ b));
   }
 
 let merge_provider (older : provider) (newer : provider) =
@@ -560,12 +590,7 @@ let merge_provider (older : provider) (newer : provider) =
       (match (older.headers, newer.headers) with
        | None, value | value, None -> value
        | Some a, Some b ->
-           Some
-             (List.fold_left
-                (fun acc (key, value) ->
-                  (key, value) :: List.remove_assoc key acc)
-                a b
-             |> List.rev));
+           Some (List.fold_left (assoc_overlay (fun _ v -> v)) a b));
     body = prefer newer.body older.body;
     identity = prefer newer.identity older.identity;
     discovery = prefer newer.discovery older.discovery;
@@ -573,12 +598,7 @@ let merge_provider (older : provider) (newer : provider) =
       (match (older.models, newer.models) with
        | None, value | value, None -> value
        | Some a, Some b ->
-           Some
-             (List.fold_left
-                (fun acc (key, value) ->
-                  (key, value) :: List.remove_assoc key acc)
-                a b
-             |> List.rev));
+           Some (List.fold_left (assoc_overlay (fun _ v -> v)) a b));
     compatibility = prefer newer.compatibility older.compatibility;
   }
 

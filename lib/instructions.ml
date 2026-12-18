@@ -1180,6 +1180,14 @@ type frontmatter = {
    content as body. *)
 let parse_markdown content =
   Hashtbl.clear yaml_anchors;
+  (* gray-matter strips a UTF-8 BOM before frontmatter detection. *)
+  let content =
+    if
+      String.length content >= 3
+      && content.[0] = '\xef' && content.[1] = '\xbb' && content.[2] = '\xbf'
+    then String.sub content 3 (String.length content - 3)
+    else content
+  in
   let lines = String.split_on_char '\n' content in
   let strip_cr line =
     if line <> "" && line.[String.length line - 1] = '\r' then

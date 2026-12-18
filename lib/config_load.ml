@@ -97,7 +97,10 @@ let substitute_files ~home ~dir text =
       | Some close when close > i + 6 ->
           let token = String.sub text i (close - i + 1) in
           let line_start =
-            match String.rindex_from_opt text (i - 1) '\n' with
+            match
+              if i = 0 then None
+              else String.rindex_from_opt text (i - 1) '\n'
+            with
             | Some index -> index + 1
             | None -> 0
           in
@@ -405,16 +408,26 @@ let normalize_legacy value =
                      diagnose Conflict [ native_name; name ]
                        "retained native value over legacy value"
                  | _ -> ());
-                (name, value) :: List.remove_assoc name acc)
+                if List.mem_assoc name acc then
+                  List.map
+                    (fun (key, item) ->
+                      if key = name then (key, value) else (key, item))
+                    acc
+                else acc @ [ (name, value) ])
               legacy native
           in
-          set native_name (Json.Object (List.rev merged))
+          set native_name (Json.Object merged)
         end;
         remove legacy_name
       in
       merge_map "reference" "references" (fun entries -> entries);
       let legacy_command_names =
         match get "command" with
+        | Some (Json.Object entries) -> List.map fst entries
+        | _ -> []
+      in
+      let native_command_names =
+        match get "commands" with
         | Some (Json.Object entries) -> List.map fst entries
         | _ -> []
       in
@@ -512,7 +525,221 @@ let normalize_legacy value =
              split into settings/headers/body (setCacheKey becomes
              compatibility, enterpriseUrl drops), api becomes
              settings.baseURL, npm becomes package. *)
-          let migrate_provider = function
+          let package_specifier npm =
+            if
+              String.length npm >= 13
+              && String.sub npm 0 13 = "@opencode/ai/"
+            then npm
+            else "aisdk:" ^ npm
+          in
+          (* v1/config/migrate.ts migrateModel *)
+          let migrate_model provider_npm = function
+            | Json.Object fields ->
+                let get key = List.assoc_opt key fields in
+                let provider_fields =
+                  match get "provider" with
+                  | Some (Json.Object pf) -> pf
+                  | _ -> []
+                in
+                let model_npm =
+                  match List.assoc_opt "npm" provider_fields with
+                  | Some (Json.String npm) -> Some npm
+                  | _ -> None
+                in
+                let compatible =
+                  Option.value model_npm ~default:"" = "@ai-sdk/openai-compatible"
+                  || (model_npm = None
+                      && provider_npm = Some "@ai-sdk/openai-compatible")
+                in
+                let compatible_keys =
+                  [
+                    "apiKey"; "baseURL"; "headers"; "body"; "extraBody";
+                    "timeout"; "chunkTimeout"; "headerTimeout"; "disabled";
+                    "reasoningEffort"; "textVerbosity"; "user";
+                    "strictJsonSchema";
+                  ]
+                in
+                let split options =
+                  if compatible then
+                    ( List.filter
+                        (fun (k, _) -> List.mem k compatible_keys)
+                        options,
+                      List.filter
+                        (fun (k, _) -> not (List.mem k compatible_keys))
+                        options )
+                  else (options, [])
+                in
+                let options =
+                  match get "options" with
+                  | Some (Json.Object options) -> Some options
+                  | _ -> None
+                in
+                let settings, body =
+                  match options with
+                  | Some options -> split options
+                  | None -> ([], [])
+                in
+                let settings =
+                  match List.assoc_opt "api" provider_fields with
+                  | Some (Json.String api) ->
+                      ("baseURL", Json.String api)
+                      :: List.remove_assoc "baseURL" settings
+                  | _ -> settings
+                in
+                let cost_entry fields tier =
+                  let cache =
+                    Json.Object
+                      (List.filter_map
+                         (fun (from, into) ->
+                           Option.map
+                             (fun v -> (into, v))
+                             (List.assoc_opt from fields))
+                         [ ("cache_read", "read"); ("cache_write", "write") ])
+                  in
+                  Json.Object
+                    ((match tier with
+                      | Some tier -> [ ("tier", tier) ]
+                      | None -> [])
+                    @ List.filter_map
+                        (fun key ->
+                          Option.map
+                            (fun v -> (key, v))
+                            (List.assoc_opt key fields))
+                        [ "input"; "output" ]
+                    @ [ ("cache", cache) ])
+                in
+                let cost =
+                  match get "cost" with
+                  | Some (Json.Object cost_fields) ->
+                      let tier =
+                        match
+                          List.assoc_opt "context_over_200k" cost_fields
+                        with
+                        | Some (Json.Object tier_fields) ->
+                            [
+                              cost_entry tier_fields
+                                (Some
+                                   (Json.Object
+                                      [
+                                        ("type", Json.String "context");
+                                        ("size", Json.Number "200000");
+                                      ]));
+                            ]
+                        | _ -> []
+                      in
+                      Some (Json.Array (cost_entry cost_fields None :: tier))
+                  | _ -> None
+                in
+                let capabilities =
+                  let modalities =
+                    match get "modalities" with
+                    | Some (Json.Object m) -> m
+                    | _ -> []
+                  in
+                  let parts =
+                    List.filter_map
+                      (fun (from, into, source) ->
+                        Option.map
+                          (fun v -> (into, v))
+                          (List.assoc_opt from source))
+                      [
+                        ("tool_call", "tools", fields);
+                        ("input", "input", modalities);
+                        ("output", "output", modalities);
+                      ]
+                  in
+                  if parts = [] then None else Some (Json.Object parts)
+                in
+                let variants =
+                  match get "variants" with
+                  | Some (Json.Object variants) ->
+                      Some
+                        (Json.Array
+                           (List.map
+                              (fun (id, value) ->
+                                let options =
+                                  match value with
+                                  | Json.Object options ->
+                                      List.remove_assoc "disabled" options
+                                  | _ -> []
+                                in
+                                let vsettings, vbody = split options in
+                                Json.Object
+                                  ([ ("id", Json.String id) ]
+                                  @ (if vsettings = [] then []
+                                     else
+                                       [
+                                         ( "settings",
+                                           Json.Object vsettings );
+                                       ])
+                                  @
+                                  if vbody = [] then []
+                                  else [ ("body", Json.Object vbody) ]))
+                              variants))
+                  | _ -> None
+                in
+                let limit =
+                  match get "limit" with
+                  | Some (Json.Object limit_fields) ->
+                      let trunc = function
+                        | Json.Number text -> (
+                            match float_of_string_opt text with
+                            | Some value ->
+                                Json.Number
+                                  (string_of_int (int_of_float value))
+                            | None -> Json.Number text)
+                        | value -> value
+                      in
+                      Some
+                        (Json.Object
+                           (List.filter_map
+                              (fun key ->
+                                Option.map
+                                  (fun v -> (key, trunc v))
+                                  (List.assoc_opt key limit_fields))
+                              [ "context"; "input"; "output" ]))
+                  | _ -> None
+                in
+                let kept =
+                  List.filter
+                    (fun (key, _) ->
+                      not
+                        (List.mem key
+                           [
+                             "id"; "tool_call"; "modalities"; "cost";
+                             "status"; "provider"; "options"; "variants";
+                             "limit"; "interleaved";
+                           ]))
+                    fields
+                in
+                let add key value fields =
+                  match value with
+                  | None -> fields
+                  | Some value -> fields @ [ (key, value) ]
+                in
+                Json.Object
+                  (kept
+                  |> add "modelID" (get "id")
+                  |> add "package"
+                       (Option.map
+                          (fun npm -> Json.String (package_specifier npm))
+                          model_npm)
+                  |> add "settings"
+                       (if settings = [] then None
+                        else Some (Json.Object settings))
+                  |> add "body"
+                       (if body = [] then None else Some (Json.Object body))
+                  |> add "capabilities" capabilities
+                  |> add "variants" variants
+                  |> add "cost" cost
+                  |> add "disabled"
+                       (if get "status" = Some (Json.String "deprecated")
+                        then Some (Json.Bool true)
+                        else None)
+                  |> add "limit" limit)
+            | value -> value
+          in
+          let migrate_provider source_id = function
             | Json.Object fields ->
                 let options =
                   match List.assoc_opt "options" fields with
@@ -546,9 +773,34 @@ let normalize_legacy value =
                   | None -> fields
                   | Some value -> fields @ [ (key, value) ]
                 in
+                let had_api = List.mem_assoc "api" fields in
+                let provider_npm =
+                  match List.assoc_opt "npm" fields with
+                  | Some (Json.String npm) -> Some npm
+                  | _ -> None
+                in
+                let kept =
+                  List.map
+                    (fun (key, value) ->
+                      if key = "models" then
+                        match value with
+                        | Json.Object models ->
+                            ( key,
+                              Json.Object
+                                (List.map
+                                   (fun (name, model) ->
+                                     (name, migrate_model provider_npm model))
+                                   models) )
+                        | _ -> (key, value)
+                      else (key, value))
+                    kept
+                in
                 let fields =
                   kept
-                  |> add "package" (List.assoc_opt "npm" fields)
+                  |> add "package"
+                       (Option.map
+                          (fun npm -> Json.String (package_specifier npm))
+                          provider_npm)
                   |> add "compatibility"
                        (Option.map
                           (fun value ->
@@ -560,6 +812,81 @@ let normalize_legacy value =
                   |> add "headers" (List.assoc_opt "headers" options)
                   |> add "body" (List.assoc_opt "body" options)
                 in
+                let fields =
+                  if source_id = "azure-cognitive-services" then
+                    let fields =
+                      List.map
+                        (fun (key, value) ->
+                          if key = "env" then
+                            match value with
+                            | Json.Array items ->
+                                ( key,
+                                  Json.Array
+                                    (List.filter
+                                       (fun item ->
+                                         item
+                                         <> Json.String
+                                              "AZURE_COGNITIVE_SERVICES_RESOURCE_NAME")
+                                       items) )
+                            | _ -> (key, value)
+                          else (key, value))
+                        fields
+                    in
+                    if
+                      provider_npm = Some "@ai-sdk/openai-compatible"
+                      && not had_api
+                    then
+                      let settings =
+                        match List.assoc_opt "settings" fields with
+                        | Some (Json.Object settings) -> settings
+                        | _ -> []
+                      in
+                      ("settings",
+                       Json.Object
+                         (settings
+                         @ [
+                             ( "baseURL",
+                               Json.String
+                                 "https://${AZURE_COGNITIVE_SERVICES_RESOURCE_NAME}.cognitiveservices.azure.com/openai"
+                             );
+                           ]))
+                      :: List.remove_assoc "settings" fields
+                    else fields
+                  else if source_id = "google-vertex-anthropic" then
+                    let package_name =
+                      match List.assoc_opt "package" fields with
+                      | Some (Json.String package) -> package
+                      | _ -> "aisdk:@ai-sdk/google-vertex/anthropic"
+                    in
+                    fields
+                    |> List.remove_assoc "package"
+                    |> List.map (fun (key, value) ->
+                           if key = "models" then
+                             match value with
+                             | Json.Object models ->
+                                 ( key,
+                                   Json.Object
+                                     (List.map
+                                        (fun (name, model) ->
+                                          match model with
+                                          | Json.Object model_fields
+                                            when not
+                                                   (List.mem_assoc "package"
+                                                      model_fields) ->
+                                              ( name,
+                                                Json.Object
+                                                  (model_fields
+                                                  @ [
+                                                      ( "package",
+                                                        Json.String
+                                                          package_name );
+                                                    ]) )
+                                          | _ -> (name, model))
+                                        models) )
+                             | _ -> (key, value)
+                           else (key, value))
+                  else fields
+                in
                 Json.Object fields
             | value -> value
           in
@@ -568,7 +895,7 @@ let normalize_legacy value =
               let destination = provider_id name in
               if destination <> name && List.mem destination current then
                 None
-              else Some (destination, migrate_provider value))
+              else Some (destination, migrate_provider name value))
             valid);
       (* agent + mode (mode forces primary) + small_model title agent *)
       let legacy_agents =
@@ -695,10 +1022,15 @@ let normalize_legacy value =
                    diagnose Conflict [ "agents"; name ]
                      "retained native value over legacy value"
                | _ -> ());
-              (name, value) :: List.remove_assoc name acc)
+              if List.mem_assoc name acc then
+                List.map
+                  (fun (key, item) ->
+                    if key = name then (key, value) else (key, item))
+                  acc
+              else acc @ [ (name, value) ])
             legacy_agents native
         in
-        set "agents" (Json.Object (List.rev merged))
+        set "agents" (Json.Object merged)
       end;
       (* tools / permission -> permissions, ahead of native rules *)
       let rule action resource effect =
@@ -1007,8 +1339,12 @@ let normalize_legacy value =
       let normalize_agent_entry ~legacy value =
         match value with
         | Json.Object entries ->
+            (* Native agents have no variant field: excess, ignored.
+               Only legacy migration merges it into the selection. *)
             let separate_variant =
-              Option.bind (List.assoc_opt "variant" entries) Json.as_string
+              if legacy then
+                Option.bind (List.assoc_opt "variant" entries) Json.as_string
+              else None
             in
             let entries = List.remove_assoc "variant" entries in
             let entries =
@@ -1193,8 +1529,13 @@ let normalize_legacy value =
                      match value with
                      | Json.Object command -> (
                          let variant =
-                           Option.bind (List.assoc_opt "variant" command)
-                             Json.as_string
+                           if
+                             List.mem name legacy_command_names
+                             && not (List.mem name native_command_names)
+                           then
+                             Option.bind (List.assoc_opt "variant" command)
+                               Json.as_string
+                           else None
                          in
                          match List.assoc_opt "model" command with
                          | Some model -> (
@@ -1303,9 +1644,9 @@ let normalize_legacy value =
         | None -> (false, false, [])
       in
       let generated_policies =
-        let present, _non_empty, enabled = provider_list "enabled_providers" in
+        let present, non_empty, enabled = provider_list "enabled_providers" in
         let generated =
-          if present then
+          if present && ((not non_empty) || enabled <> []) then
             Json.Object
               [
                 ("action", Json.String "provider.use");
@@ -3281,7 +3622,7 @@ let read_file_safe path =
     Unix.close fd;
     Some (Buffer.contents buf)
   with
-  | Unix.Unix_error ((Unix.ENOENT | Unix.EACCES | Unix.EPERM), _, _) -> None
+  | Unix.Unix_error ((Unix.ENOENT | Unix.ENOTDIR | Unix.EACCES | Unix.EPERM), _, _) -> None
   | Unix.Unix_error (error, _, _) ->
       raise
         (Sys_error

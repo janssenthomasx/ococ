@@ -1161,6 +1161,7 @@ let execute_shell context call input =
            in
            match
              Tool_bash.execute ~authorize ~cwd:context.cwd
+               ~has_shell_deny:(Permission.has_deny context.policy "shell")
                ~cancelled:(fun () ->
                  Provider_transport.interrupted ()
                  || Session_execution.is_interrupted context.session_id)

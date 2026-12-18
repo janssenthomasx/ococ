@@ -2387,7 +2387,11 @@ let cycle_agent_dir state direction =
       in
       let agent =
         if direction >= 0 then
-          if List.mem current ids then next ids else List.hd ids
+          (* local.tsx: current() falls back to the first agent when
+             the selected id is outside the list, so move(1) lands
+             on the second. *)
+          if List.mem current ids then next ids
+          else match ids with _ :: second :: _ -> second | _ -> List.hd ids
         else
           let reversed = List.rev ids in
           if List.mem current ids then

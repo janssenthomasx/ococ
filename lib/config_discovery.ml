@@ -81,7 +81,8 @@ let discover ?(global_enabled = true) ?(project_enabled = true)
   in
   let current = resolve start in
   let directories =
-    if
+    if not project_enabled then []
+    else if
       List.mem current
         (List.map resolve config_directories)
     then [ normalize start ]

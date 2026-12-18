@@ -91,7 +91,12 @@ let () =
   check "automation command"
     (List.mem_assoc "automation" Server_seed.builtin_commands);
   (* agent builtins carry browser deny + explore description *)
-  let agents = Agent.builtins ~home:"/tmp" () in
+  let agents =
+    Agent.list
+      (Agent.apply_config ~home:"/tmp"
+         (Agent.registry_of (Agent.builtins ~home:"/tmp" ()))
+         Config.empty)
+  in
   check "browser deny all"
     (List.for_all
        (fun (agent : Agent.info) ->

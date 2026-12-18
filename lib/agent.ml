@@ -190,9 +190,7 @@ let builtins ~home ?(full_codemode = false) () =
            multiple units of work in parallel.";
       mode = Subagent;
       permissions =
-        default_permissions
-        @ [ rule "question" "*" Permission.Deny;
-            rule "subagent" "*" Permission.Deny ];
+        default_permissions @ [ rule "question" "*" Permission.Deny ];
     }
   in
   let explore =
@@ -271,20 +269,7 @@ let builtins ~home ?(full_codemode = false) () =
           ];
     }
   in
-  (* Browser plugin transform: every builtin denies the browser
-     action and the browser skill unless re-enabled. *)
-  List.map
-    (fun agent ->
-      {
-        agent with
-        permissions =
-          agent.permissions
-          @ [
-              rule "browser" "*" Permission.Deny;
-              rule "skill" "browser" Permission.Deny;
-            ];
-      })
-    [ build; general; explore; compaction; title; summary; plan ]
+  [ build; general; explore; compaction; title; summary; plan ]
 
 (* ---------- registry / selection (core/src/agent.ts) ---------- *)
 
@@ -399,16 +384,27 @@ let apply_request agent (raw : Json.t) =
    and to agents first created by config; default_agent selects the
    configured default; disabled removes the agent. Per-agent fields
    override when defined, permissions append (home-expanded). *)
-let apply_config ~home registry (config : Config.t) =
+(* Documents apply in entry order (config/plugin/agent.ts): global
+   permissions from every document are appended once to existing
+   agents (and to agents first created by config), then each
+   document's agents apply in order; disabled removes, and a later
+   document redefining the id rebuilds from Info.default. *)
+let apply_documents ~home registry (documents : Config.t list) =
   let global_permissions =
     Permission.expand_permissions ~home
-      (List.map permission_of_config
-         (Option.value config.permissions ~default:[]))
+      (List.concat_map
+         (fun (config : Config.t) ->
+           List.map permission_of_config
+             (Option.value config.permissions ~default:[]))
+         documents)
   in
   let registry =
-    match config.default_agent with
-    | Some id -> set_default registry (Some id)
-    | None -> registry
+    List.fold_left
+      (fun registry (config : Config.t) ->
+        match config.default_agent with
+        | Some id -> set_default registry (Some id)
+        | None -> registry)
+      registry documents
   in
   let registry =
     {
@@ -420,8 +416,11 @@ let apply_config ~home registry (config : Config.t) =
           registry.agents;
     }
   in
-  List.fold_left
-    (fun registry (id, (item : Config.agent)) ->
+  let registry =
+    List.fold_left
+      (fun registry (config : Config.t) ->
+        List.fold_left
+          (fun registry (id, (item : Config.agent)) ->
       if item.disabled = Some true then remove registry id
       else
         let exists = get registry id <> None in
@@ -484,8 +483,32 @@ let apply_config ~home registry (config : Config.t) =
                         (List.map permission_of_config rules);
                 }
             | None -> agent))
-    registry
-    (Option.value config.agents ~default:[])
+          registry
+          (Option.value config.agents ~default:[]))
+      registry documents
+  in
+  (* Browser plugin registers after ConfigAgent: appended to every
+     agent (builtin and config-defined), so config cannot reopen
+     it; only an attachment session grant can. *)
+  {
+    registry with
+    agents =
+      List.map
+        (fun (agent : info) ->
+          {
+            agent with
+            permissions =
+              agent.permissions
+              @ [
+                  rule "browser" "*" Permission.Deny;
+                  rule "skill" "browser" Permission.Deny;
+                ];
+          })
+        registry.agents;
+  }
+
+let apply_config ~home registry (config : Config.t) =
+  apply_documents ~home registry [ config ]
 
 (* ---------- system prompt assembly ---------- *)
 
@@ -707,3 +730,66 @@ let legacy_agent_options entries =
       else (key, value) :: List.remove_assoc key acc)
     options entries
   |> List.rev
+
+(* config/plugin/agent.ts discover: {agent,agents}/**/*.md then
+   {mode,modes}/*.md (primary), sorted, per config directory.
+   Each file is one document in entry order. *)
+let documents_of_directory directory =
+  let read path =
+    try
+      let channel = open_in_bin path in
+      let text = really_input_string channel (in_channel_length channel) in
+      close_in channel;
+      Some text
+    with Sys_error _ -> None
+  in
+  let rec walk dir acc =
+    let entries =
+      try Array.to_list (Sys.readdir dir) with Sys_error _ -> []
+    in
+    List.fold_left
+      (fun acc entry ->
+        let path = Filename.concat dir entry in
+        let is_dir =
+          try (Unix.stat path).Unix.st_kind = Unix.S_DIR with _ -> false
+        in
+        if is_dir then walk path acc
+        else if Filename.check_suffix entry ".md" then path :: acc
+        else acc)
+      acc entries
+  in
+  let shallow dir =
+    let entries =
+      try Array.to_list (Sys.readdir dir) with Sys_error _ -> []
+    in
+    List.filter_map
+      (fun entry ->
+        if Filename.check_suffix entry ".md" then
+          Some (Filename.concat dir entry)
+        else None)
+      entries
+  in
+  let collect primary files =
+    files
+    |> List.sort String.compare
+    |> List.filter_map (fun filepath ->
+           Option.bind (read filepath) (fun content ->
+               match
+                 parse_agent_markdown ~directory ~filepath ~primary content
+               with
+               | Some (name, agent) ->
+                   Some
+                     {
+                       Config.empty with
+                       Config.agents = Some [ (name, agent) ];
+                     }
+               | None -> None))
+  in
+  collect false
+    (List.concat_map
+       (fun source -> walk (Filename.concat directory source) [])
+       [ "agent"; "agents" ])
+  @ collect true
+      (List.concat_map
+         (fun source -> shallow (Filename.concat directory source))
+         [ "mode"; "modes" ])

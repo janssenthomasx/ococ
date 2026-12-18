@@ -318,6 +318,31 @@ type policy =
 let empty = Rules []
 let from_rules rulesets = Rules (List.concat rulesets)
 
+(* Session permissions are stored as the wire JSON rule list
+   [{action,resource,effect}]; malformed entries drop. *)
+let rules_of_json = function
+  | Some (Json.Array items) ->
+      List.filter_map
+        (fun item ->
+          match
+            ( Json.find "action" item,
+              Json.find "resource" item,
+              Json.find "effect" item )
+          with
+          | Some (Json.String action), Some (Json.String resource),
+            Some (Json.String effect) -> (
+              match effect_of_string effect with
+              | Some effect -> Some { action; resource; effect }
+              | None -> None)
+          | _ -> None)
+        items
+  | _ -> []
+
+(* permission.ts configured policy: agent rules ++ session rules,
+   last match wins. *)
+let policy_for agent_rules session_permissions =
+  from_rules [ agent_rules; rules_of_json session_permissions ]
+
 let is_empty = function Rules [] -> true | _ -> false
 
 let override base rulesets =

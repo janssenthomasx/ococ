@@ -471,7 +471,12 @@ let create store ?id ?parentID ?projectID ?agent ?model ?title ?location
                  | Some _ -> metadata
                  | None ->
                      Option.bind parent (fun p -> p.Session.metadata))
-              ?permissions session_id
+              ?permissions:
+                (match permissions with
+                 | Some _ -> permissions
+                 | None ->
+                     Option.bind parent (fun p -> p.Session.permissions))
+              session_id
           in
           Ok (put store session))
 
