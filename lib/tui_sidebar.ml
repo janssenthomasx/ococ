@@ -1509,6 +1509,29 @@ let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
     ^ Tui_theme.style ~enabled ~bg:theme.background_base
         (String.make pad ' '))
 
+(* The hover marquee only moves when the hovered title actually
+   overflows its cell (render_tabs_horizontal: prefix 3 columns,
+   hover close glyph 2). A fitting title is static: treating
+   every hover as animation kept the wiring loop force-drawing
+   the full frame every 80ms for as long as the pointer rested
+   on the strip -- after a tab click that is exactly where it
+   rests, so switching tabs saturated slow web terminals. *)
+let hover_marquee_active ~width state hovered =
+  match hovered with
+  | None -> false
+  | Some session_id -> (
+      match
+        List.find_opt (fun tab -> tab.session_id = session_id) state.tabs
+      with
+      | None -> false
+      | Some tab ->
+          let layout = horizontal_layout ~width state in
+          let title_width = max 1 (layout.hl_cell_width - 3 - 2) in
+          let title =
+            Option.value tab.title ~default:new_session_tab_title
+          in
+          marquee_overflows title title_width)
+
 (* Sidebar visibility: <leader>b toggles; escape/ctrl+c close the
    overlay form when the content column is at most 120 wide. *)
 let step_sidebar ~total_width ~tabs_width sidebar = function

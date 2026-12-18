@@ -379,19 +379,6 @@ let console_captured () = !console_lines
 let debug_fps_is_enabled () = !debug_fps_enabled
 let set_frame_stats ~fps ~frame_ms = debug_fps_stats := (fps, frame_ms)
 
-(* Something on screen animates on the idle tick (hovered tab
-   marquee at MARQUEE_INTERVAL 80ms, plugin panel/slot reactive
-   re-render, running turn): the wiring loop must wake at
-   animation cadence, not the 500ms idle poll -- at 500ms the
-   marquee stepped twice a second and the FPS overlay read
-   2.0fps on the home screen. *)
-let animation_active state =
-  state.sel_autoscroll <> None
-  || state.tab_hovered <> None
-  || state.screens.plugin_panel <> None
-  || state.screens.plugin_slot_texts <> []
-  || Tui_live.is_running state.live
-
 let toast_active state = state.toast_queue.Tui_screens.current <> None
 
 let width state = state.live.app.width
@@ -786,6 +773,30 @@ let layout_of ~width state =
   }
 
 let layout state = layout_of ~width:(width state) state
+
+(* Hover marquee runs only on the horizontal strip and only
+   while the hovered title overflows its cell; the vertical
+   rail has no marquee. Anything else is a static hover. *)
+let tab_marquee_active state =
+  (layout state).tabs_horizontal
+  && Tui_sidebar.hover_marquee_active ~width:(width state) state.tabs
+       state.tab_hovered
+
+(* Something on screen animates on the idle tick (hovered tab
+   marquee at MARQUEE_INTERVAL 80ms, plugin panel/slot reactive
+   re-render, running turn): the wiring loop must wake at
+   animation cadence, not the 500ms idle poll -- at 500ms the
+   marquee stepped twice a second and the FPS overlay read
+   2.0fps on the home screen. A hovered tab whose title fits
+   does not animate: counting it kept the loop redrawing the
+   whole frame every 80ms after every tab click (the pointer
+   rests on the strip), freezing/flashing web terminals. *)
+let animation_active state =
+  state.sel_autoscroll <> None
+  || tab_marquee_active state
+  || state.screens.plugin_panel <> None
+  || state.screens.plugin_slot_texts <> []
+  || Tui_live.is_running state.live
 
 (* Prompt textarea inner width: content minus border and padding
    (component/prompt padding 2, narrow <44 padding 1). *)
@@ -3920,7 +3931,7 @@ let tick ?now state =
        Idle tick is the physical identity so the wiring loop can
        skip the frame entirely (no 500ms full redraw at rest). *)
     let live = Tui_live.tick ~now state.live in
-    if state.tab_hovered = None then
+    if not (tab_marquee_active state) then
       if live == state.live && state.tab_marquee_offset = 0 then state
       else { state with live; tab_marquee_offset = 0 }
     else if now -. state.tab_marquee_at >= 0.08 then

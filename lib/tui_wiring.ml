@@ -1530,14 +1530,33 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     let draw_mutex = Mutex.create () in
     let last_draw_at = ref 0. in
     let fps_ema = ref 0. in
+    (* Last state actually painted. The streaming ticker calls
+       draw every 16ms and the idle loop on every animation
+       wake; re-rendering an unchanged state (full transcript
+       cache walk + notty frame) saturated slow machines
+       (Cloud Shell) and starved input/stream threads through
+       the runtime lock, reading as a freeze at low fps. An
+       unchanged state paints nothing new: skip the render.
+       Console/debug overlays change without a state change,
+       so they bypass. Cleared when the frame diff is
+       invalidated outside draw (terminal resume). *)
+    let last_drawn_state : Tui_app.state option ref = ref None in
     (* Caller holds draw_mutex. [force] bypasses the 60fps stream
        throttle only; a full Term.refresh (whole-screen repaint)
        happens solely on the placeholder<->typed transition, not
        on every spinner tick. *)
     let draw_locked ?(force = false) () =
       let now = Unix.gettimeofday () in
-      if (not force) && now -. !last_draw_at < 0.016 then ()
+      if
+        (match !last_drawn_state with
+         | Some drawn -> drawn == !state
+         | None -> false)
+        && not (Tui_app.debug_fps_is_enabled ())
+        && not (Tui_app.console_is_open ())
+      then ()
+      else if (not force) && now -. !last_draw_at < 0.016 then ()
       else begin
+      last_drawn_state := Some !state;
       let interval = now -. !last_draw_at in
       last_draw_at := now;
       let t0 = Unix.gettimeofday () in
@@ -1953,6 +1972,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       reader := Tui_notty.create_input_reader !term;
       prev_input_empty := not (!state.Tui_app.input.Tui_input.text = "");
       Tui_notty.invalidate_frame frame_diff;
+      last_drawn_state := None;
       last_draw_at := 0.
     in
     let next_event () =
@@ -2668,10 +2688,13 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
            | None, None -> ()
            | _ -> refresh ()
          end;
+         (* Animation/toast only set the wake cadence below:
+            their tick changes state, which marks needs_draw.
+            Force-drawing on animation_active alone repainted
+            the full frame every loop turn (hovered tab after a
+            click, toast on screen) even when nothing changed. *)
          if
            !needs_draw || Tui_app.debug_fps_is_enabled ()
-           || Tui_app.animation_active !state
-           || Tui_app.toast_active !state
            || Tui_app.console_is_open ()
          then begin
            draw ~force:true ();

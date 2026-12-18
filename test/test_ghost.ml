@@ -132,8 +132,25 @@ let () =
   let state = Tui_app.switch_session state session in
   assert (state.Tui_app.input.Tui_input.text = "draft text");
   (* marquee steps at 80ms cadence, not per loop tick; hover
-     counts as animation for the idle timeout *)
-  let state = { state with Tui_app.tab_hovered = Some "ses_stored" } in
+     counts as animation for the idle timeout only while the
+     hovered title overflows its cell (a fitting title is
+     static and must not keep the loop redrawing) *)
+  let state =
+    {
+      state with
+      Tui_app.tabs =
+        Tui_sidebar.create_tabs
+          [
+            Tui_sidebar.make_tab
+              ~title:"Stored session with a title too long for its cell"
+              "ses_stored";
+            Tui_sidebar.make_tab ~title:Tui_sidebar.new_session_tab_title
+              ~draft:true (Session.id session);
+          ]
+          (Session.id session);
+      tab_hovered = Some "ses_stored";
+    }
+  in
   assert (Tui_app.animation_active state);
   let state = Tui_app.tick ~now:1000. state in
   let offset = state.Tui_app.tab_marquee_offset in
