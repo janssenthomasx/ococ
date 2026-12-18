@@ -192,9 +192,8 @@ let () =
    | Some (Message.Array [ first; second ]) ->
        let fn tool = Option.get (field "function" tool) in
        assert (field "strict" (fn first) = Some (Message.Bool false));
-       assert (
-         field "parameters" (fn second)
-         = Some (Message.Object [ ("type", Message.String "object") ]))
+       (* parameters is the input schema verbatim, {} included *)
+       assert (field "parameters" (fn second) = Some (Message.Object []))
    | _ -> assert false);
   (match field "tool_choice" body with
    | Some choice ->

@@ -594,7 +594,7 @@ let sum_tokens = Provider_openai.sum_tokens
    the two for the inclusive outputTokens. *)
 let map_usage usage_json =
   match usage_json with
-  | None -> None
+  | None | Some Message.Null -> None
   | Some usage ->
       let prompt =
         sum_tokens
@@ -844,12 +844,14 @@ let step_inner parser payload =
               terminal_finish_reason (string_field "finishReason" candidate)
           | None -> None
         in
+        (* optionalNull: explicit null keeps the previous value. *)
         (match field "promptFeedback" json with
-         | Some feedback -> parser.prompt_feedback <- Some feedback
-         | None -> ());
+         | Some (Message.Object _ as feedback) ->
+             parser.prompt_feedback <- Some feedback
+         | _ -> ());
         (match field "usageMetadata" json with
-         | Some usage -> parser.usage <- Some usage
-         | None -> ());
+         | Some (Message.Object _ as usage) -> parser.usage <- Some usage
+         | _ -> ());
         (match finish_reason with
          | Some _ -> parser.finish_reason <- finish_reason
          | None -> ());

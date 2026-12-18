@@ -254,11 +254,13 @@ let () =
   (match Provider_bedrock.parse_event_stream exception_stream with
    | Error e -> assert (e.problem = "rate-limit")
    | Ok _ -> assert false);
+  (* No shortcut table: exception type alone (no status/body) is
+     Provider-unknown, as classifyProviderFailure decides. *)
   assert (
     (Provider_bedrock.classify ~message:"denied"
        ~code:"AccessDeniedException" ())
       .problem
-    = "auth");
+    = "unknown");
   assert (
     Provider_bedrock.map_finish_reason "guardrail_intervened"
     = Turn.Content_filter);

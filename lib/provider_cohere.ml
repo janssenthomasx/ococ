@@ -602,7 +602,7 @@ let subtract_tokens total subtrahend =
    reasoning; billed_units stay distinct in the native payload. *)
 let map_usage usage_json =
   match usage_json with
-  | None -> None
+  | None | Some Message.Null -> None
   | Some usage ->
       let tokens = Option.value (field "tokens" usage) ~default:(obj []) in
       let input = float_field "input_tokens" tokens in

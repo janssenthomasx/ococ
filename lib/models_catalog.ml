@@ -2156,7 +2156,10 @@ let provider_available ~getenv ~connected_ids (snapshot : snapshot) =
           | Some integration_id -> List.mem integration_id connected_ids
           | None -> false)
       || configured_api_key snapshot.provider <> None
-      || Provider_env.lookup ~getenv snapshot.environment <> None
+      || Provider_env.lookup ~getenv
+           (Provider_env.credential_env_names snapshot.provider.id
+              snapshot.environment)
+         <> None
 
 let available_catalog ~getenv ~connected_ids catalog =
   List.filter (provider_available ~getenv ~connected_ids) catalog
@@ -2232,8 +2235,11 @@ let timeout_value settings name =
   match Option.bind settings (field name) with
   | Some (Json.Bool false) -> Some None
   | Some value -> (
-      match Json.as_int value with
-      | Some ms when ms >= 0 -> Some (Some ms)
+      (* HttpTimeout: a positive finite number of ms (fractions
+         allowed) or false; 0/negative/invalid drops to default. *)
+      match Json.as_float value with
+      | Some ms when ms > 0. && Float.is_finite ms ->
+          Some (Some (max 1 (int_of_float ms)))
       | _ -> None)
   | None -> None
 

@@ -2736,7 +2736,8 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
         | None ->
             Option.map snd
               (Provider_env.lookup ~getenv:Sys.getenv_opt
-                 snapshot.environment))
+                 (Provider_env.credential_env_names provider_id
+                    snapshot.environment)))
   in
   let discovery_model provider_id (item : Provider_plugins.local_model) =
     let base = Models_catalog.empty_model provider_id item.id in

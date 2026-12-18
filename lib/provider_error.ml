@@ -207,7 +207,16 @@ let parse_re src =
                None
            | Some c ->
                bump ();
-               Some (lower c)
+               Some
+                 (match c with
+                  | 'n' -> '\n'
+                  | 'r' -> '\r'
+                  | 't' -> '\t'
+                  | 'b' -> '\x08'
+                  | 'f' -> '\x0c'
+                  | 'v' -> '\x0b'
+                  | '0' -> '\x00'
+                  | _ -> lower c)
            | None -> None)
       | Some c ->
           bump ();
@@ -239,7 +248,7 @@ let rec match_at re s pos caps k =
   match re with
   | Empty -> k pos caps
   | Char c -> if pos < n && lower s.[pos] = c then k (pos + 1) caps else None
-  | Any -> if pos < n && s.[pos] <> '\n' then k (pos + 1) caps else None
+  | Any -> if pos < n && s.[pos] <> '\n' && s.[pos] <> '\r' then k (pos + 1) caps else None
   | Class (negated, p) ->
       if pos < n && (p s.[pos] <> negated) then k (pos + 1) caps else None
   | Seq items -> match_seq items s pos caps k

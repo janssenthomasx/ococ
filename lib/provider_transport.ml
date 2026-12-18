@@ -1567,20 +1567,17 @@ let send_stream_spawn ?on_info ~engine (request : request) headers ~on_chunk =
         ( request.curl_path,
           [|
             request.curl_path;
+            "-q";
             "-sS";
             "-N";
             "--no-buffer";
             "-i";
             (* No --http1.1: fetch negotiates HTTP/2 over TLS. *)
-            (* fetch follows redirects; keep the POST body
-               across 301/302/303 like the original runtime
-               does. *)
+            (* fetch follows redirects; 301/302/303 convert to
+               GET and drop the body (no --post30x). *)
             "--location";
             "--max-redirs";
             "20";
-            "--post301";
-            "--post302";
-            "--post303";
             "-K";
             Printf.sprintf "/dev/fd/%d" (Obj.magic config_r : int);
             "-X";

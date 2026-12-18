@@ -137,7 +137,8 @@ let snapshot_of env provider =
 
 let env_names env provider =
   match snapshot_of env provider with
-  | Some snapshot -> snapshot.environment
+  | Some snapshot ->
+      Provider_env.credential_env_names provider snapshot.environment
   | None -> (
       match provider with
       | "openai" -> [ "OPENAI_API_KEY" ]
@@ -329,7 +330,6 @@ let auth_for provider secret =
   | "google" -> Provider_transport.api_key ~header:"x-goog-api-key" secret
   | "azure" -> Provider_transport.api_key ~header:"api-key" secret
   | "elevenlabs" -> Provider_transport.api_key ~header:"xi-api-key" secret
-  | "cartesia" -> Provider_transport.api_key ~header:"X-API-Key" secret
   | "deepgram" ->
       Provider_transport.Api_key
         { header = "authorization"; prefix = "Token "; key = secret }

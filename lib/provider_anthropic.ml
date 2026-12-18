@@ -193,6 +193,19 @@ let with_marker marker block =
       Message.Object (fields @ [ ("cache_control", marker) ])
   | _ -> block
 
+(* scrubToolCallID: Anthropic tool ids allow [a-zA-Z0-9_-] only. *)
+let scrub_tool_call_id id =
+  String.map
+    (fun c ->
+      if
+        (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c = '_' || c = '-'
+      then c
+      else '_')
+    id
+
 let lower_message ?(provider = "anthropic") = function
   | User text ->
       obj
@@ -220,7 +233,7 @@ let lower_message ?(provider = "anthropic") = function
             obj
               [
                 ("type", str "tool_use");
-                ("id", str call.id);
+                ("id", str (scrub_tool_call_id call.id));
                 ("name", str call.name);
                 ("input", call.input);
               ]
@@ -283,7 +296,7 @@ let lower_message ?(provider = "anthropic") = function
                    obj
                      [
                        ("type", str "server_tool_use");
-                       ("id", str call.id);
+                       ("id", str (scrub_tool_call_id call.id));
                        ("name", str call.name);
                        ("input", call.input);
                      ])
@@ -293,7 +306,7 @@ let lower_message ?(provider = "anthropic") = function
                     obj
                       [
                         ("type", str (result_type name));
-                        ("tool_use_id", str id);
+                        ("tool_use_id", str (scrub_tool_call_id id));
                         ("content", payload);
                       ])
                   results) );
@@ -333,7 +346,7 @@ let lower_message ?(provider = "anthropic") = function
       let block =
         [
           ("type", str "tool_result");
-          ("tool_use_id", str id);
+          ("tool_use_id", str (scrub_tool_call_id id));
           ("content", str content);
         ]
       in
@@ -350,7 +363,7 @@ let lower_message ?(provider = "anthropic") = function
       let block =
         [
           ("type", str "tool_result");
-          ("tool_use_id", str id);
+          ("tool_use_id", str (scrub_tool_call_id id));
           ( "content",
             Message.Array (List.map lower_content_block content) );
         ]
@@ -430,7 +443,7 @@ let lower_message_cached ?provider marker_of = function
           let fields =
             [
               ("type", str "tool_use");
-              ("id", str call.id);
+              ("id", str (scrub_tool_call_id call.id));
               ("name", str call.name);
               ("input", call.input);
             ]
@@ -452,7 +465,7 @@ let lower_message_cached ?provider marker_of = function
       let block =
         [
           ("type", str "tool_result");
-          ("tool_use_id", str id);
+          ("tool_use_id", str (scrub_tool_call_id id));
           ("content", str content);
         ]
       in
@@ -473,7 +486,7 @@ let lower_message_cached ?provider marker_of = function
       let block =
         [
           ("type", str "tool_result");
-          ("tool_use_id", str id);
+          ("tool_use_id", str (scrub_tool_call_id id));
           ( "content",
             Message.Array (List.map lower_content_block content) );
         ]
@@ -494,9 +507,12 @@ let lower_message_cached ?provider marker_of = function
         ]
 
 let fit_thinking_budget budget max_tokens =
-  (* fitThinking: explicit budget below max_tokens, at or above the
-     Anthropic minimum. *)
-  max min_thinking_budget (min budget (max min_thinking_budget (max_tokens - 1)))
+  (* ProviderShared.fitThinkingBudget with MIN_THINKING_BUDGET:
+     budget at or below half the output limit passes through
+     unchanged (including 0/-1/small values); above it, cap at
+     max(minimum, floor(max_tokens / 2)). *)
+  if float_of_int budget <= float_of_int max_tokens /. 2. then budget
+  else max min_thinking_budget (max_tokens / 2)
 
 module Cache = Ai_core.Cache_policy
 
@@ -1137,6 +1153,17 @@ let step_inner parser payload =
         }
   | Some json -> (
       let type_ = Option.value (string_field "type" json) ~default:"" in
+      (* withUntypedFrames: an untyped frame carrying a non-null
+         error decodes as type="error". *)
+      let type_ =
+        if
+          type_ = ""
+          && (match field "error" json with
+              | Some Message.Null | None -> false
+              | Some _ -> true)
+        then "error"
+        else type_
+      in
       if not (List.mem type_ sse_events) then Ok []
       else
         match type_ with
@@ -1498,19 +1525,47 @@ let step_inner parser payload =
                 events := !events @ finish_tool_events tool)
               tools;
             Hashtbl.clear parser.tools;
-            Hashtbl.iter
-              (fun index (signature, _) ->
-                events :=
-                  !events
-                  @ [
-                      Turn.Reasoning_end
-                        {
-                          id = Printf.sprintf "reasoning-%d" index;
-                          text = None;
-                          native = native_signature parser signature;
-                        };
-                    ])
-              parser.signatures;
+            (* Lifecycle.finish closeOpenBlocks: every still-open
+               text/reasoning block gets its end event. *)
+            let open_blocks =
+              Hashtbl.fold (fun index kind acc -> (index, kind) :: acc)
+                parser.blocks []
+              |> List.sort (fun (a, _) (b, _) -> compare a b)
+            in
+            List.iter
+              (fun (index, kind) ->
+                match kind with
+                | Text_block ->
+                    events :=
+                      !events
+                      @ [
+                          Turn.Text_end
+                            {
+                              id = Printf.sprintf "text-%d" index;
+                              text = None;
+                              native = None;
+                            };
+                        ]
+                | Thinking_block ->
+                    let native =
+                      match Hashtbl.find_opt parser.signatures index with
+                      | Some (signature, _) ->
+                          native_signature parser signature
+                      | None -> None
+                    in
+                    events :=
+                      !events
+                      @ [
+                          Turn.Reasoning_end
+                            {
+                              id = Printf.sprintf "reasoning-%d" index;
+                              text = None;
+                              native;
+                            };
+                        ]
+                | Tool_block | Compaction_block | Other_block -> ())
+              open_blocks;
+            Hashtbl.clear parser.blocks;
             Hashtbl.clear parser.signatures;
             let finish =
               Option.value parser.pending_finish

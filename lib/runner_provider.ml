@@ -2165,7 +2165,7 @@ let trim_trailing_slashes value =
   in
   String.sub value 0 (go (String.length value))
 
-let join_url route base_url =
+let join_url ?provider_id route base_url =
   let base = trim_trailing_slashes (String.trim base_url) in
   let append path =
     if ends_with path base then base else base ^ path
@@ -2175,10 +2175,16 @@ let join_url route base_url =
   | Mistral_chat -> append Provider_mistral.path
   | Cohere_chat -> append Provider_cohere.path
   | Anthropic_messages ->
-      if ends_with Provider_anthropic.path base then base
-      else if base = "https://api.anthropic.com" then
-        base ^ "/v1" ^ Provider_anthropic.path
-      else base ^ Provider_anthropic.path
+      (* anthropic-messages.ts endpoint: provider "anthropic" gets
+         /messages?beta=true, every other provider plain /messages. *)
+      let path =
+        if provider_id = Some "anthropic" then
+          Provider_anthropic.path ^ "?beta=true"
+        else Provider_anthropic.path
+      in
+      if ends_with Provider_anthropic.path base then base ^ (if provider_id = Some "anthropic" then "?beta=true" else "")
+      else if base = "https://api.anthropic.com" then base ^ "/v1" ^ path
+      else base ^ path
   | Alibaba_messages -> append Provider_anthropic.path
 
 let default_base_url route package provider_id =
@@ -2205,8 +2211,11 @@ let timeout_setting settings name =
   match json_field name settings with
   | Some (Json.Bool false) -> Some None
   | Some value -> (
-      match Json.as_int value with
-      | Some ms when ms >= 0 -> Some (Some ms)
+      (* HttpTimeout: a positive finite number of ms (fractions
+         allowed) or false; 0/negative/invalid drops to default. *)
+      match Json.as_float value with
+      | Some ms when ms > 0. && Float.is_finite ms ->
+          Some (Some (max 1 (int_of_float ms)))
       | _ -> None)
   | None -> None
 
@@ -2308,12 +2317,17 @@ let encoding_of config settings ~provider_id ~base_url =
             then Some Ai_core.Request_encoding.Gzip
             else None)
 
-let auth_for_secret route secret =
-  match route with
-  | Anthropic_messages -> Provider_transport.anthropic_auth secret
-  | Openai_chat | Mistral_chat | Cohere_chat | Alibaba_chat
-  | Alibaba_messages ->
-      Provider_transport.openai_auth secret
+let auth_for_secret ?provider_id route secret =
+  match (provider_id, route) with
+  (* providers/azure.ts: chat/responses use the api-key header,
+     Anthropic-on-Azure x-api-key. *)
+  | Some "azure", Openai_chat ->
+      Provider_transport.api_key ~header:"api-key" secret
+  (* github-copilot applyHeaders: Bearer on every route, the
+     x-api-key of the Messages route is deleted. *)
+  | Some "github-copilot", _ -> Provider_transport.openai_auth secret
+  | _, Anthropic_messages -> Provider_transport.anthropic_auth secret
+  | _ -> Provider_transport.openai_auth secret
 
 (* Integration.connection.resolve: non-OAuth values as stored;
    OAuth refreshed only when expiring and a refresh implementation
@@ -2447,7 +2461,7 @@ let resolve_auth config snapshot model route settings =
       match value with
       | Credential.Key { key; _ } when key <> "" ->
           Ok
-            ( auth_for_secret route key,
+            ( auth_for_secret ~provider_id:provider.id route key,
               Stored_credential entry.id,
               Some entry.id )
       | Credential.OAuth { access; _ } when access <> "" ->
@@ -2463,17 +2477,15 @@ let resolve_auth config snapshot model route settings =
                ~message:"Authorization failed" ())))
   | None -> (
       let environment =
-        if snapshot.environment = [] then
-          Provider_env.env_names provider.id
-        else snapshot.environment
+        Provider_env.credential_env_names provider.id snapshot.environment
       in
       match Provider_env.lookup ~getenv:config.getenv environment with
       | Some (name, secret) ->
-          Ok (auth_for_secret route secret, Environment name, None)
+          Ok (auth_for_secret ~provider_id:provider.id route secret, Environment name, None)
       | None -> (
           match configured_secret with
           | Some (secret, `Api_key) ->
-              Ok (auth_for_secret route secret, Configured_settings, None)
+              Ok (auth_for_secret ~provider_id:provider.id route secret, Configured_settings, None)
           | Some (secret, `Bearer) ->
               Ok
                 ( Provider_transport.api_key secret,
@@ -2653,14 +2665,38 @@ let resolve config (request : Session_runner.request) =
                                      headers
                                  | _ -> headers)
                              | "github-copilot" ->
+                                 (* applyHeaders sets (not adds) the
+                                    Copilot headers; x-initiator is
+                                    agent for non-agent interaction
+                                    kinds, else user unless declared. *)
+                                 let set name value headers =
+                                   List.filter
+                                     (fun (key, _) ->
+                                       String.lowercase_ascii key
+                                       <> String.lowercase_ascii name)
+                                     headers
+                                   @ [ (name, value) ]
+                                 in
                                  let headers =
-                                   add "Openai-Intent" "conversation-edits"
+                                   set "Openai-Intent" "conversation-edits"
                                      headers
                                  in
                                  let headers =
-                                   add "X-GitHub-Api-Version"
+                                   set "X-GitHub-Api-Version"
                                      Provider_plugins.Copilot.api_version
                                      headers
+                                 in
+                                 let interaction =
+                                   Provider_plugins.Copilot
+                                   .interaction_type
+                                     ~kind:config.request_kind
+                                     ~is_child:
+                                       (config.parent_session_id <> None)
+                                 in
+                                 let headers =
+                                   if interaction <> "conversation-agent"
+                                   then set "x-initiator" "agent" headers
+                                   else add "x-initiator" "user" headers
                                  in
                                  let headers =
                                    add "X-Interaction-Type"
@@ -2704,7 +2740,75 @@ let resolve config (request : Session_runner.request) =
                                    package;
                                    route;
                                    base_url;
-                                   url = join_url route base_url;
+                                   url =
+                                     (let url =
+                                       join_url
+                                         ~provider_id:snapshot.provider.id
+                                         route base_url
+                                     in
+                                     (* providers/azure.ts: chat query
+                                        is api-version (default v1)
+                                        under queryParams; a proxy
+                                        baseURL takes queryParams
+                                        alone. *)
+                                     if
+                                       snapshot.provider.id = "azure"
+                                       && route = Openai_chat
+                                     then
+                                       let params =
+                                         match json_field "queryParams" settings with
+                                         | Some (Json.Object fields) ->
+                                             List.filter_map
+                                               (function
+                                                 | name, Json.String value ->
+                                                     Some (name, value)
+                                                 | _ -> None)
+                                               fields
+                                         | _ -> []
+                                       in
+                                       let proxy =
+                                         let lower =
+                                           String.lowercase_ascii base_url
+                                         in
+                                         not
+                                           (let needle =
+                                              ".openai.azure.com"
+                                            in
+                                            let rec go i =
+                                              i + String.length needle
+                                              <= String.length lower
+                                              && (String.sub lower i
+                                                    (String.length needle)
+                                                  = needle
+                                                 || go (i + 1))
+                                            in
+                                            go 0)
+                                       in
+                                       let query =
+                                         (if proxy then []
+                                          else
+                                            [
+                                              ( "api-version",
+                                                Option.value
+                                                  (json_string_field
+                                                     "apiVersion" settings)
+                                                  ~default:"v1" );
+                                            ])
+                                         |> List.filter (fun (name, _) ->
+                                                not (List.mem_assoc name params))
+                                         |> fun base -> base @ params
+                                       in
+                                       match query with
+                                       | [] -> url
+                                       | _ ->
+                                           url
+                                           ^ (if String.contains url '?' then "&" else "?")
+                                           ^ String.concat "&"
+                                               (List.map
+                                                  (fun (name, value) ->
+                                                    name ^ "=" ^ value)
+                                                  query)
+                                     else url);
                                    auth;
                                    auth_source;
                                    credential_id;
@@ -4425,7 +4529,14 @@ let prepare_inner config (request : Session_runner.request) =
                      ( "anthropic-beta",
                        Provider_anthropic.required_betas
                          ?existing:
-                           (List.assoc_opt "anthropic-beta" resolved.headers)
+                           (List.find_map
+                              (fun (name, value) ->
+                                if
+                                  String.lowercase_ascii name
+                                  = "anthropic-beta"
+                                then Some value
+                                else None)
+                              resolved.headers)
                          body );
                    ]
              | Openai_chat | Mistral_chat | Cohere_chat | Alibaba_chat ->
@@ -4474,7 +4585,7 @@ let stream ?on_event ?(include_raw = false) ?prepared config request =
           config.on_event event;
           Option.iter (fun callback -> callback event) on_event
         in
-        let stream_parser ~create ~step ~finish =
+        let stream_parser ~include_done ~create ~step ~finish =
           let parser = create () in
           let on_payload payload =
             match step parser payload with
@@ -4484,7 +4595,7 @@ let stream ?on_event ?(include_raw = false) ?prepared config request =
           in
           try
             match
-              Provider_transport.send_sse ~include_done:true
+              Provider_transport.send_sse ~include_done
                 transport_request ~on_payload
             with
             | Error error -> Error error
@@ -4512,13 +4623,13 @@ let stream ?on_event ?(include_raw = false) ?prepared config request =
               Provider_transport.stream_anthropic ~include_raw
                 transport_request ~on_event:emit
           | Mistral_chat ->
-              stream_parser
+              stream_parser ~include_done:true
                 ~create:(fun () ->
                   Provider_mistral.create_parser ~include_raw ())
                 ~step:Provider_mistral.step
                 ~finish:Provider_mistral.finish_events
           | Cohere_chat ->
-              stream_parser
+              stream_parser ~include_done:false
                 ~create:(fun () ->
                   Provider_cohere.create_parser ~include_raw ())
                 ~step:Provider_cohere.step

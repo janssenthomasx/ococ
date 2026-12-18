@@ -972,7 +972,7 @@ let lower_conversation request =
 
 let map_usage usage_json =
   match usage_json with
-  | None -> None
+  | None | Some Message.Null -> None
   | Some usage ->
       let input = float_field "input_tokens" usage in
       let output = float_field "output_tokens" usage in

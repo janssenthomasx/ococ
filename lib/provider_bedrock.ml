@@ -1426,7 +1426,7 @@ let effort_fields model effort =
 
 let fit_thinking_budget budget max_tokens =
   match max_tokens with
-  | None -> max min_thinking_budget budget
+  | None -> budget
   | Some limit -> Provider_anthropic.fit_thinking_budget budget limit
 
 let opt_field name value fields =
@@ -1438,7 +1438,7 @@ let opt_field name value fields =
    are reserved first so hashed projections never collide. *)
 let is_mistral_model model =
   let model = String.lowercase_ascii model in
-  let needle = "mistral" in
+  let needle = "mistral." in
   let rec go i =
     i + String.length needle <= String.length model
     && (String.sub model i (String.length needle) = needle || go (i + 1))
@@ -1454,9 +1454,8 @@ let project_mistral_tool_ids model messages =
           | Assistant { tool_calls; _ } ->
               List.map (fun (call : Provider_openai.tool_call) -> call.id) tool_calls
           | Tool_result { id; _ } -> [ id ]
-          | Tool_result_content _ | Assistant_content _ | System _ | User _
-          | User_content _ ->
-              [])
+          | Tool_result_content { id; _ } -> [ id ]
+          | Assistant_content _ | System _ | User _ | User_content _ -> [])
         messages
     in
     let normalize = Provider_mistral.tool_id_normalizer ids in
@@ -1474,6 +1473,8 @@ let project_mistral_tool_ids model messages =
               }
         | Tool_result ({ id; _ } as result) ->
             Tool_result { result with id = normalize id }
+        | Tool_result_content ({ id; _ } as result) ->
+            Tool_result_content { result with id = normalize id }
         | other -> other)
       messages
 
@@ -1667,32 +1668,11 @@ let body (request : request) =
 
 (* --- error classification (provider-error.ts bedrock cases) --- *)
 
-let classify ~message ?status ?code ?raw_body () =
-  let code_l = Option.map String.lowercase_ascii code in
-  let problem =
-    match code_l with
-    | Some "throttlingexception" -> Some "rate-limit"
-    | Some ("accessdeniedexception" | "unrecognizedclientexception"
-           | "invalidsignatureexception" | "expiredtokenexception") ->
-        Some "auth"
-    | Some ("serviceunavailableexception" | "modeltimeoutexception"
-           | "modelnotreadyexception" | "internalserverexception") ->
-        Some "internal"
-    | Some "validationexception" ->
-        if
-          contains message "too many tokens"
-          || contains message "throttling"
-        then Some "rate-limit"
-        else if
-          contains message "context" || contains message "too long"
-        then Some "context-overflow"
-        else Some "invalid-request"
-    | Some "modelstreamerrorexception" -> Some "internal"
-    | _ -> None
-  in
-  match problem with
-  | Some p -> { Provider_openai.message; problem = p; status; code; retry_after_ms = None; body = raw_body; http = None; cause = None }
-  | None -> Provider_openai.classify ~message ?status ?code ?raw_body ()
+let classify ~message ?status ?code:_ ?raw_body () =
+  (* bedrock-converse.ts: only message/status/rawBody reach
+     classifyProviderFailure; the exception type enters codes via
+     the raw body's exception.type, never as an injected code. *)
+  Provider_openai.classify ~message ?status ?raw_body ()
 
 (* --- AWS event-stream framing (bedrock-event-stream.ts) --- *)
 
@@ -2046,7 +2026,7 @@ let map_finish_reason = function
 
 let map_usage usage_json =
   match usage_json with
-  | None -> None
+  | None | Some Message.Null -> None
   | Some usage ->
       let non_cached = float_field "inputTokens" usage in
       let cache_read = float_field "cacheReadInputTokens" usage in

@@ -532,11 +532,9 @@ let lower_messages request =
       | _ -> Ok messages)
 
 let lower_tool (tool : tool) =
-  let parameters =
-    match tool.input_schema with
-    | Message.Object [] -> obj [ ("type", str "object") ]
-    | schema -> schema
-  in
+  (* mistral-chat.ts lowerTool: parameters is the input schema
+     verbatim, empty object included. *)
+  let parameters = tool.input_schema in
   obj
     [
       ("type", str "function");
@@ -656,7 +654,7 @@ let map_finish_reason = function
 
 let map_usage usage_json =
   match usage_json with
-  | None -> None
+  | None | Some Message.Null -> None
   | Some usage ->
       let input = float_field "prompt_tokens" usage in
       let reported =
@@ -1096,12 +1094,21 @@ let has_late_content json =
       | Some (Message.Array calls) ->
           List.exists
             (fun call ->
-              string_field "id" call <> None
+              (* hasLateContent: Boolean(id)/Boolean(name);
+                 arguments counts only when present and non-null
+                 (optionalNull). *)
+              (match string_field "id" call with
+               | Some id -> id <> ""
+               | None -> false)
               ||
               match field "function" call with
               | Some fn ->
-                  string_field "name" fn <> None
-                  || field "arguments" fn <> None
+                  (match string_field "name" fn with
+                   | Some name -> name <> ""
+                   | None -> false)
+                  || (match field "arguments" fn with
+                      | Some Message.Null | None -> false
+                      | Some _ -> true)
               | None -> false)
             calls
       | _ -> false)
@@ -1129,7 +1136,7 @@ let step_inner parser payload =
           }
     | Some json -> (
         match field "error" json with
-        | Some error_json ->
+        | Some (Message.Object _ as error_json) ->
             let message =
               Option.value (string_field "message" error_json) ~default:""
             in
@@ -1140,7 +1147,7 @@ let step_inner parser payload =
               | _ -> None
             in
             Error (Provider_openai.classify ~message ?status ~raw_body:payload ())
-        | None ->
+        | Some Message.Null | None -> (
             let usage =
               match map_usage (field "usage" json) with
               | Some _ as usage -> usage
@@ -1222,6 +1229,14 @@ let step_inner parser payload =
                         Some { Turn.reason; detail = None; raw = Some raw };
                       Ok (List.rev !events)
                     end)
+        | Some _ ->
+            Error
+              {
+                Provider_openai.message = "Invalid mistral-chat stream event";
+                problem = "invalid-output";
+                status = None;
+                code = None; retry_after_ms = None; body = Some payload; http = None; cause = None;
+              })
 
 let finish_events parser =
   match parser.finish with

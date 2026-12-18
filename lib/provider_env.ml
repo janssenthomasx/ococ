@@ -25,26 +25,18 @@ let known_env_names = function
   | "openai" -> Some [ "OPENAI_API_KEY" ]
   | "google" ->
       Some [ "GOOGLE_API_KEY"; "GOOGLE_GENERATIVE_AI_API_KEY"; "GEMINI_API_KEY" ]
-  | "google-vertex" ->
-      Some
-        [
-          "GOOGLE_VERTEX_PROJECT";
-          "GOOGLE_VERTEX_LOCATION";
-          "GOOGLE_APPLICATION_CREDENTIALS";
-          "GOOGLE_VERTEX_API_KEY";
-        ]
+  | "google-vertex" -> Some [ "GOOGLE_VERTEX_API_KEY" ]
   | "github-copilot" -> Some [ "COPILOT_GITHUB_TOKEN" ]
   | "azure" ->
       Some
-        [ "AZURE_RESOURCE_NAME"; "AZURE_API_KEY"; "AZURE_COGNITIVE_SERVICES_API_KEY" ]
-  | "amazon-bedrock" ->
-      Some
         [
-          "AWS_ACCESS_KEY_ID";
-          "AWS_SECRET_ACCESS_KEY";
-          "AWS_REGION";
-          "AWS_BEARER_TOKEN_BEDROCK";
+          "AZURE_API_KEY";
+          "AZURE_COGNITIVE_SERVICES_API_KEY";
+          "AZURE_OPENAI_API_KEY";
         ]
+  | "amazon-bedrock" -> Some [ "AWS_BEARER_TOKEN_BEDROCK" ]
+  | "cloudflare-ai-gateway" -> Some [ "CLOUDFLARE_API_TOKEN"; "CF_AIG_TOKEN" ]
+  | "alibaba" -> Some [ "DASHSCOPE_API_KEY"; "ALIBABA_API_KEY" ]
   | "openrouter" -> Some [ "OPENROUTER_API_KEY" ]
   | "groq" -> Some [ "GROQ_API_KEY" ]
   | "mistral" -> Some [ "MISTRAL_API_KEY" ]
@@ -70,6 +62,16 @@ let env_names ?configured provider_id =
   | Some names -> names
   | None -> (
       match known_env_names provider_id with Some names -> names | None -> [])
+
+(* Secret lookup names: the provider plugin's env method overrides
+   the models.dev catalog list, whose entries include setup values
+   (resource name, project, region, host) that must never be sent
+   as the credential (models-dev.ts plugin override). Providers
+   without a known override keep the catalog list. *)
+let credential_env_names provider_id catalog_names =
+  match known_env_names provider_id with
+  | Some names -> names
+  | None -> catalog_names
 
 (* The original treats an empty value as unset: integration.ts filters
    on process.env[name] being truthy and discovery.ts picks the first
