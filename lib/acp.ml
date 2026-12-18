@@ -121,12 +121,11 @@ let server_unavailable =
 let from_unknown () = service_failure "Internal service failure"
 
 let error_json error =
+  (* ndJsonStream parse errors carry no data field in the
+     original; Json.Null is the omit sentinel. *)
   obj
-    [
-      ("code", int error.code);
-      ("message", str error.message);
-      ("data", error.data);
-    ]
+    ([ ("code", int error.code); ("message", str error.message) ]
+    @ if error.data = Json.Null then [] else [ ("data", error.data) ])
 
 (* --- client capabilities (acp/capabilities.ts) --- *)
 
@@ -3095,7 +3094,7 @@ let handle_line server line =
     | Error _ ->
         [
           error_response Json.Null
-            { code = -32700; message = "Parse error"; data = obj [] };
+            { code = -32700; message = "Parse error"; data = Json.Null };
         ]
     | Ok message -> handle server message
 
@@ -3283,7 +3282,7 @@ let serve_stdio server ?(input = stdin) ?(output = stdout) () =
     | Some (Error ()) ->
         write
           (error_response Json.Null
-             { code = -32700; message = "Parse error"; data = obj [] });
+             { code = -32700; message = "Parse error"; data = Json.Null });
         loop ()
     | Some (Ok message) ->
         let worker =

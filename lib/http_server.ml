@@ -855,6 +855,50 @@ let web_bundle_available () =
   List.mem_assoc "index.html" !web_assets
   || web_disk_asset "index.html" <> None
 
+(* Generated favicon.ico (32x32): the original serves a bundled
+   icon at /favicon.ico with immutable caching; our bundle only
+   carries icons/icon.svg, so synthesize the ICO container (BMP
+   DIB, BGRA bottom-up + AND mask) in code instead of embedding
+   binary bytes in the generated web_bundle.ml. *)
+let favicon_ico =
+  let size = 32 in
+  let pixel x y =
+    (* dark rounded square with an amber ring, matching icon.svg *)
+    let dx = x - 16 and dy = y - 16 in
+    let dist2 = (dx * dx) + (dy * dy) in
+    if dist2 <= 100 && dist2 >= 36 then (11, 158, 245, 255)
+    else (26, 20, 17, 255)
+  in
+  let buf = Buffer.create 4286 in
+  let u16 v =
+    Buffer.add_char buf (Char.chr (v land 0xff));
+    Buffer.add_char buf (Char.chr ((v lsr 8) land 0xff))
+  in
+  let u32 v =
+    u16 (v land 0xffff);
+    u16 ((v lsr 16) land 0xffff)
+  in
+  u16 0; u16 1; u16 1;
+  Buffer.add_char buf (Char.chr size);
+  Buffer.add_char buf (Char.chr size);
+  Buffer.add_char buf '\x00'; Buffer.add_char buf '\x00';
+  u16 1; u16 32;
+  u32 (40 + (size * size * 4) + (size * 4));
+  u32 22;
+  u32 40; u32 size; u32 (size * 2); u16 1; u16 32;
+  u32 0; u32 (size * size * 4); u32 0; u32 0; u32 0; u32 0;
+  for y = size - 1 downto 0 do
+    for x = 0 to size - 1 do
+      let b, g, r, a = pixel x y in
+      Buffer.add_char buf (Char.chr b);
+      Buffer.add_char buf (Char.chr g);
+      Buffer.add_char buf (Char.chr r);
+      Buffer.add_char buf (Char.chr a)
+    done
+  done;
+  for _ = 1 to size * 4 do Buffer.add_char buf '\x00' done;
+  Buffer.contents buf
+
 let web_ui_response request =
   let path = request.path in
   let starts prefix =
@@ -958,7 +1002,23 @@ let web_ui_response request =
             | Some _ as hit -> hit
             | None -> web_disk_asset key)
     in
-    if Server9.is_static_asset_path key && requested = None then
+    if key = "favicon.ico" && requested = None && explicit_index = None then
+      if request.method_ <> "GET" && request.method_ <> "HEAD" then
+        Some { status = 405; headers = []; body = "" }
+      else
+        Some
+          {
+            status = 200;
+            headers =
+              [
+                ("content-type", "image/vnd.microsoft.icon");
+                ( "cache-control",
+                  "public, max-age=31536000, immutable" );
+                ("vary", "accept-encoding, Origin");
+              ];
+            body = (if request.method_ = "HEAD" then "" else favicon_ico);
+          }
+    else if Server9.is_static_asset_path key && requested = None then
       Some
         {
           status = 404;
@@ -1557,6 +1617,10 @@ let handle ?password ~(handler : handler) request =
     in
     let vary =
       if List.mem_assoc "vary" response.headers then []
+      else if response.status = 404 && response.body = "" then
+        (* Unknown routes / missing static assets bypass the
+           compression middleware in the original: Origin only. *)
+        [ ("vary", "Origin") ]
       else [ ("vary", "Origin, Accept-Encoding") ]
     in
     (* cors middleware overwrites, never duplicates, ACAO *)

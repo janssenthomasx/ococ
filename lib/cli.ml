@@ -20606,7 +20606,16 @@ let server_connection_error ~handler ~chunk ~resolve_at ~definition_at message =
     in
     Handler_pretty
       ( Fail,
-        "Error: " ^ message ^ ": " ^ detail ^ frames
+        "Error: "
+        ^ (if
+             String.length message >= String.length detail
+             && String.sub message
+                  (String.length message - String.length detail)
+                  (String.length detail)
+                = detail
+           then message
+           else message ^ ": " ^ detail)
+        ^ frames
         ^ " {\n  [cause]: ClientError: Transport: " ^ detail
         ^ "\n      at <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1067)\n      at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315) {\n    [cause]: TypeError: "
         ^ detail

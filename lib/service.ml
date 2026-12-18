@@ -2091,7 +2091,12 @@ let resolve_connection ?(env = Sys.getenv_opt) ?server ?(standalone = false)
                 ^ Printf.sprintf
                     "\x00ClientError: UnexpectedStatus: %d\x01%d" status
                     status)
-        | None -> Error (Printf.sprintf "Could not reach server at %s" url))
+        | None ->
+            Error
+              (Printf.sprintf
+                 "Could not reach server at %s: ECONNREFUSED: Unable to \
+                  connect. Is the computer able to access the url?"
+                 url))
     | None -> (
         let disabled =
           match read_config paths () with

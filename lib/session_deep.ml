@@ -89,6 +89,8 @@ let make_state () =
 
 let attach_snapshot state snapshot = state.snapshot := Some snapshot
 
+let snapshot_of state = !(state.snapshot)
+
 (* codemode repl.ts projector wiring: forget drops warm bindings
    (host registry lives in cli, registered through this hook);
    fork/releaseFrom operate on the persisted rows here. *)

@@ -3847,33 +3847,209 @@ let session_export ctx request params =
               ])))
 
 let session_diff ctx request params =
-  with_session ctx params (fun _session_id session ->
-      let directory = (location_of ctx session).directory in
-      let mode =
-        Option.value (Http_server.query_param request "mode")
-          ~default:"working"
+  with_session ctx params (fun session_id session ->
+      (* session/diff.ts SessionDiff.turn: diff the files changed
+         by the turn containing a user message (from = latest user
+         message by default, to extends through a later turn),
+         comparing the range's first recorded start snapshot with
+         its last recorded end snapshot; only a step still running
+         in the active session compares against the working copy.
+         No user message / no recorded snapshots answers []. *)
+      let history = Session.history session in
+      let indexed = List.mapi (fun index message -> (index, message)) history in
+      let resolve field id =
+        match
+          List.find_opt (fun (_, message) -> Message.id message = id) indexed
+        with
+        | None -> Error (message_not_found session_id id)
+        | Some (_, Message.User _) as found -> Ok found
+        | Some _ ->
+            Error
+              (invalid_request ~field
+                 (Printf.sprintf "Message %s is not a user message" id))
       in
-      ignore mode;
-      Ok
-        (data_response
-           (Json.Array
-              (match
-                 Server_gap.vcs_status Server_gap.default_state
-                   {
-                     request with
-                     Http_server.query =
-                       ("location[directory]", directory)
-                       :: request.Http_server.query;
-                   }
-               with
-              | response -> (
-                  match Json.parse response.Http_server.body with
-                  | Ok body -> (
-                      match Json.find "data" body with
-                      | Some (Json.Array rows) -> rows
-                      | _ -> [])
-                  | Error _ -> [])))))
-
+      let empty = Ok (data_response (Json.Array [])) in
+      let anchor_result =
+        match Http_server.query_param request "from" with
+        | Some id -> (
+            match resolve "from" id with
+            | Ok (Some found) -> Ok (Some found)
+            | Ok None -> Ok None
+            | Error _ as error -> error)
+        | None ->
+            Ok
+              (List.fold_left
+                 (fun acc ((_, message) as entry) ->
+                   match message with
+                   | Message.User _ -> Some entry
+                   | _ -> acc)
+                 None indexed)
+      in
+      match anchor_result with
+      | Error _ as error -> error
+      | Ok None -> empty
+      | Ok (Some ((anchor_index, anchor_message) as anchor)) -> (
+          let last_result =
+            match Http_server.query_param request "to" with
+            | Some id -> resolve "to" id
+            | None -> Ok (Some anchor)
+          in
+          match last_result with
+          | Error _ as error -> error
+          | Ok None -> empty
+          | Ok (Some (last_index, last_message)) ->
+              if last_index < anchor_index then
+                Error
+                  (invalid_request ~field:"to"
+                     (Printf.sprintf "Message %s precedes %s"
+                        (Message.id last_message)
+                        (Message.id anchor_message)))
+              else
+                let users =
+                  List.filter_map
+                    (fun (index, message) ->
+                      match message with
+                      | Message.User _ -> Some index
+                      | _ -> None)
+                    indexed
+                in
+                let markers =
+                  List.filter_map
+                    (fun (index, message) ->
+                      match message with
+                      | Message.Idle _ -> Some index
+                      | _ -> None)
+                    indexed
+                in
+                let legacy = markers = [] in
+                let opened =
+                  List.fold_left
+                    (fun acc index ->
+                      if index < anchor_index then index else acc)
+                    (-1) markers
+                in
+                let start =
+                  if legacy then anchor_index
+                  else
+                    Option.value
+                      (List.find_opt (fun index -> index > opened) users)
+                      ~default:anchor_index
+                in
+                let end_ =
+                  if legacy then
+                    List.find_opt (fun index -> index > last_index) users
+                  else List.find_opt (fun index -> index > last_index) markers
+                in
+                let steps =
+                  List.filter_map
+                    (fun (index, message) ->
+                      match message with
+                      | Message.Assistant assistant
+                        when index > start
+                             && (match end_ with
+                                 | None -> true
+                                 | Some end_ -> index < end_) ->
+                          Some
+                            ( index,
+                              assistant.snapshot,
+                              assistant.time_completed )
+                      | _ -> None)
+                    indexed
+                in
+                let snapshot_start snapshot =
+                  Option.bind snapshot (fun snapshot -> snapshot.Message.start)
+                in
+                let snapshot_end snapshot =
+                  Option.bind snapshot (fun snapshot -> snapshot.Message.end_)
+                in
+                (match (steps, List.find_map (fun (_, snapshot, _) -> snapshot_start snapshot) steps) with
+                 | [], _ | _, None -> empty
+                 | (first_index, _, _) :: _, Some from ->
+                     let final_index, _, final_completed =
+                      List.hd (List.rev steps)
+                    in
+                     let switches =
+                       List.filter_map
+                         (fun (index, message) ->
+                           match message with
+                           | Message.LocationSwitched _ -> Some index
+                           | _ -> None)
+                         indexed
+                     in
+                     if
+                       List.exists
+                         (fun index -> index > first_index && index < final_index)
+                         switches
+                     then
+                       Error
+                         (invalid_request ~field:"to"
+                            "Turn range spans a location change")
+                     else
+                       let recorded =
+                         List.fold_left
+                           (fun acc (_, snapshot, _) ->
+                             match snapshot_end snapshot with
+                             | Some _ as found -> found
+                             | None -> acc)
+                           None steps
+                       in
+                       let running =
+                         Session_deep.is_active ctx.deep session_id
+                         && final_completed = None
+                       in
+                       (match Session_deep.snapshot_of ctx.deep with
+                        | None -> empty
+                        | Some service ->
+                            let to_ =
+                              if running then
+                                match Snapshot.capture service with
+                                | Some _ as captured -> captured
+                                | None -> recorded
+                              else recorded
+                            in
+                            (match to_ with
+                             | None -> empty
+                             | Some to_ ->
+                                 let context =
+                                   Option.bind
+                                     (Http_server.query_param request "context")
+                                     int_of_string_opt
+                                 in
+                                 (match
+                                    Snapshot.diff service ~from ~to_
+                                      ~context:
+                                        (Option.value context
+                                           ~default:1_000_000)
+                                      ()
+                                  with
+                                  | Ok diffs ->
+                                      Ok
+                                        (data_response
+                                           (Json.Array
+                                              (List.map
+                                                 (fun (diff : Tool_edit.file_diff) ->
+                                                   Json.Object
+                                                     [
+                                                       ( "file",
+                                                         Json.String diff.file );
+                                                       ( "patch",
+                                                         Json.String diff.patch );
+                                                       ( "additions",
+                                                         Json.Number
+                                                           (string_of_int
+                                                              diff.additions) );
+                                                       ( "deletions",
+                                                         Json.Number
+                                                           (string_of_int
+                                                              diff.deletions) );
+                                                       ( "status",
+                                                         Json.String
+                                                           (Tool_edit
+                                                            .status_to_string
+                                                              diff.status) );
+                                                     ])
+                                                 diffs)))
+                                  | Error _ -> Error (unknown_error ())))))))
 
 (* --- dispatch --- *)
 
