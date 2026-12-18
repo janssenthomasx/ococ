@@ -78,3 +78,75 @@ let debug message = log Debug message
 let info message = log Info message
 let warn message = log Warn message
 let error message = log Error message
+
+(* Logging.trim (util observability/logging.ts): one shared log
+   file, compacted in place once past 50MB keeping roughly the
+   last 25MB from the next line boundary; mkdir lock so racing
+   processes skip, stale lock (>5min) broken for next round. *)
+let log_max_bytes = 50 * 1024 * 1024
+let log_keep_bytes = 25 * 1024 * 1024
+
+let trim ?(max = log_max_bytes) ?(keep = log_keep_bytes) target =
+  let lock = target ^ ".trim" in
+  let acquired =
+    try
+      Unix.mkdir lock 0o755;
+      true
+    with Unix.Unix_error (Unix.EEXIST, _, _) -> (
+      (try
+         let info = Unix.stat lock in
+         if Unix.gettimeofday () -. info.Unix.st_mtime > 300. then
+           Unix.rmdir lock
+       with Unix.Unix_error _ -> ());
+      false)
+  in
+  if acquired then
+    Fun.protect
+      ~finally:(fun () -> try Unix.rmdir lock with Unix.Unix_error _ -> ())
+      (fun () ->
+        try
+          let size = (Unix.stat target).Unix.st_size in
+          if size > max then begin
+            let fd = Unix.openfile target [ Unix.O_RDWR ] 0 in
+            Fun.protect
+              ~finally:(fun () -> Unix.close fd)
+              (fun () ->
+                (* first byte after first newline at/after size-keep *)
+                let from = if size > keep then size - keep else 0 in
+                let chunk = Bytes.create 65536 in
+                let rec line_start cursor =
+                  ignore (Unix.lseek fd cursor Unix.SEEK_SET);
+                  match Unix.read fd chunk 0 (Bytes.length chunk) with
+                  | 0 -> cursor
+                  | n -> (
+                      let rec find i =
+                        if i >= n then None
+                        else if Bytes.get chunk i = '\n' then Some i
+                        else find (i + 1)
+                      in
+                      match find 0 with
+                      | Some i -> cursor + i + 1
+                      | None -> line_start (cursor + n))
+                in
+                let start = line_start from in
+                let read_pos = ref start and write_pos = ref 0 in
+                let rec copy () =
+                  ignore (Unix.lseek fd !read_pos Unix.SEEK_SET);
+                  match Unix.read fd chunk 0 (Bytes.length chunk) with
+                  | 0 -> ()
+                  | n ->
+                      read_pos := !read_pos + n;
+                      ignore (Unix.lseek fd !write_pos Unix.SEEK_SET);
+                      let rec write_all off =
+                        if off < n then
+                          write_all
+                            (off + Unix.write fd chunk off (n - off))
+                      in
+                      write_all 0;
+                      write_pos := !write_pos + n;
+                      copy ()
+                in
+                copy ();
+                Unix.ftruncate fd !write_pos)
+          end
+        with Unix.Unix_error _ -> ())

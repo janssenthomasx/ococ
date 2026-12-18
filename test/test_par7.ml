@@ -69,7 +69,7 @@ let () =
         ];
       default_model = Some ("opencode", "big-pickle");
       default_mode = Some "build";
-      commands = [ ("init", "guided AGENTS.md setup") ];
+      commands = [ ("init", "guided AGENTS.md setup") ]; skills = [];
     }
   in
   let turn ~session_id:_ ~prompt:_ ~emit:_ =

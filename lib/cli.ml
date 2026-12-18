@@ -1122,10 +1122,16 @@ let logged_args args =
    <log>/opencode.log; OPENCODE_PRINT_LOGS=1 also mirrors to
    stderr. Global directories are created first, as
    Global.acquire does before any command runs. *)
+let log_trimmed = ref false
+
 let append_log_line line =
   try
     let paths = Global_paths.current () in
     Global_paths.ensure_directories paths;
+    if not !log_trimmed then begin
+      log_trimmed := true;
+      Logging.trim (Filename.concat paths.Global_paths.log "opencode.log")
+    end;
     let channel =
       open_out_gen
         [ Open_append; Open_creat; Open_binary ]
@@ -2518,7 +2524,7 @@ let load_config_only () =
     let sources = discover_sources paths start in
     let loaded = Config_load.load ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT") ~paths ~sources ~start () in
     (paths, loaded.Config_load.config, loaded.Config_load.entries)
-  with _ -> (paths, Config.empty, [])
+  with Sys_error _ as exn -> raise exn | _ -> (paths, Config.empty, [])
 
 let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
   let paths = Global_paths.current () in
@@ -2528,7 +2534,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false) () =
       let sources = discover_sources paths start in
       let loaded = Config_load.load ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT") ~paths ~sources ~start () in
       (loaded.Config_load.config, loaded.Config_load.entries)
-    with _ -> (Config.empty, [])
+    with Sys_error _ as exn -> raise exn | _ -> (Config.empty, [])
   in
   (* Store_wiring owns the sqlite load/persist path (migration
      checks, session/credential caches); fall back to empty
@@ -8315,7 +8321,17 @@ let integrations ctx =
       let name =
         match List.assoc_opt id (configured_providers ctx) with
         | Some { Config.name = Some name; _ } -> name
-        | _ -> id
+        | _ -> (
+            match
+              List.find_map
+                (fun (snapshot : Models_catalog.snapshot) ->
+                  if snapshot.provider.id = id then
+                    Some snapshot.provider.name
+                  else None)
+                ctx.catalog
+            with
+            | Some name -> name
+            | None -> id)
       in
       Auth_models.integration_of_store ~store:ctx.credentials ~id ~name
         ~env_names:(provider_env_names ctx id) ~getenv:Sys.getenv_opt
@@ -11571,6 +11587,38 @@ let acp_command args =
                        mode_description = agent.description;
                      })
             in
+            let mcp_prompts =
+              match !namespace_mcp_registry with
+              | Some registry -> Mcp_wiring.prompts registry
+              | None -> []
+            in
+            (* acp/catalog.ts: command.list (builtins, MCP prompts,
+               config/markdown, plugin) minus ACP builtin compact;
+               skills whose id no command claims. *)
+            let acp_commands =
+              Server_seed.commands_with
+                ~plugin_commands:ctx.plugin_commands
+                ~entries:ctx.config_entries ~mcp_prompts ctx.config
+              |> List.filter_map (fun command ->
+                     match Json.find "name" command with
+                     | Some (Json.String name) when name <> "compact" ->
+                         Some
+                           ( name,
+                             match Json.find "description" command with
+                             | Some (Json.String text) -> text
+                             | _ -> "" )
+                     | _ -> None)
+            in
+            let claimed = "compact" :: List.map fst acp_commands in
+            let acp_skills =
+              List.filter_map
+                (fun (skill : Instructions.skill) ->
+                  if List.mem skill.id claimed then None
+                  else
+                    Some
+                      (skill.id, Option.value skill.description ~default:""))
+                (skills_of ctx)
+            in
             {
               Acp.models;
               modes;
@@ -11582,15 +11630,8 @@ let acp_command args =
                 Option.map
                   (fun (agent : Agent.info) -> agent.id)
                   (Agent.selected_default ctx.agents);
-              commands =
-                List.map
-                  (fun (name, description) ->
-                    (name, Option.value description ~default:""))
-                  Server_seed.builtin_commands
-                @ List.map
-                    (fun (name, description) ->
-                      (name, Option.value description ~default:""))
-                    ctx.plugin_commands;
+              commands = acp_commands;
+              skills = acp_skills;
             }
           in
           let server =

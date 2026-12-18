@@ -519,11 +519,12 @@ type catalog = {
   default_model : (string * string) option;
   default_mode : string option;
   commands : (string * string) list;
+  skills : (string * string) list;
 }
 
 let empty_catalog =
   { models = []; modes = []; default_model = None; default_mode = None;
-    commands = [] }
+    commands = []; skills = [] }
 
 type server = {
   version : string;
@@ -2172,7 +2173,9 @@ let queue_attach_updates server attached =
   if catalog.commands <> [] || catalog.models <> [] then begin
     let session_id = attached.session.Session.id in
     let commands =
-      catalog.commands @ [ ("compact", "Compact the session") ]
+      catalog.commands
+      @ [ ("compact", "Compact the session") ]
+      @ catalog.skills
     in
     server.after_response <-
       server.after_response

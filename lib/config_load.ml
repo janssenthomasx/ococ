@@ -2720,8 +2720,31 @@ let parse_document ?getenv ~home ~dir ~source text =
               legacy_diagnostics,
             references ))
 
+(* fs.readFileStringSafe: NotFound/AccessDenied yield undefined,
+   every other error (EISDIR when OPENCODE_CONFIG points at a
+   directory) propagates and fails the load. *)
+let read_file_safe path =
+  try
+    let fd = Unix.openfile path [ Unix.O_RDONLY ] 0 in
+    let buf = Buffer.create 4096 in
+    let chunk = Bytes.create 8192 in
+    let rec go () =
+      match Unix.read fd chunk 0 (Bytes.length chunk) with
+      | 0 -> ()
+      | n -> Buffer.add_subbytes buf chunk 0 n; go ()
+    in
+    go ();
+    Unix.close fd;
+    Some (Buffer.contents buf)
+  with
+  | Unix.Unix_error ((Unix.ENOENT | Unix.EACCES | Unix.EPERM), _, _) -> None
+  | Unix.Unix_error (error, _, _) ->
+      raise
+        (Sys_error
+           (Printf.sprintf "%s: %s" path (Unix.error_message error)))
+
 let load_file ?getenv ~home path =
-  match read_file path with
+  match read_file_safe path with
   | None -> (None, [], [])
   | Some text ->
       let info, diagnostics, references =
