@@ -1562,6 +1562,10 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        happens solely on the placeholder<->typed transition, not
        on every spinner tick. *)
     let draw_locked ?(force = false) () =
+      if Tui_notty.take_focus_repaint () then begin
+        Tui_notty.invalidate_frame frame_diff;
+        last_drawn_state := None
+      end;
       let now = Unix.gettimeofday () in
       if
         (match !last_drawn_state with
@@ -1587,8 +1591,10 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       prev_input_empty := empty;
       prev_size := size;
       Tui_notty.write_frame
-        (Tui_notty.diff_frame_output frame_diff ~width:(fst size)
-           ~height:(snd size) (Tui_app.image_of_state !state)
+        (Tui_notty.diff_frame_output
+           ?cursor_style:(Tui_app.cursor_style_param !state)
+           frame_diff ~width:(fst size) ~height:(snd size)
+           (Tui_app.image_of_state !state)
            ~cursor:(Tui_app.cursor_of_state !state));
       (* Kitty/Sixel image preview rides over the cell frame; the
          Kitty image is deleted when the preview closes. *)
@@ -2596,6 +2602,57 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       in
       let view = ref (Form_present.create_view ~title ~fields) in
       state := Tui_app.set_form_prompt !state (Some !view);
+      (* Pending per session: navigation (tab switch, leader
+         dialogs) stays live while the form waits; switching
+         away hides it, returning re-shows it. The presenter
+         used to swallow every non-form event, so the options
+         were unreachable after switching interface. *)
+      let owner = Session.id (Tui_app.tui !state).Tui.session in
+      let in_owner () =
+        Session.id (Tui_app.tui !state).Tui.session = owner
+      in
+      let overlay_open () =
+        !state.dialog <> None || !state.panel <> None
+        || !state.connect_view <> None
+      in
+      let navigate event =
+        let next, action = Tui_app.step_term_event !state event in
+        state := next;
+        (* actions that only move the view / pick a setting are
+           safe while the asking tool blocks; submits and
+           commands wait for the form to settle *)
+        match action with
+        | Tui_app.Activate_session session_id -> (
+            match hooks.on_activate_session !state session_id with
+            | Some session ->
+                state := Tui_app.switch_session !state session
+            | None -> ())
+        | Tui_app.Model_selected value -> hooks.on_model_selected value
+        | Tui_app.Agent_selected value -> hooks.on_agent_selected value
+        | Tui_app.Theme_selected value -> hooks.on_theme_selected value
+        | Tui_app.Setting_changed (id, value) ->
+            hooks.on_setting_changed id value
+        | Tui_app.Copy_selection text ->
+            ignore (Tui_effects.copy_to_clipboard text)
+        | _ -> ()
+      in
+      let mouse_outside_form x y =
+        let layout =
+          Tui_app.layout_of ~width:(Tui_app.width !state) !state
+        in
+        let strip = if layout.tabs_horizontal then 1 else 0 in
+        let pad = if layout.content_width < 44 then 1 else 2 in
+        let inner = max 1 (layout.content_width - (2 * pad)) in
+        let form_len =
+          List.length
+            (Tui_app.form_lines ~color:false ~width:inner !state !view)
+        in
+        let form_top =
+          strip + (Tui_app.height !state - strip) - 1 - form_len
+        in
+        y < form_top || x < layout.tabs_width
+        || x >= layout.tabs_width + layout.content_width
+      in
       let finish outcome =
         state := Tui_app.set_form_prompt !state None;
         draw ~force:true ();
@@ -2617,6 +2674,11 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               let next, _ = Tui_app.step_term_event !state event in
               state := next;
               wait ()
+          | Some (`Hover (x, y) as event)
+            when (not (in_owner ())) || overlay_open ()
+                 || mouse_outside_form x y ->
+              navigate event;
+              wait ()
           | Some (`Hover (x, y)) ->
               let next, outcome =
                 Tui_app.form_mouse_step !state `Drag ~x ~y
@@ -2628,6 +2690,11 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               (match outcome with
                | Some outcome -> finish outcome
                | None -> wait ())
+          | Some (`Mouse (_, (x, y), _) as event)
+            when (not (in_owner ())) || overlay_open ()
+                 || mouse_outside_form x y ->
+              navigate event;
+              wait ()
           | Some (`Mouse (kind, (x, y), _)) ->
               (* form.tsx mouse: option hover/down selects, up
                  confirms; tab up switches (see
@@ -2642,6 +2709,11 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               (match outcome with
                | Some outcome -> finish outcome
                | None -> wait ())
+          | Some (#Notty.Unescape.event as event)
+            when (not (in_owner ())) || overlay_open ()
+                 || Tui_app.form_navigation_key !state event ->
+              navigate event;
+              wait ()
           | Some (#Notty.Unescape.event as event) ->
               let key =
                 if Tui_app.event_key_string event = Some "shift+tab"

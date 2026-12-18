@@ -131,6 +131,10 @@ type state = {
   settings_stored : Tui_dialogs.setting -> Tui_dialogs.setting_value option;
   settings_current : string option; (* DialogConfig current *)
   form_prompt : Form_present.view option;
+  (* session that owns the pending form (data.session.form.list
+     is per session): switching tabs hides it, returning
+     re-shows it; it is never cleared by navigation *)
+  form_owner : string option;
   usage_lines : string list;
   usage_view : Tui_dialogs.usage_view;
   usage_model : Tui_dialogs.usage_model_detail option;
@@ -1009,6 +1013,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       settings_stored;
       settings_current = None;
       form_prompt = None;
+      form_owner = None;
       usage_lines;
       usage_view =
         Option.value usage_view
@@ -1218,8 +1223,32 @@ let set_mcp_servers state mcp_servers = { state with mcp_servers }
 let set_plugin_failed state plugin_failed = { state with plugin_failed }
 let set_skills state skills = { state with skills }
 let set_settings_stored state settings_stored = { state with settings_stored }
-let set_form_prompt state form_prompt = { state with form_prompt }
+let set_form_prompt state form_prompt =
+  {
+    state with
+    form_prompt;
+    form_owner =
+      (match form_prompt with
+       | Some _ -> (
+           match state.form_owner with
+           | Some owner -> Some owner
+           | None -> Some (Session.id (tui state).Tui.session))
+       | None -> None);
+  }
+
 let form_prompt_of state = state.form_prompt
+let form_owner_of state = state.form_owner
+
+(* The pending form renders only in its owning session
+   (routes/session/index.tsx forms() is scoped to the route
+   session plus descendants/global). *)
+let visible_form state =
+  match (state.form_prompt, state.form_owner) with
+  | Some view, Some owner
+    when owner = Session.id (tui state).Tui.session ->
+      Some view
+  | Some view, None -> Some view
+  | _ -> None
 let set_usage_lines state usage_lines =
   { state with usage_lines; usage_view = Tui_dialogs.Usage_lines_view usage_lines }
 
@@ -4667,6 +4696,35 @@ let bound state name event =
   | Some key -> Tui_keybind.matches state.screens.keybinds name key
   | None -> false
 
+(* While a question form is pending, navigation keys still
+   reach the session layer (original: the form is pending
+   per session, tabs/dialogs stay reachable and returning
+   re-shows it). Leader sequences open dialogs / switch
+   tabs; tab-cycle bindings switch directly. *)
+let form_navigation_key state event =
+  leader_pending state
+  || bound state "leader" event
+  || List.exists
+       (fun name -> bound state name event)
+       [
+         "session.tab.next";
+         "session.tab.previous";
+         "session.tab.next_unread";
+         "session.tab.previous_unread";
+         "session.tab.history.back";
+         "session.tab.history.forward";
+         "session.tab.select.1";
+         "session.tab.select.2";
+         "session.tab.select.3";
+         "session.tab.select.4";
+         "session.tab.select.5";
+         "session.tab.select.6";
+         "session.tab.select.7";
+         "session.tab.select.8";
+         "session.tab.select.9";
+         "session.tab.select.10";
+       ]
+
 
 (* Plugin keymap layers (context/keymap.tsx createLayer): a layer
    is reachable when enabled, its target (if any) is focused, and
@@ -6458,7 +6516,7 @@ let form_lines ?color ~width state (view : Form_present.view) =
    (content_lines_inner bottom + trailing pad row), inside the
    session padding and right of any vertical tab strip. *)
 let form_mouse_step state kind ~x ~y =
-  match state.form_prompt with
+  match visible_form state with
   | None -> (state, None)
   | Some view ->
       let w = width state and h = height state in
@@ -6914,11 +6972,11 @@ let content_lines_inner ?color ~width ~height state =
       let composer_top = slot_compose state "session.composer.top" [] in
       let dock = queued_dock_lines ?color ~width state in
       let bottom =
-        if state.form_prompt <> None then
+        if visible_form state <> None then
           List.map (Tui.pad width) composer_top
           @ composer
           @ form_lines ?color ~width state
-              (Option.get state.form_prompt)
+              (Option.get (visible_form state))
           @ [ Tui.pad width "" ]
         else if Tui_live.awaiting_permission state.live then
           List.map (Tui.pad width) composer_top
@@ -11233,6 +11291,84 @@ let graphics_overlay state =
 
 (* Cursor cell (0-based): prompt textarea position inside the
    content column. Hidden under a dialog or permission footer. *)
+
+(* FormPrompt textarea cursor (form.tsx): textual fields and
+   the custom-answer editor carry the hardware cursor at the
+   end of the typed text; picking options shows none. The
+   old cursor_of_state fell through to the prompt cursor,
+   landing it under the form at the wrong row. *)
+let form_cursor state =
+  match visible_form state with
+  | None -> None
+  | Some view -> (
+      if Form_present.confirm view then None
+      else
+        match Form_present.current_field view with
+        | None -> None
+        | Some field ->
+            let layout = layout state in
+            let strip = if layout.tabs_horizontal then 1 else 0 in
+            let pad = if layout.content_width < 44 then 1 else 2 in
+            let inner = max 1 (layout.content_width - (2 * pad)) in
+            let form_len =
+              List.length
+                (form_lines ~color:false ~width:inner state view)
+            in
+            let form_top =
+              strip + (height state - strip) - 1 - form_len
+            in
+            let body_top =
+              1
+              + (if view.view_title = "" then 0 else 2)
+              + (if Form_present.single view then 0 else 2)
+              + 1 (* heading *)
+            in
+            let clamp_x x =
+              max 0 (min x (width state - 1))
+            in
+            if Form_present.textual field then
+              Some
+                ( clamp_x
+                    (layout.tabs_width + pad + 1 + 3
+                    + Tui.text_width view.text),
+                  form_top + body_top )
+            else if view.editing && Form_present.has_custom field
+            then
+              let rows = Form_present.rows field in
+              let spans =
+                List.fold_left
+                  (fun acc (_, _, description) ->
+                    acc + 1
+                    + match description with
+                      | Some d when d <> "" -> 1
+                      | _ -> 0)
+                  0 rows
+              in
+              let multi = field.type_ = "multiselect" in
+              let prefix =
+                2
+                + String.length
+                    (Printf.sprintf "%d. " (List.length rows + 1))
+                + if multi then 4 else 0
+              in
+              Some
+                ( clamp_x
+                    (layout.tabs_width + pad + 1 + prefix
+                    + Tui.text_width view.text),
+                  form_top + body_top + spans )
+            else None)
+
+(* config cursor.style/blinking -> DECSCUSR parameter *)
+let cursor_style_param state =
+  match (state.screens.cursor_style, state.screens.cursor_blinking) with
+  | "underline", true -> Some 3
+  | "underline", false -> Some 4
+  | "line", true -> Some 5
+  | "line", false -> Some 6
+  | "default", _ -> Some 0
+  | _, true -> Some 1
+  | _, false -> Some 2
+
 let cursor_of_state state =
   if Tui_live.awaiting_permission state.live then None
   else if match state.panel with Some ((Rename | Secret), _) -> true | _ -> false then
@@ -11323,6 +11459,7 @@ let cursor_of_state state =
             + Tui.text_width dialog.filter,
             y )
     | None -> None
+  else if visible_form state <> None then form_cursor state
   else
     (* Geometry shared with render_lines/content_lines_inner:
        tab strip row, body height, session column padding, home

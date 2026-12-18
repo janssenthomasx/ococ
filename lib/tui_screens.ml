@@ -1407,6 +1407,10 @@ type data = {
   (* config keybinds resolved (config/keybind.ts): name -> keys *)
   keybinds : (string * string list) list;
   leader_timeout_ms : int; (* config leader.timeout, default 2000 *)
+  (* config cursor.style/blinking (config/index.tsx resolve):
+     default block + blinking *)
+  cursor_style : string;
+  cursor_blinking : bool;
   (* diff-viewer base picker (DiffBaseDialog): branch names,
      selected base ref remembered until the TUI exits *)
   diff_branches : string list;
@@ -1460,6 +1464,8 @@ let default_data =
     update_remote = false;
     keybinds = Tui_keybind.resolve (Json.Object []);
     leader_timeout_ms = 2000;
+    cursor_style = "block";
+    cursor_blinking = true;
     diff_branches = [];
     diff_branch_search = (fun _ -> Ok []);
     plugin_slot_texts = [];

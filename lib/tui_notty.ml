@@ -651,6 +651,17 @@ let terminal_version : string option ref = ref None
 let kitty_keyboard_flags : int option ref = ref None
 let kitty_graphics_reported = ref false
 let terminal_focused = ref true
+
+(* Focus-in after switching away (web terminal tab remount)
+   can land on a cleared screen at the same size: the row
+   diff would emit nothing and the pending question options
+   stay gone. Flag a full repaint for the next draw. *)
+let focus_repaint_pending = ref false
+
+let take_focus_repaint () =
+  let pending = !focus_repaint_pending in
+  focus_repaint_pending := false;
+  pending
 let color_scheme_reported : int option ref = ref None
 
 let note_caps_mode mode ps =
@@ -871,6 +882,7 @@ type frame_diff = {
   mutable prev_rows : string array;
   mutable prev_size : int * int;
   mutable prev_cursor : (int * int) option;
+  mutable prev_cursor_style : int option;
   mutable force_full : bool;
 }
 
@@ -879,6 +891,7 @@ let create_frame_diff () =
     prev_rows = [||];
     prev_size = (0, 0);
     prev_cursor = None;
+    prev_cursor_style = None;
     force_full = true;
   }
 
@@ -1066,7 +1079,7 @@ let row_span_output ~width ~y prev row =
           else full_row ())
   | _ -> full_row ()
 
-let diff_frame_output diff ~width ~height image ~cursor =
+let diff_frame_output ?cursor_style diff ~width ~height image ~cursor =
   let rows = frame_rows ~width ~height image in
   let full =
     diff.force_full || diff.prev_size <> (width, height)
@@ -1079,7 +1092,10 @@ let diff_frame_output diff ~width ~height image ~cursor =
     done;
     !acc
   in
-  if changed = [] && cursor = diff.prev_cursor && not full then ""
+  if
+    changed = [] && cursor = diff.prev_cursor
+    && cursor_style = diff.prev_cursor_style && not full
+  then ""
   else begin
     let buf = Buffer.create 4096 in
     let sync = synchronized_output () in
@@ -1097,6 +1113,13 @@ let diff_frame_output diff ~width ~height image ~cursor =
       changed;
     (match cursor with
     | Some (x, y) ->
+        (* DECSCUSR: config cursor style/blinking (default
+           block blinking = 1); without it the shape is
+           whatever the terminal was left in *)
+        (match cursor_style with
+         | Some style ->
+             Buffer.add_string buf (Printf.sprintf "\027[%d q" style)
+         | None -> ());
         Buffer.add_string buf
           (Printf.sprintf "\027[%d;%dH\027[?25h" (y + 1) (x + 1))
     | None -> Buffer.add_string buf "\027[?25l");
@@ -1104,6 +1127,7 @@ let diff_frame_output diff ~width ~height image ~cursor =
     diff.prev_rows <- rows;
     diff.prev_size <- (width, height);
     diff.prev_cursor <- cursor;
+    diff.prev_cursor_style <- cursor_style;
     diff.force_full <- false;
     dedup_sgr (Buffer.contents buf)
   end
@@ -1767,6 +1791,7 @@ let decoder_feed decoder bytes =
           if body = "" && (text.[!j] = 'I' || text.[!j] = 'O') then begin
             (* focus in/out (mode 1004) *)
             terminal_focused := text.[!j] = 'I';
+            if text.[!j] = 'I' then focus_repaint_pending := true;
             true
           end
           else if blen > 0 && body.[0] = '?' then

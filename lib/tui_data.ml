@@ -1263,6 +1263,15 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
     stats_input;
     keybinds = Tui_keybind.resolve config;
     leader_timeout_ms = leader_timeout_of_config config;
+    cursor_style =
+      (match Tui_effects.get_path config [ "cursor"; "style" ] with
+       | Some (Json.String ("block" | "underline" | "line" | "default" as style)) ->
+           style
+       | _ -> "block");
+    cursor_blinking =
+      (match Tui_effects.get_path config [ "cursor"; "blinking" ] with
+       | Some (Json.Bool value) -> value
+       | _ -> true);
     diff_branches;
     diff_branch_search =
       (fun search ->

@@ -218,6 +218,19 @@ let declined_error : Message.error =
     retryAfterMs = None;
   }
 
+(* QuestionTool.CancelledError dismissal (form esc, no
+   message): step.ts failTool aborted with the reason
+   message and the turn interrupts; it must never become
+   model-facing tool output the model continues from. *)
+let dismissed_error : Message.error =
+  {
+    type_ = "aborted";
+    message = "The user dismissed this question";
+    status = None;
+    retryAfterMs = None;
+  }
+
+
 (* ---------- context ---------- *)
 
 type context = {
@@ -448,6 +461,9 @@ type settled = {
 
 let input_record = function Message.Object fields -> fields | _ -> []
 
+let declined_error_for (call : call) =
+  if call.name = "question" then dismissed_error else declined_error
+
 let settled_content call outcome =
   let state =
     match outcome with
@@ -460,7 +476,7 @@ let settled_content call outcome =
         Message.Error
           {
             input = input_record call.input;
-            error = declined_error;
+            error = declined_error_for call;
             content = None;
             metadata = None;
           }
@@ -1287,8 +1303,11 @@ let execute_question context call input =
                                  result.output.answers) );
                         ]))
           | exception Tool_task.Question.Cancelled ->
-              failed call "tool.execution"
-                Tool_task.Question.cancelled_message))
+              (* dismissal defect: settle Declined so the step
+                 interrupts instead of feeding the model a
+                 tool error it continues from (esc appeared
+                 to not cancel) *)
+              settle call Declined))
 
 let execute_webfetch context call input =
   match decoder_of call.name input with
@@ -1831,7 +1850,7 @@ let tool_result_json settled =
     | Failed _ | Declined ->
         let error =
           match settled.outcome with
-          | Declined -> declined_error
+          | Declined -> declined_error_for settled.call
           | Failed error -> error
           | Completed _ -> declined_error
         in
