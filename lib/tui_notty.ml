@@ -561,51 +561,130 @@ let render_to_string ?(cap = Notty.Cap.dumb) ~width ~height image =
 
    Mirror that here at row granularity: render each row to its
    ANSI string, emit only changed rows (cursor-addressed, no
-   erase-to-EOL anywhere), in one write wrapped in synchronized
-   output. Mode 2026 is ignored by terminals without support
-   (VTE included), so it is safe to send on any ANSI terminal;
-   the row diff is what fixes VTE. An unchanged frame emits
-   nothing at all. *)
-(* DEC 2026 synchronized output is only safe where the terminal
-   really implements it: a partial implementation (web terminals
-   in particular) buffers the frame waiting for the sync-end and
-   shows a black screen for seconds, and a chunk boundary inside
-   the buffered frame leaks escape tails as text. The original
-   renderer enables it only after a capability response. Without
-   a query round-trip here, whitelist terminals known to support
-   it and let OPENCODE_SYNC_OUTPUT=1/0 override either way; the
-   row diff alone prevents ghosting everywhere else. *)
+   erase-to-EOL anywhere), in one write, wrapped in synchronized
+   output where the capability policy below allows it. An
+   unchanged frame emits nothing at all. *)
+(* DEC 2026 synchronized output, following the original
+   renderer's "auto" policy (OpenTUI >= 0.8, verified against
+   the v2.5.1 binary in a pty): at startup it sends a capability
+   query batch -- DECRQM for modes 1016/2027/2031/1004/2004/2026,
+   XTGETTCAP RGB/Tc, XTVERSION, kitty keyboard/graphics queries
+   -- terminated by DA1, and applies replies whenever they
+   arrive. Frames are wrapped by default; the wrapper is
+   removed in a remote session (SSH/mosh env) once the terminal
+   has answered without reporting mode 2026, and inside a
+   multiplexer (tmux/screen/Zellij), whose own answer does not
+   describe the client terminal. A partial implementation (web
+   terminals in particular) buffers the frame waiting for the
+   sync-end and shows a black screen for seconds, and a chunk
+   boundary inside the buffered frame leaks escape tails as
+   text, so here an answered terminal that did not report 2026
+   never gets the wrapper, local or remote -- one step stricter
+   than the original, which keeps wrapping locally. Before any
+   answer, only terminals known to implement it are wrapped.
+   OPENCODE_SYNC_OUTPUT=1/0 overrides either way; the row diff
+   alone prevents ghosting everywhere else. *)
+let env_set name =
+  match Sys.getenv_opt name with Some "" | None -> false | Some _ -> true
+
+let term_name () = Option.value (Sys.getenv_opt "TERM") ~default:""
+
+let term_has prefix =
+  let term = term_name () in
+  String.length term >= String.length prefix
+  && String.sub term 0 (String.length prefix) = prefix
+
+let remote_session () =
+  env_set "SSH_CONNECTION" || env_set "SSH_CLIENT" || env_set "SSH_TTY"
+  || env_set "MOSH_CONNECTION"
+
+let multiplexer_session () =
+  env_set "TMUX" || env_set "STY" || env_set "ZELLIJ"
+  || term_has "tmux" || term_has "screen" || term_has "zellij"
+
+(* Capability replies, fed by the input decoder below. [reported]
+   is the DECRQM 2026 answer (mode recognized), [answered] turns
+   true on the DA1 reply that terminates the query batch (or on
+   the DECRQM reply itself). *)
+let sync_reported : bool option ref = ref None
+let caps_answered = ref false
+
+let note_sync_reported supported =
+  sync_reported := Some supported;
+  caps_answered := true
+
+let note_caps_answered () = caps_answered := true
+
+(* Startup query batch for the sync capability: DECRQM 2026,
+   then DA1 as the terminator every terminal answers. *)
+let caps_query = "\027[?2026$p\027[c"
+
 let synchronized_output () =
   match Sys.getenv_opt "OPENCODE_SYNC_OUTPUT" with
   | Some ("1" | "true") -> true
   | Some ("0" | "false") -> false
-  | _ -> (
-      let term = Option.value (Sys.getenv_opt "TERM") ~default:"" in
-      let has prefix =
-        String.length term >= String.length prefix
-        && String.sub term 0 (String.length prefix) = prefix
-      in
-      List.exists has
-        [ "xterm-kitty"; "wezterm"; "xterm-ghostty"; "foot"; "contour";
-          "alacritty"; "rio"; "tabby" ]
-      || Sys.getenv_opt "KITTY_WINDOW_ID" <> None
-      || Sys.getenv_opt "WEZTERM_PANE" <> None
-      || Sys.getenv_opt "GHOSTTY_RESOURCES_DIR" <> None)
+  | _ ->
+      if multiplexer_session () then false
+      else
+        match !sync_reported with
+        | Some supported -> supported
+        | None ->
+            if !caps_answered then false
+            else
+              List.exists term_has
+                [ "xterm-kitty"; "wezterm"; "xterm-ghostty"; "foot";
+                  "contour"; "rio"; "tabby" ]
+              || env_set "KITTY_WINDOW_ID" || env_set "WEZTERM_PANE"
+              || env_set "GHOSTTY_RESOURCES_DIR" || env_set "WT_SESSION"
+              || (match Sys.getenv_opt "TERM_PROGRAM" with
+                 | Some ("iTerm.app" | "WezTerm" | "ghostty" | "vscode") ->
+                     true
+                 | _ -> false)
 
 (* Drop SGR sequences identical to the last one emitted: notty
    restates the full truecolor style at every run and row start,
    which is roughly a third of a full frame's bytes. Cursor moves
    do not reset SGR, so a repeat anywhere later is a no-op. On a
    slow web terminal those bytes are frame time. *)
-(* Without COLORTERM=truecolor the terminal is 256-color class
-   (web terminals, tmux, VTE defaults): quantize truecolor SGR to
-   the xterm cube/gray ramp. ESC[38;5;244m is half the bytes of
-   ESC[38;2;128;128;128m, and a full tab-switch frame carries
-   hundreds of them. *)
+(* Truecolor detection following the original: COLORTERM
+   truecolor/24bit or OPENTUI_FORCE_TRUECOLOR=1/true enables
+   24-bit output in every mode; inside GNU Screen neither a reply
+   nor COLORTERM enables it (Screen drops 24-bit colors unless
+   its truecolor setting is on), so Screen stays 256-color. In a
+   remote session only the color-depth keys describe the far
+   endpoint, so TERM_PROGRAM and friends are ignored there. The
+   original also enables rgb from XTGETTCAP RGB/Tc and XTVERSION
+   replies (kitty/Ghostty/WezTerm/foot/XTerm/iTerm2/tmux); the
+   local heuristics below cover the same terminals by name.
+   Without truecolor, quantize SGR to the xterm cube/gray ramp:
+   ESC[38;5;244m is half the bytes of ESC[38;2;128;128;128m, and
+   a full tab-switch frame carries hundreds of them. *)
 let truecolor_terminal () =
-  match Sys.getenv_opt "COLORTERM" with
-  | Some ("truecolor" | "24bit" | "yes") -> true
-  | _ -> false
+  if
+    match Sys.getenv_opt "OPENTUI_FORCE_TRUECOLOR" with
+    | Some ("1" | "true") -> true
+    | _ -> false
+  then true
+  else if (env_set "STY" || term_has "screen") && not (env_set "TMUX") then
+    false
+  else
+    match Sys.getenv_opt "COLORTERM" with
+    | Some ("truecolor" | "24bit" | "yes") -> true
+    | _ ->
+        if remote_session () then false
+        else
+          List.exists term_has
+            [ "xterm-kitty"; "xterm-ghostty"; "wezterm"; "foot";
+              "alacritty"; "contour"; "rio"; "tabby"; "mintty" ]
+          || env_set "KITTY_WINDOW_ID" || env_set "WEZTERM_PANE"
+          || env_set "GHOSTTY_RESOURCES_DIR" || env_set "WT_SESSION"
+          || env_set "ALACRITTY_WINDOW_ID" || env_set "ALACRITTY_SOCKET"
+          || (match Sys.getenv_opt "TERM_PROGRAM" with
+             | Some
+                 ("iTerm.app" | "WezTerm" | "ghostty" | "vscode"
+                 | "WarpTerminal" | "Tabby") ->
+                 true
+             | _ -> false)
 
 let quantize_component v =
   if v < 48 then 0 else if v < 115 then 1 else (v - 35) / 40
@@ -1454,6 +1533,40 @@ let decoder_feed decoder bytes =
       end
       else begin
         let body = String.sub text (!i + 2) (!j - !i - 2) in
+        (* Terminal capability replies to the startup query batch
+           (see caps_query): DECRPM mode reports and the DA1
+           terminator. Consume them here so they never reach the
+           key decoder as garbage input. *)
+        let is_caps_reply =
+          let blen = String.length body in
+          if blen > 0 && body.[0] = '?' then
+            if text.[!j] = 'c' then begin
+              note_caps_answered ();
+              true
+            end
+            else if
+              text.[!j] = 'y' && blen > 1 && body.[blen - 1] = '$'
+            then begin
+              (match
+                 String.split_on_char ';'
+                   (String.sub body 1 (blen - 2))
+               with
+              | [ "2026"; ps ] ->
+                  (* 0 = not recognized, 1/2 = set/reset,
+                     3/4 = permanently set/reset *)
+                  note_sync_reported (ps <> "0")
+              | _ -> note_caps_answered ());
+              true
+            end
+            else false
+          else false
+        in
+        if is_caps_reply then begin
+          flush_plain !i;
+          i := !j + 1;
+          plain_start := !i
+        end
+        else
         match parse_kitty_csi body text.[!j] with
         | Some event ->
             flush_plain !i;
@@ -1538,7 +1651,7 @@ let create_input_reader term =
      in
      reader.unwinch <- Some revert
    with _ -> ());
-  write_stdout kitty_push;
+  write_stdout (kitty_push ^ caps_query);
   reader
 
 let release_input_reader reader =
