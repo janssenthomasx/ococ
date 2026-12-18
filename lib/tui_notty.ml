@@ -566,10 +566,108 @@ let render_to_string ?(cap = Notty.Cap.dumb) ~width ~height image =
    (VTE included), so it is safe to send on any ANSI terminal;
    the row diff is what fixes VTE. An unchanged frame emits
    nothing at all. *)
+(* DEC 2026 synchronized output is only safe where the terminal
+   really implements it: a partial implementation (web terminals
+   in particular) buffers the frame waiting for the sync-end and
+   shows a black screen for seconds, and a chunk boundary inside
+   the buffered frame leaks escape tails as text. The original
+   renderer enables it only after a capability response. Without
+   a query round-trip here, whitelist terminals known to support
+   it and let OPENCODE_SYNC_OUTPUT=1/0 override either way; the
+   row diff alone prevents ghosting everywhere else. *)
 let synchronized_output () =
-  match Sys.getenv_opt "TERM" with
-  | None | Some ("" | "dumb" | "linux") -> false
-  | Some _ -> true
+  match Sys.getenv_opt "OPENCODE_SYNC_OUTPUT" with
+  | Some ("1" | "true") -> true
+  | Some ("0" | "false") -> false
+  | _ -> (
+      let term = Option.value (Sys.getenv_opt "TERM") ~default:"" in
+      let has prefix =
+        String.length term >= String.length prefix
+        && String.sub term 0 (String.length prefix) = prefix
+      in
+      List.exists has
+        [ "xterm-kitty"; "wezterm"; "xterm-ghostty"; "foot"; "contour";
+          "alacritty"; "rio"; "tabby" ]
+      || Sys.getenv_opt "KITTY_WINDOW_ID" <> None
+      || Sys.getenv_opt "WEZTERM_PANE" <> None
+      || Sys.getenv_opt "GHOSTTY_RESOURCES_DIR" <> None)
+
+(* Drop SGR sequences identical to the last one emitted: notty
+   restates the full truecolor style at every run and row start,
+   which is roughly a third of a full frame's bytes. Cursor moves
+   do not reset SGR, so a repeat anywhere later is a no-op. On a
+   slow web terminal those bytes are frame time. *)
+(* Without COLORTERM=truecolor the terminal is 256-color class
+   (web terminals, tmux, VTE defaults): quantize truecolor SGR to
+   the xterm cube/gray ramp. ESC[38;5;244m is half the bytes of
+   ESC[38;2;128;128;128m, and a full tab-switch frame carries
+   hundreds of them. *)
+let truecolor_terminal () =
+  match Sys.getenv_opt "COLORTERM" with
+  | Some ("truecolor" | "24bit" | "yes") -> true
+  | _ -> false
+
+let quantize_component v =
+  if v < 48 then 0 else if v < 115 then 1 else (v - 35) / 40
+
+let quantize_rgb r g b =
+  if r = g && g = b && r > 8 && r < 248 then 232 + ((r - 8) / 10)
+  else
+    16 + (36 * quantize_component r) + (6 * quantize_component g)
+    + quantize_component b
+
+let quantize_sgr seq =
+  if truecolor_terminal () then seq
+  else
+    let body = String.sub seq 2 (String.length seq - 3) in
+    let parts = String.split_on_char ';' body in
+    let rec go = function
+      | ("38" | "48") as kind :: "2" :: r :: g :: b :: rest ->
+          let n =
+            quantize_rgb (int_of_string r) (int_of_string g)
+              (int_of_string b)
+          in
+          kind :: "5" :: string_of_int n :: go rest
+      | part :: rest -> part :: go rest
+      | [] -> []
+    in
+    try "\027[" ^ String.concat ";" (go parts) ^ "m" with _ -> seq
+
+let dedup_sgr text =
+  let len = String.length text in
+  let buf = Buffer.create len in
+  let last = ref "" in
+  let rec go i =
+    if i < len then
+      if text.[i] = '\027' && i + 1 < len && text.[i + 1] = '[' then begin
+        let rec skip j =
+          if j < len then
+            let c = Char.code text.[j] in
+            if c >= 0x40 && c <= 0x7E then j + 1 else skip (j + 1)
+          else j
+        in
+        let stop = skip (i + 2) in
+        let seq = String.sub text i (stop - i) in
+        let seq =
+          if stop > i + 2 && text.[stop - 1] = 'm' then quantize_sgr seq
+          else seq
+        in
+        if stop > i + 2 && text.[stop - 1] = 'm' then begin
+          if seq <> !last then begin
+            Buffer.add_string buf seq;
+            last := seq
+          end
+        end
+        else Buffer.add_string buf seq;
+        go stop
+      end
+      else begin
+        Buffer.add_char buf text.[i];
+        go (i + 1)
+      end
+  in
+  go 0;
+  Buffer.contents buf
 
 type frame_diff = {
   mutable prev_rows : string array;
@@ -791,7 +889,7 @@ let diff_frame_output diff ~width ~height image ~cursor =
     diff.prev_size <- (width, height);
     diff.prev_cursor <- cursor;
     diff.force_full <- false;
-    Buffer.contents buf
+    dedup_sgr (Buffer.contents buf)
   end
 
 (* One frame, one write loop: a partial Unix.write of a large

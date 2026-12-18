@@ -28,11 +28,13 @@ let count haystack needle =
   go 0 0
 
 let () =
-  Unix.putenv "TERM" "xterm-256color";
+  Unix.putenv "TERM" "xterm-kitty";
   assert (Tui_notty.synchronized_output ());
+  Unix.putenv "TERM" "xterm-256color";
+  assert (not (Tui_notty.synchronized_output ()));
   Unix.putenv "TERM" "dumb";
   assert (not (Tui_notty.synchronized_output ()));
-  Unix.putenv "TERM" "xterm-256color";
+  Unix.putenv "TERM" "xterm-kitty";
   let theme = Tui_theme.default in
   let base = theme.background_base in
   let image lines =
