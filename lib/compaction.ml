@@ -1836,7 +1836,7 @@ let window_entries history =
    user text, and the kept tail (metadata.keepID onward, or the
    stored recent text) follows it. Running/failed compactions
    carry no window and drop out of the model history. *)
-let window_history history =
+let window_history_raw history =
   let entries = entries_of_history history in
   let latest =
     last_index_where is_completed_compaction entries
@@ -2164,3 +2164,76 @@ let window_history history =
               ]
         in
         decoded @ lists_message @ after
+
+(* Self-heal polluted history: duplicate tool call IDs (model
+   switch replay, native window tool-call+tool-result pairs,
+   re-admitted steer) make providers reject the whole request
+   ("duplicate tool call ID") and block /compact too. Keep the
+   first occurrence position, merge in the most settled state
+   (completed content wins), drop later duplicates. *)
+let dedupe_tool_calls history =
+  let score = function
+    | Message.Completed { content = _ :: _; _ } -> 4
+    | Message.Error _ -> 3
+    | Message.Completed _ -> 2
+    | Message.Running _ -> 1
+    | Message.Streaming _ -> 0
+  in
+  let best = Hashtbl.create 64 in
+  let input_of = function
+    | Message.Completed { input; _ }
+    | Message.Error { input; _ }
+    | Message.Running { input; _ } -> input
+    | Message.Streaming _ -> []
+  in
+  List.iter
+    (function
+      | Message.Assistant { content; _ } ->
+          List.iter
+            (function
+              | Message.Tool { id; state; _ } when id <> "" -> (
+                  match Hashtbl.find_opt best id with
+                  | Some (old_score, old_state)
+                    when old_score >= score state ->
+                      if input_of old_state = [] && input_of state <> []
+                      then
+                        let merged =
+                          match old_state with
+                          | Message.Completed c ->
+                              Message.Completed
+                                { c with input = input_of state }
+                          | Message.Error e ->
+                              Message.Error { e with input = input_of state }
+                          | other -> other
+                        in
+                        Hashtbl.replace best id (old_score, merged)
+                  | _ -> Hashtbl.replace best id (score state, state))
+              | _ -> ())
+            content
+      | _ -> ())
+    history;
+  let seen = Hashtbl.create 64 in
+  List.map
+    (function
+      | Message.Assistant ({ content; _ } as message) ->
+          Message.Assistant
+            {
+              message with
+              content =
+                List.filter_map
+                  (function
+                    | Message.Tool ({ id; _ } as tool) when id <> "" ->
+                        if Hashtbl.mem seen id then None
+                        else (
+                          Hashtbl.add seen id ();
+                          match Hashtbl.find_opt best id with
+                          | Some (_, state) ->
+                              Some (Message.Tool { tool with state })
+                          | None -> Some (Message.Tool tool))
+                    | other -> Some other)
+                  content;
+            }
+      | message -> message)
+    history
+
+let window_history history = dedupe_tool_calls (window_history_raw history)
