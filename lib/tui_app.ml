@@ -3315,9 +3315,20 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
             !state.queued;
       }
   in
+  (* Terminal input must not wait for stream events: while the
+     model thinks (no tokens), scrollbar drags / typing / esc
+     still have to land, as in the original async loop. A poller
+     thread steps [poll_event] on a cadence independent of the
+     stream; [poll_mutex] serializes it against stream renders,
+     and polling pauses while a permission [ask] owns the
+     terminal. An interrupt consumed by the poller is latched
+     and reported to the transport on its next event. *)
+  let poll_mutex = Mutex.create () in
+  let poll_paused = ref false in
+  let pending_interrupt = ref false in
   let rec run prompt =
     let drive_session = (tui !state).Tui.session in
-    let poll_interrupt live =
+    let poll_interrupt_locked live =
       match poll_event with
       | None -> (
           match poll_interrupt with
@@ -3387,9 +3398,60 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
           state := next;
           action = Interrupt
     in
+    let poll_interrupt live =
+      Mutex.lock poll_mutex;
+      Fun.protect
+        ~finally:(fun () -> Mutex.unlock poll_mutex)
+        (fun () ->
+          if !pending_interrupt then true
+          else if !poll_paused then false
+          else
+            let interrupted = poll_interrupt_locked live in
+            if interrupted then pending_interrupt := true;
+            interrupted)
+    in
+    let ask =
+      match ask with
+      | None -> None
+      | Some ask ->
+          Some
+            (fun request ->
+              Mutex.lock poll_mutex;
+              poll_paused := true;
+              Mutex.unlock poll_mutex;
+              Fun.protect
+                ~finally:(fun () ->
+                  Mutex.lock poll_mutex;
+                  poll_paused := false;
+                  Mutex.unlock poll_mutex)
+                (fun () -> ask request))
+    in
+    let poller_stop = ref false in
+    let poller =
+      match poll_event with
+      | None -> None
+      | Some _ ->
+          Some
+            (Thread.create
+               (fun () ->
+                 while not !poller_stop do
+                   Thread.delay 0.016;
+                   if not !poller_stop then
+                     ignore (poll_interrupt !state.live)
+                 done)
+               ())
+    in
     let live, result =
-      Tui_live.drive
+      Fun.protect
+        ~finally:(fun () ->
+          poller_stop := true;
+          match poller with
+          | Some thread -> Thread.join thread
+          | None -> ())
+        (fun () ->
+          Tui_live.drive
         ~on_render:(fun live ->
+          Mutex.lock poll_mutex;
           (* selection changes made mid-turn (model/agent dialog,
              cycle keys) live in the drive state; the stream
              state's copy is the turn's own and must not clobber
@@ -3416,8 +3478,10 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
             }
           in
           state := { !state with live };
-          on_render !state)
-        ?ask ~poll_interrupt ~transport !state.live prompt
+          let snapshot = !state in
+          Mutex.unlock poll_mutex;
+          on_render snapshot)
+        ?ask ~poll_interrupt ~transport !state.live prompt)
     in
     let current = tui !state in
     let app = live.Tui_live.app in
