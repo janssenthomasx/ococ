@@ -932,6 +932,19 @@ type input = {
   ptys : Json.t list;
 }
 
+(* Evaluation order for Server_gap.policy_effect: earliest-loaded
+   document first, last statement within a document first. *)
+let policies_evaluation entries =
+  List.concat_map
+    (fun entry ->
+      match entry with
+      | Config_load.Directory _ -> []
+      | Config_load.Document { info; _ } ->
+          List.rev
+            (Option.value info.Config.policies ~default:[]
+            |> List.filter_map normalize_policy))
+    entries
+
 let seed_with_mcp_prompts ?plugin_commands state input mcp_prompts =
   Server_gap.seed state "command"
     (commands_with ?plugin_commands ~entries:input.entries ~mcp_prompts
@@ -951,7 +964,7 @@ let seed_with_mcp_prompts ?plugin_commands state input mcp_prompts =
   Server_gap.seed state "permission_saved"
     (permission_saved ~project_id:input.project_id input.permission_saved);
   Server_gap.seed state "integration" (integrations input.integrations);
-  Server_gap.set_policies state (policies input.entries);
+  Server_gap.set_policies state (policies_evaluation input.entries);
   (* state.flags carries the whole registry for flag_enabled
      gates (artifacts/machines/...) plus top-level automations
      (enabled by default, config/normalize.ts); the flag.get

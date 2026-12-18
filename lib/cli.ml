@@ -3459,6 +3459,30 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
      model snapshots merge back (core/state.ts replay), before the
      free-model transforms run over the merged catalog. *)
   let plugin_entries, _diagnostics = Plugin.entries_of_config config in
+  (* plugin/module.ts: plugin.use deny blocks the load. *)
+  let plugin_entries =
+    let statements = Managed_policy.statements_of_entries config_entries in
+    List.filter
+      (fun entry ->
+        let spec = Plugin.entry_target entry in
+        let target =
+          if Filename.is_relative spec then spec
+          else
+            (* resolve .. lexically like path.resolve *)
+            let parts =
+              List.fold_left
+                (fun acc part ->
+                  match (part, acc) with
+                  | ("" | "."), _ -> acc
+                  | "..", _ :: rest -> rest
+                  | part, _ -> part :: acc)
+                [] (String.split_on_char '/' spec)
+            in
+            "/" ^ String.concat "/" (List.rev parts)
+        in
+        not (Managed_policy.plugin_denied statements ~target ~spec))
+      plugin_entries
+  in
   let seed_commands =
     Server_seed.commands config
     |> List.filter_map (fun command ->
@@ -3476,6 +3500,19 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
      only for configured+active integrations. Then the free-model
      transforms over the merged catalog. *)
   let finalize_catalog catalog =
+    (* config/plugin/policy.ts: provider.use / integration.use deny
+       removes the provider from the catalog. *)
+    let statements = Managed_policy.statements_of_entries config_entries in
+    let catalog =
+      List.filter
+        (fun (snap : Models_catalog.snapshot) ->
+          not (Managed_policy.denied statements "provider.use" snap.provider.id)
+          && not
+               (Managed_policy.integration_denied statements credentials
+                  (Option.value snap.provider.integration_id
+                     ~default:snap.provider.id)))
+        catalog
+    in
     let catalog =
       List.fold_left
         (fun catalog (rule : Provider_plugins.Attribution.rule) ->
@@ -4317,7 +4354,12 @@ let skills_of ?directory ctx =
   in
   let local =
     Instructions.merge_skills
-      [ builtin_skills ctx; compat; Instructions.load_skills sources ]
+      [ builtin_skills ctx; compat; Instructions.load_skills ~pull:Skill_discovery.pull_memoized sources ]
+    |> List.filter (fun (skill : Instructions.skill) ->
+           not
+             (Managed_policy.denied
+                (Managed_policy.statements_of_entries ctx.config_entries)
+                "skill.use" skill.id))
   in
   match mcp_skill_registry () with
   | None -> local
@@ -4325,7 +4367,12 @@ let skills_of ?directory ctx =
       let local_ids = List.map (fun (s : Instructions.skill) -> s.id) local in
       local
       @ List.filter
-          (fun (s : Instructions.skill) -> not (List.mem s.id local_ids))
+          (fun (s : Instructions.skill) ->
+            not (List.mem s.id local_ids)
+            && not
+                 (Managed_policy.denied
+                    (Managed_policy.statements_of_entries ctx.config_entries)
+                    "skill.use" s.id))
           (Mcp_skill.skills registry)
 
 let system_parts_for ?directory ?session ctx agent =
@@ -5002,7 +5049,7 @@ let deliver_subagent_notice ctx job child_id =
    goes to the surface permission footer (TUI popup / serve pending
    / noninteractive reply), Always persists via on_save; only deny
    and reject settle as "Subagent denied: <id>" in the leaf. *)
-let authorize_subagent ~policy ~session_id ?tool_input
+let authorize_subagent ~policy ?(managed = []) ?managed_fn ~session_id ?tool_input
     ?(ask =
       fun request -> Permission.noninteractive_reply ~auto:false request)
     ?(saved = ref []) ?(on_save = fun _ _ -> ())
@@ -5012,21 +5059,21 @@ let authorize_subagent ~policy ~session_id ?tool_input
       ~resources:request.resources ?save:request.save
       ~tool_name:"subagent" ?tool_input ()
   in
-  match Permission.decide ~policy ~saved:!saved permission_request with
+  match Permission.decide ~managed:(match managed_fn with Some fn -> fn () | None -> managed) ~policy ~saved:!saved permission_request with
   | Permission.Allowed -> true
   | Permission.Denied blocked -> raise (Tool_loop.Blocked_call blocked)
   | Permission.Asking permission_request -> (
       match ask permission_request with
       | Permission.Once, _ -> true
       | Permission.Always, _ ->
-          (match request.save with
+          (match permission_request.save with
            | Some resources ->
                List.iter
                  (fun resource ->
-                   if not (List.mem (request.action, resource) !saved)
+                   if not (List.mem (permission_request.action, resource) !saved)
                    then begin
-                     saved := !saved @ [ (request.action, resource) ];
-                     on_save request.action resource
+                     saved := !saved @ [ (permission_request.action, resource) ];
+                     on_save permission_request.action resource
                    end)
                  resources
            | None -> ());
@@ -5061,7 +5108,10 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
     | Ok tool_input ->
         let policy = policy_of agent session in
         let authorize =
-          authorize_subagent ~policy ~session_id:session.Session.id
+          authorize_subagent ~policy
+            ~managed_fn:(fun () ->
+          Managed_policy.statements_of_entries ctx.config_entries)
+            ~session_id:session.Session.id
             ~tool_input:input ?ask ?saved ?on_save
         in
         let wait =
@@ -5407,10 +5457,22 @@ let websearch_service ctx =
     | None -> Sys.getenv_opt "OPENCODE_API_KEY" <> None
   in
   let providers =
-    if hosted then
-      Tool_hooks.Websearch.providers
-      @ [ Tool_hooks.Websearch.hosted_provider ]
-    else Tool_hooks.Websearch.providers
+    let all =
+      if hosted then
+        Tool_hooks.Websearch.providers
+        @ [ Tool_hooks.Websearch.hosted_provider ]
+      else Tool_hooks.Websearch.providers
+    in
+    (* config/plugin/policy.ts: websearch.use / integration.use deny
+       removes the provider (every builtin shares its integration). *)
+    let statements = Managed_policy.statements_of_entries ctx.config_entries in
+    List.filter
+      (fun (provider : Tool_hooks.Websearch.provider) ->
+        not (Managed_policy.denied statements "websearch.use" provider.id)
+        && not
+             (Managed_policy.integration_denied statements ctx.credentials
+                provider.id))
+      all
   in
   Tool_hooks.Websearch.make_service ~configured ~kv_get ~kv_set ~kv_remove
     ~providers
@@ -6418,6 +6480,8 @@ let namespace_handler_of ctx ~session ~run_child =
               let registry =
                 Mcp_wiring.of_config
                   ~directory:(session_directory session) ~version
+                  ~managed:
+                    (Managed_policy.statements_of_entries ctx.config_entries)
                   ~apps:(flag_enabled ctx "mcp_apps")
                   ~form_state:ctx.deep
                   ?kv_db:(Option.map Store_wiring.db ctx.wired)
@@ -8414,6 +8478,8 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
             let info = agent_info ctx agent_id in
             authorize_subagent
               ~policy:(policy_of info session)
+              ~managed_fn:(fun () ->
+                Managed_policy.statements_of_entries ctx.config_entries)
               ~session_id:session.id
               ~ask:(fun request -> !ask_ref request)
               ?saved
@@ -8463,6 +8529,8 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
       Tool_loop.make_context ~cwd:(session_directory session)
         ~session_id:session.id
         ~policy:(policy_of (agent_info ctx agent_id) session)
+        ~managed_fn:(fun () ->
+          Managed_policy.statements_of_entries ctx.config_entries)
         ~ask:ask_fn ?saved
         ~formatter:ctx.formatter ?question_ask:hooks.question_ask
         ?subagent_handler:hooks.subagent_handler
@@ -8609,10 +8677,10 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
       (Codemode_exec.shell_durable_phases ~registry:shell_registry
          ~authorize:(fun (request : Tool_bash.permission_request) ->
            match
-             Tool_loop.authorize context
+             Tool_loop.authorize_with_metadata context
                (Tool_loop.call ~id:"execute" ~name:"shell" Message.Null)
                ~action:request.action ~resources:request.resources
-               ~save:request.save
+               ~metadata:request.metadata ~save:request.save ()
            with
            | true -> Ok ()
            | false -> Error ("Permission denied: " ^ request.action)
@@ -8645,6 +8713,7 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         in
         match
           Permission.decide ?unattended:context.Tool_loop.unattended
+            ~managed:(context.Tool_loop.managed ())
             ~policy:context.Tool_loop.policy
             ~saved:!(context.Tool_loop.saved) request
         with
@@ -9156,6 +9225,8 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                 ~session_id:session.Session.id
                 ~policy:
                   (policy_of agent session)
+                ~managed_fn:(fun () ->
+                  Managed_policy.statements_of_entries ctx.config_entries)
                 ~saved ~ask:ask_fn ~last_step ~formatter:ctx.formatter
                 ~on_save:(permission_saved_persist ctx session)
                 ~progress:(fun ~id metadata ->
@@ -11809,6 +11880,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       | None ->
           let registry =
             Mcp_wiring.of_config ~directory ~version
+              ~managed:(Managed_policy.statements_of_entries ctx.config_entries)
               ~apps:(flag_enabled ctx "mcp_apps") ~form_state:ctx.deep
               ?kv_db:(Option.map Store_wiring.db ctx.wired)
               ?workspace_id:None ~credentials:ctx.credentials
@@ -11911,7 +11983,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                     skill_name = skill.name;
                     description = skill.description;
                   })
-                (Instructions.load_skills sources)))
+                (Instructions.load_skills ~pull:Skill_discovery.pull_memoized sources)))
       ~references:
         (if light then []
          else
@@ -15816,6 +15888,7 @@ let server_agent_json (agent : Agent.info) =
 let seed_server_lists ctx (paths : Global_paths.t) directory =
   let mcp_registry =
     Mcp_wiring.of_config ~directory ~version
+      ~managed:(Managed_policy.statements_of_entries ctx.config_entries)
       ~apps:(flag_enabled ctx "mcp_apps") ~form_state:ctx.deep
       ?kv_db:(Option.map Store_wiring.db ctx.wired)
       ?workspace_id:None (* local location: workspaceID undefined *)
@@ -16351,6 +16424,9 @@ let () =
                | Some registry -> registry
                | None ->
                    Mcp_wiring.of_config ~directory ~version
+                     ~managed:
+                       (Managed_policy.statements_of_entries
+                          ctx.config_entries)
                      ~credentials:ctx.credentials ctx.config)
             ~session_id ~name ~text
             ~payload:(Json.Object [ ("delivery", Json.String "steer") ])
@@ -16552,6 +16628,8 @@ let configure_automation_hooks ctx ~mcp_registry =
               in
               (match
                  Permission.decide
+                   ~managed:
+                     (Managed_policy.statements_of_entries ctx.config_entries)
                    ~policy:(policy_of agent owner)
                    ~saved:[]
                    ~unattended:
@@ -16845,6 +16923,21 @@ let serve_command args =
                      ~prompt_wake_inbox:(fun ~session_id ~inbox_id ->
                        wake_session_ids ctx ~inbox_ids:[ inbox_id ]
                          session_id)
+                     ~on_skill_activated:
+                       (fun ~session_id ~id ~name ~text ->
+                         Option.iter
+                           (fun producer ->
+                             Server_events.publish producer
+                               ~type_:"session.skill.activated"
+                               ~data:
+                                 (Json.Object
+                                    [
+                                      ("sessionID", Json.String session_id);
+                                      ("id", Json.String id);
+                                      ("name", Json.String name);
+                                      ("text", Json.String text);
+                                    ]))
+                           !serve_event_producer)
                      ~prompt_hook:(fun ~session_id:_ ~message_id:_ ~event ->
                        match ctx.plugin_wiring with
                        | None -> event
@@ -17013,6 +17106,7 @@ let clack_log symbol message = Printf.printf "%s  %s\n%!" symbol message
 
 let mcp_registry ctx =
   Mcp_wiring.of_config ~directory:(Sys.getcwd ()) ~version
+    ~managed:(Managed_policy.statements_of_entries ctx.config_entries)
     ~apps:(flag_enabled ctx "mcp_apps") ~form_state:ctx.deep
     ?kv_db:(Option.map Store_wiring.db ctx.wired)
     ?workspace_id:None (* local location: workspaceID undefined *)

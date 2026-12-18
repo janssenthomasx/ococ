@@ -283,6 +283,7 @@ type permission_state = {
   selected : permission_option;
   message : string;
   submitting : bool;
+  can_always : bool;
 }
 
 let permission_create (request : Permission.request) =
@@ -293,10 +294,22 @@ let permission_create (request : Permission.request) =
     selected = Once;
     message = "";
     submitting = false;
+    can_always =
+      (match request.save with Some (_ :: _) -> true | _ -> false);
   }
 
 let permission_options = function
   | Permission -> [ Once; Always_option; Reject_option ]
+  | Always -> [ Confirm; Cancel ]
+  | Reject_stage -> []
+
+(* footer.permission.tsx: Always only when save is non-empty. *)
+let permission_options_of_state state =
+  match state.stage with
+  | Permission ->
+      Once
+      :: ((if state.can_always then [ Always_option ] else [])
+         @ [ Reject_option ])
   | Always -> [ Confirm; Cancel ]
   | Reject_stage -> []
 
@@ -318,7 +331,7 @@ let permission_always_lines ~action ~save =
       :: List.map (fun item -> "- " ^ item) save
 
 let permission_shift state dir =
-  let options = permission_options state.stage in
+  let options = permission_options_of_state state in
   match options with
   | [] -> state
   | _ ->

@@ -667,6 +667,102 @@ let noninteractive_requested_message (request : request) =
   Printf.sprintf "permission requested: %s (%s); auto-rejecting" request.action
     (String.concat ", " request.resources)
 
+
+(* ---------- managed policy (managed-policy.ts) ---------- *)
+
+(* Config policy statements in entry order (earliest-loaded first);
+   the earliest match wins, so a managed deny cannot be lifted by a
+   later user/project allow. *)
+type managed_statement = {
+  m_action : string;
+  m_resource : string;
+  m_effect : string; (* allow | deny *)
+}
+
+let managed_match ?options ?tool_action ?tool_resource statements action
+    resource =
+  List.find_opt
+    (fun statement ->
+      statement.m_action = action
+      && wildcard_match
+           ~ignore_case:
+             (ignores_case ?options
+                (Option.value tool_action ~default:action)
+                tool_resource)
+           resource statement.m_resource)
+    statements
+
+let managed_decision statements action resource =
+  match managed_match statements action resource with
+  | Some statement -> statement.m_effect
+  | None -> "allow"
+
+type managed_tool_decision = Managed_deny of string | Managed_ask
+
+let opaque_shell_denied statements action =
+  let relevant =
+    List.find_opt
+      (fun statement ->
+        statement.m_action = action
+        &&
+        if statement.m_effect = "allow" then
+          statement.m_resource = "*" || statement.m_resource = "shell:*"
+        else
+          statement.m_resource = "*"
+          || (String.length statement.m_resource >= 6
+             && String.sub statement.m_resource 0 6 = "shell:"))
+      statements
+  in
+  match relevant with
+  | Some statement -> statement.m_effect = "deny"
+  | None -> false
+
+(* tool.use deny outranks experimental.tool.auto deny (fresh ask). *)
+let managed_tool_policy ?options statements (request : request) =
+  let denied =
+    List.exists
+      (fun resource ->
+        match
+          managed_match ?options ~tool_action:request.action ~tool_resource:resource statements "tool.use"
+            (request.action ^ ":" ^ resource)
+        with
+        | Some statement -> statement.m_effect = "deny"
+        | None -> false)
+      request.resources
+  in
+  if denied then Some (Managed_deny "Blocked by configuration policy")
+  else
+    let auto_denied =
+      List.exists
+        (fun resource ->
+          match
+            managed_match ?options ~tool_action:request.action ~tool_resource:resource statements "experimental.tool.auto"
+              (request.action ^ ":" ^ resource)
+          with
+          | Some statement -> statement.m_effect = "deny"
+          | None -> false)
+        request.resources
+    in
+    if auto_denied then Some Managed_ask
+    else if
+      request.action = "shell"
+      && List.mem_assoc "reason" request.metadata
+      && (opaque_shell_denied statements "tool.use"
+         || opaque_shell_denied statements "experimental.tool.auto")
+    then Some Managed_ask
+    else None
+
+let managed_save_denied ?options statements (request : request) =
+  List.exists
+    (fun resource ->
+      match
+        managed_match ?options ~tool_action:request.action ~tool_resource:resource statements "experimental.permission.save"
+          (request.action ^ ":" ^ resource)
+      with
+      | Some statement -> statement.m_effect = "deny"
+      | None -> false)
+    (request.resources @ Option.value request.save ~default:[])
+
 (* ---------- assert decision ---------- *)
 
 type decision =
@@ -677,7 +773,8 @@ type decision =
 (* evaluateInput core: configured rules first (deny wins), saved
    approvals settle asks, unattended rules settle asks for work
    nobody is present to answer, otherwise ask. *)
-let decide ?options ?unattended ~policy ~saved (request : request) =
+let decide ?options ?unattended ?(managed = []) ~policy ~saved
+    (request : request) =
   let base_effect =
     evaluate_all ?options policy request.action request.resources
   in
@@ -690,7 +787,37 @@ let decide ?options ?unattended ~policy ~saved (request : request) =
         reason = request.message;
       }
   else
-    let effective = fallback policy (saved_policy saved) in
+    match managed_tool_policy ?options managed request with
+    | Some (Managed_deny message) ->
+        Denied
+          {
+            rules = relevant policy request.action;
+            permission = request.action;
+            resources = request.resources;
+            reason = Some message;
+          }
+    | Some Managed_ask -> (
+        match unattended with
+        | None -> Asking { request with required = true; save = None }
+        | Some _ ->
+            Denied
+              {
+                rules = relevant policy request.action;
+                permission = request.action;
+                resources = request.resources;
+                reason =
+                  Some
+                    (Printf.sprintf
+                       "Permission %s needs approval, and nobody is \
+                        present to give it"
+                       request.action);
+              })
+    | None ->
+    let save_denied = managed_save_denied ?options managed request in
+    let request = if save_denied then { request with save = None } else request in
+    let effective =
+      if save_denied then policy else fallback policy (saved_policy saved)
+    in
     let effect =
       evaluate_all ?options effective request.action request.resources
     in

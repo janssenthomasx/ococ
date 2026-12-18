@@ -547,7 +547,7 @@ let permission_lines ~width state =
         | Mini_service.Reject_stage -> [ pad_line ("  " ^ footer.message) ]
         | Mini_service.Permission -> []
       in
-      let options = Mini_service.permission_options footer.stage in
+      let options = Mini_service.permission_options_of_state footer in
       let options_line =
         if options = [] then []
         else

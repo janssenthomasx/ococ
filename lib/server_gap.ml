@@ -560,13 +560,40 @@ let set_registry state registry =
    | None -> ());
   state.registry <- Some registry
 
+
+(* Managed policy over the seeded statements (entry order,
+   earliest-loaded wins): handlers/integration.ts requireConnectable
+   and server/src/remote-access.ts. *)
+let policy_effect state action resource =
+  List.find_map
+    (fun policy ->
+      match
+        ( string_field policy "action",
+          string_field policy "resource",
+          string_field policy "effect" )
+      with
+      | Some a, Some r, Some effect
+        when a = action && Permission.wildcard_match resource r ->
+          Some effect
+      | _ -> None)
+    state.policies
+
+let pair_denied_message state =
+  match state.pair_denied with
+  | Some _ as message -> message
+  | None ->
+      if policy_effect state "experimental.server.pair" "*" = Some "deny"
+      then
+        Some "Blocked by configuration policy: remote access is turned off"
+      else None
+
 (* --- server.pair / server.connect (pairing.ts: 16 random bytes
    base64url, 5 minute TTL, single use, capacity 1000) --- *)
 
 let pair_ttl_seconds = 300
 
 let pair_issue state =
-  match state.pair_denied with
+  match pair_denied_message state with
   | Some message -> forbidden message
   | None ->
       if Hashtbl.length state.pair_codes >= 1000 then
@@ -589,7 +616,7 @@ let pair_issue state =
            ])
 
 let pair_connect state request params =
-  match state.pair_denied with
+  match pair_denied_message state with
   | Some message -> forbidden message
   | None -> (
       let code = Option.value (List.assoc_opt "code" params) ~default:"" in
@@ -603,60 +630,35 @@ let pair_connect state request params =
         in
         go 0
       in
-      let valid =
-        match Hashtbl.find_opt state.pair_codes code with
-        | Some expires ->
-            Hashtbl.remove state.pair_codes code;
-            expires > Unix.gettimeofday ()
-        | None -> false
-      in
-      let token =
-        if valid then Server_auth.issue_session state.auth ~now_ms:(now_ms ())
-        else None
-      in
-      match (contains accept "text/html", token) with
-      | true, Some token ->
-          let port =
-            match !Http_server.server_port with
-            | Some port -> port
-            | None -> (
-                match Http_server.header request "host" with
-                | Some host -> (
-                    match String.rindex_opt host ':' with
-                    | Some i ->
-                        Option.value
-                          (int_of_string_opt
-                             (String.sub host (i + 1)
-                                (String.length host - i - 1)))
-                          ~default:0
-                    | None -> 0)
-                | None -> 0)
-          in
-          {
-            Http_server.status = 302;
-            headers =
-              [
-                ("location", "/");
-                ( "set-cookie",
-                  Printf.sprintf
-                    "opencode_session_%d=%s; Max-Age=%d; Path=/; HttpOnly; \
-                     SameSite=Lax"
-                    port token Server_auth.session_cookie_seconds );
-              ];
-            body = "";
-          }
-      | true, None ->
-          {
-            Http_server.status = 401;
-            headers = [ ("content-type", "text/plain") ];
-            body =
-              "This pairing link expired or was already used. Run \
-               `opencode pair` to get a new one.";
-          }
-      | false, Some token ->
-          json (Json.Object [ ("token", Json.String token) ])
-      | false, None ->
-          unauthorized "Pairing link expired or already used")
+      (* handlers/server.ts: browser navigations redirect to the web
+         app with the code in the fragment, without consuming it or
+         setting a cookie; JSON redemption consumes it once. *)
+      if contains accept "text/html" then
+        {
+          Http_server.status = 302;
+          headers =
+            [
+              ("location", "/#pair=" ^ code);
+              ("cache-control", "no-store");
+            ];
+          body = "";
+        }
+      else
+        let valid =
+          match Hashtbl.find_opt state.pair_codes code with
+          | Some expires ->
+              Hashtbl.remove state.pair_codes code;
+              expires > Unix.gettimeofday ()
+          | None -> false
+        in
+        let token =
+          if valid then
+            Server_auth.issue_session state.auth ~now_ms:(now_ms ())
+          else None
+        in
+        match token with
+        | Some token -> json (Json.Object [ ("token", Json.String token) ])
+        | None -> unauthorized "Pairing link expired or already used")
 
 (* --- experimental.machine.* (handlers/machine.ts) --- *)
 
@@ -2052,31 +2054,8 @@ let crud state request route params ~wrap =
          policies are entry order); skill.use deny removes the
          skill, integration.connect deny hides the integration
          except MCP rows. *)
-      let wildcard_match pattern value =
-        let lp = String.length pattern and lv = String.length value in
-        let rec go pi vi =
-          if pi = lp then vi = lv
-          else if pattern.[pi] = '*' then
-            go (pi + 1) vi || (vi < lv && go pi (vi + 1))
-          else if vi < lv && (pattern.[pi] = '?' || pattern.[pi] = value.[vi])
-          then go (pi + 1) (vi + 1)
-          else false
-        in
-        go 0 0
-      in
       let denied action resource =
-        state.policies
-        |> List.find_map (fun policy ->
-               match
-                 ( string_field policy "action",
-                   string_field policy "resource",
-                   string_field policy "effect" )
-               with
-               | Some a, Some r, Some effect
-                 when a = action && wildcard_match r resource ->
-                   Some effect
-               | _ -> None)
-        = Some "deny"
+        policy_effect state action resource = Some "deny"
       in
       let items =
         match operation with
@@ -5434,6 +5413,30 @@ let automation_execute ?event state item ~run_number =
       | _ -> Error "prompt action prompt and to are required")
   | _ -> Error "unknown automation action"
 
+
+(* handlers/integration.ts requireConnectable: MCP integrations skip
+   integration policy; otherwise an integration.connect deny blocks
+   connecting (and credential creation) with kind integration_policy. *)
+let integration_connect_denied state integration_id =
+  let is_mcp =
+    match find_integration state integration_id with
+    | Some item -> (
+        match Json.find "metadata" item with
+        | Some metadata -> string_field metadata "source" = Some "mcp"
+        | None -> false)
+    | None -> false
+  in
+  if
+    (not is_mcp)
+    && policy_effect state "integration.connect" integration_id
+       = Some "deny"
+  then
+    Some
+      (invalid ~kind:"integration_policy"
+         ("Blocked by configuration policy: connecting " ^ integration_id
+        ^ " is not allowed"))
+  else None
+
 let integration_handler state request operation params =
   let directory = location_directory state request in
   let loc value = location_data_at directory value in
@@ -5466,6 +5469,9 @@ let integration_handler state request operation params =
                 in
                 strip url
               in
+              match integration_connect_denied state trimmed with
+              | Some response -> Some response
+              | None ->
               let wellknown_url = trimmed ^ "/.well-known/opencode" in
               let curl_argv _config =
                 [ "curl"; "-fsSL"; "--max-time"; "10"; wellknown_url ]
@@ -5507,6 +5513,9 @@ let integration_handler state request operation params =
                         ^ trimmed
                       else message))))
   | "integration.connect.key" | "integration.connect.external" -> (
+      match integration_connect_denied state integration_id with
+      | Some response -> Some response
+      | None -> (
       match find_integration state integration_id with
       | None -> Some (integration_not_found integration_id)
       | Some _ -> (
@@ -5556,8 +5565,11 @@ let integration_handler state request operation params =
                 | Ok () -> Some no_content
                 | Error message ->
                     Some
-                      (invalid ~kind:"integration_authorization" message))))
+                      (invalid ~kind:"integration_authorization" message)))))
   | "integration.oauth.connect" -> (
+      match integration_connect_denied state integration_id with
+      | Some response -> Some response
+      | None -> (
       match parse_body request with
       | Error response -> Some response
       | Ok payload -> (
@@ -5613,7 +5625,7 @@ let integration_handler state request operation params =
                                         (string_of_int
                                            attempt.Auth_login.expires_ms) );
                                   ] );
-                            ]))))))
+                            ])))))))
   | "integration.oauth.status" | "integration.command.status" -> (
       let label =
         if operation = "integration.oauth.status" then "OAuth"
@@ -5718,6 +5730,9 @@ let integration_handler state request operation params =
        | None -> ());
       Some no_content
   | "integration.command.connect" -> (
+      match integration_connect_denied state integration_id with
+      | Some response -> Some response
+      | None -> (
       match find_integration state integration_id with
       | None -> Some (integration_not_found integration_id)
       | Some _item -> (
@@ -5771,7 +5786,7 @@ let integration_handler state request operation params =
                                                .Auth_login
                                                .command_expires_ms) );
                                     ] );
-                              ]))))))
+                              ])))))))
   | _ -> None
 
 let mcp_not_found server =
@@ -10406,6 +10421,9 @@ let credential_handler state request operation params =
             (string_field payload "integrationID", Json.find "value" payload)
           with
           | Some integration_id, Some value -> (
+              match integration_connect_denied state integration_id with
+              | Some response -> Some response
+              | None -> (
               match state.db with
               | Some db -> (
                   match Credential.value_of_json_public value with
@@ -10492,7 +10510,7 @@ let credential_handler state request operation params =
                     ]
                 in
                 credentials := !credentials @ [ entry ];
-                Some (data entry))
+                Some (data entry)))
           | _ ->
               Some
                 (invalid "integrationID and value are required")))

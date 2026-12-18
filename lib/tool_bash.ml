@@ -97,6 +97,7 @@ type permission_request = {
   action : string;
   resources : string list;
   save : string list option;
+  metadata : (string * string) list;
 }
 
 (* ---------- paths ---------- *)
@@ -203,6 +204,7 @@ let permission_requests_result ?(has_shell_deny = false) ~cwd (input : input) =
           action = "external_directory";
           resources = [ workdir ^ "/*" ];
           save = Some [ workdir ^ "/*" ];
+          metadata = [];
         };
       ]
   in
@@ -224,6 +226,10 @@ let permission_requests_result ?(has_shell_deny = false) ~cwd (input : input) =
                 action = request.action;
                 resources = request.resources;
                 save = request.save;
+                metadata =
+                  (match request.reason with
+                   | Some reason -> [ ("reason", reason) ]
+                   | None -> []);
               })
             requests)
 
@@ -233,8 +239,8 @@ let permission_requests ?has_shell_deny ~cwd input =
   | Error _ ->
       (* Callers without an error channel keep the ask-exact shape. *)
       [
-        { action = "external_directory"; resources = [ "*" ]; save = None };
-        { action = "shell"; resources = [ input.command ]; save = None };
+        { action = "external_directory"; resources = [ "*" ]; save = None; metadata = [] };
+        { action = "shell"; resources = [ input.command ]; save = None; metadata = [] };
       ]
 
 (* ---------- shell selection (shell/select.ts, Linux) ---------- *)

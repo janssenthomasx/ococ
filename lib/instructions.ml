@@ -151,11 +151,19 @@ let render_update previous current =
 
 (* --- configured instruction sources (paths, globs, URLs) --- *)
 
+(* URL.canParse with protocol http:/https: scheme is case-insensitive,
+   surrounding whitespace is trimmed by the URL parser, and the
+   slashes are optional (http:host/path parses). *)
 let is_url source =
-  let prefix length text =
-    String.length source >= length && String.sub source 0 length = text
-  in
-  prefix 7 "http://" || prefix 8 "https://"
+  let trimmed = String.trim source in
+  match String.index_opt trimmed ':' with
+  | Some colon when colon > 0 ->
+      let scheme =
+        String.lowercase_ascii (String.sub trimmed 0 colon)
+      in
+      (scheme = "http" || scheme = "https")
+      && colon + 1 < String.length trimmed
+  | _ -> false
 
 let has_glob text =
   String.exists (fun c -> c = '*' || c = '?' || c = '[') text

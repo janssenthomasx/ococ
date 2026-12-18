@@ -424,10 +424,21 @@ let create ~directory ?(version = "unknown") ~credentials
 
 let of_config ~directory ?version ~credentials ?refresh_send ?elicitation_ask
     ?elicitation_reply ?form_state ?kv_db ?workspace_id ?identity_service
-    ?identities ?apps config =
+    ?identities ?apps ?(managed = []) config =
+  (* config/plugin/policy.ts: mcp.use deny removes the server. *)
+  let decoded = Mcp.of_config config in
+  let decoded =
+    {
+      decoded with
+      Mcp.servers =
+        List.filter
+          (fun (name, _) -> not (Managed_policy.denied managed "mcp.use" name))
+          decoded.Mcp.servers;
+    }
+  in
   create ~directory ?version ~credentials ?refresh_send ?elicitation_ask
     ?elicitation_reply ?form_state ?kv_db ?workspace_id ?identity_service
-    ?identities ?apps (Mcp.of_config config)
+    ?identities ?apps decoded
 
 let find registry name =
   List.find_opt (fun server -> server.name = name) registry.servers

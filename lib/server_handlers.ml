@@ -59,6 +59,10 @@ type context = {
      publish session.inbox.delivered for it. *)
   prompt_wake_inbox :
     (session_id:string -> inbox_id:string -> unit) option;
+  (* session.skill.activated published before execution resume. *)
+  on_skill_activated :
+    (session_id:string -> id:string -> name:string -> text:string -> unit)
+    option;
   (* durable session writes (create/update/remove/switch): the
      in-memory store alone loses serve-created sessions on exit,
      so /sessions history must persist through the wired store *)
@@ -82,7 +86,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(agents = [])
     ?(config_entries = []) ?worktree ?(deep = Session_deep.make_state ())
     ?compaction_wake ?prompt_wake ?on_inbox_enqueued ?prompt_wake_inbox
-    ?prompt_hook ?persist_session ?remove_session ?config_defect store =
+    ?on_skill_activated ?prompt_hook ?persist_session ?remove_session ?config_defect store =
   {
     store;
     directory;
@@ -105,6 +109,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     prompt_wake;
     on_inbox_enqueued;
     prompt_wake_inbox;
+    on_skill_activated;
     prompt_hook;
     persist_session;
     remove_session;
@@ -891,6 +896,100 @@ let session_switch_model ctx request params =
 let find_message_owner ctx message_id =
   Session_store.find_message_owner ctx.store message_id
 
+
+(* session/prompt.ts prepare: requested skill attachments resolve by
+   id; the first mention materializes as {id, name, text:
+   Skill.prepare output, mention?}, repeats keep only {id, name,
+   mention?}; skills: [] omits the field; an unknown or policy-denied
+   id fails the prompt with InvalidRequestError field "skills". *)
+let materialize_prompt_skills payload =
+  match Json.find "skills" payload with
+  | Some (Json.Array []) -> Ok None
+  | Some (Json.Array items) ->
+      let collection =
+        !(Server_gap.collection Server_gap.default_state "skill")
+      in
+      let seen = ref [] in
+      let mention item =
+        match Json.find "mention" item with
+        | Some value -> [ ("mention", value) ]
+        | None -> []
+      in
+      let rec go acc = function
+        | [] -> Ok (Some (Json.Array (List.rev acc)))
+        | item :: rest -> (
+            match Option.bind (Json.find "id" item) Json.as_string with
+            | None -> go acc rest
+            | Some id -> (
+                match List.assoc_opt id !seen with
+                | Some name ->
+                    go
+                      (Json.Object
+                         ([ ("id", Json.String id); ("name", Json.String name) ]
+                         @ mention item)
+                      :: acc)
+                      rest
+                | None -> (
+                    match
+                      if
+                        Server_gap.policy_effect Server_gap.default_state
+                          "skill.use" id
+                        = Some "deny"
+                      then None
+                      else
+                        List.find_opt
+                          (fun candidate ->
+                            Json.find "id" candidate = Some (Json.String id))
+                          collection
+                    with
+                    | None ->
+                        Error
+                          (invalid_request ~field:"skills"
+                             ("Skill not found: " ^ id))
+                    | Some found ->
+                        let name =
+                          Option.value
+                            (Option.bind (Json.find "name" found)
+                               Json.as_string)
+                            ~default:id
+                        in
+                        seen := (id, name) :: !seen;
+                        let skill : Instructions.skill =
+                          {
+                            id;
+                            name;
+                            description =
+                              Option.bind (Json.find "description" found)
+                                Json.as_string;
+                            autoinvoke = None;
+                            path =
+                              Option.value
+                                (Option.bind (Json.find "path" found)
+                                   Json.as_string)
+                                ~default:("skill://" ^ id ^ "/SKILL.md");
+                            content =
+                              Option.value
+                                (Option.bind (Json.find "content" found)
+                                   Json.as_string)
+                                ~default:"";
+                            files = [];
+                          }
+                        in
+                        let _directory, text = Instructions.prepare skill in
+                        go
+                          (Json.Object
+                             ([
+                                ("id", Json.String id);
+                                ("name", Json.String name);
+                                ("text", Json.String text);
+                              ]
+                             @ mention item)
+                          :: acc)
+                          rest)))
+      in
+      go [] items
+  | _ -> Ok None
+
 let session_prompt ctx request params =
   with_session ctx params (fun session_id session ->
       let* payload = parse_body request in
@@ -1031,6 +1130,9 @@ let session_prompt ctx request params =
                       in
                       (text, delivery, payload)
                 in
+                match materialize_prompt_skills payload with
+                | Error _ as error -> error
+                | Ok materialized_skills ->
                 let files =
                   match Json.find "files" payload with
                   | Some (Json.Array items) ->
@@ -1044,7 +1146,7 @@ let session_prompt ctx request params =
                   | _ -> None
                 in
                 let skills =
-                  match Json.find "skills" payload with
+                  match materialized_skills with
                   | Some (Json.Array items) ->
                       Some (List.map Session_cmd.message_json_of_json items)
                   | _ -> None
@@ -1087,7 +1189,7 @@ let session_prompt ctx request params =
                   @ (match Json.find "agents" payload with
                      | Some value -> [ ("agents", value) ]
                      | None -> [])
-                  @ (match Json.find "skills" payload with
+                  @ (match materialized_skills with
                      | Some value -> [ ("skills", value) ]
                      | None -> [])
                   @
@@ -1792,15 +1894,13 @@ let permission_request_json (request : Permission.request) =
       | Some message -> [ ("message", Json.String message) ]
       | None -> [])
     @
-    match request.metadata with
+    let metadata_fields =
+      List.map (fun (key, value) -> (key, Json.String value)) request.metadata
+      @ (if request.required then [ ("required", Json.Bool true) ] else [])
+    in
+    match metadata_fields with
     | [] -> []
-    | metadata ->
-        [
-          ( "metadata",
-            Json.Object
-              (List.map (fun (key, value) -> (key, Json.String value)) metadata)
-          );
-        ])
+    | fields -> [ ("metadata", Json.Object fields) ])
 
 let permission_not_found request_id =
   error "PermissionNotFoundError"
@@ -1864,27 +1964,20 @@ let session_permission_create ctx request params =
                 Permission.make_request ?id ?save ?source ~metadata
                   ~session_id ~action ~resources ()
               in
-              (* Saved permissions and session rules resolve to allow;
-                 everything else asks and stays pending for reply. *)
+              (* handlers/permission.ts calls the same evaluateInput
+                 as tools: agent+session rules, saved approvals and
+                 managed policy, in that order. *)
               let saved =
                 !(Server_gap.collection Server_gap.default_state
                     "permission_saved")
-              in
-              let allowed =
-                List.exists
-                  (fun item ->
-                    match
-                      ( Json.find "action" item,
-                        Json.find "resource" item )
-                    with
-                    | Some (Json.String saved_action), Some (Json.String resource) ->
-                        saved_action = action
-                        && List.for_all
-                             (fun candidate ->
-                               Permission.wildcard_match candidate resource)
-                             resources
-                    | _ -> false)
-                  saved
+                |> List.filter_map (fun item ->
+                       match
+                         ( Json.find "action" item,
+                           Json.find "resource" item )
+                       with
+                       | Some (Json.String a), Some (Json.String r) ->
+                           Some (a, r)
+                       | _ -> None)
               in
               let agent_id =
                 Option.value session.Session.agent ~default:"build"
@@ -1918,21 +2011,28 @@ let session_permission_create ctx request params =
                     | _ -> [])
                 | None -> []
               in
-              let evaluated =
-                Permission.evaluate_all (Permission.Rules rules) action
-                  (if resources = [] then [ "*" ] else resources)
+              let managed =
+                Managed_policy.statements_of_json
+                  Server_gap.default_state.Server_gap.policies
               in
-              let effect =
-                if allowed then "allow"
-                else Permission.effect_to_string evaluated
+              let effect, pending =
+                match
+                  Permission.decide ~managed
+                    ~policy:
+                      (Permission.policy_for rules session.Session.permissions)
+                    ~saved request
+                with
+                | Permission.Allowed -> ("allow", request)
+                | Permission.Denied _ -> ("deny", request)
+                | Permission.Asking pending ->
+                    ignore (Permission.register_pending pending);
+                    ("ask", pending)
               in
-              if effect = "ask" then
-                ignore (Permission.register_pending request);
               Ok
                 (data_response
                    (Json.Object
                       [
-                        ("id", Json.String request.id);
+                        ("id", Json.String pending.id);
                         ("effect", Json.String effect);
                       ]))))
 
@@ -2069,10 +2169,9 @@ let closed_conflict session_id =
 
 let session_skill ctx request params =
   with_session ctx params (fun session_id session ->
-      if session.Session.time_archived <> None then
-        Error (closed_conflict session_id)
-      else
-        let* payload = parse_body request in
+      (* requireOpen rejects closed/stopping workers only; an
+         archived session can still activate a skill. *)
+      let* payload = parse_body request in
         let* id = string_field payload "id" in
         match id with
         | None -> Error (invalid_request ~field:"id" "id is required")
@@ -2080,19 +2179,59 @@ let session_skill ctx request params =
             let skills =
               !(Server_gap.collection Server_gap.default_state "skill")
             in
-            let known =
-              List.exists
-                (fun item ->
-                  Json.find "id" item = Some (Json.String skill_id)
-                  || Json.find "name" item = Some (Json.String skill_id))
-                skills
-            in
-            if not known then
-              Error
-                (error "SkillNotFoundError"
-                   [ ("skill", Json.String skill_id) ]
-                   ("Skill not found: " ^ skill_id))
-            else Ok no_content)
+            (* Session.skill (core/session/session.ts): resolve by id,
+               publish session.skill.activated (projected as a Skill
+               message carrying the instructions text), persist, and
+               resume execution unless resume is false. *)
+            match
+              if
+                Server_gap.policy_effect Server_gap.default_state "skill.use"
+                  skill_id
+                = Some "deny"
+              then None
+              else
+                List.find_opt
+                  (fun item ->
+                    Json.find "id" item = Some (Json.String skill_id))
+                  skills
+            with
+            | None ->
+                Error
+                  (error "SkillNotFoundError"
+                     [ ("skill", Json.String skill_id) ]
+                     ("Skill not found: " ^ skill_id))
+            | Some item ->
+                let name =
+                  Option.value
+                    (Option.bind (Json.find "name" item) Json.as_string)
+                    ~default:skill_id
+                in
+                let text =
+                  Option.value
+                    (Option.bind (Json.find "content" item) Json.as_string)
+                    ~default:""
+                in
+                ignore
+                  (Session.add_message session
+                     (Message.skill ~skill:skill_id ~name text));
+                (match ctx.on_skill_activated with
+                 | Some publish ->
+                     publish ~session_id ~id:skill_id ~name ~text
+                 | None ->
+                     Server_gap.record_event Server_gap.default_state
+                       "session.skill.activated"
+                       (Json.Object
+                          [
+                            ("sessionID", Json.String session_id);
+                            ("id", Json.String skill_id);
+                            ("name", Json.String name);
+                            ("text", Json.String text);
+                          ]));
+                Option.iter (fun persist -> persist session)
+                  ctx.persist_session;
+                if Json.find "resume" payload <> Some (Json.Bool false) then
+                  Option.iter (fun wake -> wake session_id) ctx.prompt_wake;
+                Ok no_content)
 
 let session_synthetic ctx request params =
   with_session ctx params (fun session_id session ->

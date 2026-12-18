@@ -255,6 +255,10 @@ type context = {
   (* Persist a newly saved always rule (permission/saved.ts). *)
   mutable on_save : string -> string -> unit;
   unattended : Permission.ruleset option;
+  (* Managed config policies (managed-policy.ts), earliest first.
+     A thunk so config reload is seen on the next evaluation, as
+     permission.ts re-reads config.entries() per ask. *)
+  managed : unit -> Permission.managed_statement list;
   (* Asked only when policy evaluation says ask. The reply carries
      optional feedback: reject with feedback is Corrected (the
      model continues), reject without is Declined (the turn
@@ -387,7 +391,7 @@ type context = {
 }
 
 let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
-    ?(saved = ref []) ?unattended
+    ?(saved = ref []) ?unattended ?(managed = []) ?managed_fn
     ?(ask =
       fun _ -> (Permission.Reject, Some Permission.permission_rejected_feedback))
     ?(last_step = false) ?ends_turn_tool ?formatter ?(codemode = false)
@@ -409,6 +413,8 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
     saved;
     on_save;
     unattended;
+    managed =
+      (match managed_fn with Some fn -> fn | None -> fun () -> managed);
     ask;
     last_step;
     ends_turn_tool;
@@ -540,7 +546,7 @@ let authorize_with_metadata_locked context call ~action ~resources ~metadata
       ?files ()
   in
   match
-    Permission.decide ?unattended:context.unattended ~policy:context.policy
+    Permission.decide ?unattended:context.unattended ~managed:(context.managed ()) ~policy:context.policy
       ~saved:!(context.saved) request
   with
   | Permission.Allowed -> true
@@ -589,7 +595,7 @@ let allows context ~action ~resources =
       ~save:[ "*" ] ()
   in
   match
-    Permission.decide ?unattended:context.unattended ~policy:context.policy
+    Permission.decide ?unattended:context.unattended ~managed:(context.managed ()) ~policy:context.policy
       ~saved:!(context.saved) request
   with
   | Permission.Allowed -> true
@@ -1153,8 +1159,9 @@ let execute_shell context call input =
        | Ok tool_input -> (
            let authorize (request : Tool_bash.permission_request) =
              if
-               authorize context call ~action:request.action
-                 ~resources:request.resources ~save:request.save
+               authorize_with_metadata context call ~action:request.action
+                 ~resources:request.resources ~metadata:request.metadata
+                 ~save:request.save ()
              then Ok ()
              else Error ("Permission denied: " ^ request.action)
            in
@@ -1411,7 +1418,7 @@ let execute_webfetch context call input =
              in
              match
                Permission.decide ?unattended:context.unattended
-                 ~policy:context.policy ~saved:!(context.saved)
+                 ~managed:(context.managed ()) ~policy:context.policy ~saved:!(context.saved)
                  permission_request
              with
              | Permission.Denied blocked ->
