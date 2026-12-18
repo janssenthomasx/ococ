@@ -38,6 +38,7 @@ let completed_compaction ?metadata summary =
             model = Some model;
             credentialID = None;
             native_messages = None;
+            native_extra = [];
             summary;
             cost = None;
             tokens = None;

@@ -133,6 +133,9 @@ let () =
         error = None;
         time_first_token = None;
         time_streamed = None;
+        snapshot = None;
+        native = None;
+        retry = None;
         time_completed = None;
       }
   in
@@ -235,6 +238,7 @@ let () =
               model = Some model;
               credentialID = None;
               native_messages = Some native_messages;
+              native_extra = [];
               summary = "";
               cost = None;
               tokens = None;

@@ -902,6 +902,7 @@ let execute ops store ~session_id ~reason ~input_id ?held ?lists ?(force = false
                           credentialID =
                             Option.bind model ops.credential_id_of;
                           native_messages = acquired.native_messages;
+                          native_extra = [];
                           summary;
                           cost = spent_cost ();
                           tokens = spent_tokens ();

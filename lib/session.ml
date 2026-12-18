@@ -100,6 +100,22 @@ let create_new ?parentID ?fork ?projectID ?agent ?model ?cost ?tokens
 
 let id session = session.id
 
+(* util/session-title-fallback.ts isExactRootFallback: no title, or
+   exactly "New session - <created as ISO8601 UTC with millis>".
+   A user title merely starting with that prefix is a real title. *)
+let is_exact_root_fallback session =
+  match session.title with
+  | None -> true
+  | Some title ->
+      let tm = Unix.gmtime (Int64.to_float session.time_created /. 1000.) in
+      let fallback =
+        Printf.sprintf "New session - %04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
+          (tm.tm_year + 1900) (tm.tm_mon + 1) tm.tm_mday tm.tm_hour
+          tm.tm_min tm.tm_sec
+          (Int64.to_int (Int64.rem session.time_created 1000L))
+      in
+      title = fallback
+
 let touch session = session.time_updated <- Message.now_ms ()
 
 let add_message session message =

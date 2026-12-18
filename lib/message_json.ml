@@ -162,6 +162,59 @@ let opt_error fields name =
       let* error = error_of_json value in
       Ok (Some error)
 
+(* Assistant snapshot { start?, end?, files? } / retry
+   { attempt, at, error } (session-message.ts) *)
+let snapshot_to_json (snap : Message.assistant_snapshot) =
+  Message.Object
+    (opt_field "start" (Option.map (fun v -> Message.String v) snap.start)
+       (opt_field "end" (Option.map (fun v -> Message.String v) snap.end_)
+          (opt_field "files"
+             (Option.map
+                (fun files ->
+                  Message.Array (List.map (fun f -> Message.String f) files))
+                snap.files)
+             [])))
+
+let snapshot_of_json value =
+  let* fields = record_of_json value in
+  let* start = opt_string fields "start" in
+  let* end_ = opt_string fields "end" in
+  let* files =
+    match field "files" fields with
+    | None -> Ok None
+    | Some (Message.Array items) ->
+        List.fold_right
+          (fun item acc ->
+            let* rest = acc in
+            let* file = as_string item in
+            Ok (file :: rest))
+          items (Ok [])
+        |> Result.map Option.some
+    | Some _ -> Error "expected snapshot.files array"
+  in
+  Ok { Message.start; end_; files }
+
+let retry_to_json (retry : Message.assistant_retry) =
+  Message.Object
+    [
+      ("attempt", Message.Int retry.attempt);
+      ("at", Message.Float (Int64.to_float retry.at));
+      ("error", error_to_json retry.error);
+    ]
+
+let retry_of_json value =
+  let* fields = record_of_json value in
+  let* attempt = Result.bind (required "attempt" fields) as_int in
+  if attempt <= 0 then Error "expected positive retry.attempt"
+  else
+    let* at = Result.bind (required "at" fields) as_int64 in
+    let* error =
+      match field "error" fields with
+      | Some value -> error_of_json value
+      | None -> Error "missing field: error"
+    in
+    Ok { Message.attempt; at; error }
+
 (* TokenUsage.Info: { input, output, reasoning, cache: { read, write } } *)
 let tokens_to_json (tokens : Message.tokens) =
   Message.Object
@@ -496,17 +549,23 @@ let to_json message =
                 (Option.map (fun v -> Message.String v) m.credentialID)
                 (("content",
                   Message.Array (List.map assistant_content_to_json m.content))
-                 :: opt_field "finish"
-                      (Option.map (fun v -> Message.String v) m.finish)
-                      (opt_field "rawFinish"
-                         (Option.map (fun v -> Message.String v) m.rawFinish)
-                         (opt_field "cost"
-                            (Option.map (fun v -> Message.Float v) m.cost)
-                            (opt_field "tokens"
-                               (Option.map tokens_to_json m.tokens)
-                               (opt_field "error"
-                                  (Option.map error_to_json m.error)
-                                  []))))))
+                 :: opt_field "snapshot"
+                      (Option.map snapshot_to_json m.snapshot)
+                      (opt_field "finish"
+                         (Option.map (fun v -> Message.String v) m.finish)
+                         (opt_field "rawFinish"
+                            (Option.map (fun v -> Message.String v) m.rawFinish)
+                            (opt_field "native"
+                               (Option.map record_to_json m.native)
+                               (opt_field "cost"
+                                  (Option.map (fun v -> Message.Float v) m.cost)
+                                  (opt_field "tokens"
+                                     (Option.map tokens_to_json m.tokens)
+                                     (opt_field "error"
+                                        (Option.map error_to_json m.error)
+                                        (opt_field "retry"
+                                           (Option.map retry_to_json m.retry)
+                                           [])))))))))
     | Message.System m ->
         base
         @ (("type", Message.String "system")
@@ -545,29 +604,31 @@ let to_json message =
           | Message.Compaction_running { summary } ->
               ("running", [ ("summary", Message.String summary) ])
           | Message.Compaction_completed c ->
-              let fields = [ ("summary", Message.String c.summary) ] in
-              let fields =
-                opt_field "model" (Option.map model_ref_to_json c.model) fields
+              (* Schema order: model, credentialID, native, summary,
+                 cost, tokens. *)
+              let native =
+                match (c.native_messages, c.native_extra) with
+                | None, [] -> None
+                | messages, extra ->
+                    Some
+                      (Message.Object
+                         (opt_field "messages"
+                            (Option.map
+                               (fun items -> Message.Array items)
+                               messages)
+                            extra))
               in
               let fields =
-                opt_field "credentialID"
-                  (Option.map (fun v -> Message.String v) c.credentialID)
-                  fields
-              in
-              let fields =
-                opt_field "native"
-                  (Option.map
-                     (fun messages ->
-                       Message.Object [ ("messages", Message.Array messages) ])
-                     c.native_messages)
-                  fields
-              in
-              let fields =
-                opt_field "cost" (Option.map (fun v -> Message.Float v) c.cost)
-                  fields
-              in
-              let fields =
-                opt_field "tokens" (Option.map tokens_to_json c.tokens) fields
+                opt_field "model" (Option.map model_ref_to_json c.model)
+                  (opt_field "credentialID"
+                     (Option.map (fun v -> Message.String v) c.credentialID)
+                     (opt_field "native" native
+                        (("summary", Message.String c.summary)
+                         :: opt_field "cost"
+                              (Option.map (fun v -> Message.Float v) c.cost)
+                              (opt_field "tokens"
+                                 (Option.map tokens_to_json c.tokens)
+                                 []))))
               in
               ("completed", fields)
           | Message.Compaction_failed f ->
@@ -669,8 +730,16 @@ let of_json value =
             Ok (parsed :: rest))
           content_items (Ok [])
       in
+      let* snapshot =
+        match field "snapshot" fields with
+        | None -> Ok None
+        | Some value ->
+            let* parsed = snapshot_of_json value in
+            Ok (Some parsed)
+      in
       let* finish = opt_string fields "finish" in
       let* rawFinish = opt_string fields "rawFinish" in
+      let* native = opt_record fields "native" in
       let* cost = opt_float fields "cost" in
       let* tokens =
         match field "tokens" fields with
@@ -680,6 +749,13 @@ let of_json value =
             Ok (Some parsed)
       in
       let* error = opt_error fields "error" in
+      let* retry =
+        match field "retry" fields with
+        | None -> Ok None
+        | Some value ->
+            let* parsed = retry_of_json value in
+            Ok (Some parsed)
+      in
       let* time_first_token = opt_time_field fields "firstToken" in
       let* time_streamed = opt_time_field fields "streamed" in
       let* time_completed = opt_time_field fields "completed" in
@@ -691,11 +767,14 @@ let of_json value =
              model;
              credentialID;
              content;
+             snapshot;
              finish;
              rawFinish;
+             native;
              cost;
              tokens;
              error;
+             retry;
              time_first_token;
              time_streamed;
              time_completed;
@@ -758,13 +837,18 @@ let of_json value =
                     Ok (Some parsed)
               in
               let* credentialID = opt_string fields "credentialID" in
-              let* native_messages =
+              let* native_messages, native_extra =
                 match field "native" fields with
-                | None -> Ok None
+                | None -> Ok (None, [])
                 | Some (Message.Object native) -> (
+                    let extra =
+                      List.filter (fun (name, _) -> name <> "messages") native
+                    in
                     match List.assoc_opt "messages" native with
-                    | Some (Message.Array messages) -> Ok (Some messages)
-                    | _ -> Error "expected native.messages array")
+                    | None -> Ok (None, extra)
+                    | Some (Message.Array messages) ->
+                        Ok (Some messages, extra)
+                    | Some _ -> Error "expected native.messages array")
                 | Some _ -> Error "expected native object"
               in
               let* summary =
@@ -774,7 +858,15 @@ let of_json value =
               let* tokens = opt_tokens in
               Ok
                 (Message.Compaction_completed
-                   { model; credentialID; native_messages; summary; cost; tokens })
+                   {
+                     model;
+                     credentialID;
+                     native_messages;
+                     native_extra;
+                     summary;
+                     cost;
+                     tokens;
+                   })
           | "failed" ->
               let* error =
                 match field "error" fields with

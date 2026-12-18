@@ -517,18 +517,14 @@ let apply_retry_hook ~delay_ms hook =
 
 (* ---------- title generation trigger (session/title.ts) ---------- *)
 
-let title_max_length = 100
-
-let truncate_title title =
-  if String.length title <= title_max_length then title
-  else String.sub title 0 (title_max_length - 3) ^ "..."
+let truncate_title = Message.truncate_title
 
 (* Initial title: root session, still untitled, after the first
    prompt is promoted. The original runs this beside the turn;
    here it settles before the first step. *)
 let maybe_generate_title runner (session : Session.t) first_text =
-  match (session.parentID, session.title, runner.title_provider) with
-  | None, None, Some generate -> (
+  match (session.parentID, runner.title_provider) with
+  | None, Some generate when Session.is_exact_root_fallback session -> (
       match generate first_text with
       | Some raw ->
           let title = truncate_title (String.trim raw) in

@@ -353,21 +353,7 @@ let sweep t =
 
 (* ---- /goal command execute ---- *)
 
-(* util/session-title-fallback isExactRootFallback: no title, or
-   exactly "New session - <created as ISO8601 UTC with millis>". *)
-let is_root_fallback (session : Session.t) =
-  match session.title with
-  | None -> true
-  | Some title ->
-      let millis = Int64.to_float session.time_created in
-      let tm = Unix.gmtime (millis /. 1000.) in
-      let fallback =
-        Printf.sprintf "New session - %04d-%02d-%02dT%02d:%02d:%02d.%03dZ"
-          (tm.tm_year + 1900) (tm.tm_mon + 1) tm.tm_mday tm.tm_hour
-          tm.tm_min tm.tm_sec
-          (Int64.to_int (Int64.rem session.time_created 1000L))
-      in
-      title = fallback
+let is_root_fallback = Session.is_exact_root_fallback
 
 let execute t ~session_id (input : prompt_input) =
   let goal = read t session_id in

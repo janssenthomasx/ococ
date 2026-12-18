@@ -276,6 +276,9 @@ type compaction_status =
       model : model_ref option;
       credentialID : string option;
       native_messages : json list option;
+      (* Native record keys other than [messages], preserved so an
+         export/import round trip keeps the whole native record. *)
+      native_extra : (string * json) list;
       summary : string;
       cost : float option;
       tokens : tokens option;
@@ -285,6 +288,15 @@ type compaction_status =
       cost : float option;
       tokens : tokens option;
     }
+(* Session.Message.Assistant snapshot / retry (session-message.ts) *)
+type assistant_snapshot = {
+  start : string option;
+  end_ : string option;
+  files : string list option;
+}
+
+type assistant_retry = { attempt : int; at : int64; error : error }
+
 type t =
   | User of {
       base : base;
@@ -299,11 +311,14 @@ type t =
       model : model_ref;
       credentialID : string option;
       content : assistant_content list;
+      snapshot : assistant_snapshot option;
       finish : string option;
       rawFinish : string option;
+      native : (string * json) list option;
       cost : float option;
       tokens : tokens option;
       error : error option;
+      retry : assistant_retry option;
       time_first_token : int64 option;
       time_streamed : int64 option;
       time_completed : int64 option;
@@ -385,9 +400,9 @@ let system ?metadata ?description text =
 let synthetic ?metadata ?description text =
   Synthetic { base = base ?metadata (); text; description }
 
-let assistant ?id ?metadata ?credentialID ?finish ?rawFinish ?cost ?tokens
-    ?error ?time_created ?time_first_token ?time_streamed ?time_completed
-    ~agent ~model content =
+let assistant ?id ?metadata ?credentialID ?snapshot ?finish ?rawFinish
+    ?native ?cost ?tokens ?error ?retry ?time_created ?time_first_token
+    ?time_streamed ?time_completed ~agent ~model content =
   Assistant
     {
       base = base ?id ?metadata ?time_created ();
@@ -395,11 +410,14 @@ let assistant ?id ?metadata ?credentialID ?finish ?rawFinish ?cost ?tokens
       model;
       credentialID;
       content;
+      snapshot;
       finish;
       rawFinish;
+      native;
       cost;
       tokens;
       error;
+      retry;
       time_first_token;
       time_streamed;
       time_completed;
@@ -476,3 +494,29 @@ let llm_user_text = function
   | User _ | Assistant _ | System _ | Synthetic _ | AgentSelected _
   | ModelSelected _ | Idle _ | Compaction _ ->
       None
+
+(* session/title.ts truncate: at most 100 UTF-16 code units, else
+   head(value, 97) ^ "..." where head counts UTF-16 units and never
+   splits a code point (util/text-boundary.ts). *)
+let truncate_title value =
+  let units = ref 0 in
+  let cut = ref None in
+  let i = ref 0 in
+  let n = String.length value in
+  while !i < n do
+    let byte = Char.code value.[!i] in
+    let len, width =
+      if byte < 0x80 then (1, 1)
+      else if byte < 0xe0 then (2, 1)
+      else if byte < 0xf0 then (3, 1)
+      else (4, 2)
+    in
+    if !units + width > 97 && !cut = None then cut := Some !i;
+    units := !units + width;
+    i := !i + min len (n - !i)
+  done;
+  if !units <= 100 then value
+  else
+    match !cut with
+    | Some index -> String.sub value 0 index ^ "..."
+    | None -> value ^ "..."

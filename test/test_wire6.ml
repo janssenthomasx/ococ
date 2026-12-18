@@ -118,6 +118,7 @@ let () =
         model = None;
         credentialID = None;
         native_messages = None;
+        native_extra = [];
         summary = "sum";
         cost = None;
         tokens = None;

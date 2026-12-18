@@ -6603,11 +6603,7 @@ let title_in_flight : (string, unit) Hashtbl.t = Hashtbl.create 16
 let title_mutex = Mutex.create ()
 
 let maybe_generate_title ctx ~session ~model =
-  let untitled =
-    match session.Session.title with
-    | None -> true
-    | Some title -> String.starts_with ~prefix:"New session - " title
-  in
+  let untitled = Session.is_exact_root_fallback session in
   let first_user =
     Session.history session
     |> List.find_map (function
@@ -6708,30 +6704,16 @@ let maybe_generate_title ctx ~session ~model =
                         | [] -> None
                         | delay :: rest ->
                             Unix.sleepf delay;
-                            if session.Session.title <> None
-                               && not
-                                    (match session.Session.title with
-                                     | Some current ->
-                                         String.starts_with
-                                           ~prefix:"New session - " current
-                                     | None -> false)
+                            if not (Session.is_exact_root_fallback session)
                             then None
                             else retry rest)
                   in
                   let title = retry [ 5.; 10.; 20. ] in
                   match title with
                   | Some raw ->
-                      let title =
-                        let raw = String.trim raw in
-                        if String.length raw <= 100 then raw
-                        else String.sub raw 0 97 ^ "..."
-                      in
+                      let title = Message.truncate_title (String.trim raw) in
                       let still_untitled =
-                        match session.Session.title with
-                        | None -> true
-                        | Some current ->
-                            String.starts_with
-                              ~prefix:"New session - " current
+                        Session.is_exact_root_fallback session
                       in
                       (* The title thread outlives the turn: only
                          write back when this exact session object

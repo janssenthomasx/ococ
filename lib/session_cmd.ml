@@ -139,9 +139,12 @@ let info_json entry =
     entry.session
 
 (* transfer.ts isSettled: assistant needs time.completed;
-   shell/compaction need status <> running (variants not modelled yet). *)
+   shell/compaction need status <> running. *)
 let is_settled = function
   | Message.Assistant m -> m.time_completed <> None
+  | Message.Shell m -> m.status <> "running"
+  | Message.Compaction m -> (
+      match m.status with Message.Compaction_running _ -> false | _ -> true)
   | _ -> true
 
 let redact kind id value =
@@ -206,9 +209,108 @@ let sanitize_message message =
         sanitize_metadata "message-metadata" id base.Message.metadata;
     }
   in
+  (* transfer.ts sanitizeMessage user attachments: file data is
+     emptied and source forced inline; names/descriptions/mentions
+     redacted by index. *)
+  let redact_field kind index name fields =
+    List.map
+      (fun (key, value) ->
+        if key = name then
+          match value with
+          | Message.String text ->
+              (key, Message.String (redact kind (string_of_int index) text))
+          | other -> (key, other)
+        else (key, value))
+      fields
+  in
+  let redact_mention index fields =
+    List.map
+      (fun (key, value) ->
+        if key = "mention" then
+          match value with
+          | Message.Object mention ->
+              ( key,
+                Message.Object
+                  (redact_field "file-mention" index "text" mention) )
+          | other -> (key, other)
+        else (key, value))
+      fields
+  in
+  let sanitize_items kind items =
+    Option.map
+      (List.mapi (fun index item ->
+           match item with
+           | Message.Object fields ->
+               let fields =
+                 match kind with
+                 | `File ->
+                     fields
+                     |> List.map (fun (key, value) ->
+                            if key = "data" then (key, Message.String "")
+                            else if key = "source" then
+                              ( key,
+                                Message.Object
+                                  [ ("type", Message.String "inline") ] )
+                            else (key, value))
+                     |> redact_field "file-name" index "name"
+                     |> redact_field "file-description" index "description"
+                     |> redact_mention index
+                 | `Agent ->
+                     fields
+                     |> redact_field "agent-name" index "name"
+                     |> List.map (fun (key, value) ->
+                            if key = "mention" then
+                              match value with
+                              | Message.Object mention ->
+                                  ( key,
+                                    Message.Object
+                                      (redact_field "agent-mention" index
+                                         "text" mention) )
+                              | other -> (key, other)
+                            else (key, value))
+                 | `Skill ->
+                     fields
+                     |> redact_field "skill-name" index "name"
+                     |> redact_field "skill" index "text"
+                     |> List.map (fun (key, value) ->
+                            if key = "mention" then
+                              match value with
+                              | Message.Object mention ->
+                                  ( key,
+                                    Message.Object
+                                      (redact_field "skill-mention" index
+                                         "text" mention) )
+                              | other -> (key, other)
+                            else (key, value))
+               in
+               (* Original always sets data/source on files, even
+                  when the stored file had neither. *)
+               let fields =
+                 if kind = `File then
+                   let ensure name value fields =
+                     if List.mem_assoc name fields then fields
+                     else fields @ [ (name, value) ]
+                   in
+                   fields
+                   |> ensure "data" (Message.String "")
+                   |> ensure "source"
+                        (Message.Object [ ("type", Message.String "inline") ])
+                 else fields
+               in
+               Message.Object fields
+           | other -> other))
+      items
+  in
   match message with
   | Message.User m ->
-      Message.User { m with base = meta m.base; text = redact "text" id m.text }
+      Message.User
+        {
+          base = meta m.base;
+          text = redact "text" id m.text;
+          files = sanitize_items `File m.files;
+          agents = sanitize_items `Agent m.agents;
+          skills = sanitize_items `Skill m.skills;
+        }
   | Message.Synthetic m ->
       Message.Synthetic
         {
@@ -289,10 +391,22 @@ let sanitize_message message =
             (match m.status with
              | Message.Compaction_running { summary } ->
                  Message.Compaction_running
-                   { summary = redact "summary" id summary }
+                   { summary = redact "compaction-summary" id summary }
              | Message.Compaction_completed c ->
                  Message.Compaction_completed
-                   { c with summary = redact "summary" id c.summary }
+                   {
+                     c with
+                     summary = redact "compaction-summary" id c.summary;
+                     native_messages = None;
+                     native_extra =
+                       (if c.native_messages = None && c.native_extra = []
+                        then []
+                        else
+                          [
+                            ( "redacted",
+                              Message.String ("compaction-native:" ^ id) );
+                          ]);
+                   }
              | Message.Compaction_failed _ as status -> status);
         }
   | Message.LocationSwitched m ->
@@ -328,10 +442,52 @@ let export entry ?(sanitize = false) () =
       let directory =
         "/" ^ redact "session-directory" session.Session.id entry.directory
       in
+      let metadata =
+        match session.Session.metadata with
+        | Some (_ :: _) ->
+            Some
+              [
+                ( "redacted",
+                  Json.String ("session-metadata:" ^ session.Session.id) );
+              ]
+        | other -> other
+      in
+      let revert =
+        Option.map
+          (fun (revert : Session.revert) ->
+            {
+              revert with
+              Session.files =
+                Option.map
+                  (List.mapi (fun index file ->
+                       match file with
+                       | Json.Object fields ->
+                           Json.Object
+                             (List.map
+                                (fun (key, value) ->
+                                  match (key, value) with
+                                  | "file", Json.String text ->
+                                      ( key,
+                                        Json.String
+                                          (redact "revert-file"
+                                             (string_of_int index) text) )
+                                  | "patch", Json.String text ->
+                                      ( key,
+                                        Json.String
+                                          (redact "revert-patch"
+                                             (string_of_int index) text) )
+                                  | pair -> pair)
+                                fields)
+                       | other -> other))
+                  revert.Session.files;
+            })
+          session.Session.revert
+      in
       info_json
         {
           entry with
-          session = { session with Session.title = title };
+          session =
+            { session with Session.title = title; metadata; revert };
           directory;
         }
   in
@@ -579,9 +735,53 @@ let import_into store text =
                 Option.bind time (int64_field "created")
                 |> Option.value ~default:(Message.now_ms ())
               in
-              let updated =
-                Option.bind time (int64_field "updated")
-                |> Option.value ~default:created
+              (* transfer.ts import: time.updated is the import
+                 time; busy/viewed clamp to idle, outcome only
+                 survives with an idle time. *)
+              let updated = Message.now_ms () in
+              let idle = Option.bind time (int64_field "idle") in
+              let clamp_to_idle name =
+                match (idle, Option.bind time (int64_field name)) with
+                | Some idle, Some value -> Some (min idle value)
+                | _ -> None
+              in
+              let outcome =
+                match idle with
+                | Some _ -> string_field "outcome" info
+                | None -> None
+              in
+              let number_field name json =
+                match field name json with
+                | Some (Json.Number raw) -> float_of_string_opt raw
+                | _ -> None
+              in
+              let tokens =
+                match field "tokens" info with
+                | Some tokens ->
+                    let int name json =
+                      Option.value (number_field name json) ~default:0.
+                      |> int_of_float
+                    in
+                    let cache = field "cache" tokens in
+                    {
+                      Session.input = int "input" tokens;
+                      output = int "output" tokens;
+                      reasoning = int "reasoning" tokens;
+                      cache_read =
+                        (match cache with
+                         | Some cache -> int "read" cache
+                         | None -> 0);
+                      cache_write =
+                        (match cache with
+                         | Some cache -> int "write" cache
+                         | None -> 0);
+                    }
+                | None -> Session.zero_tokens
+              in
+              let metadata =
+                match field "metadata" info with
+                | Some (Json.Object fields) -> Some fields
+                | _ -> None
               in
               let location =
                 match field "location" info with
@@ -600,9 +800,16 @@ let import_into store text =
                   ?projectID:(string_field "projectID" info)
                   ?agent:(string_field "agent" info)
                   ?model:(Option.bind (field "model" info) model_of_json)
+                  ?cost:(number_field "cost" info) ~tokens ?outcome
                   ?title:(string_field "title" info) ?location
-                  ?subpath:(string_field "subpath" info)
-                  ~time_created:created ~time_updated:updated session_id
+                  ?subpath:(string_field "subpath" info) ?metadata
+                  ?permissions:(field "permissions" info)
+                  ~time_created:created ~time_updated:updated
+                  ?time_busy:(clamp_to_idle "busy") ?time_idle:idle
+                  ?time_viewed:(clamp_to_idle "viewed")
+                  ?time_archived:
+                    (Option.bind time (int64_field "archived"))
+                  session_id
               in
               session.Session.messages_rev <- List.rev messages;
               ignore (Session_store.put store session);

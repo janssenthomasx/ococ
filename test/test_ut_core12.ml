@@ -154,6 +154,9 @@ let reply content =
       error = None;
       time_first_token = None;
       time_streamed = None;
+      snapshot = None;
+      native = None;
+      retry = None;
       time_completed = Some 120L;
     }
 
