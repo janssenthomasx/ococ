@@ -549,14 +549,18 @@ let session_list ctx request =
         }
     in
     let cursor_fields =
-      (match page with
-       | first :: _ -> [ ("previous", Json.String (cursor "previous" first)) ]
-       | [] -> [])
-      @
-      match List.rev page with
-      | last :: _ when List.length window > limit ->
-          [ ("next", Json.String (cursor "next" last)) ]
-      | _ -> []
+      [
+        ( "previous",
+          match page with
+          | first :: _ when anchor <> None ->
+              Json.String (cursor "previous" first)
+          | _ -> Json.Null );
+        ( "next",
+          match List.rev page with
+          | last :: _ when List.length window > limit ->
+              Json.String (cursor "next" last)
+          | _ -> Json.Null );
+      ]
     in
     Ok
       (Http_server.json_response
@@ -4019,9 +4023,31 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
                     ("kind", Json.String "Params") ]))
       | _ -> None
     in
+    let session_param_error =
+      match param params "sessionID" with
+      | Some session_id
+        when not
+               (String.length session_id >= 3
+               && String.sub session_id 0 3 = "ses") ->
+          Some
+            (if route.operation = "session.prompt" then
+               invalid_request ~field:"sessionID" "Invalid session ID"
+             else
+               Http_server.json_response ~status:400
+                 (Json.Object
+                    [ ("_tag", Json.String "InvalidRequestError");
+                      ( "message",
+                        Json.String
+                          "Expected a string starting with \"ses\"\n  at [\"sessionID\"]" );
+                      ("kind", Json.String "Params") ]))
+      | _ -> None
+    in
     match inbox_param_error with
     | Some _ as error -> error
-    | None ->
+    | None -> (
+        match session_param_error with
+        | Some _ as error -> error
+        | None ->
         if pv_middleware_operation route.operation then
           match param params "sessionID" with
           | Some session_id
@@ -4030,7 +4056,7 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
                  decode (handlers/session.ts middleware). *)
               Some (session_not_found session_id)
           | _ -> pv_validate route.operation request
-        else pv_validate route.operation request
+        else pv_validate route.operation request)
   in
   match pv_error with
   | Some response -> Some response

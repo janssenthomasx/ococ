@@ -10641,6 +10641,65 @@ let pv_validate operation (request : Http_server.request) params =
       | None -> None)
   | _ -> None
 
+
+(* core/shell/select.ts unix list: /etc/shells deduped (fallback
+   bash/zsh/sh), name is basename when that name resolves in PATH,
+   acceptable unless fish/nu. *)
+let shells_list () =
+  let lines =
+    try
+      let ic = open_in "/etc/shells" in
+      let rec go acc =
+        match input_line ic with
+        | line -> go (line :: acc)
+        | exception End_of_file ->
+            close_in ic;
+            List.rev acc
+      in
+      go []
+    with _ -> []
+  in
+  let paths =
+    let filtered =
+      List.filter
+        (fun line ->
+          let t = String.trim line in
+          t <> "" && not (String.length t > 0 && t.[0] = '#'))
+        lines
+    in
+    let dedup =
+      List.fold_left
+        (fun acc p -> if List.mem p acc then acc else acc @ [ p ])
+        [] filtered
+    in
+    if dedup = [] then [ "/bin/bash"; "/bin/zsh"; "/bin/sh" ] else dedup
+  in
+  let in_path name =
+    match Sys.getenv_opt "PATH" with
+    | None -> false
+    | Some path ->
+        List.exists
+          (fun dir ->
+            dir <> ""
+            &&
+            let f = Filename.concat dir name in
+            try Unix.access f [ Unix.X_OK ]; true with _ -> false)
+          (String.split_on_char ':' path)
+  in
+  Json.Array
+    (List.map
+       (fun path ->
+         let name = String.lowercase_ascii (Filename.basename path) in
+         Json.Object
+           [
+             ("path", Json.String path);
+             ("name", Json.String (if in_path name then name else path));
+             ( "acceptable",
+               Json.Bool (name <> "fish" && name <> "nu") );
+           ])
+       paths)
+
+
 let handler state (request : Http_server.request)
     (route : Protocol.route) params =
   match pv_validate route.operation request params with
@@ -10692,9 +10751,9 @@ let handler state (request : Http_server.request)
       shell_handler state request operation params
   | "command.list" | "reference.list" | "skill.list" | "form.list"
   | "websearch.providers" | "mcp.list" | "plugin.list"
-  | "worktree.list" | "permission.request.list"
-  | "permission.saved.list" | "integration.list" ->
+  | "worktree.list" | "permission.request.list" | "integration.list" ->
       crud state request route params ~wrap:loc
+  | "permission.saved.list" -> crud state request route params ~wrap:data
   | "experimental.flag.get" -> Some (loc state.flags)
   | "usage.limits" -> Some (loc Json.Null)
   | "location.get" ->
@@ -10704,10 +10763,14 @@ let handler state (request : Http_server.request)
   | "location.reload" -> Some no_content
   | "experimental.location.scratch" ->
       Some (forbidden "No project is disabled")
-  | "config.shells" -> Some (bare (Json.Array []))
+  | "config.shells" -> Some (bare (shells_list ()))
   | "experimental.config.update" -> Some no_content
   | "debug.heapDump" -> Some (heap_dump state request)
-  | "debug.location" -> Some (bare (Json.Array []))
+  | "debug.location" ->
+      Some
+        (bare
+           (Json.Array
+              [ Json.Object [ ("directory", Json.String state.directory) ] ]))
   | "debug.location.evict" | "experimental.debug.location.evict" ->
       Some no_content
   | "fs.read" -> Some (fs_read state request params)
