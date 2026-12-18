@@ -1532,6 +1532,7 @@ let step_inner parser payload =
               match field "code" error_json with
               | Some (Message.String c) -> (Some c, None)
               | Some (Message.Int i) -> (None, Some i)
+              | Some (Message.Float f) -> (None, Some (int_of_float f))
               | _ -> (None, None)
             in
             Error (classify ~message ?status ?code ~raw_body:payload ())

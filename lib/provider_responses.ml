@@ -1903,7 +1903,26 @@ let provider_failure ?raw_payload json fallback =
     | Some _ as status -> status
     | None -> int_field "status_code" json
   in
-  Error (classify ~message ?status ?code ~raw_body:body ())
+  (* open-responses.ts providerFailure: a bare error frame with no
+     error/response/summary/status is Provider/internal, not an
+     unrecognized (unknown) failure. *)
+  if
+    string_field "type" json = Some "error"
+    && field "error" json = None
+    && field "response" json = None && summary = None && status = None
+  then
+    Error
+      {
+        Provider_openai.message;
+        problem = "internal";
+        status = None;
+        code = Provider_error.reported_code (Some body) None;
+        retry_after_ms = None;
+        body = Some body;
+        http = None;
+        cause = None;
+      }
+  else Error (classify ~message ?status ?code ~raw_body:body ())
 
 let missing_item_id event_type =
   Error (event_error (event_type ^ " is missing item_id"))

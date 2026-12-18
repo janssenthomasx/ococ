@@ -299,16 +299,23 @@ let certificate_failure message code =
    never retries. Status alone never makes a quota refusal
    retryable: a 429 FreeUsageLimitError settles immediately so
    the session error (and the Go upsell) surfaces at once. *)
-let retryable_of ~problem ~status:_ ~headers ~message ~code =
+let retryable_of ~problem ~status ~headers ~message ~code =
   if certificate_failure message code then false
   else if
-    Provider_openai.contains_ci message "FreeLimitGoActiveError"
-    || (match code with
-        | Some c -> Provider_openai.contains_ci c "FreeLimitGoActiveError"
-        | None -> false)
+    problem = "quota"
+    && (Provider_openai.contains_ci message "FreeLimitGoActiveError"
+       || (match code with
+           | Some c -> Provider_openai.contains_ci c "FreeLimitGoActiveError"
+           | None -> false))
   then false
   else
-    match header_value "x-should-retry" headers with
+    (* errors.ts retryHint: only a failed response's header counts;
+       a 2xx stream's x-should-retry was sent before the failure. *)
+    match
+      (match status with
+       | Some s when s >= 400 -> header_value "x-should-retry" headers
+       | _ -> None)
+    with
     | Some "true" -> true
     | Some "false" -> false
     | _ -> (
@@ -478,7 +485,10 @@ let error_of_response ?(method_ = "POST") ~url ~status ~headers body =
     Provider_openai.classify ~message ~status ?code ~raw_body:body ~url
       ~headers ?retry_after_ms:retry_after ()
   in
-  make_error ~message ~problem:classified.problem ~status ?code
+  (* reportedCode: the body's first code in any layout (root code,
+     details reason, AWS header), not only error.code/type. *)
+  make_error ~message ~problem:classified.problem ~status
+    ?code:(match classified.code with Some _ as c -> c | None -> code)
     ?retry_after_ms:classified.retry_after_ms
     ~retryable:
       (retryable_of ~problem:classified.problem ~status:(Some status)

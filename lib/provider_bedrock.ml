@@ -1667,7 +1667,7 @@ let body (request : request) =
 
 (* --- error classification (provider-error.ts bedrock cases) --- *)
 
-let classify ~message ?status ?code () =
+let classify ~message ?status ?code ?raw_body () =
   let code_l = Option.map String.lowercase_ascii code in
   let problem =
     match code_l with
@@ -1691,8 +1691,8 @@ let classify ~message ?status ?code () =
     | _ -> None
   in
   match problem with
-  | Some p -> { Provider_openai.message; problem = p; status; code; retry_after_ms = None; body = None; http = None; cause = None }
-  | None -> Provider_openai.classify ~message ?status ?code ()
+  | Some p -> { Provider_openai.message; problem = p; status; code; retry_after_ms = None; body = raw_body; http = None; cause = None }
+  | None -> Provider_openai.classify ~message ?status ?code ?raw_body ()
 
 (* --- AWS event-stream framing (bedrock-event-stream.ts) --- *)
 
@@ -1901,7 +1901,19 @@ let feed_frames decoder chunk =
                      | None, Some m -> m
                      | None, None -> "Bedrock Converse event-stream error"
                    in
-                   Error (classify ~message:text ?code ())
+                   (* bedrock-event-stream.ts: framing errors are
+                      InvalidOutput (eventError), body retained. *)
+                   Error
+                     {
+                       Provider_openai.message = text;
+                       problem = "invalid-output";
+                       status = None;
+                       code;
+                       retry_after_ms = None;
+                       body = Some payload;
+                       http = None;
+                       cause = None;
+                     }
                | _ ->
                    let event_type =
                      match message_type with
@@ -1960,9 +1972,9 @@ let frame_to_json (frame : frame) =
             {
               Provider_openai.message =
                 "Failed to parse Bedrock Converse event-stream payload";
-              problem = "unknown";
+              problem = "invalid-output";
               status = None;
-              code = None; retry_after_ms = None; body = None; http = None; cause = None;
+              code = None; retry_after_ms = None; body = Some frame.payload; http = None; cause = None;
             })
 
 (* --- base64 (redacted reasoning content) --- *)
@@ -2142,7 +2154,8 @@ let step_inner parser json =
       in
       Error
         (classify ~message ?status
-           ?code:(string_field "type" exception_) ())
+           ?code:(string_field "type" exception_)
+           ~raw_body:(Provider_openai.json_to_string json) ())
   | None -> (
       match sub "contentBlockStart" with
       | Some start -> (

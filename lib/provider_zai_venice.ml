@@ -923,7 +923,7 @@ let venice_step_inner parser payload =
             Error
               (Provider_openai.classify
                  ~message:(String.concat "; " (message :: issues))
-                 ())
+                 ~raw_body:payload ())
         | _ ->
             let choice =
               match field "choices" json with

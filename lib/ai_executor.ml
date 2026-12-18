@@ -20,8 +20,6 @@ let make_error ?cause ?rate_limit ?phase reason = { reason; cause; rate_limit; p
 let message_of_error e = e.reason.PE.message
 let is_retryable e = PE.is_retryable e.reason
 
-let trim = String.trim
-
 (* executor.ts retryAfterMs: retry-after-ms, else retry-after
    seconds or HTTP-date, ceil-clamped. One parser, in transport. *)
 let parse_retry_after = Provider_transport.retry_after_ms
@@ -72,38 +70,11 @@ let http_failure ~message ?url ?status ?(headers = []) ?body ?cause () =
     { reason with PE.body = (match body with Some _ -> body | None -> reason.PE.body) }
   |> fun e -> { e with rate_limit = rate_limit_diagnostics headers }
 
-let strip_query_fragment url =
-  let cut =
-    List.fold_left
-      (fun acc c ->
-        match String.index_opt url c with
-        | Some i -> min acc i
-        | None -> acc)
-      (String.length url) [ '?'; '#' ]
-  in
-  String.sub url 0 cut
-
-let is_html body =
-  let lower = String.lowercase_ascii (trim body) in
-  let starts prefix =
-    String.length lower >= String.length prefix
-    && String.sub lower 0 (String.length prefix) = prefix
-  in
-  starts "<!doctype html" || starts "<html"
-
-(* Executor error message for a status response. *)
+(* Executor error message for a status response: executor.ts
+   providerMessage, shared with the transport path (trimmed body,
+   HTML fallback with origin+pathname, UTF-16 2000-char cap). *)
 let status_error_message ~method_ ~url ~status ~body =
-  match PE.provider_error_message body with
-  | Some message -> message
-  | None ->
-      if trim body = "" || is_html body then
-        Printf.sprintf "Provider request failed with HTTP %d (%s %s)" status method_
-          (strip_query_fragment url)
-      else
-        let shown =
-          if Tui_util.utf8_length body > 2000 then Tui_util.utf8_prefix body 2000 ^ "…" else body
-        in
-        Printf.sprintf "Provider request failed with HTTP %d: %s" status shown
+  Provider_transport.provider_message ~method_ ~url ~status body
 
 type request = {
   method_ : string;

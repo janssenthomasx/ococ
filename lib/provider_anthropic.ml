@@ -1064,8 +1064,9 @@ let error_of_event ?raw json =
       cause = Some "error.message: expected string";
     }
   else
-  let type_ = string_field "type" error_json in
-  let message = string_field "message" error_json in
+  let non_empty = function Some "" -> None | other -> other in
+  let type_ = non_empty (string_field "type" error_json) in
+  let message = non_empty (string_field "message" error_json) in
   let text =
     match (type_, message) with
     | Some t, Some m -> t ^ ": " ^ m
