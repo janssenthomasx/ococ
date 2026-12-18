@@ -277,6 +277,11 @@ type state = {
      scrollAnchors): leaving a tab scrolled up and returning
      must land back at the same place, not sticky-bottom *)
   tab_scroll : (string * int option) list;
+  (* per-session live turn state: sessions run concurrently
+     (the original's server executions are per session), so
+     switching away stashes the running turn's live fold and
+     returning restores it instead of resetting to idle *)
+  live_by_session : (string * Tui_live.state) list;
   plugin_panel_focused : bool;
   (* copy glyph at an assistant answer's end: (message id,
      check expiry) after a click copied its text *)
@@ -1160,6 +1165,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       tab_did_drag = false;
       tab_drafts = [];
       tab_scroll = [];
+      live_by_session = [];
       plugin_panel_focused = false;
       copy_icon_copied = None;
       tab_menu = None;
@@ -1261,6 +1267,7 @@ let set_form_prompt state form_prompt =
 
 let form_prompt_of state = state.form_prompt
 let form_owner_of state = state.form_owner
+let set_form_owner state form_owner = { state with form_owner }
 
 (* The pending form renders only in its owning session
    (routes/session/index.tsx forms() is scoped to the route
@@ -1512,24 +1519,45 @@ let switch_session state (session : Session.t) =
         Tui_input.create ~width:state.input.width
           ~history:state.input.history ()
   in
+  (* stash the outgoing session's live turn (it may still be
+     running concurrently) and restore the target's *)
+  let live_by_session =
+    (outgoing, state.live)
+    :: List.filter (fun (id, _) -> id <> outgoing) state.live_by_session
+  in
+  let live =
+    if Session.id session = outgoing then state.live
+    else
+      match List.assoc_opt (Session.id session) live_by_session with
+      | Some stashed ->
+          {
+            stashed with
+            Tui_live.app =
+              { stashed.Tui_live.app with tui; dialog = None;
+                leader = Tui_dialog.Idle };
+            (* a pending permission survives the switch hidden
+               and re-shows on return (per-session pending) *)
+            permission = state.live.Tui_live.permission;
+          }
+      | None ->
+          {
+            (Tui_live.of_app
+               {
+                 app with
+                 tui;
+                 dialog = None;
+                 leader = Tui_dialog.Idle;
+               })
+            with
+            last_error = state.live.last_error;
+            permission = state.live.Tui_live.permission;
+          }
+  in
   let state =
     {
       state with
-      live =
-        {
-          (Tui_live.of_app
-             {
-               app with
-               tui;
-               dialog = None;
-               leader = Tui_dialog.Idle;
-             })
-          with
-          last_error = state.live.last_error;
-          (* a pending permission survives the switch hidden
-             and re-shows on return (per-session pending) *)
-          permission = state.live.Tui_live.permission;
-        };
+      live;
+      live_by_session;
       input;
       tab_drafts;
       tab_scroll;
@@ -4510,333 +4538,418 @@ let fail_turn state message =
 let interrupt_turn state =
   dequeue { state with live = Tui_live.interrupt_turn state.live }
 
-(* Synchronous drive with a mock/real transport, draining the
-   queue; on_render sees the composed app state.
+(* Concurrent drives (the original's per-session executions):
+   switching tabs mid-turn applies at once, submitting on another
+   session starts its turn on its own thread while this one keeps
+   running, and each session's live fold stashes/restores on
+   switch. All drives share one state ref; [drive_mutex]
+   serializes state read-modify-writes (poll steps, stream render
+   merges, queue drains) while transports run outside it.
+   Permission/question asks serialize globally and pause the
+   poller, as the surface presents one pending ask at a time.
+   Actions that move the surface (activate, submit elsewhere)
+   apply immediately; other actions (commands, fork, exit, ...)
+   defer until this turn settles, then apply in order through
+   [on_pending_action]. The queue drains after every settle --
+   error and interrupt included -- for the drive's own session. *)
+let drive_mutex = Mutex.create ()
 
-   Terminal events arriving mid-turn go through [poll_event],
-   which steps the DRIVE state (not a side copy): typed text,
-   queued prompts and dialog state survive stream renders
-   instead of being overwritten by the next frame. Actions that
-   would move the surface off the running session (tab/session
-   activation, session.new/clear, fork, commands, exit, ...)
-   are deferred until the turn settles and its queued prompts
-   for this session have run, then applied in order through
-   [on_pending_action]; prompts queued after a switch was
-   requested are retagged to the switch target so they run
-   against that session, never the running one. The queue
-   drains after every settle -- error and interrupt included --
-   so a queued prompt cannot be overtaken by a newer one. *)
-let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
-    ?on_pending_action ~transport state prompt =
-  let state = ref state in
-  let pending : [ `Switch of Session.t | `Action of action ] list ref =
-    ref []
+let with_state_lock f =
+  Mutex.lock drive_mutex;
+  Fun.protect ~finally:(fun () -> Mutex.unlock drive_mutex) f
+
+(* session id -> (owner thread, interrupt flag, claim depth) *)
+let drive_registry : (string, int * bool ref * int ref) Hashtbl.t =
+  Hashtbl.create 8
+
+let drive_claim session_id =
+  with_state_lock (fun () ->
+      let me = Thread.id (Thread.self ()) in
+      match Hashtbl.find_opt drive_registry session_id with
+      | None ->
+          let flag = ref false in
+          Hashtbl.replace drive_registry session_id (me, flag, ref 1);
+          Some flag
+      | Some (owner, flag, depth) when owner = me ->
+          incr depth;
+          Some flag
+      | Some _ -> None)
+
+let drive_release session_id =
+  with_state_lock (fun () ->
+      match Hashtbl.find_opt drive_registry session_id with
+      | Some (owner, _, depth) when owner = Thread.id (Thread.self ()) ->
+          decr depth;
+          if !depth <= 0 then Hashtbl.remove drive_registry session_id
+      | _ -> ())
+
+let drive_interrupt session_id =
+  with_state_lock (fun () ->
+      match Hashtbl.find_opt drive_registry session_id with
+      | Some (_, flag, _) -> flag := true
+      | None -> ())
+
+let drive_running session_id =
+  with_state_lock (fun () -> Hashtbl.mem drive_registry session_id)
+
+(* One pending ask owns the terminal at a time. *)
+let ask_mutex = Mutex.create ()
+let ask_active = ref 0
+
+let begin_terminal_ask () =
+  Mutex.lock ask_mutex;
+  incr ask_active;
+  Mutex.unlock ask_mutex
+
+let end_terminal_ask () =
+  Mutex.lock ask_mutex;
+  decr ask_active;
+  Mutex.unlock ask_mutex
+
+let terminal_ask_active () =
+  Mutex.lock ask_mutex;
+  let active = !ask_active > 0 in
+  Mutex.unlock ask_mutex;
+  active
+
+(* A submit that cannot start a drive now (its session already
+   has one, or an ask owns the terminal): park it as a steer
+   entry keyed by the already-admitted user message, so the
+   owning drive drains it without duplicating the message. *)
+let queue_submitted state text =
+  let session = (tui state).Tui.session in
+  let id =
+    match
+      Session.history session |> List.rev
+      |> List.find_opt (fun message ->
+             Message.type_name message = "user"
+             && Message.text_of message = text)
+    with
+    | Some message -> Message.id message
+    | None -> Message.create_id ()
   in
-  let switch_target : string option ref = ref None in
+  let entry =
+    {
+      pending_session_id = Session.id session;
+      pending_id = id;
+      pending_text = text;
+      pending_files = [];
+      pending_delivery = Steer;
+    }
+  in
+  !pending_admit_hook entry;
+  { state with queued = state.queued @ [ entry ] }
+
+let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
+    ?poll_interrupt ?poll_event ?on_pending_action ~transport ~session
+    ~live prompt =
+  let state = shared_state in
+  let pending : action list ref = ref [] in
   let apply_pending () =
     let actions = !pending in
     pending := [];
-    switch_target := None;
-    List.iter
-      (fun pending_action ->
-        state :=
-          match pending_action with
-          | `Switch session -> switch_session !state session
-          | `Action action -> (
+    with_state_lock (fun () ->
+        List.iter
+          (fun action ->
+            state :=
               match on_pending_action with
               | Some apply -> apply action !state
-              | None -> !state))
-      actions;
-    (* prompts queued for a fork carry the placeholder target;
-       they belong to whatever session the pending actions
-       landed on *)
-    let current = Session.id (tui !state).Tui.session in
-    state :=
-      {
-        !state with
-        queued =
-          List.map
-            (fun entry ->
-              if entry.pending_session_id = "" then
-                { entry with pending_session_id = current }
-              else entry)
-            !state.queued;
-      }
+              | None -> !state)
+          actions;
+        (* prompts queued for a fork carry the placeholder
+           target; they belong to whatever session the pending
+           actions landed on *)
+        let current = Session.id (tui !state).Tui.session in
+        state :=
+          {
+            !state with
+            queued =
+              List.map
+                (fun entry ->
+                  if entry.pending_session_id = "" then
+                    { entry with pending_session_id = current }
+                  else entry)
+                !state.queued;
+          })
   in
-  (* Terminal input must not wait for stream events: while the
-     model thinks (no tokens), scrollbar drags / typing / esc
-     still have to land, as in the original async loop. A poller
-     thread steps [poll_event] on a cadence independent of the
-     stream; [poll_mutex] serializes it against stream renders,
-     and polling pauses while a permission [ask] owns the
-     terminal. An interrupt consumed by the poller is latched
-     and reported to the transport on its next event. *)
-  let poll_mutex = Mutex.create () in
-  let poll_paused = ref false in
-  let pending_interrupt = ref false in
-  let rec run prompt =
-    pending_interrupt := false;
-    let drive_session = (tui !state).Tui.session in
-    let poll_interrupt_locked live =
-      match poll_event with
-      | None -> (
-          match poll_interrupt with
-          | Some poll -> poll live
-          | None -> false)
-      | Some poll_event ->
-          let before = !state in
-          let next, action = poll_event before in
-          let next =
-            if
-              Session.id (tui next).Tui.session
-              <> Session.id drive_session
-            then begin
-              pending := !pending @ [ `Switch (tui next).Tui.session ];
-              switch_target := Some (Session.id (tui next).Tui.session);
-              (* keep rendering/settling against the running
-                 session until the deferred switch applies *)
-              let app = next.live.app in
-              {
-                next with
-                live =
-                  {
-                    next.live with
-                    app =
+  let rec run ~session:drive_session ~live:live0 prompt =
+    let session_id = Session.id drive_session in
+    match drive_claim session_id with
+    | None ->
+        (* another drive owns this session; the prompt is in
+           history/inbox and that drain picks it up *)
+        Ok ()
+    | Some interrupt_flag ->
+        Fun.protect
+          ~finally:(fun () -> drive_release session_id)
+          (fun () ->
+            interrupt_flag := false;
+            let spawn_concurrent text =
+              (* state is current on the target session, its live
+                 already begin_turn'd by submit; capture both
+                 before the user can switch away. Caller holds
+                 [drive_mutex]. *)
+              let session = (tui !state).Tui.session in
+              let live = !state.live in
+              if Hashtbl.mem drive_registry (Session.id session) then
+                state := queue_submitted !state text
+              else
+                ignore
+                  (Thread.create
+                     (fun () ->
+                       ignore
+                         (drive_impl ~shared_state:state ~on_render ?ask
+                            ?on_pending_action ~transport ~session ~live
+                            text))
+                     ())
+            in
+            (* Terminal input must not wait for stream events:
+               while the model thinks (no tokens), scrollbar
+               drags / typing / esc still have to land, as in
+               the original async loop. A poller thread steps
+               [poll_event] on a cadence independent of the
+               stream; [drive_mutex] serializes it against
+               stream renders, and polling pauses while an ask
+               owns the terminal. Background drives have no
+               [poll_event]; esc reaches them through the
+               registry interrupt flag. *)
+            let poll_locked () =
+              match poll_event with
+              | None -> (
+                  match poll_interrupt with
+                  | Some poll -> poll !state.live
+                  | None -> !interrupt_flag)
+              | Some poll_event ->
+                  if terminal_ask_active () then !interrupt_flag
+                  else
+                    let next, action = poll_event !state in
+                    state := next;
+                    let current_id =
+                      Session.id (tui !state).Tui.session
+                    in
+                    (match action with
+                     | Interrupt ->
+                         (match
+                            Hashtbl.find_opt drive_registry current_id
+                          with
+                          | Some (_, flag, _) -> flag := true
+                          | None -> ());
+                         if current_id = session_id then
+                           interrupt_flag := true
+                     | Submit text when current_id <> session_id ->
+                         spawn_concurrent text
+                     | Submit text -> state := queue_submitted !state text
+                     | Activate_session _ -> (
+                         match on_pending_action with
+                         | Some apply -> state := apply action !state
+                         | None -> ())
+                     | Background ->
+                         let backgrounded =
+                           Background_jobs.background_all current_id
+                         in
+                         if backgrounded <> [] then
+                           state :=
+                             {
+                               !state with
+                               queued =
+                                 !state.queued
+                                 @ [
+                                     {
+                                       pending_session_id = current_id;
+                                       pending_id =
+                                         "msg_"
+                                         ^ Message.Identifier.ascending ();
+                                       pending_text =
+                                         Background_jobs
+                                         .background_synthetic_text
+                                           backgrounded;
+                                       pending_files = [];
+                                       pending_delivery = Steer;
+                                     };
+                                   ];
+                             }
+                     | Continue | Permission_reply _ -> ()
+                     | _ -> pending := !pending @ [ action ]);
+                    !interrupt_flag
+            in
+            let poll_interrupt _live =
+              if !interrupt_flag then true
+              else with_state_lock poll_locked
+            in
+            let ask =
+              match ask with
+              | None -> None
+              | Some ask ->
+                  Some
+                    (fun request ->
+                      begin_terminal_ask ();
+                      Fun.protect ~finally:end_terminal_ask (fun () ->
+                          ask request))
+            in
+            let poller_stop = ref false in
+            let poller =
+              match poll_event with
+              | None -> None
+              | Some _ ->
+                  Some
+                    (Thread.create
+                       (fun () ->
+                         while not !poller_stop do
+                           Thread.delay 0.016;
+                           if not !poller_stop then
+                             ignore (poll_interrupt !state.live)
+                         done)
+                       ())
+            in
+            (* Merge a stream render into the shared state: only
+               the current session's live is replaced; a
+               background session's fold stashes for its tab. *)
+            let merge_live live =
+              with_state_lock (fun () ->
+                  let current = tui !state in
+                  let current_id = Session.id current.Tui.session in
+                  let app = live.Tui_live.app in
+                  let live =
+                    if current_id = session_id then
                       {
-                        app with
-                        tui = { app.tui with Tui.session = drive_session };
-                      };
-                  };
-              }
-            end
-            else next
-          in
-          let next =
-            match action with
-            | Continue | Interrupt | Permission_reply _ -> next
-            | Background ->
-                let session_id = (tui before).Tui.session.Session.id in
-                let backgrounded =
-                  Background_jobs.background_all session_id
-                in
-                if backgrounded = [] then next
-                else
-                  {
-                    next with
-                    queued =
-                      next.queued
-                      @ [
+                        live with
+                        (* esc arm lives in the drive state
+                           (poller); the stream copy never sees
+                           it, so a render between the two esc
+                           presses must not disarm *)
+                        Tui_live.interrupt_armed_at =
+                          (if live.Tui_live.phase = Tui_live.Running
+                           then !state.live.Tui_live.interrupt_armed_at
+                           else None);
+                        Tui_live.app =
                           {
-                            pending_session_id = session_id;
-                            pending_id =
-                              "msg_" ^ Message.Identifier.ascending ();
-                            pending_text =
-                              Background_jobs.background_synthetic_text
-                                backgrounded;
-                            pending_files = [];
-                            pending_delivery = Steer;
+                            app with
+                            leader = !state.live.app.leader;
+                            pasting = !state.live.app.pasting;
+                            mouse = !state.live.app.mouse;
+                            width = !state.live.app.width;
+                            height = !state.live.app.height;
+                            tui =
+                              {
+                                app.tui with
+                                Tui.agent = current.Tui.agent;
+                                model = current.Tui.model;
+                                provider = current.Tui.provider;
+                                variant = current.Tui.variant;
+                                model_label = current.Tui.model_label;
+                                provider_label =
+                                  current.Tui.provider_label;
+                              };
                           };
-                        ];
-                  }
-            | Activate_session session_id ->
-                pending := !pending @ [ `Action action ];
-                switch_target := Some session_id;
-                next
-            | Command command
-              when command = "session.fork"
-                   || (String.length command > 13
-                       && String.sub command 0 13 = "session.fork:") ->
-                pending := !pending @ [ `Action action ];
-                switch_target := Some "";
-                next
-            | _ ->
-                pending := !pending @ [ `Action action ];
-                next
-          in
-          let next =
-            match !switch_target with
-            | None -> next
-            | Some target ->
-                let known = List.length before.queued in
-                {
-                  next with
-                  queued =
-                    List.mapi
-                      (fun index entry ->
-                        if index >= known then
-                          { entry with pending_session_id = target }
-                        else entry)
-                      next.queued;
-                }
-          in
-          state := next;
-          action = Interrupt
-    in
-    let poll_interrupt live =
-      Mutex.lock poll_mutex;
-      Fun.protect
-        ~finally:(fun () -> Mutex.unlock poll_mutex)
-        (fun () ->
-          if !pending_interrupt then true
-          else if !poll_paused then false
-          else
-            let interrupted = poll_interrupt_locked live in
-            if interrupted then pending_interrupt := true;
-            interrupted)
-    in
-    let ask =
-      match ask with
-      | None -> None
-      | Some ask ->
-          Some
-            (fun request ->
-              Mutex.lock poll_mutex;
-              poll_paused := true;
-              Mutex.unlock poll_mutex;
+                      }
+                    else live
+                  in
+                  let live_by_session =
+                    (session_id, live)
+                    :: List.filter
+                         (fun (id, _) -> id <> session_id)
+                         !state.live_by_session
+                  in
+                  state :=
+                    if current_id = session_id then
+                      { !state with live; live_by_session }
+                    else { !state with live_by_session };
+                  !state)
+            in
+            Provider_transport.set_interrupt_check
+              (Some (fun () -> !interrupt_flag));
+            let live, result =
               Fun.protect
                 ~finally:(fun () ->
-                  Mutex.lock poll_mutex;
-                  poll_paused := false;
-                  Mutex.unlock poll_mutex)
-                (fun () -> ask request))
-    in
-    let poller_stop = ref false in
-    let poller =
-      match poll_event with
-      | None -> None
-      | Some _ ->
-          Some
-            (Thread.create
-               (fun () ->
-                 while not !poller_stop do
-                   Thread.delay 0.016;
-                   if not !poller_stop then
-                     ignore (poll_interrupt !state.live)
-                 done)
-               ())
-    in
-    Provider_transport.set_interrupt_check
-      (Some (fun () -> !pending_interrupt));
-    let live, result =
-      Fun.protect
-        ~finally:(fun () ->
-          Provider_transport.set_interrupt_check None;
-          poller_stop := true;
-          match poller with
-          | Some thread -> Thread.join thread
-          | None -> ())
-        (fun () ->
-          Tui_live.drive
-        ~on_render:(fun live ->
-          Mutex.lock poll_mutex;
-          (* selection changes made mid-turn (model/agent dialog,
-             cycle keys) live in the drive state; the stream
-             state's copy is the turn's own and must not clobber
-             them, or the queued prompt runs on the old model *)
-          let current = tui !state in
-          let app = live.Tui_live.app in
-          let live =
-            {
-              live with
-              (* esc arm lives in the drive state (poller); the
-                 stream copy never sees it, so a render between
-                 the two esc presses must not disarm, or the
-                 second press re-arms forever and esc never
-                 interrupts while tokens flow *)
-              Tui_live.interrupt_armed_at =
-                (if live.Tui_live.phase = Tui_live.Running then
-                   !state.live.Tui_live.interrupt_armed_at
-                 else None);
-              Tui_live.app =
-                {
-                  app with
-                  (* leader/pasting/mouse/size live in the drive
-                     state (poller); the stream copy is the
-                     turn's own and must not clobber them, or a
-                     token frame between ctrl+x and Enter clears
-                     the pending leader and leader+return queues
-                     as a steer row instead of the queued dock *)
-                  leader = !state.live.app.leader;
-                  pasting = !state.live.app.pasting;
-                  mouse = !state.live.app.mouse;
-                  width = !state.live.app.width;
-                  height = !state.live.app.height;
-                  tui =
-                    {
-                      app.tui with
-                      Tui.agent = current.Tui.agent;
-                      model = current.Tui.model;
-                      provider = current.Tui.provider;
-                      variant = current.Tui.variant;
-                      model_label = current.Tui.model_label;
-                      provider_label = current.Tui.provider_label;
-                    };
-                };
-            }
-          in
-          state := { !state with live };
-          let snapshot = !state in
-          Mutex.unlock poll_mutex;
-          on_render snapshot)
-        ?ask ~poll_interrupt ~transport !state.live prompt)
-    in
-    let current = tui !state in
-    let app = live.Tui_live.app in
-    state :=
-      {
-        !state with
-        live =
-          {
-            live with
-            Tui_live.app =
-              {
-                app with
-                leader = !state.live.app.leader;
-                pasting = !state.live.app.pasting;
-                mouse = !state.live.app.mouse;
-                width = !state.live.app.width;
-                height = !state.live.app.height;
-                tui =
-                  {
-                    app.tui with
-                    Tui.agent = current.Tui.agent;
-                    model = current.Tui.model;
-                    provider = current.Tui.provider;
-                    variant = current.Tui.variant;
-                    model_label = current.Tui.model_label;
-                    provider_label = current.Tui.provider_label;
-                  };
-              };
-          };
-      };
-    let run_next session_id =
-      match next_pending !state session_id with
-      | next_state, Some entry ->
-          state := next_state;
-          admit_user ~id:entry.pending_id ~files:entry.pending_files
-            !state entry.pending_text;
-          state :=
-            { !state with
-              live = Tui_live.begin_turn !state.live entry.pending_text;
-            };
-          Some (run entry.pending_text)
-      | next_state, None ->
-          state := next_state;
-          None
-    in
-    match run_next (Session.id drive_session) with
-    | Some result -> result
-    | None ->
-        if !pending <> [] then begin
-          apply_pending ();
-          match run_next (Session.id (tui !state).Tui.session) with
-          | Some result -> result
-          | None -> result
-        end
-        else result
+                  Provider_transport.set_interrupt_check None;
+                  poller_stop := true;
+                  match poller with
+                  | Some thread -> Thread.join thread
+                  | None -> ())
+                (fun () ->
+                  Tui_live.drive
+                    ~on_render:(fun live -> on_render (merge_live live))
+                    ?ask ~poll_interrupt ~transport live0 prompt)
+            in
+            ignore (merge_live live);
+            (* Drain this session's parked prompts (steer first,
+               then one queue), admitting against the drive
+               session even if another tab is current now. *)
+            let next_entry target_id target_session =
+              with_state_lock (fun () ->
+                  match next_pending !state target_id with
+                  | next_state, Some entry ->
+                      state := next_state;
+                      let admit_state =
+                        let app = !state.live.app in
+                        {
+                          !state with
+                          live =
+                            {
+                              !state.live with
+                              app =
+                                {
+                                  app with
+                                  tui =
+                                    {
+                                      app.tui with
+                                      Tui.session = target_session;
+                                    };
+                                };
+                            };
+                        }
+                      in
+                      admit_user ~id:entry.pending_id
+                        ~files:entry.pending_files admit_state
+                        entry.pending_text;
+                      Some entry
+                  | next_state, None ->
+                      state := next_state;
+                      None)
+            in
+            match next_entry session_id drive_session with
+            | Some entry ->
+                run ~session:drive_session
+                  ~live:(Tui_live.begin_turn live entry.pending_text)
+                  entry.pending_text
+            | None ->
+                if !pending <> [] then begin
+                  apply_pending ();
+                  (* a deferred switch/fork landed on a session
+                     with parked prompts and no drive of its own:
+                     drain one here *)
+                  let current = (tui !state).Tui.session in
+                  let current_id = Session.id current in
+                  if current_id <> session_id
+                     && not (drive_running current_id)
+                  then
+                    match next_entry current_id current with
+                    | Some entry ->
+                        run ~session:current
+                          ~live:
+                            (Tui_live.begin_turn !state.live
+                               entry.pending_text)
+                          entry.pending_text
+                    | None -> result
+                  else result
+                end
+                else result)
   in
-  let result = run prompt in
-  (!state, result)
+  run ~session ~live prompt
+
+let drive ?shared_state ?on_render ?ask ?poll_interrupt ?poll_event
+    ?on_pending_action ~transport state prompt =
+  let shared_state =
+    match shared_state with Some ref_ -> ref_ | None -> ref state
+  in
+  let session, live =
+    with_state_lock (fun () -> ((tui !shared_state).Tui.session, !shared_state.live))
+  in
+  let result =
+    drive_impl ~shared_state ?on_render ?ask ?poll_interrupt ?poll_event
+      ?on_pending_action ~transport ~session ~live prompt
+  in
+  (!shared_state, result)
 
 (* --- notty event -> prompt key --- *)
 

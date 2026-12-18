@@ -934,22 +934,13 @@ let codemode_hooks wiring ~session_id : Codemode_exec.hooks =
     extension_after = None;
   }
 
-(* A step's calls in order, with the same decline short-circuit
-   as Tool_loop.execute_calls. *)
+(* A step's calls concurrently, sharing Tool_loop's decline
+   settlement. *)
 let execute_calls ?timeout_ms wiring context calls =
-  let rec go declined acc = function
-    | [] -> List.rev acc
-    | call :: rest ->
-        if declined then
-          go true
-            (Tool_loop.settle call (Tool_loop.Failed Tool_loop.tools_interrupted)
-             :: acc)
-            rest
-        else
-          let settled = execute_call ?timeout_ms wiring context call in
-          go (settled.outcome = Tool_loop.Declined) (settled :: acc) rest
-  in
-  go false [] calls
+  Tool_loop.reset_declined context;
+  Tool_loop.execute_calls_with
+    (execute_call ?timeout_ms wiring context)
+    calls
 
 (* ---------- generation activation (core/src/plugin.ts,
    core/src/plugin/supervisor.ts) ---------- *)

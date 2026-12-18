@@ -11,10 +11,11 @@
    normalization) and permission.ts (Blocked / Corrected /
    Declined settlement) in the original tree.
 
-   Calls in one step run sequentially in call order here; the
-   original runs them as concurrent fibers. Settlement order and
-   outcomes are the same for independent calls; see the section
-   report for the remaining gaps. *)
+   Calls in one step run concurrently (one thread per call, like
+   the original's forked fibers) and settle in call order; a
+   decline interrupts siblings that had not finished when it
+   landed. Permission/question asks serialize on the context
+   mutexes, as the original presents one pending ask at a time. *)
 
 (* ---------- registry ---------- *)
 
@@ -236,6 +237,15 @@ let dismissed_error : Message.error =
 type context = {
   cwd : string;
   session_id : string;
+  (* One step's calls run concurrently; asks (permission footer,
+     question form) present one at a time like the original's
+     pending-ask queue, and [saved] updates stay atomic. *)
+  ask_mutex : Mutex.t;
+  question_mutex : Mutex.t;
+  (* set when an ask declines: siblings still queued on
+     [ask_mutex] settle interrupted instead of presenting
+     another ask (step.ts decline interrupts sibling fibers) *)
+  declined : bool ref;
   message_id : string option;
   policy : Permission.policy;
   (* Saved "always" approvals, shared across steps of one run.
@@ -391,6 +401,9 @@ let make_context ~cwd ~session_id ?message_id ?(policy = Permission.empty)
   {
     cwd;
     session_id;
+    ask_mutex = Mutex.create ();
+    question_mutex = Mutex.create ();
+    declined = ref false;
     message_id;
     policy;
     saved;
@@ -505,6 +518,7 @@ let failed call type_ message =
 exception Blocked_call of Permission.blocked
 exception Corrected_call of string
 exception Declined_call
+exception Interrupted_call
 
 (* Permission.assert: deny is Blocked (model-visible), ask goes to
    the caller, reject without feedback is the Declined defect
@@ -512,8 +526,9 @@ exception Declined_call
    Raising here keeps the leaf tools' own "Permission denied"
    strings from replacing the policy settlement, matching
    tool/runtime.ts settleError unwrapping. *)
-let authorize_with_metadata context call ~action ~resources ~metadata
+let authorize_with_metadata_locked context call ~action ~resources ~metadata
     ?files ~save () =
+  if !(context.declined) then raise Interrupted_call;
   let source =
     Option.map
       (fun message_id -> { Permission.message_id; id = call.id })
@@ -547,7 +562,22 @@ let authorize_with_metadata context call ~action ~resources ~metadata
            | None -> ());
           true
       | Permission.Reject, Some feedback -> raise (Corrected_call feedback)
-      | Permission.Reject, None -> raise Declined_call)
+      | Permission.Reject, None ->
+          context.declined := true;
+          raise Declined_call)
+
+(* Concurrent calls queue their asks: the surface presents one
+   pending permission at a time (permission.ts pending list, the
+   TUI footer shows the head), and a saved Always from one call
+   must be visible to the next call's decide. *)
+let authorize_with_metadata context call ~action ~resources ~metadata ?files
+    ~save () =
+  Mutex.lock context.ask_mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock context.ask_mutex)
+    (fun () ->
+      authorize_with_metadata_locked context call ~action ~resources
+        ~metadata ?files ~save ())
 
 let authorize context call ~action ~resources ~save =
   authorize_with_metadata context call ~action ~resources ~metadata:[] ~save ()
@@ -1277,8 +1307,15 @@ let execute_question context call input =
       match context.question_ask with
       | None ->
           (* no ask channel: dismissal defect, stop the turn *)
+          context.declined := true;
           settle call Declined
       | Some ask -> (
+          let ask request =
+            Mutex.lock context.question_mutex;
+            Fun.protect
+              ~finally:(fun () -> Mutex.unlock context.question_mutex)
+              (fun () -> ask request)
+          in
           let authorize (request : Tool_task.permission_request) =
             authorize context call ~action:request.action
               ~resources:request.resources ~save:request.save
@@ -1311,6 +1348,7 @@ let execute_question context call input =
                  interrupts instead of feeding the model a
                  tool error it continues from (esc appeared
                  to not cancel) *)
+              context.declined := true;
               settle call Declined))
 
 let execute_webfetch context call input =
@@ -1545,6 +1583,11 @@ let execute_hosted context call handler unavailable =
 (* codemode execute dispatch hook, registered by Codemode_exec *)
 let execute_hook : (context -> call -> settled) option ref = ref None
 
+(* Permission.publish_authorizer is a process-global slot the
+   namespace handler reads; concurrent namespace calls serialize
+   around it so one call's authorizer cannot answer another's. *)
+let namespace_mutex = Mutex.create ()
+
 (* ---------- one call ---------- *)
 
 let execute_call_inner context call =
@@ -1693,6 +1736,10 @@ let execute_call_inner context call =
                       failed call "tool.execution"
                         (Tool_namespace.unavailable definition)
                   | Some handler -> (
+                      Mutex.lock namespace_mutex;
+                      Fun.protect
+                        ~finally:(fun () -> Mutex.unlock namespace_mutex)
+                        (fun () ->
                       (* artifact_publish assertion for the namespace
                          artifact tools (tool/plugin/artifact.ts):
                          explicit allow only, resource and save are
@@ -1742,7 +1789,7 @@ let execute_call_inner context call =
                       match outcome with
                       | Error message -> failed call "tool.execution" message
                       | Ok (content, output, metadata) ->
-                          completed_text call ~content ~metadata ~output)))
+                          completed_text call ~content ~metadata ~output))))
           | None ->
               failed call "tool.execution"
             (Printf.sprintf
@@ -1766,6 +1813,7 @@ let execute_call_inner context call =
       failed call "permission.rejected" message
   | Corrected_call feedback -> failed call "permission.rejected" feedback
   | Declined_call -> settle call Declined
+  | Interrupted_call -> settle call (Failed tools_interrupted)
   | Unix.Unix_error (err, _, _) ->
       failed call "unknown" (Unix.error_message err)
   | Sys_error message -> failed call "unknown" message
@@ -1811,20 +1859,64 @@ let scrub_settled context settled =
 let execute_call context call =
   scrub_settled context (execute_call_inner context call)
 
-(* A step's calls in order. After a decline the remaining calls do
-   not run and settle interrupted, as failUnsettledTools does when
-   the step is interrupted by a decline. *)
+(* A step's calls concurrently, settling in call order
+   (step.ts forkScoped per tool-call event, joined at step end).
+   A decline stops the step: siblings that had not finished when
+   the decline landed settle interrupted (failUnsettledTools),
+   siblings already settled keep their outcome. The executor is
+   injected so MCP/plugin dispatch shares the same concurrency
+   and decline semantics instead of re-serializing. *)
+let execute_calls_with execute calls =
+  match calls with
+  | [] -> []
+  | [ call ] -> [ execute call ]
+  | _ ->
+      let slots = Array.make (List.length calls) None in
+      let threads =
+        List.mapi
+          (fun index call ->
+            Thread.create
+              (fun () ->
+                let settled =
+                  try execute call
+                  with exn ->
+                    failed call "tool.execution" (Printexc.to_string exn)
+                in
+                slots.(index) <- Some (settled, Unix.gettimeofday ()))
+              ())
+          calls
+      in
+      List.iter Thread.join threads;
+      let results =
+        Array.to_list slots
+        |> List.map (function
+             | Some result -> result
+             | None -> assert false)
+      in
+      let decline_at =
+        List.fold_left
+          (fun acc (settled, finished_at) ->
+            if settled.outcome = Declined then
+              match acc with
+              | None -> Some finished_at
+              | Some earliest -> Some (min earliest finished_at)
+            else acc)
+          None results
+      in
+      List.map
+        (fun (settled, finished_at) ->
+          match decline_at with
+          | Some at
+            when settled.outcome <> Declined && finished_at > at ->
+              settle settled.call (Failed tools_interrupted)
+          | _ -> settled)
+        results
+
+let reset_declined context = context.declined := false
+
 let execute_calls context calls =
-  let rec go declined acc = function
-    | [] -> List.rev acc
-    | call :: rest ->
-        if declined then
-          go true (settle call (Failed tools_interrupted) :: acc) rest
-        else
-          let settled = execute_call context call in
-          go (settled.outcome = Declined) (settled :: acc) rest
-  in
-  go false [] calls
+  reset_declined context;
+  execute_calls_with (execute_call context) calls
 
 (* ---------- result backfill (to-llm-message.ts) ---------- *)
 

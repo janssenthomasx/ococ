@@ -2148,14 +2148,14 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          the footer is up; drive terminal events here until the
          user replies (once/always/reject), exactly as the
          original replaces the prompt footer with the blocker. *)
-      let ask _request =
+      let ask (request : Permission.request) =
         (* pending per session like the form: tab switches and
            dialogs stay live while the ask blocks, switching
            away hides the footer and returning re-shows it;
-           view/setting actions execute, submits wait *)
+           view/setting actions execute, submits park as steer
+           for their session's drive *)
         state :=
-          Tui_app.set_permission_owner !state
-            (Some (Session.id (Tui_app.tui !state).Tui.session));
+          Tui_app.set_permission_owner !state (Some request.session_id);
         let rec wait () =
           draw ~force:true ();
           let event = next_event () in
@@ -2186,6 +2186,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
           | Tui_app.Copy_selection text ->
               ignore (Tui_effects.copy_to_clipboard text);
               wait ()
+          | Tui_app.Submit text ->
+              state := Tui_app.queue_submitted !state text;
+              wait ()
           | _ -> wait ()
         in
         wait ()
@@ -2211,36 +2214,48 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                    unlocked tick could overwrite a fresher stream
                    state with tick(stale), freezing the spinner
                    and dropping tokens until the next event *)
-                Mutex.lock draw_mutex;
-                Fun.protect
-                  ~finally:(fun () -> Mutex.unlock draw_mutex)
-                  (fun () ->
-                    let now = Unix.gettimeofday () in
-                    if now -. !last_tick_at >= 0.04 then begin
-                      last_tick_at := now;
-                      state := Tui_app.tick !state
-                    end;
-                    draw_locked ~force:true ())
+                Tui_app.with_state_lock (fun () ->
+                    Mutex.lock draw_mutex;
+                    Fun.protect
+                      ~finally:(fun () -> Mutex.unlock draw_mutex)
+                      (fun () ->
+                        let now = Unix.gettimeofday () in
+                        if now -. !last_tick_at >= 0.04 then begin
+                          last_tick_at := now;
+                          state := Tui_app.tick !state
+                        end;
+                        draw_locked ~force:true ()))
               end
             done)
           ()
       in
-      let next, _ =
-        Fun.protect
-          ~finally:(fun () ->
-            animating := false;
-            Thread.join ticker)
-          (fun () ->
-            Tui_app.drive
-              ~on_render:(fun s ->
-                Mutex.lock draw_mutex;
-                state := s;
-                Mutex.unlock draw_mutex;
-                draw ())
-              ~ask ~poll_event ~on_pending_action ~transport !state
-              prompt)
-      in
-      state := next
+      Fun.protect
+        ~finally:(fun () ->
+          animating := false;
+          Thread.join ticker)
+        (fun () ->
+          let rec drive_loop prompt =
+            let next, _ =
+              Tui_app.drive ~shared_state:state
+                ~on_render:(fun _ -> draw ())
+                ~ask ~poll_event ~on_pending_action ~transport !state
+                prompt
+            in
+            state := next;
+            (* a submit parked during an ask for the now-current
+               session (no drive of its own) starts here *)
+            let current_id =
+              Session.id (Tui_app.tui !state).Tui.session
+            in
+            if Tui_app.drive_running current_id then ()
+            else
+              match Tui_app.dequeue !state with
+              | next, Tui_app.Submit text ->
+                  state := next;
+                  drive_loop text
+              | next, _ -> state := next
+          in
+          drive_loop prompt)
     in
     (* Connect attempt polling: while the executor reports an
        attempt in flight, wake every 500ms (OAuthAuto /
@@ -2324,7 +2339,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       refresh_pending := None;
       Mutex.unlock refresh_mutex;
       match data with
-      | Some data -> state := refresh_data !state data
+      | Some data ->
+          Tui_app.with_state_lock (fun () ->
+              state := refresh_data !state data)
       | None -> ()
     in
     let apply_async_commands () =
@@ -2339,15 +2356,17 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
         (fun (success, slot) ->
           match !slot with
           | Some (Ok ()) ->
-              state :=
-                Tui_app.show_toast !state
-                  (Tui_screens.toast_make
-                     ~variant:Tui_screens.Toast_success success);
+              Tui_app.with_state_lock (fun () ->
+                  state :=
+                    Tui_app.show_toast !state
+                      (Tui_screens.toast_make
+                         ~variant:Tui_screens.Toast_success success));
               refresh ()
           | Some (Error message) ->
-              state :=
-                Tui_app.show_toast !state
-                  (Tui_screens.toast_error message)
+              Tui_app.with_state_lock (fun () ->
+                  state :=
+                    Tui_app.show_toast !state
+                      (Tui_screens.toast_error message))
           | None -> ())
         done_
     in
@@ -2629,7 +2648,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        starves. Fields present sequentially; esc cancels the
        whole form; [timeout_ms] bounds the wait (websearch
        provider selection: 1 minute) via the dialog clear poll. *)
-    let form_presenter ~title ~fields ~timeout_ms =
+    let form_presenter ~session_id ~title ~fields ~timeout_ms =
+      Tui_app.begin_terminal_ask ();
+      Fun.protect ~finally:Tui_app.end_terminal_ask (fun () ->
       (* FormPrompt replaces the prompt (form.tsx); the view
          state machine lives in Form_present, this loop only
          feeds terminal events and bounds the wait *)
@@ -2647,7 +2668,11 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          away hides it, returning re-shows it. The presenter
          used to swallow every non-form event, so the options
          were unreachable after switching interface. *)
-      let owner = Session.id (Tui_app.tui !state).Tui.session in
+      let owner =
+        Option.value session_id
+          ~default:(Session.id (Tui_app.tui !state).Tui.session)
+      in
+      state := Tui_app.set_form_owner !state (Some owner);
       let in_owner () =
         Session.id (Tui_app.tui !state).Tui.session = owner
       in
@@ -2674,6 +2699,8 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             hooks.on_setting_changed id value
         | Tui_app.Copy_selection text ->
             ignore (Tui_effects.copy_to_clipboard text)
+        | Tui_app.Submit text ->
+            state := Tui_app.queue_submitted !state text
         | _ -> ()
       in
       let mouse_outside_form x y =
@@ -2814,7 +2841,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                 | Some outcome -> finish outcome
                 | None -> wait ())
       in
-      wait ()
+      wait ())
     in
     Form_present.presenter := Some form_presenter;
     (try
@@ -2961,7 +2988,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              apply_pending_refresh ();
              apply_async_commands ();
              (match hooks.on_startup_data () with
-              | Some data -> state := refresh_data !state data
+              | Some data ->
+          Tui_app.with_state_lock (fun () ->
+              state := refresh_data !state data)
               | None -> ());
              ignore (hooks.on_plugin_pending_dialogs plugin_dialog_answer);
              (* reactive slot re-render: panel input getters and
@@ -2990,9 +3019,13 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              if !state != before_tick then needs_draw := true;
              loop ()
          | Some event ->
-         let before_event = !state in
-         let next, action = Tui_app.step_term_event !state event in
-         state := next;
+         let before_event, next, action =
+           Tui_app.with_state_lock (fun () ->
+               let before = !state in
+               let next, action = Tui_app.step_term_event before event in
+               state := next;
+               (before, next, action))
+         in
          (* hover that changed nothing visible returns the same
             state physically; do not repaint for it *)
          if

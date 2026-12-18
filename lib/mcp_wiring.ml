@@ -1965,26 +1965,16 @@ let execute registry context (call : Tool_loop.call) =
                  Tool_loop.settle call Tool_loop.Declined)
       | None -> None)
 
-(* execute_calls with MCP dispatch ahead of the built-ins, keeping
-   the decline-stops-the-step settlement. *)
+(* execute_calls with MCP dispatch ahead of the built-ins, sharing
+   Tool_loop's concurrent execution and decline settlement. *)
 let execute_calls registry context calls =
-  let rec go declined acc = function
-    | [] -> List.rev acc
-    | call :: rest ->
-        if declined then
-          go true
-            (Tool_loop.settle call (Tool_loop.Failed Tool_loop.tools_interrupted)
-             :: acc)
-            rest
-        else
-          let settled =
-            match execute registry context call with
-            | Some settled -> settled
-            | None -> Tool_loop.execute_call context call
-          in
-          go (settled.outcome = Tool_loop.Declined) (settled :: acc) rest
-  in
-  go false [] calls
+  Tool_loop.reset_declined context;
+  Tool_loop.execute_calls_with
+    (fun call ->
+      match execute registry context call with
+      | Some settled -> settled
+      | None -> Tool_loop.execute_call context call)
+    calls
 
 (* ---------- mcp auth / logout command logic ---------- *)
 

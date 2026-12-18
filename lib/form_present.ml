@@ -23,6 +23,7 @@ type outcome =
   | Cancelled
 
 type presenter =
+  session_id:string option ->
   title:string ->
   fields:field list ->
   timeout_ms:int option ->
@@ -30,10 +31,10 @@ type presenter =
 
 let presenter : presenter option ref = ref None
 
-let present ~title ~fields ~timeout_ms =
+let present ~session_id ~title ~fields ~timeout_ms =
   match !presenter with
   | None -> None
-  | Some present -> present ~title ~fields ~timeout_ms
+  | Some present -> present ~session_id ~title ~fields ~timeout_ms
 
 (* routes/session/form.tsx FormPrompt view state: the form
    replaces the prompt in the session route (not a dialog).

@@ -38,13 +38,26 @@ type transport =
    the structured SessionError here so the settled assistant
    message keeps type/status/retryAfterMs (the TUI reads
    retryAfterMs for usage-limit resets). *)
-let structured_error : Message.error option ref = ref None
+(* Per drive thread: concurrent sessions must not take each
+   other's structured error. *)
+let structured_errors : (int, Message.error option) Hashtbl.t =
+  Hashtbl.create 8
 
-let set_structured_error error = structured_error := error
+let structured_errors_mutex = Mutex.create ()
+
+let set_structured_error error =
+  Mutex.lock structured_errors_mutex;
+  Hashtbl.replace structured_errors (Thread.id (Thread.self ())) error;
+  Mutex.unlock structured_errors_mutex
 
 let take_structured_error message =
-  let error = !structured_error in
-  structured_error := None;
+  Mutex.lock structured_errors_mutex;
+  let error =
+    Option.join
+      (Hashtbl.find_opt structured_errors (Thread.id (Thread.self ())))
+  in
+  Hashtbl.remove structured_errors (Thread.id (Thread.self ()));
+  Mutex.unlock structured_errors_mutex;
   match error with
   | Some error when error.Message.message = message -> Some error
   | _ -> None
@@ -1472,22 +1485,32 @@ let drive ?(on_render = fun _ -> ()) ?(ask = fun _ -> (Permission.Reject, None))
   on_render !state;
   let request = request_of_prompt !state prompt in
   let interrupted = ref false in
+  (* Tool calls run concurrently and emit progress from their own
+     threads; the fold state serializes here. *)
+  let state_mutex = Mutex.create () in
+  let with_state f =
+    Mutex.lock state_mutex;
+    Fun.protect ~finally:(fun () -> Mutex.unlock state_mutex) f
+  in
   let on_event event =
-    state := on_turn_event !state event;
-    on_render !state;
-    if poll_interrupt !state then begin
-      interrupted := true;
-      raise Interrupted
-    end
+    with_state (fun () ->
+        state := on_turn_event !state event;
+        on_render !state;
+        if poll_interrupt !state then begin
+          interrupted := true;
+          raise Interrupted
+        end)
   in
   (* Permission asks during the turn go through the footer state;
      transports/tool loops that need one call this via [ask]. *)
   let ask_with_footer permission_request =
-    state := request_permission !state permission_request;
-    on_render !state;
+    with_state (fun () ->
+        state := request_permission !state permission_request;
+        on_render !state);
     let reply = ask permission_request in
-    state := { !state with permission = None };
-    on_render !state;
+    with_state (fun () ->
+        state := { !state with permission = None };
+        on_render !state);
     reply
   in
   let result =

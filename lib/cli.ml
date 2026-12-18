@@ -4522,7 +4522,7 @@ let form_ask ctx ~session_id ~title ~metadata ~fields ?timeout_ms
              input, which is how websearch provider selection and
              question forms hung with no dialog shown. *)
           match
-            Form_present.present ~title
+            Form_present.present ~session_id:(Some session_id) ~title
               ~fields:
                 (List.map
                    (fun (field : form_field) ->
@@ -8742,6 +8742,7 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                settles with the progress snapshot merged under its
                own metadata (publish-stream-event failureSnapshot). *)
             let progress_by_id = Hashtbl.create 8 in
+            let progress_mutex = Mutex.create () in
             let context =
               Tool_loop.make_context ~cwd:(session_directory session)
                 ~session_id:session.Session.id
@@ -8750,7 +8751,9 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                 ~saved ~ask:ask_fn ~last_step ~formatter:ctx.formatter
                 ~on_save:(permission_saved_persist ctx session)
                 ~progress:(fun ~id metadata ->
+                  Mutex.lock progress_mutex;
                   Hashtbl.replace progress_by_id id metadata;
+                  Mutex.unlock progress_mutex;
                   emit (Turn.Tool_progress { id; metadata }))
                 ?question_ask:hooks.question_ask
                 ?subagent_handler:hooks.subagent_handler

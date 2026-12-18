@@ -1228,12 +1228,31 @@ let simulation_enabled () =
    transfer (pool cancel frame / kill spawn). *)
 exception Interrupted_stream
 
-let interrupt_check : (unit -> bool) option ref = ref None
+(* Per-thread registry: concurrent session drives each register
+   their own check on their drive thread, and a stream consults
+   only its own thread's check -- one session's esc must not
+   abort another session's stream. *)
+let interrupt_checks : (int, unit -> bool) Hashtbl.t = Hashtbl.create 8
+let interrupt_checks_mutex = Mutex.create ()
 
-let set_interrupt_check check = interrupt_check := check
+let set_interrupt_check check =
+  Mutex.lock interrupt_checks_mutex;
+  (match check with
+   | Some check ->
+       Hashtbl.replace interrupt_checks (Thread.id (Thread.self ())) check
+   | None -> Hashtbl.remove interrupt_checks (Thread.id (Thread.self ())));
+  Mutex.unlock interrupt_checks_mutex
+
+let interrupt_check () =
+  Mutex.lock interrupt_checks_mutex;
+  let check =
+    Hashtbl.find_opt interrupt_checks (Thread.id (Thread.self ()))
+  in
+  Mutex.unlock interrupt_checks_mutex;
+  check
 
 let interrupted () =
-  match !interrupt_check with Some check -> check () | None -> false
+  match interrupt_check () with Some check -> check () | None -> false
 
 let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
   let started = Unix.gettimeofday () in
@@ -1407,10 +1426,10 @@ let run_source ?on_info (request : request) ~on_chunk ~poll ~abort ~finish =
            (fun (wait, expired) (deadline, scope) ->
              if deadline <= now then (wait, Some scope)
              else (min wait (deadline -. now), expired))
-           ((if !interrupt_check = None then 1.0 else 0.05), None)
+           ((if interrupt_check () = None then 1.0 else 0.05), None)
            deadlines
        in
-       (match !interrupt_check with
+       (match interrupt_check () with
         | Some check when check () -> raise Interrupted_stream
         | _ -> ());
        match expired with
