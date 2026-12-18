@@ -1121,6 +1121,17 @@ let exec_db state script =
   | Some db -> ignore (Sqlite_store.exec db script)
   | None -> ()
 
+(* Credential/secret writes must not fake success: callers that
+   persist secrets use this and surface the failure (original
+   Credential/EnvSecret services orDie on DB errors). *)
+let exec_db_result state script =
+  match state.db with
+  | Some db ->
+      Sqlite_store.exec db script
+      |> Result.map_error Sqlite_store.error_to_string
+      |> Result.map ignore
+  | None -> Ok ()
+
 let data_dir state =
   match state.db with
   | Some db when db.Sqlite_store.path <> ":memory:" ->
@@ -1544,7 +1555,7 @@ let secret_scope_key scope project_id =
 
 let persist_secret state item =
   match state.db with
-  | None -> ()
+  | None -> Ok ()
   | Some _ -> (
       match
         ( string_field item "id", string_field item "name",
@@ -1552,12 +1563,28 @@ let persist_secret state item =
       with
       | Some id, Some name, Some scope, Some value ->
           let project_id = string_field item "projectID" in
-          (match project_id with
-          | Some project_id ->
-              ensure_project state project_id state.directory
-          | None -> ());
+          let project_result =
+            match project_id with
+            | Some project_id when project_id <> "" ->
+                exec_db_result state
+                  ("INSERT OR IGNORE INTO project (id, worktree, sandboxes, \
+                    time_created, time_updated) VALUES ("
+                  ^ String.concat ", "
+                      [
+                        Sqlite_store.sql_text project_id;
+                        Sqlite_store.sql_text state.directory;
+                        Sqlite_store.sql_text "[]";
+                        string_of_int (now_ms ());
+                        string_of_int (now_ms ());
+                      ]
+                  ^ ");")
+            | _ -> Ok ()
+          in
+          (match project_result with
+           | Error _ as error -> error
+           | Ok () ->
           let now = now_ms () in
-          exec_db state
+          exec_db_result state
             ("INSERT INTO env_secret (id, name, scope, scope_key, \
               project_id, value, time_created, time_updated) VALUES ("
             ^ String.concat ", "
@@ -1579,17 +1606,17 @@ let persist_secret state item =
                excluded.id, scope = excluded.scope, project_id = \
                excluded.project_id, value = excluded.value, \
                time_created = excluded.time_created, time_updated = \
-               excluded.time_updated;")
-      | _ -> ())
+               excluded.time_updated;"))
+      | _ -> Error "secret record is incomplete")
 
 let delete_secret state ~name ~scope ~project_id =
   match (name, scope) with
   | Some name, Some scope ->
-      exec_db state
+      exec_db_result state
         ("DELETE FROM env_secret WHERE scope_key = "
         ^ Sqlite_store.sql_text (secret_scope_key scope project_id)
         ^ " AND name = " ^ Sqlite_store.sql_text name ^ ";")
-  | _ -> ()
+  | _ -> Ok ()
 
 let load_secrets state db =
   match
@@ -1600,7 +1627,7 @@ let load_secrets state db =
       ]
       "FROM env_secret ORDER BY name ASC, scope ASC"
   with
-  | Error _ -> ()
+  | Error error -> Error (Sqlite_store.error_to_string error)
   | Ok rows ->
       let items =
         List.filter_map
@@ -1628,7 +1655,8 @@ let load_secrets state db =
             | _ -> None)
           rows
       in
-      seed state "secret" items
+      seed state "secret" items;
+      Ok ()
 
 (* --- credential ---
    The credential collection mirrors the credential table; with a
@@ -1639,16 +1667,20 @@ let load_secrets state db =
 let credential_entry_json (entry : Credential.entry) =
   Credential.entry_to_json entry
 
+(* A failed read is not an empty credential list: propagate so
+   handlers/startup can fail explicitly instead of presenting
+   stale or empty credentials as the stored state. *)
 let load_credentials state db =
   match Sqlite_store.credential_all db with
   | Ok entries ->
-      seed state "credential" (List.map credential_entry_json entries)
-  | Error _ -> ()
+      seed state "credential" (List.map credential_entry_json entries);
+      Ok ()
+  | Error error -> Error (Sqlite_store.error_to_string error)
 
 let sync_credentials state =
   match state.db with
   | Some db -> load_credentials state db
-  | None -> ()
+  | None -> Ok ()
 
 (* Integration connect stores a credential (integration.ts
    connection.key / connection.external): key value with form
@@ -1659,9 +1691,7 @@ let store_connect_credential state ~integration_id ~label value =
       match
         Sqlite_store.credential_create db ?label ~integration_id value
       with
-      | Ok _entry ->
-          sync_credentials state;
-          Ok ()
+      | Ok _entry -> sync_credentials state
       | Error error -> Error (Sqlite_store.error_to_string error))
   | None ->
       let credentials = collection state "credential" in
@@ -1805,8 +1835,14 @@ let load_push state db =
 let load_persisted state db =
   load_artifacts state db;
   load_automations state db;
-  load_secrets state db;
-  load_credentials state db;
+  (match load_secrets state db with
+   | Ok () -> ()
+   | Error message ->
+       failwith ("failed to load stored secrets: " ^ message));
+  (match load_credentials state db with
+   | Ok () -> ()
+   | Error message ->
+       failwith ("failed to load stored credentials: " ^ message));
   load_push state db
 
 let () = load_persisted_hook := load_persisted
@@ -10179,7 +10215,16 @@ let secret_handler state request operation =
         | _ -> None
       in
       match operation with
-      | "experimental.secret.list" ->
+      | "experimental.secret.list" -> (
+          (* Re-read from SQLite: a failed read is an error, not a
+             stale/empty list. *)
+          match
+            match state.db with
+            | Some db -> load_secrets state db
+            | None -> Ok ()
+          with
+          | Error message -> Some (error "UnknownError" [] message)
+          | Ok () ->
           let scope = Http_server.query_param request "scope" in
           let project_id = Http_server.query_param request "projectID" in
           let items =
@@ -10210,7 +10255,7 @@ let secret_handler state request operation =
                        (Option.value (string_field b "scope") ~default:""))
             |> List.map secret_summary
           in
-          Some (data (Json.Array items))
+          Some (data (Json.Array items)))
       | "experimental.secret.set" -> (
           match parse_body request with
           | Error response -> Some response
@@ -10294,26 +10339,31 @@ let secret_handler state request operation =
                                 ("timeUpdated", Json.Number (string_of_int now));
                               ])
                         in
-                        secrets :=
-                          item
-                          :: List.filter
-                               (fun candidate ->
-                                 not
-                                   (string_field candidate "name" = Some name
-                                   && string_field candidate "scope"
-                                      = Some scope
-                                   && string_field candidate "projectID"
-                                      = project_id))
-                               !secrets;
-                        persist_secret state item;
-                        record_event state "env_secret.updated"
-                          (Json.Object
-                             ([ ("name", Json.String name);
-                                ("scope", Json.String scope) ]
-                             @ match project_id with
-                               | Some id -> [ ("projectID", Json.String id) ]
-                               | None -> []));
-                        Some (data (secret_summary item))
+                        (match persist_secret state item with
+                         | Error message ->
+                             Some (error "UnknownError" [] message)
+                         | Ok () ->
+                             secrets :=
+                               item
+                               :: List.filter
+                                    (fun candidate ->
+                                      not
+                                        (string_field candidate "name"
+                                         = Some name
+                                        && string_field candidate "scope"
+                                           = Some scope
+                                        && string_field candidate "projectID"
+                                           = project_id))
+                                    !secrets;
+                             record_event state "env_secret.updated"
+                               (Json.Object
+                                  ([ ("name", Json.String name);
+                                     ("scope", Json.String scope) ]
+                                  @ match project_id with
+                                    | Some id ->
+                                        [ ("projectID", Json.String id) ]
+                                    | None -> []));
+                             Some (data (secret_summary item)))
                   | _ ->
                       Some
                         (invalid ~kind:"env_secret_invalid"
@@ -10324,27 +10374,30 @@ let secret_handler state request operation =
           let project_id = Http_server.query_param request "projectID" in
           match scope_check scope project_id with
           | Some response -> Some response
-          | None ->
-              let before = List.length !secrets in
-              secrets :=
-                List.filter
-                  (fun item ->
-                    not
-                      (string_field item "name" = name
-                      && string_field item "scope" = scope
-                      && string_field item "projectID" = project_id))
-                  !secrets;
-              if List.length !secrets <> before then begin
-                delete_secret state ~name ~scope ~project_id;
-                record_event state "env_secret.updated"
-                  (Json.Object
-                     ([ ("name", Json.String (Option.value name ~default:""));
-                        ("scope", Json.String (Option.value scope ~default:"")) ]
-                     @ match project_id with
-                       | Some id -> [ ("projectID", Json.String id) ]
-                       | None -> []))
-              end;
-              Some no_content)
+          | None -> (
+              match delete_secret state ~name ~scope ~project_id with
+              | Error message -> Some (error "UnknownError" [] message)
+              | Ok () ->
+                  let before = List.length !secrets in
+                  secrets :=
+                    List.filter
+                      (fun item ->
+                        not
+                          (string_field item "name" = name
+                          && string_field item "scope" = scope
+                          && string_field item "projectID" = project_id))
+                      !secrets;
+                  if List.length !secrets <> before then
+                    record_event state "env_secret.updated"
+                      (Json.Object
+                         ([ ( "name",
+                              Json.String (Option.value name ~default:"") );
+                            ( "scope",
+                              Json.String (Option.value scope ~default:"") ) ]
+                         @ match project_id with
+                           | Some id -> [ ("projectID", Json.String id) ]
+                           | None -> []));
+                  Some no_content))
       | _ -> None)
 
 (* --- browser tunnel: WebSocket upgrade only; plain requests get
@@ -10386,6 +10439,10 @@ let browser_tunnel state request =
 let credential_handler state request operation params =
   let credentials = collection state "credential" in
   match operation with
+  | "credential.list" -> (
+      match sync_credentials state with
+      | Ok () -> Some (data (Json.Array !credentials))
+      | Error message -> Some (error "UnknownError" [] message))
   | "credential.create" -> (
       match parse_body request with
       | Error response -> Some response
@@ -10413,9 +10470,12 @@ let credential_handler state request operation params =
                           ?label:(string_field payload "label") ?activate
                           ~integration_id parsed
                       with
-                      | Ok entry ->
-                          sync_credentials state;
-                          Some (data (credential_entry_json entry))
+                      | Ok entry -> (
+                          match sync_credentials state with
+                          | Ok () ->
+                              Some (data (credential_entry_json entry))
+                          | Error message ->
+                              Some (error "UnknownError" [] message))
                       | Error (Sqlite_store.Invalid _) ->
                           let id =
                             Option.value (string_field payload "id")
@@ -10425,10 +10485,10 @@ let credential_handler state request operation params =
                             (error "ConflictError"
                                [ ("resource", Json.String id) ]
                                ("Credential already exists: " ^ id))
-                      | Error error ->
+                      | Error db_error ->
                           Some
-                            (invalid
-                               (Sqlite_store.error_to_string error))))
+                            (error "UnknownError" []
+                               (Sqlite_store.error_to_string db_error))))
               | None ->
               let id =
                 Option.value (string_field payload "id")
@@ -10495,20 +10555,30 @@ let credential_handler state request operation params =
       | Error response -> Some response
       | Ok payload -> (
           match state.db with
-          | Some db ->
-              let value =
+          | Some db -> (
+              let value_result =
                 match Json.find "value" payload with
-                | Some raw -> (
-                    match Credential.value_of_json_public raw with
-                    | Ok parsed -> Some parsed
-                    | Error _ -> None)
-                | None -> None
+                | Some raw ->
+                    Credential.value_of_json_public raw
+                    |> Result.map Option.some
+                | None -> Ok None
               in
-              ignore
-                (Sqlite_store.credential_update db credential_id
-                   ?label:(string_field payload "label") ?value ());
-              sync_credentials state;
-              Some no_content
+              match value_result with
+              | Error message -> Some (invalid message)
+              | Ok value -> (
+                  match
+                    Sqlite_store.credential_update db credential_id
+                      ?label:(string_field payload "label") ?value ()
+                  with
+                  | Error db_error ->
+                      Some
+                        (error "UnknownError" []
+                           (Sqlite_store.error_to_string db_error))
+                  | Ok _ -> (
+                      match sync_credentials state with
+                      | Ok () -> Some no_content
+                      | Error message ->
+                          Some (error "UnknownError" [] message))))
           | None ->
               (match string_field payload "label" with
               | Some label ->
@@ -10523,14 +10593,21 @@ let credential_handler state request operation params =
                       !credentials
               | None -> ());
               Some no_content))
-  | "credential.activate" ->
+  | "credential.activate" -> (
       let credential_id =
         Option.value (List.assoc_opt "credentialID" params) ~default:""
       in
-      (match state.db with
-      | Some db ->
-          ignore (Sqlite_store.credential_activate db credential_id);
-          sync_credentials state
+      match state.db with
+      | Some db -> (
+          match Sqlite_store.credential_activate db credential_id with
+          | Error db_error ->
+              Some
+                (error "UnknownError" []
+                   (Sqlite_store.error_to_string db_error))
+          | Ok _ -> (
+              match sync_credentials state with
+              | Ok () -> Some no_content
+              | Error message -> Some (error "UnknownError" [] message)))
       | None ->
           let integration_id =
             List.find_map
@@ -10554,89 +10631,111 @@ let credential_handler state request operation params =
                        ])
                     item
                 else item)
-              !credentials);
-      Some no_content
-  | "credential.remove" ->
+              !credentials;
+          Some no_content)
+  | "credential.remove" -> (
       let credential_id =
         Option.value (List.assoc_opt "credentialID" params) ~default:""
       in
-      (* connection.remove: revoke first (best-effort), then delete. *)
-      (let entry =
-         match state.db with
-         | Some db -> (
-             match Sqlite_store.credential_all db with
-             | Ok entries ->
-                 List.find_opt
-                   (fun (entry : Credential.entry) ->
-                     entry.id = credential_id)
-                   entries
-             | Error _ -> None)
-         | None ->
-             List.find_map
-               (fun item ->
-                 if string_field item "id" = Some credential_id then
-                   match
-                     ( string_field item "integrationID",
-                       Json.find "value" item )
-                   with
-                   | Some integration_id, Some value -> (
-                       match Credential.value_of_json value with
-                       | Ok value ->
-                           Some
-                             {
-                               Credential.id = credential_id;
-                               integration_id;
-                               label = "";
-                               active = false;
-                               value;
-                             }
-                       | Error _ -> None)
-                   | _ -> None
-                 else None)
-               !credentials
-       in
-       match entry with
-       | Some entry -> (
-           match entry.Credential.value with
-           | Credential.OAuth _ as value ->
-               ignore
-                 (Oauth_exec.revoke_impl (oauth_env state)
-                    ~integration_id:entry.integration_id value)
-           | _ -> ())
-       | None -> ());
-      (match state.db with
-      | Some db ->
-          ignore (Sqlite_store.credential_remove db credential_id);
-          sync_credentials state;
-          Some no_content
-      | None ->
-      let removed =
-        List.find_opt
-          (fun item -> string_field item "id" = Some credential_id)
-          !credentials
+      (* Read first: a failed read is an error, not "no such
+         credential" (which would skip revocation and report a
+         deletion that never happened). *)
+      let entry_result =
+        match state.db with
+        | Some db -> (
+            match Sqlite_store.credential_all db with
+            | Ok entries ->
+                Ok
+                  (List.find_opt
+                     (fun (entry : Credential.entry) ->
+                       entry.id = credential_id)
+                     entries)
+            | Error db_error -> Error (Sqlite_store.error_to_string db_error))
+        | None ->
+            Ok
+              (List.find_map
+                 (fun item ->
+                   if string_field item "id" = Some credential_id then
+                     match
+                       ( string_field item "integrationID",
+                         Json.find "value" item )
+                     with
+                     | Some integration_id, Some value -> (
+                         match Credential.value_of_json value with
+                         | Ok value ->
+                             Some
+                               {
+                                 Credential.id = credential_id;
+                                 integration_id;
+                                 label = "";
+                                 active = false;
+                                 value;
+                               }
+                         | Error _ -> None)
+                     | _ -> None
+                   else None)
+                 !credentials)
       in
-      credentials :=
-        List.filter
-          (fun item -> string_field item "id" <> Some credential_id)
-          !credentials;
-      (match removed with
-      | Some item when Json.find "active" item = Some (Json.Bool true) ->
-          let integration_id = string_field item "integrationID" in
-          let promoted = ref false in
-          credentials :=
-            List.map
-              (fun candidate ->
-                if
-                  (not !promoted)
-                  && string_field candidate "integrationID" = integration_id
-                then begin
-                  promoted := true;
-                  merge (Json.Object [ ("active", Json.Bool true) ]) candidate
-                end
-                else candidate)
-              !credentials
-      | _ -> ());
-      Some no_content)
+      match entry_result with
+      | Error message -> Some (error "UnknownError" [] message)
+      | Ok entry ->
+          (* connection.remove: revoke first (best-effort), then
+             delete. *)
+          (match entry with
+           | Some entry -> (
+               match entry.Credential.value with
+               | Credential.OAuth _ as value ->
+                   ignore
+                     (Oauth_exec.revoke_impl (oauth_env state)
+                        ~integration_id:entry.integration_id value)
+               | _ -> ())
+           | None -> ());
+          (match state.db with
+           | Some db -> (
+               match Sqlite_store.credential_remove db credential_id with
+               | Error db_error ->
+                   Some
+                     (error "UnknownError" []
+                        (Sqlite_store.error_to_string db_error))
+               | Ok _ -> (
+                   match sync_credentials state with
+                   | Ok () -> Some no_content
+                   | Error message ->
+                       Some (error "UnknownError" [] message)))
+           | None ->
+               let removed =
+                 List.find_opt
+                   (fun item -> string_field item "id" = Some credential_id)
+                   !credentials
+               in
+               credentials :=
+                 List.filter
+                   (fun item -> string_field item "id" <> Some credential_id)
+                   !credentials;
+               (match removed with
+                | Some item
+                  when Json.find "active" item = Some (Json.Bool true) ->
+                    let integration_id =
+                      string_field item "integrationID"
+                    in
+                    let promoted = ref false in
+                    credentials :=
+                      List.map
+                        (fun candidate ->
+                          if
+                            (not !promoted)
+                            && string_field candidate "integrationID"
+                               = integration_id
+                          then begin
+                            promoted := true;
+                            merge
+                              (Json.Object [ ("active", Json.Bool true) ])
+                              candidate
+                          end
+                          else candidate)
+                        !credentials
+                | _ -> ());
+               Some no_content))
   | _ -> None
 
 let project_update state request params =
@@ -11837,8 +11936,8 @@ let handler state (request : Http_server.request)
       secret_handler state request operation
   | "experimental.browser.tunnel" ->
       Some (browser_tunnel state request)
-  | "credential.create" | "credential.update" | "credential.activate"
-  | "credential.remove" ->
+  | "credential.list" | "credential.create" | "credential.update"
+  | "credential.activate" | "credential.remove" ->
       credential_handler state request operation params
   | "project.update" -> Some (project_update state request params)
   | "permission.saved.update" ->
@@ -11901,7 +12000,6 @@ let handler state (request : Http_server.request)
           Some
             (pv_kind_error "Query"
                "Expected \"true\" | \"false\"\n  at [\"archived\"]"))
-  | "credential.list" -> crud state request route params ~wrap:plain
   | _ -> (
       (* Remaining CRUD-shaped operations over collections. *)
       let suffix =

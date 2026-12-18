@@ -121,6 +121,7 @@ type t = {
   mutable media_blob : bool;
   mutable blob_dir : string option;
   mutable in_transaction : bool;
+  mutable bootstrapped : bool;
   (* One sqlite3 subprocess speaks a request/response protocol on
      its pipes; scheduler/heartbeat/watch threads share the store
      with handlers, so scripts serialize here. *)
@@ -744,16 +745,25 @@ let restrict_to_owner path =
       let fd = Unix.openfile path [ Unix.O_CLOEXEC; Unix.O_CREAT; Unix.O_WRONLY ] 0o600 in
       Unix.close fd
     end;
+    (* The database holds credentials: a chmod failure on an
+       existing file must surface, not leave it group/world
+       readable in silence. Missing -wal/-shm sidecars are the
+       only tolerated absence (ENOENT race included). *)
     List.iter
       (fun file ->
-        try Unix.chmod file 0o600 with Unix.Unix_error _ -> ())
+        if Sys.file_exists file then
+          try Unix.chmod file 0o600
+          with Unix.Unix_error (Unix.ENOENT, _, _) -> ())
       [ path; path ^ "-wal"; path ^ "-shm" ]
   end
 
 let connect store =
   spawn store;
+  (* Schema bootstrap only on the first connect: a respawn after
+     an SQL error must not resurrect dropped/corrupt tables and
+     turn the failure into an empty result (par90d). *)
   let script =
-    if store.schema then bootstrap_sql
+    if store.schema && not store.bootstrapped then bootstrap_sql
     else
       (* Pragmas only: migrations own the schema on an existing
          database, and pre-creating subset tables would collide
@@ -767,6 +777,7 @@ let connect store =
   in
   match run_script store script with
   | Ok _ ->
+      store.bootstrapped <- true;
       restrict_to_owner store.path;
       Ok ()
   | Error error ->
@@ -788,6 +799,7 @@ let open_store ?(sqlite3 = "sqlite3") ?(schema = true) path =
       media_blob = false;
       blob_dir = None;
       in_transaction = false;
+      bootstrapped = false;
       mutex = Mutex.create ();
     }
   in

@@ -63,7 +63,9 @@ let () =
              Ok
                (respond 200
                   {|{"access_token":"access-new","refresh_token":"refresh-new","expires_in":3600}|})))
-      ~persist_credential:(fun id value -> persisted := (id, value) :: !persisted)
+      ~persist_credential:(fun id value ->
+        persisted := (id, value) :: !persisted;
+        Ok ())
       ()
   in
   (match Runner_provider.resolved_credential_value config entry with
@@ -98,7 +100,9 @@ let () =
   let config =
     Runner_provider.create ~catalog:[] ~credentials:store
       ~oauth_env:(env (fun _ -> Error "must not be called"))
-      ~persist_credential:(fun id value -> persisted := (id, value) :: !persisted)
+      ~persist_credential:(fun id value ->
+        persisted := (id, value) :: !persisted;
+        Ok ())
       ()
   in
   (match Runner_provider.resolved_credential_value config entry with

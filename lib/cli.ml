@@ -4516,8 +4516,10 @@ let runner_config ?session ?tools ?kind ?output_cap ctx =
     ~persist_credential:(fun id value ->
       match ctx.wired with
       | Some wired ->
-          ignore (Store_wiring.credential_update wired id ~value ())
-      | None -> ())
+          Store_wiring.credential_update wired id ~value ()
+          |> Result.map_error Store_wiring.error_to_string
+          |> Result.map ignore
+      | None -> Ok ())
     ?identity_service:(identity_service_of ctx)
     ?configured_model:
       (match ctx.config.Config.model with
@@ -6804,6 +6806,10 @@ let permission_saved_persist ctx session action resource =
               (Sqlite_store.sql_text action)
               (Sqlite_store.sql_text resource) now now))
 
+(* A failed read is not an empty secret list (original
+   EnvSecret.list/resolve orDie on DB error): surface it instead
+   of letting callers conclude no secret is stored. The message
+   carries no secret value. *)
 let env_secret_rows ?session ctx =
   match ctx.wired with
   | None -> !env_secret_memory
@@ -6827,7 +6833,10 @@ let env_secret_rows ?session ctx =
                     (Tool_hooks.Env_secret.scope_of_string scope)
               | _ -> None)
             rows
-      | Error _ -> [])
+      | Error error ->
+          failwith
+            ("failed to read stored secrets: "
+            ^ Sqlite_store.error_to_string error))
 
 let env_secret_summaries ?session ctx =
   List.map
@@ -6911,17 +6920,22 @@ let env_secret_set ?session ctx ~name ~scope ~value =
              | Some id -> "project:" ^ id
              | None -> "global"
            in
-           (match project_id with
-            | Some id ->
-                ignore
-                  (Sqlite_store.exec db
-                     ("INSERT OR IGNORE INTO project (id, worktree, sandboxes, \
-                       time_created, time_updated) VALUES ("
-                     ^ Sqlite_store.sql_text id ^ ", "
-                     ^ Sqlite_store.sql_text (Sys.getcwd ()) ^ ", '[]', "
-                     ^ Int64.to_string (Message.now_ms ()) ^ ", "
-                     ^ Int64.to_string (Message.now_ms ()) ^ ");"))
-            | None -> ());
+           let project_result =
+             match project_id with
+             | Some id ->
+                 Sqlite_store.exec db
+                   ("INSERT OR IGNORE INTO project (id, worktree, sandboxes, \
+                     time_created, time_updated) VALUES ("
+                   ^ Sqlite_store.sql_text id ^ ", "
+                   ^ Sqlite_store.sql_text (Sys.getcwd ()) ^ ", '[]', "
+                   ^ Int64.to_string (Message.now_ms ()) ^ ", "
+                   ^ Int64.to_string (Message.now_ms ()) ^ ");")
+                 |> Result.map ignore
+             | None -> Ok ()
+           in
+           (match project_result with
+            | Error error -> Error (Sqlite_store.error_to_string error)
+            | Ok () ->
            let now = Int64.to_string (Message.now_ms ()) in
            let sql =
              "INSERT INTO env_secret (id, name, scope, scope_key, \
@@ -6943,9 +6957,9 @@ let env_secret_set ?session ctx ~name ~scope ~value =
              ^ ") ON CONFLICT(scope_key, name) DO UPDATE SET \
                 value = excluded.value, time_updated = excluded.time_updated;"
            in
-           (match Sqlite_store.exec db sql with
-            | Ok _ -> Ok { Tool_hooks.Env_secret.name; scope }
-            | Error error -> Error (Sqlite_store.error_to_string error)))
+            (match Sqlite_store.exec db sql with
+             | Ok _ -> Ok { Tool_hooks.Env_secret.name; scope }
+             | Error error -> Error (Sqlite_store.error_to_string error))))
 
 let env_secret_remove ?session ctx ~name ~scope =
   let previous =
@@ -8968,16 +8982,28 @@ let retry_hook_decision ctx ~session_id ~agent_id ~model ~attempt ~error
               Oauth_exec.refresh_impl (build ctx) ~integration_id
                 entry.Credential.value
             with
-            | Some (Ok value) ->
-                ignore
-                  (Credential.update ctx.credentials entry.id ~value ());
-                (match ctx.wired with
-                 | Some wired ->
-                     ignore
-                       (Store_wiring.credential_update wired entry.id
-                          ~value ())
-                 | None -> ());
-                true
+            | Some (Ok value) -> (
+                (* Persist before touching the in-memory copy: a
+                   failed write must not report a refreshed
+                   credential the database does not hold. *)
+                match ctx.wired with
+                | Some wired -> (
+                    match
+                      Store_wiring.credential_update wired entry.id ~value ()
+                    with
+                    | Ok _ ->
+                        ignore
+                          (Credential.update ctx.credentials entry.id ~value
+                             ());
+                        true
+                    | Error error ->
+                        if fatal then
+                          failwith (Store_wiring.error_to_string error)
+                        else false)
+                | None ->
+                    ignore
+                      (Credential.update ctx.credentials entry.id ~value ());
+                    true)
             | Some (Error message) ->
                 if fatal then failwith message else false
             | None -> false))
@@ -14714,16 +14740,29 @@ let auth_credential_create ctx ?label ?activate ~integration_id value =
    store persists the removal to SQLite. Defined before
    oauth_env below, so it reaches it through oauth_env_hook. *)
 let auth_credential_remove ctx id =
-  (match !oauth_env_hook with
-   | Some build ->
-       ignore (Oauth_exec.remove_credential (build ctx) ctx.credentials ~id)
-   | None -> ignore (Credential.remove ctx.credentials id));
+  (* Revoke remotely first (best-effort, as the original), then
+     delete from SQLite, and only then from the in-memory store:
+     a failed database delete must not leave the credential gone
+     in memory but present (and resurrecting) on disk. *)
+  (match (!oauth_env_hook, Credential.get ctx.credentials id) with
+   | Some build, Some entry -> (
+       match entry.Credential.value with
+       | Credential.OAuth _ as value ->
+           ignore
+             (Oauth_exec.revoke_impl (build ctx)
+                ~integration_id:entry.integration_id value)
+       | _ -> ())
+   | _ -> ());
   match ctx.wired with
-  | Some wired ->
-      Store_wiring.credential_remove wired id
-      |> Result.map_error Store_wiring.error_to_string
-      |> Result.map ignore
-  | None -> Ok ()
+  | Some wired -> (
+      match Store_wiring.credential_remove wired id with
+      | Ok _ ->
+          ignore (Credential.remove ctx.credentials id);
+          Ok ()
+      | Error error -> Error (Store_wiring.error_to_string error))
+  | None ->
+      ignore (Credential.remove ctx.credentials id);
+      Ok ()
 
 let auth_credential_activate ctx id =
   match ctx.wired with
@@ -14944,7 +14983,7 @@ let build_identity_service ctx =
   Cli_wire.identity_service ~env:(oauth_env ctx)
     ~entries:ctx.config_entries ~credentials:ctx.credentials
     ~save:(fun ~integration_id value ->
-      ignore (auth_credential_create ctx ~integration_id value))
+      auth_credential_create ctx ~integration_id value)
 
 let () = identity_service_hook := Some build_identity_service
 
@@ -19248,27 +19287,52 @@ let mcp_registry ctx =
     ctx.config
 
 (* Mcp_wiring mutates the in-memory credential store; write the
-   difference through to sqlite so logout/re-auth persist. *)
+   difference through to sqlite so logout/re-auth persist. Any
+   failed write is returned: reporting a saved/removed credential
+   the database does not reflect is the failure being fixed. *)
 let sync_credentials ctx before =
   match ctx.wired with
-  | None -> ()
+  | None -> Ok ()
   | Some wired ->
       let after = Credential.all ctx.credentials in
+      let result = ref (Ok ()) in
+      let run operation =
+        match !result with
+        | Error _ -> ()
+        | Ok () ->
+            result :=
+              operation ()
+              |> Result.map_error Store_wiring.error_to_string
+              |> Result.map ignore
+      in
       let after_ids = List.map (fun (e : Credential.entry) -> e.id) after in
       List.iter
         (fun (entry : Credential.entry) ->
           if not (List.mem entry.id after_ids) then
-            ignore (Store_wiring.credential_remove wired entry.id))
+            run (fun () -> Store_wiring.credential_remove wired entry.id))
         before;
-      let before_ids = List.map (fun (e : Credential.entry) -> e.id) before in
       List.iter
         (fun (entry : Credential.entry) ->
-          if not (List.mem entry.id before_ids) then
-            ignore
-              (Store_wiring.credential_create wired ~id:entry.id
-                 ~label:entry.label ~integration_id:entry.integration_id
-                 entry.value))
-        after
+          match
+            List.find_opt
+              (fun (old : Credential.entry) -> old.id = entry.id)
+              before
+          with
+          | None ->
+              run (fun () ->
+                  Store_wiring.credential_create wired ~id:entry.id
+                    ~label:entry.label ~activate:entry.active
+                    ~integration_id:entry.integration_id entry.value)
+          | Some old ->
+              if old.label <> entry.label || old.value <> entry.value then
+                run (fun () ->
+                    Store_wiring.credential_update wired entry.id
+                      ~label:entry.label ~value:entry.value ());
+              if entry.active && not old.active then
+                run (fun () ->
+                    Store_wiring.credential_activate wired entry.id))
+        after;
+      !result
 
 let http_json ~method_name ~url ~headers ~body =
   match
@@ -19623,9 +19687,14 @@ let mcp_auth_command args =
           let before = Credential.all ctx.credentials in
           let registry = mcp_registry ctx in
           let finish code =
-            sync_credentials ctx before;
+            let synced = sync_credentials ctx before in
             close_context ctx;
-            code
+            match synced with
+            | Ok () -> code
+            | Error message ->
+                prerr_endline
+                  ("failed to save credential changes: " ^ message);
+                if code = 0 then 1 else code
           in
           let fail message =
             clack_log "■" message;
@@ -19708,13 +19777,17 @@ let mcp_logout_command args =
             let before = Credential.all ctx.credentials in
             let registry = mcp_registry ctx in
             let result = Mcp_wiring.logout registry name in
-            sync_credentials ctx before;
+            let synced = sync_credentials ctx before in
             close_context ctx;
-            (match result with
-            | Ok message ->
+            (match (result, synced) with
+            | Ok _, Error message ->
+                prerr_endline
+                  ("failed to save credential changes: " ^ message);
+                1
+            | Ok message, Ok () ->
                 print_endline message;
                 0
-            | Error message ->
+            | Error message, _ ->
                 raise
                   (handler_fail message
                      [ "at <anonymous> \

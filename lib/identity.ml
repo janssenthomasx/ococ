@@ -1111,13 +1111,33 @@ let create_service env ~identities ~credentials ~save =
           let value_result =
             if due saved now && not (rejected saved) then
               match refresh env identity saved with
-              | Ok renewed ->
-                  ignore (save ~integration_id:(integration_id id) renewed);
-                  Ok renewed
-              | Error (Refresh_rejected _) ->
+              | Ok renewed -> (
+                  match save ~integration_id:(integration_id id) renewed with
+                  | Ok () -> Ok renewed
+                  | Error message ->
+                      Error
+                        (Token_error
+                           {
+                             identity = id;
+                             name = identity.name;
+                             detail =
+                               "saving the renewed credential failed: "
+                               ^ message;
+                           }))
+              | Error (Refresh_rejected _) -> (
                   let invalid = invalidated saved in
-                  ignore (save ~integration_id:(integration_id id) invalid);
-                  Ok invalid
+                  match save ~integration_id:(integration_id id) invalid with
+                  | Ok () -> Ok invalid
+                  | Error message ->
+                      Error
+                        (Token_error
+                           {
+                             identity = id;
+                             name = identity.name;
+                             detail =
+                               "saving the invalidated credential failed: "
+                               ^ message;
+                           }))
               | Error (Refresh_failed message) ->
                   Error
                     (Token_error

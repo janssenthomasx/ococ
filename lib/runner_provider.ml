@@ -103,7 +103,8 @@ type config = {
      value is written back through [persist_credential]. *)
   oauth_env : Oauth_exec.env option;
   credential_lock_dir : string option;
-  persist_credential : (string -> Credential.value -> unit) option;
+  persist_credential :
+    (string -> Credential.value -> (unit, string) result) option;
   (* Identity token service (model-resolver prepare): a provider
      naming an identity sends its current token in headers and no
      configured key; {identity:<id>} header placeholders fill from
@@ -3125,12 +3126,25 @@ let resolved_credential_value config (entry : Credential.entry) =
         Oauth_exec.resolve_credential env config.credentials
           ?lock_dir:config.credential_lock_dir ~id:entry.id ()
       with
-      | Ok (Some value) ->
-          if value <> entry.value then
-            Option.iter
-              (fun persist -> persist entry.id value)
-              config.persist_credential;
-          Ok value
+      | Ok (Some value) -> (
+          (* A refreshed credential that cannot be written back is
+             a failure, not a success: the next process would
+             replay the stale (possibly revoked) refresh token.
+             Original Credential.refresh/update orDie on DB error. *)
+          match
+            if value = entry.value then Ok ()
+            else
+              match config.persist_credential with
+              | None -> Ok ()
+              | Some persist -> persist entry.id value
+          with
+          | Ok () -> Ok value
+          | Error message ->
+              Error
+                (make_provider_error ~type_:"provider.auth"
+                   ~message:
+                     ("failed to save refreshed credential: " ^ message)
+                   ()))
       | Ok None ->
           Error
             (make_provider_error ~type_:"provider.auth"
