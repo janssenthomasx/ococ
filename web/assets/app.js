@@ -6,8 +6,13 @@
 // clients use):
 //   POST /api/session                 create session {title, agent, model}
 //   GET  /api/session                 list sessions
-//   GET  /api/session/:id/message     authoritative history (newest last
-//                                     with ?order=asc)
+//   GET  /api/session/:id/message     authoritative history; the newest
+//                                     page loads with ?order=desc&limit=200
+//                                     and older pages follow cursor.next
+//                                     (the cursor carries the order, so
+//                                     next walks towards older messages)
+//   POST /api/session/:id/model       switch model {model:{providerID,id}}
+//   POST /api/session/:id/agent       switch agent {agent}
 //   GET  /api/event                   SSE feed; subscribe BEFORE prompting
 //   POST /api/session/:id/prompt      admit a prompt {text}; execution is
 //                                     scheduled, progress arrives as
@@ -36,7 +41,17 @@ const state = {
   sessionId: null,
   models: [],
   agents: [],
+  // Loaded history for the open session, chronological. Older pages
+  // prepend via historyCursor (cursor.next of the oldest loaded
+  // page); hasOlder goes false on a short/empty page so scrolling
+  // to the top never loops.
+  messages: [],
+  historySessionId: null,
+  historyCursor: null,
+  hasOlder: false,
+  loadingOlder: false,
   running: false,
+  sending: false,
   liveText: "",
   liveReasoning: "",
   liveTools: new Map(),
@@ -51,14 +66,17 @@ function authToken() {
   return pw ? btoa("opencode:" + pw) : null;
 }
 async function api(path, options = {}) {
-  const headers = { ...(options.headers || {}) };
+  // raw: return the whole {data, cursor} envelope instead of
+  // unwrapping data (paginated endpoints need the cursor).
+  const { raw = false, ...init } = options;
+  const headers = { ...(init.headers || {}) };
   const token = authToken();
   if (token) headers.Authorization = "Basic " + token;
-  if (options.body !== undefined) headers["Content-Type"] = "application/json";
+  if (init.body !== undefined) headers["Content-Type"] = "application/json";
   let res = await fetch(path, {
-    ...options,
+    ...init,
     headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
   });
   if (res.status === 401) {
     const pw = window.prompt("This OpenCode server requires a password:");
@@ -73,10 +91,11 @@ async function api(path, options = {}) {
       const body = await res.json();
       detail = body?.error?.message || body?.message || JSON.stringify(body);
     } catch { /* keep statusText */ }
-    throw new Error(`${options.method || "GET"} ${path} failed (${res.status}): ${detail}`);
+    throw new Error(`${init.method || "GET"} ${path} failed (${res.status}): ${detail}`);
   }
   if (res.status === 204) return null;
   const body = await res.json().catch(() => null);
+  if (raw) return body;
   // v2 responses wrap payloads in {data: ...} (list endpoints also
   // carry {location, data}); unwrap one level when present.
   return body && typeof body === "object" && "data" in body ? body.data : body;
@@ -272,17 +291,76 @@ async function loadSessions() {
   renderSessions();
 }
 
+const PAGE_LIMIT = 200;
+
 async function loadMessages() {
-  if (!state.sessionId) return renderMessages([]);
-  const messages = await api(
-    `/api/session/${encodeURIComponent(state.sessionId)}/message?order=asc&limit=200`);
-  renderMessages(Array.isArray(messages) ? messages : []);
+  if (!state.sessionId) {
+    state.messages = [];
+    state.historySessionId = null;
+    state.historyCursor = null;
+    state.hasOlder = false;
+    return renderMessages([]);
+  }
+  const sessionId = state.sessionId;
+  // Newest page first: order=desc returns the latest PAGE_LIMIT
+  // messages (newest first); reverse for chronological rendering.
+  // Older pages follow cursor.next, which walks towards older
+  // messages under desc order (cursor.previous would walk newer).
+  const page = await api(
+    `/api/session/${encodeURIComponent(sessionId)}/message?order=desc&limit=${PAGE_LIMIT}`,
+    { raw: true });
+  if (state.sessionId !== sessionId) return; // switched meanwhile
+  const data = Array.isArray(page?.data) ? page.data : [];
+  state.messages = [...data].reverse();
+  state.historySessionId = sessionId;
+  state.historyCursor = page?.cursor?.next || null;
+  // cursor.next is present on every non-empty page; only a full
+  // page can have an older one behind it.
+  state.hasOlder = data.length >= PAGE_LIMIT && !!state.historyCursor;
+  renderMessages(state.messages);
+}
+
+async function loadOlderMessages() {
+  if (!state.sessionId || state.sessionId !== state.historySessionId ||
+      !state.hasOlder || state.loadingOlder || !state.historyCursor) return;
+  const sessionId = state.sessionId;
+  const cursor = state.historyCursor;
+  state.loadingOlder = true;
+  const box = $("#messages");
+  const prevHeight = box.scrollHeight;
+  const prevTop = box.scrollTop;
+  try {
+    const page = await api(
+      `/api/session/${encodeURIComponent(sessionId)}/message?limit=${PAGE_LIMIT}&cursor=${encodeURIComponent(cursor)}`,
+      { raw: true });
+    if (state.sessionId !== sessionId) return;
+    const data = Array.isArray(page?.data) ? page.data : [];
+    const known = new Set(state.messages.map((m) => m.id).filter(Boolean));
+    const older = [...data].reverse().filter((m) => !m.id || !known.has(m.id));
+    state.historyCursor = page?.cursor?.next || null;
+    // A short page, or one with nothing new after dedupe, is the
+    // start of history: stop instead of re-requesting it forever.
+    state.hasOlder =
+      data.length >= PAGE_LIMIT && older.length > 0 && !!state.historyCursor;
+    if (!older.length) return;
+    state.messages = older.concat(state.messages);
+    $("#messages-inner").insertAdjacentHTML(
+      "afterbegin", older.map(messageHtml).join(""));
+    // Keep the previously visible message where it was.
+    box.scrollTop = prevTop + (box.scrollHeight - prevHeight);
+  } catch (e) {
+    state.hasOlder = false;
+    errorBanner(e.message);
+  } finally {
+    state.loadingOlder = false;
+  }
 }
 
 async function selectSession(id) {
   state.sessionId = id;
   setRunning(false);
   renderSessions();
+  syncSelectorsFromSession();
   $("#sidebar").classList.remove("open");
   try { await loadMessages(); } catch (e) { errorBanner(e.message); }
 }
@@ -319,6 +397,38 @@ function selectedModel() {
   return { providerID: value.slice(0, slash), id: value.slice(slash + 1) };
 }
 
+// Point the dropdowns at the open session's agent/model, so they
+// only diverge when the user actually changes them. A value with
+// no matching option leaves the select empty, which sendPrompt
+// treats as "keep the session's".
+function syncSelectorsFromSession() {
+  const session = state.sessions.find((s) => s.id === state.sessionId);
+  if (!session) return;
+  if (session.agent) $("#agent").value = session.agent;
+  if (session.model) $("#model").value = `${session.model.providerID}/${session.model.id}`;
+}
+
+// Apply dropdown changes to an existing session before prompting
+// (agent first, then model, like the CLI switch order). Throws on
+// failure so the prompt is not sent with the old selection.
+async function syncSessionSelection(sessionId) {
+  const session = state.sessions.find((s) => s.id === sessionId);
+  const agent = $("#agent").value;
+  if (agent && session?.agent !== agent) {
+    await api(`/api/session/${encodeURIComponent(sessionId)}/agent`,
+      { method: "POST", body: { agent } });
+    if (session) session.agent = agent;
+  }
+  const model = selectedModel();
+  const current = session?.model;
+  if (model && (!current || current.providerID !== model.providerID ||
+                current.id !== model.id)) {
+    await api(`/api/session/${encodeURIComponent(sessionId)}/model`,
+      { method: "POST", body: { model } });
+    if (session) session.model = model;
+  }
+}
+
 async function ensureSession(firstPrompt) {
   if (state.sessionId) return state.sessionId;
   const body = { title: firstPrompt.slice(0, 60) || "New session" };
@@ -336,10 +446,16 @@ async function ensureSession(firstPrompt) {
 async function sendPrompt() {
   const input = $("#prompt");
   const text = input.value.trim();
-  if (!text || state.running) return;
+  if (!text || state.running || state.sending) return;
   input.value = "";
+  state.sending = true;
+  let promptStarted = false;
   try {
+    const existing = !!state.sessionId;
     const sessionId = await ensureSession(text);
+    // A newly created session already carries the dropdown values;
+    // an existing one needs an explicit switch first.
+    if (existing) await syncSessionSelection(sessionId);
     // Optimistic user bubble; the authoritative history replaces it
     // when the turn reaches a terminal execution event.
     const inner = $("#messages-inner");
@@ -351,13 +467,19 @@ async function sendPrompt() {
     scrollToBottom();
     // The event feed is subscribed once at startup, i.e. always
     // before the prompt is admitted, so no delta can be missed.
+    promptStarted = true;
     await api(`/api/session/${encodeURIComponent(sessionId)}/prompt`, {
       method: "POST",
       body: { text },
     });
   } catch (e) {
     setRunning(false);
+    // Nothing was admitted (e.g. the model/agent switch failed):
+    // give the text back instead of losing it.
+    if (!promptStarted && !input.value) input.value = text;
     errorBanner(e.message);
+  } finally {
+    state.sending = false;
   }
 }
 
@@ -431,6 +553,32 @@ async function finishTurn(error) {
   loadSessions().catch(() => {});
 }
 
+// metadata.files (FileDiff.Info[]) rides along on edit-like
+// permission asks: show each file's patch so the approval is
+// informed. Absent/empty metadata renders nothing extra.
+function permissionDiffHtml(data) {
+  const files = data.metadata?.files;
+  if (!Array.isArray(files) || files.length === 0) return "";
+  return files.map((file) => {
+    const patch = typeof file?.patch === "string" ? file.patch : "";
+    const lines = patch
+      ? patch.replace(/\n$/, "").split("\n").map((line) => {
+          const kind =
+            line.startsWith("+") && !line.startsWith("+++") ? "diff-add"
+            : line.startsWith("-") && !line.startsWith("---") ? "diff-del"
+            : line.startsWith("@@") ? "diff-hunk" : "";
+          return `<span class="diff-line ${kind}">${esc(line) || " "}</span>`;
+        }).join("")
+      : "";
+    return `<div class="diff-file">
+      <div class="diff-head"><code>${esc(file?.file || "")}</code>
+        <span class="diff-add">+${esc(file?.additions ?? 0)}</span>
+        <span class="diff-del">-${esc(file?.deletions ?? 0)}</span></div>
+      ${lines ? `<pre class="diff">${lines}</pre>` : ""}
+    </div>`;
+  }).join("");
+}
+
 function permissionBanner(data) {
   const requestId = data.id;
   const sessionId = data.sessionID || state.sessionId;
@@ -439,6 +587,7 @@ function permissionBanner(data) {
   const resources = (data.resources || []).join(", ");
   const el = banner(`<div><strong>Permission requested:</strong> ${esc(what)}
     ${resources ? `<br/><code>${esc(resources)}</code>` : ""}</div>
+    ${permissionDiffHtml(data)}
     <div class="actions">
       <button class="primary" data-decision="once">Allow once</button>
       <button data-decision="always">Always allow</button>
@@ -512,6 +661,9 @@ function subscribeEvents() {
 async function boot() {
   $("#root").innerHTML = shellHtml();
   $("#new-session").onclick = () => selectSession(null);
+  $("#messages").addEventListener("scroll", () => {
+    if ($("#messages").scrollTop < 240) loadOlderMessages();
+  });
   $("#session-search").oninput = renderSessions;
   $("#menu").onclick = () => $("#sidebar").classList.toggle("open");
   $("#send").onclick = sendPrompt;
