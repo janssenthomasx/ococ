@@ -3071,6 +3071,16 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                draw ~force:true ();
                loop ()
              end
+             else if command = "terminal.suspend" then begin
+               (* app.tsx terminal.suspend (ctrl+z, non-Windows):
+                  renderer.suspend, SIGTSTP the process group,
+                  resume on SIGCONT *)
+               suspend_term ();
+               (try Unix.kill 0 Sys.sigtstp with Unix.Unix_error _ -> ());
+               resume_term ();
+               draw ~force:true ();
+               loop ()
+             end
              else if command = "service.restart" then begin
                state := Tui_app.close_dialog !state;
                run_async_command ~info:"Restarting service\xe2\x80\xa6"

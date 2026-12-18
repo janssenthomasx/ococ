@@ -27,7 +27,7 @@ type dialog_kind =
   | Variants | Mcps | Skills | Settings
   | Open | Workspaces | Experiments | Stash | Usage_select
   | Timeline | Fork | Message_actions | Diff_source | Diff_base
-  | Plugin_dialog
+  | Queued_prompts | Plugin_dialog
 
 type panel_kind =
   | Help | Status | Debug | Usage | Rename | Mcp_detail
@@ -1448,6 +1448,15 @@ let diff_base_dialog state ~status names =
     ~empty_error:(status = `Error)
     (diff_base_items state names)
 
+(* routes/session openQueuedPrompts: this session's queued
+   prompts in order, footer "i of n", actions delete (ctrl+d) /
+   undo (ctrl+u); select steers (runs next). *)
+let queued_for_current state =
+  let sid = Session.id (tui state).Tui.session in
+  state.queued
+  |> List.mapi (fun index entry -> (index, entry))
+  |> List.filter (fun (_, (session_id, _, _)) -> session_id = sid)
+
 let open_dialog state kind =
   let tui = tui state in
   let theme = tui.Tui.theme and color_enabled = tui.Tui.color_enabled in
@@ -1612,6 +1621,21 @@ let open_dialog state kind =
                       ~default:"Choose…")
                  ();
              ])
+    | Queued_prompts ->
+        let queued = queued_for_current state in
+        let count = List.length queued in
+        Tui_dialog.create ~theme ~color_enabled ~kind:Tui_dialog.Commands
+          ~title:"Queued prompts"
+          ~title_placeholder:"Search queued prompts" ~search_in_title:true
+          ~flat:true
+          ~footer_actions:[ ("delete", "ctrl+d"); ("undo", "ctrl+u") ]
+          (List.mapi
+             (fun i (index, (_, text, _)) ->
+               Tui_dialog.make_item ~value:(string_of_int index) ~title:text
+                 ~footer:
+                   (Printf.sprintf "%d of %d" (i + 1) count)
+                 ())
+             queued)
     | Diff_base -> diff_base_dialog state ~status:`Loading []
     | Message_actions ->
         (* dialog-message.tsx: Jump to / Revert / Copy / Fork *)
@@ -2381,6 +2405,152 @@ let open_subagents_composer state =
       },
       Continue )
 
+(* session.media.view / prompt.images.view gallery: draft image
+   chips first, then session user-file and tool-file images in
+   history order (routes/session gallery + prompt draftMedia). *)
+let is_image_uri uri =
+  let lower = String.lowercase_ascii uri in
+  let has prefix =
+    String.length lower >= String.length prefix
+    && String.sub lower 0 (String.length prefix) = prefix
+  in
+  has "data:image/"
+  || List.exists
+       (fun ext -> Filename.check_suffix lower ext)
+       [ ".png"; ".jpg"; ".jpeg"; ".gif"; ".webp"; ".bmp"; ".svg" ]
+
+let collect_images state =
+  let draft =
+    state.input.files
+    |> List.filter (fun (f : Tui_input.file_chip) -> is_image_uri f.uri)
+    |> List.map (fun (f : Tui_input.file_chip) ->
+           { Tui_screens.uri = f.uri; mention = Some f.label })
+  in
+  let history =
+    Session.history (tui state).Tui.session
+    |> List.concat_map (function
+         | Message.User { files = Some files; _ } ->
+             List.filter_map
+               (function
+                 | Message.Object fields -> (
+                     match List.assoc_opt "uri" fields with
+                     | Some (Message.String uri) when is_image_uri uri ->
+                         let mention =
+                           match List.assoc_opt "name" fields with
+                           | Some (Message.String name) -> Some name
+                           | _ -> None
+                         in
+                         Some { Tui_screens.uri; mention }
+                     | _ -> None)
+                 | _ -> None)
+               files
+         | Message.Assistant { content; _ } ->
+             List.concat_map
+               (function
+                 | Message.Tool { state = Message.Completed { content; _ }; _ } ->
+                     List.filter_map
+                       (function
+                         | Message.ToolFile { uri; mime; name }
+                           when String.length mime >= 6
+                                && String.sub mime 0 6 = "image/" ->
+                             Some { Tui_screens.uri; mention = name }
+                         | _ -> None)
+                       content
+                 | _ -> [])
+               content
+         | _ -> [])
+  in
+  draft @ history
+
+let open_image_preview state =
+  match collect_images state with
+  | [] -> (state, Continue)
+  | images ->
+      ( open_panel
+          {
+            state with
+            screens = { state.screens with images };
+            image_index = 0;
+            image_failed = false;
+          }
+          Image_preview,
+        Continue )
+
+(* local.tsx model.cycle / cycleFavorite: walk the recent /
+   favorite preference order (recent_rank / favorite_rank on the
+   model entries), wrapping; unknown current starts at an end. *)
+let cycle_model state ~favorite direction =
+  let ranked =
+    state.models
+    |> List.filter_map (fun (m : Tui_dialog.model_entry) ->
+           let rank =
+             if favorite then m.favorite_rank else m.recent_rank
+           in
+           Option.map (fun rank -> (rank, m)) rank)
+    |> List.sort (fun (a, _) (b, _) -> compare a b)
+    |> List.map snd
+  in
+  match ranked with
+  | [] ->
+      if favorite then
+        ( show_toast state
+            (Tui_screens.toast_make ~variant:Tui_screens.Toast_info
+               ~duration_ms:3000
+               "Add a favorite model to use this shortcut"),
+          Continue )
+      else (state, Continue)
+  | _ ->
+      let tui = tui state in
+      let current =
+        ranked
+        |> List.mapi (fun i m -> (i, m))
+        |> List.find_opt (fun (_, (m : Tui_dialog.model_entry)) ->
+               m.provider_id = tui.Tui.provider
+               && m.model_id = tui.Tui.model)
+        |> Option.map fst
+      in
+      let count = List.length ranked in
+      let next =
+        match current with
+        | None -> if direction = 1 then 0 else count - 1
+        | Some index -> (index + direction + count) mod count
+      in
+      let entry = List.nth ranked next in
+      let value = entry.provider_id ^ "/" ^ entry.model_id in
+      let variants =
+        Option.value (List.assoc_opt value state.model_variants) ~default:[]
+      in
+      let variant =
+        match
+          Model_preference.resolve_variant (Model_preference.load ())
+            {
+              Model_preference.provider_id = entry.provider_id;
+              model_id = entry.model_id;
+            }
+        with
+        | Some v when List.mem v variants -> Some v
+        | _ -> None
+      in
+      let app = state.live.app in
+      let tui =
+        {
+          app.tui with
+          Tui.provider = entry.provider_id;
+          model = entry.model_id;
+          variant;
+          model_label = entry.name;
+          provider_label = entry.provider_name;
+        }
+      in
+      ( close_dialog
+          {
+            state with
+            variants;
+            variant_current = variant;
+            live = { state.live with app = { app with tui } };
+          },
+        Model_selected value )
+
 let rec dispatch_command state command =
   if
     String.length command > 8 && String.sub command 0 8 = "setting:"
@@ -2509,6 +2679,44 @@ let rec dispatch_command state command =
       if state.terminal_active then (close_terminal_pane state, Continue)
       else (open_panel state Terminal, Continue)
   | "terminal.close" -> (close_terminal_pane state, Continue)
+  | "terminal.select" ->
+      (* session-frame terminal.select: show the terminal list *)
+      ( open_panel
+          {
+            state with
+            screen_scroll = List.length state.terminal_entries;
+          }
+          Terminal,
+        Continue )
+  | "terminal.suspend" -> (state, Command "terminal.suspend")
+  | "session.media.view" | "prompt.images.view" ->
+      open_image_preview state
+  | "media.pip.expand" -> open_image_preview state
+  | "media.pip.toggle" | "media.pip.close" ->
+      (* no picture-in-picture surface in the cell renderer;
+         the binding is consumed, not leaked as a command *)
+      (state, Continue)
+  | "session.queued_prompts" ->
+      if queued_for_current state = [] then (state, Continue)
+      else (open_dialog state Queued_prompts, Continue)
+  | "model.cycle_recent" -> cycle_model state ~favorite:false 1
+  | "model.cycle_recent_reverse" -> cycle_model state ~favorite:false (-1)
+  | "model.cycle_favorite" -> cycle_model state ~favorite:true 1
+  | "model.cycle_favorite_reverse" -> cycle_model state ~favorite:true (-1)
+  | "session.messages_last_user" ->
+      (* routes/session: jump to the most recent user message
+         with non-empty text *)
+      let target =
+        Session.history (tui state).Tui.session
+        |> List.rev
+        |> List.find_opt (fun m ->
+               Message.type_name m = "user"
+               && String.trim (Message.text_of m) <> "")
+      in
+      (match target with
+       | Some message ->
+           (close_dialog (jump_to_message state (Message.id message)), Continue)
+       | None -> (state, Continue))
   | "session.find" ->
       (set_toast state (Some "Find in session"), Continue)
   | "command.palette.show" -> (open_dialog state Palette, Continue)
@@ -3171,6 +3379,21 @@ let select_dialog state kind value =
   let state = close_dialog state in
   match kind with
   | Plugin_dialog -> (state, Continue)
+  | Queued_prompts -> (
+      (* onSelect steer: the chosen prompt runs next *)
+      match int_of_string_opt value with
+      | None -> (state, Continue)
+      | Some index -> (
+          match List.nth_opt state.queued index with
+          | None -> (state, Continue)
+          | Some entry ->
+              let rest =
+                state.queued
+                |> List.mapi (fun i e -> (i, e))
+                |> List.filter (fun (i, _) -> i <> index)
+                |> List.map snd
+              in
+              ({ state with queued = entry :: rest }, Continue)))
   | Palette -> dispatch_command state value
   | Models ->
       let provider, model =
@@ -6967,10 +7190,18 @@ let render_lines_base ?color ~width ~height state =
   then terminal_pane_lines ~width ~height state
   else
   match state.panel with
-  | Some (Diff, _) -> diff_panel_lines ~width ~height state
+  | Some (Diff, _) ->
+      (* z-order: diff viewer 2500 < toast 2600 < dialog 3000
+         (ui/toast.tsx); dialog panels below keep toast hidden *)
+      Tui_screens.overlay_toast ~theme:(tui state).Tui.theme
+        ~color_enabled:(tui state).Tui.color_enabled ~width
+        state.toast_queue (diff_panel_lines ~width ~height state)
   | Some (Plugins, _) -> plugins_panel_lines ~width ~height state
   | Some (Stats, _) -> stats_panel_lines ~width ~height state
-  | Some (Terminal, _) -> terminal_panel_lines ~width ~height state
+  | Some (Terminal, _) ->
+      Tui_screens.overlay_toast ~theme:(tui state).Tui.theme
+        ~color_enabled:(tui state).Tui.color_enabled ~width
+        state.toast_queue (terminal_panel_lines ~width ~height state)
   | Some (_, panel) -> Tui_dialogs.render_panel_lines ~width ~height panel
   | None -> (
   match state.dialog with
@@ -9980,6 +10211,63 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                         }
                       in
                       (open_dialog state Mcps, Mcp_toggle name)))
+        | Some (Queued_prompts, dialog)
+          when bound state "queued_prompt.delete" event
+               || bound state "queued_prompt.undo" event -> (
+            (* openQueuedPrompts actions: delete cancels, undo
+               restores the prompt into the input; the dialog
+               clears when the last queued prompt goes *)
+            match Tui_dialog.selected_option dialog with
+            | None -> (state, Continue)
+            | Some item -> (
+                match int_of_string_opt item.Tui_dialog.value with
+                | None -> (state, Continue)
+                | Some index -> (
+                    match List.nth_opt state.queued index with
+                    | None -> (state, Continue)
+                    | Some (_, text, files) ->
+                        let undo =
+                          bound state "queued_prompt.undo" event
+                        in
+                        if
+                          undo && state.input.mode = Tui_input.Shell
+                          && state.input.text <> ""
+                        then
+                          ( show_toast state
+                              (Tui_screens.toast_make
+                                 ~variant:Tui_screens.Toast_error
+                                 "Leave shell mode before undoing a \
+                                  queued prompt"),
+                            Continue )
+                        else
+                          let queued =
+                            state.queued
+                            |> List.mapi (fun i e -> (i, e))
+                            |> List.filter (fun (i, _) -> i <> index)
+                            |> List.map snd
+                          in
+                          let state = { state with queued } in
+                          let state =
+                            if undo then
+                              sync_input
+                                {
+                                  state with
+                                  input =
+                                    {
+                                      (Tui_input.create
+                                         ~width:state.input.width ())
+                                      with
+                                      text;
+                                      cursor = String.length text;
+                                      files;
+                                    };
+                                }
+                            else state
+                          in
+                          if queued_for_current state = [] then
+                            (close_dialog state, Continue)
+                          else
+                            (open_dialog state Queued_prompts, Continue))))
         | Some (Stash, dialog) when Tui_notty.is_ctrl 'd' event -> (
             match Tui_dialog.selected_option dialog with
             | None -> (state, Continue)
@@ -10373,6 +10661,18 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) state
                     cycle_agent_dir state (-1)
                   else if bound state "variant.cycle" event then
                     cycle_variant state
+                  else if bound state "model.cycle_recent" event then
+                    dispatch_command state "model.cycle_recent"
+                  else if bound state "model.cycle_recent_reverse" event
+                  then dispatch_command state "model.cycle_recent_reverse"
+                  else if bound state "model.cycle_favorite" event then
+                    dispatch_command state "model.cycle_favorite"
+                  else if bound state "model.cycle_favorite_reverse" event
+                  then dispatch_command state "model.cycle_favorite_reverse"
+                  else if bound state "session.messages_last_user" event
+                  then dispatch_command state "session.messages_last_user"
+                  else if bound state "terminal.suspend" event then
+                    dispatch_command state "terminal.suspend"
                   else if bound state "open.menu" event then
                     dispatch_command state "open.menu"
                   else if
@@ -10533,10 +10833,13 @@ let image_of_state state =
       Tui_pixel.update_image ~base:(base ()) ~theme ~width ~height
         ~active:state.update_active state.screens.update_state
   | Some (Image_preview, _) ->
-      Tui_pixel.image_preview_image ~base:(base ())
-        ~new_designs:(new_designs state) ~theme ~width ~height
-        ~failed:state.image_failed ~index:state.image_index
-        state.screens.images
+      (* media viewer zIndex 2500 < toast 2600 (ui/toast.tsx) *)
+      Tui_pixel.overlay_toast_image ~hovered:state.toast_hovered ~theme
+        ~width ~height state.toast_queue
+        (Tui_pixel.image_preview_image ~base:(base ())
+           ~new_designs:(new_designs state) ~theme ~width ~height
+           ~failed:state.image_failed ~index:state.image_index
+           state.screens.images)
   | Some (Help, _) ->
       Tui_pixel.help_image ~base:(base ())
         ~new_designs:(new_designs state) ~theme ~width ~height "ctrl+p"

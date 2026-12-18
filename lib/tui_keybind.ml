@@ -246,6 +246,19 @@ let definitions =
     { name = "terminal.suspend"; default = "ctrl+z"; description = "Suspend terminal" };
     { name = "terminal.title.toggle"; default = "none"; description = "Toggle terminal title" };
     { name = "plugins.list"; default = "none"; description = "Open plugin manager dialog" };
+    (* which-key names ship in Definitions (config schema/help)
+       with no panel handler in the original tui either *)
+    { name = "which-key.toggle"; default = "ctrl+alt+k"; description = "Toggle which-key panel" };
+    { name = "which-key.layout.toggle"; default = "ctrl+alt+shift+k"; description = "Switch which-key layout" };
+    { name = "which-key.pending.toggle"; default = "ctrl+alt+shift+p"; description = "Toggle which-key pending preview" };
+    { name = "which-key.group.previous"; default = "ctrl+alt+left,ctrl+alt+["; description = "Previous which-key group" };
+    { name = "which-key.group.next"; default = "ctrl+alt+right,ctrl+alt+]"; description = "Next which-key group" };
+    { name = "which-key.scroll.up"; default = "ctrl+alt+up,ctrl+alt+p"; description = "Scroll which-key up" };
+    { name = "which-key.scroll.down"; default = "ctrl+alt+down,ctrl+alt+n"; description = "Scroll which-key down" };
+    { name = "which-key.page.up"; default = "ctrl+alt+pageup"; description = "Page which-key up" };
+    { name = "which-key.page.down"; default = "ctrl+alt+pagedown"; description = "Page which-key down" };
+    { name = "which-key.home"; default = "ctrl+alt+home"; description = "Jump to first which-key binding" };
+    { name = "which-key.end"; default = "ctrl+alt+end"; description = "Jump to last which-key binding" };
     { name = "media.pip.toggle"; default = "<leader>p"; description = "Play or pause the picture-in-picture video" };
     { name = "media.pip.expand"; default = "<leader>o"; description = "Open the picture-in-picture video in the media viewer" };
     { name = "media.pip.close"; default = "none"; description = "Close the picture-in-picture video" };
