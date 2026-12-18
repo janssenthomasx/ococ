@@ -247,42 +247,76 @@ let tool_schemas =
       schema
         [
           ("path", string_schema "File or directory to read");
-          ("offset", integer_schema "1-based line offset");
-          ("limit", integer_schema "Maximum lines to read");
+          ("offset",
+            integer_schema
+              "The line or directory entry to start reading from (1-based)");
+          ("limit",
+            integer_schema
+              "The maximum number of lines or directory entries to read \
+               (defaults to and capped at 2000)");
         ]
         [ "path" ] );
     ( "glob",
       schema
         [
-          ("pattern", string_schema "Glob pattern to match files");
-          ("path", string_schema "Directory to search in");
-          ("limit", integer_schema "Maximum results to return");
+          ("pattern", string_schema "Glob pattern to match files against");
+          ("path",
+            string_schema
+              "Directory to search. Defaults to the current working directory.");
+          ("hidden",
+            boolean_schema
+              "Include hidden files and directories (default: false).");
+          ( "limit",
+            integer_schema
+              "Maximum number of matching files to return (default: 100)" );
         ]
         [ "pattern" ] );
     ( "grep",
       schema
         [
-          ("pattern", string_schema "Regex pattern to search for");
-          ("path", string_schema "Directory or file to search in");
-          ("include", string_schema "Glob pattern for files to include");
-          ("caseSensitive", boolean_schema "Use case-sensitive matching");
-          ("limit", integer_schema "Maximum matches to return");
+          ("pattern",
+            string_schema
+              "Regular expression or literal text to match in file contents.");
+          ("path",
+            string_schema
+              "File or directory to search. Defaults to the current working \
+               directory.");
+          ("include",
+            string_schema
+              "Glob pattern to filter files (for example, \"*.js\" or \
+               \"*.{ts,tsx}\")");
+          ( "literal",
+            boolean_schema
+              "Treat `pattern` as exact text instead of a regular expression \
+               (default: false). When true, alternation (`|`) and other regex \
+               operators are matched literally; omit `literal` for regex \
+               searches." );
+          ("caseSensitive",
+            boolean_schema "Use case-sensitive matching (default: true).");
+          ("limit",
+            integer_schema
+              "Maximum number of matching lines to return (default: 100)");
         ]
         [ "pattern" ] );
     ( "edit",
       schema
         [
           ("path", string_schema "File to edit");
-          ("oldString", string_schema "Exact text to replace");
-          ("newString", string_schema "Replacement text");
-          ("replaceAll", boolean_schema "Replace every occurrence");
+          ("oldString", string_schema "Exact text to find and replace");
+          ("newString",
+            string_schema
+              "Text to replace oldString with (must differ from oldString)");
+          ("replaceAll",
+            boolean_schema
+              "Whether to replace every occurrence of oldString. When false, \
+               oldString must match exactly once. Defaults to false.");
         ]
         [ "path"; "oldString"; "newString" ] );
     ( "write",
       schema
         [
-          ("path", string_schema "File to write");
-          ("content", string_schema "File content");
+          ("path", string_schema "Path to the file to write to");
+          ("content", string_schema "Content to write to the file");
         ]
         [ "path"; "content" ] );
     ( "patch",
@@ -296,10 +330,27 @@ let tool_schemas =
     ( "shell",
       schema
         [
-          ("command", string_schema "Shell command to run");
-          ("workdir", string_schema "Working directory");
-          ("timeout", integer_schema "Timeout in milliseconds");
-          ("background", boolean_schema "Run in the background");
+          ("command", string_schema "Shell command string to execute");
+          ("workdir",
+            string_schema
+              "Working directory to execute the command in. Defaults to the \
+               current working directory. When possible, avoid changing \
+               directories in the command and set the working directory here \
+               instead.");
+          ("timeout",
+            integer_schema
+              "Optional timeout in milliseconds. The foreground wait defaults \
+               to 120000 and is capped at 600000 (10 minutes). After that, the \
+               command moves to the background and you will be notified when it \
+               finishes. With background: true, an explicit timeout stops the \
+               command.");
+          ("background",
+            boolean_schema
+              "Run the command in the background and return immediately \
+               (useful for dev servers and long-running builds). You do not \
+               need to use '&' at the end of the command when using this \
+               parameter. You will be notified when it completes. DO NOT poll \
+               for completion.");
         ]
         [ "command" ] );
     ( "question",
@@ -456,7 +507,7 @@ let tool_schemas =
         ]
         [ "directory" ] );
     ( "opencode_worktree_create",
-      schema [ ("name", Message.Object [ ("type", Message.String "string") ]) ] [ "name" ] );
+      schema [ ("name", string_schema "Worktree name.") ] [ "name" ] );
     ("opencode_worktree_list", schema [] []);
     ( "opencode_worktree_remove",
       schema
