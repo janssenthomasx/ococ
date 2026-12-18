@@ -1079,11 +1079,12 @@ let rec step_permission state event =
               Continue )
         | _, Mini_service.Once -> reply Permission.Once None
         | _, Mini_service.Always_option ->
-            (* final confirmation dialogue (permission.shared.ts):
-               Always + enter opens Confirm/Cancel, no reply yet *)
-            ( with_footer
-                { footer with stage = Mini_service.Always; selected = Mini_service.Confirm },
-              Continue )
+            (* routes/session/permission.tsx onSelect: Always
+               replies immediately in the main TUI; the
+               Confirm/Cancel stage is mini-only
+               (mini/permission.shared.ts). The always lines are
+               previewed while the option is highlighted. *)
+            reply Permission.Always None
         | _, Mini_service.Reject_option ->
             if child then
               ( with_footer
@@ -1106,7 +1107,7 @@ let rec step_permission state event =
           Continue )
       in
       if footer.stage = Mini_service.Reject_stage then
-        if Tui_notty.is_ctrl 'c' event then
+        if Tui_notty.is_ctrl 'c' event || Tui_notty.is_ctrl 'd' event then
           if footer.message <> "" then
             (with_footer { footer with message = "" }, Continue)
           else
@@ -1144,7 +1145,7 @@ let rec step_permission state event =
       else if Tui_notty.is_ctrl 'f' event then
         ( { state with permission = Some { pending with expanded = not expanded } },
           Continue )
-      else if Tui_notty.is_ctrl 'c' event then
+      else if Tui_notty.is_ctrl 'c' event || Tui_notty.is_ctrl 'd' event then
         if expanded then
           ({ state with permission = Some { pending with expanded = false } },
            Continue)
@@ -1291,10 +1292,11 @@ let transcript_lines ?color ?diff_view ?diff_wrap ~width ~height state =
                  (if tui.thinking_show then Tui_message.Show else Hide)
                ~frame:(state.frame / 2) ?diff_view ?diff_wrap ~width message
            in
-           (* no trailing spinner row: the only running animation
+           (* no footer on a live (non-terminal) message and no
+              trailing spinner row: the only running animation
               outside thinking/tool headers is the prompt footer
               knight-rider (prompt/index.tsx) *)
-           Tui_util.take_tail (max 0 (List.length lines - 1)) lines)
+           lines)
 
 (* Total transcript rows without concatenating every rendered
    line: metrics/scrollbar ask per frame, and building the full
@@ -1334,7 +1336,7 @@ let transcript_total ?color ?diff_view ?diff_wrap ~width ~height state =
                 (if tui.thinking_show then Tui_message.Show else Hide)
               ~frame:(state.frame / 2) ?diff_view ?diff_wrap ~width message
           in
-          max 0 (List.length lines - 1)
+          List.length lines
     in
     hist_total + live_len
 
@@ -1356,12 +1358,7 @@ let transcript_body_window ?color ?copied_id ?diff_view ?diff_wrap ?(pending_lin
             ~thinking:(if tui.thinking_show then Tui_message.Show else Hide)
             ~frame:state.frame ?diff_view ?diff_wrap ~width message
         in
-        List.filteri (fun i _ -> i < List.length lines - 1) lines
-        @ [
-            "   "
-            ^ Tui_message.spinner_line ~color ~theme:tui.theme
-                ~frame:state.frame "";
-          ]
+        lines
   in
   (* ask for a window covering the whole body height from the
      history, then merge the (small) live tail and re-slice:

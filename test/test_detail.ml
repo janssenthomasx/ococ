@@ -36,7 +36,7 @@ let () =
   assert (pos "prompt.queue" < pos "model.list");
   assert (pos "model.list" < pos "provider.connect");
   assert (List.mem "variant.cycle" ids);
-  assert (not (List.mem "variant.list" ids));
+  assert (List.mem "variant.list" ids);
   let home_palette = Tui_dialog.command_palette ~home:true () in
   let home_values =
     List.map
@@ -46,11 +46,24 @@ let () =
   assert (not (List.mem "session.page.up" home_values));
   assert (List.mem "diff.open" home_values);
   let session_palette = Tui_dialog.command_palette ~home:false () in
+  let session_values =
+    List.map
+      (fun i -> i.Tui_dialog.value)
+      (Tui_dialog.visible_options session_palette)
+  in
+  (* session scroll commands are palette:undefined in the original *)
+  assert (not (List.mem "session.page.up" session_values));
+  assert (List.mem "session.rename" session_values);
+  (* variant.list joins the palette only with variants *)
+  assert (not (List.mem "variant.list" session_values));
+  let variant_palette =
+    Tui_dialog.command_palette ~home:false ~has_variants:true ()
+  in
   assert (
-    List.mem "session.page.up"
+    List.mem "variant.list"
       (List.map
          (fun i -> i.Tui_dialog.value)
-         (Tui_dialog.visible_options session_palette)));
+         (Tui_dialog.visible_options variant_palette)));
 
   (* --- dialog initial centered selection (themes) --- *)
   let options =
@@ -201,18 +214,15 @@ let () =
   assert (contains joined "Always allow");
   assert (contains joined "ctrl+f fullscreen");
   assert (contains joined "enter confirm");
-  (* right/l cycles; enter on always opens the final
-     Confirm/Cancel dialogue, enter again replies *)
+  (* right/l cycles; enter on always replies immediately *)
   let live, _ = Tui_live.step_permission live (`Key (`Arrow `Right, [])) in
   let lines = Tui_live.permission_lines ~color:false ~width:100 live in
   assert (
     contains (String.concat "\n" lines)
       "This will always allow the following patterns");
-  let live, action =
+  let _, action =
     Tui_live.step_permission live (`Key (`ASCII 'M', [ `Ctrl ]))
   in
-  (match action with Tui_live.Continue -> () | _ -> assert false);
-  let _, action = Tui_live.step_permission live (`Key (`ASCII 'M', [ `Ctrl ])) in
   (match action with
    | Tui_live.Permission_reply reply ->
        assert (reply.decision = Permission.Always)

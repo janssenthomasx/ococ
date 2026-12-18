@@ -302,24 +302,43 @@ let default_commands =
     cmd ~shortcut:"ctrl+t" "variant.cycle" "Variant cycle" "Agent";
     cmd ~suggested:true "provider.connect" "Connect an integration"
       "Integration";
+    cmd "help.show" "Help" "System";
+    cmd "variant.list" "Switch model variant" "Agent";
+    (* routes/session palette commands (session route only,
+       filtered out of the home palette) *)
+    cmd "session.rename" "Rename session" "Session";
+    cmd "session.fork" "Fork session" "Session";
+    cmd "session.compact" "Compact session" "Session";
+    cmd "session.undo" "Undo previous message" "Session";
+    cmd "session.redo" "Redo" "Session";
+    cmd "session.copy" "Copy last assistant message" "Session";
+    cmd "session.copy.id" "Copy session ID" "Session";
+    cmd "session.export" "Export session transcript" "Session";
+    cmd "session.media.view" "View media" "Session";
+    cmd "session.queued_prompts" "View queued prompts" "Session";
+    cmd "session.find" "Find in session" "Session";
     (* routes/session globalCommands: session route only, filtered
        out of the home palette by command_palette ~home *)
-    cmd ~shortcut:"pageup" "session.page.up" "Page up" "Session";
-    cmd ~shortcut:"pagedown" "session.page.down" "Page down" "Session";
-    cmd ~shortcut:"ctrl+alt+y" "session.line.up" "Line up" "Session";
-    cmd ~shortcut:"ctrl+alt+e" "session.line.down" "Line down" "Session";
-    cmd ~shortcut:"ctrl+alt+u" "session.half.page.up" "Half page up"
+    cmd ~palette:false ~shortcut:"pageup" "session.page.up" "Page up" "Session";
+    cmd ~palette:false ~shortcut:"pagedown" "session.page.down" "Page down" "Session";
+    cmd ~palette:false ~shortcut:"ctrl+alt+y" "session.line.up" "Line up" "Session";
+    cmd ~palette:false ~shortcut:"ctrl+alt+e" "session.line.down" "Line down" "Session";
+    cmd ~palette:false ~shortcut:"ctrl+alt+u" "session.half.page.up" "Half page up"
       "Session";
-    cmd ~shortcut:"ctrl+alt+d" "session.half.page.down" "Half page down"
+    cmd ~palette:false ~shortcut:"ctrl+alt+d" "session.half.page.down" "Half page down"
       "Session";
-    cmd ~shortcut:"ctrl+g" "session.first" "First message" "Session";
-    cmd ~shortcut:"ctrl+alt+g" "session.last" "Last message" "Session";
-    cmd "session.toggle.scrollbar" "Toggle session scrollbar" "Session";
-    cmd "session.toggle.thinking" "Toggle thinking" "Session";
+    cmd ~palette:false ~shortcut:"ctrl+g" "session.first" "First message" "Session";
+    cmd ~palette:false ~shortcut:"ctrl+alt+g" "session.last" "Last message" "Session";
+    cmd ~palette:false "session.toggle.scrollbar" "Toggle session scrollbar" "Session";
+    cmd ~palette:false "session.toggle.thinking" "Toggle thinking" "Session";
   ]
 
 let session_only_commands =
   [
+    "session.rename"; "session.fork"; "session.compact";
+    "session.undo"; "session.redo"; "session.copy";
+    "session.copy.id"; "session.export"; "session.media.view";
+    "session.queued_prompts"; "session.find";
     "session.page.up"; "session.page.down"; "session.line.up";
     "session.line.down"; "session.half.page.up"; "session.half.page.down";
     "session.first"; "session.last"; "session.toggle.scrollbar";
@@ -338,11 +357,14 @@ type palette_setting = {
 
 let command_palette ?theme ?color_enabled ?(commands = default_commands)
     ?(home = false) ?(has_sessions = false) ?(connected = false)
-    ?(settings = []) () =
+    ?(has_variants = false) ?(settings = []) () =
   let command_options =
     commands
     |> List.filter (fun item ->
            item.palette && item.id <> "command.palette.show"
+           (* app.tsx variant.list: palette only when the current
+              model has variants *)
+           && (item.id <> "variant.list" || has_variants)
            && not (home && List.mem item.id session_only_commands))
     |> List.map (fun item ->
            make_item ~value:item.id ~title:item.title
@@ -470,7 +492,8 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
         ~value:(model.provider_id ^ "/" ^ model.model_id)
         ~title:model.name ~category ?description
         ~search_description:model.provider_name
-        ?detail:model.detail_text
+        (* dialog-model.tsx connected options carry no detail;
+           only the Free models dialog shows facts *)
         ?footer:(if model.favorite then Some "*" else None)
         ~search_footer:(if model.favorite then "*" else "")
         ~search_text:(model.provider_name ^ " " ^ model.model_id)

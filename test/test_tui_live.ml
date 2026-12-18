@@ -119,7 +119,7 @@ let () =
   let _, action = Tui_live.step_term_event ~now:107. state esc in
   assert (action = Tui_live.Continue);
 
-  (* permission footer: cycle, always confirm stage, reply *)
+  (* permission footer: cycle, always reply *)
   let _, state = make_state () in
   let state = Tui_live.begin_turn state "go" in
   let request =
@@ -135,16 +135,13 @@ let () =
   assert (contains footer "Always allow");
   assert (contains footer "Reject");
   (* right cycles to Always: body switches to always patterns;
-     enter opens the final Confirm/Cancel dialogue, second enter
-     on Confirm replies Always (permission.shared.ts) *)
+     enter replies Always immediately (permission.tsx) *)
   let state, action = Tui_live.step_term_event state right in
   assert (action = Tui_live.Continue);
   assert (contains (render state) "always allow the following patterns");
   assert (contains (render state) "- src/*");
-  let state, action = Tui_live.step_term_event state enter in
-  assert (action = Tui_live.Continue);
-  assert (contains (render state) "Confirm");
-  assert (contains (render state) "Cancel");
+  (* main TUI: Always replies immediately (permission.tsx);
+     Confirm/Cancel stage is mini-only *)
   let state, action = Tui_live.step_term_event state enter in
   (match action with
    | Tui_live.Permission_reply reply ->

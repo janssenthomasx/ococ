@@ -11952,6 +11952,39 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                   ignore
                     (Session_deep.change_delivery ctx.deep ~session_id
                        ~inbox_id ~delivery:"queue"));
+          on_shell =
+            (fun command ->
+              (* prompt shell mode -> session.shell: run in the
+                 session directory, append the Shell message to
+                 history (transcript ShellMessage + next-turn
+                 context via Message.llm_user_text), persist.
+                 This hook was never wired: !command silently did
+                 nothing. *)
+              let session = !current_session in
+              let directory = session_directory session in
+              let result =
+                Mini_live.run_shell_command ~directory command
+              in
+              let output = result.Mini_live.output in
+              ignore
+                (Session.add_message session
+                   (Message.shell
+                      ~shellID:(Message.create_id ())
+                      ~command ~status:"exited"
+                      ~exit:(float_of_int result.Mini_live.exit_code)
+                      ~output:
+                        {
+                          Message.output;
+                          cursor = String.length output;
+                          size = String.length output;
+                          truncated = false;
+                        }
+                      ()));
+              (match Session_store.get ctx.store session.Session.id with
+               | Some recorded when recorded == session -> ()
+               | _ -> ignore (Session_store.put ctx.store session));
+              persist_session ctx session;
+              Ok ());
           on_session_changed =
             (fun session ->
               current_session := session;

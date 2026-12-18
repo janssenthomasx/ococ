@@ -1524,7 +1524,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        instead of stderr (which would corrupt the frame) *)
     List.iter Tui_app.console_log (Logging.recent ());
     Logging.set_sink (Some Tui_app.console_log);
-    let term = ref (Tui_notty.create_term ()) in
+    let term = ref (Tui_notty.create_term ~mouse:data.screens.Tui_screens.mouse_enabled ()) in
     let width, height = Notty_unix.Term.size !term in
     let state =
       ref
@@ -1999,7 +1999,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       Tui_notty.release_term !term
     in
     let resume_term () =
-      term := Tui_notty.create_term ();
+      term := Tui_notty.create_term ~mouse:(!state).Tui_app.screens.Tui_screens.mouse_enabled ();
       reader := Tui_notty.create_input_reader !term;
       prev_input_empty := not (!state.Tui_app.input.Tui_input.text = "");
       Tui_notty.invalidate_frame frame_diff;

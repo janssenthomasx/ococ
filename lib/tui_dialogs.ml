@@ -298,7 +298,7 @@ let settings =
     setting ~title:"Scrollbar" ~category:"Session"
       ~path:[ "session"; "scrollbar" ]
       ~description:"Whether a scrollbar is shown next to the chat"
-      ~default:(SBool true) ~values:bool_values ~labels:bool_labels
+      ~default:(SBool false) ~values:bool_values ~labels:bool_labels
       ~keywords:[ "scroll bar" ] ();
     setting ~title:"Scroll on send" ~category:"Session"
       ~path:[ "session"; "submit_scroll" ]

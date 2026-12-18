@@ -308,7 +308,7 @@ let () =
   in
   let state = Tui_app.create ~width:80 ~height:24 tui in
   assert (state.Tui_app.transcript_offset = None);
-  assert state.screens.session_scrollbar;
+  assert (not state.screens.session_scrollbar);
   let total, view, max_offset, offset =
     Tui_app.transcript_metrics state
   in
@@ -319,19 +319,19 @@ let () =
   let state, action =
     Tui_app.dispatch_command state "session.toggle.scrollbar"
   in
-  assert (not state.screens.session_scrollbar);
-  assert (
-    action
-    = Tui_app.Setting_changed
-        ("session.scrollbar", Tui_dialogs.SBool false));
-  let state, action =
-    Tui_app.dispatch_command state "session.toggle.scrollbar"
-  in
   assert state.screens.session_scrollbar;
   assert (
     action
     = Tui_app.Setting_changed
         ("session.scrollbar", Tui_dialogs.SBool true));
+  let state, action =
+    Tui_app.dispatch_command state "session.toggle.scrollbar"
+  in
+  assert (not state.screens.session_scrollbar);
+  assert (
+    action
+    = Tui_app.Setting_changed
+        ("session.scrollbar", Tui_dialogs.SBool false));
   (* page up unsticks by view/2 *)
   let state, _ = Tui_app.dispatch_command state "session.page.up" in
   assert (

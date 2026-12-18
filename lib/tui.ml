@@ -142,7 +142,10 @@ let create ?(agent = "build") ?(model = "") ?(provider = "")
     provider_label;
     variant;
     directory;
-    placeholder_index = 0;
+    (* prompt/index.tsx: placeholder starts at a random index *)
+    placeholder_index =
+      (Random.self_init ();
+       Random.int 1000);
     theme;
     color_enabled;
     thinking_show;

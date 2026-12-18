@@ -1,6 +1,9 @@
-(* Permission final confirmation (permission.shared.ts always stage):
-   select Always + enter opens Confirm/Cancel dialogue, no reply yet;
-   Confirm replies Always, Cancel/esc return to the options. *)
+(* Permission Always (routes/session/permission.tsx onSelect):
+   selecting Always + enter replies Always immediately in the
+   main TUI; the Confirm/Cancel stage is mini-only
+   (mini/permission.shared.ts). The always patterns preview
+   while the option is highlighted. app.exit bindings
+   (ctrl+c/ctrl+d) dismiss as reject. *)
 open Ocaml_opencode_lib
 
 let contains h n =
@@ -28,7 +31,7 @@ let decode_one bytes =
 let esc = decode_one "\027"
 let enter = decode_one "\r"
 let right = decode_one "\027[C"
-let left = decode_one "\027[D"
+let ctrl_d = decode_one "\004"
 
 let make () =
   let session = Session.create_new () in
@@ -43,23 +46,15 @@ let make () =
   in
   (request, Tui_live.request_permission state request)
 
-let to_always_confirm state =
-  let state, _ = Tui_live.step_term_event state right in
-  let state, action = Tui_live.step_term_event state enter in
+let () =
+  (* highlight Always previews patterns; enter replies at once *)
+  let request, state = make () in
+  let state, action = Tui_live.step_term_event state right in
   assert (action = Tui_live.Continue);
-  assert (Tui_live.awaiting_permission state);
   let text = render state in
   assert (contains text "Always allow");
-  assert (contains text "Confirm");
-  assert (contains text "Cancel");
-  assert (contains text "esc cancel");
   assert (contains text "always allow the following patterns");
-  state
-
-let () =
-  (* Always + enter -> confirmation; Confirm + enter -> Always reply *)
-  let request, state = make () in
-  let state = to_always_confirm state in
+  assert (not (contains text "Confirm"));
   let state, action = Tui_live.step_term_event state enter in
   (match action with
    | Tui_live.Permission_reply reply ->
@@ -67,30 +62,17 @@ let () =
        assert (reply.request_id = request.id)
    | _ -> assert false);
   assert (not (Tui_live.awaiting_permission state));
-  (* Cancel returns to options with Always selected; esc in confirm
-     stage also cancels back, then Once still replies immediately *)
+  (* esc dismisses as reject; ctrl+d (app.exit) also dismisses *)
   let _, state = make () in
-  let state = to_always_confirm state in
-  let state, _ = Tui_live.step_term_event state right in
-  let state, action = Tui_live.step_term_event state enter in
-  assert (action = Tui_live.Continue);
-  assert (contains (render state) "Allow once");
-  let state, action = Tui_live.step_term_event state enter in
-  assert (action = Tui_live.Continue);
-  assert (contains (render state) "Confirm");
-  let state, action = Tui_live.step_term_event state esc in
-  assert (action = Tui_live.Continue);
-  assert (contains (render state) "Allow once");
-  let state, _ = Tui_live.step_term_event state left in
-  let _, action = Tui_live.step_term_event state enter in
+  let _, action = Tui_live.step_term_event state esc in
   (match action with
    | Tui_live.Permission_reply reply ->
-       assert (reply.decision = Permission.Once)
+       assert (reply.decision = Permission.Reject)
    | _ -> assert false);
-  (* mouse geometry in confirm stage hits Confirm/Cancel *)
   let _, state = make () in
-  let state = to_always_confirm state in
-  assert (
-    Tui_live.permission_option_at ~width:100 state 4
-    = Some Mini_service.Confirm);
+  let _, action = Tui_live.step_term_event state ctrl_d in
+  (match action with
+   | Tui_live.Permission_reply reply ->
+       assert (reply.decision = Permission.Reject)
+   | _ -> assert false);
   print_endline "test_permfix ok"

@@ -270,27 +270,52 @@ let find name = List.find_opt (fun d -> d.name = name) definitions
    item is a string, a KeyStroke object, or a binding object with
    a key field. Resolve to the effective key list; unknown names
    are ignored by the original config layer. *)
+(* A binding string is comma-separated ("ctrl+p,ctrl+o" binds
+   both); a KeyStroke object {name,ctrl,shift,meta,super,hyper}
+   composes modifier prefixes; a binding object wraps either
+   under its key field. *)
+let split_keys key =
+  if key = "none" then []
+  else
+    String.split_on_char ',' key
+    |> List.map String.trim
+    |> List.filter (fun key -> key <> "" && key <> "none")
+
+let keystroke_key item =
+  match Json.find "name" item with
+  | Some (Json.String name) ->
+      let flag field =
+        Json.find field item = Some (Json.Bool true)
+      in
+      Some
+        ((if flag "ctrl" then "ctrl+" else "")
+        ^ (if flag "meta" then "alt+" else "")
+        ^ (if flag "super" then "super+" else "")
+        ^ (if flag "hyper" then "hyper+" else "")
+        ^ (if flag "shift" then "shift+" else "")
+        ^ name)
+  | _ -> None
+
+let keys_of_item = function
+  | Json.String key -> split_keys key
+  | Json.Object _ as item -> (
+      match Json.find "key" item with
+      | Some (Json.String key) -> split_keys key
+      | Some (Json.Object _ as stroke) -> (
+          match keystroke_key stroke with
+          | Some key -> [ key ]
+          | None -> [])
+      | _ -> (
+          match keystroke_key item with
+          | Some key -> [ key ]
+          | None -> []))
+  | _ -> []
+
 let keys_of_value = function
   | Json.Bool false -> Some []
   | Json.String "none" -> Some []
-  | Json.String key -> Some [ key ]
-  | Json.Array items ->
-      let keys =
-        List.filter_map
-          (function
-            | Json.String key -> Some key
-            | Json.Object _ as item -> (
-                match Json.find "key" item with
-                | Some (Json.String key) -> Some key
-                | _ -> None)
-            | _ -> None)
-          items
-      in
-      Some keys
-  | Json.Object _ as item -> (
-      match Json.find "key" item with
-      | Some (Json.String key) -> Some [ key ]
-      | _ -> None)
+  | Json.Array items -> Some (List.concat_map keys_of_item items)
+  | (Json.String _ | Json.Object _) as item -> Some (keys_of_item item)
   | _ -> None
 
 let split_default default =
@@ -320,7 +345,7 @@ let resolve config =
 let leader_of config =
   match List.assoc_opt "leader" (resolve config) with
   | Some (key :: _) -> key
-  | _ -> leader_default
+  | _ -> ""
 
 (* Expand <leader> in a binding key with the effective leader. *)
 let expand_leader ~leader key =
@@ -339,8 +364,10 @@ let expand_leader ~leader key =
 let keys_for bindings name =
   Option.value (List.assoc_opt name bindings) ~default:[]
 
+(* leader false/"none" disables the leader layer entirely
+   (context/keymap.tsx: no timed leader registered) *)
 let leader_key bindings =
-  match keys_for bindings "leader" with key :: _ -> key | [] -> leader_default
+  match keys_for bindings "leader" with key :: _ -> key | [] -> ""
 
 (* Shift is carried by the character itself on a plain keypress:
    the terminal reports "G" with no modifier, while bindings are
@@ -349,6 +376,39 @@ let leader_key bindings =
    sides so every spelling of the same physical key compares
    equal; ctrl/alt/super combos already arrive canonical. *)
 let normalize_key key =
+  (* keymap.tsx binding expander aliases, also after modifiers:
+     enter->return, esc->escape, pgup->pageup, pgdown->pagedown *)
+  let key =
+    let lower = String.lowercase_ascii key in
+    let alias name value =
+      if lower = name then Some value
+      else if
+        String.length lower > String.length name
+        && String.sub lower
+             (String.length lower - String.length name)
+             (String.length name)
+           = name
+        && lower.[String.length lower - String.length name - 1] = '+'
+      then
+        Some
+          (String.sub key 0
+             (String.length key - String.length name)
+          ^ value)
+      else None
+    in
+    match alias "enter" "return" with
+    | Some key -> key
+    | None -> (
+        match alias "esc" "escape" with
+        | Some key -> key
+        | None -> (
+            match alias "pgup" "pageup" with
+            | Some key -> key
+            | None -> (
+                match alias "pgdown" "pagedown" with
+                | Some key -> key
+                | None -> key)))
+  in
   if String.length key = 1 && key.[0] >= 'A' && key.[0] <= 'Z' then
     "shift+" ^ String.make 1 (Char.lowercase_ascii key.[0])
   else if key = "shift+?" || key = "shift+/" then "?"
@@ -370,8 +430,8 @@ let matches bindings name key =
    whose binding is <leader><key> (first definition wins, matching
    registration order; session.tab.select.N precedes quick_switch
    in effect for digits via the tab layer in tui_app). *)
-let leader_command bindings key =
-  List.find_map
+let leader_commands bindings key =
+  List.filter_map
     (fun (definition : definition) ->
       if
         List.exists
@@ -385,5 +445,10 @@ let leader_command bindings key =
       then Some definition.name
       else None)
     definitions
+
+let leader_command bindings key =
+  match leader_commands bindings key with
+  | command :: _ -> Some command
+  | [] -> None
 
 let is_leader_key bindings key = key_equal (leader_key bindings) key

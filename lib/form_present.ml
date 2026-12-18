@@ -216,6 +216,41 @@ let toggle_multi view (field : field) value =
   in
   set_answer view field.key (Json.Array values)
 
+(* form.tsx submitInput: tab/shift-tab commit the in-progress
+   text/custom entry before switching fields, never discard it *)
+let commit_text view =
+  match current_field view with
+  | None -> view
+  | Some field ->
+      if textual field then
+        let text = String.trim view.text in
+        if field.type_ = "number" || field.type_ = "integer" then
+          match float_of_string_opt text with
+          | Some number
+            when field.type_ <> "integer" || Float.is_integer number ->
+              set_answer view field.key
+                (Json.Number
+                   (if Float.is_integer number then
+                      string_of_int (int_of_float number)
+                    else string_of_float number))
+          | _ -> view
+        else set_answer view field.key (Json.String view.text)
+      else if view.editing then
+        if field.type_ = "multiselect" then
+          let view =
+            if String.trim view.text = "" then view
+            else
+              toggle_multi view field
+                (Json.String (String.trim view.text))
+          in
+          { view with editing = false }
+        else
+          {
+            (set_answer view field.key (Json.String view.text)) with
+            editing = false;
+          }
+      else view
+
 let rec step_view view key =
   match key with
   | Escape_key ->
@@ -223,10 +258,14 @@ let rec step_view view key =
       else (view, Some Cancelled)
   | Tab_key ->
       if single view then (view, None)
-      else (focus_tab view (view.tab + 1), None)
+      else
+        let view = commit_text view in
+        (focus_tab view (view.tab + 1), None)
   | Shift_tab_key ->
       if single view then (view, None)
-      else (focus_tab view (view.tab - 1), None)
+      else
+        let view = commit_text view in
+        (focus_tab view (view.tab - 1), None)
   | _ -> (
       match current_field view with
       | None -> (

@@ -1822,6 +1822,14 @@ let open_dialog state kind =
                  })
                Tui_dialogs.settings)
           ~has_sessions:(state.sessions <> [])
+          ~has_variants:
+            (match
+               List.assoc_opt
+                 (tui.Tui.provider ^ "/" ^ tui.Tui.model)
+                 state.model_variants
+             with
+             | Some (_ :: _) -> true
+             | _ -> false)
           ~connected:
             (List.exists
                (fun (model : Tui_dialog.model_entry) ->
@@ -2538,6 +2546,20 @@ let dialog_on_move state kind dialog =
       | Some item when item.Tui_dialog.value <> "" ->
           jump_to_message state item.Tui_dialog.value
       | _ -> state)
+  | Themes -> (
+      (* dialog-theme-list.tsx: moving/filtering previews the
+         theme live; esc restores the initial theme (dialog
+         current), enter confirms and persists *)
+      match Tui_dialog.selected_option dialog with
+      | Some item ->
+          let state, _ = set_theme state item.Tui_dialog.value in
+          { state with dialog = Some (Themes, dialog) }
+      | None -> (
+          match dialog.Tui_dialog.current with
+          | Some initial ->
+              let state, _ = set_theme state initial in
+              { state with dialog = Some (Themes, dialog) }
+          | None -> state))
   | _ -> state
 
 (* Fork settle feeds (dialog-fork.tsx): pending spinner while
@@ -3561,7 +3583,11 @@ let rec dispatch_command state command =
            (close_dialog (jump_to_message state (Message.id message)), Continue)
        | None -> (state, Continue))
   | "session.find" ->
-      (set_toast state (Some "Find in session"), Continue)
+      (* routes/session: enabled only with the session-find
+         experiment; disabled command is swallowed silently *)
+      if state.screens.experiments_flag_enabled "session-find" then
+        (set_toast state (Some "Find in session"), Continue)
+      else (state, Continue)
   | "command.palette.show" -> (open_dialog state Palette, Continue)
   | "model.list" ->
       (open_dialog { state with model_integration = None } Models, Continue)
@@ -5610,6 +5636,15 @@ let tab_key_of_event (event : Notty.Unescape.event) =
       Some
         (if Tui_notty.has_mod mods `Shift then Tui_sidebar.Alt_shift_up
          else Tui_sidebar.Alt_up)
+  | `Key (`ASCII c, mods)
+    when Tui_notty.has_mod mods `Ctrl && c >= '0' && c <= '9' ->
+      Some
+        (Tui_sidebar.Leader_digit
+           (if c = '0' then 10 else Char.code c - Char.code '0'))
+  | `Key (`ASCII ('i' | 'I'), mods)
+    when Tui_notty.has_mod mods `Ctrl
+         && not (Tui_notty.has_mod mods `Meta) ->
+      Some Tui_sidebar.Ctrl_i
   | _ ->
       if Tui_notty.is_ctrl 't' event then
         match event with
@@ -7159,20 +7194,53 @@ let autocomplete_lines ?color ~width state =
             ("  " ^ Tui_input.autocomplete_empty_message ac.mode);
         ]
       else
+        (* autocomplete.tsx scrollbox: height min(10,count), the
+           selected row is always revealed (window follows it) *)
+        let total = List.length ac.options in
+        let start =
+          if ac.selected < 10 then 0
+          else min (ac.selected - 9) (max 0 (total - 10))
+        in
         ac.options
-        |> List.filteri (fun i _ -> i < 10)
-        |> List.mapi (fun i (option : Tui_input.completion_option) ->
+        |> List.filteri (fun i _ -> i >= start && i < start + 10)
+        |> List.mapi (fun offset (option : Tui_input.completion_option) ->
+               let i = start + offset in
                let selected = i = ac.selected in
+               let collapse text =
+                 text |> String.split_on_char ' '
+                 |> List.filter (fun part -> part <> "")
+                 |> String.concat " "
+               in
                let description =
                  match option.description with
-                 | Some description -> "  " ^ description
+                 | Some description -> " " ^ collapse description
                  | None -> ""
                in
-               line
-                 (if selected then theme.text_base else theme.text_muted)
-                 selected
-                 ((if selected then "┃ " else "  ") ^ option.display
-                  ^ description))
+               let kind =
+                 match option.kind with
+                 | Tui_input.OSkill -> " skill"
+                 | Tui_input.OAgent -> " agent"
+                 | Tui_input.OReference -> " reference"
+                 | Tui_input.OFile | Tui_input.OCommand -> ""
+               in
+               let bg =
+                 if selected then
+                   theme.background_action_primary.focused
+                 else bg
+               in
+               let inner = max 1 (width - 1) in
+               let visible =
+                 Tui.truncate inner
+                   ((if selected then "┃ " else "  ") ^ option.display
+                    ^ description ^ kind)
+               in
+               styled ?color state ~fg:theme.text_base ~bg
+                 ~bold:selected visible
+               ^ styled ?color state ~bg
+                   (String.make
+                      (max 0 (inner - Tui.text_width visible))
+                      ' ')
+               ^ styled ?color state ~fg:theme.border_base ~bg "┃")
 
 (* Prompt area from the input state: multiline textarea lines
    (maxHeight max(6, height/3), component/prompt), metadata row,
@@ -9710,7 +9778,6 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                   (render_lines ~color:false ~width:w ~height:h state)
                   sel
               in
-              let state = { state with text_selection = None } in
               if text = "" then (state, Continue)
               else
                 ( show_toast state
@@ -9732,7 +9799,6 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
             (render_lines ~color:false ~width:w ~height:h state)
             (Option.get state.text_selection)
         in
-        let state = { state with text_selection = None } in
         if text = "" then (state, Continue)
         else
           ( show_toast state
@@ -10851,7 +10917,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
             if text = "" then
               ({ state with text_selection = None }, Continue)
             else
-              ( show_toast { state with text_selection = None }
+              ( show_toast state
                   (Tui_screens.toast_make
                      ~variant:Tui_screens.Toast_info
                      "Copied to clipboard"),
@@ -12637,7 +12703,16 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                   else state
                 in
                 (state, Continue)
-            | Tui_dialog.Close -> (close_dialog state, Continue)
+            | Tui_dialog.Close ->
+                let state =
+                  if kind = Themes then
+                    match dialog.Tui_dialog.current with
+                    | Some initial ->
+                        fst (set_theme state initial)
+                    | None -> state
+                  else state
+                in
+                (close_dialog state, Continue)
             | Tui_dialog.Select value -> select_dialog state kind value)
         | None ->
             if
@@ -12717,8 +12792,29 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                    | Some command -> dispatch_command state command.id
                    | None -> (
                        match
-                         Tui_keybind.leader_command
-                           state.screens.keybinds key
+                         (* Shared leader keys resolve by layer
+                            enablement, not definition order:
+                            <leader>q is session.queued_prompts
+                            when prompts are queued, else app.exit
+                            only while the prompt is empty
+                            (app.tsx app.exit layer, routes/session
+                            queued_prompts enabled guard); a
+                            non-empty prompt swallows the key. *)
+                         let commands =
+                           Tui_keybind.leader_commands
+                             state.screens.keybinds key
+                         in
+                         if
+                           List.mem "session.queued_prompts" commands
+                           && queued_for_current state <> []
+                         then Some "session.queued_prompts"
+                         else
+                           List.find_opt
+                             (fun command ->
+                               command <> "session.queued_prompts"
+                               && (command <> "app.exit"
+                                  || state.input.text = ""))
+                             commands
                        with
                        | Some command ->
                            (* prompt/index.tsx: prompt.images.view

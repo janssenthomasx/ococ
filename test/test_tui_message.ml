@@ -72,7 +72,7 @@ let () =
           = []);
   (* assistant text part paddingLeft 3 + markdown conceal *)
   let assistant =
-    Message.assistant ~agent:"build"
+    Message.assistant ~agent:"build" ~finish:"stop"
       ~model:{ Message.id = "m1"; providerID = "p1"; variant = None }
       [ Message.Text
           { text = "# Title\n\nHello **bold** and `code` and [x](https://e.x)";
@@ -233,7 +233,8 @@ let () =
   let text =
     join (Tui_message.diff_lines ~color:false ~width:60 patch)
   in
-  assert (contains text "@@ -1,3 +1,3 @@");
+  (* patch-diff.tsx: first hunk header row is not rendered *)
+  assert (not (contains text "@@ -1,3 +1,3 @@"));
   assert (contains text "-old line");
   assert (contains text "+new line");
   assert (contains text " context");
@@ -248,7 +249,7 @@ let () =
   let auto_narrow =
     Tui_message.diff_lines ~color:false ~width:120 patch
   in
-  assert (List.length auto_narrow = 5);
+  assert (List.length auto_narrow = 4);
   (* edit tool with metadata diff *)
   let edit =
     tool "edit"

@@ -1235,6 +1235,10 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
     session_scrollbar =
       (match Tui_effects.get_path config [ "session"; "scrollbar" ] with
        | Some (Json.Bool value) -> value
+       | _ -> false);
+    mouse_enabled =
+      (match Tui_effects.get_path config [ "mouse" ] with
+       | Some (Json.Bool value) -> value
        | _ -> true);
     session_thinking_show =
       (match Tui_effects.get_path config [ "session"; "thinking" ] with

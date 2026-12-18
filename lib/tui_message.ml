@@ -2512,7 +2512,20 @@ let diff_lines ?(color = true) ?(theme = Tui_theme.default) ?(view = Auto)
     | Auto -> if width > 120 then Split else Unified
     | v -> v
   in
-  let rows = parse_diff patch in
+  let rows =
+    (* patch-diff.tsx: only hunks after the first get a header
+       row; DiffRenderable does not render @@ itself *)
+    let seen_hunk = ref false in
+    parse_diff patch
+    |> List.filter (function
+         | Hunk _ ->
+             if !seen_hunk then true
+             else begin
+               seen_hunk := true;
+               false
+             end
+         | _ -> true)
+  in
   let max_no =
     List.fold_left
       (fun acc row ->
@@ -2683,7 +2696,21 @@ let text_part_lines ?(color = true) ?(theme = Tui_theme.default)
       (markdown_lines ~color ~theme ~mode ~width:(max 1 (width - 3)) text)
 
 (* message-parts.tsx reasoningContent *)
-let reasoning_content text = trim (replace_all ~pattern:"[REDACTED]" ~with_:"" text)
+let reasoning_content text =
+  (* message-parts.tsx: only the first [REDACTED] is stripped *)
+  let pattern = "[REDACTED]" in
+  let plen = String.length pattern and tlen = String.length text in
+  let rec find i =
+    if i + plen > tlen then None
+    else if String.sub text i plen = pattern then Some i
+    else find (i + 1)
+  in
+  trim
+    (match find 0 with
+     | None -> text
+     | Some i ->
+         String.sub text 0 i
+         ^ String.sub text (i + plen) (tlen - i - plen))
 
 (* context/thinking.ts reasoningSummary *)
 let reasoning_summary text =
@@ -3003,13 +3030,17 @@ let plain_body ~color ~theme ?fg lines =
   map_tail (fun l -> (l, styled ~color fg l)) lines
 
 let collapse_output output max_lines =
+  (* util/collapse-tool-output.ts: overflow keeps the tail,
+     prefixed with "(N earlier lines)" *)
   let lines = String.split_on_char '\n' output in
-  if List.length lines <= max_lines then lines
+  let total = List.length lines in
+  if total <= max_lines then lines
   else
-    let visible = filteri_tail (fun i _ -> i < max_lines) lines in
-    mapi_tail
-      (fun i l -> if i = max_lines - 1 then l ^ "…" else l)
-      visible
+    let keep = max 1 (max_lines - 1) in
+    let earlier = total - keep in
+    Printf.sprintf "(%d earlier line%s)" earlier
+      (if earlier = 1 then "" else "s")
+    :: filteri_tail (fun i _ -> i >= earlier) lines
 
 let metadata_files metadata =
   match List.assoc_opt "files" metadata with
@@ -3473,16 +3504,72 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                ~complete:(status = "completed" || status = "error")
                (if status = "error" then "Todo update failed"
                 else "Cleared todos"))
-       | "question" ->
-           let count =
+       | "question" -> (
+           (* Question: with metadata.answers, a "# Questions"
+              block of muted question + base answer per item *)
+           let questions =
              match List.assoc_opt "questions" input with
-             | Some (Message.Array items) -> List.length items
-             | _ -> 0
+             | Some (Message.Array items) ->
+                 List.map
+                   (function
+                     | Message.Object fields ->
+                         Option.value
+                           (json_string fields "question")
+                           ~default:""
+                     | _ -> "")
+                   items
+             | _ -> []
            in
-           row ~icon:"→" ~pending:"Asking questions…"
-             ~complete:(count > 0)
-             (Printf.sprintf "Asked %d question%s" count
-                (if count <> 1 then "s" else ""))
+           let answers =
+             match List.assoc_opt "answers" metadata with
+             | Some (Message.Array items) ->
+                 Some
+                   (List.map
+                      (function
+                        | Message.Array values ->
+                            List.filter_map
+                              (function
+                                | Message.String value -> Some value
+                                | _ -> None)
+                              values
+                        | Message.String value -> [ value ]
+                        | _ -> [])
+                      items)
+             | _ -> None
+           in
+           match answers with
+           | Some answers ->
+               let body =
+                 questions
+                 |> List.mapi (fun index question ->
+                        let answer =
+                          match List.nth_opt answers index with
+                          | Some (_ :: _ as values) ->
+                              String.concat ", " values
+                          | _ -> "(no answer)"
+                        in
+                        (if index = 0 then [] else [ ("", "") ])
+                        @ [
+                            ( question,
+                              styled ~color theme.Tui_theme.text_muted
+                                question );
+                            ( answer,
+                              styled ~color theme.Tui_theme.text_base
+                                answer );
+                          ])
+                 |> concat_tail
+               in
+               block_tool_lines ~color ~theme ~width
+                 (( "# Questions",
+                    styled ~color theme.Tui_theme.text_base
+                      "# Questions" )
+                  :: body)
+           | None ->
+               let count = List.length questions in
+               row ~icon:"→" ~pending:"Asking questions…"
+                 ~complete:(count > 0)
+                 (Printf.sprintf "Asked %d question%s" count
+                    (if count <> 1 then "s" else "")))
        | "skill" ->
            let name =
              match json_string metadata "name" with
@@ -3614,7 +3701,8 @@ let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(agent_index = 0) ?model_name ?duration ?tokens_per_second
     ?copy_icon ~width (message : Message.t) =
   match message with
-  | Message.Assistant { base = msg_base; agent; model; error; _ } ->
+  | Message.Assistant
+      { base = msg_base; agent; model; error; retry; _ } ->
       let interrupted =
         match error with
         | Some e -> e.message = "Step interrupted"
@@ -3644,12 +3732,37 @@ let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
               ^ base "/models";
               "";
             ]
-        | Some e when not interrupted ->
+        | Some e when not interrupted && retry = None ->
             [ "   "
               ^ styled ~color theme.Tui_theme.text_feedback_error.base
-                  ("Error: " ^ e.message);
+                  ("Error: "
+                  ^ if e.message = "" then "Unknown error" else e.message);
               "" ]
         | _ -> []
+      in
+      let retry_lines =
+        match retry with
+        | Some retry ->
+            let seconds =
+              max 0
+                (Int64.to_int
+                   (Int64.div
+                      (Int64.sub retry.at (Message.now_ms ()))
+                      1000L))
+            in
+            [
+              "   "
+              ^ styled ~color
+                  theme.Tui_theme.text_feedback_warning.base
+                  (Printf.sprintf
+                     "\u{26a0} %s \u{00b7} attempt %d \u{00b7} %s"
+                     (if seconds > 0 then
+                        Printf.sprintf "Retrying in %ds" seconds
+                      else "Retry due")
+                     retry.attempt retry.error.message);
+              "";
+            ]
+        | None -> []
       in
       let agent_fg =
         if error <> None then theme.Tui_theme.text_muted
@@ -3678,7 +3791,7 @@ let assistant_footer_lines ?(color = true) ?(theme = Tui_theme.default)
                  " \u{2713}"
            | None -> "")
       in
-      append_tail error_lines [ footer ]
+      append_tail (append_tail error_lines retry_lines) [ footer ]
   | _ -> []
 
 (* config session.thinking defaults to "hide"
@@ -3695,7 +3808,8 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
   match message with
   | Message.User _ ->
       user_lines ~color ~theme ~agent_index ~pending ~width message
-  | Message.Assistant { content; base; time_completed; _ } ->
+  | Message.Assistant
+      { content; base; time_completed; finish; error; retry; _ } ->
       let rec render index acc = function
         | [] -> concat_tail (List.rev acc)
         | Message.Reasoning _ :: _ as rest
@@ -3755,13 +3869,25 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
                     (Int64.sub completed base.time_created)))
         | None, None -> None
       in
-      append_tail parts
-        (append_tail
-           (if parts = [] then [] else [ "" ])
-           (assistant_footer_lines ~color ~theme ~agent_index ?model_name
-          ?tokens_per_second:
-            (if tps then tokens_per_second else None)
-          ?duration ?copy_icon ~width message))
+      (* rows.ts: footer row only for terminal steps
+         (finish not tool-calls/unknown, or error) or retry *)
+      let terminal =
+        error <> None
+        || match finish with
+           | Some ("tool-calls" | "unknown") -> false
+           | Some _ -> true
+           | None -> false
+      in
+      if terminal || retry <> None then
+        append_tail parts
+          (append_tail
+             (if parts = [] then [] else [ "" ])
+             (assistant_footer_lines ~color ~theme ~agent_index
+                ?model_name
+                ?tokens_per_second:
+                  (if tps then tokens_per_second else None)
+                ?duration ?copy_icon ~width message))
+      else parts
   | Message.AgentSelected { agent; previous; _ } ->
       let text =
         match previous with
@@ -3867,18 +3993,76 @@ let message_lines ?(color = true) ?(theme = Tui_theme.default)
       in
       block_tool_lines ~color ~theme ~width
         (append_tail (append_tail command_lines output_lines) error_lines)
-  | Message.Compaction { status; _ } -> (
-      match status with
-      | Message.Compaction_running _ ->
-          inline_tool_row ~color ~theme ~icon:"◈" ~pending:"Compaction"
-            ~complete:false "Compaction"
-      | Message.Compaction_completed _ ->
-          inline_tool_row ~color ~theme ~icon:"◈" ~pending:"Compaction"
-            ~complete:true "Compaction"
-      | Message.Compaction_failed { error; _ } ->
-          [ "   "
-            ^ styled ~color theme.Tui_theme.text_feedback_error.base
-                ("Error: " ^ error.message) ])
+  | Message.Compaction { status; _ } ->
+      (* CompactionMessage: centered divider with label, usage,
+         then the summary markdown (paddingLeft 3) *)
+      let cancelled, failed, label, summary, tokens =
+        match status with
+        | Message.Compaction_running { summary } ->
+            (false, false, "Compaction", summary, None)
+        | Message.Compaction_completed
+            { summary; tokens; native_messages; _ } ->
+            ( false,
+              false,
+              (if native_messages <> None then "Provider compaction"
+               else "Compaction"),
+              summary,
+              tokens )
+        | Message.Compaction_failed { error; tokens; _ } ->
+            let cancelled = error.type_ = "aborted" in
+            ( cancelled,
+              not cancelled,
+              "Compaction",
+              (if cancelled then "" else error.message),
+              tokens )
+      in
+      let usage =
+        match (status, tokens) with
+        | Message.Compaction_running _, _ | _, None -> ""
+        | _, Some tokens ->
+            let input =
+              tokens.Message.input +. tokens.cache_read
+              +. tokens.cache_write
+            in
+            let output = tokens.output +. tokens.reasoning in
+            if input +. output <= 0. then ""
+            else
+              Printf.sprintf " \u{00b7} %d in \u{00b7} %d out"
+                (int_of_float input) (int_of_float output)
+      in
+      let icon =
+        match status with
+        | Message.Compaction_running _ -> "⋯ "
+        | Message.Compaction_failed _ when failed -> "✗ "
+        | _ -> ""
+      in
+      let center =
+        " " ^ icon ^ label
+        ^ (if cancelled then " \u{00b7} cancelled" else "")
+        ^ usage ^ " "
+      in
+      let fg =
+        if failed then theme.Tui_theme.text_feedback_error.base
+        else theme.Tui_theme.text_muted
+      in
+      let side = max 0 ((width - Tui.text_width center) / 2) in
+      let divider =
+        styled ~color fg
+          (String.concat ""
+             (List.init side (fun _ -> "─"))
+          ^ center
+          ^ String.concat ""
+              (List.init
+                 (max 0 (width - side - Tui.text_width center))
+                 (fun _ -> "─")))
+      in
+      let summary = trim summary in
+      if summary = "" then [ divider ]
+      else
+        divider :: ""
+        :: indent3
+             (markdown_lines ~color ~theme
+                ~width:(max 1 (width - 3)) summary)
 
 (* Reasoning group keys in transcript order (group-view.tsx
    disclosure ids): one per consecutive reasoning run, merging

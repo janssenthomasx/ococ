@@ -1192,10 +1192,10 @@ let write_stdout_early text =
     ignore (Unix.write Unix.stdout bytes 0 (Bytes.length bytes))
   with Unix.Unix_error _ -> ()
 
-let create_term () =
+let create_term ?(mouse = true) () =
   disable_cr_translation ();
-  let term = Notty_unix.Term.create ~mouse:true ~bpaste:true () in
-  write_stdout_early "\027[?1003h";
+  let term = Notty_unix.Term.create ~mouse ~bpaste:true () in
+  if mouse then write_stdout_early "\027[?1003h";
   term
 
 let release_term term =
