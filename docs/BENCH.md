@@ -155,3 +155,32 @@ catalog 快照）。
 - 墙钟中位被争用放大，不能与第一轮直接比较；min 仍显示
   OCaml 版启动约 18–34 ms、原版约 0.8–2.7 s。机器空闲时
   应重跑更新启动/冷编译数据。
+
+## 2026-12-18 轮：ococ 0.1.18 vs 官方 v2.5.1（release 二进制）
+
+脚本 `bench/perf.py`（同机同法）：体积/安装目录、冷 `models`
+后 home 数据目录占用、`--version`/`--help`/`models` 冷热时间与
+`ru_maxrss` 峰值、pty TUI 首输出与 5s idle 进程树 RSS。
+环境 Linux 7.0.0-57 x86_64、4 CPU、8 GiB，测量时机器有并发负载，
+墙钟为中位（启动类 11 次、models 热 5 次）。
+
+| 指标 | ococ 0.1.18 | 官方 v2.5.1 |
+|---|---:|---:|
+| 二进制 | 20.73 MiB + sqrequest 1.56 MiB = 22.30 MiB | 261.63 MiB |
+| 下载包 | 7.59 MiB (.tgz) | 本地无安装包，未测 |
+| 安装目录 | 22.30 MiB（两个文件） | 261.6 MiB (~/.opencode) |
+| 冷 models 后 home 占用 | 2.88 MiB | 1.32 MiB |
+| --version 中位 / 峰值 RSS | 21.5 ms / 24.5 MiB | 127.9 ms / 84.0 MiB |
+| --help 中位 / 峰值 RSS | 21.8 ms / 24.5 MiB | 123.9 ms / 84.1 MiB |
+| models 冷 | 813 ms / 75.8 MiB | 4923 ms / 84.0 MiB |
+| models 热中位 | 94 ms / 46.1 MiB | 160 ms / 83.9 MiB |
+| TUI 首输出 | 18–47 ms | 136–314 ms |
+| TUI idle RSS（进程树，两轮） | 110–126 MiB | 173–575 MiB |
+| TUI 5s 峰值 RSS | 133–147 MiB | 211–644 MiB |
+| 长会话峰值 RSS | 134 MiB 最坏（LOWMEM-512M.md） | 未同法测 |
+| 流式帧成本 | 2.52 ms avg，60fps cadence | 未同法测 |
+
+口径说明：官方 TUI 两轮 idle RSS 差异大（575→173 MiB，疑
+service 热身），故报区间；ococ home 占用大于官方（catalog
+解码缓存）；长会话与流式帧官方无同法数据，不编造对照。
+512 MiB 为推荐内存下限（最坏峰值 134 MiB，约 3.8 倍余量）。

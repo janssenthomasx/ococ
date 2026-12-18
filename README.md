@@ -13,6 +13,35 @@ The original opencode source is shallow-cloned next door at
 compiled or run. The installed original binary (v2.5.1) is used only
 for behavior comparison (`--help`, `debug paths`, conformance diffs).
 
+## Performance vs official opencode 性能对照 (2026-12-18, ococ 0.1.18 vs official v2.5.1)
+
+Same machine (Linux x86_64, 4 CPU, 8 GiB), same method, release
+binaries. Reproduce: `python3 bench/perf.py <ococ-bin-dir> ~/.opencode/bin/opencode`.
+Full method and caveats in `docs/BENCH.md`.
+
+| Metric 指标 | ococ 0.1.18 | Official 官方 v2.5.1 | Ratio 倍率 |
+|---|---:|---:|---:|
+| Binary size 二进制体积 | 20.73 MiB + sqrequest 1.56 MiB = 22.30 MiB | 261.63 MiB | 11.7x smaller 小 |
+| Download package 下载包 | 7.59 MiB (.tgz) | not measured locally 本地无安装包 | — |
+| Install dir 安装目录占用 | 22.30 MiB (two files 两个文件) | 261.6 MiB (~/.opencode) | 11.7x smaller 小 |
+| Home disk after cold `models` 冷启动后数据目录 | 2.88 MiB | 1.32 MiB | official smaller 官方更小 |
+| `--version` median 启动中位 | 21.5 ms | 127.9 ms | 5.9x faster 快 |
+| `--help` median 启动中位 | 21.8 ms | 123.9 ms | 5.7x faster 快 |
+| `--help` peak RSS 峰值内存 | 24.5 MiB | 84.1 MiB | 3.4x less 少 |
+| `models` cold 冷启动 | 813 ms, 75.8 MiB | 4923 ms, 84.0 MiB | 6.1x faster 快 |
+| `models` hot 热启动 median | 94 ms, 46.1 MiB | 160 ms, 83.9 MiB | 1.7x faster 快 |
+| TUI first output 首帧输出 | 18–47 ms | 136–314 ms | faster 快 |
+| TUI idle RSS 空闲内存 (process tree 进程树) | 110–126 MiB | 173–575 MiB | less 少 |
+| TUI peak RSS 峰值内存 (5 s idle) | 133–147 MiB | 211–644 MiB | less 少 |
+| Long-session peak RSS 长会话峰值 | 134 MiB worst case 最坏 (docs/LOWMEM-512M.md) | not measured same-method 未同法测 | — |
+| Streaming frame cost 流式帧成本 | 2.52 ms avg, 60 fps cadence | not measured same-method 未同法测 | — |
+
+Notes: no Bun/Node/curl needed (sqrequest is a separate OCaml
+program next to the executable; download both release assets into
+the same directory). Recommended minimum RAM 512 MiB; worst
+measured peak 134 MiB. Official TUI RSS varied widely between
+first and second runs (575 → 173 MiB idle), so ranges are shown.
+
 ## Status (2026-12-17, batches 1–10 + audit/gap 1–22/wiring batches + user-test fixes integrated; releases v2.5.1-0.1.0 to 0.1.5)
 
 - 239 library modules (~251k lines), 284 test files (~89k test
