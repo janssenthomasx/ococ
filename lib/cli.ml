@@ -12824,6 +12824,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
      it (plugin JS hooks, MCP registry cache, session reads are not
      safe for concurrent builds) *)
   let build_data_mutex = Mutex.create () in
+  let last_plugin_slot_texts = ref [] in
   let build_data_inner ?(light = false) () =
     ctx.refresh_connected ();
     let started = Unix.gettimeofday () in
@@ -12925,12 +12926,16 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       ~plugin_slot_texts:
         (match !tui_plugin_slots_hook with
          | Some slots ->
-             fst
-               (slots
-                  {
-                    Tui_plugin_js.default_slot_input with
-                    session_id = !current_session.Session.id;
-                  })
+             let texts =
+               fst
+                 (slots
+                    {
+                      Tui_plugin_js.default_slot_input with
+                      session_id = !current_session.Session.id;
+                    })
+             in
+             last_plugin_slot_texts := texts;
+             texts
          | None -> [])
       ?plugin_panel:
         (match !tui_plugin_panel_hook with
@@ -13003,8 +13008,8 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
      dialog data), one after MCP/update settle *)
   let startup_data : Tui_wiring.data list ref = ref [] in
   let startup_data_mutex = Mutex.create () in
-  let push_startup_data () =
-    let data = build_data () in
+  let push_startup_data ?light () =
+    let data = build_data ?light () in
     Mutex.lock startup_data_mutex;
     startup_data := !startup_data @ [ data ];
     Mutex.unlock startup_data_mutex
@@ -13022,7 +13027,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
          (match !tui_plugin_startup_hook with
           | Some start -> (try start ctx with _ -> ())
           | None -> ());
-         push_startup_data ())
+         push_startup_data ~light:true ())
        ());
   ignore
     (Thread.create
@@ -13037,13 +13042,19 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
             the light first-frame build, bounded so a hung server
             still lands plugin state *)
          let deadline = Unix.gettimeofday () +. 10. in
+         let was_pending =
+           (not !mcp_connected) || Tui_data.update_pending ()
+         in
          while
            (not !mcp_connected || Tui_data.update_pending ())
            && Unix.gettimeofday () < deadline
          do
            Thread.delay 0.05
          done;
-         push_startup_data ())
+         (* already settled before the wait: the push above
+            already carries MCP/update state; a third full
+            build_data was pure startup CPU/heap churn *)
+         if was_pending then push_startup_data ())
          (* No Gc.compact here: it held the runtime lock for
             100-200ms two seconds after startup, freezing typing
             mid-keystroke to return catalog-parse heap pages.
@@ -13289,13 +13300,23 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
               | None -> ());
           on_plugin_slots =
             (fun input ->
-              Mutex.lock build_data_mutex;
-              Fun.protect
-                ~finally:(fun () -> Mutex.unlock build_data_mutex)
-                (fun () ->
-                  match !tui_plugin_slots_hook with
-                  | Some slots -> slots input
-                  | None -> ([], [])));
+              (* Idle-tick poll on the UI thread: a refresh thread
+                 holds build_data_mutex for a whole full build
+                 (git scans, catalog projections), and blocking
+                 here queued keystrokes behind it -- the first-key
+                 echo lag at startup. Serve the last texts while a
+                 build is in flight; the next tick re-polls. *)
+              if Mutex.try_lock build_data_mutex then
+                Fun.protect
+                  ~finally:(fun () -> Mutex.unlock build_data_mutex)
+                  (fun () ->
+                    match !tui_plugin_slots_hook with
+                    | Some slots ->
+                        let texts, events = slots input in
+                        last_plugin_slot_texts := texts;
+                        (texts, events)
+                    | None -> ([], []))
+              else (!last_plugin_slot_texts, []));
           on_plugin_command =
             (fun on_dialog id input ->
               Mutex.lock build_data_mutex;

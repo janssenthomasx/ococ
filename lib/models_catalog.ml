@@ -2952,6 +2952,11 @@ let catalog_of_json_text text =
         | (start, stop) :: rest -> (
             match Json.parse (String.sub text start (stop - start)) with
             | Ok value when valid value ->
+                (* cold-start decode runs on the startup thread
+                   beside the TUI loop; yield per provider so a
+                   keystroke typed during catalog load echoes
+                   instead of queueing behind ~1s of parse *)
+                Thread.yield ();
                 let snapshot = snapshot_of_json value in
                 if stop - start > 262144 then Gc.minor ();
                 (match snapshot with
