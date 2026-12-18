@@ -10536,6 +10536,35 @@ let run_remote ~endpoint ~(options : Run_cmd.options) ~sink ~directory ~piped =
                 | Run_cmd.Text_file _ -> None)
               file_parts
           in
+          (* run.ts parseRunModel + session-target: the explicit -m
+             model rides session.create and, for a resumed/forked
+             session, session.switchModel before the prompt (same for
+             --agent / switchAgent). Dropping it made run --server
+             silently use the server default model. *)
+          let model_result =
+            match options.Run_cmd.model with
+            | None | Some "" -> Ok None
+            | Some value -> (
+                match Model_ref.parse value with
+                | Ok ref -> Ok (Some ref)
+                | Error message -> Error message)
+          in
+          match model_result with
+          | Error message -> fail message
+          | Ok model_ref ->
+          let model_json =
+            match model_ref with
+            | None -> None
+            | Some ref ->
+                Some
+                  (Json.Object
+                     ([ ("providerID", Json.String ref.Model_ref.provider_id);
+                        ("id", Json.String ref.Model_ref.model_id) ]
+                     @
+                     match ref.Model_ref.variant with
+                     | Some variant -> [ ("variant", Json.String variant) ]
+                     | None -> []))
+          in
           let session_id =
             match options.Run_cmd.session with
             | Some id when id <> "" -> Some id
@@ -10578,6 +10607,9 @@ let run_remote ~endpoint ~(options : Run_cmd.options) ~sink ~directory ~piped =
                     @ (match options.Run_cmd.agent with
                        | Some agent -> [ ("agent", Json.String agent) ]
                        | None -> [])
+                    @ (match model_json with
+                       | Some model -> [ ("model", model) ]
+                       | None -> [])
                     @
                     match options.Run_cmd.title with
                     | Some title -> [ ("title", Json.String title) ]
@@ -10604,7 +10636,49 @@ let run_remote ~endpoint ~(options : Run_cmd.options) ~sink ~directory ~piped =
                     ("files", Json.Array files);
                     ("delivery", Json.String "steer") ]
               in
-              (match
+              (* noninteractive.ts lifecycle: switchAgent, then
+                 switchModel, then admit the prompt. *)
+              let switch path body =
+                match request ~method_:"POST" path (Some (Json.to_string body)) with
+                | Some (code, _) when code >= 200 && code < 300 -> Ok ()
+                | Some (_, text) ->
+                    let message =
+                      match Json.parse text with
+                      | Ok json -> (
+                          match
+                            Option.bind (Json.find "data" json)
+                              (Json.find "message")
+                          with
+                          | Some (Json.String message) -> message
+                          | _ -> (
+                              match Json.find "message" json with
+                              | Some (Json.String message) -> message
+                              | _ -> text))
+                      | Error _ -> text
+                    in
+                    Error message
+                | None -> Error "request failed"
+              in
+              let switched =
+                match options.Run_cmd.agent with
+                | Some agent ->
+                    switch
+                      ("/api/session/" ^ session_id ^ "/agent")
+                      (Json.Object [ ("agent", Json.String agent) ])
+                | None -> Ok ()
+              in
+              let switched =
+                match (switched, model_json) with
+                | Ok (), Some model ->
+                    switch
+                      ("/api/session/" ^ session_id ^ "/model")
+                      (Json.Object [ ("model", model) ])
+                | result, _ -> result
+              in
+              (match switched with
+               | Error message -> fail ~session_id message
+               | Ok () -> (
+              match
                  json_request ~method_:"POST"
                    ("/api/session/" ^ session_id ^ "/prompt")
                    (Some (Json.to_string payload))
@@ -10832,7 +10906,7 @@ let run_remote ~endpoint ~(options : Run_cmd.options) ~sink ~directory ~piped =
                            poll ()
                      end
                    in
-                   poll ()))
+                   poll ())))
 
 
 let run_command args =
