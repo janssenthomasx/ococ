@@ -421,6 +421,24 @@ let shape_of (r : image_request) =
 
 let size_string size = Printf.sprintf "%dx%d" size.width size.height
 
+let native_fields r =
+  match r.native with Some (Json.Object fields) -> fields | _ -> []
+
+let native_has r key = List.mem_assoc key (native_fields r)
+
+(* Typed native aliases lower to snake_case and are consumed; every
+   other native key passes through as written. *)
+let lower_native r aliases =
+  match r.native with
+  | Some (Json.Object fields) ->
+      Some
+        (Json.Object
+           (List.map
+              (fun (k, v) ->
+                (Option.value (List.assoc_opt k aliases) ~default:k, v))
+              fields))
+  | other -> other
+
 let one_per_request route (r : image_request) =
   match r.n with
   | None | Some 1 -> Ok ()
@@ -431,24 +449,101 @@ let one_per_request route (r : image_request) =
             of n=%d"
            n)
 
-let openai_images_body r =
-  let size =
-    match exact (Option.get (find_route "openai-images")) (shape_of r)
-            (limits ~max_edge:3840 ~min_pixels:655360 ~max_pixels:8294400
-               ~max_ratio:3. 16)
-    with
-    | Ok (Some s) -> Some (size_string s)
-    | _ -> None
+(* OpenAI Images (protocols/openai-images.ts): fixed size lists for
+   dall-e/gpt-image-1/chatgpt-image, free limits for later gpt-image,
+   pass-through multiple for gateway models. JSON edits carry
+   images/mask references; inline bytes upload multipart (caller). *)
+let openai_sizes model =
+  let id =
+    match String.rindex_opt model '/' with
+    | Some i -> String.sub model (i + 1) (String.length model - i - 1)
+    | None -> model
   in
-  merge_native
-    (obj
-       [
-         ("model", str r.model);
-         ("prompt", str r.prompt);
-         ("n", opt_int r.n);
-         ("size", opt_str size);
-       ])
-    r.native
+  let starts prefix =
+    String.length id >= String.length prefix
+    && String.sub id 0 (String.length prefix) = prefix
+  in
+  if starts "dall-e-2" then
+    `Fixed
+      (List.map (fun e -> { width = e; height = e }) [ 256; 512; 1024 ])
+  else if starts "dall-e-3" then
+    `Fixed
+      [
+        { width = 1024; height = 1024 };
+        { width = 1792; height = 1024 };
+        { width = 1024; height = 1792 };
+      ]
+  else if starts "gpt-image-1" || starts "chatgpt-image" then
+    `Fixed
+      [
+        { width = 1024; height = 1024 };
+        { width = 1536; height = 1024 };
+        { width = 1024; height = 1536 };
+      ]
+  else if starts "gpt-image-" then
+    `Limits
+      (limits ~max_edge:3840 ~min_pixels:655360 ~max_pixels:8294400
+         ~max_ratio:3. 16)
+  else `Limits (limits 16)
+
+let openai_reference value =
+  if String.length value > 4 && String.sub value 0 5 = "file_" then
+    obj [ ("file_id", str value) ]
+  else obj [ ("image_url", str value) ]
+
+let openai_images_body r =
+  let route = Option.get (find_route "openai-images") in
+  let mask =
+    match r.mask with
+    | Some _ as m -> m
+    | None -> (
+        match List.assoc_opt "mask" (native_fields r) with
+        | Some (Json.String m) -> Some m
+        | _ -> None)
+  in
+  if mask <> None && r.images = [] then
+    invalid route "An OpenAI image mask requires at least one input image"
+  else if native_has r "size" && is_requested (shape_of r) then
+    invalid route
+      "OpenAI native.size replaces aspect and resolution; set one or the other"
+  else
+    let size =
+      if not (is_requested (shape_of r)) then None
+      else
+        Some
+          (size_string
+             (match openai_sizes r.model with
+              | `Fixed sizes ->
+                  Option.get (nearest (shape_of r) sizes)
+              | `Limits lim -> fit (shape_of r) lim))
+    in
+    let native =
+      match lower_native r [ ("outputFormat", "output_format");
+                             ("outputCompression", "output_compression") ] with
+      | Some (Json.Object fields) ->
+          Some
+            (Json.Object
+               (List.filter
+                  (fun (k, _) -> k <> "partialImages" && k <> "mask")
+                  fields))
+      | other -> other
+    in
+    Ok
+      (merge_native
+         (obj
+            [
+              ("model", str r.model);
+              ("prompt", str r.prompt);
+              ( "images",
+                match r.images with
+                | [] -> None
+                | images ->
+                    Some (Json.Array (List.map openai_reference images)) );
+              ("mask", Option.map openai_reference mask);
+              ("n", opt_int r.n);
+              ("size", opt_str size);
+            ])
+         native)
 
 let xai_resolution r =
   match r.resolution with
@@ -557,36 +652,154 @@ let google_images_body r =
               ])
            r.native)
 
-let minimax_images_body r =
-  merge_native
-    (obj
-       [
-         ("model", str r.model);
-         ("prompt", str r.prompt);
-         ("n", opt_int r.n);
-         ("aspect_ratio", opt_str r.aspect);
-         ("response_format", str "base64");
-       ])
-    r.native
+(* MiniMax Images (protocols/minimax-images.ts): aspect presets,
+   free width/height only on image-01, one character subject. *)
+let minimax_presets model =
+  let all =
+    [
+      ("1:1", { width = 1024; height = 1024 });
+      ("16:9", { width = 1280; height = 720 });
+      ("4:3", { width = 1152; height = 864 });
+      ("3:2", { width = 1248; height = 832 });
+      ("2:3", { width = 832; height = 1248 });
+      ("3:4", { width = 864; height = 1152 });
+      ("9:16", { width = 720; height = 1280 });
+      ("21:9", { width = 1344; height = 576 });
+    ]
+  in
+  if model = "image-01" then all
+  else List.filter (fun (k, _) -> k <> "21:9") all
 
+let minimax_images_body r =
+  let route = Option.get (find_route "minimax-images") in
+  if List.length r.images > 1 then
+    unsupported route "media.images"
+      "takes one subject reference image"
+  else if
+    (native_has r "aspect_ratio" || native_has r "width"
+   || native_has r "height")
+    && is_requested (shape_of r)
+  then
+    invalid route
+      "MiniMax native aspect_ratio, width and height replace aspect and \
+       resolution; set one or the other"
+  else
+    let sizing =
+      if not (is_requested (shape_of r)) then Ok []
+      else
+        let presets = minimax_presets r.model in
+        let aspect = Option.value r.aspect ~default:"1:1" in
+        let preset_ok =
+          List.mem_assoc aspect presets
+          && (r.resolution = None
+              || Option.bind r.resolution tier = Some 1.)
+        in
+        if preset_ok then Ok [ ("aspect_ratio", str aspect) ]
+        else if r.model = "image-01" then
+          match exact route (shape_of r)
+                  (limits ~min_edge:512 ~max_edge:2048 8) with
+          | Error e -> Error e
+          | Ok None -> Ok []
+          | Ok (Some size) ->
+              Ok
+                [
+                  ("width", int_ size.width);
+                  ("height", int_ size.height);
+                ]
+        else
+          let closest =
+            Option.get (nearest (shape_of r) (List.map snd presets))
+          in
+          let name =
+            fst
+              (List.find (fun (_, v) -> v = closest) presets)
+          in
+          unsupported route
+            (if r.resolution = None then "media.aspect"
+             else "media.resolution")
+            (Printf.sprintf
+               "%s can't render %s; the closest size it takes is %s (%s). \
+                Change aspect or resolution, or set aspect_ratio in native"
+               r.model
+               (String.concat " at "
+                  (List.filter_map (fun x -> x) [ r.aspect; r.resolution ]))
+               (size_string closest) name)
+    in
+    match sizing with
+    | Error e -> Error e
+    | Ok sizing ->
+        let native =
+          lower_native r
+            [ ("responseFormat", "response_format");
+              ("promptOptimizer", "prompt_optimizer") ]
+        in
+        let body =
+          merge_native
+            (obj
+               ([
+                  ("model", str r.model);
+                  ("prompt", str r.prompt);
+                  ( "subject_reference",
+                    match r.images with
+                    | [] -> None
+                    | images ->
+                        Some
+                          (Json.Array
+                             (List.map
+                                (fun i ->
+                                  obj
+                                    [
+                                      ("type", str "character");
+                                      ("image_file", str i);
+                                    ])
+                                images)) );
+                  ("n", opt_int r.n);
+                ]
+               @ sizing))
+            native
+        in
+        Ok
+          (match Json.find "response_format" body with
+           | Some _ -> body
+           | None -> merge body (obj [ ("response_format", str "base64") ]))
+
+(* Meta Images (protocols/meta-images.ts): images list of image_url
+   objects, aspect lowers to a size hint, typed aliases consumed. *)
 let meta_images_body r =
-  merge_native
-    (obj
-       [
-         ("model", str r.model);
-         ("prompt", str r.prompt);
-         ("n", opt_int r.n);
-         ( "image_url",
-           match r.images with
-           | [] -> None
-           | images ->
-               Some
-                 (Json.Array
-                    (List.map
-                       (fun i -> obj [ ("image_url", str i) ])
-                       images)) );
-       ])
-    r.native
+  let route = Option.get (find_route "meta-images") in
+  if native_has r "size" && r.aspect <> None then
+    invalid route "Meta native.size replaces aspect; set one or the other"
+  else
+    let size =
+      Option.map
+        (fun aspect ->
+          size_string (fit { aspect = Some aspect; resolution = None }
+                         (limits 16)))
+        r.aspect
+    in
+    Ok
+      (merge_native
+         (obj
+            [
+              ("model", str r.model);
+              ("prompt", str r.prompt);
+              ( "images",
+                match r.images with
+                | [] -> None
+                | images ->
+                    Some
+                      (Json.Array
+                         (List.map
+                            (fun i -> obj [ ("image_url", str i) ])
+                            images)) );
+              ("n", opt_int r.n);
+              ("size", opt_str size);
+            ])
+         (lower_native r
+            [ ("outputFormat", "output_format");
+              ("responseFormat", "response_format");
+              ("reasoningStrength", "reasoning_strength");
+              ("toolEnablement", "tool_enablement") ]))
 
 let alibaba_images_body r =
   let route = Option.get (find_route "alibaba-images") in

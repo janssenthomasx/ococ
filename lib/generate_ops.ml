@@ -827,16 +827,16 @@ let ( let* ) = Result.bind
 
 let image_body route (request : PM.image_request) =
   match route.PM.id with
-  | "openai-images" -> Ok (PM.openai_images_body request)
-  | "meta-images" -> Ok (PM.meta_images_body request)
+  | "openai-images" -> PM.openai_images_body request
+  | "meta-images" -> PM.meta_images_body request
   | "xai-images" -> Ok (PM.xai_images_body request)
   | "zai-images" -> PM.zai_images_body request
   | "google-images" -> PM.google_images_body request
-  | "minimax-images" -> Ok (PM.minimax_images_body request)
+  | "minimax-images" -> PM.minimax_images_body request
   | "alibaba-images" -> PM.alibaba_images_body request
   | "cloudflare-workers-ai-images" -> PM.cloudflare_images_body request
   | "interactions-images" -> PM.interactions_images_body request
-  | _ -> Ok (PM.openai_images_body request)
+  | _ -> PM.openai_images_body request
 
 (* wait/cancel coverage: image/video generation registers a
    session background job when the payload names a session. *)
@@ -941,6 +941,7 @@ let generate_image_inner env payload =
           ~prompt:(Option.value (string_field payload "prompt") ~default:"")
           ?n:(int_field payload "n") ?aspect:(string_field payload "aspect")
           ?resolution:(string_field payload "resolution") ~images
+          ?mask:(string_field payload "mask")
           ?native:(Json.find "native" payload) ()
       in
       (* DeepInfra edits upload the single input image in an image
@@ -1027,6 +1028,71 @@ let generate_image_inner env payload =
                          Option.value (string_field payload "prompt")
                            ~default:"" );
                      ]
+                     files
+                 in
+                 post env resolved route ~path ~body:multipart
+                   ~headers:extra_headers
+                   ~content_type:
+                     ("multipart/form-data; boundary=" ^ boundary)
+                   secret
+             | _, _ :: _
+               when route.PM.id = "openai-images"
+                    && List.for_all
+                         (fun image ->
+                           String.length image > 5
+                           && String.sub image 0 5 = "data:")
+                         images ->
+                 (* Owned bytes upload as multipart image[] parts
+                    (deepinfra takes the single image field above);
+                    scalar body fields ride as form fields. *)
+                 let files =
+                   List.mapi
+                     (fun index image ->
+                       let mime, bytes = data_uri_parts image in
+                       ( (if ref.provider = "deepinfra" then "image"
+                          else "image[]"),
+                         Printf.sprintf "image-%d" index,
+                         mime,
+                         bytes ))
+                     images
+                 in
+                 let fields =
+                   match body with
+                   | Json.Object fields ->
+                       List.filter_map
+                         (fun (k, v) ->
+                           match v with
+                           | Json.String value
+                             when not
+                                    (List.mem k
+                                       [ "model"; "prompt"; "image";
+                                         "image[]"; "images"; "mask" ]) ->
+                               Some (k, value)
+                           | Json.Number value
+                             when not
+                                    (List.mem k
+                                       [ "model"; "prompt"; "image";
+                                         "image[]"; "images"; "mask" ]) ->
+                               Some (k, value)
+                           | Json.Bool value
+                             when not
+                                    (List.mem k
+                                       [ "model"; "prompt"; "image";
+                                         "image[]"; "images"; "mask" ]) ->
+                               Some (k, string_of_bool value)
+                           | _ -> None)
+                         fields
+                   | _ -> []
+                 in
+                 let boundary, multipart =
+                   multipart_files
+                     ([
+                        ("model", resolved.model.model_id);
+                        ( "prompt",
+                          Option.value (string_field payload "prompt")
+                            ~default:"" );
+                      ]
+                     @ fields)
                      files
                  in
                  post env resolved route ~path ~body:multipart

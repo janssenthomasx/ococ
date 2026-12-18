@@ -118,9 +118,11 @@ let () =
 
   (* images bodies *)
   let body =
-    M.openai_images_body
+    match
+      M.openai_images_body
       (M.image_request ~model:"gpt-image-2" ~prompt:"a cat" ~n:2
          ~aspect:"16:9" ())
+    with Ok body -> body | Error e -> failwith e.M.message
   in
   check "openai images model" (sfield "model" body = Some "gpt-image-2");
   check "openai images size" (sfield "size" body = Some "1360x768");
