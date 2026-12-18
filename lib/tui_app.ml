@@ -4152,7 +4152,15 @@ let step_tabs_key state key =
    (resolvePastedAttachments), SVG folds as pasted text *)
 let rec apply_paste_text state text =
   match Prompt_attach.resolve_pasted text with
-  | None -> step_input state (Tui_input.Paste text)
+  | None ->
+      (* plain text: insert directly. Routing back through
+         step_input (Paste) re-enters apply_paste_text and loops
+         forever (test_tui_app hang, plain bracketed paste). *)
+      let input, _ =
+        Tui_input.step_with_candidates state.input state.candidates
+          (Tui_input.Paste text)
+      in
+      (sync_input { state with input }, Continue)
   | Some attachments ->
       let input =
         List.fold_left
