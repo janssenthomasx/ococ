@@ -4527,6 +4527,17 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
               Tui_live.app =
                 {
                   app with
+                  (* leader/pasting/mouse/size live in the drive
+                     state (poller); the stream copy is the
+                     turn's own and must not clobber them, or a
+                     token frame between ctrl+x and Enter clears
+                     the pending leader and leader+return queues
+                     as a steer row instead of the queued dock *)
+                  leader = !state.live.app.leader;
+                  pasting = !state.live.app.pasting;
+                  mouse = !state.live.app.mouse;
+                  width = !state.live.app.width;
+                  height = !state.live.app.height;
                   tui =
                     {
                       app.tui with
@@ -4557,6 +4568,11 @@ let drive ?(on_render = fun _ -> ()) ?ask ?poll_interrupt ?poll_event
             Tui_live.app =
               {
                 app with
+                leader = !state.live.app.leader;
+                pasting = !state.live.app.pasting;
+                mouse = !state.live.app.mouse;
+                width = !state.live.app.width;
+                height = !state.live.app.height;
                 tui =
                   {
                     app.tui with
