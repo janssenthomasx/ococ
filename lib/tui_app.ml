@@ -376,6 +376,8 @@ let animation_active state =
   || state.screens.plugin_slot_texts <> []
   || Tui_live.is_running state.live
 
+let toast_active state = state.toast_queue.Tui_screens.current <> None
+
 let width state = state.live.app.width
 let height state = state.live.app.height
 let is_running state = Tui_live.is_running state.live
@@ -3245,19 +3247,22 @@ let tick ?now state =
   in
   let state =
     (* marquee steps on its 80ms interval regardless of how
-       often the loop ticks (debug-fps cadence, drive ticker) *)
-    let tab_marquee_offset, tab_marquee_at =
-      if state.tab_hovered = None then (0, now)
-      else if now -. state.tab_marquee_at >= 0.08 then
-        (state.tab_marquee_offset + 1, now)
-      else (state.tab_marquee_offset, state.tab_marquee_at)
-    in
-    {
-      state with
-      live = Tui_live.tick ~now state.live;
-      tab_marquee_offset;
-      tab_marquee_at;
-    }
+       often the loop ticks (debug-fps cadence, drive ticker).
+       Idle tick is the physical identity so the wiring loop can
+       skip the frame entirely (no 500ms full redraw at rest). *)
+    let live = Tui_live.tick ~now state.live in
+    if state.tab_hovered = None then
+      if live == state.live && state.tab_marquee_offset = 0 then state
+      else { state with live; tab_marquee_offset = 0 }
+    else if now -. state.tab_marquee_at >= 0.08 then
+      {
+        state with
+        live;
+        tab_marquee_offset = state.tab_marquee_offset + 1;
+        tab_marquee_at = now;
+      }
+    else if live == state.live then state
+    else { state with live }
   in
   (* DiffBaseDialog debounce/resource phases *)
   match (state.dialog, state.diff_base_due) with

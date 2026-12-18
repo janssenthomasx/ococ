@@ -2515,9 +2515,17 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
            hooks.on_session_changed session
          end
        in
+       (* Idle CPU: only paint when something changed. The old
+          loop force-drew the full frame on every 500ms poll;
+          with a long transcript that alone was ~5% CPU at rest
+          (official idles ~1%). Events, animation, toast expiry,
+          terminal output and landed async data mark dirty. *)
+       let needs_draw = ref true in
        let rec loop () =
          notify_session_changed ();
+         let before_refresh = !state in
          apply_pending_refresh ();
+         if !state != before_refresh then needs_draw := true;
          (* a panel/dialog that just opened re-feeds its data
             off the render path; it paints first with the data
             already in state, like the original's reactive read *)
@@ -2528,9 +2536,15 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
            | None, None -> ()
            | _ -> refresh ()
          end;
-         (* idle loop draws are never throttled: a skipped frame
-            would stay stale until the next keypress *)
-         draw ~force:true ();
+         if
+           !needs_draw || Tui_app.debug_fps_is_enabled ()
+           || Tui_app.animation_active !state
+           || Tui_app.toast_active !state
+           || Tui_app.console_is_open ()
+         then begin
+           draw ~force:true ();
+           needs_draw := false
+         end;
          let timeout =
            match Tui_app.diff_base_timeout !state with
            | Some due -> Some (min 0.5 due)
@@ -2549,7 +2563,8 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                     (session-tabs.tsx MARQUEE_INTERVAL); plugin
                     slots re-render on the same tick *)
                  Some 0.08
-               else Some 0.5
+               else if Tui_app.toast_active !state then Some 0.5
+               else Some 1.0
          in
          Mutex.lock drive_mutex;
          if !drive_queue = [] then drive_consumed := true;
@@ -2573,7 +2588,9 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          in
          match event with
          | None ->
+             let before_tick = !state in
              state := Tui_app.tick !state;
+             if !state != before_tick then needs_draw := true;
              if !state.Tui_app.terminal_active then begin
                Pty.poll pty_registry;
                if Buffer.length pty_output > 0 then begin
@@ -2619,8 +2636,10 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                 when title <> !state.Tui_app.sidebar.Tui_sidebar.title ->
                   refresh ()
               | _ -> ());
+             if !state != before_tick then needs_draw := true;
              loop ()
          | Some event ->
+         needs_draw := true;
          let next, action = Tui_app.step_term_event !state event in
          state := next;
          notify_session_changed ();

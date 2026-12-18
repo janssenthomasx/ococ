@@ -11987,12 +11987,19 @@ let config_watch_snapshot sources =
       | Some stat ->
           if stat.Unix.st_kind = Unix.S_DIR then
             if not (List.mem (Filename.basename path)
-                      Config_watch.ignored_directories) then
+                      Config_watch.ignored_directories) then begin
+              (* directories are snapshot entries too (size -2):
+                 the quick poll stats known entries only and a
+                 changed directory mtime triggers the full walk,
+                 instead of readdir-ing the whole tree twice a
+                 second at idle *)
+              files := (path, stat.Unix.st_mtime, -2) :: !files;
               (try
                  Array.iter
                    (fun name -> walk (depth + 1) (Filename.concat path name))
                    (Sys.readdir path)
                with _ -> ())
+            end
           else if is_input path then
             files := (path, stat.Unix.st_mtime, stat.Unix.st_size) :: !files
   in
@@ -12012,6 +12019,19 @@ let config_watch_snapshot sources =
             names)
     (Config_watch.plan sources);
   List.sort compare !files
+
+(* Cheap idle poll: stat the known snapshot entries only. Any
+   mtime/size drift (or a vanished/appeared entry) falls back to
+   the full discover+walk. *)
+let config_watch_unchanged snapshot =
+  List.for_all
+    (fun (path, mtime, size) ->
+      match (try Some (Unix.stat path) with _ -> None) with
+      | None -> mtime = -1.
+      | Some stat ->
+          stat.Unix.st_mtime = mtime
+          && (size = -2 || stat.Unix.st_size = size))
+    snapshot
 
 let reload_config_now ctx ~paths ~directory =
   try
@@ -12088,8 +12108,10 @@ let start_config_watcher ctx ~paths ~directory =
          let sources = ref (discover_sources paths directory) in
          let snapshot = ref (config_watch_snapshot !sources) in
          while true do
-           Unix.sleepf 0.5;
+           Unix.sleepf 1.0;
            (try
+              if config_watch_unchanged !snapshot then ()
+              else
               let next_sources = discover_sources paths directory in
               let next = config_watch_snapshot next_sources in
               if next <> !snapshot then begin
