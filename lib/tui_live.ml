@@ -571,11 +571,20 @@ let permission_lines ?color ?(diff_view = "auto") ?(diff_wrap = Tui_message.Wrap
             Mini_service.permission_always_lines ~action:request.action
               ~save:(Option.value request.save ~default:[])
           in
-          List.mapi
-            (fun i line ->
-              row [ ("   " ^ Tui.truncate (max 1 (width - 7)) line,
-                      if i = 0 then muted else base) ])
-            always
+          (* permission.tsx always body: gap=1 between the
+             sentence and the pattern list *)
+          List.concat
+            (List.mapi
+               (fun i line ->
+                 (if i = 1 then [ blank () ] else [])
+                 @ [
+                     row
+                       [
+                         ( "  " ^ Tui.truncate (max 1 (width - 6)) line,
+                           if i = 0 then muted else base );
+                       ];
+                   ])
+               always)
         else if request.action = "edit" then
           match permission_edit_diff request with
           | Some diff ->
@@ -859,11 +868,11 @@ let permission_lines ?color ?(diff_view = "auto") ?(diff_wrap = Tui_message.Wrap
         else if request.action = "external_directory" then
           if lines = [] then []
           else
-            row [ ("   Patterns", muted) ]
+            row [ ("  Patterns", muted) ]
             :: blank ()
             :: List.map
                  (fun line ->
-                   row [ ("   " ^ Tui.truncate (max 1 (width - 7)) line, base) ])
+                   row [ ("  " ^ Tui.truncate (max 1 (width - 6)) line, base) ])
                  lines
         else
           let fg =
@@ -875,8 +884,8 @@ let permission_lines ?color ?(diff_view = "auto") ?(diff_wrap = Tui_message.Wrap
           in
           List.concat_map
             (fun line ->
-              Tui_message.wrap (max 1 (width - 7)) line
-              |> List.map (fun part -> row [ ("   " ^ part, fg) ]))
+              Tui_message.wrap (max 1 (width - 6)) line
+              |> List.map (fun part -> row [ ("  " ^ part, fg) ]))
             lines
       in
       let narrow = width < 80 in

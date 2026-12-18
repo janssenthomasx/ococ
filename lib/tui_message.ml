@@ -3585,7 +3585,7 @@ let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
                  (( "# Questions",
                     styled ~color theme.Tui_theme.text_base
                       "# Questions" )
-                  :: body)
+                  :: ("", "") :: body)
            | None ->
                let count = List.length questions in
                row ~icon:"→" ~pending:"Asking questions…"

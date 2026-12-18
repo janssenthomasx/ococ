@@ -3431,8 +3431,7 @@ let rec dispatch_command state command =
         Session.create_new ~projectID:current.Session.projectID
           ~location:current.Session.location ()
       in
-      ( set_toast (switch_session state fresh) (Some "New session"),
-        Continue )
+      (switch_session state fresh, Continue)
   | "session.timeline" -> (open_dialog state Timeline, Continue)
   | "session.fork" -> (open_dialog state Fork, Continue)
   | "session.undo" ->
@@ -5231,10 +5230,28 @@ let interrupt_turn state =
    [on_pending_action]. The queue drains after every settle --
    error and interrupt included -- for the drive's own session. *)
 let drive_mutex = Mutex.create ()
+let drive_lock_owner = ref (-1)
+let drive_lock_depth = ref 0
 
+(* Reentrant: render runs under the lock (draw_locked) and tab
+   status reads the drive registry from inside the render. *)
 let with_state_lock f =
-  Mutex.lock drive_mutex;
-  Fun.protect ~finally:(fun () -> Mutex.unlock drive_mutex) f
+  let me = Thread.id (Thread.self ()) in
+  if !drive_lock_owner = me then (
+    incr drive_lock_depth;
+    Fun.protect
+      ~finally:(fun () -> decr drive_lock_depth)
+      f)
+  else (
+    Mutex.lock drive_mutex;
+    drive_lock_owner := me;
+    drive_lock_depth := 1;
+    Fun.protect
+      ~finally:(fun () ->
+        drive_lock_owner := -1;
+        drive_lock_depth := 0;
+        Mutex.unlock drive_mutex)
+      f)
 
 (* session id -> (owner thread, interrupt flag, claim depth) *)
 let drive_registry : (string, int * bool ref * int ref) Hashtbl.t =
@@ -7346,7 +7363,7 @@ let autocomplete_lines ?color ~width state =
                let inner = max 1 (width - 1) in
                let visible =
                  Tui.truncate inner
-                   ((if selected then "┃ " else "  ") ^ option.display
+                   ("┃ " ^ option.display
                     ^ description ^ kind)
                in
                styled ?color state ~fg:theme.text_base ~bg
@@ -7653,7 +7670,7 @@ let form_lines ?color ~width state (view : Form_present.view) =
             ]
           in
           if Form_present.textual field then
-            heading
+            heading @ [ blank ]
             @ [
                 row
                   [
@@ -7738,7 +7755,7 @@ let form_lines ?color ~width state (view : Form_present.view) =
                    | _ -> false)
               else []
             in
-            heading @ option_rows @ custom_rows
+            heading @ [ blank ] @ option_rows @ custom_rows
   in
   let footer =
     (* form.tsx footer hints: key in text.base, label muted *)
@@ -7848,7 +7865,7 @@ let form_mouse_step state kind ~x ~y =
                 else
                   (* heading row always renders
                      (description ?? label) *)
-                  let heading = 1 in
+                  let heading = 2 (* heading + blank *) in
                   let rows = Form_present.rows field in
                   let rec go index at = function
                     | [] ->
@@ -7922,12 +7939,18 @@ let queued_dock_lines ?color ~width state =
                (String.length visible - String.length label))
       in
       let bg = theme.Tui_theme.background_raised_base in
+      let border_row =
+        styled ?color state ~fg:theme.Tui_theme.border_base "\u{2503}"
+        ^ styled ?color state ~bg (String.make (max 0 (width - 1)) ' ')
+      in
       [
+        border_row;
         styled ?color state ~fg:theme.Tui_theme.border_base "\u{2503}"
         ^ styled ?color state ~bg
             ("  " ^ rendered
             ^ String.make (max 0 (inner - Tui.text_width visible)) ' '
             ^ "  ");
+        border_row;
         Tui.pad width "";
       ]
 
@@ -8007,9 +8030,17 @@ let compaction_queued_lines ?color ~width state =
     ]
 
 let steer_pending_lines ?color ~width state =
-  pending_for_current state
-  |> List.filter (fun (_, entry) -> entry.pending_delivery = Steer)
-  |> List.concat_map (fun (_, entry) ->
+  let entries =
+    pending_for_current state
+    |> List.filter (fun (_, entry) -> entry.pending_delivery = Steer)
+  in
+  if entries = [] then []
+  else
+    (* blank row between the streaming text and the pending
+       steer block (routes/session pending prompt margin) *)
+    Tui.pad width ""
+    :: List.concat_map
+         (fun (_, entry) ->
          Tui_message.message_lines
            ~color:(Option.value color ~default:(tui state).Tui.color_enabled)
            ~theme:(tui state).Tui.theme ~pending:true ~width
@@ -8017,6 +8048,7 @@ let steer_pending_lines ?color ~width state =
               ?files:
                 (Prompt_attach.files_json entry.pending_files)
               entry.pending_text))
+         entries
 
 let content_lines_inner ?color ~width ~height state =
   (* only the permission footer needs the live shell rendering;
@@ -8070,7 +8102,11 @@ let content_lines_inner ?color ~width ~height state =
         (* prompt/index.tsx running footer: spinner + esc
            interrupt left, shortcut hints right; no location *)
         let theme = (tui state).Tui.theme in
-        let left_visible = "         esc interrupt" in
+        let left_visible =
+          if state.live.interrupt_armed_at <> None then
+            "         esc again to interrupt"
+          else "         esc interrupt"
+        in
         let hints =
           if prompt_width >= 44 then "shift+tab agents  ctrl+p commands"
           else ""
@@ -8848,6 +8884,37 @@ let fork_pending_lines ~width ~height _state =
   @ List.init (max 0 (height - List.length lines)) (fun _ ->
         pad_line width "")
 
+(* context/session-tabs.tsx status(): busy while the session
+   (or a background drive for it) runs, attention "permission"
+   while its permission ask is pending, else "question" while
+   its form is pending. Tabs carry no live status of their own,
+   so overlay it at render time. *)
+let tabs_with_status state (tabs_state : Tui_sidebar.tabs_state) =
+  let current = (tui state).Tui.session.Session.id in
+  {
+    tabs_state with
+    Tui_sidebar.tabs =
+      List.map
+        (fun (tab : Tui_sidebar.tab) ->
+          let busy =
+            (tab.session_id = current && is_running state)
+            || drive_running tab.session_id
+          in
+          let attention =
+            if
+              state.permission_owner = Some tab.session_id
+              && state.live.Tui_live.permission <> None
+            then Some Tui_sidebar.Attention_permission
+            else if
+              state.form_owner = Some tab.session_id
+              && state.form_prompt <> None
+            then Some Tui_sidebar.Attention_question
+            else None
+          in
+          { tab with Tui_sidebar.busy; attention })
+        tabs_state.Tui_sidebar.tabs;
+  }
+
 let render_lines_base ?color ~width ~height state =
   let width, height = Tui_util.clamp_terminal_size width height in
   (* A frame is exactly the terminal height: panel/dialog
@@ -8883,13 +8950,14 @@ let render_lines_base ?color ~width ~height state =
       let tabs_lines =
         if layout.tabs_width = 0 then List.init body_height (fun _ -> "")
         else
-          Tui_sidebar.render_tabs ?color
+          Tui_sidebar.render_tabs ?color ~frame:state.live.frame
             ?hovered:
               (match state.tab_dragging with
                | Some _ as dragging -> dragging
                | None -> state.tab_hovered)
             ~width:layout.tabs_width ~height:body_height
-            (match state.tab_preview with
+            (tabs_with_status state
+               (match state.tab_preview with
              | Some (session_id, index) ->
                  {
                    state.tabs with
@@ -8897,7 +8965,7 @@ let render_lines_base ?color ~width ~height state =
                      Tui_sidebar.move_tab state.tabs.Tui_sidebar.tabs
                        session_id index;
                  }
-             | None -> state.tabs)
+             | None -> state.tabs))
       in
       let content =
         content_lines ?color ~width:layout.content_width ~height:body_height
@@ -8975,12 +9043,13 @@ let render_lines_base ?color ~width ~height state =
       let lines =
         if strip = 1 then
           Tui_sidebar.render_tabs_horizontal ?color
-            ?hovered:
+            ~frame:state.live.frame ?hovered:
               (match state.tab_dragging with
                | Some _ as dragging -> dragging
                | None -> state.tab_hovered)
             ~marquee_offset:state.tab_marquee_offset ~width
-            (match state.tab_preview with
+            (tabs_with_status state
+               (match state.tab_preview with
              | Some (session_id, index) ->
                  {
                    state.tabs with
@@ -8988,7 +9057,7 @@ let render_lines_base ?color ~width ~height state =
                      Tui_sidebar.move_tab state.tabs.Tui_sidebar.tabs
                        session_id index;
                  }
-             | None -> state.tabs)
+             | None -> state.tabs))
           :: body
         else body
       in
@@ -13477,7 +13546,7 @@ let form_cursor state =
               1
               + (if view.view_title = "" then 0 else 2)
               + (if Form_present.single view then 0 else 2)
-              + 1 (* heading *)
+              + 2 (* heading + blank *)
             in
             let clamp_x x =
               max 0 (min x (width state - 1))

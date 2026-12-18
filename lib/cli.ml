@@ -8346,6 +8346,9 @@ let rec stream_turn ?ask ?on_retry ?(settle_final = false) ctx ~session
                  ignore
                    (Session.add_message session
                       (Message.assistant ~agent:agent_id ~model
+                         ?time_first_token:turn.Turn.time_first_token
+                         ?time_streamed:turn.Turn.time_streamed
+                         ~time_completed:(Message.now_ms ())
                          ~finish:
                            (Turn.finish_reason_to_string
                               turn.Turn.finish.reason)
@@ -8512,6 +8515,8 @@ and wake_session_ids ctx ?current_session_id ~inbox_ids session_id =
                              ignore
                                (Session.add_message session
                                   (Message.assistant
+                                     ?time_first_token:turn.time_first_token
+                                     ?time_streamed:turn.time_streamed
                                      ~id:
                                        (match publisher with
                                         | Some publisher ->
@@ -9631,6 +9636,8 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
               in
               let assistant =
                 Message.assistant ~agent:agent.id ~model
+                  ?time_first_token:turn.time_first_token
+                  ?time_streamed:turn.time_streamed
                   ~time_completed:(Message.now_ms ())
                   ~finish:
                     (Turn.finish_reason_to_string turn.finish.reason)
@@ -9679,6 +9686,8 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                 ignore
                   (Session.add_message session
                      (Message.assistant ~agent:agent.id ~model
+                        ?time_first_token:turn.time_first_token
+                        ?time_streamed:turn.time_streamed
                         ~time_completed:(Message.now_ms ())
                         ~finish:"length" ~tokens:turn.tokens
                         turn.content));

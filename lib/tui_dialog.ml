@@ -781,13 +781,12 @@ let session_dialog ?theme ?color_enabled ?current ?(all_projects = false)
     session_options ?theme ~all_projects ~tabs_enabled ~pinned ?to_delete
       ~directory ~project_id ~filter sessions
   in
+  (* dialog-session-list.tsx footer: scope toggle left,
+     delete/rename right *)
   let footer_actions =
-    (if tabs_enabled then [] else [ ("pin/unpin", "ctrl+f") ])
-    @ [
-        ("delete", "ctrl+d");
-        ("rename", "ctrl+r");
-        ((if all_projects then "current directory" else "all projects"), "ctrl+a");
-      ]
+    [ ((if all_projects then "current directory" else "all projects"), "ctrl+a") ]
+    @ (if tabs_enabled then [] else [ ("pin/unpin", "ctrl+f") ])
+    @ [ ("delete", "ctrl+d"); ("rename", "ctrl+r") ]
   in
   let dialog =
     create ?theme ?color_enabled ~kind:Sessions ~title:"Sessions"
@@ -800,7 +799,7 @@ let session_dialog ?theme ?color_enabled ?current ?(all_projects = false)
       ~empty_view:
         (if String.trim filter = "" then "No sessions available"
          else "No sessions found")
-      ~footer_actions options
+      ~footer_actions ~footer_secondary:1 options
   in
   {
     dialog with

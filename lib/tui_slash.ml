@@ -173,9 +173,29 @@ let completion_options ?(server = []) ?(plugin = []) ?(in_session = true)
                (Some (Option.value c.description ~default:c.title))
              c.name)
   in
+  (* builtin server commands (core plugin/command.ts init/review,
+     tool/plugin/automation.ts automation, plugin/goal.ts goal):
+     always registered, queueable like other server commands *)
   let server =
-    if List.exists (fun s -> s.server_name = "goal") server then server
-    else goal_server_command :: server
+    List.fold_left
+      (fun acc (name, description) ->
+        if List.exists (fun s -> s.server_name = name) acc then acc
+        else
+          {
+            server_name = name;
+            server_description = Some description;
+          }
+          :: acc)
+      server
+      [
+        ("goal", "keep working until an objective is met [pause|resume|clear]");
+        ( "automation",
+          "create an automation, or list, pause, resume and delete this \
+           project's automations" );
+        ( "review",
+          "review changes [commit|branch|pr], defaults to uncommitted" );
+        ("init", "guided AGENTS.md setup");
+      ]
   in
   let server_options =
     List.map

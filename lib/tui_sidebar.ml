@@ -623,20 +623,45 @@ let render_sidebar ?color ?(width = sidebar_width) ~height s =
 
 type unread = Activity | Error_unread
 
+(* context/session-tabs.tsx status.attention: a pending
+   permission ("!") outranks a pending question/form ("?"),
+   both outrank the busy spinner (component/session-tabs.tsx
+   TabStatusIcon). *)
+type attention = Attention_permission | Attention_question
+
 type tab = {
   session_id : string;
   title : string option;
   detail : string; (* project [⎇ branch], sessionTabDetail *)
   unread : unread option;
   busy : bool;
+  attention : attention option;
   draft : bool; (* home new-session tab, label "+" *)
 }
 
+(* component/spinner-frames.ts SPINNER_FRAMES, 80ms interval *)
+let tab_spinner_frames =
+  [ "⠋"; "⠙"; "⠹"; "⠸"; "⠼"; "⠴"; "⠦"; "⠧"; "⠇"; "⠏" ]
+
+let tab_marker ?(frame = 0) tab =
+  match tab.attention with
+  | Some Attention_permission -> "!"
+  | Some Attention_question -> "?"
+  | None ->
+      if tab.busy then
+        List.nth tab_spinner_frames
+          (((frame mod 10) + 10) mod 10)
+      else
+        match tab.unread with
+        | Some Error_unread -> "●"
+        | Some Activity -> "▪"
+        | None -> if tab.draft then "+" else " "
+
 let new_session_tab_title = "New session"
 
-let make_tab ?title ?(detail = "") ?unread ?(busy = false)
+let make_tab ?title ?(detail = "") ?unread ?(busy = false) ?attention
     ?(draft = false) session_id =
-  { session_id; title; detail; unread; busy; draft }
+  { session_id; title; detail; unread; busy; attention; draft }
 
 let tab_title tab = Option.value tab.title ~default:"Untitled session"
 
@@ -1199,7 +1224,7 @@ let step_tabs state = function
 
 (* Vertical rail: paddingTop 1, gap 1 between tabs; each tab is a
    number+title row and a detail row (compact: one row, ⌕ control). *)
-let render_tabs ?color ?hovered ?(width = sidebar_width) ~height state =
+let render_tabs ?color ?hovered ?(frame = 0) ?(width = sidebar_width) ~height state =
   let width = max 1 width and height = max 1 height in
   let theme = state.theme in
   let bg = theme.background_raised_base in
@@ -1227,12 +1252,7 @@ let render_tabs ?color ?hovered ?(width = sidebar_width) ~height state =
              if selected || is_hovered then theme.text_base
              else theme.text_muted
            in
-           let marker =
-             match tab.unread with
-             | Some Error_unread -> "●"
-             | Some Activity -> "▪"
-             | None -> if tab.busy then "●" else " "
-           in
+           let marker = tab_marker ~frame tab in
            if compact then
              [
                line tab_bg fg selected
@@ -1447,7 +1467,7 @@ let add_at_horizontal ~width state x =
     in
     x >= start && x < start + 3
 
-let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
+let render_tabs_horizontal ?color ?hovered ?(frame = 0) ?(marquee_offset = 0) ~width state =
   let width = max 1 width in
   let theme = state.theme in
   let enabled = Option.value color ~default:state.color_enabled in
@@ -1476,14 +1496,7 @@ let render_tabs_horizontal ?color ?hovered ?(marquee_offset = 0) ~width state =
       if selected || is_hovered then theme.text_base else theme.text_muted
     in
     let title = Option.value tab.title ~default:new_session_tab_title in
-    let marker =
-      if tab.draft then "+"
-      else
-        match tab.unread with
-        | Some Error_unread -> "\u{25cf}"
-        | Some Activity -> "\u{25aa}"
-        | None -> if tab.busy then "\u{25cf}" else " "
-    in
+    let marker = tab_marker ~frame tab in
     let prefix = " " ^ marker ^ " " in
     let title_width = max 1 (cell_width - 3 - if is_hovered then 2 else 0) in
     let title =

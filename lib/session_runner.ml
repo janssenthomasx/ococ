@@ -856,6 +856,9 @@ let drain runner ~session_id ?(reach_queue = true) () =
                         let result = Tool_loop.settle_turn context turn in
                         let message =
                           Message.assistant ~agent:agent.id ~model
+                            ?time_first_token:turn.time_first_token
+                            ?time_streamed:turn.time_streamed
+                            ~time_completed:(Message.now_ms ())
                             ~finish:
                               (Turn.finish_reason_to_string
                                  turn.finish.reason)
