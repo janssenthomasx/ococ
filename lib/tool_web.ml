@@ -807,7 +807,19 @@ module Webfetch = struct
                     (String.length authority - i - 1)
               | None -> authority
             in
-            if host = "" then Error "Invalid URL"
+            if host = "" || String.contains host ' ' then Error "Invalid URL"
+            else if
+              (match String.rindex_opt host ':' with
+               | Some i when not (String.contains host ']') ->
+                   let port =
+                     String.sub host (i + 1) (String.length host - i - 1)
+                   in
+                   port <> ""
+                   && (match int_of_string_opt port with
+                       | Some value -> value > 65535
+                       | None -> true)
+               | _ -> false)
+            then Error "Invalid URL"
             else if userinfo <> "" then
               Error "URL must not include credentials"
             else Ok ()
@@ -2313,7 +2325,7 @@ module Webfetch = struct
     slice_bytes (trim_js (Buffer.contents normalized)) max_response_bytes
 
   let convert content content_type format =
-    if not (contains_sub (String.lowercase_ascii content_type) "text/html")
+    if not (contains_sub content_type "text/html")
     then content
     else
       match format with
@@ -2425,7 +2437,7 @@ module Webfetch = struct
     | Error _ as error -> error
     | Ok response -> (
         match header_value "location" response.headers with
-        | Some location when List.mem response.status redirect_statuses ->
+        | Some location when location <> "" && List.mem response.status redirect_statuses ->
             if redirects >= max_redirects then
               Error
                 (Message
@@ -2477,7 +2489,31 @@ module Webfetch = struct
               most %d"
              (int_of_float max_timeout_seconds))
     | _ -> (
-        let url = strip_fragment input.url in
+        let url =
+          let raw = strip_fragment input.url in
+          let lower = String.lowercase_ascii raw in
+          let fix scheme =
+            let prefix = scheme ^ ":" in
+            if String.starts_with ~prefix lower then
+              let rest =
+                String.sub raw (String.length prefix)
+                  (String.length raw - String.length prefix)
+              in
+              let rest =
+                String.map (fun c -> if c = '\\' then '/' else c) rest
+              in
+              let rec strip_slashes s =
+                if String.starts_with ~prefix:"/" s then
+                  strip_slashes (String.sub s 1 (String.length s - 1))
+                else s
+              in
+              Some (scheme ^ "://" ^ strip_slashes rest)
+            else None
+          in
+          match fix "https" with
+          | Some url -> url
+          | None -> Option.value (fix "http") ~default:raw
+        in
         match validate_url url with
         | Error message -> Error message
         | Ok () -> (
@@ -2518,17 +2554,9 @@ module Webfetch = struct
                        Error
                          ("Unsupported fetched file content type: " ^ mime)
                      else
-                       let declared =
-                         header_value "content-length" response.headers
-                         |> Option.map int_of_string_opt
-                         |> Option.join
-                       in
-                       if
+                                              if
                          response.body_too_large
                          || String.length response.body > max_response_bytes
-                         || (match declared with
-                             | Some size -> size > max_response_bytes
-                             | None -> false)
                        then
                          Error
                            (Printf.sprintf
@@ -2663,9 +2691,9 @@ module Websearch = struct
              let title = Option.value hit.title ~default:hit.url in
              let published =
                match hit.published with
-               | Some published ->
+               | Some published when published <> 0. ->
                    "\nPublished: " ^ iso_of_epoch_ms published
-               | None -> ""
+               | Some _ | None -> ""
              in
              let content =
                match hit.content with

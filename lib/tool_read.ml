@@ -15,14 +15,13 @@ let description =
       "Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files.";
     ]
 
-(* read.ts description(true): catalog/search text under
-   full_codemode. Bun.file is Bun.file_text in the OCaml runtime. *)
+(* read.ts description(true): catalog/search text under full_codemode. *)
 let codemode_description =
   "Read a file or directory: text, images, and PDFs. An image or \
    PDF is attached to the execute result even if the program \
    doesn't return it. A call returns one page, at most 2000 lines \
    or 50 KB, and `next` is where the following page starts. Use \
-   `Bun.file_text` to read files without these limits."
+   `Bun.file` to read files without these limits."
 
 let max_read_lines = 2_000
 
@@ -63,7 +62,7 @@ let is_absolute path = String.length path > 0 && path.[0] = '/'
 
 let expand_home path =
   if path = "~" then Sys.getenv_opt "HOME" |> Option.value ~default:path
-  else if String.length path > 2 && String.sub path 0 2 = "~/" then
+  else if String.length path >= 2 && String.sub path 0 2 = "~/" then
     match Sys.getenv_opt "HOME" with
     | Some home -> home ^ String.sub path 1 (String.length path - 1)
     | None -> path
@@ -112,6 +111,42 @@ let basename path =
   match String.rindex_opt path '/' with
   | None -> path
   | Some i -> String.sub path (i + 1) (String.length path - i - 1)
+
+(* TextDecoder semantics: strip BOM, replace invalid UTF-8. *)
+let utf8_lossy text =
+  let text =
+    if String.length text >= 3 && String.sub text 0 3 = "\xef\xbb\xbf"
+    then String.sub text 3 (String.length text - 3)
+    else text
+  in
+  let buf = Buffer.create (String.length text) in
+  let n = String.length text in
+  let rec go i =
+    if i < n then
+      let c = Char.code text.[i] in
+      let len, min =
+        if c < 0x80 then (1, 0)
+        else if c >= 0xc2 && c <= 0xdf then (2, 0x80)
+        else if c >= 0xe0 && c <= 0xef then (3, 0x800)
+        else if c >= 0xf0 && c <= 0xf4 then (4, 0x10000)
+        else (0, 0)
+      in
+      if len = 0 || i + len > n then begin
+        Buffer.add_string buf "\xef\xbf\xbd"; go (i + 1)
+      end else
+        let cp = ref (c land (0x7f lsr len)) in
+        let ok = ref true in
+        for j = 1 to len - 1 do
+          let cc = Char.code text.[i + j] in
+          if cc < 0x80 || cc > 0xbf then ok := false
+          else cp := (!cp lsl 6) lor (cc land 0x3f)
+        done;
+        if (not !ok) || !cp < min || !cp > 0x10ffff
+           || (!cp >= 0xd800 && !cp <= 0xdfff)
+        then begin Buffer.add_string buf "\xef\xbf\xbd"; go (i + 1) end
+        else begin Buffer.add_substring buf text i len; go (i + len) end
+  in
+  go 0; Buffer.contents buf
 
 (* Permission requests in the original's order: external_directory first
    when the target is outside the working directory, then read. *)
@@ -286,7 +321,7 @@ let text_output ~resource content (input : input) =
              oversized = None;
            })
   else
-  let requested = Option.value input.offset ~default:1 in
+  let requested = max 1 (Option.value input.offset ~default:1) in
   let limit = min (Option.value input.limit ~default:max_read_lines) max_read_lines in
   let from, tail =
     if requested < 0 then (max 1 (total + 1 + requested), false)
@@ -354,7 +389,7 @@ let text_output ~resource content (input : input) =
            offset =
              (match oversized with Some o -> o.line | None -> from);
            next;
-           content;
+           content = utf8_lossy content;
            line_count = List.length page;
            oversized;
          })
@@ -614,9 +649,12 @@ let finish_page ~resource result =
               | Some o -> o.line
               | None -> result.page_from);
            next = result.page_next;
-           content;
+           content = utf8_lossy content;
            line_count = List.length result.page;
-           oversized = result.page_oversized;
+           oversized =
+             Option.map
+               (fun (o : oversized_line) -> { o with excerpt = utf8_lossy o.excerpt })
+               result.page_oversized;
          })
 
 (* Past-end tail: seek back to the first tail line (offsets kept in
@@ -673,7 +711,7 @@ let streamed_text_output ~resource fd size (input : input) =
       skip ();
       finish_page ~resource (collect_page reader ~from ~limit ~tail:false)
   | _ ->
-      let requested = Option.value input.offset ~default:1 in
+      let requested = max 1 (Option.value input.offset ~default:1) in
       let reader = reader_of_fd fd in
       reader_seek reader 0 1;
       (* Skip to [requested], keeping the last [tail_lines] line
@@ -712,7 +750,7 @@ let streamed_text_output ~resource fd size (input : input) =
                    {
                      offset = 1;
                      next = None;
-                     content;
+                     content = utf8_lossy content;
                      line_count = count_lines_text content;
                      oversized = None;
                    })
@@ -729,7 +767,8 @@ let streamed_text_output ~resource fd size (input : input) =
         then
           (* EOF at or before the requested line: past-end tail. *)
           let total = if !hit_eof then !total else requested - 1 in
-          if total = 0 then finish_page ~resource result
+          if total = 0 then
+            finish_page ~resource { result with page_from = 1 }
           else
             finish_page ~resource
               (tail_page reader ~ring:(List.rev !ring) ~total
@@ -754,16 +793,21 @@ let directory_output absolute (input : input) resource =
         |> List.fold_left
              (fun acc entry ->
                let path = absolute ^ "/" ^ entry in
-               match (Unix.stat path).Unix.st_kind with
+               match (Unix.lstat path).Unix.st_kind with
                | Unix.S_DIR -> (entry ^ "/", true) :: acc
-               | Unix.S_REG -> (entry, false) :: acc
+               | Unix.S_REG | Unix.S_LNK -> (entry, false) :: acc
                | _ -> acc
                | exception Unix.Unix_error _ -> acc)
              []
         |> List.rev
         |> List.sort (fun (a, a_dir) (b, b_dir) ->
                if a_dir <> b_dir then compare b_dir a_dir
-               else String.compare a b)
+               else
+                 let c =
+                   String.compare (String.lowercase_ascii a)
+                     (String.lowercase_ascii b)
+                 in
+                 if c <> 0 then c else String.compare a b)
         |> List.map fst
       in
       let total = List.length entries in
@@ -844,7 +888,21 @@ let execute ~cwd ~authorize (input : input) =
                                      {
                                        mime;
                                        name = basename absolute;
-                                       uri = "file://" ^ absolute;
+                                       uri =
+                                       "file://"
+                                       ^ String.concat ""
+                                           (List.init (String.length absolute)
+                                              (fun i ->
+                                                let c = absolute.[i] in
+                                                if
+                                                  (c >= 'A' && c <= 'Z')
+                                                  || (c >= 'a' && c <= 'z')
+                                                  || (c >= '0' && c <= '9')
+                                                  || String.contains "/-._~!$&'()*+,;=:@" c
+                                                then String.make 1 c
+                                                else
+                                                  Printf.sprintf "%%%02X"
+                                                    (Char.code c)));
                                        bytes;
                                      };
                                  path = input.path;
@@ -889,7 +947,7 @@ let to_model_content ~path ~offset output =
   match output with
   | Media { mime; _ } -> media_kind mime ^ " read successfully"
   | Directory { next; entries } ->
-      let start = Option.value offset ~default:1 in
+      let start = max 1 (Option.value offset ~default:1) in
       let header =
         if entries = [] then
           Printf.sprintf "Read directory %s, 0 entries" path

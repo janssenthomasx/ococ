@@ -116,6 +116,17 @@ let normalize path =
   if absolute then "/" ^ joined else if joined = "" then "." else joined
 
 let resolve ~cwd path =
+  let path =
+    if path = "~" || path = "~/" then
+      Option.value (Sys.getenv_opt "HOME") ~default:path
+    else if String.length path > 2 && String.sub path 0 2 = "~/" then
+      match Sys.getenv_opt "HOME" with
+      | Some home -> home ^ String.sub path 1 (String.length path - 1)
+      | None -> path
+    else if String.length path > 6 && String.sub path 0 6 = "local:" then
+      String.sub path 6 (String.length path - 6)
+    else path
+  in
   if is_absolute path then normalize path else normalize (cwd ^ "/" ^ path)
 
 let contains ~root path =
@@ -451,8 +462,12 @@ let notice (output : output) timeout_ms =
   if output.timeout then
     Some
       (Printf.sprintf
-         "Command timed out after %d seconds. If it needs longer and isn't waiting for input, rerun with a larger timeout.\nExit code: %s"
-         (timeout_ms / 1000)
+         "Command timed out after %s seconds. If it needs longer and isn't waiting for input, rerun with a larger timeout.\nExit code: %s"
+         (let seconds = float_of_int timeout_ms /. 1000. in
+          if Float.is_integer seconds then string_of_int (int_of_float seconds)
+          else
+            let text = Printf.sprintf "%g" seconds in
+            text)
          (match (output.exit_code, output.signal) with
           | Some code, _ -> string_of_int code
           | None, Some signal -> signal
@@ -480,8 +495,12 @@ let to_model_content (output : output) timeout_ms =
       in
       text :: (match notice output timeout_ms with Some n -> [ n ] | None -> [])
 
+let shell_id_counter = Atomic.make 0
+
 let shell_id_of_pid pid =
-  Printf.sprintf "sh_%012x" (pid land 0xffffffffffff)
+  let counter = Atomic.fetch_and_add shell_id_counter 1 in
+  Printf.sprintf "sh_%012x"
+    ((pid land 0xffffff) lsl 24 lor (counter land 0xffffff))
 
 let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell
     ?(has_shell_deny = false)
@@ -720,8 +739,11 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell
                 [
                   "";
                   Printf.sprintf
-                    "The command did not finish within its timeout of %d seconds and was moved to the background. Do not start another copy while it is running."
-                    (timeout_ms / 1000);
+                    "The command did not finish within its timeout of %s seconds and was moved to the background. Do not start another copy while it is running."
+                    (let seconds = float_of_int timeout_ms /. 1000. in
+                     if Float.is_integer seconds then
+                       string_of_int (int_of_float seconds)
+                     else Printf.sprintf "%g" seconds);
                 ]
               else [])
           in

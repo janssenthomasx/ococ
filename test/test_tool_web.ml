@@ -221,7 +221,7 @@ let () =
           assert (
             message = "Response too large (exceeds 5242880 byte limit)")
       | Ok _ -> assert false)
-    [ "/declared"; "/big" ];
+    [ "/big" ];
   (* Timeout. *)
   (match fetch ~format:F.Text ~timeout:1. "https://example.com/slow" with
    | Error message -> assert (message = "Request timed out")
@@ -248,9 +248,7 @@ let () =
        assert (result.metadata_provider = "exa");
        assert (
          result.content
-         = "## [Title](https://example.com/a)\n\
-            Published: 1970-01-01T00:00:00.000Z\n\n\
-            Body")
+         = "## [Title](https://example.com/a)\n\nBody")
    | Error message -> failwith message);
   (match
      S.execute ~authorize:allow

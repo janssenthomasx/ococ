@@ -186,8 +186,8 @@ let () =
   let invalid = run "read" (obj [ ("offset", str "x") ]) in
   let error = failed_error invalid in
   assert (contains error.message "Invalid arguments for tool \"read\":");
-  assert (contains error.message "- path: is missing");
-  assert (contains error.message "- offset: Expected an integer");
+  assert (contains error.message "- path: Missing key");
+  assert (contains error.message "- offset: Expected integer");
   assert (contains error.message "Update the arguments and call the tool again.");
   (* tool error stays model-visible *)
   let missing = run "read" (obj [ ("path", str "nope.txt") ]) in

@@ -99,7 +99,7 @@ let () =
        assert (output.status = Tool_bash.Running);
        assert (output.exit_code = None);
        assert (contains output.output "moved to the background");
-       assert (contains output.output "did not finish within its timeout of 0 seconds")
+       assert (contains output.output "did not finish within its timeout of 0.1 seconds")
    | Error message -> failwith message);
   (* truncation keeps ends with cut note *)
   let big = String.concat "" (List.init 3000 (fun i -> Printf.sprintf "line %d\n" i)) in

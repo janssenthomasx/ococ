@@ -207,7 +207,7 @@ let () =
     (Background_jobs.claimable sid = []);
   check "cancel finished"
     (Background_jobs.cancel sid image.id
-     = Background_jobs.Already_finished);
+     = Background_jobs.Missing);
   check "cancel missing"
     (Background_jobs.cancel sid "nope" = Background_jobs.Missing);
   Background_jobs.settle_by_id video.id Background_jobs.Error_status "boom";

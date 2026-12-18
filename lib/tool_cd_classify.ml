@@ -131,7 +131,15 @@ module Classify = struct
               (List.map
                  (fun (k, v) ->
                    if k = "value" then
-                     (k, Message.String (Printf.sprintf "%g" f))
+                     (k,
+                      Message.String
+                        (if Float.is_integer f && Float.abs f < 1e21 then
+                           Printf.sprintf "%.0f" f
+                         else if Float.abs f >= 0.000001 && Float.abs f < 1e21
+                         then
+                           let text = Printf.sprintf "%.15g" f in
+                           text
+                         else Printf.sprintf "%g" f))
                    else (k, v))
                  fields)
         | _ -> choice)
@@ -151,13 +159,33 @@ module Classify = struct
             str "name" && str "instructions"
             &&
             (match List.assoc_opt "choices" fields with
-            | Some (Message.Array (_ :: _)) -> true
+            | Some (Message.Array (_ :: _ as choices)) ->
+                List.for_all
+                  (function
+                    | Message.Object choice -> (
+                        match List.assoc_opt "value" choice with
+                        | Some
+                            (Message.String _ | Message.Bool _ | Message.Int _)
+                          ->
+                            true
+                        | Some (Message.Float f) -> Float.is_finite f
+                        | _ -> false)
+                    | _ -> false)
+                  choices
             | _ -> false)
         | Some (Message.String "score") ->
             str "name" && str "instructions"
             &&
             (match List.assoc_opt "levels" fields with
-            | Some (Message.Array (_ :: _)) -> true
+            | Some (Message.Array (_ :: _ as levels)) ->
+                List.for_all
+                  (function
+                    | Message.Object level -> (
+                        match List.assoc_opt "label" level with
+                        | Some (Message.String _) -> true
+                        | _ -> false)
+                    | _ -> false)
+                  levels
             | _ -> false)
         | _ -> false)
     | _ -> false
@@ -211,8 +239,12 @@ module Classify = struct
         | Ok parts -> (
             match List.assoc_opt "questions" fields with
             | Some (Message.Array (_ :: _ as questions)) ->
-                if not (List.for_all valid_question questions) then
-                  Error question_message
+                if
+                  (match List.assoc_opt "model" fields with
+                   | Some (Message.String _) | None -> false
+                   | Some _ -> true)
+                  || not (List.for_all valid_question questions)
+                then Error question_message
                 else
                   Ok
                     (Message.Object
@@ -226,7 +258,8 @@ module Classify = struct
                        match List.assoc_opt "model" fields with
                        | Some (Message.String _ as model) ->
                            [ ("model", model) ]
-                       | _ -> []))
+                       | Some _ -> []
+                       | None -> []))
             | Some (Message.Array []) -> Error question_message
             | Some _ -> Error question_message
             | None -> Error "Missing required field: questions"))

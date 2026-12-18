@@ -171,10 +171,9 @@ let write_file path text =
   close_out channel
 
 let truncate t result =
-  (* Only an already-truncated result is exempt: a tool-supplied
-     truncated:false must not bypass the global bound. *)
-  if List.assoc_opt "truncated" result.metadata = Some (Json.Bool true)
-  then result
+  (* Original truncate: metadata.truncated !== undefined returns
+     as-is, including false. *)
+  if List.mem_assoc "truncated" result.metadata then result
   else
     let result =
       {

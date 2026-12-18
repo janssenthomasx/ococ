@@ -318,7 +318,19 @@ let string_field input name =
   | Some (Message.String value) -> Some value
   | _ -> None
 
-let trim = String.trim
+let trim text =
+  let text = String.trim text in
+  let strip_seq seq s =
+    let rec go s =
+      if String.starts_with ~prefix:seq s then
+        go (String.sub s (String.length seq) (String.length s - String.length seq))
+      else if String.ends_with ~suffix:seq s then
+        go (String.sub s 0 (String.length s - String.length seq))
+      else s
+    in
+    go s
+  in
+  text |> strip_seq "\xc2\xa0" |> strip_seq "\xe3\x80\x80" |> String.trim
 
 (* opencode.session.rename: title trimmed, empty refuses. *)
 let rename_title input =
@@ -390,12 +402,22 @@ let interrupted_content session_id =
 
 (* artifact source: files xor directory *)
 let artifact_source input =
+  let files_ok =
+    match List.assoc_opt "files" (fields input) with
+    | Some (Message.Object entries) ->
+        List.for_all (fun (_, v) -> match v with Message.String _ -> true | _ -> false) entries
+    | _ -> false
+  in
   let has_files = List.mem_assoc "files" (fields input) in
   let directory = string_field input "directory" in
-  match (has_files, directory) with
-  | true, None -> Ok `Files
-  | false, Some directory -> Ok (`Directory directory)
-  | _ -> Error "Pass either files or directory"
+  let has_directory = List.mem_assoc "directory" (fields input) in
+  if has_files && not files_ok then Error "Expected files to be a record of strings"
+  else if has_directory && directory = None then Error "Expected directory to be a string"
+  else
+    match (has_files, directory) with
+    | true, None -> Ok `Files
+    | false, Some directory -> Ok (`Directory directory)
+    | _ -> Error "Pass either files or directory"
 
 let artifact_published_content ~title ~id ~provider ~url =
   Printf.sprintf "Published %s (%s via %s): %s" title id provider url
@@ -458,17 +480,24 @@ let machine_of_path path =
   match String.index_opt path ':' with
   | Some i when i > 0 ->
       let prefix = String.sub path 0 i in
-      if
-        String.for_all
-          (fun c ->
-            (c >= 'a' && c <= 'z')
-            || (c >= 'A' && c <= 'Z')
-            || (c >= '0' && c <= '9')
-            || c = '-' || c = '_')
-          prefix
-        && prefix <> "local"
-      then Some prefix
-      else None
+      let rest = String.sub path (i + 1) (String.length path - i - 1) in
+      let name_ok =
+        String.length prefix >= 2 && String.length prefix <= 63
+        && prefix.[0] >= 'a' && prefix.[0] <= 'z'
+        && String.for_all
+             (fun c ->
+               (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c = '-')
+             prefix
+      in
+      let rooted =
+        rest <> "" && not (String.starts_with ~prefix:"//" rest)
+        && (rest.[0] = '/' || rest.[0] = '~'
+           || (String.length rest >= 3
+              && ((rest.[0] >= 'A' && rest.[0] <= 'Z')
+                 || (rest.[0] >= 'a' && rest.[0] <= 'z'))
+              && rest.[1] = ':' && (rest.[2] = '/' || rest.[2] = '\\')))
+      in
+      if name_ok && rooted && prefix <> "local" then Some prefix else None
   | _ -> None
 
 let transfer_check ~from ~to_ =
@@ -491,7 +520,20 @@ let forward_content ~from_machine ~from_port ~to_machine ~to_port ~id =
 
 (* automation summary lines (automation.ts summary/clip) *)
 let clip text =
-  if String.length text > 80 then String.sub text 0 79 ^ "…" else text
+  (* JS length/clip in UTF-16 code units, never splitting a scalar. *)
+  let units = ref 0 and cut = ref None in
+  let i = ref 0 in
+  while !i < String.length text do
+    let c = Char.code text.[!i] in
+    let len = if c < 0x80 then 1 else if c < 0xe0 then 2 else if c < 0xf0 then 3 else 4 in
+    let len = min len (String.length text - !i) in
+    units := !units + (if len = 4 then 2 else 1);
+    if !units <= 79 then cut := Some (!i + len);
+    i := !i + len
+  done;
+  if !units > 80 then
+    String.sub text 0 (Option.value !cut ~default:0) ^ "…"
+  else text
 
 let json_string text = Json.to_string (Json.String text)
 
@@ -611,7 +653,12 @@ let models_search ~own ~query ~provider ~all ~limit ~offset entries =
     match query with
     | None -> []
     | Some query ->
-        String.lowercase_ascii query |> String.split_on_char ' '
+        String.lowercase_ascii query
+        |> String.map (fun c ->
+               if c = '\t' || c = '\n' || c = '\r' || c = '\x0b' || c = '\x0c'
+               then ' '
+               else c)
+        |> String.split_on_char ' '
         |> List.filter (fun term -> term <> "")
   in
   let provider = Option.map String.lowercase_ascii provider in
@@ -640,7 +687,11 @@ let models_search ~own ~query ~provider ~all ~limit ~offset entries =
            let own_rank entry = if Some entry.provider_id = own then 0 else 1 in
            match compare (own_rank left) (own_rank right) with
            | 0 -> (
-               match String.compare left.provider_id right.provider_id with
+               match
+                 String.compare
+                   (String.lowercase_ascii left.provider_id)
+                   (String.lowercase_ascii right.provider_id)
+               with
                | 0 -> compare right.released left.released
                | order -> order)
            | order -> order)
@@ -684,7 +735,8 @@ let validate ~session_id definition input =
   | "machine.copy" | "machine.move" -> (
       match (string_field input "from", string_field input "to") with
       | Some from, Some to_ -> transfer_check ~from ~to_
-      | _ -> Ok ())
+      | None, _ -> Error "Missing key: from"
+      | _, None -> Error "Missing key: to")
   | "opencode.session.interrupt" -> (
       match string_field input "sessionID" with
       | Some target when target = session_id -> Error interrupt_self_error

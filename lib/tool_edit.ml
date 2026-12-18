@@ -63,11 +63,17 @@ let count_occurrences s needle =
     go 0 0
 
 let trim_end s =
+  (* JS trimEnd: ASCII whitespace plus NBSP / U+3000 / U+FEFF. *)
   let rec go i =
     if i > 0
        && (s.[i - 1] = ' ' || s.[i - 1] = '\t' || s.[i - 1] = '\r'
-          || s.[i - 1] = '\n')
+          || s.[i - 1] = '\n' || s.[i - 1] = '\x0b' || s.[i - 1] = '\x0c')
     then go (i - 1)
+    else if i >= 2 && String.sub s (i - 2) 2 = "\xc2\xa0" then go (i - 2)
+    else if i >= 3
+            && (String.sub s (i - 3) 3 = "\xe3\x80\x80"
+               || String.sub s (i - 3) 3 = "\xef\xbb\xbf")
+    then go (i - 3)
     else i
   in
   String.sub s 0 (go (String.length s))
@@ -901,7 +907,7 @@ let miss_hint source old_string new_string =
   let view = replace_all source ~from:"\r\n" ~to_:"\n" in
   let replacement = replace_all new_string ~from:"\r\n" ~to_:"\n" in
   if
-    String.length (trim replacement) >= 20
+    List.length (codepoints (trim replacement)) >= 20
     && count_occurrences (normalize_for_match view)
          (normalize_for_match replacement)
        > 0
@@ -988,8 +994,14 @@ let miss_hint source old_string new_string =
                 let index = from + i in
                 let line = lines.(index) in
                 let shown_line =
-                  if String.length line > hint_line_length then
-                    String.sub line 0 hint_line_length ^ "…"
+                  let cps = codepoints line in
+                  if List.length cps > hint_line_length then
+                    let cut =
+                      match List.nth_opt cps hint_line_length with
+                      | Some (_, start, _) -> start
+                      | None -> String.length line
+                    in
+                    String.sub line 0 cut ^ "…"
                   else line
                 in
                 Printf.sprintf "%d: %s" (index + 1) shown_line)

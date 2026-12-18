@@ -32,6 +32,8 @@ type job = {
   mutable body : string;
   mutable quiet_cancelled : bool;
   mutable claimed : bool;
+  started_at : float;
+  mutable completed_at : float option;
   cancel : unit -> unit;
   poll : unit -> (status * string) option;
 }
@@ -66,6 +68,8 @@ let register ~session_id ~kind ?command ?path ?model ?id
           body = "";
           quiet_cancelled = false;
           claimed = false;
+          started_at = Unix.gettimeofday ();
+          completed_at = None;
           cancel;
           poll;
         }
@@ -78,14 +82,16 @@ let refresh job =
     match job.poll () with
     | Some (status, body) ->
         job.status <- status;
-        job.body <- body
+        job.body <- body;
+        job.completed_at <- Some (Unix.gettimeofday ())
     | None -> ()
 
 let settle job status body =
   with_lock (fun () ->
       if job.status = Running then begin
         job.status <- status;
-        job.body <- body
+        job.body <- body;
+        job.completed_at <- Some (Unix.gettimeofday ())
       end)
 
 let list session_id =
@@ -105,11 +111,12 @@ let cancel session_id id =
   match find session_id id with
   | None -> Missing
   | Some job ->
-      if job.status <> Running then Already_finished
+      if job.status <> Running then Missing
       else begin
         (try job.cancel () with _ -> ());
         with_lock (fun () ->
             job.status <- Cancelled;
+            job.completed_at <- Some (Unix.gettimeofday ());
             job.quiet_cancelled <- true);
         Cancelled_now
       end
@@ -161,7 +168,8 @@ let settle_by_id id status body =
       match List.find_opt (fun j -> j.id = id) !jobs with
       | Some job when job.status = Running ->
           job.status <- status;
-          job.body <- body
+          job.body <- body;
+          job.completed_at <- Some (Unix.gettimeofday ())
       | _ -> ())
 
 (* Job.runningBackground: every session's running shell/image/video

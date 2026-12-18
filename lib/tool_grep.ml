@@ -521,7 +521,37 @@ let execute ~cwd ~authorize (input : input) =
                          Error
                            ("Invalid regex pattern: "
                            ^ Tool_glob.trim outcome.stderr)
-                     | None -> Error ("Unable to grep for " ^ input.pattern)
+                     | None ->
+                         (* exit 2 partial results, as original *)
+                         let rows =
+                           List.filter_map
+                             (parse_match ~cwd ~search_cwd) outcome.lines
+                         in
+                         let truncated = List.length rows > limit in
+                         let matches =
+                           List.filteri (fun i _ -> i < limit) rows
+                         in
+                         let absolute_matches =
+                           List.map
+                             (fun match_ ->
+                               {
+                                 match_ with
+                                 entry_path =
+                                   Tool_glob.normalize
+                                     (Tool_glob.resolve ~cwd match_.entry_path);
+                               })
+                             matches
+                         in
+                         let content, rendered_truncated =
+                           render absolute_matches truncated
+                         in
+                         Ok
+                           {
+                             matches;
+                             truncated = rendered_truncated;
+                             count = List.length matches;
+                             content;
+                           }
                    else if outcome.code <> 0 && outcome.code <> 1 then
                      Error ("Unable to grep for " ^ input.pattern)
                    else

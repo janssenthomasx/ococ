@@ -42,7 +42,7 @@ let is_absolute path = String.length path > 0 && path.[0] = '/'
 
 let expand_home path =
   if path = "~" then Sys.getenv_opt "HOME" |> Option.value ~default:path
-  else if String.length path > 2 && String.sub path 0 2 = "~/" then
+  else if String.length path >= 2 && String.sub path 0 2 = "~/" then
     match Sys.getenv_opt "HOME" with
     | Some home -> home ^ String.sub path 1 (String.length path - 1)
     | None -> path
@@ -196,7 +196,7 @@ let run_rg ~cwd ~args ~max_items ~is_item =
           Unix.dup2 err_w Unix.stderr;
           Unix.close out_w;
           Unix.close err_w;
-          (try Unix.chdir cwd with Unix.Unix_error _ -> ());
+          (try Unix.chdir cwd with Unix.Unix_error _ -> exit 126);
           (try Unix.execvp rg (Array.of_list (rg :: args))
            with Unix.Unix_error _ -> exit 127)
       | pid ->
@@ -360,14 +360,16 @@ let execute ~cwd ~authorize (input : input) =
              | Error message -> Error message
              | Ok outcome ->
                  if outcome.timed_out then Error timeout_message
-                 else if outcome.code = 2 then
-                   match invalid_glob_message outcome.stderr with
-                   | Some message ->
-                       Error ("Invalid glob in pattern " ^ message)
-                   | None ->
-                       Error
-                         ("Unable to find files matching " ^ input.pattern)
-                 else if outcome.code <> 0 && outcome.code <> 1 then
+                 else if
+                   outcome.code = 2
+                   && invalid_glob_message outcome.stderr <> None
+                 then
+                   Error
+                     ("Invalid glob in pattern "
+                     ^ Option.get (invalid_glob_message outcome.stderr))
+                 else if
+                   outcome.code <> 0 && outcome.code <> 1 && outcome.code <> 2
+                 then
                    Error
                      ("Unable to find files matching " ^ input.pattern)
                  else

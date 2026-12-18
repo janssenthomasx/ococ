@@ -5652,12 +5652,21 @@ let wait_jobs_of _ctx ~session =
   in
   let background =
     Background_jobs.list session.Session.id
+    |> List.filter (fun (job : Background_jobs.job) ->
+           job.status = Running
+           || (not job.claimed && not job.quiet_cancelled))
     |> List.map (fun (job : Background_jobs.job) ->
            Tool_hooks.Wait.job ~id:job.id ~session_id:session.Session.id
              ~kind:(Background_jobs.kind_to_string job.kind)
              ~status:(Background_jobs.status_to_string job.status)
              ~command:(Option.value job.command ~default:"")
-             ~path:(Option.value job.path ~default:"") ~started_ms:0 ())
+             ~path:(Option.value job.path ~default:"")
+             ~started_ms:(int_of_float (job.started_at *. 1000.))
+             ?completed_ms:
+               (Option.map
+                  (fun at -> int_of_float (at *. 1000.))
+                  job.completed_at)
+             ())
   in
   codemode @ subagents @ background
 
@@ -5731,12 +5740,20 @@ let wait_handler_of ctx ~session =
         (claimable
         |> List.filter_map (fun id ->
                match Background_jobs.find session.Session.id id with
-               | Some job when job.Background_jobs.status <> Running ->
+               | Some job
+                 when job.Background_jobs.status <> Running
+                      && not job.claimed && not job.quiet_cancelled ->
                    Some
                      {
                        Tool_hooks.Wait.id = job.id;
                        status = Background_jobs.status_to_string job.status;
-                       duration_ms = None;
+                       duration_ms =
+                         Option.map
+                           (fun at ->
+                             max 0
+                               (int_of_float
+                                  ((at -. job.started_at) *. 1000.)))
+                           job.completed_at;
                        body = Some job.body;
                        output_length = Some (String.length job.body);
                      }
@@ -5832,6 +5849,10 @@ let cancel_handler_of ctx ~session =
                     | Some job -> job.status = "running"
                     | None -> false)
                 || Session_deep.is_active ctx.deep id
+                || List.exists
+                     (fun (job : Background_jobs.job) ->
+                       job.status = Running)
+                     (Background_jobs.list id)
               in
               if not busy then
                 if reported then Tool_hooks.Cancel.Finished
@@ -5844,6 +5865,7 @@ let cancel_handler_of ctx ~session =
                         job.completed_ms <-
                           Some (int_of_float (Unix.gettimeofday () *. 1000.))
                     | None -> ());
+                Background_jobs.cancel_session id;
                 ignore (Session_execution.interrupt id);
                 if reported then Tool_hooks.Cancel.Finished
                 else Tool_hooks.Cancel.Cancelled)
@@ -6353,7 +6375,9 @@ let namespace_handler_of ctx ~session ~run_child =
                   job.completed_ms <-
                     Some (int_of_float (Unix.gettimeofday () *. 1000.))
               | _ -> ());
+          Background_jobs.cancel_session session_id;
           ignore (Session_execution.interrupt session_id);
+          Background_jobs.cancel_session session_id;
           Session_deep.mark_active ctx.deep session_id false);
       worktree =
         (fun () ->

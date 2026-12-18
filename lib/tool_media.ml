@@ -79,7 +79,8 @@ let parse_ref input =
       let rest =
         String.sub input (slash + 1) (String.length input - slash - 1)
       in
-      if provider_id = "" || rest = "" then None
+      if provider_id = "" || rest = "" || String.contains provider_id '#'
+      then None
       else
         match String.index_opt rest '#' with
         | None -> Some (provider_id, rest, None)
@@ -88,7 +89,8 @@ let parse_ref input =
             let variant =
               String.sub rest (hash + 1) (String.length rest - hash - 1)
             in
-            if id = "" || variant = "" then None
+            if id = "" || variant = "" || String.contains variant '#'
+            then None
             else Some (provider_id, id, Some variant)
 
 let ref_string (model : model) variant =
@@ -106,13 +108,14 @@ type resolved = { model : model; variant : string option; note : string }
 (* resolveModel shared shape; [kind] is "image" or "video".
    Image: a configured default that can't serve the call falls
    back automatically and says so in [note]. Video: silent. *)
-let resolve ~kind ~available ~configured ~session_provider ~images input =
+let rec resolve ~kind ~available ~configured ~session_provider ~images input =
   let find provider_id id =
     List.find_opt
       (fun (model : model) -> model.provider_id = provider_id && model.id = id)
       available
   in
   match input with
+  | Some "" -> resolve ~kind ~available ~configured ~session_provider ~images None
   | Some input -> (
       match parse_ref input with
       | None ->
@@ -252,16 +255,19 @@ let configured_duration configured (model : model) =
 (* ImageAspect / VideoAspectRatio: "width:height" numbers, video
    also "auto". *)
 let valid_aspect value =
+  (* Original regex ^\d+(?:\.\d+)?:\d+(?:\.\d+)?$ *)
+  let number text =
+    let digits s =
+      s <> ""
+      && String.for_all (fun c -> c >= '0' && c <= '9') s
+    in
+    match String.split_on_char '.' text with
+    | [ whole ] -> digits whole
+    | [ whole; frac ] -> digits whole && digits frac
+    | _ -> false
+  in
   match String.split_on_char ':' value with
-  | [ width; height ] ->
-      let number text =
-        text <> ""
-        &&
-        match float_of_string_opt text with
-        | Some value -> Float.is_finite value
-        | None -> false
-      in
-      number width && number height
+  | [ width; height ] -> number width && number height
   | _ -> false
 
 let valid_video_aspect value = value = "auto" || valid_aspect value
@@ -412,22 +418,32 @@ module Video = struct
     ]
 
   let url_type url =
-    let path =
-      match String.index_opt url '?' with
-      | Some index -> String.sub url 0 index
-      | None -> (
-          match String.index_opt url '#' with
-          | Some index -> String.sub url 0 index
-          | None -> url)
-    in
-    match String.rindex_opt path '.' with
-    | None -> None
-    | Some dot ->
-        let extension =
-          String.lowercase_ascii
-            (String.sub path (dot + 1) (String.length path - dot - 1))
+    (* Original regex: first .ext followed by ?# or end. *)
+    let n = String.length url in
+    let rec scan i =
+      if i >= n then None
+      else if url.[i] <> '.' then scan (i + 1)
+      else
+        let rec take j =
+          if j < n
+             && ((url.[j] >= 'a' && url.[j] <= 'z')
+                || (url.[j] >= 'A' && url.[j] <= 'Z')
+                || (url.[j] >= '0' && url.[j] <= '9'))
+          then take (j + 1)
+          else j
         in
-        List.assoc_opt extension url_types
+        let j = take (i + 1) in
+        if j = i + 1 then scan (i + 1)
+        else if j < n && url.[j] <> '?' && url.[j] <> '#' then scan (i + 1)
+        else
+          let extension =
+            String.lowercase_ascii (String.sub url (i + 1) (j - i - 1))
+          in
+          match List.assoc_opt extension url_types with
+          | Some _ as hit -> hit
+          | None -> scan (i + 1)
+    in
+    scan 0
 
   let description =
     String.concat "\n"

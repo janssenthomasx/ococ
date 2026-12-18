@@ -1054,17 +1054,51 @@ let tool_output_schemas =
   in
   let obj fields required = schema fields required in
   [
-    ("read", str);
+    ( "read",
+      Message.Object
+        [
+          ( "anyOf",
+            Message.Array
+              [
+                obj
+                  [
+                    ("type", Message.Object [ ("const", Message.String "text") ]);
+                    ("offset", int);
+                    ("content", str);
+                    ("next", int);
+                  ]
+                  [ "type"; "offset"; "content" ];
+                obj
+                  [
+                    ( "type",
+                      Message.Object [ ("const", Message.String "directory") ] );
+                    ("entries", arr str);
+                    ("next", int);
+                  ]
+                  [ "type"; "entries" ];
+                obj
+                  [
+                    ("type", Message.Object [ ("const", Message.String "media") ]);
+                    ("uri", str);
+                    ("mime", str);
+                    ("name", str);
+                  ]
+                  [ "type"; "uri"; "mime"; "name" ];
+              ] );
+        ] );
     ("glob", arr (obj [ ("path", str); ("type", str) ] [ "path" ]));
     ( "grep",
       arr
         (obj
            [
-             ("path", str);
+             ("entry", obj [ ("path", str); ("type", str) ] [ "path"; "type" ]);
              ("line", int);
+             ("offset", int);
              ("text", str);
+             ( "submatches",
+               arr (obj [ ("text", str); ("start", int); ("end", int) ] [ "text"; "start"; "end" ]) );
            ]
-           [ "path" ]) );
+           [ "entry"; "line"; "offset"; "text"; "submatches" ]) );
     ("edit", str);
     ("write", str);
     ( "patch",
@@ -1079,10 +1113,16 @@ let tool_output_schemas =
           ("output", str);
           ("exitCode", nullable int);
           ("truncated", bool);
+          ("wallTimeSeconds", num);
+          ("shellID", str);
+          ("signal", str);
+          ("killed", bool);
+          ("fullOutputPath", str);
+          ("pid", int);
         ]
-        [] );
-    ("websearch", arr (obj [ ("url", str); ("title", str); ("content", str) ] [ "url" ]));
-    ("webfetch", str);
+        [ "output"; "exitCode"; "truncated"; "wallTimeSeconds" ] );
+    ("websearch", arr (obj [ ("url", str); ("title", str); ("content", str); ("published", num) ] [ "url"; "title"; "content" ]));
+    ("webfetch", obj [ ("contentType", str); ("output", str) ] [ "contentType"; "output" ]);
     ("question", obj [ ("answers", arr (arr str)) ] [ "answers" ]);
     ( "subagent",
       obj
