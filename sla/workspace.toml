@@ -29,4 +29,5 @@ members = [
     "provider_options_v1",
     "model_preference",
     "tool_model_policy",
+    "json",
 ]

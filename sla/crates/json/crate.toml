@@ -2,3 +2,9 @@ name = "json"
 deps = ["str_util"]
 entry = "src/json.sla"
 oracle = "lib/json.ml"
+<<<<<<< HEAD
+=======
+# PARTIAL port (batch B stub): value type + find + accessors only,
+# the surface verbosity/event_logger need. parse/to_string/equal/
+# as_float/as_int land with the full json slice.
+>>>>>>> f3f18a6 (sla: port Json value type + find/accessors stub (batch B))

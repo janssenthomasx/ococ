@@ -85,6 +85,51 @@ fn jval_find(key: Str, value: &JsonT) -> Option<JsonT> {
         JsonT::JObject(fields) => {
             let fs: Vec<JsonTField> = fields;
             json_find_in_fields(key, &fs)
+// Json -- PARTIAL SLA port of lib/json.ml (batch B stub).
+//
+// Ported surface: the value type and the lookup/accessor
+// functions (find, as_string, as_bool, as_array, as_object),
+// which is what verbosity and event_logger use. NOT yet ported:
+// parse/parse_exn, to_string/to_string_pretty, equal, as_float,
+// as_int, error/syntax_error_string -- those land with the full
+// json slice; nothing here approximates them.
+//
+// Representation mappings (behavior identical for the ported
+// surface): OCaml String -> Text(Str); Number keeps its source
+// text as Str exactly like the original; Object fields keep list
+// order in Vec<JsonField>; Array keeps order in Vec<Json>.
+@import "../../str_util/src/str_util.sla"
+
+enum Json {
+    Null,
+    Bool(bool),
+    Number(Str),
+    Text(Str),
+    Arr(Vec<Json>),
+    Obj(Vec<JsonField>),
+}
+
+struct JsonField {
+    key: Str,
+    value: Json,
+}
+
+// OCaml: find key -- first field whose key String.equal key wins;
+// non-objects yield None.
+fn json_find(key: Str, j: Json) -> Option<Json> {
+    return match j {
+        Json::Obj(fields) => {
+            let i: i64 = 0;
+            let found: Option<Json> = None;
+            while i < len(fields) {
+                if str_equal(fields[i].key, key) {
+                    found = Some(fields[i].value);
+                    i = len(fields);
+                } else {
+                    i = i + 1;
+                };
+            }
+            found
         },
         _ => { None }
     };
@@ -93,6 +138,9 @@ fn jval_find(key: Str, value: &JsonT) -> Option<JsonT> {
 fn jval_as_string(value: &JsonT) -> Option<Str> {
     return match value {
         JsonT::JString(s) => { Some(s) },
+fn json_as_string(j: Json) -> Option<Str> {
+    return match j {
+        Json::Text(s) => { Some(s) },
         _ => { None }
     };
 }
@@ -161,6 +209,9 @@ fn jval_find_in(fields: Vec<JField>, key: Str) -> Option<JVal> {
 fn jval_find(key: Str, j: JVal) -> Option<JVal> {
     return match j {
         JVal::JObject(fields) => { jval_find_in(fields, key) },
+fn json_as_bool(j: Json) -> Option<bool> {
+    return match j {
+        Json::Bool(b) => { Some(b) },
         _ => { None }
     };
 }
@@ -174,6 +225,9 @@ fn json_value_is_bool_true(value: JsonValue) -> bool {
 fn jval_as_string(j: JVal) -> Option<Str> {
     return match j {
         JVal::JString(s) => { Some(s) },
+fn json_as_array(j: Json) -> Option<Vec<Json>> {
+    return match j {
+        Json::Arr(items) => { Some(items) },
         _ => { None }
     };
 }
@@ -204,4 +258,77 @@ fn jfield(key: string, value: JVal) -> JField {
 
 fn jstr(s: string) -> JVal {
     return JVal::JString(str_from_string(s));
+}
+fn json_as_object(j: Json) -> Option<Vec<JsonField>> {
+    return match j {
+        Json::Obj(fields) => { Some(fields) },
+        _ => { None }
+    };
+}
+
+// ---- JsonB surface (batch B merge): Json.t value type +
+// ---- find/accessors as used by verbosity/event_logger;
+// ---- renamed JsonB/jsonb_* to coexist with JsonT/JsonValue/JVal.
+
+enum JsonB {
+    Null,
+    Bool(bool),
+    Number(Str),
+    Text(Str),
+    Arr(Vec<JsonB>),
+    Obj(Vec<JsonBField>),
+}
+
+struct JsonBField {
+    key: Str,
+    value: JsonB,
+}
+
+// OCaml: find key -- first field whose key String.equal key wins;
+// non-objects yield None.
+fn jsonb_find(key: Str, j: JsonB) -> Option<JsonB> {
+    return match j {
+        JsonB::Obj(fields) => {
+            let i: i64 = 0;
+            let found: Option<JsonB> = None;
+            while i < len(fields) {
+                if str_equal(fields[i].key, key) {
+                    found = Some(fields[i].value);
+                    i = len(fields);
+                } else {
+                    i = i + 1;
+                };
+            }
+            found
+        },
+        _ => { None }
+    };
+}
+
+fn jsonb_as_string(j: JsonB) -> Option<Str> {
+    return match j {
+        JsonB::Text(s) => { Some(s) },
+        _ => { None }
+    };
+}
+
+fn jsonb_as_bool(j: JsonB) -> Option<bool> {
+    return match j {
+        JsonB::Bool(b) => { Some(b) },
+        _ => { None }
+    };
+}
+
+fn jsonb_as_array(j: JsonB) -> Option<Vec<JsonB>> {
+    return match j {
+        JsonB::Arr(items) => { Some(items) },
+        _ => { None }
+    };
+}
+
+fn jsonb_as_object(j: JsonB) -> Option<Vec<JsonBField>> {
+    return match j {
+        JsonB::Obj(fields) => { Some(fields) },
+        _ => { None }
+    };
 }
