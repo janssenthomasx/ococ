@@ -1,0 +1,360 @@
+// Git_executable -- SLA port of lib/git_executable.ml
+// (util/git-executable.ts: resolving the git executable per
+// platform; on macOS /usr/bin/git is the Apple shim, resolve
+// through developer directories, fall back to PATH lookup).
+//
+// Ported exactly: posix_normalize / posix_is_absolute /
+// posix_join (path.posix resolve/join/isAbsolute for the shapes
+// used: "." and ".." segments normalized, ".." at the root of
+// an absolute path is dropped, relative paths keep leading
+// ".." segments only via the fold semantics of the original),
+// darwin_developer_dirs selection, resolve_git_executable and
+// git_executable dispatch.
+//
+// Host surfaces: Sys.getcwd, Sys.getenv_opt "DEVELOPER_DIR",
+// Sys.file_exists / Unix.realpath for the xcode-select link.
+// These are explicit parameters of the *_with cores (cwd,
+// env value, link target, existing-path set) so the decision
+// logic is differential-verified; the OCaml-signature wrappers
+// use sa_std fs metadata for file existence and read the link
+// target through metadata-independent means: realpath has no
+// sa_std surface yet, so read_xcode_select_link returns None
+// (see GAPS.md G11) and getcwd/env fall back to "" / None
+// unless the caller uses the *_with cores. On Linux (the
+// replica's platform) resolve_git_executable returns "git"
+// for every non-win32/darwin platform without consulting any
+// host surface, so the wrappers are exact there.
+@import "../../str_util/src/str_util.sla"
+@import "sa_std/fs.sai"
+
+fn git_darwin_shim() -> Str {
+    return str_from_string("/usr/bin/git");
+}
+
+fn git_xcode_select_link() -> Str {
+    return str_from_string("/var/db/xcode_select_link");
+}
+
+fn git_default_developer_dirs() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(str_from_string("/Applications/Xcode.app/Contents/Developer"));
+    v.push(str_from_string("/Library/Developer/CommandLineTools"));
+    return v;
+}
+
+// String.split_on_char '/' segments.
+fn git_split_slash(path: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i <= path.len {
+        if i == path.len || str_byte(path, i) == 47 {
+            out.push(str_sub(path, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// Fold segments onto a reversed accumulator, exactly as the
+// OCaml List.fold_left: "" and "." are dropped; ".." pops the
+// head of the accumulator (or is dropped when empty).
+fn git_normalize_fold(segments: Vec<Str>) -> Vec<Str> {
+    let acc: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(segments) {
+        let seg: Str = segments[i];
+        if str_equal(seg, str_from_string("")) || str_equal(seg, str_from_string(".")) {
+            // dropped
+        } else if str_equal(seg, str_from_string("..")) {
+            acc = git_pop_head(acc);
+        } else {
+            acc = git_cons(seg, acc);
+        };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn git_cons(seg: Str, acc: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(seg);
+    let i: i64 = 0;
+    while i < len(acc) {
+        out.push(acc[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn git_pop_head(acc: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 1;
+    while i < len(acc) {
+        out.push(acc[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn git_join_slash(segments: Vec<Str>) -> Str {
+    let s: Str = str_from_string("");
+    let i: i64 = 0;
+    while i < len(segments) {
+        if i > 0 { s = str_cat(s, str_from_string("/")); };
+        s = str_cat(s, segments[i]);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn git_rev(segments: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = len(segments) - 1;
+    while i >= 0 {
+        out.push(segments[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn git_posix_normalize(path: Str) -> Str {
+    let absolute: bool = path.len > 0 && str_byte(path, 0) == 47;
+    let segments: Vec<Str> = git_rev(git_normalize_fold(git_split_slash(path)));
+    let joined: Str = git_join_slash(segments);
+    if absolute {
+        return str_cat(str_from_string("/"), joined);
+    };
+    if joined.len == 0 {
+        return str_from_string(".");
+    };
+    return joined;
+}
+
+fn git_posix_is_absolute(path: Str) -> bool {
+    return path.len > 0 && str_byte(path, 0) == 47;
+}
+
+fn git_posix_join(dir: Str, file: Str) -> Str {
+    return git_posix_normalize(str_cat(str_cat(dir, str_from_string("/")), file));
+}
+
+// path.resolve on the host (Linux: posix), cwd explicit.
+fn git_host_resolve_with(cwd: Str, path: Str) -> Str {
+    if git_posix_is_absolute(path) {
+        return git_posix_normalize(path);
+    };
+    return git_posix_normalize(str_cat(str_cat(cwd, str_from_string("/")), path));
+}
+
+// OCaml String.trim: strip spaces, tabs, newlines, CRs, FFs.
+fn git_trim_byte_at(s: Str, i: u64) -> bool {
+    let b: i64 = str_byte(s, i);
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+fn git_trim(s: Str) -> Str {
+    let start: u64 = 0;
+    while start < s.len && git_trim_byte_at(s, start) {
+        start = start + 1;
+    }
+    let end: u64 = s.len;
+    while end > start && git_trim_byte_at(s, end - 1) {
+        end = end - 1;
+    }
+    return str_sub(s, start, end - start);
+}
+
+// darwin_developer_dirs core: explicit ?developer_dir arg
+// (used untrimmed), DEVELOPER_DIR env value (trimmed), and
+// the xcode-select link target, mirroring the OCaml exactly:
+// explicit wins outright; else env (trimmed); a non-empty
+// winner is the only dir; else link target then defaults.
+fn git_darwin_developer_dirs_with(explicit_dir: Option<Str>, env_developer_dir: Option<Str>, link_target: Option<Str>) -> Vec<Str> {
+    let winner: Option<Str> = git_developer_winner(explicit_dir, env_developer_dir);
+    match winner {
+        Some(dir) => {
+            if dir.len > 0 {
+                let v: Vec<Str> = Vec::new();
+                v.push(dir);
+                return v;
+            };
+            return git_dirs_after_link(link_target);
+        },
+        None => {
+            return git_dirs_after_link(link_target);
+        }
+    }
+    return git_dirs_after_link(link_target);
+}
+
+fn git_developer_winner(explicit_dir: Option<Str>, env_developer_dir: Option<Str>) -> Option<Str> {
+    return match explicit_dir {
+        Some(dir) => { Some(dir) },
+        None => {
+            match env_developer_dir {
+                Some(value) => { Some(git_trim(value)) },
+                None => { None }
+            }
+        }
+    };
+}
+
+fn git_dirs_after_link(link_target: Option<Str>) -> Vec<Str> {
+    match link_target {
+        Some(selected) => {
+            let v: Vec<Str> = Vec::new();
+            v.push(selected);
+            let defaults: Vec<Str> = git_default_developer_dirs();
+            let i: i64 = 0;
+            while i < len(defaults) {
+                v.push(defaults[i]);
+                i = i + 1;
+            }
+            return v;
+        },
+        None => {
+            return git_default_developer_dirs();
+        }
+    }
+    return git_default_developer_dirs();
+}
+
+fn git_str_mem(s: Str, xs: Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(xs) {
+        if str_equal(s, xs[i]) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// resolve_git_executable core: developer_dirs explicit (None
+// means compute from env/link), exists as an explicit set of
+// existing paths, cwd explicit for host_resolve.
+fn git_resolve_with(platform: Str, resolved: Option<Str>, developer_dirs: Option<Vec<Str>>, env_developer_dir: Option<Str>, link_target: Option<Str>, existing: Vec<Str>, cwd: Str) -> Str {
+    if str_equal(platform, str_from_string("win32")) {
+        return match resolved {
+            Some(r) => { git_host_resolve_with(cwd, r) },
+            None => { str_from_string("git") }
+        };
+    };
+    if str_equal(platform, str_from_string("darwin")) {
+        return git_resolve_darwin(resolved, developer_dirs, env_developer_dir, link_target, existing, cwd);
+    };
+    return str_from_string("git");
+}
+
+fn git_resolve_darwin(resolved: Option<Str>, developer_dirs: Option<Vec<Str>>, env_developer_dir: Option<Str>, link_target: Option<Str>, existing: Vec<Str>, cwd: Str) -> Str {
+    match resolved {
+        None => {
+            return str_from_string("git");
+        },
+        Some(r) => {
+            let full: Str = git_host_resolve_with(cwd, r);
+            if !str_equal(full, git_darwin_shim()) {
+                return full;
+            };
+            let dirs: Vec<Str> = match developer_dirs {
+                Some(ds) => { ds },
+                None => { git_darwin_developer_dirs_with(None, env_developer_dir, link_target) }
+            };
+            return git_first_candidate(dirs, existing);
+        }
+    }
+    return str_from_string("git");
+}
+
+fn git_first_candidate(dirs: Vec<Str>, existing: Vec<Str>) -> Str {
+    let i: i64 = 0;
+    while i < len(dirs) {
+        let dir: Str = dirs[i];
+        if dir.len > 0 && git_posix_is_absolute(dir) {
+            let candidate: Str = git_posix_join(dir, str_from_string("usr/bin/git"));
+            if !str_equal(candidate, git_darwin_shim()) && git_str_mem(candidate, existing) {
+                return candidate;
+            };
+        };
+        i = i + 1;
+    }
+    return str_from_string("git");
+}
+
+// git_executable core: which_git result explicit (None when
+// the platform does not consult the PATH lookup).
+fn git_executable_with(platform: Str, which_git: Option<Str>, developer_dirs: Option<Vec<Str>>, env_developer_dir: Option<Str>, link_target: Option<Str>, existing: Vec<Str>, cwd: Str) -> Str {
+    let consult: bool = str_equal(platform, str_from_string("win32"))
+        || str_equal(platform, str_from_string("darwin"));
+    if consult {
+        return git_resolve_with(platform, which_git, developer_dirs, env_developer_dir, link_target, existing, cwd);
+    };
+    return git_resolve_with(platform, None, developer_dirs, env_developer_dir, link_target, existing, cwd);
+}
+
+// --- Host wrappers (OCaml signatures) ---
+// Sys.file_exists via sa_std fs metadata.
+fn git_file_exists(path: Str) -> bool {
+    let r = sa_fs_metadata(path.ptr as ptr, path.len);
+    return r.is_ok();
+}
+
+// Unix.realpath has no sa_std surface yet (GAPS.md G11):
+// returns None, matching OCaml's Unix_error -> None outcome
+// for a missing/unreadable link.
+fn git_read_xcode_select_link(link: Str) -> Option<Str> {
+    return None;
+}
+
+// Sys.getcwd / Sys.getenv_opt have no sa_std surface yet
+// (GAPS.md G11); the wrappers use "" / None. On Linux the
+// resolve path never consults them (platform <> win32/darwin
+// returns "git" before any host_resolve).
+fn git_host_resolve(path: Str) -> Str {
+    return git_host_resolve_with(str_from_string(""), path);
+}
+
+fn git_darwin_developer_dirs() -> Vec<Str> {
+    return git_darwin_developer_dirs_with(None, None, git_read_xcode_select_link(git_xcode_select_link()));
+}
+
+fn git_resolve_git_executable(platform: Str, resolved: Option<Str>) -> Str {
+    if str_equal(platform, str_from_string("win32")) {
+        return match resolved {
+            Some(r) => { git_host_resolve(r) },
+            None => { str_from_string("git") }
+        };
+    };
+    if str_equal(platform, str_from_string("darwin")) {
+        return git_resolve_darwin_host(resolved);
+    };
+    return str_from_string("git");
+}
+
+fn git_resolve_darwin_host(resolved: Option<Str>) -> Str {
+    match resolved {
+        None => {
+            return str_from_string("git");
+        },
+        Some(r) => {
+            let full: Str = git_host_resolve(r);
+            if !str_equal(full, git_darwin_shim()) {
+                return full;
+            };
+            let dirs: Vec<Str> = git_darwin_developer_dirs();
+            let i: i64 = 0;
+            while i < len(dirs) {
+                let dir: Str = dirs[i];
+                if dir.len > 0 && git_posix_is_absolute(dir) {
+                    let candidate: Str = git_posix_join(dir, str_from_string("usr/bin/git"));
+                    if !str_equal(candidate, git_darwin_shim()) && git_file_exists(candidate) {
+                        return candidate;
+                    };
+                };
+                i = i + 1;
+            }
+            return str_from_string("git");
+        }
+    }
+    return str_from_string("git");
+}

@@ -1,0 +1,4 @@
+name = "git_executable"
+deps = ["str_util"]
+entry = "src/git_executable.sla"
+oracle = "lib/git_executable.ml"

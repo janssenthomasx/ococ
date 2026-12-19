@@ -516,3 +516,21 @@ the xiaomao-sla segment through the five gates, not here.
   as pure cores taking probe results explicitly
   (plugin_classify_with, shell_cleanup_plan), differential-
   verified against the OCaml original on real temp files.
+
+## G11. No getcwd/getenv/realpath/localtime host surfaces
+
+- Construct: OCaml `Sys.getcwd`, `Sys.getenv_opt`,
+  `Unix.realpath` (lib/git_executable.ml) and
+  `Unix.localtime` (lib/instruction_builtins.ml date_string).
+- Repro: sa_std exposes fs metadata/exists/remove/read_dir
+  (runtime-verified 2026-12-19) but no getcwd, getenv,
+  realpath, or localtime surface callable from .sla port code.
+- Expected: host surfaces returning cwd string, env option,
+  canonicalized path option, and broken-down local time.
+- Workaround: decision logic is ported as *_with cores taking
+  cwd/env/link-target/time-parts explicitly and is
+  differential-verified; OCaml-signature wrappers use
+  "" / None / None fallbacks. On Linux git_executable's
+  wrappers are exact (non-win32/darwin returns "git" before
+  consulting host surfaces); instruction_builtins date
+  formatting is exact given time parts.
