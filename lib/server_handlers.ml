@@ -1017,6 +1017,19 @@ let session_update ctx request params =
            Session.set_cwd session cwd;
            changed := true
        | _ -> ());
+      (* session.archive/unarchive (session/session.ts): idempotent
+         -- archiving an archived session (or unarchiving a live
+         one) is a no-op with no stamp change and no event; a real
+         transition stamps/clears time.archived and bumps
+         time.updated (dual-serve v2.5.1, par113). *)
+      (match Json.find "archived" payload with
+       | Some (Json.Bool true) when session.Session.time_archived = None ->
+           session.Session.time_archived <- Some (Message.now_ms ());
+           changed := true
+       | Some (Json.Bool false) when session.Session.time_archived <> None ->
+           session.Session.time_archived <- None;
+           changed := true
+       | _ -> ());
       if !changed then begin
         Session.touch session;
         Option.iter (fun persist -> persist session) ctx.persist_session

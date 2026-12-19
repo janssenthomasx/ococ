@@ -299,26 +299,31 @@ let base session_id = [ ("sessionID", Json.String session_id) ]
 (* --- session lifecycle --- *)
 
 let session_created producer ?slug ?metadata ?permissions (session : Session.t) =
+  (* Publish-site key order (dual-serve v2.5.1, par113):
+     sessionID, slug, version, projectID, location, subpath,
+     parentID?, title?, agent?, model?, metadata?, permissions?.
+     subpath is present as "" at the project root. *)
   let fields =
     base session.Session.id
     @ [
+        ( "slug",
+          Json.String
+            (Option.value slug ~default:(Worktree.slug_create ())) );
+        ("version", Json.String producer.version);
         ("projectID", Json.String producer.project_id);
         ( "location",
           Json.Object
             [ ("directory", Json.String session.location.directory) ] );
+        ("subpath", Json.String (Option.value session.subpath ~default:""));
       ]
-    |> opt_string "subpath" session.subpath
     |> opt_string "parentID" session.parentID
-    |> opt_string "slug"
-         (Some (Option.value slug ~default:(Worktree.slug_create ())))
     |> opt_string "title" session.title
     |> opt_string "agent" session.agent
     |> opt "model" (Option.map model_json session.model)
     |> opt "metadata" metadata
     |> opt "permissions" permissions
   in
-  publish producer ~type_:"session.created"
-    ~data:(Json.Object (fields @ [ ("version", Json.String producer.version) ]))
+  publish producer ~type_:"session.created" ~data:(Json.Object fields)
 
 let session_agent_selected producer ~session_id ~agent ?previous () =
   publish producer ~type_:"session.agent.selected"
@@ -1811,6 +1816,9 @@ let handler ctx producer (request : Http_server.request)
   let previous_agent = Option.bind before (fun s -> s.Session.agent) in
   let previous_model = Option.bind before (fun s -> s.Session.model) in
   let previous_title = Option.bind before (fun s -> s.Session.title) in
+  let previous_archived =
+    Option.bind before (fun s -> s.Session.time_archived)
+  in
   (* Idempotent retries return the existing resource without
      publishing again (session.ts: existing -> return, no event). *)
   let body_id =
@@ -1873,8 +1881,34 @@ let handler ctx producer (request : Http_server.request)
              | Error _ -> None
            in
            ignore previous_title;
-           match requested_title with
-           | Some title -> session_renamed producer ~session_id:id ~title
+           (match requested_title with
+            | Some title -> session_renamed producer ~session_id:id ~title
+            | None -> ());
+           (* handlers/session.ts order after rename: setMetadata,
+              setPermissions, archive/unarchive. Metadata and
+              permissions publish on every present payload field,
+              even unchanged (dual-serve v2.5.1, par113: repeats
+              each consume a durable seq); archive/unarchive
+              publish only on a real transition. *)
+           let payload =
+             match Json.parse request.Http_server.body with
+             | Ok json -> json
+             | Error _ -> Json.Object []
+           in
+           (match Json.find "metadata" payload with
+            | Some (Json.Object _ as metadata) ->
+                session_metadata_updated producer ~session_id:id ~metadata
+            | _ -> ());
+           (match Json.find "permissions" payload with
+            | Some (Json.Array _ as permissions) ->
+                session_permissions producer ~session_id:id ~permissions
+            | _ -> ());
+           match Session_store.get ctx.store id with
+           | Some session -> (
+               match (previous_archived, session.Session.time_archived) with
+               | None, Some _ -> session_archived producer ~session_id:id
+               | Some _, None -> session_unarchived producer ~session_id:id
+               | _ -> ())
            | None -> ())
        | "session.switchAgent", Some id -> (
            match Session_store.get ctx.store id with

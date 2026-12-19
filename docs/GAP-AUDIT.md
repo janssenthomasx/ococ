@@ -577,8 +577,9 @@ validation, free dialog/upsell/autocomplete). What remains:
    reactive enabled incomplete, leader config reads tui.json
    only; data/client/renderer are proxy stubs; storage is
    host memory, not persisted.
-2. Pure layers not yet wired: session archive durable-event
-   counts; session-list cursor pagination live coverage.
+2. Pure layers not yet wired: none known (par113 wired session
+   archive/unarchive durable events + session-list cursor
+   pagination live coverage, dual-serve v2.5.1).
 3. Server depth: placement/environment cold-hot not split,
    backoff constant; stats SQL memory fallback when DB does
    not back all sessions; original web frontend JS bundle not
