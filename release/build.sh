@@ -141,14 +141,17 @@ fi
 # fail the release if the
 # binary picked up a newer GLIBC symbol version (lib/pty_stubs.c
 # pins the known ones; this catches future drift).
+# GLIBC_FLOOR overrides the floor (e.g. 2.35 for aarch64 builds on
+# Ubuntu 22.04: the 2.31 shims in lib/pty_stubs.c are x86_64-only).
+GLIBC_FLOOR="${GLIBC_FLOOR:-2.31}"
 if [ "$os" = "linux" ] && command -v objdump >/dev/null 2>&1; then
     for check_binary in "$binary" "$sq_binary"; do
         max_glibc=$(objdump -T "$check_binary" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)
         if [ -n "$max_glibc" ]; then
             echo "Max GLIBC symbol version ($(basename "$check_binary")): $max_glibc"
-            if [ "$(printf '%s\nGLIBC_2.31\n' "$max_glibc" | sort -V | tail -n 1)" != "GLIBC_2.31" ]; then
-                echo "Error: $check_binary requires $max_glibc, above the glibc 2.31 (Ubuntu 20.04) floor" >&2
-                objdump -T "$check_binary" | grep -E 'GLIBC_2\.(3[2-9]|[4-9][0-9])' >&2 || true
+            if [ "$(printf '%s\nGLIBC_%s\n' "$max_glibc" "$GLIBC_FLOOR" | sort -V | tail -n 1)" != "GLIBC_$GLIBC_FLOOR" ]; then
+                echo "Error: $check_binary requires $max_glibc, above the glibc $GLIBC_FLOOR floor" >&2
+                objdump -T "$check_binary" | grep -o 'GLIBC_[0-9.]* .*' | sort -V | tail -n 20 >&2 || true
                 exit 1
             fi
         fi

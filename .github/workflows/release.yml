@@ -1,0 +1,129 @@
+name: release-lowmem
+
+# Low-memory build release for the janssenthomasx/ococ fork.
+# - push a tag matching v*-lowmem* -> build linux-x64 + linux-arm64, publish a prerelease
+# - workflow_dispatch -> build only, or publish when `tag` is given;
+#   `build_windows` adds an experimental native windows-x64 (mingw) job.
+on:
+  push:
+    tags: ['v*-lowmem*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create/publish (e.g. v2.5.1-0.1.61-lowmem1). Empty = build only.'
+        required: false
+        default: ''
+      build_windows:
+        description: 'Also try the experimental native windows-x64 (mingw) build'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            runner: ubuntu-22.04
+            glibc_floor: '2.31'   # x86_64 shims in lib/pty_stubs.c pin <= 2.31
+          - target: linux-arm64
+            runner: ubuntu-22.04-arm
+            glibc_floor: '2.35'   # shims are x86_64-only; aarch64 needs the build host's glibc
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y binutils zip file
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: 4.14.1
+          dune-cache: true
+      - run: opam install . --deps-only -y
+      - name: build release tarball
+        run: |
+          v="${RELEASE_TAG#v}"
+          opam exec -- env VERSION="$v" GLIBC_FLOOR='${{ matrix.glibc_floor }}' \
+            bash release/build.sh --target '${{ matrix.target }}' --out dist
+          ls -la dist
+      - name: smoke test
+        run: |
+          mkdir smoke && tar -xzf dist/cli-${{ matrix.target }}-*.tgz -C smoke
+          file smoke/package/bin/opencode smoke/package/bin/sqrequest
+          ldd smoke/package/bin/opencode
+          smoke/package/bin/opencode --version
+          OPENCODE_LOW_MEM=1 smoke/package/bin/opencode --version
+          smoke/package/bin/opencode --help | head -n 20
+          # sqrequest is a stdin-driven helper; just make sure it loads and exits
+          set +e; timeout 10 smoke/package/bin/sqrequest </dev/null; echo "sqrequest exit=$?"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            dist/cli-*.tgz
+            dist/opencode-*.tar.gz
+            dist/opencode-*.zip
+            dist/*.debug
+          if-no-files-found: error
+
+  windows:
+    name: build windows-x64 (experimental)
+    if: github.event_name == 'workflow_dispatch' && inputs.build_windows
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: 4.14.1
+      - run: opam install . --deps-only -y
+      - name: build release tarball
+        shell: bash
+        run: |
+          v="${RELEASE_TAG#v}"
+          opam exec -- env VERSION="$v" bash release/build.sh --target windows-x64 --out dist
+      - name: smoke test
+        shell: bash
+        run: |
+          mkdir smoke && tar -xzf dist/cli-windows-x64-*.tgz -C smoke
+          smoke/package/bin/opencode.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x64
+          path: |
+            dist/cli-*.tgz
+            dist/opencode-*.zip
+
+  release:
+    needs: [build, windows]
+    if: always() && needs.build.result == 'success' && (startsWith(github.ref, 'refs/tags/') || inputs.tag != '')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+      - name: checksums
+        run: |
+          cp release/install.sh dist/install.sh
+          printf '%s\n' "${RELEASE_TAG#v}" > dist/latest.txt
+          cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS && ls -la
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ env.RELEASE_TAG }} (low-memory build)
+          prerelease: true
+          body_path: release/NOTES-lowmem.md
+          files: dist/*
+          fail_on_unmatched_files: true
