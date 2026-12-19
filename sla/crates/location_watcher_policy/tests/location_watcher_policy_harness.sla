@@ -1,0 +1,432 @@
+// Differential harness for the location_watcher_policy crate.
+// The harness owns the dispatch loops (get/recompute, notify,
+// batch bodies) per the crate's G10 boundary; the oracle runs
+// the identical scenario script against the OCaml original.
+@import "../src/location_watcher_policy.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn pats_canon(pats: Vec<Str>) -> Str {
+    let s: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(pats) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, esc(pats[i]));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn pats_equal(a: Vec<Str>, b: Vec<Str>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    while i < len(a) {
+        if !str_equal(a[i], b[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn one_pat(s: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(s);
+    return v;
+}
+
+fn two_pats(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+struct World {
+    policy: LwpPolicy,
+    observed: Vec<Str>,
+    notes: Vec<Str>,
+    reentered: bool,
+}
+
+fn new_world() -> World {
+    let observed: Vec<Str> = Vec::new();
+    let notes: Vec<Str> = Vec::new();
+    return World { policy: lwp_create(), observed: observed, notes: notes, reentered: false };
+}
+
+struct CurOut {
+    world: World,
+    patterns: Vec<Str>,
+}
+
+struct DispOut {
+    world: World,
+    editor: LwpEditor,
+}
+
+fn get_current(w: World) -> CurOut {
+    let cached: LwpCachedOut = lwp_cached(w.policy);
+    w.policy = cached.policy;
+    return match cached.patterns {
+        Some(pats) => { CurOut { world: w, patterns: pats } },
+        None => { recompute(w, lwp_recompute_begin(w.policy)) }
+    };
+}
+
+fn recompute(w: World, rc: LwpRecompute) -> CurOut {
+    let nxt: LwpNextId = lwp_recompute_next_id(w.policy, rc);
+    w.policy = nxt.policy;
+    return match nxt.id {
+        Some(id) => {
+            let editor: LwpEditor = LwpEditor { patterns: rc.patterns };
+            let out: DispOut = dispatch_transform(w, id, editor);
+            let rc2: LwpRecompute = LwpRecompute {
+                started: rc.started,
+                patterns: out.editor.patterns,
+                next: rc.next,
+            };
+            step_recompute(out.world, rc2)
+        },
+        None => { step_recompute(w, rc) }
+    };
+}
+
+fn step_recompute(w: World, rc: LwpRecompute) -> CurOut {
+    let step: LwpStep = lwp_recompute_step(w.policy, rc);
+    return match step {
+        LwpStep::Continue(c) => {
+            w.policy = c.policy;
+            recompute(w, c.rc)
+        },
+        LwpStep::Restart(p) => {
+            w.policy = p;
+            get_current(w)
+        },
+        LwpStep::Done(p) => {
+            let pats: Vec<Str> = p.patterns;
+            w.policy = p;
+            CurOut { world: w, patterns: pats }
+        }
+    };
+}
+
+fn dt_add(w: World, editor: LwpEditor, pats: Vec<Str>) -> DispOut {
+    return DispOut { world: w, editor: lwp_editor_add(editor, pats) };
+}
+
+fn dt_3(w: World, editor: LwpEditor) -> DispOut {
+    if len(lwp_editor_list(editor)) == 0 {
+        return dt_add(w, editor, one_pat(lit("dist")));
+    };
+    return dt_add(w, editor, one_pat(lit("build")));
+}
+
+fn dt_4(w: World, editor: LwpEditor) -> DispOut {
+    let ed: LwpEditor = lwp_editor_add(editor, one_pat(lit("x")));
+    let c: LwpChanged = lwp_dispose_transform(w.policy, 1);
+    w.policy = c.policy;
+    if c.notify_now { w = notify(w); };
+    return DispOut { world: w, editor: ed };
+}
+
+fn dispatch_transform(w: World, id: i64, editor: LwpEditor) -> DispOut {
+    if id == 1 { return dt_add(w, editor, one_pat(lit("node_modules"))); };
+    if id == 2 { return dt_add(w, editor, one_pat(lit(".git"))); };
+    if id == 3 { return dt_3(w, editor); };
+    if id == 4 { return dt_4(w, editor); };
+    if id == 5 { return dt_add(w, editor, one_pat(lit("y"))); };
+    if id == 7 { return dt_add(w, editor, two_pats(lit("a"), lit("b"))); };
+    return DispOut { world: w, editor: editor };
+}
+
+fn notify(w: World) -> World {
+    if w.policy.closed { return w; };
+    let snap_out: LwpSnapOut = lwp_listeners_snapshot(w.policy);
+    w.policy = snap_out.policy;
+    return notify_from(w, snap_out.listeners, 0);
+}
+
+fn notify_from(w: World, snap: Vec<i64>, i: i64) -> World {
+    if i >= len(snap) { return w; };
+    let cur: CurOut = get_current(w);
+    let w2: World = dispatch_listener(cur.world, snap[i], cur.patterns);
+    return notify_from(w2, snap, i + 1);
+}
+
+fn listener_record(w: World, cur: Vec<Str>) -> World {
+    let chk: CurOut = get_current(w);
+    w = chk.world;
+    if pats_equal(chk.patterns, cur) {
+        w.notes.push(lit("assert-ok"));
+    } else {
+        w.notes.push(lit("assert-FAIL"));
+    };
+    w.observed.push(pats_canon(cur));
+    return w;
+}
+
+fn reenter_check(w: World) -> World {
+    let chk: CurOut = get_current(w);
+    w = chk.world;
+    if pats_equal(chk.patterns, two_pats(lit("node_modules"), lit(".git"))) {
+        w.notes.push(lit("reenter-ok"));
+    } else {
+        w.notes.push(lit("reenter-FAIL"));
+    };
+    return w;
+}
+
+fn listener_reenter(w: World) -> World {
+    if !w.reentered {
+        w.reentered = true;
+        w = do_op(w, 1, 2);
+        w = reenter_check(w);
+    };
+    return w;
+}
+
+fn dispatch_listener(w: World, id: i64, cur: Vec<Str>) -> World {
+    if id == 1 { return listener_record(w, cur); };
+    if id == 2 { return listener_reenter(w); };
+    return w;
+}
+
+fn do_op_apply(p: LwpPolicy, op: i64, id: i64) -> LwpChanged {
+    if op == 1 { return lwp_transform(p, id); };
+    if op == 2 { return lwp_dispose_transform(p, id); };
+    if op == 3 { return lwp_reload(p); };
+    return lwp_batch_end(p);
+}
+
+fn do_op(w: World, op: i64, id: i64) -> World {
+    let c: LwpChanged = do_op_apply(w.policy, op, id);
+    w.policy = c.policy;
+    if c.notify_now { w = notify(w); };
+    return w;
+}
+
+struct TracePart {
+    world: World,
+    line: Str,
+}
+
+fn trace_obs_part(w: World, line: Str) -> TracePart {
+    let obs: Vec<Str> = w.observed;
+    let s: Str = line;
+    let i: i64 = 0;
+    while i < len(obs) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, obs[i]);
+        i = i + 1;
+    }
+    w.observed = obs;
+    return TracePart { world: w, line: s };
+}
+
+fn trace_notes_part(w: World, line: Str) -> TracePart {
+    let nts: Vec<Str> = w.notes;
+    let s: Str = line;
+    let i: i64 = 0;
+    while i < len(nts) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, nts[i]);
+        i = i + 1;
+    }
+    w.notes = nts;
+    return TracePart { world: w, line: s };
+}
+
+fn trace(w: World, tag: Str) -> World {
+    let cur: CurOut = get_current(w);
+    w = cur.world;
+    let line: Str = str_cat(tag, lit(" current="));
+    line = str_cat(line, pats_canon(cur.patterns));
+    line = str_cat(line, lit(" observed=["));
+    let part: TracePart = trace_obs_part(w, line);
+    w = part.world;
+    line = str_cat(part.line, lit("] notes=["));
+    let part2: TracePart = trace_notes_part(w, line);
+    w = part2.world;
+    line = str_cat(part2.line, lit("]"));
+    str_println(line);
+    return w;
+}
+
+fn scen1_a(w: World) -> World {
+    w.policy = lwp_observe(w.policy, 1);
+    w.policy = lwp_batch_begin(w.policy, false);
+    w = do_op(w, 1, 1);
+    w = trace(w, lit("S1a"));
+    return w;
+}
+
+fn scen1_b(w: World) -> World {
+    w = do_op(w, 1, 2);
+    w = trace(w, lit("S1b"));
+    w = do_op(w, 2, 2);
+    w = trace(w, lit("S1c"));
+    return w;
+}
+
+fn scen1_c(w: World) -> World {
+    w = do_op(w, 4, 0);
+    w = trace(w, lit("S1d"));
+    return w;
+}
+
+fn scen8_a(w: World) -> World {
+    w = trace(w, lit("S8a"));
+    w.policy = lwp_observe(w.policy, 1);
+    w.policy = lwp_batch_begin(w.policy, false);
+    w.policy = lwp_batch_begin(w.policy, false);
+    w = do_op(w, 1, 1);
+    return w;
+}
+
+fn scen8_b(w: World) -> World {
+    w = do_op(w, 4, 0);
+    w = trace(w, lit("S8b"));
+    w = do_op(w, 4, 0);
+    w = trace(w, lit("S8c"));
+    return w;
+}
+
+fn scen_2(w: World) -> World {
+    w.policy = lwp_observe(w.policy, 2);
+    w.policy = lwp_observe(w.policy, 1);
+    w = do_op(w, 1, 1);
+    w = trace(w, lit("S2"));
+    return w;
+}
+
+fn scen_3(w: World) -> World {
+    w.policy = lwp_observe(w.policy, 1);
+    w = do_op(w, 1, 1);
+    w.policy = lwp_remove_listener(w.policy, 1);
+    w = do_op(w, 1, 2);
+    w = trace(w, lit("S3"));
+    return w;
+}
+
+fn scen_4(w: World) -> World {
+    w.policy = lwp_observe(w.policy, 1);
+    w = do_op(w, 3, 0);
+    w = trace(w, lit("S4"));
+    return w;
+}
+
+fn scen_5(w: World) -> World {
+    w.policy = lwp_observe(w.policy, 1);
+    w = do_op(w, 1, 1);
+    w = do_op(w, 2, 1);
+    w = do_op(w, 2, 1);
+    w = trace(w, lit("S5"));
+    return w;
+}
+
+fn scen_6(w: World) -> World {
+    w.policy = lwp_observe(w.policy, 1);
+    w = do_op(w, 1, 3);
+    w = do_op(w, 1, 7);
+    w = do_op(w, 1, 3);
+    w = trace(w, lit("S6"));
+    return w;
+}
+
+fn scen_7(w: World) -> World {
+    w.policy = lwp_observe(w.policy, 1);
+    w = do_op(w, 1, 1);
+    w = do_op(w, 1, 4);
+    w = trace(w, lit("S7"));
+    return w;
+}
+
+fn scen_9(w: World) -> World {
+    w.policy = lwp_observe(w.policy, 1);
+    w.policy = lwp_batch_begin(w.policy, true);
+    w = do_op(w, 1, 1);
+    w = do_op(w, 4, 0);
+    w = do_op(w, 1, 2);
+    w = trace(w, lit("S9"));
+    return w;
+}
+
+fn scenarios_a1(n: i64) {
+    if n == 1 {
+        let w: World = new_world();
+        w = scen1_a(w);
+        w = scen1_b(w);
+        w = scen1_c(w);
+    } else if n == 2 {
+        let w: World = new_world();
+        w = scen_2(w);
+    };
+}
+
+fn scenarios_a2(n: i64) {
+    if n == 3 {
+        let w: World = new_world();
+        w = scen_3(w);
+    } else if n == 4 {
+        let w: World = new_world();
+        w = scen_4(w);
+    } else if n == 5 {
+        let w: World = new_world();
+        w = scen_5(w);
+    };
+}
+
+fn scenarios_b1(n: i64) {
+    if n == 6 {
+        let w: World = new_world();
+        w = scen_6(w);
+    } else if n == 7 {
+        let w: World = new_world();
+        w = scen_7(w);
+    };
+}
+
+fn scenarios_b2(n: i64) {
+    if n == 8 {
+        let w: World = new_world();
+        w = scen8_a(w);
+        w = scen8_b(w);
+    } else if n == 9 {
+        let w: World = new_world();
+        w = scen_9(w);
+    };
+}
+
+fn main() {
+    scenarios_a1(1);
+    scenarios_a1(2);
+    scenarios_a2(3);
+    scenarios_a2(4);
+    scenarios_a2(5);
+    scenarios_b1(6);
+    scenarios_b1(7);
+    scenarios_b2(8);
+    scenarios_b2(9);
+}

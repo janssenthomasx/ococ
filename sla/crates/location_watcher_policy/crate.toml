@@ -1,0 +1,4 @@
+name = "location_watcher_policy"
+deps = ["str_util"]
+entry = "src/location_watcher_policy.sla"
+oracle = "lib/location_watcher_policy.ml (+ Plugin_transform.State verbatim face)"

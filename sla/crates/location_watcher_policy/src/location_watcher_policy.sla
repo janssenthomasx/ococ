@@ -1,0 +1,321 @@
+// Location_watcher_policy -- SLA port of
+// lib/location_watcher_policy.ml over Plugin_transform.State
+// (lib/plugin_transform.ml, State module).
+//
+// Semantics ported from State (specialized to this policy's
+// instantiation: state = string list ref, editor = {add, list}):
+//   - get recomputes from initial by replaying transforms in
+//     registration order when dirty; a version change during
+//     replay (a transform registering/disposing/reloading)
+//     aborts and restarts the recompute.
+//   - changed invalidates (dirty, version+1) and notifies,
+//     unless a batch is active: then the policy's single notify
+//     thunk is queued once and runs at batch end; in a shutdown
+//     batch, changed closes the policy instead.
+//   - transform appends and returns a dispose; dispose removes
+//     the entry (invalidating) and notifies; disposing twice is
+//     a no-op. reload is changed.
+//   - notify iterates a snapshot of the listeners; each listener
+//     reads the current policy at its turn (per-listener read),
+//     so a reentrant transform reaches later listeners with the
+//     latest value, and nested notifies recurse.
+//   - observe appends a listener and returns its dispose;
+//     dispose removes entries physically equal to that listener
+//     (filter by identity) and is idempotent per dispose token.
+//   - batch: nested normal batches run inline in the outer
+//     batch; notifications queued during the batch run once at
+//     its end (per policy). Transform groups (State.with_group
+//     failure disabling) are never installed by this policy or
+//     its callers in the ported surface; group failure handling
+//     is out of scope for this instantiation.
+//
+// SLA has no first-class functions (GAPS G10), so transforms and
+// listeners are i64 ids dispatched by the caller. This crate
+// owns the state machine transitions; the caller owns the
+// dispatch loops (get/recompute, notify iteration, batch body),
+// threading LwpPolicy explicitly. Observable behavior is
+// preserved at that boundary.
+@import "../../str_util/src/str_util.sla"
+
+struct LwpPolicy {
+    patterns: Vec<Str>,
+    transforms: Vec<i64>,
+    listeners: Vec<i64>,
+    dirty: bool,
+    closed: bool,
+    version: i64,
+    // Batch stack: kinds 0=normal, 1=shutdown, 2=inline (nested
+    // normal batch running in the outer batch). batch_queued is
+    // parallel: this policy's notify thunk queued in that batch.
+    batch_kinds: Vec<i64>,
+    batch_queued: Vec<bool>,
+}
+
+fn lwp_create() -> LwpPolicy {
+    let patterns: Vec<Str> = Vec::new();
+    let transforms: Vec<i64> = Vec::new();
+    let listeners: Vec<i64> = Vec::new();
+    let kinds: Vec<i64> = Vec::new();
+    let queued: Vec<bool> = Vec::new();
+    return LwpPolicy {
+        patterns: patterns,
+        transforms: transforms,
+        listeners: listeners,
+        dirty: false,
+        closed: false,
+        version: 0,
+        batch_kinds: kinds,
+        batch_queued: queued,
+    };
+}
+
+struct LwpCachedOut {
+    policy: LwpPolicy,
+    patterns: Option<Vec<Str>>,
+}
+
+// State.get fast path: Some(patterns) when closed or clean;
+// None when the caller must recompute.
+fn lwp_cached(policy: LwpPolicy) -> LwpCachedOut {
+    if policy.closed || !policy.dirty {
+        let pats: Vec<Str> = policy.patterns;
+        return LwpCachedOut { policy: policy, patterns: Some(pats) };
+    };
+    return LwpCachedOut { policy: policy, patterns: None };
+}
+
+struct LwpRecompute {
+    started: i64,
+    patterns: Vec<Str>,
+    next: i64,
+}
+
+fn lwp_recompute_begin(policy: LwpPolicy) -> LwpRecompute {
+    let patterns: Vec<Str> = Vec::new();
+    return LwpRecompute { started: policy.version, patterns: patterns, next: 0 };
+}
+
+struct LwpNextId {
+    policy: LwpPolicy,
+    id: Option<i64>,
+}
+
+fn lwp_recompute_next_id(policy: LwpPolicy, rc: LwpRecompute) -> LwpNextId {
+    if rc.next < len(policy.transforms) {
+        let id: i64 = policy.transforms[rc.next];
+        return LwpNextId { policy: policy, id: Some(id) };
+    };
+    return LwpNextId { policy: policy, id: None };
+}
+
+struct LwpContinue {
+    policy: LwpPolicy,
+    rc: LwpRecompute,
+}
+
+enum LwpStep {
+    Continue(LwpContinue),
+    Restart(LwpPolicy),
+    Done(LwpPolicy),
+}
+
+// After the caller dispatched transform rc.next (or when there
+// are no transforms): version changed -> Restart; more
+// transforms -> Continue; else Done with the recomputed value.
+fn lwp_recompute_step(policy: LwpPolicy, rc: LwpRecompute) -> LwpStep {
+    if policy.version != rc.started {
+        return LwpStep::Restart(policy);
+    };
+    if rc.next + 1 < len(policy.transforms) {
+        return LwpStep::Continue(LwpContinue {
+            policy: policy,
+            rc: LwpRecompute {
+                started: rc.started,
+                patterns: rc.patterns,
+                next: rc.next + 1,
+            },
+        });
+    };
+    policy.patterns = rc.patterns;
+    policy.dirty = false;
+    return LwpStep::Done(policy);
+}
+
+struct LwpEditor {
+    patterns: Vec<Str>,
+}
+
+fn lwp_editor_add(editor: LwpEditor, patterns: Vec<Str>) -> LwpEditor {
+    let i: i64 = 0;
+    while i < len(patterns) {
+        editor.patterns.push(patterns[i]);
+        i = i + 1;
+    }
+    return editor;
+}
+
+fn lwp_editor_list(editor: LwpEditor) -> Vec<Str> {
+    return editor.patterns;
+}
+
+struct LwpChanged {
+    policy: LwpPolicy,
+    notify_now: bool,
+}
+
+fn lwp_invalidate(policy: LwpPolicy) -> LwpPolicy {
+    policy.dirty = true;
+    policy.version = policy.version + 1;
+    return policy;
+}
+
+fn lwp_batch_top(policy: LwpPolicy) -> i64 {
+    let n: i64 = len(policy.batch_kinds);
+    if n == 0 { return -1; };
+    return policy.batch_kinds[n - 1];
+}
+
+// Index of the effective batch for queueing: inline (nested
+// normal) batches run in the outer batch, so skip kind 2.
+fn lwp_batch_effective(policy: LwpPolicy) -> i64 {
+    let i: i64 = len(policy.batch_kinds) - 1;
+    while i >= 0 {
+        if policy.batch_kinds[i] != 2 { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn lwp_changed(policy: LwpPolicy) -> LwpChanged {
+    if policy.closed {
+        return LwpChanged { policy: policy, notify_now: false };
+    };
+    let p: LwpPolicy = lwp_invalidate(policy);
+    let eff: i64 = lwp_batch_effective(p);
+    if eff < 0 {
+        return LwpChanged { policy: p, notify_now: true };
+    };
+    if p.batch_kinds[eff] == 1 {
+        p.closed = true;
+        return LwpChanged { policy: p, notify_now: false };
+    };
+    p.batch_queued[eff] = true;
+    return LwpChanged { policy: p, notify_now: false };
+}
+
+fn lwp_transform(policy: LwpPolicy, transform_id: i64) -> LwpChanged {
+    policy.transforms.push(transform_id);
+    return lwp_changed(policy);
+}
+
+fn lwp_remove_transform_at(policy: LwpPolicy, idx: i64) -> LwpPolicy {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(policy.transforms) {
+        if i != idx { out.push(policy.transforms[i]); };
+        i = i + 1;
+    }
+    policy.transforms = out;
+    return policy;
+}
+
+fn lwp_find_transform(policy: LwpPolicy, transform_id: i64) -> i64 {
+    let i: i64 = 0;
+    while i < len(policy.transforms) {
+        if policy.transforms[i] == transform_id { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+// The dispose returned by transform: remove (invalidating) then
+// changed; absent entry -> no-op.
+fn lwp_dispose_transform(policy: LwpPolicy, transform_id: i64) -> LwpChanged {
+    let idx: i64 = lwp_find_transform(policy, transform_id);
+    if idx < 0 {
+        return LwpChanged { policy: policy, notify_now: false };
+    };
+    let p: LwpPolicy = lwp_invalidate(lwp_remove_transform_at(policy, idx));
+    return lwp_changed(p);
+}
+
+fn lwp_reload(policy: LwpPolicy) -> LwpChanged {
+    return lwp_changed(policy);
+}
+
+fn lwp_observe(policy: LwpPolicy, listener_id: i64) -> LwpPolicy {
+    policy.listeners.push(listener_id);
+    return policy;
+}
+
+// The dispose returned by observe (token idempotence is the
+// caller's dispose-token state): remove every entry equal to
+// this listener id (OCaml filters by physical identity).
+fn lwp_remove_listener(policy: LwpPolicy, listener_id: i64) -> LwpPolicy {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(policy.listeners) {
+        if policy.listeners[i] != listener_id { out.push(policy.listeners[i]); };
+        i = i + 1;
+    }
+    policy.listeners = out;
+    return policy;
+}
+
+struct LwpSnapOut {
+    policy: LwpPolicy,
+    listeners: Vec<i64>,
+}
+
+fn lwp_listeners_snapshot(policy: LwpPolicy) -> LwpSnapOut {
+    let listeners: Vec<i64> = policy.listeners;
+    return LwpSnapOut { policy: policy, listeners: listeners };
+}
+
+fn lwp_batch_begin(policy: LwpPolicy, shutdown: bool) -> LwpPolicy {
+    let top: i64 = lwp_batch_top(policy);
+    if !shutdown && top == 0 {
+        // Nested normal batch runs inline in the outer batch.
+        policy.batch_kinds.push(2);
+        policy.batch_queued.push(false);
+        return policy;
+    };
+    if shutdown {
+        policy.batch_kinds.push(1);
+    } else {
+        policy.batch_kinds.push(0);
+    };
+    policy.batch_queued.push(false);
+    return policy;
+}
+
+fn lwp_batch_pop(policy: LwpPolicy) -> LwpPolicy {
+    let kinds: Vec<i64> = Vec::new();
+    let queued: Vec<bool> = Vec::new();
+    let i: i64 = 0;
+    while i + 1 < len(policy.batch_kinds) {
+        kinds.push(policy.batch_kinds[i]);
+        queued.push(policy.batch_queued[i]);
+        i = i + 1;
+    }
+    policy.batch_kinds = kinds;
+    policy.batch_queued = queued;
+    return policy;
+}
+
+// Batch end: notify_now when this batch queued the policy's
+// thunk (inline batches never queue). The caller runs the
+// notify loop, which itself no-ops when the policy is closed.
+fn lwp_batch_end(policy: LwpPolicy) -> LwpChanged {
+    let top: i64 = lwp_batch_top(policy);
+    if top < 0 {
+        return LwpChanged { policy: policy, notify_now: false };
+    };
+    let n: i64 = len(policy.batch_queued);
+    let queued: bool = policy.batch_queued[n - 1];
+    let p: LwpPolicy = lwp_batch_pop(policy);
+    if top == 2 {
+        return LwpChanged { policy: p, notify_now: false };
+    };
+    return LwpChanged { policy: p, notify_now: queued };
+}

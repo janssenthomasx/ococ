@@ -57,5 +57,9 @@ members = [
 >>>>>>> d88a22b (sla: port Network_guard (network_guard.ml) with differential harness)
 =======
     "provider_gateway",
+<<<<<<< HEAD
 >>>>>>> 15305ae (sla: port Provider_gateway (provider_gateway.ml) with differential harness)
+=======
+    "location_watcher_policy",
+>>>>>>> d9007a8 (sla: port Location_watcher_policy (location_watcher_policy.ml) with differential harness)
 ]
