@@ -579,7 +579,9 @@ validation, free dialog/upsell/autocomplete). What remains:
    host memory, not persisted.
 2. Pure layers not yet wired: none known (par113 wired session
    archive/unarchive durable events + session-list cursor
-   pagination live coverage, dual-serve v2.5.1).
+   pagination live coverage, dual-serve v2.5.1; par114 aligned
+   session Info wire key order to PublicSessionInfo — location
+   last, after subpath/metadata/permissions/revert).
 3. Server depth: placement/environment cold-hot not split,
    backoff constant; stats SQL memory fallback when DB does
    not back all sessions; original web frontend JS bundle not

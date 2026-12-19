@@ -397,14 +397,10 @@ let info_json ?project_id ?directory session =
   let fields =
     opt "title" (Option.map (fun v -> Json.String v) session.title) fields
   in
-  let location =
-    [ ( "directory",
-        Json.String
-          (Option.value directory ~default:session.location.directory) ) ]
-    |> opt "workspaceID"
-         (Option.map (fun v -> Json.String v) session.location.workspaceID)
-  in
-  let fields = fields @ [ ("location", Json.Object location) ] in
+  (* Wire order is PublicSessionInfo (protocol/src/groups/session.ts):
+     Session.Info fields with location omitted, then location
+     appended last: ..., time, title, subpath, metadata,
+     permissions, revert, location (dual-serve v2.5.1, par114). *)
   let fields =
     opt "subpath" (Option.map (fun v -> Json.String v) session.subpath) fields
   in
@@ -415,4 +411,11 @@ let info_json ?project_id ?directory session =
   in
   let fields = opt "permissions" session.permissions fields in
   let fields = opt "revert" (Option.map revert_json session.revert) fields in
-  Json.Object fields
+  let location =
+    [ ( "directory",
+        Json.String
+          (Option.value directory ~default:session.location.directory) ) ]
+    |> opt "workspaceID"
+         (Option.map (fun v -> Json.String v) session.location.workspaceID)
+  in
+  Json.Object (fields @ [ ("location", Json.Object location) ])

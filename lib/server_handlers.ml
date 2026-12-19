@@ -448,7 +448,11 @@ let info_json ctx session =
         | Some revert -> [ ("revert", Session_deep.revert_json revert) ]
         | None -> []
       in
-      (* extra overrides base keys in place, no duplicates *)
+      (* extra overrides base keys, no duplicates; merged fields
+         are emitted in PublicSessionInfo wire order (Session.Info
+         order with location last, dual-serve v2.5.1, par114) so
+         deep-store subpath/fork/revert land at their wire slots
+         instead of after location. *)
       let merged =
         List.map
           (fun (key, value) ->
@@ -456,7 +460,25 @@ let info_json ctx session =
           fields
         @ List.filter (fun (key, _) -> not (List.mem_assoc key fields)) extra
       in
-      Json.Object merged
+      let wire_order =
+        [
+          "id"; "parentID"; "fork"; "projectID"; "agent"; "model"; "cost";
+          "tokens"; "outcome"; "time"; "title"; "subpath"; "metadata";
+          "permissions"; "revert"; "location";
+        ]
+      in
+      let rank key =
+        let rec go index = function
+          | [] -> List.length wire_order
+          | head :: _ when head = key -> index
+          | _ :: rest -> go (index + 1) rest
+        in
+        go 0 wire_order
+      in
+      Json.Object
+        (List.stable_sort
+           (fun (a, _) (b, _) -> compare (rank a) (rank b))
+           merged)
   | other -> other
 
 let param params name = List.assoc_opt name params
