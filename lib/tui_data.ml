@@ -1010,6 +1010,44 @@ let diff_branches_search_result directory ~search ~limit =
     Error (if String.trim stderr = "" then "not a git repository" else String.trim stderr)
   else Ok (diff_branches_search directory ~search ~limit)
 
+(* Untracked files are diffed whole (--unified=1000000) and the
+   patch is kept in the sidebar/diff state, then re-made on every
+   refresh: an 8 MB untracked log cost ~2x its size resident plus
+   the same again in garbage per turn. Past this size only the
+   header is kept and additions are counted by streaming the file
+   (the original renders such a diff, but a 1 MB+ added file is
+   not readable in a terminal pane anyway). Low-memory mode: 256 KB. *)
+let untracked_patch_cap () =
+  if Gc_policy.low_mem () then 256 * 1024 else 1024 * 1024
+
+let untracked_too_large ~directory file =
+  let path =
+    if Filename.is_relative file then Filename.concat directory file else file
+  in
+  match Unix.LargeFile.stat path with
+  | { Unix.LargeFile.st_kind = Unix.S_REG; st_size; _ }
+    when Int64.compare st_size (Int64.of_int (untracked_patch_cap ())) > 0 -> (
+      try
+        let fd = Unix.openfile path [ Unix.O_RDONLY; Unix.O_CLOEXEC ] 0 in
+        Fun.protect
+          ~finally:(fun () -> Unix.close fd)
+          (fun () ->
+            let chunk = Bytes.create 65536 in
+            let rec loop lines last =
+              match Unix.read fd chunk 0 (Bytes.length chunk) with
+              | 0 -> if last <> '\n' && last <> '\000' then lines + 1 else lines
+              | n ->
+                  let lines = ref lines in
+                  for i = 0 to n - 1 do
+                    if Bytes.unsafe_get chunk i = '\n' then incr lines
+                  done;
+                  loop !lines (Bytes.get chunk (n - 1))
+            in
+            Some (loop 0 '\000'))
+      with _ -> None)
+  | _ -> None
+  | exception _ -> None
+
 let diff_files_of_source ~directory ~mode ?(turn_files = []) ?base () =
   (* diff resource error: outside a repository the vcs.diff /
      session.diff load fails, it is not an empty diff *)
@@ -1045,6 +1083,23 @@ let diff_files_of_source ~directory ~mode ?(turn_files = []) ?base () =
                  files
              then None
              else
+               match untracked_too_large ~directory file with
+               | Some additions ->
+                   (* past the cap: count lines from the file, keep
+                      only the header (see untracked_patch_cap) *)
+                   Some
+                     {
+                       Tui_feature.file;
+                       patch =
+                         Printf.sprintf
+                           "diff --git a/%s b/%s\nnew file mode 100644\n\
+                            --- /dev/null\n+++ b/%s\n"
+                           file file file;
+                       additions;
+                       deletions = 0;
+                       status = "added";
+                     }
+               | None ->
                (* vcs.diff untracked: git diff --no-index vs /dev/null,
                   so mode/binary/no-newline match the original *)
                let _, patch_text, _ =
