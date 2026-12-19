@@ -1,0 +1,214 @@
+// Event_logger -- SLA port of lib/event_logger.ml
+// (event-logger.ts): only the explicitly listed updated events
+// are logged, as logInfo("event", { event }).
+//
+// Representation: the OCaml listener list holds first-class
+// closures (event -> unit); listen returns an unsubscribe
+// closure that filters by physical identity (!=). SLA has no
+// first-class closures (GAPS.md G11), so listeners are
+// represented by registration:
+//   - External(id): a caller-owned handler identified by id.
+//   - LogSink: the built-in handler attach registers, which
+//     forwards log_entry(event) to the caller's log function.
+// publish returns the deliveries in registration order --
+// Notify(id) for External, Log(entry) for LogSink when
+// log_entry is Some -- and the caller dispatches them in order,
+// preserving the OCaml synchronous call order. listen returns
+// the registration id; unsubscribe(id) removes every
+// registration with that id, matching the physical-identity
+// filter when the same closure is registered twice. attach
+// returns the LogSink registration id (OCaml attach returns
+// listen's unsubscribe function). State uses the raw-cell
+// handle pattern (G10): EventLogger { cell } -> [count, cap,
+// (kind, id)...] with kind 0=External, 1=LogSink.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+struct LogEvent {
+    type_: Str,
+    data: Json,
+}
+
+enum Delivery {
+    Notify(i64),
+    Log(Json),
+}
+
+struct EventLogger {
+    cell: u64,
+}
+
+struct ElBlock {
+    addr: u64,
+}
+
+fn el_alloc_words(nwords: i64) -> u64 {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < nwords * 8 {
+        v.push(0);
+        i = i + 1;
+    }
+    let s: Str = str_from_vec(v);
+    return s.ptr;
+}
+
+fn el_word(b: ElBlock, idx: i64) -> u64 {
+    return PTR_READ_U64(PTR_BYTE_ADD(b.addr as ptr, idx * 8));
+}
+
+fn el_set_word(b: ElBlock, idx: i64, v: u64) {
+    PTR_WRITE_U64(PTR_BYTE_ADD(b.addr as ptr, idx * 8), v);
+}
+
+// cell words: [0] = listeners block addr, [1] = next attach id.
+// listeners block: [0] = count, [1] = cap, then (kind, id)
+// word pairs. The indirection lets growth swap the block while
+// every copy of the handle sees it.
+fn el_cell_word(t: EventLogger, idx: i64) -> u64 {
+    return PTR_READ_U64(PTR_BYTE_ADD(t.cell as ptr, idx * 8));
+}
+
+fn el_set_cell_word(t: EventLogger, idx: i64, v: u64) {
+    PTR_WRITE_U64(PTR_BYTE_ADD(t.cell as ptr, idx * 8), v);
+}
+
+fn el_block(t: EventLogger) -> ElBlock {
+    return ElBlock { addr: el_cell_word(t, 0) };
+}
+
+// OCaml: event_types / is_logged
+fn event_logger_is_logged(event_type: Str) -> bool {
+    return str_equal(event_type, str_from_string("agent.updated"))
+        || str_equal(event_type, str_from_string("provider.updated"))
+        || str_equal(event_type, str_from_string("model.updated"))
+        || str_equal(event_type, str_from_string("command.updated"))
+        || str_equal(event_type, str_from_string("config.updated"));
+}
+
+fn el_push_field(f: Vec<JsonField>, k: string, v: Json) -> Vec<JsonField> {
+    f.push(JsonField { key: str_from_string(k), value: v });
+    return f;
+}
+
+fn el_push_json(v: Vec<Json>, j: Json) -> Vec<Json> {
+    v.push(j);
+    return v;
+}
+
+// OCaml: log_entry event -- the structured log entry for a
+// listed event: ["event"; {event}] like Logger.formatStructured.
+fn event_logger_log_entry(event: LogEvent) -> Option<Json> {
+    if !event_logger_is_logged(event.type_) { return None; };
+    let inner: Vec<JsonField> = Vec::new();
+    let inner2: Vec<JsonField> = el_push_field(inner, "type", Json::Text(event.type_));
+    let inner3: Vec<JsonField> = el_push_field(inner2, "data", event.data);
+    let mid: Vec<JsonField> = Vec::new();
+    let mid2: Vec<JsonField> = el_push_field(mid, "event", Json::Obj(inner3));
+    let arr: Vec<Json> = Vec::new();
+    let arr2: Vec<Json> = el_push_json(arr, Json::Text(str_from_string("event")));
+    let arr3: Vec<Json> = el_push_json(arr2, Json::Obj(mid2));
+    return Some(Json::Arr(arr3));
+}
+
+// OCaml: create ()
+fn event_logger_create() -> EventLogger {
+    let t: EventLogger = EventLogger { cell: el_alloc_words(2) };
+    let b: ElBlock = ElBlock { addr: el_alloc_words(2 + 16) };
+    el_set_word(b, 0, 0);
+    el_set_word(b, 1, 8);
+    el_set_cell_word(t, 0, b.addr);
+    el_set_cell_word(t, 1, 1000000);
+    return t;
+}
+
+fn el_append(t: EventLogger, kind: u64, id: i64) {
+    let b: ElBlock = el_block(t);
+    let count: i64 = el_word(b, 0) as i64;
+    let cap: i64 = el_word(b, 1) as i64;
+    if count >= cap {
+        let new_cap: i64 = cap * 2;
+        let nb: ElBlock = ElBlock { addr: el_alloc_words(2 + new_cap * 2) };
+        el_set_word(nb, 0, count as u64);
+        el_set_word(nb, 1, new_cap as u64);
+        let i: i64 = 0;
+        while i < count * 2 {
+            el_set_word(nb, 2 + i, el_word(b, 2 + i));
+            i = i + 1;
+        }
+        el_set_cell_word(t, 0, nb.addr);
+        b = nb;
+    };
+    el_set_word(b, 2 + count * 2, kind);
+    el_set_word(b, 2 + count * 2 + 1, id as u64);
+    el_set_word(b, 0, (count + 1) as u64);
+}
+
+// OCaml: listen t listener -- appends and returns an
+// unsubscribe function. Here: registers External(id), returns
+// id as the unsubscribe handle.
+fn event_logger_listen(t: EventLogger, id: i64) -> i64 {
+    el_append(t, 0, id);
+    return id;
+}
+
+// The unsubscribe closure's effect: remove every registration
+// physically equal to the listener (here: every registration
+// with this id, External or LogSink).
+fn event_logger_unsubscribe(t: EventLogger, id: i64) {
+    let b: ElBlock = el_block(t);
+    let count: i64 = el_word(b, 0) as i64;
+    let write: i64 = 0;
+    let i: i64 = 0;
+    while i < count {
+        if (el_word(b, 2 + i * 2 + 1) as i64) != id {
+            if write != i {
+                el_set_word(b, 2 + write * 2, el_word(b, 2 + i * 2));
+                el_set_word(b, 2 + write * 2 + 1, el_word(b, 2 + i * 2 + 1));
+            };
+            write = write + 1;
+        };
+        i = i + 1;
+    }
+    el_set_word(b, 0, write as u64);
+}
+
+fn el_push_delivery(out: Vec<Delivery>, d: Delivery) -> Vec<Delivery> {
+    out.push(d);
+    return out;
+}
+
+// OCaml: publish t event -- List.iter over listeners in
+// registration order. Here: returns the deliveries in the same
+// order for the caller to dispatch.
+fn event_logger_publish(t: EventLogger, event: LogEvent) -> Vec<Delivery> {
+    let b: ElBlock = el_block(t);
+    let count: i64 = el_word(b, 0) as i64;
+    let out: Vec<Delivery> = Vec::new();
+    let i: i64 = 0;
+    while i < count {
+        let kind: u64 = el_word(b, 2 + i * 2);
+        let id: i64 = el_word(b, 2 + i * 2 + 1) as i64;
+        if kind == 0 {
+            out = el_push_delivery(out, Delivery::Notify(id));
+        } else {
+            match event_logger_log_entry(event) {
+                Some(entry) => {
+                    out = el_push_delivery(out, Delivery::Log(entry));
+                },
+                None => {}
+            }
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// OCaml: attach ~bus ~log -- listen bus (fun event -> match
+// log_entry event with Some entry -> log entry | None -> ()).
+fn event_logger_attach(t: EventLogger) -> i64 {
+    let id: i64 = el_cell_word(t, 1) as i64;
+    el_set_cell_word(t, 1, (id + 1) as u64);
+    el_append(t, 1, id);
+    return id;
+}

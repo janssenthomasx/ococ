@@ -1,0 +1,4 @@
+name = "event_logger"
+deps = ["str_util", "json"]
+entry = "src/event_logger.sla"
+oracle = "lib/event_logger.ml"

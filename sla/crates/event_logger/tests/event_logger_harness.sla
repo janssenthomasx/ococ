@@ -1,0 +1,218 @@
+// Differential harness for the event_logger crate. Publish
+// deliveries are rendered as a trace identical to the OCaml
+// oracle's closure trace: n<id> for Notify, log:<canon> for Log.
+@import "../src/event_logger.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn canon(j: &Json) -> Str {
+    return match *j {
+        Json::Null => { lit("null") },
+        Json::Bool(b) => {
+            if b { lit("true") } else { lit("false") }
+        },
+        Json::Number(raw) => { str_cat(str_cat(lit("num("), esc(raw)), lit(")")) },
+        Json::Text(s) => { str_cat(str_cat(lit("str("), esc(s)), lit(")")) },
+        Json::Arr(items) => { canon_arr(items) },
+        Json::Obj(fields) => { canon_obj(fields) }
+    };
+}
+
+fn canon_arr(items: Vec<Json>) -> Str {
+    let s: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, canon(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn canon_obj(fields: Vec<JsonField>) -> Str {
+    let s: Str = lit("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, esc(fields[i].key));
+        s = str_cat(s, lit("="));
+        s = str_cat(s, canon(&fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(s, lit("}"));
+}
+
+fn delivery_canon(d: Delivery) -> Str {
+    return match d {
+        Delivery::Notify(id) => {
+            str_cat(lit("n"), str_from_string(format("{}", id)))
+        },
+        Delivery::Log(entry) => {
+            str_cat(lit("log:"), canon(&entry))
+        }
+    };
+}
+
+fn trace_canon(ds: Vec<Delivery>) -> Str {
+    let s: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(ds) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, delivery_canon(ds[i]));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn report_publish(label: string, t: EventLogger, event: LogEvent) {
+    let line: Str = lit(label);
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, esc(event.type_));
+    line = str_cat(line, lit(" -> "));
+    line = str_cat(line, trace_canon(event_logger_publish(t, event)));
+    str_println(line);
+}
+
+fn ev(type_: Str, data: Json) -> LogEvent {
+    return LogEvent { type_: type_, data: data };
+}
+
+fn data_obj() -> Json {
+    let f: Vec<JsonField> = Vec::new();
+    let f2: Vec<JsonField> = el_push_field(f, "id", Json::Text(lit("x1")));
+    let f3: Vec<JsonField> = el_push_field(f2, "n", Json::Number(lit("3")));
+    return Json::Obj(f3);
+}
+
+fn run_is_logged() {
+    let types: Vec<Str> = Vec::new();
+    let t2: Vec<Str> = push_str(types, "agent.updated");
+    let t3: Vec<Str> = push_str(t2, "provider.updated");
+    let t4: Vec<Str> = push_str(t3, "model.updated");
+    let t5: Vec<Str> = push_str(t4, "command.updated");
+    let t6: Vec<Str> = push_str(t5, "config.updated");
+    let t7: Vec<Str> = push_str(t6, "agent.created");
+    let t8: Vec<Str> = push_str(t7, "");
+    let t9: Vec<Str> = push_str(t8, "Agent.updated");
+    let t10: Vec<Str> = push_str(t9, "config.updated ");
+    let k: i64 = 0;
+    while k < len(t10) {
+        let line: Str = lit("L");
+        line = str_cat(line, str_from_string(format("{}", k)));
+        line = str_cat(line, lit(" "));
+        line = str_cat(line, esc(t10[k]));
+        line = str_cat(line, lit(" logged="));
+        if event_logger_is_logged(t10[k]) {
+            line = str_cat(line, lit("1"));
+        } else {
+            line = str_cat(line, lit("0"));
+        };
+        str_println(line);
+        k = k + 1;
+    }
+}
+
+fn push_str(v: Vec<Str>, s: string) -> Vec<Str> {
+    v.push(lit(s));
+    return v;
+}
+
+fn run_log_entry() {
+    report_entry("G0", ev(lit("model.updated"), data_obj()));
+    report_entry("G1", ev(lit("model.updated"), Json::Null));
+    report_entry("G2", ev(lit("session.created"), data_obj()));
+    report_entry("G3", ev(lit("config.updated"), Json::Text(lit("hi"))));
+}
+
+fn report_entry(label: string, event: LogEvent) {
+    let line: Str = lit(label);
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, esc(event.type_));
+    line = str_cat(line, lit(" entry="));
+    line = str_cat(line, match event_logger_log_entry(event) {
+        Some(entry) => { canon(&entry) },
+        None => { lit("none") }
+    });
+    str_println(line);
+}
+
+fn scenario_listen() {
+    let t: EventLogger = event_logger_create();
+    report_publish("P0", t, ev(lit("model.updated"), Json::Null));
+    let u1: i64 = event_logger_listen(t, 1);
+    let u2: i64 = event_logger_listen(t, 2);
+    report_publish("P1", t, ev(lit("model.updated"), Json::Null));
+    report_publish("P2", t, ev(lit("session.created"), Json::Null));
+    let u1b: i64 = event_logger_listen(t, 1);
+    report_publish("P3", t, ev(lit("agent.updated"), Json::Null));
+    event_logger_unsubscribe(t, u1);
+    report_publish("P4", t, ev(lit("agent.updated"), Json::Null));
+    event_logger_unsubscribe(t, 999);
+    report_publish("P5", t, ev(lit("agent.updated"), Json::Null));
+    event_logger_unsubscribe(t, u2);
+    report_publish("P6", t, ev(lit("agent.updated"), Json::Null));
+}
+
+fn scenario_attach() {
+    let t: EventLogger = event_logger_create();
+    let a1: i64 = event_logger_attach(t);
+    let u7: i64 = event_logger_listen(t, 7);
+    report_publish("P7", t, ev(lit("provider.updated"), data_obj()));
+    report_publish("P8", t, ev(lit("session.created"), data_obj()));
+    let a2: i64 = event_logger_attach(t);
+    report_publish("P9", t, ev(lit("command.updated"), Json::Null));
+    event_logger_unsubscribe(t, a1);
+    report_publish("P10", t, ev(lit("command.updated"), Json::Null));
+    event_logger_unsubscribe(t, a2);
+    report_publish("P11", t, ev(lit("command.updated"), Json::Null));
+    report_publish("P12", t, ev(lit("config.updated"), Json::Bool(true)));
+}
+
+fn scenario_growth() {
+    let t: EventLogger = event_logger_create();
+    let i: i64 = 0;
+    while i < 20 {
+        let u: i64 = event_logger_listen(t, i);
+        i = i + 1;
+    }
+    report_publish("P13", t, ev(lit("model.updated"), Json::Null));
+    event_logger_unsubscribe(t, 10);
+    report_publish("P14", t, ev(lit("model.updated"), Json::Null));
+    let alias: EventLogger = t;
+    let u99: i64 = event_logger_listen(alias, 99);
+    report_publish("P15", t, ev(lit("model.updated"), Json::Null));
+}
+
+fn main() -> i32 {
+    run_is_logged();
+    run_log_entry();
+    scenario_listen();
+    scenario_attach();
+    scenario_growth();
+    return 0;
+}
