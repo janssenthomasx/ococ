@@ -471,3 +471,28 @@ the xiaomao-sla segment through the five gates, not here.
   19 digits with large exponents; hex/inf/nan spellings are not
   accepted (JSON numbers never carry them). Differential: json
   crate 40/40 lines, 0 diff.
+## G15. No f64 floor/round or Float.compare surface; Int32 arithmetic absent
+
+- Construct: `Float.floor` (session_usage round_half_up),
+  OCaml total-order float compare behind generic max/min
+  (NaN greatest), and Int32 wrapping arithmetic
+  (Project_id.sha1_hex, used by websocket accept_key).
+- Repro (2026-12-19): the SLA subset exposes f64 arithmetic,
+  casts and comparisons but no floor/ceil/round intrinsic
+  and no Float.compare; integer types are i64/u64/u8 (no
+  32-bit wrapping type).
+- Expected: f64 floor/round intrinsics (or a Float module
+  surface), a total-order compare, and 32-bit integer
+  arithmetic with wraparound.
+- Workaround: session_usage implements floor via
+  truncation toward zero (exact: |x| >= 2^52 is already
+  integral, NaN/inf pass through) and ocaml_max_f64 /
+  ocaml_min_f64 with the NaN-greatest total order;
+  websocket's SHA-1 runs on u64 values masked to 32 bits
+  after every operation. All differential-verified
+  (session_usage round/tier cases, websocket SHA-1 vectors).
+  A related runtime cost note: per-byte Vec<u8> pushes and
+  repeated str_cat over multi-KB strings are slow in the SA
+  referee (oauth_page documents, websocket 64K frames);
+  ports build headers via Vec and append payloads with one
+  concat, mirroring OCaml Buffer.add_string.
