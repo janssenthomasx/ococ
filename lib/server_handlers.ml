@@ -2549,23 +2549,68 @@ let session_shell ctx request params =
             in
             let admit_synthetic text description metadata =
               let id = Message.create_id () in
-              ignore
-                (Session_deep.admit ctx.deep ~session_id ~id
-                   ~kind:"synthetic"
-                   ~payload:
-                     (Json.Object
-                        ([
-                           ("text", Json.String text);
-                           ("metadata", metadata);
-                         ]
-                        @
-                        match description with
-                        | Some description ->
-                            [ ("description", Json.String description) ]
-                        | None -> []))
-                   ~delivery:"steer"
-                   ~admitted_after:
-                     (List.length (Session.history session)))
+              let item =
+                Session_deep.admit ctx.deep ~session_id ~id
+                  ~kind:"synthetic"
+                  ~payload:
+                    (Json.Object
+                       ([
+                          ("text", Json.String text);
+                          ("metadata", metadata);
+                        ]
+                       @
+                       match description with
+                       | Some description ->
+                           [ ("description", Json.String description) ]
+                       | None -> []))
+                  ~delivery:"steer"
+                  ~admitted_after:
+                    (List.length (Session.history session))
+              in
+              (* synthetic admission publishes session.inbox.enqueued
+                 (session.ts synthetic -> inbox admit), after
+                 session.shell.ended on the success path. Queued on
+                 the same event queue as shell.started/ended so the
+                 bus order stays started -> ended -> enqueued; the
+                 event item is {type, delivery, payload}. *)
+              Server_gap.record_event Server_gap.default_state
+                "session.inbox.enqueued"
+                (Json.Object
+                   [
+                     ("inboxID", Json.String id);
+                     ("sessionID", Json.String session_id);
+                     ( "item",
+                       Json.Object
+                         [
+                           ("type", Json.String item.Session_deep.kind);
+                           ( "delivery",
+                             Json.String item.Session_deep.delivery );
+                           ("payload", item.Session_deep.payload);
+                         ] );
+                   ])
+            in
+            (* payload id (SessionMessage.ID, optional): the shell
+               message carries it and the started event id is the
+               same id with msg_ swapped to evt_
+               (message-updater.ts shell.started fold:
+               id = SessionMessage.ID.fromEvent(event.id)). *)
+            let message_id =
+              match Json.find "id" payload with
+              | Some (Json.String id) -> id
+              | _ -> Message.create_id ()
+            in
+            let started_event_id =
+              if
+                String.length message_id >= 4
+                && String.sub message_id 0 4 = "msg_"
+              then
+                "evt_"
+                ^ String.sub message_id 4 (String.length message_id - 4)
+              else message_id
+            in
+            let persist () =
+              Option.iter (fun persist -> persist session)
+                ctx.persist_session
             in
             (match
                Shell_registry.create registry
@@ -2596,13 +2641,31 @@ let session_shell ctx request params =
                       [ ("service", Json.String "shell") ]
                       message)
              | Ok info ->
-                 Server_gap.record_event Server_gap.default_state
-                   "session.shell.started"
+                 (* message-updater.ts: session.shell.started appends
+                    the Shell message (running, metadata
+                    background:true from the shell metadata) so the
+                    message list shows it immediately, in transcript
+                    order; session.shell.ended settles it in place. *)
+                 let created = Message.now_ms () in
+                 ignore
+                   (Session.add_message session
+                      (Message.shell ~id:message_id
+                         ~metadata:[ ("background", Message.Bool true) ]
+                         ~time_created:created
+                         ~shellID:info.Shell_registry.id ~command
+                         ~status:info.Shell_registry.status ()));
+                 (* Queue started before persisting: the serve loop
+                    drains the queue concurrently, and a slow persist
+                    would let shell.exited overtake started and the
+                    mutable info status settle before serialization. *)
+                 Server_gap.record_event_id Server_gap.default_state
+                   ~id:started_event_id "session.shell.started"
                    (Json.Object
                       [
                         ("sessionID", Json.String session_id);
                         ("shell", Shell_registry.info_json info);
                       ]);
+                 persist ();
                  let rec wait () =
                    match Shell_registry.get registry info.Shell_registry.id with
                    | Some current
@@ -2640,6 +2703,47 @@ let session_shell ctx request params =
                         ("shell", Shell_registry.info_json terminal);
                         ("output", preview);
                       ]);
+                 (* message-updater.ts shell.ended fold: status,
+                    exit, output preview and time.completed settle
+                    on the same message id. *)
+                 let preview_output =
+                   let text_field name =
+                     match Json.find name preview with
+                     | Some (Json.String text) -> text
+                     | _ -> ""
+                   in
+                   let int_field name =
+                     match Json.find name preview with
+                     | Some (Json.Number text) ->
+                         Option.value (int_of_string_opt text) ~default:0
+                     | _ -> 0
+                   in
+                   {
+                     Message.output = text_field "output";
+                     cursor = int_field "cursor";
+                     size = int_field "size";
+                     truncated =
+                       Json.find "truncated" preview
+                       = Some (Json.Bool true);
+                   }
+                 in
+                 ignore
+                   (Session.replace_message session
+                      (Message.shell ~id:message_id
+                         ~metadata:[ ("background", Message.Bool true) ]
+                         ~time_created:created
+                         ~shellID:terminal.Shell_registry.id ~command
+                         ~status:terminal.Shell_registry.status
+                         ?exit:
+                           (Option.map float_of_int
+                              terminal.Shell_registry.exit)
+                         ~output:preview_output
+                         ~time_completed:
+                           (match terminal.Shell_registry.completed with
+                            | Some completed -> Int64.of_int completed
+                            | None -> Message.now_ms ())
+                         ()));
+                 persist ();
                  let output_text =
                    match Json.find "output" preview with
                    | Some (Json.String text) -> text

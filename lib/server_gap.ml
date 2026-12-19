@@ -109,7 +109,7 @@ type state = {
   mutable handshakes : int;
   (* Real PTY / persistent-PTY / shell registries. Lifecycle events
      queue here for the serve loop to publish on the event bus. *)
-  mutable events : (string * Json.t) list;
+  mutable events : (string * Json.t * string option) list;
   mutable pty : Pty.registry option;
   mutable persistent_pty : Pty.Persistent.registry option;
   mutable shell : Shell_registry.registry option;
@@ -242,9 +242,21 @@ and automation_watch_update =
     }
 
 let record_event state type_ data =
-  state.events <- state.events @ [ (type_, data) ]
+  state.events <- state.events @ [ (type_, data, None) ]
+
+(* Bus publish with a caller-chosen event id (session.ts shell:
+   the started event id is the shell message id with msg_ swapped
+   to evt_, so the projector fold and clients agree on the
+   message identity). *)
+let record_event_id state ~id type_ data =
+  state.events <- state.events @ [ (type_, data, Some id) ]
 
 let drain_events state =
+  let events = state.events in
+  state.events <- [];
+  List.map (fun (type_, data, _) -> (type_, data)) events
+
+let drain_events_with_id state =
   let events = state.events in
   state.events <- [];
   events

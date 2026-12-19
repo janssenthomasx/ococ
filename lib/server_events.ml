@@ -60,7 +60,7 @@ let bus producer = producer.bus
 let fallback_seq : (string, int) Hashtbl.t = Hashtbl.create 16
 let fallback_seq_mutex = Mutex.create ()
 
-let publish producer ~type_ ~data =
+let publish_id producer ~id ~type_ ~data =
   let durable_event =
     Server_gap.record_durable_event Server_gap.default_state ~type_ ~data
   in
@@ -94,7 +94,7 @@ let publish producer ~type_ ~data =
            ])
   in
   Server_sse.publish producer.bus
-    (Server_sse.make_event ~type_ ~data ?durable
+    (Server_sse.make_event ~id ~type_ ~data ?durable
        ~location:
          (Json.Object [ ("directory", Json.String producer.directory) ])
        ());
@@ -193,6 +193,9 @@ let publish producer ~type_ ~data =
   match event with
   | Some event -> Server_gap.push_watch Server_gap.default_state event
   | None -> ()
+
+let publish producer ~type_ ~data =
+  publish_id producer ~id:(Server_sse.create_event_id ()) ~type_ ~data
 
 (* JSON numbers: string_of_float 0. is "0.", invalid JSON. *)
 (* JS JSON.stringify number rendering: shortest round-trip. *)
@@ -1919,8 +1922,11 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
   let publish_registry_events () =
     Server_gap.poll_registries Server_gap.default_state;
     List.iter
-      (fun (type_, data) -> publish producer ~type_ ~data)
-      (Server_gap.drain_events Server_gap.default_state)
+      (fun (type_, data, id) ->
+        match id with
+        | Some id -> publish_id producer ~id ~type_ ~data
+        | None -> publish producer ~type_ ~data)
+      (Server_gap.drain_events_with_id Server_gap.default_state)
   in
   (* One thread per accepted connection: a trickling client blocks
      only itself (Node async semantics). Handler execution stays
