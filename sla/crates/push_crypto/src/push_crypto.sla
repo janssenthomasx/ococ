@@ -1,0 +1,824 @@
+// Push_crypto -- SLA port of lib/push_crypto.ml (P-256 ECDH
+// agreement with a phone, HKDF-SHA256 secret derivation,
+// AES-256-GCM sealing of notification payloads).
+//
+// SHA-256/HMAC (Provider_bedrock), base64 (Machine_link /
+// Http_server), hex_bytes and AES-256-GCM (Machine_link) are
+// pure OCaml in the original and are ported exactly here; the
+// differential harness cross-checks seal/open against a real
+// OCaml-derived agreement secret. The EC operations go through
+// the openssl CLI in the original (Machine_link.run_openssl
+// with temp files); that host surface is not ported yet
+// (GAPS.md G40), so pc_agree validates the phone key exactly
+// (base64 canonicality, 65-byte uncompressed point) and then
+// returns None at the EC step. pc_seal with an explicit nonce
+// is exact; the random-nonce form needs a CSPRNG surface
+// (G40) and returns None.
+@import "../../str_util/src/str_util.sla"
+
+fn pc_context() -> Str {
+    return str_from_string("OpenCode mobile notifications v2");
+}
+
+struct PcAgreement {
+    server_key: Str,
+    secret: Str,
+}
+
+// ---- SHA-256 (Provider_bedrock.sha256_raw) ----
+
+fn pc_sha_k(i: i64) -> i64 {
+    if i == 0 { return 1116352408; };
+    if i == 1 { return 1899447441; };
+    if i == 2 { return 3049323471; };
+    if i == 3 { return 3921009573; };
+    if i == 4 { return 961987163; };
+    if i == 5 { return 1508970993; };
+    if i == 6 { return 2453635748; };
+    if i == 7 { return 2870763221; };
+    if i == 8 { return 3624381080; };
+    if i == 9 { return 310598401; };
+    if i == 10 { return 607225278; };
+    if i == 11 { return 1426881987; };
+    if i == 12 { return 1925078388; };
+    if i == 13 { return 2162078206; };
+    if i == 14 { return 2614888103; };
+    if i == 15 { return 3248222580; };
+    if i == 16 { return 3835390401; };
+    if i == 17 { return 4022224774; };
+    if i == 18 { return 264347078; };
+    if i == 19 { return 604807628; };
+    if i == 20 { return 770255983; };
+    if i == 21 { return 1249150122; };
+    if i == 22 { return 1555081692; };
+    if i == 23 { return 1996064986; };
+    if i == 24 { return 2554220882; };
+    if i == 25 { return 2821834349; };
+    if i == 26 { return 2952996808; };
+    if i == 27 { return 3210313671; };
+    if i == 28 { return 3336571891; };
+    if i == 29 { return 3584528711; };
+    if i == 30 { return 113926993; };
+    if i == 31 { return 338241895; };
+    if i == 32 { return 666307205; };
+    if i == 33 { return 773529912; };
+    if i == 34 { return 1294757372; };
+    if i == 35 { return 1396182291; };
+    if i == 36 { return 1695183700; };
+    if i == 37 { return 1986661051; };
+    if i == 38 { return 2177026350; };
+    if i == 39 { return 2456956037; };
+    if i == 40 { return 2730485921; };
+    if i == 41 { return 2820302411; };
+    if i == 42 { return 3259730800; };
+    if i == 43 { return 3345764771; };
+    if i == 44 { return 3516065817; };
+    if i == 45 { return 3600352804; };
+    if i == 46 { return 4094571909; };
+    if i == 47 { return 275423344; };
+    if i == 48 { return 430227734; };
+    if i == 49 { return 506948616; };
+    if i == 50 { return 659060556; };
+    if i == 51 { return 883997877; };
+    if i == 52 { return 958139571; };
+    if i == 53 { return 1322822218; };
+    if i == 54 { return 1537002063; };
+    if i == 55 { return 1747873779; };
+    if i == 56 { return 1955562222; };
+    if i == 57 { return 2024104815; };
+    if i == 58 { return 2227730452; };
+    if i == 59 { return 2361852424; };
+    if i == 60 { return 2428436474; };
+    if i == 61 { return 2756734187; };
+    if i == 62 { return 3204031479; };
+    return 3329325298;
+}
+
+fn pc_rotr(x: i64, n: i64) -> i64 {
+    return ((x >> n) | (x << (32 - n))) & 4294967295;
+}
+
+fn pc_sha256_raw(text: Str) -> Str {
+    let h: Vec<i64> = Vec::new();
+    h.push(1779033703);
+    h.push(3144134277);
+    h.push(1013904242);
+    h.push(2773480762);
+    h.push(1359893119);
+    h.push(2600822924);
+    h.push(528734635);
+    h.push(1541459225);
+    let length: i64 = text.len as i64;
+    let padded_length: i64 = ((length + 9 + 63) / 64) * 64;
+    let padded: Vec<u8> = Vec::new();
+    let pi: i64 = 0;
+    while pi < padded_length {
+        padded.push(0);
+        pi = pi + 1;
+    }
+    pi = 0;
+    while pi < length {
+        padded[pi] = str_byte(text, pi as u64) as u8;
+        pi = pi + 1;
+    }
+    padded[length] = 128;
+    let bit_length: i64 = length * 8;
+    let bi: i64 = 0;
+    while bi < 8 {
+        padded[padded_length - 1 - bi] =
+            ((bit_length >> (bi * 8)) & 255) as u8;
+        bi = bi + 1;
+    }
+    let block: i64 = 0;
+    while block < padded_length / 64 {
+        let w: Vec<i64> = Vec::new();
+        let wi: i64 = 0;
+        while wi < 64 {
+            w.push(0);
+            wi = wi + 1;
+        }
+        wi = 0;
+        while wi < 16 {
+            let o: i64 = block * 64 + wi * 4;
+            w[wi] = ((padded[o] as i64) << 24)
+                | ((padded[o + 1] as i64) << 16)
+                | ((padded[o + 2] as i64) << 8)
+                | (padded[o + 3] as i64);
+            wi = wi + 1;
+        }
+        wi = 16;
+        while wi < 64 {
+            let s0: i64 = pc_rotr(w[wi - 15], 7) ^ pc_rotr(w[wi - 15], 18)
+                ^ (w[wi - 15] >> 3);
+            let s1: i64 = pc_rotr(w[wi - 2], 17) ^ pc_rotr(w[wi - 2], 19)
+                ^ (w[wi - 2] >> 10);
+            w[wi] = (w[wi - 16] + s0 + w[wi - 7] + s1) & 4294967295;
+            wi = wi + 1;
+        }
+        let a: i64 = h[0];
+        let b: i64 = h[1];
+        let c: i64 = h[2];
+        let d: i64 = h[3];
+        let e: i64 = h[4];
+        let f: i64 = h[5];
+        let g: i64 = h[6];
+        let hh: i64 = h[7];
+        let ri: i64 = 0;
+        while ri < 64 {
+            let s1: i64 = pc_rotr(e, 6) ^ pc_rotr(e, 11) ^ pc_rotr(e, 25);
+            let ch: i64 = ((e & f) ^ ((e ^ 4294967295) & g)) & 4294967295;
+            let t1: i64 = (hh + s1 + ch + pc_sha_k(ri) + w[ri]) & 4294967295;
+            let s0: i64 = pc_rotr(a, 2) ^ pc_rotr(a, 13) ^ pc_rotr(a, 22);
+            let maj: i64 = (a & b) ^ (a & c) ^ (b & c);
+            let t2: i64 = (s0 + maj) & 4294967295;
+            hh = g;
+            g = f;
+            f = e;
+            e = (d + t1) & 4294967295;
+            d = c;
+            c = b;
+            b = a;
+            a = (t1 + t2) & 4294967295;
+            ri = ri + 1;
+        }
+        h[0] = (h[0] + a) & 4294967295;
+        h[1] = (h[1] + b) & 4294967295;
+        h[2] = (h[2] + c) & 4294967295;
+        h[3] = (h[3] + d) & 4294967295;
+        h[4] = (h[4] + e) & 4294967295;
+        h[5] = (h[5] + f) & 4294967295;
+        h[6] = (h[6] + g) & 4294967295;
+        h[7] = (h[7] + hh) & 4294967295;
+        block = block + 1;
+    }
+    let out: Vec<u8> = Vec::new();
+    let oi: i64 = 0;
+    while oi < 8 {
+        let j: i64 = 0;
+        while j < 4 {
+            out.push(((h[oi] >> ((3 - j) * 8)) & 255) as u8);
+            j = j + 1;
+        }
+        oi = oi + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pc_hex_of_raw(raw: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < raw.len {
+        let b: i64 = str_byte(raw, i);
+        let hi: i64 = b >> 4;
+        let lo: i64 = b & 15;
+        if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+        if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pc_sha256_hex(text: Str) -> Str {
+    return pc_hex_of_raw(pc_sha256_raw(text));
+}
+
+fn pc_hmac_sha256(key: Str, message: Str) -> Str {
+    let k: Str = key;
+    if k.len > 64 { k = pc_sha256_raw(k); };
+    let padded_key: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 64 {
+        if (i as u64) < k.len {
+            padded_key.push(str_byte(k, i as u64) as u8);
+        } else {
+            padded_key.push(0);
+        };
+        i = i + 1;
+    }
+    let ipad: Vec<u8> = Vec::new();
+    let opad: Vec<u8> = Vec::new();
+    i = 0;
+    while i < 64 {
+        ipad.push((padded_key[i] as i64 ^ 54) as u8);
+        opad.push((padded_key[i] as i64 ^ 92) as u8);
+        i = i + 1;
+    }
+    let inner: Str = pc_sha256_raw(str_cat(str_from_vec(ipad), message));
+    return pc_sha256_raw(str_cat(str_from_vec(opad), inner));
+}
+
+// HKDF-SHA256 (RFC 5869): extract with [salt], expand with [info].
+fn pc_hkdf_sha256(ikm: Str, salt: Str, info: Str, length: i64) -> Str {
+    let prk: Str = pc_hmac_sha256(salt, ikm);
+    let buf: Str = str_empty();
+    let previous: Str = str_empty();
+    let counter: i64 = 1;
+    while (buf.len as i64) < length {
+        let counter_byte: Vec<u8> = Vec::new();
+        counter_byte.push(counter as u8);
+        let block: Str = pc_hmac_sha256(prk,
+            str_cat(str_cat(previous, info), str_from_vec(counter_byte)));
+        buf = str_cat(buf, block);
+        previous = block;
+        counter = counter + 1;
+    }
+    return str_sub(buf, 0, length as u64);
+}
+
+// ---- base64 (Machine_link.base64_encode, Http_server.base64_decode) ----
+
+fn pc_b64_alphabet(i: i64) -> u8 {
+    if i < 26 { return (65 + i) as u8; };
+    if i < 52 { return (97 + i - 26) as u8; };
+    if i < 62 { return (48 + i - 52) as u8; };
+    if i == 62 { return 43; };
+    return 47;
+}
+
+fn pc_base64_encode(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: i64 = text.len as i64;
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = str_byte(text, i as u64);
+        let b: i64 = 0;
+        if i + 1 < n { b = str_byte(text, (i + 1) as u64); };
+        let c: i64 = 0;
+        if i + 2 < n { c = str_byte(text, (i + 2) as u64); };
+        out.push(pc_b64_alphabet(a >> 2));
+        out.push(pc_b64_alphabet(((a & 3) << 4) | (b >> 4)));
+        if i + 1 < n {
+            out.push(pc_b64_alphabet(((b & 15) << 2) | (c >> 6)));
+        } else {
+            out.push(61);
+        };
+        if i + 2 < n {
+            out.push(pc_b64_alphabet(c & 63));
+        } else {
+            out.push(61);
+        };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+fn pc_b64_value(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b - 65; };
+    if b >= 97 && b <= 122 { return b - 97 + 26; };
+    if b >= 48 && b <= 57 { return b - 48 + 52; };
+    if b == 43 { return 62; };
+    if b == 47 { return 63; };
+    return -1;
+}
+
+fn pc_base64_decode(text: Str) -> Option<Str> {
+    let out: Vec<u8> = Vec::new();
+    let acc: i64 = 0;
+    let bits: i64 = 0;
+    let i: u64 = 0;
+    while i < text.len {
+        let c: i64 = str_byte(text, i);
+        if c != 61 && c != 10 && c != 13 && c != 32 {
+            let v: i64 = pc_b64_value(c);
+            if v < 0 { return None; };
+            acc = (acc << 6) | v;
+            bits = bits + 6;
+            if bits >= 8 {
+                bits = bits - 8;
+                out.push(((acc >> bits) & 255) as u8);
+                acc = acc & ((1 << bits) - 1);
+            };
+        };
+        i = i + 1;
+    }
+    return Some(str_from_vec(out));
+}
+
+// Machine_link.hex_bytes: hex pairs via int_of_string "0x..";
+// an odd trailing character is ignored (length / 2 pairs).
+fn pc_hex_nibble(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 97 + 10; };
+    if b >= 65 && b <= 70 { return b - 65 + 10; };
+    panic(9601);
+    return 0;
+}
+
+fn pc_hex_bytes(hex: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let pairs: i64 = (hex.len as i64) / 2;
+    let i: i64 = 0;
+    while i < pairs {
+        let hi: i64 = pc_hex_nibble(str_byte(hex, (i * 2) as u64));
+        let lo: i64 = pc_hex_nibble(str_byte(hex, (i * 2 + 1) as u64));
+        out.push((hi * 16 + lo) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// SubjectPublicKeyInfo prefix for an uncompressed P-256 point.
+fn pc_p256_spki() -> Str {
+    return pc_hex_bytes(str_from_string(
+        "3059301306072a8648ce3d020106082a8648ce3d030107034200"));
+}
+
+// ---- AES-256-GCM (Machine_link) ----
+
+fn pc_gf_mul(a: i64, b: i64) -> i64 {
+    let acc: i64 = 0;
+    let aa: i64 = a;
+    let bb: i64 = b;
+    while bb != 0 {
+        if (bb & 1) == 1 { acc = acc ^ aa; };
+        if (aa & 128) != 0 {
+            aa = ((aa << 1) & 255) ^ 27;
+        } else {
+            aa = (aa << 1) & 255;
+        };
+        bb = bb >> 1;
+    }
+    return acc;
+}
+
+fn pc_gf_pow(base: i64, exp: i64) -> i64 {
+    let acc: i64 = 1;
+    let b: i64 = base;
+    let e: i64 = exp;
+    while e != 0 {
+        if (e & 1) == 1 { acc = pc_gf_mul(acc, b); };
+        b = pc_gf_mul(b, b);
+        e = e >> 1;
+    }
+    return acc;
+}
+
+fn pc_aes_sbox() -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 256 {
+        let x: i64 = 0;
+        if i != 0 { x = pc_gf_pow(i, 254); };
+        let r1: i64 = ((x << 1) | (x >> 7)) & 255;
+        let r2: i64 = ((x << 2) | (x >> 6)) & 255;
+        let r3: i64 = ((x << 3) | (x >> 5)) & 255;
+        let r4: i64 = ((x << 4) | (x >> 4)) & 255;
+        out.push(x ^ r1 ^ r2 ^ r3 ^ r4 ^ 99);
+        i = i + 1;
+    }
+    return out;
+}
+
+struct PcAes256 {
+    sbox: Vec<i64>,
+    w: Vec<i64>,
+}
+
+fn pc_aes_sub_word(sbox: Vec<i64>, word: i64) -> i64 {
+    return (sbox[(word >> 24) & 255] << 24)
+        | (sbox[(word >> 16) & 255] << 16)
+        | (sbox[(word >> 8) & 255] << 8)
+        | sbox[word & 255];
+}
+
+fn pc_aes256_new(key: Str) -> PcAes256 {
+    let sbox: Vec<i64> = pc_aes_sbox();
+    let w: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 60 {
+        w.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        w[i] = (str_byte(key, (i * 4) as u64) << 24)
+            | (str_byte(key, (i * 4 + 1) as u64) << 16)
+            | (str_byte(key, (i * 4 + 2) as u64) << 8)
+            | str_byte(key, (i * 4 + 3) as u64);
+        i = i + 1;
+    }
+    let rcon: Vec<i64> = Vec::new();
+    rcon.push(1);
+    rcon.push(2);
+    rcon.push(4);
+    rcon.push(8);
+    rcon.push(16);
+    rcon.push(32);
+    rcon.push(64);
+    i = 8;
+    while i < 60 {
+        let temp: i64 = w[i - 1];
+        if i % 8 == 0 {
+            let rotated: i64 = ((w[i - 1] << 8) | (w[i - 1] >> 24)) & 4294967295;
+            temp = pc_aes_sub_word(sbox, rotated) ^ (rcon[i / 8 - 1] << 24);
+        } else if i % 8 == 4 {
+            temp = pc_aes_sub_word(sbox, w[i - 1]);
+        };
+        w[i] = w[i - 8] ^ temp;
+        i = i + 1;
+    }
+    return PcAes256 { sbox: sbox, w: w };
+}
+
+fn pc_aes_add_round_words(state: Vec<i64>, w0: i64, w1: i64, w2: i64,
+    w3: i64) -> Vec<i64> {
+    let col: i64 = 0;
+    while col < 4 {
+        let word: i64 = w0;
+        if col == 1 { word = w1; };
+        if col == 2 { word = w2; };
+        if col == 3 { word = w3; };
+        let row: i64 = 0;
+        while row < 4 {
+            state[col * 4 + row] = state[col * 4 + row]
+                ^ ((word >> (24 - row * 8)) & 255);
+            row = row + 1;
+        }
+        col = col + 1;
+    }
+    return state;
+}
+
+fn pc_aes256_encrypt_block(aes: PcAes256, block: Str) -> Str {
+    let state: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 16 {
+        state.push(str_byte(block, i as u64));
+        i = i + 1;
+    }
+    state = pc_aes_add_round_words(state, aes.w[0], aes.w[1], aes.w[2], aes.w[3]);
+    let round: i64 = 1;
+    while round <= 13 {
+        i = 0;
+        while i < 16 {
+            state[i] = aes.sbox[state[i]];
+            i = i + 1;
+        }
+        let old: Vec<i64> = Vec::new();
+        i = 0;
+        while i < 16 {
+            old.push(state[i]);
+            i = i + 1;
+        }
+        let row: i64 = 0;
+        while row < 4 {
+            let col: i64 = 0;
+            while col < 4 {
+                state[col * 4 + row] = old[((col + row) % 4) * 4 + row];
+                col = col + 1;
+            }
+            row = row + 1;
+        }
+        let col2: i64 = 0;
+        while col2 < 4 {
+            let a: i64 = state[col2 * 4];
+            let b: i64 = state[col2 * 4 + 1];
+            let c: i64 = state[col2 * 4 + 2];
+            let d: i64 = state[col2 * 4 + 3];
+            state[col2 * 4] = pc_gf_mul(a, 2) ^ pc_gf_mul(b, 3) ^ c ^ d;
+            state[col2 * 4 + 1] = a ^ pc_gf_mul(b, 2) ^ pc_gf_mul(c, 3) ^ d;
+            state[col2 * 4 + 2] = a ^ b ^ pc_gf_mul(c, 2) ^ pc_gf_mul(d, 3);
+            state[col2 * 4 + 3] = pc_gf_mul(a, 3) ^ b ^ c ^ pc_gf_mul(d, 2);
+            col2 = col2 + 1;
+        }
+        state = pc_aes_add_round_words(state, aes.w[round * 4], aes.w[round * 4 + 1],
+            aes.w[round * 4 + 2], aes.w[round * 4 + 3]);
+        round = round + 1;
+    }
+    i = 0;
+    while i < 16 {
+        state[i] = aes.sbox[state[i]];
+        i = i + 1;
+    }
+    let old2: Vec<i64> = Vec::new();
+    i = 0;
+    while i < 16 {
+        old2.push(state[i]);
+        i = i + 1;
+    }
+    let row2: i64 = 0;
+    while row2 < 4 {
+        let col3: i64 = 0;
+        while col3 < 4 {
+            state[col3 * 4 + row2] = old2[((col3 + row2) % 4) * 4 + row2];
+            col3 = col3 + 1;
+        }
+        row2 = row2 + 1;
+    }
+    state = pc_aes_add_round_words(state, aes.w[56], aes.w[57], aes.w[58], aes.w[59]);
+    let out: Vec<u8> = Vec::new();
+    i = 0;
+    while i < 16 {
+        out.push(state[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pc_bytes16(s: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 16 {
+        out.push(str_byte(s, i as u64));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_str_of_bytes16(v: Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 16 {
+        out.push(v[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pc_ghash_mul(x: Str, y: Str) -> Str {
+    let z: Vec<i64> = Vec::new();
+    let v: Vec<i64> = pc_bytes16(y);
+    let i: i64 = 0;
+    while i < 16 {
+        z.push(0);
+        i = i + 1;
+    }
+    let bit: i64 = 0;
+    while bit < 128 {
+        let xb: i64 = (str_byte(x, (bit / 8) as u64) >> (7 - (bit % 8))) & 1;
+        if xb == 1 {
+            let j: i64 = 0;
+            while j < 16 {
+                z[j] = z[j] ^ v[j];
+                j = j + 1;
+            }
+        };
+        let lsb: i64 = v[15] & 1;
+        let j: i64 = 15;
+        while j >= 1 {
+            v[j] = (v[j] >> 1) | ((v[j - 1] & 1) << 7);
+            j = j - 1;
+        }
+        v[0] = v[0] >> 1;
+        if lsb == 1 { v[0] = v[0] ^ 225; };
+        bit = bit + 1;
+    }
+    return pc_str_of_bytes16(z);
+}
+
+fn pc_ghash(h: Str, data: Str) -> Str {
+    let acc: Str = str_from_vec(pc_zero_bytes(16));
+    let offset: i64 = 0;
+    while offset < (data.len as i64) {
+        let block: Vec<u8> = pc_zero_bytes(16);
+        let take: i64 = 16;
+        if (data.len as i64) - offset < 16 { take = (data.len as i64) - offset; };
+        let i: i64 = 0;
+        while i < take {
+            block[i] = str_byte(data, (offset + i) as u64) as u8;
+            i = i + 1;
+        }
+        let xored: Vec<u8> = Vec::new();
+        i = 0;
+        while i < 16 {
+            xored.push((str_byte(acc, i as u64) ^ (block[i] as i64)) as u8);
+            i = i + 1;
+        }
+        acc = pc_ghash_mul(str_from_vec(xored), h);
+        offset = offset + 16;
+    }
+    return acc;
+}
+
+fn pc_zero_bytes(n: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(0);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pc_xor_bytes(a: Str, b: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < a.len {
+        out.push((str_byte(a, i) ^ str_byte(b, i)) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pc_gcm_crypt(aes: PcAes256, nonce: Str, data: Str) -> Str {
+    let counter: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 12 {
+        counter.push(str_byte(nonce, i as u64) as u8);
+        i = i + 1;
+    }
+    counter.push(0);
+    counter.push(0);
+    counter.push(0);
+    counter.push(2);
+    let out: Vec<u8> = Vec::new();
+    let offset: i64 = 0;
+    while offset < (data.len as i64) {
+        let keystream: Str = pc_aes256_encrypt_block(aes, str_from_vec(counter));
+        let take: i64 = 16;
+        if (data.len as i64) - offset < 16 { take = (data.len as i64) - offset; };
+        let j: i64 = 0;
+        while j < take {
+            out.push((str_byte(data, (offset + j) as u64)
+                ^ str_byte(keystream, j as u64)) as u8);
+            j = j + 1;
+        }
+        let value: i64 = (((counter[12] as i64) << 24)
+            | ((counter[13] as i64) << 16)
+            | ((counter[14] as i64) << 8)
+            | (counter[15] as i64) + 1) & 4294967295;
+        let k: i64 = 0;
+        while k < 4 {
+            counter[12 + k] = ((value >> (24 - k * 8)) & 255) as u8;
+            k = k + 1;
+        }
+        offset = offset + 16;
+    }
+    return str_from_vec(out);
+}
+
+fn pc_gcm_padded(text: Str) -> Str {
+    let rem: i64 = (text.len as i64) % 16;
+    if rem == 0 { return text; };
+    return str_cat(text, str_from_vec(pc_zero_bytes(16 - rem)));
+}
+
+fn pc_gcm_tag(aes: PcAes256, nonce: Str, ad: Str, ciphertext: Str) -> Str {
+    let h: Str = pc_aes256_encrypt_block(aes, str_from_vec(pc_zero_bytes(16)));
+    let lengths: Vec<u8> = pc_zero_bytes(16);
+    let ad_bits: i64 = (ad.len as i64) * 8;
+    let ct_bits: i64 = (ciphertext.len as i64) * 8;
+    let i: i64 = 0;
+    while i < 8 {
+        lengths[7 - i] = ((ad_bits >> (i * 8)) & 255) as u8;
+        lengths[8 + 7 - i] = ((ct_bits >> (i * 8)) & 255) as u8;
+        i = i + 1;
+    }
+    let digest: Str = pc_ghash(h, str_cat(str_cat(
+        pc_gcm_padded(ad), pc_gcm_padded(ciphertext)), str_from_vec(lengths)));
+    let j0: Vec<u8> = Vec::new();
+    i = 0;
+    while i < 12 {
+        j0.push(str_byte(nonce, i as u64) as u8);
+        i = i + 1;
+    }
+    j0.push(0);
+    j0.push(0);
+    j0.push(0);
+    j0.push(1);
+    return pc_xor_bytes(digest, pc_aes256_encrypt_block(aes, str_from_vec(j0)));
+}
+
+fn pc_aes_gcm_encrypt(key: Str, nonce: Str, ad: Str, plaintext: Str) -> Str {
+    let aes: PcAes256 = pc_aes256_new(key);
+    let ciphertext: Str = pc_gcm_crypt(aes, nonce, plaintext);
+    return str_cat(ciphertext, pc_gcm_tag(aes, nonce, ad, ciphertext));
+}
+
+fn pc_constant_time_equal(a: Str, b: Str) -> bool {
+    if a.len != b.len { return false; };
+    let diff: i64 = 0;
+    let i: u64 = 0;
+    while i < a.len {
+        diff = diff | (str_byte(a, i) ^ str_byte(b, i));
+        i = i + 1;
+    }
+    return diff == 0;
+}
+
+fn pc_aes_gcm_decrypt(key: Str, nonce: Str, ad: Str, ciphertext: Str) -> Option<Str> {
+    if ciphertext.len < 16 { return None; };
+    let body: Str = str_sub(ciphertext, 0, ciphertext.len - 16);
+    let tag: Str = str_sub(ciphertext, ciphertext.len - 16, 16);
+    let aes: PcAes256 = pc_aes256_new(key);
+    if pc_constant_time_equal(tag, pc_gcm_tag(aes, nonce, ad, body)) {
+        return Some(pc_gcm_crypt(aes, nonce, body));
+    };
+    return None;
+}
+
+// ---- agreement / seal / open ----
+
+// The validation half of agree: canonical base64 (re-encode
+// equality), 65 bytes, 0x04 uncompressed-point prefix.
+fn pc_agree_validate(phone_key: Str) -> bool {
+    return match pc_base64_decode(phone_key) {
+        Some(phone) => {
+            if !str_equal(pc_base64_encode(phone), phone_key) {
+                false
+            } else if phone.len != 65 {
+                false
+            } else {
+                str_byte(phone, 0) == 4
+            }
+        },
+        None => { false }
+    };
+}
+
+// Works out the key shared with a phone, or nothing when its
+// public key is not a P-256 point (crypto.ts agree). [id] is
+// the device id, used as the HKDF salt. The EC derive runs
+// through openssl in the original; that host surface is G40,
+// so a validated key still returns None here.
+fn pc_agree(phone_key: Str, id: Str) -> Option<PcAgreement> {
+    if !pc_agree_validate(phone_key) { return None; };
+    return None;
+}
+
+// Encrypts a message for one phone: base64 of nonce,
+// ciphertext and tag (crypto.ts seal).
+fn pc_seal(nonce: Option<Str>, secret: Str, id: Str, plaintext: Str) -> Option<Str> {
+    return match pc_base64_decode(secret) {
+        Some(key) => {
+            if key.len != 32 {
+                None
+            } else {
+                match nonce {
+                    Some(n) => {
+                        Some(pc_base64_encode(str_cat(n,
+                            pc_aes_gcm_encrypt(key, n,
+                                str_cat(str_cat(pc_context(), str_from_string(":")), id),
+                                plaintext))))
+                    },
+                    None => { None }
+                }
+            }
+        },
+        None => { None }
+    };
+}
+
+// The phone side of seal, for verification: nonce, ciphertext
+// and tag back to the plaintext.
+fn pc_open_sealed(secret: Str, id: Str, sealed: Str) -> Option<Str> {
+    return match pc_base64_decode(secret) {
+        Some(key) => {
+            match pc_base64_decode(sealed) {
+                Some(bytes) => {
+                    if key.len == 32 && bytes.len >= 28 {
+                        let nonce: Str = str_sub(bytes, 0, 12);
+                        let ciphertext: Str = str_sub(bytes, 12, bytes.len - 12);
+                        pc_aes_gcm_decrypt(key, nonce,
+                            str_cat(str_cat(pc_context(), str_from_string(":")), id),
+                            ciphertext)
+                    } else {
+                        None
+                    }
+                },
+                None => { None }
+            }
+        },
+        None => { None }
+    };
+}

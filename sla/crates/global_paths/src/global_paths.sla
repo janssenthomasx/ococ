@@ -9,7 +9,7 @@
 // (Unix.getpwuid in os_home). gp_of_env / gp_current wire the
 // real process environment, sa_env_current_dir, and a passwd
 // fallback stub: the sa_std surface has no getpwuid (GAPS.md
-// G15), so the host os_home returns "" when HOME is unset or
+// G39), so the host os_home returns "" when HOME is unset or
 // empty, matching OCaml only when its passwd lookup also fails.
 // The pure core is differential-verified including the passwd
 // fallback value.
@@ -134,7 +134,7 @@ fn gp_database_path(env: Vec<EnvPair>, data: Str) -> Str {
 }
 
 // os.homedir(): $HOME when set and non-empty, else the passwd
-// entry for the current uid (supplied explicitly; see G15).
+// entry for the current uid (supplied explicitly; see G39).
 fn gp_os_home_from(env: Vec<EnvPair>, passwd_home: Str) -> Str {
     return match env_assoc_opt(env, str_from_string("HOME")) {
         Some(value) => {
@@ -144,7 +144,7 @@ fn gp_os_home_from(env: Vec<EnvPair>, passwd_home: Str) -> Str {
     };
 }
 
-// Host passwd fallback: no getpwuid surface (G15); "" matches
+// Host passwd fallback: no getpwuid surface (G39); "" matches
 // OCaml when its passwd lookup fails (Not_found / Unix_error).
 fn gp_host_passwd_home() -> Str {
     return str_from_string("");

@@ -1,0 +1,4 @@
+name = "push_crypto"
+deps = ["str_util"]
+entry = "src/push_crypto.sla"
+oracle = "lib/push_crypto.ml (+ Provider_bedrock sha/hmac, Machine_link base64/AES-GCM)"

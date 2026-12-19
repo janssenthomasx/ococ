@@ -1,0 +1,251 @@
+// Differential harness for push_crypto. Mirrors
+// push_crypto_oracle.ml; the agree[valid] secret comes from
+// $FIXDIR/agree_secret.txt (written by the oracle's real EC
+// agreement) and the phone key from $FIXDIR/phone_key.txt.
+@import "../src/push_crypto.sla"
+@import "../../env_util/src/env_util.sla"
+@import "sa_std/fs.sai"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn bool_s(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn line(tag: string, value: Str) {
+    str_print(lit(tag));
+    str_print(value);
+    println("");
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn opt_hex(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { pc_hex_of_raw(s) },
+        None => { lit("-") }
+    };
+}
+
+fn opt_esc(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn repeat_byte(b: u8, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(b);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn bytes_of(list: Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        out.push(list[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn cases_a() {
+    line("sha256[empty]=", pc_hex_of_raw(pc_sha256_raw(lit(""))));
+    line("sha256[abc]=", pc_hex_of_raw(pc_sha256_raw(lit("abc"))));
+    line("sha256[55]=", pc_hex_of_raw(pc_sha256_raw(repeat_byte(97, 55))));
+    line("sha256[56]=", pc_hex_of_raw(pc_sha256_raw(repeat_byte(97, 56))));
+    line("sha256[64]=", pc_hex_of_raw(pc_sha256_raw(repeat_byte(97, 64))));
+    line("sha256[1000]=", pc_hex_of_raw(pc_sha256_raw(repeat_byte(122, 1000))));
+    let bin: Vec<i64> = Vec::new();
+    bin.push(0);
+    bin.push(255);
+    bin.push(1);
+    line("sha256[binary]=", pc_hex_of_raw(pc_sha256_raw(
+        str_cat(bytes_of(bin), lit("binary")))));
+    line("hmac[empty]=", pc_hex_of_raw(pc_hmac_sha256(lit(""), lit(""))));
+    line("hmac[fox]=", pc_hex_of_raw(pc_hmac_sha256(lit("key"),
+        lit("The quick brown fox jumps over the lazy dog"))));
+    line("hmac[key64]=", pc_hex_of_raw(pc_hmac_sha256(repeat_byte(107, 64), lit("msg"))));
+    line("hmac[key65]=", pc_hex_of_raw(pc_hmac_sha256(repeat_byte(107, 65), lit("msg"))));
+    line("hmac[long]=", pc_hex_of_raw(pc_hmac_sha256(
+        repeat_byte(107, 200), repeat_byte(109, 300))));
+    line("hkdf[32]=", pc_hex_of_raw(pc_hkdf_sha256(lit("ikm"), lit("salt"), lit("info"), 32)));
+    line("hkdf[0]=", pc_hex_of_raw(pc_hkdf_sha256(lit("ikm"), lit("salt"), lit("info"), 0)));
+    line("hkdf[1]=", pc_hex_of_raw(pc_hkdf_sha256(lit("ikm"), lit("salt"), lit("info"), 1)));
+    line("hkdf[64]=", pc_hex_of_raw(pc_hkdf_sha256(lit("ikm"), lit("salt"), lit("info"), 64)));
+    line("hkdf[empty]=", pc_hex_of_raw(pc_hkdf_sha256(lit(""), lit(""), lit(""), 42)));
+    line("hkdf[ctx]=", pc_hex_of_raw(pc_hkdf_sha256(
+        repeat_byte(11, 32), lit("device-123"), pc_context(), 32)));
+}
+
+fn cases_b() {
+    line("b64e[empty]=", esc(pc_base64_encode(lit(""))));
+    line("b64e[1]=", esc(pc_base64_encode(lit("f"))));
+    line("b64e[2]=", esc(pc_base64_encode(lit("fo"))));
+    line("b64e[3]=", esc(pc_base64_encode(lit("foo"))));
+    line("b64e[4]=", esc(pc_base64_encode(lit("foob"))));
+    let bin: Vec<i64> = Vec::new();
+    bin.push(0);
+    bin.push(255);
+    bin.push(254);
+    line("b64e[binary]=", esc(pc_base64_encode(bytes_of(bin))));
+    line("b64e[65]=", esc(pc_base64_encode(repeat_byte(4, 65))));
+    line("b64d[empty]=", opt_hex(pc_base64_decode(lit(""))));
+    line("b64d[f]=", opt_hex(pc_base64_decode(lit("Zg=="))));
+    line("b64d[fo]=", opt_hex(pc_base64_decode(lit("Zm8="))));
+    line("b64d[foo]=", opt_hex(pc_base64_decode(lit("Zm9v"))));
+    line("b64d[foob]=", opt_hex(pc_base64_decode(lit("Zm9vYg=="))));
+    line("b64d[spaces]=", opt_hex(pc_base64_decode(lit("Zm9v Yg==\n"))));
+    line("b64d[invalid]=", opt_hex(pc_base64_decode(lit("Zm9v!"))));
+    line("b64d[single]=", opt_hex(pc_base64_decode(lit("Z"))));
+    line("b64d[pads]=", opt_hex(pc_base64_decode(lit("===="))));
+    line("b64d[noncanon]=", opt_hex(pc_base64_decode(lit("Zh=="))));
+    line("hexbytes=", pc_hex_of_raw(pc_hex_bytes(
+        lit("3059301306072a8648ce3d020106082a8648ce3d030107034200"))));
+    line("hexbytes_odd=", pc_hex_of_raw(pc_hex_bytes(lit("abc"))));
+    line("spki=", pc_hex_of_raw(pc_p256_spki()));
+    line("context=", esc(pc_context()));
+}
+
+fn test_key() -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 32 {
+        out.push(i as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn test_nonce() -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 12 {
+        out.push((i * 7) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn gcm_case(plaintext: Str, ad: Str, tag: string, open_tag: string) {
+    let ct: Str = pc_aes_gcm_encrypt(test_key(), test_nonce(), ad, plaintext);
+    line(tag, pc_hex_of_raw(ct));
+    line(open_tag,
+        opt_esc(pc_aes_gcm_decrypt(test_key(), test_nonce(), ad, ct)));
+}
+
+fn cases_c() {
+    gcm_case(lit(""), lit(""), "gcm[empty]=", "gcm_open[empty]=");
+    gcm_case(lit("hello"), lit("ad"), "gcm[hello]=", "gcm_open[hello]=");
+    gcm_case(repeat_byte(112, 100), lit("ctx:id"), "gcm[100]=", "gcm_open[100]=");
+    gcm_case(repeat_byte(120, 16), lit(""), "gcm[16]=", "gcm_open[16]=");
+    gcm_case(repeat_byte(120, 17), lit("a"), "gcm[17]=", "gcm_open[17]=");
+    let ct: Str = pc_aes_gcm_encrypt(test_key(), test_nonce(), lit("ad"),
+        lit("secret-text"));
+    let tampered_bytes: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < (ct.len as i64) {
+        let b: i64 = str_byte(ct, i as u64);
+        if i == 0 { b = b ^ 1; };
+        tampered_bytes.push(b as u8);
+        i = i + 1;
+    }
+    line("gcm_tampered=", opt_esc(pc_aes_gcm_decrypt(
+        test_key(), test_nonce(), lit("ad"), str_from_vec(tampered_bytes))));
+    line("gcm_wrong_ad=", opt_esc(pc_aes_gcm_decrypt(
+        test_key(), test_nonce(), lit("other"), ct)));
+    line("gcm_short=", opt_esc(pc_aes_gcm_decrypt(
+        test_key(), test_nonce(), lit("ad"), lit("short"))));
+}
+
+fn seal_case(secret: Str, plaintext: Str, tag: string, open_tag: string) {
+    let sealed: Option<Str> = pc_seal(Some(test_nonce()), secret,
+        lit("device-1"), plaintext);
+    line(tag, opt_esc(sealed));
+    line(open_tag, opt_esc(match sealed {
+        Some(s) => { pc_open_sealed(secret, lit("device-1"), s) },
+        None => { None }
+    }));
+}
+
+fn cases_d(fixdir: Str) {
+    let secret: Str = pc_base64_encode(test_key());
+    seal_case(secret, lit("hello phone"), "seal[hello]=", "seal_open[hello]=");
+    seal_case(secret, lit(""), "seal[empty]=", "seal_open[empty]=");
+    seal_case(secret, repeat_byte(110, 200), "seal[200]=", "seal_open[200]=");
+    line("seal_bad_secret=", opt_esc(pc_seal(
+        Some(test_nonce()), lit("AAAA"), lit("d"), lit("x"))));
+    line("seal_bad_b64=", opt_esc(pc_seal(
+        Some(test_nonce()), lit("!!!"), lit("d"), lit("x"))));
+    line("open_bad=", opt_esc(pc_open_sealed(secret, lit("device-1"), lit("AAAA"))));
+    line("open_wrong_id=", opt_esc(match pc_seal(
+        Some(test_nonce()), secret, lit("device-1"), lit("hi")) {
+        Some(s) => { pc_open_sealed(secret, lit("device-2"), s) },
+        None => { None }
+    }));
+    agree_case(lit("!!!"), "agree[bad-b64]=");
+    agree_case(pc_base64_encode(lit("short")), "agree[short]=");
+    agree_case(pc_base64_encode(repeat_byte(5, 65)), "agree[bad-prefix]=");
+    agree_case(pc_base64_encode(repeat_byte(4, 64)), "agree[len64]=");
+    let phone_key: Str = read_file_str(str_cat(fixdir, lit("/phone_key.txt")));
+    if pc_agree_validate(phone_key) {
+        line("agree[valid]=", lit("validated"));
+    } else {
+        line("agree[valid]=", lit("none"));
+    };
+    let agree_secret: Str = read_file_str(str_cat(fixdir, lit("/agree_secret.txt")));
+    line("agree_seal=", opt_esc(match pc_seal(
+        Some(test_nonce()), agree_secret, lit("device-9"), lit("push-payload")) {
+        Some(s) => { pc_open_sealed(agree_secret, lit("device-9"), s) },
+        None => { None }
+    }));
+}
+
+fn agree_case(phone_key: Str, tag: string) {
+    line(tag, match pc_agree(phone_key, lit("device-1")) {
+        Some(a) => { lit("some") },
+        None => { lit("none") }
+    });
+}
+
+fn read_file_str(path: Str) -> Str {
+    let h: u64 = 0;
+    let rc: i32 = sa_std_fs_read_file(path.ptr as ptr, path.len, 1048576, &h);
+    if rc != 0 { return str_empty(); };
+    return Str { ptr: sa_fs_read_buffer_data(h) as u64, len: sa_fs_read_buffer_len(h) };
+}
+
+fn main() {
+    let fixdir: Str = sys_getenv_opt(lit("FIXDIR")).unwrap();
+    cases_a();
+    cases_b();
+    cases_c();
+    cases_d(fixdir);
+}

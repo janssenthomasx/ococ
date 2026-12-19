@@ -809,3 +809,91 @@ the xiaomao-sla segment through the five gates, not here.
   auth_models 47 lines, 0 diff). Probes:
   sla/crates/tui_graphics/tests/tg_probe.sla,
   sla/crates/auth_models/tests/am_probe{,2}.sla.
+
+## G39. No getpwuid / passwd-home surface
+
+- Construct: `Unix.getpwuid (Unix.getuid ())` home fallback
+  (Global_paths.os_home when HOME is unset or empty).
+- Repro (2026-12-19): the sa_std env surface has sa_env_get /
+  sa_env_home_dir, but home_dir merely mirrors $HOME (empty
+  when HOME is unset or empty, probed); there is no getpwuid
+  or getuid-home extern (sa_std_process_user_id gives the uid
+  only, no passwd entry).
+- Expected: a getpwuid equivalent returning pw_dir, or an
+  os.homedir equivalent with the passwd fallback built in.
+- Workaround: the pure core takes passwd_home explicitly
+  (gp_os_home_from / gp_of_env_from, differential-verified
+  against the real passwd value); the host wrapper
+  gp_host_passwd_home returns "", matching OCaml only when
+  its passwd lookup fails.
+
+## G40. No EC (P-256 ECDH) or CSPRNG host surface
+
+- Construct: Push_crypto.agree (P-256 keypair generation and
+  ECDH derive through the openssl CLI with temp files,
+  Machine_link.run_openssl/with_temp_file) and the
+  random-nonce form of Push_crypto.seal (Machine_link
+  random_bytes reads /dev/urandom).
+- Repro (2026-12-19): the sa_std surface has process/env/fs
+  externs but no EC key generation/derive, no subprocess
+  pipe capture with temp-file staging ported yet, and no
+  CSPRNG byte source (sa_math_random is a float PRNG, not
+  suitable for nonces).
+- Expected: an EC P-256 keygen/derive equivalent (or a
+  ported run_openssl + with_temp_file over the process
+  surface) and a CSPRNG random_bytes equivalent.
+- Workaround: SHA-256/HMAC/HKDF, base64, hex and AES-256-GCM
+  are ported exactly (pure OCaml in the original) and
+  differential-verified, including seal/open_sealed against a
+  real OCaml-derived agreement secret. pc_agree performs the
+  exact phone-key validation (canonical base64, 65-byte
+  uncompressed point) and then returns None at the EC step;
+  pc_seal with an explicit nonce is exact, the None-nonce
+  form returns None.
+
+## G41. No byte-buffer place for &u8 read externs
+
+- Construct: sa_std_fs_file_read_at / sa_std_fs_file_read /
+  sa_io_read take `buf: &u8`; a RAW_ALLOC block (Raw_ptr)
+  cannot be passed (`buf as ptr` and bare `buf` both reject
+  with "argument for & parameter 'buf' must be a ref
+  argument"), and a Vec<u8> is slot-addressed, not a packed
+  byte buffer, so &vec[0] is not a byte buffer either.
+- Repro (2026-12-19): Logging.trim's chunked in-place
+  compaction needs a 64KiB scratch buffer for read_at /
+  write_at; no SLA place denotes packed bytes.
+- Expected: a packed byte-buffer place (e.g. a Str buffer
+  whose &first-byte is passable) or ptr-typed read externs
+  matching write_at's `buf: ptr`.
+- Workaround: log_trim_body uses the whole-file form
+  (read_file capped at the stat size, line-start scan,
+  truncated rewrite of the kept suffix); final bytes and
+  lock behavior match the OCaml chunked compaction on every
+  scenario without a mid-copy IO error, and a read error
+  still aborts before truncation.
+
+## G42. Native object mode: rebuild-and-reassign Vec insert miscompiles
+
+- Construct: insertion sort that rebuilds the list per item
+  (`let next = Vec::new(); ... next.push(out[k]); ...
+  out = next;`) yields a shifted list in native object mode
+  (first element empty, last dropped) while the interpreter
+  runs it correctly.
+- Repro (2026-12-20): config_watch cw_sort_strs on
+  [.opencode, opencode.json, .agents, .claude] natively gave
+  [; .agents; .claude; opencode.json]; isolated in
+  sla/crates/config_watch/tests/probe_aggvec.sla.
+- Workaround: in-place insertion sort (shift elements, no
+  rebuild/reassign). Behavior-identical (names distinct).
+
+## G43. Native object mode: Vec assignment inside if-block lost when loops are empty
+
+- Construct: `let v = Vec::new(); if cond { ... v = f(all); }
+  return v;` returns the empty Vec in native object mode when
+  the intermediate loops execute zero iterations, while the
+  interpreter and the early-return shape both work.
+- Repro (2026-12-20): config_discovery cd_claude_from(true,
+  true, "/h/.claude", []) natively returned [] instead of
+  ["/h/.claude"]; isolated in probe_aggvec.sla probe3.
+- Workaround: early-return shape mirroring cd_agents_from
+  (build at top level, return the call result directly).

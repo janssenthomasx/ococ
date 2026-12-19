@@ -80,4 +80,5 @@ members = [
     "repository_cache",
     "global_paths",
     "flag_service",
+    "push_crypto",
 ]
