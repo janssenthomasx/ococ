@@ -235,6 +235,22 @@ type state = {
      location, fed by the cli skill discovery. Unfed, skill.list
      answers the static seed for every location. *)
   mutable skill_provider : (string -> Json.t list) option;
+  (* Live MCP registry (handlers/mcp.ts reads the location MCP
+     service): list/add/remove/connect/disconnect/resource catalog
+     and the MCP Apps calls, fed by the cli serve wiring that owns
+     the registry. Unfed, the seeded collections answer. *)
+  mutable mcp_provider : mcp_provider option;
+}
+
+and mcp_provider = {
+  mcp_list : unit -> Json.t list;
+  mcp_add : string -> Json.t -> unit;
+  mcp_remove : string -> bool;
+  mcp_connect : string -> bool;
+  mcp_disconnect : string -> bool;
+  mcp_catalog : unit -> Json.t;
+  mcp_app_resource : string -> string -> (Json.t, string) result;
+  mcp_app_call : string -> string -> Json.t -> (Json.t, string) result;
 }
 
 and automation_watch_update =
@@ -381,6 +397,7 @@ let make_state ?(password = None) ?(machines_enabled = false)
     asset_publish = None;
     config_reload = None;
     skill_provider = None;
+    mcp_provider = None;
   }
 
 let default_state = make_state ()
@@ -485,6 +502,8 @@ let location_data_for state request value =
        ])
 
 let set_skill_provider state provider = state.skill_provider <- Some provider
+
+let set_mcp_provider state provider = state.mcp_provider <- Some provider
 
 
 let no_content = { Http_server.status = 204; headers = []; body = "" }
@@ -2044,6 +2063,10 @@ let crud state request route params ~wrap =
                 | Some id -> not (denied "integration.connect" id)
                 | None -> true)
               !items
+        | "mcp.list" -> (
+            match state.mcp_provider with
+            | Some provider -> provider.mcp_list ()
+            | None -> !items)
         | _ -> !items
       in
       Some (wrap (Json.Array items))
@@ -4439,8 +4462,7 @@ let skill_file state request params =
     List.find_opt
       (fun item ->
         item_id item = Some skill_id
-        || string_field item "id" = Some skill_id
-        || string_field item "name" = Some skill_id)
+        || string_field item "id" = Some skill_id)
       skills
   in
   match skill with
@@ -5951,32 +5973,54 @@ let mcp_handler state request operation params =
       | Ok payload -> (
           match Json.find "config" payload with
           | None -> Some (invalid ~field:"config" "config is required")
-          | Some _config ->
-              let item =
-                Json.Object
-                  [
-                    ("name", Json.String server);
-                    ( "status",
-                      Json.Object [ ("status", Json.String "pending") ] );
-                  ]
-              in
-              servers :=
-                List.filter
-                  (fun candidate ->
-                    string_field candidate "name" <> Some server)
-                  !servers
-                @ [ item ];
+          | Some config ->
+              (match state.mcp_provider with
+               | Some provider -> provider.mcp_add server config
+               | None ->
+                   let item =
+                     Json.Object
+                       [
+                         ("name", Json.String server);
+                         ( "status",
+                           Json.Object [ ("status", Json.String "pending") ] );
+                       ]
+                   in
+                   servers :=
+                     List.sort
+                       (fun a b ->
+                         String.compare
+                           (Option.value (string_field a "name") ~default:"")
+                           (Option.value (string_field b "name") ~default:""))
+                       (List.filter
+                          (fun candidate ->
+                            string_field candidate "name" <> Some server)
+                          !servers
+                       @ [ item ]));
               Some no_content))
-  | "experimental.mcp.remove" ->
-      if find_server () = None then Some (mcp_not_found server)
-      else begin
-        servers :=
-          List.filter
-            (fun candidate -> string_field candidate "name" <> Some server)
-            !servers;
-        Some no_content
-      end
+  | "experimental.mcp.remove" -> (
+      match state.mcp_provider with
+      | Some provider ->
+          if provider.mcp_remove server then Some no_content
+          else Some (mcp_not_found server)
+      | None ->
+          if find_server () = None then Some (mcp_not_found server)
+          else begin
+            servers :=
+              List.filter
+                (fun candidate -> string_field candidate "name" <> Some server)
+                !servers;
+            Some no_content
+          end)
   | "experimental.mcp.connect" | "experimental.mcp.disconnect" -> (
+      match state.mcp_provider with
+      | Some provider ->
+          let ok =
+            if operation = "experimental.mcp.connect" then
+              provider.mcp_connect server
+            else provider.mcp_disconnect server
+          in
+          if ok then Some no_content else Some (mcp_not_found server)
+      | None -> (
       match find_server () with
       | None -> Some (mcp_not_found server)
       | Some _ ->
@@ -5998,56 +6042,85 @@ let mcp_handler state request operation params =
                     item
                 else item)
               !servers;
-          Some no_content)
+          Some no_content))
   | "mcp.resource.catalog" ->
       Some
         (loc
-           (Json.Object
-              [
-                ("resources", Json.Array !(collection state "mcp_resource"));
-                ( "templates",
-                  Json.Array !(collection state "mcp_resource_template") );
-              ]))
+           (match state.mcp_provider with
+            | Some provider -> provider.mcp_catalog ()
+            | None ->
+                Json.Object
+                  [
+                    ( "resources",
+                      Json.Array !(collection state "mcp_resource") );
+                    ( "templates",
+                      Json.Array
+                        !(collection state "mcp_resource_template") );
+                  ]))
   | "experimental.mcp.app.resource" | "experimental.mcp.app.call" -> (
       match parse_body request with
       | Error response -> Some response
-      | Ok payload ->
-          let session_id =
-            Option.value (string_field payload "sessionID") ~default:""
-          in
-          if find_server () = None then
-            if operation = "experimental.mcp.app.resource" then
-              Some (mcp_not_found server)
-            else
-              Some
-                (loc
-                   (Json.Object
-                      [
-                        ("isError", Json.Bool true);
-                        ("content", Json.Array []);
-                      ]))
-          else if session_id = "" then
-            Some (invalid ~field:"sessionID" "sessionID is required")
-          else if operation = "experimental.mcp.app.resource" then
-            Some
-              (loc
-                 (Json.Object
-                    [
-                      ("server", Json.String server);
-                      ( "uri",
-                        Json.String
-                          (Option.value (string_field payload "uri")
-                             ~default:"") );
-                      ("contents", Json.Array []);
-                    ]))
-          else
-            Some
-              (loc
-                 (Json.Object
-                    [
-                      ("isError", Json.Bool false);
-                      ("content", Json.Array []);
-                    ])))
+      | Ok payload -> (
+          match state.mcp_provider with
+          | Some provider -> (
+              (* handlers/mcp.ts appResource/appCall over the live
+                 registry; the wiring owns the apps gate and the
+                 per-tool visibility check. *)
+              let result =
+                if operation = "experimental.mcp.app.resource" then
+                  provider.mcp_app_resource server
+                    (Option.value (string_field payload "uri") ~default:"")
+                else
+                  provider.mcp_app_call server
+                    (Option.value (string_field payload "name") ~default:"")
+                    (Option.value (Json.find "arguments" payload)
+                       ~default:(Json.Object []))
+              in
+              match result with
+              | Ok value -> Some (loc value)
+              | Error message ->
+                  if
+                    String.length message >= 20
+                    && String.sub message 0 20 = "MCP server not found"
+                  then Some (mcp_not_found server)
+                  else Some (forbidden message))
+          | None ->
+              let session_id =
+                Option.value (string_field payload "sessionID") ~default:""
+              in
+              if find_server () = None then
+                if operation = "experimental.mcp.app.resource" then
+                  Some (mcp_not_found server)
+                else
+                  Some
+                    (loc
+                       (Json.Object
+                          [
+                            ("isError", Json.Bool true);
+                            ("content", Json.Array []);
+                          ]))
+              else if session_id = "" then
+                Some (invalid ~field:"sessionID" "sessionID is required")
+              else if operation = "experimental.mcp.app.resource" then
+                Some
+                  (loc
+                     (Json.Object
+                        [
+                          ("server", Json.String server);
+                          ( "uri",
+                            Json.String
+                              (Option.value (string_field payload "uri")
+                                 ~default:"") );
+                          ("contents", Json.Array []);
+                        ]))
+              else
+                Some
+                  (loc
+                     (Json.Object
+                        [
+                          ("isError", Json.Bool false);
+                          ("content", Json.Array []);
+                        ]))))
   | "experimental.mcp.clientToken" ->
       let name =
         Option.value (Http_server.query_param request "name") ~default:""

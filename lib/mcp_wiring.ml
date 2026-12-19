@@ -256,7 +256,7 @@ type t = {
   identities : (string * Identity.info) list;
   apps : bool;
   mutable started : bool;
-  servers : server_state list;
+  mutable servers : server_state list;
 }
 
 (* Form.Field JSON (schema form.ts), as the server form routes
@@ -1723,6 +1723,63 @@ let connect_one registry name =
   | None -> Error (Mcp_remote.auth_not_found name)
   | Some server -> connect registry server
 
+(* handlers/mcp.ts add: register (replacing any same-name server)
+   and connect; remove drops it; disconnect keeps the row as
+   disabled. *)
+let add_server registry name config_json =
+  match Mcp.decode_server config_json with
+  | None -> ()
+  | Some config ->
+      (match find registry name with
+       | Some old -> disconnect old
+       | None -> ());
+      let server =
+        {
+          name;
+          config;
+          integration_id =
+            server_integration_id ~identities:registry.identities name config;
+          status =
+            (if Mcp.server_disabled config then Mcp.Disabled else Mcp.Pending);
+          title = None;
+          tools = [];
+          prompts = [];
+          prompts_stale = false;
+          connection = None;
+          credential_id = None;
+          shared = false;
+          pool_key = None;
+          instructions = None;
+          skills = [];
+          retained = None;
+          retry = None;
+          ever_connected = false;
+          lock = Mutex.create ();
+        }
+      in
+      registry.servers <-
+        List.filter (fun candidate -> candidate.name <> name) registry.servers
+        @ [ server ];
+      if not (Mcp.server_disabled config) then
+        ignore (connect registry server)
+
+let remove_server registry name =
+  match find registry name with
+  | None -> false
+  | Some server ->
+      disconnect server;
+      registry.servers <-
+        List.filter (fun candidate -> candidate.name <> name) registry.servers;
+      true
+
+let disconnect_one registry name =
+  match find registry name with
+  | None -> false
+  | Some server ->
+      disconnect server;
+      server.status <- Mcp.Disabled;
+      true
+
 (* ---------- tools for the loop and the provider ---------- *)
 
 let all_tools registry =
@@ -2749,6 +2806,8 @@ let app_call registry ~authorize ~server:server_name ~name ~input =
                  server_name name))
 
 let app_resource registry ~authorize ~server:server_name ~uri =
+  if not registry.apps then Error "MCP Apps are not enabled"
+  else
   match find registry server_name with
   | None -> Error (not_found server_name)
   | Some _server -> (

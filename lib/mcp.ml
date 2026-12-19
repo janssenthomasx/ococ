@@ -2657,7 +2657,45 @@ let resolve_cwd directory cwd =
 let spawn ?(version = "unknown") ?(roots = true) ~directory ~name (local : local) =
   match local.command with
   | [] -> Error "MCP local server command is empty"
-  | program :: _ ->
+  | program :: args ->
+      (* ChildProcess.spawn surfaces a missing program as
+         NotFound with the joined command, not a 127 exit. *)
+      let cwd0 = resolve_cwd directory local.cwd in
+      let executable path =
+        try Unix.access path [ Unix.X_OK ]; true with _ -> false
+      in
+      let found =
+        if String.contains program '/' then
+          executable
+            (if Filename.is_relative program then
+               Filename.concat cwd0 program
+             else program)
+        else
+          let path_env =
+            match
+              List.assoc_opt "PATH"
+                (Option.value ~default:[] local.environment)
+            with
+            | Some _ as value -> value
+            | None -> Sys.getenv_opt "PATH"
+          in
+          match path_env with
+          | None -> false
+          | Some path ->
+              List.exists
+                (fun dir ->
+                  executable
+                    (Filename.concat
+                       (if dir = "" then cwd0 else dir)
+                       program))
+                (String.split_on_char ':' path)
+      in
+      if not found then
+        Error
+          (Printf.sprintf "NotFound: ChildProcess.spawn (%s%s)"
+             (String.concat " " local.command)
+             (if args = [] then " " else ""))
+      else
       let stdin_read, stdin_write = Unix.pipe ~cloexec:true () in
       let stdout_read, stdout_write = Unix.pipe ~cloexec:true () in
       let stderr_read, stderr_write = Unix.pipe ~cloexec:true () in

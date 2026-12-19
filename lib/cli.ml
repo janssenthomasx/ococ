@@ -34,7 +34,7 @@ let root_help =
   String.concat "\n"
     [
       "DESCRIPTION";
-      "  OpenCode command line interface (opencode-fast 0.1.60)";
+      "  OpenCode command line interface (opencode-fast 0.1.61)";
       "";
       "USAGE";
       "  opencode <subcommand> [flags] [<directory>]";
@@ -20010,6 +20010,48 @@ let seed_server_lists ctx (paths : Global_paths.t) directory =
      prompts then feed command.list. *)
   ignore (Mcp_wiring.connect_all mcp_registry);
   namespace_mcp_registry := Some mcp_registry;
+  (* handlers/mcp.ts over the live registry: add/remove/connect/
+     disconnect mutate it, the resource catalog and MCP Apps calls
+     read it; mcp.list answers current statuses, name-sorted. *)
+  Server_gap.set_mcp_provider Server_gap.default_state
+    {
+      Server_gap.mcp_list =
+        (fun () ->
+          Server_seed.mcp_servers
+            (List.map
+               (fun (server : Mcp_wiring.server_state) ->
+                 ( {
+                     Mcp.name = server.name;
+                     status = server.status;
+                     title = server.title;
+                   },
+                   server.integration_id ))
+               mcp_registry.servers));
+      mcp_add = Mcp_wiring.add_server mcp_registry;
+      mcp_remove = Mcp_wiring.remove_server mcp_registry;
+      mcp_connect =
+        (fun name ->
+          match Mcp_wiring.connect_one mcp_registry name with
+          | Ok () -> true
+          | Error _ -> Mcp_wiring.find mcp_registry name <> None);
+      mcp_disconnect = Mcp_wiring.disconnect_one mcp_registry;
+      mcp_catalog =
+        (fun () ->
+          Mcp_wiring.catalog_json (Mcp_wiring.resource_catalog mcp_registry));
+      mcp_app_resource =
+        (fun server uri ->
+          Mcp_wiring.app_resource mcp_registry
+            ~authorize:(fun ~action:_ ~resources:_ ~save:_ ~metadata:_ ->
+              `Allow)
+            ~server ~uri
+          |> Result.map Mcp_wiring.resource_content_json);
+      mcp_app_call =
+        (fun server name arguments ->
+          Mcp_wiring.app_call mcp_registry
+            ~authorize:(fun ~action:_ ~resources:_ ~save:_ ~metadata:_ ->
+              `Allow)
+            ~server ~name ~input:arguments);
+    };
   let skills = skills_of ~directory ctx in
   let mcp_statuses =
     List.map
