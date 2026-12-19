@@ -344,6 +344,144 @@ let move_patch_file_index indexes current offset =
 
 let show_file_tree enabled file_count = enabled && file_count > 0
 
+(* diff-viewer.tsx layout constants: FILE_TREE_MIN_WIDTH 30,
+   FULL_INSET 2, SESSION_PANEL_SPLIT_MIN_WIDTH 108 (64+44);
+   narrower full screens use the compact panel layout (no file
+   tree, flush cards, footer). Docked panels are always compact;
+   the ococ panel is the full-screen route. *)
+let diff_full_layout_min_width = 30 + (2 * 2) + (108 / 2)
+
+let diff_compact width = width < diff_full_layout_min_width
+
+let diff_needs_base mode = mode = "branch" || mode = "committed"
+
+(* DiffViewerContent body switch: loading, error, unavailable,
+   empty, else the patch list. Error wording splits on whether a
+   base is still missing for a base-needing source. *)
+type diff_body_state =
+  | Diff_loading
+  | Diff_error of string
+  | Diff_unavailable
+  | Diff_empty
+  | Diff_files
+
+let diff_body_state ~loading ~mode ~detail ~file_count =
+  if loading then Diff_loading
+  else if detail = Some "Diff unavailable"
+          || detail = Some "Base or diff unavailable"
+  then
+    Diff_error
+      (if diff_needs_base mode && detail <> Some "Diff unavailable"
+       then
+         "Could not load diff. Choose a base branch from Diff source, \
+          or select Uncommitted."
+       else "Could not load diff. Reopen the diff viewer to try again.")
+  else if mode = "committed" && detail = Some "Base not reported" then
+    Diff_unavailable
+  else if file_count = 0 then Diff_empty
+  else Diff_files
+
+let diff_body_state_text = function
+  | Diff_loading -> Some "Loading diff…"
+  | Diff_error text -> Some text
+  | Diff_unavailable ->
+      Some
+        "Committed comparison unavailable without base metadata. \
+         Choose a base branch from Diff source."
+  | Diff_empty -> Some "No changes to show"
+  | Diff_files -> None
+
+(* sourceDetail: turn error, working vs HEAD, error, resolving,
+   base not reported, vs <base>. *)
+let diff_source_detail ~loading ~mode ~detail =
+  match mode with
+  | "turn" ->
+      if detail = Some "Diff unavailable" then detail else None
+  | "working" -> Some "vs HEAD"
+  | _ ->
+      if detail = Some "Base or diff unavailable" then detail
+      else if loading then Some "Resolving diff…"
+      else detail
+
+(* DiffViewerHelpDialog groups. Each row: shortcut ids (first
+   binding of each, joined " / "; a lone id lists all its
+   bindings) or a literal, plus the label. Tree/fullscreen rows
+   only appear when those surfaces exist; the reviewed row label
+   depends on single-patch. *)
+type diff_help_row = {
+  help_ids : string list;
+  help_all_bindings : bool;
+  help_literal : string option;
+  help_label : string;
+}
+
+let diff_help_row ?(all = false) ?literal ids label =
+  {
+    help_ids = ids;
+    help_all_bindings = all;
+    help_literal = literal;
+    help_label = label;
+  }
+
+let diff_help_groups ~single ~tree ~fullscreen =
+  [
+    ( "Review",
+      [
+        diff_help_row ~all:true [ "diff.next_file" ] "Next file";
+        diff_help_row ~all:true [ "diff.previous_file" ] "Previous file";
+        diff_help_row [ "diff.mark_reviewed" ]
+          (if single then "Review + next / reopen"
+           else "Review + collapse / reopen");
+        diff_help_row
+          [ "diff.next_hunk"; "diff.previous_hunk" ]
+          "Next / previous change";
+        diff_help_row ~literal:"right-click" []
+          "File menu (heading or tree)";
+      ] );
+    ( "Scroll",
+      [
+        diff_help_row [ "diff.down"; "diff.up" ] "Down / up";
+        diff_help_row
+          [ "diff.half_page.down"; "diff.half_page.up" ]
+          "Half page down / up";
+        diff_help_row
+          [ "diff.page.down"; "diff.page.up" ]
+          "Page down / up";
+        diff_help_row [ "diff.first"; "diff.last" ] "First / last";
+      ] );
+    ( "View",
+      [
+        diff_help_row [ "diff.toggle_view" ] "Split / unified";
+        diff_help_row [ "diff.single_patch" ] "All files / single file";
+      ]
+      @ (if tree then
+           [
+             diff_help_row [ "diff.toggle_file_tree" ]
+               "Show / hide file tree";
+           ]
+         else [])
+      @ [ diff_help_row [ "diff.switch_source" ] "Switch diff source" ]
+      @ (if fullscreen then
+           [
+             diff_help_row [ "diff.toggle_fullscreen" ]
+               "Full screen / split view";
+           ]
+         else [])
+      @ [
+          diff_help_row ~all:true [ "diff.close" ] "Close diff viewer";
+        ] );
+  ]
+
+(* Help dialog scroll height: groups of title+rows with a blank
+   gap between, capped at terminal height - 6. *)
+let diff_help_height ~terminal_height groups =
+  let content =
+    List.fold_left
+      (fun acc (_, rows) -> acc + List.length rows + 2)
+      (-1) groups
+  in
+  max 1 (min (terminal_height - 6) content)
+
 (* Rendered diff body: per visible file a header row (file,
    +additions -deletions, reviewed mark) then patch lines.
    Returns lines plus (file_index, header_line) and

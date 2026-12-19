@@ -63,6 +63,7 @@ type connect_form = {
   cf_cursor : int;
   cf_error : string option;
   cf_opened : bool;
+  cf_opening : bool; (* Opening link… transition in flight *)
   cf_multi : string list;
   cf_filter : string; (* DialogSelect search text for select fields *)
 }
@@ -5150,7 +5151,7 @@ let set_connect_external_opened state opened =
       set_connect_view state
         (Some
            (Connect_form
-              { form with cf_opened = form.cf_opened || opened }))
+              { form with cf_opened = form.cf_opened || opened; cf_opening = false }))
   | _ -> state
 
 let set_connect_error state error =
@@ -5197,6 +5198,7 @@ let connect_form_init form =
         cf_cursor = String.length text;
         cf_error = None;
         cf_opened = false;
+        cf_opening = false;
         cf_multi = Connect.form_multi_initial field;
         cf_filter = "";
       }
@@ -5262,6 +5264,7 @@ let rec open_connect_method state (choice : Connect.choice) =
                      cf_cursor = 0;
                      cf_error = None;
                      cf_opened = false;
+        cf_opening = false;
                      cf_multi = [];
                      cf_filter = "";
                    }))),
@@ -7758,28 +7761,87 @@ let step_connect_form state form key =
                        Continue )
                  | _ -> (state, Continue))
           | "external" -> (
-              match key with
-              | Tui_dialog.Up | Tui_dialog.Ctrl_p | Tui_dialog.Down
-              | Tui_dialog.Ctrl_n ->
-                  ( set_connect_view state
-                      (Some
-                         (Connect_form
-                            {
-                              form with
-                              cf_selected = 1 - form.cf_selected;
-                            })),
-                    Continue )
-              | Tui_dialog.Enter ->
-                  if form.cf_selected = 0 then
-                    (* opened flips only when the executor reports
-                       the browser opened (externalAnswer retry) *)
-                    ( state,
-                      Connect_oauth_open
-                        (Option.value field.url ~default:"") )
-                  else if form.cf_opened then
-                    connect_form_answer state form (Some (Json.Bool true))
-                  else (state, Continue)
-              | _ -> (state, Continue))
+              (* DialogSelect search filters Open link / I finished
+                 like every other select field; selection indexes
+                 the visible rows *)
+              let titles =
+                [
+                  Connect.open_link_title ~opened:form.cf_opened;
+                  Connect.i_finished_title;
+                ]
+              in
+              let visible = form_filter_indices titles form.cf_filter in
+              let count = List.length visible in
+              let selected_index =
+                Option.value (List.nth_opt visible form.cf_selected)
+                  ~default:(-1)
+              in
+              if form.cf_opening then (state, Continue)
+              else
+                match key with
+                | Tui_dialog.Up | Tui_dialog.Ctrl_p ->
+                    ( set_connect_view state
+                        (Some
+                           (Connect_form
+                              {
+                                form with
+                                cf_selected =
+                                  (if count = 0 then 0
+                                   else
+                                     (form.cf_selected + count - 1)
+                                     mod count);
+                              })),
+                      Continue )
+                | Tui_dialog.Down | Tui_dialog.Ctrl_n ->
+                    ( set_connect_view state
+                        (Some
+                           (Connect_form
+                              {
+                                form with
+                                cf_selected =
+                                  (if count = 0 then 0
+                                   else (form.cf_selected + 1) mod count);
+                              })),
+                      Continue )
+                | Tui_dialog.Enter ->
+                    if selected_index = 0 then
+                      (* Opening link… replaces the select until
+                         openUrl settles; opened flips only when
+                         the executor reports success
+                         (externalAnswer opened ||= result) *)
+                      ( set_connect_view state
+                          (Some
+                             (Connect_form
+                                { form with cf_opening = true })),
+                        Connect_oauth_open
+                          (Option.value field.url ~default:"") )
+                    else if selected_index = 1 && form.cf_opened then
+                      connect_form_answer state form
+                        (Some (Json.Bool true))
+                    else (state, Continue)
+                | Tui_dialog.Char text ->
+                    ( set_connect_view state
+                        (Some
+                           (Connect_form
+                              {
+                                form with
+                                cf_filter = form.cf_filter ^ text;
+                                cf_selected = 0;
+                              })),
+                      Continue )
+                | Tui_dialog.Backspace ->
+                    ( set_connect_view state
+                        (Some
+                           (Connect_form
+                              {
+                                form with
+                                cf_filter =
+                                  Tui_dialog.drop_last_char
+                                    form.cf_filter;
+                                cf_selected = 0;
+                              })),
+                      Continue )
+                | _ -> (state, Continue))
           | _ ->
               (* text / number / integer prompt *)
               let prompt =
@@ -8385,6 +8447,9 @@ let step_connect_mouse state view kind ~x ~y =
                && x < box_x + bw - Tui_dialog.dialog_inset))
       then (close_connect state, Continue)
       else (state, Continue)
+  | Connect_form form when form.cf_opening ->
+      if backdrop_close then (close_connect state, Continue)
+      else (state, Continue)
   | Connect_form form -> (
       match connect_form_current form with
       | None ->
@@ -8399,7 +8464,7 @@ let step_connect_mouse state view kind ~x ~y =
               let state = { state with footer_hover } in
               match scroll_delta with
               | Some delta ->
-                  let count = List.length dialog.options in
+                  let count = List.length (Tui_dialog.visible_options dialog) in
                   let selected =
                     max 0 (min (count - 1) (form.cf_selected + delta))
                   in
@@ -9918,7 +9983,7 @@ let diff_body ~width state =
   | _ ->
       let show_tree =
         Tui_feature.show_file_tree state.diff_tree (List.length files)
-        && width >= 110
+        && not (Tui_feature.diff_compact width)
       in
       let tree_width =
         if show_tree then max 30 (min 40 (width / 4)) else 0
@@ -9999,52 +10064,73 @@ let diff_body ~width state =
          else None);
       body
 
+(* DiffViewerHelpDialog: grouped Review/Scroll/View rows,
+   shortcut column width 17 + gap 2, unbound when no binding. *)
+let diff_help_lines ~width ~height state =
+  let shortcut row =
+    match row.Tui_feature.help_literal with
+    | Some literal -> literal
+    | None ->
+        let parts =
+          if row.help_all_bindings then
+            List.concat_map
+              (Tui_keybind.keys_for state.screens.keybinds)
+              row.help_ids
+          else
+            List.filter_map
+              (fun id ->
+                match Tui_keybind.keys_for state.screens.keybinds id with
+                | key :: _ -> Some key
+                | [] -> None)
+              row.help_ids
+        in
+        if parts = [] then "unbound" else String.concat " / " parts
+  in
+  let compact = Tui_feature.diff_compact width in
+  let groups =
+    Tui_feature.diff_help_groups ~single:state.diff_single
+      ~tree:(not compact) ~fullscreen:true
+  in
+  let body =
+    List.concat_map
+      (fun (title, rows) ->
+        title
+        :: List.map
+             (fun row ->
+               let keys = shortcut row in
+               keys
+               ^ String.make (max 2 (19 - Tui.text_width keys)) ' '
+               ^ row.help_label)
+             rows
+        @ [ "" ])
+      groups
+  in
+  let body =
+    match List.rev body with "" :: rest -> List.rev rest | _ -> body
+  in
+  let shown =
+    Tui_feature.diff_help_height ~terminal_height:height groups
+  in
+  let body = List.filteri (fun i _ -> i < shown) body in
+  ("Diff shortcuts  esc close" :: "" :: body)
+  |> List.map (pad_line width)
+  |> fun lines ->
+  lines
+  @ List.init (max 0 (height - List.length lines)) (fun _ ->
+        pad_line width "")
+
 let diff_panel_lines ~width ~height state =
   let files = state.screens.diff_files in
-  if state.diff_help then
-    [
-      "Diff shortcuts";
-      "";
-      "j/down  Move diff viewer down";
-      "k/up  Move diff viewer up";
-      "pagedown/ctrl+f  Page diff viewer down";
-      "pageup/ctrl+b  Page diff viewer up";
-      "ctrl+d  Scroll down half a page";
-      "ctrl+u  Scroll up half a page";
-      "gg/home  Go to the start of the diff";
-      "shift+g/end  Go to the end of the diff";
-      "]  Jump to next diff hunk";
-      "[  Jump to previous diff hunk";
-      "n/alt+down  Jump to next diff file";
-      "p/alt+up  Jump to previous diff file";
-      "m  Toggle selected diff file reviewed";
-      "b  Toggle diff viewer file tree";
-      "s  Toggle single patch view";
-      "d  Switch diff viewer source";
-      "v  Toggle diff viewer split or unified view";
-      "f  Toggle diff viewer full screen";
-      "?  Show more diff viewer shortcuts";
-      "escape/q  Close diff viewer";
-    ]
-    |> List.map (pad_line width)
-    |> fun lines ->
-    lines
-    @ List.init (max 0 (height - List.length lines)) (fun _ ->
-          pad_line width "")
-  else if files = [] then
-    let header =
-      Tui_feature.diff_source_label state.screens.diff_source
-      ^ (match state.screens.diff_source_detail with
-         | Some detail -> " · " ^ detail
-         | None -> "")
-    in
-    [ header; ""; "No changes to show" ]
-    |> List.map (pad_line width)
-    |> fun lines ->
-    lines
-    @ List.init (max 0 (height - List.length lines)) (fun _ ->
-          pad_line width "")
+  if state.diff_help then diff_help_lines ~width ~height state
   else
+    let mode = state.screens.diff_source in
+    let detail = state.screens.diff_source_detail in
+    let loading = state.screens.diff_loading in
+    let compact = Tui_feature.diff_compact width in
+    let show_tree =
+      (not compact)
+      && Tui_feature.show_file_tree state.diff_tree (List.length files)
+    in
     let reviewed_count =
       List.length
         (List.filter
@@ -10052,71 +10138,131 @@ let diff_panel_lines ~width ~height state =
              List.mem f.file state.diff_reviewed)
            files)
     in
-    let header =
-      Printf.sprintf "%s%s  %d/%d reviewed  ? help"
-        (Tui_feature.diff_source_label state.screens.diff_source)
-        (match state.screens.diff_source_detail with
-         | Some detail -> " · " ^ detail
-         | None -> "")
-        reviewed_count (List.length files)
+    let count =
+      Printf.sprintf "%d/%d" reviewed_count (List.length files)
     in
-    let show_tree =
-      Tui_feature.show_file_tree state.diff_tree (List.length files)
-      && width >= 110
+    (* source header: label + detail left, reviewed/total right;
+       with the file tree it sits over the tree column instead *)
+    let header_for header_width =
+      let left =
+        "  "
+        ^ Tui_feature.diff_source_label mode
+        ^ (match
+             Tui_feature.diff_source_detail ~loading ~mode ~detail
+           with
+           | Some detail -> " · " ^ detail
+           | None -> "")
+      in
+      let right =
+        if show_tree then count
+        else if compact then count ^ " "
+        else count ^ " ?"
+      in
+      let gap =
+        max 1
+          (header_width - Tui.text_width left - Tui.text_width right)
+      in
+      pad_line header_width (left ^ String.make gap ' ' ^ right)
     in
-    let tree_width =
-      if show_tree then max 30 (min 40 (width / 4)) else 0
-    in
-    let body, _, _ = diff_body ~width state in
-    let tree_lines =
-      if not show_tree then []
+    (* compact footer: close shortcut left, help see-all right *)
+    let footer =
+      if not compact then []
       else
-        let tree = Tui_feature.build_file_tree files in
-        Tui_feature.flatten_file_tree ~expanded:state.diff_expanded tree
-        |> List.map (fun (row : Tui_feature.tree_row) ->
-               let indent = String.make (row.row_depth * 2) ' ' in
-               match row.row_kind with
-               | `Directory ->
-                   indent
-                   ^ (if List.mem row.row_id state.diff_expanded then "▾ "
-                      else "▸ ")
-                   ^ row.row_name
-               | `File ->
-                   let selected =
-                     row.row_file_index = state.diff_selected
-                   in
-                   let counts =
-                     match row.row_file_index with
-                     | Some index -> (
-                         match List.nth_opt files index with
-                         | Some file ->
-                             Printf.sprintf " +%d -%d" file.additions
-                               file.deletions
-                         | None -> "")
-                     | None -> ""
-                   in
-                   (if selected then "┃ " else "  ")
-                   ^ indent ^ row.row_name ^ counts)
+        let first id =
+          match Tui_keybind.keys_for state.screens.keybinds id with
+          | key :: _ -> key
+          | [] -> ""
+        in
+        let left = "  " ^ first "diff.close" ^ " close" in
+        let right = first "diff.help" ^ " see all " in
+        let gap =
+          max 1 (width - Tui.text_width left - Tui.text_width right)
+        in
+        [ pad_line width (left ^ String.make gap ' ' ^ right) ]
     in
-    let view_height = max 1 (height - 1) in
-    let max_scroll = max 0 (List.length body - view_height) in
-    let scroll = max 0 (min state.diff_scroll max_scroll) in
-    let body_window =
-      body
-      |> List.filteri (fun i _ -> i >= scroll && i < scroll + view_height)
+    let body_state =
+      Tui_feature.diff_body_state ~loading ~mode ~detail
+        ~file_count:(List.length files)
     in
-    let body_width = width - tree_width in
-    pad_line width header
-    :: List.init view_height (fun i ->
-           let tree_part =
-             if show_tree then
-               pad_line tree_width
-                 (Option.value (List.nth_opt tree_lines i) ~default:"")
-             else ""
-           in
-           tree_part
-           ^ pad_line body_width
-               (Option.value (List.nth_opt body_window i) ~default:""))
+    match Tui_feature.diff_body_state_text body_state with
+    | Some text ->
+        (* loading/error/unavailable/empty: padded text under the
+           header, compact footer still pinned at the bottom *)
+        let lines =
+          header_for width :: "" :: ("  " ^ text)
+          :: List.init
+               (max 0 (height - 3 - List.length footer))
+               (fun _ -> pad_line width "")
+        in
+        List.map (pad_line width) lines @ footer
+    | None ->
+        let tree_width =
+          if show_tree then max 30 (min 40 (width / 4)) else 0
+        in
+        let body, _, _ = diff_body ~width state in
+        let tree_lines =
+          if not show_tree then []
+          else
+            let tree = Tui_feature.build_file_tree files in
+            Tui_feature.flatten_file_tree
+              ~expanded:state.diff_expanded tree
+            |> List.map (fun (row : Tui_feature.tree_row) ->
+                   let indent = String.make (row.row_depth * 2) ' ' in
+                   match row.row_kind with
+                   | `Directory ->
+                       indent
+                       ^ (if List.mem row.row_id state.diff_expanded
+                          then "▾ "
+                          else "▸ ")
+                       ^ row.row_name
+                   | `File ->
+                       let selected =
+                         row.row_file_index = state.diff_selected
+                       in
+                       let counts =
+                         match row.row_file_index with
+                         | Some index -> (
+                             match List.nth_opt files index with
+                             | Some file ->
+                                 Printf.sprintf " +%d -%d"
+                                   file.additions file.deletions
+                             | None -> "")
+                         | None -> ""
+                       in
+                       (if selected then "┃ " else "  ")
+                       ^ indent ^ row.row_name ^ counts)
+        in
+        let view_height =
+          max 1 (height - 1 - List.length footer)
+        in
+        let max_scroll = max 0 (List.length body - view_height) in
+        let scroll = max 0 (min state.diff_scroll max_scroll) in
+        let body_window =
+          body
+          |> List.filteri (fun i _ ->
+                 i >= scroll && i < scroll + view_height)
+        in
+        let body_width = width - tree_width in
+        let header =
+          if show_tree then
+            pad_line tree_width (header_for tree_width)
+            ^ pad_line body_width ""
+          else header_for width
+        in
+        header
+        :: List.init view_height (fun i ->
+               let tree_part =
+                 if show_tree then
+                   pad_line tree_width
+                     (Option.value (List.nth_opt tree_lines i)
+                        ~default:"")
+                 else ""
+               in
+               tree_part
+               ^ pad_line body_width
+                   (Option.value (List.nth_opt body_window i)
+                      ~default:""))
+        @ footer
 
 let plugins_panel_lines ~width ~height state =
   match state.plugin_detail with
@@ -14934,6 +15080,15 @@ let connect_view_image state view =
           Tui_pixel.connect_oauth_view_image ~base ~new_designs ~theme
             ~width ~height ~title:form.cf_title
             ~message:Connect.connecting_external ()
+      | Some field when form.cf_opening ->
+          (* externalAnswer: OAuthView Opening link… until
+             openUrl settles, then back to the select *)
+          Tui_pixel.connect_oauth_view_image ~base ~new_designs ~theme
+            ~width ~height
+            ~title:
+              (let label = form_field_label field in
+               if label = "" then form.cf_title else label)
+            ~message:Connect.opening_link ()
       | Some field ->
           let title = form_field_label field in
           (match connect_form_dialog state form field with

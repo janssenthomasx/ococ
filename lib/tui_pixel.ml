@@ -3735,8 +3735,12 @@ let connect_oauth_geometry ~theme ~width ~height
     List.fold_left ( + ) 0 widths + max 0 (List.length widths - 1)
   in
   let footer_x = box_x + bw - (inset - 1) - total in
+  (* same width the body renders LinkRows at: inner + insets + 2 *)
   let link_rows =
-    List.length (Connect.link_rows ~terminal_width:width attempt.url)
+    List.length
+      (Connect.link_rows
+         ~terminal_width:(inner + (2 * inset) + 2)
+         attempt.url)
   in
   (box_x, box_y, bw, footer_x, footer_y, widths, box_y + head, link_rows)
 
@@ -3758,23 +3762,13 @@ let connect_oauth_link_at ~theme ~width ~height ~attempt ~message ~x ~y =
   let box_x, _box_y, bw, _fx, _fy, _widths, link_y, link_rows =
     connect_oauth_geometry ~theme ~width ~height ~attempt ~message
   in
-  (* description parts: instructions, notice, then link rows *)
-  let inner = max 0 (bw - (2 * inset)) in
-  let lines text =
-    I.height
-      (paragraph ~fg:theme.text_muted
-         ~bg:theme.Tui_theme.dialog_background_base ~width:inner text)
-  in
-  let offset =
-    lines attempt.instructions + 1
-    + (match attempt.notice with
-       | Some notice -> lines notice + 1
-       | None -> 0)
-  in
+  (* OAuthView body order: LinkRows first, then instructions,
+     notice, message — the link sits at the top of the body *)
+  ignore theme;
   x >= box_x + inset
   && x < box_x + bw - inset
-  && y >= link_y + offset
-  && y < link_y + offset + link_rows
+  && y >= link_y
+  && y < link_y + link_rows
 
 (* OAuthView: link rows, instructions, notice, waiting message;
    primary copy/open actions in the band, legacy secondary

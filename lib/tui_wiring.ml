@@ -1042,6 +1042,9 @@ let refresh_data state data =
         (if fresh.Tui_screens.diff_files = [] then
            old.Tui_screens.diff_files
          else fresh.Tui_screens.diff_files);
+      diff_loading =
+        fresh.Tui_screens.diff_loading
+        && old.Tui_screens.diff_files = [];
     }
   in
   let state =
@@ -3327,6 +3330,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                        !state.screens with
                        diff_files = files;
                        diff_source_detail = detail;
+                       diff_loading = false;
                      };
                  };
                state := Tui_app.open_panel !state Tui_app.Diff;

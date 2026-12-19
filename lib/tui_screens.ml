@@ -1783,6 +1783,8 @@ type data = {
   diff_files : Tui_feature.diff_file list;
   diff_source : string;
   diff_source_detail : string option;
+  (* diff resource still resolving (light first frame) *)
+  diff_loading : bool;
   plugin_entries : Tui_feature.plugin_entry list;
   stats_input : Tui_feature.stats_input option;
   update_remote : bool;
@@ -1846,6 +1848,7 @@ let default_data =
     diff_files = [];
     diff_source = "branch";
     diff_source_detail = None;
+    diff_loading = false;
     plugin_entries = [];
     stats_input = None;
     update_remote = false;

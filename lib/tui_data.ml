@@ -1011,6 +1011,17 @@ let diff_branches_search_result directory ~search ~limit =
   else Ok (diff_branches_search directory ~search ~limit)
 
 let diff_files_of_source ~directory ~mode ?(turn_files = []) ?base () =
+  (* diff resource error: outside a repository the vcs.diff /
+     session.diff load fails, it is not an empty diff *)
+  let git_code, _, _ =
+    Worktree.git_run ~cwd:directory [ "rev-parse"; "--git-dir" ]
+  in
+  if git_code <> 0 then
+    ( [],
+      Some
+        (if mode = "turn" then "Diff unavailable"
+         else "Base or diff unavailable") )
+  else
   let patch args =
     let _, stdout, _ = Worktree.git_run ~cwd:directory args in
     Tui_feature.parse_patch stdout
@@ -1345,6 +1356,7 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
     diff_files;
     diff_source = "branch";
     diff_source_detail;
+    diff_loading = light;
     plugin_entries =
       Tui_feature.sort_plugin_entries
         (Tui_feature.builtin_plugin_entries
