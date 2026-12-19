@@ -1152,6 +1152,8 @@ let layout_of ~width state =
         if
           state.sidebar.visible && not home
           && width - tabs_width > 120
+          (* --mem 32 and below: minimal UI, no sidebar *)
+          && not (Gc_policy.minimal_ui ())
         then Tui_sidebar.sidebar_width
         else 0
   in
@@ -1170,7 +1172,8 @@ let layout state = layout_of ~width:(width state) state
    while the hovered title overflows its cell; the vertical
    rail has no marquee. Anything else is a static hover. *)
 let tab_marquee_active state =
-  (layout state).tabs_horizontal
+  (not (Gc_policy.minimal_ui ()))
+  && (layout state).tabs_horizontal
   && Tui_sidebar.hover_marquee_active ~width:(width state) state.tabs
        state.tab_hovered
 

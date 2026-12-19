@@ -508,7 +508,7 @@ let agent_color theme index =
 (* --- spinner / interrupt hint --- *)
 
 let spinner_line ?(color = true) ?(theme = Tui_theme.default)
-    ?(animations = true) ?(frame = 0) ?fg label =
+    ?(animations = not (Gc_policy.minimal_ui ())) ?(frame = 0) ?fg label =
   let fg = Option.value fg ~default:theme.Tui_theme.text_muted in
   let glyph = if animations then spinner_frame frame else "⋯" in
   let text = if label = "" then glyph else glyph ^ " " ^ label in
@@ -545,7 +545,7 @@ let knight_rider_position frame =
   (pos, forward)
 
 let knight_rider_line ?(color = true) ?(theme = Tui_theme.default)
-    ?(animations = true) ?(frame = 0) ?fg () =
+    ?(animations = not (Gc_policy.minimal_ui ())) ?(frame = 0) ?fg () =
   if not animations then styled ~color theme.Tui_theme.text_muted "[\u{22ef}]"
   else
     let fg = Option.value fg ~default:(agent_color theme 0) in
@@ -3252,7 +3252,7 @@ let reasoning_summary text =
 
 let reasoning_part_lines ?(color = true) ?(theme = Tui_theme.default)
     ?(thinking = Show) ?(expanded = false) ?(markdown = Rendered)
-    ?(animations = true) ?(frame = 0) ?message_completed ?message_created
+    ?(animations = not (Gc_policy.minimal_ui ())) ?(frame = 0) ?message_completed ?message_created
     ~width (part : Message.assistant_content) =
   match part with
   | Message.Reasoning { text; time_created; time_completed; _ } ->
@@ -3332,7 +3332,7 @@ let reasoning_part_lines ?(color = true) ?(theme = Tui_theme.default)
    (expanded_reasoning). Empty-content parts are dropped, as
    reasoningContent-gated thoughts are. *)
 let reasoning_group_lines ?(color = true) ?(theme = Tui_theme.default)
-    ?(animations = true) ?(frame = 0) ?message_completed ?message_created
+    ?(animations = not (Gc_policy.minimal_ui ())) ?(frame = 0) ?message_completed ?message_created
     ~width parts =
   ignore width;
   let thoughts =
@@ -3469,7 +3469,7 @@ let strikethrough ~color text =
    spinner until complete/failed, expanded error indented by the
    icon width. *)
 let inline_tool_row ?(color = true) ?(theme = Tui_theme.default)
-    ?(animations = true) ?(frame = 0) ?(spinner = false) ?(failed = false)
+    ?(animations = not (Gc_policy.minimal_ui ())) ?(frame = 0) ?(spinner = false) ?(failed = false)
     ?(denied = false) ?error ?(error_expanded = false) ~icon ~pending
     ~complete label =
   let muted = theme.Tui_theme.text_muted in
@@ -3560,7 +3560,7 @@ let metadata_files metadata =
   | _ -> []
 
 let tool_part_lines ?(color = true) ?(theme = Tui_theme.default)
-    ?(animations = true) ?(frame = 0) ?(error_expanded = false)
+    ?(animations = not (Gc_policy.minimal_ui ())) ?(frame = 0) ?(error_expanded = false)
     ?(diff_view = Auto) ?(diff_wrap = Wrap_word) ~width
     (part : Message.assistant_content) =
   (* Edit view: config diffs.view, auto = split when the full
@@ -4303,7 +4303,7 @@ let reasoning_group_key message_id index =
 let message_lines_flat ?(color = true) ?(theme = Tui_theme.default)
     ?(thinking = Hide) ?(tps = true) ?(expanded_reasoning = false)
     ?(expanded_groups = []) ?(markdown = Rendered)
-    ?(animations = true) ?(frame = 0) ?(agent_index = 0) ?model_name
+    ?(animations = not (Gc_policy.minimal_ui ())) ?(frame = 0) ?(agent_index = 0) ?model_name
     ?duration ?tokens_per_second ?copy_icon ?diff_view ?diff_wrap
     ?(pending = false) ~width (message : Message.t) =
   match message with
@@ -5342,7 +5342,7 @@ let render_projection ctx messages =
 
 let make_render_ctx ?(color = true) ?(theme = Tui_theme.default)
     ?(thinking = Hide) ?(tps = true) ?(expanded_reasoning = false)
-    ?(expanded_groups = []) ?(markdown = Rendered) ?(animations = true)
+    ?(expanded_groups = []) ?(markdown = Rendered) ?(animations = not (Gc_policy.minimal_ui ()))
     ?(frame = 0) ?(agent_index = 0) ?model_name ?duration
     ?(copy_icons = false) ?copied_id ?diff_view ?diff_wrap ?(pending = false)
     ?(verbosity = Low) ?(grouping = Grouping_auto) ~width messages =
