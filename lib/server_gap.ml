@@ -4320,9 +4320,44 @@ let job_json (job : Background_jobs.job) =
       | Some model -> [ ("model", Json.String model) ]
       | None -> [])
 
+(* schema/job.ts CodeMode: kind/id/sessionID/status/title/time.
+   Title is codemode/job.ts "Code Mode script". *)
+let codemode_job_json ~id ~session_id ~status ~started_at ~completed_at =
+  Json.Object
+    [
+      ("kind", Json.String "codemode");
+      ("id", Json.String id);
+      ("sessionID", Json.String session_id);
+      ("status", Json.String status);
+      ("title", Json.String "Code Mode script");
+      ( "time",
+        Json.Object
+          ([
+             ( "started",
+               Json.Number (string_of_int (int_of_float (started_at *. 1000.))) );
+           ]
+          @
+          match completed_at with
+          | Some at ->
+              [
+                ( "completed",
+                  Json.Number (string_of_int (int_of_float (at *. 1000.))) );
+              ]
+          | None -> []) );
+    ]
+
+(* Subagent jobs live in the cli registry; the host installs these
+   so job.list/job.cancel cover all five Job.Kind values. *)
+let extra_job_items : (unit -> Json.t list) ref = ref (fun () -> [])
+let extra_job_cancel : (string -> bool) ref = ref (fun _ -> false)
+
 let job_cancel _state params =
   let id = Option.value (List.assoc_opt "id" params) ~default:"" in
-  ignore (Background_jobs.cancel_any id);
+  (match Background_jobs.cancel_any id with
+  | Background_jobs.Cancelled_now -> ()
+  | _ ->
+      if not (Codemode_exec.cancel_job id) then
+        ignore (!extra_job_cancel id));
   no_content
 
 (* --- skill.file (handlers/skill.ts) --- *)
@@ -11877,21 +11912,29 @@ let handler state (request : Http_server.request)
       let session_filter = Http_server.query_param request "sessionID" in
       let kind_filter = Http_server.query_param request "kind" in
       let status_filter = Http_server.query_param request "status" in
+      let field name item =
+        match Json.find name item with
+        | Some (Json.String value) -> Some value
+        | _ -> None
+      in
       let jobs =
-        Background_jobs.all_jobs ()
-        |> List.filter (fun (job : Background_jobs.job) ->
+        (Background_jobs.all_jobs () |> List.map job_json)
+        @ (Codemode_exec.all_job_snapshots ()
+          |> List.map (fun (job : Codemode_exec.job_snapshot) ->
+                 codemode_job_json ~id:job.id ~session_id:job.session_id
+                   ~status:job.status ~started_at:job.started_at
+                   ~completed_at:job.completed_at))
+        @ !extra_job_items ()
+        |> List.filter (fun item ->
                (match session_filter with
                 | None -> true
-                | Some id -> job.session_id = id)
+                | Some id -> field "sessionID" item = Some id)
                && (match kind_filter with
                    | None -> true
-                   | Some kind ->
-                       Background_jobs.kind_to_string job.kind = kind)
+                   | Some kind -> field "kind" item = Some kind)
                && match status_filter with
                   | None -> true
-                  | Some status ->
-                      Background_jobs.status_to_string job.status = status)
-        |> List.map job_json
+                  | Some status -> field "status" item = Some status)
       in
       Some (plain (Json.Array jobs))
   | "experimental.skill.file" -> Some (skill_file state request params)

@@ -5652,6 +5652,38 @@ let with_subagent_jobs f =
   Mutex.unlock subagent_jobs_mutex;
   result
 
+(* schema/job.ts Subagent + job.ts Event.Updated: title is the
+   description (tool/plugin/subagent.ts). The host installs the
+   SSE publisher where serve_event_producer is defined. *)
+let subagent_job_json child_id job =
+  Json.Object
+    [
+      ("kind", Json.String "subagent");
+      ("id", Json.String child_id);
+      ("sessionID", Json.String job.parent_id);
+      ("status", Json.String job.status);
+      ("title", Json.String job.description);
+      ( "time",
+        Json.Object
+          ([
+             ("started", Json.Number (string_of_int job.started_ms));
+           ]
+          @
+          match job.completed_ms with
+          | Some at -> [ ("completed", Json.Number (string_of_int at)) ]
+          | None -> []) );
+      ("childSessionID", Json.String child_id);
+      ("agent", Json.String job.agent);
+      ("description", Json.String job.description);
+    ]
+
+let subagent_updated_hook : (Json.t -> unit) option ref = ref None
+
+let notify_subagent_updated child_id job =
+  Option.iter
+    (fun hook -> try hook (subagent_job_json child_id job) with _ -> ())
+    !subagent_updated_hook
+
 (* subagent-completion.ts text(): last assistant message only,
    text parts joined with a blank line, empty parts dropped *)
 let last_assistant_text (session : Session.t) =
@@ -5828,6 +5860,7 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
           in
           with_subagent_jobs (fun () ->
               Hashtbl.replace subagent_jobs recovery.child_session_id job);
+          notify_subagent_updated recovery.child_session_id job;
           acp_child_status ctx ~child_id:recovery.child_session_id
             "created" None;
           acp_child_status ctx ~child_id:recovery.child_session_id
@@ -5886,6 +5919,8 @@ let subagent_handler_of ctx ~session ~agent ~emit ~run_child ?ask ?saved
                               | None -> None));
                         not job.claimed))
                 in
+                if job.status <> "cancelled" then
+                  notify_subagent_updated recovery.child_session_id job;
                 acp_child_status ctx
                   ~child_id:recovery.child_session_id
                   (match outcome with
@@ -6732,13 +6767,18 @@ let cancel_handler_of ctx ~session =
                 if reported then Tool_hooks.Cancel.Finished
                 else Tool_hooks.Cancel.Missing
               else (
-                with_subagent_jobs (fun () ->
-                    match Hashtbl.find_opt subagent_jobs id with
-                    | Some job ->
-                        job.status <- "cancelled";
-                        job.completed_ms <-
-                          Some (int_of_float (Unix.gettimeofday () *. 1000.))
-                    | None -> ());
+                let cancelled_job =
+                  with_subagent_jobs (fun () ->
+                      match Hashtbl.find_opt subagent_jobs id with
+                      | Some job when job.status = "running" ->
+                          job.status <- "cancelled";
+                          job.completed_ms <-
+                            Some
+                              (int_of_float (Unix.gettimeofday () *. 1000.));
+                          Some job
+                      | _ -> None)
+                in
+                Option.iter (notify_subagent_updated id) cancelled_job;
                 Background_jobs.cancel_session id;
                 ignore (Session_execution.interrupt id);
                 if reported then Tool_hooks.Cancel.Finished
@@ -7273,13 +7313,17 @@ let namespace_handler_of ctx ~session ~run_child =
               if job.status = "running" then
                 ignore (Codemode_exec.cancel_job job.id))
             (Codemode_exec.job_snapshots session_id);
-          with_subagent_jobs (fun () ->
-              match Hashtbl.find_opt subagent_jobs session_id with
-              | Some job when job.status = "running" ->
-                  job.status <- "cancelled";
-                  job.completed_ms <-
-                    Some (int_of_float (Unix.gettimeofday () *. 1000.))
-              | _ -> ());
+          let cancelled_job =
+            with_subagent_jobs (fun () ->
+                match Hashtbl.find_opt subagent_jobs session_id with
+                | Some job when job.status = "running" ->
+                    job.status <- "cancelled";
+                    job.completed_ms <-
+                      Some (int_of_float (Unix.gettimeofday () *. 1000.));
+                    Some job
+                | _ -> None)
+          in
+          Option.iter (notify_subagent_updated session_id) cancelled_job;
           Background_jobs.cancel_session session_id;
           ignore (Session_execution.interrupt session_id);
           Background_jobs.cancel_session session_id;
@@ -11232,17 +11276,50 @@ and build_compaction_executor ctx =
             codemode @ media_shell @ subagents);
       }
 
+let publish_job_updated info =
+  match !serve_event_producer with
+  | Some producer ->
+      Server_events.publish producer ~type_:"experimental.job.updated"
+        ~data:(Json.Object [ ("info", info) ])
+  | None -> ()
+
 let () =
   Background_jobs.updated_hook :=
-    Some
-      (fun job ->
-        match !serve_event_producer with
-        | Some producer ->
-            Server_events.publish producer
-              ~type_:"experimental.job.updated"
-              ~data:
-                (Json.Object [ ("info", Server_gap.job_json job) ])
-        | None -> ());
+    Some (fun job -> publish_job_updated (Server_gap.job_json job));
+  Codemode_exec.set_updated_handler (fun (event : Codemode_exec.job_event) ->
+      publish_job_updated
+        (Server_gap.codemode_job_json ~id:event.id
+           ~session_id:event.session_id ~status:event.status
+           ~started_at:event.started_at
+           ~completed_at:event.completed_at));
+  subagent_updated_hook := Some publish_job_updated;
+  Server_gap.extra_job_items :=
+    (fun () ->
+      with_subagent_jobs (fun () ->
+          Hashtbl.fold
+            (fun child_id job acc ->
+              if job.claimed then acc
+              else subagent_job_json child_id job :: acc)
+            subagent_jobs []));
+  Server_gap.extra_job_cancel :=
+    (fun id ->
+      let cancelled_job =
+        with_subagent_jobs (fun () ->
+            match Hashtbl.find_opt subagent_jobs id with
+            | Some job when job.status = "running" ->
+                job.status <- "cancelled";
+                job.completed_ms <-
+                  Some (int_of_float (Unix.gettimeofday () *. 1000.));
+                Some job
+            | _ -> None)
+      in
+      match cancelled_job with
+      | None -> false
+      | Some job ->
+          notify_subagent_updated id job;
+          Background_jobs.cancel_session id;
+          ignore (Session_execution.interrupt id);
+          true);
   Background_jobs.notify_hook :=
     Some
       (fun job ->

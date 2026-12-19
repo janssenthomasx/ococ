@@ -5474,6 +5474,9 @@ type job = {
   mutable completed_at : float option;
   (* cancel tool: quiet cancellation, no notice is delivered. *)
   mutable cancelled : bool;
+  (* job/list.ts: only backgrounded jobs are listed; a foreground
+     execute that settles inline is consumed, never listed. *)
+  mutable backgrounded : bool;
   (* Per-job diff collector (diffs.ts): this job's files only. *)
   diffs : diff_collector;
 }
@@ -5491,6 +5494,36 @@ let notice_handler :
   ref None
 
 let set_notice_handler handler = notice_handler := Some handler
+
+(* job.ts Event.Updated (experimental.job.updated): the host
+   publishes the listed shape when a background job starts, moves
+   to the background, or ends (settle/cancel). Foreground create
+   does not publish; its settle does. *)
+type job_event = {
+  id : string;
+  session_id : string;
+  status : string;
+  started_at : float;
+  completed_at : float option;
+}
+
+let updated_handler : (job_event -> unit) option ref = ref None
+let set_updated_handler handler = updated_handler := Some handler
+
+let notify_updated (job : job) =
+  match !updated_handler with
+  | None -> ()
+  | Some handler ->
+      (try
+         handler
+           {
+             id = job.id;
+             session_id = job.session_id;
+             status = job.status;
+             started_at = job.started_at;
+             completed_at = job.completed_at;
+           }
+       with _ -> ())
 
 let jobs : (string, job) Hashtbl.t = Hashtbl.create 16
 let jobs_mutex = Mutex.create ()
@@ -5559,7 +5592,8 @@ let still_running_text ~wait ?timeout_ms id =
        "Script %s is still running after %s and moved to the background." id
        (waited_text timeout_ms))
 
-let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) ?diffs code =
+let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) ?diffs
+    ?(background = false) code =
   let id = "cm_" ^ Message.Identifier.ascending () in
   let job =
     {
@@ -5571,12 +5605,14 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) ?diffs cod
       claimed = false;
       completed_at = None;
       cancelled = false;
+      backgrounded = background;
       diffs = Option.value diffs ~default:(make_diff_collector ());
     }
   in
   Mutex.lock jobs_mutex;
   Hashtbl.replace jobs id job;
   Mutex.unlock jobs_mutex;
+  if background then notify_updated job;
   (* Repl bindings carry into the job's own host *)
   let bindings =
     if mode.repl then Some (snapshot host ~session_id) else None
@@ -5673,6 +5709,9 @@ let start_job (host : host) ~session_id ?(mode = Codemode.plain_mode) ?diffs cod
         | None -> ());
         let claimed = job.claimed || job.cancelled in
         Mutex.unlock jobs_mutex;
+        (match outcome with
+        | Some _ when not job.cancelled -> notify_updated job
+        | _ -> ());
         match outcome with
         | None -> ()
         | Some outcome ->
@@ -5730,7 +5769,7 @@ let running_jobs session_id =
       jobs []
   in
   Mutex.unlock jobs_mutex;
-  List.sort (fun a b -> compare a.started_at b.started_at) running
+  List.sort (fun (a : job_info) b -> compare a.started_at b.started_at) running
 
 (* Claim a job's result inline; false when already claimed. *)
 (* Every running job, for compaction_jobs outstanding lists. *)
@@ -5747,7 +5786,7 @@ let all_running_jobs () =
       jobs []
   in
   Mutex.unlock jobs_mutex;
-  List.sort (fun a b -> compare a.started_at b.started_at) running
+  List.sort (fun (a : job_info) b -> compare a.started_at b.started_at) running
 
 let claim_job id =
   Mutex.lock jobs_mutex;
@@ -5836,24 +5875,51 @@ let job_snapshots session_id =
       jobs []
   in
   Mutex.unlock jobs_mutex;
-  List.sort (fun a b -> compare a.started_at b.started_at) snapshots
+  List.sort (fun (a : job_snapshot) b -> compare a.started_at b.started_at) snapshots
+
+(* job.list: every listed (backgrounded, unconsumed) job across
+   sessions, oldest first. Suspended jobs keep only their resume
+   snapshot; claimed jobs were consumed inline. *)
+let all_job_snapshots () =
+  Mutex.lock jobs_mutex;
+  let snapshots =
+    Hashtbl.fold
+      (fun _ (job : job) acc ->
+        if job.backgrounded && not job.claimed && job.status <> "suspended"
+        then
+          {
+            id = job.id;
+            session_id = job.session_id;
+            status = job.status;
+            started_at = job.started_at;
+            completed_at = job.completed_at;
+            claimed = job.claimed;
+            body = job_body job;
+          }
+          :: acc
+        else acc)
+      jobs []
+  in
+  Mutex.unlock jobs_mutex;
+  List.sort (fun (a : job_snapshot) b -> compare a.started_at b.started_at) snapshots
 
 (* Quiet cancel (Job.cancel quiet): a running job settles as
    cancelled and sends no notice; false when already settled or
    claimed (its result still follows). *)
 let cancel_job id =
   Mutex.lock jobs_mutex;
-  let cancelled =
+  let cancelled_job =
     match Hashtbl.find_opt jobs id with
     | Some job when job.status = "running" && not job.claimed ->
         job.cancelled <- true;
         job.status <- "cancelled";
         job.completed_at <- Some (Unix.gettimeofday ());
-        true
-    | _ -> false
+        Some job
+    | _ -> None
   in
   Mutex.unlock jobs_mutex;
-  cancelled
+  Option.iter notify_updated cancelled_job;
+  Option.is_some cancelled_job
 
 (* revert.ts stage / session delete: quiet-cancel every running
    background job of the session. The worker thread cannot be
@@ -5861,15 +5927,18 @@ let cancel_job id =
    that follows (repl_forget), and no notice is delivered. *)
 let cancel_session_jobs session_id =
   Mutex.lock jobs_mutex;
+  let cancelled = ref [] in
   Hashtbl.iter
     (fun _ (job : job) ->
       if job.session_id = session_id && job.status = "running" then begin
         job.cancelled <- true;
         job.status <- "cancelled";
-        job.completed_at <- Some (Unix.gettimeofday ())
+        job.completed_at <- Some (Unix.gettimeofday ());
+        cancelled := job :: !cancelled
       end)
     jobs;
-  Mutex.unlock jobs_mutex
+  Mutex.unlock jobs_mutex;
+  List.iter notify_updated !cancelled
 
 (* Blocks until the job settles (or timeout_ms passes) *)
 let wait_job ?timeout_ms ?background_flag id =
@@ -6800,7 +6869,10 @@ let execute_tool_full (host : host) ~session_id ?(mode = Codemode.plain_mode)
              finish ~flush:true;
              Error error.message)
       else if field "background" = Some (Message.Bool true) then
-        let job = start_job host ~session_id ~mode ~diffs:collector code in
+        let job =
+          start_job host ~session_id ~mode ~diffs:collector ~background:true
+            code
+        in
         finish ~flush:false;
         Ok
           {
@@ -6833,6 +6905,12 @@ let execute_tool_full (host : host) ~session_id ?(mode = Codemode.plain_mode)
              ignore (claim_job job.id);
              settled outcome
          | None ->
+             (* job.ts background(): moved to background publishes
+                the listed running shape. *)
+             Mutex.lock jobs_mutex;
+             job.backgrounded <- true;
+             Mutex.unlock jobs_mutex;
+             notify_updated job;
              let calls =
                match collector.diff_calls with
                | Some provider -> (try provider () with _ -> [])
@@ -6925,12 +7003,14 @@ let resume_job (host : host) ~session_id ~job_id =
           claimed = false;
           completed_at = None;
           cancelled = false;
+          backgrounded = true;
           diffs = restore_diff_collector state.diffs;
         }
       in
       Mutex.lock jobs_mutex;
       Hashtbl.replace jobs job_id job;
       Mutex.unlock jobs_mutex;
+      notify_updated job;
       let _thread =
         Thread.create
           (fun () ->
@@ -6968,7 +7048,10 @@ let resume_job (host : host) ~session_id ~job_id =
                 job.status <- "suspended"
             | Ok Interrupted -> job.status <- "error"
             | Error _ -> job.status <- "error");
-            Mutex.unlock jobs_mutex)
+            if job.status <> "suspended" then
+              job.completed_at <- Some (Unix.gettimeofday ());
+            Mutex.unlock jobs_mutex;
+            if job.status <> "suspended" then notify_updated job)
           ()
       in
       Some job
