@@ -878,10 +878,16 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell
            the whole tree. Exec/chdir failures are reported back
            over a close-on-exec pipe so they still raise here,
            matching create_process_env. *)
+        let argv = shell_args shell input.command in
         let pid =
           let err_read, err_write = Unix.pipe ~cloexec:true () in
           match Unix.fork () with
           | 0 ->
+              (* Multithreaded fork: the child must not allocate
+                 (Printf/concat can deadlock on a malloc/GC lock
+                 another thread held at fork, wedging the parent
+                 on the error pipe forever -- esc cannot rescue
+                 it). Only syscalls and literal writes here. *)
               Unix.close err_read;
               (try
                  ignore (Unix.setsid ());
@@ -889,17 +895,15 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell
                  Unix.dup2 devnull Unix.stdin;
                  Unix.dup2 fd Unix.stdout;
                  Unix.dup2 fd Unix.stderr;
-                 Unix.execve shell (shell_args shell input.command) env
-               with Unix.Unix_error (error, fn, arg) ->
+                 Unix.execve shell argv env
+               with Unix.Unix_error (error, _, _) ->
                  let message =
-                   Printf.sprintf "%s\t%s\t%s"
-                     (match error with
-                      | Unix.ENOENT -> "ENOENT"
-                      | Unix.EACCES -> "EACCES"
-                      | Unix.ENOTDIR -> "ENOTDIR"
-                      | Unix.EPERM -> "EPERM"
-                      | _ -> Unix.error_message error)
-                     fn arg
+                   match error with
+                   | Unix.ENOENT -> "ENOENT\texecve\t"
+                   | Unix.EACCES -> "EACCES\texecve\t"
+                   | Unix.ENOTDIR -> "ENOTDIR\tchdir\t"
+                   | Unix.EPERM -> "EPERM\texecve\t"
+                   | _ -> "EIO\texecve\t"
                  in
                  ignore
                    (Unix.write err_write
@@ -908,14 +912,36 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell
               Unix._exit 127
           | pid ->
               Unix.close err_write;
+              (* Bounded wait for the exec report: a wedged child
+                 must surface as an error, never hang the tool
+                 call (and with it the whole turn). *)
               let report =
                 let buf = Bytes.create 512 in
+                let deadline = Unix.gettimeofday () +. 10.0 in
                 let rec read_all acc =
-                  match Unix.read err_read buf 0 (Bytes.length buf) with
-                  | 0 -> acc
-                  | n -> read_all (acc ^ Bytes.sub_string buf 0 n)
-                  | exception Unix.Unix_error (Unix.EINTR, _, _) ->
-                      read_all acc
+                  let remaining = deadline -. Unix.gettimeofday () in
+                  if remaining <= 0. || cancelled () then begin
+                    (try Unix.kill (-pid) Sys.sigkill with _ -> ());
+                    (try Unix.kill pid Sys.sigkill with _ -> ());
+                    "EIO\texecve\tspawn timed out"
+                  end
+                  else
+                    match
+                      Unix.select [ err_read ] [] []
+                        (min remaining 0.1)
+                    with
+                    | [], _, _ -> read_all acc
+                    | _ -> (
+                        match
+                          Unix.read err_read buf 0 (Bytes.length buf)
+                        with
+                        | 0 -> acc
+                        | n ->
+                            read_all (acc ^ Bytes.sub_string buf 0 n)
+                        | exception Unix.Unix_error (Unix.EINTR, _, _) ->
+                            read_all acc)
+                    | exception Unix.Unix_error (Unix.EINTR, _, _) ->
+                        read_all acc
                 in
                 read_all ""
               in

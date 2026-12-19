@@ -94,14 +94,26 @@ let register ~session_id ~kind ?command ?path ?model ?id
   notify_updated job;
   job
 
+(* Poll and notify outside [mutex]: poll reads/truncates the output
+   file and notify publishes on the event bus, either of which can
+   block or re-enter this registry (list/find). Holding the lock
+   across them deadlocks the watch thread against the TUI footer
+   list and freezes the turn with esc interrupt showing. *)
 let refresh job =
   if job.status = Running then
-    match job.poll () with
+    match (try job.poll () with _ -> None) with
     | Some (status, body) ->
-        job.status <- status;
-        job.body <- body;
-        job.completed_at <- Some (Unix.gettimeofday ());
-        notify_updated job
+        let changed =
+          with_lock (fun () ->
+              if job.status = Running then begin
+                job.status <- status;
+                job.body <- body;
+                job.completed_at <- Some (Unix.gettimeofday ());
+                true
+              end
+              else false)
+        in
+        if changed then notify_updated job
     | None -> ()
 
 let settle job status body =
@@ -118,10 +130,12 @@ let settle job status body =
   if changed then notify_updated job
 
 let list session_id =
-  with_lock (fun () ->
-      let mine = List.filter (fun j -> j.session_id = session_id) !jobs in
-      List.iter refresh mine;
-      List.rev mine)
+  let mine =
+    with_lock (fun () ->
+        List.filter (fun j -> j.session_id = session_id) !jobs)
+  in
+  List.iter refresh mine;
+  List.rev mine
 
 let find session_id id =
   list session_id |> List.find_opt (fun j -> j.id = id)
@@ -164,9 +178,9 @@ let watch job =
     (Thread.create
        (fun () ->
          let rec loop () =
+           refresh job;
            let settled =
              with_lock (fun () ->
-                 refresh job;
                  if job.status <> Running && not job.claimed
                     && not job.quiet_cancelled
                  then begin
@@ -203,10 +217,9 @@ let settle_by_id id status body =
 (* Job.runningBackground: every session's running shell/image/video
    jobs, oldest first, refreshed. *)
 let all_running () =
-  with_lock (fun () ->
-      let all = List.rev !jobs in
-      List.iter refresh all;
-      List.filter (fun j -> j.status = Running) all)
+  let all = with_lock (fun () -> List.rev !jobs) in
+  List.iter refresh all;
+  List.filter (fun j -> j.status = Running) all
 
 (* jobs.cancelSession: cancel every running job the session owns. *)
 let cancel_session session_id =
@@ -271,10 +284,9 @@ let background_synthetic_text backgrounded =
       ])
 
 let all_jobs () =
-  with_lock (fun () ->
-      let all = List.rev !jobs in
-      List.iter refresh all;
-      all)
+  let all = with_lock (fun () -> List.rev !jobs) in
+  List.iter refresh all;
+  all
 
 let cancel_any id =
   match List.find_opt (fun j -> j.id = id) (all_jobs ()) with
