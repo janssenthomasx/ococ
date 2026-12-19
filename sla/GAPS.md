@@ -534,3 +534,101 @@ the xiaomao-sla segment through the five gates, not here.
   wrappers are exact (non-win32/darwin returns "git" before
   consulting host surfaces); instruction_builtins date
   formatting is exact given time parts.
+
+## G10. No getuid/getpid self externs
+
+- Construct: OCaml `Unix.getuid ()` / `Unix.getpid ()`
+  (private_executable ownership checks and temp naming).
+- Repro: the sa_std process/fs surfaces (sla_import modelled
+  .sai) carry no uid/pid-of-self extern; metadata exposes the
+  uid of a path, not of the process.
+- Expected: `sa_process_uid() -> u32` and `sa_process_pid() -> i32`
+  (or equivalents) in process.sai.
+- Workaround: uid is read from `sa_std_fs_metadata(".")` (the
+  working directory is owned by the invoking user in every
+  supported run, and the differential runs both sides in
+  user-owned trees); the pid slot of the temporary name is 0
+  (uniqueness still comes from the counter and microsecond
+  fields, as in the original).
+
+## G11. No global variables
+
+- Construct: module-level mutable state (OCaml `let counter = ref 0`,
+  `let table = Hashtbl.create ...`, session_execution's
+  module-level mutex/condition/table).
+- Repro: top-level `let x: i64 = 0;` and `static` declarations
+  reject; only `const` and functions are allowed at top level.
+- Expected: module-level mutable globals with the usual
+  initialization semantics, or an equivalent state-cell surface.
+- Workaround: explicit state structs threaded as `&State`
+  parameters (`SeState`, `PeState`, `LtState`, `LtmState`,
+  `CwState`). `&Struct` / `&Vec<T>` parameters mutate fields
+  and elements in place (probed), so the state-machine shape
+  is preserved; only the API surface gains a parameter.
+
+## G12. No thread / mutex / condition surface
+
+- Construct: OCaml `Thread`, `Mutex`, `Condition` (session_execution's
+  per-session execution serialization: try_run / await_idle).
+- Repro: no thread spawn, mutex, or condition externs in the
+  modelled sa_std surfaces; `await_idle` blocking semantics
+  cannot be expressed.
+- Expected: a thread/mutex/condition surface (spawn with a
+  function + argument, lock/unlock, wait/signal with a
+  predicate loop) sufficient for the state machine.
+- Workaround: session_execution is ported as a single-threaded
+  state machine: the calling thread is an explicit `me: i64`
+  parameter, mutex lock/unlock are no-ops, and `await_idle`
+  consumes a `pending_finish` queue that models other threads'
+  completions. Every observable state transition matches; true
+  blocking/interleaving is the repair-round item.
+
+## G13. No first-class closures
+
+- Construct: registering callbacks (`(unit -> unit) list ref`
+  subscribers, hooks, transform editors, `~read` thunks).
+- Repro: functions cannot be stored in structs/Vecs or passed
+  as values; only direct calls by name resolve.
+- Expected: function values (at least non-capturing, ideally
+  capturing) storable in aggregates.
+- Workaround: id-tagged dispatch seams: hooks/subscribers/
+  editors are small integer ids (or enum tags) resolved by a
+  dispatch function at call time (session_execution hooks,
+  config_wire subscribers and transform editors,
+  private_executable's PeRead seam). Call order and effects
+  match; arbitrary user closures remain a repair-round item.
+
+## G14. Large aggregate by-value copy glue exceeds the referee limit
+
+- Construct: by-value construction/copy of large aggregates:
+  an 11-variant enum (`Message.t`), a 4-variant enum with
+  record payloads (`tool_state`), 16-field structs
+  (`Message.assistant`), 9-field store structs, and
+  `Vec<assistant_content>` pushes (live_overlay).
+- Repro: each traps `FnSizeLimitExceeded` (5000) on its own:
+  a two-variant match on `Message.t` by value, a
+  `MsgAssistant` struct literal, a `Vec<MsgContent>` push.
+  Borrowed matches and borrowed field assignment stay under
+  the limit (probed 2026-12-19).
+- Expected: shared deep-copy/drop helpers per type (same fix
+  as G9), so natural aggregate handling is legal at any size.
+- Workaround: live_overlay uses a handle/store model: messages
+  and parts are (kind, index) handles into per-variant stores,
+  overlays clone entries field-by-field through borrowed
+  assignments. config_wire likewise indexes configs instead of
+  embedding them. Behavior is differential-verified; the API
+  shape is the cost.
+
+## G15. No Sys.os_type / platform identity surface
+
+- Construct: OCaml `Sys.os_type` ("Win32" / "Cygwin" / "Unix")
+  in Permission.ignores_case.
+- Repro: no extern reports the host platform family.
+- Expected: a platform extern (or compile-time constant) so
+  platform-conditional semantics port exactly.
+- Workaround: the Win32/Cygwin tests are the Unix constant
+  false (the port targets Unix); the
+  `/System/Library/CoreServices` existence probe in
+  platform_ignores_case is real via fs.sai. Windows-targeted
+  semantics are a repair-round item if the port ever targets
+  Windows.
