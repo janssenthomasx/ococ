@@ -1,0 +1,4 @@
+name = "oauth_page"
+deps = ["str_util"]
+entry = "src/oauth_page.sla"
+oracle = "lib/oauth_page.ml"

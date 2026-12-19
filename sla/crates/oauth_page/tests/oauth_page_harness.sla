@@ -1,0 +1,149 @@
+// Differential harness for oauth_page: full documents compared
+// byte-exactly (escaped to one canonical line each).
+@import "../src/oauth_page.sla"
+
+// Segment esc: plain runs are copied with str_sub/str_cat so
+// multi-KB documents stay fast (per-byte Vec pushes are
+// quadratic in this runtime).
+fn esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let run_start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            i = i + 1;
+        } else {
+            if i > run_start {
+                out = str_cat(out, str_sub(s, run_start, i - run_start));
+            };
+            if b == 92 {
+                out = str_cat(out, lit("\\\\"));
+            } else {
+                out = str_cat(out, esc_byte(b));
+            };
+            i = i + 1;
+            run_start = i;
+        };
+    }
+    if s.len > run_start {
+        out = str_cat(out, str_sub(s, run_start, s.len - run_start));
+    };
+    return out;
+}
+
+fn esc_byte(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(92);
+    v.push(120);
+    let hi: i64 = b >> 4;
+    let lo: i64 = b & 15;
+    if hi < 10 { v.push((48 + hi) as u8); } else { v.push((87 + hi) as u8); };
+    if lo < 10 { v.push((48 + lo) as u8); } else { v.push((87 + lo) as u8); };
+    return str_from_vec(v);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn case_line(label: string, doc: Str) {
+    str_println(str_cat(str_cat(lit(label), lit("=")), esc(doc)));
+}
+
+// Large documents: FNV-1a 64 hash + length + head/mid/tail
+// segments (full esc printing of 8KB docs is minutes-slow in
+// the SA referee; hash+segments pin the bytes).
+fn doc_case(label: string, doc: Str) {
+    let line: Str = str_cat(lit(label), lit("=len:"));
+    line = str_cat(line, u64_s(doc.len));
+    line = str_cat(line, lit(":h:"));
+    line = str_cat(line, u64_hex(fnv1a(doc)));
+    line = str_cat(line, lit(":head:"));
+    line = str_cat(line, esc(seg(doc, 0, 80)));
+    line = str_cat(line, lit(":mid:"));
+    line = str_cat(line, esc(seg(doc, doc.len / 2, 80)));
+    line = str_cat(line, lit(":tail:"));
+    line = str_cat(line, esc(seg(doc, tail_start(doc.len), 80)));
+    str_println(line);
+}
+
+fn tail_start(n: u64) -> u64 {
+    if n > 80 { return n - 80; };
+    return 0;
+}
+
+fn seg(s: Str, start: u64, count: u64) -> Str {
+    let c: u64 = count;
+    if start + c > s.len { c = s.len - start; };
+    return str_sub(s, start, c);
+}
+
+fn fnv1a(s: Str) -> u64 {
+    let h: u64 = 14695981039346656037;
+    let i: u64 = 0;
+    while i < s.len {
+        h = (h ^ (str_byte(s, i) as u64)) * 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn u64_hex(n: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let d: u64 = (n >> (shift as u64)) & 15;
+        if d < 10 { out.push((48 + d as i64) as u8); } else { out.push((87 + d as i64) as u8); };
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn u64_s(n: u64) -> Str {
+    if n == 0 { return lit("0"); };
+    let out: Vec<u8> = Vec::new();
+    let m: u64 = n;
+    while m > 0 {
+        out.push((48 + (m % 10) as i64) as u8);
+        m = m / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn weird_text() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(60);
+    v.push(115);
+    v.push(99);
+    v.push(114);
+    v.push(105);
+    v.push(112);
+    v.push(116);
+    v.push(62);
+    v.push(38);
+    v.push(34);
+    v.push(39);
+    v.push(92);
+    v.push(1);
+    v.push(31);
+    v.push(195);
+    v.push(169);
+    return str_from_vec(v);
+}
+
+fn main() {
+    case_line("esc_html", oauth_escape_html(weird_text()));
+    case_line("esc_html_plain", oauth_escape_html(lit("plain text 123")));
+    case_line("script_string", oauth_script_string(weird_text()));
+    case_line("script_string_lt", oauth_script_string(lit("</script><b>")));
+    doc_case("success_provider", oauth_success(Some(lit("GitHub")), true));
+    doc_case("error_provider", oauth_error(Some(lit("GitHub")), lit("  padded detail \n")));
+    doc_case("bootstrap_provider", oauth_bootstrap(lit("/oauth/token?x=<1>"), Some(lit("Git\"Hub"))));
+    doc_case("card_direct", oauth_render_card(lit("pending"), lit("Head <line>"), lit("Msg & raw"), Some(lit("  d  ")), lit("foot 'note'")));
+    doc_case("doc_direct", oauth_render_document(lit("T<itle"), lit("<p>body</p>"), Some(lit("var x=1;"))));
+}

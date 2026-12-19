@@ -1,0 +1,350 @@
+// Oauth_page -- SLA port of lib/oauth_page.ml (branded HTML
+// pages for local OAuth callback servers, aligned with
+// opencode packages/core/src/oauth/page.ts). Fully
+// self-contained, no external assets.
+//
+// The long CSS/SVG constants and the Printf templates are
+// reproduced byte-exactly (generated mechanically from the
+// OCaml values / source templates; the full-document
+// differential verifies every byte). Note: the OCaml
+// render_document title separator is the literal text
+// "\xc2\xb7" (the quoted-string source does not process
+// backslash escapes), reproduced as-is for equivalence.
+// script_string needs Json.to_string on a String value
+// (lib/json.ml escape_into); the general Json printer is
+// still unported (GAPS.md G14), so the string-case escaping
+// is implemented here exactly per escape_into.
+@import "../../str_util/src/str_util.sla"
+
+fn oauth_escape_html(value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < value.len {
+        let b: i64 = str_byte(value, i);
+        if b == 38 {
+            out = oauth_push_text(out, "&amp;");
+        } else if b == 60 {
+            out = oauth_push_text(out, "&lt;");
+        } else if b == 62 {
+            out = oauth_push_text(out, "&gt;");
+        } else if b == 34 {
+            out = oauth_push_text(out, "&quot;");
+        } else if b == 39 {
+            out = oauth_push_text(out, "&#39;");
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Vec parameters are by-value copies (GAPS.md G10), so the
+// extended vector is returned and reassigned by callers.
+fn oauth_push_text(out: Vec<u8>, text: string) -> Vec<u8> {
+    let s: Str = str_from_string(text);
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn oauth_const_a(i: i64) -> Str {
+    if i == 0 {
+        let out: Str = str_from_string("\n    --oc-bg: #f8f8f8;\n    --oc-card: #fcfcfc;\n    --oc-text-strong: #171717;\n    --oc-text-base: #6f6f6f;\n    --oc-text-weak: #8f8f8f;\n    --oc-border-weak: #e5e5e5;\n    --oc-icon-strong: #171717;\n    --oc-icon-base: #8f8f8f;\n    --oc-icon-weak: #dbdbdb;\n    --oc-success: #2dba26;\n    --oc-error: #ed4831;\n    --oc-detail-bg: #fff8f6;\n    --oc-detail-border: #fdc3b7;\n");
+        out = str_cat(out, str_from_string("    --oc-shadow: 0 16px 48px -6px rgba(0,0,0,.10), 0 6px 12px -2px rgba(0,0,0,.05), 0 1px 2px rgba(0,0,0,.06);"));
+        return out;
+    };
+    if i == 1 {
+        let out: Str = str_from_string("\n    --oc-bg: #101010;\n    --oc-card: #161616;\n    --oc-text-strong: rgba(255,255,255,.936);\n    --oc-text-base: rgba(255,255,255,.618);\n    --oc-text-weak: rgba(255,255,255,.422);\n    --oc-border-weak: #282828;\n    --oc-icon-strong: #ededed;\n    --oc-icon-base: #7e7e7e;\n    --oc-icon-weak: #343434;\n    --oc-success: #12c905;\n    --oc-error: #fc533a;\n");
+        out = str_cat(out, str_from_string("    --oc-detail-bg: #28110c;\n    --oc-detail-border: #6a1206;\n    --oc-shadow: 0 16px 48px -6px rgba(0,0,0,.55), 0 6px 12px -2px rgba(0,0,0,.35), 0 1px 2px rgba(0,0,0,.4);"));
+        return out;
+    };
+    if i == 2 {
+        let out: Str = str_from_string("\n  :root { color-scheme: light dark;\n    --oc-bg: #f8f8f8;\n    --oc-card: #fcfcfc;\n    --oc-text-strong: #171717;\n    --oc-text-base: #6f6f6f;\n    --oc-text-weak: #8f8f8f;\n    --oc-border-weak: #e5e5e5;\n    --oc-icon-strong: #171717;\n    --oc-icon-base: #8f8f8f;\n    --oc-icon-weak: #dbdbdb;\n    --oc-success: #2dba26;\n    --oc-error: #ed4831;\n    --oc-detail-bg: #fff8f6;\n");
+        out = str_cat(out, str_from_string("    --oc-detail-border: #fdc3b7;\n    --oc-shadow: 0 16px 48px -6px rgba(0,0,0,.10), 0 6px 12px -2px rgba(0,0,0,.05), 0 1px 2px rgba(0,0,0,.06);\n    --oc-font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif;\n    --oc-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace;\n  }\n"));
+        out = str_cat(out, str_from_string("  @media (prefers-color-scheme: dark) { :root:not([data-theme=\"light\"]) {\n    --oc-bg: #101010;\n    --oc-card: #161616;\n    --oc-text-strong: rgba(255,255,255,.936);\n    --oc-text-base: rgba(255,255,255,.618);\n    --oc-text-weak: rgba(255,255,255,.422);\n    --oc-border-weak: #282828;\n    --oc-icon-strong: #ededed;\n    --oc-icon-base: #7e7e7e;\n    --oc-icon-weak: #343434;\n"));
+        out = str_cat(out, str_from_string("    --oc-success: #12c905;\n    --oc-error: #fc533a;\n    --oc-detail-bg: #28110c;\n    --oc-detail-border: #6a1206;\n    --oc-shadow: 0 16px 48px -6px rgba(0,0,0,.55), 0 6px 12px -2px rgba(0,0,0,.35), 0 1px 2px rgba(0,0,0,.4); } }\n  :root[data-theme=\"dark\"] {\n    --oc-bg: #101010;\n    --oc-card: #161616;\n    --oc-text-strong: rgba(255,255,255,.936);\n"));
+        out = str_cat(out, str_from_string("    --oc-text-base: rgba(255,255,255,.618);\n    --oc-text-weak: rgba(255,255,255,.422);\n    --oc-border-weak: #282828;\n    --oc-icon-strong: #ededed;\n    --oc-icon-base: #7e7e7e;\n    --oc-icon-weak: #343434;\n    --oc-success: #12c905;\n    --oc-error: #fc533a;\n    --oc-detail-bg: #28110c;\n    --oc-detail-border: #6a1206;\n"));
+        out = str_cat(out, str_from_string("    --oc-shadow: 0 16px 48px -6px rgba(0,0,0,.55), 0 6px 12px -2px rgba(0,0,0,.35), 0 1px 2px rgba(0,0,0,.4); }\n  :root[data-theme=\"light\"] {\n    --oc-bg: #f8f8f8;\n    --oc-card: #fcfcfc;\n    --oc-text-strong: #171717;\n    --oc-text-base: #6f6f6f;\n    --oc-text-weak: #8f8f8f;\n    --oc-border-weak: #e5e5e5;\n    --oc-icon-strong: #171717;\n    --oc-icon-base: #8f8f8f;\n"));
+        out = str_cat(out, str_from_string("    --oc-icon-weak: #dbdbdb;\n    --oc-success: #2dba26;\n    --oc-error: #ed4831;\n    --oc-detail-bg: #fff8f6;\n    --oc-detail-border: #fdc3b7;\n    --oc-shadow: 0 16px 48px -6px rgba(0,0,0,.10), 0 6px 12px -2px rgba(0,0,0,.05), 0 1px 2px rgba(0,0,0,.06); }\n\n  * { box-sizing: border-box; }\n  html, body { margin: 0; height: 100%; }\n  body {\n    min-height: 100vh;\n"));
+        out = str_cat(out, str_from_string("    display: grid;\n    place-items: center;\n    padding: 24px;\n    background: var(--oc-bg);\n    color: var(--oc-text-base);\n    font-family: var(--oc-font-sans);\n    line-height: 1.5;\n    -webkit-font-smoothing: antialiased;\n    text-rendering: optimizeLegibility;\n  }\n  .card {\n    width: min(100%, 28rem);\n    padding: 2.25rem 2rem 1.75rem;\n    background: var(--oc-card);\n"));
+        out = str_cat(out, str_from_string("    border: 1px solid var(--oc-border-weak);\n    border-radius: 14px;\n    box-shadow: var(--oc-shadow);\n    text-align: center;\n  }\n  .brand { display: flex; justify-content: center; margin-bottom: 1.75rem; }\n  .brand svg { height: 19px; width: auto; }\n  .status { display: flex; justify-content: center; margin-bottom: 1.125rem; }\n  .icon { display: none; line-height: 0; }\n"));
+        out = str_cat(out, str_from_string("  .icon svg { display: block; }\n  .card[data-status=\"pending\"] .icon-pending,\n  .card[data-status=\"success\"] .icon-success,\n  .card[data-status=\"error\"] .icon-error,\n  .card[data-status=\"cancelled\"] .icon-cancelled { display: block; }\n  .icon-success { color: var(--oc-success); }\n  .icon-error { color: var(--oc-error); }\n  .icon-pending { color: var(--oc-text-weak); }\n"));
+        out = str_cat(out, str_from_string("  .icon-cancelled { color: var(--oc-icon-base); }\n  .headline { margin: 0; font-size: 1.1875rem; font-weight: 500; line-height: 1.3; letter-spacing: -0.012em; color: var(--oc-text-strong); }\n  .message { margin: 0.5rem 0 0; font-size: 0.9375rem; color: var(--oc-text-base); }\n  .detail {\n    margin: 1.25rem 0 0;\n    padding: 0.75rem 0.875rem;\n    text-align: left;\n"));
+        out = str_cat(out, str_from_string("    font-family: var(--oc-font-mono);\n    font-size: 0.8125rem;\n    line-height: 1.55;\n    color: var(--oc-text-strong);\n    background: var(--oc-detail-bg);\n    border: 1px solid var(--oc-detail-border);\n    border-radius: 8px;\n    white-space: pre-wrap;\n    word-break: break-word;\n    max-height: 9.5rem;\n    overflow: auto;\n  }\n  .detail[hidden] { display: none; }\n"));
+        out = str_cat(out, str_from_string("  .footnote { margin: 1.5rem 0 0; font-size: 0.8125rem; color: var(--oc-text-weak); }\n  .spinner { animation: oc-spin 0.8s linear infinite; transform-origin: center; }\n  @keyframes oc-spin { to { transform: rotate(360deg); } }\n"));
+        return out;
+    };
+    return str_empty();
+}
+
+fn oauth_const_b(i: i64) -> Str {
+    if i == 0 {
+        let out: Str = str_from_string("<svg class=\"wordmark\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 234 42\" fill=\"none\" aria-label=\"OpenCode\" role=\"img\">\n        <path d=\"M18 30H6V18H18V30Z\" fill=\"var(--oc-icon-weak)\" />\n        <path d=\"M18 12H6V30H18V12ZM24 36H0V6H24V36Z\" fill=\"var(--oc-icon-base)\" />\n        <path d=\"M48 30H36V18H48V30Z\" fill=\"var(--oc-icon-weak)\" />\n");
+        out = str_cat(out, str_from_string("        <path d=\"M36 30H48V12H36V30ZM54 36H36V42H30V6H54V36Z\" fill=\"var(--oc-icon-base)\" />\n        <path d=\"M84 24V30H66V24H84Z\" fill=\"var(--oc-icon-weak)\" />\n        <path d=\"M84 24H66V30H84V36H60V6H84V24ZM66 18H78V12H66V18Z\" fill=\"var(--oc-icon-base)\" />\n        <path d=\"M108 36H96V18H108V36Z\" fill=\"var(--oc-icon-weak)\" />\n"));
+        out = str_cat(out, str_from_string("        <path d=\"M108 12H96V36H90V6H108V12ZM114 36H108V12H114V36Z\" fill=\"var(--oc-icon-base)\" />\n        <path d=\"M144 30H126V18H144V30Z\" fill=\"var(--oc-icon-weak)\" />\n        <path d=\"M144 12H126V30H144V36H120V6H144V12Z\" fill=\"var(--oc-icon-strong)\" />\n        <path d=\"M168 30H156V18H168V30Z\" fill=\"var(--oc-icon-weak)\" />\n"));
+        out = str_cat(out, str_from_string("        <path d=\"M168 12H156V30H168V12ZM174 36H150V6H174V36Z\" fill=\"var(--oc-icon-strong)\" />\n        <path d=\"M198 30H186V18H198V30Z\" fill=\"var(--oc-icon-weak)\" />\n        <path d=\"M198 12H186V30H198V12ZM204 36H180V6H198V0H204V36Z\" fill=\"var(--oc-icon-strong)\" />\n        <path d=\"M234 24V30H216V24H234Z\" fill=\"var(--oc-icon-weak)\" />\n"));
+        out = str_cat(out, str_from_string("        <path d=\"M216 12V18H228V12H216ZM234 24H216V30H234V36H210V6H234V24Z\" fill=\"var(--oc-icon-strong)\" />\n      </svg>"));
+        return out;
+    };
+    if i == 1 {
+        return str_from_string("<svg viewBox=\"0 0 24 24\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\" /><path d=\"m8.5 12.5 2.4 2.4 4.6-5.4\" /></svg>");
+    };
+    if i == 2 {
+        return str_from_string("<svg viewBox=\"0 0 24 24\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\" /><path d=\"m9 9 6 6m0-6-6 6\" /></svg>");
+    };
+    return str_empty();
+}
+
+fn oauth_const_c(i: i64) -> Str {
+    if i == 0 {
+        return str_from_string("<svg viewBox=\"0 0 24 24\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\" /><path d=\"M8.5 12h7\" /></svg>");
+    };
+    if i == 1 {
+        return str_from_string("<svg class=\"spinner\" viewBox=\"0 0 24 24\" width=\"30\" height=\"30\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\" opacity=\"0.2\" /><path d=\"M21 12a9 9 0 0 0-9-9\" /></svg>");
+    };
+    if i == 2 {
+        return str_from_string("setTimeout(function(){try{window.close()}catch(e){}},2500)");
+    };
+    return str_empty();
+}
+
+fn oauth_render_card_template(status: Str, headline: Str, message: Str, hidden_attr: Str, detail_escaped: Str, footnote: Str) -> Str {
+    let out: Str = str_from_string("<main class=\"card\" id=\"oc-card\" data-status=\"");
+    out = str_cat(out, status);
+    out = str_cat(out, str_from_string("\" role=\"status\" aria-live=\"polite\">\n      <div class=\"brand\">"));
+    out = str_cat(out, oauth_const_b(0));
+    out = str_cat(out, str_from_string("</div>\n      <div class=\"status\" aria-hidden=\"true\">\n        <span class=\"icon icon-pending\">"));
+    out = str_cat(out, oauth_const_c(1));
+    out = str_cat(out, str_from_string("</span>\n        <span class=\"icon icon-success\">"));
+    out = str_cat(out, oauth_const_b(1));
+    out = str_cat(out, str_from_string("</span>\n        <span class=\"icon icon-error\">"));
+    out = str_cat(out, oauth_const_b(2));
+    out = str_cat(out, str_from_string("</span>\n        <span class=\"icon icon-cancelled\">"));
+    out = str_cat(out, oauth_const_c(0));
+    out = str_cat(out, str_from_string("</span>\n      </div>\n      <h1 class=\"headline\" id=\"oc-headline\">"));
+    out = str_cat(out, oauth_escape_html(headline));
+    out = str_cat(out, str_from_string("</h1>\n      <p class=\"message\" id=\"oc-message\">"));
+    out = str_cat(out, message);
+    out = str_cat(out, str_from_string("</p>\n      <pre class=\"detail\" id=\"oc-detail\""));
+    out = str_cat(out, hidden_attr);
+    out = str_cat(out, str_from_string(">"));
+    out = str_cat(out, detail_escaped);
+    out = str_cat(out, str_from_string("</pre>\n      <p class=\"footnote\" id=\"oc-footnote\">"));
+    out = str_cat(out, oauth_escape_html(footnote));
+    out = str_cat(out, str_from_string("</p>\n    </main>"));
+    return out;
+}
+fn oauth_trim_detail(detail: Str) -> Str {
+    let start: u64 = 0;
+    while start < detail.len && oauth_is_trim_byte(str_byte(detail, start)) {
+        start = start + 1;
+    }
+    let stop: u64 = detail.len;
+    while stop > start && oauth_is_trim_byte(str_byte(detail, stop - 1)) {
+        stop = stop - 1;
+    }
+    return str_sub(detail, start, stop - start);
+}
+
+fn oauth_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn oauth_render_card(status: Str, headline: Str, message: Str, detail: Option<Str>, footnote: Str) -> Str {
+    let trimmed: Option<Str> = match detail {
+        Some(d) => {
+            let t: Str = oauth_trim_detail(d);
+            if t.len == 0 { None } else { Some(t) }
+        },
+        None => { None }
+    };
+    return match trimmed {
+        Some(t) => {
+            oauth_render_card_template(status, headline, message, str_empty(), oauth_escape_html(t), footnote)
+        },
+        None => {
+            oauth_render_card_template(status, headline, message, str_from_string(" hidden"), str_empty(), footnote)
+        }
+    };
+}
+
+fn oauth_render_document_template(title: Str, body: Str, script_part: Str) -> Str {
+    let out: Str = str_from_string("<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\" />\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"robots\" content=\"noindex\" />\n    <title>");
+    out = str_cat(out, oauth_escape_html(title));
+    out = str_cat(out, str_from_string(" \\xc2\\xb7 OpenCode</title>\n    <style>"));
+    out = str_cat(out, oauth_const_a(2));
+    out = str_cat(out, str_from_string("</style>\n  </head>\n  <body>\n    "));
+    out = str_cat(out, body);
+    out = str_cat(out, script_part);
+    out = str_cat(out, str_from_string("\n  </body>\n</html>"));
+    return out;
+}
+fn oauth_render_document(title: Str, body: Str, script: Option<Str>) -> Str {
+    let script_part: Str = match script {
+        Some(s) => {
+            str_cat(str_cat(str_from_string("\n    <script>"), s), str_from_string("</script>"))
+        },
+        None => { str_empty() }
+    };
+    return oauth_render_document_template(title, body, script_part);
+}
+
+fn oauth_provider_message(provider: Option<Str>, with_provider_prefix: Str, with_provider_suffix: Str, without_provider: Str) -> Str {
+    return match provider {
+        Some(p) => {
+            str_cat(str_cat(with_provider_prefix, oauth_escape_html(p)), with_provider_suffix)
+        },
+        None => { without_provider }
+    };
+}
+
+fn oauth_success(provider: Option<Str>, auto_close: bool) -> Str {
+    let message: Str = oauth_provider_message(
+        provider,
+        str_from_string("OpenCode is now connected to "),
+        str_from_string("."),
+        str_from_string("OpenCode is now authorized.")
+    );
+    let body: Str = oauth_render_card(
+        str_from_string("success"),
+        str_from_string("Authorization successful"),
+        message,
+        None,
+        str_from_string("You can close this window.")
+    );
+    let script: Option<Str> = None;
+    if auto_close { script = Some(oauth_const_c(2)); };
+    return oauth_render_document(str_from_string("Authorization successful"), body, script);
+}
+
+fn oauth_error(provider: Option<Str>, detail: Str) -> Str {
+    let message: Str = oauth_provider_message(
+        provider,
+        str_from_string("OpenCode couldn't finish connecting to "),
+        str_from_string("."),
+        str_from_string("OpenCode couldn't complete authorization.")
+    );
+    let body: Str = oauth_render_card(
+        str_from_string("error"),
+        str_from_string("Authorization failed"),
+        message,
+        Some(detail),
+        str_from_string("Close this window and try again from OpenCode.")
+    );
+    return oauth_render_document(str_from_string("Authorization failed"), body, None);
+}
+
+fn oauth_cancelled(provider: Option<Str>) -> Str {
+    let message: Str = oauth_provider_message(
+        provider,
+        str_from_string("You didn't connect OpenCode to "),
+        str_from_string("."),
+        str_from_string("OpenCode wasn't connected.")
+    );
+    let body: Str = oauth_render_card(
+        str_from_string("cancelled"),
+        str_from_string("Authorization cancelled"),
+        message,
+        None,
+        str_from_string("You can close this window.")
+    );
+    return oauth_render_document(str_from_string("Authorization cancelled"), body, None);
+}
+
+// Json.to_string (Json.String value) per lib/json.ml
+// escape_into, then '<' replaced by \u003c (script_string).
+fn oauth_script_string(value: Str) -> Str {
+    let json: Str = oauth_json_escape_string(value);
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < json.len {
+        let b: i64 = str_byte(json, i);
+        if b == 60 {
+            out = oauth_push_text(out, "\\u003c");
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn oauth_json_escape_string(value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    let i: u64 = 0;
+    while i < value.len {
+        let b: i64 = str_byte(value, i);
+        if b == 34 {
+            out = oauth_push_text(out, "\\\"");
+        } else if b == 92 {
+            out = oauth_push_text(out, "\\\\");
+        } else if b == 10 {
+            out = oauth_push_text(out, "\\n");
+        } else if b == 13 {
+            out = oauth_push_text(out, "\\r");
+        } else if b == 9 {
+            out = oauth_push_text(out, "\\t");
+        } else if b == 8 {
+            out = oauth_push_text(out, "\\b");
+        } else if b == 12 {
+            out = oauth_push_text(out, "\\f");
+        } else if b < 32 {
+            out = oauth_push_text(out, "\\u00");
+            out.push(oauth_hex_digit(b >> 4));
+            out.push(oauth_hex_digit(b & 15));
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return str_from_vec(out);
+}
+
+fn oauth_hex_digit(n: i64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+fn oauth_bootstrap_script(token_path: Str, provider: Option<Str>) -> Str {
+    let provider_text: Str = match provider {
+        Some(p) => { p },
+        None => { str_empty() }
+    };
+    let out: Str = str_from_string("var PROVIDER=");
+    out = str_cat(out, oauth_script_string(provider_text));
+    out = str_cat(out, str_from_string(";\nvar TOKEN_URL=new URL("));
+    out = str_cat(out, oauth_script_string(token_path));
+    out = str_cat(out, str_from_string(",window.location.origin).href;\n(function(){\n  var card=document.getElementById(\"oc-card\"),headline=document.getElementById(\"oc-headline\"),message=document.getElementById(\"oc-message\"),detail=document.getElementById(\"oc-detail\"),footnote=document.getElementById(\"oc-footnote\");\n  function fail(text){card.dataset.status=\"error\";headline.textContent=\"Authorization failed\";message.textContent=PROVIDER?(\"OpenCode couldn't finish connecting to \"+PROVIDER+\".\"):\"OpenCode couldn't complete authorization.\";if(text){detail.textContent=text;detail.hidden=false}footnote.textContent=\"Close this window and try again from OpenCode.\"}\n  function ok(){card.dataset.status=\"success\";headline.textContent=\"Authorization successful\";message.textContent=PROVIDER?(\"OpenCode is now connected to \"+PROVIDER+\".\"):\"OpenCode is now authorized.\";detail.hidden=true;footnote.textContent=\"You can close this window.\";setTimeout(function(){try{window.close()}catch(e){}},2500)}\n  try{\n    var hash=new URLSearchParams((window.location.hash||\"\").slice(1));\n    var search=new URLSearchParams(window.location.search||\"\");\n    var err=hash.get(\"error\")||search.get(\"error\");\n    var errDescription=hash.get(\"error_description\")||search.get(\"error_description\");\n    var body=err?{error:err,error_description:errDescription||\"\"}:{access_token:hash.get(\"access_token\")||\"\",expires_in:hash.get(\"expires_in\")||\"0\",state:hash.get(\"state\")||\"\"};\n    fetch(TOKEN_URL,{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify(body)}).then(function(res){\n      if(!res.ok)return res.text().catch(function(){return\"\"}).then(function(t){throw new Error(t||(\"callback failed (\"+res.status+\")\"))});\n      if(err){fail(errDescription||err);return}\n      ok();\n    }).catch(function(e){fail(String(e&&e.message?e.message:e))});\n  }catch(e){fail(String(e&&e.message?e.message:e))}\n})()"));
+    return out;
+}
+// For flows where the credential arrives in the URL fragment
+// (implicit grant), the browser must relay it back to the
+// loopback server: a pending page whose script reads the
+// fragment, POSTs it to token_path, then resolves to the
+// success or error state in place.
+fn oauth_bootstrap(token_path: Str, provider: Option<Str>) -> Str {
+    let message: Str = oauth_provider_message(
+        provider,
+        str_from_string("Completing your "),
+        str_from_string(" authorization."),
+        str_from_string("Completing authorization.")
+    );
+    let body: Str = oauth_render_card(
+        str_from_string("pending"),
+        str_from_string("Finishing sign-in"),
+        message,
+        None,
+        str_from_string("You can close this window once sign-in finishes.")
+    );
+    return oauth_render_document(
+        str_from_string("Finishing sign-in"),
+        body,
+        Some(oauth_bootstrap_script(token_path, provider))
+    );
+}
