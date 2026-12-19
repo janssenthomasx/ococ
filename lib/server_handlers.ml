@@ -139,6 +139,17 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     project_worktree;
   }
 
+(* Every inbox admission publishes session.inbox.enqueued at
+   admission time (prompt/synthetic/compact/shell/background/
+   automation/move); the publish layer projects the full inbox
+   row down to the event item shape. *)
+let publish_enqueued ctx (item : Session_deep.inbox_item) =
+  match ctx.on_inbox_enqueued with
+  | Some publish ->
+      publish ~session_id:item.session_id ~inbox_id:item.id
+        ~item:(Session_deep.inbox_item_json item)
+  | None -> ()
+
 (* --- envelopes --- *)
 
 let data_response ?status value =
@@ -1830,7 +1841,7 @@ let session_move ctx request params =
                   sess.Session.subpath <- destination.subpath
                 end
                 else
-                  ignore
+                  publish_enqueued ctx
                     (Session_deep.admit ctx.deep ~session_id:id
                        ~id:(Message.create_id ()) ~kind:"move"
                        ~payload:(Session_deep.move_payload destination)
@@ -1856,11 +1867,32 @@ let session_compact ctx request params =
       let* payload = parse_body request in
       let* id = string_field payload "id" in
       let* delivery = delivery_field payload in
+      (* A repeat compact returns the pending compaction item
+         (same id, or one already pending) with no new admission
+         and no second session.inbox.enqueued. *)
+      let already_pending =
+        (match id with
+         | Some id -> (
+             match Session_deep.find_inbox ctx.deep id with
+             | Some item ->
+                 item.Session_deep.kind = "compaction"
+                 && item.Session_deep.session_id = session_id
+             | None -> false)
+         | None -> false)
+        || List.exists
+             (fun (item : Session_deep.inbox_item) ->
+               item.kind = "compaction")
+             (Session_deep.inbox_list ctx.deep session_id)
+      in
       match
         Session_deep.admit_compaction ctx.deep ctx.store ~session_id ?id
           ~delivery ()
       with
       | Session_deep.Compaction_admitted item ->
+          (* Compaction admission publishes session.inbox.enqueued
+             before execution wakes, like prompt/synthetic:
+             enqueued -> execution.started -> inbox.delivered. *)
+          if not already_pending then publish_enqueued ctx item;
           (* Session.compact wakes execution after admission; the
              drain consumes the control and runs the summary. *)
           (match ctx.compaction_wake with
@@ -2765,7 +2797,7 @@ let session_background ctx params =
   with_session ctx params (fun session_id session ->
       let backgrounded = Background_jobs.background_all session_id in
       if backgrounded <> [] then
-        ignore
+        publish_enqueued ctx
           (Session_deep.admit ctx.deep ~session_id
              ~id:(Message.create_id ()) ~kind:"synthetic"
              ~payload:
@@ -4355,7 +4387,7 @@ let register_gap_hooks ctx =
                   ] );
             ]
         in
-        ignore
+        publish_enqueued ctx
           (Session_deep.admit ctx.deep
              ~session_id:session.Session.id ~id:message_id
              ~kind:"synthetic"

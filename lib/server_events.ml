@@ -287,6 +287,28 @@ let session_permissions producer ~session_id ~permissions =
 
 (* --- inbox --- *)
 
+(* session.inbox.enqueued data (dual-serve differential vs
+   v2.5.1): {inboxID, sessionID, item} where item is only
+   {type, payload, delivery} for user/compaction admissions and
+   {type, delivery, payload} for synthetic admissions -- never
+   the full inbox row {id, sessionID, time, ...} that the
+   admission responses return. Callers hand over the full row;
+   normalize here so every source (prompt, synthetic, compact,
+   runner, handler-wrapper fallback) publishes the same shape.
+   Already-shaped items pass through the same projection, and
+   partial items without type/delivery/payload are left alone. *)
+let enqueued_item_json item =
+  match
+    (Json.find "type" item, Json.find "delivery" item, Json.find "payload" item)
+  with
+  | Some (Json.String "synthetic" as type_), Some delivery, Some payload ->
+      Json.Object
+        [ ("type", type_); ("delivery", delivery); ("payload", payload) ]
+  | Some type_, Some delivery, Some payload ->
+      Json.Object
+        [ ("type", type_); ("payload", payload); ("delivery", delivery) ]
+  | _ -> item
+
 let inbox_enqueued producer ~session_id ~inbox_id ~item =
   if Hashtbl.length producer.enqueued_seen > 1024 then
     Hashtbl.clear producer.enqueued_seen;
@@ -294,8 +316,11 @@ let inbox_enqueued producer ~session_id ~inbox_id ~item =
   publish producer ~type_:"session.inbox.enqueued"
     ~data:
       (Json.Object
-         (base session_id
-         @ [ ("inboxID", Json.String inbox_id); ("item", item) ]))
+         [
+           ("inboxID", Json.String inbox_id);
+           ("sessionID", Json.String session_id);
+           ("item", enqueued_item_json item);
+         ])
 
 let inbox_delivered producer ~session_id ~inbox_id =
   publish producer ~type_:"session.inbox.delivered"
@@ -1700,7 +1725,8 @@ let handler ctx producer (request : Http_server.request)
     match (route.operation, body_id, session_id) with
     | "session.create", Some id, _ ->
         Session_store.get ctx.Server_handlers.store id <> None
-    | ("session.prompt" | "session.synthetic"), Some id, Some sid -> (
+    | ("session.prompt" | "session.synthetic" | "session.compact"), Some id, Some sid
+      -> (
         match Session_store.get ctx.store sid with
         | Some session ->
             List.exists
@@ -1710,6 +1736,12 @@ let handler ctx producer (request : Http_server.request)
                 | Some item -> item.Session_deep.session_id = sid
                 | None -> false)
         | None -> false)
+    | "session.compact", None, Some sid ->
+        (* One pending compaction per session: a repeat compact
+           returns the pending item without a second admission. *)
+        List.exists
+          (fun (item : Session_deep.inbox_item) -> item.kind = "compaction")
+          (Session_deep.inbox_list ctx.deep sid)
     | _ -> false
   in
   let response = Server_handlers.handler ctx request route params in
@@ -1748,7 +1780,7 @@ let handler ctx producer (request : Http_server.request)
                session_model_selected producer ~session_id:id ~model
                  ?previous:previous_model ()
            | _ -> ())
-       | ("session.prompt" | "session.synthetic"), Some id -> (
+       | ("session.prompt" | "session.synthetic" | "session.compact"), Some id -> (
            match response_data response with
            | Some item -> (
                match Json.find "id" item with
