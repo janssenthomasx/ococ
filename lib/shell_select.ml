@@ -5,16 +5,12 @@
 
 type platform = Unix | Darwin | Win32
 
+external uname_field : int -> string = "ocaml_uname_field"
+
 let platform =
   match Sys.os_type with
   | "Win32" | "Cygwin" -> Win32
-  | _ -> (
-      try
-        let channel = Unix.open_process_in "uname -s 2>/dev/null" in
-        let line = try input_line channel with End_of_file -> "" in
-        ignore (Unix.close_process_in channel);
-        if line = "Darwin" then Darwin else Unix
-      with _ -> Unix)
+  | _ -> if uname_field 0 = "Darwin" then Darwin else Unix
 
 type meta = { deny : bool; login : bool; ps : bool }
 

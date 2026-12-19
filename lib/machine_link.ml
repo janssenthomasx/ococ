@@ -327,7 +327,8 @@ let gf_mul a b =
   go a b 0
 
 let aes_sbox =
-  let inverse =
+  lazy
+    (let inverse =
     Array.init 256 (fun a ->
         if a = 0 then 0
         else begin
@@ -341,7 +342,7 @@ let aes_sbox =
   Array.init 256 (fun i ->
       let x = inverse.(i) in
       let rotl v n = ((v lsl n) lor (v lsr (8 - n))) land 0xff in
-      x lxor rotl x 1 lxor rotl x 2 lxor rotl x 3 lxor rotl x 4 lxor 0x63)
+      x lxor rotl x 1 lxor rotl x 2 lxor rotl x 3 lxor rotl x 4 lxor 0x63))
 
 let aes256_round_keys key =
   let w = Array.make 60 0 in
@@ -354,10 +355,10 @@ let aes256_round_keys key =
   done;
   let rcon = [| 1; 2; 4; 8; 16; 32; 64 |] in
   let sub_word word =
-    (aes_sbox.((word lsr 24) land 0xff) lsl 24)
-    lor (aes_sbox.((word lsr 16) land 0xff) lsl 16)
-    lor (aes_sbox.((word lsr 8) land 0xff) lsl 8)
-    lor aes_sbox.(word land 0xff)
+    ((Lazy.force aes_sbox).((word lsr 24) land 0xff) lsl 24)
+    lor ((Lazy.force aes_sbox).((word lsr 16) land 0xff) lsl 16)
+    lor ((Lazy.force aes_sbox).((word lsr 8) land 0xff) lsl 8)
+    lor (Lazy.force aes_sbox).(word land 0xff)
   in
   for i = 8 to 59 do
     let temp =
@@ -384,7 +385,7 @@ let aes256_encrypt_block round_keys block =
   in
   let sub_bytes () =
     for i = 0 to 15 do
-      state.(i) <- aes_sbox.(state.(i))
+      state.(i) <- (Lazy.force aes_sbox).(state.(i))
     done
   in
   let shift_rows () =

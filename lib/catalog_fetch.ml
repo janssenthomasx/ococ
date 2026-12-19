@@ -166,9 +166,42 @@ let base64_decode text =
     | '=' -> -1
     | _ -> -2
   in
+  (* Line-wise trim (split '\n' + String.trim + concat) without
+     materializing a list of trimmed copies of the multi-MB text:
+     filter in place into one Bytes, holding each line's pending
+     whitespace run until a non-whitespace byte proves it internal. *)
   let clean =
-    String.concat ""
-      (String.split_on_char '\n' text |> List.map String.trim)
+    let out = Bytes.create (String.length text) in
+    let n = String.length text in
+    let written = ref 0 in
+    let pending_start = ref (-1) in
+    let pending_len = ref 0 in
+    let at_line_start = ref true in
+    for i = 0 to n - 1 do
+      let c = text.[i] in
+      if c = '\n' then begin
+        pending_start := -1;
+        pending_len := 0;
+        at_line_start := true
+      end
+      else if c = ' ' || c = '\t' || c = '\r' || c = '\012' then begin
+        if not !at_line_start then begin
+          if !pending_len = 0 then pending_start := i;
+          incr pending_len
+        end
+      end
+      else begin
+        if !pending_len > 0 then begin
+          Bytes.blit_string text !pending_start out !written !pending_len;
+          written := !written + !pending_len;
+          pending_len := 0
+        end;
+        Bytes.set out !written c;
+        incr written;
+        at_line_start := false
+      end
+    done;
+    Bytes.sub_string out 0 !written
   in
   let length = String.length clean in
   if length mod 4 <> 0 then None

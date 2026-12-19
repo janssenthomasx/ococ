@@ -16,6 +16,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#ifndef _WIN32
+#include <sys/utsname.h>
+#endif
 #include <termios.h>
 #include <unistd.h>
 
@@ -230,4 +233,26 @@ CAMLprim value ocaml_unsetenv(value name) {
   CAMLparam1(name);
   unsetenv(String_val(name));
   CAMLreturn(Val_unit);
+}
+
+/* uname(2) field without forking /bin/sh -c uname at startup:
+   0=sysname 1=machine 2=release, "" on failure. */
+CAMLprim value ocaml_uname_field(value which) {
+  CAMLparam1(which);
+#if defined(_WIN32)
+  (void)which;
+  CAMLreturn(caml_copy_string(""));
+#else
+  struct utsname uts;
+  const char *field = "";
+  if (uname(&uts) == 0) {
+    switch (Int_val(which)) {
+    case 0: field = uts.sysname; break;
+    case 1: field = uts.machine; break;
+    case 2: field = uts.release; break;
+    default: break;
+    }
+  }
+  CAMLreturn(caml_copy_string(field));
+#endif
 }

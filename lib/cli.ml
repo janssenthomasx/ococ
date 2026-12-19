@@ -5400,12 +5400,8 @@ let builtin_skills ctx =
               ~default:"Unavailable: shell environment variable is not set")
   in
   let uname args =
-    try
-      let ic = Unix.open_process_in ("uname " ^ args ^ " 2>/dev/null") in
-      let line = try input_line ic with End_of_file -> "" in
-      ignore (Unix.close_process_in ic);
-      String.trim line
-    with _ -> ""
+    Shell_select.uname_field
+      (match args with "-m" -> 1 | "-r" -> 2 | _ -> 0)
   in
   let os_type =
     match uname "-s" with

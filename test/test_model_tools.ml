@@ -51,7 +51,7 @@ let () =
      the flag, websearch hidden without an integration, patch hidden
      for non-GPT models only when a model is given. *)
   check "plain names"
-    (names Runner_provider.default_tools
+    (names (Lazy.force Runner_provider.default_tools)
     = [
         "edit"; "glob"; "grep"; "patch"; "question"; "read"; "shell";
         "skill"; "subagent"; "webfetch"; "write"; "execute";

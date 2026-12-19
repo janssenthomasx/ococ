@@ -65,7 +65,7 @@ let child_with_schema () =
 let () =
   (* Plain snapshot: direct sorted, execute appended, no
      structured_output without a schema child. *)
-  let plain = Runner_provider.default_tools in
+  let plain = (Lazy.force Runner_provider.default_tools) in
   check "plain names"
     (names plain
     = [ "edit"; "glob"; "grep"; "patch"; "question"; "read"; "shell";

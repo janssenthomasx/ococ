@@ -68,7 +68,10 @@ let syntax_error_string text (e : error) =
   "SyntaxError: JSON Parse error: " ^ detail
 
 let find key = function
-  | Object fields -> List.assoc_opt key fields
+  | Object fields ->
+      List.find_map
+        (fun (k, v) -> if String.equal k key then Some v else None)
+        fields
   | _ -> None
 
 let as_string = function String s -> Some s | _ -> None
@@ -101,7 +104,7 @@ let rec equal a b =
       List.length xs = List.length ys
       && List.for_all
            (fun (key, value) ->
-             match List.assoc_opt key ys with
+             match find key (Object ys) with
              | Some other -> equal value other
              | None -> false)
            xs
@@ -211,42 +214,49 @@ let parse input =
          { message; offset; line = !line; column = offset - !line_start + 1 })
   in
   let fail message = fail_at !pos message in
-  let peek () = if !pos < len then Some input.[!pos] else None in
+  (* Allocation-free peek: [Some c] per character allocated a
+     block on every step of the catalog decode. *)
+  let at_end () = !pos >= len in
+  let peek_is c = !pos < len && input.[!pos] = c in
   let rec skip_space_and_comments () =
-    match peek () with
     (* A leading UTF-8 BOM is accepted by jsonc-parser/Bun. *)
-    | Some '\xef'
-      when !pos = 0 && len >= 3 && input.[1] = '\xbb' && input.[2] = '\xbf' ->
-        pos := 3;
-        skip_space_and_comments ()
-    | Some (' ' | '\t' | '\n' | '\r') ->
-        incr pos;
-        skip_space_and_comments ()
-    | Some '/' when !pos + 1 < len && input.[!pos + 1] = '/' ->
-        while !pos < len && input.[!pos] <> '\n' do
-          incr pos
-        done;
-        skip_space_and_comments ()
-    | Some '/' when !pos + 1 < len && input.[!pos + 1] = '*' ->
-        let start = !pos in
-        pos := !pos + 2;
-        let rec scan () =
-          if !pos + 1 >= len then fail_at start "Unterminated comment"
-          else if input.[!pos] = '*' && input.[!pos + 1] = '/' then
-            pos := !pos + 2
-          else begin
-            incr pos;
-            scan ()
-          end
-        in
-        scan ();
-        skip_space_and_comments ()
-    | _ -> ()
+    if
+      !pos = 0 && len >= 3 && input.[0] = '\xef' && input.[1] = '\xbb'
+      && input.[2] = '\xbf'
+    then begin
+      pos := 3;
+      skip_space_and_comments ()
+    end
+    else if peek_is ' ' || peek_is '\t' || peek_is '\n' || peek_is '\r'
+    then begin
+      incr pos;
+      skip_space_and_comments ()
+    end
+    else if peek_is '/' && !pos + 1 < len && input.[!pos + 1] = '/' then begin
+      while !pos < len && input.[!pos] <> '\n' do
+        incr pos
+      done;
+      skip_space_and_comments ()
+    end
+    else if peek_is '/' && !pos + 1 < len && input.[!pos + 1] = '*' then begin
+      let start = !pos in
+      pos := !pos + 2;
+      let rec scan () =
+        if !pos + 1 >= len then fail_at start "Unterminated comment"
+        else if input.[!pos] = '*' && input.[!pos + 1] = '/' then
+          pos := !pos + 2
+        else begin
+          incr pos;
+          scan ()
+        end
+      in
+      scan ();
+      skip_space_and_comments ()
+    end
   in
   let expect_char c =
-    match peek () with
-    | Some actual when actual = c -> incr pos
-    | _ -> fail (Printf.sprintf "Expected '%c'" c)
+    if peek_is c then incr pos
+    else fail (Printf.sprintf "Expected '%c'" c)
   in
   let utf8_encode buf code =
     if code < 0x80 then Buffer.add_char buf (Char.chr code)
@@ -287,16 +297,30 @@ let parse input =
     expect_char '"';
     let buf = Buffer.create 64 in
     let rec loop () =
-      match peek () with
-      | None -> fail "Unterminated string"
-      | Some '"' ->
-          incr pos;
-          Buffer.contents buf
-      | Some '\\' -> (
-          incr pos;
-          match peek () with
-          | None -> fail "Unterminated string"
-          | Some esc ->
+      (* Copy the plain run in one substring instead of a
+         peek/alloc/add_char per character. *)
+      let start = !pos in
+      while
+        !pos < len
+        &&
+        let c = input.[!pos] in
+        c <> '"' && c <> '\\' && Char.code c >= 0x20
+      do
+        incr pos
+      done;
+      if !pos > start then
+        Buffer.add_substring buf input start (!pos - start);
+      if at_end () then fail "Unterminated string"
+      else
+        match input.[!pos] with
+        | '"' ->
+            incr pos;
+            Buffer.contents buf
+        | '\\' -> (
+            incr pos;
+            if at_end () then fail "Unterminated string"
+            else
+              let esc = input.[!pos] in
               incr pos;
               (match esc with
                | '"' -> Buffer.add_char buf '"'
@@ -329,36 +353,34 @@ let parse input =
                    else utf8_encode buf code
                | _ -> fail "Invalid escape sequence");
               loop ())
-      | Some c when Char.code c < 0x20 -> fail "Control character in string"
-      | Some c ->
-          Buffer.add_char buf c;
-          incr pos;
-          loop ()
+        | _ -> fail "Control character in string"
     in
     loop ()
   in
   let parse_number () =
     let start = !pos in
     let digit_at i = i < len && input.[i] >= '0' && input.[i] <= '9' in
-    if peek () = Some '-' then incr pos;
-    (match peek () with
-     | Some '0' -> incr pos
-     | Some ('1' .. '9') ->
+    if peek_is '-' then incr pos;
+    (if at_end () then fail_at start "Invalid number"
+     else
+       match input.[!pos] with
+       | '0' -> incr pos
+       | '1' .. '9' ->
          while digit_at !pos do
            incr pos
          done
      | _ -> fail_at start "Invalid number");
-    if peek () = Some '.' then begin
+    if peek_is '.' then begin
       incr pos;
       if not (digit_at !pos) then fail "Invalid number";
       while digit_at !pos do
         incr pos
       done
     end;
-    (match peek () with
-     | Some ('e' | 'E') ->
+    (match if at_end () then '\000' else input.[!pos] with
+     | 'e' | 'E' ->
          incr pos;
-         (match peek () with Some ('+' | '-') -> incr pos | _ -> ());
+         (if peek_is '+' || peek_is '-' then incr pos);
          if not (digit_at !pos) then fail "Invalid number";
          while digit_at !pos do
            incr pos
@@ -385,15 +407,15 @@ let parse input =
       let rec has_dup = function
         | [] -> false
         | (key, _) :: rest ->
-            List.mem_assoc key rest || has_dup rest
+            List.exists (fun (k, _) -> String.equal k key) rest || has_dup rest
       in
       if not (has_dup fields) then fields
       else
         List.fold_left
           (fun acc (key, value) ->
-            if List.mem_assoc key acc then
+            if List.exists (fun (k, _) -> String.equal k key) acc then
               List.map
-                (fun (k, v) -> if k = key then (k, value) else (k, v))
+                (fun (k, v) -> if String.equal k key then (k, value) else (k, v))
                 acc
             else acc @ [ (key, value) ])
           [] fields
@@ -427,20 +449,21 @@ let parse input =
       if !values land 0xFFF = 0 then Thread.yield ()
     end;
     skip_space_and_comments ();
-    match peek () with
-    | None -> fail "Unexpected end of input"
-    | Some '{' -> parse_object depth
-    | Some '[' -> parse_array depth
-    | Some '"' -> String (parse_string ())
-    | Some 't' -> parse_literal "true" (Bool true)
-    | Some 'f' -> parse_literal "false" (Bool false)
-    | Some 'n' -> parse_literal "null" Null
-    | Some ('-' | '0' .. '9') -> parse_number ()
-    | Some c -> fail (Printf.sprintf "Unexpected character '%c'" c)
+    if at_end () then fail "Unexpected end of input"
+    else
+      match input.[!pos] with
+      | '{' -> parse_object depth
+      | '[' -> parse_array depth
+      | '"' -> String (parse_string ())
+      | 't' -> parse_literal "true" (Bool true)
+      | 'f' -> parse_literal "false" (Bool false)
+      | 'n' -> parse_literal "null" Null
+      | '-' | '0' .. '9' -> parse_number ()
+      | c -> fail (Printf.sprintf "Unexpected character '%c'" c)
   and parse_array depth =
     expect_char '[';
     skip_space_and_comments ();
-    if peek () = Some ']' then begin
+    if peek_is ']' then begin
       incr pos;
       Array []
     end
@@ -448,25 +471,27 @@ let parse input =
       let rec items acc =
         let value = parse_value (depth + 1) in
         skip_space_and_comments ();
-        match peek () with
-        | Some ',' ->
-            incr pos;
-            skip_space_and_comments ();
-            if peek () = Some ']' then begin
+        if at_end () then fail "Expected ',' or ']'"
+        else
+          match input.[!pos] with
+          | ',' ->
+              incr pos;
+              skip_space_and_comments ();
+              if peek_is ']' then begin
+                incr pos;
+                Array (List.rev (value :: acc))
+              end
+              else items (value :: acc)
+          | ']' ->
               incr pos;
               Array (List.rev (value :: acc))
-            end
-            else items (value :: acc)
-        | Some ']' ->
-            incr pos;
-            Array (List.rev (value :: acc))
-        | _ -> fail "Expected ',' or ']'"
+          | _ -> fail "Expected ',' or ']'"
       in
       items []
   and parse_object depth =
     expect_char '{';
     skip_space_and_comments ();
-    if peek () = Some '}' then begin
+    if peek_is '}' then begin
       incr pos;
       Object []
     end
@@ -474,27 +499,28 @@ let parse input =
       let rec fields acc =
         skip_space_and_comments ();
         let key =
-          match peek () with
-          | Some '"' -> parse_string ()
-          | _ -> fail "Expected string key"
+          if peek_is '"' then parse_string ()
+          else fail "Expected string key"
         in
         skip_space_and_comments ();
         expect_char ':';
         let value = parse_value (depth + 1) in
         skip_space_and_comments ();
-        match peek () with
-        | Some ',' ->
-            incr pos;
-            skip_space_and_comments ();
-            if peek () = Some '}' then begin
+        if at_end () then fail "Expected ',' or '}'"
+        else
+          match input.[!pos] with
+          | ',' ->
+              incr pos;
+              skip_space_and_comments ();
+              if peek_is '}' then begin
+                incr pos;
+                Object (dedup_fields (List.rev ((key, value) :: acc)))
+              end
+              else fields ((key, value) :: acc)
+          | '}' ->
               incr pos;
               Object (dedup_fields (List.rev ((key, value) :: acc)))
-            end
-            else fields ((key, value) :: acc)
-        | Some '}' ->
-            incr pos;
-            Object (dedup_fields (List.rev ((key, value) :: acc)))
-        | _ -> fail "Expected ',' or '}'"
+          | _ -> fail "Expected ',' or '}'"
       in
       fields []
   in

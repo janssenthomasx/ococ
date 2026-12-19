@@ -985,7 +985,7 @@ let decode_route ~provider_id ~model_id ~type_ ~recommended model =
             if
               String.length normalized >= 13
               && String.sub normalized 0 13 = "@opencode/ai/"
-              && not (List.mem normalized Provider_packages.all)
+              && not (Provider_packages.mem_all normalized)
             then None
             else Some name
       in
@@ -3162,29 +3162,39 @@ let apply_date_costs ?(today = utc_day ()) (catalog : catalog)
                override.cases))
         overrides
     in
+    (* Index once: scanning every override for every model was
+       ~10k polymorphic-compare lookups per catalog decode.
+       First matching override wins, as with List.find_opt. *)
+    let by_model = Hashtbl.create (max 16 (List.length matched * 2)) in
+    let providers = Hashtbl.create 16 in
+    List.iter
+      (fun (provider_id, model_id, case) ->
+        Hashtbl.replace providers provider_id ();
+        if not (Hashtbl.mem by_model (provider_id, model_id)) then
+          Hashtbl.replace by_model (provider_id, model_id) case)
+      matched;
     List.map
       (fun (snapshot : snapshot) ->
-        {
-          snapshot with
-          models =
-            List.map
-              (fun (model : model_info) ->
-                match
-                  List.find_opt
-                    (fun (provider_id, model_id, _) ->
-                      provider_id = snapshot.provider.id
-                      && model_id = model.id)
-                    matched
-                with
-                | Some (_, _, case) ->
-                    {
-                      model with
-                      cost = case.case_cost;
-                      promotion = case.case_promotion;
-                    }
-                | None -> model)
-              snapshot.models;
-        })
+        if not (Hashtbl.mem providers snapshot.provider.id) then snapshot
+        else
+          {
+            snapshot with
+            models =
+              List.map
+                (fun (model : model_info) ->
+                  match
+                    Hashtbl.find_opt by_model
+                      (snapshot.provider.id, model.id)
+                  with
+                  | Some case ->
+                      {
+                        model with
+                        cost = case.case_cost;
+                        promotion = case.case_promotion;
+                      }
+                  | None -> model)
+                snapshot.models;
+          })
       catalog
 
 (* view: without [promotions], no model says it is on offer. *)

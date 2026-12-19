@@ -49,7 +49,7 @@ let () =
   (* Plain snapshot: namespace tools stay in Code Mode, direct table
      unchanged; execute denied makes them direct (flattened, sorted). *)
   check "plain direct unchanged"
-    (not (List.mem "machine_list" (names Runner_provider.default_tools)));
+    (not (List.mem "machine_list" (names (Lazy.force Runner_provider.default_tools))));
   let denied =
     names
       (Runner_provider.model_tools ~execute_denied:true ~todo_enabled:true

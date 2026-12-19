@@ -1,9 +1,11 @@
 (executable
  (name main)
  (public_name opencode)
+ (modules main)
  (libraries ocaml_opencode_lib))
 
 (executable
  (name pty_daemon_main)
  (public_name opencode-pty)
+ (modules pty_daemon_main)
  (libraries ocaml_opencode_lib))

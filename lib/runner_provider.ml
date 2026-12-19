@@ -2167,10 +2167,10 @@ let model_tools ?(mode = Codemode.plain_mode) ?(wait = false)
           ~codemode_shell_timeout ?shell_name ();
       ]
 
-let default_tools = model_tools ()
+let default_tools = lazy (model_tools ())
 
 let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
-    ?configured_model ?recent_model ?(tools = default_tools) ?timeouts
+    ?configured_model ?recent_model ?(tools = Lazy.force default_tools) ?timeouts
     ?(curl_path = "curl") ?(app_name = "opencode") ?(app_version = "unknown")
     ?(app_channel = "unknown") ?project_id ?parent_session_id
     ?fork_session_id ?(on_event = fun _ -> ()) ?oauth_env

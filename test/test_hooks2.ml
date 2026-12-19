@@ -364,7 +364,7 @@ let () =
   in
   let full_mode = { Codemode.plain_mode with full = true } in
   check "plain has skill not wait/cancel/secret"
-    (let plain = names Runner_provider.default_tools in
+    (let plain = names (Lazy.force Runner_provider.default_tools) in
      List.mem "skill" plain && not (List.mem "wait" plain)
      && not (List.mem "cancel" plain)
      && not (List.mem "request_secret" plain));

@@ -925,7 +925,8 @@ module Pdf = struct
   (* AES-128 block encryption (FIPS 197), S-box derived from the
      GF(2^8) inverse and affine transform. *)
   let aes_sbox =
-    let gf_mul a b =
+    lazy
+      (let gf_mul a b =
       let rec go a b acc =
         if b = 0 then acc
         else
@@ -950,7 +951,7 @@ module Pdf = struct
         let inverse = if i = 0 then 0 else gf_pow i 254 in
         let rotl x n = ((x lsl n) lor (x lsr (8 - n))) land 0xff in
         inverse lxor rotl inverse 1 lxor rotl inverse 2 lxor rotl inverse 3
-        lxor rotl inverse 4 lxor 0x63)
+        lxor rotl inverse 4 lxor 0x63))
 
   let aes128_encrypt_block key block =
     let words = Array.make 44 0 in
@@ -964,10 +965,10 @@ module Pdf = struct
     done;
     let rcon = [| 1; 2; 4; 8; 16; 32; 64; 128; 27; 54 |] in
     let sub_word word =
-      (aes_sbox.((word lsr 24) land 0xff) lsl 24)
-      lor (aes_sbox.((word lsr 16) land 0xff) lsl 16)
-      lor (aes_sbox.((word lsr 8) land 0xff) lsl 8)
-      lor aes_sbox.(word land 0xff)
+      ((Lazy.force aes_sbox).((word lsr 24) land 0xff) lsl 24)
+      lor ((Lazy.force aes_sbox).((word lsr 16) land 0xff) lsl 16)
+      lor ((Lazy.force aes_sbox).((word lsr 8) land 0xff) lsl 8)
+      lor (Lazy.force aes_sbox).(word land 0xff)
     in
     for i = 4 to 43 do
       let temp =
@@ -999,7 +1000,7 @@ module Pdf = struct
     add_round_key 0;
     for round = 1 to 10 do
       for i = 0 to 15 do
-        state.(i) <- aes_sbox.(state.(i))
+        state.(i) <- (Lazy.force aes_sbox).(state.(i))
       done;
       let shifted = Array.copy state in
       for row = 0 to 3 do

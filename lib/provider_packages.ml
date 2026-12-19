@@ -156,13 +156,29 @@ let aliases =
 
 let all = List.map fst table @ List.map fst aliases
 
+let table_index =
+  let index = Hashtbl.create (List.length table * 2) in
+  List.iter
+    (fun (name, spec) ->
+      if not (Hashtbl.mem index name) then Hashtbl.replace index name spec)
+    table;
+  index
+
+let alias_index =
+  let index = Hashtbl.create (List.length aliases * 2) in
+  List.iter (fun (name, target) -> Hashtbl.replace index name target) aliases;
+  index
+
+let mem_all name =
+  Hashtbl.mem table_index name || Hashtbl.mem alias_index name
+
 let get specifier =
   let key =
-    match List.assoc_opt specifier aliases with
+    match Hashtbl.find_opt alias_index specifier with
     | Some replacement -> replacement
     | None -> specifier
   in
-  List.assoc_opt key table
+  Hashtbl.find_opt table_index key
 
 (* AISDKNative.packageName: old scope maps onto the bundled scope. *)
 let package_name specifier =
