@@ -1,0 +1,4 @@
+name = "repository_cache"
+deps = ["str_util", "json", "filename_util", "float_bits_util"]
+entry = "src/repository_cache.sla"
+oracle = "lib/repository_cache.ml"

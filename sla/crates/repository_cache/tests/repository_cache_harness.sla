@@ -1,0 +1,399 @@
+// Differential harness for the repository_cache crate.
+@import "../src/repository_cache.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn i64s(n: i64) -> Str {
+    return str_from_string(format("{}", n));
+}
+
+fn ref_default() -> RcReference {
+    let segs: Vec<Str> = segs2("owner", "repo");
+    return RcReference {
+        host: lit("github.com"),
+        path: lit("owner/repo"),
+        segments: segs,
+        repo: lit("repo"),
+        remote: lit("https://github.com/owner/repo.git"),
+        label: lit("owner/repo"),
+        protocol: Some(lit("https")),
+    };
+}
+
+fn ref_local() -> RcReference {
+    let segs: Vec<Str> = Vec::new();
+    segs.push(lit("o"));
+    segs.push(lit("r"));
+    return RcReference {
+        host: lit("local.test"),
+        path: lit("o/r"),
+        segments: segs,
+        repo: lit("r"),
+        remote: lit("SRC"),
+        label: lit("o/r"),
+        protocol: None,
+    };
+}
+
+fn vb_at(k: i64, unused: bool) -> Str {
+    if k == 0 { return lit("main"); };
+    if k == 1 { return lit("feature/x-1.2_3"); };
+    if k == 2 { return str_empty(); };
+    if k == 3 { return lit("-bad"); };
+    if k == 4 { return lit("a..b"); };
+    if k == 5 { return lit("a b"); };
+    if k == 6 { return lit("a~b"); };
+    if k == 7 { return lit("a:b"); };
+    if k == 8 { return lit("ok-._/AZaz09"); };
+    if k == 9 { return lit(".."); };
+    if k == 10 { return lit("-"); };
+    if k == 11 { return lit("a."); };
+    if k == 12 { return lit(".a"); };
+    if k == 13 { return lit("a//b"); };
+    let v: Vec<u8> = Vec::new();
+    v.push(99);
+    v.push(97);
+    v.push(102);
+    v.push(195);
+    v.push(169);
+    return str_from_vec(v);
+}
+
+fn eu_at(k: i64, unused: i64) -> Str {
+    if k == 0 { return lit("main"); };
+    if k == 1 { return lit("feature/x"); };
+    if k == 2 { return lit("a b&c=d"); };
+    if k == 3 { return lit("-_.!~*'()"); };
+    if k == 4 { return lit("100%"); };
+    if k == 5 {
+        let v: Vec<u8> = Vec::new();
+        v.push(99);
+        v.push(97);
+        v.push(102);
+        v.push(195);
+        v.push(169);
+        return str_from_vec(v);
+    };
+    if k == 6 { return str_empty(); };
+    if k == 7 { return lit("a+b"); };
+    if k == 8 { return lit("#frag"); };
+    return lit("q?x");
+}
+
+fn segs2(a: string, b: string) -> Vec<Str> {
+    let s: Vec<Str> = Vec::new();
+    s.push(lit(a));
+    s.push(lit(b));
+    return s;
+}
+
+fn cp_case_a1(k: i64) -> Str {
+    let r: RcReference = ref_default();
+    if k == 0 { return repository_cache_cache_path(lit("/repos"), r, None); };
+    return repository_cache_cache_path(lit("/repos"), r, Some(lit("main")));
+}
+
+fn cp_case_a2(k: i64) -> Str {
+    let r: RcReference = ref_default();
+    if k == 2 {
+        r.host = lit("github.com:443");
+        r.segments = segs2("o", "r");
+        return repository_cache_cache_path(lit("/repos/"), r, Some(lit("feature/x y")));
+    };
+    r.host = lit("h");
+    r.segments = Vec::new();
+    return repository_cache_cache_path(str_empty(), r, None);
+}
+
+fn cp_case_a(k: i64) -> Str {
+    if k < 2 { return cp_case_a1(k); };
+    return cp_case_a2(k);
+}
+
+fn cp_case_b1(k: i64) -> Str {
+    let r: RcReference = ref_default();
+    if k == 4 {
+        r.host = lit("h");
+        let s: Vec<Str> = Vec::new();
+        s.push(lit("a"));
+        r.segments = s;
+        return repository_cache_cache_path(lit("/r"), r, Some(str_empty()));
+    };
+    r.host = lit(":lead");
+    let s: Vec<Str> = Vec::new();
+    s.push(lit("a"));
+    r.segments = s;
+    return repository_cache_cache_path(lit("/r"), r, None);
+}
+
+fn cp_case_b2(k: i64) -> Str {
+    let r: RcReference = ref_default();
+    if k == 6 {
+        r.host = lit("trail:");
+        let s: Vec<Str> = Vec::new();
+        s.push(lit("a"));
+        r.segments = s;
+        return repository_cache_cache_path(lit("/r"), r, Some(lit("b")));
+    };
+    r.host = lit("h");
+    let s: Vec<Str> = Vec::new();
+    s.push(lit("x"));
+    s.push(lit("y"));
+    s.push(lit("z"));
+    r.segments = s;
+    return repository_cache_cache_path(lit("rel"), r, Some(lit("dev")));
+}
+
+fn cp_case_b(k: i64) -> Str {
+    if k < 6 { return cp_case_b1(k); };
+    return cp_case_b2(k);
+}
+
+fn cp_case(k: i64) -> Str {
+    if k < 4 { return cp_case_a(k); };
+    return cp_case_b(k);
+}
+
+fn at_text(k: i64, unused: u64) -> Str {
+    if k == 1 { return lit("1700000000000"); };
+    if k == 2 { return lit("1700000000000.5"); };
+    if k == 3 { return lit("1.7e12"); };
+    if k == 4 { return lit("0"); };
+    if k == 5 { return lit("-5"); };
+    if k == 6 { return lit("abc"); };
+    if k == 9 { return lit("1700000000000x"); };
+    if k == 10 { return lit(" 42"); };
+    if k == 11 { return lit("4_2"); };
+    if k == 12 { return lit("0x1p10"); };
+    if k == 13 { return lit("inf"); };
+    if k == 14 { return lit(".5"); };
+    if k == 15 { return lit("5."); };
+    if k == 16 { return lit("1e-3"); };
+    return lit("123.456e2");
+}
+
+fn at_kv_field(k: i64) -> JsonTField {
+    if k == 7 {
+        return JsonTField { key: lit("attemptedAt"), value: JsonT::JString(lit("1700000000000")) };
+    } else if k == 8 {
+        return JsonTField { key: lit("other"), value: JsonT::JNumber(lit("1")) };
+    };
+    return JsonTField { key: lit("attemptedAt"), value: JsonT::JNumber(at_text(k, 0)) };
+}
+
+fn at_kv(k: i64) -> Option<JsonT> {
+    if k == 0 { return None; };
+    if k == 17 { return Some(JsonT::JNull); };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(at_kv_field(k));
+    return Some(JsonT::JObject(fields));
+}
+
+fn fm_at(k: i64) -> f64 {
+    if k == 0 { return 1700000000000.0; };
+    if k == 1 { return 1700000000000.4; };
+    if k == 2 { return 1700000000000.5; };
+    if k == 3 { return 1700000000001.5; };
+    if k == 4 { return 1700000000002.5; };
+    if k == 5 { return 0.5; };
+    if k == 6 { return 1.5; };
+    if k == 7 { return 2.5; };
+    if k == 8 { return 3.5; };
+    if k == 9 { return 0.0; };
+    if k == 10 { return 0.4999; };
+    if k == 11 { return 999999999999999.0; };
+    return 123456789.25;
+}
+
+fn tr_at(k: i64, unused: Str) -> Str {
+    if k == 0 { return lit("  hello  "); };
+    if k == 1 {
+        let v: Vec<u8> = Vec::new();
+        v.push(9);
+        v.push(10);
+        v.push(13);
+        v.push(32);
+        v.push(120);
+        v.push(32);
+        v.push(12);
+        return str_from_vec(v);
+    };
+    if k == 2 {
+        let v: Vec<u8> = Vec::new();
+        v.push(11);
+        v.push(32);
+        v.push(120);
+        v.push(32);
+        v.push(11);
+        return str_from_vec(v);
+    };
+    if k == 3 { return str_empty(); };
+    if k == 4 { return lit("   "); };
+    if k == 5 { return lit("a b"); };
+    let v: Vec<u8> = Vec::new();
+    v.push(12);
+    v.push(12);
+    return str_from_vec(v);
+}
+
+fn plan_word(action: RcAction, branch: Option<Str>) -> Str {
+    let path: Str = repository_cache_cache_path(lit("/repos"), ref_local(), branch);
+    match action {
+        RcAction::Clone => { return str_cat(lit("ok cloned "), path); },
+        RcAction::FetchReset(unused) => { return str_cat(lit("ok refreshed "), path); },
+        RcAction::CachedAction => { return str_cat(lit("ok cached "), path); },
+        RcAction::InvalidBranchAction(m) => { return str_cat(lit("err "), esc(m)); }
+    }
+    return lit("");
+}
+
+fn en_line(tag: string, action: RcAction, branch: Option<Str>) {
+    str_println(str_cat(str_cat(lit(tag), lit(" ")), plan_word(action, branch)));
+}
+
+fn run_vb_eu_cp(unused: bool) {
+    let k: i64 = 0;
+    while k < 15 {
+        let line: Str = str_cat(lit("VB"), i64s(k));
+        line = str_cat(line, match repository_cache_validate_branch(vb_at(k, true)) {
+            Ok(unused) => { lit(" ok") },
+            Err(m) => { str_cat(lit(" err "), esc(m)) }
+        });
+        str_println(line);
+        k = k + 1;
+    }
+    k = 0;
+    while k < 10 {
+        str_println(str_cat(str_cat(lit("EU"), i64s(k)), str_cat(lit(" "), esc(repository_cache_encode_uri_component(eu_at(k, 0))))));
+        k = k + 1;
+    }
+    k = 0;
+    while k < 8 {
+        str_println(str_cat(str_cat(lit("CP"), i64s(k)), str_cat(lit(" "), esc(cp_case(k)))));
+        k = k + 1;
+    }
+}
+
+fn run_em_at_fm_tr(unused: i64) {
+    str_println(str_cat(lit("EM0 "), esc(repository_cache_error_message(RcError::InvalidBranch(lit("bad branch"))))));
+    str_println(str_cat(lit("EM1 "), esc(repository_cache_error_message(RcError::CloneFailed(lit("Failed to clone x: y"))))));
+    str_println(str_cat(lit("EM2 "), esc(repository_cache_error_message(RcError::FetchFailed(lit("Failed to fetch x: y"))))));
+    let k: i64 = 0;
+    while k < 19 {
+        let line: Str = str_cat(str_cat(lit("AT"), i64s(k)), lit(" "));
+        let at: Option<u64> = repository_cache_attempted_at(at_kv(k));
+        line = str_cat(line, match at {
+            Some(bits) => { i64s(bits as i64) },
+            None => { lit("none") }
+        });
+        str_println(line);
+        k = k + 1;
+    }
+    k = 0;
+    while k < 13 {
+        str_println(str_cat(str_cat(lit("FM"), i64s(k)), str_cat(lit(" "), repository_cache_format_ms(fm_at(k)))));
+        k = k + 1;
+    }
+    k = 0;
+    while k < 7 {
+        str_println(str_cat(str_cat(lit("TR"), i64s(k)), str_cat(lit(" "), esc(rc_string_trim(tr_at(k, lit("")))))));
+        k = k + 1;
+    }
+}
+
+fn run_en_a1(remote: Str, t0: f64) {
+    en_line("EN1", repository_cache_plan(None, None, remote, RcRefresh::Daily, None, t0), None);
+    str_println(str_cat(lit("KV1 "), repository_cache_format_ms(t0)));
+    en_line("EN2", repository_cache_plan(None, Some(remote), remote, RcRefresh::Daily, Some(f64_to_bits(t0)), t0 + 1000.0), None);
+    en_line("EN3", repository_cache_plan(None, Some(remote), remote, RcRefresh::Forced, Some(f64_to_bits(t0)), t0 + 1000.0), None);
+}
+
+fn run_en_a2(remote: Str, t0: f64, unused: i64) {
+    en_line("EN4", repository_cache_plan(None, Some(remote), remote, RcRefresh::Daily, Some(f64_to_bits(t0 + 1000.0)), t0 + 1000.0 + 86400000.0), None);
+    en_line("EN5", repository_cache_plan(None, Some(remote), remote, RcRefresh::Never, Some(f64_to_bits(t0 + 1000.0 + 86400000.0)), t0 + 1000.0 + 86400000.0), None);
+    en_line("EN6", repository_cache_plan(Some(lit("-bad")), None, remote, RcRefresh::Daily, None, t0 + 1000.0 + 86400000.0), Some(lit("-bad")));
+}
+
+fn run_en_a(remote: Str, t0: f64, unused: bool) {
+    run_en_a1(remote, t0);
+    run_en_a2(remote, t0, 0);
+}
+
+fn run_en_b1(t0: f64, remote: Str) {
+    en_line("EN7", repository_cache_plan(Some(lit("main")), None, remote, RcRefresh::Daily, None, t0 + 1000.0 + 86400000.0), Some(lit("main")));
+    en_line("EN8", repository_cache_plan(Some(lit("main")), Some(remote), remote, RcRefresh::Daily, Some(f64_to_bits(t0 + 1000.0 + 86400000.0)), t0 + 1000.0 + 86400000.0), Some(lit("main")));
+}
+
+fn run_en_b2(t0: f64, remote: Str, unused: bool) {
+    let a9: RcAction = repository_cache_plan(Some(lit("nosuch")), None, remote, RcRefresh::Daily, None, t0 + 1000.0 + 86400000.0);
+    match a9 {
+        RcAction::Clone => {
+            let msg: Str = repository_cache_clone_failed_message(remote, lit("stderr"));
+            if rc_starts_with("Failed to clone SRC: ", msg) {
+                str_println(lit("EN9 err clone-failed prefix-ok"));
+            } else {
+                str_println(lit("EN9 err clone-failed prefix-BAD"));
+            };
+        },
+        _ => { str_println(lit("EN9 unexpected-plan")); }
+    }
+    en_line("EN10", repository_cache_plan(None, Some(lit("/nonexistent")), remote, RcRefresh::Daily, Some(f64_to_bits(t0 + 1000.0 + 86400000.0)), t0 + 1000.0 + 86400000.0), None);
+}
+
+fn run_en_b(t0: f64, remote: Str) {
+    run_en_b1(t0, remote);
+    run_en_b2(t0, remote, true);
+}
+
+fn run_en_c(remote: Str, t0: f64, unused: i64) {
+    let a11: RcAction = repository_cache_plan(None, Some(remote), remote, RcRefresh::Forced, Some(f64_to_bits(t0 + 1000.0 + 86400000.0)), t0 + 2000.0 + 86400000.0);
+    match a11 {
+        RcAction::FetchReset(unused) => {
+            let msg: Str = repository_cache_fetch_failed_message(remote, lit("stderr"));
+            if rc_starts_with("Failed to fetch SRC: ", msg) {
+                str_println(lit("EN11 err fetch-failed prefix-ok"));
+            } else {
+                str_println(lit("EN11 err fetch-failed prefix-BAD"));
+            };
+        },
+        _ => { str_println(lit("EN11 unexpected-plan")); }
+    }
+    str_println(str_cat(lit("KV11 "), repository_cache_format_ms(t0 + 2000.0 + 86400000.0)));
+    en_line("EN12", repository_cache_plan(None, Some(remote), remote, RcRefresh::Forced, Some(f64_to_bits(t0 + 2000.0 + 86400000.0)), t0 + 2000.0 + 86400000.0), None);
+}
+
+fn main() -> i32 {
+    run_vb_eu_cp(true);
+    run_em_at_fm_tr(0);
+    let remote: Str = lit("SRC");
+    let t0: f64 = 1700000000000.0;
+    run_en_a(remote, t0, true);
+    run_en_b(t0, remote);
+    run_en_c(remote, t0, 0);
+    return 0;
+}

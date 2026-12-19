@@ -1,0 +1,591 @@
+// Repository_cache -- SLA port of lib/repository_cache.ml
+// (materializes a repository reference into the repos cache:
+// clone when missing/stale/mismatched, refresh at most daily
+// with the attempt timestamp persisted in KV, per-path lock).
+//
+// Ported for real (all pure decision logic):
+//   - error types + error_message
+//   - Repository.validate_branch (exact rule + message),
+//     encode_uri_component, cache_path (Filename.concat fold
+//     over host ':' segments + segments, "@"+encoded branch)
+//   - the ensure decision: branch validation short-circuits
+//     before any IO; origin match + refresh policy (Forced /
+//     Never / Daily with attemptedAt >= day_ms) decides
+//     Cached vs FetchReset vs Clone; reset target is
+//     origin/<branch> or origin/HEAD; a refresh records the
+//     attempt BEFORE fetching, a clone records it after
+//     success (encoded in RcAction)
+//   - attemptedAt KV decoding (Json.find "attemptedAt" ->
+//     Number text -> float_of_string_opt) and the record text
+//     (Printf "%.0f", round-half-even)
+//   - the exact failure message builders with String.trim
+//
+// Stubbed (GAPS.md G19): host execution -- run_capture/git
+// subprocesses, checkout_origin's git config probe, the
+// per-path Mutex table (G11), remove_tree/mkdir_p filesystem
+// mutation. repository_cache_ensure validates the branch and
+// computes the cache path for real, then traps 9701 at the
+// host boundary instead of fabricating a checkout.
+//
+// Representation mappings: string -> Str (G1); KV Json ->
+// JsonT (json crate); float ms values are f64 scalars (exact);
+// Repository.reference -> RcReference data (only host/segments/
+// remote are read by this module).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+enum RcRefresh {
+    Daily,
+    Forced,
+    Never,
+}
+
+enum RcStatus {
+    Cloned,
+    Refreshed,
+    Cached,
+}
+
+struct RcResult {
+    status: RcStatus,
+    local_path: Str,
+}
+
+enum RcError {
+    InvalidBranch(Str),
+    CloneFailed(Str),
+    FetchFailed(Str),
+}
+
+struct RcReference {
+    host: Str,
+    path: Str,
+    segments: Vec<Str>,
+    repo: Str,
+    remote: Str,
+    label: Str,
+    protocol: Option<Str>,
+}
+
+enum RcAction {
+    Clone,
+    FetchReset(Str),
+    CachedAction,
+    InvalidBranchAction(Str),
+}
+
+fn repository_cache_error_message(error: RcError) -> Str {
+    return match error {
+        RcError::InvalidBranch(m) => { m },
+        RcError::CloneFailed(m) => { m },
+        RcError::FetchFailed(m) => { m }
+    };
+}
+
+fn repository_cache_day_ms() -> f64 {
+    return 86400000.0;
+}
+
+// --- Repository surface (lib/repository.ml) ---
+
+fn rc_starts_with(prefix: string, text: Str) -> bool {
+    let p: Str = str_from_string(prefix);
+    if text.len < p.len { return false; };
+    return str_equal(str_sub(text, 0, p.len), p);
+}
+
+fn rc_contains_sub(text: Str, sub: string) -> bool {
+    let needle: Str = str_from_string(sub);
+    if needle.len == 0 { return true; };
+    if text.len < needle.len { return false; };
+    let i: u64 = 0;
+    let found: bool = false;
+    while i + needle.len <= text.len && !found {
+        if str_equal(str_sub(text, i, needle.len), needle) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn rc_branch_valid_char(b: i64) -> bool {
+    if b >= 65 && b <= 90 { return true; };
+    if b >= 97 && b <= 122 { return true; };
+    if b >= 48 && b <= 57 { return true; };
+    return b == 47 || b == 95 || b == 46 || b == 45;
+}
+
+fn rc_invalid_branch_message() -> Str {
+    return str_from_string("Branch must contain only alphanumeric characters, /, _, ., and -, and cannot start with - or contain ..");
+}
+
+fn repository_cache_validate_branch(branch: Str) -> Result<bool, Str> {
+    let ok: bool = branch.len != 0;
+    let i: u64 = 0;
+    while i < branch.len && ok {
+        if !rc_branch_valid_char(str_byte(branch, i)) { ok = false; };
+        i = i + 1;
+    }
+    if ok && rc_starts_with("-", branch) { ok = false; };
+    if ok && rc_contains_sub(branch, "..") { ok = false; };
+    if ok { return Ok(true); };
+    return Err(rc_invalid_branch_message());
+}
+
+fn rc_hex_digit(n: i64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (55 + n) as u8;
+}
+
+fn rc_uri_unreserved(b: i64) -> bool {
+    if b >= 65 && b <= 90 { return true; };
+    if b >= 97 && b <= 122 { return true; };
+    if b >= 48 && b <= 57 { return true; };
+    // - _ . ! ~ * ' ( )
+    return b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41;
+}
+
+fn repository_cache_encode_uri_component(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        let b: i64 = str_byte(text, i);
+        if rc_uri_unreserved(b) {
+            out.push(b as u8);
+        } else {
+            out.push(37);
+            out.push(rc_hex_digit(b >> 4));
+            out.push(rc_hex_digit(b & 15));
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn rc_split_colon(s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == 58 {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
+
+fn rc_concat_all(base: Str, parts: Vec<Str>) -> Str {
+    let i: i64 = 0;
+    while i < len(parts) {
+        base = filename_concat(base, parts[i]);
+        i = i + 1;
+    }
+    return base;
+}
+
+fn rc_branch_suffix(base: Str, branch: Option<Str>) -> Str {
+    match branch {
+        Some(b) => {
+            if b.len != 0 {
+                return str_cat(str_cat(base, str_from_string("@")), repository_cache_encode_uri_component(b));
+            };
+            return base;
+        },
+        None => { return base; }
+    }
+    return base;
+}
+
+fn repository_cache_cache_path(root: Str, reference: RcReference, branch: Option<Str>) -> Str {
+    let segments: Vec<Str> = reference.segments;
+    let base: Str = rc_concat_all(root, rc_split_colon(reference.host));
+    base = rc_concat_all(base, segments);
+    return rc_branch_suffix(base, branch);
+}
+
+fn repository_cache_kv_key(local_path: Str) -> Str {
+    return str_cat(str_from_string("repository-cache:"), local_path);
+}
+
+// --- ensure decision ---
+
+fn repository_cache_plan(
+    branch: Option<Str>,
+    origin: Option<Str>,
+    remote: Str,
+    refresh: RcRefresh,
+    attempted_at_bits: Option<u64>,
+    now_ms: f64
+) -> RcAction {
+    match branch {
+        Some(b) => {
+            match repository_cache_validate_branch(b) {
+                Ok(unused) => {},
+                Err(m) => { return RcAction::InvalidBranchAction(m); }
+            }
+        },
+        None => {}
+    }
+    let origin_matches: bool = match origin {
+        Some(o) => { str_equal(o, remote) },
+        None => { false }
+    };
+    if !origin_matches { return RcAction::Clone; };
+    let due: bool = match refresh {
+        RcRefresh::Forced => { true },
+        RcRefresh::Never => { false },
+        RcRefresh::Daily => {
+            match attempted_at_bits {
+                None => { true },
+                Some(bits) => { now_ms - f64_from_bits(bits) >= repository_cache_day_ms() }
+            }
+        }
+    };
+    if !due { return RcAction::CachedAction; };
+    let target: Str = match branch {
+        Some(b) => { str_cat(str_from_string("origin/"), b) },
+        None => { str_from_string("origin/HEAD") }
+    };
+    return RcAction::FetchReset(target);
+}
+
+
+// --- float text parsing (float_of_string surface) ---
+
+fn rc_digit_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    return 0 - 1;
+}
+
+fn rc_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 87; };
+    if b >= 65 && b <= 70 { return b - 55; };
+    return 0 - 1;
+}
+
+fn rc_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn rc_pow10(e: i64) -> f64 {
+    let r: f64 = 1.0;
+    if e >= 0 {
+        while e > 0 {
+            r = r * 10.0;
+            e = e - 1;
+        }
+    } else {
+        while e < 0 {
+            r = r / 10.0;
+            e = e + 1;
+        }
+    };
+    return r;
+}
+
+fn rc_parse_float(text: Str) -> Option<u64> {
+    let n: i64 = text.len as i64;
+    if n == 0 { return None; };
+    let i: i64 = 0;
+    while i < n && (str_byte(text, i as u64) == 32 || str_byte(text, i as u64) == 9 || str_byte(text, i as u64) == 10 || str_byte(text, i as u64) == 11 || str_byte(text, i as u64) == 12 || str_byte(text, i as u64) == 13) {
+        i = i + 1;
+    }
+    if i >= n { return None; };
+    let neg: bool = false;
+    let b0: i64 = str_byte(text, i as u64);
+    if b0 == 45 {
+        neg = true;
+        i = i + 1;
+    } else if b0 == 43 {
+        i = i + 1;
+    };
+    if i >= n { return None; };
+    let rest: Str = rc_lowercase(str_sub(text, i as u64, (n - i) as u64));
+    if str_equal(rest, str_from_string("inf")) || str_equal(rest, str_from_string("infinity")) {
+        if neg { return Some(18442240474082181120); };
+        return Some(9218868437227405312);
+    };
+    if str_equal(rest, str_from_string("nan")) {
+        return Some(9221120237041090560);
+    };
+    if i + 1 < n && str_byte(text, i as u64) == 48 && (str_byte(text, (i + 1) as u64) == 120 || str_byte(text, (i + 1) as u64) == 88) {
+        return rc_parse_hex_float(text, i + 2, neg);
+    };
+    return rc_parse_decimal_float(text, i, neg);
+}
+
+fn rc_parse_decimal_float(text: Str, start: i64, neg: bool) -> Option<u64> {
+    let n: i64 = text.len as i64;
+    let i: i64 = start;
+    let mantissa: f64 = 0.0;
+    let int_digits: i64 = 0;
+    let frac_digits: i64 = 0;
+    let seen_dot: bool = false;
+    let exp10: i64 = 0;
+    let done: bool = false;
+    while i < n && !done {
+        let b: i64 = str_byte(text, i as u64);
+        let d: i64 = rc_digit_val(b);
+        if d >= 0 {
+            mantissa = mantissa * 10.0 + d as f64;
+            if seen_dot { frac_digits = frac_digits + 1; } else { int_digits = int_digits + 1; };
+            i = i + 1;
+        } else if b == 46 && !seen_dot {
+            seen_dot = true;
+            i = i + 1;
+        } else if b == 95 {
+            if int_digits + frac_digits == 0 { return None; };
+            i = i + 1;
+        } else {
+            done = true;
+        };
+    }
+    if int_digits + frac_digits == 0 { return None; };
+    if i < n {
+        let b: i64 = str_byte(text, i as u64);
+        if b != 101 && b != 69 { return None; };
+        i = i + 1;
+        let exp_neg: bool = false;
+        if i < n && str_byte(text, i as u64) == 45 {
+            exp_neg = true;
+            i = i + 1;
+        } else if i < n && str_byte(text, i as u64) == 43 {
+            i = i + 1;
+        };
+        let exp_val: i64 = 0;
+        let exp_digits: i64 = 0;
+        while i < n {
+            let d: i64 = rc_digit_val(str_byte(text, i as u64));
+            if d < 0 { return None; };
+            exp_val = exp_val * 10 + d;
+            exp_digits = exp_digits + 1;
+            i = i + 1;
+        }
+        if exp_digits == 0 { return None; };
+        if exp_neg { exp10 = 0 - exp_val; } else { exp10 = exp_val; };
+    };
+    let value: f64 = mantissa * rc_pow10(exp10 - frac_digits);
+    if neg { return Some(f64_to_bits(0.0 - value)); };
+    return Some(f64_to_bits(value));
+}
+
+fn rc_parse_hex_float(text: Str, start: i64, neg: bool) -> Option<u64> {
+    let n: i64 = text.len as i64;
+    let i: i64 = start;
+    let mantissa: f64 = 0.0;
+    let digits: i64 = 0;
+    let frac_hex: i64 = 0;
+    let seen_dot: bool = false;
+    let done: bool = false;
+    while i < n && !done {
+        let b: i64 = str_byte(text, i as u64);
+        let d: i64 = rc_hex_val(b);
+        if d >= 0 {
+            mantissa = mantissa * 16.0 + d as f64;
+            digits = digits + 1;
+            if seen_dot { frac_hex = frac_hex + 1; };
+            i = i + 1;
+        } else if b == 46 && !seen_dot {
+            seen_dot = true;
+            i = i + 1;
+        } else if b == 95 {
+            if digits == 0 { return None; };
+            i = i + 1;
+        } else {
+            done = true;
+        };
+    }
+    if digits == 0 { return None; };
+    let exp2: i64 = 0;
+    if i < n {
+        let b: i64 = str_byte(text, i as u64);
+        if b != 112 && b != 80 { return None; };
+        i = i + 1;
+        let exp_neg: bool = false;
+        if i < n && str_byte(text, i as u64) == 45 {
+            exp_neg = true;
+            i = i + 1;
+        } else if i < n && str_byte(text, i as u64) == 43 {
+            i = i + 1;
+        };
+        let exp_val: i64 = 0;
+        let exp_digits: i64 = 0;
+        while i < n {
+            let d: i64 = rc_digit_val(str_byte(text, i as u64));
+            if d < 0 { return None; };
+            exp_val = exp_val * 10 + d;
+            exp_digits = exp_digits + 1;
+            i = i + 1;
+        }
+        if exp_digits == 0 { return None; };
+        if exp_neg { exp2 = 0 - exp_val; } else { exp2 = exp_val; };
+    };
+    let scale: f64 = 1.0;
+    let e: i64 = exp2 - frac_hex * 4;
+    if e >= 0 {
+        while e > 0 {
+            scale = scale * 2.0;
+            e = e - 1;
+        }
+    } else {
+        while e < 0 {
+            scale = scale / 2.0;
+            e = e + 1;
+        }
+    };
+    let value: f64 = mantissa * scale;
+    if neg { return Some(f64_to_bits(0.0 - value)); };
+    return Some(f64_to_bits(value));
+}
+
+// Returns the f64 bit pattern (Option<f64> is f64 aggregate
+// storage, G6); callers convert with f64_from_bits.
+fn repository_cache_attempted_at(kv_value: Option<JsonT>) -> Option<u64> {
+    match kv_value {
+        Some(v) => {
+            match v {
+                JsonT::JObject(fields) => {
+                    let fs: Vec<JsonTField> = fields;
+                    match json_find_in_fields(str_from_string("attemptedAt"), &fs) {
+                        Some(found) => {
+                            match found {
+                                JsonT::JNumber(text) => { return rc_parse_float(text); },
+                                _ => { return None; }
+                            }
+                        },
+                        None => { return None; }
+                    }
+                },
+                _ => { return None; }
+            }
+        },
+        None => { return None; }
+    }
+    return None;
+}
+
+// --- record text / failure messages ---
+
+fn rc_i64_str(n: i64, unused: bool) -> Str {
+    if n == 0 { return str_from_string("0"); };
+    let neg: bool = n < 0;
+    let m: i64 = n;
+    if neg { m = 0 - n; };
+    let digits: Vec<u8> = Vec::new();
+    while m > 0 {
+        digits.push((48 + (m % 10)) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn rc_round_half_even(x: f64) -> i64 {
+    // x >= 0 assumed by caller
+    let fl: i64 = x as i64;
+    let frac: f64 = x - fl as f64;
+    if frac > 0.5 { return fl + 1; };
+    if frac == 0.5 && fl % 2 != 0 { return fl + 1; };
+    return fl;
+}
+
+// Printf "%.0f" of the ms value (round-half-even).
+fn repository_cache_format_ms(ms: f64) -> Str {
+    let bits: u64 = f64_to_bits(ms);
+    let exp: u64 = (bits >> 52) & 2047;
+    if exp == 2047 {
+        let mant: u64 = bits & 4503599627370495;
+        if mant != 0 { return str_from_string("nan"); };
+        if bits >> 63 == 1 { return str_from_string("-inf"); };
+        return str_from_string("inf");
+    };
+    let neg: bool = bits >> 63 == 1;
+    let mag: f64 = ms;
+    if neg { mag = 0.0 - ms; };
+    let rounded: i64 = rc_round_half_even(mag);
+    let body: Str = rc_i64_str(rounded, true);
+    if neg { return str_cat(str_from_string("-"), body); };
+    return body;
+}
+
+fn rc_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+fn rc_string_trim(text: Str) -> Str {
+    let n: i64 = text.len as i64;
+    let lo: i64 = 0;
+    while lo < n && rc_trim_byte(str_byte(text, lo as u64)) {
+        lo = lo + 1;
+    }
+    let hi: i64 = n;
+    while hi > lo && rc_trim_byte(str_byte(text, (hi - 1) as u64)) {
+        hi = hi - 1;
+    }
+    return str_sub(text, lo as u64, (hi - lo) as u64);
+}
+
+fn repository_cache_clone_failed_message(remote: Str, stderr: Str) -> Str {
+    let s: Str = str_cat(str_from_string("Failed to clone "), remote);
+    s = str_cat(s, str_from_string(": "));
+    return str_cat(s, rc_string_trim(stderr));
+}
+
+fn repository_cache_fetch_failed_message(remote: Str, stderr: Str) -> Str {
+    let s: Str = str_cat(str_from_string("Failed to fetch "), remote);
+    s = str_cat(s, str_from_string(": "));
+    return str_cat(s, rc_string_trim(stderr));
+}
+
+fn repository_cache_refresh_failed_message(remote: Str, stderr: Str) -> Str {
+    let s: Str = str_cat(str_from_string("Failed to refresh "), remote);
+    s = str_cat(s, str_from_string(": "));
+    return str_cat(s, rc_string_trim(stderr));
+}
+
+// --- host boundary (G19) ---
+
+fn rc_host_stub() {
+    panic(9701);
+}
+
+// ensure: branch validation and cache path are real; the
+// locked clone/fetch execution is host work (git subprocesses,
+// KV writes, per-path mutex) and traps at the boundary.
+fn repository_cache_ensure(
+    repos: Str,
+    branch: Option<Str>,
+    reference: RcReference
+) -> Result<RcResult, RcError> {
+    match branch {
+        Some(b) => {
+            match repository_cache_validate_branch(b) {
+                Ok(unused) => {},
+                Err(m) => { return Err(RcError::InvalidBranch(m)); }
+            }
+        },
+        None => {}
+    }
+    let local_path: Str = repository_cache_cache_path(repos, reference, branch);
+    rc_host_stub();
+    return Ok(RcResult { status: RcStatus::Cached, local_path: local_path });
+}
