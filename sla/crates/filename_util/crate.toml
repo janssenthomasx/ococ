@@ -1,0 +1,4 @@
+name = "filename_util"
+deps = ["str_util"]
+entry = "src/filename_util.sla"
+oracle = "OCaml Filename (stdlib)"

@@ -1,0 +1,100 @@
+// Differential harness for filename_util. Canonical lines;
+// filename_util_oracle.ml prints the identical format from
+// OCaml stdlib Filename/String.
+@import "../src/filename_util.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn cat_case(d: string, f: string) {
+    let ds: Str = lit(d);
+    let fs: Str = lit(f);
+    let out: Str = lit("concat(");
+    out = str_cat(out, esc(ds));
+    out = str_cat(out, lit(","));
+    out = str_cat(out, esc(fs));
+    out = str_cat(out, lit(")="));
+    out = str_cat(out, esc(filename_concat(ds, fs)));
+    str_println(out);
+}
+
+fn dir_case(p: string) {
+    let ps: Str = lit(p);
+    let out: Str = lit("dirname(");
+    out = str_cat(out, esc(ps));
+    out = str_cat(out, lit(")="));
+    out = str_cat(out, esc(filename_dirname(ps)));
+    str_println(out);
+}
+
+fn split_case(s: string) {
+    let ss: Str = lit(s);
+    let parts: Vec<Str> = str_split_on_char(58, ss);
+    let out: Str = lit("split(");
+    out = str_cat(out, esc(ss));
+    out = str_cat(out, lit(")=["));
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        out = str_cat(out, esc(parts[i]));
+        i = i + 1;
+    }
+    out = str_cat(out, lit("]"));
+    str_println(out);
+}
+
+fn main() {
+    cat_case("a", "b");
+    cat_case("a/", "b");
+    cat_case("", "b");
+    cat_case("a", "/b");
+    cat_case("/", "b");
+    cat_case("a", "");
+    cat_case(".", "b");
+    cat_case("a//", "b");
+    cat_case("", "");
+    cat_case("a/b", "c/d");
+    dir_case("a/b");
+    dir_case("a");
+    dir_case("/a");
+    dir_case("a/");
+    dir_case("/");
+    dir_case("");
+    dir_case("a/b/c");
+    dir_case("a//b");
+    dir_case("//a");
+    dir_case("a/b/");
+    dir_case(".");
+    dir_case("..");
+    dir_case("../x");
+    split_case("");
+    split_case("a");
+    split_case("a:");
+    split_case(":a");
+    split_case("::");
+    split_case("a:b:c");
+    split_case("a::b");
+    split_case(":");
+}

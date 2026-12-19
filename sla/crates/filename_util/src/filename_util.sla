@@ -1,0 +1,62 @@
+// Filename_util -- Unix Filename.concat / Filename.dirname and
+// String.split_on_char equivalents used by the ococ port
+// (which_util, bun_path, model_preference, location paths).
+// Semantics verified against OCaml 4.14.1 Filename (2026-12-19):
+//   concat "a" "b" = "a/b"    concat "a/" "b" = "a/b"
+//   concat "" "b" = "b"       concat "a" "/b" = "a//b"
+//   concat "/" "b" = "/b"     concat "a" "" = "a/"
+//   dirname "a/b" = "a"       dirname "a" = "."
+//   dirname "/a" = "/"        dirname "a/" = "."
+//   dirname "/" = "/"         dirname "" = "."
+@import "../../str_util/src/str_util.sla"
+
+fn filename_concat(dir: Str, file: Str) -> Str {
+    if dir.len == 0 { return file; };
+    if str_byte(dir, dir.len - 1) == 47 { return str_cat(dir, file); };
+    return str_cat(str_cat(dir, str_from_string("/")), file);
+}
+
+fn filename_dirname(path: Str) -> Str {
+    // Strip trailing slashes; an all-slash path keeps "/".
+    let end: u64 = path.len;
+    while end > 0 && str_byte(path, end - 1) == 47 {
+        end = end - 1;
+    }
+    if end == 0 {
+        if path.len == 0 { return str_from_string("."); };
+        return str_from_string("/");
+    };
+    // Last slash within [0, end).
+    let slash: i64 = -1;
+    let i: u64 = 0;
+    while i < end {
+        if str_byte(path, i) == 47 { slash = i as i64; };
+        i = i + 1;
+    }
+    if slash < 0 { return str_from_string("."); };
+    if slash == 0 { return str_from_string("/"); };
+    // Prefix up to slash, with its own trailing slashes stripped.
+    let pend: u64 = slash as u64;
+    while pend > 0 && str_byte(path, pend - 1) == 47 {
+        pend = pend - 1;
+    }
+    if pend == 0 { return str_from_string("/"); };
+    return str_sub(path, 0, pend);
+}
+
+// OCaml String.split_on_char: "" -> [""], "a:" -> ["a"; ""],
+// ":a" -> [""; "a"], "::" -> [""; ""; ""].
+fn str_split_on_char(sep: i64, s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == sep {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
