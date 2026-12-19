@@ -2243,6 +2243,14 @@ let permission_request_json (request : Permission.request) =
       | Some save ->
           [ ("save", Json.Array (List.map (fun s -> Json.String s) save)) ]
       | None -> [])
+    @
+    (let metadata_fields =
+       Permission.metadata_json_of_request request
+       @ (if request.required then [ ("required", Json.Bool true) ] else [])
+     in
+     match metadata_fields with
+     | [] -> []
+     | fields -> [ ("metadata", Json.Object fields) ])
     @ (match request.source with
       | Some source ->
           [
@@ -2257,15 +2265,7 @@ let permission_request_json (request : Permission.request) =
       | None -> [])
     @ (match request.message with
       | Some message -> [ ("message", Json.String message) ]
-      | None -> [])
-    @
-    let metadata_fields =
-      Permission.metadata_json_of_request request
-      @ (if request.required then [ ("required", Json.Bool true) ] else [])
-    in
-    match metadata_fields with
-    | [] -> []
-    | fields -> [ ("metadata", Json.Object fields) ])
+      | None -> []))
 
 let permission_not_found request_id =
   error "PermissionNotFoundError"
@@ -2346,27 +2346,69 @@ let session_permission_create ctx request params =
                 if ctx.project_id <> "" then ctx.project_id
                 else Project_id.resolve ctx.directory
               in
+              (* metadata is Record<string, unknown>: keep native
+                 values on the wire (files rides separately). *)
+              let metadata_json =
+                match Json.find "metadata" payload with
+                | Some (Json.Object fields) ->
+                    Some
+                      (List.filter_map
+                         (fun (key, value) ->
+                           if key = "files" then None
+                           else
+                             Some
+                               (key, Session_cmd.message_json_of_json value))
+                         fields)
+                | _ -> None
+              in
               let request =
-                Permission.make_request ?id ?save ?source ~metadata ?files
-                  ~scope ~session_id ~action ~resources ()
+                Permission.make_request ?id ?save ?source ~metadata
+                  ?metadata_json ?files ~scope ~session_id ~action ~resources
+                  ()
               in
               (* handlers/permission.ts calls the same evaluateInput
                  as tools: agent+session rules, saved approvals and
                  managed policy, in that order. *)
               let saved =
-                !(Server_gap.collection Server_gap.default_state
-                    "permission_saved")
-                |> List.filter_map (fun item ->
-                       match
-                         ( Json.find "projectID" item,
-                           Json.find "action" item,
-                           Json.find "resource" item )
-                       with
-                       | Some (Json.String project), Some (Json.String a),
-                         Some (Json.String r)
-                         when project = scope ->
-                           Some (a, r)
-                       | _ -> None)
+                let from_collection =
+                  !(Server_gap.collection Server_gap.default_state
+                      "permission_saved")
+                  |> List.filter_map (fun item ->
+                         match
+                           ( Json.find "projectID" item,
+                             Json.find "action" item,
+                             Json.find "resource" item )
+                         with
+                         | Some (Json.String project), Some (Json.String a),
+                           Some (Json.String r)
+                           when project = scope ->
+                             Some (a, r)
+                         | _ -> None)
+                in
+                (* Saved approvals live in the permission table
+                   (always replies); evaluate against them too. *)
+                let from_db =
+                  match Server_gap.default_state.Server_gap.db with
+                  | None -> []
+                  | Some db -> (
+                      match
+                        Sqlite_store.query db [ "action"; "resource" ]
+                          (Printf.sprintf
+                             "FROM permission WHERE project_id = %s ORDER BY \
+                              time_created ASC"
+                             (Sqlite_store.sql_text scope))
+                      with
+                      | Ok rows ->
+                          List.filter_map
+                            (function
+                              | [ Some a; Some r ] -> Some (a, r)
+                              | _ -> None)
+                            rows
+                      | Error _ -> [])
+                in
+                from_db
+                @ List.filter (fun pair -> not (List.mem pair from_db))
+                    from_collection
               in
               let agent_id =
                 Option.value session.Session.agent ~default:"build"
@@ -2471,6 +2513,43 @@ let session_permission_reply ctx request params =
         | Some (Json.String message) -> Some message
         | _ -> None
       in
+      (* An always reply saves its patterns per project
+         (permission/saved.ts), including asks created through
+         this route with no tool waiter to persist them. *)
+      (if reply = Permission.Always && not pending.required then
+         match pending.save with
+         | Some resources -> (
+             match Server_gap.default_state.Server_gap.db with
+             | None -> ()
+             | Some db ->
+                 let scope =
+                   match pending.scope with
+                   | Some scope when scope <> "" -> scope
+                   | _ ->
+                       if ctx.project_id <> "" then ctx.project_id
+                       else Project_id.resolve ctx.directory
+                 in
+                 let now = int_of_float (Unix.gettimeofday () *. 1000.) in
+                 List.iter
+                   (fun resource ->
+                     ignore
+                       (Sqlite_store.exec db
+                          (Printf.sprintf
+                             "INSERT INTO permission (id, project_id, \
+                              action, resource, time_created, time_updated) \
+                              SELECT %s, %s, %s, %s, %d, %d WHERE NOT EXISTS \
+                              (SELECT 1 FROM permission WHERE project_id = \
+                              %s AND action = %s AND resource = %s);"
+                             (Sqlite_store.sql_text
+                                ("psv_" ^ Message.Identifier.ascending ()))
+                             (Sqlite_store.sql_text scope)
+                             (Sqlite_store.sql_text pending.action)
+                             (Sqlite_store.sql_text resource) now now
+                             (Sqlite_store.sql_text scope)
+                             (Sqlite_store.sql_text pending.action)
+                             (Sqlite_store.sql_text resource))))
+                   resources)
+         | None -> ());
       ignore
         (Permission.resolve_pending ~request_id:pending.id ~reply ?message
            ());
@@ -5266,7 +5345,7 @@ let pv_validate operation (request : Http_server.request) =
       with_payload (fun p -> [ pv_delivery ~required:true p ])
   | "session.form.create" ->
       with_payload (fun p ->
-          [ pv_opt_string ~expected:"Form.ID" ~null_ok:true p "id";
+          [ pv_opt_string ~expected:"Form.ID" ~null_ok:true ~starts_with:"frm_" p "id";
             pv_req_string p "title";
             pv_opt_object ~expected:"Form.Metadata" p "metadata";
             (match Json.find "fields" p with
@@ -5280,7 +5359,7 @@ let pv_validate operation (request : Http_server.request) =
           [ pv_req_object ~expected:"Form.Answer" p "answer" ])
   | "session.permission.create" ->
       with_payload (fun p ->
-          [ pv_opt_string ~expected:"Permission.ID" ~null_ok:true p "id";
+          [ pv_opt_string ~expected:"Permission.ID" ~null_ok:true ~starts_with:"per" p "id";
             pv_req_string p "action";
             pv_array ~required:true ~elem_string:true p "resources";
             pv_array ~elem_string:true p "save";
@@ -5524,7 +5603,9 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
     let video_expected, video_valid = id_regex "video" in
     List.find_map
       (fun check -> check)
-      [ prefix_check "inboxID" "msg_";
+      [ prefix_check "requestID" "per";
+        prefix_check "formID" "frm_";
+        prefix_check "inboxID" "msg_";
         prefix_check "messageID" "msg_";
         prefix_check "ptyID" "pty";
         prefix_check "automationID" "aut_";

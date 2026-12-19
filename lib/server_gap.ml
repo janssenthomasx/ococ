@@ -10929,6 +10929,15 @@ let permission_request_list state =
             | Some save ->
                 [ ("save", Json.Array (List.map (fun s -> Json.String s) save)) ]
             | None -> [])
+          @
+          (let metadata_fields =
+             Permission.metadata_json_of_request request
+             @ (if request.required then [ ("required", Json.Bool true) ]
+                else [])
+           in
+           match metadata_fields with
+           | [] -> []
+           | fields -> [ ("metadata", Json.Object fields) ])
           @ (match request.source with
             | Some source ->
                 [
@@ -10943,16 +10952,7 @@ let permission_request_list state =
             | None -> [])
           @ (match request.message with
             | Some message -> [ ("message", Json.String message) ]
-            | None -> [])
-          @
-          let metadata_fields =
-            Permission.metadata_json_of_request request
-            @ (if request.required then [ ("required", Json.Bool true) ]
-               else [])
-          in
-          match metadata_fields with
-          | [] -> []
-          | fields -> [ ("metadata", Json.Object fields) ]))
+            | None -> [])))
       (Permission.pending_requests ())
   in
   location_data state (Json.Array requests)
