@@ -16,7 +16,7 @@
 // target state, part leftovers); the differential oracle runs
 // the real stage in a temp directory and compares those
 // observables. Message.Identifier.descending (the .part name)
-// is injected as a fact. GAPS.md G25.
+// is injected as a fact. GAPS.md G33.
 //
 // SHA-256: Provider_bedrock.sha256_hex face copied from
 // sla/crates/provider_gateway (sb_sha_ prefix; merge the two

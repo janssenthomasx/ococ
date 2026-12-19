@@ -15,7 +15,7 @@
 // and the 64MiB line/event caps as framing errors. The strict
 // parser caps nesting at 512 where the original recurses
 // unbounded (a >512-deep terminal candidate is treated as
-// non-terminal instead of overflowing; see GAPS.md G26).
+// non-terminal instead of overflowing; see GAPS.md G34).
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
 @import "../../float_bits_util/src/float_bits_util.sla"

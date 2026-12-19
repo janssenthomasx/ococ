@@ -6,7 +6,7 @@
 // os_description line, and the init/enabled state machine.
 // Process effects (env reads, /proc reads, mkdir, file open,
 // stderr announce, mutex-guarded writes) enter as injected
-// facts (GAPS.md G25); dl_init_decision reproduces init's
+// facts (GAPS.md G33); dl_init_decision reproduces init's
 // branching, file naming, announce/error lines and start log
 // lines exactly.
 @import "../../str_util/src/str_util.sla"

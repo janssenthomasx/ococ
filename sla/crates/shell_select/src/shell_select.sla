@@ -4,7 +4,7 @@
 // shape behind the platform parameter (0=Unix, 1=Darwin,
 // 2=Win32). Filesystem/environment effects (PATH search via
 // Which_util.which, stat/access/realpath, /etc/shells, SHELL /
-// COMSPEC env) enter as SsFacts (GAPS.md G25); the service
+// COMSPEC env) enter as SsFacts (GAPS.md G33); the service
 // transforms are callback ids with injected outcomes (G22).
 @import "../../str_util/src/str_util.sla"
 @import "../../project_id/src/project_id.sla"

@@ -11,7 +11,7 @@
 // decision tree. Filesystem/process effects (read_file,
 // Sys.file_exists/is_directory, Unix.realpath, the git
 // rev-list spawn) have no SLA runtime surface yet (GAPS.md G13,
-// G25): they enter as injected facts (PiFacts / PiGitDir), so the
+// G33): they enter as injected facts (PiFacts / PiGitDir), so the
 // decision logic stays behavior-identical and the harness drives
 // it with the same scenarios the oracle builds on disk.
 @import "../../str_util/src/str_util.sla"

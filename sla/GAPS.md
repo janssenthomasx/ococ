@@ -632,3 +632,62 @@ the xiaomao-sla segment through the five gates, not here.
   platform_ignores_case is real via fs.sai. Windows-targeted
   semantics are a repair-round item if the port ever targets
   Windows.
+## G33. Filesystem effects modeled, not executed (session_blob stage)
+
+- Construct: `Session_blob.stage` (lib/session_blob.ml:46-122):
+  mkdir_p, exclusive .part creation, write loop, fsync,
+  chmod 0400/0600, rename, cleanup on every error path.
+- Repro (2026-12-19): the SLA subset has no filesystem
+  surface in this port's harness scope; stage is ported as
+  a decision model over injected SbStageFacts (mkdir/open/
+  write/rename outcomes, target existence, .part name from
+  Message.Identifier.descending) returning the observable
+  outcome (ok, error string, target state, part leftovers,
+  action trace).
+- Expected: a filesystem surface (open/write/fsync/chmod/
+  rename with Unix_error-shaped results) so stage can run
+  for real.
+- Workaround: differential oracle runs the real stage in a
+  temp directory (fresh publish, existing target re-chmod,
+  mkdir under a regular file, pre-created .part EEXIST) and
+  compares observables; the write-error and rename-race
+  branches are model-only (not reproducible deterministically
+  in the oracle) and are marked as such. Note the original
+  binds the Unix_error function-name component as the error
+  string ("mkdir", "openfile"), which the model mirrors.
+
+## G34. Strict JSON parser recursion depth cap (ai_media_outcomes)
+
+- Construct: Stream.Json parse (lib/stream.ml) recurses
+  without a depth bound; the port's local strict parser
+  caps nesting at 512.
+- Repro (2026-12-19): the JSONC path matches lib/json.ml's
+  own 512 cap (lib/json.ml:444, differential 600-deep case
+  agrees); the strict path (Stream.Json, used by
+  default_terminal) has no cap in the original, so a
+  terminal payload nested deeper than 512 would be
+  accepted there but rejected by the port.
+- Expected: unbounded (or stack-bounded) recursion parity
+  on the strict path.
+- Workaround: cap documented in the crate; terminal
+  payloads are shallow in practice, and the differential
+  covers the JSONC depth boundary. A string/comment-aware
+  bracket-depth pre-scan (amo_depth_exceeds) rejects >512
+  before recursing: without it the recursive descent traps
+  the SA interpreter (main exit 236 at 600 deep, observed
+  2026-12-19), silently truncating harness output.
+
+## G35. No float-to-string formatting surface (Printf %g)
+
+- Construct: `Printf.sprintf "%g" seconds`
+  (lib/shell_result.ml:162).
+- Repro (2026-12-19): the SLA subset has no float
+  formatting; f64-to-decimal conversion must be built from
+  bits.
+- Expected: a float formatting intrinsic (shortest
+  round-trip and/or %g-style precision formatting).
+- Workaround: shell_result implements C %g (6 significant
+  digits) exactly: f64 decomposed to m * 2^e, expanded to
+  exact decimal digits with a base-1e9 bignum, rounded
+  half-to-even; differential-verified against OCaml's %g
+  including exact-tie probes (1234565/1234575 ms).
