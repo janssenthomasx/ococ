@@ -1,0 +1,157 @@
+// Differential harness for the session_execution crate.
+// Thread A = me 1, thread B = me 2 (the oracle runs B on a real
+// second thread). Canonical lines mirror
+// session_execution_oracle.ml.
+@import "../src/session_execution.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn bs(v: bool) -> Str {
+    if v { return lit("true"); };
+    return lit("false");
+}
+
+fn str_cmp(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let x: i64 = str_byte(a, i);
+        let y: i64 = str_byte(b, i);
+        if x != y { return x - y; };
+        i = i + 1;
+    }
+    if a.len == b.len { return 0; };
+    if a.len < b.len { return 0 - 1; };
+    return 1;
+}
+
+fn sorted_ids(v: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(out) {
+        let j: i64 = i + 1;
+        while j < len(out) {
+            if str_cmp(out[j], out[i]) < 0 {
+                let tmp: Str = out[i];
+                out[i] = out[j];
+                out[j] = tmp;
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn join_ids(v: Vec<Str>) -> Str {
+    let s: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, v[i]);
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn st_line(state: &SeState, sid: Str) {
+    let s: Str = lit("st ");
+    s = str_cat(s, sid);
+    s = str_cat(s, lit(" active="));
+    s = str_cat(s, bs(se_is_active(state, sid)));
+    s = str_cat(s, lit(" intr="));
+    s = str_cat(s, bs(se_is_interrupted(state, sid)));
+    s = str_cat(s, lit(" ownerA="));
+    s = str_cat(s, bs(se_is_owner(state, sid, 1)));
+    s = str_cat(s, lit(" ownerB="));
+    s = str_cat(s, bs(se_is_owner(state, sid, 2)));
+    str_println(s);
+}
+
+fn active_line(state: &SeState) {
+    str_println(str_cat(lit("active="), join_ids(sorted_ids(se_active(state)))));
+}
+
+fn hook_log_line(state: &SeState) {
+    let s: Str = lit("hooks=[");
+    let i: i64 = 0;
+    while i < len(state.hook_log) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, str_from_string(format("{}", state.hook_log[i].hook_id)));
+        s = str_cat(s, lit(":"));
+        s = str_cat(s, state.hook_log[i].session_id);
+        s = str_cat(s, lit(":"));
+        if state.hook_log[i].failed { s = str_cat(s, lit("fail")); } else { s = str_cat(s, lit("ok")); };
+        i = i + 1;
+    }
+    str_println(str_cat(s, lit("]")));
+}
+
+fn main() -> i64 {
+    let state: SeState = se_new();
+    let s1: Str = lit("s1");
+    let s2: Str = lit("s2");
+    let s3: Str = lit("s3");
+    let s9: Str = lit("s9");
+
+    str_println(str_cat(lit("beginA s1="), bs(se_begin_drain(&state, s1, 1))));
+    st_line(&state, s1);
+    str_println(str_cat(lit("beginB s1="), bs(se_begin_drain(&state, s1, 2))));
+    st_line(&state, s1);
+    str_println(str_cat(lit("claimB s1="), se_claim_name(se_claim_drain(&state, s1, 2))));
+    st_line(&state, s1);
+    str_println(str_cat(lit("claimB s1="), se_claim_name(se_claim_drain(&state, s1, 2))));
+    str_println(str_cat(lit("claimA s1="), se_claim_name(se_claim_drain(&state, s1, 1))));
+    st_line(&state, s1);
+    str_println(str_cat(lit("interrupt s1="), bs(se_interrupt(&state, s1))));
+    st_line(&state, s1);
+    se_finish_drain(&state, s1);
+    str_println(lit("finish s1"));
+    st_line(&state, s1);
+    str_println(str_cat(lit("interrupt s1="), bs(se_interrupt(&state, s1))));
+    str_println(str_cat(lit("claimA s2="), se_claim_name(se_claim_drain(&state, s2, 1))));
+    st_line(&state, s2);
+    str_println(str_cat(lit("interrupt s2="), bs(se_interrupt(&state, s2))));
+    str_println(str_cat(lit("beginB s2="), bs(se_begin_drain(&state, s2, 2))));
+    st_line(&state, s2);
+    se_finish_drain(&state, s2);
+    str_println(lit("finish s2"));
+    str_println(str_cat(lit("beginB s2="), bs(se_begin_drain(&state, s2, 2))));
+    st_line(&state, s2);
+    str_println(str_cat(lit("claimA s2="), se_claim_name(se_claim_drain(&state, s2, 1))));
+    st_line(&state, s2);
+    str_println(str_cat(lit("beginA s3="), bs(se_begin_drain(&state, s3, 1))));
+    active_line(&state);
+    // await_idle: s3 finishes from "another thread" while waiting.
+    state.pending_finish.push(s3);
+    se_await_idle(&state, s3);
+    str_println(lit("awaited s3"));
+    st_line(&state, s3);
+    se_await_idle(&state, s9);
+    str_println(lit("awaited s9"));
+    active_line(&state);
+    se_finish_drain(&state, s2);
+    str_println(lit("finish s2"));
+    active_line(&state);
+
+    // Hooks: hook 2 raises; later hooks must still run.
+    state.failing_hooks.push(2);
+    se_on_deleted(&state, 1);
+    se_on_deleted(&state, 2);
+    se_on_deleted(&state, 3);
+    se_fire_hooks(&state, 0, lit("sX"));
+    hook_log_line(&state);
+    se_on_settle_asks(&state, 4);
+    se_on_settle_asks(&state, 2);
+    se_fire_hooks(&state, 1, lit("sY"));
+    hook_log_line(&state);
+    se_fire_hooks(&state, 0, lit("sZ"));
+    hook_log_line(&state);
+    return 0;
+}

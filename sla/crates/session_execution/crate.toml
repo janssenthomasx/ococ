@@ -1,0 +1,8 @@
+name = "session_execution"
+deps = ["str_util"]
+entry = "src/session_execution.sla"
+oracle = "lib/session_execution.ml"
+# Process-global mutex/condition state ported as an explicit
+# SeState value (SLA has no globals yet, GAPS.md G11) with
+# thread-id and hook-dispatch seams (no thread/closure surface,
+# GAPS.md G12/G13).

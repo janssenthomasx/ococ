@@ -1,0 +1,270 @@
+// Session_execution -- SLA port of lib/session_execution.ml
+// (core/src/session/execution.ts): which sessions have a turn
+// draining right now, process-global in the original.
+//
+// The original keeps process-global tables behind a Mutex +
+// Condition. SLA has no globals (GAPS.md G11), no threads /
+// mutex / condition surface (G12) and no first-class closures
+// (G13), so the port is the same state machine over an explicit
+// SeState value:
+//   - thread identity is an explicit `me` parameter (the caller
+//     supplies Thread.id (Thread.self ()) in the original);
+//   - hooks are registered by id and invoked through
+//     se_hook_invoke, which records the call and reports failure
+//     for ids in state.failing_hooks (the original swallows hook
+//     exceptions with `try ... with _ -> ()`; the observable
+//     behavior -- later hooks still run -- is identical);
+//   - await_idle waits through se_wait_idle, which applies a
+//     queued pending_finish (a finish another thread performs
+//     while this one waits); with no pending finish it returns
+//     false and await_idle returns instead of blocking forever,
+//     which is the one place the port cannot mirror the original
+//     without a condition variable (G12);
+//   - Mutex lock/unlock are no-ops: every operation below is the
+//     same atomic table transition the original performs under
+//     its lock.
+// Hashtbl iteration order in active() is unspecified in the
+// original; the port returns registration order.
+@import "../../str_util/src/str_util.sla"
+
+struct SeRunning {
+    session_id: Str,
+    owner: i64,
+    claimed: bool,
+}
+
+struct SeHookCall {
+    hook_id: i64,
+    session_id: Str,
+    failed: bool,
+}
+
+struct SeState {
+    running: Vec<SeRunning>,
+    interrupted: Vec<Str>,
+    deleted_hooks: Vec<i64>,
+    settle_hooks: Vec<i64>,
+    failing_hooks: Vec<i64>,
+    hook_log: Vec<SeHookCall>,
+    pending_finish: Vec<Str>,
+    broadcasts: i64,
+}
+
+enum SeClaim {
+    Owned,
+    Adopted,
+    Reentry,
+    Busy,
+}
+
+fn se_new() -> SeState {
+    return SeState {
+        running: Vec::new(),
+        interrupted: Vec::new(),
+        deleted_hooks: Vec::new(),
+        settle_hooks: Vec::new(),
+        failing_hooks: Vec::new(),
+        hook_log: Vec::new(),
+        pending_finish: Vec::new(),
+        broadcasts: 0,
+    };
+}
+
+fn se_running_index(state: &SeState, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.running) {
+        if str_equal(state.running[i].session_id, session_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn se_running_mem(state: &SeState, session_id: Str) -> bool {
+    return se_running_index(state, session_id) >= 0;
+}
+
+fn se_str_mem(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn se_interrupted_clear(state: &SeState, s: Str) {
+    let kept: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.interrupted) {
+        if !str_equal(state.interrupted[i], s) { kept.push(state.interrupted[i]); };
+        i = i + 1;
+    }
+    state.interrupted = kept;
+}
+
+fn se_hook_invoke(state: &SeState, hook_id: i64, session_id: Str) {
+    let failed: bool = false;
+    let i: i64 = 0;
+    while i < len(state.failing_hooks) {
+        if state.failing_hooks[i] == hook_id { failed = true; };
+        i = i + 1;
+    }
+    state.hook_log.push(SeHookCall {
+        hook_id: hook_id,
+        session_id: session_id,
+        failed: failed,
+    });
+}
+
+// SessionEvent.Deleted subscribers.
+fn se_on_deleted(state: &SeState, hook_id: i64) {
+    state.deleted_hooks.push(hook_id);
+}
+
+// kind 0 = deleted hooks (notify_deleted), 1 = settle hooks
+// (settle_asks). One dispatch function instead of two
+// same-signature ones (GAPS.md G8 spurious-duplicate workaround).
+fn se_fire_hooks(state: &SeState, kind: i64, session_id: Str) {
+    let i: i64 = 0;
+    if kind == 0 {
+        while i < len(state.deleted_hooks) {
+            se_hook_invoke(state, state.deleted_hooks[i], session_id);
+            i = i + 1;
+        }
+    } else {
+        while i < len(state.settle_hooks) {
+            se_hook_invoke(state, state.settle_hooks[i], session_id);
+            i = i + 1;
+        }
+    };
+}
+
+// InteractionSettlement seam.
+fn se_on_settle_asks(state: &SeState, hook_id: i64) {
+    state.settle_hooks.push(hook_id);
+}
+
+// Mark a session's drain as started; false when one is already
+// running (the admitted prompt coalesces into that drain).
+fn se_begin_drain(state: &SeState, session_id: Str, me: i64) -> bool {
+    let already: bool = se_running_mem(state, session_id);
+    if !already {
+        se_interrupted_clear(state, session_id);
+        state.running.push(SeRunning {
+            session_id: session_id,
+            owner: me,
+            claimed: false,
+        });
+    };
+    return !already;
+}
+
+fn se_finish_drain(state: &SeState, session_id: Str) {
+    let idx: i64 = se_running_index(state, session_id);
+    if idx >= 0 {
+        let kept: Vec<SeRunning> = Vec::new();
+        let i: i64 = 0;
+        while i < len(state.running) {
+            if i != idx { kept.push(state.running[i]); };
+            i = i + 1;
+        }
+        state.running = kept;
+    };
+    se_interrupted_clear(state, session_id);
+    state.broadcasts = state.broadcasts + 1;
+}
+
+fn se_is_active(state: &SeState, session_id: Str) -> bool {
+    return se_running_mem(state, session_id);
+}
+
+fn se_active(state: &SeState) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.running) {
+        out.push(state.running[i].session_id);
+        i = i + 1;
+    }
+    return out;
+}
+
+// One wait step: apply the oldest queued pending finish (a
+// finish_drain another thread performs while this thread waits
+// on the condition). Returns false when no finish is pending.
+fn se_wait_idle(state: &SeState) -> bool {
+    if len(state.pending_finish) == 0 { return false; };
+    let sid: Str = state.pending_finish[0];
+    let rest: Vec<Str> = Vec::new();
+    let i: i64 = 1;
+    while i < len(state.pending_finish) {
+        rest.push(state.pending_finish[i]);
+        i = i + 1;
+    }
+    state.pending_finish = rest;
+    se_finish_drain(state, sid);
+    return true;
+}
+
+// execution.awaitIdle: block until no drain runs for the session.
+fn se_await_idle(state: &SeState, session_id: Str) {
+    while se_running_mem(state, session_id) {
+        if !se_wait_idle(state) { return; };
+    }
+}
+
+// execution.interrupt: mark the active drain interrupted; idle
+// or unowned sessions are a no-op returning false.
+fn se_interrupt(state: &SeState, session_id: Str) -> bool {
+    let active: bool = se_running_mem(state, session_id);
+    if active {
+        if !se_str_mem(&state.interrupted, session_id) {
+            state.interrupted.push(session_id);
+        };
+    };
+    return active;
+}
+
+fn se_is_interrupted(state: &SeState, session_id: Str) -> bool {
+    return se_str_mem(&state.interrupted, session_id);
+}
+
+fn se_is_owner(state: &SeState, session_id: Str, me: i64) -> bool {
+    let idx: i64 = se_running_index(state, session_id);
+    if idx < 0 { return false; };
+    return state.running[idx].owner == me;
+}
+
+// Claim the drain for a turn about to run (Owned / Adopted /
+// Reentry / Busy, as in the original).
+fn se_claim_drain(state: &SeState, session_id: Str, me: i64) -> SeClaim {
+    let idx: i64 = se_running_index(state, session_id);
+    if idx < 0 {
+        se_interrupted_clear(state, session_id);
+        state.running.push(SeRunning {
+            session_id: session_id,
+            owner: me,
+            claimed: true,
+        });
+        return SeClaim::Owned;
+    };
+    let cur: SeRunning = state.running[idx];
+    if !cur.claimed {
+        state.running[idx] = SeRunning {
+            session_id: session_id,
+            owner: me,
+            claimed: true,
+        };
+        return SeClaim::Adopted;
+    };
+    if cur.owner == me { return SeClaim::Reentry; };
+    return SeClaim::Busy;
+}
+
+fn se_claim_name(c: SeClaim) -> Str {
+    return match c {
+        SeClaim::Owned => { str_from_string("Owned") },
+        SeClaim::Adopted => { str_from_string("Adopted") },
+        SeClaim::Reentry => { str_from_string("Reentry") },
+        SeClaim::Busy => { str_from_string("Busy") }
+    };
+}

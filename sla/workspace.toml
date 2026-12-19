@@ -56,4 +56,6 @@ members = [
     "git_executable",
     "shell_cleanup",
     "instruction_builtins",
+    "server_auth",
+    "session_execution",
 ]
