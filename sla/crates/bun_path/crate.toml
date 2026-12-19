@@ -1,0 +1,4 @@
+name = "bun_path"
+deps = ["str_util", "filename_util", "env_util", "fs_util"]
+entry = "src/bun_path.sla"
+oracle = "lib/bun_path.ml"

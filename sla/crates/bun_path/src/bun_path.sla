@@ -1,0 +1,128 @@
+// Bun_path -- SLA port of lib/bun_path.ml.
+//
+// executable is Unix.access X_OK alone (no S_REG check, so an
+// executable directory passes, exactly as access(2) does).
+// The sa_std fs surface has metadata but no access(2) and no
+// getuid/getgid, so X_OK is approximated by "metadata exists
+// and any execute bit set" (mode & 0o111 != 0); see GAPS.md
+// G11 for the divergence class. Metadata follows symlinks
+// like access(2); any error -> None, like the Unix_error catch.
+//
+// The OCaml ?getenv callback becomes an explicit assoc
+// environment or the real process env (G10). ?path defaults
+// to the process PATH, as in OCaml.
+@import "../../str_util/src/str_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../env_util/src/env_util.sla"
+@import "../../fs_util/src/fs_util.sla"
+
+fn bun_executable(candidate: Str) -> Option<Str> {
+    if fs_access_x_ok(candidate) { return Some(candidate); };
+    return None;
+}
+
+fn bun_in_dirs(dirs: Vec<Str>, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(dirs) {
+        let d: Str = dirs[i];
+        let dir: Str = if d.len == 0 { str_from_string(".") } else { d };
+        let hit: Option<Str> = bun_executable(filename_concat(dir, name));
+        match hit {
+            Some(found) => { return Some(found); },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return None;
+}
+
+fn bun_path_dirs(path: Option<Str>) -> Vec<Str> {
+    return match path {
+        None => {
+            let empty: Vec<Str> = Vec::new();
+            empty
+        },
+        Some(p) => { str_split_on_char(58, p) }
+    };
+}
+
+fn bun_under(home: Option<Str>, suffix: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match home {
+        Some(h) => {
+            if h.len > 0 { out.push(filename_concat(h, str_from_string(suffix))); };
+        },
+        None => {}
+    }
+    return out;
+}
+
+fn bun_append_all(dst: Vec<Str>, src: Vec<Str>) -> Vec<Str> {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+    return dst;
+}
+
+// common_dirs over an explicit assoc environment.
+fn bun_common_dirs_env(env: Vec<EnvPair>) -> Vec<Str> {
+    let home: Option<Str> = env_assoc_opt(env, str_from_string("HOME"));
+    let out: Vec<Str> = Vec::new();
+    match env_assoc_opt(env, str_from_string("BUN_INSTALL")) {
+        Some(dir) => {
+            if dir.len > 0 { out.push(filename_concat(dir, str_from_string("bin"))); };
+        },
+        None => {}
+    }
+    let out2: Vec<Str> = bun_append_all(out, bun_under(home, ".bun/bin"));
+    let out3: Vec<Str> = bun_append_all(out2, bun_under(home, ".local/bin"));
+    out3.push(str_from_string("/usr/local/bin"));
+    out3.push(str_from_string("/opt/homebrew/bin"));
+    return bun_append_all(out3, bun_under(home, ".opencode/bin"));
+}
+
+// common_dirs over the process environment (OCaml default).
+fn bun_common_dirs_sys() -> Vec<Str> {
+    let home: Option<Str> = sys_getenv_opt(str_from_string("HOME"));
+    let out: Vec<Str> = Vec::new();
+    match sys_getenv_opt(str_from_string("BUN_INSTALL")) {
+        Some(dir) => {
+            if dir.len > 0 { out.push(filename_concat(dir, str_from_string("bin"))); };
+        },
+        None => {}
+    }
+    let out2: Vec<Str> = bun_append_all(out, bun_under(home, ".bun/bin"));
+    let out3: Vec<Str> = bun_append_all(out2, bun_under(home, ".local/bin"));
+    out3.push(str_from_string("/usr/local/bin"));
+    out3.push(str_from_string("/opt/homebrew/bin"));
+    return bun_append_all(out3, bun_under(home, ".opencode/bin"));
+}
+
+// find: PATH dirs first, then the well-known locations.
+// env = None reads the process env for common_dirs.
+fn bun_find(path: Option<Str>, env: Option<Vec<EnvPair>>) -> Option<Str> {
+    let effective_path: Option<Str> = match path {
+        Some(p) => { Some(p) },
+        None => { sys_getenv_opt(str_from_string("PATH")) }
+    };
+    let name: Str = str_from_string("bun");
+    let hit: Option<Str> = bun_in_dirs(bun_path_dirs(effective_path), name);
+    match hit {
+        Some(found) => { return Some(found); },
+        None => {}
+    }
+    let common: Vec<Str> = match env {
+        Some(pairs) => { bun_common_dirs_env(pairs) },
+        None => { bun_common_dirs_sys() }
+    };
+    return bun_in_dirs(common, name);
+}
+
+fn bun_present(path: Option<Str>, env: Option<Vec<EnvPair>>) -> bool {
+    return match bun_find(path, env) {
+        Some(found) => { true },
+        None => { false }
+    };
+}

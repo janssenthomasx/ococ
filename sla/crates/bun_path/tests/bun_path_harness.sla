@@ -1,0 +1,133 @@
+// Differential harness for bun_path. Runner sets FIXDIR with
+// home/.bun/bin/bun(755), home/.local/bin/bun(755),
+// home2/.local/bin/bun(755), home3/.opencode/bin/bun(755),
+// home4/ (empty), install/bin/bun(755), pathbin/bun(644),
+// pathbin2/bun(755), pathbin3/bun(dir 755), emptydir/.
+// Process PATH=$FIXDIR/pathbin2 for the sys cases.
+@import "../src/bun_path.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn bool_s(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn fixdir() -> Str {
+    return match sys_getenv_opt(lit("FIXDIR")) {
+        Some(d) => { d },
+        None => { lit("/nonexistent-fixdir") }
+    };
+}
+
+fn in_fix(name: string) -> Str {
+    return filename_concat(fixdir(), lit(name));
+}
+
+fn dirs_canon(dirs: Vec<Str>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(dirs) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        out = str_cat(out, esc(dirs[i]));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn env_home(home: Str) -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = Vec::new();
+    env.push(EnvPair { key: lit("HOME"), value: home });
+    return env;
+}
+
+fn env_home_install(home: Str, install: Str) -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = Vec::new();
+    env.push(EnvPair { key: lit("HOME"), value: home });
+    env.push(EnvPair { key: lit("BUN_INSTALL"), value: install });
+    return env;
+}
+
+fn env0() -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = Vec::new();
+    return env;
+}
+
+fn common_case(env: Vec<EnvPair>, tag: string) {
+    let out: Str = lit("common_dirs[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, dirs_canon(bun_common_dirs_env(env)));
+    str_println(out);
+}
+
+fn find_case(path: Option<Str>, env: Option<Vec<EnvPair>>, tag: string) {
+    let out: Str = lit("find[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, opt_esc(bun_find(path, env)));
+    out = str_cat(out, lit(",present:"));
+    out = str_cat(out, bool_s(bun_present(path, env)));
+    str_println(out);
+}
+
+fn exec_case(path: Str, tag: string) {
+    let out: Str = lit("executable[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, opt_esc(bun_executable(path)));
+    str_println(out);
+}
+
+fn main() {
+    exec_case(filename_concat(in_fix("pathbin2"), lit("bun")), "exec");
+    exec_case(filename_concat(in_fix("pathbin"), lit("bun")), "nonexec");
+    exec_case(filename_concat(in_fix("pathbin3"), lit("bun")), "dir");
+    exec_case(filename_concat(in_fix("emptydir"), lit("bun")), "missing");
+    common_case(env_home(in_fix("home")), "home");
+    common_case(env_home(lit("")), "home-empty");
+    common_case(env0(), "no-home");
+    common_case(env_home_install(in_fix("home"), in_fix("install")), "install");
+    common_case(env_home_install(in_fix("home"), lit("")), "install-empty");
+    find_case(Some(in_fix("pathbin2")), Some(env_home(in_fix("home"))), "path-wins");
+    find_case(Some(in_fix("pathbin")), Some(env_home(in_fix("home"))), "path-nonexec-falls");
+    find_case(Some(in_fix("pathbin3")), Some(env_home(in_fix("home"))), "path-dir");
+    find_case(Some(in_fix("emptydir")), Some(env_home(in_fix("home"))), "bun-bin");
+    find_case(Some(in_fix("emptydir")), Some(env_home(in_fix("home2"))), "local-bin");
+    find_case(Some(in_fix("emptydir")), Some(env_home(in_fix("home3"))), "opencode-bin");
+    find_case(Some(in_fix("emptydir")), Some(env_home(in_fix("home4"))), "nowhere");
+    find_case(Some(in_fix("emptydir")), Some(env_home_install(in_fix("home4"), in_fix("install"))), "install-dir");
+    find_case(Some(lit("")), Some(env_home(in_fix("home"))), "path-empty-string");
+    find_case(None, Some(env_home(in_fix("home4"))), "sys-path");
+    find_case(Some(in_fix("emptydir")), None, "sys-env-home");
+}
