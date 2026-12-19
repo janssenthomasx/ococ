@@ -1,0 +1,4 @@
+name = "location"
+deps = ["str_util", "fs_util"]
+entry = "src/location.sla"
+oracle = "lib/location.ml"

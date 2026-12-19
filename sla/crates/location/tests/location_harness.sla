@@ -1,0 +1,148 @@
+// Differential harness for location. Runner sets FIXDIR to a
+// fixture dir containing dir1/ (directory), file1 (regular
+// file), linkdir -> dir1 (symlink).
+@import "../src/location.sla"
+@import "../../env_util/src/env_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn bool_s(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn fixdir() -> Str {
+    return match sys_getenv_opt(lit("FIXDIR")) {
+        Some(d) => { d },
+        None => { lit("/nonexistent-fixdir") }
+    };
+}
+
+fn in_fix(name: string) -> Str {
+    return filename_concat(fixdir(), lit(name));
+}
+
+fn is_dir_case(path: Str, tag: string) {
+    let out: Str = lit("is_dir[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, bool_s(location_is_dir(path)));
+    str_println(out);
+}
+
+fn decision_case(host_available: bool, ws: Option<Str>, dir_is_dir: bool, tag: string) {
+    let ref_: LocRef = LocRef { directory: in_fix("dir1"), workspace_id: ws };
+    let d: LocBindDecision = location_decision(host_available, dir_is_dir, ref_);
+    let out: Str = lit("decision[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]=local:"));
+    out = str_cat(out, bool_s(d.local));
+    out = str_cat(out, lit(",persist:"));
+    out = str_cat(out, bool_s(d.persist));
+    str_println(out);
+}
+
+fn project_canon(p: LocProject) -> Str {
+    let out: Str = lit("(");
+    out = str_cat(out, esc(p.id));
+    out = str_cat(out, lit(","));
+    out = str_cat(out, esc(p.directory));
+    out = str_cat(out, lit(","));
+    out = str_cat(out, esc(p.canonical));
+    return str_cat(out, lit(")"));
+}
+
+fn vcs_canon(v: Option<LocVcs>) -> Str {
+    return match v {
+        Some(x) => {
+            let out: Str = lit("(");
+            out = str_cat(out, esc(x.type_));
+            out = str_cat(out, lit(","));
+            out = str_cat(out, esc(x.store));
+            str_cat(out, lit(")"))
+        },
+        None => { lit("-") }
+    };
+}
+
+fn resolved_canon(r: LocResolvedProject) -> Str {
+    let out: Str = lit("project:");
+    out = str_cat(out, project_canon(r.project));
+    out = str_cat(out, lit(",vcs:"));
+    out = str_cat(out, vcs_canon(r.vcs));
+    return out;
+}
+
+fn t_canon(t: LocT) -> Str {
+    let out: Str = lit("dir:");
+    out = str_cat(out, esc(t.directory));
+    out = str_cat(out, lit(",ws:"));
+    out = str_cat(out, opt_esc(t.workspace_id));
+    out = str_cat(out, lit(",project:"));
+    out = str_cat(out, project_canon(t.project));
+    out = str_cat(out, lit(",vcs:"));
+    out = str_cat(out, vcs_canon(t.vcs));
+    return out;
+}
+
+fn bind_remote_case(host_available: bool, ws: Option<Str>, directory: Str, tag: string) {
+    let ref_: LocRef = LocRef { directory: directory, workspace_id: ws };
+    let t: LocT = location_bind_remote(host_available, ref_);
+    let out: Str = lit("bind_remote[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, t_canon(t));
+    str_println(out);
+}
+
+fn main() {
+    is_dir_case(in_fix("dir1"), "dir");
+    is_dir_case(in_fix("file1"), "file");
+    is_dir_case(in_fix("missing"), "missing");
+    is_dir_case(in_fix("linkdir"), "symlink-dir");
+    is_dir_case(lit(""), "empty");
+    is_dir_case(fixdir(), "fixdir");
+    decision_case(true, None, true, "host,nows,isdir");
+    decision_case(true, None, false, "host,nows,notdir");
+    decision_case(false, None, true, "nohost,nows,isdir");
+    decision_case(false, None, false, "nohost,nows,notdir");
+    decision_case(true, Some(lit("ws1")), true, "host,ws,isdir");
+    decision_case(true, Some(lit("ws1")), false, "host,ws,notdir");
+    decision_case(false, Some(lit("ws1")), true, "nohost,ws,isdir");
+    decision_case(false, Some(lit("ws1")), false, "nohost,ws,notdir");
+    str_println(str_cat(lit("resolve_remote="), resolved_canon(location_resolve_remote(in_fix("dir1")))));
+    bind_remote_case(true, None, in_fix("dir1"), "local-dir");
+    bind_remote_case(false, Some(lit("ws1")), in_fix("file1"), "remote-file");
+    bind_remote_case(true, None, in_fix("missing"), "local-missing");
+}

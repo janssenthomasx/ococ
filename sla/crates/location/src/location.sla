@@ -1,0 +1,100 @@
+// Location -- SLA port of lib/location.ml.
+//
+// OCaml `bind ~host_available ~resolve ref` takes the project
+// resolver as a callback; SLA has no first-class functions yet
+// (GAPS.md G10), so bind is decomposed into the pure decision
+// (local/persist, exactly the OCaml computation), assembly from
+// a caller-computed resolved_project, and bind_remote which
+// wires the one resolver this module defines (resolve_remote).
+// Project.resolve itself lives in another module and is not
+// ported yet; when it lands it feeds location_bind_with_resolved.
+//
+// is_dir is real: Unix.stat st_kind = S_DIR, via the sa_std fs
+// metadata surface (stat follows symlinks, like Unix.stat; any
+// error -> false, like the Unix_error catch).
+@import "../../str_util/src/str_util.sla"
+@import "../../fs_util/src/fs_util.sla"
+
+struct LocVcs {
+    type_: Str,
+    store: Str,
+}
+
+struct LocProject {
+    id: Str,
+    directory: Str,
+    canonical: Str,
+}
+
+struct LocResolvedProject {
+    project: LocProject,
+    vcs: Option<LocVcs>,
+}
+
+struct LocRef {
+    directory: Str,
+    workspace_id: Option<Str>,
+}
+
+struct LocT {
+    directory: Str,
+    workspace_id: Option<Str>,
+    project: LocProject,
+    vcs: Option<LocVcs>,
+}
+
+struct LocBindDecision {
+    local: bool,
+    persist: bool,
+}
+
+fn location_is_dir(path: Str) -> bool {
+    return fs_is_dir(path);
+}
+
+// The pure core of bind: local = no workspace && host available;
+// persist = has workspace || (local && is_dir directory).
+// dir_is_dir is the is_dir(directory) result; OCaml only stats
+// when local (short-circuit), which does not change the value.
+fn location_decision(host_available: bool, dir_is_dir: bool, ref_: LocRef) -> LocBindDecision {
+    let has_workspace: bool = match ref_.workspace_id {
+        Some(w) => { true },
+        None => { false }
+    };
+    let local: bool = !has_workspace && host_available;
+    let persist: bool = has_workspace || (local && dir_is_dir);
+    return LocBindDecision { local: local, persist: persist };
+}
+
+fn location_assemble(ref_: LocRef, resolved: LocResolvedProject) -> LocT {
+    return LocT {
+        directory: ref_.directory,
+        workspace_id: ref_.workspace_id,
+        project: resolved.project,
+        vcs: resolved.vcs,
+    };
+}
+
+// bind with a caller-computed resolution (the future
+// Project.resolve port computes resolved from
+// location_decision's persist/local, then assembles here).
+fn location_bind_with_resolved(host_available: bool, resolved: LocResolvedProject, ref_: LocRef) -> LocT {
+    let decision: LocBindDecision = location_decision(host_available, location_is_dir(ref_.directory), ref_);
+    // decision feeds the resolver in OCaml; the resolved value
+    // is already computed by the caller in this decomposition.
+    return location_assemble(ref_, resolved);
+}
+
+// Project.resolve for a remote workspace: no host probing.
+// persist/local are ignored, exactly as in OCaml.
+fn location_resolve_remote(directory: Str) -> LocResolvedProject {
+    return LocResolvedProject {
+        project: LocProject { id: str_from_string("global"), directory: directory, canonical: directory },
+        vcs: None,
+    };
+}
+
+// bind with resolve_remote as the resolver.
+fn location_bind_remote(host_available: bool, ref_: LocRef) -> LocT {
+    return location_bind_with_resolved(host_available, location_resolve_remote(ref_.directory), ref_);
+}
