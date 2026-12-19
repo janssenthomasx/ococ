@@ -7,7 +7,7 @@ fn lit(s: string) -> Str {
     return str_from_string(s);
 }
 
-fn num(i: i64) -> Str {
+fn num_sc(i: i64, base: i64) -> Str {
     return str_from_string(format("{}", i));
 }
 
@@ -51,13 +51,13 @@ fn name_at(i: i64) -> Str {
     return lit(" sh_0123456789ab.out");
 }
 
-fn run_names() {
+fn run_names_sc(seed: i64) {
     let i: i64 = 0;
     while i < 18 {
         if shell_is_output_file(name_at(i)) {
-            line3(lit("isout"), num(i), lit("true"));
+            line3(lit("isout"), num_sc(i, 10), lit("true"));
         } else {
-            line3(lit("isout"), num(i), lit("false"));
+            line3(lit("isout"), num_sc(i, 10), lit("false"));
         };
         i = i + 1;
     }
@@ -102,7 +102,7 @@ fn sort_strs(xs: Vec<Str>) -> Vec<Str> {
     let i: i64 = 1;
     while i < len(xs) {
         let j: i64 = i;
-        while j > 0 && str_less(xs[j], xs[j - 1]) {
+        while j > 0 && str_less_sc(xs[j], xs[j - 1], j) {
             let tmp: Str = xs[j];
             xs[j] = xs[j - 1];
             xs[j - 1] = tmp;
@@ -113,7 +113,7 @@ fn sort_strs(xs: Vec<Str>) -> Vec<Str> {
     return xs;
 }
 
-fn str_less(a: Str, b: Str) -> bool {
+fn str_less_sc(a: Str, b: Str, depth: i64) -> bool {
     let i: u64 = 0;
     while i < a.len && i < b.len {
         let x: i64 = str_byte(a, i);
@@ -129,7 +129,7 @@ fn list_sorted(dir: Str) -> Vec<Str> {
 }
 
 fn main() -> i32 {
-    run_names();
+    run_names_sc(1);
     let data_dir: Str = lit("__DATA__");
     let now: f64 = 1700000000.0;
     let shell: Str = shell_concat(data_dir, lit("shell"));
