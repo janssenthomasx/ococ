@@ -10,11 +10,11 @@ mkdir -p "$EVIDENCE"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-cp lib/json.ml sla/crates/json/tests/json_oracle.ml "$WORK/"
-"$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma "$WORK/json.ml" "$WORK/json_oracle.ml"
+cp lib/json.ml sla/crates/json/tests/jval_oracle.ml "$WORK/"
+"$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma "$WORK/json.ml" "$WORK/jval_oracle.ml"
 "$WORK/oracle" > "$EVIDENCE/json_ocaml.txt"
 
-"$SLA_TEST_SLA" --run-file sla/crates/json/tests/json_harness.sla > "$EVIDENCE/json_sla_raw.txt" 2> "$EVIDENCE/json_sla_stderr.txt"
+"$SLA_TEST_SLA" --run-file sla/crates/json/tests/jval_harness.sla > "$EVIDENCE/json_sla_raw.txt" 2> "$EVIDENCE/json_sla_stderr.txt"
 python3 - "$EVIDENCE/json_sla_raw.txt" "$EVIDENCE/json_sla.txt" <<'PY'
 import sys
 raw = open(sys.argv[1], "rb").read().decode("utf-8", "surrogateescape")

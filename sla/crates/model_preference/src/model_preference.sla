@@ -56,12 +56,12 @@ fn model_pref_normalize_variant(value: Option<Str>) -> Option<Str> {
 }
 
 fn decode_model_item(item: JVal) -> Option<PrefModel> {
-    let pid: Option<Str> = match json_find(str_from_string("providerID"), item) {
-        Some(pv) => { json_as_string(pv) },
+    let pid: Option<Str> = match jval_find(str_from_string("providerID"), item) {
+        Some(pv) => { jval_as_string(pv) },
         None => { None }
     };
-    let mid: Option<Str> = match json_find(str_from_string("modelID"), item) {
-        Some(mv) => { json_as_string(mv) },
+    let mid: Option<Str> = match jval_find(str_from_string("modelID"), item) {
+        Some(mv) => { jval_as_string(mv) },
         None => { None }
     };
     return match pid {
@@ -95,7 +95,7 @@ fn decode_model_items(items: Vec<JVal>) -> Vec<PrefModel> {
 }
 
 fn decode_models(json: JVal, name: string) -> Vec<PrefModel> {
-    return match json_find(str_from_string(name), json) {
+    return match jval_find(str_from_string(name), json) {
         Some(v) => {
             match v {
                 JVal::JArray(items) => { decode_model_items(items) },
@@ -116,7 +116,7 @@ fn decode_variant_fields(fields: Vec<JField>) -> Vec<VariantPair> {
     let variant: Vec<VariantPair> = Vec::new();
     let i: i64 = 0;
     while i < len(fields) {
-        match json_as_string(fields[i].value) {
+        match jval_as_string(fields[i].value) {
             Some(value) => {
                 if fields[i].key.len > 0 && value.len > 0 {
                     variant.push(VariantPair { name: fields[i].key, value: value });
@@ -130,7 +130,7 @@ fn decode_variant_fields(fields: Vec<JField>) -> Vec<VariantPair> {
 }
 
 fn model_pref_decode(json: JVal) -> ModelPref {
-    let variant: Vec<VariantPair> = match json_find(str_from_string("variant"), json) {
+    let variant: Vec<VariantPair> = match jval_find(str_from_string("variant"), json) {
         Some(v) => {
             match v {
                 JVal::JObject(fields) => { decode_variant_fields(fields) },
@@ -274,18 +274,18 @@ fn model_pref_favorite_models(model: PrefModel, favorite: Vec<PrefModel>, enable
 }
 
 // Pure tail of file_path: Filename.concat state "model.json".
-// The state dir itself comes from Global_paths.of_env (G12).
+// The state dir itself comes from Global_paths.of_env (G14).
 fn model_pref_file_path_from_state(state_dir: Str) -> Str {
     return filename_concat(state_dir, str_from_string("model.json"));
 }
 
-// TODO(G12): load needs Json.parse; stub returns empty, which
+// TODO(G14): load needs Json.parse; stub returns empty, which
 // matches OCaml only for a missing/unreadable/unparseable file.
 fn model_pref_load(path: Str) -> ModelPref {
     return model_pref_empty();
 }
 
-// TODO(G12): save needs Json.to_string_pretty + atomic rename;
+// TODO(G14): save needs Json.to_string_pretty + atomic rename;
 // stub is a no-op.
 fn model_pref_save(path: Str, pref: ModelPref) {
 }

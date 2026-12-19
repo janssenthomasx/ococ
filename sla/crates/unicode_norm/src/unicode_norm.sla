@@ -1,0 +1,158 @@
+// Unicode_norm -- SLA port of lib/unicode_norm.ml (Unicode
+// canonical decomposition / combining class tables for NFC
+// equivalence). Behavior-equivalent: same table contents, same
+// binary-search lookup results, same decompose output sequence
+// for every input.
+//
+// Representation: the OCaml (int * int list) array and
+// (int * int) array become parallel Vec<i64> arrays (keys
+// ascending; decomp part2 == -1 marks a single-part entry),
+// generated mechanically from lib/unicode_norm.ml by
+// tests/gen_tables.py into unicode_norm_tables.sla (segment
+// builders; see GAPS.md G9 for the per-function instruction
+// limit that forces the segmentation).
+//
+// OCaml's recursive expand becomes an explicit-stack iteration
+// with the same depth-first pre-order; the table's longest
+// chain is depth 3 (cp 8066), so either form is shallow, but
+// the stack form keeps decompose's instruction count bounded
+// by construction. The stable bubble ordering mirrors the
+// OCaml pass loop exactly: adjacent a,b swap only when
+// b != 0 and a > b, passes repeat until a pass swaps nothing.
+//
+// Lookups take &Vec<i64> table views: indexing a Vec through a
+// struct field copies the Vec per access in this frontend
+// (probed 2026-12-19: 20000 binary searches 32.5s via &struct
+// field vs 15.0s via &Vec), so callers hoist the table Vecs
+// into locals once and pass references.
+@import "unicode_norm_tables.sla"
+
+struct UnTables {
+    dk: Vec<i64>,
+    dp1: Vec<i64>,
+    dp2: Vec<i64>,
+    ck: Vec<i64>,
+    cc: Vec<i64>,
+}
+
+fn unicode_norm_tables() -> UnTables {
+    return UnTables {
+        dk: un_decomp_keys(),
+        dp1: un_decomp_p1(),
+        dp2: un_decomp_p2(),
+        ck: un_cc_keys(),
+        cc: un_cc_classes(),
+    };
+}
+
+// Binary search mirroring OCaml table_lookup (lo/hi/mid walk,
+// stop at first hit). Returns the index of cp in keys, or None.
+fn un_lookup(keys: &Vec<i64>, cp: i64) -> Option<i64> {
+    let lo: i64 = 0;
+    let hi: i64 = len(keys) - 1;
+    let found: Option<i64> = None;
+    while lo <= hi {
+        match found {
+            Some(i) => { return Some(i); },
+            None => {}
+        }
+        let mid: i64 = (lo + hi) / 2;
+        let key: i64 = keys[mid];
+        if key == cp {
+            found = Some(mid);
+        } else if key < cp {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        };
+    }
+    return found;
+}
+
+fn un_cc_of(ck: &Vec<i64>, cc: &Vec<i64>, cp: i64) -> i64 {
+    return match un_lookup(ck, cp) {
+        Some(idx) => { cc[idx] },
+        None => { 0 }
+    };
+}
+
+fn unicode_norm_combining_class_t(t: &UnTables, cp: i64) -> i64 {
+    let ck: Vec<i64> = t.ck;
+    let cc: Vec<i64> = t.cc;
+    return un_cc_of(&ck, &cc, cp);
+}
+
+fn unicode_norm_combining_class(cp: i64) -> i64 {
+    let t: UnTables = unicode_norm_tables();
+    return unicode_norm_combining_class_t(&t, cp);
+}
+
+// Append the full recursive expansion of cp to out, depth-first
+// pre-order (OCaml: List.concat_map expand parts). Explicit
+// stack with a stack pointer (no pop needed): push parts in
+// reverse so part1 is expanded first.
+fn un_expand(dk: &Vec<i64>, dp1: &Vec<i64>, dp2: &Vec<i64>, cp: i64, out: Vec<i64>) -> Vec<i64> {
+    let stack: Vec<i64> = Vec::new();
+    stack.push(cp);
+    let sp: i64 = 1;
+    while sp > 0 {
+        sp = sp - 1;
+        let top: i64 = stack[sp];
+        match un_lookup(dk, top) {
+            Some(idx) => {
+                let p2: i64 = dp2[idx];
+                if p2 >= 0 {
+                    if sp < len(stack) { stack[sp] = p2; } else { stack.push(p2); };
+                    sp = sp + 1;
+                };
+                let p1: i64 = dp1[idx];
+                if sp < len(stack) { stack[sp] = p1; } else { stack.push(p1); };
+                sp = sp + 1;
+            },
+            None => {
+                out.push(top);
+            }
+        }
+    }
+    return out;
+}
+
+fn unicode_norm_decompose_t(t: &UnTables, cps: Vec<i64>) -> Vec<i64> {
+    let dk: Vec<i64> = t.dk;
+    let dp1: Vec<i64> = t.dp1;
+    let dp2: Vec<i64> = t.dp2;
+    let ck: Vec<i64> = t.ck;
+    let cc: Vec<i64> = t.cc;
+    let flat: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cps) {
+        flat = un_expand(&dk, &dp1, &dp2, cps[i], flat);
+        i = i + 1;
+    }
+    // Stable bubble of combining marks by class, never crossing
+    // a starter (class 0): swap adjacent a,b only when b != 0
+    // and a > b; repeat passes until a pass swaps nothing.
+    let n: i64 = len(flat);
+    let swapped: bool = true;
+    while swapped {
+        swapped = false;
+        let j: i64 = 0;
+        while j < n - 1 {
+            let a: i64 = un_cc_of(&ck, &cc, flat[j]);
+            let b: i64 = un_cc_of(&ck, &cc, flat[j + 1]);
+            if b != 0 && a > b {
+                let tmp: i64 = flat[j];
+                flat[j] = flat[j + 1];
+                flat[j + 1] = tmp;
+                swapped = true;
+            };
+            j = j + 1;
+        }
+    }
+    return flat;
+}
+
+fn unicode_norm_decompose(cps: Vec<i64>) -> Vec<i64> {
+    let t: UnTables = unicode_norm_tables();
+    return unicode_norm_decompose_t(&t, cps);
+}

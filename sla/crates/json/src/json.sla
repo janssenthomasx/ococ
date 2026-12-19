@@ -47,7 +47,6 @@ enum JsonT {
 // Ported here: find (first match wins), as_string. Json.parse /
 // Json.to_string_pretty are NOT ported yet (GAPS.md G12);
 // model_preference load/save stay stubbed on them.
-@import "../../str_util/src/str_util.sla"
 
 enum JVal {
     JNull,

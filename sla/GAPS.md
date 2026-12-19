@@ -222,7 +222,7 @@ the xiaomao-sla segment through the five gates, not here.
   (panic 9301); WouldBlock is a model observation, not a blocking
   equivalent.
 
-## G10. No first-class functions / callbacks
+## G12. No first-class functions / callbacks
 
 - Construct: function-typed parameters and stored callbacks
   (OCaml `bind ~resolve`, `lookup ~getenv`, `which ?env`,
@@ -246,7 +246,7 @@ the xiaomao-sla segment through the five gates, not here.
   loops. Behavior on every constructible input is identical;
   only the API shape differs.
 
-## G11. No access(2) / getuid / getgid surface
+## G13. No access(2) / getuid / getgid surface
 
 - Construct: `Unix.access path [X_OK]` (which_util
   is_executable, bun_path executable).
@@ -271,7 +271,7 @@ the xiaomao-sla segment through the five gates, not here.
   Unix.stat/access on dir/file/exec/symlink/dangling/loop
   fixtures (fs_util 9/9).
 
-## G12. Json.parse / Json.to_string_pretty and Global_paths not yet ported
+## G14. Json.parse / Json.to_string_pretty and Global_paths not yet ported
 
 - Construct: model_preference load/save/file_path
   (`Json.parse`, `Json.to_string_pretty`,

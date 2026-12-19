@@ -1,0 +1,4 @@
+name = "unicode_norm"
+deps = ["str_util"]
+entry = "src/unicode_norm.sla"
+oracle = "lib/unicode_norm.ml"

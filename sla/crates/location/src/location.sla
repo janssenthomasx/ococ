@@ -49,7 +49,7 @@ struct LocBindDecision {
 }
 
 fn location_is_dir(path: Str) -> bool {
-    return fs_is_dir(path);
+    return fs_path_is_dir(path);
 }
 
 // The pure core of bind: local = no workspace && host available;

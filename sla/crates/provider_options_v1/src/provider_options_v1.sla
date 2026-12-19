@@ -23,7 +23,7 @@ struct CompatibleResult {
 }
 
 fn provider_options_is_record(options: JVal) -> bool {
-    return json_is_object(options);
+    return jval_is_object(options);
 }
 
 fn assoc_opt_field(entries: Vec<JField>, key: string) -> Option<JVal> {
@@ -88,7 +88,7 @@ fn body_overlay_of(body: Option<JVal>) -> Option<Vec<JField>> {
 }
 
 fn provider_options_provider(options: JVal) -> ProviderOptionsResult {
-    let entries: Vec<JField> = json_object_fields(options);
+    let entries: Vec<JField> = jval_object_fields(options);
     return ProviderOptionsResult {
         settings: settings_without_overlays(entries),
         headers: header_overlay_of(assoc_opt_field(entries, "headers")),
@@ -129,7 +129,7 @@ fn is_compatible_key(keys: Vec<Str>, key: Str) -> bool {
 }
 
 fn provider_options_compatible_model(options: JVal) -> CompatibleResult {
-    let entries: Vec<JField> = json_object_fields(options);
+    let entries: Vec<JField> = jval_object_fields(options);
     let keys: Vec<Str> = compatible_key_list();
     let settings: Vec<JField> = Vec::new();
     let body: Vec<JField> = Vec::new();

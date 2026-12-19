@@ -10,8 +10,8 @@ mkdir -p "$EVIDENCE"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-cp sla/crates/fs_util/tests/fs_util_oracle.ml "$WORK/"
-"$OCAMLC" -I "$WORK" -o "$WORK/oracle" unix.cma "$WORK/fs_util_oracle.ml"
+cp sla/crates/fs_util/tests/fsstat_oracle.ml "$WORK/"
+"$OCAMLC" -I "$WORK" -o "$WORK/oracle" unix.cma "$WORK/fsstat_oracle.ml"
 mkdir -p "$WORK/fix/dir1"
 touch "$WORK/fix/file1" "$WORK/fix/exec1"
 chmod 644 "$WORK/fix/file1"
@@ -22,7 +22,7 @@ ln -s nowhere "$WORK/fix/dangling"
 ln -s loop "$WORK/fix/loop"
 FIXDIR="$WORK/fix" "$WORK/oracle" > "$EVIDENCE/fs_util_ocaml.txt"
 
-FIXDIR="$WORK/fix" "$SLA_TEST_SLA" --run-file sla/crates/fs_util/tests/fs_util_harness.sla > "$EVIDENCE/fs_util_sla_raw.txt" 2> "$EVIDENCE/fs_util_sla_stderr.txt"
+FIXDIR="$WORK/fix" "$SLA_TEST_SLA" --run-file sla/crates/fs_util/tests/fsstat_harness.sla > "$EVIDENCE/fs_util_sla_raw.txt" 2> "$EVIDENCE/fs_util_sla_stderr.txt"
 python3 - "$EVIDENCE/fs_util_sla_raw.txt" "$EVIDENCE/fs_util_sla.txt" <<'PY'
 import sys
 raw = open(sys.argv[1], "rb").read().decode("utf-8", "surrogateescape")
