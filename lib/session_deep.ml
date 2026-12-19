@@ -715,8 +715,23 @@ let fork state store ~session_id ~before ~default_location =
               ?title:(fork_title parent.Session.title) ()
           in
           let event_id = Message.create_id () in
+          (* projector.ts forkedID(row.seq): the suffix is the
+             parent message's durable seq, gaps included, not the
+             copy index. Fall back to the index only when the
+             parent row is not persisted (in-memory sessions). *)
           List.iteri
-            (fun seq message ->
+            (fun index message ->
+              let seq =
+                match !(state.db) with
+                | Some db -> (
+                    match
+                      Sqlite_store.message_seq db session_id
+                        (Message.id message)
+                    with
+                    | Some seq -> seq
+                    | None -> index)
+                | None -> index
+              in
               ignore
                 (Session.add_message forked
                    (copy_message

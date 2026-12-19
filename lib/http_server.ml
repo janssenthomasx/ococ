@@ -80,6 +80,13 @@ let parse_query qs =
            | None -> (percent_decode part, ""))
 
 let split_target target =
+  (* WHATWG URL: a fragment in the request target is dropped
+     before routing (/api/info#frag routes as /api/info). *)
+  let target =
+    match String.index_opt target '#' with
+    | Some i -> String.sub target 0 i
+    | None -> target
+  in
   match String.index_opt target '?' with
   | Some i ->
       ( String.sub target 0 i,
@@ -89,8 +96,12 @@ let split_target target =
 
 let percent_decode_path s =
   (* URL pathname decoding: %XX only, '+' stays literal. Encoded
-     separators (%2F/%5C) stay encoded so segment boundaries survive
-     (new URL().pathname keeps them; fs/read decodes verbatim). *)
+     separators (%2F/%5C) and delimiters (%3F/%23) stay encoded so
+     segment boundaries survive (new URL().pathname keeps them;
+     fs/read decodes verbatim). The first segment is matched raw
+     against the api/auth prefixes by the original router, so a
+     percent-encoded spelling (/%61pi/info) is not an API path
+     and falls through to the web shell. *)
   let buf = Buffer.create (String.length s) in
   let hex c =
     match c with
@@ -104,7 +115,8 @@ let percent_decode_path s =
       if s.[i] = '%' && i + 2 < String.length s then
         let hi = hex s.[i + 1] and lo = hex s.[i + 2] in
         if hi >= 0 && lo >= 0 && (hi * 16) + lo <> 0x2f
-           && (hi * 16) + lo <> 0x5c then begin
+           && (hi * 16) + lo <> 0x5c && (hi * 16) + lo <> 0x3f
+           && (hi * 16) + lo <> 0x23 then begin
           Buffer.add_char buf (Char.chr ((hi * 16) + lo));
           go (i + 3)
         end
@@ -122,7 +134,23 @@ let percent_decode_path s =
       end
   in
   go 0;
-  Buffer.contents buf
+  let decoded = Buffer.contents buf in
+  if
+    String.length s > 1 && s.[0] = '/' && s.[1] <> '/'
+    && (let first_raw =
+          match String.index_from_opt s 1 '/' with
+          | Some i -> String.sub s 1 (i - 1)
+          | None -> String.sub s 1 (String.length s - 1)
+        in
+        let first_decoded =
+          match String.index_from_opt decoded 1 '/' with
+          | Some i -> String.sub decoded 1 (i - 1)
+          | None -> String.sub decoded 1 (String.length decoded - 1)
+        in
+        (first_decoded = "api" || first_decoded = "auth")
+        && first_raw <> first_decoded)
+  then s
+  else decoded
 
 let trim s =
   let len = String.length s in
@@ -901,13 +929,30 @@ let favicon_ico =
 
 let web_ui_response request =
   let path = request.path in
+  (* WHATWG URL dot-segment resolution decides web-vs-API:
+     /./api/info and /x/../api/info are API paths (plain 404, no
+     route), /api/../info is the web shell. Routing itself still
+     sees the unresolved path. *)
+  let normalized =
+    let segments = String.split_on_char '/' path in
+    let rec resolve acc = function
+      | [] -> List.rev acc
+      | ("" | ".") :: rest -> resolve acc rest
+      | ".." :: rest -> (
+          match acc with
+          | _ :: tail -> resolve tail rest
+          | [] -> resolve [] rest)
+      | segment :: rest -> resolve (segment :: acc) rest
+    in
+    "/" ^ String.concat "/" (resolve [] segments)
+  in
   let starts prefix =
-    String.length path >= String.length prefix
-    && String.sub path 0 (String.length prefix) = prefix
+    String.length normalized >= String.length prefix
+    && String.sub normalized 0 (String.length prefix) = prefix
   in
   if
-    starts "//" || path = "/api" || starts "/api/" || starts "/auth/"
-    || path = "/openapi.json"
+    starts "//" || normalized = "/api" || starts "/api/"
+    || starts "/auth/" || normalized = "/openapi.json"
   then None
   else
     let key =

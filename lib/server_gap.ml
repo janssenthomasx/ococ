@@ -11018,11 +11018,20 @@ let pv_req_string ?(expected = "string") ?(prefix = []) payload name =
   | Some _ -> pv_expected expected (prefix @ [ pv_k name ])
 
 let pv_opt_string ?(expected = "string") ?(null_ok = false) ?(prefix = [])
-    payload name =
+    ?starts_with payload name =
   match Json.find name payload with
   | None -> None
   | Some Json.Null when null_ok -> None
-  | Some (Json.String _) -> None
+  | Some (Json.String value) -> (
+      match starts_with with
+      | Some start
+        when not
+               (String.length value >= String.length start
+               && String.sub value 0 (String.length start) = start) ->
+          pv_expected
+            (Printf.sprintf "a string starting with %S" start)
+            (prefix @ [ pv_k name ])
+      | _ -> None)
   | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
 
 let pv_req_bool ?(expected = "boolean") payload name =
@@ -11149,7 +11158,8 @@ let pv_model ?(required = false) ?(null_ok = false) payload name =
   | Some (Json.Object _ as model) ->
       pv_first
         [ pv_req_string ~prefix:[ pv_k name ] model "id";
-          pv_req_string ~prefix:[ pv_k name ] model "providerID";
+          pv_req_string ~expected:"Provider.ID" ~prefix:[ pv_k name ] model
+            "providerID";
           pv_opt_string ~prefix:[ pv_k name ] model "variant" ]
   | Some _ ->
       pv_expected (pv_suffix null_ok "Model.Ref") [ pv_k name ]

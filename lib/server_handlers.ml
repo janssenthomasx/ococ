@@ -850,7 +850,14 @@ let session_create ctx request =
   let* location =
     match Json.find "location" payload with
     | None | Some Json.Null -> Ok None
-    | Some (Json.Object _ as loc) ->
+    | Some (Json.Object _ as loc) -> (
+        match Json.find "directory" loc with
+        | Some (Json.String directory)
+          when directory = "" || directory.[0] <> '/' ->
+            (* AbsolutePath brand passes decode, then location
+               resolution defects: 500 UnknownError (v2.5.1). *)
+            Error (defect_error ())
+        | _ ->
         Ok
           (Some
              {
@@ -862,7 +869,7 @@ let session_create ctx request =
                  (match Json.find "workspaceID" loc with
                   | Some (Json.String workspace) -> Some workspace
                   | _ -> None);
-             })
+             }))
     | Some _ ->
         Error (payload_expected "Location.PublicRef | null" [ "location" ])
   in
@@ -4347,11 +4354,20 @@ let pv_req_string ?(expected = "string") ?(prefix = []) payload name =
   | Some _ -> pv_expected expected (prefix @ [ pv_k name ])
 
 let pv_opt_string ?(expected = "string") ?(null_ok = false) ?(prefix = [])
-    payload name =
+    ?starts_with payload name =
   match Json.find name payload with
   | None -> None
   | Some Json.Null when null_ok -> None
-  | Some (Json.String _) -> None
+  | Some (Json.String value) -> (
+      match starts_with with
+      | Some start
+        when not
+               (String.length value >= String.length start
+               && String.sub value 0 (String.length start) = start) ->
+          pv_expected
+            (Printf.sprintf "a string starting with %S" start)
+            (prefix @ [ pv_k name ])
+      | _ -> None)
   | Some _ -> pv_expected (pv_suffix null_ok expected) (prefix @ [ pv_k name ])
 
 let pv_req_bool ?(expected = "boolean") payload name =
@@ -4632,7 +4648,8 @@ let pv_model ?(required = false) ?(null_ok = false) payload name =
   | Some (Json.Object _ as model) ->
       pv_first
         [ pv_req_string ~prefix:[ pv_k name ] model "id";
-          pv_req_string ~prefix:[ pv_k name ] model "providerID";
+          pv_req_string ~expected:"Provider.ID" ~prefix:[ pv_k name ] model
+            "providerID";
           pv_opt_string ~prefix:[ pv_k name ] model "variant" ]
   | Some _ ->
       pv_expected (pv_suffix null_ok "Model.Ref") [ pv_k name ]
@@ -4735,8 +4752,10 @@ let pv_validate operation (request : Http_server.request) =
   match operation with
   | "session.create" ->
       with_payload (fun p ->
-          [ pv_opt_string ~expected:"Session.ID" ~null_ok:true p "id";
-            pv_opt_string ~expected:"Session.ID" ~null_ok:true p "parentID";
+          [ pv_opt_string ~expected:"Session.ID" ~null_ok:true ~starts_with:"ses" p
+              "id";
+            pv_opt_string ~expected:"Session.ID" ~null_ok:true ~starts_with:"ses" p
+              "parentID";
             pv_opt_string ~null_ok:true p "title";
             pv_opt_string ~expected:"Agent.ID" ~null_ok:true p "agent";
             pv_model ~null_ok:true p "model";
@@ -4753,7 +4772,8 @@ let pv_validate operation (request : Http_server.request) =
             pv_opt_bool ~null_ok:true p "archived" ])
   | "session.fork" ->
       with_payload (fun p ->
-          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true p
+          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true
+              ~starts_with:"msg_" p
               "before" ])
   | "session.switchAgent" ->
       with_payload (fun p -> [ pv_req_string ~expected:"Agent.ID" p "agent" ])
@@ -4765,7 +4785,8 @@ let pv_validate operation (request : Http_server.request) =
             pv_delivery p ])
   | "session.prompt" ->
       with_payload (fun p ->
-          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true p
+          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true
+              ~starts_with:"msg_" p
               "id";
             pv_req_string p "text" ]
           @ pv_prompt_attachments p
@@ -4781,7 +4802,8 @@ let pv_validate operation (request : Http_server.request) =
             pv_opt_bool ~null_ok:true p "resume" ])
   | "session.synthetic" ->
       with_payload (fun p ->
-          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true p
+          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true
+              ~starts_with:"msg_" p
               "id";
             pv_req_string p "text";
             pv_opt_string ~null_ok:true p "description";
@@ -4789,12 +4811,14 @@ let pv_validate operation (request : Http_server.request) =
             pv_opt_bool ~null_ok:true p "resume" ])
   | "session.shell" ->
       with_payload (fun p ->
-          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true p
+          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true
+              ~starts_with:"msg_" p
               "id";
             pv_req_string p "command" ])
   | "session.compact" ->
       with_payload (fun p ->
-          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true p
+          [ pv_opt_string ~expected:"Session.Message.ID" ~null_ok:true
+              ~starts_with:"msg_" p
               "id";
             pv_delivery p ])
   | "session.revert.stage" ->
