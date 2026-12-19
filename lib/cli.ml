@@ -34,7 +34,7 @@ let root_help =
   String.concat "\n"
     [
       "DESCRIPTION";
-      "  OpenCode command line interface (opencode-fast 0.1.47)";
+      "  OpenCode command line interface (opencode-fast 0.1.48)";
       "";
       "USAGE";
       "  opencode <subcommand> [flags] [<directory>]";
@@ -11986,8 +11986,13 @@ let build_goal ctx =
     ~on_enqueued:(fun ~session_id ~inbox_id ~item ->
       Option.iter
         (fun producer ->
-          Server_events.inbox_enqueued producer ~session_id ~inbox_id
-            ~item)
+          (* par110 publish-site rule: prompt admission carries
+             location, synthetic admission does not *)
+          let location =
+            Json.find "type" item <> Some (Json.String "synthetic")
+          in
+          Server_events.inbox_enqueued producer ~location ~session_id
+            ~inbox_id ~item)
         !serve_event_producer)
     ~on_title_changed:notify_title_changed ~store:ctx.store
     ~db:(Option.map Store_wiring.db ctx.wired)
