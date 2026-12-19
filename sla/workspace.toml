@@ -73,4 +73,9 @@ members = [
     "repository",
     "jsonc_edit",
     "tui_slot",
+    "tui_graphics",
+    "ai_llm_request",
+    "auth_models",
+    "media_limit_wire",
+    "repository_cache",
 ]

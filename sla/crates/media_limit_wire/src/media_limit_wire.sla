@@ -1,0 +1,623 @@
+// Media_limit_wire -- SLA port of lib/media_limit_wire.ml
+// (MediaLimit wiring into the runner request path): converts
+// OCaml history to the Media_limit message shape, bounds it,
+// and converts back (dropped media becomes the removed-note
+// text appended to the history copy).
+//
+// Ported for real: the history <-> Media_limit.message
+// conversions (of_history, removed_notes, append_notes), the
+// route key, recoverable, and the pure Media_limit measurement
+// surface the wire composes (media_bytes, mime essence /
+// media_kind, measure_media -- from lib/media_limit.ml and
+// lib/mime.ml, behavior-identical).
+//
+// Stubbed (GAPS.md G36): the Media_limit service state --
+// bounds, bound_media, record_count_failure,
+// record_payload_failure, clear_session. Those live in
+// lib/media_limit.ml's service (learned caps per session/route,
+// the bounding algorithm); they trap loudly (panic 9602)
+// instead of fabricating a bound. bound_history and
+// record_failure keep the original composition and dispatch
+// shape around the stubs.
+//
+// Representation mappings:
+//   - Message.t -> HistMessage: only the fields the wire reads
+//     (User text/files, Synthetic/System/Skill text, Assistant
+//     content reduced to Text / Tool(Completed|Error|Other) /
+//     Other, Shell command + output text, LocationSwitched
+//     directory; AgentSelected/ModelSelected/Idle/Compaction
+//     collapse to Other). The full Message port is a later
+//     slice; files stay Message.json (message crate Json).
+//   - Media_limit.message/part/tool_content/media_source ->
+//     MlMessage/MlPart/MlToolContent/MlSource with identical
+//     variants and field order.
+//   - List.map2 length mismatch (append_notes) raises
+//     Invalid_argument in OCaml; here it panics 9601 (G3).
+@import "../../str_util/src/str_util.sla"
+@import "../../message/src/message.sla"
+
+// --- Media_limit types (lib/media_limit.ml) ---
+
+enum MlSource {
+    Base64(Str),
+    Bytes(Str),
+    Remote,
+}
+
+struct MlToolFile {
+    uri: Str,
+    mime: Str,
+    name: Option<Str>,
+}
+
+enum MlToolContent {
+    ToolText(Str),
+    ToolFile(MlToolFile),
+}
+
+struct MlMedia {
+    mime: Str,
+    name: Option<Str>,
+    source: MlSource,
+}
+
+enum MlPart {
+    Text(Str),
+    Media(MlMedia),
+    ToolResult(Vec<MlToolContent>),
+}
+
+struct MlMessage {
+    role: Str,
+    content: Vec<MlPart>,
+}
+
+struct MlCounts {
+    image: i64,
+    pdf: i64,
+    video: i64,
+    audio: i64,
+}
+
+struct MlMeasured {
+    counts: MlCounts,
+    bytes: i64,
+}
+
+// --- history types (minimal Message.t surface) ---
+
+enum HistToolState {
+    Completed(Vec<MlToolContent>),
+    Error(Option<Vec<MlToolContent>>),
+    Other,
+}
+
+enum HistAssistantContent {
+    Text(Str),
+    Tool(HistToolState),
+    Other,
+}
+
+struct HistUser {
+    text: Str,
+    files: Option<Vec<Json>>,
+}
+
+struct HistShell {
+    command: Str,
+    output: Option<Str>,
+}
+
+enum HistMessage {
+    User(HistUser),
+    Synthetic(Str),
+    System(Str),
+    Assistant(Vec<HistAssistantContent>),
+    Skill(Str),
+    Shell(HistShell),
+    LocationSwitched(Str),
+    Other,
+}
+
+// --- Media_limit pure surface ---
+
+fn mlw_trim(s: Str) -> Str {
+    let start: u64 = 0;
+    let stop: u64 = s.len;
+    let done: bool = false;
+    while !done {
+        if start < s.len {
+            let b: i64 = str_byte(s, start);
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                start = start + 1;
+            } else {
+                done = true;
+            };
+        } else {
+            done = true;
+        };
+    }
+    done = false;
+    while !done {
+        if stop > start {
+            let b: i64 = str_byte(s, stop - 1);
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                stop = stop - 1;
+            } else {
+                done = true;
+            };
+        } else {
+            done = true;
+        };
+    }
+    return str_sub(s, start, stop - start);
+}
+
+fn mlw_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Mime.essence: strip parameters at ';', trim, lowercase.
+fn mlw_mime_essence(mime: Str) -> Str {
+    let bare: Str = mime;
+    let idx: i64 = str_find_byte(mime, 0, 59);
+    if idx >= 0 {
+        bare = str_sub(mime, 0, idx as u64);
+    };
+    return mlw_lowercase(mlw_trim(bare));
+}
+
+fn mlw_starts_with(s: Str, prefix: string) -> bool {
+    let p: Str = str_from_string(prefix);
+    if s.len < p.len { return false; };
+    return str_equal(str_sub(s, 0, p.len), p);
+}
+
+// media_kind: 0 none, 1 image, 2 pdf, 3 video, 4 audio
+fn mlw_media_kind(mime: Str) -> i64 {
+    let e: Str = mlw_mime_essence(mime);
+    if mlw_starts_with(e, "image/") { return 1; };
+    if mlw_starts_with(e, "audio/") { return 4; };
+    if mlw_starts_with(e, "video/") { return 3; };
+    if str_equal(e, str_from_string("application/pdf")) { return 2; };
+    return 0;
+}
+
+fn mlw_media_bytes(source: MlSource) -> i64 {
+    return match source {
+        MlSource::Base64(data) => { data.len as i64 },
+        MlSource::Bytes(data) => { ((data.len as i64 + 2) / 3) * 4 },
+        MlSource::Remote => { 0 }
+    };
+}
+
+fn mlw_count_kind(counts: MlCounts, kind: i64, size: i64, bytes: i64) -> MlMeasured {
+    if kind == 1 { counts.image = counts.image + 1; };
+    if kind == 2 { counts.pdf = counts.pdf + 1; };
+    if kind == 3 { counts.video = counts.video + 1; };
+    if kind == 4 { counts.audio = counts.audio + 1; };
+    return MlMeasured { counts: counts, bytes: bytes + size };
+}
+
+fn mlw_measure_tool_content(measured: MlMeasured, content: Vec<MlToolContent>) -> MlMeasured {
+    let i: i64 = 0;
+    while i < len(content) {
+        match content[i] {
+            MlToolContent::ToolFile(f) => {
+                let size: i64 = 0;
+                if mlw_starts_with(f.uri, "data:") { size = f.uri.len as i64; };
+                let kind: i64 = mlw_media_kind(f.mime);
+                if kind != 0 {
+                    measured = mlw_count_kind(measured.counts, kind, size, measured.bytes);
+                };
+            },
+            MlToolContent::ToolText(unused) => {}
+        }
+        i = i + 1;
+    }
+    return measured;
+}
+
+fn mlw_measure_message(measured: MlMeasured, message: MlMessage) -> MlMeasured {
+    let i: i64 = 0;
+    while i < len(message.content) {
+        match message.content[i] {
+            MlPart::Media(m) => {
+                let kind: i64 = mlw_media_kind(m.mime);
+                if kind != 0 {
+                    measured = mlw_count_kind(measured.counts, kind, mlw_media_bytes(m.source), measured.bytes);
+                };
+            },
+            MlPart::ToolResult(content) => {
+                measured = mlw_measure_tool_content(measured, content);
+            },
+            MlPart::Text(unused) => {}
+        }
+        i = i + 1;
+    }
+    return measured;
+}
+
+fn media_limit_wire_measure_media(messages: Vec<MlMessage>) -> MlMeasured {
+    let measured: MlMeasured = MlMeasured {
+        counts: MlCounts { image: 0, pdf: 0, video: 0, audio: 0 },
+        bytes: 0,
+    };
+    let i: i64 = 0;
+    while i < len(messages) {
+        measured = mlw_measure_message(measured, messages[i]);
+        i = i + 1;
+    }
+    return measured;
+}
+
+// --- Media_limit service stubs (G36) ---
+
+fn mlw_service_stub() {
+    panic(9602);
+}
+
+// bounds: learned caps for (session, route) -- stubbed.
+fn mlw_bounds_stub(session_id: Str, route: Str) {
+    mlw_service_stub();
+}
+
+// bound_media: the bounding algorithm -- stubbed.
+fn mlw_bound_media_stub(messages: Vec<MlMessage>) -> Vec<MlMessage> {
+    mlw_service_stub();
+    return messages;
+}
+
+fn mlw_record_count_failure_stub(session_id: Str, route: Str, message: Str, sent: MlCounts) -> bool {
+    mlw_service_stub();
+    return false;
+}
+
+fn mlw_record_payload_failure_stub(session_id: Str, route: Str, sent_bytes: i64) -> bool {
+    mlw_service_stub();
+    return false;
+}
+
+// --- wire surface ---
+
+fn media_limit_wire_max_media_recoveries() -> i64 {
+    return 4;
+}
+
+fn media_limit_wire_route(provider_id: Str, model_id: Str, base_url: Str) -> Str {
+    // Media_limit.route_key with base_url "" -> None -> ""
+    let s: Str = str_cat(provider_id, str_from_string("/"));
+    s = str_cat(s, model_id);
+    s = str_cat(s, str_from_string("/"));
+    s = str_cat(s, base_url);
+    return s;
+}
+
+fn mlw_string_field(name: string, fields: Vec<JsonField>) -> Option<Str> {
+    let i: i64 = 0;
+    let found: Option<Str> = None;
+    let done: bool = false;
+    let key: Str = str_from_string(name);
+    while i < len(fields) && !done {
+        if str_equal(fields[i].key, key) {
+            done = true;
+            match fields[i].value {
+                Json::Text(v) => { found = Some(v); },
+                _ => {}
+            }
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn mlw_attachment_part(file: Json) -> Option<MlPart> {
+    return match file {
+        Json::Obj(fields) => {
+            match mlw_string_field("mime", fields) {
+                Some(mime) => {
+                    let source: MlSource = match mlw_string_field("data", fields) {
+                        Some(data) => { MlSource::Base64(data) },
+                        None => { MlSource::Remote }
+                    };
+                    Some(MlPart::Media(MlMedia {
+                        mime: mime,
+                        name: mlw_string_field("name", fields),
+                        source: source,
+                    }))
+                },
+                None => { None }
+            }
+        },
+        _ => { None }
+    };
+}
+
+fn mlw_files_parts(content: Vec<MlPart>, files: Vec<Json>) -> Vec<MlPart> {
+    let i: i64 = 0;
+    while i < len(files) {
+        match mlw_attachment_part(files[i]) {
+            Some(part) => { content.push(part); },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return content;
+}
+
+fn mlw_user_content(user: HistUser) -> Vec<MlPart> {
+    let content: Vec<MlPart> = Vec::new();
+    if user.text.len != 0 {
+        content.push(MlPart::Text(user.text));
+    };
+    match user.files {
+        Some(files) => { content = mlw_files_parts(content, files); },
+        None => {}
+    }
+    return content;
+}
+
+fn mlw_tool_error_part(parts: Vec<MlPart>, maybe: Option<Vec<MlToolContent>>) -> Vec<MlPart> {
+    match maybe {
+        Some(tc) => { parts.push(MlPart::ToolResult(tc)); },
+        None => {}
+    }
+    return parts;
+}
+
+fn mlw_tool_part(parts: Vec<MlPart>, state: HistToolState) -> Vec<MlPart> {
+    match state {
+        HistToolState::Completed(tc) => {
+            parts.push(MlPart::ToolResult(tc));
+        },
+        HistToolState::Error(maybe) => {
+            parts = mlw_tool_error_part(parts, maybe);
+        },
+        HistToolState::Other => {}
+    }
+    return parts;
+}
+
+fn mlw_assistant_part(parts: Vec<MlPart>, part: HistAssistantContent) -> Vec<MlPart> {
+    match part {
+        HistAssistantContent::Text(text) => {
+            parts.push(MlPart::Text(text));
+        },
+        HistAssistantContent::Tool(state) => {
+            parts = mlw_tool_part(parts, state);
+        },
+        HistAssistantContent::Other => {}
+    }
+    return parts;
+}
+
+fn mlw_assistant_content(content: Vec<HistAssistantContent>) -> Vec<MlPart> {
+    let parts: Vec<MlPart> = Vec::new();
+    let i: i64 = 0;
+    while i < len(content) {
+        parts = mlw_assistant_part(parts, content[i]);
+        i = i + 1;
+    }
+    return parts;
+}
+
+fn mlw_text_message(role: string, text: Str) -> MlMessage {
+    let content: Vec<MlPart> = Vec::new();
+    content.push(MlPart::Text(text));
+    return MlMessage { role: str_from_string(role), content: content };
+}
+
+fn mlw_shell_message(shell: HistShell) -> MlMessage {
+    let text: Str = shell.command;
+    match shell.output {
+        Some(o) => {
+            text = str_cat(text, str_from_string("\n"));
+            text = str_cat(text, o);
+        },
+        None => {}
+    }
+    return mlw_text_message("user", text);
+}
+
+fn mlw_location_message(directory: Str) -> MlMessage {
+    let text: Str = str_cat(str_from_string("The working directory has been changed to "), directory);
+    text = str_cat(text, str_from_string("."));
+    return mlw_text_message("user", text);
+}
+
+fn mlw_of_message_rest(message: HistMessage) -> MlMessage {
+    match message {
+        HistMessage::Skill(text) => { return mlw_text_message("user", text); },
+        HistMessage::Shell(shell) => { return mlw_shell_message(shell); },
+        HistMessage::LocationSwitched(directory) => { return mlw_location_message(directory); },
+        HistMessage::Other => {
+            return MlMessage { role: str_from_string("user"), content: Vec::new() };
+        },
+        _ => {
+            return MlMessage { role: str_from_string("user"), content: Vec::new() };
+        }
+    }
+    return MlMessage { role: str_from_string("user"), content: Vec::new() };
+}
+
+fn mlw_of_message(message: HistMessage) -> MlMessage {
+    match message {
+        HistMessage::User(user) => {
+            return MlMessage { role: str_from_string("user"), content: mlw_user_content(user) };
+        },
+        HistMessage::Synthetic(text) => { return mlw_text_message("user", text); },
+        HistMessage::System(text) => { return mlw_text_message("system", text); },
+        HistMessage::Assistant(content) => {
+            return MlMessage { role: str_from_string("assistant"), content: mlw_assistant_content(content) };
+        },
+        _ => { return mlw_of_message_rest(message); }
+    }
+    return MlMessage { role: str_from_string("user"), content: Vec::new() };
+}
+
+fn media_limit_wire_of_history(history: Vec<HistMessage>) -> Vec<MlMessage> {
+    let out: Vec<MlMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(history) {
+        out.push(mlw_of_message(history[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn media_limit_wire_is_removed_note(text: Str) -> bool {
+    let prefix: Str = str_from_string("[This ");
+    if text.len < prefix.len { return false; };
+    return str_equal(str_sub(text, 0, prefix.len), prefix);
+}
+
+fn mlw_notes_of_message(message: MlMessage) -> Vec<Str> {
+    let notes: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(message.content) {
+        match message.content[i] {
+            MlPart::Text(text) => {
+                if media_limit_wire_is_removed_note(text) {
+                    notes.push(text);
+                };
+            },
+            MlPart::ToolResult(content) => {
+                let j: i64 = 0;
+                while j < len(content) {
+                    match content[j] {
+                        MlToolContent::ToolText(text) => {
+                            if media_limit_wire_is_removed_note(text) {
+                                notes.push(text);
+                            };
+                        },
+                        MlToolContent::ToolFile(unused) => {}
+                    }
+                    j = j + 1;
+                }
+            },
+            MlPart::Media(unused) => {}
+        }
+        i = i + 1;
+    }
+    return notes;
+}
+
+fn media_limit_wire_removed_notes(bounded: Vec<MlMessage>) -> Vec<Vec<Str>> {
+    let out: Vec<Vec<Str>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bounded) {
+        out.push(mlw_notes_of_message(bounded[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mlw_join_notes(notes: Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(notes) {
+        if i > 0 { out = str_cat(out, str_from_string("\n\n")); };
+        out = str_cat(out, notes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mlw_append_note_assistant(content: Vec<HistAssistantContent>, note: Str) -> HistMessage {
+    content.push(HistAssistantContent::Text(note));
+    return HistMessage::Assistant(content);
+}
+
+fn mlw_append_note_rest(message: HistMessage, note: Str) -> HistMessage {
+    match message {
+        HistMessage::Assistant(content) => { return mlw_append_note_assistant(content, note); },
+        HistMessage::System(t) => { return HistMessage::System(t); },
+        HistMessage::Skill(t) => { return HistMessage::Skill(t); },
+        HistMessage::Shell(sh) => { return HistMessage::Shell(sh); },
+        HistMessage::LocationSwitched(d) => { return HistMessage::LocationSwitched(d); },
+        _ => { return message; }
+    }
+    return message;
+}
+
+fn mlw_append_note_user(user: HistUser, note: Str) -> HistMessage {
+    let text: Str = note;
+    if user.text.len != 0 {
+        text = str_cat(str_cat(user.text, str_from_string("\n\n")), note);
+    };
+    return HistMessage::User(HistUser { text: text, files: None });
+}
+
+fn mlw_append_note(message: HistMessage, notes: Vec<Str>) -> HistMessage {
+    if len(notes) == 0 { return message; };
+    let note: Str = mlw_join_notes(notes);
+    match message {
+        HistMessage::User(user) => { return mlw_append_note_user(user, note); },
+        HistMessage::Synthetic(text) => {
+            return HistMessage::Synthetic(str_cat(str_cat(text, str_from_string("\n\n")), note));
+        },
+        _ => { return mlw_append_note_rest(message, note); }
+    }
+    return message;
+}
+
+fn media_limit_wire_append_notes(history: Vec<HistMessage>, notes: Vec<Vec<Str>>) -> Vec<HistMessage> {
+    if len(history) != len(notes) {
+        // List.map2 raises Invalid_argument on length mismatch
+        panic(9601);
+    };
+    let out: Vec<HistMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < len(history) {
+        out.push(mlw_append_note(history[i], notes[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+struct MlwBoundResult {
+    history: Vec<HistMessage>,
+    measured: MlMeasured,
+}
+
+fn media_limit_wire_bound_history(session_id: Str, route: Str, history: Vec<HistMessage>) -> MlwBoundResult {
+    let messages: Vec<MlMessage> = media_limit_wire_of_history(history);
+    mlw_bounds_stub(session_id, route);
+    let bounded: Vec<MlMessage> = mlw_bound_media_stub(messages);
+    let measured: MlMeasured = media_limit_wire_measure_media(bounded);
+    return MlwBoundResult {
+        history: media_limit_wire_append_notes(history, media_limit_wire_removed_notes(bounded)),
+        measured: measured,
+    };
+}
+
+fn media_limit_wire_measure_history(history: Vec<HistMessage>) -> MlMeasured {
+    return media_limit_wire_measure_media(media_limit_wire_of_history(history));
+}
+
+fn media_limit_wire_record_failure(session_id: Str, route: Str, problem: Str, message: Str, sent: MlMeasured) -> bool {
+    if str_equal(problem, str_from_string("media-limit")) {
+        return mlw_record_count_failure_stub(session_id, route, message, sent.counts);
+    };
+    if str_equal(problem, str_from_string("payload-too-large")) {
+        return mlw_record_payload_failure_stub(session_id, route, sent.bytes);
+    };
+    return false;
+}
+
+fn media_limit_wire_recoverable(problem: Str) -> bool {
+    return str_equal(problem, str_from_string("media-limit"))
+        || str_equal(problem, str_from_string("payload-too-large"));
+}
+
+fn media_limit_wire_clear_session(session_id: Str) {
+    mlw_service_stub();
+}

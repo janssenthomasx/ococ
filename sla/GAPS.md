@@ -691,3 +691,59 @@ the xiaomao-sla segment through the five gates, not here.
   exact decimal digits with a base-1e9 bignum, rounded
   half-to-even; differential-verified against OCaml's %g
   including exact-tie probes (1234565/1234575 ms).
+
+## G36. Media_limit service state not ported (bounds / bound_media / learned caps)
+
+- Construct: `Media_limit_wire.bound_history` and
+  `record_failure` / `clear_session`, which compose the
+  Media_limit service in lib/media_limit.ml: per-(session,
+  route) learned caps (`bounds`), the bounding algorithm
+  (`bound_media`: newest-first media trimming against image /
+  audio-video budgets with removed-note replacement),
+  `record_count_failure` / `record_payload_failure` cap
+  learning from provider errors, and `clear_session`.
+- Repro: the service is a module-level mutable Hashtbl keyed
+  by session then route (G15 state problem) plus the
+  bound_media algorithm, which is its own slice (the
+  media_limit module, ~700 lines with the provider-message
+  parsers). The wire module itself only composes it.
+- Expected: a media_limit crate porting make_service / bounds
+  / bound_media / record_* / clear_session with the service
+  state held in a raw-cell handle (G15 pattern), after which
+  bound_history becomes real end to end.
+- Workaround: media_limit_wire ports the conversions
+  (of_history / removed_notes / append_notes), route_key,
+  recoverable, and the pure measurement surface
+  (media_bytes, Mime.essence/media_kind, measure_media)
+  for real, differential-verified. bounds / bound_media /
+  record_* / clear_session trap loudly (panic 9602);
+  bound_history and record_failure keep the original
+  composition/dispatch shape around the stubs. The oracle
+  records the real bound_history result as BH-EVIDENCE.
+
+## G37. No subprocess capture / per-path mutex host surface (repository_cache)
+
+- Construct: `Repository_cache.ensure` host execution:
+  `run_capture` (Unix.pipe + create_process_env + waitpid
+  status mapping 128+signal), `git` invocations (clone /
+  fetch / reset --hard / config --get), `checkout_origin`'s
+  `.git` existence + origin probe, the per-path Mutex table
+  with Fun.protect release, remove_tree / mkdir_p filesystem
+  mutation, and the KV get/set callbacks.
+- Repro: the SLA subset has no process-spawn/pipe surface and
+  no Mutex (G11); extern functions cannot take Str/aggregate
+  parameters (G10), so git argv and captured output cannot
+  cross a host boundary.
+- Expected: a host process surface (spawn with argv Vec<Str>,
+  captured stdout/stderr, exit/signal status) plus the G11
+  mutex surface; then ensure's execution half becomes real.
+- Workaround: repository_cache ports the full decision layer
+  for real -- validate_branch, encode_uri_component,
+  cache_path, the ensure plan (Cached / FetchReset(target) /
+  Clone / InvalidBranch, with refresh recording the attempt
+  before fetching and clone recording after success),
+  attemptedAt KV decoding and the "%.0f" record text, and
+  the exact failure-message builders -- differential-verified
+  against the original ensure running on real git
+  repositories. repository_cache_ensure validates and
+  computes the path, then traps 9701 at the host boundary.

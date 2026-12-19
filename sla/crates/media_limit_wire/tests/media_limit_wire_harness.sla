@@ -1,0 +1,601 @@
+// Differential harness for the media_limit_wire crate.
+@import "../src/media_limit_wire.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn i64s(n: i64) -> Str {
+    return str_from_string(format("{}", n));
+}
+
+fn bools(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("none") }
+    };
+}
+
+fn dump_source(s: MlSource) -> Str {
+    return match s {
+        MlSource::Base64(d) => { str_cat(lit("b64:"), esc(d)) },
+        MlSource::Bytes(d) => { str_cat(lit("bytes:"), esc(d)) },
+        MlSource::Remote => { lit("remote") }
+    };
+}
+
+fn dump_tc(c: MlToolContent) -> Str {
+    return match c {
+        MlToolContent::ToolText(t) => { str_cat(lit("tt:"), esc(t)) },
+        MlToolContent::ToolFile(f) => {
+            let s: Str = str_cat(lit("tf:"), esc(f.uri));
+            s = str_cat(s, lit("|"));
+            s = str_cat(s, esc(f.mime));
+            s = str_cat(s, lit("|"));
+            s = str_cat(s, opt_esc(f.name));
+            s
+        }
+    };
+}
+
+fn dump_tcs(cs: Vec<MlToolContent>) -> Str {
+    let s: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(cs) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, dump_tc(cs[i]));
+        i = i + 1;
+    }
+    return s;
+}
+
+fn dump_part(p: MlPart) -> Str {
+    return match p {
+        MlPart::Text(t) => { str_cat(lit("text:"), esc(t)) },
+        MlPart::Media(m) => {
+            let s: Str = str_cat(lit("media:"), esc(m.mime));
+            s = str_cat(s, lit("|"));
+            s = str_cat(s, opt_esc(m.name));
+            s = str_cat(s, lit("|"));
+            s = str_cat(s, dump_source(m.source));
+            s
+        },
+        MlPart::ToolResult(cs) => {
+            str_cat(str_cat(lit("tr:["), dump_tcs(cs)), lit("]"))
+        }
+    };
+}
+
+fn dump_ml(m: MlMessage) -> Str {
+    let s: Str = str_cat(m.role, lit(":["));
+    let i: i64 = 0;
+    while i < len(m.content) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, dump_part(m.content[i]));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn dump_hist_user(u: HistUser) -> Str {
+    let files: Option<Vec<Json>> = u.files;
+    let s: Str = str_cat(lit("user text="), esc(u.text));
+    s = str_cat(s, lit(" files="));
+    s = str_cat(s, match files {
+        Some(fs) => { i64s(len(fs)) },
+        None => { lit("none") }
+    });
+    return s;
+}
+
+fn dump_hist_tool(state: HistToolState) -> Str {
+    match state {
+        HistToolState::Completed(tc) => {
+            return str_cat(str_cat(lit("toolc:["), dump_tcs(tc)), lit("]"));
+        },
+        HistToolState::Error(maybe) => {
+            match maybe {
+                Some(tc) => {
+                    return str_cat(str_cat(lit("toole:["), dump_tcs(tc)), lit("]"));
+                },
+                None => { return lit("tool?"); }
+            }
+        },
+        HistToolState::Other => { return lit("tool?"); }
+    }
+    return lit("");
+}
+
+fn dump_hist_acontent(part: HistAssistantContent) -> Str {
+    match part {
+        HistAssistantContent::Text(t) => { return str_cat(lit("text:"), esc(t)); },
+        HistAssistantContent::Tool(state) => { return dump_hist_tool(state); },
+        HistAssistantContent::Other => { return lit("reason:thinking"); }
+    }
+    return lit("");
+}
+
+fn dump_hist_assistant(content: Vec<HistAssistantContent>) -> Str {
+    let s: Str = lit("assistant [");
+    let i: i64 = 0;
+    while i < len(content) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, dump_hist_acontent(content[i]));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn dump_hist_shell(sh: HistShell) -> Str {
+    let output: Option<Str> = sh.output;
+    let s: Str = str_cat(lit("shell "), esc(sh.command));
+    s = str_cat(s, lit(" out="));
+    s = str_cat(s, opt_esc(output));
+    return s;
+}
+
+fn dump_hist(m: HistMessage) -> Str {
+    match m {
+        HistMessage::User(u) => { return dump_hist_user(u); },
+        HistMessage::Synthetic(t) => { return str_cat(lit("synthetic "), esc(t)); },
+        HistMessage::System(t) => { return str_cat(lit("system "), esc(t)); },
+        HistMessage::Assistant(content) => { return dump_hist_assistant(content); },
+        HistMessage::Skill(t) => { return str_cat(lit("skill "), esc(t)); },
+        HistMessage::Shell(sh) => { return dump_hist_shell(sh); },
+        HistMessage::LocationSwitched(d) => { return str_cat(lit("loc "), esc(d)); },
+        HistMessage::Other => { return lit("other"); }
+    }
+    return lit("");
+}
+
+fn jf(key: string, value: Json) -> JsonField {
+    return JsonField { key: lit(key), value: value };
+}
+
+fn jpush(fields: Vec<JsonField>, key: string, value: Json) -> Vec<JsonField> {
+    fields.push(jf(key, value));
+    return fields;
+}
+
+fn hu1_files_a() -> Vec<Json> {
+    let f1: Vec<JsonField> = Vec::new();
+    f1 = jpush(f1, "data", Json::Text(lit("aGVsbG8=")));
+    f1 = jpush(f1, "mime", Json::Text(lit("image/png")));
+    f1 = jpush(f1, "name", Json::Text(lit("pic.png")));
+    let f2: Vec<JsonField> = Vec::new();
+    f2 = jpush(f2, "mime", Json::Text(lit("application/pdf")));
+    let files: Vec<Json> = Vec::new();
+    files.push(Json::Obj(f1));
+    files.push(Json::Obj(f2));
+    return files;
+}
+
+fn hu1_files_b(files: Vec<Json>) -> Vec<Json> {
+    let f3: Vec<JsonField> = Vec::new();
+    f3 = jpush(f3, "data", Json::Text(lit("x")));
+    let f5: Vec<JsonField> = Vec::new();
+    f5 = jpush(f5, "mime", Json::Text(lit("audio/mpeg; codecs=mp3")));
+    f5 = jpush(f5, "data", Json::Text(lit("AAAA")));
+    files.push(Json::Obj(f3));
+    files.push(Json::Text(lit("not-an-object")));
+    files.push(Json::Obj(f5));
+    return files;
+}
+
+fn hist_user1(unused: bool) -> HistMessage {
+    let files: Vec<Json> = hu1_files_b(hu1_files_a());
+    return HistMessage::User(HistUser { text: lit("look at this"), files: Some(files) });
+}
+
+fn ha_tc1() -> Vec<MlToolContent> {
+    let tc1: Vec<MlToolContent> = Vec::new();
+    tc1.push(MlToolContent::ToolText(lit("tool out")));
+    tc1.push(MlToolContent::ToolFile(MlToolFile {
+        uri: lit("data:image/png;base64,AAAA"),
+        mime: lit("image/png"),
+        name: Some(lit("shot.png")),
+    }));
+    return tc1;
+}
+
+fn ha_content_a(unused: u64) -> Vec<HistAssistantContent> {
+    let content: Vec<HistAssistantContent> = Vec::new();
+    content.push(HistAssistantContent::Text(lit("answer")));
+    content.push(HistAssistantContent::Tool(HistToolState::Completed(ha_tc1())));
+    return content;
+}
+
+fn ha_content_b1(content: Vec<HistAssistantContent>) -> Vec<HistAssistantContent> {
+    let tc2: Vec<MlToolContent> = Vec::new();
+    tc2.push(MlToolContent::ToolText(lit("err out")));
+    content.push(HistAssistantContent::Tool(HistToolState::Error(Some(tc2))));
+    return content;
+}
+
+fn ha_content_b2(content: Vec<HistAssistantContent>) -> Vec<HistAssistantContent> {
+    content.push(HistAssistantContent::Tool(HistToolState::Error(None)));
+    content.push(HistAssistantContent::Tool(HistToolState::Other));
+    content.push(HistAssistantContent::Other);
+    return content;
+}
+
+fn ha_content_b(content: Vec<HistAssistantContent>) -> Vec<HistAssistantContent> {
+    return ha_content_b2(ha_content_b1(content));
+}
+
+fn hist_assistant(unused: i64) -> HistMessage {
+    return HistMessage::Assistant(ha_content_b(ha_content_a(0)));
+}
+
+fn history_a1a() -> Vec<HistMessage> {
+    let out: Vec<HistMessage> = Vec::new();
+    out.push(hist_user1(true));
+    return out;
+}
+
+fn history_a1b(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    out.push(HistMessage::User(HistUser { text: str_empty(), files: None }));
+    return out;
+}
+
+fn history_a1c(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    out.push(HistMessage::User(HistUser { text: lit("plain"), files: Some(Vec::new()) }));
+    return out;
+}
+
+fn history_a1() -> Vec<HistMessage> {
+    return history_a1c(history_a1b(history_a1a()));
+}
+
+fn history_a2a1(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    out.push(HistMessage::Synthetic(lit("synth")));
+    return out;
+}
+
+fn history_a2a2(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    out.push(HistMessage::System(lit("sys prompt")));
+    return out;
+}
+
+fn history_a2a(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    return history_a2a2(history_a2a1(out));
+}
+
+fn history_a2b(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    out.push(hist_assistant(0));
+    return out;
+}
+
+fn history_a2c(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    out.push(HistMessage::Skill(lit("skill text")));
+    return out;
+}
+
+fn history_a2(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    return history_a2c(history_a2b(history_a2a(out)));
+}
+
+fn history_a() -> Vec<HistMessage> {
+    return history_a2(history_a1());
+}
+
+fn history_b1a() -> Vec<HistMessage> {
+    let out: Vec<HistMessage> = Vec::new();
+    out.push(HistMessage::Shell(HistShell { command: lit("ls -la"), output: Some(lit("file1")) }));
+    return out;
+}
+
+fn history_b1b(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    out.push(HistMessage::Shell(HistShell { command: lit("pwd"), output: None }));
+    return out;
+}
+
+fn history_b1c(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    out.push(HistMessage::LocationSwitched(lit("/tmp/work")));
+    return out;
+}
+
+fn history_b1() -> Vec<HistMessage> {
+    return history_b1c(history_b1b(history_b1a()));
+}
+
+fn history_b2a1(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    out.push(HistMessage::Other);
+    return out;
+}
+
+fn history_b2a2(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    out.push(HistMessage::Other);
+    return out;
+}
+
+fn history_b2a(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    return history_b2a2(history_b2a1(out));
+}
+
+fn history_b2b1(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    out.push(HistMessage::Other);
+    return out;
+}
+
+fn history_b2b2(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    out.push(HistMessage::Other);
+    return out;
+}
+
+fn history_b2b(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    return history_b2b2(history_b2b1(out));
+}
+
+fn history_b2(out: Vec<HistMessage>) -> Vec<HistMessage> {
+    return history_b2b(history_b2a(out));
+}
+
+fn history_b(unused: bool) -> Vec<HistMessage> {
+    return history_b2(history_b1());
+}
+
+fn hist_concat(a: Vec<HistMessage>, b: Vec<HistMessage>) -> Vec<HistMessage> {
+    let i: i64 = 0;
+    while i < len(b) {
+        a.push(b[i]);
+        i = i + 1;
+    }
+    return a;
+}
+
+fn history(unused: i64) -> Vec<HistMessage> {
+    return hist_concat(history_a(), history_b(true));
+}
+
+fn bounded_a() -> Vec<MlMessage> {
+    let out: Vec<MlMessage> = Vec::new();
+    let c1: Vec<MlPart> = Vec::new();
+    c1.push(MlPart::Text(lit("look at this")));
+    c1.push(MlPart::Text(lit("[This image was removed to reduce the request size and is no longer visible. Do not make claims about its contents from memory. If needed, retrieve it again with an available tool or ask the user to attach it again.]")));
+    c1.push(MlPart::Text(lit("[This is fine]")));
+    c1.push(MlPart::Media(MlMedia { mime: lit("image/png"), name: None, source: MlSource::Remote }));
+    out.push(MlMessage { role: lit("user"), content: c1 });
+    return out;
+}
+
+fn bounded_b_tc() -> Vec<MlToolContent> {
+    let tc: Vec<MlToolContent> = Vec::new();
+    tc.push(MlToolContent::ToolText(lit("[This PDF was removed to reduce the request size and is no longer available. Do not make claims about its contents from memory. If needed, read the file again or ask the user to attach it again.]")));
+    tc.push(MlToolContent::ToolText(lit("ordinary")));
+    return tc;
+}
+
+fn bounded_b_tc2(tc: Vec<MlToolContent>) -> Vec<MlToolContent> {
+    tc.push(MlToolContent::ToolFile(MlToolFile { uri: lit("https://x/y"), mime: lit("image/jpeg"), name: None }));
+    return tc;
+}
+
+fn bounded_b1() -> Vec<MlMessage> {
+    let out: Vec<MlMessage> = Vec::new();
+    let c2: Vec<MlPart> = Vec::new();
+    c2.push(MlPart::ToolResult(bounded_b_tc2(bounded_b_tc())));
+    out.push(MlMessage { role: lit("assistant"), content: c2 });
+    return out;
+}
+
+fn bounded_b2(out: Vec<MlMessage>) -> Vec<MlMessage> {
+    out.push(MlMessage { role: lit("user"), content: Vec::new() });
+    return out;
+}
+
+fn bounded_b3(out: Vec<MlMessage>) -> Vec<MlMessage> {
+    let c4: Vec<MlPart> = Vec::new();
+    c4.push(MlPart::Text(lit("[This ")));
+    out.push(MlMessage { role: lit("user"), content: c4 });
+    return out;
+}
+
+fn bounded_b(unused: i64) -> Vec<MlMessage> {
+    return bounded_b3(bounded_b2(bounded_b1()));
+}
+
+fn ml_concat(a: Vec<MlMessage>, b: Vec<MlMessage>) -> Vec<MlMessage> {
+    let i: i64 = 0;
+    while i < len(b) {
+        a.push(b[i]);
+        i = i + 1;
+    }
+    return a;
+}
+
+fn bounded(unused: bool) -> Vec<MlMessage> {
+    return ml_concat(bounded_a(), bounded_b(0));
+}
+
+fn mlw_note_msgs(n: i64, unused: bool) -> Vec<MlMessage> {
+    let out: Vec<MlMessage> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let c: Vec<MlPart> = Vec::new();
+        c.push(MlPart::Text(lit("[This image was removed x]")));
+        c.push(MlPart::Text(lit("[This PDF was removed y]")));
+        out.push(MlMessage { role: lit("user"), content: c });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn measure_c1() -> Vec<MlPart> {
+    let c1: Vec<MlPart> = Vec::new();
+    c1.push(MlPart::Media(MlMedia { mime: lit("image/png"), name: None, source: MlSource::Base64(lit("abcd")) }));
+    c1.push(MlPart::Media(MlMedia { mime: lit("IMAGE/JPEG; charset=x"), name: None, source: MlSource::Bytes(lit("abcde")) }));
+    c1.push(MlPart::Media(MlMedia { mime: lit("application/pdf"), name: None, source: MlSource::Remote }));
+    return c1;
+}
+
+fn measure_c1b(c1: Vec<MlPart>) -> Vec<MlPart> {
+    c1.push(MlPart::Media(MlMedia { mime: lit("text/plain"), name: None, source: MlSource::Base64(lit("zzzz")) }));
+    c1.push(MlPart::Media(MlMedia { mime: lit(" video/mp4 "), name: None, source: MlSource::Bytes(str_empty()) }));
+    c1.push(MlPart::Media(MlMedia { mime: lit("audio/ogg"), name: None, source: MlSource::Base64(str_empty()) }));
+    return c1;
+}
+
+fn measure_tc(unused: Str) -> Vec<MlToolContent> {
+    let tc: Vec<MlToolContent> = Vec::new();
+    tc.push(MlToolContent::ToolFile(MlToolFile { uri: lit("data:image/png;base64,AAAA"), mime: lit("image/png"), name: None }));
+    tc.push(MlToolContent::ToolFile(MlToolFile { uri: lit("https://x/y.png"), mime: lit("image/png"), name: None }));
+    tc.push(MlToolContent::ToolFile(MlToolFile { uri: lit("data:text/plain,hi"), mime: lit("text/plain"), name: None }));
+    tc.push(MlToolContent::ToolText(lit("no media")));
+    return tc;
+}
+
+fn mlw_measure_case(k: i64, unused: i64) -> Vec<MlMessage> {
+    let out: Vec<MlMessage> = Vec::new();
+    if k == 0 { return out; };
+    out.push(MlMessage { role: lit("user"), content: measure_c1b(measure_c1()) });
+    let c2: Vec<MlPart> = Vec::new();
+    c2.push(MlPart::ToolResult(measure_tc(lit(""))));
+    out.push(MlMessage { role: lit("assistant"), content: c2 });
+    return out;
+}
+
+fn dump_measured(tag: string, m: MlMeasured) {
+    let s: Str = lit(tag);
+    s = str_cat(s, lit(" img="));
+    s = str_cat(s, i64s(m.counts.image));
+    s = str_cat(s, lit(" pdf="));
+    s = str_cat(s, i64s(m.counts.pdf));
+    s = str_cat(s, lit(" vid="));
+    s = str_cat(s, i64s(m.counts.video));
+    s = str_cat(s, lit(" aud="));
+    s = str_cat(s, i64s(m.counts.audio));
+    s = str_cat(s, lit(" bytes="));
+    s = str_cat(s, i64s(m.bytes));
+    str_println(s);
+}
+
+fn mlw_in_case(k: i64) -> Str {
+    if k == 0 { return lit("[This image was removed"); };
+    if k == 1 { return lit("[This "); };
+    if k == 2 { return lit("[This"); };
+    if k == 3 { return lit("[Thisx"); };
+    if k == 4 { return lit(" [This image"); };
+    if k == 5 { return str_empty(); };
+    return lit("[This PDF was removed");
+}
+
+fn mlw_rc_case(k: i64) -> Str {
+    if k == 0 { return lit("media-limit"); };
+    if k == 1 { return lit("payload-too-large"); };
+    if k == 2 { return lit("other"); };
+    if k == 3 { return str_empty(); };
+    return lit("Media-Limit");
+}
+
+fn run_route() {
+    str_println(str_cat(lit("MAX "), i64s(media_limit_wire_max_media_recoveries())));
+    str_println(str_cat(lit("RT0 "), esc(media_limit_wire_route(lit("openai"), lit("gpt-5"), str_empty()))));
+    str_println(str_cat(lit("RT1 "), esc(media_limit_wire_route(lit("a"), lit("b"), lit("https://api.test")))));
+    str_println(str_cat(lit("RT2 "), esc(media_limit_wire_route(str_empty(), str_empty(), str_empty()))));
+}
+
+fn run_oh(hist: Vec<HistMessage>) {
+    let oh: Vec<MlMessage> = media_limit_wire_of_history(hist);
+    let i: i64 = 0;
+    while i < len(oh) {
+        str_println(str_cat(str_cat(lit("OH"), i64s(i)), str_cat(lit(" "), dump_ml(oh[i]))));
+        i = i + 1;
+    }
+}
+
+fn run_rn() {
+    let rn: Vec<Vec<Str>> = media_limit_wire_removed_notes(bounded(true));
+    let i: i64 = 0;
+    while i < len(rn) {
+        let line: Str = str_cat(str_cat(lit("RN"), i64s(i)), lit(" ["));
+        let j: i64 = 0;
+        while j < len(rn[i]) {
+            if j > 0 { line = str_cat(line, lit("|")); };
+            line = str_cat(line, esc(rn[i][j]));
+            j = j + 1;
+        }
+        line = str_cat(line, lit("]"));
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn run_an(hist: Vec<HistMessage>) {
+    let appended: Vec<HistMessage> = media_limit_wire_append_notes(hist, media_limit_wire_removed_notes(mlw_note_msgs(len(hist), true)));
+    let i: i64 = 0;
+    while i < len(appended) {
+        str_println(str_cat(str_cat(lit("AN"), i64s(i)), str_cat(lit(" "), dump_hist(appended[i]))));
+        i = i + 1;
+    }
+    let empty_notes: Vec<Vec<Str>> = Vec::new();
+    i = 0;
+    while i < len(hist) {
+        empty_notes.push(Vec::new());
+        i = i + 1;
+    }
+    let appended0: Vec<HistMessage> = media_limit_wire_append_notes(hist, empty_notes);
+    i = 0;
+    while i < len(appended0) {
+        str_println(str_cat(str_cat(lit("AN0-"), i64s(i)), str_cat(lit(" "), dump_hist(appended0[i]))));
+        i = i + 1;
+    }
+}
+
+fn run_measure(hist: Vec<HistMessage>) {
+    dump_measured("MM0", media_limit_wire_measure_media(mlw_measure_case(0, 0)));
+    dump_measured("MM1", media_limit_wire_measure_media(mlw_measure_case(1, 0)));
+    dump_measured("MH", media_limit_wire_measure_history(hist));
+}
+
+fn run_pred() {
+    let i: i64 = 0;
+    while i < 7 {
+        str_println(str_cat(str_cat(lit("IN"), i64s(i)), str_cat(lit(" "), bools(media_limit_wire_is_removed_note(mlw_in_case(i))))));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 5 {
+        str_println(str_cat(str_cat(lit("RC"), i64s(i)), str_cat(lit(" "), bools(media_limit_wire_recoverable(mlw_rc_case(i))))));
+        i = i + 1;
+    }
+}
+
+fn main() -> i32 {
+    run_route();
+    let hist: Vec<HistMessage> = history(0);
+    run_oh(hist);
+    run_rn();
+    run_an(hist);
+    run_measure(hist);
+    run_pred();
+    return 0;
+}

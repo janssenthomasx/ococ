@@ -1,0 +1,4 @@
+name = "media_limit_wire"
+deps = ["str_util", "message"]
+entry = "src/media_limit_wire.sla"
+oracle = "lib/media_limit_wire.ml"
