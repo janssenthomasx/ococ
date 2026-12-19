@@ -1,0 +1,163 @@
+// Verbosity -- SLA port of lib/verbosity.ml (opencode
+// prompt.verbosity plugin): known OpenAI Responses models default
+// textVerbosity to "low" unless request options, model settings,
+// or variant settings already carry textVerbosity (explicit null
+// included). Behavior-equivalent; OCaml string maps to Str.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+// OCaml String.lowercase_ascii (crate-local copy; consolidation
+// with tool_model_policy's helper is a fix-round cleanup).
+fn verbosity_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 {
+            out.push((b + 32) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn verbosity_is_direct_package(package: Str) -> bool {
+    return str_equal(package, str_from_string("@opencode/ai/providers/openai"))
+        || str_equal(package, str_from_string("@opencode/ai/providers/openai/responses"))
+        || str_equal(package, str_from_string("@opencode/ai/providers/azure"))
+        || str_equal(package, str_from_string("@opencode/ai/providers/azure/responses"));
+}
+
+fn verbosity_is_gateway_package(package: Str) -> bool {
+    return str_equal(package, str_from_string("@opencode/ai/providers/cloudflare-ai-gateway"))
+        || str_equal(package, str_from_string("@opencode/ai/providers/vercel-ai-gateway"))
+        || str_equal(package, str_from_string("aisdk:@ai-sdk/gateway"));
+}
+
+// OCaml: starts_with prefix text
+fn verbosity_starts_with(prefix: Str, text: Str) -> bool {
+    if text.len < prefix.len { return false; };
+    return str_equal(str_sub(text, 0, prefix.len), prefix);
+}
+
+// OCaml: contains needle text (needle first, unlike
+// tool_model_policy). Empty needle: go 0 finds sub text 0 0 = ""
+// at i = 0, so true.
+fn verbosity_contains(needle: Str, text: Str) -> bool {
+    let nlen: u64 = needle.len;
+    let len: u64 = text.len;
+    let i: u64 = 0;
+    while i + nlen <= len {
+        if str_equal(str_sub(text, i, nlen), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// OCaml: openai_model_id ~package ~model_id
+fn verbosity_openai_model_id(package: Str, model_id: Str) -> Option<Str> {
+    let id: Str = verbosity_lowercase_ascii(model_id);
+    if verbosity_is_direct_package(package) {
+        return Some(id);
+    };
+    if str_equal(package, str_from_string("@opencode/ai/providers/amazon-bedrock/mantle/responses"))
+        && verbosity_starts_with(str_from_string("openai."), id) {
+        return Some(str_sub(id, 7, id.len - 7));
+    };
+    if verbosity_is_gateway_package(package)
+        && verbosity_starts_with(str_from_string("openai/"), id) {
+        return Some(str_sub(id, 7, id.len - 7));
+    };
+    return None;
+}
+
+// Byte predicates for supports_verbosity. Byte values: '/'=47,
+// '.'=46, ':'=58, '-'=45, '1'=49, '6'=54.
+fn verbosity_boundary_before(id: Str, i: u64) -> bool {
+    if i == 0 { return true; };
+    let b: i64 = str_byte(id, i - 1);
+    return b == 47 || b == 46;
+}
+
+fn verbosity_boundary_after(id: Str, i: u64) -> bool {
+    if i >= id.len { return true; };
+    let b: i64 = str_byte(id, i);
+    return b == 46 || b == 58 || b == 45;
+}
+
+// The scan loop of supports_verbosity, one position at a time.
+// Returns true when a qualifying gpt-5 occurrence is found.
+fn verbosity_scan(id: Str) -> bool {
+    let len: u64 = id.len;
+    let gpt5: Str = str_from_string("gpt-5");
+    let i: u64 = 0;
+    while i + 5 <= len {
+        if str_equal(str_sub(id, i, 5), gpt5) && verbosity_boundary_before(id, i) {
+            let rest: u64 = i + 5;
+            if rest + 2 <= len
+                && str_byte(id, rest) == 46
+                && str_byte(id, rest + 1) >= 49
+                && str_byte(id, rest + 1) <= 54
+                && verbosity_boundary_after(id, rest + 2) {
+                return true;
+            };
+            if rest >= len {
+                return true;
+            };
+            if rest + 5 <= len
+                && (str_equal(str_sub(id, rest, 5), str_from_string("-mini"))
+                    || str_equal(str_sub(id, rest, 5), str_from_string("-nano")))
+                && verbosity_boundary_after(id, rest + 5) {
+                return true;
+            };
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+// OCaml: supports_verbosity id. gpt-6 always; -chat/-image never;
+// gpt-5.1-5.6 minors and bare/mini/nano gpt-5 at a [/ .]
+// boundary or the start, followed by [.:-] or the end.
+fn verbosity_supports(id: Str) -> bool {
+    if verbosity_contains(str_from_string("gpt-6"), id) { return true; };
+    if verbosity_contains(str_from_string("-chat"), id) { return false; };
+    if verbosity_contains(str_from_string("-image"), id) { return false; };
+    return verbosity_scan(id);
+}
+
+// OCaml: has_text_verbosity -- Json.find "textVerbosity" present
+// (an explicit null counts as present).
+fn verbosity_has_text_verbosity(j: Option<Json>) -> bool {
+    return match j {
+        Some(v) => {
+            match json_find(str_from_string("textVerbosity"), v) {
+                Some(x) => { true },
+                None => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+// The settings/variant half of default, split out so each
+// function carries at most two by-value Json copies (G9).
+fn verbosity_decide(id: Str, settings: Option<Json>, variant_settings: Option<Json>) -> Option<Str> {
+    if !verbosity_supports(id) { return None; };
+    if verbosity_has_text_verbosity(settings) { return None; };
+    if verbosity_has_text_verbosity(variant_settings) { return None; };
+    return Some(str_from_string("low"));
+}
+
+// OCaml: default ~package ~model_id ~options ~settings
+// ~variant_settings -- Some "low" when the default applies.
+fn verbosity_default(package: Str, model_id: Str, options: Option<Json>, settings: Option<Json>, variant_settings: Option<Json>) -> Option<Str> {
+    if verbosity_has_text_verbosity(options) { return None; };
+    let id_opt: Option<Str> = verbosity_openai_model_id(package, model_id);
+    return match id_opt {
+        Some(id) => { verbosity_decide(id, settings, variant_settings) },
+        None => { None }
+    };
+}

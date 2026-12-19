@@ -30,4 +30,5 @@ members = [
     "model_preference",
     "tool_model_policy",
     "json",
+    "verbosity",
 ]

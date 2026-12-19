@@ -1,0 +1,269 @@
+// Differential harness for the verbosity crate.
+@import "../src/verbosity.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("none") }
+    };
+}
+
+fn sup_id_at_0(k: i64) -> Str {
+    if k == 0 { return lit("gpt-6"); };
+    if k == 1 { return lit("gpt-6.1"); };
+    if k == 2 { return lit("xgpt-6y"); };
+    if k == 3 { return lit("gpt-5"); };
+    if k == 4 { return lit("gpt-5.1"); };
+    if k == 5 { return lit("gpt-5.6"); };
+    return lit("gpt-5.7");
+}
+
+fn sup_id_at_1(k: i64) -> Str {
+    if k == 7 { return lit("gpt-5.0"); };
+    if k == 8 { return lit("gpt-5-mini"); };
+    if k == 9 { return lit("gpt-5-nano"); };
+    if k == 10 { return lit("gpt-5-mini-x"); };
+    if k == 11 { return lit("gpt-5-minix"); };
+    if k == 12 { return lit("gpt-5-chat"); };
+    return lit("gpt-5.2-chat");
+}
+
+fn sup_id_at_2(k: i64) -> Str {
+    if k == 14 { return lit("gpt-5-image"); };
+    if k == 15 { return lit("openai/gpt-5.3"); };
+    if k == 16 { return lit("a.gpt-5.3"); };
+    if k == 17 { return lit("agpt-5.3"); };
+    if k == 18 { return lit("gpt-5.3:free"); };
+    if k == 19 { return lit("gpt-5."); };
+    return lit("gpt-5.12");
+}
+
+fn sup_id_at_3(k: i64) -> Str {
+    if k == 21 { return lit("gpt-4"); };
+    if k == 22 { return lit("claude-3"); };
+    if k == 23 { return lit(""); };
+    if k == 24 { return lit("gpt-55"); };
+    if k == 25 { return lit("gpt-5.6-nano"); };
+    if k == 26 { return lit("x/gpt-5-nano"); };
+    if k == 27 { return lit("gpt-6-chat"); };
+    return lit("GPT-5");
+}
+
+fn sup_id_at(k: i64) -> Str {
+    if k < 7 { return sup_id_at_0(k); };
+    if k < 14 { return sup_id_at_1(k); };
+    if k < 21 { return sup_id_at_2(k); };
+    return sup_id_at_3(k);
+}
+
+fn run_sup(k: i64) {
+    let id: Str = sup_id_at(k);
+    let line: Str = lit("S");
+    line = str_cat(line, str_from_string(format("{}", k)));
+    line = str_cat(line, lit(" id="));
+    line = str_cat(line, esc(id));
+    line = str_cat(line, lit(" sup="));
+    if verbosity_supports(id) {
+        line = str_cat(line, lit("1"));
+    } else {
+        line = str_cat(line, lit("0"));
+    };
+    str_println(line);
+}
+
+struct OCase {
+    package: Str,
+    model_id: Str,
+}
+
+fn ocase_at_0(k: i64) -> OCase {
+    if k == 0 { return OCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("GPT-5.2") }; };
+    if k == 1 { return OCase { package: lit("@opencode/ai/providers/openai/responses"), model_id: lit("gpt-5") }; };
+    if k == 2 { return OCase { package: lit("@opencode/ai/providers/azure"), model_id: lit("gpt-4o") }; };
+    if k == 3 { return OCase { package: lit("@opencode/ai/providers/azure/responses"), model_id: lit("o3") }; };
+    return OCase { package: lit("@opencode/ai/providers/amazon-bedrock/mantle/responses"), model_id: lit("openai.gpt-5.2") };
+}
+
+fn ocase_at_1(k: i64) -> OCase {
+    if k == 5 { return OCase { package: lit("@opencode/ai/providers/amazon-bedrock/mantle/responses"), model_id: lit("gpt-5.2") }; };
+    if k == 6 { return OCase { package: lit("@opencode/ai/providers/amazon-bedrock/mantle/responses"), model_id: lit("OpenAI.GPT-5") }; };
+    if k == 7 { return OCase { package: lit("@opencode/ai/providers/cloudflare-ai-gateway"), model_id: lit("openai/gpt-5") }; };
+    if k == 8 { return OCase { package: lit("@opencode/ai/providers/vercel-ai-gateway"), model_id: lit("openai/gpt-5-mini") }; };
+    return OCase { package: lit("aisdk:@ai-sdk/gateway"), model_id: lit("openai/gpt-6") };
+}
+
+fn ocase_at_2(k: i64) -> OCase {
+    if k == 10 { return OCase { package: lit("aisdk:@ai-sdk/gateway"), model_id: lit("gpt-5") }; };
+    if k == 11 { return OCase { package: lit("@opencode/ai/providers/anthropic"), model_id: lit("openai/gpt-5") }; };
+    if k == 12 { return OCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("") }; };
+    if k == 13 { return OCase { package: lit("@opencode/ai/providers/amazon-bedrock/mantle/responses"), model_id: lit("openai.") }; };
+    return OCase { package: lit("@opencode/ai/providers/amazon-bedrock/mantle"), model_id: lit("openai.gpt-5") };
+}
+
+fn ocase_at(k: i64) -> OCase {
+    if k < 5 { return ocase_at_0(k); };
+    if k < 10 { return ocase_at_1(k); };
+    return ocase_at_2(k);
+}
+
+fn run_ocase(k: i64) {
+    let c: OCase = ocase_at(k);
+    let line: Str = lit("O");
+    line = str_cat(line, str_from_string(format("{}", k)));
+    line = str_cat(line, lit(" pkg="));
+    line = str_cat(line, esc(c.package));
+    line = str_cat(line, lit(" mid="));
+    line = str_cat(line, esc(c.model_id));
+    line = str_cat(line, lit(" -> "));
+    line = str_cat(line, opt_esc(verbosity_openai_model_id(c.package, c.model_id)));
+    str_println(line);
+}
+
+// Json option codes: 0=None, 1=obj without textVerbosity,
+// 2=obj textVerbosity=null, 3=obj textVerbosity="high",
+// 4=Number 1, 5=obj with nested-only textVerbosity.
+fn fld_push(f: Vec<JsonField>, k: string, v: Json) -> Vec<JsonField> {
+    f.push(JsonField { key: lit(k), value: v });
+    return f;
+}
+
+fn json_nested_tv() -> Json {
+    let inner: Vec<JsonField> = Vec::new();
+    let inner2: Vec<JsonField> = fld_push(inner, "textVerbosity", Json::Text(lit("high")));
+    return Json::Obj(inner2);
+}
+
+fn json_opt_obj_temp() -> Json {
+    let f: Vec<JsonField> = Vec::new();
+    return Json::Obj(fld_push(f, "temperature", Json::Number(lit("1"))));
+}
+
+fn json_opt_obj_tv_null() -> Json {
+    let f: Vec<JsonField> = Vec::new();
+    return Json::Obj(fld_push(f, "textVerbosity", Json::Null));
+}
+
+fn json_opt_obj_tv_high() -> Json {
+    let f: Vec<JsonField> = Vec::new();
+    return Json::Obj(fld_push(f, "textVerbosity", Json::Text(lit("high"))));
+}
+
+fn json_opt_obj_nested() -> Json {
+    let f: Vec<JsonField> = Vec::new();
+    return Json::Obj(fld_push(f, "nested", json_nested_tv()));
+}
+
+fn json_opt_at(code: i64) -> Option<Json> {
+    if code == 0 { return None; };
+    if code == 1 { return Some(json_opt_obj_temp()); };
+    if code == 2 { return Some(json_opt_obj_tv_null()); };
+    if code == 3 { return Some(json_opt_obj_tv_high()); };
+    if code == 4 { return Some(Json::Number(lit("1"))); };
+    return Some(json_opt_obj_nested());
+}
+
+struct DCase {
+    package: Str,
+    model_id: Str,
+    options: i64,
+    settings: i64,
+    variant: i64,
+}
+
+fn dcase_at_0(k: i64) -> DCase {
+    if k == 0 { return DCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("gpt-5.2"), options: 0, settings: 0, variant: 0 }; };
+    if k == 1 { return DCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("gpt-5.2"), options: 2, settings: 0, variant: 0 }; };
+    if k == 2 { return DCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("gpt-5.2"), options: 3, settings: 0, variant: 0 }; };
+    if k == 3 { return DCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("gpt-5.2"), options: 0, settings: 2, variant: 0 }; };
+    return DCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("gpt-5.2"), options: 0, settings: 0, variant: 3 };
+}
+
+fn dcase_at_1(k: i64) -> DCase {
+    if k == 5 { return DCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("gpt-4"), options: 0, settings: 0, variant: 0 }; };
+    if k == 6 { return DCase { package: lit("@opencode/ai/providers/anthropic"), model_id: lit("gpt-5.2"), options: 0, settings: 0, variant: 0 }; };
+    if k == 7 { return DCase { package: lit("aisdk:@ai-sdk/gateway"), model_id: lit("openai/gpt-5-mini"), options: 1, settings: 1, variant: 1 }; };
+    if k == 8 { return DCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("gpt-5.2"), options: 4, settings: 0, variant: 0 }; };
+    return DCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("gpt-5.2"), options: 5, settings: 5, variant: 5 };
+}
+
+fn dcase_at_2(k: i64) -> DCase {
+    if k == 10 { return DCase { package: lit("@opencode/ai/providers/amazon-bedrock/mantle/responses"), model_id: lit("openai.gpt-5.3"), options: 0, settings: 0, variant: 0 }; };
+    if k == 11 { return DCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("gpt-5.7"), options: 0, settings: 0, variant: 0 }; };
+    if k == 12 { return DCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("gpt-6"), options: 0, settings: 0, variant: 0 }; };
+    return DCase { package: lit("@opencode/ai/providers/openai"), model_id: lit("gpt-5.2-chat"), options: 0, settings: 0, variant: 0 };
+}
+
+fn dcase_at(k: i64) -> DCase {
+    if k < 5 { return dcase_at_0(k); };
+    if k < 10 { return dcase_at_1(k); };
+    return dcase_at_2(k);
+}
+
+fn dcase_head(k: i64, c: DCase) -> Str {
+    let line: Str = lit("D");
+    line = str_cat(line, str_from_string(format("{}", k)));
+    line = str_cat(line, lit(" pkg="));
+    line = str_cat(line, esc(c.package));
+    line = str_cat(line, lit(" mid="));
+    line = str_cat(line, esc(c.model_id));
+    line = str_cat(line, lit(" o="));
+    line = str_cat(line, str_from_string(format("{}", c.options)));
+    line = str_cat(line, lit(" s="));
+    line = str_cat(line, str_from_string(format("{}", c.settings)));
+    line = str_cat(line, lit(" v="));
+    line = str_cat(line, str_from_string(format("{}", c.variant)));
+    line = str_cat(line, lit(" -> "));
+    return line;
+}
+
+fn run_dcase(k: i64) {
+    let c: DCase = dcase_at(k);
+    let r: Option<Str> = verbosity_default(c.package, c.model_id, json_opt_at(c.options), json_opt_at(c.settings), json_opt_at(c.variant));
+    str_println(str_cat(dcase_head(k, c), opt_esc(r)));
+}
+
+fn main() -> i32 {
+    let k: i64 = 0;
+    while k < 29 {
+        run_sup(k);
+        k = k + 1;
+    }
+    k = 0;
+    while k < 15 {
+        run_ocase(k);
+        k = k + 1;
+    }
+    k = 0;
+    while k < 14 {
+        run_dcase(k);
+        k = k + 1;
+    }
+    return 0;
+}

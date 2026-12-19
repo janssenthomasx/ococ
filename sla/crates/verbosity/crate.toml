@@ -1,0 +1,4 @@
+name = "verbosity"
+deps = ["str_util", "json"]
+entry = "src/verbosity.sla"
+oracle = "lib/verbosity.ml"
