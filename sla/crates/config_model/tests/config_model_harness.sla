@@ -1,0 +1,293 @@
+// Differential harness for the config_model crate. Prints
+// canonical lines; config_model_oracle.ml prints the identical
+// format from the OCaml originals (lib/config_model.ml +
+// lib/model_ref.ml + lib/json.ml). Compare with
+// run_config_model_diff.sh.
+@import "../src/config_model.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn idx_str(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn sel_canon(r: Selection) -> Str {
+    let s: Str = lit("(");
+    s = str_cat(s, esc(r.provider_id));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, esc(r.model));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_esc(r.variant));
+    s = str_cat(s, lit(")"));
+    return s;
+}
+
+fn result_canon(r: Result<Selection, Str>) -> Str {
+    return match r {
+        Ok(sel) => { str_cat(lit("OK "), sel_canon(sel)) },
+        Err(e) => { str_cat(lit("ERR "), esc(e)) }
+    };
+}
+
+fn nul_mid(a: u8, b: u8) -> Str {
+    // two bytes with a NUL between: [a, 0, b]
+    let v: Vec<u8> = Vec::new();
+    v.push(a);
+    v.push(0);
+    v.push(b);
+    return str_from_vec(v);
+}
+
+fn build_short_inputs_a() -> Vec<Str> {
+    let inputs: Vec<Str> = Vec::new();
+    inputs.push(lit(""));
+    inputs.push(lit("model"));
+    inputs.push(lit("/model"));
+    inputs.push(lit("provider/"));
+    inputs.push(lit("provider/model#"));
+    inputs.push(lit("provider/model#a#b"));
+    inputs.push(lit("pro#vider/model"));
+    inputs.push(lit("anthropic/claude-sonnet-4-5"));
+    inputs.push(lit("openrouter/anthropic/claude-sonnet-4.5#high"));
+    inputs.push(lit("a/b/c/d"));
+    inputs.push(lit("a/b#c/d"));
+    inputs.push(lit("a#/b"));
+    inputs.push(lit("#a/b"));
+    inputs.push(lit("a/#b"));
+    inputs.push(lit("a/b##"));
+    inputs.push(lit("/"));
+    return inputs;
+}
+
+fn build_short_inputs_b() -> Vec<Str> {
+    let inputs: Vec<Str> = Vec::new();
+    inputs.push(lit("//"));
+    inputs.push(lit("a//b"));
+    inputs.push(lit("a/b#v#"));
+    inputs.push(lit("é/m"));
+    inputs.push(lit("p/mé#vé"));
+    inputs.push(lit(" p / m "));
+    inputs.push(lit("a/b#c#d"));
+    inputs.push(lit("##"));
+    inputs.push(lit("#"));
+    inputs.push(lit("a#"));
+    inputs.push(lit("/#"));
+    inputs.push(lit("a/b\nc"));
+    inputs.push(lit("a\tb/c"));
+    inputs.push(lit("a\\b/c"));
+    inputs.push(lit("x/y#z"));
+    inputs.push(lit("a/b/c#d"));
+    return inputs;
+}
+
+fn build_short_inputs_c() -> Vec<Str> {
+    let inputs: Vec<Str> = Vec::new();
+    inputs.push(lit("p/#v"));
+    inputs.push(lit("p/m#"));
+    inputs.push(lit("a/b/c/d#e"));
+    inputs.push(lit("é/m#vé"));
+    inputs.push(str_cat(lit("p/m"), nul_mid(0, 120)));
+    inputs.push(str_cat(nul_mid(112, 120), lit("/m")));
+    inputs.push(lit(" / "));
+    inputs.push(lit("a//b#c"));
+    inputs.push(lit("a/b#"));
+    inputs.push(lit("a/b#c/d/e"));
+    return inputs;
+}
+
+fn run_short(inputs: Vec<Str>, base: i64) {
+    let i: i64 = 0;
+    while i < len(inputs) {
+        let line: Str = lit("S");
+        line = str_cat(line, idx_str(base + i));
+        line = str_cat(line, lit(" in="));
+        line = str_cat(line, esc(inputs[i]));
+        line = str_cat(line, lit(" -> "));
+        line = str_cat(line, result_canon(config_model_decode_short(inputs[i])));
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn jf(k: string, v: JsonT) -> JsonTField {
+    return JsonTField { key: lit(k), value: v };
+}
+
+fn fs1(k: string, v: JsonT) -> Vec<JsonTField> {
+    let fs: Vec<JsonTField> = Vec::new();
+    fs.push(jf(k, v));
+    return fs;
+}
+
+fn fsp(fs: Vec<JsonTField>, k: string, v: JsonT) -> Vec<JsonTField> {
+    fs.push(jf(k, v));
+    return fs;
+}
+
+fn js(s: string) -> JsonT {
+    return JsonT::JString(lit(s));
+}
+
+fn jn(s: string) -> JsonT {
+    return JsonT::JNumber(lit(s));
+}
+
+fn jobj(fs: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fs);
+}
+
+fn make_obj_g1(i: i64) -> JsonT {
+    if i == 0 { return jobj(fsp(fsp(fs1("providerID", js("anthropic")), "model", js("claude")), "variant", js("high"))); };
+    if i == 1 { return jobj(fsp(fs1("providerID", js("anthropic")), "model", js("claude"))); };
+    if i == 2 { return jobj(fs1("model", js("claude"))); };
+    if i == 3 { return jobj(fs1("providerID", js("anthropic"))); };
+    return jobj(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "variant", jn("1")));
+}
+
+fn make_obj_g2(i: i64) -> JsonT {
+    if i == 5 { return jobj(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "variant", JsonT::JBool(true))); };
+    if i == 6 { return jobj(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "variant", JsonT::JNull)); };
+    if i == 7 {
+        let inner: Vec<JsonTField> = Vec::new();
+        return jobj(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "variant", JsonT::JObject(inner)));
+    };
+    if i == 8 {
+        let arr: Vec<JsonT> = Vec::new();
+        return jobj(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "variant", JsonT::JArray(arr)));
+    };
+    return jobj(fsp(fs1("providerID", jn("7")), "model", js("m")));
+}
+
+fn make_obj_g3(i: i64) -> JsonT {
+    if i == 10 { return jobj(fsp(fs1("providerID", js("p")), "model", JsonT::JBool(false))); };
+    if i == 11 { return jobj(fsp(fsp(fs1("providerID", js("good")), "providerID", js("bad#x")), "model", js("m"))); };
+    if i == 12 { return jobj(fsp(fsp(fs1("providerID", js("bad#x")), "providerID", js("good")), "model", js("m"))); };
+    if i == 13 { return jobj(fsp(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "variant", js("v1")), "variant", jn("3"))); };
+    return jobj(fsp(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "variant", jn("3")), "variant", js("v1")));
+}
+
+fn make_obj_g4(i: i64) -> JsonT {
+    if i == 15 {
+        let fs: Vec<JsonTField> = Vec::new();
+        return JsonT::JObject(fs);
+    };
+    if i == 16 { return jobj(fsp(fs1("providerID", js("")), "model", js("m"))); };
+    if i == 17 { return jobj(fsp(fs1("providerID", js("p")), "model", js(""))); };
+    if i == 18 { return jobj(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "variant", js(""))); };
+    return jobj(fsp(fs1("providerID", js("a/b")), "model", js("m")));
+}
+
+fn make_obj_g5(i: i64) -> JsonT {
+    if i == 20 { return jobj(fsp(fs1("providerID", js("a#b")), "model", js("m"))); };
+    if i == 21 { return jobj(fsp(fs1("providerID", js("p")), "model", js("a#b"))); };
+    if i == 22 { return jobj(fsp(fs1("providerID", js("p")), "model", js("a/b"))); };
+    if i == 23 { return jobj(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "variant", js("a/b"))); };
+    return jobj(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "variant", js("a#b")));
+}
+
+fn make_obj_g6(i: i64) -> JsonT {
+    if i == 25 { return jobj(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "extra", jn("5"))); };
+    if i == 26 { return jobj(fsp(fsp(fs1("model", js("m")), "variant", js("v")), "providerID", js("p"))); };
+    if i == 27 { return jobj(fsp(fs1("providerid", js("p")), "model", js("m"))); };
+    if i == 28 { return jobj(fsp(fs1("providerID ", js("p")), "model", js("m"))); };
+    return jobj(fsp(fs1("providerID", JsonT::JString(nul_mid(112, 0))), "model", js("m")));
+}
+
+fn make_obj_g7(i: i64) -> JsonT {
+    if i == 30 { return jobj(fsp(fs1("providerID", js("p")), "model", js("é"))); };
+    if i == 31 { return jobj(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "variant", js("vé"))); };
+    return jobj(fsp(fsp(fs1("providerID", js("p")), "model", js("m")), "variant", jobj(fs1("x", jn("1")))));
+}
+
+fn make_obj(i: i64) -> JsonT {
+    if i < 5 { return make_obj_g1(i); };
+    if i < 10 { return make_obj_g2(i); };
+    if i < 15 { return make_obj_g3(i); };
+    if i < 20 { return make_obj_g4(i); };
+    if i < 25 { return make_obj_g5(i); };
+    if i < 30 { return make_obj_g6(i); };
+    return make_obj_g7(i);
+}
+
+fn run_object_one(i: i64) {
+    let line: Str = lit("O");
+    line = str_cat(line, idx_str(i));
+    line = str_cat(line, lit(" -> "));
+    line = str_cat(line, result_canon(config_model_decode(make_obj(i))));
+    str_println(line);
+}
+
+fn run_decode_one(i: i64) {
+    let v: JsonT = JsonT::JNull;
+    if i == 1 { v = JsonT::JBool(true); };
+    if i == 2 { v = JsonT::JBool(false); };
+    if i == 3 { v = jn("42"); };
+    if i == 4 { v = jn("1e3"); };
+    if i == 5 {
+        let arr: Vec<JsonT> = Vec::new();
+        v = JsonT::JArray(arr);
+    };
+    if i == 6 {
+        let arr: Vec<JsonT> = Vec::new();
+        arr.push(js("a/b"));
+        v = JsonT::JArray(arr);
+    };
+    if i == 7 { v = js("anthropic/claude#high"); };
+    if i == 8 { v = js("bad"); };
+    if i == 9 { v = js(""); };
+    if i == 10 { v = js("a/b/c"); };
+    let line: Str = lit("D");
+    line = str_cat(line, idx_str(i));
+    line = str_cat(line, lit(" -> "));
+    line = str_cat(line, result_canon(config_model_decode(v)));
+    str_println(line);
+}
+
+fn main() -> i32 {
+    run_short(build_short_inputs_a(), 0);
+    run_short(build_short_inputs_b(), 16);
+    run_short(build_short_inputs_c(), 32);
+    let i: i64 = 0;
+    while i < 33 {
+        run_object_one(i);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < 11 {
+        run_decode_one(j);
+        j = j + 1;
+    }
+    return 0;
+}

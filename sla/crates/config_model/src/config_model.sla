@@ -1,0 +1,116 @@
+// Config_model -- SLA port of lib/config_model.ml (opencode
+// ConfigModel Selection: decodes a short "provider/model#variant"
+// string or an explicit object into the same shape).
+// Behavior-equivalent: same accept/reject decisions, same field
+// values, same error message text (decode_short errors carry
+// the ": <input>" suffix, object/other errors do not).
+//
+// Provider ids may not contain "/" or "#"; model and variant
+// ids may not contain "#". The OCaml checks scan bytes with
+// String.exists; '/' and '#' are ASCII, so byte scans over
+// Str are equivalent for UTF-8 / NUL content too.
+//
+// Json here is lib/json.ml's Json (sla/crates/json), not
+// Message.json: decode needs String/Object discrimination,
+// Json.find (first match wins) and Json.as_string.
+@import "../../str_util/src/str_util.sla"
+@import "../../model_ref/src/model_ref.sla"
+@import "../../json/src/json.sla"
+
+struct Selection {
+    provider_id: Str,
+    model: Str,
+    variant: Option<Str>,
+}
+
+fn config_model_valid_provider_id(value: Str) -> bool {
+    return value.len != 0 && !str_contains_byte(value, 47) && !str_contains_byte(value, 35);
+}
+
+fn config_model_valid_model_id(value: Str) -> bool {
+    return value.len != 0 && !str_contains_byte(value, 35);
+}
+
+fn config_model_valid_variant_id(value: Str) -> bool {
+    return config_model_valid_model_id(value);
+}
+
+fn config_model_invalid(input: Str) -> Str {
+    return str_cat(str_from_string("Invalid model selection: "), input);
+}
+
+// Short pattern: ^[^/#]+/[^#]+(?:#[^#]+)?$ -- via Model_ref.parse
+// plus the three id validations, exactly as the OCaml guard.
+fn config_model_decode_short(input: Str) -> Result<Selection, Str> {
+    match model_ref_parse(input) {
+        Ok(r) => {
+            let variant_ok: bool = match r.variant {
+                Some(v) => { config_model_valid_variant_id(v) },
+                None => { true }
+            };
+            if config_model_valid_provider_id(r.provider_id) && config_model_valid_model_id(r.model_id) && variant_ok {
+                return Ok(Selection { provider_id: r.provider_id, model: r.model_id, variant: r.variant });
+            };
+            return Err(config_model_invalid(input));
+        },
+        Err(e) => {
+            return Err(config_model_invalid(input));
+        }
+    }
+    return Err(config_model_invalid(input));
+}
+
+fn config_model_decode_object(fields: Vec<JsonTField>) -> Result<Selection, Str> {
+    let provider: Option<Str> = match json_find_in_fields(str_from_string("providerID"), &fields) {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+    let model: Option<Str> = match json_find_in_fields(str_from_string("model"), &fields) {
+        Some(v) => { json_as_string(&v) },
+        None => { None }
+    };
+    let variant: Option<JsonT> = json_find_in_fields(str_from_string("variant"), &fields);
+    match provider {
+        Some(provider_id) => {
+            match model {
+                Some(model_id) => {
+                    if config_model_valid_provider_id(provider_id) && config_model_valid_model_id(model_id) {
+                        return match variant {
+                            None => {
+                                Ok(Selection { provider_id: provider_id, model: model_id, variant: None })
+                            },
+                            Some(vv) => {
+                                match vv {
+                                    JsonT::JString(variant_id) => {
+                                        if config_model_valid_variant_id(variant_id) {
+                                            Ok(Selection { provider_id: provider_id, model: model_id, variant: Some(variant_id) })
+                                        } else {
+                                            Err(str_from_string("Invalid model selection"))
+                                        }
+                                    },
+                                    _ => { Err(str_from_string("Invalid model selection")) }
+                                }
+                            }
+                        };
+                    };
+                    return Err(str_from_string("Invalid model selection"));
+                },
+                None => {
+                    return Err(str_from_string("Invalid model selection"));
+                }
+            }
+        },
+        None => {
+            return Err(str_from_string("Invalid model selection"));
+        }
+    }
+    return Err(str_from_string("Invalid model selection"));
+}
+
+fn config_model_decode(value: JsonT) -> Result<Selection, Str> {
+    return match value {
+        JsonT::JString(input) => { config_model_decode_short(input) },
+        JsonT::JObject(fields) => { config_model_decode_object(fields) },
+        _ => { Err(str_from_string("Invalid model selection")) }
+    };
+}

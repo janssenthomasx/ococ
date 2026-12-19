@@ -13,4 +13,5 @@ members = [
     "json",
     "message",
     "error_summary",
+    "config_model",
 ]

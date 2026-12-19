@@ -135,6 +135,18 @@ the xiaomao-sla segment through the five gates, not here.
   by name + signature accept any count.
 - Workaround: test values are built by a few `(i64) -> Json`
   dispatch functions instead of one function per value.
+- Addendum (slice2, 2026-12-19): the same spurious
+  "duplicate function" rejection also fires for a single
+  function whose body returns early from inside a `match`
+  inside a `while` loop over an aggregate-typed `Option`
+  (`Option<JsonT>` found-flag pattern in json_find_in_fields).
+  Renaming does not help; restructuring the loop with a
+  `done` bool flag and one trailing return passes. The
+  scalar-Option form of the same pattern (unicode_norm's
+  `Option<i64>` lookups) compiles, so the trigger involves
+  the aggregate payload. Same workaround family: avoid the
+  early-return-inside-match-inside-while shape for aggregate
+  Options.
 
 ## G9. Per-function instruction limit vs inlined deep-copy cost
 
@@ -151,3 +163,13 @@ the xiaomao-sla segment through the five gates, not here.
 - Workaround: port and harness code split into small functions
   (per-field push helpers, per-value dispatch). Behavior is
   unaffected; only code shape is constrained.
+- Addendum (slice2, 2026-12-19): measured costs on JsonT
+  (recursive enum): one `Vec<JsonTField>` push of a
+  constructed field inlines ~1400 instructions (obj2 helper
+  3133, obj3 4430), so two 2-field objects in one function
+  trap. By-value aggregate parameters also inline a deep
+  copy per call site; the json accessors therefore borrow
+  (`&JsonT`, `&Vec<JsonTField>`) and copy only the found
+  value out. Harness value construction uses per-group
+  `(i64) -> JsonT` makers over obj1/obj2/obj3 and
+  field-chain (fs1/fsp) helpers, one push per helper.

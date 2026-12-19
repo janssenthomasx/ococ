@@ -1,0 +1,4 @@
+name = "config_model"
+deps = ["str_util", "model_ref", "json"]
+entry = "src/config_model.sla"
+oracle = "lib/config_model.ml"
