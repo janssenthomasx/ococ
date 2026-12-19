@@ -2340,7 +2340,8 @@ let cache_stats cache =
   (Hashtbl.length cache.bc_table, cache.bc_bytes, cache.bc_byte_cap)
 
 let markdown_line_cache =
-  bounded_cache ~entry_cap:16384 ~byte_cap:(8 * 1024 * 1024)
+  bounded_cache ~entry_cap:16384
+    ~byte_cap:((if Gc_policy.low_mem () then 3 else 8) * 1024 * 1024)
     ~size_of:(fun entry -> lines_bytes entry.ml_lines)
 
 let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
@@ -5364,7 +5365,10 @@ type message_cache_entry = {
 }
 
 let message_cache =
-  bounded_cache ~entry_cap:65536 ~byte_cap:(48 * 1024 * 1024)
+  (* low-memory mode: 16 MB; past it LRU eviction re-renders
+     only the evicted (least recently drawn) messages *)
+  bounded_cache ~entry_cap:65536
+    ~byte_cap:((if Gc_policy.low_mem () then 16 else 48) * 1024 * 1024)
     ~size_of:(fun entry -> lines_bytes entry.cached_lines)
 
 let message_static = function

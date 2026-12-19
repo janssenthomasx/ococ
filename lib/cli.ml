@@ -4341,7 +4341,13 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
               (fun () ->
                 let rec loop () =
                   (try discovery_poll discovery with _ -> ());
-                  Thread.delay 30.0;
+                  (* each pass re-runs the local/gateway probes
+                     (child processes, connects) and allocates a
+                     full discovered catalog; on a low-memory host
+                     poll every 5 min instead of 30 s (config
+                     changes still retry at once, below) *)
+                  Thread.delay
+                    (if Gc_policy.low_mem () then 300.0 else 30.0);
                   loop ()
                 in
                 loop ())
