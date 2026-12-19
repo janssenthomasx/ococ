@@ -260,15 +260,54 @@ let ensure_dir dir =
    decode dominated TUI first-frame time on every start. The
    decoded catalog is plain data, so cache it marshaled keyed by
    app version + UTC day (date-cost rollover) + payload digest;
-   any mismatch/corruption falls back to the JSON decode. *)
+   any mismatch/corruption falls back to the JSON decode.
+
+   Marshal is NOT type-safe across builds: app_version stays
+   "2.5.1" across internal 0.1.x releases, so a cache written by
+   an older build whose Models_catalog record shapes differ
+   (par66 added capabilities.tools_updates/system_updates in
+   0.1.26) unmarshals into shifted fields and segfaults on first
+   use (List.mem over a small-int "list"). The schema tag below
+   MUST be bumped whenever any type reachable from
+   Models_catalog.catalog changes shape; the Obj.size walk is a
+   second line of defence if it is ever forgotten. *)
+let decoded_cache_schema = "ocaml-opencode-catalog-v2"
+
 let decoded_cache_path options payload =
   let digest =
     Digest.to_hex
       (Digest.string
-         (options.app_version ^ "\n" ^ utc_day () ^ "\n" ^ payload))
+         (decoded_cache_schema ^ "\n" ^ options.app_version ^ "\n"
+        ^ utc_day () ^ "\n" ^ payload))
   in
   Filename.concat options.cache_dir
     ("catalog-decoded-" ^ digest ^ ".marshal")
+
+(* Structural shape check on the unmarshaled value before any
+   typed field access: snapshot/provider/model/capabilities block
+   sizes must match this build's record definitions. *)
+let decoded_cache_shape_ok (catalog : Models_catalog.catalog) =
+  let block size value =
+    Obj.is_block value && Obj.tag value = 0 && Obj.size value = size
+  in
+  let rec list_ok item_ok value =
+    if Obj.is_int value then Obj.obj value = 0
+    else
+      block 2 value
+      && item_ok (Obj.field value 0)
+      && list_ok item_ok (Obj.field value 1)
+  in
+  let model_ok value =
+    block 22 value
+    (* capabilities is field 11; its block must have 10 fields *)
+    && block 10 (Obj.field value 11)
+  in
+  let snapshot_ok value =
+    block 3 value
+    && block 10 (Obj.field value 0)
+    && list_ok model_ok (Obj.field value 1)
+  in
+  list_ok snapshot_ok (Obj.repr catalog)
 
 let decoded_cache_read options payload =
   try
@@ -277,12 +316,13 @@ let decoded_cache_read options payload =
       ~finally:(fun () -> close_in_noerr channel)
       (fun () ->
         let magic = input_line channel in
-        if magic <> "ocaml-opencode-catalog-v1" then None
+        if magic <> decoded_cache_schema then None
         else
           let catalog : Models_catalog.catalog =
             Marshal.from_channel channel
           in
-          if catalog = [] then None else Some catalog)
+          if catalog = [] || not (decoded_cache_shape_ok catalog) then None
+          else Some catalog)
   with _ -> None
 
 let decoded_cache_write options payload catalog =
@@ -297,7 +337,7 @@ let decoded_cache_write options payload catalog =
       ~finally:(fun () -> Unix.close fd)
       (fun () ->
         let channel = Unix.out_channel_of_descr fd in
-        output_string channel "ocaml-opencode-catalog-v1\n";
+        output_string channel (decoded_cache_schema ^ "\n");
         Marshal.to_channel channel catalog [];
         flush channel);
     Unix.rename tmp path;
