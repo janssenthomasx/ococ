@@ -1734,7 +1734,9 @@ let decode_catalog_text_collect ?(today = utc_day ()) ~collect text =
 
 let decode_catalog_text text =
   match decode_catalog_text_collect ~collect:false text with
-  | Ok (catalog, _, _) -> Ok catalog
+  (* runtime catalogs stay resident: share repeated substructure
+     (Hashcons_obj; ~12.7 -> ~2.9 MB for the bundled snapshot) *)
+  | Ok (catalog, _, _) -> Ok (Hashcons_obj.share catalog)
   | Error error -> Error error
 
 (* plugin/models-dev.ts snapshots(): deprecated aliases and models,

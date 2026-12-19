@@ -265,7 +265,9 @@ let decode_base base =
   let text = match text with Some _ -> text | None -> Some base in
   match text with
   | None -> None
-  | Some text -> Models_catalog.catalog_of_json_text text
+  | Some text ->
+      Option.map Hashcons_obj.share
+        (Models_catalog.catalog_of_json_text text)
 
 (* --- file-backed KV --- *)
 
@@ -309,7 +311,10 @@ let ensure_dir dir =
    MUST be bumped whenever any type reachable from
    Models_catalog.catalog changes shape; the Obj.size walk is a
    second line of defence if it is ever forgotten. *)
-let decoded_cache_schema = "ocaml-opencode-catalog-v2"
+(* v3: same shapes as v2; bumped so caches written before the
+   catalog was hash-consed (Hashcons_obj, ~4x smaller resident)
+   are re-made once instead of staying unshared. *)
+let decoded_cache_schema = "ocaml-opencode-catalog-v3"
 
 let decoded_cache_path options payload =
   let digest =
