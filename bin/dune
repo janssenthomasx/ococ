@@ -2,7 +2,19 @@
  (name main)
  (public_name opencode)
  (modules main)
+ (link_flags
+  (:include link_flags.sexp))
  (libraries ocaml_opencode_lib))
+
+(rule
+ (targets link_flags.sexp)
+ (deps
+  link_flags.ml
+  (env_var OCC_NO_PIE))
+ (action
+  (with-stdout-to
+   link_flags.sexp
+   (run %{ocaml} %{dep:link_flags.ml}))))
 
 (executable
  (name pty_daemon_main)
