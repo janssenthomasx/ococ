@@ -3838,7 +3838,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                     hook
                       ~session_id:
                         (Session.id (Tui_app.tui !state).Tui.session)
-                      ~text ~files:[] ~delivery:`Steer
+                      ~text ~files:[] ~mentions:[] ~delivery:`Steer
                   with
                   | Ok _ -> ()
                   | Error message ->

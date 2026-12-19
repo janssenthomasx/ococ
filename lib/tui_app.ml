@@ -113,6 +113,7 @@ type pending_prompt = {
   pending_id : string;
   pending_text : string;
   pending_files : Tui_input.file_chip list;
+  pending_mentions : Tui_input.mention list;
   pending_delivery : delivery;
   pending_admitted_at : int64;
 }
@@ -508,6 +509,7 @@ let goal_command_hook :
     (session_id:string ->
      text:string ->
      files:Tui_input.file_chip list ->
+     mentions:Tui_input.mention list ->
      delivery:[ `Steer | `Queue ] ->
      (bool, string) result)
     option
@@ -523,23 +525,32 @@ let set_goal_command_hook hook = goal_command_hook := Some hook
    (goal.ts attached branch). Busy /goal passes files straight
    through the hook instead. *)
 let goal_submit_stash :
-    (string * Tui_input.file_chip list * [ `Steer | `Queue ]) list ref =
+    (string
+    * Tui_input.file_chip list
+    * Tui_input.mention list
+    * [ `Steer | `Queue ])
+    list
+    ref =
   ref []
 
-let stash_goal_submit ~session_id ~files ~delivery =
+let stash_goal_submit ~session_id ~files ~mentions ~delivery =
   goal_submit_stash :=
-    (session_id, files, delivery)
-    :: List.filter (fun (id, _, _) -> id <> session_id) !goal_submit_stash
+    (session_id, files, mentions, delivery)
+    :: List.filter
+         (fun (id, _, _, _) -> id <> session_id)
+         !goal_submit_stash
 
 let take_goal_submit ~session_id =
   match
-    List.find_opt (fun (id, _, _) -> id = session_id) !goal_submit_stash
+    List.find_opt (fun (id, _, _, _) -> id = session_id) !goal_submit_stash
   with
-  | Some (_, files, delivery) ->
+  | Some (_, files, mentions, delivery) ->
       goal_submit_stash :=
-        List.filter (fun (id, _, _) -> id <> session_id) !goal_submit_stash;
-      (files, delivery)
-  | None -> ([], `Steer)
+        List.filter
+          (fun (id, _, _, _) -> id <> session_id)
+          !goal_submit_stash;
+      (files, mentions, delivery)
+  | None -> ([], [], `Steer)
 
 (* goal.tsx createGoal: rpc changed events keep the footer/dialog
    current without a data refresh. The goal plugin's emit_changed
@@ -3678,7 +3689,7 @@ let commit_model_selection state =
            variant = tui.Tui.variant;
          })
 
-let admit_pending state ~delivery ~text ~files =
+let admit_pending ?(mentions = []) state ~delivery ~text ~files =
   commit_model_selection state;
   let entry =
     {
@@ -3686,6 +3697,7 @@ let admit_pending state ~delivery ~text ~files =
       pending_id = Message.create_id ();
       pending_text = text;
       pending_files = files;
+      pending_mentions = mentions;
       pending_delivery = delivery;
       pending_admitted_at = Message.now_ms ();
     }
@@ -4614,7 +4626,8 @@ let rec dispatch_command state command =
         | `Text text -> begin
         let files = state.input.Tui_input.files in
         let state =
-          admit_pending state ~delivery:Queue ~text ~files
+          admit_pending ~mentions:state.input.Tui_input.mentions state
+            ~delivery:Queue ~text ~files
         in
         let state =
           { state with
@@ -5791,7 +5804,7 @@ let open_after_sign_in state integration_id =
 
 (* --- submit / turn passthrough --- *)
 
-let submit_prompt_inner ?(files = []) ?(admit = true) state text =
+let submit_prompt_inner ?(files = []) ?(mentions = []) ?(admit = true) state text =
   (* /secret <NAME> [discarded...]: masked write-only entry; only
      the name token is read so a typed value is never echoed or
      stored. /secret remove <NAME> removes. *)
@@ -5846,7 +5859,7 @@ let submit_prompt_inner ?(files = []) ?(admit = true) state text =
        once as a pending row, delivered before the agent's next
        model call even mid-work -- not a parallel turn, and not
        parked until the turn ends (that is leader+return queue) *)
-    (admit_pending state ~delivery:Steer ~text ~files, Continue)
+    (admit_pending ~mentions state ~delivery:Steer ~text ~files, Continue)
   else begin
     commit_model_selection state;
     if admit then admit_user ~files state text;
@@ -5892,7 +5905,7 @@ let parse_slash_head trimmed =
     | None -> Some (body, "")
   else None
 
-let submit_prompt ?(files = []) state text =
+let submit_prompt ?(files = []) ?(mentions = []) state text =
   let trimmed = String.trim text in
   match parse_slash_head trimmed with
   | Some (name, _) when name = "secret" ->
@@ -5984,7 +5997,7 @@ let submit_prompt ?(files = []) state text =
                           hook
                             ~session_id:
                               (Session.id (tui state).Tui.session)
-                            ~text:args ~files ~delivery:`Steer
+                            ~text:args ~files ~mentions ~delivery:`Steer
                         with
                         | Ok _ -> (state, Continue)
                         | Error message ->
@@ -5998,7 +6011,7 @@ let submit_prompt ?(files = []) state text =
                   else begin
                     stash_goal_submit
                       ~session_id:(Session.id (tui state).Tui.session)
-                      ~files ~delivery:`Steer;
+                      ~files ~mentions ~delivery:`Steer;
                     submit_prompt_inner ~files ~admit:false state text
                   end
               | None -> submit_prompt_inner ~files state text)))
@@ -6399,7 +6412,7 @@ let dequeue state =
   | state, Some entry ->
       if is_goal_command_text entry.pending_text then
         stash_goal_submit ~session_id ~files:entry.pending_files
-          ~delivery:
+          ~mentions:entry.pending_mentions ~delivery:
             (match entry.pending_delivery with
              | Steer -> `Steer
              | Queue -> `Queue)
@@ -6536,6 +6549,7 @@ let queue_submitted state text =
       pending_id = id;
       pending_text = text;
       pending_files = [];
+      pending_mentions = [];
       pending_delivery = Steer;
       pending_admitted_at = admitted_at;
     }
@@ -6671,6 +6685,7 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
                                          .background_synthetic_text
                                            backgrounded;
                                        pending_files = [];
+                                       pending_mentions = [];
                                        pending_delivery = Steer;
                                        pending_admitted_at =
                                          Message.now_ms ();
@@ -6811,7 +6826,7 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
                       if is_goal_command_text entry.pending_text then
                         stash_goal_submit ~session_id:target_id
                           ~files:entry.pending_files
-                          ~delivery:
+                          ~mentions:entry.pending_mentions ~delivery:
                             (match entry.pending_delivery with
                              | Steer -> `Steer
                              | Queue -> `Queue)
@@ -7320,6 +7335,7 @@ and step_input state key =
       in
       ({ state with queued }, Continue)
   | _ ->
+  let submitted_mentions = state.input.Tui_input.mentions in
   let input, action =
     Tui_input.step_with_candidates state.input (candidates_for state) key
   in
@@ -7341,7 +7357,7 @@ and step_input state key =
        | [] -> ());
       match mode with
       | Tui_input.Shell -> (state, Shell_command text)
-      | Tui_input.Normal -> submit_prompt ~files state text)
+      | Tui_input.Normal -> submit_prompt ~files ~mentions:submitted_mentions state text)
 
 (* --- connect subview key handling --- *)
 

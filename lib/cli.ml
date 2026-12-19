@@ -13713,18 +13713,32 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       (string * string option * Message.model_ref option) option ref =
     ref None
   in
-  Tui_app.set_goal_command_hook (fun ~session_id ~text ~files ~delivery ->
+  (* session.command prompt attachments (prompt/index.tsx):
+     composer files plus file/reference mentions as files, agent
+     and skill mentions as agents/skills; goal.ts forwards all
+     three to the kickoff prompt when any is present *)
+  let goal_attachments files mentions =
+    let files =
+      (match Prompt_attach.files_json files with
+       | Some items -> items
+       | None -> [])
+      @ Prompt_attach.mention_files_json mentions
+    in
+    ( List.map Acp.json_of_message files,
+      List.map Acp.json_of_message (Prompt_attach.agents_json mentions),
+      List.map Acp.json_of_message (Prompt_attach.skills_json mentions) )
+  in
+  Tui_app.set_goal_command_hook
+    (fun ~session_id ~text ~files ~mentions ~delivery ->
       match goal_of ctx with
       | Some goal ->
+          let files, agents, skills = goal_attachments files mentions in
           Goal_wire.execute_outcome goal ~session_id
             {
               Goal_wire.text;
-              files =
-                (match Prompt_attach.files_json files with
-                 | Some items -> List.map Acp.json_of_message items
-                 | None -> []);
-              agents = [];
-              skills = [];
+              files;
+              agents;
+              skills;
               delivery =
                 (match delivery with
                  | `Steer -> Session_runner.Steer
@@ -13783,20 +13797,18 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       | Some text, Some goal ->
           (* typed /goal composer attachments + delivery parked by
              submit/dequeue (goal.ts attached kickoff prompt) *)
-          let files, delivery =
+          let files, mentions, delivery =
             Tui_app.take_goal_submit ~session_id:session.Session.id
           in
+          let files, agents, skills = goal_attachments files mentions in
           Some
             (Goal_wire.execute_outcome goal
                ~session_id:session.Session.id
                {
                  Goal_wire.text;
-                 files =
-                   (match Prompt_attach.files_json files with
-                    | Some items -> List.map Acp.json_of_message items
-                    | None -> []);
-                 agents = [];
-                 skills = [];
+                 files;
+                 agents;
+                 skills;
                  delivery =
                    (match delivery with
                     | `Steer -> Session_runner.Steer

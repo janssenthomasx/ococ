@@ -1029,3 +1029,51 @@ let files_json (files : Tui_input.file_chip list) =
                | Some name -> [ ("name", Message.String name) ]
                | None -> []))
            files)
+(* Composer mention payloads (prompt/index.tsx entry.agents /
+   entry.skills, and file/reference mentions as file parts):
+   same shapes entry_to_json persists, as Message.json for
+   prompt admission. A /goal command carries all three into
+   session.command, and the goal kickoff prompt keeps them
+   (goal.ts attached branch). *)
+let mention_range (m : Tui_input.mention) =
+  Message.Object
+    [
+      ("start", Message.Int m.start);
+      ("end", Message.Int m.stop);
+      ("text", Message.String m.text);
+    ]
+
+let agents_json (mentions : Tui_input.mention list) =
+  List.filter_map
+    (fun (m : Tui_input.mention) ->
+      if m.kind = Tui_input.Agent then
+        Some
+          (Message.Object
+             [ ("name", Message.String m.name); ("mention", mention_range m) ])
+      else None)
+    mentions
+
+let skills_json (mentions : Tui_input.mention list) =
+  List.filter_map
+    (fun (m : Tui_input.mention) ->
+      if m.kind = Tui_input.Skill then
+        Some
+          (Message.Object
+             [ ("id", Message.String m.name); ("mention", mention_range m) ])
+      else None)
+    mentions
+
+let mention_files_json (mentions : Tui_input.mention list) =
+  List.filter_map
+    (fun (m : Tui_input.mention) ->
+      if m.kind = Tui_input.File || m.kind = Tui_input.Reference then
+        Some
+          (Message.Object
+             [
+               ("uri", Message.String (file_url_of_path m.name));
+               ("mention", mention_range m);
+               ("name", Message.String m.name);
+             ])
+      else None)
+    mentions
+
