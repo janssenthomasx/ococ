@@ -1,0 +1,4 @@
+name = "ai_request_transport"
+deps = ["str_util"]
+entry = "src/ai_request_transport.sla"
+oracle = "lib/ai_request_transport.ml"

@@ -1,0 +1,415 @@
+// Differential harness for the ai_request_transport crate.
+// Prints canonical lines; ai_request_transport_oracle.ml prints
+// the identical format from the OCaml original.
+@import "../src/ai_request_transport.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn hdr(k: string, v: string) -> ArtHeader {
+    return ArtHeader { key: lit(k), value: lit(v) };
+}
+
+fn qp1(k: string, v: string) -> ArtQueryPair {
+    let vs: Vec<Str> = Vec::new();
+    vs.push(lit(v));
+    return ArtQueryPair { key: lit(k), values: vs };
+}
+
+fn qp2(k: string, v1: string, v2: string) -> ArtQueryPair {
+    let vs: Vec<Str> = Vec::new();
+    vs.push(lit(v1));
+    vs.push(lit(v2));
+    return ArtQueryPair { key: lit(k), values: vs };
+}
+
+fn qp0(k: string) -> ArtQueryPair {
+    return ArtQueryPair { key: lit(k), values: Vec::new() };
+}
+
+fn fmt_headers(&hs: &Vec<ArtHeader>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(hs) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        out = str_cat(out, lit("("));
+        out = str_cat(out, esc(hs[i].key));
+        out = str_cat(out, lit(","));
+        out = str_cat(out, esc(hs[i].value));
+        out = str_cat(out, lit(")"));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn fmt_query(&q: &Vec<ArtQueryPair>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(q) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        out = str_cat(out, lit("("));
+        out = str_cat(out, esc(q[i].key));
+        out = str_cat(out, lit(",["));
+        let j: i64 = 0;
+        while j < len(q[i].values) {
+            if j > 0 { out = str_cat(out, lit(",")); };
+            out = str_cat(out, esc(q[i].values[j]));
+            j = j + 1;
+        }
+        out = str_cat(out, lit("])"));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn fmt_url(r: Result<Str, Str>) -> Str {
+    return match r {
+        Ok(u) => { str_cat(str_cat(lit("Ok("), esc(u)), lit(")")) },
+        Err(e) => { str_cat(str_cat(lit("Err("), esc(e)), lit(")")) }
+    };
+}
+
+fn fmt_opt(o: Option<Str>) -> Str {
+    return match o {
+        Some(v) => { str_cat(str_cat(lit("Some("), esc(v)), lit(")")) },
+        None => { lit("None") }
+    };
+}
+
+fn itos(n: i64) -> Str {
+    if n == 0 { return lit("0"); };
+    let neg: bool = n < 0;
+    let m: i64 = n;
+    if neg { m = 0 - n; };
+    let digits: Vec<u8> = Vec::new();
+    while m > 0 {
+        digits.push((48 + (m % 10)) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn fmt_chunks(chunks: Vec<Vec<Str>>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(chunks) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        out = str_cat(out, lit("["));
+        let j: i64 = 0;
+        while j < len(chunks[i]) {
+            if j > 0 { out = str_cat(out, lit(",")); };
+            out = str_cat(out, esc(chunks[i][j]));
+            j = j + 1;
+        }
+        out = str_cat(out, lit("]"));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn vals3() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(lit("a"));
+    v.push(lit("b"));
+    v.push(lit("c"));
+    return v;
+}
+
+fn vals5() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(lit("a"));
+    v.push(lit("b"));
+    v.push(lit("c"));
+    v.push(lit("d"));
+    v.push(lit("e"));
+    return v;
+}
+
+// Caller-side dispatch for max_values picker ids (G22):
+// 1 = fixed cap 2; 2 = cap 3 for model "big", none otherwise.
+fn pick_cap(id: i64, model: Str) -> Option<i64> {
+    if id == 1 { return Some(2); };
+    if id == 2 && str_equal(model, lit("big")) { return Some(3); };
+    return None;
+}
+
+fn case_fetch() {
+    // fetch choice
+    let f0: Str = match art_choose_fetch(true) {
+        ArtFetchChoice::CallFetch => { lit("call") },
+        ArtFetchChoice::ClientFetch => { lit("client") }
+    };
+    str_println(str_cat(lit("F0 fetch="), f0));
+    let f1: Str = match art_choose_fetch(false) {
+        ArtFetchChoice::CallFetch => { lit("call") },
+        ArtFetchChoice::ClientFetch => { lit("client") }
+    };
+    str_println(str_cat(lit("F1 fetch="), f1));
+
+}
+
+fn case_h0() {
+    // headers
+    let hb: Vec<ArtHeader> = Vec::new();
+    hb.push(hdr("Content-Type", "application/json"));
+    hb.push(hdr("X-Api-Key", "k1"));
+    hb.push(hdr("Accept", "*/*"));
+    let ho: Vec<ArtHeader> = Vec::new();
+    ho.push(hdr("content-type", "text/plain"));
+    ho.push(hdr("X-Extra", "e"));
+    let hm: Vec<ArtHeader> = art_merge_headers(hb, ho);
+    str_println(str_cat(lit("H0 headers="), fmt_headers(&hm)));
+    str_println(str_cat(lit("H0 lookup-content-type="), fmt_opt(art_header(&hm, lit("CONTENT-TYPE")))));
+    str_println(str_cat(lit("H0 lookup-x-api-key="), fmt_opt(art_header(&hm, lit("x-api-key")))));
+    str_println(str_cat(lit("H0 lookup-missing="), fmt_opt(art_header(&hm, lit("Nope")))));
+
+}
+
+fn case_h1() {
+    let hb1: Vec<ArtHeader> = Vec::new();
+    hb1.push(hdr("A", "1"));
+    let ho1: Vec<ArtHeader> = Vec::new();
+    ho1.push(hdr("a", "2"));
+    ho1.push(hdr("A", "3"));
+    let hm1: Vec<ArtHeader> = art_merge_headers(hb1, ho1);
+    str_println(str_cat(lit("H1 headers="), fmt_headers(&hm1)));
+    str_println(str_cat(lit("H1 lookup-a="), fmt_opt(art_header(&hm1, lit("A")))));
+
+}
+
+fn case_h2() {
+    let hm2a: Vec<ArtHeader> = art_merge_headers(Vec::new(), Vec::new());
+    str_println(str_cat(lit("H2 headers="), fmt_headers(&hm2a)));
+    let ho2: Vec<ArtHeader> = Vec::new();
+    ho2.push(hdr("K", "v"));
+    let hm2b: Vec<ArtHeader> = art_merge_headers(Vec::new(), ho2);
+    str_println(str_cat(lit("H2 headers="), fmt_headers(&hm2b)));
+
+}
+
+fn case_h3() {
+    let hb3: Vec<ArtHeader> = Vec::new();
+    hb3.push(hdr("A", "1"));
+    hb3.push(hdr("a", "2"));
+    let ho3: Vec<ArtHeader> = Vec::new();
+    ho3.push(hdr("A", "9"));
+    let hm3: Vec<ArtHeader> = art_merge_headers(hb3, ho3);
+    str_println(str_cat(lit("H3 headers="), fmt_headers(&hm3)));
+
+
+}
+
+fn case_q() {
+    // query merge (case-sensitive)
+    let qb: Vec<ArtQueryPair> = Vec::new();
+    qb.push(qp1("a", "1"));
+    qb.push(qp1("B", "2"));
+    let qo: Vec<ArtQueryPair> = Vec::new();
+    qo.push(qp1("a", "3"));
+    qo.push(qp1("b", "4"));
+    let qm0: Vec<ArtQueryPair> = art_merge_query(qb, qo);
+    str_println(str_cat(lit("Q0 query="), fmt_query(&qm0)));
+    let qm1: Vec<ArtQueryPair> = art_merge_query(Vec::new(), Vec::new());
+    str_println(str_cat(lit("Q1 query="), fmt_query(&qm1)));
+
+}
+
+fn case_r0() {
+    // render
+    str_println(str_cat(lit("R0 url="), fmt_url(art_render_url(lit("https://api.example.com/"), lit("/v1/chat"), Vec::new()))));
+}
+
+fn case_r1() {
+    let rq1: Vec<ArtQueryPair> = Vec::new();
+    rq1.push(qp1("model", "gpt x"));
+    rq1.push(qp1("stream", "true"));
+    str_println(str_cat(lit("R1 url="), fmt_url(art_render_url(lit("https://api.example.com///"), lit("/v1/chat"), rq1))));
+}
+
+fn case_r2() {
+    let rq2: Vec<ArtQueryPair> = Vec::new();
+    rq2.push(qp1("a", "9"));
+    rq2.push(qp1("c", "x&y=z"));
+    str_println(str_cat(lit("R2 url="), fmt_url(art_render_url(lit("https://h.example"), lit("/p?a=1&b=2&a=3"), rq2))));
+}
+
+fn case_r3() {
+    let rq3: Vec<ArtQueryPair> = Vec::new();
+    rq3.push(qp2("a", "9", "8"));
+    str_println(str_cat(lit("R3 url="), fmt_url(art_render_url(lit("https://h.example"), lit("/p?b=2&a=1"), rq3))));
+}
+
+fn case_r4() {
+    str_println(str_cat(lit("R4 url="), fmt_url(art_render_url(lit(""), lit("/p"), Vec::new()))));
+    str_println(str_cat(lit("R5 url="), fmt_url(art_render_url(lit("notaurl"), lit("/p"), Vec::new()))));
+    str_println(str_cat(lit("R6 url="), fmt_url(art_render_url(lit("https://exa mple.com"), lit("/p"), Vec::new()))));
+    str_println(str_cat(lit("R7 url="), fmt_url(art_render_url(lit("https://"), lit("/p"), Vec::new()))));
+}
+
+fn case_r8() {
+    let rq8: Vec<ArtQueryPair> = Vec::new();
+    rq8.push(qp1("q", "~*'()!"));
+    str_println(str_cat(lit("R8 url="), fmt_url(art_render_url(lit("git+ssh://host"), lit("/x"), rq8))));
+}
+
+fn case_r9() {
+    str_println(str_cat(lit("R9 url="), fmt_url(art_render_url_opt(None, lit("https://direct.example/p"), Vec::new()))));
+}
+
+fn case_r10() {
+    let rq10: Vec<ArtQueryPair> = Vec::new();
+    rq10.push(qp1("q", "é"));
+    str_println(str_cat(lit("R10 url="), fmt_url(art_render_url(lit("https://h.example"), lit("/p"), rq10))));
+}
+
+fn case_r11() {
+    let rq11: Vec<ArtQueryPair> = Vec::new();
+    rq11.push(qp1("flag", "on"));
+    str_println(str_cat(lit("R11 url="), fmt_url(art_render_url(lit("https://h.example"), lit("/p?flag&x=1"), rq11))));
+}
+
+fn case_r12() {
+    let rq12: Vec<ArtQueryPair> = Vec::new();
+    rq12.push(qp0("k"));
+    str_println(str_cat(lit("R12 url="), fmt_url(art_render_url(lit("https://h.example"), lit("/p?k=1&z=2"), rq12))));
+    str_println(str_cat(lit("R12 url="), fmt_url(art_render_url(lit("https://h.example"), lit("/p"), rq12))));
+
+
+}
+
+fn case_api() {
+    // api_with / resolve
+    let api0: ArtApi = art_empty_api();
+    str_println(str_cat(str_cat(lit("A0 base_id="), itos(api0.base_url_id)), str_cat(lit(" max_id="), itos(api0.max_values_id))));
+    let aq1: Vec<ArtQueryPair> = Vec::new();
+    aq1.push(qp1("a", "1"));
+    let ah1: Vec<ArtHeader> = Vec::new();
+    ah1.push(hdr("X", "1"));
+    let api1: ArtApi = art_api_with(api0, Some(7), Some(aq1), Some(ah1), Some(3));
+    str_println(str_cat(str_cat(str_cat(lit("A1 base_id="), itos(api1.base_url_id)), str_cat(lit(" max_id="), itos(api1.max_values_id))), str_cat(str_cat(lit(" query="), fmt_query(&api1.query)), str_cat(lit(" headers="), fmt_headers(&api1.headers)))));
+    let aq2: Vec<ArtQueryPair> = Vec::new();
+    aq2.push(qp1("a", "2"));
+    aq2.push(qp1("b", "3"));
+    let ah2: Vec<ArtHeader> = Vec::new();
+    ah2.push(hdr("x", "2"));
+    let api2: ArtApi = art_api_with(api1, None, Some(aq2), Some(ah2), None);
+    str_println(str_cat(str_cat(str_cat(lit("A2 base_id="), itos(api2.base_url_id)), str_cat(lit(" max_id="), itos(api2.max_values_id))), str_cat(str_cat(lit(" query="), fmt_query(&api2.query)), str_cat(lit(" headers="), fmt_headers(&api2.headers)))));
+    let api3: ArtApi = art_api_with(api2, None, None, None, None);
+    str_println(str_cat(str_cat(str_cat(lit("A3 base_id="), itos(api3.base_url_id)), str_cat(lit(" max_id="), itos(api3.max_values_id))), str_cat(str_cat(lit(" query="), fmt_query(&api3.query)), str_cat(lit(" headers="), fmt_headers(&api3.headers)))));
+
+}
+
+
+fn make_api2() -> ArtApi {
+    let aq1: Vec<ArtQueryPair> = Vec::new();
+    aq1.push(qp1("a", "1"));
+    let ah1: Vec<ArtHeader> = Vec::new();
+    ah1.push(hdr("X", "1"));
+    let api1: ArtApi = art_api_with(art_empty_api(), Some(7), Some(aq1), Some(ah1), Some(3));
+    let aq2: Vec<ArtQueryPair> = Vec::new();
+    aq2.push(qp1("a", "2"));
+    aq2.push(qp1("b", "3"));
+    let ah2: Vec<ArtHeader> = Vec::new();
+    ah2.push(hdr("x", "2"));
+    return art_api_with(api1, None, Some(aq2), Some(ah2), None);
+}
+
+fn case_resolve() {
+    let api2: ArtApi = make_api2();
+    let sq: Vec<ArtQueryPair> = Vec::new();
+    sq.push(qp1("b", "9"));
+    sq.push(qp1("c", "1"));
+    let sh: Vec<ArtHeader> = Vec::new();
+    sh.push(hdr("X", "call"));
+    sh.push(hdr("Y", "2"));
+    let res0: ArtResolved = art_resolve_api(api2, lit("/embed"), sq, sh, Some(lit("https://api.example.com/")));
+    str_println(str_cat(str_cat(lit("S0 url="), fmt_url(res0.url)), str_cat(lit(" headers="), fmt_headers(&res0.headers))));
+    let res1a: ArtResolved = art_resolve_api(api2, lit("/embed"), Vec::new(), Vec::new(), Some(lit("https://one.example")));
+    str_println(str_cat(lit("S1 url="), fmt_url(res1a.url)));
+    let res1b: ArtResolved = art_resolve_api(api2, lit("/embed"), Vec::new(), Vec::new(), Some(lit("https://two.example")));
+    str_println(str_cat(lit("S1 url="), fmt_url(res1b.url)));
+    let res2: ArtResolved = art_resolve_api(api2, lit("/p"), Vec::new(), Vec::new(), None);
+    str_println(str_cat(lit("S2 url="), fmt_url(res2.url)));
+
+
+}
+
+fn case_chunks() {
+    // chunks
+    str_println(str_cat(lit("C0 chunks="), fmt_chunks(art_embedding_chunks(None, vals3()))));
+    str_println(str_cat(lit("C1 chunks="), fmt_chunks(art_embedding_chunks(Some(0), vals3()))));
+    str_println(str_cat(lit("C2 chunks="), fmt_chunks(art_embedding_chunks(Some(-2), vals3()))));
+    str_println(str_cat(lit("C3 chunks="), fmt_chunks(art_embedding_chunks(Some(2), vals5()))));
+}
+
+fn case_chunks2() {
+    let v4: Vec<Str> = Vec::new();
+    v4.push(lit("a"));
+    v4.push(lit("b"));
+    str_println(str_cat(lit("C4 chunks="), fmt_chunks(art_embedding_chunks(Some(10), v4))));
+    str_println(str_cat(lit("C5 chunks="), fmt_chunks(art_embedding_chunks(Some(2), Vec::new()))));
+    let v6: Vec<Str> = Vec::new();
+    v6.push(lit("a"));
+    v6.push(lit("b"));
+    str_println(str_cat(lit("C6 chunks="), fmt_chunks(art_embedding_chunks(Some(1), v6))));
+}
+
+fn case_chunks3() {
+    str_println(str_cat(lit("C7 chunks="), fmt_chunks(art_embedding_chunks(pick_cap(2, lit("big")), vals5()))));
+    str_println(str_cat(lit("C8 chunks="), fmt_chunks(art_embedding_chunks(pick_cap(2, lit("small")), vals5()))));
+    str_println(str_cat(lit("C9 chunks="), fmt_chunks(art_embedding_chunks(pick_cap(1, lit("any")), vals3()))));
+
+}
+
+fn main() {
+    case_fetch();
+    case_h0();
+    case_h1();
+    case_h2();
+    case_h3();
+    case_q();
+    case_r0();
+    case_r1();
+    case_r2();
+    case_r3();
+    case_r4();
+    case_r8();
+    case_r9();
+    case_r10();
+    case_r11();
+    case_r12();
+    case_api();
+    case_resolve();
+    case_chunks();
+    case_chunks2();
+    case_chunks3();
+}

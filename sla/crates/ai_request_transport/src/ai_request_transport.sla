@@ -1,0 +1,440 @@
+// Ai_request_transport -- SLA port of lib/ai_request_transport.ml
+// (per-request transport fields: fetch choice, header/query
+// merging, Api.with chaining, send-time resolution, embedding
+// chunking).
+//
+// The OCaml module delegates URL rendering to
+// Ai_core.endpoint_render; the endpoint face (trim_base_url,
+// encode_uri_component, valid_url, apply_query, endpoint_render)
+// is ported here verbatim from lib/ai_core.ml lines 867-968 so
+// this crate stays self-contained until ai_core is ported.
+//
+// Callback faces (GAPS.md G22, no first-class functions):
+// - api_config.base_url is a (unit -> string) thunk read at send
+//   time. Ported as base_url_id (0 = none, >0 = caller thunk id);
+//   art_resolve_api takes the thunk's current value as
+//   base_url_value, evaluated by the caller at send time, which
+//   preserves the late-read observable behavior.
+// - api_config.max_values is a (string -> int option) picker.
+//   Ported as max_values_id; art_embedding_chunks takes the
+//   picker's result for the model (cap), computed by the caller
+//   dispatching on the id. The chunking decisions (None /
+//   cap <= 0 / chunk by cap) stay in this crate.
+// - embedding_chunks is polymorphic in the value type; the port
+//   fixes values to Str (GAPS.md G19). Chunking is
+//   element-agnostic.
+@import "../../str_util/src/str_util.sla"
+
+enum ArtFetchChoice {
+    CallFetch,
+    ClientFetch,
+}
+
+fn art_choose_fetch(call_fetch: bool) -> ArtFetchChoice {
+    if call_fetch { return ArtFetchChoice::CallFetch; };
+    return ArtFetchChoice::ClientFetch;
+}
+
+struct ArtHeader {
+    key: Str,
+    value: Str,
+}
+
+struct ArtQueryPair {
+    key: Str,
+    values: Vec<Str>,
+}
+
+// String.lowercase_ascii.
+fn art_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 {
+            out.push((b + 32) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn art_overlay_has_lower(overlay: Vec<ArtHeader>, lowered_key: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(overlay) {
+        if str_equal(art_lower(overlay[i].key), lowered_key) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Headers merge per key, later (call) wins; key comparison is
+// case-insensitive like HTTP, the winning spelling is kept.
+fn art_merge_headers(base: Vec<ArtHeader>, overlay: Vec<ArtHeader>) -> Vec<ArtHeader> {
+    let out: Vec<ArtHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(base) {
+        if art_overlay_has_lower(overlay, art_lower(base[i].key)) == false {
+            out.push(base[i]);
+        };
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(overlay) {
+        out.push(overlay[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+fn art_header(headers: &Vec<ArtHeader>, name: Str) -> Option<Str> {
+    let lowered: Str = art_lower(name);
+    let i: i64 = 0;
+    while i < len(headers) {
+        if str_equal(art_lower(headers[i].key), lowered) {
+            return Some(headers[i].value);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+// merge_query: List.mem_assoc is exact (case-sensitive).
+fn art_query_has_key(overlay: Vec<ArtQueryPair>, key: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(overlay) {
+        if str_equal(overlay[i].key, key) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn art_merge_query(base: Vec<ArtQueryPair>, overlay: Vec<ArtQueryPair>) -> Vec<ArtQueryPair> {
+    let out: Vec<ArtQueryPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(base) {
+        if art_query_has_key(overlay, base[i].key) == false {
+            out.push(base[i]);
+        };
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(overlay) {
+        out.push(overlay[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+// ---- Ai_core endpoint face (lib/ai_core.ml 867-968) ----
+
+fn art_trim_base_url(value: Str) -> Str {
+    let n: u64 = value.len;
+    while n > 0 && str_byte(value, n - 1) == 47 {
+        n = n - 1;
+    }
+    return str_sub(value, 0, n);
+}
+
+fn art_hex_digit(n: i64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (55 + n) as u8;
+}
+
+fn art_encode_uri_component(value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < value.len {
+        let b: i64 = str_byte(value, i);
+        let keep: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 33 || b == 126
+            || b == 42 || b == 39 || b == 40 || b == 41;
+        if keep {
+            out.push(b as u8);
+        } else {
+            out.push(37);
+            out.push(art_hex_digit(b >> 4));
+            out.push(art_hex_digit(b & 15));
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn art_scheme_char(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+        || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46;
+}
+
+fn art_valid_url(value: Str) -> bool {
+    let colon: i64 = str_find_byte(value, 0, 58);
+    if colon <= 0 { return false; };
+    let i: u64 = 0;
+    while i < (colon as u64) {
+        if art_scheme_char(str_byte(value, i)) == false { return false; };
+        i = i + 1;
+    }
+    let rest_len: u64 = value.len - (colon as u64) - 1;
+    if rest_len <= 2 { return false; };
+    let rest_start: u64 = (colon as u64) + 1;
+    if str_byte(value, rest_start) != 47 || str_byte(value, rest_start + 1) != 47 {
+        return false;
+    };
+    let host_start: u64 = rest_start + 2;
+    if value.len - host_start == 0 { return false; };
+    if str_byte(value, host_start) == 47 { return false; };
+    if str_find_byte(value, host_start, 32) >= 0 { return false; };
+    return true;
+}
+
+struct ArtParam {
+    key: Str,
+    value: Str,
+}
+
+fn art_parse_existing_params(s: Str, from: u64) -> Vec<ArtParam> {
+    let out: Vec<ArtParam> = Vec::new();
+    let part_start: u64 = from;
+    let i: u64 = from;
+    while i <= s.len {
+        if i == s.len || str_byte(s, i) == 38 {
+            if i > part_start {
+                let part: Str = str_sub(s, part_start, i - part_start);
+                let eq: i64 = str_find_byte(part, 0, 61);
+                if eq >= 0 {
+                    out.push(ArtParam {
+                        key: str_sub(part, 0, eq as u64),
+                        value: str_sub(part, (eq as u64) + 1, part.len - (eq as u64) - 1),
+                    });
+                } else {
+                    out.push(ArtParam { key: part, value: str_from_string("") });
+                };
+            };
+            part_start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn art_params_first_index(params: &Vec<ArtParam>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(params) {
+        if str_equal(params[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn art_params_without(params: Vec<ArtParam>, key: Str) -> Vec<ArtParam> {
+    let kept: Vec<ArtParam> = Vec::new();
+    let pi: i64 = 0;
+    while pi < len(params) {
+        if str_equal(params[pi].key, key) == false {
+            kept.push(params[pi]);
+        };
+        pi = pi + 1;
+    }
+    return kept;
+}
+
+fn art_params_insert(kept: Vec<ArtParam>, additions: Vec<ArtParam>, first_index: i64) -> Vec<ArtParam> {
+    let next: Vec<ArtParam> = Vec::new();
+    if first_index < 0 {
+        let a: i64 = 0;
+        while a < len(kept) { next.push(kept[a]); a = a + 1; }
+        let b: i64 = 0;
+        while b < len(additions) { next.push(additions[b]); b = b + 1; }
+        return next;
+    };
+    let a: i64 = 0;
+    let inserted: bool = false;
+    while a < len(kept) {
+        if a == first_index {
+            let b: i64 = 0;
+            while b < len(additions) { next.push(additions[b]); b = b + 1; }
+            inserted = true;
+        };
+        next.push(kept[a]);
+        a = a + 1;
+    }
+    if inserted == false {
+        let b: i64 = 0;
+        while b < len(additions) { next.push(additions[b]); b = b + 1; }
+    };
+    return next;
+}
+
+fn art_apply_one(params: Vec<ArtParam>, pair: ArtQueryPair) -> Vec<ArtParam> {
+    let encoded_key: Str = art_encode_uri_component(pair.key);
+    let first_index: i64 = art_params_first_index(&params, encoded_key);
+    let kept: Vec<ArtParam> = art_params_without(params, encoded_key);
+    let additions: Vec<ArtParam> = Vec::new();
+    let vi: i64 = 0;
+    while vi < len(pair.values) {
+        additions.push(ArtParam {
+            key: encoded_key,
+            value: art_encode_uri_component(pair.values[vi]),
+        });
+        vi = vi + 1;
+    }
+    return art_params_insert(kept, additions, first_index);
+}
+
+fn art_apply_query(url: Str, query: Vec<ArtQueryPair>) -> Str {
+    if len(query) == 0 { return url; };
+    let qpos: i64 = str_find_byte(url, 0, 63);
+    let base: Str = url;
+    let params: Vec<ArtParam> = Vec::new();
+    if qpos >= 0 {
+        base = str_sub(url, 0, qpos as u64);
+        params = art_parse_existing_params(url, (qpos as u64) + 1);
+    };
+    let qi: i64 = 0;
+    while qi < len(query) {
+        params = art_apply_one(params, query[qi]);
+        qi = qi + 1;
+    }
+    let out: Str = str_cat(base, str_from_string("?"));
+    let i: i64 = 0;
+    while i < len(params) {
+        if i > 0 { out = str_cat(out, str_from_string("&")); };
+        out = str_cat(out, params[i].key);
+        out = str_cat(out, str_from_string("="));
+        out = str_cat(out, params[i].value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn art_endpoint_render(base_url: Option<Str>, path: Str, query: Vec<ArtQueryPair>) -> Result<Str, Str> {
+    let base: Str = match base_url {
+        Some(v) => { v },
+        None => { str_from_string("") }
+    };
+    let url: Str = str_cat(art_trim_base_url(base), path);
+    if art_valid_url(url) {
+        return Ok(art_apply_query(url, query));
+    };
+    return Err(str_cat(str_from_string("InvalidRequest: Invalid request URL: "), url));
+}
+
+// render_url ~base_url ~path ~query
+fn art_render_url(base_url: Str, path: Str, query: Vec<ArtQueryPair>) -> Result<Str, Str> {
+    return art_endpoint_render(Some(base_url), path, query);
+}
+
+// render_url_opt ?base_url ~path ?query
+fn art_render_url_opt(base_url: Option<Str>, path: Str, query: Vec<ArtQueryPair>) -> Result<Str, Str> {
+    return art_endpoint_render(base_url, path, query);
+}
+
+// ---- Api.with / resolve ----
+
+struct ArtApi {
+    base_url_id: i64,
+    query: Vec<ArtQueryPair>,
+    headers: Vec<ArtHeader>,
+    max_values_id: i64,
+}
+
+fn art_empty_api() -> ArtApi {
+    return ArtApi {
+        base_url_id: 0,
+        query: Vec::new(),
+        headers: Vec::new(),
+        max_values_id: 0,
+    };
+}
+
+// api_with: Some replaces (query/headers merge per key, later
+// wins), None (absent optional) keeps the API's own field.
+fn art_api_with(
+    api: ArtApi,
+    base_url_id: Option<i64>,
+    query: Option<Vec<ArtQueryPair>>,
+    headers: Option<Vec<ArtHeader>>,
+    max_values_id: Option<i64>
+) -> ArtApi {
+    let next_base: i64 = match base_url_id {
+        Some(v) => { v },
+        None => { api.base_url_id }
+    };
+    let next_query: Vec<ArtQueryPair> = match query {
+        Some(q) => { art_merge_query(api.query, q) },
+        None => { api.query }
+    };
+    let next_headers: Vec<ArtHeader> = match headers {
+        Some(h) => { art_merge_headers(api.headers, h) },
+        None => { api.headers }
+    };
+    let next_max: i64 = match max_values_id {
+        Some(v) => { v },
+        None => { api.max_values_id }
+    };
+    return ArtApi {
+        base_url_id: next_base,
+        query: next_query,
+        headers: next_headers,
+        max_values_id: next_max,
+    };
+}
+
+struct ArtResolved {
+    url: Result<Str, Str>,
+    headers: Vec<ArtHeader>,
+}
+
+// resolve_api: base_url_value is the API's base-url thunk
+// evaluated by the caller at send time (None when the API has
+// no thunk); API query sits under call query, API headers under
+// model/call headers.
+fn art_resolve_api(
+    api: ArtApi,
+    path: Str,
+    query: Vec<ArtQueryPair>,
+    headers: Vec<ArtHeader>,
+    base_url_value: Option<Str>
+) -> ArtResolved {
+    let merged_query: Vec<ArtQueryPair> = art_merge_query(api.query, query);
+    return ArtResolved {
+        url: art_render_url_opt(base_url_value, path, merged_query),
+        headers: art_merge_headers(api.headers, headers),
+    };
+}
+
+// ---- Embedding chunking ----
+
+// embedding_chunks with the picker's result for the model:
+// None or cap <= 0 keeps one chunk; otherwise chunks of at
+// most cap (empty input yields zero chunks, as the original).
+fn art_embedding_chunks(cap: Option<i64>, values: Vec<Str>) -> Vec<Vec<Str>> {
+    let effective: i64 = match cap {
+        Some(c) => { c },
+        None => { 0 }
+    };
+    let has_cap: bool = match cap {
+        Some(c) => { c > 0 },
+        None => { false }
+    };
+    let out: Vec<Vec<Str>> = Vec::new();
+    if has_cap == false {
+        out.push(values);
+        return out;
+    };
+    let i: i64 = 0;
+    while i < len(values) {
+        let chunk: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < effective && i + j < len(values) {
+            chunk.push(values[i + j]);
+            j = j + 1;
+        }
+        out.push(chunk);
+        i = i + effective;
+    }
+    return out;
+}

@@ -84,4 +84,6 @@ members = [
     "config_discovery",
     "config_watch",
     "logging",
+    "ai_request_transport",
+    "ai_tool_stream",
 ]
