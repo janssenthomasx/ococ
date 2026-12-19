@@ -1,0 +1,127 @@
+(* GC and memory policy for low-spec machines (128-512 MB RAM).
+
+   Two problems pull against each other on OCaml 4.14:
+   - automatic compaction (max_overhead) is stop-the-world on
+     whatever thread trips it; at 200 it ran on almost every major
+     cycle once the live set shrank (35-60 ms every ~5 s idle, ~60
+     per stream: stutter R1);
+   - without compaction the major heap never shrinks: a startup
+     catalog decode, a resize re-render or a large tool result
+     leaves RSS at its high-water mark for the rest of the session.
+
+   So automatic compaction is kept only as an emergency brake
+   (heap more than 10x live), and the TUI compacts when the user is
+   not looking: after [idle_after] seconds with no input, no draw
+   and no turn running, when the heap has grown since the last
+   compaction. A compaction pause the user cannot see is free.
+
+   Low-memory mode (OPENCODE_LOW_MEM=1, or auto when MemTotal is
+   under 1 GiB; OPENCODE_LOW_MEM=0 forces it off) collects harder
+   (smaller space_overhead), compacts sooner, and lets other
+   subsystems pick smaller caches and slower background polls
+   through [low_mem ()]. *)
+
+external malloc_tune : int -> int -> bool = "ocaml_opencode_malloc_tune"
+external malloc_trim : unit -> bool = "ocaml_opencode_malloc_trim"
+
+let mem_total_kb () =
+  try
+    let ic = open_in "/proc/meminfo" in
+    Fun.protect
+      ~finally:(fun () -> close_in_noerr ic)
+      (fun () ->
+        let rec loop () =
+          match input_line ic with
+          | line ->
+              if String.length line > 9 && String.sub line 0 9 = "MemTotal:"
+              then
+                Scanf.sscanf
+                  (String.sub line 9 (String.length line - 9))
+                  " %d" (fun kb -> Some kb)
+              else loop ()
+          | exception End_of_file -> None
+        in
+        loop ())
+  with _ -> None
+
+let low_mem_threshold_kb = 1024 * 1024
+
+let low_mem =
+  lazy
+    (match Sys.getenv_opt "OPENCODE_LOW_MEM" with
+    | Some ("1" | "true" | "yes" | "on") -> true
+    | Some ("0" | "false" | "no" | "off") -> false
+    | _ -> (
+        match mem_total_kb () with
+        | Some kb -> kb < low_mem_threshold_kb
+        | None -> false))
+
+let low_mem () = Lazy.force low_mem
+
+let word_bytes = Sys.word_size / 8
+
+(* compaction bookkeeping, main (TUI) thread only *)
+let baseline_heap_words = ref 0
+let last_compact_at = ref 0.
+let compactions = ref 0
+let requested = Atomic.make false
+
+let configure () =
+  let low = low_mem () in
+  Gc.set
+    {
+      (Gc.get ()) with
+      (* 80 (low-mem 60): collect sooner than the 120 default *)
+      Gc.space_overhead = (if low then 60 else 80);
+      (* emergency brake only; idle compaction does the real work *)
+      Gc.max_overhead = 1000;
+    };
+  (* own mmap per heap chunk (so a compaction really unmaps it);
+     2 arenas instead of 8 x cores *)
+  ignore (malloc_tune (128 * 1024) (if low then 1 else 2));
+  baseline_heap_words := (Gc.quick_stat ()).Gc.heap_words
+
+(* Ask the next idle window for a compaction (a background thread
+   that just dropped a large structure, e.g. a replaced catalog,
+   cannot compact itself without stalling the UI). *)
+let request_compact () = Atomic.set requested true
+
+let compact_now () =
+  Gc.compact ();
+  ignore (malloc_trim ());
+  baseline_heap_words := (Gc.quick_stat ()).Gc.heap_words;
+  last_compact_at := Unix.gettimeofday ();
+  incr compactions;
+  Atomic.set requested false
+
+let idle_after () = if low_mem () then 1.5 else 3.0
+
+(* Called from the TUI loop on a quiet tick. [idle_for] is the
+   time since the last input event or frame. Compacts when the
+   heap grew by a quarter (low-mem: an eighth) plus 4 MB over the
+   post-compaction baseline, or when a compaction was requested;
+   at most once every 10 s. *)
+let idle_loop = Atomic.make false
+let has_idle_loop () = Atomic.get idle_loop
+
+let idle_tick ~idle_for =
+  Atomic.set idle_loop true;
+  if idle_for >= idle_after () then begin
+    let now = Unix.gettimeofday () in
+    if now -. !last_compact_at >= 10. then begin
+      let heap = (Gc.quick_stat ()).Gc.heap_words in
+      let base = !baseline_heap_words in
+      let slack = (4 * 1024 * 1024) / word_bytes in
+      let grown =
+        heap > base + (base / if low_mem () then 8 else 4) + slack
+      in
+      if grown || Atomic.get requested then compact_now ()
+    end
+  end
+
+(* For processes without a TUI loop (run/serve): compact right away
+   if the heap is well past its baseline. *)
+let compact_if_bloated () =
+  let heap = (Gc.quick_stat ()).Gc.heap_words in
+  let base = !baseline_heap_words in
+  if heap > (2 * base) + ((8 * 1024 * 1024) / word_bytes) then compact_now ()

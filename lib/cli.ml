@@ -2765,9 +2765,15 @@ let load_catalog ?on_refresh (paths : Global_paths.t) =
                     pages instead of holding ~70MB. Only when the
                     heap is actually bloated: compacting with two
                     catalogs live transiently doubles the copy. *)
-                 let stat = Gc.quick_stat () in
-                 if stat.Gc.heap_words > 2 * stat.Gc.live_words then
-                   Gc.compact ();
+                 (* quick_stat reports live_words = 0, so the old
+                    "heap > 2 x live" test was always true and this
+                    background thread compacted (stop-the-world,
+                    stalling the UI) every TTL. Hand the compaction
+                    to the TUI's idle window instead; without a TUI
+                    loop, compact only when actually bloated. *)
+                 if Gc_policy.has_idle_loop () then
+                   Gc_policy.request_compact ()
+                 else Gc_policy.compact_if_bloated ();
                  Thread.delay
                    (float_of_int Models_catalog.cache_ttl_ms /. 1000.);
                  loop ()

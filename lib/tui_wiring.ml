@@ -2980,6 +2980,11 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
           terminal output and landed async data mark dirty. *)
        (* one-event stash for motion coalescing below *)
        let pending_event = ref None in
+       (* last input event or busy tick: idle compaction
+          (Gc_policy.idle_tick) only runs once this is old enough,
+          so its stop-the-world pause never lands on a keypress or
+          a streaming frame *)
+       let last_activity = ref (Unix.gettimeofday ()) in
        let rec loop () =
          notify_session_changed ();
          apply_goal_changed ();
@@ -3148,8 +3153,20 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                   refresh ()
               | _ -> ());
              if !state != before_tick then needs_draw := true;
+             (* a running turn / animation / terminal pane / data
+                refresh counts as activity (frames are being made);
+                the idle tick's own repaint does not -- tick
+                returns a fresh state every second *)
+             if
+               Tui_app.animation_active !state
+               || !state.Tui_app.terminal_active || refresh_busy ()
+             then last_activity := Unix.gettimeofday ()
+             else
+               Gc_policy.idle_tick
+                 ~idle_for:(Unix.gettimeofday () -. !last_activity);
              loop ()
          | Some event ->
+         last_activity := Unix.gettimeofday ();
          let before_event, next, action =
            Tui_app.with_state_lock (fun () ->
                let before = !state in

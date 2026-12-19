@@ -3,6 +3,6 @@
  (libraries unix threads notty notty.unix)
  (foreign_stubs
   (language c)
-  (names pty_stubs term_stubs)
+  (names pty_stubs term_stubs mem_stubs)
   (flags -D_GNU_SOURCE -fPIC))
  (c_library_flags -lutil))
