@@ -1,0 +1,144 @@
+// Differential harness for shell_cleanup: same scenario as
+// the oracle, on an identical tree (runner builds both; the
+// data dir path is injected as __DATA__).
+@import "../src/shell_cleanup.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn num(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn line3(a: Str, b: Str, c: Str) {
+    let s: Str = str_cat(a, lit(" "));
+    s = str_cat(s, b);
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, c);
+    str_println(s);
+}
+
+fn bracket_join(xs: Vec<Str>) -> Str {
+    let s: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, xs[i]);
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn name_at(i: i64) -> Str {
+    if i == 0 { return lit("sh_0123456789ab.out"); };
+    if i == 1 { return lit("sh_0123456789abc.out"); };
+    if i == 2 { return lit("sh_0123456789abX.out"); };
+    if i == 3 { return lit("sh_0123456789ab"); };
+    if i == 4 { return lit("sh_0123456789a.out"); };
+    if i == 5 { return lit("sh_0123456789AB.out"); };
+    if i == 6 { return lit("sh_0123456789ag.out"); };
+    if i == 7 { return lit("sh_.out"); };
+    if i == 8 { return lit("sh_0123456789ab.out.bak"); };
+    if i == 9 { return lit("xsh_0123456789ab.out"); };
+    if i == 10 { return lit("sh_0123456789ab.OUt"); };
+    if i == 11 { return lit("sh_ffffffffffff.out"); };
+    if i == 12 { return lit("sh_0123456789ab..out"); };
+    if i == 13 { return lit("sh_0123456789abx.out"); };
+    if i == 14 { return lit(""); };
+    if i == 15 { return lit("sh_"); };
+    if i == 16 { return lit("sh_0123456789ab.out "); };
+    return lit(" sh_0123456789ab.out");
+}
+
+fn run_names() {
+    let i: i64 = 0;
+    while i < 18 {
+        if shell_is_output_file(name_at(i)) {
+            line3(lit("isout"), num(i), lit("true"));
+        } else {
+            line3(lit("isout"), num(i), lit("false"));
+        };
+        i = i + 1;
+    }
+}
+
+fn bits(x: f64) -> u64 {
+    return f64_to_bits(x);
+}
+
+fn proc(id: Str, path: Str, running: bool, started: f64, exited_bits: Option<u64>) -> ShellProcess {
+    return ShellProcess {
+        id: id,
+        output_path: path,
+        running: running,
+        started_at: bits(started),
+        exited_at: exited_bits,
+    };
+}
+
+fn some_bits(t: f64) -> Option<u64> {
+    return Some(bits(t));
+}
+
+fn push_proc(v: Vec<ShellProcess>, p: ShellProcess) -> Vec<ShellProcess> {
+    v.push(p);
+    return v;
+}
+
+fn procs(p1: Str, p2: Str, now: f64) -> Vec<ShellProcess> {
+    let day: f64 = 86400.0;
+    let v: Vec<ShellProcess> = Vec::new();
+    v = push_proc(v, proc(lit("run1"), shell_concat(p1, lit("sh_cccccccccccc.out")), true, now - 10.0 * day, None));
+    v = push_proc(v, proc(lit("done-old"), shell_concat(p1, lit("sh_aaaaaaaaaaaa.out")), false, now - 20.0 * day, some_bits(now - 10.0 * day)));
+    v = push_proc(v, proc(lit("done-fresh"), shell_concat(p1, lit("sh_bbbbbbbbbbbb.out")), false, now - 2.0 * day, some_bits(now - 1.0 * day)));
+    v = push_proc(v, proc(lit("done-gone"), shell_concat(p1, lit("sh_111111111111.out")), false, now - 1.0 * day, some_bits(now - 0.5 * day)));
+    v = push_proc(v, proc(lit("done-nostamp-old"), shell_concat(p2, lit("sh_eeeeeeeeeeee.out")), false, now - 9.0 * day, None));
+    v = push_proc(v, proc(lit("done-edge"), shell_concat(p1, lit("sh_dddddddddddd.out")), false, now - 8.0 * day, some_bits(now - 7.0 * day)));
+    return v;
+}
+
+fn sort_strs(xs: Vec<Str>) -> Vec<Str> {
+    let i: i64 = 1;
+    while i < len(xs) {
+        let j: i64 = i;
+        while j > 0 && str_less(xs[j], xs[j - 1]) {
+            let tmp: Str = xs[j];
+            xs[j] = xs[j - 1];
+            xs[j - 1] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    return xs;
+}
+
+fn str_less(a: Str, b: Str) -> bool {
+    let i: u64 = 0;
+    while i < a.len && i < b.len {
+        let x: i64 = str_byte(a, i);
+        let y: i64 = str_byte(b, i);
+        if x != y { return x < y; };
+        i = i + 1;
+    }
+    return a.len < b.len;
+}
+
+fn list_sorted(dir: Str) -> Vec<Str> {
+    return sort_strs(shell_read_dir_names(dir));
+}
+
+fn main() -> i32 {
+    run_names();
+    let data_dir: Str = lit("__DATA__");
+    let now: f64 = 1700000000.0;
+    let shell: Str = shell_concat(data_dir, lit("shell"));
+    let p1: Str = shell_concat(shell, lit("proj1"));
+    let p2: Str = shell_concat(shell, lit("proj2"));
+    let terminated: Vec<Str> = shell_cleanup_io(data_dir, now, procs(p1, p2, now));
+    str_println(str_cat(str_cat(lit("terminated"), lit(" ")), bracket_join(terminated)));
+    str_println(str_cat(str_cat(lit("remain-shell"), lit(" ")), bracket_join(list_sorted(shell))));
+    str_println(str_cat(str_cat(lit("remain-p1"), lit(" ")), bracket_join(list_sorted(p1))));
+    str_println(str_cat(str_cat(lit("remain-p2"), lit(" ")), bracket_join(list_sorted(p2))));
+    return 0;
+}

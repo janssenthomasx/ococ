@@ -1,0 +1,4 @@
+name = "shell_cleanup"
+deps = ["str_util", "float_bits_util"]
+entry = "src/shell_cleanup.sla"
+oracle = "lib/shell_cleanup.ml"

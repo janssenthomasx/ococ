@@ -1,0 +1,474 @@
+// Shell_cleanup -- SLA port of lib/shell_cleanup.ml (shell
+// output retention sweep: expired sh_<12 hex>*.out files under
+// <data>/shell/<project>/ are removed across projects;
+// unrelated files and a running command's file are kept; a
+// finished process whose file expired or is gone is forgotten
+// through terminate).
+//
+// Ported exactly: is_output_file (pattern /^sh_[0-9a-f]{12}.*
+// \.out$/), the retention cutoff (7 days, strict <), the
+// running-process exemption, and the terminate rule (finished
+// and (stale by exited_at-or-started_at, or output file gone)).
+//
+// Representation: OCaml float times map to f64 bit patterns
+// (G6) via float_bits_util; comparisons convert back to f64.
+// The sweep decision logic is the pure shell_cleanup_plan core
+// over explicit directory entries (stat results injected);
+// shell_cleanup_io drives it with sa_std fs metadata /
+// read_dir_json / remove and returns the terminate ids for the
+// caller to act on (SLA has no first-class closures for the
+// injected terminate callback). mtime comes from
+// modified_ms/1000.0 (G10: sub-ms precision lost).
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "sa_std/fs.sai"
+
+fn shell_directory() -> Str {
+    return str_from_string("shell");
+}
+
+// 7. *. 24. *. 60. *. 60. = 604800.0
+fn shell_retention_seconds() -> f64 {
+    return 604800.0;
+}
+
+fn shell_is_hex_lower(b: i64) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 97 && b <= 102);
+}
+
+// /^sh_[0-9a-f]{12}.*\.out$/ -- length at least 3+12+4, the
+// middle (after the 12 hex digits) is unrestricted.
+fn shell_is_output_file(name: Str) -> bool {
+    if name.len < 19 { return false; };
+    if str_byte(name, 0) != 115 { return false; };
+    if str_byte(name, 1) != 104 { return false; };
+    if str_byte(name, 2) != 95 { return false; };
+    let i: u64 = 3;
+    while i < 15 {
+        if !shell_is_hex_lower(str_byte(name, i)) { return false; };
+        i = i + 1;
+    }
+    let tail: u64 = name.len - 4;
+    if str_byte(name, tail) != 46 { return false; };
+    if str_byte(name, tail + 1) != 111 { return false; };
+    if str_byte(name, tail + 2) != 117 { return false; };
+    if str_byte(name, tail + 3) != 116 { return false; };
+    return true;
+}
+
+struct ShellProcess {
+    id: Str,
+    output_path: Str,
+    running: bool,
+    started_at: u64,
+    exited_at: Option<u64>,
+}
+
+// One directory entry with its stat outcome injected:
+// stat_ok=false mirrors Unix_error (excluded everywhere);
+// mtime is the f64 bit pattern when stat_ok.
+struct ShellEntry {
+    project: Str,
+    name: Str,
+    path: Str,
+    stat_ok: bool,
+    is_dir: bool,
+    is_file: bool,
+    mtime: u64,
+}
+
+struct ShellPlan {
+    unlink: Vec<Str>,
+    terminate: Vec<Str>,
+}
+
+fn shell_push_str(v: Vec<Str>, item: Str) -> Vec<Str> {
+    v.push(item);
+    return v;
+}
+
+fn shell_str_mem(s: Str, xs: Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(xs) {
+        if str_equal(s, xs[i]) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// List.assoc_opt over (output_path, process) pairs: index of
+// the first process with this output_path, or -1.
+fn shell_process_for(path: Str, processes: Vec<ShellProcess>) -> i64 {
+    let i: i64 = 0;
+    while i < len(processes) {
+        if str_equal(processes[i].output_path, path) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Files of one project sweep: entries under a project dir
+// that stat as regular files and match the output pattern.
+// Project dirs themselves are the root entries with is_dir.
+fn shell_project_names(entries: Vec<ShellEntry>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if entries[i].stat_ok && entries[i].is_dir {
+            out = shell_push_str(out, entries[i].name);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn shell_candidate_files(entries: Vec<ShellEntry>, projects: Vec<Str>) -> Vec<ShellEntry> {
+    let out: Vec<ShellEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if shell_is_candidate(entries[i], projects) {
+            out = shell_push_entry(out, entries[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn shell_push_entry(v: Vec<ShellEntry>, item: ShellEntry) -> Vec<ShellEntry> {
+    v.push(item);
+    return v;
+}
+
+fn shell_is_candidate(e: ShellEntry, projects: Vec<Str>) -> bool {
+    if e.project.len == 0 { return false; };
+    if !shell_str_mem(e.project, projects) { return false; };
+    return e.stat_ok && e.is_file && shell_is_output_file(e.name);
+}
+
+// cleanup_files decision for one file: stat failure keeps it;
+// mtime strictly before the cutoff removes it.
+fn shell_file_expired(e: ShellEntry, cutoff: f64) -> bool {
+    if !e.stat_ok { return false; };
+    return f64_from_bits(e.mtime) < cutoff;
+}
+
+fn shell_plan_unlink(files: Vec<ShellEntry>, processes: Vec<ShellProcess>, cutoff: f64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        if shell_unlink_one(files[i], processes, cutoff) {
+            out = shell_push_str(out, files[i].path);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn shell_unlink_one(e: ShellEntry, processes: Vec<ShellProcess>, cutoff: f64) -> bool {
+    let idx: i64 = shell_process_for(e.path, processes);
+    if idx >= 0 && processes[idx].running { return false; };
+    return shell_file_expired(e, cutoff);
+}
+
+fn shell_plan_terminate(processes: Vec<ShellProcess>, existing: Vec<Str>, cutoff: f64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(processes) {
+        if shell_terminate_one(processes[i], existing, cutoff) {
+            out = shell_push_str(out, processes[i].id);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn shell_terminate_one(p: ShellProcess, existing: Vec<Str>, cutoff: f64) -> bool {
+    if p.running { return false; };
+    let stamp: u64 = match p.exited_at {
+        Some(t) => { t },
+        None => { p.started_at }
+    };
+    let stale: bool = f64_from_bits(stamp) < cutoff;
+    return stale || !shell_str_mem(p.output_path, existing);
+}
+
+// The pure sweep: root_entries are the <data>/shell entries
+// (project == ""), project_entries the entries of each
+// project dir (project == project name). existing lists the
+// paths Sys.file_exists would confirm (for output_path).
+fn shell_cleanup_plan(root_entries: Vec<ShellEntry>, project_entries: Vec<ShellEntry>, processes: Vec<ShellProcess>, existing: Vec<Str>, now: f64) -> ShellPlan {
+    let cutoff: f64 = now - shell_retention_seconds();
+    let projects: Vec<Str> = shell_project_names(root_entries);
+    let files: Vec<ShellEntry> = shell_candidate_files(project_entries, projects);
+    return ShellPlan {
+        unlink: shell_plan_unlink(files, processes, cutoff),
+        terminate: shell_plan_terminate(processes, existing, cutoff),
+    };
+}
+
+// --- IO driver over sa_std fs ---
+
+fn shell_stat_entry(project: Str, name: Str, path: Str) -> ShellEntry {
+    let r = sa_fs_metadata(path.ptr as ptr, path.len);
+    if !r.is_ok() {
+        return ShellEntry {
+            project: project,
+            name: name,
+            path: path,
+            stat_ok: false,
+            is_dir: false,
+            is_file: false,
+            mtime: 0,
+        };
+    };
+    let h: u64 = r.unwrap();
+    let ms: i64 = sa_fs_metadata_modified_ms(h);
+    return ShellEntry {
+        project: project,
+        name: name,
+        path: path,
+        stat_ok: true,
+        is_dir: sa_fs_metadata_is_directory(h) != 0,
+        is_file: sa_fs_metadata_is_file(h) != 0,
+        mtime: f64_to_bits((ms as f64) / 1000.0),
+    };
+}
+
+fn shell_concat(dir: Str, name: Str) -> Str {
+    if dir.len == 0 { return name; };
+    if str_byte(dir, dir.len - 1) == 47 { return str_cat(dir, name); };
+    return str_cat(str_cat(dir, str_from_string("/")), name);
+}
+
+// Names from read_dir_json: {"entries":[{"name":"...",...}]}.
+// JSON string unescaping covers \" \\ \/ \b \f \n \r \t and
+// \uXXXX (BMP, surrogate pairs combined).
+fn shell_read_dir_names(dir: Str) -> Vec<Str> {
+    let r = sa_fs_read_dir_json(dir.ptr as ptr, dir.len, 100000);
+    if !r.is_ok() { return Vec::new(); };
+    let h: u64 = r.unwrap();
+    let n: u64 = sa_fs_dir_buffer_len(h);
+    let text: Str = Str { ptr: sa_fs_dir_buffer_data(h) as u64, len: n };
+    return shell_json_names(text);
+}
+
+fn shell_json_names(text: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let needle: Str = str_from_string("\"name\":\"");
+    let i: i64 = 0;
+    while i < text.len as i64 {
+        let at: i64 = shell_find_from(text, needle, i as u64);
+        if at < 0 { return out; };
+        let parsed: ShellParsed = shell_parse_json_string(text, (at as u64) + needle.len);
+        out = shell_push_str(out, parsed.value);
+        i = parsed.next as i64;
+    }
+    return out;
+}
+
+struct ShellParsed {
+    value: Str,
+    next: u64,
+}
+
+fn shell_find_from(text: Str, needle: Str, from: u64) -> i64 {
+    let i: u64 = from;
+    while i + needle.len <= text.len {
+        if shell_match_at(text, needle, i) { return i as i64; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn shell_match_at(text: Str, needle: Str, at: u64) -> bool {
+    let j: u64 = 0;
+    while j < needle.len {
+        if str_byte(text, at + j) != str_byte(needle, j) { return false; };
+        j = j + 1;
+    }
+    return true;
+}
+
+fn shell_parse_json_string(text: Str, start: u64) -> ShellParsed {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = start;
+    while i < text.len {
+        let b: i64 = str_byte(text, i);
+        if b == 34 {
+            return ShellParsed { value: str_from_vec(out), next: i + 1 };
+        };
+        if b == 92 {
+            i = shell_parse_escape(text, i + 1, out);
+        } else {
+            out.push(b as u8);
+            i = i + 1;
+        };
+    }
+    return ShellParsed { value: str_from_vec(out), next: i };
+}
+
+// Parses one escape after the backslash; appends its UTF-8
+// bytes to out (via return of the new out through a helper
+// struct is avoided: out is mutated by push through the
+// caller's Vec value semantics -- see shell_push_byte).
+fn shell_parse_escape(text: Str, at: u64, out: Vec<u8>) -> u64 {
+    if at >= text.len { return at; };
+    let b: i64 = str_byte(text, at);
+    if b == 117 {
+        return shell_parse_unicode_escape(text, at + 1, out);
+    };
+    let decoded: i64 = shell_escape_byte(b);
+    out.push(decoded as u8);
+    return at + 1;
+}
+
+fn shell_escape_byte(b: i64) -> i64 {
+    if b == 110 { return 10; };
+    if b == 114 { return 13; };
+    if b == 116 { return 9; };
+    if b == 98 { return 8; };
+    if b == 102 { return 12; };
+    return b;
+}
+
+fn shell_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 87; };
+    if b >= 65 && b <= 70 { return b - 55; };
+    return 0;
+}
+
+fn shell_parse_unicode_escape(text: Str, at: u64, out: Vec<u8>) -> u64 {
+    let cp: i64 = shell_read_hex4(text, at);
+    let next: u64 = at + 4;
+    if cp >= 55296 && cp <= 56319 {
+        // High surrogate: try to combine with a following \uXXXX.
+        if next + 6 <= text.len && str_byte(text, next) == 92 && str_byte(text, next + 1) == 117 {
+            let lo: i64 = shell_read_hex4(text, next + 2);
+            if lo >= 56320 && lo <= 57343 {
+                shell_push_utf8(out, 65536 + (cp - 55296) * 1024 + (lo - 56320));
+                return next + 6;
+            };
+        };
+        shell_push_utf8(out, 65533);
+        return next;
+    };
+    shell_push_utf8(out, cp);
+    return next;
+}
+
+fn shell_read_hex4(text: Str, at: u64) -> i64 {
+    let v: i64 = 0;
+    let i: u64 = 0;
+    while i < 4 && at + i < text.len {
+        v = v * 16 + shell_hex_val(str_byte(text, at + i));
+        i = i + 1;
+    }
+    return v;
+}
+
+fn shell_push_utf8(out: Vec<u8>, cp: i64) {
+    if cp < 128 {
+        out.push(cp as u8);
+        return;
+    };
+    if cp < 2048 {
+        out.push((192 + (cp >> 6)) as u8);
+        out.push((128 + (cp & 63)) as u8);
+        return;
+    };
+    if cp < 65536 {
+        out.push((224 + (cp >> 12)) as u8);
+        out.push((128 + ((cp >> 6) & 63)) as u8);
+        out.push((128 + (cp & 63)) as u8);
+        return;
+    };
+    out.push((240 + (cp >> 18)) as u8);
+    out.push((128 + ((cp >> 12) & 63)) as u8);
+    out.push((128 + ((cp >> 6) & 63)) as u8);
+    out.push((128 + (cp & 63)) as u8);
+}
+
+// cleanup_files IO: remove files whose mtime is before the
+// cutoff; stat/remove failures ignored (OCaml exactly).
+fn shell_cleanup_files(now: f64, files: Vec<Str>) {
+    let cutoff: f64 = now - shell_retention_seconds();
+    let i: i64 = 0;
+    while i < len(files) {
+        shell_cleanup_file(files[i], cutoff);
+        i = i + 1;
+    }
+}
+
+fn shell_cleanup_file(path: Str, cutoff: f64) {
+    let e: ShellEntry = shell_stat_entry(str_from_string(""), str_from_string(""), path);
+    if shell_file_expired(e, cutoff) {
+        sa_std_fs_remove(path.ptr as ptr, path.len);
+    };
+}
+
+// The full sweep over real directories. Returns the terminate
+// ids (the OCaml injected terminate callback); unlinks are
+// performed here. now is explicit (OCaml defaults to
+// Unix.gettimeofday, which has no sa_std surface yet).
+fn shell_cleanup_io(data_dir: Str, now: f64, processes: Vec<ShellProcess>) -> Vec<Str> {
+    let root: Str = shell_concat(data_dir, shell_directory());
+    let root_entries: Vec<ShellEntry> = shell_read_entries(str_from_string(""), root);
+    let projects: Vec<Str> = shell_project_names(root_entries);
+    let project_entries: Vec<ShellEntry> = shell_read_projects(root, projects);
+    let existing: Vec<Str> = shell_existing_paths(processes);
+    let plan: ShellPlan = shell_cleanup_plan(root_entries, project_entries, processes, existing, now);
+    shell_unlink_all(plan.unlink);
+    return plan.terminate;
+}
+
+fn shell_read_entries(project: Str, dir: Str) -> Vec<ShellEntry> {
+    let names: Vec<Str> = shell_read_dir_names(dir);
+    let out: Vec<ShellEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        out = shell_push_entry(out, shell_stat_entry(project, names[i], shell_concat(dir, names[i])));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn shell_read_projects(root: Str, projects: Vec<Str>) -> Vec<ShellEntry> {
+    let out: Vec<ShellEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(projects) {
+        out = shell_append_entries(out, shell_read_entries(projects[i], shell_concat(root, projects[i])));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn shell_append_entries(out: Vec<ShellEntry>, more: Vec<ShellEntry>) -> Vec<ShellEntry> {
+    let i: i64 = 0;
+    while i < len(more) {
+        out = shell_push_entry(out, more[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn shell_existing_paths(processes: Vec<ShellProcess>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(processes) {
+        let r = sa_fs_metadata(processes[i].output_path.ptr as ptr, processes[i].output_path.len);
+        if r.is_ok() {
+            out = shell_push_str(out, processes[i].output_path);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn shell_unlink_all(paths: Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(paths) {
+        sa_std_fs_remove(paths[i].ptr as ptr, paths[i].len);
+        i = i + 1;
+    }
+}
