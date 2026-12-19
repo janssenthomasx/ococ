@@ -62,7 +62,7 @@ fn codemode_overrides(registration: CodemodeRegistration) -> Option<JsonValue> {
 }
 
 fn codemode_overrides_idempotent(overrides: JsonValue) -> bool {
-    return match json_value_find(str_from_string("idempotent"), overrides) {
+    return match json_value_find(str_from_string("idempotent"), &overrides) {
         Some(value) => { json_value_is_bool_true(value) },
         None => { false }
     };

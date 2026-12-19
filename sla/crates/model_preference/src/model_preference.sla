@@ -56,11 +56,11 @@ fn model_pref_normalize_variant(value: Option<Str>) -> Option<Str> {
 }
 
 fn decode_model_item(item: JVal) -> Option<PrefModel> {
-    let pid: Option<Str> = match jval_find(str_from_string("providerID"), item) {
+    let pid: Option<Str> = match jval_find(str_from_string("providerID"), &item) {
         Some(pv) => { jval_as_string(pv) },
         None => { None }
     };
-    let mid: Option<Str> = match jval_find(str_from_string("modelID"), item) {
+    let mid: Option<Str> = match jval_find(str_from_string("modelID"), &item) {
         Some(mv) => { jval_as_string(mv) },
         None => { None }
     };
@@ -95,7 +95,7 @@ fn decode_model_items(items: Vec<JVal>) -> Vec<PrefModel> {
 }
 
 fn decode_models(json: JVal, name: string) -> Vec<PrefModel> {
-    return match jval_find(str_from_string(name), json) {
+    return match jval_find(str_from_string(name), &json) {
         Some(v) => {
             match v {
                 JVal::JArray(items) => { decode_model_items(items) },
@@ -130,7 +130,7 @@ fn decode_variant_fields(fields: Vec<JField>) -> Vec<VariantPair> {
 }
 
 fn model_pref_decode(json: JVal) -> ModelPref {
-    let variant: Vec<VariantPair> = match jval_find(str_from_string("variant"), json) {
+    let variant: Vec<VariantPair> = match jval_find(str_from_string("variant"), &json) {
         Some(v) => {
             match v {
                 JVal::JObject(fields) => { decode_variant_fields(fields) },

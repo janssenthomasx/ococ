@@ -133,7 +133,7 @@ fn verbosity_supports(id: Str) -> bool {
 fn verbosity_has_text_verbosity(j: Option<JsonB>) -> bool {
     return match j {
         Some(v) => {
-            match jsonb_find(str_from_string("textVerbosity"), v) {
+            match jsonb_find(str_from_string("textVerbosity"), &v) {
                 Some(x) => { true },
                 None => { false }
             }

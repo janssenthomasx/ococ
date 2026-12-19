@@ -236,7 +236,7 @@ fn run_find_case(c: FindCase) {
     line = str_cat(line, lit(" key="));
     line = str_cat(line, esc(c.key));
     line = str_cat(line, lit(" -> "));
-    line = str_cat(line, opt_canon(jsonb_find(c.key, c.j)));
+    line = str_cat(line, opt_canon(jsonb_find(c.key, &c.j)));
     str_println(line);
 }
 

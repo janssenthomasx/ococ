@@ -1,0 +1,289 @@
+// Differential harness for the ai_tool_stream crate.
+// Prints canonical lines; ai_tool_stream_oracle.ml prints the
+// identical format from the OCaml original.
+@import "../src/ai_tool_stream.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+
+
+
+fn fmt_entry_a(state: &Vec<AtEntry>, i: i64) -> Str {
+    return str_cat(str_cat(lit("("), esc(state[i].key)), str_cat(lit(","), esc(state[i].id)));
+}
+
+fn fmt_entry_b(state: &Vec<AtEntry>, i: i64, out: Str) -> Str {
+    out = str_cat(out, str_cat(lit(","), esc(state[i].name)));
+    out = str_cat(out, str_cat(lit(","), esc(state[i].text)));
+    out = str_cat(out, lit(","));
+    if state[i].provider_executed {
+        out = str_cat(out, lit("true"));
+    } else {
+        out = str_cat(out, lit("false"));
+    };
+    return str_cat(out, lit(")"));
+}
+
+fn fmt_entry_at(state: &Vec<AtEntry>, i: i64) -> Str {
+    return fmt_entry_b(state, i, fmt_entry_a(state, i));
+}
+
+
+
+fn fmt_state(state: &Vec<AtEntry>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(state) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        out = str_cat(out, fmt_entry_at(state, i));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+
+fn fmt_events(events: &Vec<AtEvent>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(events) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        let evj: JsonT = at_event_to_json(&events[i]);
+        out = str_cat(out, esc(jsonm_to_string(&evj)));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+
+fn print_step(tag: string, r: &AtStepResult) {
+    let line: Str = str_cat(lit(tag), lit(" "));
+    if r.ok {
+        line = str_cat(line, lit("ok events="));
+        line = str_cat(line, fmt_events(&r.events));
+        line = str_cat(line, lit(" state="));
+        line = str_cat(line, fmt_state(&r.state));
+    } else {
+        line = str_cat(line, lit("Err("));
+        line = str_cat(line, esc(r.error));
+        line = str_cat(line, lit(")"));
+    };
+    str_println(line);
+}
+
+fn print_state(tag: string, state: &Vec<AtEntry>) {
+    str_println(str_cat(str_cat(lit(tag), lit(" state=")), fmt_state(state)));
+}
+
+fn delta_full(id: string, name: string, text: string) -> AtDelta {
+    return AtDelta { d_id: Some(lit(id)), d_name: Some(lit(name)), d_text: lit(text) };
+}
+
+fn delta_text(text: string) -> AtDelta {
+    return AtDelta { d_id: None, d_name: None, d_text: lit(text) };
+}
+
+fn sec_a() {
+    let st: Vec<AtEntry> = Vec::new();
+    let r1: AtStepResult = at_append_or_start(st, lit("k1"), delta_full("t1", "search", "{\"q\":"), lit("missing tool"));
+    print_step("A1", &r1);
+    st = r1.state;
+    let r2: AtStepResult = at_append_or_start(st, lit("k1"), delta_text("\"x\""), lit("missing tool"));
+    print_step("A2", &r2);
+    st = r2.state;
+    let r3: AtStepResult = at_append_existing(st, lit("k1"), lit("}"), lit("missing tool"));
+    print_step("A3", &r3);
+    st = r3.state;
+    let r4: AtStepResult = at_finish(st, lit("k1"), None);
+    print_step("A4", &r4);
+}
+
+fn sec_b() {
+    let st: Vec<AtEntry> = Vec::new();
+    let d1: AtDelta = AtDelta { d_id: None, d_name: Some(lit("n")), d_text: lit("x") };
+    let tmpB1: AtStepResult = at_append_or_start(st, lit("k2"), d1, lit("no tool k2"));
+    print_step("B1", &tmpB1);
+    let d2: AtDelta = AtDelta { d_id: Some(lit("")), d_name: Some(lit("n")), d_text: lit("x") };
+    let tmpB2: AtStepResult = at_append_or_start(st, lit("k2"), d2, lit("no tool k2"));
+    print_step("B2", &tmpB2);
+    let tmpB3: AtStepResult = at_append_existing(st, lit("nope"), lit("x"), lit("no tool nope"));
+    print_step("B3", &tmpB3);
+}
+
+fn sec_c() {
+    let st: Vec<AtEntry> = Vec::new();
+    st = at_start(st, lit("k3"), lit("t3"), lit("calc"), lit("{\"a\":1"), false);
+    print_state("C0", &st);
+    let r: AtStepResult = at_append_existing(st, lit("k3"), lit("2}"), lit("missing"));
+    print_step("C1", &r);
+    let tmpC2: AtStepResult = at_finish(r.state, lit("k3"), None);
+    print_step("C2", &tmpC2);
+}
+
+fn sec_d() {
+    let st: Vec<AtEntry> = Vec::new();
+    st = at_start(st, lit("k4"), lit("t4"), lit("bad"), lit("{bad"), false);
+    let tmpD1: AtStepResult = at_finish(st, lit("k4"), None);
+    print_step("D1", &tmpD1);
+    let st2: Vec<AtEntry> = Vec::new();
+    st2 = at_start(st2, lit("k5"), lit("t5"), lit("prov"), lit("{bad"), true);
+    let tmpE1: AtStepResult = at_finish(st2, lit("k5"), None);
+    print_step("E1", &tmpE1);
+}
+
+fn sec_f() {
+    let st: Vec<AtEntry> = Vec::new();
+    st = at_start(st, lit("k6"), lit("t6"), lit("fin"), lit("{\"x\":1}"), false);
+    let tmpF1: AtStepResult = at_finish(st, lit("k6"), Some(lit("{\"y\":2}")));
+    print_step("F1", &tmpF1);
+    let st2: Vec<AtEntry> = Vec::new();
+    st2 = at_start(st2, lit("k7"), lit("t7"), lit("fin2"), lit("{\"x\":1}"), false);
+    let tmpG1: AtStepResult = at_finish(st2, lit("k7"), Some(lit("oops")));
+    print_step("G1", &tmpG1);
+    let tmpH1: AtStepResult = at_finish(Vec::new(), lit("zz"), None);
+    print_step("H1", &tmpH1);
+}
+
+fn sec_i() {
+    let st: Vec<AtEntry> = Vec::new();
+    st = at_start(st, lit("k8"), lit("t8"), lit("a"), lit("{\"n\":1}"), false);
+    st = at_start(st, lit("k9"), lit("t9"), lit("b"), lit("{bad"), false);
+    st = at_start(st, lit("k10"), lit("t10"), lit("c"), lit("[1,2]"), false);
+    let tmpI1: AtStepResult = at_finish_all(st);
+    print_step("I1", &tmpI1);
+    let st2: Vec<AtEntry> = Vec::new();
+    st2 = at_start(st2, lit("k11"), lit("t11"), lit("pb"), lit("{bad"), true);
+    st2 = at_start(st2, lit("k12"), lit("t12"), lit("ok"), lit("{}"), false);
+    let tmpJ1: AtStepResult = at_finish_all(st2);
+    print_step("J1", &tmpJ1);
+}
+
+
+
+fn sec_k1() {
+    let st: Vec<AtEntry> = Vec::new();
+    st = at_start(st, lit("k13"), lit("orig"), lit("orig_name"), lit(""), false);
+    let n0: i64 = len(st);
+    if n0 < 0 { str_println(lit("never")); };
+    let r: AtStepResult = at_append_or_start(st, lit("k13"), delta_full("other", "other_name", "{}"), lit("missing"));
+    print_step("K1", &r);
+}
+
+
+
+fn sec_k2(which: i64) {
+    let text: Str = lit("");
+    if which == 1 { text = lit("  "); };
+    let st: Vec<AtEntry> = Vec::new();
+    st = at_start(st, lit("k14"), lit("t14"), lit("empty"), text, false);
+    let r: AtStepResult = at_finish(st, lit("k14"), None);
+    if which == 1 { print_step("M1", &r); } else { print_step("L1", &r); };
+}
+
+
+
+fn sec_k() {
+    sec_k1();
+    let w: i64 = 0;
+    while w <= 1 {
+        sec_k2(w);
+        w = w + 1;
+    }
+}
+
+
+fn sec_n() {
+    let st: Vec<AtEntry> = Vec::new();
+    let r1: AtStepResult = at_append_or_start(st, lit("k15"), delta_full("t15", "multi", "{\"a\":1,\"b\":"), lit("missing"));
+    print_step("N1", &r1);
+    let r2: AtStepResult = at_append_existing(r1.state, lit("k15"), lit("\"z\"}"), lit("missing"));
+    print_step("N2", &r2);
+    let tmpN3: AtStepResult = at_finish(r2.state, lit("k15"), None);
+    print_step("N3", &tmpN3);
+}
+
+fn sec_o() {
+    let st: Vec<AtEntry> = Vec::new();
+    st = at_start(st, lit("k16"), lit("t16"), lit("first"), lit("1"), false);
+    st = at_start(st, lit("k17"), lit("t17"), lit("second"), lit("2"), false);
+    st = at_start(st, lit("k16"), lit("t16b"), lit("first_b"), lit("3"), true);
+    print_state("O1", &st);
+}
+
+fn case_partial(tag: string, text: string) {
+    let v: JsonT = at_partial_input(lit(text));
+    str_println(str_cat(str_cat(lit(tag), lit(" input=")), esc(jsonm_to_string(&v))));
+}
+
+fn sec_t1() {
+    case_partial("T0", "");
+    case_partial("T1", "   ");
+    case_partial("T2", "{\"a\":");
+    case_partial("T3", "{\"a\":1,");
+    case_partial("T4", "[1,2");
+    case_partial("T5", "\"abc");
+    case_partial("T6", "tru");
+    case_partial("T7", "nul");
+    case_partial("T8", "-");
+    case_partial("T9", "12e");
+    case_partial("T10", "{\"a\":\"b\\");
+    case_partial("T11", "{\"a\":1}extra");
+    case_partial("T12", "  [1,2]  ");
+    case_partial("T13", "{\"a\":1,\"a\":2}");
+    case_partial("T14", "{\"a\":1,\"a\":2");
+}
+
+fn sec_t2() {
+    case_partial("T15", "[1,2,]");
+    case_partial("T16", "Infinity");
+    case_partial("T17", "NaN");
+    case_partial("T18", "-Infinity");
+    case_partial("T19", "{\"a\": tru}");
+    case_partial("T20", "{\"a\":1,\"b\":2,\"a\":3");
+    case_partial("T21", "[1,{\"x\":2");
+    case_partial("T22", "\"a\\u004");
+    case_partial("T23", "{\"k\": [1, 2");
+    case_partial("T24", "12.5e3");
+    case_partial("T25", "{\"a\":-}");
+    case_partial("T26", "fals");
+    case_partial("T27", "{\"a\":\"x");
+    case_partial("T28", "[\"a\",\"b");
+    case_partial("T29", "{\"a\":1} ");
+    case_partial("T30", "  {\"a\" : 1 }  ");
+}
+
+fn main() {
+    sec_a();
+    sec_b();
+    sec_c();
+    sec_d();
+    sec_f();
+    sec_i();
+    sec_k();
+    sec_n();
+    sec_o();
+    sec_t1();
+    sec_t2();
+}

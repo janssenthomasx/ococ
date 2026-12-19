@@ -64,7 +64,7 @@ fn print_find(label: string, key: string, value: JsonValue) {
     let line: Str = str_cat(lit(label), lit(" "));
     line = str_cat(line, canon(value));
     line = str_cat(line, lit(" find="));
-    match json_value_find(lit(key), value) {
+    match json_value_find(lit(key), &value) {
         Some(v) => { line = str_cat(line, canon(v)); },
         None => { line = str_cat(line, lit("-")); }
     }

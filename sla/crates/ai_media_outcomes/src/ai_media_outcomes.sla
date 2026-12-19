@@ -616,7 +616,7 @@ fn amo_parse_strict(input: Str) -> Option<JsonE> {
 
 fn amo_field(name: Str, json: &JsonE) -> Option<JsonE> {
     return match json {
-        JsonE::Obj(fields) => { jsone_find_from(fields, name, 0) },
+        JsonE::Obj(fields) => { jsone_find_from(&fields, name, 0) },
         _ => { None }
     };
 }

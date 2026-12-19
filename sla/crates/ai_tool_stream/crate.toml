@@ -1,0 +1,4 @@
+name = "ai_tool_stream"
+deps = ["json"]
+entry = "src/ai_tool_stream.sla"
+oracle = "lib/ai_tool_stream.ml"

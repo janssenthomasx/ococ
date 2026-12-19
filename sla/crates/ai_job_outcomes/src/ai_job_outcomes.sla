@@ -196,14 +196,14 @@ fn xai_video_failure_table() -> Vec<JobPair> {
 }
 
 fn job_field_string(body: JVal, key: Str) -> Option<Str> {
-    return match jval_find(key, body) {
+    return match jval_find(key, &body) {
         Some(v) => { jval_as_string(v) },
         None => { None }
     };
 }
 
 fn job_field(body: JVal, key: Str) -> Option<JVal> {
-    return jval_find(key, body);
+    return jval_find(key, &body);
 }
 
 fn xai_video_status(body: JVal) -> JobOutcome {

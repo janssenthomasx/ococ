@@ -83,7 +83,7 @@ fn find_case(j: JVal, key: string) {
     let out: Str = lit("find(");
     out = str_cat(out, esc(ks));
     out = str_cat(out, lit(")="));
-    out = str_cat(out, opt_dump(jval_find(ks, j)));
+    out = str_cat(out, opt_dump(jval_find(ks, &j)));
     str_println(out);
 }
 

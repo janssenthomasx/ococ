@@ -1,0 +1,1330 @@
+// Ai_tool_stream -- SLA port of lib/ai_tool_stream.ml
+// (ToolStream: accumulation of streamed tool-call input deltas).
+//
+// Json values use the json crate's Json type; strict parsing is
+// jsonm_parse (lib/json.ml Json.parse face). partial_input
+// ports Ai_core.parse_partial (lib/ai_core.ml 164-483: Allow
+// flags, repair_json, and the partial fallback parser) below
+// with the atp_ prefix; OCaml's Partial_json/Malformed_json
+// exceptions become status codes (1 = partial, 2 = malformed,
+// 3 = the empty-input Failure) threaded in AtpState, since SLA
+// has no exceptions. The fallback parser's quirks are ported
+// faithfully: object parsing advances one byte past the key
+// without checking for ':', duplicate keys move to the last
+// position, number/string recovery uses rindex over the whole
+// input, and trailing content after a complete value is
+// ignored by the fallback (the strict first pass rejects it).
+@import "../../json/src/json.sla"
+
+// ---- partial JSON face (Ai_core.parse_partial) ----
+
+fn atp_is_blank(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+// parse_partial's manual trim: " \t\n\r" only.
+fn atp_trim(s: Str) -> Str {
+    let a: u64 = 0;
+    let b: u64 = s.len;
+    while a < b && atp_is_blank(str_byte(s, a)) { a = a + 1; }
+    while b > a && atp_is_blank(str_byte(s, b - 1)) { b = b - 1; }
+    return str_sub(s, a, b - a);
+}
+
+// OCaml String.trim (also trims form feed).
+fn at_trim(s: Str) -> Str {
+    let a: u64 = 0;
+    let b: u64 = s.len;
+    while a < b && (atp_is_blank(str_byte(s, a)) || str_byte(s, a) == 12) { a = a + 1; }
+    while b > a && (atp_is_blank(str_byte(s, b - 1)) || str_byte(s, b - 1) == 12) { b = b - 1; }
+    return str_sub(s, a, b - a);
+}
+
+fn atp_is_hex(b: i64) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70);
+}
+
+fn atp_hex_lower(n: i64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+// repair_json (lib/ai_core.ml 184-232).
+fn atp_repair_json(input: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let quoted: bool = false;
+    let i: u64 = 0;
+    while i < input.len {
+        let c: i64 = str_byte(input, i);
+        if quoted == false {
+            out.push(c as u8);
+            if c == 34 { quoted = true; };
+            i = i + 1;
+        } else if c == 34 {
+            out.push(c as u8);
+            quoted = false;
+            i = i + 1;
+        } else if c == 92 {
+            let has_next: bool = i + 1 < input.len;
+            let next: i64 = 0;
+            if has_next { next = str_byte(input, i + 1); };
+            let is_u_hex: bool = false;
+            if has_next && next == 117 && i + 5 < input.len {
+                is_u_hex = atp_is_hex(str_byte(input, i + 2))
+                    && atp_is_hex(str_byte(input, i + 3))
+                    && atp_is_hex(str_byte(input, i + 4))
+                    && atp_is_hex(str_byte(input, i + 5));
+            };
+            if is_u_hex {
+                let j: u64 = 0;
+                while j < 6 {
+                    out.push(str_byte(input, i + j) as u8);
+                    j = j + 1;
+                }
+                i = i + 6;
+            } else if has_next && (next == 34 || next == 92 || next == 47
+                || next == 98 || next == 102 || next == 110 || next == 114
+                || next == 116 || next == 117) {
+                out.push(92);
+                out.push(next as u8);
+                i = i + 2;
+            } else {
+                out.push(92);
+                out.push(92);
+                i = i + 1;
+            };
+        } else {
+            if c <= 31 {
+                out.push(92);
+                out.push(117);
+                out.push(48);
+                out.push(48);
+                out.push(atp_hex_lower(c >> 4));
+                out.push(atp_hex_lower(c & 15));
+            } else {
+                out.push(c as u8);
+            };
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+struct AtpState {
+    s: Str,
+    index: u64,
+    status: i64,
+}
+
+struct AtpValue {
+    st: AtpState,
+    value: JsonT,
+}
+
+struct AtpStrValue {
+    st: AtpState,
+    value: Str,
+}
+
+fn atp_fail(st: AtpState, status: i64) -> AtpState {
+    return AtpState { s: st.s, index: st.index, status: status };
+}
+
+fn atp_skip_blank(st: AtpState) -> AtpState {
+    let p: u64 = st.index;
+    while p < st.s.len {
+        let b: i64 = str_byte(st.s, p);
+        if b == 32 || b == 10 || b == 13 || b == 9 {
+            p = p + 1;
+        } else {
+            return AtpState { s: st.s, index: p, status: st.status };
+        };
+    }
+    return AtpState { s: st.s, index: p, status: st.status };
+}
+
+fn atp_starts_with(st: AtpState, word: Str) -> bool {
+    if st.index + word.len > st.s.len { return false; };
+    let i: u64 = 0;
+    while i < word.len {
+        if str_byte(st.s, st.index + i) != str_byte(word, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn atp_rest_is_prefix_of(st: AtpState, word: Str) -> bool {
+    let rest_len: u64 = st.s.len - st.index;
+    if rest_len >= word.len { return false; };
+    let i: u64 = 0;
+    while i < rest_len {
+        if str_byte(st.s, st.index + i) != str_byte(word, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn atp_rindex_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = (s.len as i64) - 1;
+    while i >= 0 {
+        if str_byte(s, i as u64) == byte { return i; };
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+// decode: try_complete text must be a Json.String.
+fn atp_decode_string(st: AtpState, text: Str) -> AtpStrValue {
+    let r: Option<JsonT> = jsonm_parse(text);
+    return match r {
+        Some(v) => {
+            match v {
+                JsonT::JString(t) => { AtpStrValue { st: st, value: t } },
+                _ => { AtpStrValue { st: atp_fail(st, 2), value: str_from_string("") } }
+            }
+        },
+        None => { AtpStrValue { st: atp_fail(st, 2), value: str_from_string("") } }
+    };
+}
+
+fn atp_parse_str(st0: AtpState, allow: i64) -> AtpStrValue {
+    let s: Str = st0.s;
+    let start: u64 = st0.index;
+    let escape: bool = false;
+    let index: u64 = start + 1;
+    let scanning: bool = true;
+    while scanning {
+        if index >= s.len {
+            scanning = false;
+        } else {
+            let c: i64 = str_byte(s, index);
+            if c != 34 || (escape && str_byte(s, index - 1) == 92) {
+                if c == 92 {
+                    escape = escape == false;
+                } else {
+                    escape = false;
+                };
+                index = index + 1;
+            } else {
+                scanning = false;
+            };
+        };
+    }
+    let st: AtpState = AtpState { s: s, index: index, status: 0 };
+    if index < s.len && str_byte(s, index) == 34 {
+        let adj: u64 = 0;
+        if escape { adj = 1; };
+        let text: Str = str_sub(s, start, index + 1 - start - adj);
+        let st2: AtpState = AtpState { s: s, index: index + 1, status: 0 };
+        return atp_decode_string(st2, text);
+    };
+    if allow & 1 != 0 {
+        let adj2: u64 = 0;
+        if escape { adj2 = 1; };
+        let upto: u64 = index - adj2;
+        let attempt: Str = str_cat(str_sub(s, start, upto - start), str_from_string("\""));
+        let r: AtpStrValue = atp_decode_string(st, attempt);
+        if r.st.status == 0 { return r; };
+        let last: i64 = atp_rindex_byte(s, 92);
+        let last_pos: u64 = start;
+        if last >= 0 { last_pos = last as u64; };
+        let attempt2: Str = str_cat(str_sub(s, start, last_pos - start), str_from_string("\""));
+        return atp_decode_string(st, attempt2);
+    };
+    return AtpStrValue { st: atp_fail(st, 1), value: str_from_string("") };
+}
+
+fn atp_word_value(st: AtpState, wlen: u64, value: JsonT) -> AtpValue {
+    return AtpValue {
+        st: AtpState { s: st.s, index: st.index + wlen, status: 0 },
+        value: value,
+    };
+}
+
+fn atp_word_is(st: AtpState, allow: i64, word: Str, bit: i64) -> bool {
+    if atp_starts_with(st, word) { return true; };
+    if allow & bit != 0 && atp_rest_is_prefix_of(st, word) { return true; };
+    return false;
+}
+
+fn atp_parse_word_a2(st: AtpState, allow: i64) -> AtpValue {
+    let word: Str = str_from_string("false");
+    let hit: bool = atp_starts_with(st, word);
+    if hit == false && allow & 32 != 0 {
+        hit = atp_rest_is_prefix_of(st, word);
+    };
+    if hit {
+        return atp_word_value(st, 5, JsonT::JBool(false));
+    };
+    return atp_parse_word_b(st, allow);
+}
+
+
+fn atp_parse_word_a(st: AtpState, allow: i64) -> AtpValue {
+    if atp_word_is(st, allow, str_from_string("null"), 16) {
+        return atp_word_value(st, 4, JsonT::JNull);
+    };
+    if atp_word_is(st, allow, str_from_string("true"), 32) {
+        return atp_word_value(st, 4, JsonT::JBool(true));
+    };
+    return atp_parse_word_a2(st, allow);
+}
+
+
+fn atp_parse_word_b2(st: AtpState, allow: i64) -> AtpValue {
+    if atp_word_is(st, allow, str_from_string("NaN"), 64) {
+        return atp_word_value(st, 3, JsonT::JNumber(str_from_string("NaN")));
+    };
+    return atp_parse_num(st, allow);
+}
+
+fn atp_parse_word_b(st: AtpState, allow: i64) -> AtpValue {
+    if atp_word_is(st, allow, str_from_string("Infinity"), 128) {
+        return atp_word_value(st, 8, JsonT::JNumber(str_from_string("Infinity")));
+    };
+    if atp_starts_with(st, str_from_string("-Infinity"))
+        || (allow & 256 != 0 && st.s.len - st.index > 1
+            && atp_rest_is_prefix_of(st, str_from_string("-Infinity"))) {
+        return atp_word_value(st, 9, JsonT::JNumber(str_from_string("-Infinity")));
+    };
+    return atp_parse_word_b2(st, allow);
+}
+
+
+fn atp_parse_word(st: AtpState, allow: i64) -> AtpValue {
+    return atp_parse_word_a(st, allow);
+}
+
+
+fn atp_parse_any_str(st: AtpState, allow: i64) -> AtpValue {
+    let r: AtpStrValue = atp_parse_str(st, allow);
+    if r.st.status != 0 { return AtpValue { st: r.st, value: JsonT::JNull }; };
+    return AtpValue { st: r.st, value: JsonT::JString(r.value) };
+}
+
+struct AtpHead {
+    st: AtpState,
+    c: i64,
+}
+
+fn atp_parse_head(st0: AtpState) -> AtpHead {
+    let st: AtpState = atp_skip_blank(st0);
+    if st.index >= st.s.len {
+        return AtpHead { st: atp_fail(st, 1), c: 0 - 1 };
+    };
+    return AtpHead { st: st, c: str_byte(st.s, st.index) };
+}
+
+fn atp_null_value(st: AtpState) -> AtpValue {
+    return AtpValue { st: st, value: JsonT::JNull };
+}
+
+fn atp_parse_dispatch2(st: AtpState, c: i64, allow: i64) -> AtpValue {
+    if c == 91 { return atp_parse_arr(st, allow); };
+    return atp_parse_word(st, allow);
+}
+
+fn atp_parse_dispatch(st: AtpState, c: i64, allow: i64) -> AtpValue {
+    if c == 34 { return atp_parse_any_str(st, allow); };
+    if c == 123 { return atp_parse_obj(st, allow); };
+    return atp_parse_dispatch2(st, c, allow);
+}
+
+
+fn atp_parse_any(st0: AtpState, allow: i64) -> AtpValue {
+    let head: AtpHead = atp_parse_head(st0);
+    if head.c < 0 {
+        return atp_null_value(head.st);
+    };
+    return atp_parse_dispatch(head.st, head.c, allow);
+}
+
+
+
+
+
+fn atp_remove_assoc(fields: Vec<JsonTField>, key: Str) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let removed: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) {
+        if removed == false && str_equal(fields[i].key, key) {
+            removed = true;
+        } else {
+            out.push(fields[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn atp_rev_fields(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = len(fields) - 1;
+    while i >= 0 {
+        out.push(fields[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn atp_rev_items(items: Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = len(items) - 1;
+    while i >= 0 {
+        out.push(items[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+struct AtpObjWork {
+    st: AtpState,
+    fields: Vec<JsonTField>,
+    r_status: i64,
+    r_index: u64,
+    done: bool,
+}
+
+fn atp_obj_object(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(atp_rev_fields(fields));
+}
+
+fn atp_value_at(st: AtpState, index: u64, value: JsonT) -> AtpValue {
+    return AtpValue {
+        st: AtpState { s: st.s, index: index, status: 0 },
+        value: value,
+    };
+}
+
+
+
+fn atp_obj_close(w: AtpObjWork) -> AtpObjWork {
+    w.r_status = 0;
+    w.r_index = w.st.index + 1;
+    w.done = true;
+    return w;
+}
+
+
+
+
+
+
+fn atp_obj_eof(w: AtpObjWork) -> AtpObjWork {
+    w.r_status = 0;
+    w.r_index = w.st.index;
+    w.done = true;
+    return w;
+}
+
+
+
+
+
+
+fn atp_prepend_rest(next: Vec<JsonTField>, rest: Vec<JsonTField>) -> Vec<JsonTField> {
+    let i: i64 = 0;
+    while i < len(rest) {
+        next.push(rest[i]);
+        i = i + 1;
+    }
+    return next;
+}
+
+fn atp_obj_prepend1(key: Str, value: JsonT) -> Vec<JsonTField> {
+    let next: Vec<JsonTField> = Vec::new();
+    next.push(JsonTField { key: key, value: value });
+    return next;
+}
+
+fn atp_obj_prepend(fields: Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    let rest: Vec<JsonTField> = atp_remove_assoc(fields, key);
+    let next: Vec<JsonTField> = atp_obj_prepend1(key, value);
+    return atp_prepend_rest(next, rest);
+}
+
+
+
+fn atp_obj_value_fail(w: AtpObjWork, allow: i64, vst: AtpState) -> AtpObjWork {
+    w.r_status = vst.status;
+    if allow & 8 != 0 {
+        w.r_status = 1;
+    };
+    w.r_index = vst.index;
+    w.done = true;
+    return w;
+}
+
+
+
+
+fn atp_obj_after_value(w: AtpObjWork) -> AtpObjWork {
+    w.st = atp_skip_blank(w.st);
+    if w.st.index < w.st.s.len && str_byte(w.st.s, w.st.index) == 44 {
+        w.st = AtpState { s: w.st.s, index: w.st.index + 1, status: 0 };
+    };
+    return w;
+}
+
+fn atp_obj_value_ok(w: AtpObjWork, key: Str, vr: AtpValue) -> AtpObjWork {
+    w.st = vr.st;
+    w.fields = atp_obj_prepend(w.fields, key, vr.value);
+    return atp_obj_after_value(w);
+}
+
+
+
+
+
+fn atp_obj_value(w: AtpObjWork, allow: i64, key: Str) -> AtpObjWork {
+    let st2: AtpState = atp_skip_blank(w.st);
+    st2.index = st2.index + 1;
+    w.st = st2;
+    let vr: AtpValue = atp_parse_any(w.st, allow);
+    if vr.st.status != 0 {
+        return atp_obj_value_fail(w, allow, vr.st);
+    };
+    return atp_obj_value_ok(w, key, vr);
+}
+
+
+
+
+
+
+fn atp_obj_key_fail(w: AtpObjWork, kst: AtpState) -> AtpObjWork {
+    w.r_status = kst.status;
+    w.r_index = kst.index;
+    w.done = true;
+    return w;
+}
+
+
+fn atp_obj_key(w: AtpObjWork, allow: i64) -> AtpObjWork {
+    let kr: AtpStrValue = atp_parse_str(w.st, allow);
+    if kr.st.status != 0 {
+        return atp_obj_key_fail(w, kr.st);
+    };
+    w.st = kr.st;
+    return atp_obj_value(w, allow, kr.value);
+}
+
+
+
+fn atp_obj_at_close(w: &AtpObjWork) -> bool {
+    if w.st.index < w.st.s.len && str_byte(w.st.s, w.st.index) == 125 {
+        return true;
+    };
+    return false;
+}
+
+fn atp_obj_step(w: AtpObjWork, allow: i64) -> AtpObjWork {
+    if atp_obj_at_close(&w) {
+        return atp_obj_close(w);
+    };
+    w.st = atp_skip_blank(w.st);
+    if w.st.index >= w.st.s.len && allow & 8 != 0 {
+        return atp_obj_eof(w);
+    };
+    return atp_obj_key(w, allow);
+}
+
+
+
+
+
+
+fn atp_obj_finish_partial(w: AtpObjWork, st0: AtpState) -> AtpValue {
+    let fields: Vec<JsonTField> = w.fields;
+    return AtpValue { st: AtpState { s: st0.s, index: w.r_index, status: 0 }, value: JsonT::JObject(atp_rev_fields(fields)) };
+}
+
+fn atp_obj_finish_rest(w: AtpObjWork, st0: AtpState, allow: i64) -> AtpValue {
+    if w.r_status == 0 {
+        return atp_obj_finish_partial(w, st0);
+    };
+    let status: i64 = w.r_status;
+    if status == 1 && allow & 8 == 0 {
+        status = 1;
+    };
+    return AtpValue { st: AtpState { s: st0.s, index: w.r_index, status: status }, value: JsonT::JNull };
+}
+
+
+
+fn atp_obj_finish(w: AtpObjWork, st0: AtpState, allow: i64) -> AtpValue {
+    if w.r_status != 0 && allow & 8 != 0 {
+        return atp_obj_finish_partial(w, st0);
+    };
+    return atp_obj_finish_rest(w, st0, allow);
+}
+
+
+
+fn atp_parse_obj(st0: AtpState, allow: i64) -> AtpValue {
+    let st: AtpState = atp_skip_blank(AtpState { s: st0.s, index: st0.index + 1, status: 0 });
+    let w: AtpObjWork = AtpObjWork {
+        st: st,
+        fields: Vec::new(),
+        r_status: 0,
+        r_index: st.index,
+        done: false,
+    };
+    while w.done == false {
+        w = atp_obj_step(w, allow);
+    }
+    return atp_obj_finish(w, st0, allow);
+}
+
+
+
+
+struct AtpArrWork {
+    st: AtpState,
+    items: Vec<JsonT>,
+    r_status: i64,
+    r_index: u64,
+    done: bool,
+}
+
+fn atp_arr_close(w: AtpArrWork) -> AtpArrWork {
+    w.r_status = 0;
+    w.r_index = w.st.index + 1;
+    w.done = true;
+    return w;
+}
+
+
+
+fn atp_prepend_items(next: Vec<JsonT>, items: Vec<JsonT>) -> Vec<JsonT> {
+    let i: i64 = 0;
+    while i < len(items) {
+        next.push(items[i]);
+        i = i + 1;
+    }
+    return next;
+}
+
+fn atp_arr_prepend(items: Vec<JsonT>, value: JsonT) -> Vec<JsonT> {
+    let next: Vec<JsonT> = Vec::new();
+    next.push(value);
+    return atp_prepend_items(next, items);
+}
+
+
+fn atp_arr_value_ok(w: AtpArrWork, vr: AtpValue) -> AtpArrWork {
+    w.st = vr.st;
+    w.items = atp_arr_prepend(w.items, vr.value);
+    w.st = atp_skip_blank(w.st);
+    if w.st.index < w.st.s.len && str_byte(w.st.s, w.st.index) == 44 {
+        w.st = AtpState { s: w.st.s, index: w.st.index + 1, status: 0 };
+    };
+    return w;
+}
+
+fn atp_arr_value_fail(w: AtpArrWork, vst: AtpState) -> AtpArrWork {
+    w.r_status = vst.status;
+    w.r_index = vst.index;
+    w.done = true;
+    return w;
+}
+
+
+fn atp_arr_at_close(w: &AtpArrWork) -> bool {
+    if w.st.index < w.st.s.len && str_byte(w.st.s, w.st.index) == 93 {
+        return true;
+    };
+    return false;
+}
+
+fn atp_arr_step(w: AtpArrWork, allow: i64) -> AtpArrWork {
+    if atp_arr_at_close(&w) {
+        return atp_arr_close(w);
+    };
+    let vr: AtpValue = atp_parse_any(w.st, allow);
+    if vr.st.status != 0 {
+        return atp_arr_value_fail(w, vr.st);
+    };
+    return atp_arr_value_ok(w, vr);
+}
+
+
+
+
+
+
+fn atp_arr_finish_partial(w: AtpArrWork, st0: AtpState) -> AtpValue {
+    let items: Vec<JsonT> = w.items;
+    return AtpValue { st: AtpState { s: st0.s, index: w.r_index, status: 0 }, value: JsonT::JArray(atp_rev_items(items)) };
+}
+
+fn atp_arr_finish(w: AtpArrWork, st0: AtpState, allow: i64) -> AtpValue {
+    let partial: bool = w.r_status == 0 || allow & 4 != 0;
+    if partial {
+        return atp_arr_finish_partial(w, st0);
+    };
+    return AtpValue { st: AtpState { s: st0.s, index: w.r_index, status: w.r_status }, value: JsonT::JNull };
+}
+
+
+
+
+
+fn atp_parse_arr(st0: AtpState, allow: i64) -> AtpValue {
+    let st: AtpState = AtpState { s: st0.s, index: st0.index + 1, status: 0 };
+    let w: AtpArrWork = AtpArrWork {
+        st: st,
+        items: Vec::new(),
+        r_status: 0,
+        r_index: st.index,
+        done: false,
+    };
+    while w.done == false {
+        w = atp_arr_step(w, allow);
+    }
+    return atp_arr_finish(w, st0, allow);
+}
+
+
+
+
+
+
+fn atp_num_whole_e(st: AtpState, allow: i64) -> AtpValue {
+    if allow & 2 == 0 {
+        return AtpValue { st: atp_fail(st, 2), value: JsonT::JNull };
+    };
+    return atp_num_finish_e2(st, st, 0);
+}
+
+
+
+fn atp_num_whole_parsed(st: AtpState, allow: i64) -> AtpValue {
+    let whole: Option<JsonT> = jsonm_parse(st.s);
+    match whole {
+        Some(v) => { return AtpValue { st: st, value: v }; },
+        None => { },
+    }
+    return atp_num_whole_e(st, allow);
+}
+
+fn atp_num_whole(st: AtpState, allow: i64) -> AtpValue {
+    if str_equal(st.s, str_from_string("-")) {
+        return AtpValue { st: atp_fail(st, 2), value: JsonT::JNull };
+    };
+    return atp_num_whole_parsed(st, allow);
+}
+
+
+
+fn atp_num_scan_end(s: Str, start: u64) -> u64 {
+    let index: u64 = start;
+    if str_byte(s, index) == 45 { index = index + 1; };
+    let scanning: bool = true;
+    while scanning {
+        if index >= s.len {
+            scanning = false;
+        } else {
+            let c: i64 = str_byte(s, index);
+            if c == 44 || c == 93 || c == 125 {
+                scanning = false;
+            } else {
+                index = index + 1;
+            };
+        };
+    }
+    return index;
+}
+
+fn atp_num_finish_e2(st: AtpState, st2: AtpState, start: u64) -> AtpValue {
+    let e: i64 = atp_rindex_byte(st.s, 101);
+    if e >= 0 && (e as u64) > start {
+        let part: Option<JsonT> = jsonm_parse(str_sub(st.s, start, (e as u64) - start));
+        match part {
+            Some(v) => { return AtpValue { st: st2, value: v }; },
+            None => { },
+        }
+    };
+    return AtpValue { st: atp_fail(st2, 2), value: JsonT::JNull };
+}
+
+fn atp_num_finish_e(st: AtpState, st2: AtpState, start: u64, text: Str) -> AtpValue {
+    if str_equal(text, str_from_string("-")) {
+        return AtpValue { st: atp_fail(st2, 1), value: JsonT::JNull };
+    };
+    return atp_num_finish_e2(st, st2, start);
+}
+
+
+fn atp_num_finish_parsed(st: AtpState, st2: AtpState, start: u64, text: Str) -> AtpValue {
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    match parsed {
+        Some(v) => { return AtpValue { st: st2, value: v }; },
+        None => { },
+    }
+    return atp_num_finish_e(st, st2, start, text);
+}
+
+fn atp_num_finish(st: AtpState, allow: i64, start: u64, index: u64) -> AtpValue {
+    let st2: AtpState = AtpState { s: st.s, index: index, status: 0 };
+    if index == st.s.len && allow & 2 == 0 {
+        return AtpValue { st: atp_fail(st2, 1), value: JsonT::JNull };
+    };
+    let text: Str = str_sub(st.s, start, index - start);
+    return atp_num_finish_parsed(st, st2, start, text);
+}
+
+
+
+fn atp_parse_num(st: AtpState, allow: i64) -> AtpValue {
+    if st.index == 0 {
+        return atp_num_whole(st, allow);
+    };
+    let start: u64 = st.index;
+    let index: u64 = atp_num_scan_end(st.s, start);
+    return atp_num_finish(st, allow, start, index);
+}
+
+
+fn atp_parse_fallback(s: Str, allow: i64) -> AtpValue {
+    return atp_parse_any(AtpState { s: s, index: 0, status: 0 }, allow);
+}
+
+// parse_partial: status 3 = the empty-input Failure.
+fn atp_partial_ok(input: Str, v: JsonT) -> AtpValue {
+    return AtpValue {
+        st: AtpState { s: input, index: input.len, status: 0 },
+        value: v,
+    };
+}
+
+fn atp_partial_miss(input: Str) -> AtpValue {
+    return AtpValue {
+        st: AtpState { s: input, index: 0, status: 1 },
+        value: JsonT::JNull,
+    };
+}
+
+fn atp_partial_try(input: Str, text: Str) -> AtpValue {
+    match jsonm_parse(text) {
+        Some(v) => { return atp_partial_ok(input, v); },
+        None => { return atp_partial_miss(input); },
+    }
+    return atp_partial_miss(input);
+}
+
+fn atp_partial_fallback2(input: Str, repaired: Str, allow: i64) -> AtpValue {
+    let r: AtpValue = atp_parse_fallback(input, allow);
+    if r.st.status == 0 { return r; };
+    if str_equal(repaired, input) == false {
+        return atp_parse_fallback(repaired, allow);
+    };
+    return r;
+}
+
+fn atp_partial_rest(input: Str, allow: i64) -> AtpValue {
+    let repaired: Str = atp_repair_json(input);
+    if str_equal(repaired, input) == false {
+        let r: AtpValue = atp_partial_try(input, repaired);
+        if r.st.status == 0 { return r; };
+    };
+    return atp_partial_fallback2(input, repaired, allow);
+}
+
+fn atp_parse_partial(text: Str, allow: i64) -> AtpValue {
+    let input: Str = atp_trim(text);
+    if input.len == 0 {
+        return AtpValue {
+            st: AtpState { s: input, index: 0, status: 3 },
+            value: JsonT::JNull,
+        };
+    };
+    let w: AtpValue = atp_partial_try(input, input);
+    if w.st.status == 0 { return w; };
+    return atp_partial_rest(input, allow);
+}
+
+
+fn at_partial_input(text: Str) -> JsonT {
+    if at_trim(text).len == 0 {
+        return JsonT::JObject(Vec::new());
+    };
+    let r: AtpValue = atp_parse_partial(text, 511);
+    if r.st.status == 0 { return r.value; };
+    return JsonT::JObject(Vec::new());
+}
+
+// ---- ToolStream state machine ----
+
+struct AtEntry {
+    key: Str,
+    id: Str,
+    name: Str,
+    text: Str,
+    provider_executed: bool,
+}
+
+struct AtEvent {
+    kind: i64,
+    id: Str,
+    name: Str,
+    text: Str,
+    input: JsonT,
+    raw: Str,
+    provider_executed: bool,
+}
+
+fn at_event_make(kind: i64, id: Str, name: Str, text: Str, input: JsonT, raw: Str, provider_executed: bool) -> AtEvent {
+    return AtEvent {
+        kind: kind, id: id, name: name, text: text,
+        input: input, raw: raw, provider_executed: provider_executed,
+    };
+}
+
+fn at_event_start(id: Str, name: Str) -> AtEvent {
+    return at_event_make(0, id, name, str_from_string(""), JsonT::JNull, str_from_string(""), false);
+}
+
+
+fn at_event_delta(id: Str, name: Str, text: Str, input: JsonT) -> AtEvent {
+    return at_event_make(1, id, name, text, input, str_from_string(""), false);
+}
+
+
+fn at_event_end(id: Str, name: Str) -> AtEvent {
+    return at_event_make(2, id, name, str_from_string(""), JsonT::JNull, str_from_string(""), false);
+}
+
+
+fn at_event_error(id: Str, name: Str, raw: Str) -> AtEvent {
+    return at_event_make(3, id, name, str_from_string(""), JsonT::JNull, raw, false);
+}
+
+
+fn at_event_call(id: Str, name: Str, input: JsonT, provider_executed: bool) -> AtEvent {
+    return at_event_make(4, id, name, str_from_string(""), input, str_from_string(""), provider_executed);
+}
+
+
+
+
+
+fn at_ev_push(fields: Vec<JsonTField>, key: string, value: JsonT) -> Vec<JsonTField> {
+    let k: Str = str_from_string(key);
+    fields.push(JsonTField { key: k, value: value });
+    return fields;
+}
+
+
+fn at_ev_base(ev: &AtEvent, ty: string) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = at_ev_push(fields, "type", JsonT::JString(str_from_string(ty)));
+    fields = at_ev_push(fields, "id", JsonT::JString(ev.id));
+    fields = at_ev_push(fields, "name", JsonT::JString(ev.name));
+    return fields;
+}
+
+fn at_ev_delta_json(ev: &AtEvent) -> JsonT {
+    let fields: Vec<JsonTField> = at_ev_base(ev, "tool-input-delta");
+    fields = at_ev_push(fields, "text", JsonT::JString(ev.text));
+    fields = at_ev_push(fields, "input", ev.input);
+    return JsonT::JObject(fields);
+}
+
+fn at_ev_error_json(ev: &AtEvent) -> JsonT {
+    let fields: Vec<JsonTField> = at_ev_base(ev, "tool-input-error");
+    fields = at_ev_push(fields, "raw", JsonT::JString(ev.raw));
+    return JsonT::JObject(fields);
+}
+
+fn at_ev_call_json(ev: &AtEvent) -> JsonT {
+    let fields: Vec<JsonTField> = at_ev_base(ev, "tool-call");
+    fields = at_ev_push(fields, "input", ev.input);
+    if ev.provider_executed {
+        fields = at_ev_push(fields, "providerExecuted", JsonT::JBool(true));
+    };
+    return JsonT::JObject(fields);
+}
+
+fn at_event_to_json(ev: &AtEvent) -> JsonT {
+    if ev.kind == 0 {
+        return JsonT::JObject(at_ev_base(ev, "tool-input-start"));
+    };
+    if ev.kind == 1 {
+        return at_ev_delta_json(ev);
+    };
+    if ev.kind == 2 {
+        return JsonT::JObject(at_ev_base(ev, "tool-input-end"));
+    };
+    if ev.kind == 3 {
+        return at_ev_error_json(ev);
+    };
+    return at_ev_call_json(ev);
+}
+
+
+fn at_find_index(state: &Vec<AtEntry>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state) {
+        if str_equal(state[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn at_clone_entry(entry: &AtEntry) -> AtEntry {
+    return AtEntry {
+        key: entry.key,
+        id: entry.id,
+        name: entry.name,
+        text: entry.text,
+        provider_executed: entry.provider_executed,
+    };
+}
+
+fn at_replace_step(out: Vec<AtEntry>, state: &Vec<AtEntry>, entry: &AtEntry, i: i64) -> Vec<AtEntry> {
+    if str_equal(state[i].key, entry.key) {
+        out.push(at_clone_entry(entry));
+        return out;
+    };
+    out.push(state[i]);
+    return out;
+}
+
+fn at_replace(state: Vec<AtEntry>, entry: AtEntry) -> Vec<AtEntry> {
+    let out: Vec<AtEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state) {
+        out = at_replace_step(out, &state, &entry, i);
+        i = i + 1;
+    }
+    if at_find_index(&out, entry.key) < 0 { out.push(entry); };
+    return out;
+}
+
+
+fn at_start(state: Vec<AtEntry>, key: Str, id: Str, name: Str, input: Str, provider_executed: bool) -> Vec<AtEntry> {
+    return at_replace(state, AtEntry {
+        key: key, id: id, name: name, text: input,
+        provider_executed: provider_executed,
+    });
+}
+
+struct AtDelta {
+    d_id: Option<Str>,
+    d_name: Option<Str>,
+    d_text: Str,
+}
+
+struct AtStepResult {
+    ok: bool,
+    error: Str,
+    state: Vec<AtEntry>,
+    events: Vec<AtEvent>,
+}
+
+fn at_step_ok(state: Vec<AtEntry>, events: Vec<AtEvent>) -> AtStepResult {
+    return AtStepResult {
+        ok: true,
+        error: str_from_string(""),
+        state: state,
+        events: events,
+    };
+}
+
+fn at_step_err(state: Vec<AtEntry>, missing: Str) -> AtStepResult {
+    return AtStepResult {
+        ok: false,
+        error: missing,
+        state: state,
+        events: Vec::new(),
+    };
+}
+
+fn at_entry_appended(e: &AtEntry, text: Str) -> AtEntry {
+    return AtEntry {
+        key: e.key,
+        id: e.id,
+        name: e.name,
+        text: str_cat(e.text, text),
+        provider_executed: e.provider_executed,
+    };
+}
+
+fn at_delta_event(e: &AtEntry, text: Str) -> AtEvent {
+    return at_event_delta(e.id, e.name, text, at_partial_input(e.text));
+}
+
+fn at_append_at(state: Vec<AtEntry>, idx: i64, delta: AtDelta) -> AtStepResult {
+    let entry: AtEntry = at_entry_appended(&state[idx], delta.d_text);
+    let events: Vec<AtEvent> = Vec::new();
+    events.push(at_delta_event(&entry, delta.d_text));
+    return at_step_ok(at_replace(state, entry), events);
+}
+
+
+fn at_opt_str(v: &Option<Str>) -> Str {
+    match v {
+        Some(x) => { return x; },
+        None => { return str_from_string(""); },
+    }
+    return str_from_string("");
+}
+
+fn at_entry_from_delta(key: Str, id: Str, name: Str, text: Str) -> AtEntry {
+    return AtEntry {
+        key: key, id: id, name: name, text: text,
+        provider_executed: false,
+    };
+}
+
+fn at_start_push_delta(events: Vec<AtEvent>, entry: &AtEntry, text: Str) -> Vec<AtEvent> {
+    events.push(at_delta_event(entry, text));
+    return events;
+}
+
+fn at_start_events(id: Str, name: Str, entry: &AtEntry, text: Str) -> Vec<AtEvent> {
+    let events: Vec<AtEvent> = Vec::new();
+    events.push(at_event_start(id, name));
+    return at_start_push_delta(events, entry, text);
+}
+
+
+fn at_start_from_delta(state: Vec<AtEntry>, key: Str, delta: AtDelta) -> AtStepResult {
+    let id: Str = at_opt_str(&delta.d_id);
+    let name: Str = at_opt_str(&delta.d_name);
+    let entry: AtEntry = at_entry_from_delta(key, id, name, delta.d_text);
+    let events: Vec<AtEvent> = at_start_events(id, name, &entry, delta.d_text);
+    return at_step_ok(at_replace(state, entry), events);
+}
+
+
+
+fn at_opt_nonempty(v: Option<Str>) -> bool {
+    match v {
+        Some(x) => { return x.len > 0; },
+        None => { return false; },
+    }
+    return false;
+}
+
+fn at_append_or_start2(state: Vec<AtEntry>, key: Str, delta: AtDelta, missing: Str) -> AtStepResult {
+    if at_opt_nonempty(delta.d_id) && at_opt_nonempty(delta.d_name) {
+        return at_start_from_delta(state, key, delta);
+    };
+    return at_step_err(state, missing);
+}
+
+fn at_append_or_start(state: Vec<AtEntry>, key: Str, delta: AtDelta, missing: Str) -> AtStepResult {
+    let idx: i64 = at_find_index(&state, key);
+    if idx >= 0 {
+        return at_append_at(state, idx, delta);
+    };
+    return at_append_or_start2(state, key, delta, missing);
+}
+
+
+
+fn at_append_existing_at(state: Vec<AtEntry>, idx: i64, text: Str) -> AtStepResult {
+    let entry: AtEntry = at_entry_appended(&state[idx], text);
+    let events: Vec<AtEvent> = Vec::new();
+    events.push(at_delta_event(&entry, text));
+    return at_step_ok(at_replace(state, entry), events);
+}
+
+
+fn at_append_existing(state: Vec<AtEntry>, key: Str, text: Str, missing: Str) -> AtStepResult {
+    let idx: i64 = at_find_index(&state, key);
+    if idx < 0 {
+        return at_step_err(state, missing);
+    };
+    return at_append_existing_at(state, idx, text);
+}
+
+
+struct AtFinishResult {
+    ok: bool,
+    error: Str,
+    events: Vec<AtEvent>,
+}
+
+struct AtParsed {
+    ok: bool,
+    input: JsonT,
+}
+
+
+
+
+
+fn at_finish_push_call(events: Vec<AtEvent>, entry: &AtEntry, input: JsonT) -> Vec<AtEvent> {
+    events.push(at_event_call(entry.id, entry.name, input, entry.provider_executed));
+    return events;
+}
+
+fn at_finish_ok_events(entry: &AtEntry, input: JsonT) -> Vec<AtEvent> {
+    let events: Vec<AtEvent> = Vec::new();
+    events.push(at_event_end(entry.id, entry.name));
+    return at_finish_push_call(events, entry, input);
+}
+
+
+fn at_finish_ok(entry: AtEntry, input: JsonT) -> AtFinishResult {
+    return AtFinishResult { ok: true, error: str_from_string(""), events: at_finish_ok_events(&entry, input) };
+}
+
+
+
+
+
+fn at_finish_push_error(events: Vec<AtEvent>, entry: &AtEntry, raw: Str) -> Vec<AtEvent> {
+    events.push(at_event_error(entry.id, entry.name, raw));
+    return events;
+}
+
+fn at_finish_bad_events(entry: &AtEntry, raw: Str) -> Vec<AtEvent> {
+    let events: Vec<AtEvent> = Vec::new();
+    events.push(at_event_end(entry.id, entry.name));
+    return at_finish_push_error(events, entry, raw);
+}
+
+
+fn at_finish_bad(entry: AtEntry, raw: Str) -> AtFinishResult {
+    if entry.provider_executed {
+        let msg: Str = str_cat(str_from_string("Invalid tool input for "), entry.name);
+        msg = str_cat(msg, str_from_string(": "));
+        msg = str_cat(msg, raw);
+        return AtFinishResult { ok: false, error: msg, events: Vec::new() };
+    };
+    return AtFinishResult { ok: true, error: str_from_string(""), events: at_finish_bad_events(&entry, raw) };
+}
+
+
+
+
+
+
+
+
+
+fn at_finish_parse(raw: Str) -> AtParsed {
+    let parsed: AtParsed = AtParsed { ok: false, input: JsonT::JNull };
+    if at_trim(raw).len == 0 {
+        parsed.ok = true;
+        parsed.input = JsonT::JObject(Vec::new());
+        return parsed;
+    };
+    match jsonm_parse(raw) {
+        Some(v) => { parsed.ok = true; parsed.input = v; },
+        None => { },
+    }
+    return parsed;
+}
+
+
+
+
+fn at_finish_dispatch(entry: AtEntry, raw: Str, parsed: AtParsed) -> AtFinishResult {
+    if parsed.ok {
+        return at_finish_ok(entry, parsed.input);
+    };
+    return at_finish_bad(entry, raw);
+}
+
+fn at_finish_entry(entry: AtEntry, final: Option<Str>) -> AtFinishResult {
+    let raw: Str = match final {
+        Some(v) => { v },
+        None => { entry.text }
+    };
+    return at_finish_dispatch(entry, raw, at_finish_parse(raw));
+}
+
+
+
+
+
+fn at_without(state: Vec<AtEntry>, idx: i64) -> Vec<AtEntry> {
+    let rest: Vec<AtEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state) {
+        if i != idx { rest.push(state[i]); };
+        i = i + 1;
+    }
+    return rest;
+}
+
+fn at_finish_result(rest: Vec<AtEntry>, fr: AtFinishResult) -> AtStepResult {
+    return AtStepResult {
+        ok: fr.ok,
+        error: fr.error,
+        state: rest,
+        events: fr.events,
+    };
+}
+
+fn at_finish_at(state: Vec<AtEntry>, idx: i64, final: Option<Str>) -> AtStepResult {
+    let entry: AtEntry = state[idx];
+    let rest: Vec<AtEntry> = at_without(state, idx);
+    return at_finish_result(rest, at_finish_entry(entry, final));
+}
+
+fn at_finish(state: Vec<AtEntry>, key: Str, final: Option<Str>) -> AtStepResult {
+    let idx: i64 = at_find_index(&state, key);
+    if idx < 0 {
+        return at_step_ok(state, Vec::new());
+    };
+    return at_finish_at(state, idx, final);
+}
+
+
+
+struct AtAllWork {
+    events: Vec<AtEvent>,
+    error: Str,
+    failed: bool,
+}
+
+fn at_all_append(w: AtAllWork, events: &Vec<AtEvent>) -> AtAllWork {
+    let j: i64 = 0;
+    while j < len(events) {
+        w.events.push(events[j]);
+        j = j + 1;
+    }
+    return w;
+}
+
+fn at_all_step(w: AtAllWork, entry: AtEntry) -> AtAllWork {
+    let fr: AtFinishResult = at_finish_entry(entry, None);
+    if fr.ok == false {
+        w.error = fr.error;
+        w.failed = true;
+        return w;
+    };
+    return at_all_append(w, &fr.events);
+}
+
+
+fn at_all_failed(w: AtAllWork) -> AtStepResult {
+    return AtStepResult {
+        ok: false,
+        error: w.error,
+        state: Vec::new(),
+        events: Vec::new(),
+    };
+}
+
+fn at_finish_all(state: Vec<AtEntry>) -> AtStepResult {
+    let w: AtAllWork = AtAllWork { events: Vec::new(), error: str_from_string(""), failed: false };
+    let i: i64 = 0;
+    while i < len(state) && w.failed == false {
+        w = at_all_step(w, state[i]);
+        i = i + 1;
+    }
+    if w.failed {
+        return at_all_failed(w);
+    };
+    return at_step_ok(Vec::new(), w.events);
+}
+
+

@@ -20,7 +20,7 @@ struct PtyInfo {
 }
 
 fn pi_string_field(value: JsonE, key: Str) -> Option<Str> {
-    return match jsone_find(key, value) {
+    return match jsone_find(key, &value) {
         Some(v) => { jsone_as_string(v) },
         None => { None }
     };
@@ -41,7 +41,7 @@ fn pi_non_negative_int(json: Option<JsonE>) -> Option<i64> {
 }
 
 fn pi_args_field(value: JsonE) -> Option<Vec<JsonE>> {
-    return match jsone_find(str_from_string("args"), value) {
+    return match jsone_find(str_from_string("args"), &value) {
         Some(v) => { jsone_as_array(v) },
         None => { None }
     };
@@ -61,7 +61,7 @@ fn pi_args_strings_from(args: Vec<JsonE>, i: i64, acc: Vec<Str>) -> Option<Vec<S
 // Outer Some = exitCode acceptable (inner = the code); None =
 // present but invalid.
 fn pi_exit_code(value: JsonE) -> Option<Option<i64>> {
-    return match jsone_find(str_from_string("exitCode"), value) {
+    return match jsone_find(str_from_string("exitCode"), &value) {
         None => { Some(None) },
         Some(v) => {
             match pi_non_negative_int(Some(v)) {
@@ -120,7 +120,7 @@ fn pi_head_a(value: JsonE) -> Option<PiHeadA> {
 fn pi_head_b(value: JsonE, a: PiHeadA) -> Option<PiHead> {
     let cwd: Option<Str> = pi_string_field(value, str_from_string("cwd"));
     let status: Option<Str> = pi_string_field(value, str_from_string("status"));
-    let pid: Option<i64> = pi_non_negative_int(jsone_find(str_from_string("pid"), value));
+    let pid: Option<i64> = pi_non_negative_int(jsone_find(str_from_string("pid"), &value));
     return match cwd {
         Some(cwd_v) => {
             match status {

@@ -80,7 +80,7 @@ fn find_line(tag: Str, key: Str, v: JsonE) {
     let line: Str = str_cat(tag, lit(" find "));
     line = str_cat(line, esc(key));
     line = str_cat(line, lit(" -> "));
-    line = str_cat(line, opt_canon(jsone_find(key, v)));
+    line = str_cat(line, opt_canon(jsone_find(key, &v)));
     str_println(line);
 }
 

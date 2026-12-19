@@ -174,7 +174,7 @@ fn ocaml_digit_value(b: i64, base: i64) -> i64 {
 fn drive_string_field(obj: Option<JVal>, name: Str) -> Option<Str> {
     return match obj {
         Some(o) => {
-            match jval_find(name, o) {
+            match jval_find(name, &o) {
                 Some(v) => { jval_as_string(v) },
                 None => { None }
             }
@@ -184,7 +184,7 @@ fn drive_string_field(obj: Option<JVal>, name: Str) -> Option<Str> {
 }
 
 fn drive_decode_json(json: JVal) -> Result<DriveManifest, Str> {
-    let endpoints: Option<JVal> = jval_find(str_from_string("endpoints"), json);
+    let endpoints: Option<JVal> = jval_find(str_from_string("endpoints"), &json);
     let ui: Option<Str> = drive_string_field(endpoints, str_from_string("ui"));
     let backend: Option<Str> = drive_string_field(endpoints, str_from_string("backend"));
     return match ui {
@@ -222,7 +222,7 @@ fn drive_decode_endpoints(json: JVal, ui: Str, backend: Str) -> Result<DriveMani
 }
 
 fn drive_decode_viewport(json: JVal) -> Result<Option<DriveViewport>, Str> {
-    return match jval_find(str_from_string("viewport"), json) {
+    return match jval_find(str_from_string("viewport"), &json) {
         None => { Ok(None) },
         Some(obj) => {
             let cols: Option<i64> = drive_positive_int(obj, str_from_string("cols"));
@@ -241,7 +241,7 @@ fn drive_decode_viewport(json: JVal) -> Result<Option<DriveViewport>, Str> {
 }
 
 fn drive_positive_int(obj: JVal, name: Str) -> Option<i64> {
-    return match jval_find(name, obj) {
+    return match jval_find(name, &obj) {
         Some(v) => {
             match v {
                 JVal::JNumber(text) => {
@@ -260,10 +260,10 @@ fn drive_positive_int(obj: JVal, name: Str) -> Option<i64> {
 }
 
 fn drive_decode_timeline(json: JVal) -> Result<Option<Str>, Str> {
-    return match jval_find(str_from_string("recording"), json) {
+    return match jval_find(str_from_string("recording"), &json) {
         None => { Ok(None) },
         Some(obj) => {
-            match jval_find(str_from_string("timeline"), obj) {
+            match jval_find(str_from_string("timeline"), &obj) {
                 Some(v) => {
                     match v {
                         JVal::JString(path) => {

@@ -215,7 +215,7 @@ fn flag_json_bool(value: Option<JVal>) -> Option<bool> {
 
 fn flag_configured(last: &Option<JVal>, key: Str) -> Option<bool> {
     return match last {
-        Some(exp) => { flag_json_bool(jval_find(key, jval_clone(&exp))) },
+        Some(exp) => { flag_json_bool(jval_find(key, &exp)) },
         None => { None }
     };
 }
@@ -238,7 +238,7 @@ fn flag_resolve(
             Some(exp) => {
                 last_experimental = Some(jval_clone(&exp));
                 all_flags = match flag_json_bool(
-                    jval_find(str_from_string("all_flags"), exp)) {
+                    jval_find(str_from_string("all_flags"), &exp)) {
                     Some(b) => { b },
                     None => { all_flags }
                 };

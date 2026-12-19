@@ -125,18 +125,15 @@ struct JField {
 }
 
 // Json.find: first field with the key, None for non-objects.
-fn jval_find_in(fields: Vec<JField>, key: Str) -> Option<JVal> {
-    let i: i64 = 0;
-    while i < len(fields) {
-        if str_equal(fields[i].key, key) { return Some(fields[i].value); };
-        i = i + 1;
-    }
-    return None;
+fn jval_find_in(fields: &Vec<JField>, key: Str) -> Option<JVal> {
+    let i: i64 = jval_find_index(fields, key);
+    if i < 0 { return None; };
+    return jval_some_field(&fields[i]);
 }
 
-fn jval_find(key: Str, j: JVal) -> Option<JVal> {
+fn jval_find(key: Str, j: &JVal) -> Option<JVal> {
     return match j {
-        JVal::JObject(fields) => { jval_find_in(fields, key) },
+        JVal::JObject(fields) => { jval_find_in(&fields, key) },
         _ => { None }
     };
 }
@@ -200,7 +197,7 @@ fn json_value_field(key: Str, value: JsonValue) -> JsonValueField {
     return JsonValueField { key: key, value: value };
 }
 
-fn json_value_find_index(key: Str, fields: Vec<JsonValueField>) -> i64 {
+fn json_value_find_index(key: Str, fields: &Vec<JsonValueField>) -> i64 {
     let i: i64 = 0;
     while i < len(fields) {
         if str_equal(fields[i].key, key) { return i; };
@@ -209,17 +206,17 @@ fn json_value_find_index(key: Str, fields: Vec<JsonValueField>) -> i64 {
     return -1;
 }
 
-fn json_value_find_fields(key: Str, fields: Vec<JsonValueField>) -> Option<JsonValue> {
+fn json_value_find_fields(key: Str, fields: &Vec<JsonValueField>) -> Option<JsonValue> {
     let i: i64 = json_value_find_index(key, fields);
     if i < 0 { return None; };
-    return Some(fields[i].value);
+    return json_value_some_field(&fields[i]);
 }
 
 // lib/json.ml Json.find: first matching object field wins; every
 // non-object value yields None.
-fn json_value_find(key: Str, value: JsonValue) -> Option<JsonValue> {
+fn json_value_find(key: Str, value: &JsonValue) -> Option<JsonValue> {
     return match value {
-        JsonValue::Object(fields) => { json_value_find_fields(key, fields) },
+        JsonValue::Object(fields) => { json_value_find_fields(key, &fields) },
         _ => { None }
     };
 }
@@ -261,21 +258,9 @@ struct JsonBField {
 
 // OCaml: find key -- first field whose key String.equal key wins;
 // non-objects yield None.
-fn jsonb_find(key: Str, j: JsonB) -> Option<JsonB> {
+fn jsonb_find(key: Str, j: &JsonB) -> Option<JsonB> {
     return match j {
-        JsonB::Obj(fields) => {
-            let i: i64 = 0;
-            let found: Option<JsonB> = None;
-            while i < len(fields) {
-                if str_equal(fields[i].key, key) {
-                    found = Some(fields[i].value);
-                    i = len(fields);
-                } else {
-                    i = i + 1;
-                };
-            }
-            found
-        },
+        JsonB::Obj(fields) => { jsonb_find_fields(key, &fields) },
         _ => { None }
     };
 }
@@ -337,15 +322,15 @@ struct JsonEPair {
 }
 
 // List.find_map over Object fields: first matching key wins.
-fn jsone_find_from(fields: Vec<JsonEPair>, key: Str, i: i64) -> Option<JsonE> {
+fn jsone_find_from(fields: &Vec<JsonEPair>, key: Str, i: i64) -> Option<JsonE> {
     if i >= len(fields) { return None; };
-    if str_equal(fields[i].key, key) { return Some(fields[i].value); };
+    if str_equal(fields[i].key, key) { return jsone_some_field(&fields[i]); };
     return jsone_find_from(fields, key, i + 1);
 }
 
-fn jsone_find(key: Str, value: JsonE) -> Option<JsonE> {
+fn jsone_find(key: Str, value: &JsonE) -> Option<JsonE> {
     return match value {
-        JsonE::Obj(fields) => { jsone_find_from(fields, key, 0) },
+        JsonE::Obj(fields) => { jsone_find_from(&fields, key, 0) },
         _ => { None }
     };
 }
@@ -837,3 +822,35 @@ fn jval_clone(j: &JVal) -> JVal {
     };
 }
 
+fn jval_find_index(fields: &Vec<JField>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn jsonb_find_index(key: Str, fields: &Vec<JsonBField>) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn jsonb_find_fields(key: Str, fields: &Vec<JsonBField>) -> Option<JsonB> {
+    let i: i64 = jsonb_find_index(key, fields);
+    if i < 0 { return None; };
+    return jsonb_some_field(&fields[i]);
+}
+
+fn json_find_index(key: Str, fields: &Vec<JsonTField>) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
