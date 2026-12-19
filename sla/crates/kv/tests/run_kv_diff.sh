@@ -5,6 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 OCAMLC="${OCAMLC:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlc.opt}"
 export OCAMLLIB="${OCAMLLIB:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml}"
+export CAML_LD_LIBRARY_PATH="${CAML_LD_LIBRARY_PATH:-$OCAMLLIB/stublibs:$OCAMLLIB}"
+OCAMLRUN="${OCAMLRUN:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlrun}"
 SLA_TEST_SLA="${SLA_TEST_SLA:-$HOME/workspace/goals/goal/hidden_files/ocaml-sci-sla-59527-s4b3clean/_build/default/test/test_sla.exe}"
 EVIDENCE="${EVIDENCE:-/tmp/ococ-sla-evidence}"
 mkdir -p "$EVIDENCE"
@@ -16,7 +18,7 @@ cp sla/crates/kv/tests/sqlite_store_stub.ml "$WORK/sqlite_store.ml"
 cp sla/crates/kv/tests/kv_oracle.ml "$WORK/"
 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma \
   "$WORK/json.ml" "$WORK/sqlite_store.ml" "$WORK/kv.ml" "$WORK/kv_oracle.ml"
-"$WORK/oracle" > "$EVIDENCE/kv_ocaml.txt" 2> "$EVIDENCE/kv_exn_evidence.txt"
+"$OCAMLRUN" "$WORK/oracle" > "$EVIDENCE/kv_ocaml.txt" 2> "$EVIDENCE/kv_exn_evidence.txt"
 
 "$SLA_TEST_SLA" --run-file sla/crates/kv/tests/kv_harness.sla > "$EVIDENCE/kv_sla_raw.txt" 2> "$EVIDENCE/kv_sla_stderr.txt"
 python3 - "$EVIDENCE/kv_sla_raw.txt" "$EVIDENCE/kv_sla.txt" <<'PY'

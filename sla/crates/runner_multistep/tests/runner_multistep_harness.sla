@@ -1,0 +1,483 @@
+// Differential harness for the runner_multistep crate.
+// Prints canonical lines; oracle/main.ml prints the identical
+// format from lib/runner_multistep.ml with scripted
+// Session_runner/Compaction stubs. Compare with
+// run_runner_multistep_diff.sh.
+@import "../src/runner_multistep.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn num(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn reply_canon(reply: RmReply) -> Str {
+    return match reply {
+        RmReply::Once => { lit("once") },
+        RmReply::Always => { lit("always") },
+        RmReply::Reject => { lit("reject") }
+    };
+}
+
+fn outcome_canon(outcome: RmOutcome) -> Str {
+    return match outcome {
+        RmOutcome::Succeeded => { lit("succeeded") },
+        RmOutcome::Failed(e) => { str_cat(lit("failed:"), esc(e.message)) },
+        RmOutcome::Interrupted => { lit("interrupted") },
+        RmOutcome::Declined => { lit("declined") },
+        RmOutcome::Busy => { lit("busy") },
+        RmOutcome::NoWork => { lit("no-work") }
+    };
+}
+
+fn runner_event_canon(event: RmRunnerEvent) -> Str {
+    return match event {
+        RmRunnerEvent::StepStarted(s) => {
+            let out: Str = lit("step:");
+            out = str_cat(out, esc(s.session_id));
+            out = str_cat(out, lit(":"));
+            out = str_cat(out, num(s.step));
+            out = str_cat(out, lit(":"));
+            str_cat(out, num(s.attempt))
+        },
+        RmRunnerEvent::RetryScheduled(r) => {
+            let out: Str = lit("retry:");
+            out = str_cat(out, esc(r.session_id));
+            out = str_cat(out, lit(":"));
+            out = str_cat(out, num(r.attempt));
+            out = str_cat(out, lit(":"));
+            str_cat(out, num(r.delay_ms))
+        },
+        RmRunnerEvent::TitleGenerated(t) => {
+            let out: Str = lit("title:");
+            out = str_cat(out, esc(t.session_id));
+            out = str_cat(out, lit(":"));
+            str_cat(out, esc(t.title))
+        },
+        RmRunnerEvent::Other(kind) => { str_cat(lit("other:"), kind) }
+    };
+}
+
+fn event_canon(event: RmEvent) -> Str {
+    return match event {
+        RmEvent::Runner(e) => { str_cat(lit("runner:"), runner_event_canon(e)) },
+        RmEvent::PermissionAsked(r) => { str_cat(lit("asked:"), esc(r.id)) },
+        RmEvent::CompactionStarted(c) => {
+            let out: Str = lit("cstart:");
+            out = str_cat(out, esc(c.session_id));
+            out = str_cat(out, lit(":"));
+            str_cat(out, esc(c.reason))
+        },
+        RmEvent::CompactionCompleted(c) => {
+            let out: Str = lit("cdone:");
+            out = str_cat(out, esc(c.session_id));
+            out = str_cat(out, lit(":"));
+            str_cat(out, esc(c.summary))
+        },
+        RmEvent::CompactionSkipped(sid) => { str_cat(lit("cskip:"), esc(sid)) }
+    };
+}
+
+fn events_canon(events: Vec<RmEvent>) -> Str {
+    let s: Str = lit("");
+    let i: i64 = 0;
+    while i < len(events) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, event_canon(events[i]));
+        i = i + 1;
+    }
+    return s;
+}
+
+fn request(id: string, required: bool) -> RmRequest {
+    return RmRequest { id: str_from_string(id), session_id: lit("s1"), action: lit("act"), required: required };
+}
+
+fn empty_runner() -> RmRunner {
+    let admit_script: Vec<Result<i64, Str>> = Vec::new();
+    let drain_script: Vec<RmDrainStep> = Vec::new();
+    let active: Vec<Str> = Vec::new();
+    let pending_counts: Vec<RmPendingCount> = Vec::new();
+    let interrupt_log: Vec<Str> = Vec::new();
+    let admit_log: Vec<RmAdmitCall> = Vec::new();
+    return RmRunner {
+        admit_script: admit_script,
+        admit_pos: 0,
+        drain_script: drain_script,
+        drain_pos: 0,
+        active: active,
+        pending_counts: pending_counts,
+        interrupt_log: interrupt_log,
+        admit_log: admit_log,
+    };
+}
+
+fn scripted_asks() -> Vec<RmAskResult> {
+    let script: Vec<RmAskResult> = Vec::new();
+    script.push(RmAskResult { reply: RmReply::Always, feedback: Some(lit("fb1")) });
+    script.push(RmAskResult { reply: RmReply::Once, feedback: None });
+    script.push(RmAskResult { reply: RmReply::Reject, feedback: Some(lit("fb2")) });
+    script.push(RmAskResult { reply: RmReply::Always, feedback: None });
+    return script;
+}
+
+fn mk_state(mode: RmPermissionMode) -> RmMultistep {
+    let sessions: Vec<Str> = Vec::new();
+    sessions.push(lit("s1"));
+    let event_log: Vec<RmEvent> = Vec::new();
+    return RmMultistep {
+        runner: empty_runner(),
+        sessions: sessions,
+        surface: RmSurface::Run,
+        mode: mode,
+        ask_script: scripted_asks(),
+        ask_pos: 0,
+        compaction: None,
+        stats: RmStats { steps: 0, retries: 0, titles: 0, compactions: 0, permission_asks: 0 },
+        last_compaction: None,
+        event_log: event_log,
+    };
+}
+
+fn ask_case(label: string, mode: RmPermissionMode, req: RmRequest, ask_pos: i64) -> i64 {
+    let state: RmMultistep = mk_state(mode);
+    state.ask_pos = ask_pos;
+    let result: RmAskResult = rm_ask(&state, req);
+    let s: Str = str_from_string(label);
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, reply_canon(result.reply));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, opt_esc(result.feedback));
+    s = str_cat(s, lit(" asks="));
+    s = str_cat(s, num(state.stats.permission_asks));
+    s = str_cat(s, lit(" events=["));
+    s = str_cat(s, events_canon(state.event_log));
+    s = str_cat(s, lit("]"));
+    str_println(s);
+    return state.ask_pos;
+}
+
+fn ask_cases() {
+    // The oracle's scripted_ask is one shared ref consumed across
+    // cases; thread the position the same way.
+    let pos: i64 = 0;
+    pos = ask_case("ask-ni-auto", RmPermissionMode::Noninteractive(true), request("r1", false), pos);
+    pos = ask_case("ask-ni-auto-req", RmPermissionMode::Noninteractive(true), request("r2", true), pos);
+    pos = ask_case("ask-ni-noauto", RmPermissionMode::Noninteractive(false), request("r3", false), pos);
+    pos = ask_case("ask-ni-noauto-req", RmPermissionMode::Noninteractive(false), request("r4", true), pos);
+    pos = ask_case("ask-aa", RmPermissionMode::Autoaccept, request("r5", false), pos);
+    pos = ask_case("ask-aa-req", RmPermissionMode::Autoaccept, request("r6", true), pos);
+    pos = ask_case("ask-int", RmPermissionMode::Interactive, request("r7", false), pos);
+    pos = ask_case("ask-int-req", RmPermissionMode::Interactive, request("r8", true), pos);
+}
+
+fn drain_events() -> Vec<RmRunnerEvent> {
+    let events: Vec<RmRunnerEvent> = Vec::new();
+    events.push(RmRunnerEvent::StepStarted(RmStepStarted { session_id: lit("s1"), step: 1, attempt: 1 }));
+    events.push(RmRunnerEvent::RetryScheduled(RmRetryScheduled { session_id: lit("s1"), attempt: 2, delay_ms: 500 }));
+    events.push(RmRunnerEvent::TitleGenerated(RmTitleGenerated { session_id: lit("s1"), title: lit("Hello") }));
+    events.push(RmRunnerEvent::Other(lit("idle")));
+    return events;
+}
+
+fn mk_compaction_state() -> RmMultistep {
+    let state: RmMultistep = mk_state(RmPermissionMode::Noninteractive(true));
+    let plan_script: Vec<RmPlan> = Vec::new();
+    let summarize_script: Vec<Option<Str>> = Vec::new();
+    summarize_script.push(Some(lit("sum1")));
+    let no_summary: Option<Str> = None;
+    summarize_script.push(no_summary);
+    summarize_script.push(Some(lit("sum2")));
+    state.compaction = Some(RmCompactionConfig {
+        plan_script: plan_script,
+        plan_pos: 0,
+        summarize_script: summarize_script,
+        summarize_pos: 0,
+    });
+    return state;
+}
+
+fn set_plan(state: &RmMultistep, plan: RmPlan) {
+    match state.compaction {
+        Some(config) => {
+            let plans: Vec<RmPlan> = Vec::new();
+            plans.push(plan);
+            config.plan_script = plans;
+            config.plan_pos = 0;
+            state.compaction = Some(config);
+        },
+        None => { state = state; }
+    }
+}
+
+fn set_admit(state: &RmMultistep, result: Result<i64, Str>) {
+    let script: Vec<Result<i64, Str>> = Vec::new();
+    script.push(result);
+    state.runner.admit_script = script;
+    state.runner.admit_pos = 0;
+}
+
+fn set_drain(state: &RmMultistep, events: Vec<RmRunnerEvent>, outcome: RmOutcome) {
+    let script: Vec<RmDrainStep> = Vec::new();
+    script.push(RmDrainStep { events: events, outcome: outcome });
+    state.runner.drain_script = script;
+    state.runner.drain_pos = 0;
+}
+
+fn snap(state: RmMultistep, label: string) {
+    let s: Str = str_from_string(label);
+    s = str_cat(s, lit(" steps="));
+    s = str_cat(s, num(state.stats.steps));
+    s = str_cat(s, lit(" retries="));
+    s = str_cat(s, num(state.stats.retries));
+    s = str_cat(s, lit(" titles="));
+    s = str_cat(s, num(state.stats.titles));
+    s = str_cat(s, lit(" compactions="));
+    s = str_cat(s, num(state.stats.compactions));
+    s = str_cat(s, lit(" asks="));
+    s = str_cat(s, num(state.stats.permission_asks));
+    s = str_cat(s, lit(" last="));
+    match state.last_compaction {
+        Some(last) => {
+            s = str_cat(s, esc(last.session_id));
+            s = str_cat(s, lit(":"));
+            s = str_cat(s, esc(last.summary));
+        },
+        None => { s = str_cat(s, lit("-")); }
+    }
+    s = str_cat(s, lit(" events=["));
+    s = str_cat(s, events_canon(state.event_log));
+    s = str_cat(s, lit("]"));
+    str_println(s);
+}
+
+fn result_canon(result: Result<RmOutcome, Str>) -> Str {
+    return match result {
+        Ok(o) => { str_cat(lit("OK "), outcome_canon(o)) },
+        Err(e) => { str_cat(lit("ERR "), esc(e)) }
+    };
+}
+
+fn compact_canon(result: RmCompactResult) -> Str {
+    return match result {
+        RmCompactResult::Skipped => { lit("skipped") },
+        RmCompactResult::Compacted(s) => { str_cat(lit("compacted:"), esc(s)) },
+        RmCompactResult::Failed => { lit("failed") }
+    };
+}
+
+fn scenario_a(state: &RmMultistep) {
+    set_plan(state, RmPlan::ProceedPrompt(lit("p1")));
+    set_admit(state, Ok(0));
+    set_drain(state, drain_events(), RmOutcome::Succeeded);
+    let out1: Result<RmOutcome, Str> = rm_prompt(state, lit("s1"), None, RmDelivery::Steer, lit("hello"));
+    str_println(str_cat(lit("prompt1 "), result_canon(out1)));
+    snap(state, "after1");
+    set_plan(state, RmPlan::Skipped);
+    set_admit(state, Ok(0));
+    let no_events: Vec<RmRunnerEvent> = Vec::new();
+    set_drain(state, no_events, RmOutcome::NoWork);
+    let out2: Result<RmOutcome, Str> = rm_prompt(state, lit("s1"), None, RmDelivery::Steer, lit("again"));
+    str_println(str_cat(lit("prompt2 "), result_canon(out2)));
+    snap(state, "after2");
+}
+
+fn scenario_b(state: &RmMultistep) {
+    set_plan(state, RmPlan::ProceedNoSplit);
+    let c1: RmCompactResult = rm_compact_now(state, lit("s1"));
+    str_println(str_cat(lit("compact1 "), compact_canon(c1)));
+    snap(state, "after3");
+    set_plan(state, RmPlan::ProceedPrompt(lit("p2")));
+    let c2: RmCompactResult = rm_compact_now(state, lit("s1"));
+    str_println(str_cat(lit("compact2 "), compact_canon(c2)));
+    snap(state, "after4");
+    set_plan(state, RmPlan::ProceedPrompt(lit("p3")));
+    let c3: RmCompactResult = rm_compact_now(state, lit("ghost"));
+    str_println(str_cat(lit("compact3 "), compact_canon(c3)));
+    snap(state, "after5");
+}
+
+fn scenario_c(state: &RmMultistep) {
+    set_admit(state, Err(lit("admit failed")));
+    let out3: Result<RmOutcome, Str> = rm_prompt(state, lit("s1"), None, RmDelivery::Steer, lit("x"));
+    str_println(str_cat(lit("prompt3 "), result_canon(out3)));
+    snap(state, "after6");
+    set_plan(state, RmPlan::ProceedPrompt(lit("p4")));
+    set_drain(state, drain_events(), RmOutcome::Failed(RmError { type_: lit("unknown"), message: lit("kaput") }));
+    let out4: RmOutcome = rm_drain(state, lit("s1"));
+    str_println(str_cat(lit("drain1 "), outcome_canon(out4)));
+    snap(state, "after7");
+}
+
+fn run_case(state: &RmMultistep, i: i64, outcome: RmOutcome) {
+    set_plan(state, RmPlan::Skipped);
+    set_admit(state, Ok(0));
+    let no_events: Vec<RmRunnerEvent> = Vec::new();
+    set_drain(state, no_events, outcome);
+    let result: RmRunResult = rm_run_prompt(state, lit("s1"), None, lit("go"));
+    let s: Str = lit("run ");
+    s = str_cat(s, num(i));
+    s = str_cat(s, lit(" code="));
+    s = str_cat(s, num(result.code));
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, result_canon(result.result));
+    str_println(s);
+}
+
+fn run_cases(state: &RmMultistep) {
+    run_case(state, 0, RmOutcome::Succeeded);
+    run_case(state, 1, RmOutcome::Failed(RmError { type_: lit("unknown"), message: lit("bad") }));
+    run_case(state, 2, RmOutcome::Interrupted);
+    run_case(state, 3, RmOutcome::Declined);
+    run_case(state, 4, RmOutcome::Busy);
+    run_case(state, 5, RmOutcome::NoWork);
+    set_admit(state, Err(lit("nope")));
+    let result: RmRunResult = rm_run_prompt(state, lit("s1"), None, lit("go"));
+    let s: Str = lit("runerr code=");
+    s = str_cat(s, num(result.code));
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, result_canon(result.result));
+    str_println(s);
+}
+
+fn admit_log_canon(log: Vec<RmAdmitCall>) -> Str {
+    let s: Str = lit("");
+    let i: i64 = 0;
+    while i < len(log) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, esc(log[i].session_id));
+        s = str_cat(s, lit("|"));
+        s = str_cat(s, opt_esc(log[i].id));
+        s = str_cat(s, lit("|"));
+        match log[i].delivery {
+            RmDelivery::Steer => { s = str_cat(s, lit("steer")); },
+            RmDelivery::Queue => { s = str_cat(s, lit("queue")); }
+        }
+        s = str_cat(s, lit("|"));
+        s = str_cat(s, esc(log[i].text));
+        i = i + 1;
+    }
+    return s;
+}
+
+fn tui_cases(state: &RmMultistep) {
+    set_plan(state, RmPlan::Skipped);
+    let script: Vec<Result<i64, Str>> = Vec::new();
+    let ok0: Result<i64, Str> = Ok(0);
+    script.push(ok0);
+    let ok1: Result<i64, Str> = Ok(0);
+    script.push(ok1);
+    state.runner.admit_script = script;
+    state.runner.admit_pos = 0;
+    let no_events: Vec<RmRunnerEvent> = Vec::new();
+    set_drain(state, no_events, RmOutcome::Succeeded);
+    let ignored1: Result<RmOutcome, Str> = rm_tui_submit(state, lit("s1"), lit("steer me"));
+    let ignored2: Result<i64, Str> = rm_tui_queue(state, lit("s1"), lit("queue me"));
+    str_println(str_cat(lit("admitlog "), admit_log_canon(state.runner.admit_log)));
+}
+
+fn acp_case(i: i64, outcome: RmOutcome, finish: Option<Str>, error: Option<Str>) {
+    let s: Str = lit("acp ");
+    s = str_cat(s, num(i));
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, rm_acp_stop_reason(outcome, finish, error));
+    str_println(s);
+}
+
+fn acp_cases(state: &RmMultistep) {
+    acp_case(0, RmOutcome::Succeeded, None, None);
+    acp_case(1, RmOutcome::Succeeded, Some(lit("length")), None);
+    acp_case(2, RmOutcome::Succeeded, Some(lit("content-filter")), None);
+    acp_case(3, RmOutcome::Succeeded, None, Some(lit("provider.content-filter")));
+    acp_case(4, RmOutcome::Succeeded, None, Some(lit("aborted")));
+    acp_case(5, RmOutcome::Succeeded, Some(lit("length")), Some(lit("aborted")));
+    acp_case(6, RmOutcome::NoWork, Some(lit("stop")), None);
+    acp_case(7, RmOutcome::Interrupted, None, None);
+    acp_case(8, RmOutcome::Declined, Some(lit("length")), None);
+    acp_case(9, RmOutcome::Failed(RmError { type_: lit("unknown"), message: lit("x") }), None, None);
+    acp_case(10, RmOutcome::Busy, None, Some(lit("aborted")));
+    acp_case(11, RmOutcome::Failed(RmError { type_: lit("unknown"), message: lit("x") }), Some(lit("content-filter")), None);
+    set_plan(state, RmPlan::Skipped);
+    set_admit(state, Ok(0));
+    let no_events: Vec<RmRunnerEvent> = Vec::new();
+    set_drain(state, no_events, RmOutcome::Interrupted);
+    let out: Str = lit("");
+    match rm_acp_prompt(state, lit("s1"), lit("hi")) {
+        Ok(r) => {
+            out = outcome_canon(r.outcome);
+            out = str_cat(out, lit("|"));
+            out = str_cat(out, r.stop_reason);
+        },
+        Err(e) => { out = str_cat(lit("ERR "), esc(e)); }
+    }
+    str_println(str_cat(lit("acpprompt "), out));
+}
+
+fn misc_cases(state: &RmMultistep) {
+    state.runner.active.push(lit("s1"));
+    state.runner.pending_counts.push(RmPendingCount { session_id: lit("s1"), count: 3 });
+    rm_interrupt(state, lit("s1"));
+    let s: Str = lit("misc active=");
+    if rm_is_active(state, lit("s1")) { s = str_cat(s, lit("1")); } else { s = str_cat(s, lit("0")); };
+    s = str_cat(s, lit(" pending="));
+    s = str_cat(s, num(rm_pending(state, lit("s1"))));
+    s = str_cat(s, lit(" interrupts=["));
+    let i: i64 = 0;
+    while i < len(state.runner.interrupt_log) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, esc(state.runner.interrupt_log[i]));
+        i = i + 1;
+    }
+    s = str_cat(s, lit("]"));
+    str_println(s);
+}
+
+fn main() {
+    str_println(str_cat(lit("surface "), rm_surface_to_string(RmSurface::Run)));
+    str_println(str_cat(lit("surface "), rm_surface_to_string(RmSurface::Tui)));
+    str_println(str_cat(lit("surface "), rm_surface_to_string(RmSurface::Acp)));
+    ask_cases();
+    let state: RmMultistep = mk_compaction_state();
+    scenario_a(&state);
+    scenario_b(&state);
+    scenario_c(&state);
+    let state2: RmMultistep = mk_state(RmPermissionMode::Interactive);
+    let c4: RmCompactResult = rm_compact_now(&state2, lit("s1"));
+    str_println(str_cat(lit("compact4 "), compact_canon(c4)));
+    run_cases(&state);
+    tui_cases(&state);
+    acp_cases(&state);
+    misc_cases(&state);
+}

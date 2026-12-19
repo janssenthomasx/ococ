@@ -94,4 +94,5 @@ members = [
     "ai_tool_stream",
     "tui_keybind",
     "shell_registry",
+    "runner_multistep",
 ]

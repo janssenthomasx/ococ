@@ -1,0 +1,4 @@
+name = "runner_multistep"
+deps = ["str_util"]
+entry = "src/runner_multistep.sla"
+oracle = "lib/runner_multistep.ml"

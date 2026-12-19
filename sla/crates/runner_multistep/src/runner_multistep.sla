@@ -1,0 +1,549 @@
+// Runner_multistep -- SLA port of lib/runner_multistep.ml:
+// shared multi-step runner wiring for the run/TUI/ACP
+// surfaces (permission ask settling per surface, stats
+// counting, compaction trigger before a drain, outcome
+// mapping to exit codes and ACP stop reasons).
+//
+// Port notes:
+// - Session_runner (the execution loop) and Compaction.plan
+//   are host surfaces here: the runner is scripted
+//   (admit/drain results and the events a drain emits), and
+//   compaction planning is a scripted plan sequence with a
+//   scripted summarizer. Session existence comes from a
+//   session table (Session_store.get). The wiring logic
+//   under port -- ask_of_mode, emit stats counting,
+//   maybe_compact's decision flow and event order,
+//   prompt/drain ordering, exit_code_of_outcome,
+//   acp_stop_reason terminal mapping -- is reproduced
+//   exactly.
+// - Permission.noninteractive_reply / auto_reply are
+//   ported faithfully (feedback wording verbatim).
+// - Acp.stop_reason is ported faithfully.
+// - Ask callbacks (Autoaccept/Interactive) are scripted
+//   reply sequences (no first-class callbacks, G10/G12).
+@import "../../str_util/src/str_util.sla"
+
+// ---- Permission surface (lib/permission.ml)
+
+enum RmReply {
+    Once,
+    Always,
+    Reject,
+}
+
+struct RmRequest {
+    id: Str,
+    session_id: Str,
+    action: Str,
+    required: bool,
+}
+
+struct RmAskResult {
+    reply: RmReply,
+    feedback: Option<Str>,
+}
+
+fn rm_permission_rejected_feedback() -> Str {
+    return str_from_string("This non-interactive run cannot ask the user for permission, so the request was rejected. Continue without this action.");
+}
+
+fn rm_noninteractive_reply(auto: bool, request: RmRequest) -> RmAskResult {
+    if auto && !request.required {
+        return RmAskResult { reply: RmReply::Once, feedback: None };
+    };
+    return RmAskResult { reply: RmReply::Reject, feedback: Some(rm_permission_rejected_feedback()) };
+}
+
+fn rm_auto_reply(request: RmRequest) -> Option<RmReply> {
+    if !request.required { return Some(RmReply::Once); };
+    return None;
+}
+
+// ---- Session_runner surface (scripted)
+
+enum RmDelivery {
+    Steer,
+    Queue,
+}
+
+struct RmError {
+    type_: Str,
+    message: Str,
+}
+
+enum RmOutcome {
+    Succeeded,
+    Failed(RmError),
+    Interrupted,
+    Declined,
+    Busy,
+    NoWork,
+}
+
+struct RmStepStarted {
+    session_id: Str,
+    step: i64,
+    attempt: i64,
+}
+
+struct RmRetryScheduled {
+    session_id: Str,
+    attempt: i64,
+    delay_ms: i64,
+}
+
+struct RmTitleGenerated {
+    session_id: Str,
+    title: Str,
+}
+
+enum RmRunnerEvent {
+    StepStarted(RmStepStarted),
+    RetryScheduled(RmRetryScheduled),
+    TitleGenerated(RmTitleGenerated),
+    Other(Str),
+}
+
+struct RmDrainStep {
+    events: Vec<RmRunnerEvent>,
+    outcome: RmOutcome,
+}
+
+struct RmRunner {
+    admit_script: Vec<Result<i64, Str>>,
+    admit_pos: i64,
+    drain_script: Vec<RmDrainStep>,
+    drain_pos: i64,
+    active: Vec<Str>,
+    pending_counts: Vec<RmPendingCount>,
+    interrupt_log: Vec<Str>,
+    admit_log: Vec<RmAdmitCall>,
+}
+
+struct RmPendingCount {
+    session_id: Str,
+    count: i64,
+}
+
+struct RmAdmitCall {
+    session_id: Str,
+    id: Option<Str>,
+    delivery: RmDelivery,
+    text: Str,
+}
+
+fn rm_runner_admit(runner: &RmRunner, session_id: Str, id: Option<Str>, delivery: RmDelivery, text: Str) -> Result<i64, Str> {
+    runner.admit_log.push(RmAdmitCall { session_id: session_id, id: id, delivery: delivery, text: text });
+    if runner.admit_pos < len(runner.admit_script) {
+        let result: Result<i64, Str> = runner.admit_script[runner.admit_pos];
+        runner.admit_pos = runner.admit_pos + 1;
+        return result;
+    };
+    return Ok(0);
+}
+
+fn rm_runner_drain_step(runner: &RmRunner) -> RmDrainStep {
+    if runner.drain_pos < len(runner.drain_script) {
+        let step: RmDrainStep = runner.drain_script[runner.drain_pos];
+        runner.drain_pos = runner.drain_pos + 1;
+        return step;
+    };
+    let events: Vec<RmRunnerEvent> = Vec::new();
+    return RmDrainStep { events: events, outcome: RmOutcome::NoWork };
+}
+
+fn rm_runner_is_active(runner: RmRunner, session_id: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(runner.active) {
+        if str_equal(runner.active[i], session_id) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn rm_runner_pending(runner: RmRunner, session_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(runner.pending_counts) {
+        if str_equal(runner.pending_counts[i].session_id, session_id) {
+            return runner.pending_counts[i].count;
+        };
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---- Compaction surface (scripted plan + summarizer)
+
+enum RmTrigger {
+    AutoTrigger,
+    OverflowTrigger,
+    ManualTrigger,
+}
+
+fn rm_trigger_reason(trigger: RmTrigger) -> Str {
+    return match trigger {
+        RmTrigger::AutoTrigger => { str_from_string("auto") },
+        RmTrigger::OverflowTrigger => { str_from_string("overflow") },
+        RmTrigger::ManualTrigger => { str_from_string("manual") }
+    };
+}
+
+enum RmPlan {
+    Skipped,
+    ProceedNoSplit,
+    ProceedPrompt(Str),
+}
+
+struct RmCompactionConfig {
+    plan_script: Vec<RmPlan>,
+    plan_pos: i64,
+    summarize_script: Vec<Option<Str>>,
+    summarize_pos: i64,
+}
+
+fn rm_next_plan(config: &RmCompactionConfig) -> RmPlan {
+    if config.plan_pos < len(config.plan_script) {
+        let plan: RmPlan = config.plan_script[config.plan_pos];
+        config.plan_pos = config.plan_pos + 1;
+        return plan;
+    };
+    return RmPlan::Skipped;
+}
+
+fn rm_next_summary(config: &RmCompactionConfig) -> Option<Str> {
+    if config.summarize_pos < len(config.summarize_script) {
+        let summary: Option<Str> = config.summarize_script[config.summarize_pos];
+        config.summarize_pos = config.summarize_pos + 1;
+        return summary;
+    };
+    return None;
+}
+
+// ---- multistep wiring
+
+enum RmSurface {
+    Run,
+    Tui,
+    Acp,
+}
+
+fn rm_surface_to_string(surface: RmSurface) -> Str {
+    return match surface {
+        RmSurface::Run => { str_from_string("run") },
+        RmSurface::Tui => { str_from_string("tui") },
+        RmSurface::Acp => { str_from_string("acp") }
+    };
+}
+
+enum RmPermissionMode {
+    Noninteractive(bool),
+    Autoaccept,
+    Interactive,
+}
+
+struct RmCompactionStarted {
+    session_id: Str,
+    reason: Str,
+}
+
+struct RmCompactionCompleted {
+    session_id: Str,
+    summary: Str,
+}
+
+enum RmEvent {
+    Runner(RmRunnerEvent),
+    PermissionAsked(RmRequest),
+    CompactionStarted(RmCompactionStarted),
+    CompactionCompleted(RmCompactionCompleted),
+    CompactionSkipped(Str),
+}
+
+struct RmStats {
+    steps: i64,
+    retries: i64,
+    titles: i64,
+    compactions: i64,
+    permission_asks: i64,
+}
+
+struct RmLastCompaction {
+    session_id: Str,
+    summary: Str,
+}
+
+struct RmMultistep {
+    runner: RmRunner,
+    sessions: Vec<Str>,
+    surface: RmSurface,
+    mode: RmPermissionMode,
+    ask_script: Vec<RmAskResult>,
+    ask_pos: i64,
+    compaction: Option<RmCompactionConfig>,
+    stats: RmStats,
+    last_compaction: Option<RmLastCompaction>,
+    event_log: Vec<RmEvent>,
+}
+
+fn rm_emit(state: &RmMultistep, event: RmEvent) {
+    match event {
+        RmEvent::Runner(runner_event) => {
+            match runner_event {
+                RmRunnerEvent::StepStarted(_s) => { state.stats.steps = state.stats.steps + 1; },
+                RmRunnerEvent::RetryScheduled(_r) => { state.stats.retries = state.stats.retries + 1; },
+                RmRunnerEvent::TitleGenerated(_t) => { state.stats.titles = state.stats.titles + 1; },
+                RmRunnerEvent::Other(_o) => { state = state; }
+            }
+        },
+        RmEvent::PermissionAsked(_r) => { state.stats.permission_asks = state.stats.permission_asks + 1; },
+        RmEvent::CompactionCompleted(_c) => { state.stats.compactions = state.stats.compactions + 1; },
+        _ => { state = state; }
+    }
+    state.event_log.push(event);
+}
+
+fn rm_scripted_ask(state: &RmMultistep, request: RmRequest) -> RmAskResult {
+    if state.ask_pos < len(state.ask_script) {
+        let result: RmAskResult = state.ask_script[state.ask_pos];
+        state.ask_pos = state.ask_pos + 1;
+        return result;
+    };
+    return RmAskResult { reply: RmReply::Reject, feedback: None };
+}
+
+fn rm_ask(state: &RmMultistep, request: RmRequest) -> RmAskResult {
+    return match state.mode {
+        RmPermissionMode::Noninteractive(auto) => {
+            rm_emit(state, RmEvent::PermissionAsked(request));
+            rm_noninteractive_reply(auto, request)
+        },
+        RmPermissionMode::Autoaccept => {
+            match rm_auto_reply(request) {
+                Some(reply) => { RmAskResult { reply: reply, feedback: None } },
+                None => {
+                    rm_emit(state, RmEvent::PermissionAsked(request));
+                    rm_scripted_ask(state, request)
+                }
+            }
+        },
+        RmPermissionMode::Interactive => {
+            rm_emit(state, RmEvent::PermissionAsked(request));
+            rm_scripted_ask(state, request)
+        }
+    };
+}
+
+fn rm_session_exists(state: RmMultistep, session_id: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(state.sessions) {
+        if str_equal(state.sessions[i], session_id) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+enum RmCompactResult {
+    Skipped,
+    Compacted(Str),
+    Failed,
+}
+
+fn rm_maybe_compact(state: &RmMultistep, session_id: Str, reason: RmTrigger) -> RmCompactResult {
+    let has_config: bool = false;
+    match state.compaction {
+        Some(_c) => { has_config = true; },
+        None => { has_config = false; }
+    }
+    if !has_config { return RmCompactResult::Skipped; };
+    if !rm_session_exists(state, session_id) { return RmCompactResult::Skipped; };
+    return rm_maybe_compact_plan(state, session_id, reason);
+}
+
+fn rm_take_plan(state: &RmMultistep) -> RmPlan {
+    let plan: RmPlan = RmPlan::Skipped;
+    match state.compaction {
+        Some(config) => {
+            if config.plan_pos < len(config.plan_script) {
+                plan = config.plan_script[config.plan_pos];
+                config.plan_pos = config.plan_pos + 1;
+                state.compaction = Some(config);
+            };
+        },
+        None => { plan = RmPlan::Skipped; }
+    }
+    return plan;
+}
+
+fn rm_take_summary(state: &RmMultistep) -> Option<Str> {
+    let summary: Option<Str> = None;
+    match state.compaction {
+        Some(config) => {
+            if config.summarize_pos < len(config.summarize_script) {
+                summary = config.summarize_script[config.summarize_pos];
+                config.summarize_pos = config.summarize_pos + 1;
+                state.compaction = Some(config);
+            };
+        },
+        None => { summary = None; }
+    }
+    return summary;
+}
+
+fn rm_maybe_compact_plan(state: &RmMultistep, session_id: Str, reason: RmTrigger) -> RmCompactResult {
+    return match rm_take_plan(state) {
+        RmPlan::Skipped => {
+            rm_emit(state, RmEvent::CompactionSkipped(session_id));
+            RmCompactResult::Skipped
+        },
+        RmPlan::ProceedNoSplit => {
+            rm_emit(state, RmEvent::CompactionSkipped(session_id));
+            RmCompactResult::Skipped
+        },
+        RmPlan::ProceedPrompt(prompt) => {
+            rm_emit(state, RmEvent::CompactionStarted(RmCompactionStarted {
+                session_id: session_id,
+                reason: rm_trigger_reason(reason),
+            }));
+            rm_maybe_compact_summarize(state, session_id, prompt)
+        }
+    };
+}
+
+fn rm_maybe_compact_summarize(state: &RmMultistep, session_id: Str, prompt: Str) -> RmCompactResult {
+    return match rm_take_summary(state) {
+        Some(summary) => {
+            state.last_compaction = Some(RmLastCompaction { session_id: session_id, summary: summary });
+            rm_emit(state, RmEvent::CompactionCompleted(RmCompactionCompleted { session_id: session_id, summary: summary }));
+            RmCompactResult::Compacted(summary)
+        },
+        None => { RmCompactResult::Failed }
+    };
+}
+
+fn rm_compact_now(state: &RmMultistep, session_id: Str) -> RmCompactResult {
+    return rm_maybe_compact(state, session_id, RmTrigger::ManualTrigger);
+}
+
+fn rm_drain_runner(state: &RmMultistep) -> RmOutcome {
+    let step: RmDrainStep = rm_runner_drain_step(&state.runner);
+    let i: i64 = 0;
+    while i < len(step.events) {
+        rm_emit(state, RmEvent::Runner(step.events[i]));
+        i = i + 1;
+    }
+    return step.outcome;
+}
+
+fn rm_prompt(state: &RmMultistep, session_id: Str, id: Option<Str>, delivery: RmDelivery, text: Str) -> Result<RmOutcome, Str> {
+    return match rm_runner_admit(&state.runner, session_id, id, delivery, text) {
+        Ok(_v) => {
+            let ignored: RmCompactResult = rm_maybe_compact(state, session_id, RmTrigger::AutoTrigger);
+            Ok(rm_drain_runner(state))
+        },
+        Err(e) => { Err(e) }
+    };
+}
+
+fn rm_drain(state: &RmMultistep, session_id: Str) -> RmOutcome {
+    let ignored: RmCompactResult = rm_maybe_compact(state, session_id, RmTrigger::AutoTrigger);
+    return rm_drain_runner(state);
+}
+
+fn rm_exit_code(outcome: RmOutcome) -> i64 {
+    return match outcome {
+        RmOutcome::Succeeded => { 0 },
+        RmOutcome::NoWork => { 0 },
+        _ => { 1 }
+    };
+}
+
+struct RmRunResult {
+    code: i64,
+    result: Result<RmOutcome, Str>,
+}
+
+fn rm_run_prompt(state: &RmMultistep, session_id: Str, id: Option<Str>, text: Str) -> RmRunResult {
+    return match rm_prompt(state, session_id, id, RmDelivery::Steer, text) {
+        Ok(outcome) => { RmRunResult { code: rm_exit_code(outcome), result: Ok(outcome) } },
+        Err(message) => { RmRunResult { code: 1, result: Err(message) } }
+    };
+}
+
+fn rm_tui_submit(state: &RmMultistep, session_id: Str, text: Str) -> Result<RmOutcome, Str> {
+    return rm_prompt(state, session_id, None, RmDelivery::Steer, text);
+}
+
+fn rm_tui_queue(state: &RmMultistep, session_id: Str, text: Str) -> Result<i64, Str> {
+    return rm_runner_admit(&state.runner, session_id, None, RmDelivery::Queue, text);
+}
+
+enum RmTerminal {
+    Succeeded,
+    Interrupted,
+    Failed,
+}
+
+fn rm_acp_stop_reason_text(terminal: RmTerminal, finish: Option<Str>, error: Option<Str>) -> Str {
+    let cancelled: bool = false;
+    match terminal {
+        RmTerminal::Interrupted => { cancelled = true; },
+        _ => { cancelled = false; }
+    }
+    match error {
+        Some(e) => { if str_equal(e, str_from_string("aborted")) { cancelled = true; }; },
+        None => { cancelled = cancelled; }
+    }
+    if cancelled { return str_from_string("cancelled"); };
+    match finish {
+        Some(f) => { if str_equal(f, str_from_string("length")) { return str_from_string("max_tokens"); }; },
+        None => { finish = finish; }
+    }
+    let refusal: bool = false;
+    match finish {
+        Some(f) => { if str_equal(f, str_from_string("content-filter")) { refusal = true; }; },
+        None => { refusal = refusal; }
+    }
+    match error {
+        Some(e) => { if str_equal(e, str_from_string("provider.content-filter")) { refusal = true; }; },
+        None => { refusal = refusal; }
+    }
+    if refusal { return str_from_string("refusal"); };
+    return str_from_string("end_turn");
+}
+
+fn rm_acp_stop_reason(outcome: RmOutcome, finish: Option<Str>, error: Option<Str>) -> Str {
+    let terminal: RmTerminal = match outcome {
+        RmOutcome::Succeeded => { RmTerminal::Succeeded },
+        RmOutcome::NoWork => { RmTerminal::Succeeded },
+        RmOutcome::Interrupted => { RmTerminal::Interrupted },
+        RmOutcome::Declined => { RmTerminal::Interrupted },
+        _ => { RmTerminal::Failed }
+    };
+    return rm_acp_stop_reason_text(terminal, finish, error);
+}
+
+struct RmAcpResult {
+    outcome: RmOutcome,
+    stop_reason: Str,
+}
+
+fn rm_acp_prompt(state: &RmMultistep, session_id: Str, text: Str) -> Result<RmAcpResult, Str> {
+    return match rm_prompt(state, session_id, None, RmDelivery::Steer, text) {
+        Ok(outcome) => {
+            Ok(RmAcpResult { outcome: outcome, stop_reason: rm_acp_stop_reason(outcome, None, None) })
+        },
+        Err(message) => { Err(message) }
+    };
+}
+
+fn rm_interrupt(state: &RmMultistep, session_id: Str) {
+    state.runner.interrupt_log.push(session_id);
+}
+
+fn rm_is_active(state: RmMultistep, session_id: Str) -> bool {
+    return rm_runner_is_active(state.runner, session_id);
+}
+
+fn rm_pending(state: RmMultistep, session_id: Str) -> i64 {
+    return rm_runner_pending(state.runner, session_id);
+}
