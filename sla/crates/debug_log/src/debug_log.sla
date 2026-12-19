@@ -1,0 +1,334 @@
+// Debug_log -- SLA port of lib/debug_log.ml: opt-in diagnostic
+// log for field reports. Enabled by OPENCODE_DEBUG_LOG=1 or
+// --log-level debug|all|trace. The pure surface is ported in
+// full: env/args enablement, contains_ci, redact (credential
+// scrubbing), truncate, timestamp/clock formatting, the
+// os_description line, and the init/enabled state machine.
+// Process effects (env reads, /proc reads, mkdir, file open,
+// stderr announce, mutex-guarded writes) enter as injected
+// facts (GAPS.md G25); dl_init_decision reproduces init's
+// branching, file naming, announce/error lines and start log
+// lines exactly.
+@import "../../str_util/src/str_util.sla"
+
+fn dl_lit(s: string) -> Str { return str_from_string(s); }
+
+fn dl_env_enabled(value: Option<Str>) -> bool {
+    return match value {
+        Some(v) => {
+            str_equal(v, dl_lit("1")) || str_equal(v, dl_lit("true"))
+                || str_equal(v, dl_lit("TRUE")) || str_equal(v, dl_lit("yes"))
+        },
+        None => { false }
+    };
+}
+
+fn dl_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn dl_level_ok(value: Str) -> bool {
+    let v: Str = dl_lowercase(value);
+    return str_equal(v, dl_lit("debug")) || str_equal(v, dl_lit("all"))
+        || str_equal(v, dl_lit("trace"));
+}
+
+fn dl_starts_with(s: Str, prefix: Str) -> bool {
+    if prefix.len > s.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+fn dl_args_enabled(args: Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(args) {
+        let arg: Str = args[i];
+        if str_equal(arg, dl_lit("--log-level")) {
+            if i + 1 < len(args) {
+                return dl_level_ok(args[i + 1]);
+            };
+            return false;
+        };
+        let prefix: Str = dl_lit("--log-level=");
+        if arg.len > prefix.len && dl_starts_with(arg, prefix) {
+            return dl_level_ok(str_sub(arg, prefix.len, arg.len - prefix.len));
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn dl_contains_ci(haystack: Str, needle: Str) -> bool {
+    if needle.len == 0 { return false; };
+    let h: Str = dl_lowercase(haystack);
+    let n: Str = dl_lowercase(needle);
+    let i: u64 = 0;
+    while i + n.len <= h.len {
+        if str_equal(str_sub(h, i, n.len), n) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// --- redact ---
+
+fn dl_is_token_char(b: i64) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+        || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+        || b == 126 || b == 43 || b == 47 || b == 61;
+}
+
+fn dl_starts_with_at(lower: Str, i: u64, prefix: Str) -> bool {
+    if i + prefix.len > lower.len { return false; };
+    return str_equal(str_sub(lower, i, prefix.len), prefix);
+}
+
+// First matching entry of the list at position i, as its length
+// (the original's List.find_opt over the literal lists).
+fn dl_prefix_match(lower: Str, i: u64) -> i64 {
+    if dl_starts_with_at(lower, i, dl_lit("bearer ")) { return 7; };
+    if dl_starts_with_at(lower, i, dl_lit("sk-")) { return 3; };
+    if dl_starts_with_at(lower, i, dl_lit("sk_")) { return 3; };
+    if dl_starts_with_at(lower, i, dl_lit("ghp_")) { return 4; };
+    if dl_starts_with_at(lower, i, dl_lit("gho_")) { return 4; };
+    if dl_starts_with_at(lower, i, dl_lit("github_pat_")) { return 11; };
+    if dl_starts_with_at(lower, i, dl_lit("xoxb-")) { return 5; };
+    if dl_starts_with_at(lower, i, dl_lit("xoxp-")) { return 5; };
+    if dl_starts_with_at(lower, i, dl_lit("akia")) { return 4; };
+    return 0;
+}
+
+fn dl_key_match(lower: Str, i: u64) -> i64 {
+    if dl_starts_with_at(lower, i, dl_lit("authorization")) { return 13; };
+    if dl_starts_with_at(lower, i, dl_lit("api_key")) { return 7; };
+    if dl_starts_with_at(lower, i, dl_lit("api-key")) { return 7; };
+    if dl_starts_with_at(lower, i, dl_lit("apikey")) { return 6; };
+    if dl_starts_with_at(lower, i, dl_lit("access_token")) { return 12; };
+    if dl_starts_with_at(lower, i, dl_lit("refresh_token")) { return 13; };
+    if dl_starts_with_at(lower, i, dl_lit("token")) { return 5; };
+    if dl_starts_with_at(lower, i, dl_lit("secret")) { return 6; };
+    if dl_starts_with_at(lower, i, dl_lit("password")) { return 8; };
+    if dl_starts_with_at(lower, i, dl_lit("x-api-key")) { return 9; };
+    return 0;
+}
+
+fn dl_skip_token(text: Str, i: u64) -> u64 {
+    let j: u64 = i;
+    while j < text.len && dl_is_token_char(str_byte(text, j)) { j = j + 1; };
+    return j;
+}
+
+fn dl_is_separator(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 58 || b == 61 || b == 34 || b == 39;
+}
+
+fn dl_redact(text: Str) -> Str {
+    let lower: Str = dl_lowercase(text);
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        let plen: i64 = dl_prefix_match(lower, i);
+        if plen > 0 {
+            out = dl_push_range(out, text, i, plen as u64);
+            out = dl_push_str(out, dl_lit("[redacted]"));
+            i = dl_skip_token(text, i + plen as u64);
+        } else {
+            let klen: i64 = dl_key_match(lower, i);
+            if klen > 0 {
+                out = dl_push_range(out, text, i, klen as u64);
+                let j: u64 = i + klen as u64;
+                while j < text.len && dl_is_separator(str_byte(text, j)) {
+                    out.push(str_byte(text, j) as u8);
+                    j = j + 1;
+                }
+                if j < text.len && dl_is_token_char(str_byte(text, j)) {
+                    out = dl_push_str(out, dl_lit("[redacted]"));
+                    i = dl_skip_token(text, j);
+                } else {
+                    i = j;
+                };
+            } else {
+                out.push(str_byte(text, i) as u8);
+                i = i + 1;
+            };
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn dl_push_range(out: Vec<u8>, s: Str, start: u64, count: u64) -> Vec<u8> {
+    let i: u64 = 0;
+    while i < count {
+        out.push(str_byte(s, start + i) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn dl_push_str(out: Vec<u8>, s: Str) -> Vec<u8> {
+    return dl_push_range(out, s, 0, s.len);
+}
+
+fn dl_truncate(text: Str, max: i64) -> Str {
+    if (text.len as i64) <= max { return text; };
+    return str_cat(str_sub(text, 0, max as u64), dl_lit("...[truncated]"));
+}
+
+// --- formatting ---
+
+fn dl_pad(n: i64, width: i64) -> Str {
+    let s: Str = dl_i64_s(n);
+    while (s.len as i64) < width { s = str_cat(dl_lit("0"), s); };
+    return s;
+}
+
+fn dl_i64_s(n: i64) -> Str {
+    if n == 0 { return dl_lit("0"); };
+    let neg: bool = n < 0;
+    let t: u64 = if neg { (0 - n) as u64 } else { n as u64 };
+    let v: Vec<u8> = Vec::new();
+    while t > 0 {
+        v.push((48 + (t % 10)) as u8);
+        t = t / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: i64 = len(v) - 1;
+    while i >= 0 { out.push(v[i]); i = i - 1; };
+    return str_from_vec(out);
+}
+
+fn dl_timestamp(year: i64, mon: i64, mday: i64, hour: i64, min: i64, sec: i64) -> Str {
+    return str_cat(
+        str_cat(dl_pad(year, 4), dl_pad(mon, 2)),
+        str_cat(str_cat(dl_pad(mday, 2), dl_lit("-")),
+            str_cat(str_cat(dl_pad(hour, 2), dl_pad(min, 2)), dl_pad(sec, 2))));
+}
+
+fn dl_clock(hour: i64, min: i64, sec: i64, ms: i64) -> Str {
+    return str_cat(
+        str_cat(str_cat(dl_pad(hour, 2), dl_lit(":")), dl_pad(min, 2)),
+        str_cat(str_cat(dl_lit(":"), dl_pad(sec, 2)), str_cat(dl_lit("."), dl_pad(ms, 3))));
+}
+
+// int_of_float ((now -. floor now) *. 1000.) for now >= 0.
+fn dl_clock_ms(now: f64) -> i64 {
+    let whole: i64 = now as i64;
+    let frac: f64 = now - (whole as f64);
+    return (frac * 1000.0) as i64;
+}
+
+fn dl_os_description(os_type: Str, ostype: Str, osrelease: Str, wsl_distro: Option<Str>, wsl_interop: bool) -> Str {
+    let wsl: bool = dl_contains_ci(osrelease, dl_lit("microsoft"))
+        || dl_contains_ci(osrelease, dl_lit("wsl"))
+        || dl_opt_some(wsl_distro) || wsl_interop;
+    let ost: Str = if ostype.len == 0 { dl_lit("?") } else { ostype };
+    let osr: Str = if osrelease.len == 0 { dl_lit("?") } else { osrelease };
+    let tail: Str = match wsl_distro {
+        Some(d) => { str_cat(dl_lit(" wsl_distro="), d) },
+        None => { dl_lit("") }
+    };
+    return str_cat(
+        str_cat(str_cat(dl_lit("os_type="), os_type), str_cat(dl_lit(" ostype="), ost)),
+        str_cat(str_cat(dl_lit(" osrelease="), osr),
+            str_cat(str_cat(dl_lit(" wsl="), dl_bool_s(wsl)), tail)));
+}
+
+fn dl_opt_some(v: Option<Str>) -> bool {
+    return match v { Some(s) => { true }, None => { false } };
+}
+
+fn dl_bool_s(b: bool) -> Str { if b { return dl_lit("true"); }; return dl_lit("false"); }
+
+// One written log line: clock, space, redacted text, newline.
+fn dl_log_line(clock: Str, line: Str) -> Str {
+    return str_cat(str_cat(clock, dl_lit(" ")), str_cat(dl_redact(line), dl_lit("\n")));
+}
+
+// --- state machine ---
+
+// kind: 0 = Unset, 1 = Off, 2 = On (path valid when On).
+struct DlState {
+    kind: i64,
+    path: Str,
+}
+
+fn dl_unset() -> DlState { return DlState { kind: 0, path: dl_lit("") }; }
+
+fn dl_enabled(state: DlState, env_value: Option<Str>) -> bool {
+    if state.kind == 2 { return true; };
+    if state.kind == 1 { return false; };
+    return dl_env_enabled(env_value);
+}
+
+fn dl_path(state: DlState) -> Option<Str> {
+    if state.kind == 2 { return Some(state.path); };
+    return None;
+}
+
+struct DlInit {
+    state: DlState,
+    announce: Str,
+    start_lines: Vec<Str>,
+}
+
+fn dl_concat(dir: Str, name: Str) -> Str {
+    if name.len > 0 && str_byte(name, 0) == 47 { return name; };
+    if dir.len == 0 { return name; };
+    if str_byte(dir, dir.len - 1) == 47 { return str_cat(dir, name); };
+    return str_cat(str_cat(dir, dl_lit("/")), name);
+}
+
+// Debug_log.init: env_value/args decide enablement; log_dir is
+// Global_paths.current().log; timestamp_str/pid name the file;
+// open_error is the Sys_error message when the open fails (""
+// when it succeeds). announce is the stderr line ("" for none).
+// start_lines are the raw log lines written on success (the
+// write path redacts them; see dl_log_line).
+fn dl_init_decision(state: DlState, env_value: Option<Str>, args: Vec<Str>, version: Str, exe: Str, log_dir: Str, timestamp_str: Str, pid: i64, open_error: Str, os_line: Str, transport_env: Option<Str>, sqrequest_env: Option<Str>) -> DlInit {
+    let empty: Vec<Str> = Vec::new();
+    if state.kind != 0 {
+        return DlInit { state: state, announce: dl_lit(""), start_lines: empty };
+    };
+    let env_on: bool = dl_env_enabled(env_value);
+    if !env_on && !dl_args_enabled(args) {
+        return DlInit { state: DlState { kind: 1, path: dl_lit("") }, announce: dl_lit(""), start_lines: empty };
+    };
+    let file: Str = dl_concat(log_dir, str_cat(
+        str_cat(dl_lit("opencode-debug-"), timestamp_str),
+        str_cat(str_cat(dl_lit("-"), dl_i64_s(pid)), dl_lit(".log"))));
+    if open_error.len > 0 {
+        let announce: Str = str_cat(
+            str_cat(dl_lit("opencode: debug log disabled, cannot open "), file),
+            str_cat(str_cat(dl_lit(": "), open_error), dl_lit("\n")));
+        return DlInit { state: DlState { kind: 1, path: dl_lit("") }, announce: announce, start_lines: empty };
+    };
+    let announce: Str = dl_lit("");
+    if env_on {
+        announce = str_cat(str_cat(dl_lit("opencode: debug log: "), file), dl_lit("\n"));
+    };
+    let lines: Vec<Str> = Vec::new();
+    lines.push(str_cat(
+        str_cat(str_cat(dl_lit("debug log started version="), version), str_cat(dl_lit(" exe="), exe)),
+        str_cat(dl_lit(" pid="), dl_i64_s(pid))));
+    lines.push(os_line);
+    let te: Str = match transport_env { Some(v) => { v }, None => { dl_lit("(unset)") } };
+    let se: Str = match sqrequest_env { Some(v) => { v }, None => { dl_lit("(unset)") } };
+    lines.push(str_cat(str_cat(dl_lit("transport_env="), te), str_cat(dl_lit(" sqrequest_env="), se)));
+    return DlInit { state: DlState { kind: 2, path: file }, announce: announce, start_lines: lines };
+}
+
+fn dl_ensure_decision(state: DlState, env_value: Option<Str>, log_dir: Str, timestamp_str: Str, pid: i64, open_error: Str, os_line: Str, transport_env: Option<Str>, sqrequest_env: Option<Str>, exe: Str) -> DlInit {
+    let noargs: Vec<Str> = Vec::new();
+    if state.kind != 0 {
+        let empty: Vec<Str> = Vec::new();
+        return DlInit { state: state, announce: dl_lit(""), start_lines: empty };
+    };
+    return dl_init_decision(state, env_value, noargs, dl_lit("?"), exe, log_dir, timestamp_str, pid, open_error, os_line, transport_env, sqrequest_env);
+}

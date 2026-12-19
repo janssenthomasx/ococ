@@ -1,0 +1,4 @@
+name = "debug_log"
+deps = ["str_util"]
+entry = "src/debug_log.sla"
+oracle = "lib/debug_log.ml verbatim + Global_paths stub (log dir only; see tests/global_paths_stub.ml)"

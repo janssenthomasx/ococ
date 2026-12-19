@@ -1,0 +1,253 @@
+// Differential harness for debug_log.
+@import "../src/debug_log.sla"
+
+fn esc(s: Str, _t: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92); out.push(92);
+        } else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+
+fn line(label: Str, value: Str) {
+    str_print(label);
+    str_print(dl_lit("="));
+    str_print(esc(value, 0));
+    println("");
+}
+
+fn bool_line(label: string, b: bool) { line(dl_lit(label), dl_bool_s(b)); }
+
+fn args1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(dl_lit(a));
+    return v;
+}
+
+fn args2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(dl_lit(a));
+    v.push(dl_lit(b));
+    return v;
+}
+
+fn args3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(dl_lit(a));
+    v.push(dl_lit(b));
+    v.push(dl_lit(c));
+    return v;
+}
+
+fn args0() -> Vec<Str> { let v: Vec<Str> = Vec::new(); return v; }
+
+// Mask digit runs (timestamps, pids) for canonical compare.
+fn mask_digits(s: Str, _t: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    let in_digits: bool = false;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 48 && b <= 57 {
+            if !in_digits { out.push(68); in_digits = true; };
+        } else {
+            out.push(b as u8);
+            in_digits = false;
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn basename_of(p: Str, _t: i64) -> Str {
+    let i: i64 = (p.len as i64) - 1;
+    while i >= 0 && str_byte(p, i as u64) != 47 { i = i - 1; };
+    return str_sub(p, (i + 1) as u64, p.len - (i + 1) as u64);
+}
+
+// Normalize a start line: exe path and pid masked, os values masked.
+fn norm_line(s: Str, _t: i64) -> Str {
+    let out: Str = s;
+    out = mask_after(out, dl_lit("exe="), dl_lit("<exe>"));
+    out = mask_after(out, dl_lit("pid="), dl_lit("<pid>"));
+    out = mask_after(out, dl_lit("ostype="), dl_lit("?"));
+    out = mask_after(out, dl_lit("osrelease="), dl_lit("?"));
+    out = mask_after(out, dl_lit("wsl_distro="), dl_lit("?"));
+    return out;
+}
+
+fn mask_after(s: Str, key: Str, replacement: Str) -> Str {
+    let idx: i64 = dlh_find_sub(s, key);
+    if idx < 0 { return s; };
+    let start: u64 = (idx as u64) + key.len;
+    let end: u64 = start;
+    while end < s.len && str_byte(s, end) != 32 { end = end + 1; };
+    return str_cat(str_cat(str_sub(s, 0, start), replacement), str_sub(s, end, s.len - end));
+}
+
+fn dlh_find_sub(s: Str, needle: Str) -> i64 {
+    if needle.len == 0 || needle.len > s.len { return -1; };
+    let i: u64 = 0;
+    while i + needle.len <= s.len {
+        if str_equal(str_sub(s, i, needle.len), needle) { return i as i64; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn kind_s(kind: i64) -> Str {
+    if kind == 2 { return dl_lit("on"); };
+    if kind == 1 { return dl_lit("off"); };
+    return dl_lit("unset");
+}
+
+fn main() {
+    bool_line("env_none", dl_env_enabled(None));
+    bool_line("env_1", dl_env_enabled(Some(dl_lit("1"))));
+    bool_line("env_true", dl_env_enabled(Some(dl_lit("true"))));
+    bool_line("env_TRUE", dl_env_enabled(Some(dl_lit("TRUE"))));
+    bool_line("env_yes", dl_env_enabled(Some(dl_lit("yes"))));
+    bool_line("env_0", dl_env_enabled(Some(dl_lit("0"))));
+    bool_line("env_True", dl_env_enabled(Some(dl_lit("True"))));
+    bool_line("env_empty", dl_env_enabled(Some(dl_lit(""))));
+    bool_line("env_space1", dl_env_enabled(Some(dl_lit(" 1"))));
+
+    bool_line("args_none", dl_args_enabled(args0()));
+    bool_line("args_debug", dl_args_enabled(args2("--log-level", "debug")));
+    bool_line("args_ALL", dl_args_enabled(args2("--log-level", "ALL")));
+    bool_line("args_trace", dl_args_enabled(args2("--log-level", "trace")));
+    bool_line("args_info", dl_args_enabled(args2("--log-level", "info")));
+    bool_line("args_eq_debug", dl_args_enabled(args1("--log-level=debug")));
+    bool_line("args_eq_empty", dl_args_enabled(args1("--log-level=")));
+    bool_line("args_bare", dl_args_enabled(args1("--log-level")));
+    bool_line("args_late", dl_args_enabled(args3("--help", "--log-level", "all")));
+    bool_line("args_first_wins", dl_args_enabled(args3("--log-level", "info", "--log-level=debug")));
+    bool_line("args_prefix_only", dl_args_enabled(args1("--log-levelx=debug")));
+
+    bool_line("ci_hit", dl_contains_ci(dl_lit("Hello World"), dl_lit("world")));
+    bool_line("ci_miss", dl_contains_ci(dl_lit("Hello"), dl_lit("z")));
+    bool_line("ci_empty_needle", dl_contains_ci(dl_lit("Hello"), dl_lit("")));
+    bool_line("ci_empty_hay", dl_contains_ci(dl_lit(""), dl_lit("a")));
+    bool_line("ci_exact", dl_contains_ci(dl_lit("AbC"), dl_lit("aBc")));
+
+    redact_case("red_plain", "hello world");
+    redact_case("red_bearer", "Authorization: Bearer abc123XYZ");
+    redact_case("red_bearer_lower", "bearer token.value-1_2");
+    redact_case("red_sk", "key sk-abc123 end");
+    redact_case("red_sk_mid", "xsk-abc");
+    redact_case("red_ghp", "ghp_ABC123 rest");
+    redact_case("red_pat", "github_pat_11ABC rest");
+    redact_case("red_akia", "AKIAIOSFODNN7EXAMPLE end");
+    redact_case("red_token_eq", "token=abc123&x=1");
+    redact_case("red_token_colon", "token: abc123");
+    redact_case("red_token_quoted", "\"token\": \"abc123\"");
+    redact_case("red_tokens_word", "tokens are nice");
+    redact_case("red_password", "password=hunter2 done");
+    redact_case("red_apikey", "api_key: 'xyz-9'");
+    redact_case("red_xapikey", "x-api-key: abc");
+    redact_case("red_secret_no_value", "secret: ");
+    redact_case("red_secret_punct", "secret: !bang");
+    redact_case("red_auth", "authorization=Basic abc");
+    redact_case("red_refresh", "refresh_token=zzz access_token=yyy");
+    redact_case("red_bearer_no_token", "Bearer ");
+    redact_case("red_sk_bare", "sk-");
+    redact_case("red_upper_key", "TOKEN=ABC");
+    redact_case("red_mixed", "a sk-live-1 b token: t2 c");
+
+    line(dl_lit("trunc_short"), dl_truncate(dl_lit("abc"), 500));
+    line(dl_lit("trunc_exact"), dl_truncate(dl_lit("abcde"), 5));
+    line(dl_lit("trunc_over"), dl_truncate(dl_lit("abcdef"), 5));
+    line(dl_lit("trunc_zero"), dl_truncate(dl_lit("abc"), 0));
+
+    line(dl_lit("ts1"), dl_timestamp(2026, 12, 19, 12, 0, 0));
+    line(dl_lit("ts2"), dl_timestamp(2026, 1, 2, 3, 4, 5));
+    line(dl_lit("clock1"), dl_clock(1, 2, 3, 4));
+    line(dl_lit("clock2"), dl_clock(23, 59, 58, 987));
+    line(dl_lit("clock_ms1"), dl_i64_s(dl_clock_ms(1000.1239)));
+    line(dl_lit("clock_ms2"), dl_i64_s(dl_clock_ms(1000.9999)));
+    line(dl_lit("clock_ms3"), dl_i64_s(dl_clock_ms(1000.0)));
+
+    line(dl_lit("os_plain"), norm_line(dl_os_description(dl_lit("Unix"), dl_lit("Linux"), dl_lit("6.8.0"), None, false), 0));
+    line(dl_lit("os_wsl_rel"), norm_line(dl_os_description(dl_lit("Unix"), dl_lit("Linux"), dl_lit("5.15-microsoft-standard"), None, false), 0));
+    line(dl_lit("os_wsl_distro"), norm_line(dl_os_description(dl_lit("Unix"), dl_lit("Linux"), dl_lit("6.8.0"), Some(dl_lit("Ubuntu")), false), 0));
+    line(dl_lit("os_empty"), norm_line(dl_os_description(dl_lit("Unix"), dl_lit(""), dl_lit(""), None, false), 0));
+    line(dl_lit("os_interop"), norm_line(dl_os_description(dl_lit("Unix"), dl_lit("Linux"), dl_lit("6.8.0"), None, true), 0));
+
+    // State machine scenarios (oracle drives the real module).
+    let os_line: Str = dl_os_description(dl_lit("Unix"), dl_lit("Linux"), dl_lit("7.0.0-58-generic"), None, false);
+    let s0: DlState = dl_unset();
+    bool_line("st_unset_enabled_noenv", dl_enabled(s0, None));
+    let i1: DlInit = dl_init_decision(s0, None, args0(), dl_lit("?"), dl_lit("<exe>"), dl_lit("/tmp/ococ-dl-oracle-log"), dl_lit("20261219-120000"), 4242, dl_lit(""), os_line, None, None);
+    line(dl_lit("st_init_off"), kind_s(i1.state.kind));
+    bool_line("st_off_enabled", dl_enabled(i1.state, Some(dl_lit("1"))));
+    line(dl_lit("st_off_path"), opt_s(dl_path(i1.state)));
+
+    let i2: DlInit = dl_init_decision(s0, Some(dl_lit("1")), args0(), dl_lit("9.9"), dl_lit("<exe>"), dl_lit("/tmp/ococ-dl-oracle-log"), dl_lit("20261219-120000"), 4242, dl_lit(""), os_line, None, None);
+    line(dl_lit("st_init_on"), kind_s(i2.state.kind));
+    line(dl_lit("st_on_basename"), mask_digits(basename_of(i2.state.path, 0), 0));
+    bool_line("st_on_enabled", dl_enabled(i2.state, None));
+    line(dl_lit("st_on_announce"), mask_digits(i2.announce, 0));
+    start_lines_case("st_on_lines", i2.start_lines);
+    line(dl_lit("log_line1"), strip_clock(dl_log_line(dl_lit("01:02:03.004"), dl_lit("hello token=abc123 end"))));
+    let i2b: DlInit = dl_init_decision(i2.state, Some(dl_lit("1")), args0(), dl_lit("9.9"), dl_lit("<exe>"), dl_lit("/tmp/ococ-dl-oracle-log"), dl_lit("20261219-120000"), 4242, dl_lit(""), os_line, None, None);
+    line(dl_lit("st_init_again_path"), mask_digits(basename_of(i2b.state.path, 0), 0));
+    line(dl_lit("st_init_again_lines"), dl_i64_s(len(i2b.start_lines)));
+
+    let i3: DlInit = dl_init_decision(s0, Some(dl_lit("0")), args2("--log-level", "debug"), dl_lit("?"), dl_lit("<exe>"), dl_lit("/tmp/ococ-dl-oracle-log"), dl_lit("20261219-120000"), 4242, dl_lit(""), os_line, None, None);
+    line(dl_lit("st_args_on"), kind_s(i3.state.kind));
+    line(dl_lit("st_args_announce"), i3.announce);
+
+    let i4: DlInit = dl_init_decision(s0, Some(dl_lit("1")), args0(), dl_lit("?"), dl_lit("<exe>"), dl_lit("/tmp/ococ-dl-oracle-log"), dl_lit("20261219-120000"), 4242, dl_lit("/tmp/ococ-dl-oracle-log/opencode-debug-20261219-120000-4242.log: Not a directory"), os_line, None, None);
+    line(dl_lit("st_open_fail"), kind_s(i4.state.kind));
+    line(dl_lit("st_open_fail_announce"), norm_open_fail(i4.announce));
+
+    let i5: DlInit = dl_ensure_decision(s0, Some(dl_lit("1")), dl_lit("/tmp/ococ-dl-oracle-log"), dl_lit("20261219-120000"), 4242, dl_lit(""), os_line, Some(dl_lit("sq")), Some(dl_lit("/bin/sq")), dl_lit("<exe>"));
+    line(dl_lit("st_ensure_on"), kind_s(i5.state.kind));
+    start_lines_case("st_ensure_lines", i5.start_lines);
+}
+
+fn strip_clock(s: Str) -> Str {
+    // Drop "HH:MM:SS.mmm " prefix and trailing newline.
+    return str_sub(s, 13, s.len - 14);
+}
+
+fn norm_open_fail(s: Str) -> Str {
+    let head: Str = dl_lit("opencode: debug log disabled, cannot open ");
+    if dlh_find_sub(s, dl_lit("Not a directory")) >= 0 {
+        return str_cat(head, dl_lit("<file>: Not a directory"));
+    };
+    return str_cat(head, dl_lit("<other>"));
+}
+
+fn redact_case(label: string, text: string) {
+    line(dl_lit(label), dl_redact(dl_lit(text)));
+}
+
+fn opt_s(v: Option<Str>) -> Str {
+    return match v { Some(s) => { s }, None => { dl_lit("<none>") } };
+}
+
+fn start_lines_case(label: string, lines: Vec<Str>) {
+    let out: Str = dl_lit("");
+    let i: i64 = 0;
+    while i < len(lines) {
+        if i > 0 { out = str_cat(out, dl_lit("~")); };
+        out = str_cat(out, norm_line(lines[i], 0));
+        i = i + 1;
+    }
+    line(dl_lit(label), out);
+}
