@@ -4,7 +4,9 @@ name: release-lowmem
 # - push a tag matching v*-lowmem* -> build linux-x64 + linux-arm64, publish a prerelease
 # - push to hark-lowmem-20261219 touching release files -> build only (no release)
 # - workflow_dispatch -> build only, or publish when `tag` is given;
-#   `build_windows` adds an experimental native windows-x64 (mingw) job.
+# Native windows-x64 is not built: notty 0.2.3 (native/winsize.c: sys/ioctl.h)
+# and lib/pty_stubs.c / lib/term_stubs.c / sqrequest/sq_stubs.c (pty.h,
+# termios) do not compile under mingw. Windows users: linux-x64 in WSL.
 on:
   push:
     tags: ['v*-lowmem*']
@@ -17,10 +19,6 @@ on:
         description: 'Release tag to create/publish (e.g. v2.5.1-0.1.61-lowmem1). Empty = build only.'
         required: false
         default: ''
-      build_windows:
-        description: 'Also try the experimental native windows-x64 (mingw) build'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -76,37 +74,9 @@ jobs:
             dist/*.debug
           if-no-files-found: error
 
-  windows:
-    name: build windows-x64 (experimental)
-    if: github.event_name == 'workflow_dispatch' && inputs.build_windows
-    runs-on: windows-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ocaml/setup-ocaml@v3
-        with:
-          ocaml-compiler: 4.14.1
-      - run: opam install . --deps-only -y
-      - name: build release tarball
-        shell: bash
-        run: |
-          v="${RELEASE_TAG#v}"
-          opam exec -- env VERSION="$v" bash release/build.sh --target windows-x64 --out dist
-      - name: smoke test
-        shell: bash
-        run: |
-          mkdir smoke && tar -xzf dist/cli-windows-x64-*.tgz -C smoke
-          smoke/package/bin/opencode.exe --version
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-windows-x64
-          path: |
-            dist/cli-*.tgz
-            dist/opencode-*.zip
-
   release:
-    needs: [build, windows]
-    if: always() && needs.build.result == 'success' && (startsWith(github.ref, 'refs/tags/') || inputs.tag != '')
+    needs: build
+    if: (startsWith(github.ref, 'refs/tags/') || inputs.tag != '')
     runs-on: ubuntu-22.04
     permissions:
       contents: write

@@ -20,10 +20,10 @@
 - `cli-<target>-<version>.tgz`：安装器格式（`package/bin/opencode` + `package/bin/sqrequest`）。
 - `opencode-<target>.tar.gz`：独立归档。
 - `*.debug`：分离的调试符号。`SHA256SUMS`：全部文件的 sha256。
-- linux-x64：Ubuntu 22.04 构建，glibc ≥ 2.31。
+- linux-x64：Ubuntu 22.04 构建，glibc ≥ 2.31（CI 实测最高符号版本 GLIBC_2.29）。
 - linux-arm64：Ubuntu 22.04 arm 构建，glibc ≥ 2.35（2.31 兼容垫片只在 x86_64 上）。
 
 ## 注意
 
 - 测量在 arm64 上完成；x86_64 除 CI 构建和 `--version` 冒烟测试外**未经测试**。
-- 暂无原生 Windows 构建（代码依赖 `pty.h`/termios）。Windows 用户可在 WSL 中使用 linux-x64 包。
+- 暂无原生 Windows 构建：依赖库 notty 0.2.3 本身在 mingw 下无法编译（`native/winsize.c` 需要 `sys/ioctl.h`），项目自身的 `lib/pty_stubs.c`、`lib/term_stubs.c`、`sqrequest/sq_stubs.c` 也依赖 `pty.h`/termios。Windows 用户可在 WSL 中使用 linux-x64 包。
