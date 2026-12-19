@@ -1,0 +1,895 @@
+// Live_overlay -- SLA port of lib/live_overlay.ml (live-text.ts
+// + live-tool-metadata.ts): deltas/progress are only published
+// as ephemeral events, so message reads overlay them onto the
+// running parts.
+//
+// The original keeps process-global Hashtbls; the port keeps
+// the same tables in explicit state values (GAPS.md G11).
+// Hashtbl replace/remove/find semantics map to assoc-Vec
+// operations with identical observable results. The Message.t
+// model below mirrors lib/message.ml's shapes for every field
+// the overlay reads or passes through; floats ride as u64 bit
+// patterns (G6). The full Message port is a later slice.
+@import "../../str_util/src/str_util.sla"
+@import "../../message/src/message.sla"
+
+// ---- Message model (lib/message.ml shapes) ----
+
+struct MsgModelRef {
+    id: Str,
+    provider_id: Str,
+    variant: Option<Str>,
+}
+
+struct MsgError {
+    type_: Str,
+    message: Str,
+    status: Option<i64>,
+    retry_after_ms: Option<i64>,
+}
+
+struct MsgTokens {
+    input: u64,
+    output: u64,
+    reasoning: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+enum MsgToolContent {
+    ToolText(Str),
+    ToolFile(MsgToolFile),
+}
+
+struct MsgToolFile {
+    uri: Str,
+    mime: Str,
+    name: Option<Str>,
+}
+
+struct MsgRunning {
+    input: Vec<JsonField>,
+    metadata: Vec<JsonField>,
+    data: Option<Json>,
+}
+
+struct MsgCompleted {
+    input: Vec<JsonField>,
+    content: Vec<MsgToolContent>,
+    metadata: Option<Vec<JsonField>>,
+}
+
+struct MsgToolError {
+    input: Vec<JsonField>,
+    error: MsgError,
+    content: Option<Vec<MsgToolContent>>,
+    metadata: Option<Vec<JsonField>>,
+}
+
+// Tool states are handles into per-variant state stores
+// (kind: 0 Streaming, 1 Running, 2 Completed, 3 Error):
+// constructing the by-value enum exceeds the referee limit
+// (G14).
+struct ToolStateRef {
+    kind: i64,
+    index: i64,
+}
+
+struct MsgTextPart {
+    text: Str,
+    native: Option<Vec<JsonField>>,
+}
+
+struct MsgReasoningPart {
+    text: Str,
+    native: Option<Vec<JsonField>>,
+    time_created: Option<i64>,
+    time_completed: Option<i64>,
+}
+
+struct MsgCompactionPart {
+    provider: Str,
+    id: Option<Str>,
+    encrypted: Option<Str>,
+    text: Option<Str>,
+}
+
+struct MsgToolPart {
+    id: Str,
+    name: Str,
+    executed: Option<bool>,
+    native: Option<Vec<JsonField>>,
+    state: ToolStateRef,
+    time_created: i64,
+    time_ran: Option<i64>,
+    time_completed: Option<i64>,
+}
+
+// Content parts are handles into per-variant part stores
+// (kind: 0 Text, 1 Reasoning, 2 CompactionPart, 3 Tool):
+// a Vec<MsgContent> of by-value variants generates >5000
+// instructions of copy glue in any function that pushes or
+// returns it (GAPS.md G14).
+struct ContentRef {
+    kind: i64,
+    index: i64,
+}
+
+struct MsgBase {
+    id: Str,
+    metadata: Option<Vec<JsonField>>,
+    time_created: i64,
+}
+
+struct MsgSnapshot {
+    start: Option<Str>,
+    end_: Option<Str>,
+    files: Option<Vec<Str>>,
+}
+
+struct MsgRetry {
+    attempt: i64,
+    at: i64,
+    error: MsgError,
+}
+
+struct MsgAssistant {
+    base: MsgBase,
+    agent: Str,
+    model: MsgModelRef,
+    credential_id: Option<Str>,
+    content: Vec<ContentRef>,
+    snapshot: Option<MsgSnapshot>,
+    finish: Option<Str>,
+    raw_finish: Option<Str>,
+    native: Option<Vec<JsonField>>,
+    cost: Option<u64>,
+    tokens: Option<MsgTokens>,
+    error: Option<MsgError>,
+    retry: Option<MsgRetry>,
+    time_first_token: Option<i64>,
+    time_streamed: Option<i64>,
+    time_completed: Option<i64>,
+}
+
+struct MsgUser {
+    base: MsgBase,
+    text: Str,
+    files: Option<Vec<Json>>,
+    agents: Option<Vec<Json>>,
+    skills: Option<Vec<Json>>,
+}
+
+struct MsgSystem {
+    base: MsgBase,
+    text: Str,
+    description: Option<Str>,
+}
+
+struct MsgAgentSelected {
+    base: MsgBase,
+    agent: Str,
+    previous: Option<Str>,
+}
+
+struct MsgModelSelected {
+    base: MsgBase,
+    model: MsgModelRef,
+    previous: Option<MsgModelRef>,
+}
+
+struct MsgIdle {
+    base: MsgBase,
+    outcome: Str,
+    error: Option<MsgError>,
+}
+
+struct MsgCompactionCompleted {
+    model: Option<MsgModelRef>,
+    credential_id: Option<Str>,
+    native_messages: Option<Vec<Json>>,
+    native_extra: Vec<JsonField>,
+    summary: Str,
+    cost: Option<u64>,
+    tokens: Option<MsgTokens>,
+}
+
+struct MsgCompactionFailed {
+    error: MsgError,
+    cost: Option<u64>,
+    tokens: Option<MsgTokens>,
+}
+
+enum MsgCompactionStatus {
+    Running(Str),
+    Completed(MsgCompactionCompleted),
+    Failed(MsgCompactionFailed),
+}
+
+struct MsgCompaction {
+    base: MsgBase,
+    reason: Str,
+    status: MsgCompactionStatus,
+}
+
+struct MsgLocationRef {
+    directory: Str,
+    workspace_id: Option<Str>,
+}
+
+struct MsgPrevLocation {
+    location: MsgLocationRef,
+    project_id: Option<Str>,
+    subpath: Option<Str>,
+}
+
+struct MsgLocationSwitched {
+    base: MsgBase,
+    location: MsgLocationRef,
+    project_id: Option<Str>,
+    subpath: Option<Str>,
+    previous: Option<MsgPrevLocation>,
+}
+
+struct MsgSkill {
+    base: MsgBase,
+    skill: Str,
+    name: Str,
+    text: Str,
+}
+
+struct MsgShellOutput {
+    output: Str,
+    cursor: i64,
+    size: i64,
+    truncated: bool,
+}
+
+struct MsgShell {
+    base: MsgBase,
+    shell_id: Str,
+    command: Str,
+    status: Str,
+    exit: Option<u64>,
+    output: Option<MsgShellOutput>,
+    time_completed: Option<i64>,
+}
+
+
+// MsgMessage is a handle (kind + index) into per-variant
+// message stores, not a
+// by-value enum: a by-value 11-variant enum whose Assistant
+// payload is a 16-field record generates >5000 instructions of
+// copy/drop glue in any function that constructs or matches it
+// by value (SA referee limit, GAPS.md G14). The handle model
+// preserves the original's functional semantics: overlay
+// clones the assistant entry field-by-field (borrow copies)
+// and returns a handle to the clone; the original entry is
+// untouched. Kinds follow lib/message.ml variant order.
+struct MsgMessage {
+    kind: i64,
+    index: i64,
+}
+
+fn msg_empty_assistant() -> MsgAssistant {
+    return MsgAssistant {
+        base: MsgBase { id: str_empty(), metadata: None, time_created: 0 },
+        agent: str_empty(),
+        model: MsgModelRef { id: str_empty(), provider_id: str_empty(), variant: None },
+        credential_id: None,
+        content: Vec::new(),
+        snapshot: None,
+        finish: None,
+        raw_finish: None,
+        native: None,
+        cost: None,
+        tokens: None,
+        error: None,
+        retry: None,
+        time_first_token: None,
+        time_streamed: None,
+        time_completed: None,
+    };
+}
+
+// ---- borrow field copies (clone support) ----
+
+fn copy_json(j: &Json) -> Json {
+    return match j {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(n) => { Json::Int(n) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(s) => { Json::Text(s) },
+        Json::Arr(items) => {
+            let out: Vec<Json> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                out.push(copy_json(&items[i]));
+                i = i + 1;
+            }
+            Json::Arr(out)
+        },
+        Json::Obj(fields) => { Json::Obj(copy_fields(&fields)) }
+    };
+}
+
+fn copy_fields(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: copy_json(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn copy_opt_fields(v: &Option<Vec<JsonField>>) -> Option<Vec<JsonField>> {
+    return match v {
+        Some(f) => { Some(copy_fields(&f)) },
+        None => { None }
+    };
+}
+
+fn copy_opt_str(v: &Option<Str>) -> Option<Str> {
+    return match v {
+        Some(s) => { Some(s) },
+        None => { None }
+    };
+}
+
+fn copy_opt_i64(v: &Option<i64>) -> Option<i64> {
+    return match v {
+        Some(n) => { Some(n) },
+        None => { None }
+    };
+}
+
+fn copy_opt_bool(v: &Option<bool>) -> Option<bool> {
+    return match v {
+        Some(b) => { Some(b) },
+        None => { None }
+    };
+}
+
+fn copy_opt_bits(v: &Option<u64>) -> Option<u64> {
+    return match v {
+        Some(b) => { Some(b) },
+        None => { None }
+    };
+}
+
+fn copy_error(e: &MsgError) -> MsgError {
+    return MsgError {
+        type_: e.type_,
+        message: e.message,
+        status: copy_opt_i64(&e.status),
+        retry_after_ms: copy_opt_i64(&e.retry_after_ms),
+    };
+}
+
+fn copy_opt_error(v: &Option<MsgError>) -> Option<MsgError> {
+    return match v {
+        Some(e) => { Some(copy_error(&e)) },
+        None => { None }
+    };
+}
+
+fn copy_tokens(t: &MsgTokens) -> MsgTokens {
+    return MsgTokens {
+        input: t.input,
+        output: t.output,
+        reasoning: t.reasoning,
+        cache_read: t.cache_read,
+        cache_write: t.cache_write,
+    };
+}
+
+fn copy_opt_tokens(v: &Option<MsgTokens>) -> Option<MsgTokens> {
+    return match v {
+        Some(t) => { Some(copy_tokens(&t)) },
+        None => { None }
+    };
+}
+
+fn copy_model(m: &MsgModelRef) -> MsgModelRef {
+    return MsgModelRef {
+        id: m.id,
+        provider_id: m.provider_id,
+        variant: copy_opt_str(&m.variant),
+    };
+}
+
+fn copy_base(b: &MsgBase) -> MsgBase {
+    return MsgBase {
+        id: b.id,
+        metadata: copy_opt_fields(&b.metadata),
+        time_created: b.time_created,
+    };
+}
+
+fn copy_tool_content(c: &MsgToolContent) -> MsgToolContent {
+    return match c {
+        MsgToolContent::ToolText(t) => { MsgToolContent::ToolText(t) },
+        MsgToolContent::ToolFile(f) => {
+            MsgToolContent::ToolFile(MsgToolFile {
+                uri: f.uri,
+                mime: f.mime,
+                name: copy_opt_str(&f.name),
+            })
+        }
+    };
+}
+
+fn copy_tool_contents(v: &Vec<MsgToolContent>) -> Vec<MsgToolContent> {
+    let out: Vec<MsgToolContent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(copy_tool_content(&v[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn copy_opt_tool_contents(v: &Option<Vec<MsgToolContent>>) -> Option<Vec<MsgToolContent>> {
+    return match v {
+        Some(cs) => { Some(copy_tool_contents(&cs)) },
+        None => { None }
+    };
+}
+
+fn empty_running() -> MsgRunning {
+    return MsgRunning { input: Vec::new(), metadata: Vec::new(), data: None };
+}
+
+fn empty_completed() -> MsgCompleted {
+    return MsgCompleted { input: Vec::new(), content: Vec::new(), metadata: None };
+}
+
+fn empty_tool_error() -> MsgToolError {
+    return MsgToolError {
+        input: Vec::new(),
+        error: MsgError { type_: str_empty(), message: str_empty(), status: None, retry_after_ms: None },
+        content: None,
+        metadata: None,
+    };
+}
+
+fn clone_running_input(runnings: &Vec<MsgRunning>, index: i64) -> i64 {
+    runnings.push(empty_running());
+    let dst: i64 = len(runnings) - 1;
+    runnings[dst].input = copy_fields(&runnings[index].input);
+    return dst;
+}
+
+fn clone_running_metadata(runnings: &Vec<MsgRunning>, index: i64, dst: i64) {
+    runnings[dst].metadata = copy_fields(&runnings[index].metadata);
+}
+
+fn clone_running_data(runnings: &Vec<MsgRunning>, index: i64, dst: i64) {
+    runnings[dst].data = match runnings[index].data {
+        Some(j) => { Some(copy_json(&j)) },
+        None => { None }
+    };
+}
+
+fn clone_running(runnings: &Vec<MsgRunning>, index: i64) -> i64 {
+    let dst: i64 = clone_running_input(runnings, index);
+    clone_running_metadata(runnings, index, dst);
+    clone_running_data(runnings, index, dst);
+    return dst;
+}
+
+fn clone_completed_input(completeds: &Vec<MsgCompleted>, index: i64) -> i64 {
+    completeds.push(empty_completed());
+    let dst: i64 = len(completeds) - 1;
+    completeds[dst].input = copy_fields(&completeds[index].input);
+    return dst;
+}
+
+fn clone_completed_content(completeds: &Vec<MsgCompleted>, index: i64, dst: i64) {
+    completeds[dst].content = copy_tool_contents(&completeds[index].content);
+}
+
+fn clone_completed_metadata(completeds: &Vec<MsgCompleted>, index: i64, dst: i64) {
+    completeds[dst].metadata = copy_opt_fields(&completeds[index].metadata);
+}
+
+fn clone_completed(completeds: &Vec<MsgCompleted>, index: i64) -> i64 {
+    let dst: i64 = clone_completed_input(completeds, index);
+    clone_completed_content(completeds, index, dst);
+    clone_completed_metadata(completeds, index, dst);
+    return dst;
+}
+
+fn clone_tool_error_input(errors: &Vec<MsgToolError>, index: i64) -> i64 {
+    errors.push(empty_tool_error());
+    let dst: i64 = len(errors) - 1;
+    errors[dst].input = copy_fields(&errors[index].input);
+    return dst;
+}
+
+fn clone_tool_error_error(errors: &Vec<MsgToolError>, index: i64, dst: i64) {
+    errors[dst].error = copy_error(&errors[index].error);
+}
+
+fn clone_tool_error_content(errors: &Vec<MsgToolError>, index: i64, dst: i64) {
+    errors[dst].content = copy_opt_tool_contents(&errors[index].content);
+}
+
+fn clone_tool_error_metadata(errors: &Vec<MsgToolError>, index: i64, dst: i64) {
+    errors[dst].metadata = copy_opt_fields(&errors[index].metadata);
+}
+
+fn clone_tool_error(errors: &Vec<MsgToolError>, index: i64) -> i64 {
+    let dst: i64 = clone_tool_error_input(errors, index);
+    clone_tool_error_error(errors, index, dst);
+    clone_tool_error_content(errors, index, dst);
+    clone_tool_error_metadata(errors, index, dst);
+    return dst;
+}
+
+fn copy_content(v: &Vec<ContentRef>) -> Vec<ContentRef> {
+    let out: Vec<ContentRef> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(ContentRef { kind: v[i].kind, index: v[i].index });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn copy_snapshot(v: &Option<MsgSnapshot>) -> Option<MsgSnapshot> {
+    return match v {
+        Some(sn) => {
+            Some(MsgSnapshot {
+                start: copy_opt_str(&sn.start),
+                end_: copy_opt_str(&sn.end_),
+                files: match sn.files {
+                    Some(fs) => {
+                        let out: Vec<Str> = Vec::new();
+                        let i: i64 = 0;
+                        while i < len(fs) {
+                            out.push(fs[i]);
+                            i = i + 1;
+                        }
+                        Some(out)
+                    },
+                    None => { None }
+                },
+            })
+        },
+        None => { None }
+    };
+}
+
+fn copy_retry(v: &Option<MsgRetry>) -> Option<MsgRetry> {
+    return match v {
+        Some(r) => {
+            Some(MsgRetry {
+                attempt: r.attempt,
+                at: r.at,
+                error: copy_error(&r.error),
+            })
+        },
+        None => { None }
+    };
+}
+
+fn copy_assistant_head(dst: &MsgAssistant, src: &MsgAssistant) {
+    dst.base = copy_base(&src.base);
+    dst.agent = src.agent;
+    dst.model = copy_model(&src.model);
+    dst.credential_id = copy_opt_str(&src.credential_id);
+    dst.snapshot = copy_snapshot(&src.snapshot);
+    dst.finish = copy_opt_str(&src.finish);
+    dst.raw_finish = copy_opt_str(&src.raw_finish);
+    dst.native = copy_opt_fields(&src.native);
+}
+
+fn copy_assistant_tail(dst: &MsgAssistant, src: &MsgAssistant) {
+    dst.cost = copy_opt_bits(&src.cost);
+    dst.tokens = copy_opt_tokens(&src.tokens);
+    dst.error = copy_opt_error(&src.error);
+    dst.retry = copy_retry(&src.retry);
+    dst.time_first_token = copy_opt_i64(&src.time_first_token);
+    dst.time_streamed = copy_opt_i64(&src.time_streamed);
+    dst.time_completed = copy_opt_i64(&src.time_completed);
+}
+
+// Clone an assistant entry into a fresh slot; returns the new
+// index. Content refs are shared with the source (parts are
+// immutable; overlay copies the one part it changes). The
+// source entry is untouched, matching the original's new
+// message value.
+fn msg_clone_assistant(assistants: &Vec<MsgAssistant>, index: i64) -> i64 {
+    assistants.push(msg_empty_assistant());
+    let dst: i64 = len(assistants) - 1;
+    copy_assistant_head(&assistants[dst], &assistants[index]);
+    copy_assistant_tail(&assistants[dst], &assistants[index]);
+    assistants[dst].content = copy_content(&assistants[index].content);
+    return dst;
+}
+
+// ---- Live_text ----
+
+struct LtEntry {
+    message_id: Str,
+    text: Str,
+}
+
+struct LtState {
+    live: Vec<LtEntry>,
+}
+
+fn lt_new() -> LtState {
+    return LtState { live: Vec::new() };
+}
+
+fn lt_index(state: &LtState, message_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.live) {
+        if str_equal(state.live[i].message_id, message_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn lt_set(state: &LtState, message_id: Str, text: Str) {
+    let idx: i64 = lt_index(state, message_id);
+    if idx >= 0 {
+        state.live[idx] = LtEntry { message_id: message_id, text: text };
+    } else {
+        state.live.push(LtEntry { message_id: message_id, text: text });
+    };
+}
+
+fn lt_append(state: &LtState, message_id: Str, delta: Str) {
+    let idx: i64 = lt_index(state, message_id);
+    if idx >= 0 {
+        state.live[idx] = LtEntry {
+            message_id: message_id,
+            text: str_cat(state.live[idx].text, delta),
+        };
+    };
+}
+
+fn lt_clear(state: &LtState, message_id: Str) {
+    let idx: i64 = lt_index(state, message_id);
+    if idx < 0 { return; };
+    let kept: Vec<LtEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.live) {
+        if i != idx { kept.push(state.live[i]); };
+        i = i + 1;
+    }
+    state.live = kept;
+}
+
+
+// ---- Live_tool_metadata ----
+
+struct LtmCall {
+    call_id: Str,
+    metadata: Vec<JsonField>,
+}
+
+struct LtmEntry {
+    message_id: Str,
+    calls: Vec<LtmCall>,
+}
+
+struct LtmState {
+    live: Vec<LtmEntry>,
+}
+
+fn ltm_new() -> LtmState {
+    return LtmState { live: Vec::new() };
+}
+
+fn ltm_index(state: &LtmState, message_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.live) {
+        if str_equal(state.live[i].message_id, message_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ltm_call_index(calls: &Vec<LtmCall>, call_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(calls) {
+        if str_equal(calls[i].call_id, call_id) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ltm_set(state: &LtmState, message_id: Str, call_id: Str, metadata: Vec<JsonField>) {
+    let idx: i64 = ltm_index(state, message_id);
+    if idx < 0 {
+        state.live.push(LtmEntry { message_id: message_id, calls: Vec::new() });
+        idx = len(state.live) - 1;
+    };
+    let cidx: i64 = ltm_call_index(&state.live[idx].calls, call_id);
+    if cidx >= 0 {
+        state.live[idx].calls[cidx] = LtmCall { call_id: call_id, metadata: metadata };
+    } else {
+        state.live[idx].calls.push(LtmCall { call_id: call_id, metadata: metadata });
+    };
+}
+
+// call_id None clears the whole message entry; Some removes
+// that call and drops the entry when its call table empties.
+fn ltm_remove_entry(state: &LtmState, idx: i64) {
+    let kept: Vec<LtmEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.live) {
+        if i != idx { kept.push(state.live[i]); };
+        i = i + 1;
+    }
+    state.live = kept;
+}
+
+fn ltm_clear_call(state: &LtmState, idx: i64, cid: Str) {
+    let kept_calls: Vec<LtmCall> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.live[idx].calls) {
+        if !str_equal(state.live[idx].calls[i].call_id, cid) {
+            kept_calls.push(state.live[idx].calls[i]);
+        };
+        i = i + 1;
+    }
+    if len(kept_calls) == 0 {
+        ltm_remove_entry(state, idx);
+    } else {
+        state.live[idx] = LtmEntry {
+            message_id: state.live[idx].message_id,
+            calls: kept_calls,
+        };
+    };
+}
+
+fn ltm_clear(state: &LtmState, message_id: Str, call_id: Option<Str>) {
+    let idx: i64 = ltm_index(state, message_id);
+    if idx < 0 { return; };
+    match call_id {
+        None => { ltm_remove_entry(state, idx); },
+        Some(cid) => { ltm_clear_call(state, idx, cid); }
+    }
+}
+
+fn ltm_assoc(fields: &Vec<JsonField>, key: Str) -> Option<Json> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return Some(copy_json(&fields[i].value)); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ltm_mem_assoc(fields: &Vec<JsonField>, key: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// { ...state.metadata, ...metadata }: later keys win, first-seen
+// key order kept, matching JS object spread. (List.assoc_opt
+// takes the first overlay occurrence for a base key; overlay
+// entries whose key is absent from base are appended in order,
+// duplicates included.)
+fn ltm_merge(base: Vec<JsonField>, overlay: Vec<JsonField>) -> Vec<JsonField> {
+    let merged: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(base) {
+        let value: Json = match ltm_assoc(&overlay, base[i].key) {
+            Some(v) => { v },
+            None => { copy_json(&base[i].value) }
+        };
+        merged.push(JsonField { key: base[i].key, value: value });
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(overlay) {
+        if !ltm_mem_assoc(&base, overlay[i].key) {
+            merged.push(JsonField {
+                key: overlay[i].key,
+                value: copy_json(&overlay[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    return merged;
+}
+
+// Position of the last Text part, or -1 (the original's find
+// returns the last Text position).
+fn lt_last_text_index(content: &Vec<ContentRef>) -> i64 {
+    let found: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(content) {
+        if content[i].kind == 0 { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn lt_overlay(assistants: &Vec<MsgAssistant>, texts: &Vec<MsgTextPart>, state: &LtState, message: MsgMessage) -> MsgMessage {
+    if message.kind != 1 { return message; };
+    let src: i64 = message.index;
+    let idx: i64 = lt_index(state, assistants[src].base.id);
+    if idx < 0 { return message; };
+    let pos: i64 = lt_last_text_index(&assistants[src].content);
+    if pos < 0 { return message; };
+    let dst: i64 = msg_clone_assistant(assistants, src);
+    let old: i64 = assistants[dst].content[pos].index;
+    texts.push(MsgTextPart {
+        text: state.live[idx].text,
+        native: copy_opt_fields(&texts[old].native),
+    });
+    assistants[dst].content[pos] = ContentRef { kind: 0, index: len(texts) - 1 };
+    return MsgMessage { kind: 1, index: dst };
+}
+
+fn empty_tool_part() -> MsgToolPart {
+    return MsgToolPart {
+        id: str_empty(),
+        name: str_empty(),
+        executed: None,
+        native: None,
+        state: ToolStateRef { kind: 0, index: 0 },
+        time_created: 0,
+        time_ran: None,
+        time_completed: None,
+    };
+}
+
+fn clone_tool_part_head(tools: &Vec<MsgToolPart>, tidx: i64) -> i64 {
+    tools.push(empty_tool_part());
+    let dst: i64 = len(tools) - 1;
+    tools[dst].id = tools[tidx].id;
+    tools[dst].name = tools[tidx].name;
+    tools[dst].executed = copy_opt_bool(&tools[tidx].executed);
+    tools[dst].native = copy_opt_fields(&tools[tidx].native);
+    return dst;
+}
+
+fn clone_tool_part_tail(tools: &Vec<MsgToolPart>, tidx: i64, dst: i64, nridx: i64) {
+    tools[dst].state = ToolStateRef { kind: 1, index: nridx };
+    tools[dst].time_created = tools[tidx].time_created;
+    tools[dst].time_ran = copy_opt_i64(&tools[tidx].time_ran);
+    tools[dst].time_completed = copy_opt_i64(&tools[tidx].time_completed);
+}
+
+fn ltm_overlay_tool(assistants: &Vec<MsgAssistant>, tools: &Vec<MsgToolPart>, runnings: &Vec<MsgRunning>, state: &LtmState, sidx: i64, dst: i64, pos: i64) {
+    let tidx: i64 = assistants[dst].content[pos].index;
+    if tools[tidx].state.kind != 1 { return; };
+    let ridx: i64 = tools[tidx].state.index;
+    let cidx: i64 = ltm_call_index(&state.live[sidx].calls, tools[tidx].id);
+    if cidx < 0 { return; };
+    let nridx: i64 = clone_running(runnings, ridx);
+    runnings[nridx].metadata = ltm_merge(runnings[ridx].metadata, state.live[sidx].calls[cidx].metadata);
+    let ntidx: i64 = clone_tool_part_head(tools, tidx);
+    clone_tool_part_tail(tools, tidx, ntidx, nridx);
+    assistants[dst].content[pos] = ContentRef { kind: 3, index: ntidx };
+}
+
+fn ltm_overlay(assistants: &Vec<MsgAssistant>, tools: &Vec<MsgToolPart>, runnings: &Vec<MsgRunning>, state: &LtmState, message: MsgMessage) -> MsgMessage {
+    if message.kind != 1 { return message; };
+    let src: i64 = message.index;
+    let sidx: i64 = ltm_index(state, assistants[src].base.id);
+    if sidx < 0 { return message; };
+    let dst: i64 = msg_clone_assistant(assistants, src);
+    let i: i64 = 0;
+    while i < len(assistants[dst].content) {
+        if assistants[dst].content[i].kind == 3 {
+            ltm_overlay_tool(assistants, tools, runnings, state, sidx, dst, i);
+        };
+        i = i + 1;
+    }
+    return MsgMessage { kind: 1, index: dst };
+}

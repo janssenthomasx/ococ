@@ -1,0 +1,8 @@
+name = "live_overlay"
+deps = ["str_util", "message"]
+entry = "src/live_overlay.sla"
+oracle = "lib/live_overlay.ml"
+# Carries the minimal Message.t model live_overlay touches
+# (base/content/tool shapes from lib/message.ml); the full
+# Message port is a later slice. Process-global tables become
+# explicit state values (GAPS.md G11).

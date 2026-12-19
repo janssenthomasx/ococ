@@ -1,0 +1,1024 @@
+// Differential harness for the live_overlay crate (handle
+// model). Renders messages canonically from the stores and
+// mirrors live_overlay_oracle.ml line for line.
+@import "../src/live_overlay.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 && b != 34 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92); out.push(92);
+        } else if b == 34 {
+            out.push(92); out.push(34);
+        } else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn qs(s: Str) -> Str {
+    return str_cat(str_cat(lit("\""), esc(s)), lit("\""));
+}
+
+fn is(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+fn us(n: u64) -> Str { return str_from_string(format("{}", n as i64)); }
+
+fn bs(v: bool) -> Str {
+    if v { return lit("true"); };
+    return lit("false");
+}
+
+fn opt_s(v: &Option<Str>) -> Str {
+    return match v {
+        Some(s) => { qs(s) },
+        None => { lit("-") }
+    };
+}
+
+fn opt_i(v: &Option<i64>) -> Str {
+    return match v {
+        Some(n) => { is(n) },
+        None => { lit("-") }
+    };
+}
+
+fn opt_b(v: &Option<bool>) -> Str {
+    return match v {
+        Some(b) => { bs(b) },
+        None => { lit("-") }
+    };
+}
+
+fn opt_bits(v: &Option<u64>) -> Str {
+    return match v {
+        Some(b) => { us(b) },
+        None => { lit("-") }
+    };
+}
+
+fn r_json(j: &Json) -> Str {
+    return match j {
+        Json::Null => { lit("null") },
+        Json::Bool(b) => { bs(b) },
+        Json::Int(n) => { is(n) },
+        Json::Float(bits) => { str_cat(lit("f"), us(bits)) },
+        Json::Text(s) => { qs(s) },
+        Json::Arr(items) => {
+            let s: Str = lit("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { s = str_cat(s, lit(",")); };
+                s = str_cat(s, r_json(&items[i]));
+                i = i + 1;
+            }
+            str_cat(s, lit("]"))
+        },
+        Json::Obj(fields) => { r_fields(&fields) }
+    };
+}
+
+fn r_fields(fields: &Vec<JsonField>) -> Str {
+    let s: Str = lit("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, qs(fields[i].key));
+        s = str_cat(s, lit(":"));
+        s = str_cat(s, r_json(&fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(s, lit("}"));
+}
+
+fn r_opt_fields(v: &Option<Vec<JsonField>>) -> Str {
+    return match v {
+        Some(f) => { r_fields(&f) },
+        None => { lit("-") }
+    };
+}
+
+fn r_opt_jsons(v: &Option<Vec<Json>>) -> Str {
+    return match v {
+        Some(items) => {
+            let s: Str = lit("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { s = str_cat(s, lit(",")); };
+                s = str_cat(s, r_json(&items[i]));
+                i = i + 1;
+            }
+            str_cat(s, lit("]"))
+        },
+        None => { lit("-") }
+    };
+}
+
+fn r_error(e: &MsgError) -> Str {
+    let s: Str = lit("err(");
+    s = str_cat(s, qs(e.type_));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(e.message));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_i(&e.status));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_i(&e.retry_after_ms));
+    return str_cat(s, lit(")"));
+}
+
+fn r_opt_error(v: &Option<MsgError>) -> Str {
+    return match v {
+        Some(e) => { r_error(&e) },
+        None => { lit("-") }
+    };
+}
+
+fn r_tokens(t: &MsgTokens) -> Str {
+    let s: Str = lit("tok(");
+    s = str_cat(s, us(t.input));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, us(t.output));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, us(t.reasoning));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, us(t.cache_read));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, us(t.cache_write));
+    return str_cat(s, lit(")"));
+}
+
+fn r_opt_tokens(v: &Option<MsgTokens>) -> Str {
+    return match v {
+        Some(t) => { r_tokens(&t) },
+        None => { lit("-") }
+    };
+}
+
+fn r_model(m: &MsgModelRef) -> Str {
+    let s: Str = lit("model(");
+    s = str_cat(s, qs(m.id));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(m.provider_id));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&m.variant));
+    return str_cat(s, lit(")"));
+}
+
+fn r_opt_model(v: &Option<MsgModelRef>) -> Str {
+    return match v {
+        Some(m) => { r_model(&m) },
+        None => { lit("-") }
+    };
+}
+
+fn r_tool_content(c: &MsgToolContent) -> Str {
+    return match c {
+        MsgToolContent::ToolText(t) => { str_cat(str_cat(lit("tt("), qs(t)), lit(")")) },
+        MsgToolContent::ToolFile(f) => {
+            let s: Str = lit("tf(");
+            s = str_cat(s, qs(f.uri));
+            s = str_cat(s, lit(","));
+            s = str_cat(s, qs(f.mime));
+            s = str_cat(s, lit(","));
+            s = str_cat(s, opt_s(&f.name));
+            str_cat(s, lit(")"))
+        }
+    };
+}
+
+fn r_tool_contents(v: &Vec<MsgToolContent>) -> Str {
+    let s: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, r_tool_content(&v[i]));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn r_running(r: &MsgRunning) -> Str {
+    let s: Str = lit("running(");
+    s = str_cat(s, r_fields(&r.input));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_fields(&r.metadata));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, match r.data {
+        Some(j) => { r_json(&j) },
+        None => { lit("-") }
+    });
+    return str_cat(s, lit(")"));
+}
+
+fn r_completed(c: &MsgCompleted) -> Str {
+    let s: Str = lit("completed(");
+    s = str_cat(s, r_fields(&c.input));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_tool_contents(&c.content));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_fields(&c.metadata));
+    return str_cat(s, lit(")"));
+}
+
+fn r_tool_error(e: &MsgToolError) -> Str {
+    let s: Str = lit("error(");
+    s = str_cat(s, r_fields(&e.input));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_error(&e.error));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, match e.content {
+        Some(cs) => { r_tool_contents(&cs) },
+        None => { lit("-") }
+    });
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_fields(&e.metadata));
+    return str_cat(s, lit(")"));
+}
+
+fn r_state(streamings: &Vec<Str>, runnings: &Vec<MsgRunning>, completeds: &Vec<MsgCompleted>, errors: &Vec<MsgToolError>, st: ToolStateRef) -> Str {
+    if st.kind == 0 {
+        return str_cat(str_cat(lit("streaming("), qs(streamings[st.index])), lit(")"));
+    };
+    if st.kind == 1 { return r_running(&runnings[st.index]); };
+    if st.kind == 2 { return r_completed(&completeds[st.index]); };
+    return r_tool_error(&errors[st.index]);
+}
+
+fn r_text_part(t: &MsgTextPart) -> Str {
+    let s: Str = lit("text(");
+    s = str_cat(s, qs(t.text));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_fields(&t.native));
+    return str_cat(s, lit(")"));
+}
+
+fn r_reasoning_part(r: &MsgReasoningPart) -> Str {
+    let s: Str = lit("reasoning(");
+    s = str_cat(s, qs(r.text));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_fields(&r.native));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_i(&r.time_created));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_i(&r.time_completed));
+    return str_cat(s, lit(")"));
+}
+
+fn r_cpart(p: &MsgCompactionPart) -> Str {
+    let s: Str = lit("cpart(");
+    s = str_cat(s, qs(p.provider));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&p.id));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&p.encrypted));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&p.text));
+    return str_cat(s, lit(")"));
+}
+
+fn r_tool_part(streamings: &Vec<Str>, runnings: &Vec<MsgRunning>, completeds: &Vec<MsgCompleted>, errors: &Vec<MsgToolError>, t: &MsgToolPart) -> Str {
+    let s: Str = lit("tool(");
+    s = str_cat(s, qs(t.id));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(t.name));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_b(&t.executed));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_fields(&t.native));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_state(streamings, runnings, completeds, errors, t.state));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, is(t.time_created));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_i(&t.time_ran));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_i(&t.time_completed));
+    return str_cat(s, lit(")"));
+}
+
+fn r_base(b: &MsgBase) -> Str {
+    let s: Str = lit("base(");
+    s = str_cat(s, qs(b.id));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_fields(&b.metadata));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, is(b.time_created));
+    return str_cat(s, lit(")"));
+}
+
+fn r_snapshot(v: &Option<MsgSnapshot>) -> Str {
+    return match v {
+        Some(sn) => {
+            let s: Str = lit("snap(");
+            s = str_cat(s, opt_s(&sn.start));
+            s = str_cat(s, lit(","));
+            s = str_cat(s, opt_s(&sn.end_));
+            s = str_cat(s, lit(","));
+            s = str_cat(s, match sn.files {
+                Some(fs) => {
+                    let t: Str = lit("[");
+                    let i: i64 = 0;
+                    while i < len(fs) {
+                        if i > 0 { t = str_cat(t, lit(",")); };
+                        t = str_cat(t, qs(fs[i]));
+                        i = i + 1;
+                    }
+                    str_cat(t, lit("]"))
+                },
+                None => { lit("-") }
+            });
+            str_cat(s, lit(")"))
+        },
+        None => { lit("-") }
+    };
+}
+
+fn r_retry(v: &Option<MsgRetry>) -> Str {
+    return match v {
+        Some(r) => {
+            let s: Str = lit("retry(");
+            s = str_cat(s, is(r.attempt));
+            s = str_cat(s, lit(","));
+            s = str_cat(s, is(r.at));
+            s = str_cat(s, lit(","));
+            s = str_cat(s, r_error(&r.error));
+            str_cat(s, lit(")"))
+        },
+        None => { lit("-") }
+    };
+}
+
+fn r_content(texts: &Vec<MsgTextPart>, reasonings: &Vec<MsgReasoningPart>, cparts: &Vec<MsgCompactionPart>, tools: &Vec<MsgToolPart>, streamings: &Vec<Str>, runnings: &Vec<MsgRunning>, completeds: &Vec<MsgCompleted>, errors: &Vec<MsgToolError>, r: ContentRef) -> Str {
+    if r.kind == 0 { return r_text_part(&texts[r.index]); };
+    if r.kind == 1 { return r_reasoning_part(&reasonings[r.index]); };
+    if r.kind == 2 { return r_cpart(&cparts[r.index]); };
+    return r_tool_part(streamings, runnings, completeds, errors, &tools[r.index]);
+}
+
+fn r_assistant_head(m: &MsgAssistant) -> Str {
+    let s: Str = lit("assistant(");
+    s = str_cat(s, r_base(&m.base));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(m.agent));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_model(&m.model));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&m.credential_id));
+    s = str_cat(s, lit(",["));
+    return s;
+}
+
+fn r_assistant_tail(m: &MsgAssistant) -> Str {
+    let s: Str = lit("],");
+    s = str_cat(s, r_snapshot(&m.snapshot));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&m.finish));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&m.raw_finish));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_fields(&m.native));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_bits(&m.cost));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_tokens(&m.tokens));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_error(&m.error));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_retry(&m.retry));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_i(&m.time_first_token));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_i(&m.time_streamed));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_i(&m.time_completed));
+    return str_cat(s, lit(")"));
+}
+
+fn r_assistant(texts: &Vec<MsgTextPart>, reasonings: &Vec<MsgReasoningPart>, cparts: &Vec<MsgCompactionPart>, tools: &Vec<MsgToolPart>, streamings: &Vec<Str>, runnings: &Vec<MsgRunning>, completeds: &Vec<MsgCompleted>, errors: &Vec<MsgToolError>, m: &MsgAssistant) -> Str {
+    let s: Str = r_assistant_head(m);
+    let i: i64 = 0;
+    while i < len(m.content) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, r_content(texts, reasonings, cparts, tools, streamings, runnings, completeds, errors, m.content[i]));
+        i = i + 1;
+    }
+    return str_cat(s, r_assistant_tail(m));
+}
+
+fn r_user(u: &MsgUser) -> Str {
+    let s: Str = lit("user(");
+    s = str_cat(s, r_base(&u.base));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(u.text));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_jsons(&u.files));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_jsons(&u.agents));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_jsons(&u.skills));
+    return str_cat(s, lit(")"));
+}
+
+fn r_system(x: &MsgSystem) -> Str {
+    let s: Str = lit("system(");
+    s = str_cat(s, r_base(&x.base));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(x.text));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&x.description));
+    return str_cat(s, lit(")"));
+}
+
+fn r_synthetic(x: &MsgSystem) -> Str {
+    let s: Str = lit("synthetic(");
+    s = str_cat(s, r_base(&x.base));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(x.text));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&x.description));
+    return str_cat(s, lit(")"));
+}
+
+fn r_agentselected(x: &MsgAgentSelected) -> Str {
+    let s: Str = lit("agentselected(");
+    s = str_cat(s, r_base(&x.base));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(x.agent));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&x.previous));
+    return str_cat(s, lit(")"));
+}
+
+fn r_modelselected(x: &MsgModelSelected) -> Str {
+    let s: Str = lit("modelselected(");
+    s = str_cat(s, r_base(&x.base));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_model(&x.model));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_model(&x.previous));
+    return str_cat(s, lit(")"));
+}
+
+fn r_idle(x: &MsgIdle) -> Str {
+    let s: Str = lit("idle(");
+    s = str_cat(s, r_base(&x.base));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(x.outcome));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_opt_error(&x.error));
+    return str_cat(s, lit(")"));
+}
+
+fn r_compaction_status(st: &MsgCompactionStatus) -> Str {
+    return match st {
+        MsgCompactionStatus::Running(summary) => {
+            str_cat(str_cat(lit("crunning("), qs(summary)), lit(")"))
+        },
+        MsgCompactionStatus::Completed(c) => {
+            let t: Str = lit("ccompleted(");
+            t = str_cat(t, r_opt_model(&c.model));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, opt_s(&c.credential_id));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, r_opt_jsons(&c.native_messages));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, r_fields(&c.native_extra));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, qs(c.summary));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, opt_bits(&c.cost));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, r_opt_tokens(&c.tokens));
+            str_cat(t, lit(")"))
+        },
+        MsgCompactionStatus::Failed(f) => {
+            let t: Str = lit("cfailed(");
+            t = str_cat(t, r_error(&f.error));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, opt_bits(&f.cost));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, r_opt_tokens(&f.tokens));
+            str_cat(t, lit(")"))
+        }
+    };
+}
+
+fn r_compaction(x: &MsgCompaction) -> Str {
+    let s: Str = lit("compaction(");
+    s = str_cat(s, r_base(&x.base));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(x.reason));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_compaction_status(&x.status));
+    return str_cat(s, lit(")"));
+}
+
+fn r_loc(l: &MsgLocationRef) -> Str {
+    let s: Str = lit("loc(");
+    s = str_cat(s, qs(l.directory));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&l.workspace_id));
+    return str_cat(s, lit(")"));
+}
+
+fn r_locationswitched(x: &MsgLocationSwitched) -> Str {
+    let s: Str = lit("locationswitched(");
+    s = str_cat(s, r_base(&x.base));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, r_loc(&x.location));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&x.project_id));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_s(&x.subpath));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, match x.previous {
+        Some(p) => {
+            let t: Str = lit("prev(");
+            t = str_cat(t, r_loc(&p.location));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, opt_s(&p.project_id));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, opt_s(&p.subpath));
+            str_cat(t, lit(")"))
+        },
+        None => { lit("-") }
+    });
+    return str_cat(s, lit(")"));
+}
+
+fn r_skill(x: &MsgSkill) -> Str {
+    let s: Str = lit("skill(");
+    s = str_cat(s, r_base(&x.base));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(x.skill));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(x.name));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(x.text));
+    return str_cat(s, lit(")"));
+}
+
+fn r_shell(x: &MsgShell) -> Str {
+    let s: Str = lit("shell(");
+    s = str_cat(s, r_base(&x.base));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(x.shell_id));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(x.command));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, qs(x.status));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_bits(&x.exit));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, match x.output {
+        Some(o) => {
+            let t: Str = lit("out(");
+            t = str_cat(t, qs(o.output));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, is(o.cursor));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, is(o.size));
+            t = str_cat(t, lit(","));
+            t = str_cat(t, bs(o.truncated));
+            str_cat(t, lit(")"))
+        },
+        None => { lit("-") }
+    });
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_i(&x.time_completed));
+    return str_cat(s, lit(")"));
+}
+
+// ---- builders ----
+
+fn jf(k: string, v: Json) -> JsonField {
+    return JsonField { key: lit(k), value: v };
+}
+
+fn fields2(a: JsonField, b: JsonField) -> Vec<JsonField> {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn fields3(a: JsonField, b: JsonField, c: JsonField) -> Vec<JsonField> {
+    let v: Vec<JsonField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn base1(id: string) -> MsgBase {
+    return MsgBase { id: lit(id), metadata: None, time_created: 1000 };
+}
+
+fn add_text(assistants: &Vec<MsgAssistant>, texts: &Vec<MsgTextPart>, aidx: i64, t: string) {
+    texts.push(MsgTextPart { text: lit(t), native: None });
+    assistants[aidx].content.push(ContentRef { kind: 0, index: len(texts) - 1 });
+}
+
+fn add_reasoning(assistants: &Vec<MsgAssistant>, reasonings: &Vec<MsgReasoningPart>, aidx: i64) {
+    reasonings.push(MsgReasoningPart {
+        text: lit("think"), native: None, time_created: Some(1500), time_completed: Some(1600),
+    });
+    assistants[aidx].content.push(ContentRef { kind: 1, index: len(reasonings) - 1 });
+}
+
+fn add_cpart(assistants: &Vec<MsgAssistant>, cparts: &Vec<MsgCompactionPart>, aidx: i64) {
+    cparts.push(MsgCompactionPart {
+        provider: lit("anthropic"), id: Some(lit("cp1")), encrypted: None, text: Some(lit("sum")),
+    });
+    assistants[aidx].content.push(ContentRef { kind: 2, index: len(cparts) - 1 });
+}
+
+fn push_tool_ref(assistants: &Vec<MsgAssistant>, tools: &Vec<MsgToolPart>, aidx: i64) {
+    assistants[aidx].content.push(ContentRef { kind: 3, index: len(tools) - 1 });
+}
+
+fn running_input() -> Vec<JsonField> {
+    return fields2(jf("cmd", Json::Text(lit("ls"))), jf("n", Json::Int(3)));
+}
+
+fn push_running(runnings: &Vec<MsgRunning>, meta: Vec<JsonField>) {
+    runnings.push(MsgRunning { input: running_input(), metadata: meta, data: None });
+}
+
+fn fill_tool_running(tools: &Vec<MsgToolPart>, tidx: i64, id: string, ridx: i64) {
+    tools[tidx].id = lit(id);
+    tools[tidx].name = lit("bash");
+    tools[tidx].state = ToolStateRef { kind: 1, index: ridx };
+    tools[tidx].time_created = 2000;
+    tools[tidx].time_ran = Some(2001);
+}
+
+fn add_tool_running(assistants: &Vec<MsgAssistant>, tools: &Vec<MsgToolPart>, runnings: &Vec<MsgRunning>, aidx: i64, id: string, meta: Vec<JsonField>) {
+    push_running(runnings, meta);
+    tools.push(empty_tool_part());
+    fill_tool_running(tools, len(tools) - 1, id, len(runnings) - 1);
+    push_tool_ref(assistants, tools, aidx);
+}
+
+fn tool_file1() -> MsgToolFile {
+    return MsgToolFile { uri: lit("file:///x"), mime: lit("text/plain"), name: Some(lit("x.txt")) };
+}
+
+fn completed_content() -> Vec<MsgToolContent> {
+    let content: Vec<MsgToolContent> = Vec::new();
+    content.push(MsgToolContent::ToolText(lit("done")));
+    return content;
+}
+
+fn completed_content2() -> Vec<MsgToolContent> {
+    let content: Vec<MsgToolContent> = completed_content();
+    content.push(MsgToolContent::ToolFile(tool_file1()));
+    return content;
+}
+
+fn push_completed(completeds: &Vec<MsgCompleted>) {
+    completeds.push(MsgCompleted {
+        input: fields2(jf("path", Json::Text(lit("/x"))), jf("k", Json::Bool(true))),
+        content: completed_content2(),
+        metadata: Some(fields2(jf("m", Json::Int(1)), jf("z", Json::Null))),
+    });
+}
+
+fn add_tool_completed(assistants: &Vec<MsgAssistant>, tools: &Vec<MsgToolPart>, completeds: &Vec<MsgCompleted>, aidx: i64, id: string) {
+    push_completed(completeds);
+    tools.push(MsgToolPart {
+        id: lit(id),
+        name: lit("read"),
+        executed: Some(true),
+        native: None,
+        state: ToolStateRef { kind: 2, index: len(completeds) - 1 },
+        time_created: 3000,
+        time_ran: Some(3001),
+        time_completed: Some(3002),
+    });
+    push_tool_ref(assistants, tools, aidx);
+}
+
+fn streaming_native() -> Vec<JsonField> {
+    return fields2(jf("nv", Json::Text(lit("v"))), jf("w", Json::Float(4607182418800017408)));
+}
+
+fn add_tool_streaming(assistants: &Vec<MsgAssistant>, tools: &Vec<MsgToolPart>, streamings: &Vec<Str>, aidx: i64, id: string) {
+    streamings.push(lit("{\"par"));
+    tools.push(MsgToolPart {
+        id: lit(id),
+        name: lit("edit"),
+        executed: Some(false),
+        native: Some(streaming_native()),
+        state: ToolStateRef { kind: 0, index: len(streamings) - 1 },
+        time_created: 4000,
+        time_ran: None,
+        time_completed: None,
+    });
+    push_tool_ref(assistants, tools, aidx);
+}
+
+fn fill_assistant_head(assistants: &Vec<MsgAssistant>, aidx: i64, id: string) {
+    assistants[aidx].base = MsgBase {
+        id: lit(id),
+        metadata: Some(fields2(jf("src", Json::Text(lit("live"))), jf("n", Json::Int(7)))),
+        time_created: 1000,
+    };
+    assistants[aidx].agent = lit("build");
+    assistants[aidx].model = MsgModelRef { id: lit("m1"), provider_id: lit("prov"), variant: Some(lit("high")) };
+    assistants[aidx].credential_id = Some(lit("cred1"));
+}
+
+fn fill_assistant_tail(assistants: &Vec<MsgAssistant>, aidx: i64) {
+    let files: Vec<Str> = Vec::new();
+    files.push(lit("a.txt"));
+    files.push(lit("b.txt"));
+    assistants[aidx].snapshot = Some(MsgSnapshot { start: Some(lit("s0")), end_: None, files: Some(files) });
+    assistants[aidx].finish = Some(lit("stop"));
+    assistants[aidx].raw_finish = Some(lit("end_turn"));
+    assistants[aidx].cost = Some(4609434218613702656);
+    assistants[aidx].tokens = Some(MsgTokens {
+        input: 4611686018427387904, output: 4607182418800017408,
+        reasoning: 0, cache_read: 4611686018427387904, cache_write: 4607182418800017408,
+    });
+    assistants[aidx].retry = Some(MsgRetry {
+        attempt: 2, at: 5000,
+        error: MsgError { type_: lit("provider.transport"), message: lit("boom"), status: Some(503), retry_after_ms: Some(250) },
+    });
+    assistants[aidx].time_first_token = Some(1100);
+    assistants[aidx].time_streamed = Some(1200);
+    assistants[aidx].time_completed = Some(1300);
+}
+
+fn build_assistant_a(assistants: &Vec<MsgAssistant>, texts: &Vec<MsgTextPart>, reasonings: &Vec<MsgReasoningPart>, tools: &Vec<MsgToolPart>, runnings: &Vec<MsgRunning>, id: string) -> MsgMessage {
+    assistants.push(msg_empty_assistant());
+    let aidx: i64 = len(assistants) - 1;
+    fill_assistant_head(assistants, aidx, id);
+    fill_assistant_tail(assistants, aidx);
+    add_text(assistants, texts, aidx, "first");
+    add_tool_running(assistants, tools, runnings, aidx, "c1", fields2(jf("a", Json::Int(1)), jf("b", Json::Int(2))));
+    add_text(assistants, texts, aidx, "second");
+    add_reasoning(assistants, reasonings, aidx);
+    add_text(assistants, texts, aidx, "third");
+    return MsgMessage { kind: 1, index: aidx };
+}
+
+fn build_assistant_b(assistants: &Vec<MsgAssistant>, cparts: &Vec<MsgCompactionPart>, tools: &Vec<MsgToolPart>, streamings: &Vec<Str>, runnings: &Vec<MsgRunning>, completeds: &Vec<MsgCompleted>, id: string) -> MsgMessage {
+    assistants.push(msg_empty_assistant());
+    let aidx: i64 = len(assistants) - 1;
+    fill_assistant_head(assistants, aidx, id);
+    fill_assistant_tail(assistants, aidx);
+    add_tool_completed(assistants, tools, completeds, aidx, "c2");
+    add_tool_streaming(assistants, tools, streamings, aidx, "c3");
+    add_tool_running(assistants, tools, runnings, aidx, "c1", fields3(jf("a", Json::Int(1)), jf("b", Json::Int(2)), jf("c", Json::Int(3))));
+    add_cpart(assistants, cparts, aidx);
+    return MsgMessage { kind: 1, index: aidx };
+}
+
+fn build_assistant_empty(assistants: &Vec<MsgAssistant>, id: string) -> MsgMessage {
+    assistants.push(msg_empty_assistant());
+    let aidx: i64 = len(assistants) - 1;
+    fill_assistant_head(assistants, aidx, id);
+    fill_assistant_tail(assistants, aidx);
+    return MsgMessage { kind: 1, index: aidx };
+}
+
+fn vec_json1() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v.push(Json::Text(lit("f1")));
+    return v;
+}
+
+fn vec_json2() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v.push(Json::Int(5));
+    v.push(Json::Bool(false));
+    return v;
+}
+
+fn show_asst(tag: string, texts: &Vec<MsgTextPart>, reasonings: &Vec<MsgReasoningPart>, cparts: &Vec<MsgCompactionPart>, tools: &Vec<MsgToolPart>, streamings: &Vec<Str>, runnings: &Vec<MsgRunning>, completeds: &Vec<MsgCompleted>, errors: &Vec<MsgToolError>, assistants: &Vec<MsgAssistant>, m: MsgMessage) {
+    str_println(str_cat(str_cat(lit(tag), lit("=")),
+        r_assistant(texts, reasonings, cparts, tools, streamings, runnings, completeds, errors, &assistants[m.index])));
+}
+
+fn part_lt() {
+    let assistants: Vec<MsgAssistant> = Vec::new();
+    let texts: Vec<MsgTextPart> = Vec::new();
+    let reasonings: Vec<MsgReasoningPart> = Vec::new();
+    let cparts: Vec<MsgCompactionPart> = Vec::new();
+    let tools: Vec<MsgToolPart> = Vec::new();
+    let streamings: Vec<Str> = Vec::new();
+    let runnings: Vec<MsgRunning> = Vec::new();
+    let completeds: Vec<MsgCompleted> = Vec::new();
+    let errors: Vec<MsgToolError> = Vec::new();
+    let lt: LtState = lt_new();
+    show_asst("lt_before", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, lt_overlay(&assistants, &texts, &lt, build_assistant_a(&assistants, &texts, &reasonings, &tools, &runnings, "m1")));
+    lt_set(&lt, lit("m1"), lit("hel"));
+    lt_append(&lt, lit("m1"), lit("lo"));
+    show_asst("lt_live", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, lt_overlay(&assistants, &texts, &lt, build_assistant_a(&assistants, &texts, &reasonings, &tools, &runnings, "m1")));
+    lt_append(&lt, lit("unknown"), lit("zzz"));
+    show_asst("lt_unknown_append", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, lt_overlay(&assistants, &texts, &lt, build_assistant_a(&assistants, &texts, &reasonings, &tools, &runnings, "unknown")));
+    lt_set(&lt, lit("m1"), lit("reset"));
+    show_asst("lt_reset", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, lt_overlay(&assistants, &texts, &lt, build_assistant_a(&assistants, &texts, &reasonings, &tools, &runnings, "m1")));
+    show_asst("lt_notext", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, lt_overlay(&assistants, &texts, &lt, build_assistant_b(&assistants, &cparts, &tools, &streamings, &runnings, &completeds, "m1")));
+    show_asst("lt_wrongid", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, lt_overlay(&assistants, &texts, &lt, build_assistant_a(&assistants, &texts, &reasonings, &tools, &runnings, "m2")));
+    lt_clear(&lt, lit("m1"));
+    part_lt2(&lt);
+}
+
+fn part_lt2(lt: &LtState) {
+    let assistants: Vec<MsgAssistant> = Vec::new();
+    let texts: Vec<MsgTextPart> = Vec::new();
+    let reasonings: Vec<MsgReasoningPart> = Vec::new();
+    let cparts: Vec<MsgCompactionPart> = Vec::new();
+    let tools: Vec<MsgToolPart> = Vec::new();
+    let streamings: Vec<Str> = Vec::new();
+    let runnings: Vec<MsgRunning> = Vec::new();
+    let completeds: Vec<MsgCompleted> = Vec::new();
+    let errors: Vec<MsgToolError> = Vec::new();
+    show_asst("lt_cleared", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, lt_overlay(&assistants, &texts, &lt, build_assistant_a(&assistants, &texts, &reasonings, &tools, &runnings, "m1")));
+    lt_clear(&lt, lit("m1"));
+    show_asst("lt_cleared2", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, lt_overlay(&assistants, &texts, &lt, build_assistant_a(&assistants, &texts, &reasonings, &tools, &runnings, "m1")));
+    lt_set(&lt, lit("m1"), lit(""));
+    show_asst("lt_empty", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, lt_overlay(&assistants, &texts, &lt, build_assistant_a(&assistants, &texts, &reasonings, &tools, &runnings, "m1")));
+    show_asst("lt_emptycontent", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, lt_overlay(&assistants, &texts, &lt, build_assistant_empty(&assistants, "m1")));
+}
+
+fn show_merge(tag: string, base: Vec<JsonField>, overlay: Vec<JsonField>) {
+    let merged: Vec<JsonField> = ltm_merge(base, overlay);
+    str_println(str_cat(str_cat(lit(tag), lit("=")), r_fields(&merged)));
+}
+
+fn part_ltm() {
+    show_merge("merge1",
+        fields2(jf("a", Json::Int(1)), jf("b", Json::Int(2))),
+        fields2(jf("b", Json::Int(3)), jf("c", Json::Int(4))));
+    show_merge("merge2",
+        fields2(jf("a", Json::Int(1)), jf("b", Json::Int(2))),
+        fields2(jf("b", Json::Int(3)), jf("b", Json::Int(9))));
+    show_merge("merge3",
+        fields2(jf("a", Json::Int(1)), jf("b", Json::Int(2))),
+        fields2(jf("c", Json::Int(4)), jf("c", Json::Int(5))));
+    let empty: Vec<JsonField> = Vec::new();
+    show_merge("merge4", empty, fields2(jf("x", Json::Int(1)), jf("y", Json::Int(2))));
+    let empty2: Vec<JsonField> = Vec::new();
+    show_merge("merge5", fields2(jf("x", Json::Int(1)), jf("y", Json::Int(2))), empty2);
+    let empty3: Vec<JsonField> = Vec::new();
+    let empty4: Vec<JsonField> = Vec::new();
+    show_merge("merge6", empty3, empty4);
+
+    let assistants: Vec<MsgAssistant> = Vec::new();
+    let texts: Vec<MsgTextPart> = Vec::new();
+    let reasonings: Vec<MsgReasoningPart> = Vec::new();
+    let cparts: Vec<MsgCompactionPart> = Vec::new();
+    let tools: Vec<MsgToolPart> = Vec::new();
+    let streamings: Vec<Str> = Vec::new();
+    let runnings: Vec<MsgRunning> = Vec::new();
+    let completeds: Vec<MsgCompleted> = Vec::new();
+    let errors: Vec<MsgToolError> = Vec::new();
+    let ltm: LtmState = ltm_new();
+    show_asst("ltm_before", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, ltm_overlay(&assistants, &tools, &runnings, &ltm, build_assistant_b(&assistants, &cparts, &tools, &streamings, &runnings, &completeds, "m1")));
+    ltm_set(&ltm, lit("m1"), lit("c1"), fields2(jf("b", Json::Int(20)), jf("d", Json::Int(40))));
+    show_asst("ltm_live", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, ltm_overlay(&assistants, &tools, &runnings, &ltm, build_assistant_b(&assistants, &cparts, &tools, &streamings, &runnings, &completeds, "m1")));
+    ltm_set(&ltm, lit("m1"), lit("c1"), fields2(jf("e", Json::Int(50)), jf("a", Json::Int(10))));
+    show_asst("ltm_replace", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, ltm_overlay(&assistants, &tools, &runnings, &ltm, build_assistant_b(&assistants, &cparts, &tools, &streamings, &runnings, &completeds, "m1")));
+    ltm_set(&ltm, lit("m1"), lit("cX"), fields2(jf("q", Json::Int(1)), jf("r", Json::Int(2))));
+    show_asst("ltm_othercall", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, ltm_overlay(&assistants, &tools, &runnings, &ltm, build_assistant_b(&assistants, &cparts, &tools, &streamings, &runnings, &completeds, "m1")));
+    ltm_clear(&ltm, lit("m1"), Some(lit("c1")));
+    part_ltm2(&ltm);
+}
+
+fn part_ltm2(ltm: &LtmState) {
+    let assistants: Vec<MsgAssistant> = Vec::new();
+    let texts: Vec<MsgTextPart> = Vec::new();
+    let reasonings: Vec<MsgReasoningPart> = Vec::new();
+    let cparts: Vec<MsgCompactionPart> = Vec::new();
+    let tools: Vec<MsgToolPart> = Vec::new();
+    let streamings: Vec<Str> = Vec::new();
+    let runnings: Vec<MsgRunning> = Vec::new();
+    let completeds: Vec<MsgCompleted> = Vec::new();
+    let errors: Vec<MsgToolError> = Vec::new();
+    show_asst("ltm_clearcall", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, ltm_overlay(&assistants, &tools, &runnings, &ltm, build_assistant_b(&assistants, &cparts, &tools, &streamings, &runnings, &completeds, "m1")));
+    ltm_clear(&ltm, lit("m1"), Some(lit("cX")));
+    show_asst("ltm_clearempty", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, ltm_overlay(&assistants, &tools, &runnings, &ltm, build_assistant_b(&assistants, &cparts, &tools, &streamings, &runnings, &completeds, "m1")));
+    ltm_set(&ltm, lit("m1"), lit("c1"), fields2(jf("b", Json::Int(20)), jf("d", Json::Int(40))));
+    ltm_clear(&ltm, lit("m1"), None);
+    show_asst("ltm_clearall", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, ltm_overlay(&assistants, &tools, &runnings, &ltm, build_assistant_b(&assistants, &cparts, &tools, &streamings, &runnings, &completeds, "m1")));
+    ltm_clear(&ltm, lit("nope"), None);
+    ltm_clear(&ltm, lit("nope"), Some(lit("c1")));
+    show_asst("ltm_clearunknown", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, ltm_overlay(&assistants, &tools, &runnings, &ltm, build_assistant_b(&assistants, &cparts, &tools, &streamings, &runnings, &completeds, "m1")));
+    show_asst("ltm_wrongid", &texts, &reasonings, &cparts, &tools, &streamings, &runnings, &completeds, &errors, &assistants, ltm_overlay(&assistants, &tools, &runnings, &ltm, build_assistant_b(&assistants, &cparts, &tools, &streamings, &runnings, &completeds, "m2")));
+}
+
+fn part_passthrough() {
+    let assistants: Vec<MsgAssistant> = Vec::new();
+    let texts: Vec<MsgTextPart> = Vec::new();
+    let reasonings: Vec<MsgReasoningPart> = Vec::new();
+    let cparts: Vec<MsgCompactionPart> = Vec::new();
+    let tools: Vec<MsgToolPart> = Vec::new();
+    let streamings: Vec<Str> = Vec::new();
+    let runnings: Vec<MsgRunning> = Vec::new();
+    let completeds: Vec<MsgCompleted> = Vec::new();
+    let errors: Vec<MsgToolError> = Vec::new();
+    let lt: LtState = lt_new();
+    let ltm: LtmState = ltm_new();
+    lt_set(&lt, lit("u1"), lit("live"));
+    ltm_set(&ltm, lit("u1"), lit("c1"), fields2(jf("b", Json::Int(20)), jf("d", Json::Int(40))));
+    let user: MsgUser = MsgUser {
+        base: base1("u1"), text: lit("hello"),
+        files: Some(vec_json1()), agents: None, skills: Some(vec_json2()),
+    };
+    str_println(str_cat(lit("pt_user_lt="), r_user(&user)));
+    str_println(str_cat(lit("pt_user_ltm="), r_user(&user)));
+    let sys: MsgSystem = MsgSystem { base: base1("u1"), text: lit("sys"), description: Some(lit("d")) };
+    str_println(str_cat(lit("pt_system="), r_system(&sys)));
+    let syn: MsgSystem = MsgSystem { base: base1("u1"), text: lit("syn"), description: None };
+    str_println(str_cat(lit("pt_synthetic="), r_synthetic(&syn)));
+    let idle: MsgIdle = MsgIdle {
+        base: base1("u1"), outcome: lit("completed"),
+        error: Some(MsgError { type_: lit("unknown"), message: lit("x"), status: None, retry_after_ms: None }),
+    };
+    str_println(str_cat(lit("pt_idle="), r_idle(&idle)));
+    part_passthrough2();
+}
+
+fn part_passthrough2() {
+    let shell: MsgShell = MsgShell {
+        base: base1("u1"), shell_id: lit("sh1"), command: lit("ls -la"), status: lit("exited"),
+        exit: Some(0),
+        output: Some(MsgShellOutput { output: lit("out"), cursor: 3, size: 10, truncated: true }),
+        time_completed: Some(9000),
+    };
+    str_println(str_cat(lit("pt_shell="), r_shell(&shell)));
+    part_passthrough3();
+}
+
+fn part_passthrough3() {
+    let comp: MsgCompaction = MsgCompaction {
+        base: base1("u1"), reason: lit("auto"),
+        status: MsgCompactionStatus::Completed(MsgCompactionCompleted {
+            model: Some(MsgModelRef { id: lit("m9"), provider_id: lit("p9"), variant: None }),
+            credential_id: None,
+            native_messages: Some(vec_json1()),
+            native_extra: fields2(jf("k", Json::Text(lit("v"))), jf("n", Json::Int(1))),
+            summary: lit("sum"), cost: Some(4607182418800017408), tokens: None,
+        }),
+    };
+    str_println(str_cat(lit("pt_compaction="), r_compaction(&comp)));
+    part_passthrough4();
+}
+
+fn part_passthrough4() {
+    let assistants: Vec<MsgAssistant> = Vec::new();
+    let texts: Vec<MsgTextPart> = Vec::new();
+    let tools: Vec<MsgToolPart> = Vec::new();
+    let runnings: Vec<MsgRunning> = Vec::new();
+    let lt: LtState = lt_new();
+    let ltm: LtmState = ltm_new();
+    let loc: MsgLocationSwitched = MsgLocationSwitched {
+        base: base1("u1"),
+        location: MsgLocationRef { directory: lit("/tmp/a"), workspace_id: Some(lit("wrk_1")) },
+        project_id: Some(lit("prj")), subpath: None,
+        previous: Some(MsgPrevLocation {
+            location: MsgLocationRef { directory: lit("/tmp/b"), workspace_id: None },
+            project_id: None, subpath: Some(lit("sub")),
+        }),
+    };
+    str_println(str_cat(lit("pt_location="), r_locationswitched(&loc)));
+    let skill: MsgSkill = MsgSkill { base: base1("u1"), skill: lit("sk"), name: lit("Skill"), text: lit("body") };
+    str_println(str_cat(lit("pt_skill="), r_skill(&skill)));
+    let ags: MsgAgentSelected = MsgAgentSelected { base: base1("u1"), agent: lit("plan"), previous: Some(lit("build")) };
+    str_println(str_cat(lit("pt_agentselected="), r_agentselected(&ags)));
+    let mos: MsgModelSelected = MsgModelSelected {
+        base: base1("u1"),
+        model: MsgModelRef { id: lit("m2"), provider_id: lit("p2"), variant: None },
+        previous: Some(MsgModelRef { id: lit("m1"), provider_id: lit("p1"), variant: Some(lit("low")) }),
+    };
+    str_println(str_cat(lit("pt_modelselected="), r_modelselected(&mos)));
+    // Non-assistant handles pass through both overlays unchanged
+    // (kind != 1): exercise the handle path itself.
+    let h_user: MsgMessage = MsgMessage { kind: 0, index: 0 };
+    let r1: MsgMessage = lt_overlay(&assistants, &texts, &lt, h_user);
+    let r2: MsgMessage = ltm_overlay(&assistants, &tools, &runnings, &ltm, h_user);
+    str_println(str_cat(lit("pt_handle_lt="), is(r1.kind)));
+    str_println(str_cat(lit("pt_handle_ltm="), is(r2.kind)));
+}
+
+fn main() -> i64 {
+    part_lt();
+    part_ltm();
+    part_passthrough();
+    return 0;
+}
