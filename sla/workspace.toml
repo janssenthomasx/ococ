@@ -50,4 +50,10 @@ members = [
     "drive_manifest",
     "websocket",
     "session_usage",
+    "session_view",
+    "plugin_ocaml",
+    "tool_updates",
+    "git_executable",
+    "shell_cleanup",
+    "instruction_builtins",
 ]

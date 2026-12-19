@@ -1,0 +1,347 @@
+// Tool_updates -- SLA port of lib/tool_updates.ml (port of
+// opencode packages/ai/src/tool-updates.ts: tool entries,
+// foldTools, flattenTools, withdrawnTools).
+//
+// Behavior-equivalent: fold_tools applies removals first, then
+// additions replace a same-named tool in place or append (later
+// additions of one name win, at the position of their last
+// occurrence); flatten_tools lowers namespaces joining leaf
+// names to their namespace path with `_`, later duplicates win
+// keeping the first position; withdrawn_tools lists flattened
+// names present before and absent after.
+//
+// Representation notes (values identical, see GAPS.md):
+// - OCaml `entry` variant maps to the ToolEntry struct with an
+//   is_ns tag (Definition fields are inert for namespaces).
+// - A definition's (input_schema, output_schema option) pair is
+//   stored in the single `schema` Json slot as Arr([input]) or
+//   Arr([input, output]): two Json fields in the recursive
+//   entry type exceed the frontend's per-function instruction
+//   limit through inlined deep copies (G9). Accessors
+//   tool_def_input_schema / tool_def_output_schema recover the
+//   exact OCaml values.
+// - OCaml assoc-list semantics (List.remove_assoc /
+//   List.assoc_opt, first match) are reproduced exactly.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+struct ToolDefinition {
+    name: Str,
+    description: Str,
+    schema: Json,
+}
+
+struct ToolEntry {
+    is_ns: bool,
+    name: Str,
+    description: Str,
+    schema: Json,
+    tools: Vec<ToolEntry>,
+}
+
+fn tool_json_push(v: Vec<Json>, item: Json) -> Vec<Json> {
+    v.push(item);
+    return v;
+}
+
+fn tool_encode_schema(input_schema: Json, output_schema: Option<Json>) -> Json {
+    let items: Vec<Json> = tool_json_push(Vec::new(), input_schema);
+    match output_schema {
+        Some(out) => { items = tool_json_push(items, out); },
+        None => {}
+    }
+    return Json::Arr(items);
+}
+
+fn tool_def_input_schema(d: ToolDefinition) -> Json {
+    return match d.schema {
+        Json::Arr(items) => { items[0] },
+        _ => { Json::Null }
+    };
+}
+
+fn tool_schema_items(d: ToolDefinition) -> Vec<Json> {
+    return match d.schema {
+        Json::Arr(items) => { items },
+        _ => { Vec::new() }
+    };
+}
+
+fn tool_def_output_schema(d: ToolDefinition) -> Option<Json> {
+    let items: Vec<Json> = tool_schema_items(d);
+    if len(items) > 1 { return Some(items[1]); };
+    return None;
+}
+
+fn tool_entry_input_schema(e: ToolEntry) -> Json {
+    return tool_def_input_schema(ToolDefinition {
+        name: e.name,
+        description: e.description,
+        schema: e.schema,
+    });
+}
+
+fn tool_entry_output_schema(e: ToolEntry) -> Option<Json> {
+    return tool_def_output_schema(ToolDefinition {
+        name: e.name,
+        description: e.description,
+        schema: e.schema,
+    });
+}
+
+fn tool_define(name: Str, description: Str, input_schema: Json, output_schema: Option<Json>) -> ToolEntry {
+    return ToolEntry {
+        is_ns: false,
+        name: name,
+        description: description,
+        schema: tool_encode_schema(input_schema, output_schema),
+        tools: Vec::new(),
+    };
+}
+
+fn tool_namespace(name: Str, tools: Vec<ToolEntry>) -> ToolEntry {
+    return ToolEntry {
+        is_ns: true,
+        name: name,
+        description: str_from_string(""),
+        schema: Json::Null,
+        tools: tools,
+    };
+}
+
+fn tool_entry_name(entry: ToolEntry) -> Str {
+    return entry.name;
+}
+
+fn tool_entry_definition(entry: ToolEntry) -> ToolDefinition {
+    return ToolDefinition {
+        name: entry.name,
+        description: entry.description,
+        schema: entry.schema,
+    };
+}
+
+// The assoc list of the OCaml original keys every pair by
+// entry_name tool, so it is represented directly as a
+// Vec<ToolEntry> searched by entry_name (a separate assoc
+// struct would exceed the G9 instruction limit through
+// inlined deep copies).
+
+fn tool_push_entry(v: Vec<ToolEntry>, item: ToolEntry) -> Vec<ToolEntry> {
+    v.push(item);
+    return v;
+}
+
+fn tool_push_def(v: Vec<ToolDefinition>, item: ToolDefinition) -> Vec<ToolDefinition> {
+    v.push(item);
+    return v;
+}
+
+fn tool_push_str(v: Vec<Str>, item: Str) -> Vec<Str> {
+    v.push(item);
+    return v;
+}
+
+// List.remove_assoc by entry name: drop every entry with it.
+fn tool_remove_named(name: Str, acc: Vec<ToolEntry>) -> Vec<ToolEntry> {
+    let out: Vec<ToolEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(acc) {
+        if !str_equal(tool_entry_name(acc[i]), name) { out = tool_push_entry(out, acc[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// List.assoc_opt by entry name: index of first matching
+// entry, or -1 (index form avoids an entry copy per probe).
+fn tool_find_named(name: Str, acc: Vec<ToolEntry>) -> i64 {
+    let i: i64 = 0;
+    while i < len(acc) {
+        if str_equal(tool_entry_name(acc[i]), name) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn tool_str_mem(name: Str, names: Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(names) {
+        if str_equal(names[i], name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// added = rev (fold_left (fun acc t -> (name t, t) ::
+// remove_assoc (name t) acc) [] add)
+fn tool_fold_added_step(acc: Vec<ToolEntry>, entry: ToolEntry) -> Vec<ToolEntry> {
+    let rest: Vec<ToolEntry> = tool_remove_named(tool_entry_name(entry), acc);
+    let next: Vec<ToolEntry> = tool_push_entry(Vec::new(), entry);
+    let j: i64 = 0;
+    while j < len(rest) {
+        next = tool_push_entry(next, rest[j]);
+        j = j + 1;
+    }
+    return next;
+}
+
+fn tool_rev_entries(acc: Vec<ToolEntry>) -> Vec<ToolEntry> {
+    let out: Vec<ToolEntry> = Vec::new();
+    let k: i64 = len(acc) - 1;
+    while k >= 0 {
+        out = tool_push_entry(out, acc[k]);
+        k = k - 1;
+    }
+    return out;
+}
+
+fn tool_fold_added(add: Vec<ToolEntry>) -> Vec<ToolEntry> {
+    let acc: Vec<ToolEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(add) {
+        acc = tool_fold_added_step(acc, add[i]);
+        i = i + 1;
+    }
+    return tool_rev_entries(acc);
+}
+
+fn tool_fold_kept_step(kept: Vec<ToolEntry>, entry: ToolEntry, added: Vec<ToolEntry>, remove: Vec<Str>) -> Vec<ToolEntry> {
+    let name: Str = tool_entry_name(entry);
+    if tool_str_mem(name, remove) { return kept; };
+    let idx: i64 = tool_find_named(name, added);
+    if idx >= 0 { return tool_push_entry(kept, added[idx]); };
+    return tool_push_entry(kept, entry);
+}
+
+fn tool_fold_kept(tools: Vec<ToolEntry>, added: Vec<ToolEntry>, remove: Vec<Str>) -> Vec<ToolEntry> {
+    let kept: Vec<ToolEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tools) {
+        kept = tool_fold_kept_step(kept, tools[i], added, remove);
+        i = i + 1;
+    }
+    return kept;
+}
+
+fn tool_fold_tools(tools: Vec<ToolEntry>, add: Vec<ToolEntry>, remove: Vec<Str>) -> Vec<ToolEntry> {
+    let added: Vec<ToolEntry> = tool_fold_added(add);
+    let kept: Vec<ToolEntry> = tool_fold_kept(tools, added, remove);
+    let names: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(kept) {
+        names = tool_push_str(names, tool_entry_name(kept[j]));
+        j = j + 1;
+    }
+    let out: Vec<ToolEntry> = Vec::new();
+    let a: i64 = 0;
+    while a < len(kept) {
+        out = tool_push_entry(out, kept[a]);
+        a = a + 1;
+    }
+    let b: i64 = 0;
+    while b < len(added) {
+        if !tool_str_mem(tool_entry_name(added[b]), names) { out = tool_push_entry(out, added[b]); };
+        b = b + 1;
+    }
+    return out;
+}
+
+fn tool_join_name(path: Vec<Str>, leaf: Str) -> Str {
+    let s: Str = str_from_string("");
+    let i: i64 = 0;
+    while i < len(path) {
+        if i > 0 { s = str_cat(s, str_from_string("_")); };
+        s = str_cat(s, path[i]);
+        i = i + 1;
+    }
+    if len(path) > 0 { s = str_cat(s, str_from_string("_")); };
+    return str_cat(s, leaf);
+}
+
+fn tool_extend_path(path: Vec<Str>, name: Str) -> Vec<Str> {
+    let next_path: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(path) {
+        next_path = tool_push_str(next_path, path[j]);
+        j = j + 1;
+    }
+    return tool_push_str(next_path, name);
+}
+
+fn tool_flatten_step(path: Vec<Str>, entry: ToolEntry, out: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
+    if entry.is_ns {
+        return tool_flatten_go(tool_extend_path(path, entry.name), entry.tools, out);
+    };
+    return tool_push_def(out, tool_flatten_def(path, entry));
+}
+
+fn tool_flatten_go(path: Vec<Str>, tools: Vec<ToolEntry>, out: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
+    let i: i64 = 0;
+    while i < len(tools) {
+        out = tool_flatten_step(path, tools[i], out);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tool_flatten_def(path: Vec<Str>, entry: ToolEntry) -> ToolDefinition {
+    let d: ToolDefinition = tool_entry_definition(entry);
+    if len(path) == 0 { return d; };
+    return ToolDefinition {
+        name: tool_join_name(path, d.name),
+        description: d.description,
+        schema: d.schema,
+    };
+}
+
+fn tool_flatten_tools(tools: Vec<ToolEntry>) -> Vec<ToolDefinition> {
+    let flat: Vec<ToolDefinition> = tool_flatten_go(Vec::new(), tools, Vec::new());
+    let order: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(flat) {
+        if !tool_str_mem(flat[i].name, order) { order = tool_push_str(order, flat[i].name); };
+        i = i + 1;
+    }
+    let out: Vec<ToolDefinition> = Vec::new();
+    let j: i64 = 0;
+    while j < len(order) {
+        out = tool_push_def(out, flat[tool_last_named(flat, order[j])]);
+        j = j + 1;
+    }
+    return out;
+}
+
+// List.find over List.rev flat: index of the last occurrence.
+// The name is known present (it came from flat).
+fn tool_last_named(flat: Vec<ToolDefinition>, name: Str) -> i64 {
+    let k: i64 = len(flat) - 1;
+    while k >= 0 {
+        if str_equal(flat[k].name, name) { return k; };
+        k = k - 1;
+    }
+    return 0;
+}
+
+fn tool_names(tools: Vec<ToolEntry>) -> Vec<Str> {
+    let flat: Vec<ToolDefinition> = tool_flatten_tools(tools);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(flat) {
+        out = tool_push_str(out, flat[i].name);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tool_withdrawn_tools(before: Vec<ToolEntry>, after: Vec<ToolEntry>) -> Vec<Str> {
+    let kept: Vec<Str> = tool_names(after);
+    let before_names: Vec<Str> = tool_names(before);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(before_names) {
+        if !tool_str_mem(before_names[i], kept) { out = tool_push_str(out, before_names[i]); };
+        i = i + 1;
+    }
+    return out;
+}

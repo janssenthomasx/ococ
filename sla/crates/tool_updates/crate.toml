@@ -1,0 +1,4 @@
+name = "tool_updates"
+deps = ["str_util", "json"]
+entry = "src/tool_updates.sla"
+oracle = "lib/tool_updates.ml"

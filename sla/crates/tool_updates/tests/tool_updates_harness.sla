@@ -1,0 +1,294 @@
+// Differential harness for tool_updates: same case table and
+// canonical printing as tool_updates_oracle.ml.
+@import "../src/tool_updates.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn canon_def(d: ToolDefinition) -> Str {
+    let s: Str = lit("def(");
+    s = str_cat(s, json_esc(d.name));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, json_esc(d.description));
+    s = str_cat(s, lit("|"));
+    s = str_cat(s, canon_schemas(d));
+    s = str_cat(s, lit(")"));
+    return s;
+}
+
+fn canon_schemas(d: ToolDefinition) -> Str {
+    let s: Str = json_canon(tool_def_input_schema(d));
+    s = str_cat(s, lit("|"));
+    match tool_def_output_schema(d) {
+        Some(j) => { s = str_cat(s, json_canon(j)); },
+        None => { s = str_cat(s, lit("-")); }
+    }
+    return s;
+}
+
+fn canon_ns_tools(tools: Vec<ToolEntry>) -> Str {
+    let s: Str = lit("");
+    let i: i64 = 0;
+    while i < len(tools) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, canon_entry(tools[i]));
+        i = i + 1;
+    }
+    return s;
+}
+
+fn canon_entry(e: ToolEntry) -> Str {
+    if !e.is_ns { return canon_def(tool_entry_definition(e)); };
+    let s: Str = lit("ns(");
+    s = str_cat(s, json_esc(e.name));
+    s = str_cat(s, lit(",["));
+    s = str_cat(s, canon_ns_tools(e.tools));
+    s = str_cat(s, lit("])"));
+    return s;
+}
+
+fn canon_entries(es: Vec<ToolEntry>) -> Str {
+    let s: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(es) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, canon_entry(es[i]));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn canon_defs(ds: Vec<ToolDefinition>) -> Str {
+    let s: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(ds) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, canon_def(ds[i]));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn canon_names(ns: Vec<Str>) -> Str {
+    let s: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(ns) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, json_esc(ns[i]));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn line3(a: Str, b: Str, c: Str) {
+    let s: Str = str_cat(a, lit(" "));
+    s = str_cat(s, b);
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, c);
+    str_println(s);
+}
+
+fn schema(n: Str) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: lit("type"), value: Json::Text(lit("object")) });
+    fields.push(JsonField { key: lit("n"), value: Json::Number(n) });
+    return Json::Obj(fields);
+}
+
+fn schema_one() -> Json {
+    return schema(lit("1"));
+}
+
+fn d(name: Str, desc: Str) -> ToolEntry {
+    return tool_define(name, desc, schema_one(), None);
+}
+
+fn d2(name: Str, desc: Str) -> ToolEntry {
+    return tool_define(name, desc, schema(lit("3")), Some(schema(lit("2"))));
+}
+
+fn fs_tools() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, d(lit("list"), lit("List dir")));
+    v = tool_push_entry(v, d(lit("stat"), lit("Stat path")));
+    return v;
+}
+
+fn base_a() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, d(lit("read"), lit("Read a file")));
+    v = tool_push_entry(v, d(lit("write"), lit("Write a file")));
+    return v;
+}
+
+fn base() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = base_a();
+    v = tool_push_entry(v, tool_namespace(lit("fs"), fs_tools()));
+    v = tool_push_entry(v, d(lit("bash"), lit("Run shell")));
+    return v;
+}
+
+fn b_tools() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, d(lit("x"), lit("X tool")));
+    v = tool_push_entry(v, d(lit("y"), lit("Y tool")));
+    return v;
+}
+
+fn a_tools() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, tool_namespace(lit("b"), b_tools()));
+    v = tool_push_entry(v, d(lit("z"), lit("Z tool")));
+    return v;
+}
+
+fn nested() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, tool_namespace(lit("a"), a_tools()));
+    v = tool_push_entry(v, d(lit("a_b_x"), lit("Shadow")));
+    v = tool_push_entry(v, d(lit("top"), lit("Top")));
+    return v;
+}
+
+fn dupes_ns() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, d(lit("same"), lit("Nested")));
+    return v;
+}
+
+fn dupes() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, d(lit("same"), lit("First")));
+    v = tool_push_entry(v, tool_namespace(lit("n"), dupes_ns()));
+    v = tool_push_entry(v, d(lit("same"), lit("Last")));
+    return v;
+}
+
+fn empty_ns() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, tool_namespace(lit("empty"), Vec::new()));
+    v = tool_push_entry(v, d(lit("solo"), lit("Solo")));
+    return v;
+}
+
+fn case_at(i: i64) -> Vec<ToolEntry> {
+    if i == 0 { return base(); };
+    if i == 1 { return nested(); };
+    if i == 2 { return dupes(); };
+    if i == 3 { return empty_ns(); };
+    return Vec::new();
+}
+
+fn fold_print(folded: Vec<ToolEntry>, label: Str) -> i64 {
+    line3(lit("fold"), label, canon_entries(folded));
+    line3(lit("foldflat"), label, canon_defs(tool_flatten_tools(folded)));
+    return 0;
+}
+
+fn fold_case_at(i: i64) {
+    if i == 0 { fold_print( tool_fold_tools(base(), tool_push_entry(Vec::new(), d2(lit("write"), lit("Write v2"))), Vec::new()), lit("replace")); };
+    if i == 1 { fold_print( tool_fold_tools(base(), tool_push_entry(Vec::new(), d(lit("grep"), lit("Search"))), Vec::new()), lit("append")); };
+    if i == 2 { fold_print( tool_fold_tools(base(), Vec::new(), tool_push_str(tool_push_str(Vec::new(), lit("write")), lit("fs"))), lit("remove")); };
+    if i == 3 { fold_print( tool_fold_tools(base(), tool_push_entry(Vec::new(), d(lit("write"), lit("Write again"))), tool_push_str(Vec::new(), lit("write"))), lit("remove-readd")); };
+    if i == 4 { fold_print( tool_fold_tools(base(), later_add(), Vec::new()), lit("later-wins")); };
+    if i == 5 { fold_print( tool_fold_tools(base(), tool_push_entry(Vec::new(), tool_namespace(lit("fs"), fs_v2_tools())), Vec::new()), lit("ns-replace")); };
+    if i == 6 { fold_print( tool_fold_tools(base(), Vec::new(), all_names()), lit("remove-all")); };
+    if i == 7 { fold_print( tool_fold_tools(Vec::new(), from_empty_add(), tool_push_str(Vec::new(), lit("zz"))), lit("from-empty")); };
+}
+
+fn fs_v2_tools() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, d(lit("list"), lit("List v2")));
+    return v;
+}
+
+fn all_names() -> Vec<Str> {
+    let v: Vec<Str> = tool_push_str(Vec::new(), lit("read"));
+    v = tool_push_str(v, lit("write"));
+    v = tool_push_str(v, lit("fs"));
+    v = tool_push_str(v, lit("bash"));
+    return v;
+}
+
+fn later_add() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, d(lit("grep"), lit("G1")));
+    v = tool_push_entry(v, d(lit("grep"), lit("G2")));
+    v = tool_push_entry(v, d(lit("read"), lit("Read v2")));
+    return v;
+}
+
+fn from_empty_add() -> Vec<ToolEntry> {
+    let n_tools: Vec<ToolEntry> = Vec::new();
+    n_tools = tool_push_entry(n_tools, d(lit("b"), lit("B")));
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, d(lit("a"), lit("A")));
+    v = tool_push_entry(v, tool_namespace(lit("n"), n_tools));
+    return v;
+}
+
+fn withdrawn_case_at(i: i64) {
+    if i == 0 { line3(lit("withdrawn"), lit("drop-ns"), canon_names(tool_withdrawn_tools(base(), drop_ns_after()))); };
+    if i == 1 { line3(lit("withdrawn"), lit("ns-shrink"), canon_names(tool_withdrawn_tools(base(), tool_push_entry(Vec::new(), tool_namespace(lit("fs"), shrink_tools()))))); };
+    if i == 2 { line3(lit("withdrawn"), lit("same"), canon_names(tool_withdrawn_tools(base(), base()))); };
+    if i == 3 { line3(lit("withdrawn"), lit("grow"), canon_names(tool_withdrawn_tools(base(), grown_after()))); };
+    if i == 4 { line3(lit("withdrawn"), lit("nested-drop"), canon_names(tool_withdrawn_tools(nested(), tool_push_entry(Vec::new(), d(lit("top"), lit("T")))))); };
+}
+
+fn drop_ns_after() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, d(lit("read"), lit("R")));
+    v = tool_push_entry(v, d(lit("bash"), lit("B")));
+    return v;
+}
+
+fn shrink_tools() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = tool_push_entry(v, d(lit("list"), lit("L")));
+    return v;
+}
+
+fn grown_after() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = base();
+    v = tool_push_entry(v, d(lit("new"), lit("N")));
+    return v;
+}
+
+fn run_folds() {
+    let i: i64 = 0;
+    while i < 8 {
+        fold_case_at(i);
+        i = i + 1;
+    }
+}
+
+fn run_withdrawn() {
+    let i: i64 = 0;
+    while i < 5 {
+        withdrawn_case_at(i);
+        i = i + 1;
+    }
+}
+
+fn run_case(i: i64, label: Str) {
+    let tools: Vec<ToolEntry> = case_at(i);
+    line3(lit("entries"), label, canon_entries(tools));
+    line3(lit("flatten"), label, canon_defs(tool_flatten_tools(tools)));
+    line3(lit("names"), label, canon_names(tool_names(tools)));
+}
+
+fn run_cases() {
+    run_case(0, lit("base"));
+    run_case(1, lit("nested"));
+    run_case(2, lit("dupes"));
+    run_case(3, lit("empty_ns"));
+    run_case(4, lit("none"));
+}
+
+fn main() -> i32 {
+    run_cases();
+    run_folds();
+    run_withdrawn();
+    return 0;
+}
