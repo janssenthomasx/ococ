@@ -27,6 +27,7 @@
 #include <string.h>
 #include <termios.h>
 #include <unistd.h>
+#include <dlfcn.h>
 
 /* glibc 2.31 (Ubuntu 20.04 / Debian 11, the original's floor)
    compatibility for binaries built on newer glibc (build host
@@ -60,7 +61,11 @@
    references first). On a build host whose runtime references
    none of these, the definitions are harmless forwarders. */
 
-#if defined(__linux__) && defined(__GLIBC__)
+/* x86_64 only: the 2.31 floor and the GLIBC_2.2.5 pin are x86_64
+   release concerns. On aarch64 the base version is GLIBC_2.17, so
+   fmod/hypot (2.17 + 2.38) resolve to NULL through the version list
+   below and the first fmod call segfaults (seen in the TUI). */
+#if defined(__linux__) && defined(__GLIBC__) && defined(__x86_64__)
 
 #include <dlfcn.h>
 #include <pthread.h>
