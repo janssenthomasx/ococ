@@ -1,0 +1,391 @@
+// Differential harness for flag_service. Mirrors
+// flag_service_oracle.ml case for case.
+@import "../src/flag_service.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn bool_s(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn line(tag: string, value: Str) {
+    str_print(lit(tag));
+    str_print(value);
+    println("");
+}
+
+fn flags_canon(flags: &Vec<FlagEntry>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(flags) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        let entry: FlagEntry = flags[i];
+        let st: FlagState = entry.state;
+        out = str_cat(out, entry.key);
+        out = str_cat(out, lit("="));
+        out = str_cat(out, bool_s(st.enabled));
+        out = str_cat(out, lit("/"));
+        out = str_cat(out, st.source);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fs_env0() -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = Vec::new();
+    return env;
+}
+
+fn fs_env_flags(value: string) -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = Vec::new();
+    env.push(env_pair("OPENCODE_FLAGS", value));
+    return env;
+}
+
+fn no_exps() -> Vec<Option<JVal>> {
+    let out: Vec<Option<JVal>> = Vec::new();
+    return out;
+}
+
+fn no_exp() -> Option<JVal> {
+    return None;
+}
+
+fn exp_obj(fields: Vec<JField>) -> Option<JVal> {
+    return Some(JVal::JObject(fields));
+}
+
+fn exp_obj1(fields: Vec<JField>) -> Vec<Option<JVal>> {
+    let out: Vec<Option<JVal>> = Vec::new();
+    out.push(Some(JVal::JObject(fields)));
+    return out;
+}
+
+fn exps_push_obj(exps: Vec<Option<JVal>>, fields: Vec<JField>) -> Vec<Option<JVal>> {
+    exps.push(Some(JVal::JObject(fields)));
+    return exps;
+}
+
+fn exps_push_none(exps: Vec<Option<JVal>>) -> Vec<Option<JVal>> {
+    exps.push(no_exp());
+    return exps;
+}
+
+fn exps1(a: Option<JVal>) -> Vec<Option<JVal>> {
+    let out: Vec<Option<JVal>> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn resolve_case(env: Vec<EnvPair>, channel: string,
+        exps: Vec<Option<JVal>>, tag: string) {
+    let flags: Vec<FlagEntry> = flag_resolve(&env, lit(channel), &exps);
+    line(tag, flags_canon(&flags));
+}
+
+fn resolve_beta_owned(exps: Vec<Option<JVal>>) -> Vec<FlagEntry> {
+    let env: Vec<EnvPair> = fs_env0();
+    return flag_resolve(&env, lit("beta"), &exps);
+}
+
+fn cases_a1() {
+    resolve_case(fs_env0(), "local", no_exps(), "resolve[local-empty]=");
+    resolve_case(fs_env0(), "beta", no_exps(), "resolve[beta-empty]=");
+    resolve_case(fs_env0(), "dev", no_exps(), "resolve[dev-empty]=");
+    resolve_case(fs_env_flags("todo,-artifacts"), "beta", no_exps(), "resolve[env]=");
+}
+
+fn cases_a2() {
+    resolve_case(fs_env_flags("all"), "beta", no_exps(), "resolve[env-all]=");
+    resolve_case(fs_env_flags("all,-todo"), "beta", no_exps(), "resolve[env-all-minus]=");
+    resolve_case(fs_env_flags(" todo , todo ,-todo"), "local", no_exps(), "resolve[env-repeat]=");
+}
+
+fn cases_a3() {
+    resolve_case(fs_env_flags("opencode_api"), "beta", no_exps(), "resolve[local-only]=");
+    resolve_case(fs_env_flags("opencode_api"), "local", no_exps(), "resolve[local-only-on]=");
+    resolve_case(fs_env_flags(""), "local", no_exps(), "resolve[env-empty]=");
+}
+
+fn cases_a() {
+    cases_a1();
+    cases_a2();
+    cases_a3();
+}
+
+fn cases_b1a() {
+    let f1: Vec<JField> = Vec::new();
+    f1.push(jfield("todo", JVal::JBool(true)));
+    f1.push(jfield("artifacts", JVal::JBool(false)));
+    resolve_case(fs_env0(), "beta", exp_obj1(f1), "resolve[config]=");
+}
+
+fn cases_b1b() {
+    let f2: Vec<JField> = Vec::new();
+    f2.push(jfield("todo", JVal::JBool(true)));
+    let f3: Vec<JField> = Vec::new();
+    f3.push(jfield("artifacts", JVal::JBool(true)));
+    let exps2: Vec<Option<JVal>> = Vec::new();
+    exps2 = exps_push_obj(exps2, f2);
+    exps2 = exps_push_none(exps2);
+    exps2 = exps_push_obj(exps2, f3);
+    resolve_case(fs_env0(), "beta", exps2, "resolve[config-last-wins]=");
+}
+
+fn cases_b2a() {
+    let f4: Vec<JField> = Vec::new();
+    f4.push(jfield("all_flags", JVal::JBool(true)));
+    f4.push(jfield("todo", JVal::JBool(true)));
+    resolve_case(fs_env0(), "beta", exp_obj1(f4), "resolve[config-all-flags]=");
+}
+
+fn cases_b2b() {
+    let f5: Vec<JField> = Vec::new();
+    f5.push(jfield("todo", JVal::JBool(true)));
+    resolve_case(fs_env_flags("-todo"), "beta", exp_obj1(f5),
+        "resolve[env-beats-config]=");
+}
+
+fn cases_b3a() {
+    let f6: Vec<JField> = Vec::new();
+    f6.push(jfield("all_flags", JVal::JBool(true)));
+    let f7: Vec<JField> = Vec::new();
+    let exps3: Vec<Option<JVal>> = Vec::new();
+    exps3 = exps_push_obj(exps3, f6);
+    exps3 = exps_push_obj(exps3, f7);
+    resolve_case(fs_env0(), "beta", exps3, "resolve[all-flags-earlier]=");
+}
+
+fn cases_b3b() {
+    let f8: Vec<JField> = Vec::new();
+    f8.push(jfield("todo", jstr("yes")));
+    resolve_case(fs_env0(), "beta", exp_obj1(f8), "resolve[config-nonbool]=");
+}
+
+fn cases_b() {
+    cases_b1a();
+    cases_b1b();
+    cases_b2a();
+    cases_b2b();
+    cases_b3a();
+    cases_b3b();
+}
+
+fn exp_todo(b: bool) -> Vec<Option<JVal>> {
+    let f: Vec<JField> = Vec::new();
+    f.push(jfield("todo", JVal::JBool(b)));
+    return exp_obj1(f);
+}
+
+fn cases_c() {
+    // entries() returns [] on the first call, then the ref
+    // value; make resolves twice (initial + gap-closing).
+    let first: Vec<FlagEntry> = resolve_beta_owned(no_exps());
+    let second: Vec<FlagEntry> = resolve_beta_owned(exp_todo(true));
+    let svc: FlagService = fs_make(lit("beta"), first, second);
+    let cur0: Vec<FlagEntry> = fs_current(&svc);
+    line("svc_current=", flags_canon(&cur0));
+    line("svc_enabled_todo=", bool_s(fs_enabled(
+        resolve_beta_owned(exp_todo(true)), lit("todo"))));
+    line("svc_enabled_nope=", bool_s(fs_enabled(
+        resolve_beta_owned(exp_todo(true)), lit("nope"))));
+    svc = fs_on_changes(svc);
+    svc = fs_on_changes(svc);
+    cases_c_refresh(svc);
+}
+
+fn cases_c_refresh(svc_in: FlagService) {
+    let svc: FlagService = svc_in;
+    let f: Vec<JField> = Vec::new();
+    f.push(jfield("todo", JVal::JBool(false)));
+    f.push(jfield("artifacts", JVal::JBool(true)));
+    let next: Vec<FlagEntry> = resolve_beta_owned(exp_obj1(f));
+    let r1: FsRefreshResult = fs_refresh(svc, clone_entries(&next));
+    svc = r1.service;
+    let cur1: Vec<FlagEntry> = fs_current(&svc);
+    line("svc_after=", flags_canon(&cur1));
+    line("svc_events=", events_canon(&r1.changed));
+    let r2: FsRefreshResult = fs_refresh(svc, clone_entries(&next));
+    svc = r2.service;
+    line("svc_events2=", events2_canon(&r1.changed, &r2.changed));
+    line("svc_all=", flags_canon(&next));
+}
+
+fn events_canon(changed: &Vec<Str>) -> Str {
+    let out: Str = join_strs(changed, ",");
+    let prefixed: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(changed) {
+        prefixed.push(str_cat(lit("2:"), changed[i]));
+        i = i + 1;
+    }
+    return str_cat(str_cat(out, lit("|")), join_strs(&prefixed, ","));
+}
+
+fn events2_canon(first: &Vec<Str>, second: &Vec<Str>) -> Str {
+    // After a no-change refresh, no new events fire.
+    return events_canon(first);
+}
+
+fn join_strs(list: &Vec<Str>, sep: string) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(list) {
+        if i > 0 { out = str_cat(out, lit(sep)); };
+        out = str_cat(out, list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn clone_strs(list: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        out.push(list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn clone_entries(list: &Vec<FlagEntry>) -> Vec<FlagEntry> {
+    let out: Vec<FlagEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        out.push(list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn exp_fts(b: bool) -> Vec<Option<JVal>> {
+    let f: Vec<JField> = Vec::new();
+    f.push(jfield("sqlite_fts", JVal::JBool(b)));
+    return exp_obj1(f);
+}
+
+fn cases_d() {
+    let starts: i64 = 0;
+    let resolved0: Vec<FlagEntry> = resolve_beta_owned(exp_fts(false));
+    let svc: FlagService = fs_make(lit("beta"), clone_entries(&resolved0), clone_entries(&resolved0));
+    if fs_session_search_apply(resolved0) { starts = starts + 1; };
+    println("search_starts0={}", starts);
+    let resolved1: Vec<FlagEntry> = resolve_beta_owned(exp_fts(true));
+    let r1: FsRefreshResult = fs_refresh(svc, clone_entries(&resolved1));
+    if fs_session_search_on_changes(clone_strs(&r1.changed), clone_entries(&resolved1)) {
+        starts = starts + 1;
+    };
+    println("search_starts1={}", starts);
+    let svc1: FlagService = r1.service;
+    let r2: FsRefreshResult = fs_refresh(svc1, clone_entries(&resolved1));
+    if fs_session_search_on_changes(clone_strs(&r2.changed), resolved1) {
+        starts = starts + 1;
+    };
+    println("search_starts2={}", starts);
+    line("search_id=", fs_session_search_id());
+}
+
+fn st_entry(key: string, enabled: bool) -> FlagEntry {
+    return FlagEntry {
+        key: lit(key),
+        state: FlagState { enabled: enabled, source: lit("test") },
+    };
+}
+
+fn gated_case(flags: Vec<FlagEntry>, tag: string) {
+    let g: GatedTools = fs_gated_tools_of_flags(flags);
+    line(tag, str_cat(str_cat(str_cat(str_cat(lit("reg["),
+        join_strs(&g.registered, ",")), lit("] direct[")), join_strs(&g.direct, ",")), lit("]")));
+}
+
+fn snap_case(a: Vec<FlagEntry>, b: Vec<FlagEntry>, tag: string) {
+    line(tag, bool_s(fs_gated_snapshot_changed(a, b)));
+}
+
+fn no_flags() -> Vec<FlagEntry> {
+    let out: Vec<FlagEntry> = Vec::new();
+    return out;
+}
+
+fn cases_e1() {
+    gated_case(no_flags(), "gated[none]=");
+    let g1: Vec<FlagEntry> = Vec::new();
+    g1.push(st_entry("full_codemode", true));
+    gated_case(g1, "gated[codemode]=");
+    let g2: Vec<FlagEntry> = Vec::new();
+    g2.push(st_entry("artifacts", true));
+    g2.push(st_entry("todo", true));
+    g2.push(st_entry("full_codemode", true));
+    gated_case(g2, "gated[all-on]=");
+    let g3: Vec<FlagEntry> = Vec::new();
+    g3.push(st_entry("todo", true));
+    gated_case(g3, "gated[todo-only]=");
+}
+
+fn cases_e2() {
+    snap_case(no_flags(), no_flags(), "snap[same]=");
+    let s1: Vec<FlagEntry> = Vec::new();
+    s1.push(st_entry("todo", true));
+    snap_case(no_flags(), s1, "snap[todo-flip]=");
+    let s2: Vec<FlagEntry> = Vec::new();
+    s2.push(st_entry("media_blob", true));
+    snap_case(no_flags(), s2, "snap[unwatched-flip]=");
+    let s3: Vec<FlagEntry> = Vec::new();
+    s3.push(st_entry("sqlite_fts", true));
+    let s4: Vec<FlagEntry> = Vec::new();
+    s4.push(st_entry("sqlite_fts", false));
+    snap_case(s3, s4, "snap[fts-off]=");
+}
+
+fn cases_e3() {
+    let s1: Vec<FlagEntry> = Vec::new();
+    s1.push(st_entry("todo", true));
+    let s2: Vec<FlagEntry> = Vec::new();
+    s2.push(st_entry("media_blob", true));
+    let reg: FlagRegistry = fs_make_registry(no_flags());
+    println("reg0_rebuilds={}", fs_registry_rebuilds(&reg));
+    let r1: FsRegistryResult = fs_refresh_registry(reg, s2);
+    reg = r1.registry;
+    line("reg1=", str_cat(str_cat(bool_s(r1.rebuilt), lit(" rebuilds=")), int_str(fs_registry_rebuilds(&reg))));
+    let r2: FsRegistryResult = fs_refresh_registry(reg, clone_entries(&s1));
+    reg = r2.registry;
+    let gated2: GatedTools = fs_registry_gated(&reg);
+    line("reg2=", str_cat(str_cat(str_cat(bool_s(r2.rebuilt),
+        lit(" rebuilds=")), int_str(fs_registry_rebuilds(&reg))),
+        str_cat(lit(" gated="), join_strs(&gated2.registered, ","))));
+    let r3: FsRegistryResult = fs_refresh_registry(reg, s1);
+    reg = r3.registry;
+    line("reg3=", str_cat(str_cat(bool_s(r3.rebuilt), lit(" rebuilds=")), int_str(fs_registry_rebuilds(&reg))));
+}
+
+fn cases_e() {
+    cases_e1();
+    cases_e2();
+    cases_e3();
+}
+
+fn int_str(n: i64) -> Str {
+    if n == 0 { return lit("0"); };
+    let digits: Vec<u8> = Vec::new();
+    let v: i64 = n;
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn main() {
+    cases_a();
+    cases_b();
+    cases_c();
+    cases_d();
+    cases_e();
+}

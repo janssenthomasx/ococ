@@ -1,0 +1,485 @@
+// Flag_service -- SLA port of lib/flag_service.ml plus the
+// Server_seed.resolve_flags it wraps (lib/server_seed.ml
+// 827-945, flag/resolve.ts).
+//
+// resolve_flags consumes config entries only through each
+// entry's experimental Json value (None for Directory entries
+// and documents without one), so the port takes
+// Vec<Option<JVal>> experimentals plus an explicit environment
+// (GAPS.md G12). The live service is mutable state with
+// subscriber callbacks in the original; SLA models it as an
+// explicit state value: refresh returns the updated service
+// and the changed-key list the original delivers to
+// subscribers in registration order (subscriber_count tracks
+// registrations; dispatch stays with the caller). The
+// gap-closing refresh in make is fs_make's second resolution.
+@import "../../str_util/src/str_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../env_util/src/env_util.sla"
+@import "../../json/src/json.sla"
+
+struct FlagState {
+    enabled: bool,
+    source: Str,
+}
+
+struct FlagEntry {
+    key: Str,
+    state: FlagState,
+}
+
+struct FlagService {
+    channel: Str,
+    current: Vec<FlagEntry>,
+    subscriber_count: i64,
+}
+
+struct FsRefreshResult {
+    service: FlagService,
+    changed: Vec<Str>,
+}
+
+struct GatedTools {
+    registered: Vec<Str>,
+    direct: Vec<Str>,
+}
+
+struct FlagRegistry {
+    snapshot: Vec<FlagEntry>,
+    gated: GatedTools,
+    rebuilds: i64,
+}
+
+struct FsRegistryResult {
+    registry: FlagRegistry,
+    rebuilt: bool,
+}
+
+fn flag_registry() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(str_from_string("todo"));
+    out.push(str_from_string("media_blob"));
+    out.push(str_from_string("session_asset"));
+    out.push(str_from_string("artifacts"));
+    out.push(str_from_string("console_watches"));
+    out.push(str_from_string("model_promotions"));
+    out.push(str_from_string("model_speeds"));
+    out.push(str_from_string("full_codemode"));
+    out.push(str_from_string("codemode_wait"));
+    out.push(str_from_string("subagent_join"));
+    out.push(str_from_string("codemode_repl"));
+    out.push(str_from_string("codemode_shell_timeout"));
+    out.push(str_from_string("codemode_agents"));
+    out.push(str_from_string("machines"));
+    out.push(str_from_string("home_memory"));
+    out.push(str_from_string("project_overlay"));
+    out.push(str_from_string("opencode_api"));
+    out.push(str_from_string("idle_compaction"));
+    out.push(str_from_string("compaction_jobs"));
+    out.push(str_from_string("sqlite_fts"));
+    out.push(str_from_string("portkey"));
+    out.push(str_from_string("bifrost"));
+    out.push(str_from_string("gateway_discovery"));
+    out.push(str_from_string("identity_status"));
+    out.push(str_from_string("browser_stream_tunnel"));
+    out.push(str_from_string("rich_media"));
+    out.push(str_from_string("mcp_apps"));
+    out.push(str_from_string("no_project"));
+    out.push(str_from_string("sidebar_multi_select"));
+    out.push(str_from_string("env_secrets"));
+    return out;
+}
+
+fn flag_ui() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(str_from_string("full_codemode"));
+    out.push(str_from_string("mcp_apps"));
+    out.push(str_from_string("env_secrets"));
+    return out;
+}
+
+fn flag_opt_in_only() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(str_from_string("todo"));
+    out.push(str_from_string("codemode_wait"));
+    out.push(str_from_string("env_secrets"));
+    out.push(str_from_string("model_speeds"));
+    out.push(str_from_string("idle_compaction"));
+    return out;
+}
+
+fn flag_local_only() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(str_from_string("opencode_api"));
+    return out;
+}
+
+fn flag_str_mem(list: &Vec<Str>, item: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], item) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn flag_is_space(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12;
+}
+
+fn flag_trim(item: Str) -> Str {
+    let start: u64 = 0;
+    let stop: u64 = item.len;
+    while start < item.len && flag_is_space(str_byte(item, start)) {
+        start = start + 1;
+    }
+    while stop > start && flag_is_space(str_byte(item, stop - 1)) {
+        stop = stop - 1;
+    }
+    return str_sub(item, start, stop - start);
+}
+
+struct FlagOverride {
+    key: Str,
+    value: bool,
+}
+
+// OPENCODE_FLAGS parsing: split ',', trim, drop empties, '-'
+// prefix disables; the list is reversed so assoc finds the
+// last occurrence first (a Map in the original).
+fn flag_clone_env(env: &Vec<EnvPair>) -> Vec<EnvPair> {
+    let out: Vec<EnvPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(env) {
+        out.push(env[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn flag_parse_overrides(env: &Vec<EnvPair>) -> Vec<FlagOverride> {
+    let overrides: Str = match env_assoc_opt(flag_clone_env(env), str_from_string("OPENCODE_FLAGS")) {
+        Some(value) => { value },
+        None => { str_empty() }
+    };
+    let items: Vec<Str> = str_split_on_char(44, overrides);
+    let parsed: Vec<FlagOverride> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let item: Str = flag_trim(items[i]);
+        if item.len != 0 {
+            if str_byte(item, 0) == 45 {
+                parsed.push(FlagOverride {
+                    key: str_sub(item, 1, item.len - 1),
+                    value: false,
+                });
+            } else {
+                parsed.push(FlagOverride { key: item, value: true });
+            };
+        };
+        i = i + 1;
+    }
+    let out: Vec<FlagOverride> = Vec::new();
+    let j: i64 = len(parsed) - 1;
+    while j >= 0 {
+        out.push(parsed[j]);
+        j = j - 1;
+    }
+    return out;
+}
+
+fn flag_override_opt(overrides: &Vec<FlagOverride>, key: Str) -> Option<bool> {
+    let i: i64 = 0;
+    while i < len(overrides) {
+        if str_equal(overrides[i].key, key) { return Some(overrides[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn flag_json_bool(value: Option<JVal>) -> Option<bool> {
+    return match value {
+        Some(j) => {
+            match j {
+                JVal::JBool(b) => { Some(b) },
+                JVal::JNull => { None },
+                JVal::JNumber(n) => { None },
+                JVal::JString(s) => { None },
+                JVal::JArray(a) => { None },
+                JVal::JObject(o) => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn flag_configured(last: &Option<JVal>, key: Str) -> Option<bool> {
+    return match last {
+        Some(exp) => { flag_json_bool(jval_find(key, jval_clone(&exp))) },
+        None => { None }
+    };
+}
+
+fn flag_resolve(
+    env: &Vec<EnvPair>,
+    channel: Str,
+    experimentals: &Vec<Option<JVal>>
+) -> Vec<FlagEntry> {
+    let overrides: Vec<FlagOverride> = flag_parse_overrides(env);
+    let all: bool = match flag_override_opt(&overrides, str_from_string("all")) {
+        Some(b) => { b },
+        None => { false }
+    };
+    let last_experimental: Option<JVal> = None;
+    let all_flags: bool = false;
+    let ei: i64 = 0;
+    while ei < len(experimentals) {
+        let has_exp: bool = match experimentals[ei] {
+            Some(exp) => {
+                last_experimental = Some(jval_clone(&exp));
+                all_flags = match flag_json_bool(
+                    jval_find(str_from_string("all_flags"), exp)) {
+                    Some(b) => { b },
+                    None => { all_flags }
+                };
+                true
+            },
+            None => { false }
+        };
+        ei = ei + 1;
+    }
+    let on_by_default: bool = str_equal(channel, str_from_string("local"))
+        || str_equal(channel, str_from_string("dev"));
+    let opt_in_only: Vec<Str> = flag_opt_in_only();
+    let local_only: Vec<Str> = flag_local_only();
+    let registry: Vec<Str> = flag_registry();
+    let out: Vec<FlagEntry> = Vec::new();
+    let ki: i64 = 0;
+    while ki < len(registry) {
+        let key: Str = registry[ki];
+        let state: FlagState = FlagState { enabled: false, source: str_from_string("default") };
+        if flag_str_mem(&local_only, key) && !on_by_default {
+            state = FlagState { enabled: false, source: str_from_string("default") };
+        } else {
+            let opt_in: bool = flag_str_mem(&opt_in_only, key);
+            let override_v: Option<bool> = match flag_override_opt(&overrides, key) {
+                Some(b) => { Some(b) },
+                None => {
+                    if all && !opt_in { Some(true) } else { None }
+                }
+            };
+            let configured: Option<bool> = flag_configured(&last_experimental, key);
+            if match configured { Some(b) => { false }, None => { true } } {
+                if all_flags && !opt_in { configured = Some(true); };
+            };
+            state = match override_v {
+                Some(enabled) => {
+                    FlagState { enabled: enabled, source: str_from_string("env") }
+                },
+                None => {
+                    match configured {
+                        Some(enabled) => {
+                            FlagState { enabled: enabled, source: str_from_string("config") }
+                        },
+                        None => {
+                            FlagState {
+                                enabled: !opt_in && on_by_default,
+                                source: str_from_string("default"),
+                            }
+                        }
+                    }
+                }
+            };
+        };
+        out.push(FlagEntry { key: key, state: state });
+        ki = ki + 1;
+    }
+    return out;
+}
+
+fn flag_state_opt(flags: &Vec<FlagEntry>, key: Str) -> Option<FlagState> {
+    let i: i64 = 0;
+    while i < len(flags) {
+        if str_equal(flags[i].key, key) { return Some(flags[i].state); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn flag_enabled_in(flags: &Vec<FlagEntry>, key: Str) -> bool {
+    return match flag_state_opt(flags, key) {
+        Some(state) => { state.enabled },
+        None => { false }
+    };
+}
+
+// Service make: initial resolution, then the gap-closing
+// refresh resolution becomes current (no subscribers yet, so
+// its changed list is delivered to nobody).
+fn fs_make(channel: Str, first: Vec<FlagEntry>, second: Vec<FlagEntry>) -> FlagService {
+    return FlagService {
+        channel: channel,
+        current: second,
+        subscriber_count: 0,
+    };
+}
+
+fn fs_current(service: &FlagService) -> Vec<FlagEntry> {
+    return service.current;
+}
+
+// refresh: changed = keys in next whose enabled flipped vs
+// current (keys absent from current do not count).
+fn fs_refresh(service: FlagService, next: Vec<FlagEntry>) -> FsRefreshResult {
+    let changed: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(next) {
+        let differs: bool = match flag_state_opt(&service.current, next[i].key) {
+            Some(previous) => { previous.enabled != next[i].state.enabled },
+            None => { false }
+        };
+        if differs { changed.push(next[i].key); };
+        i = i + 1;
+    }
+    return FsRefreshResult {
+        service: FlagService {
+            channel: service.channel,
+            current: next,
+            subscriber_count: service.subscriber_count,
+        },
+        changed: changed,
+    };
+}
+
+// enabled resolves fresh entries.
+fn fs_enabled(resolved: Vec<FlagEntry>, key: Str) -> bool {
+    return flag_enabled_in(&resolved, key);
+}
+
+fn fs_on_changes(service: FlagService) -> FlagService {
+    return FlagService {
+        channel: service.channel,
+        current: service.current,
+        subscriber_count: service.subscriber_count + 1,
+    };
+}
+
+// --- config/plugin/session-search.ts ---
+
+fn fs_session_search_id() -> Str {
+    return str_from_string("opencode.config.session-search");
+}
+
+// apply(): start the build when sqlite_fts is on (the start
+// latch itself is the caller's).
+fn fs_session_search_apply(resolved: Vec<FlagEntry>) -> bool {
+    return fs_enabled(resolved, str_from_string("sqlite_fts"));
+}
+
+// The changes-feed callback: apply only when sqlite_fts is in
+// the changed keys.
+fn fs_session_search_on_changes(changed: Vec<Str>, resolved: Vec<FlagEntry>) -> bool {
+    if !flag_str_mem(&changed, str_from_string("sqlite_fts")) { return false; };
+    return fs_session_search_apply(resolved);
+}
+
+// --- plugin/internal.ts flag-gated built-in tools ---
+
+fn fs_gated_tools_of_flags(flags: Vec<FlagEntry>) -> GatedTools {
+    let full_codemode: bool = flag_enabled_in(&flags, str_from_string("full_codemode"));
+    let registered: Vec<Str> = Vec::new();
+    registered.push(str_from_string("shell"));
+    registered.push(str_from_string("opencode_session_interrupt"));
+    if flag_enabled_in(&flags, str_from_string("artifacts")) {
+        registered.push(str_from_string("opencode_artifact_create"));
+    };
+    if flag_enabled_in(&flags, str_from_string("todo")) {
+        registered.push(str_from_string("todowrite"));
+    };
+    if full_codemode {
+        registered.push(str_from_string("cancel"));
+    };
+    registered.push(str_from_string("websearch"));
+    registered.push(str_from_string("generate_image"));
+    registered.push(str_from_string("generate_video"));
+    registered.push(str_from_string("automation"));
+    let direct: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(registered) {
+        let name: Str = registered[i];
+        let hidden: bool = str_equal(name, str_from_string("opencode_session_interrupt"))
+            || str_equal(name, str_from_string("generate_image"))
+            || str_equal(name, str_from_string("generate_video"))
+            || str_equal(name, str_from_string("automation"))
+            || (full_codemode && (str_equal(name, str_from_string("shell"))
+                || str_equal(name, str_from_string("websearch"))));
+        if !hidden { direct.push(name); };
+        i = i + 1;
+    }
+    return GatedTools { registered: registered, direct: direct };
+}
+
+fn fs_gated_snapshot_keys() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(str_from_string("todo"));
+    out.push(str_from_string("artifacts"));
+    out.push(str_from_string("full_codemode"));
+    out.push(str_from_string("codemode_wait"));
+    out.push(str_from_string("env_secrets"));
+    out.push(str_from_string("sqlite_fts"));
+    out.push(str_from_string("machines"));
+    out.push(str_from_string("home_memory"));
+    out.push(str_from_string("project_overlay"));
+    out.push(str_from_string("opencode_api"));
+    return out;
+}
+
+// One rebuild per changed snapshot.
+fn fs_gated_snapshot_changed(previous: Vec<FlagEntry>, next: Vec<FlagEntry>) -> bool {
+    let keys: Vec<Str> = fs_gated_snapshot_keys();
+    let i: i64 = 0;
+    while i < len(keys) {
+        if flag_enabled_in(&previous, keys[i]) != flag_enabled_in(&next, keys[i]) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fs_make_registry(flags: Vec<FlagEntry>) -> FlagRegistry {
+    return FlagRegistry {
+        snapshot: flags,
+        gated: fs_gated_tools_of_flags(flags),
+        rebuilds: 1,
+    };
+}
+
+fn fs_refresh_registry(registry: FlagRegistry, flags: Vec<FlagEntry>) -> FsRegistryResult {
+    if fs_gated_snapshot_changed(registry.snapshot, flags) {
+        return FsRegistryResult {
+            registry: FlagRegistry {
+                snapshot: flags,
+                gated: fs_gated_tools_of_flags(flags),
+                rebuilds: registry.rebuilds + 1,
+            },
+            rebuilt: true,
+        };
+    };
+    return FsRegistryResult {
+        registry: FlagRegistry {
+            snapshot: flags,
+            gated: registry.gated,
+            rebuilds: registry.rebuilds,
+        },
+        rebuilt: false,
+    };
+}
+
+fn fs_registry_gated(registry: &FlagRegistry) -> GatedTools {
+    return registry.gated;
+}
+
+fn fs_registry_rebuilds(registry: &FlagRegistry) -> i64 {
+    return registry.rebuilds;
+}
