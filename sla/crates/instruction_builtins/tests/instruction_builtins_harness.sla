@@ -24,7 +24,7 @@ fn bracket(s: Str) -> Str {
 }
 
 fn esc(s: Str) -> Str {
-    return json_esc(s);
+    return jsong_esc(s);
 }
 
 fn canon_entry(e: InstrEntry) -> Str {

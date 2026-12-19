@@ -497,7 +497,7 @@ the xiaomao-sla segment through the five gates, not here.
   ports build headers via Vec and append payloads with one
   concat, mirroring OCaml Buffer.add_string.
 
-## G10. access(2) class selection and sub-ms mtime unmodeled
+## G25. access(2) class selection and sub-ms mtime unmodeled
 
 - Construct: OCaml `Unix.access path [X_OK]` (lib/plugin_ocaml
   is_executable_file) and `Unix.stat` st_mtime as float seconds
@@ -517,7 +517,7 @@ the xiaomao-sla segment through the five gates, not here.
   (plugin_classify_with, shell_cleanup_plan), differential-
   verified against the OCaml original on real temp files.
 
-## G11. No getcwd/getenv/realpath/localtime host surfaces
+## G26. No getcwd/getenv/realpath/localtime host surfaces
 
 - Construct: OCaml `Sys.getcwd`, `Sys.getenv_opt`,
   `Unix.realpath` (lib/git_executable.ml) and

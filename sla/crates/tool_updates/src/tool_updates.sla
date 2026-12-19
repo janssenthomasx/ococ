@@ -14,8 +14,8 @@
 // - OCaml `entry` variant maps to the ToolEntry struct with an
 //   is_ns tag (Definition fields are inert for namespaces).
 // - A definition's (input_schema, output_schema option) pair is
-//   stored in the single `schema` Json slot as Arr([input]) or
-//   Arr([input, output]): two Json fields in the recursive
+//   stored in the single `schema` JsonG slot as Arr([input]) or
+//   Arr([input, output]): two JsonG fields in the recursive
 //   entry type exceed the frontend's per-function instruction
 //   limit through inlined deep copies (G9). Accessors
 //   tool_def_input_schema / tool_def_output_schema recover the
@@ -28,52 +28,52 @@
 struct ToolDefinition {
     name: Str,
     description: Str,
-    schema: Json,
+    schema: JsonG,
 }
 
 struct ToolEntry {
     is_ns: bool,
     name: Str,
     description: Str,
-    schema: Json,
+    schema: JsonG,
     tools: Vec<ToolEntry>,
 }
 
-fn tool_json_push(v: Vec<Json>, item: Json) -> Vec<Json> {
+fn tool_json_push(v: Vec<JsonG>, item: JsonG) -> Vec<JsonG> {
     v.push(item);
     return v;
 }
 
-fn tool_encode_schema(input_schema: Json, output_schema: Option<Json>) -> Json {
-    let items: Vec<Json> = tool_json_push(Vec::new(), input_schema);
+fn tool_encode_schema(input_schema: JsonG, output_schema: Option<JsonG>) -> JsonG {
+    let items: Vec<JsonG> = tool_json_push(Vec::new(), input_schema);
     match output_schema {
         Some(out) => { items = tool_json_push(items, out); },
         None => {}
     }
-    return Json::Arr(items);
+    return JsonG::Arr(items);
 }
 
-fn tool_def_input_schema(d: ToolDefinition) -> Json {
+fn tool_def_input_schema(d: ToolDefinition) -> JsonG {
     return match d.schema {
-        Json::Arr(items) => { items[0] },
-        _ => { Json::Null }
+        JsonG::Arr(items) => { items[0] },
+        _ => { JsonG::Null }
     };
 }
 
-fn tool_schema_items(d: ToolDefinition) -> Vec<Json> {
+fn tool_schema_items(d: ToolDefinition) -> Vec<JsonG> {
     return match d.schema {
-        Json::Arr(items) => { items },
+        JsonG::Arr(items) => { items },
         _ => { Vec::new() }
     };
 }
 
-fn tool_def_output_schema(d: ToolDefinition) -> Option<Json> {
-    let items: Vec<Json> = tool_schema_items(d);
+fn tool_def_output_schema(d: ToolDefinition) -> Option<JsonG> {
+    let items: Vec<JsonG> = tool_schema_items(d);
     if len(items) > 1 { return Some(items[1]); };
     return None;
 }
 
-fn tool_entry_input_schema(e: ToolEntry) -> Json {
+fn tool_entry_input_schema(e: ToolEntry) -> JsonG {
     return tool_def_input_schema(ToolDefinition {
         name: e.name,
         description: e.description,
@@ -81,7 +81,7 @@ fn tool_entry_input_schema(e: ToolEntry) -> Json {
     });
 }
 
-fn tool_entry_output_schema(e: ToolEntry) -> Option<Json> {
+fn tool_entry_output_schema(e: ToolEntry) -> Option<JsonG> {
     return tool_def_output_schema(ToolDefinition {
         name: e.name,
         description: e.description,
@@ -89,7 +89,7 @@ fn tool_entry_output_schema(e: ToolEntry) -> Option<Json> {
     });
 }
 
-fn tool_define(name: Str, description: Str, input_schema: Json, output_schema: Option<Json>) -> ToolEntry {
+fn tool_define(name: Str, description: Str, input_schema: JsonG, output_schema: Option<JsonG>) -> ToolEntry {
     return ToolEntry {
         is_ns: false,
         name: name,
@@ -104,7 +104,7 @@ fn tool_namespace(name: Str, tools: Vec<ToolEntry>) -> ToolEntry {
         is_ns: true,
         name: name,
         description: str_from_string(""),
-        schema: Json::Null,
+        schema: JsonG::Null,
         tools: tools,
     };
 }

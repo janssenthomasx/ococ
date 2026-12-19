@@ -169,20 +169,20 @@ fn fld(k: string, v: JVal) -> JField {
     return jfield(k, v);
 }
 
-fn fields1(a: JField) -> Vec<JField> {
+fn fields1_dm(tag: Str, a: JField) -> Vec<JField> {
     let v: Vec<JField> = Vec::new();
     v.push(a);
     return v;
 }
 
-fn fields2(a: JField, b: JField) -> Vec<JField> {
+fn fields2_dm(n: i64, a: JField, b: JField) -> Vec<JField> {
     let v: Vec<JField> = Vec::new();
     v.push(a);
     v.push(b);
     return v;
 }
 
-fn fields3(a: JField, b: JField, c: JField) -> Vec<JField> {
+fn fields3_dm(a: JField, b: JField, c: JField, n: i64) -> Vec<JField> {
     let v: Vec<JField> = Vec::new();
     v.push(a);
     v.push(b);
@@ -191,21 +191,21 @@ fn fields3(a: JField, b: JField, c: JField) -> Vec<JField> {
 }
 
 fn endpoints_obj(ui: string, backend: string) -> JVal {
-    return obj(fields1(fld("endpoints", obj(fields2(fld("ui", jstr(ui)), fld("backend", jstr(backend)))))));
+    return obj(fields1_dm(lit("f"), fld("endpoints", obj(fields2_dm(2, fld("ui", jstr(ui)), fld("backend", jstr(backend)))))));
 }
 
 fn manifest_full() -> JVal {
-    return obj(fields3(
-        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:40900")), fld("backend", jstr("ws://127.0.0.1:40950"))))),
-        fld("viewport", obj(fields2(fld("cols", JVal::JNumber(lit("120"))), fld("rows", JVal::JNumber(lit("40")))))),
-        fld("recording", obj(fields1(fld("timeline", jstr("/tmp/timeline.jsonl")))))
+    return obj(fields3_dm(
+        fld("endpoints", obj(fields2_dm(2, fld("ui", jstr("ws://127.0.0.1:40900")), fld("backend", jstr("ws://127.0.0.1:40950"))))),
+        fld("viewport", obj(fields2_dm(2, fld("cols", JVal::JNumber(lit("120"))), fld("rows", JVal::JNumber(lit("40")))))),
+        fld("recording", obj(fields1_dm(lit("f"), fld("timeline", jstr("/tmp/timeline.jsonl"))))), 3
     ));
 }
 
 fn manifest_viewport(cols: string, rows: string) -> JVal {
-    return obj(fields2(
-        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
-        fld("viewport", obj(fields2(fld("cols", JVal::JNumber(lit(cols))), fld("rows", JVal::JNumber(lit(rows))))))
+    return obj(fields2_dm(2, 
+        fld("endpoints", obj(fields2_dm(2, fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+        fld("viewport", obj(fields2_dm(2, fld("cols", JVal::JNumber(lit(cols))), fld("rows", JVal::JNumber(lit(rows))))))
     ));
 }
 
@@ -257,11 +257,11 @@ fn decode_cases_a() {
     decode_case("dec_full", manifest_full());
     decode_case("dec_minimal", endpoints_obj("ws://127.0.0.1:1", "ws://127.0.0.1:2"));
     decode_case("dec_no_endpoints", obj(fields0()));
-    decode_case("dec_ui_missing", obj(fields1(fld("endpoints", obj(fields1(fld("backend", jstr("ws://127.0.0.1:2"))))))));
-    decode_case("dec_ui_number", obj(fields1(fld("endpoints", obj(fields2(fld("ui", JVal::JNumber(lit("3"))), fld("backend", jstr("ws://127.0.0.1:2"))))))));
+    decode_case("dec_ui_missing", obj(fields1_dm(lit("f"), fld("endpoints", obj(fields1_dm(lit("f"), fld("backend", jstr("ws://127.0.0.1:2"))))))));
+    decode_case("dec_ui_number", obj(fields1_dm(lit("f"), fld("endpoints", obj(fields2_dm(2, fld("ui", JVal::JNumber(lit("3"))), fld("backend", jstr("ws://127.0.0.1:2"))))))));
     decode_case("dec_ui_bad", endpoints_obj("http://127.0.0.1:1", "ws://127.0.0.1:2"));
     decode_case("dec_nonobj", JVal::JArray(items0()));
-    decode_case("dec_endpoints_nonobj", obj(fields1(fld("endpoints", jstr("x")))));
+    decode_case("dec_endpoints_nonobj", obj(fields1_dm(lit("f"), fld("endpoints", jstr("x")))));
 }
 
 fn fields0() -> Vec<JField> {
@@ -292,45 +292,45 @@ fn decode_cases_b() {
 }
 
 fn manifest_viewport_str() -> JVal {
-    return obj(fields2(
-        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
-        fld("viewport", obj(fields2(fld("cols", jstr("120")), fld("rows", JVal::JNumber(lit("40"))))))
+    return obj(fields2_dm(2, 
+        fld("endpoints", obj(fields2_dm(2, fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+        fld("viewport", obj(fields2_dm(2, fld("cols", jstr("120")), fld("rows", JVal::JNumber(lit("40"))))))
     ));
 }
 
 fn manifest_viewport_nonobj() -> JVal {
-    return obj(fields2(
-        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+    return obj(fields2_dm(2, 
+        fld("endpoints", obj(fields2_dm(2, fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
         fld("viewport", JVal::JNumber(lit("3")))
     ));
 }
 
 fn manifest_timeline(path: string) -> JVal {
-    return obj(fields2(
-        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
-        fld("recording", obj(fields1(fld("timeline", jstr(path)))))
+    return obj(fields2_dm(2, 
+        fld("endpoints", obj(fields2_dm(2, fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+        fld("recording", obj(fields1_dm(lit("f"), fld("timeline", jstr(path)))))
     ));
 }
 
 fn manifest_recording_empty() -> JVal {
-    return obj(fields2(
-        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+    return obj(fields2_dm(2, 
+        fld("endpoints", obj(fields2_dm(2, fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
         fld("recording", obj(fields0()))
     ));
 }
 
 fn manifest_timeline_num() -> JVal {
-    return obj(fields2(
-        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
-        fld("recording", obj(fields1(fld("timeline", JVal::JNumber(lit("3"))))))
+    return obj(fields2_dm(2, 
+        fld("endpoints", obj(fields2_dm(2, fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+        fld("recording", obj(fields1_dm(lit("f"), fld("timeline", JVal::JNumber(lit("3"))))))
     ));
 }
 
 fn manifest_both_bad() -> JVal {
-    return obj(fields3(
-        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
-        fld("viewport", obj(fields2(fld("cols", JVal::JNumber(lit("0"))), fld("rows", JVal::JNumber(lit("40")))))),
-        fld("recording", obj(fields1(fld("timeline", jstr("relative")))))
+    return obj(fields3_dm(
+        fld("endpoints", obj(fields2_dm(2, fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+        fld("viewport", obj(fields2_dm(2, fld("cols", JVal::JNumber(lit("0"))), fld("rows", JVal::JNumber(lit("40")))))),
+        fld("recording", obj(fields1_dm(lit("f"), fld("timeline", jstr("relative"))))), 3
     ));
 }
 

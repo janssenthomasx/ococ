@@ -8,9 +8,9 @@ fn lit(s: string) -> Str {
 
 fn canon_def(d: ToolDefinition) -> Str {
     let s: Str = lit("def(");
-    s = str_cat(s, json_esc(d.name));
+    s = str_cat(s, jsong_esc(d.name));
     s = str_cat(s, lit("|"));
-    s = str_cat(s, json_esc(d.description));
+    s = str_cat(s, jsong_esc(d.description));
     s = str_cat(s, lit("|"));
     s = str_cat(s, canon_schemas(d));
     s = str_cat(s, lit(")"));
@@ -18,10 +18,10 @@ fn canon_def(d: ToolDefinition) -> Str {
 }
 
 fn canon_schemas(d: ToolDefinition) -> Str {
-    let s: Str = json_canon(tool_def_input_schema(d));
+    let s: Str = jsong_canon(tool_def_input_schema(d));
     s = str_cat(s, lit("|"));
     match tool_def_output_schema(d) {
-        Some(j) => { s = str_cat(s, json_canon(j)); },
+        Some(j) => { s = str_cat(s, jsong_canon(j)); },
         None => { s = str_cat(s, lit("-")); }
     }
     return s;
@@ -41,7 +41,7 @@ fn canon_ns_tools(tools: Vec<ToolEntry>) -> Str {
 fn canon_entry(e: ToolEntry) -> Str {
     if !e.is_ns { return canon_def(tool_entry_definition(e)); };
     let s: Str = lit("ns(");
-    s = str_cat(s, json_esc(e.name));
+    s = str_cat(s, jsong_esc(e.name));
     s = str_cat(s, lit(",["));
     s = str_cat(s, canon_ns_tools(e.tools));
     s = str_cat(s, lit("])"));
@@ -75,7 +75,7 @@ fn canon_names(ns: Vec<Str>) -> Str {
     let i: i64 = 0;
     while i < len(ns) {
         if i > 0 { s = str_cat(s, lit(",")); };
-        s = str_cat(s, json_esc(ns[i]));
+        s = str_cat(s, jsong_esc(ns[i]));
         i = i + 1;
     }
     return str_cat(s, lit("]"));
@@ -89,14 +89,14 @@ fn line3(a: Str, b: Str, c: Str) {
     str_println(s);
 }
 
-fn schema(n: Str) -> Json {
-    let fields: Vec<JsonField> = Vec::new();
-    fields.push(JsonField { key: lit("type"), value: Json::Text(lit("object")) });
-    fields.push(JsonField { key: lit("n"), value: Json::Number(n) });
-    return Json::Obj(fields);
+fn schema(n: Str) -> JsonG {
+    let fields: Vec<JsonGField> = Vec::new();
+    fields.push(JsonGField { key: lit("type"), value: JsonG::Text(lit("object")) });
+    fields.push(JsonGField { key: lit("n"), value: JsonG::Number(n) });
+    return JsonG::Obj(fields);
 }
 
-fn schema_one() -> Json {
+fn schema_one() -> JsonG {
     return schema(lit("1"));
 }
 
