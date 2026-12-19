@@ -16,4 +16,5 @@ members = [
     "config_model",
     "codemode_inventory",
     "pty_protocol",
+    "fs_util",
 ]

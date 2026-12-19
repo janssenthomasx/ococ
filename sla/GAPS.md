@@ -173,3 +173,51 @@ the xiaomao-sla segment through the five gates, not here.
   value out. Harness value construction uses per-group
   `(i64) -> JsonT` makers over obj1/obj2/obj3 and
   field-chain (fs1/fsp) helpers, one push per helper.
+
+## G10. No first-class callbacks, mutable aliasing, or host IO surface for Str
+
+- Construct: OCaml higher-order host parameters (`~real_path`,
+  `~read_file`, command `execute` callbacks, transform editors),
+  mutable records shared by alias (`Command_service.t`), and host
+  effects (`Sys.getcwd`, file reads) over byte strings.
+- Repro (2026-12-19): SLA closures may only be let-bound and called
+  locally -- passing a closure as an argument, returning it, or
+  storing it in a field rejects ("used as a value"); closure
+  parameters/results are scalar/string only. Aggregate parameters
+  are by-value copies (probed: a function pushing into a struct's
+  Vec field or a Vec parameter does not mutate the caller's value),
+  so there is no shared mutable service/lock table. Extern
+  functions reject string parameters/returns and struct parameters,
+  so no Str host IO (getcwd/readFile/stat) can be declared.
+- Expected: first-class function values (including aggregate
+  parameters/results), reference/mutable aggregate aliasing or an
+  equivalent shared-cell surface, and host IO externs over (ptr,
+  len) byte strings.
+- Workaround: ports split host effects from pure cores. fs_util
+  takes explicit cwd and host outcomes and returns exact fatal
+  message text in Result form; command_service carries execute_id
+  host dispatch ids, returns updated services from add, and splits
+  execute into lookup/finish; npm_config parses supplied contents
+  and maps read outcomes. Host stubs trap loudly (panic 9201 /
+  9401 / 9501) instead of fabricating effects.
+
+## G11. No threads, mutexes, or exception-protected sections
+
+- Construct: `File_mutation.with_lock` -- a process-global keyed
+  mutex table, Thread.id ownership with re-entry depth, blocking
+  acquisition, and `Fun.protect` release on exceptions.
+- Repro (2026-12-19): the SLA subset used by this port has no
+  Thread/Mutex surface, no global mutable state (top-level const
+  only), no first-class callbacks to wrap in a protected section
+  (G10), and panics carry no message (G3), so neither blocking
+  acquisition nor exception-safe release can be expressed.
+- Expected: mutex/thread primitives with thread identity, shared
+  global state, and a protected-section construct whose finally
+  clause runs on panic/exception.
+- Workaround: file_mutation ports the exact lock keys and
+  sorted-unique acquisition order, and models the owner/depth
+  discipline as an explicit state machine (Acquired / Reentrant /
+  WouldBlock, Released / StillHeld, reverse-order release of an
+  acquired prefix). The blocking host lock remains a loud stub
+  (panic 9301); WouldBlock is a model observation, not a blocking
+  equivalent.

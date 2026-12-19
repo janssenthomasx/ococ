@@ -1,0 +1,211 @@
+// Fs_util -- SLA port of lib/fs_util.ml (FSUtil safe-read / resolve
+// fallbacks). The pure decision core is behavior-equivalent:
+// NotFound and access-denied (PermissionDenied, or Unknown+EPERM)
+// recover; every other failure is fatal with the original message
+// text. Host effects (cwd, realpath, readFile, stat) and OCaml
+// callback parameters cannot be represented directly in SLA yet
+// (GAPS.md G10), so callers supply the host outcome for the prepared
+// path; *_exn forms panic with a code because SLA panics carry no
+// message (G3), while the Result forms carry the exact text.
+@import "../../str_util/src/str_util.sla"
+
+struct FsFailure {
+    tag: Str,
+    code: Option<Str>,
+    method_name: Str,
+    path: Str,
+}
+
+enum FsStrOutcome {
+    Ok(Str),
+    Failed(FsFailure),
+}
+
+enum FsBoolOutcome {
+    Ok(bool),
+    Failed(FsFailure),
+}
+
+fn fs_failure_new(tag: Str, code: Option<Str>, method_name: Str, path: Str) -> FsFailure {
+    return FsFailure { tag: tag, code: code, method_name: method_name, path: path };
+}
+
+fn fs_is_access_denied(failure: FsFailure) -> bool {
+    if str_equal(failure.tag, str_from_string("PermissionDenied")) { return true; };
+    if !str_equal(failure.tag, str_from_string("Unknown")) { return false; };
+    return match failure.code {
+        Some(code) => { str_equal(code, str_from_string("EPERM")) },
+        None => { false }
+    };
+}
+
+fn fs_recoverable(failure: FsFailure) -> bool {
+    if str_equal(failure.tag, str_from_string("NotFound")) { return true; };
+    return fs_is_access_denied(failure);
+}
+
+fn fs_segment(path: Str, start: u64, end: u64) -> Str {
+    return str_sub(path, start, end - start);
+}
+
+fn fs_join_segments(segments: Vec<Str>) -> Str {
+    let out: Str = str_from_string("/");
+    let i: i64 = 0;
+    while i < len(segments) {
+        if i > 0 { out = str_cat(out, str_from_string("/")); };
+        out = str_cat(out, segments[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// path.resolve for the host (posix) platform, with the working
+// directory supplied explicitly (Sys.getcwd is a host effect, G10).
+fn fs_path_resolve_from(cwd: Str, path: Str) -> Str {
+    let absolute: bool = path.len > 0 && str_byte(path, 0) == 47;
+    let full: Str = path;
+    if !absolute {
+        full = str_cat(str_cat(cwd, str_from_string("/")), path);
+    };
+    let segments: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i <= full.len {
+        if i == full.len || str_byte(full, i) == 47 {
+            let segment: Str = fs_segment(full, start, i);
+            if segment.len == 0 || str_equal(segment, str_from_string(".")) {
+            } else if str_equal(segment, str_from_string("..")) {
+                if len(segments) > 0 {
+                    let dropped: Str = segments.pop().unwrap();
+                };
+            } else {
+                segments.push(segment);
+            };
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return fs_join_segments(segments);
+}
+
+// Host cwd is unavailable in the SLA subset (G10); this stub traps
+// loudly instead of silently resolving against a wrong directory.
+fn fs_path_resolve_host_stub(path: Str) -> Str {
+    panic(9201);
+    return path;
+}
+
+fn fs_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn fs_resolve_fatal_message(failure: FsFailure) -> Str {
+    let message: Str = str_cat(
+        str_from_string("Filesystem operation failed: "),
+        failure.method_name
+    );
+    return match failure.code {
+        Some(code) => { str_cat(str_cat(message, str_from_string(": ")), code) },
+        None => { message }
+    };
+}
+
+// resolve, second phase: [outcome] is the host realpath result for
+// [resolved] (see fs_resolve_prepare). Err carries the exact OCaml
+// failwith text; the original raises it (orDie).
+fn fs_resolve_finish(
+    platform: Str,
+    resolved: Str,
+    outcome: FsStrOutcome
+) -> Result<Str, Str> {
+    return match outcome {
+        FsStrOutcome::Ok(real) => {
+            if str_equal(platform, str_from_string("win32"))
+                && str_equal(fs_lowercase_ascii(real), fs_lowercase_ascii(resolved)) {
+                Ok(resolved)
+            } else {
+                Ok(real)
+            }
+        },
+        FsStrOutcome::Failed(failure) => {
+            if fs_recoverable(failure) {
+                Ok(resolved)
+            } else {
+                Err(fs_resolve_fatal_message(failure))
+            }
+        }
+    };
+}
+
+fn fs_resolve_prepare(cwd: Str, input: Str) -> Str {
+    return fs_path_resolve_from(cwd, input);
+}
+
+fn fs_resolve_from(
+    platform: Str,
+    cwd: Str,
+    input: Str,
+    outcome_of_resolved: FsStrOutcome
+) -> Result<Str, Str> {
+    return fs_resolve_finish(platform, fs_resolve_prepare(cwd, input), outcome_of_resolved);
+}
+
+fn fs_resolve_finish_exn(platform: Str, resolved: Str, outcome: FsStrOutcome) -> Str {
+    let result: Result<Str, Str> = fs_resolve_finish(platform, resolved, outcome);
+    if result.is_ok() { return result.unwrap(); };
+    panic(9202);
+    return resolved;
+}
+
+// readFileStringSafe: NotFound / access-denied reads as undefined;
+// other failures propagate as Failure(tag).
+fn fs_read_file_string_safe_outcome(
+    outcome: FsStrOutcome
+) -> Result<Option<Str>, Str> {
+    return match outcome {
+        FsStrOutcome::Ok(text) => { Ok(Some(text)) },
+        FsStrOutcome::Failed(failure) => {
+            if fs_recoverable(failure) {
+                Ok(None)
+            } else {
+                Err(failure.tag)
+            }
+        }
+    };
+}
+
+fn fs_read_file_string_safe_exn(outcome: FsStrOutcome) -> Option<Str> {
+    let result: Result<Option<Str>, Str> = fs_read_file_string_safe_outcome(outcome);
+    if result.is_ok() { return result.unwrap(); };
+    panic(9203);
+    return None;
+}
+
+fn fs_exists_safe(outcome: FsBoolOutcome) -> bool {
+    return match outcome {
+        FsBoolOutcome::Ok(value) => { value },
+        FsBoolOutcome::Failed(failure) => { false }
+    };
+}
+
+fn fs_is_dir(outcome: FsStrOutcome) -> bool {
+    return match outcome {
+        FsStrOutcome::Ok(kind) => { str_equal(kind, str_from_string("Directory")) },
+        FsStrOutcome::Failed(failure) => { false }
+    };
+}
+
+fn fs_is_file(outcome: FsStrOutcome) -> bool {
+    return match outcome {
+        FsStrOutcome::Ok(kind) => { str_equal(kind, str_from_string("File")) },
+        FsStrOutcome::Failed(failure) => { false }
+    };
+}

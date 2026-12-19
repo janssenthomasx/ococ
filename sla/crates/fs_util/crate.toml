@@ -1,0 +1,4 @@
+name = "fs_util"
+deps = ["str_util"]
+entry = "src/fs_util.sla"
+oracle = "lib/fs_util.ml"

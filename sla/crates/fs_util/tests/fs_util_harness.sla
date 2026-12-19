@@ -1,0 +1,147 @@
+@import "../src/fs_util.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+fn num(i: i64) -> Str { return str_from_string(format("{}", i)); }
+fn cwd() -> Str { return lit("/tmp/ococ-port-f-cwd"); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn bool_str(b: bool) -> Str { if b { return lit("1"); }; return lit("0"); }
+
+fn failure(tag: string, code: string) -> FsFailure {
+    return fs_failure_new(lit(tag), Some(lit(code)), lit("realPath"), lit("/x"));
+}
+
+fn result_canon(r: Result<Str, Str>) -> Str {
+    return match r {
+        Ok(v) => { str_cat(lit("ok:"), esc(v)) },
+        Err(e) => { str_cat(lit("fatal:"), esc(e)) }
+    };
+}
+
+fn opt_result_canon(r: Result<Option<Str>, Str>) -> Str {
+    return match r {
+        Ok(v) => {
+            match v {
+                Some(s) => { str_cat(lit("some:"), esc(s)) },
+                None => { lit("none") }
+            }
+        },
+        Err(e) => { str_cat(lit("fatal:"), esc(e)) }
+    };
+}
+
+fn print_path(i: i64, path: string) {
+    let p: Str = lit(path);
+    let line: Str = lit("P");
+    line = str_cat(line, num(i));
+    line = str_cat(line, lit(" in="));
+    line = str_cat(line, esc(p));
+    line = str_cat(line, lit(" out="));
+    line = str_cat(line, esc(fs_path_resolve_from(cwd(), p)));
+    str_println(line);
+}
+
+fn run_paths() {
+    print_path(0, "/a/b/../c");
+    print_path(1, "/a/./b//c/");
+    print_path(2, "/");
+    print_path(3, "/../a");
+    print_path(4, "rel/path");
+    print_path(5, "../up");
+    print_path(6, "./x");
+    print_path(7, "");
+    print_path(8, "a/../../b");
+    print_path(9, "/a/b/../../..");
+    print_path(10, "a//b///c");
+    print_path(11, ".");
+}
+
+fn print_resolve(i: i64, platform: string, input: string, outcome: FsStrOutcome) {
+    let plat: Str = lit(platform);
+    let inp: Str = lit(input);
+    let line: Str = lit("R");
+    line = str_cat(line, num(i));
+    line = str_cat(line, lit(" plat="));
+    line = str_cat(line, esc(plat));
+    line = str_cat(line, lit(" in="));
+    line = str_cat(line, esc(inp));
+    line = str_cat(line, lit(" out="));
+    line = str_cat(line, result_canon(fs_resolve_from(plat, cwd(), inp, outcome)));
+    str_println(line);
+}
+
+fn run_resolve() {
+    print_resolve(0, "linux", "/a/b", FsStrOutcome::Ok(lit("/real/a/b")));
+    print_resolve(1, "win32", "/A/B", FsStrOutcome::Ok(lit("/a/b")));
+    print_resolve(2, "win32", "/A/B", FsStrOutcome::Ok(lit("/other")));
+    print_resolve(3, "linux", "/A/B", FsStrOutcome::Ok(lit("/a/b")));
+    print_resolve(4, "linux", "/denied/.agents", FsStrOutcome::Failed(failure("PermissionDenied", "EACCES")));
+    print_resolve(5, "linux", "rel/x", FsStrOutcome::Failed(failure("NotFound", "ENOENT")));
+    print_resolve(6, "linux", "/x", FsStrOutcome::Failed(failure("Unknown", "EPERM")));
+    print_resolve(7, "linux", "/x", FsStrOutcome::Failed(failure("Unknown", "EIO")));
+    print_resolve(8, "linux", "/x", FsStrOutcome::Failed(fs_failure_new(lit("Other"), None, lit("realPath"), lit("/x"))));
+}
+
+fn print_read(i: i64, outcome: FsStrOutcome) {
+    let line: Str = lit("F");
+    line = str_cat(line, num(i));
+    line = str_cat(line, lit(" out="));
+    line = str_cat(line, opt_result_canon(fs_read_file_string_safe_outcome(outcome)));
+    str_println(line);
+}
+
+fn run_read() {
+    print_read(0, FsStrOutcome::Ok(lit("text")));
+    print_read(1, FsStrOutcome::Failed(failure("NotFound", "ENOENT")));
+    print_read(2, FsStrOutcome::Failed(failure("PermissionDenied", "EACCES")));
+    print_read(3, FsStrOutcome::Failed(failure("Unknown", "EPERM")));
+    print_read(4, FsStrOutcome::Failed(failure("Unknown", "EIO")));
+}
+
+fn print_misc() {
+    let line: Str = lit("M exists=");
+    line = str_cat(line, bool_str(fs_exists_safe(FsBoolOutcome::Ok(true))));
+    line = str_cat(line, lit(","));
+    line = str_cat(line, bool_str(fs_exists_safe(FsBoolOutcome::Ok(false))));
+    line = str_cat(line, lit(","));
+    line = str_cat(line, bool_str(fs_exists_safe(FsBoolOutcome::Failed(failure("NotFound", "ENOENT")))));
+    line = str_cat(line, lit(" dir="));
+    line = str_cat(line, bool_str(fs_is_dir(FsStrOutcome::Ok(lit("Directory")))));
+    line = str_cat(line, lit(","));
+    line = str_cat(line, bool_str(fs_is_dir(FsStrOutcome::Ok(lit("File")))));
+    line = str_cat(line, lit(","));
+    line = str_cat(line, bool_str(fs_is_dir(FsStrOutcome::Failed(failure("NotFound", "ENOENT")))));
+    line = str_cat(line, lit(" file="));
+    line = str_cat(line, bool_str(fs_is_file(FsStrOutcome::Ok(lit("File")))));
+    line = str_cat(line, lit(","));
+    line = str_cat(line, bool_str(fs_is_file(FsStrOutcome::Ok(lit("Directory")))));
+    line = str_cat(line, lit(","));
+    line = str_cat(line, bool_str(fs_is_file(FsStrOutcome::Failed(failure("Unknown", "EIO")))));
+    str_println(line);
+}
+
+fn main() -> i32 {
+    run_paths();
+    run_resolve();
+    run_read();
+    print_misc();
+    return 0;
+}
