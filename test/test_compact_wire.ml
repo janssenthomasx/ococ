@@ -161,8 +161,9 @@ let () =
              :: !sizes;
            if !calls = 1 then
              Error
-               ( {
-                   Message.type_ = "context-overflow";
+               ( Session_runner.provider_error
+                   {
+                     Message.type_ = "context-overflow";
                    message = "too long";
                    status = None;
                    retryAfterMs = None;
@@ -210,8 +211,9 @@ let () =
            shapes := List.length messages :: !shapes;
            if List.length !shapes = 1 then
              Error
-               ( {
-                   Message.type_ = "payload-too-large";
+               ( Session_runner.provider_error
+                   {
+                     Message.type_ = "payload-too-large";
                    message = "413";
                    status = Some 413;
                    retryAfterMs = None;

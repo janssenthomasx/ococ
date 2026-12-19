@@ -2767,6 +2767,7 @@ let generate_speech env payload =
                       Error (speech_provider_error ref.provider status message)
                     in
                     let* bytes =
+                      try (
                       match route.PM.id with
                       | "openai-speech"
                         when PM.openai_speech_supports_sse
@@ -2948,6 +2949,8 @@ let generate_speech env payload =
                           | Error _ ->
                               incomplete "xAI Speech returned no audio")
                       | _ -> Ok bytes
+                      ) with Stream.Framing_error message ->
+                        incomplete message
                     in
                     if bytes = "" then
                       incomplete "The provider returned no audio"

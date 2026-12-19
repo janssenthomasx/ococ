@@ -854,6 +854,7 @@ let responses_body request =
 (* Chat framing stops at [DONE]; the shared parser handles the
    reasoning_content dialect. *)
 let parse_chat_sse ?include_raw body =
+  try (
   let parser =
     Provider_openai.create_parser ~metadata_key:"alibaba" ?include_raw ()
   in
@@ -876,6 +877,7 @@ let parse_chat_sse ?include_raw body =
         | Error e -> Error e)
   in
   go [] payloads
+  ) with Stream.Framing_error message -> Error (Provider_openai.framing_error message)
 
 (* Messages framing ignores unknown SSE event names. *)
 let messages_step parser ~event payload =
@@ -1024,6 +1026,7 @@ let responses_step parser payload =
     (responses_step_inner parser payload)
 
 let parse_responses_sse ?include_raw ?custom_tools body =
+  try (
   let parser = create_responses_parser ?include_raw ?custom_tools () in
   let payloads = Stream.parse_all body in
   let rec go acc = function
@@ -1034,3 +1037,4 @@ let parse_responses_sse ?include_raw ?custom_tools body =
         | Error e -> Error e)
   in
   go [] payloads
+  ) with Stream.Framing_error message -> Error (Provider_openai.framing_error message)

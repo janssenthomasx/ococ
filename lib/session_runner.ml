@@ -398,8 +398,14 @@ let unreachable_gap_max_ms = 30_000
 let unreachable_codes =
   [ "ENOTFOUND"; "EAI_AGAIN"; "ENETUNREACH"; "EHOSTUNREACH"; "ENETDOWN" ]
 
+(* The main path spells a network failure "provider.transport"
+   (to-session-error) while one-shot transport mapping keeps
+   "network": one class for retry judgement. *)
+let is_network_class type_ =
+  type_ = "network" || type_ = "provider.transport"
+
 let is_unreachable (error : provider_error) =
-  error.error.type_ = "network"
+  is_network_class error.error.type_
   &&
   match error.code with
   | Some code -> List.mem code unreachable_codes
@@ -416,7 +422,7 @@ let contains_ci haystack needle =
   nlen = 0 || go 0
 
 let is_certificate_failure (error : provider_error) =
-  error.error.type_ = "network"
+  is_network_class error.error.type_
   && List.exists
        (contains_ci
           ((Option.value error.code ~default:"") ^ " " ^ error.error.message))
@@ -590,7 +596,7 @@ let not_run (error : provider_error) =
           match error.error.status with
           | Some (503 | 529) -> true
           | _ -> false)
-      | "network" ->
+      | "network" | "provider.transport" ->
           error.delivery = Some "not-sent"
           ||
           (match error.code with

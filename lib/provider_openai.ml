@@ -1199,6 +1199,20 @@ type error = {
   cause : string option;
 }
 
+(* framing.ts decoder failure on a whole SSE body: InvalidOutput,
+   the same settlement send_sse gives the streaming path. *)
+let framing_error message =
+  {
+    message;
+    problem = "invalid-output";
+    status = None;
+    code = None;
+    retry_after_ms = None;
+    body = None;
+    http = None;
+    cause = None;
+  }
+
 let contains_ci haystack needle =
   let h = String.lowercase_ascii haystack in
   let n = String.lowercase_ascii needle in
@@ -1968,6 +1982,7 @@ let step parser payload =
 
 let parse_sse ?metadata_key ?require_finish_reason ?include_raw
     ?custom_tools body =
+  try (
   let parser =
     create_parser ?metadata_key ?require_finish_reason ?include_raw
       ?custom_tools ()
@@ -1986,3 +2001,4 @@ let parse_sse ?metadata_key ?require_finish_reason ?include_raw
         | Error e -> Error e)
   in
   go [] payloads
+  ) with Stream.Framing_error message -> Error (framing_error message)

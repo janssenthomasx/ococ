@@ -114,7 +114,11 @@ let chunk_bytes bytes size =
 let sse_payloads_of_chunks chunks =
   let buffer = Buffer.create 256 in
   List.iter (Buffer.add_string buffer) chunks;
-  Stream.parse_all ~include_done:true (Buffer.contents buffer)
+  match
+    Stream.parse_all_result ~include_done:true (Buffer.contents buffer)
+  with
+  | Ok payloads -> payloads
+  | Error _ -> []
 
 (* collectImageResponse / collectTranscriptionResponse over the
    provider stream events (openai-images.ts / openai-transcription.ts
@@ -125,7 +129,9 @@ let sse_payloads_of_chunks chunks =
    route's stream-failed wording. *)
 
 let sse_events body =
-  Stream.parse_all body
+  (match Stream.parse_all_result body with
+   | Ok payloads -> payloads
+   | Error _ -> [])
   |> List.filter_map (fun payload ->
          match Json.parse payload with Ok json -> Some json | Error _ -> None)
 

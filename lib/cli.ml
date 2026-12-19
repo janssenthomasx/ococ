@@ -9319,6 +9319,10 @@ let maybe_generate_title ctx ~session ~model =
                      request beside the turn (429 quota shape), so
                      a failed title attempt retries after the turn
                      settles instead of giving up untitled. *)
+                  (* Total-duration cap: each attempt is up to two
+                     provider calls, so the delay list alone does
+                     not bound how long the title thread lives. *)
+                  let deadline = Unix.gettimeofday () +. 60. in
                   let rec retry delays =
                     match once () with
                     | Some _ as title -> title
@@ -9326,10 +9330,14 @@ let maybe_generate_title ctx ~session ~model =
                         match delays with
                         | [] -> None
                         | delay :: rest ->
-                            Unix.sleepf delay;
-                            if not (Session.is_exact_root_fallback session)
+                            if Unix.gettimeofday () +. delay > deadline
                             then None
-                            else retry rest)
+                            else begin
+                              Unix.sleepf delay;
+                              if not (Session.is_exact_root_fallback session)
+                              then None
+                              else retry rest
+                            end)
                   in
                   let title = retry [ 5.; 10.; 20. ] in
                   match title with
@@ -9403,6 +9411,12 @@ let take_turn_error session_id message =
    flip it, or override the delay. Shared by step retries and
    compaction deliver() retries (compaction.ts policy input:
    agent/model are the session context's). *)
+(* Snowflake force-refresh failure is fatal in the original: it
+   settles the turn with the refresh message instead of retrying.
+   A dedicated exception, caught at both call sites, keeps it out
+   of the generic Failure channel (thread-killing failwith). *)
+exception Retry_refresh_failed of string
+
 let retry_hook_decision ctx ~session_id ~agent_id ~model ~attempt ~error
     ?body ~retry ~delay_ms () =
   (* Built-in provider retry hooks (plugin/provider/*.ts), applied
@@ -9463,14 +9477,14 @@ let retry_hook_decision ctx ~session_id ~agent_id ~model ~attempt ~error
                         true
                     | Error error ->
                         if fatal then
-                          failwith (Store_wiring.error_to_string error)
+                          raise (Retry_refresh_failed (Store_wiring.error_to_string error))
                         else false)
                 | None ->
                     ignore
                       (Credential.update ctx.credentials entry.id ~value ());
                     true)
             | Some (Error message) ->
-                if fatal then failwith message else false
+                if fatal then raise (Retry_refresh_failed message) else false
             | None -> false))
     | _ -> false
   in
@@ -10792,6 +10806,15 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                     ~retry:decision.Session_runner.retry
                     ~delay_ms:decision.Session_runner.delay_ms ()
                 with
+                | exception Retry_refresh_failed message ->
+                    Error
+                      (Session_runner.provider_error
+                         {
+                           Message.type_ = "provider.auth";
+                           message;
+                           status = error.Session_runner.error.status;
+                           retryAfterMs = None;
+                         })
                 | None -> Error error
                 | Some delay_ms ->
                     let fresh_assistant = !output_started in
@@ -11291,9 +11314,6 @@ and build_compaction_executor ctx =
     | None -> { Compaction.context = 0; input = 0; output = 0 }
   in
   let output_cap : (string, int) Hashtbl.t = Hashtbl.create 8 in
-  let last_provider_error : Session_runner.provider_error option ref =
-    ref None
-  in
   let summarize ~on_delta ~session_id ~messages =
     let session = Session_store.get ctx.store session_id in
     let agent_id =
@@ -11391,9 +11411,7 @@ and build_compaction_executor ctx =
             Compaction_exec.text = Buffer.contents text;
             usage = recorded ();
           }
-    | Error error ->
-        last_provider_error := Some error;
-        Error (error.Session_runner.error, recorded ())
+    | Error error -> Error (error, recorded ())
   in
   (* Resolved model settings (model-resolver prepare): provider
      settings overlaid with the model's compaction/cache/encoding
@@ -11523,9 +11541,7 @@ and build_compaction_executor ctx =
             usage
         in
         Ok { Compaction_exec.native_messages; usage = recorded }
-    | Error error ->
-        last_provider_error := Some error;
-        Error (error.Session_runner.error, None)
+    | Error error -> Error (error, None)
   in
   Compaction_exec.create ~deep:ctx.deep ~store:ctx.store
     ~ops:
@@ -11593,43 +11609,16 @@ and build_compaction_executor ctx =
             |> List.map (fun (tool : Provider_openai.tool) ->
                    tool.name ^ tool.description
                    ^ Provider_openai.json_to_string tool.input_schema));
-        classify_error =
-          (fun error ->
-            match !last_provider_error with
-            | Some provider_error
-              when provider_error.Session_runner.error == error ->
-                provider_error
-            | _ ->
-                Session_runner.provider_error
-                  ~retryable:
-                    (List.mem error.Message.type_
-                       [
-                         "rate-limit";
-                         "provider.rate-limit";
-                         "internal";
-                         "provider.internal";
-                         "unknown";
-                         "provider.unknown";
-                         "incomplete-stream";
-                         "timeout";
-                         "network";
-                         "provider.transport";
-                       ])
-                  error);
         output_cap;
         retry_hook =
-          (fun ~session_id ~agent ~model ~attempt ~error ~delay_ms ->
+          (fun ~session_id ~agent ~model ~attempt ~error ~body ~delay_ms ->
             (* compaction_exec encodes an unproposed decision as a
                negative delay (see its retry_decision). *)
-            retry_hook_decision ctx ~session_id ~agent_id:agent ~model
-              ~attempt ~error
-              ?body:
-                (match !last_provider_error with
-                 | Some provider_error
-                   when provider_error.Session_runner.error == error ->
-                     provider_error.body
-                 | _ -> None)
-              ~retry:(delay_ms >= 0) ~delay_ms:(abs delay_ms) ());
+            try
+              retry_hook_decision ctx ~session_id ~agent_id:agent ~model
+                ~attempt ~error ?body ~retry:(delay_ms >= 0)
+                ~delay_ms:(abs delay_ms) ()
+            with Retry_refresh_failed _ -> None);
         (* Job.runningBackground: codemode + shell/image/video +
            subagent jobs, as OutstandingItem shapes. *)
         running_background =

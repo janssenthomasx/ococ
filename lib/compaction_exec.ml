@@ -154,7 +154,7 @@ type ops = {
   summarize :
     session_id:string ->
     messages:Message.t list ->
-    (summary_call, Message.error * Session_usage.recorded option) result;
+    (summary_call, Session_runner.provider_error * Session_usage.recorded option) result;
   publish : event -> unit;
   persist : Session.t -> unit;
   (* mediaLimits.clearSession on a completed compaction. *)
@@ -170,7 +170,7 @@ type ops = {
     (session_id:string ->
     messages:Message.t list ->
     on_delta:(string -> unit) ->
-    (summary_call, Message.error * Session_usage.recorded option) result)
+    (summary_call, Session_runner.provider_error * Session_usage.recorded option) result)
     option;
   native_of : Message.model_ref -> bool;
   native_compact :
@@ -178,7 +178,7 @@ type ops = {
     messages:Message.t list ->
     keep:int ->
     budget:int ->
-    (native_call, Message.error * Session_usage.recorded option) result;
+    (native_call, Session_runner.provider_error * Session_usage.recorded option) result;
   cache_ttl_of : Message.model_ref -> string option;
   (* context.model.credentialID for the selected model. *)
   credential_id_of : Message.model_ref -> string option;
@@ -194,7 +194,11 @@ type ops = {
      call failure for ModelRetry, sleep between attempts, and the
      session.retry hook decision (None refuses, Some delay
      overrides; a negative delay keeps the policy delay). *)
-  classify_error : Message.error -> Session_runner.provider_error;
+  (* The full provider error travels explicitly from the summary
+     call to the retry policy/hook (code/body/http/delivery), no
+     side channel keyed by physical equality. *)
+  classify_error :
+    Session_runner.provider_error -> Session_runner.provider_error;
   retry_sleep : int -> unit;
   retry_hook :
     session_id:string ->
@@ -202,6 +206,7 @@ type ops = {
     model:Message.model_ref ->
     attempt:int ->
     error:Message.error ->
+    body:string option ->
     delay_ms:int ->
     int option;
   (* fitOutput cap for the summary call in flight, keyed by
@@ -226,12 +231,13 @@ let default_ops ~summarize =
     native_compact =
       (fun ~session_id:_ ~messages:_ ~keep:_ ~budget:_ ->
         Error
-          ( {
-              Message.type_ = "provider.unsupported-operation";
-              message = "Native compaction is not supported";
-              status = None;
-              retryAfterMs = None;
-            },
+          ( Session_runner.provider_error
+              {
+                Message.type_ = "provider.unsupported-operation";
+                message = "Native compaction is not supported";
+                status = None;
+                retryAfterMs = None;
+              },
             None ));
     cache_ttl_of = (fun _ -> None);
     credential_id_of = (fun _ -> None);
@@ -242,26 +248,29 @@ let default_ops ~summarize =
     tools_of = (fun _ -> []);
     classify_error =
       (fun error ->
-        Session_runner.provider_error
-          ~retryable:
-            (List.mem error.Message.type_
-               [
-                 "rate-limit";
-                 "provider.rate-limit";
-                 "internal";
-                 "provider.internal";
-                 "unknown";
-                 "provider.unknown";
-                 "incomplete-stream";
-                 "timeout";
-                 "network";
-                 "provider.transport";
-               ])
-          error);
+        if error.Session_runner.retryable then error
+        else
+          {
+            error with
+            Session_runner.retryable =
+              List.mem error.Session_runner.error.Message.type_
+                [
+                  "rate-limit";
+                  "provider.rate-limit";
+                  "internal";
+                  "provider.internal";
+                  "unknown";
+                  "provider.unknown";
+                  "incomplete-stream";
+                  "timeout";
+                  "network";
+                  "provider.transport";
+                ];
+          });
     retry_sleep = (fun ms -> Unix.sleepf (float_of_int ms /. 1000.));
     retry_hook =
-      (fun ~session_id:_ ~agent:_ ~model:_ ~attempt:_ ~error:_ ~delay_ms ->
-        Some delay_ms);
+      (fun ~session_id:_ ~agent:_ ~model:_ ~attempt:_ ~error:_ ~body:_
+           ~delay_ms -> Some delay_ms);
     output_cap = Hashtbl.create 8;
   }
 
@@ -283,7 +292,8 @@ let retry_with_hook ops ~session_id ~agent ~model ~retry_state
       let attempt = !retry_attempt + 1 in
       let delay = decision.Session_runner.delay_ms in
       (match
-         ops.retry_hook ~session_id ~agent ~model ~attempt ~error
+         ops.retry_hook ~session_id ~agent ~model ~attempt
+           ~error:error.Session_runner.error ~body:error.Session_runner.body
            ~delay_ms:(if decision.Session_runner.retry then delay else -delay)
        with
        | None -> None
@@ -449,7 +459,7 @@ let run_summary ops ~session_id ~agent ~entries ~window ~keep_id ~prompt ~budget
                          @ [ Message.user prompt; Message.user Compaction.nudge ])
                      with
                      | Ok text when Compaction.summary_filled text -> Ok text
-                     | Ok text -> Error (Compaction.summary_rejected text)
+                     | Ok text -> Error (Session_runner.provider_error (Compaction.summary_rejected text))
                      | Error _ as error -> error)
                  | Error _ as error -> error
                in
@@ -528,7 +538,7 @@ let run_summary ops ~session_id ~agent ~entries ~window ~keep_id ~prompt ~budget
                            else Some without_tail)
                  in
                  match request with
-                 | None -> Error Compaction.cannot_reduce
+                 | None -> Error (Session_runner.provider_error Compaction.cannot_reduce)
                  | Some messages -> (
                      let size =
                        if messages == window && rejections = 0 then
@@ -539,13 +549,13 @@ let run_summary ops ~session_id ~agent ~entries ~window ~keep_id ~prompt ~budget
                      | Ok summary -> Ok summary
                      | Error error ->
                          let too_large =
-                           error.Message.type_ = "payload-too-large"
+                           error.Session_runner.error.Message.type_ = "payload-too-large"
                          in
                          let media_limit =
-                           error.Message.type_ = "media-limit"
+                           error.Session_runner.error.Message.type_ = "media-limit"
                          in
                          let overflow =
-                           error.Message.type_ = "context-overflow"
+                           error.Session_runner.error.Message.type_ = "context-overflow"
                          in
                          let is_unchanged =
                            messages == window || messages == without_tail
@@ -591,7 +601,7 @@ let run_summary ops ~session_id ~agent ~entries ~window ~keep_id ~prompt ~budget
                     ~rejections:0 ~rejected:None
                     ~as_text:(trigger = Compaction.Overflow_trigger)
                 with
-                | Error error -> Error error
+                | Error error -> Error error.Session_runner.error
                 | Ok summary -> Ok summary)
 
 (* compactNatively through deliver(): the unchanged window, then
@@ -623,9 +633,9 @@ let run_native ops ~session_id ~agent ~model ~entries ~window ~budget ~spend =
           }
     | Error (error, usage) -> (
         spend usage;
-        let too_large = error.Message.type_ = "payload-too-large" in
-        let media_limit = error.Message.type_ = "media-limit" in
-        let overflow = error.Message.type_ = "context-overflow" in
+        let too_large = error.Session_runner.error.Message.type_ = "payload-too-large" in
+        let media_limit = error.Session_runner.error.Message.type_ = "media-limit" in
+        let overflow = error.Session_runner.error.Message.type_ = "context-overflow" in
         if (too_large || media_limit) && not as_text then
           (* Bytes/media rejection on the unchanged window: resend
              as text, without counting a shrink step. *)
@@ -633,7 +643,7 @@ let run_native ops ~session_id ~agent ~model ~entries ~window ~budget ~spend =
             Compaction.flatten_and_drop_oldest ~lead:"" ~target:budget
               entries
           with
-          | None -> Error Compaction.cannot_reduce
+          | None -> Error (Session_runner.provider_error Compaction.cannot_reduce)
           | Some (transcript, _) ->
               attempt
                 ~messages:[ Message.user transcript ]
@@ -648,7 +658,7 @@ let run_native ops ~session_id ~agent ~model ~entries ~window ~budget ~spend =
               match
                 Compaction.flatten_and_drop_oldest ~lead:"" ~target entries
               with
-              | None -> Error Compaction.cannot_reduce
+              | None -> Error (Session_runner.provider_error Compaction.cannot_reduce)
               | Some (transcript, _) ->
                   attempt
                     ~messages:[ Message.user transcript ]
@@ -664,7 +674,9 @@ let run_native ops ~session_id ~agent ~model ~entries ~window ~budget ~spend =
               ops.retry_sleep delay;
               attempt ~messages ~rejections ~rejected ~as_text)
   in
-  attempt ~messages:window ~rejections:0 ~rejected:None ~as_text:false
+  match attempt ~messages:window ~rejections:0 ~rejected:None ~as_text:false with
+  | Ok _ as ok -> ok
+  | Error error -> Error error.Session_runner.error
 
 (* One compaction run over the current history. [input_id] is the
    delivered inbox item for a manual compaction (its id becomes

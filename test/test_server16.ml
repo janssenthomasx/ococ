@@ -66,8 +66,9 @@ let () =
            incr calls;
            if !calls < 2 then
              Error
-               ( {
-                   Message.type_ = "rate-limit";
+               ( Session_runner.provider_error
+                   {
+                     Message.type_ = "rate-limit";
                    message = "slow down";
                    status = Some 429;
                    retryAfterMs = None;
@@ -85,7 +86,7 @@ let () =
         (fun _ -> { Compaction.context = 20_000; input = 0; output = 16_000 });
       retry_sleep = (fun _ -> ());
       retry_hook =
-        (fun ~session_id ~agent ~model ~attempt ~error:_ ~delay_ms ->
+        (fun ~session_id ~agent ~model ~attempt ~error:_ ~body:_ ~delay_ms ->
           seen := (session_id, agent, model.Message.id, attempt) :: !seen;
           Some delay_ms);
     }

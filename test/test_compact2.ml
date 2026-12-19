@@ -169,8 +169,9 @@ let () =
           calls := List.length messages :: !calls;
           if List.length !calls = 1 then
             Error
-              ( {
-                  Message.type_ = "context-overflow";
+              ( Session_runner.provider_error
+                  {
+                    Message.type_ = "context-overflow";
                   message = "too long";
                   status = None;
                   retryAfterMs = None;
@@ -316,8 +317,9 @@ let () =
            incr calls;
            if !calls = 1 then
              Error
-               ( {
-                   Message.type_ = "provider.error";
+               ( Session_runner.provider_error
+                   {
+                     Message.type_ = "provider.error";
                    message = "boom";
                    status = None;
                    retryAfterMs = None;

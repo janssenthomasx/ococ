@@ -2247,8 +2247,9 @@ let create ~catalog ~credentials ?(getenv = Provider_env.getenv)
 (* ---------- errors ---------- *)
 
 let make_provider_error ?code ?raw_message ?(retryable = false) ~type_
-    ~message ?status ?retry_after_ms ?body ?http () =
+    ~message ?status ?retry_after_ms ?body ?http ?delivery () =
   Session_runner.provider_error ?code ?raw_message ~retryable ?body ?http
+    ?delivery
     { Message.type_; message; status; retryAfterMs = retry_after_ms }
 
 let no_route message =
@@ -2512,7 +2513,7 @@ let error_of_transport (error : Provider_transport.error) =
   in
   make_provider_error ?code:error.code ~raw_message:error.message
     ~retryable ~type_ ~message ?status:error.status ?retry_after_ms
-    ?body:error.body ?http ()
+    ?body:error.body ?http ?delivery:error.delivery ()
 
 (* ---------- JSON helpers ---------- *)
 

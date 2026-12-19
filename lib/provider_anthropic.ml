@@ -1916,6 +1916,7 @@ let step parser payload =
 (* Parse a whole SSE body. Anthropic framing is sseEvents with the
    named event set above; payloads carry their own type field. *)
 let parse_sse ?metadata_key ?include_raw body =
+  try (
   let parser = create_parser ?metadata_key ?include_raw () in
   let payloads =
     if Option.value include_raw ~default:false then Stream.parse_all body
@@ -1929,3 +1930,4 @@ let parse_sse ?metadata_key ?include_raw body =
         | Error e -> Error e)
   in
   go [] payloads
+  ) with Stream.Framing_error message -> Error (Provider_openai.framing_error message)

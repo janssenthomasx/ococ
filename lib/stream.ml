@@ -235,7 +235,13 @@ module Json = struct
     if !pos <> len then raise (Error "trailing characters");
     result
 
-  let parse_opt input = try Some (parse input) with Error _ -> None
+  (* int_of_string on a bad \u escape raises Failure, Char.chr /
+   String.sub bounds raise Invalid_argument: a malformed payload
+   is a parse failure, never an escaping exception (terminal
+   predicates and error-body sniffing call this on raw frames). *)
+  let parse_opt input =
+    try Some (parse input)
+    with Error _ | Failure _ | Invalid_argument _ -> None
 end
 
 (* --- terminal predicates (protocol stream.terminal in the
@@ -624,3 +630,10 @@ let parse_all ?include_done ?events ?terminal body =
   let payloads = feed parser body in
   ignore (finish parser);
   payloads
+
+(* Whole-body callers settle a framing failure as their
+   invalid-output error instead of letting Framing_error escape
+   the result channel (the streaming send_sse path already does). *)
+let parse_all_result ?include_done ?events ?terminal body =
+  try Ok (parse_all ?include_done ?events ?terminal body)
+  with Framing_error message -> Error message

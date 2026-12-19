@@ -273,14 +273,14 @@ let () =
          ~summarize:(fun ~session_id:_ ~messages:_ ->
            incr calls;
            caps := Hashtbl.find_opt cap_table (Session.id session) :: !caps;
-           if !calls < 3 then Error (error "rate-limit", None)
+           if !calls < 3 then Error (Session_runner.provider_error (error "rate-limit"), None)
            else Ok { Compaction_exec.text = summary_text; usage = None }))
       with
       limit_of =
         (fun _ -> { Compaction.context = 20_000; input = 0; output = 16_000 });
       retry_sleep = (fun ms -> sleeps := ms :: !sleeps);
       retry_hook =
-        (fun ~session_id:_ ~agent:_ ~model:_ ~attempt ~error:_ ~delay_ms ->
+        (fun ~session_id:_ ~agent:_ ~model:_ ~attempt ~error:_ ~body:_ ~delay_ms ->
           hooks := (attempt, delay_ms) :: !hooks;
           Some delay_ms);
       output_cap = cap_table;
@@ -304,10 +304,10 @@ let () =
       (Compaction_exec.default_ops
          ~summarize:(fun ~session_id:_ ~messages:_ ->
            incr calls2;
-           Error (error "rate-limit", None)))
+           Error (Session_runner.provider_error (error "rate-limit"), None)))
       with
       retry_sleep = (fun _ -> assert false);
-      retry_hook = (fun ~session_id:_ ~agent:_ ~model:_ ~attempt:_ ~error:_ ~delay_ms:_ -> None);
+      retry_hook = (fun ~session_id:_ ~agent:_ ~model:_ ~attempt:_ ~error:_ ~body:_ ~delay_ms:_ -> None);
     }
   in
   let exec2 = Compaction_exec.create ~deep:deep2 ~store:store2 ~ops:ops2 in
@@ -421,8 +421,8 @@ let () =
         (fun ~session_id:_ ~messages ~keep:_ ~budget:_ ->
           native_calls := messages :: !native_calls;
           match List.length !native_calls with
-          | 1 -> Error (error "media-limit", None)
-          | 2 -> Error (error "rate-limit", None)
+          | 1 -> Error (Session_runner.provider_error (error "media-limit"), None)
+          | 2 -> Error (Session_runner.provider_error (error "rate-limit"), None)
           | _ ->
               Ok
                 {

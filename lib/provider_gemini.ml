@@ -1103,6 +1103,7 @@ let step parser payload =
   Turn.with_raw parser.include_raw payload (step_inner parser payload)
 
 let parse_sse ?metadata_key ?route ?include_raw body =
+  try (
   let parser = create_parser ?metadata_key ?route ?include_raw () in
   let payloads = Stream.parse_all body in
   let rec go acc = function
@@ -1113,3 +1114,4 @@ let parse_sse ?metadata_key ?route ?include_raw body =
         | Error e -> Error e)
   in
   go [] payloads
+  ) with Stream.Framing_error message -> Error (Provider_openai.framing_error message)
