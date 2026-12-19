@@ -1,0 +1,79 @@
+// Json -- SLA port of the Json.t value type and the find /
+// as_string accessors from lib/json.ml, the minimal surface
+// config_model (and later config consumers) need. This is a
+// different JSON type from lib/message.ml's Message.json
+// (sla/crates/message): here Number keeps its source text
+// (Str), exactly like the OCaml original, so printing
+// round-trips. The parser / printer / equal / as_int surface
+// of json.ml is a later slice (config_load); this crate
+// covers the value type plus find and as_string with their
+// full semantics:
+//
+//   find key (Object fields) = first field whose key is
+//     byte-equal to key (List.find_map: first match wins,
+//     duplicate keys take the first); find on any other
+//     variant = None.
+//   as_string (String s) = Some s; as_string _ = None.
+//
+// Representation mappings (behavior identical):
+//   - string -> Str (see str_util.sla, GAPS.md G1).
+//   - (string * t) list -> Vec<JsonTField>, order preserved.
+//   - Type/function names carry a T suffix (JsonT, JsonTField)
+//     so this crate can be imported alongside the message
+//     crate's Json without collisions.
+//   - Accessors borrow (&JsonT): OCaml pattern matching does
+//     not copy the value; by-value parameters would inline a
+//     recursive deep copy at every call site and trip the
+//     per-function instruction limit (GAPS.md G9). find still
+//     returns an owned copy of the found value, as an OCaml
+//     caller observes an immutable value either way.
+@import "../../str_util/src/str_util.sla"
+
+enum JsonT {
+    JNull,
+    JBool(bool),
+    JNumber(Str),
+    JString(Str),
+    JArray(Vec<JsonT>),
+    JObject(Vec<JsonTField>),
+}
+
+struct JsonTField {
+    key: Str,
+    value: JsonT,
+}
+
+// First field with a byte-equal key, or None (List.find_map).
+// The loop uses a done flag instead of an early return inside
+// a match: the early-return form trips a spurious duplicate-
+// function rejection in this frontend (GAPS.md G8 addendum).
+fn json_find_in_fields(key: Str, fields: &Vec<JsonTField>) -> Option<JsonT> {
+    let found: Option<JsonT> = None;
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) && !done {
+        if str_equal(fields[i].key, key) {
+            found = Some(fields[i].value);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn json_find(key: Str, value: &JsonT) -> Option<JsonT> {
+    return match value {
+        JsonT::JObject(fields) => {
+            let fs: Vec<JsonTField> = fields;
+            json_find_in_fields(key, &fs)
+        },
+        _ => { None }
+    };
+}
+
+fn json_as_string(value: &JsonT) -> Option<Str> {
+    return match value {
+        JsonT::JString(s) => { Some(s) },
+        _ => { None }
+    };
+}

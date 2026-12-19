@@ -1,0 +1,4 @@
+name = "json"
+deps = ["str_util"]
+entry = "src/json.sla"
+oracle = "lib/json.ml"

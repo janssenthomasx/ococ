@@ -1,0 +1,196 @@
+// Differential harness for the json crate (Json.t + find +
+// as_string from lib/json.ml). Prints canonical lines;
+// json_oracle.ml prints the identical format from the OCaml
+// original. Compare with run_json_diff.sh.
+//
+// Values are built one per maker function (slice1 pattern):
+// a Vec<JsonT> builder inlines a recursive copy per push and
+// trips the per-function instruction limit (GAPS.md G9).
+@import "../src/json.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn idx_str(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn nul_str() -> Str {
+    // "a\0b"
+    let v: Vec<u8> = Vec::new();
+    v.push(97);
+    v.push(0);
+    v.push(98);
+    return str_from_vec(v);
+}
+
+fn field(k: Str, v: JsonT) -> JsonTField {
+    return JsonTField { key: k, value: v };
+}
+
+fn value_canon(v: &JsonT) -> Str {
+    return match v {
+        JsonT::JNull => { lit("null") },
+        JsonT::JBool(b) => {
+            if b { lit("bool:1") } else { lit("bool:0") }
+        },
+        JsonT::JNumber(s) => { str_cat(lit("num:"), esc(s)) },
+        JsonT::JString(s) => { str_cat(lit("str:"), esc(s)) },
+        JsonT::JArray(items) => { str_cat(lit("arr:"), idx_str(len(items))) },
+        JsonT::JObject(fields) => { str_cat(lit("obj:"), idx_str(len(fields))) }
+    };
+}
+
+fn opt_value_canon(v: Option<JsonT>) -> Str {
+    return match v {
+        Some(x) => { value_canon(&x) },
+        None => { lit("-") }
+    };
+}
+
+fn opt_str_canon(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn make_val_a1(i: i64) -> JsonT {
+    if i == 0 { return JsonT::JNull; };
+    if i == 1 { return JsonT::JBool(true); };
+    return JsonT::JBool(false);
+}
+
+fn make_val_a2(i: i64) -> JsonT {
+    if i == 3 { return JsonT::JNumber(lit("0")); };
+    if i == 4 { return JsonT::JNumber(lit("-1.5e3")); };
+    return JsonT::JNumber(lit(""));
+}
+
+fn make_val_a3(i: i64) -> JsonT {
+    if i == 6 { return JsonT::JString(lit("")); };
+    if i == 7 { return JsonT::JString(lit("abc")); };
+    return JsonT::JString(nul_str());
+}
+
+fn make_val_a4(i: i64) -> JsonT {
+    if i == 9 { return JsonT::JString(lit("é")); };
+    if i == 10 {
+        let arr: Vec<JsonT> = Vec::new();
+        return JsonT::JArray(arr);
+    };
+    let arr: Vec<JsonT> = Vec::new();
+    arr.push(JsonT::JString(lit("x")));
+    return JsonT::JArray(arr);
+}
+
+fn obj1(k1: Str, v1: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(field(k1, v1));
+    return JsonT::JObject(fields);
+}
+
+fn obj2(k1: Str, v1: JsonT, k2: Str, v2: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(field(k1, v1));
+    fields.push(field(k2, v2));
+    return JsonT::JObject(fields);
+}
+
+fn obj3(k1: Str, v1: JsonT, k2: Str, v2: JsonT, k3: Str, v3: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(field(k1, v1));
+    fields.push(field(k2, v2));
+    fields.push(field(k3, v3));
+    return JsonT::JObject(fields);
+}
+
+fn make_val_b1(i: i64) -> JsonT {
+    if i == 12 {
+        let fields: Vec<JsonTField> = Vec::new();
+        return JsonT::JObject(fields);
+    };
+    return obj2(lit("a"), JsonT::JString(lit("one")), lit("b"), JsonT::JNumber(lit("2")));
+}
+
+fn make_val_b2(i: i64) -> JsonT {
+    if i == 14 {
+        return obj2(lit("a"), JsonT::JNumber(lit("9")), lit("a"), JsonT::JString(lit("two")));
+    };
+    return obj2(lit("a"), JsonT::JString(lit("one")), lit("a"), JsonT::JString(lit("two")));
+}
+
+fn make_val_b3(i: i64) -> JsonT {
+    if i == 16 {
+        return obj3(lit(""), JsonT::JString(lit("empty-key")), lit("A"), JsonT::JString(lit("upper")), lit("a "), JsonT::JString(lit("space")));
+    };
+    return obj1(lit("o"), obj1(lit("a"), JsonT::JString(lit("inner"))));
+}
+
+fn make_val(i: i64) -> JsonT {
+    if i < 3 { return make_val_a1(i); };
+    if i < 6 { return make_val_a2(i); };
+    if i < 9 { return make_val_a3(i); };
+    if i < 12 { return make_val_a4(i); };
+    if i < 14 { return make_val_b1(i); };
+    if i < 16 { return make_val_b2(i); };
+    return make_val_b3(i);
+}
+
+fn find_canon(key: Str, v: &JsonT, k: i64) -> Str {
+    let s: Str = lit(" f");
+    s = str_cat(s, idx_str(k));
+    s = str_cat(s, lit("="));
+    s = str_cat(s, opt_value_canon(json_find(key, v)));
+    return s;
+}
+
+fn run_one(i: i64) {
+    let v: JsonT = make_val(i);
+    let line: Str = lit("V");
+    line = str_cat(line, idx_str(i));
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, value_canon(&v));
+    line = str_cat(line, lit(" as="));
+    line = str_cat(line, opt_str_canon(json_as_string(&v)));
+    line = str_cat(line, find_canon(lit("a"), &v, 0));
+    line = str_cat(line, find_canon(lit(""), &v, 1));
+    line = str_cat(line, find_canon(lit("A"), &v, 2));
+    line = str_cat(line, find_canon(lit("a "), &v, 3));
+    line = str_cat(line, find_canon(lit("o"), &v, 4));
+    line = str_cat(line, find_canon(lit("missing"), &v, 5));
+    str_println(line);
+}
+
+fn main() -> i32 {
+    let i: i64 = 0;
+    while i < 18 {
+        run_one(i);
+        i = i + 1;
+    }
+    return 0;
+}
