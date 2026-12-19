@@ -4418,6 +4418,26 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
     Tui_wiring.timing_log "catalog.discovery" started;
     overlaid
   in
+  (* --mem 32 and below: only usable providers are decoded *)
+  if Gc_policy.minimal_ui () then begin
+    let configured =
+      List.map fst (Option.value config.Config.providers ~default:[])
+    in
+    let env_set name =
+      match Sys.getenv_opt name with Some v -> v <> "" | None -> false
+    in
+    Models_catalog.snapshot_filter :=
+      Some
+        (fun (snap : Models_catalog.snapshot) ->
+          let id = snap.provider.id in
+          id = Free_models.provider_id
+          || id = Free_models.go_provider_id
+          || List.mem id configured || List.mem id !connected_ids
+          || (match snap.provider.integration_id with
+              | Some i -> List.mem i !connected_ids
+              | None -> false)
+          || List.exists env_set snap.environment)
+  end;
   (* pre-finalize catalog the plugin transforms load over *)
   let catalog_base = ref (if defer_catalog then [] else compute_catalog ()) in
   let agents =

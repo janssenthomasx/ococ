@@ -432,10 +432,14 @@ let decoded_cache_read options payload =
             Marshal.from_channel channel
           in
           if catalog = [] || not (decoded_cache_shape_ok catalog) then None
+          else if !Models_catalog.snapshot_filter <> None then
+            Some (List.filter Models_catalog.keep_snapshot catalog)
           else Some catalog)
   with _ -> None
 
 let decoded_cache_write options payload catalog =
+  if !Models_catalog.snapshot_filter <> None then ()
+  else
   try
     ensure_dir options.cache_dir;
     let path = decoded_cache_path options payload in

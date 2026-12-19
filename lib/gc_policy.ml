@@ -162,6 +162,10 @@ let configure () =
   (* own mmap per heap chunk (so a compaction really unmaps it);
      2 arenas instead of 8 x cores *)
   ignore (malloc_tune (128 * 1024) (if low then 1 else 2));
+  (* module initialisation faulted in ~18 MB of the binary's text
+     (fault-around/readahead over 277 modules' init code); at 64
+     and below hand the clean pages back right away *)
+  if tight () then ignore (trim_file_text ());
   baseline_heap_words := (Gc.quick_stat ()).Gc.heap_words
 
 (* Ask the next idle window for a compaction (a background thread

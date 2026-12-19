@@ -1751,6 +1751,17 @@ let decode_catalog_text text =
    does not parse); callers then fall back to the text path. *)
 exception Stream_fail
 
+(* --mem 32 and below (set by Cli before the catalog loads): keep
+   only providers the user can actually use -- configured,
+   connected, or with an environment key set -- instead of all
+   ~330. Applied as each provider is decoded, so the dropped ones
+   are never resident. The decoded-catalog cache is not written
+   while a filter is set (it must stay complete for other tiers). *)
+let snapshot_filter : (snapshot -> bool) option ref = ref None
+
+let keep_snapshot s =
+  match !snapshot_filter with None -> true | Some f -> f s
+
 let stream_members ic ~kind ~(want : string option -> bool)
     (f : string option -> string -> unit) =
   let chunk = 65536 in
@@ -1882,8 +1893,9 @@ let decode_catalog_channel ?(today = utc_day ()) ?(keep = fun _ -> true) ic =
               else value
             in
             (match decode_source_provider ~collect:false ~today value with
-             | Some (snapshot, _) ->
+             | Some (snapshot, _) when keep_snapshot snapshot ->
                  acc := Hashcons_obj.share_with share snapshot :: !acc
+             | Some _ -> ()
              | None -> ());
             if String.length text > 262144 then Gc.minor ();
             Thread.yield ())
@@ -3368,8 +3380,9 @@ let catalog_of_json_channel ic =
         | Ok value when valid value ->
             Thread.yield ();
             (match snapshot_of_json value with
-             | Some snapshot ->
+             | Some snapshot when keep_snapshot snapshot ->
                  acc := Hashcons_obj.share_with share snapshot :: !acc
+             | Some _ -> ()
              | None -> ());
             if String.length text > 262144 then Gc.minor ()
         | _ -> raise Stream_fail)
