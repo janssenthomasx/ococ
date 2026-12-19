@@ -220,39 +220,37 @@ let session_title_fallback (session : Session.t) =
    applies scope/search/order/limit. Footer is the relative
    directory basename (truncated 25) when the session root is
    outside the current directory. *)
+let session_entry_of ?directory (session : Session.t) =
+  let footer =
+    match directory with
+    | Some current
+      when session.location.directory <> ""
+           && session.location.directory <> current ->
+        let base = Filename.basename session.location.directory in
+        Some
+          (if String.length base > 25 then String.sub base 0 25 else base)
+    | _ -> None
+  in
+  let gutter =
+    if
+      List.exists
+        (fun request -> request.Permission.session_id = session.id)
+        (Permission.pending_requests ())
+    then Some "!"
+    else if Session_execution.is_active session.id then Some "◐"
+    else None
+  in
+  Tui_dialog.make_session_entry ~id:session.id
+    ~title:(session_title_fallback session)
+    ~directory:session.location.directory ~project_id:session.projectID
+    ?subpath:session.subpath ?parent_id:session.parentID
+    ~archived:(session.time_archived <> None)
+    ~created_ms:session.time_created ~updated_ms:session.time_updated
+    ?footer ?gutter ()
+
 let sessions_of_store ?directory ?(limit = 500) store =
   Session_store.list store ~limit ()
-  |> List.map (fun (session : Session.t) ->
-         let footer =
-           match directory with
-           | Some current
-             when session.location.directory <> ""
-                  && session.location.directory <> current ->
-               let base = Filename.basename session.location.directory in
-               Some
-                 (if String.length base > 25 then
-                    String.sub base 0 25
-                  else base)
-           | _ -> None
-         in
-         let gutter =
-           if
-             List.exists
-               (fun request ->
-                 request.Permission.session_id = session.id)
-               (Permission.pending_requests ())
-           then Some "!"
-           else if Session_execution.is_active session.id then Some "◐"
-           else None
-         in
-         Tui_dialog.make_session_entry ~id:session.id
-           ~title:(session_title_fallback session)
-           ~directory:session.location.directory
-           ~project_id:session.projectID ?subpath:session.subpath
-           ?parent_id:session.parentID
-           ~archived:(session.time_archived <> None)
-           ~created_ms:session.time_created
-           ~updated_ms:session.time_updated ?footer ?gutter ())
+  |> List.map (session_entry_of ?directory)
 
 (* context/storage.tsx session-list prefs + context/local.tsx
    pinned sessions: state/latest/tui/session-list.json
@@ -1166,6 +1164,7 @@ let refresh_data state data =
          integration snapshots rebuild the open dialog, keeping
          the filter text and selection position *)
       match state.Tui_app.dialog with
+      | Some (Tui_app.Palette, _) -> Tui_app.rebuild_palette_dialog state
       | Some ((Tui_app.Models | Tui_app.Connect) as kind, old) ->
           let state = Tui_app.open_dialog state kind in
           (match state.Tui_app.dialog with
@@ -1200,6 +1199,9 @@ type hooks = {
      lands in the store, and activating its tab used to find
      nothing and silently stay on the old session *)
   on_activate_session : Tui_app.state -> string -> Session.t option;
+  (* command-palette.tsx remote session.get for an exact id the
+     local snapshot misses *)
+  on_session_lookup : string -> Tui_dialog.session_entry option;
   (* live session replaced (session.new/session.clear, tab or
      list activation, fork): host-side state keyed to the current
      session (usage, goal target, exit persist) must follow *)
@@ -1297,6 +1299,7 @@ let default_hooks =
     on_service_restart = (fun () -> Ok ());
     on_location_reload = (fun () -> Ok ());
     on_activate_session = (fun _ _ -> None);
+    on_session_lookup = (fun _ -> None);
     on_session_changed = (fun _ -> ());
     on_model_selected = (fun _ -> ());
     on_agent_selected = (fun _ -> ());
@@ -1395,6 +1398,11 @@ let hooks_of_env (env : Tui_data.env) =
               ignore (Session_store.put env.store session);
               Some session
         end);
+    on_session_lookup =
+      (fun id ->
+        Option.map
+          (session_entry_of ~directory:env.directory)
+          (Session_store.get_metadata env.store id));
     on_open_selected =
       (function
        | Tui_screens.Open_session id -> Session_store.get env.store id
@@ -2341,6 +2349,20 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
     let refresh_running = ref false in
     let refresh_queued = ref false in
     let refresh_pending : data option ref = ref None in
+    (* command-palette.tsx matched resource result slot *)
+    let palette_lookup_slot :
+        (string * Tui_dialog.session_entry option) option ref =
+      ref None
+    in
+    let last_discover_refresh = ref 0. in
+    let apply_palette_lookup () =
+      match !palette_lookup_slot with
+      | Some (id, entry) ->
+          palette_lookup_slot := None;
+          Tui_app.with_state_lock (fun () ->
+              state := Tui_app.apply_palette_lookup !state id entry)
+      | None -> ()
+    in
     let rec refresh () =
       Mutex.lock refresh_mutex;
       if !refresh_running then begin
@@ -3045,6 +3067,17 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
              (* title generation lands beside the turn; pick it up
                 when it arrives instead of waiting for a keypress *)
              apply_pending_refresh ();
+             apply_palette_lookup ();
+             (* dialog-model.tsx discovering: model options are
+                reactive in the original, so while the 10s window
+                runs, re-feed data on the idle tick and the open
+                dialog rebuilds as discovery lands *)
+             (match (!state.Tui_app.dialog, !state.Tui_app.model_discover_until) with
+              | Some (Tui_app.Models, _), Some _
+                when Unix.gettimeofday () -. !last_discover_refresh >= 1. ->
+                  last_discover_refresh := Unix.gettimeofday ();
+                  refresh ()
+              | _ -> ());
              apply_async_commands ();
              (match hooks.on_startup_data () with
               | Some data ->
@@ -3471,6 +3504,18 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               | Some session ->
                   state := Tui_app.switch_session !state session
               | None -> ());
+             loop ()
+         | Palette_session_lookup session_id ->
+             draw ~force:true ();
+             ignore
+               (Thread.create
+                  (fun () ->
+                    palette_lookup_slot :=
+                      Some
+                        ( session_id,
+                          try hooks.on_session_lookup session_id
+                          with _ -> None ))
+                  ());
              loop ()
          | Model_selected value ->
              hooks.on_model_selected value;

@@ -484,13 +484,29 @@ let parse_session_id text =
   then Some trimmed
   else None
 
+(* command-palette.tsx sessionID memo, for the caller's remote
+   lookup decision: parseSessionID, else an exact local id. *)
+let palette_session_id ~sessions filter =
+  match parse_session_id filter with
+  | Some _ as id -> id
+  | None ->
+      let trimmed = String.trim filter in
+      if
+        trimmed <> ""
+        && List.exists
+             (fun (session : session_entry) -> session.id = trimmed)
+             sessions
+      then Some trimmed
+      else None
+
 let truncate_chars limit text =
   if Tui.text_width text <= limit then text else Tui.truncate limit text
 
 let command_palette ?theme ?color_enabled ?(commands = default_commands)
     ?(home = false) ?(has_sessions = false) ?(connected = false)
     ?(has_variants = false) ?(settings = []) ?(sessions = [])
-    ?(projects = []) ?(filter = "") () =
+    ?(projects = []) ?(filter = "") ?remote_session ?(searching = false)
+    () =
   let command_options =
     commands
     |> List.filter (fun item ->
@@ -530,15 +546,37 @@ let command_palette ?theme ?color_enabled ?(commands = default_commands)
       settings
   in
   (* command-palette.tsx: an exact session id in the filter
-     prepends that session (local hit, else the remote lookup
-     shows Searching session… as the no-match view). *)
-  let session_id = parse_session_id filter in
+     prepends that session. sessionID = parseSessionID(trimmed)
+     ?? (data.session.get(trimmed) ? trimmed); a local miss runs
+     the remote session.get resource, and Searching session…
+     shows only while that lookup is loading. *)
+  let trimmed = String.trim filter in
+  let session_id =
+    match parse_session_id filter with
+    | Some _ as id -> id
+    | None ->
+        if
+          trimmed <> ""
+          && List.exists
+               (fun (session : session_entry) -> session.id = trimmed)
+               sessions
+        then Some trimmed
+        else None
+  in
   let matched =
     match session_id with
-    | Some id ->
-        List.find_opt
-          (fun (session : session_entry) -> session.id = id)
-          sessions
+    | Some id -> (
+        match
+          List.find_opt
+            (fun (session : session_entry) -> session.id = id)
+            sessions
+        with
+        | Some _ as local -> local
+        | None -> (
+            match remote_session with
+            | Some (session : session_entry) when session.id = id ->
+                Some session
+            | _ -> None))
     | None -> None
   in
   let session_options =
@@ -581,7 +619,7 @@ let command_palette ?theme ?color_enabled ?(commands = default_commands)
       ~title_placeholder:"Search commands" ~flat:true
       ~filter_threshold:0.7 ~search_in_title:true
       ?no_match_view:
-        (if session_id <> None && matched = None then
+        (if session_id <> None && searching then
            Some "Searching session\u{2026}"
          else None)
       (session_options @ command_options @ setting_options)

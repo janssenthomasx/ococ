@@ -230,6 +230,17 @@ type state = {
   model_integration : string option; (* DialogModel integrationID *)
   model_discover_until : float option; (* dialog-model.tsx 10s discovering *)
   session_search_due : float option; (* dialog-session-list.tsx 150ms debounce *)
+  (* command-palette.tsx matched resource: remote session.get
+     for an id the local snapshot misses *)
+  palette_lookup :
+    (string
+    * [ `Loading | `Found of Tui_dialog.session_entry | `Missing ])
+    option;
+  palette_lookup_pending : bool;
+  (* util/scroll.ts: fractional wheel remainder + acceleration
+     burst (last tick epoch, consecutive rapid ticks) *)
+  scroll_remainder : float;
+  scroll_burst : (float * int) option;
   (* feature dialogs (dialog-go-upsell, btw, goal, dialog-execute,
      dialog-alert, dialog-export-*, dialog-workspace-file-changes):
      caller-fed snapshots, app layer owns keys/actions *)
@@ -351,6 +362,7 @@ type action =
   | Background
   | Permission_reply of Mini_service.permission_reply
   | Activate_session of string
+  | Palette_session_lookup of string
   | Model_selected of string
   | Agent_selected of string
   | Theme_selected of string
@@ -618,6 +630,57 @@ let diff_wrap_of_setting state =
   match diff_wrap_setting state with
   | "none" -> Tui_message.Wrap_none
   | _ -> Tui_message.Wrap_word
+(* util/scroll.ts getScrollAcceleration: acceleration on ->
+   MacOSScrollAccel, else CustomSpeedScroll(scroll.speed ?? 3).
+   Fractional speeds accumulate across ticks (opentui scrollbox
+   keeps the remainder); acceleration grows the step over a
+   rapid burst and resets after a pause. *)
+let scroll_setting state path =
+  match
+    List.find_opt
+      (fun (setting : Tui_dialogs.setting) -> setting.path = path)
+      Tui_dialogs.settings
+  with
+  | Some setting -> state.settings_stored setting
+  | None -> None
+
+let scroll_step ?(now = Unix.gettimeofday ()) state direction =
+  let sign = match direction with `Down -> 1. | `Up -> -1. in
+  let acceleration =
+    match scroll_setting state [ "scroll"; "acceleration" ] with
+    | Some (Tui_dialogs.SBool true) -> true
+    | _ -> false
+  in
+  if acceleration then
+    let burst =
+      match state.scroll_burst with
+      | Some (last, count) when now -. last < 0.12 -> count + 1
+      | _ -> 0
+    in
+    let step = 1. +. (float_of_int (min burst 12) *. 0.75) in
+    let total = state.scroll_remainder +. (sign *. step) in
+    let delta = int_of_float total in
+    ( {
+        state with
+        scroll_remainder = total -. float_of_int delta;
+        scroll_burst = Some (now, burst);
+      },
+      delta )
+  else
+    let speed =
+      match scroll_setting state [ "scroll"; "speed" ] with
+      | Some (Tui_dialogs.SNumber value) when value > 0. -> value
+      | _ -> 3.
+    in
+    let total = state.scroll_remainder +. (sign *. speed) in
+    let delta = int_of_float total in
+    ( {
+        state with
+        scroll_remainder = total -. float_of_int delta;
+        scroll_burst = None;
+      },
+      delta )
+
 let is_running state = Tui_live.is_running state.live
 
 (* composer/tabs.ts busyCounts + footer.tsx live labels: running
@@ -1383,6 +1446,10 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       model_integration = None;
       model_discover_until = None;
       session_search_due = None;
+      palette_lookup = None;
+      palette_lookup_pending = false;
+      scroll_remainder = 0.;
+      scroll_burst = None;
       go_selected = "subscribe";
     go_reset = None;
       go_attempt = None;
@@ -2501,6 +2568,37 @@ let rebuild_sessions_dialog state =
 let rebuild_palette_dialog state =
   match state.dialog with
   | Some (Palette, dialog) ->
+      (* command-palette.tsx matched resource: a parsed id the
+         local snapshot misses starts the remote session.get;
+         the step layer turns palette_lookup_pending into the
+         Palette_session_lookup action *)
+      let state =
+        match
+          Tui_dialog.palette_session_id ~sessions:state.sessions
+            dialog.filter
+        with
+        | Some id
+          when not
+                 (List.exists
+                    (fun (session : Tui_dialog.session_entry) ->
+                      session.id = id)
+                    state.sessions) -> (
+            match state.palette_lookup with
+            | Some (known, _) when known = id -> state
+            | _ ->
+                {
+                  state with
+                  palette_lookup = Some (id, `Loading);
+                  palette_lookup_pending = true;
+                })
+        | _ -> state
+      in
+      let remote_session, searching =
+        match state.palette_lookup with
+        | Some (_, `Found entry) -> (Some entry, false)
+        | Some (_, `Loading) -> (None, true)
+        | _ -> (None, false)
+      in
       let state = open_dialog state Palette in
       (match state.dialog with
        | Some (Palette, rebuilt) ->
@@ -2538,7 +2636,8 @@ let rebuild_palette_dialog state =
                         not (model.free && model.provider_id = "opencode"))
                       state.models)
                  ~sessions:state.sessions
-                 ~projects:(palette_projects state) ~filter:dialog.filter ()
+                 ~projects:(palette_projects state) ~filter:dialog.filter
+                 ?remote_session ~searching ()
            in
            let count =
              List.length (Tui_dialog.visible_options rebuilt)
@@ -2558,6 +2657,28 @@ let rebuild_palette_dialog state =
                    } );
            }
        | _ -> state)
+  | _ -> state
+
+(* remote session.get landed (command-palette.tsx matched):
+   a hit prepends the session row, a miss drops the Searching
+   view; stale results for a changed filter are ignored *)
+let apply_palette_lookup state id entry =
+  match state.palette_lookup with
+  | Some (known, `Loading) when known = id ->
+      let state =
+        {
+          state with
+          palette_lookup =
+            Some
+              ( id,
+                match entry with
+                | Some (entry : Tui_dialog.session_entry)
+                  when entry.id = id ->
+                    `Found entry
+                | _ -> `Missing );
+        }
+      in
+      rebuild_palette_dialog state
   | _ -> state
 
 let close_dialog state =
@@ -8318,11 +8439,12 @@ let step_connect_mouse state view kind ~x ~y =
     | `Release -> Some Tui_dialog.Mouse_up
     | _ -> None
   in
-  let scroll_delta =
+  let state, scroll_delta =
     match kind with
-    | `Press (`Scroll `Down) -> Some 3
-    | `Press (`Scroll `Up) -> Some (-3)
-    | _ -> None
+    | `Press (`Scroll direction) ->
+        let state, delta = scroll_step state direction in
+        (state, Some delta)
+    | _ -> (state, None)
   in
   (* medium prompt/dialog box shared geometry *)
   let bw = Tui_pixel.box_width ~width:w Tui_dialog.Medium in
@@ -12109,9 +12231,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
              when List.mem pkind
                     [ Btw; Goal_panel; Execute_panel; Workspace_changes ]
              ->
-               let delta =
-                 match direction with `Down -> 3 | `Up -> -3
-               in
+               let state, delta = scroll_step state direction in
                let total =
                  match pkind with
                  | Btw ->
@@ -12292,7 +12412,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
            | `Press (`Scroll direction), _ ->
                (* dialog-select.tsx scrollbox wheel: view scrolls,
                   selection stays *)
-               let delta = match direction with `Down -> 3 | `Up -> -3 in
+               let state, delta = scroll_step state direction in
                let dialog =
                  Tui_dialog.wheel_step ~width:w ~height:h dialog delta
                in
@@ -12343,9 +12463,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
        | None, None -> (
            match kind with
            | `Press (`Scroll direction) ->
-               let delta =
-                 match direction with `Down -> 3 | `Up -> -3
-               in
+               let state, delta = scroll_step state direction in
                let layout = layout_of ~width:w state in
                let sidebar_x = layout.tabs_width + layout.content_width in
                if
@@ -14842,7 +14960,14 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                       }
                   else state
                 in
-                (state, Continue)
+                if state.palette_lookup_pending then
+                  match state.palette_lookup with
+                  | Some (id, `Loading) ->
+                      ( { state with palette_lookup_pending = false },
+                        Palette_session_lookup id )
+                  | _ ->
+                      ({ state with palette_lookup_pending = false }, Continue)
+                else (state, Continue)
             | Tui_dialog.Close ->
                 let state =
                   if kind = Themes then

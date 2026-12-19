@@ -61,9 +61,11 @@ let () =
     (match Tui_dialog.visible_options palette with
      | first :: _ -> first.search_footer = Some "Archived session \u{00b7} repo"
      | [] -> false);
-  (* unknown id: Searching session… no-match view *)
+  (* unknown id: Searching session… no-match view while the
+     remote lookup loads (par109) *)
   let palette =
-    Tui_dialog.command_palette ~sessions:[] ~filter:session_id ()
+    Tui_dialog.command_palette ~sessions:[] ~filter:session_id
+      ~searching:true ()
   in
   check "palette searching"
     (Tui_dialog.empty_message palette = "Searching session\u{2026}");
