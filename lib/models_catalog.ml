@@ -1306,16 +1306,37 @@ let decode_source_provider ~collect ~today value =
                let models =
                  List.map
                    (fun (route, (model : model_info)) ->
+                     (* models-dev.ts modelInfo: per-model settings
+                        are the differing baseURL plus, only for the
+                        compatible packages, the real host id so
+                        requests and saved provider state carry it.
+                        Other packages (openai/responses,
+                        openai-compatible/responses, ...) get no
+                        provider setting. *)
                      let settings =
                        with_prompt_cache_compatibility
-                         (match (route.base_url, base_url) with
-                          | Some url, Some provider_url when url = provider_url
-                            ->
-                              None
-                          | Some url, _ ->
-                              Some
-                                (Json.Object [ ("baseURL", Json.String url) ])
-                          | None, _ -> None)
+                         (let fields =
+                            match (route.base_url, base_url) with
+                            | Some url, Some provider_url
+                              when url = provider_url ->
+                                []
+                            | Some url, _ -> [ ("baseURL", Json.String url) ]
+                            | None, _ -> []
+                          in
+                          let fields =
+                            match route.package with
+                            | Some package
+                              when package
+                                   = "@opencode/ai/providers/openai-compatible"
+                                   || package
+                                      = "@opencode/ai/providers/anthropic-compatible"
+                              ->
+                                fields @ [ ("provider", Json.String id) ]
+                            | _ -> fields
+                          in
+                          match fields with
+                          | [] -> None
+                          | fields -> Some (Json.Object fields))
                          route.compatibility
                      in
                      {
@@ -2766,11 +2787,13 @@ let snapshot_model (provider : provider_info) (model : model_info) =
        | Some _ as package -> package
        | None ->
            if provider.package = "" then None else Some provider.package);
+    (* core/model.ts snapshot merge adds no provider setting; the
+       compatible-package host id is stamped at catalog decode
+       (models-dev.ts modelInfo) and by the local/gateway discovery
+       plugins on their provider settings. *)
     settings =
-      merge_overlay
-        (merge_overlay (model_settings provider.settings)
-           (model_settings model.settings))
-        (Some (Json.Object [ ("provider", Json.String provider.id) ]));
+      merge_overlay (model_settings provider.settings)
+        (model_settings model.settings);
     headers = merge_headers provider.headers model.headers;
     body = merge_overlay provider.body model.body;
   }
@@ -2821,6 +2844,44 @@ let snapshot_to_json (snapshot : snapshot) =
       ( "environment",
         Json.Array (List.map (fun s -> Json.String s) snapshot.environment) );
     ]
+
+(* Background model discovery (plugin/provider/local.ts +
+   discovery.ts): discovery runs off the startup path and repeats
+   every 30 seconds; the models it finds are an overlay of provider
+   snapshots replaced/added over the current catalog when a poll
+   lands. [discovery_overlay] is the snapshots a discovery pass
+   changed or added relative to its base; [apply_discovery_overlay]
+   folds them over a (possibly newer) catalog. *)
+let discovery_overlay ~(base : snapshot list) (result : snapshot list) :
+    snapshot list =
+  List.filter
+    (fun (snap : snapshot) ->
+      match
+        List.find_opt
+          (fun (other : snapshot) -> other.provider.id = snap.provider.id)
+          base
+      with
+      | None -> true
+      | Some other ->
+          Json.to_string (snapshot_to_json other)
+          <> Json.to_string (snapshot_to_json snap))
+    result
+
+let apply_discovery_overlay (catalog : snapshot list)
+    (overlay : snapshot list) : snapshot list =
+  List.fold_left
+    (fun catalog (updated : snapshot) ->
+      if
+        List.exists
+          (fun (snap : snapshot) -> snap.provider.id = updated.provider.id)
+          catalog
+      then
+        List.map
+          (fun (snap : snapshot) ->
+            if snap.provider.id = updated.provider.id then updated else snap)
+          catalog
+      else catalog @ [ updated ])
+    catalog overlay
 
 let catalog_to_json catalog = Json.Array (List.map snapshot_to_json catalog)
 

@@ -2981,6 +2981,76 @@ let agent_documents entries =
       | Config_load.Directory path -> Agent.documents_of_directory path)
     entries
 
+(* Background model discovery state (plugin/provider/local.ts +
+   discovery.ts): local (ollama/lmstudio/vllm) and gateway model
+   discovery runs in the background, first attempt immediately,
+   then every 30 seconds; startup and the models command do not
+   wait for it, and discovered models land in live contexts through
+   the registered callbacks when a poll changes the overlay. One
+   poller per home+directory; a changed discovery signature
+   (provider config / credentials) resets the overlay and retries
+   at once, as the original's config.updated reload does. The last
+   successful overlay is kept through a failed poll. *)
+type discovery_state = {
+  mutable signature : string;
+  mutable overlay : Models_catalog.snapshot list;
+  mutable base : Models_catalog.snapshot list;
+  mutable fetch :
+    Models_catalog.snapshot list -> Models_catalog.snapshot list;
+  mutable callbacks : (Models_catalog.snapshot list -> unit) list;
+  mutable started : bool;
+}
+
+let discovery_states : (string, discovery_state) Hashtbl.t =
+  Hashtbl.create 4
+
+let discovery_mutex = Mutex.create ()
+
+let discovery_state_of key =
+  Mutex.lock discovery_mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock discovery_mutex)
+    (fun () ->
+      match Hashtbl.find_opt discovery_states key with
+      | Some state -> state
+      | None ->
+          let state =
+            {
+              signature = "";
+              overlay = [];
+              base = [];
+              fetch = (fun catalog -> catalog);
+              callbacks = [];
+              started = false;
+            }
+          in
+          Hashtbl.replace discovery_states key state;
+          state)
+
+let discovery_poll state =
+  let base = state.base in
+  let result = try state.fetch base with _ -> base in
+  let overlay = Models_catalog.discovery_overlay ~base result in
+  (* A failed or empty poll keeps the last successful inventory
+     instead of flickering model availability (local.ts). *)
+  if overlay <> [] then begin
+    let changed =
+      List.map
+        (fun snap ->
+          Json.to_string (Models_catalog.snapshot_to_json snap))
+        overlay
+      <> List.map
+           (fun snap ->
+             Json.to_string (Models_catalog.snapshot_to_json snap))
+           state.overlay
+    in
+    state.overlay <- overlay;
+    if changed then
+      List.iter
+        (fun apply -> try apply overlay with _ -> ())
+        state.callbacks
+  end
+
 let load_context ?(defer_plugins = false) ?(defer_catalog = false)
     ?(tolerate_config_defect = false) () =
   let paths = Global_paths.current () in
@@ -3939,8 +4009,80 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
     |> discover_digitalocean |> discover_litellm |> discover_console
     |> discover_wellknown
   in
+  (* Local/gateway discovery is background-polled (see
+     discovery_state above); subscription discovery stays inline
+     for now. [apply_discovery] folds the last polled overlay over
+     the catalog and makes sure the poller is running against the
+     newest base. *)
+  let discovery =
+    discovery_state_of (paths.home ^ "\000" ^ start)
+  in
+  let discovery_signature =
+    let providers =
+      Option.value config.providers ~default:[]
+      |> List.map (fun (id, (item : Config.provider)) ->
+             id ^ "="
+             ^ Json.to_string
+                 (Json.Object
+                    [
+                      ( "settings",
+                        Option.value item.settings ~default:Json.Null );
+                      ( "discovery",
+                        Option.value item.discovery ~default:Json.Null );
+                    ]))
+      |> String.concat ";"
+    in
+    providers ^ "|"
+    ^ String.concat ","
+        (List.map
+           (fun (entry : Credential.entry) -> entry.integration_id)
+           (Credential.all credentials))
+  in
+  let apply_discovery catalog =
+    let kick =
+      Mutex.lock discovery_mutex;
+      Fun.protect
+        ~finally:(fun () -> Mutex.unlock discovery_mutex)
+        (fun () ->
+          discovery.base <- catalog;
+          discovery.fetch <-
+            (fun base -> discover_gateway (discover_local base));
+          let changed = discovery.signature <> discovery_signature in
+          if changed then begin
+            discovery.signature <- discovery_signature;
+            discovery.overlay <- []
+          end;
+          if not discovery.started then begin
+            discovery.started <- true;
+            `Start
+          end
+          else if changed then `Retry
+          else `None)
+    in
+    (match kick with
+     | `Start ->
+         ignore
+           (Thread.create
+              (fun () ->
+                let rec loop () =
+                  (try discovery_poll discovery with _ -> ());
+                  Thread.delay 30.0;
+                  loop ()
+                in
+                loop ())
+              ())
+     | `Retry ->
+         (* config.updated reload attempts at once instead of
+            waiting out the poll interval. *)
+         ignore
+           (Thread.create
+              (fun () -> try discovery_poll discovery with _ -> ())
+              ())
+     | `None -> ());
+    Models_catalog.apply_discovery_overlay catalog discovery.overlay
+  in
   let discover_models catalog =
-    discover_subscription (discover_gateway (discover_local catalog))
+    discover_subscription (apply_discovery catalog)
   in
   let connected_ids = ref (connected_ids_of ()) in
   let connected = ref (List.mem Free_models.provider_id !connected_ids) in
@@ -4131,6 +4273,30 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
       merged_base := base;
       ctx.config_entries <- insert_console_entry ctx.config_entries;
       ctx.catalog <- finalize_catalog base);
+  (* A background discovery poll that changes the overlay folds it
+     over the live catalog, like the original's provider reload. *)
+  let apply_overlay overlay =
+    merged_base :=
+      Models_catalog.apply_discovery_overlay !merged_base overlay;
+    ctx.catalog <- finalize_catalog !merged_base
+  in
+  Mutex.lock discovery_mutex;
+  (* Contexts are not unregistered on close; keep only the newest
+     callbacks so repeated load_context calls cannot grow this
+     without bound. *)
+  discovery.callbacks <-
+    apply_overlay
+    :: (let rec take n = function
+          | [] -> []
+          | _ when n <= 0 -> []
+          | head :: rest -> head :: take (n - 1) rest
+        in
+        take 15 discovery.callbacks);
+  let landed = discovery.overlay in
+  Mutex.unlock discovery_mutex;
+  (* The first poll may have landed before this context registered;
+     fold it in now instead of waiting for the next change. *)
+  if landed <> [] then apply_overlay landed;
   ctx_ref := Some ctx;
   shell_notice_ctx := Some ctx;
   (* Remote documents reload (config.ts): WellKnown.Event.Updated,
@@ -19357,6 +19523,8 @@ let serve_command args =
                                Error ("Session not found: " ^ id)))
                      ctx.store
                  in
+                 server_ctx.Server_handlers.refresh_catalog_lists <-
+                   Some (fun () -> server_catalog_lists ctx);
                  start_config_watcher ctx ~paths ~directory;
                  (* experimental.config.update reloads synchronously
                     after writing the global document (config.ts

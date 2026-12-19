@@ -34,12 +34,19 @@ type context = {
   mutable urls : string list;
   tmp : string;
   mutable hostname : string option;
-  models : Json.t list;
-  default_model : Json.t option;
-  providers : Json.t list;
+  mutable models : Json.t list;
+  mutable default_model : Json.t option;
+  mutable providers : Json.t list;
   (* provider.get searches the full catalog; provider.list is
      only the available providers (handlers/provider.ts). *)
-  all_providers : Json.t list;
+  mutable all_providers : Json.t list;
+  (* Catalog lists are live in the original (provider/model
+     snapshot reloads on catalog refresh and background model
+     discovery); when set, list handlers re-resolve them instead
+     of serving the startup seed forever. *)
+  mutable refresh_catalog_lists :
+    (unit -> Json.t list * Json.t list * Json.t list * Json.t option)
+    option;
   agents : Json.t list;
   mutable config_entries : Json.t list;
   worktree : Worktree_wire.wiring option;
@@ -113,6 +120,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     (* provider.get searches the full catalog; callers that only
        supply the available list get it as the catalog too. *)
     all_providers = Option.value all_providers ~default:providers;
+    refresh_catalog_lists = None;
     agents;
     config_entries;
     worktree;
@@ -1623,7 +1631,20 @@ let server_info ctx =
   in
   Ok (Http_server.json_response (Json.Object fields))
 
+let refresh_catalog_lists ctx =
+  match ctx.refresh_catalog_lists with
+  | None -> ()
+  | Some refresh -> (
+      try
+        let models, providers, all_providers, default_model = refresh () in
+        ctx.models <- models;
+        ctx.providers <- providers;
+        ctx.all_providers <- all_providers;
+        ctx.default_model <- default_model
+      with _ -> ())
+
 let model_list ctx request =
+  refresh_catalog_lists ctx;
   (* ArrayEnsure: each types value is one type, commas not split.
      Grouped in request order, deduped (core/model.ts). *)
   let types =
@@ -1665,6 +1686,7 @@ let model_list ctx request =
   Ok (location_response ctx (Json.Array models))
 
 let model_default ctx =
+  refresh_catalog_lists ctx;
   Ok
     (location_response ctx
        (Option.value ctx.default_model ~default:Json.Null))
@@ -1675,9 +1697,11 @@ let find_by_id items id =
     items
 
 let provider_list ctx =
+  refresh_catalog_lists ctx;
   Ok (location_response ctx (Json.Array ctx.providers))
 
 let provider_get ctx params =
+  refresh_catalog_lists ctx;
   match param params "providerID" with
   | None -> Error (invalid_request "providerID is required")
   | Some provider_id -> (
