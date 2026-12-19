@@ -1,0 +1,872 @@
+// Session_blob: port of lib/session_blob.ml (248 lines):
+// session media blob externalization (split/externalize/
+// refs_of) plus the BlobStore stage decision model.
+//
+// Message surface: only the slice session_blob touches is
+// mirrored (User files as JsonE values; Assistant Tool parts
+// with their state content; every other message/part kind is
+// an opaque passthrough, exactly as the original's catch-all
+// arms). Tool input/metadata/error fields are untouched by
+// session_blob and not modeled.
+//
+// stage performs real filesystem effects in the original
+// (mkdir_p, exclusive .part write, fsync, chmod 0400, rename).
+// The port models the decision sequence over injected
+// SbStageFacts and reports the observable outcome (ok/error,
+// target state, part leftovers); the differential oracle runs
+// the real stage in a temp directory and compares those
+// observables. Message.Identifier.descending (the .part name)
+// is injected as a fact. GAPS.md G25.
+//
+// SHA-256: Provider_bedrock.sha256_hex face copied from
+// sla/crates/provider_gateway (sb_sha_ prefix; merge the two
+// copies in the repair round). base64_decode is a verbatim
+// port of lib/mime.ml:391-417.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+// --- Provider_bedrock.sha256_hex face (pure SHA-256) ---
+
+fn sb_sha_rotr(x: u64, n: u64) -> u64 {
+    return ((x >> n) | (x << (32 - n))) & 4294967295;
+}
+
+fn sb_sha_add(a: u64, b: u64) -> u64 {
+    return (a + b) & 4294967295;
+}
+
+fn sb_sha_k_0(k: Vec<u64>) -> Vec<u64> {
+    k.push(1116352408);
+    k.push(1899447441);
+    k.push(3049323471);
+    k.push(3921009573);
+    k.push(961987163);
+    k.push(1508970993);
+    k.push(2453635748);
+    k.push(2870763221);
+    return k;
+}
+
+fn sb_sha_k_1(k: Vec<u64>) -> Vec<u64> {
+    k.push(3624381080);
+    k.push(310598401);
+    k.push(607225278);
+    k.push(1426881987);
+    k.push(1925078388);
+    k.push(2162078206);
+    k.push(2614888103);
+    k.push(3248222580);
+    return k;
+}
+
+fn sb_sha_k_2(k: Vec<u64>) -> Vec<u64> {
+    k.push(3835390401);
+    k.push(4022224774);
+    k.push(264347078);
+    k.push(604807628);
+    k.push(770255983);
+    k.push(1249150122);
+    k.push(1555081692);
+    k.push(1996064986);
+    return k;
+}
+
+fn sb_sha_k_3(k: Vec<u64>) -> Vec<u64> {
+    k.push(2554220882);
+    k.push(2821834349);
+    k.push(2952996808);
+    k.push(3210313671);
+    k.push(3336571891);
+    k.push(3584528711);
+    k.push(113926993);
+    k.push(338241895);
+    return k;
+}
+
+fn sb_sha_k_4(k: Vec<u64>) -> Vec<u64> {
+    k.push(666307205);
+    k.push(773529912);
+    k.push(1294757372);
+    k.push(1396182291);
+    k.push(1695183700);
+    k.push(1986661051);
+    k.push(2177026350);
+    k.push(2456956037);
+    return k;
+}
+
+fn sb_sha_k_5(k: Vec<u64>) -> Vec<u64> {
+    k.push(2730485921);
+    k.push(2820302411);
+    k.push(3259730800);
+    k.push(3345764771);
+    k.push(3516065817);
+    k.push(3600352804);
+    k.push(4094571909);
+    k.push(275423344);
+    return k;
+}
+
+fn sb_sha_k_6(k: Vec<u64>) -> Vec<u64> {
+    k.push(430227734);
+    k.push(506948616);
+    k.push(659060556);
+    k.push(883997877);
+    k.push(958139571);
+    k.push(1322822218);
+    k.push(1537002063);
+    k.push(1747873779);
+    return k;
+}
+
+fn sb_sha_k_7(k: Vec<u64>) -> Vec<u64> {
+    k.push(1955562222);
+    k.push(2024104815);
+    k.push(2227730452);
+    k.push(2361852424);
+    k.push(2428436474);
+    k.push(2756734187);
+    k.push(3204031479);
+    k.push(3329325298);
+    return k;
+}
+
+fn sb_sha_k_table() -> Vec<u64> {
+    let k: Vec<u64> = Vec::new();
+    k = sb_sha_k_0(k);
+    k = sb_sha_k_1(k);
+    k = sb_sha_k_2(k);
+    k = sb_sha_k_3(k);
+    k = sb_sha_k_4(k);
+    k = sb_sha_k_5(k);
+    k = sb_sha_k_6(k);
+    k = sb_sha_k_7(k);
+    return k;
+}
+
+fn sb_sha_padded(text: Str) -> Vec<u8> {
+    let length: u64 = text.len;
+    let padded_length: u64 = ((length + 9 + 63) / 64) * 64;
+    let padded: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < length {
+        padded.push(str_byte(text, i) as u8);
+        i = i + 1;
+    }
+    padded.push(128);
+    while (len(padded) as u64) < padded_length - 8 {
+        padded.push(0);
+    }
+    let bit_length: u64 = length * 8;
+    let j: i64 = 7;
+    while j >= 0 {
+        padded.push(((bit_length >> ((j * 8) as u64)) & 255) as u8);
+        j = j - 1;
+    }
+    return padded;
+}
+
+fn sb_sha_word(padded: Vec<u8>, o: i64) -> u64 {
+    let w: u64 = (padded[o] as u64) << 24;
+    w = w | ((padded[o + 1] as u64) << 16);
+    w = w | ((padded[o + 2] as u64) << 8);
+    w = w | (padded[o + 3] as u64);
+    return w;
+}
+
+fn sb_sha_schedule(padded: Vec<u8>, block: i64) -> Vec<u64> {
+    let w: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < 16 {
+        w.push(sb_sha_word(padded, block * 64 + i * 4));
+        i = i + 1;
+    }
+    while i < 64 {
+        let s0: u64 = sb_sha_rotr(w[i - 15], 7) ^ sb_sha_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        let s1: u64 = sb_sha_rotr(w[i - 2], 17) ^ sb_sha_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w.push(sb_sha_add(sb_sha_add(w[i - 16], s0), sb_sha_add(w[i - 7], s1)));
+        i = i + 1;
+    }
+    return w;
+}
+
+struct SbShaState {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+}
+
+fn sb_sha_round(st: SbShaState, k: u64, w: u64) -> SbShaState {
+    let s1: u64 = sb_sha_rotr(st.e, 6) ^ sb_sha_rotr(st.e, 11) ^ sb_sha_rotr(st.e, 25);
+    let ch: u64 = (st.e & st.f) ^ ((st.e ^ 4294967295) & st.g);
+    let t1: u64 = sb_sha_add(st.h, sb_sha_add(s1, sb_sha_add(ch, sb_sha_add(k, w))));
+    let s0: u64 = sb_sha_rotr(st.a, 2) ^ sb_sha_rotr(st.a, 13) ^ sb_sha_rotr(st.a, 22);
+    let maj: u64 = (st.a & st.b) ^ (st.a & st.c) ^ (st.b & st.c);
+    let t2: u64 = sb_sha_add(s0, maj);
+    return SbShaState {
+        a: sb_sha_add(t1, t2),
+        b: st.a,
+        c: st.b,
+        d: st.c,
+        e: sb_sha_add(st.d, t1),
+        f: st.e,
+        g: st.f,
+        h: st.g,
+    };
+}
+
+fn sb_sha_compress(h: SbShaState, k: Vec<u64>, w: Vec<u64>) -> SbShaState {
+    let st: SbShaState = h;
+    let i: i64 = 0;
+    while i < 64 {
+        st = sb_sha_round(st, k[i], w[i]);
+        i = i + 1;
+    }
+    return SbShaState {
+        a: sb_sha_add(h.a, st.a),
+        b: sb_sha_add(h.b, st.b),
+        c: sb_sha_add(h.c, st.c),
+        d: sb_sha_add(h.d, st.d),
+        e: sb_sha_add(h.e, st.e),
+        f: sb_sha_add(h.f, st.f),
+        g: sb_sha_add(h.g, st.g),
+        h: sb_sha_add(h.h, st.h),
+    };
+}
+
+fn sb_sha_initial() -> SbShaState {
+    return SbShaState {
+        a: 1779033703,
+        b: 3144134277,
+        c: 1013904242,
+        d: 2773480762,
+        e: 1359893119,
+        f: 2600822924,
+        g: 528734635,
+        h: 1541459225
+    };
+}
+
+fn sb_sha_push_word_bytes(out: Vec<u8>, word: u64) -> Vec<u8> {
+    out.push(((word >> 24) & 255) as u8);
+    out.push(((word >> 16) & 255) as u8);
+    out.push(((word >> 8) & 255) as u8);
+    out.push((word & 255) as u8);
+    return out;
+}
+
+fn sb_sha_raw(text: Str) -> Vec<u8> {
+    let padded: Vec<u8> = sb_sha_padded(text);
+    let k: Vec<u64> = sb_sha_k_table();
+    let h: SbShaState = sb_sha_initial();
+    let blocks: i64 = len(padded) / 64;
+    let block: i64 = 0;
+    while block < blocks {
+        h = sb_sha_compress(h, k, sb_sha_schedule(padded, block));
+        block = block + 1;
+    }
+    let out: Vec<u8> = Vec::new();
+    out = sb_sha_push_word_bytes(out, h.a);
+    out = sb_sha_push_word_bytes(out, h.b);
+    out = sb_sha_push_word_bytes(out, h.c);
+    out = sb_sha_push_word_bytes(out, h.d);
+    out = sb_sha_push_word_bytes(out, h.e);
+    out = sb_sha_push_word_bytes(out, h.f);
+    out = sb_sha_push_word_bytes(out, h.g);
+    out = sb_sha_push_word_bytes(out, h.h);
+    return out;
+}
+
+fn sb_sha_hex_digit(n: u64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+fn sb_sha_hex(text: Str) -> Str {
+    let raw: Vec<u8> = sb_sha_raw(text);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw) {
+        let b: u64 = raw[i] as u64;
+        out.push(sb_sha_hex_digit(b >> 4));
+        out.push(sb_sha_hex_digit(b & 15));
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// --- Provider_gateway proper ---
+
+fn sb_lit(s: string) -> Str { return str_from_string(s); }
+
+// --- types (Message slice) ---
+
+struct SbBlob {
+    hash: Str,
+    bytes: Str,
+    mime: Str,
+    name: Option<Str>,
+}
+
+struct SbToolContent {
+    kind: i64,
+    text: Str,
+    uri: Str,
+    mime: Str,
+    name: Option<Str>,
+}
+
+struct SbTool {
+    state_kind: i64,
+    content: Vec<SbToolContent>,
+    content_present: bool,
+}
+
+struct SbPart {
+    kind: i64,
+    tool: SbTool,
+}
+
+struct SbMessage {
+    kind: i64,
+    files: Option<Vec<JsonE>>,
+    content: Vec<SbPart>,
+}
+
+struct SbRef {
+    hash: Str,
+    mime: Str,
+    name: Option<Str>,
+}
+
+struct SbSplit {
+    stored: SbMessage,
+    blobs: Vec<SbBlob>,
+}
+
+struct SbStageFacts {
+    mkdir_error: Option<Str>,
+    target_exists: bool,
+    target_appears_after_write: bool,
+    open_error: Option<Str>,
+    write_error: Option<Str>,
+    rename_error: Option<Str>,
+    part_name: Str,
+}
+
+struct SbStageOutcome {
+    ok: bool,
+    error: Str,
+    target_created: bool,
+    target_mode: i64,
+    part_left: bool,
+    actions: Vec<Str>,
+}
+
+struct SbExternalize {
+    ok: bool,
+    error: Str,
+    stored: SbMessage,
+    blobs: Vec<SbBlob>,
+    staged: Vec<SbStageOutcome>,
+}
+
+// --- hash / ref helpers (session_blob.ml:18-32) ---
+
+fn sb_is_hash(value: Str) -> bool {
+    if value.len != 64 { return false; };
+    let i: u64 = 0;
+    while i < 64 {
+        let b: u8 = str_byte(value, i);
+        let ok: bool = (b >= 48 && b <= 57) || (b >= 97 && b <= 102);
+        if !ok { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sb_ref_of_hash(hash: Str) -> Str {
+    return str_cat(sb_lit("media:"), hash);
+}
+
+fn sb_hash_of_ref(uri: Str) -> Option<Str> {
+    if uri.len > 6 && str_equal(str_sub(uri, 0, 6), sb_lit("media:")) {
+        let hash: Str = str_sub(uri, 6, uri.len - 6);
+        if sb_is_hash(hash) { return Some(hash); };
+    };
+    return None;
+}
+
+// --- Mime.base64_decode (lib/mime.ml:391-417, verbatim) ---
+
+fn sb_b64_value(b: u8) -> u64 {
+    if b >= 65 && b <= 90 { return (b - 65) as u64; };
+    if b >= 97 && b <= 122 { return (b - 97 + 26) as u64; };
+    if b >= 48 && b <= 57 { return (b - 48 + 52) as u64; };
+    if b == 43 { return 62; };
+    if b == 47 { return 63; };
+    return 0;
+}
+
+fn sb_base64_decode(value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let len: u64 = value.len;
+    let i: u64 = 0;
+    while i + 4 <= len {
+        let a: u64 = sb_b64_value(str_byte(value, i));
+        let b: u64 = sb_b64_value(str_byte(value, i + 1));
+        let c: u64 = sb_b64_value(str_byte(value, i + 2));
+        let d: u64 = sb_b64_value(str_byte(value, i + 3));
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if str_byte(value, i + 2) != 61 {
+            out.push((((b & 15) << 4) | (c >> 2)) as u8);
+        };
+        if str_byte(value, i + 3) != 61 {
+            out.push((((c & 3) << 6) | d) as u8);
+        };
+        i = i + 4;
+    }
+    return str_from_vec(out);
+}
+
+// --- take / file_ref / tool_ref / part_refs / split ---
+
+struct SbTake {
+    uri: Str,
+    pending: Vec<SbBlob>,
+}
+
+fn sb_take(pending: Vec<SbBlob>, bytes: Str, mime: Str, name: Option<Str>) -> SbTake {
+    let hash: Str = sb_sha_hex(bytes);
+    let exists: bool = false;
+    let i: i64 = 0;
+    while i < len(pending) {
+        if str_equal(pending[i].hash, hash) { exists = true; };
+        i = i + 1;
+    }
+    if !exists {
+        pending.push(SbBlob { hash: hash, bytes: bytes, mime: mime, name: name });
+    };
+    return SbTake { uri: sb_ref_of_hash(hash), pending: pending };
+}
+
+fn sb_string_field(fields: &Vec<JsonEPair>, name: string) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, sb_lit(name)) {
+            let v: JsonE = fields[i].value;
+            match v {
+                JsonE::Text(s) => { return Some(s); },
+                _ => { return None; },
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+struct SbFileRef {
+    file: JsonE,
+    pending: Vec<SbBlob>,
+}
+
+fn sb_obj_fields(file: &JsonE) -> Option<Vec<JsonEPair>> {
+    match file {
+        JsonE::Obj(fields) => { return Some(fields); },
+        _ => { return None; },
+    };
+    return None;
+}
+
+fn sb_push_pair(out: Vec<JsonEPair>, pair: JsonEPair) -> Vec<JsonEPair> {
+    out.push(pair);
+    return out;
+}
+
+fn sb_file_ref_rewrite(fields: Vec<JsonEPair>, pending: Vec<SbBlob>, mime: Str, data: Str) -> SbFileRef {
+    let name_o: Option<Str> = sb_string_field(&fields, "name");
+    let taken: SbTake = sb_take(pending, sb_base64_decode(data), mime, name_o);
+    let out: Vec<JsonEPair> = Vec::new();
+    out = sb_push_pair(out, JsonEPair { key: sb_lit("uri"), value: JsonE::Text(taken.uri) });
+    let i: i64 = 0;
+    while i < len(fields) {
+        let fname: Str = fields[i].key;
+        if !str_equal(fname, sb_lit("data")) && !str_equal(fname, sb_lit("uri")) {
+            out = sb_push_pair(out, JsonEPair { key: fname, value: fields[i].value });
+        };
+        i = i + 1;
+    }
+    return SbFileRef { file: JsonE::Obj(out), pending: taken.pending };
+}
+
+fn sb_file_ref(pending: Vec<SbBlob>, file: JsonE) -> SbFileRef {
+    match sb_obj_fields(&file) {
+        Some(fields) => {
+            let mime_o: Option<Str> = sb_string_field(&fields, "mime");
+            let data_o: Option<Str> = sb_string_field(&fields, "data");
+            let externalize: bool = false;
+            let mime: Str = sb_lit("");
+            let data: Str = sb_lit("");
+            match mime_o {
+                Some(m) => { match data_o {
+                    Some(d) => {
+                        if !str_equal(m, sb_lit("text/plain")) && !str_equal(m, sb_lit("application/x-directory")) {
+                            externalize = true;
+                            mime = m;
+                            data = d;
+                        };
+                    },
+                    None => {},
+                }; },
+                None => {},
+            };
+            if !externalize {
+                return SbFileRef { file: JsonE::Obj(fields), pending: pending };
+            };
+            return sb_file_ref_rewrite(fields, pending, mime, data);
+        },
+        None => { return SbFileRef { file: file, pending: pending }; },
+    };
+    return SbFileRef { file: file, pending: pending };
+}
+
+fn sb_data_uri_payload(uri: Str) -> Option<Str> {
+    if uri.len > 5 && str_equal(str_sub(uri, 0, 5), sb_lit("data:")) {
+        let comma: i64 = -1;
+        let i: u64 = 0;
+        while i < uri.len && comma < 0 {
+            if str_byte(uri, i) == 44 { comma = i as i64; };
+            i = i + 1;
+        }
+        if comma >= 0 {
+            let header: Str = str_sub(uri, 5, (comma as u64) - 5);
+            let n: u64 = header.len;
+            if n >= 7 && str_equal(str_sub(header, n - 7, 7), sb_lit(";base64")) {
+                return Some(str_sub(uri, (comma + 1) as u64, uri.len - (comma + 1) as u64));
+            };
+        };
+    };
+    return None;
+}
+
+struct SbToolRef {
+    item: SbToolContent,
+    pending: Vec<SbBlob>,
+}
+
+fn sb_tool_ref(pending: Vec<SbBlob>, item: SbToolContent) -> SbToolRef {
+    if item.kind != 1 {
+        return SbToolRef { item: item, pending: pending };
+    };
+    match sb_data_uri_payload(item.uri) {
+        Some(data) => {
+            let taken: SbTake = sb_take(pending, sb_base64_decode(data), item.mime, item.name);
+            let out: SbToolContent = SbToolContent {
+                kind: 1,
+                text: item.text,
+                uri: taken.uri,
+                mime: item.mime,
+                name: item.name,
+            };
+            return SbToolRef { item: out, pending: taken.pending };
+        },
+        None => { return SbToolRef { item: item, pending: pending }; },
+    };
+    return SbToolRef { item: item, pending: pending };
+}
+
+struct SbPartRefs {
+    part: SbPart,
+    pending: Vec<SbBlob>,
+}
+
+fn sb_part_refs(pending: Vec<SbBlob>, part: SbPart) -> SbPartRefs {
+    if part.kind != 0 {
+        return SbPartRefs { part: part, pending: pending };
+    };
+    let has_content: bool = false;
+    if part.tool.state_kind == 2 { has_content = true; };
+    if part.tool.state_kind == 3 && part.tool.content_present { has_content = true; };
+    if !has_content {
+        return SbPartRefs { part: part, pending: pending };
+    };
+    let items: Vec<SbToolContent> = Vec::new();
+    let p: Vec<SbBlob> = pending;
+    let i: i64 = 0;
+    while i < len(part.tool.content) {
+        let r: SbToolRef = sb_tool_ref(p, part.tool.content[i]);
+        items.push(r.item);
+        p = r.pending;
+        i = i + 1;
+    }
+    let tool: SbTool = SbTool {
+        state_kind: part.tool.state_kind,
+        content: items,
+        content_present: part.tool.content_present,
+    };
+    return SbPartRefs { part: SbPart { kind: 0, tool: tool }, pending: p };
+}
+
+fn sb_split_out(stored: SbMessage, blobs: Vec<SbBlob>) -> SbSplit {
+    return SbSplit { stored: stored, blobs: blobs };
+}
+
+fn sb_split_user(message: SbMessage) -> SbSplit {
+    let pending: Vec<SbBlob> = Vec::new();
+    match message.files {
+        Some(files) => {
+            let out: Vec<JsonE> = Vec::new();
+            let p: Vec<SbBlob> = pending;
+            let i: i64 = 0;
+            while i < len(files) {
+                let r: SbFileRef = sb_file_ref(p, files[i]);
+                out.push(r.file);
+                p = r.pending;
+                i = i + 1;
+            }
+            if len(p) == 0 {
+                return sb_split_out(message, p);
+            };
+            let stored: SbMessage = SbMessage { kind: 0, files: Some(out), content: message.content };
+            return sb_split_out(stored, p);
+        },
+        None => { return sb_split_out(message, pending); },
+    };
+    return sb_split_out(message, pending);
+}
+
+fn sb_split_assistant(message: SbMessage) -> SbSplit {
+    let pending: Vec<SbBlob> = Vec::new();
+    let out: Vec<SbPart> = Vec::new();
+    let p: Vec<SbBlob> = pending;
+    let i: i64 = 0;
+    while i < len(message.content) {
+        let r: SbPartRefs = sb_part_refs(p, message.content[i]);
+        out.push(r.part);
+        p = r.pending;
+        i = i + 1;
+    }
+    if len(p) == 0 {
+        return sb_split_out(message, p);
+    };
+    let stored: SbMessage = SbMessage { kind: 1, files: message.files, content: out };
+    return sb_split_out(stored, p);
+}
+
+fn sb_split(message: SbMessage) -> SbSplit {
+    if message.kind == 0 { return sb_split_user(message); };
+    if message.kind == 1 { return sb_split_assistant(message); };
+    let pending: Vec<SbBlob> = Vec::new();
+    return sb_split_out(message, pending);
+}
+
+// --- refs_of ---
+
+fn sb_add_ref(refs: Vec<SbRef>, uri: Str, mime: Str, name: Option<Str>) -> Vec<SbRef> {
+    match sb_hash_of_ref(uri) {
+        Some(hash) => {
+            let exists: bool = false;
+            let i: i64 = 0;
+            while i < len(refs) {
+                if str_equal(refs[i].hash, hash) { exists = true; };
+                i = i + 1;
+            }
+            if !exists {
+                refs.push(SbRef { hash: hash, mime: mime, name: name });
+            };
+        },
+        None => {},
+    };
+    return refs;
+}
+
+fn sb_refs_of(message: SbMessage) -> Vec<SbRef> {
+    let refs: Vec<SbRef> = Vec::new();
+    if message.kind == 0 {
+        match message.files {
+            Some(files) => {
+                let i: i64 = 0;
+                while i < len(files) {
+                    match files[i] {
+                        JsonE::Obj(fields) => {
+                            let uri_o: Option<Str> = sb_string_field(&fields, "uri");
+                            let mime_o: Option<Str> = sb_string_field(&fields, "mime");
+                            match uri_o {
+                                Some(uri) => { match mime_o {
+                                    Some(mime) => {
+                                        refs = sb_add_ref(refs, uri, mime, sb_string_field(&fields, "name"));
+                                    },
+                                    None => {},
+                                }; },
+                                None => {},
+                            };
+                        },
+                        _ => {},
+                    };
+                    i = i + 1;
+                }
+            },
+            None => {},
+        };
+    };
+    if message.kind == 1 {
+        let i: i64 = 0;
+        while i < len(message.content) {
+            let part: SbPart = message.content[i];
+            if part.kind == 0 {
+                let has_items: bool = false;
+                if part.tool.state_kind == 2 { has_items = true; };
+                if part.tool.state_kind == 3 && part.tool.content_present { has_items = true; };
+                if has_items {
+                    let j: i64 = 0;
+                    while j < len(part.tool.content) {
+                        let item: SbToolContent = part.tool.content[j];
+                        if item.kind == 1 {
+                            refs = sb_add_ref(refs, item.uri, item.mime, item.name);
+                        };
+                        j = j + 1;
+                    }
+                };
+            };
+            i = i + 1;
+        }
+    };
+    return refs;
+}
+
+// --- stage decision model (session_blob.ml:46-122) ---
+
+fn sb_stage(facts: SbStageFacts, blob: SbBlob) -> SbStageOutcome {
+    let actions: Vec<Str> = Vec::new();
+    actions.push(sb_lit("mkdir_p"));
+    match facts.mkdir_error {
+        Some(msg) => { return SbStageOutcome {
+            ok: false, error: str_cat(msg, sb_lit("")), target_created: false, target_mode: -1,
+            part_left: false, actions: actions,
+        }; },
+        None => {},
+    };
+    if facts.target_exists {
+        actions.push(sb_lit("chmod_target_0400"));
+        return SbStageOutcome {
+            ok: true, error: sb_lit(""), target_created: false, target_mode: 256,
+            part_left: false, actions: actions,
+        };
+    };
+    actions.push(str_cat(sb_lit("open_part:"), facts.part_name));
+    match facts.open_error {
+        Some(msg) => {
+            actions.push(sb_lit("cleanup_chmod_0600"));
+            actions.push(sb_lit("cleanup_remove"));
+            return SbStageOutcome {
+                ok: false, error: str_cat(msg, sb_lit("")), target_created: false, target_mode: -1,
+                part_left: false, actions: actions,
+            };
+        },
+        None => {},
+    };
+    actions.push(sb_lit("write"));
+    actions.push(sb_lit("fsync"));
+    match facts.write_error {
+        Some(msg) => {
+            actions.push(sb_lit("cleanup_chmod_0600"));
+            actions.push(sb_lit("cleanup_remove"));
+            return SbStageOutcome {
+                ok: false, error: str_cat(msg, sb_lit("")), target_created: false, target_mode: -1,
+                part_left: false, actions: actions,
+            };
+        },
+        None => {},
+    };
+    if facts.target_appears_after_write {
+        actions.push(sb_lit("cleanup_chmod_0600"));
+        actions.push(sb_lit("cleanup_remove"));
+        return SbStageOutcome {
+            ok: true, error: sb_lit(""), target_created: false, target_mode: 256,
+            part_left: false, actions: actions,
+        };
+    };
+    actions.push(sb_lit("chmod_part_0400"));
+    actions.push(sb_lit("rename"));
+    match facts.rename_error {
+        Some(msg0) => {
+            let msg: Str = str_cat(msg0, sb_lit(""));
+            if facts.target_appears_after_write {
+                actions.push(sb_lit("cleanup_chmod_0600"));
+                actions.push(sb_lit("cleanup_remove"));
+                return SbStageOutcome {
+                    ok: true, error: sb_lit(""), target_created: false, target_mode: 256,
+                    part_left: false, actions: actions,
+                };
+            };
+            actions.push(sb_lit("cleanup_chmod_0600"));
+            actions.push(sb_lit("cleanup_remove"));
+            return SbStageOutcome {
+                ok: false, error: msg, target_created: false, target_mode: -1,
+                part_left: false, actions: actions,
+            };
+        },
+        None => {},
+    };
+    return SbStageOutcome {
+        ok: true, error: sb_lit(""), target_created: true, target_mode: 256,
+        part_left: false, actions: actions,
+    };
+}
+
+struct SbStageAll {
+    ok: bool,
+    error: Str,
+    outcomes: Vec<SbStageOutcome>,
+}
+
+fn sb_stage_all(facts_list: Vec<SbStageFacts>, blobs: Vec<SbBlob>) -> SbStageAll {
+    let outcomes: Vec<SbStageOutcome> = Vec::new();
+    let i: i64 = 0;
+    while i < len(blobs) {
+        let outcome: SbStageOutcome = sb_stage(facts_list[i], blobs[i]);
+        outcomes.push(outcome);
+        if !outcome.ok {
+            return SbStageAll { ok: false, error: outcome.error, outcomes: outcomes };
+        };
+        i = i + 1;
+    }
+    return SbStageAll { ok: true, error: sb_lit(""), outcomes: outcomes };
+}
+
+fn sb_clone_blobs(blobs: &Vec<SbBlob>) -> Vec<SbBlob> {
+    let out: Vec<SbBlob> = Vec::new();
+    let i: i64 = 0;
+    while i < len(blobs) {
+        out.push(SbBlob { hash: blobs[i].hash, bytes: blobs[i].bytes, mime: blobs[i].mime, name: blobs[i].name });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sb_externalize(enabled: bool, facts_list: Vec<SbStageFacts>, message: SbMessage) -> SbExternalize {
+    if !enabled {
+        return SbExternalize {
+            ok: true, error: sb_lit(""), stored: message,
+            blobs: Vec::new(), staged: Vec::new(),
+        };
+    };
+    let split: SbSplit = sb_split(message);
+    let staged: SbStageAll = sb_stage_all(facts_list, sb_clone_blobs(&split.blobs));
+    if staged.ok {
+        return SbExternalize {
+            ok: true, error: sb_lit(""), stored: split.stored,
+            blobs: split.blobs, staged: staged.outcomes,
+        };
+    };
+    return SbExternalize {
+        ok: false, error: staged.error, stored: split.stored,
+        blobs: split.blobs, staged: staged.outcomes,
+    };
+}

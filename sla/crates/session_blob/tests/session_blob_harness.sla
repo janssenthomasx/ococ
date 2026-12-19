@@ -1,0 +1,541 @@
+// Differential harness for session_blob: same cases as the
+// OCaml oracle (real lib/session_blob.ml over verbatim faces).
+
+@import "../src/session_blob.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: u8 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: u64 = (b >> 4) as u64;
+            let lo: u64 = (b & 15) as u64;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn line(label: string, value: Str) {
+    str_print(sb_lit(label));
+    str_print(sb_lit("="));
+    str_println(esc(value));
+}
+
+fn bool_s(b: bool, _t: i64) -> Str {
+    if b { return sb_lit("true"); };
+    return sb_lit("false");
+}
+
+fn opt_s(o: Option<Str>, _t: i64) -> Str {
+    match o {
+        Some(s) => { return s; },
+        None => { return sb_lit("<none>"); },
+    };
+    return sb_lit("<none>");
+}
+
+fn hex_of(s: Str, _t: i64, _u: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: u64 = str_byte(s, i) as u64;
+        let hi: u64 = b >> 4;
+        let lo: u64 = b & 15;
+        if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+        if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn canon(v: JsonE, _d: i64, _e: i64) -> Str {
+    match v {
+        JsonE::Null => { return sb_lit("null"); },
+        JsonE::Bool(b) => { return bool_s(b, 0); },
+        JsonE::Number(raw) => { return str_cat(sb_lit("num:"), raw); },
+        JsonE::Text(s) => { return str_cat(sb_lit("str:"), s); },
+        JsonE::Arr(items) => {
+            let out: Str = sb_lit("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, sb_lit(",")); };
+                out = str_cat(out, canon(items[i], 0, 0));
+                i = i + 1;
+            }
+            return str_cat(out, sb_lit("]"));
+        },
+        JsonE::Obj(fields) => {
+            let out: Str = sb_lit("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, sb_lit(",")); };
+                out = str_cat(out, str_cat(str_cat(fields[i].key, sb_lit(":")), canon(fields[i].value, 0, 0)));
+                i = i + 1;
+            }
+            return str_cat(out, sb_lit("}"));
+        },
+    };
+    return sb_lit("null");
+}
+
+fn tool_s(tool: SbTool, _t: i64, _u: i64) -> Str {
+    let state: Str = sb_lit("streaming");
+    if tool.state_kind == 1 { state = sb_lit("running"); };
+    if tool.state_kind == 2 { state = sb_lit("completed"); };
+    if tool.state_kind == 3 { state = sb_lit("error"); };
+    let out: Str = str_cat(str_cat(sb_lit("tool("), state), sb_lit(")["));
+    let i: i64 = 0;
+    while i < len(tool.content) {
+        if i > 0 { out = str_cat(out, sb_lit(",")); };
+        let item: SbToolContent = tool.content[i];
+        if item.kind == 1 {
+            out = str_cat(out, str_cat(str_cat(str_cat(sb_lit("file:"), item.uri), sb_lit("|")),
+                str_cat(str_cat(item.mime, sb_lit("|")), opt_s(item.name, 0))));
+        } else {
+            out = str_cat(out, str_cat(sb_lit("text:"), item.text));
+        };
+        i = i + 1;
+    }
+    return str_cat(out, sb_lit("]"));
+}
+
+fn msg_s(message: SbMessage) -> Str {
+    if message.kind == 2 { return sb_lit("other"); };
+    if message.kind == 0 {
+        match message.files {
+            Some(files) => {
+                let out: Str = sb_lit("user[");
+                let i: i64 = 0;
+                while i < len(files) {
+                    if i > 0 { out = str_cat(out, sb_lit(",")); };
+                    out = str_cat(out, canon(files[i], 0, 0));
+                    i = i + 1;
+                }
+                return str_cat(out, sb_lit("]"));
+            },
+            None => { return sb_lit("user[<none>]"); },
+        };
+    };
+    let out: Str = sb_lit("asst[");
+    let i: i64 = 0;
+    while i < len(message.content) {
+        if i > 0 { out = str_cat(out, sb_lit(",")); };
+        let part: SbPart = message.content[i];
+        if part.kind == 0 {
+            out = str_cat(out, tool_s(part.tool, 0, 0));
+        } else {
+            out = str_cat(out, sb_lit("textpart"));
+        };
+        i = i + 1;
+    }
+    return str_cat(out, sb_lit("]"));
+}
+
+fn blobs_s(blobs: Vec<SbBlob>) -> Str {
+    let out: Str = sb_lit("");
+    let i: i64 = 0;
+    while i < len(blobs) {
+        if i > 0 { out = str_cat(out, sb_lit("~")); };
+        out = str_cat(out, str_cat(str_cat(str_cat(blobs[i].hash, sb_lit("|")), blobs[i].mime),
+            str_cat(str_cat(sb_lit("|"), opt_s(blobs[i].name, 0)), str_cat(sb_lit("|"), hex_of(blobs[i].bytes, 0, 0)))));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn refs_s(refs: Vec<SbRef>) -> Str {
+    let out: Str = sb_lit("");
+    let i: i64 = 0;
+    while i < len(refs) {
+        if i > 0 { out = str_cat(out, sb_lit("~")); };
+        out = str_cat(out, str_cat(str_cat(str_cat(refs[i].hash, sb_lit("|")), refs[i].mime),
+            str_cat(sb_lit("|"), opt_s(refs[i].name, 0))));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn split_case(label: string, message: SbMessage) {
+    let split: SbSplit = sb_split(message);
+    line(label, str_cat(str_cat(msg_s(split.stored), sb_lit("||")), blobs_s(split.blobs)));
+}
+
+fn refs_case(label: string, message: SbMessage) {
+    line(label, refs_s(sb_refs_of(message)));
+}
+
+fn hex64(c: u8, _t: i64, _u: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 64 { out.push(c); i = i + 1; };
+    return str_from_vec(out);
+}
+
+fn push_json(v: Vec<JsonE>, item: JsonE) -> Vec<JsonE> {
+    v.push(item);
+    return v;
+}
+
+fn push_tc(v: Vec<SbToolContent>, item: SbToolContent) -> Vec<SbToolContent> {
+    v.push(item);
+    return v;
+}
+
+fn push_part(v: Vec<SbPart>, item: SbPart) -> Vec<SbPart> {
+    v.push(item);
+    return v;
+}
+
+fn push_blob(v: Vec<SbBlob>, item: SbBlob) -> Vec<SbBlob> {
+    v.push(item);
+    return v;
+}
+
+fn push_facts(v: Vec<SbStageFacts>, item: SbStageFacts) -> Vec<SbStageFacts> {
+    v.push(item);
+    return v;
+}
+
+fn pair(key: string, value: JsonE) -> JsonEPair {
+    return JsonEPair { key: sb_lit(key), value: value };
+}
+
+fn file_img() -> JsonE {
+    let f: Vec<JsonEPair> = Vec::new();
+    f = sb_push_pair(f, pair("mime", JsonE::Text(sb_lit("image/png"))));
+    f = sb_push_pair(f, pair("data", JsonE::Text(sb_lit("aGVsbG8="))));
+    f = sb_push_pair(f, pair("name", JsonE::Text(sb_lit("a.png"))));
+    f = sb_push_pair(f, pair("extra", JsonE::Number(sb_lit("1"))));
+    return JsonE::Obj(f);
+}
+
+fn file_text() -> JsonE {
+    let f: Vec<JsonEPair> = Vec::new();
+    f = sb_push_pair(f, pair("mime", JsonE::Text(sb_lit("text/plain"))));
+    f = sb_push_pair(f, pair("data", JsonE::Text(sb_lit("aGk="))));
+    return JsonE::Obj(f);
+}
+
+fn file_dir() -> JsonE {
+    let f: Vec<JsonEPair> = Vec::new();
+    f = sb_push_pair(f, pair("mime", JsonE::Text(sb_lit("application/x-directory"))));
+    f = sb_push_pair(f, pair("data", JsonE::Text(sb_lit(""))));
+    return JsonE::Obj(f);
+}
+
+fn file_nomime() -> JsonE {
+    let f: Vec<JsonEPair> = Vec::new();
+    f = sb_push_pair(f, pair("data", JsonE::Text(sb_lit("AA=="))));
+    return JsonE::Obj(f);
+}
+
+fn file_dup() -> JsonE {
+    let f: Vec<JsonEPair> = Vec::new();
+    f = sb_push_pair(f, pair("mime", JsonE::Text(sb_lit("image/png"))));
+    f = sb_push_pair(f, pair("uri", JsonE::Text(sb_lit("old"))));
+    f = sb_push_pair(f, pair("data", JsonE::Text(sb_lit("aGVsbG8="))));
+    return JsonE::Obj(f);
+}
+
+fn file_mimenum() -> JsonE {
+    let f: Vec<JsonEPair> = Vec::new();
+    f = sb_push_pair(f, pair("mime", JsonE::Number(sb_lit("3"))));
+    f = sb_push_pair(f, pair("data", JsonE::Text(sb_lit("AA=="))));
+    return JsonE::Obj(f);
+}
+
+fn file_ref(uri: Str, mime: string, name: Option<Str>) -> JsonE {
+    let f: Vec<JsonEPair> = Vec::new();
+    f = sb_push_pair(f, pair("uri", JsonE::Text(uri)));
+    f = sb_push_pair(f, pair("mime", JsonE::Text(sb_lit(mime))));
+    match name {
+        Some(n) => { f = sb_push_pair(f, pair("name", JsonE::Text(n))); },
+        None => {},
+    };
+    return JsonE::Obj(f);
+}
+
+fn user_msg(files: Vec<JsonE>) -> SbMessage {
+    return SbMessage { kind: 0, files: Some(files), content: Vec::new() };
+}
+
+fn tc_text(t: string) -> SbToolContent {
+    return SbToolContent { kind: 0, text: sb_lit(t), uri: sb_lit(""), mime: sb_lit(""), name: None };
+}
+
+fn tc_file(uri: Str, mime: string, name: Option<Str>) -> SbToolContent {
+    return SbToolContent { kind: 1, text: sb_lit(""), uri: uri, mime: sb_lit(mime), name: name };
+}
+
+fn tool_part(state_kind: i64, content: Vec<SbToolContent>, present: bool) -> SbPart {
+    return SbPart { kind: 0, tool: SbTool { state_kind: state_kind, content: content, content_present: present } };
+}
+
+fn text_part() -> SbPart {
+    return SbPart { kind: 1, tool: SbTool { state_kind: 0, content: Vec::new(), content_present: false } };
+}
+
+fn asst_msg(content: Vec<SbPart>) -> SbMessage {
+    return SbMessage { kind: 1, files: None, content: content };
+}
+
+fn outcome_s(outcome: SbStageOutcome, blob: SbBlob, pre_exists: bool) -> Str {
+    let exists: bool = outcome.target_created || pre_exists;
+    let bytes_hex: Str = sb_lit("");
+    if exists { bytes_hex = hex_of(blob.bytes, 0, 0); };
+    let mode: Str = sb_lit("-1");
+    if outcome.target_mode == 256 { mode = sb_lit("256"); };
+    let out: Str = bool_s(outcome.ok, 0);
+    out = str_cat(out, sb_lit("|"));
+    out = str_cat(out, outcome.error);
+    out = str_cat(out, sb_lit("|"));
+    out = str_cat(out, bool_s(exists, 0));
+    out = str_cat(out, sb_lit("|"));
+    out = str_cat(out, mode);
+    out = str_cat(out, sb_lit("|"));
+    out = str_cat(out, bytes_hex);
+    out = str_cat(out, sb_lit("|"));
+    out = str_cat(out, bool_s(outcome.part_left, 0));
+    return out;
+}
+
+fn stage_case(label: string, facts: SbStageFacts, blob: SbBlob) {
+    let outcome: SbStageOutcome = sb_stage(facts, blob);
+    line(label, outcome_s(outcome, blob, facts.target_exists));
+}
+
+fn facts_ok() -> SbStageFacts {
+    return SbStageFacts {
+        mkdir_error: None, target_exists: false, target_appears_after_write: false,
+        open_error: None, write_error: None, rename_error: None,
+        part_name: sb_lit("oraclepart.part"),
+    };
+}
+
+fn hello_blob() -> SbBlob {
+    return SbBlob {
+        hash: sb_sha_hex(sb_lit("hello")), bytes: sb_lit("hello"),
+        mime: sb_lit("image/png"), name: Some(sb_lit("a.png")),
+    };
+}
+
+fn main_split_cases() {
+    // split: user files
+    let files1: Vec<JsonE> = Vec::new();
+    files1 = push_json(files1, file_img());
+    files1 = push_json(files1, file_text());
+    files1 = push_json(files1, file_dir());
+    files1 = push_json(files1, file_nomime());
+    files1 = push_json(files1, JsonE::Text(sb_lit("notobject")));
+    files1 = push_json(files1, file_dup());
+    files1 = push_json(files1, file_mimenum());
+    split_case("s_user_image", user_msg(files1));
+    split_case("s_user_none", SbMessage { kind: 0, files: None, content: Vec::new() });
+    split_case("s_user_empty", user_msg(Vec::new()));
+
+    // split: assistant tool content
+    let c1: Vec<SbToolContent> = Vec::new();
+    c1 = push_tc(c1, tc_text("t"));
+    c1 = push_tc(c1, tc_file(sb_lit("data:image/png;base64,aGVsbG8="), "image/png", Some(sb_lit("x"))));
+    c1 = push_tc(c1, tc_file(sb_lit("https://x/y"), "image/png", None));
+    let c2: Vec<SbToolContent> = Vec::new();
+    c2 = push_tc(c2, tc_file(sb_lit("data:;base64,AA=="), "image/png", None));
+    let parts1: Vec<SbPart> = Vec::new();
+    parts1 = push_part(parts1, text_part());
+    parts1 = push_part(parts1, tool_part(2, c1, true));
+    parts1 = push_part(parts1, tool_part(3, c2, true));
+    parts1 = push_part(parts1, tool_part(3, Vec::new(), false));
+    parts1 = push_part(parts1, tool_part(0, Vec::new(), false));
+    parts1 = push_part(parts1, tool_part(1, Vec::new(), false));
+    split_case("s_assistant", asst_msg(parts1));
+}
+
+fn main_split_cases2() {
+
+    // data uri edges
+    let ce: Vec<SbToolContent> = Vec::new();
+    ce = push_tc(ce, tc_file(sb_lit("data:text/plain;base64,aGk="), "text/plain", None));
+    ce = push_tc(ce, tc_file(sb_lit("data:base64,aGk="), "image/png", None));
+    ce = push_tc(ce, tc_file(sb_lit("data:;BASE64,aGk="), "image/png", None));
+    ce = push_tc(ce, tc_file(sb_lit("data:x;base64"), "image/png", None));
+    ce = push_tc(ce, tc_file(sb_lit("data:,aGk="), "image/png", None));
+    ce = push_tc(ce, tc_file(sb_lit("dat:a;base64,x"), "image/png", None));
+    ce = push_tc(ce, tc_file(sb_lit("data:;base64,"), "image/png", None));
+    let partse: Vec<SbPart> = Vec::new();
+    partse = push_part(partse, tool_part(2, ce, true));
+    split_case("s_data_uri_edges", asst_msg(partse));
+
+    split_case("s_other", SbMessage { kind: 2, files: None, content: Vec::new() });
+}
+
+fn main_split_cases3() {
+
+    // dedup order: b1, b2, b1 again
+    let fb1: Vec<JsonEPair> = Vec::new();
+    fb1 = sb_push_pair(fb1, pair("mime", JsonE::Text(sb_lit("image/png"))));
+    fb1 = sb_push_pair(fb1, pair("data", JsonE::Text(sb_lit("QQ=="))));
+    let fb2: Vec<JsonEPair> = Vec::new();
+    fb2 = sb_push_pair(fb2, pair("mime", JsonE::Text(sb_lit("image/jpeg"))));
+    fb2 = sb_push_pair(fb2, pair("data", JsonE::Text(sb_lit("QUE="))));
+    let filesd: Vec<JsonE> = Vec::new();
+    filesd = push_json(filesd, JsonE::Obj(fb1));
+    filesd = push_json(filesd, JsonE::Obj(fb2));
+    filesd = push_json(filesd, file_img());
+    let fb1b: Vec<JsonEPair> = Vec::new();
+    fb1b = sb_push_pair(fb1b, pair("mime", JsonE::Text(sb_lit("image/png"))));
+    fb1b = sb_push_pair(fb1b, pair("data", JsonE::Text(sb_lit("QQ=="))));
+    filesd = push_json(filesd, JsonE::Obj(fb1b));
+    split_case("s_dedup_order", user_msg(filesd));
+
+}
+
+fn main_refs_cases() {
+    // refs_of
+    let h1: Str = hex64(97, 0, 0);
+    let h2: Str = hex64(98, 0, 0);
+    let h3: Str = hex64(99, 0, 0);
+    let fr: Vec<JsonE> = Vec::new();
+    fr = push_json(fr, file_ref(str_cat(sb_lit("media:"), h1), "image/png", Some(sb_lit("a"))));
+    fr = push_json(fr, file_ref(sb_lit("media:xyz"), "image/png", None));
+    fr = push_json(fr, file_ref(str_cat(sb_lit("media:"), h1), "image/jpeg", None));
+    let fnouri: Vec<JsonEPair> = Vec::new();
+    fnouri = sb_push_pair(fnouri, pair("mime", JsonE::Text(sb_lit("image/png"))));
+    fr = push_json(fr, JsonE::Obj(fnouri));
+    let fnomime: Vec<JsonEPair> = Vec::new();
+    fnomime = sb_push_pair(fnomime, pair("uri", JsonE::Text(str_cat(sb_lit("media:"), h2))));
+    fr = push_json(fr, JsonE::Obj(fnomime));
+    fr = push_json(fr, JsonE::Text(sb_lit("str")));
+    refs_case("r_user", user_msg(fr));
+
+    let cr1: Vec<SbToolContent> = Vec::new();
+    cr1 = push_tc(cr1, tc_file(str_cat(sb_lit("media:"), h3), "image/png", Some(sb_lit("n"))));
+    cr1 = push_tc(cr1, tc_text("x"));
+    let cr2: Vec<SbToolContent> = Vec::new();
+    cr2 = push_tc(cr2, tc_file(str_cat(sb_lit("media:"), h3), "image/jpeg", None));
+    let pr: Vec<SbPart> = Vec::new();
+    pr = push_part(pr, tool_part(2, cr1, true));
+    pr = push_part(pr, tool_part(3, cr2, true));
+    pr = push_part(pr, tool_part(0, Vec::new(), false));
+    refs_case("r_assistant", asst_msg(pr));
+    refs_case("r_other", SbMessage { kind: 2, files: None, content: Vec::new() });
+
+}
+
+fn main_hash_cases() {
+    let h1: Str = hex64(97, 0, 0);
+    // hash helpers
+    line("hash_ok", opt_s(sb_hash_of_ref(str_cat(sb_lit("media:"), h1)), 0));
+    line("hash_short", opt_s(sb_hash_of_ref(str_cat(sb_lit("media:"), str_sub(h1, 0, 63))), 0));
+    line("hash_upper", opt_s(sb_hash_of_ref(str_cat(sb_lit("media:"), hex64(65, 0, 0))), 0));
+    line("hash_bare", opt_s(sb_hash_of_ref(sb_lit("media:")), 0));
+    line("hash_prefix", opt_s(sb_hash_of_ref(str_cat(sb_lit("xmedia:"), h1)), 0));
+    line("is_hash_digits", bool_s(sb_is_hash(hex64(48, 0, 0)), 0));
+    line("is_hash_g", bool_s(sb_is_hash(hex64(103, 0, 0)), 0));
+    line("ref_of", sb_ref_of_hash(h1));
+
+    // base64 + sha256
+    line("b64_empty", hex_of(sb_base64_decode(sb_lit("")), 0, 0));
+    line("b64_qq", hex_of(sb_base64_decode(sb_lit("QQ==")), 0, 0));
+    line("b64_que", hex_of(sb_base64_decode(sb_lit("QUE=")), 0, 0));
+    line("b64_qufb", hex_of(sb_base64_decode(sb_lit("QUFB")), 0, 0));
+    line("b64_six", hex_of(sb_base64_decode(sb_lit("QUFBQQ")), 0, 0));
+    line("b64_eq_mid", hex_of(sb_base64_decode(sb_lit("QU=FB")), 0, 0));
+    line("b64_hashes", hex_of(sb_base64_decode(sb_lit("####")), 0, 0));
+    line("b64_two", hex_of(sb_base64_decode(sb_lit("QQ")), 0, 0));
+    line("sha_empty", sb_sha_hex(sb_lit("")));
+    line("sha_abc", sb_sha_hex(sb_lit("abc")));
+    line("sha_hello", sb_sha_hex(sb_lit("hello")));
+
+}
+
+fn main_stage_cases() {
+    // stage model vs real FS observables
+    stage_case("st_fresh", facts_ok(), hello_blob());
+    let f_existing: SbStageFacts = SbStageFacts {
+        mkdir_error: None, target_exists: true, target_appears_after_write: false,
+        open_error: None, write_error: None, rename_error: None,
+        part_name: sb_lit("oraclepart.part"),
+    };
+    stage_case("st_existing", f_existing, hello_blob());
+    let f_mkdir: SbStageFacts = SbStageFacts {
+        mkdir_error: Some(sb_lit("mkdir")), target_exists: false, target_appears_after_write: false,
+        open_error: None, write_error: None, rename_error: None,
+        part_name: sb_lit("oraclepart.part"),
+    };
+    stage_case("st_mkdir_fail", f_mkdir, hello_blob());
+    // Unix_error fn-name component is toolchain-dependent:
+    // OCaml 4.14.1 home build reports "open" for Unix.openfile
+    // (verified by probe); the model takes it as an injected fact.
+    let f_open: SbStageFacts = SbStageFacts {
+        mkdir_error: None, target_exists: false, target_appears_after_write: false,
+        open_error: Some(sb_lit("open")), write_error: None, rename_error: None,
+        part_name: sb_lit("oraclepart.part"),
+    };
+    stage_case("st_open_fail", f_open, hello_blob());
+
+    // stage_all short-circuit
+    let blob2: SbBlob = SbBlob {
+        hash: sb_sha_hex(sb_lit("A")), bytes: sb_lit("A"),
+        mime: sb_lit("image/png"), name: None,
+    };
+    let blobs2: Vec<SbBlob> = Vec::new();
+    blobs2 = push_blob(blobs2, hello_blob());
+    blobs2 = push_blob(blobs2, blob2);
+    let facts2: Vec<SbStageFacts> = Vec::new();
+    facts2 = push_facts(facts2, facts_ok());
+    facts2 = push_facts(facts2, facts_ok());
+    let all_ok: SbStageAll = sb_stage_all(facts2, blobs2);
+    line("stage_all_ok", str_cat(str_cat(bool_s(all_ok.ok, 0), sb_lit("|")), sb_lit("2")));
+    let facts3: Vec<SbStageFacts> = Vec::new();
+    facts3 = push_facts(facts3, f_mkdir);
+    facts3 = push_facts(facts3, facts_ok());
+    let all_fail: SbStageAll = sb_stage_all(facts3, blobs2);
+    let n_out: Str = sb_lit("0");
+    if len(all_fail.outcomes) == 1 { n_out = sb_lit("1"); };
+    if len(all_fail.outcomes) == 2 { n_out = sb_lit("2"); };
+    line("stage_all_fail", str_cat(str_cat(str_cat(bool_s(all_fail.ok, 0), sb_lit("|")), all_fail.error), str_cat(sb_lit("|"), n_out)));
+
+}
+
+fn main_externalize_cases() {
+    let f_mkdir: SbStageFacts = SbStageFacts {
+        mkdir_error: Some(sb_lit("mkdir")), target_exists: false, target_appears_after_write: false,
+        open_error: None, write_error: None, rename_error: None,
+        part_name: sb_lit("oraclepart.part"),
+    };
+    // externalize
+    let filesx: Vec<JsonE> = Vec::new();
+    filesx = push_json(filesx, file_img());
+    let msgx: SbMessage = user_msg(filesx);
+    let x_off: SbExternalize = sb_externalize(false, Vec::new(), msgx);
+    line("x_disabled", str_cat(str_cat(bool_s(x_off.ok, 0), sb_lit("|")), str_cat(msg_s(x_off.stored), str_cat(sb_lit("||"), blobs_s(x_off.blobs)))));
+    let factsx: Vec<SbStageFacts> = Vec::new();
+    factsx = push_facts(factsx, facts_ok());
+    let x_on: SbExternalize = sb_externalize(true, factsx, msgx);
+    line("x_enabled", str_cat(str_cat(bool_s(x_on.ok, 0), sb_lit("|")), str_cat(msg_s(x_on.stored), str_cat(sb_lit("||"), blobs_s(x_on.blobs)))));
+    let factsxf: Vec<SbStageFacts> = Vec::new();
+    factsxf = push_facts(factsxf, f_mkdir);
+    let x_fail: SbExternalize = sb_externalize(true, factsxf, msgx);
+    line("x_stage_fail", str_cat(str_cat(bool_s(x_fail.ok, 0), sb_lit("|")), x_fail.error));
+}
+
+fn main() {
+    main_split_cases();
+    main_split_cases2();
+    main_split_cases3();
+    main_refs_cases();
+    main_hash_cases();
+    main_stage_cases();
+    main_externalize_cases();
+}

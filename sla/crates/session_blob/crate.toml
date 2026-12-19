@@ -1,0 +1,4 @@
+name = "session_blob"
+deps = ["str_util", "json"]
+entry = "src/session_blob.sla"
+oracle = "lib/session_blob.ml (+ lib/mime.ml base64_decode, lib/provider_bedrock.ml sha256_hex face)"
