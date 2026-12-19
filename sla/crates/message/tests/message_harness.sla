@@ -1,0 +1,199 @@
+// Differential harness for the message crate (Message.json
+// values). Prints canonical lines; message_oracle.ml prints the
+// identical format from the OCaml original type. Compare with
+// run_message_diff.sh.
+@import "../src/message.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn idx_str(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn hex16(v: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let d: i64 = ((v >> (shift as u64)) & 15) as i64;
+        if d < 10 { out.push((48 + d) as u8); } else { out.push((87 + d) as u8); };
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn json_canon(j: &Json) -> Str {
+    return match *j {
+        Json::Null => { lit("null") },
+        Json::Bool(b) => {
+            let r: Str = lit("false");
+            if b { r = lit("true"); };
+            r
+        },
+        Json::Int(v) => { idx_str(v) },
+        Json::Float(bits) => { str_cat(lit("F"), hex16(bits)) },
+        Json::Text(s) => { str_cat(lit("S"), esc(s)) },
+        Json::Arr(items) => { json_canon_arr(items) },
+        Json::Obj(fields) => { json_canon_obj(fields) }
+    };
+}
+
+fn json_canon_arr(items: Vec<Json>) -> Str {
+    let r: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { r = str_cat(r, lit(",")); };
+        r = str_cat(r, json_canon(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(r, lit("]"));
+}
+
+fn json_canon_obj(fields: Vec<JsonField>) -> Str {
+    let r: Str = lit("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { r = str_cat(r, lit(",")); };
+        r = str_cat(r, esc(fields[i].key));
+        r = str_cat(r, lit(":"));
+        r = str_cat(r, json_canon(&fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(r, lit("}"));
+}
+
+fn nul_text() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(97);
+    v.push(0);
+    v.push(98);
+    return str_from_vec(v);
+}
+
+fn make_json_val_a1(i: i64) -> Json {
+    if i == 0 { return Json::Null; };
+    if i == 1 { return Json::Bool(true); };
+    if i == 2 { return Json::Bool(false); };
+    if i == 3 { return Json::Int(0); };
+    if i == 4 { return Json::Int(-1); };
+    return Json::Int(4611686018427387903);
+}
+
+fn make_json_val_a2(i: i64) -> Json {
+    if i == 6 { return Json::Int(-4611686018427387904); };
+    if i == 7 { return json_float(2.25); };
+    if i == 8 { return json_float(-0.0); };
+    if i == 9 { return json_float(1.0 / 0.0); };
+    return json_float(0.0 / 0.0);
+}
+
+fn make_json_val_b1(i: i64) -> Json {
+    if i == 11 { return Json::Text(lit("")); };
+    if i == 12 { return Json::Text(lit("a\"b\\c")); };
+    if i == 13 { return Json::Text(lit("é")); };
+    return Json::Text(nul_text());
+}
+
+fn make_json_val_b2(i: i64) -> Json {
+    let empty_arr: Vec<Json> = Vec::new();
+    return Json::Arr(empty_arr);
+}
+
+fn make_json_val_b3(i: i64) -> Json {
+    let inner_arr: Vec<Json> = Vec::new();
+    inner_arr.push(Json::Bool(true));
+    let arr: Vec<Json> = Vec::new();
+    arr.push(Json::Int(1));
+    arr.push(Json::Text(lit("x")));
+    arr.push(Json::Arr(inner_arr));
+    return Json::Arr(arr);
+}
+
+fn make_json_val_b4(i: i64) -> Json {
+    let empty_obj: Vec<JsonField> = Vec::new();
+    return Json::Obj(empty_obj);
+}
+
+fn make_json_val_b5(i: i64) -> Json {
+    let obj: Vec<JsonField> = Vec::new();
+    obj.push(JsonField { key: lit("b"), value: Json::Int(2) });
+    obj.push(JsonField { key: lit("a"), value: Json::Int(1) });
+    obj.push(JsonField { key: lit("c"), value: Json::Null });
+    return Json::Obj(obj);
+}
+
+fn make_json_val_b6(i: i64) -> Json {
+    let nest_arr: Vec<Json> = Vec::new();
+    nest_arr.push(json_float(0.5));
+    let nest_obj: Vec<JsonField> = Vec::new();
+    nest_obj.push(JsonField { key: lit("x"), value: Json::Arr(nest_arr) });
+    let outer_obj: Vec<JsonField> = Vec::new();
+    outer_obj.push(JsonField { key: lit("nested"), value: Json::Obj(nest_obj) });
+    return Json::Obj(outer_obj);
+}
+
+fn make_json_val(i: i64) -> Json {
+    if i < 6 { return make_json_val_a1(i); };
+    if i < 11 { return make_json_val_a2(i); };
+    if i < 15 { return make_json_val_b1(i); };
+    if i == 15 { return make_json_val_b2(i); };
+    if i == 16 { return make_json_val_b3(i); };
+    if i == 17 { return make_json_val_b4(i); };
+    if i == 18 { return make_json_val_b5(i); };
+    if i == 19 { return make_json_val_b6(i); };
+    return Json::Text(lit("a\nb\tc"));
+}
+
+fn print_val(i: i64) {
+    let v: Json = make_json_val(i);
+    let line: Str = lit("V");
+    line = str_cat(line, idx_str(i));
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, json_canon(&v));
+    str_println(line);
+}
+
+fn print_w(i: i64, x: f64) {
+    let v: Json = json_float(x);
+    let line: Str = lit("W");
+    line = str_cat(line, idx_str(i));
+    line = str_cat(line, lit(" bits="));
+    line = str_cat(line, hex16(f64_to_bits(json_float_value(v))));
+    str_println(line);
+}
+
+fn main() -> i32 {
+    let i: i64 = 0;
+    while i < 21 {
+        print_val(i);
+        i = i + 1;
+    }
+    print_w(0, 2.25);
+    print_w(1, -61.0);
+    print_w(2, 0.1);
+    return 0;
+}

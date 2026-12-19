@@ -1,0 +1,191 @@
+// Error_summary -- SLA port of lib/error_summary.ml
+// (opencode core error-summary). Behavior-equivalent: same entry
+// classification (tag, else name, else "unknown"), same empty
+// message omission, same 8-entry cap, same JSON field order
+// (type, message, code, errno).
+//
+// Representation mappings (see GAPS.md):
+//   - The recursive `cause : error option` chain (G5: no
+//     aggregate Box payloads yet) is flattened at construction:
+//     Error.causes holds the cause's node followed by its own
+//     causes, in chain order. `from` therefore reads [node] ++
+//     causes. The OCaml List.memq cycle guard has no constructible
+//     case in SLA (G7); the 8-entry cap bounds every chain.
+//   - `code : [`String of string | `Number of float] option`
+//     maps to Option<ErrorCode>; CodeNumber carries f64 bits (G6).
+//   - `errno : float option` maps to Option<u64> f64 bits (G6).
+@import "../../message/src/message.sla"
+
+enum ErrorCode {
+    CodeString(Str),
+    CodeNumber(u64),
+}
+
+struct ErrorNode {
+    name: Option<Str>,
+    tag: Option<Str>,
+    message: Option<Str>,
+    code: Option<ErrorCode>,
+    errno: Option<u64>,
+    is_error: bool,
+}
+
+struct Error {
+    node: ErrorNode,
+    causes: Vec<ErrorNode>,
+}
+
+struct Entry {
+    type_: Str,
+    message: Option<Str>,
+    code: Option<ErrorCode>,
+    errno: Option<u64>,
+}
+
+// Error_summary.make: is_error defaults to true in OCaml; SLA has
+// no optional arguments, so callers pass it explicitly.
+fn error_make(name: Option<Str>, tag: Option<Str>, message: Option<Str>, code: Option<ErrorCode>, errno: Option<u64>, cause: Option<Error>, is_error: bool) -> Error {
+    return Error {
+        node: error_node(name, tag, message, code, errno, is_error),
+        causes: error_causes_of(cause),
+    };
+}
+
+fn error_causes_of(cause: Option<Error>) -> Vec<ErrorNode> {
+    let causes: Vec<ErrorNode> = Vec::new();
+    match cause {
+        Some(c) => {
+            causes.push(c.node);
+            let i: i64 = 0;
+            while i < len(c.causes) {
+                causes.push(c.causes[i]);
+                i = i + 1;
+            }
+        },
+        None => {}
+    }
+    return causes;
+}
+
+fn error_node(name: Option<Str>, tag: Option<Str>, message: Option<Str>, code: Option<ErrorCode>, errno: Option<u64>, is_error: bool) -> ErrorNode {
+    return ErrorNode {
+        name: name,
+        tag: tag,
+        message: message,
+        code: code,
+        errno: errno,
+        is_error: is_error,
+    };
+}
+
+// `Number code constructor from an f64 value.
+fn error_code_number(x: f64) -> ErrorCode {
+    return ErrorCode::CodeNumber(f64_to_bits(x));
+}
+
+// errno value from an f64.
+fn error_errno(x: f64) -> Option<u64> {
+    return Some(f64_to_bits(x));
+}
+
+fn error_entry_of(node: ErrorNode) -> Entry {
+    let type_: Str = match node.tag {
+        Some(t) => { t },
+        None => {
+            match node.name {
+                Some(n) => { n },
+                None => { str_from_string("unknown") }
+            }
+        }
+    };
+    let message: Option<Str> = None;
+    match node.message {
+        Some(m) => {
+            if m.len > 0 { message = Some(m); };
+        },
+        None => {}
+    }
+    return Entry {
+        type_: type_,
+        message: message,
+        code: node.code,
+        errno: node.errno,
+    };
+}
+
+// Error_summary.from: entries outer-to-inner, at most 8.
+fn error_from(error: Option<Error>) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec::new();
+    match error {
+        Some(e) => {
+            out.push(error_entry_of(e.node));
+            let i: i64 = 0;
+            while i < len(e.causes) && len(out) < 8 {
+                out.push(error_entry_of(e.causes[i]));
+                i = i + 1;
+            }
+        },
+        None => {}
+    }
+    return out;
+}
+
+// Error_summary.entry_json: fields in type/message/code/errno
+// order, absent options omitted.
+fn error_entry_json(entry: Entry) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: str_from_string("type"), value: Json::Text(entry.type_) });
+    fields = error_push_message_field(fields, entry);
+    fields = error_push_code_field(fields, entry);
+    fields = error_push_errno_field(fields, entry);
+    return Json::Obj(fields);
+}
+
+fn error_push_message_field(fields: Vec<JsonField>, entry: Entry) -> Vec<JsonField> {
+    match entry.message {
+        Some(m) => {
+            fields.push(JsonField { key: str_from_string("message"), value: Json::Text(m) });
+        },
+        None => {}
+    }
+    return fields;
+}
+
+fn error_push_code_field(fields: Vec<JsonField>, entry: Entry) -> Vec<JsonField> {
+    match entry.code {
+        Some(c) => {
+            match c {
+                ErrorCode::CodeString(s) => {
+                    fields.push(JsonField { key: str_from_string("code"), value: Json::Text(s) });
+                },
+                ErrorCode::CodeNumber(bits) => {
+                    fields.push(JsonField { key: str_from_string("code"), value: Json::Float(bits) });
+                }
+            }
+        },
+        None => {}
+    }
+    return fields;
+}
+
+fn error_push_errno_field(fields: Vec<JsonField>, entry: Entry) -> Vec<JsonField> {
+    match entry.errno {
+        Some(bits) => {
+            fields.push(JsonField { key: str_from_string("errno"), value: Json::Float(bits) });
+        },
+        None => {}
+    }
+    return fields;
+}
+
+// Error_summary.to_json.
+fn error_to_json(error: Option<Error>) -> Json {
+    let entries: Vec<Entry> = error_from(error);
+    let items: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        items.push(error_entry_json(entries[i]));
+        i = i + 1;
+    }
+    return Json::Arr(items);
+}

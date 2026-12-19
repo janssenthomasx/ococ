@@ -1,0 +1,5 @@
+name = "float_bits_util"
+deps = []
+test_deps = ["str_util"]
+entry = "src/float_bits_util.sla"
+# Exact f64 <-> bits conversion; oracle is OCaml Int64.bits_of_float.

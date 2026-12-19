@@ -1,0 +1,46 @@
+// Message.json -- minimal equivalent surface of the `json` type
+// in lib/message.ml, covering exactly what error_summary (and
+// later slices) construct:
+//
+//   type json =
+//     | Null | Bool of bool | Int of int | Float of float
+//     | String of string | Array of json list
+//     | Object of (string * json) list
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - String -> Text(Str): OCaml strings are Str values here.
+//   - Float(u64): the f64 bit pattern (G6: no f64 payloads yet).
+//   - Int(i64): OCaml int is 63-bit on this platform; i64 holds
+//     every OCaml int value exactly.
+//   - Object fields: Vec<JsonField> preserves list order exactly.
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+enum Json {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(u64),
+    Text(Str),
+    Arr(Vec<Json>),
+    Obj(Vec<JsonField>),
+}
+
+struct JsonField {
+    key: Str,
+    value: Json,
+}
+
+// Message.Float constructor from an f64 value (stores its bits).
+fn json_float(x: f64) -> Json {
+    return Json::Float(f64_to_bits(x));
+}
+
+// The f64 value of a Json::Float (0.0 for other variants is never
+// observed by ported code; callers match first).
+fn json_float_value(j: Json) -> f64 {
+    return match j {
+        Json::Float(bits) => { f64_from_bits(bits) },
+        _ => { 0.0 }
+    };
+}

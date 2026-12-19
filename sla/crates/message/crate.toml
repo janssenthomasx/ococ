@@ -1,0 +1,4 @@
+name = "message"
+deps = ["str_util", "float_bits_util"]
+entry = "src/message.sla"
+oracle = "lib/message.ml (json type, lines 64-71; full module is a later slice)"

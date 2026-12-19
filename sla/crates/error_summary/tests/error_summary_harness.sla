@@ -1,0 +1,224 @@
+// Differential harness for the error_summary crate (C/J cases).
+// Json value cases live in the message crate tests; float bits
+// cases in the float_bits_util crate tests.
+// error_summary_oracle.ml prints the identical format from the
+// OCaml originals. Compare with run_error_summary_diff.sh.
+@import "../src/error_summary.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn idx_str(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn hex16(v: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let d: i64 = ((v >> (shift as u64)) & 15) as i64;
+        if d < 10 { out.push((48 + d) as u8); } else { out.push((87 + d) as u8); };
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn code_canon(c: Option<ErrorCode>) -> Str {
+    return match c {
+        Some(code) => {
+            match code {
+                ErrorCode::CodeString(s) => { str_cat(lit("S"), esc(s)) },
+                ErrorCode::CodeNumber(bits) => { str_cat(lit("N"), hex16(bits)) }
+            }
+        },
+        None => { lit("-") }
+    };
+}
+
+fn errno_canon(e: Option<u64>) -> Str {
+    return match e {
+        Some(bits) => { hex16(bits) },
+        None => { lit("-") }
+    };
+}
+
+fn entry_canon(e: Entry) -> Str {
+    let s: Str = lit("E(type=");
+    s = str_cat(s, esc(e.type_));
+    s = str_cat(s, lit(",msg="));
+    s = str_cat(s, opt_esc(e.message));
+    s = str_cat(s, lit(",code="));
+    s = str_cat(s, code_canon(e.code));
+    s = str_cat(s, lit(",errno="));
+    s = str_cat(s, errno_canon(e.errno));
+    s = str_cat(s, lit(")"));
+    return s;
+}
+
+fn json_canon(j: &Json) -> Str {
+    return match *j {
+        Json::Null => { lit("null") },
+        Json::Bool(b) => {
+            let r: Str = lit("false");
+            if b { r = lit("true"); };
+            r
+        },
+        Json::Int(v) => { idx_str(v) },
+        Json::Float(bits) => { str_cat(lit("F"), hex16(bits)) },
+        Json::Text(s) => { str_cat(lit("S"), esc(s)) },
+        Json::Arr(items) => { json_canon_arr(items) },
+        Json::Obj(fields) => { json_canon_obj(fields) }
+    };
+}
+
+fn json_canon_arr(items: Vec<Json>) -> Str {
+    let r: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { r = str_cat(r, lit(",")); };
+        r = str_cat(r, json_canon(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(r, lit("]"));
+}
+
+fn json_canon_obj(fields: Vec<JsonField>) -> Str {
+    let r: Str = lit("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { r = str_cat(r, lit(",")); };
+        r = str_cat(r, esc(fields[i].key));
+        r = str_cat(r, lit(":"));
+        r = str_cat(r, json_canon(&fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(r, lit("}"));
+}
+
+fn print_case(i: i64, e: Option<Error>) {
+    let entries: Vec<Entry> = error_from(e);
+    let line: Str = lit("C");
+    line = str_cat(line, idx_str(i));
+    line = str_cat(line, lit(" from=["));
+    let k: i64 = 0;
+    while k < len(entries) {
+        if k > 0 { line = str_cat(line, lit(";")); };
+        line = str_cat(line, entry_canon(entries[k]));
+        k = k + 1;
+    }
+    line = str_cat(line, lit("] json="));
+    let j: Json = error_to_json(e);
+    line = str_cat(line, json_canon(&j));
+    str_println(line);
+}
+
+fn s(x: string) -> Option<Str> {
+    return Some(str_from_string(x));
+}
+
+fn cs(x: string) -> Option<ErrorCode> {
+    return Some(ErrorCode::CodeString(str_from_string(x)));
+}
+
+fn cn(x: f64) -> Option<ErrorCode> {
+    return Some(error_code_number(x));
+}
+
+fn chain(n: i64, with_msg: bool) -> Error {
+    let cur: Option<Error> = None;
+    let i: i64 = n - 1;
+    while i >= 0 {
+        let nm: Str = str_cat(lit("e"), idx_str(i));
+        let msg: Option<Str> = None;
+        if with_msg { msg = Some(str_cat(lit("m"), idx_str(i))); };
+        cur = Some(error_make(Some(nm), None, msg, None, None, cur, true));
+        i = i - 1;
+    }
+    return cur.unwrap();
+}
+
+fn run_cases_a1() {
+    print_case(0, None);
+    print_case(1, Some(error_make(s("Error"), None, s(""), None, None, None, true)));
+    let inner2: Error = error_make(s("Error"), None, None, cs("ECONNREFUSED"), error_errno(-61.0), None, true);
+    let outer2: Error = error_make(s("Error"), None, s("auth failed"), None, None, Some(inner2), true);
+    print_case(2, Some(outer2));
+    print_case(3, Some(error_make(s("NameN"), s("TagT"), s("msg"), None, None, None, true)));
+    print_case(4, Some(error_make(s("NameN"), None, s("msg"), None, None, None, true)));
+}
+
+fn run_cases_a2() {
+    print_case(5, Some(error_make(None, None, s("msg"), None, None, None, true)));
+    print_case(6, Some(error_make(s("NameN"), s(""), None, None, None, None, true)));
+    print_case(7, Some(error_make(s("Error"), None, s("x"), cn(2.25), error_errno(0.0), None, true)));
+    print_case(8, Some(error_make(s("Error"), None, None, cn(0.5), error_errno(-0.0), None, true)));
+    print_case(9, Some(error_make(s("Error"), None, None, cn(1.0 / 0.0), error_errno(1e300), None, true)));
+}
+
+fn run_cases_b1() {
+    print_case(10, Some(error_make(s("Error"), None, None, cn(0.0 / 0.0), error_errno(5e-324), None, true)));
+    print_case(11, Some(error_make(s("Error"), None, None, cs(""), None, None, true)));
+    print_case(12, Some(error_make(s("Error"), None, s("m"), None, None, None, false)));
+    print_case(13, Some(chain(10, false)));
+}
+
+fn run_cases_b2() {
+    print_case(14, Some(chain(8, false)));
+    print_case(15, Some(chain(9, false)));
+    let inner16: Error = error_make(None, None, s(""), cs("EPIPE"), error_errno(32.5), None, true);
+    print_case(16, Some(error_make(None, s("OuterTag"), None, None, None, Some(inner16), true)));
+    print_case(17, Some(chain(10, true)));
+    // entry_json direct on the two-layer case
+    let inner2: Error = error_make(s("Error"), None, None, cs("ECONNREFUSED"), error_errno(-61.0), None, true);
+    let outer2: Error = error_make(s("Error"), None, s("auth failed"), None, None, Some(inner2), true);
+    let entries: Vec<Entry> = error_from(Some(outer2));
+    let j: i64 = 0;
+    while j < len(entries) {
+        let line: Str = lit("J");
+        line = str_cat(line, idx_str(j));
+        line = str_cat(line, lit(" "));
+        let ej: Json = error_entry_json(entries[j]);
+        line = str_cat(line, json_canon(&ej));
+        str_println(line);
+        j = j + 1;
+    }
+}
+
+fn main() -> i32 {
+    run_cases_a1();
+    run_cases_a2();
+    run_cases_b1();
+    run_cases_b2();
+    return 0;
+}

@@ -1,0 +1,67 @@
+// Differential harness for the float_bits_util crate.
+// Prints canonical lines; float_bits_oracle.ml prints the
+// identical format from OCaml Int64.bits_of_float /
+// float_of_bits. Compare with run_float_bits_diff.sh.
+@import "../src/float_bits_util.sla"
+@import "../../str_util/src/str_util.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn idx_str(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn hex16(v: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let d: i64 = ((v >> (shift as u64)) & 15) as i64;
+        if d < 10 { out.push((48 + d) as u8); } else { out.push((87 + d) as u8); };
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn print_float_case(i: i64, x: f64) {
+    let bits: u64 = f64_to_bits(x);
+    let rt: u64 = f64_to_bits(f64_from_bits(bits));
+    let line: Str = lit("F");
+    line = str_cat(line, idx_str(i));
+    line = str_cat(line, lit(" bits="));
+    line = str_cat(line, hex16(bits));
+    line = str_cat(line, lit(" rt="));
+    line = str_cat(line, hex16(rt));
+    line = str_cat(line, lit(" eq="));
+    if f64_from_bits(bits) == x {
+        line = str_cat(line, lit("1"));
+    } else {
+        line = str_cat(line, lit("0"));
+    };
+    str_println(line);
+}
+
+fn main() -> i32 {
+    print_float_case(0, 0.0);
+    print_float_case(1, -0.0);
+    print_float_case(2, 1.5);
+    print_float_case(3, -61.0);
+    print_float_case(4, 0.1);
+    print_float_case(5, 1e300);
+    print_float_case(6, 5e-324);
+    print_float_case(7, 2.2250738585072014e-308);
+    print_float_case(8, 1.7976931348623157e308);
+    print_float_case(9, 1.0 / 0.0);
+    print_float_case(10, -1.0 / 0.0);
+    print_float_case(11, 0.0 / 0.0);
+    print_float_case(12, 3.141592653589793);
+    print_float_case(13, 1e-300);
+    print_float_case(14, 123456789.123456789);
+    print_float_case(15, -2.5e-10);
+    print_float_case(16, 9007199254740993.0);
+    print_float_case(17, 0.5);
+    print_float_case(18, -0.5);
+    print_float_case(19, 1e22);
+    return 0;
+}

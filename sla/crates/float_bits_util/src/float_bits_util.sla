@@ -1,0 +1,81 @@
+// Exact f64 <-> IEEE-754 binary64 bit-pattern conversion in pure
+// SLA. The frontend cannot store f64 in aggregates yet (GAPS.md
+// G6), so ported aggregates carry the u64 bit pattern instead.
+// Conversion is exact for every value except NaN payloads, which
+// canonicalize to 0x7ff8000000000000 (the bits OCaml's `nan`
+// carries). Scaling by powers of two is exact in binary64, and
+// the mantissa extraction stays inside the 53-bit exact-integer
+// range, so no rounding occurs anywhere.
+
+fn f64_to_bits(x: f64) -> u64 {
+    if x != x { return 9221120237041090560; };
+    let sign: u64 = 0;
+    if x < 0.0 { sign = 1; };
+    if x == 0.0 {
+        if (1.0 / x) < 0.0 { sign = 1; };
+    };
+    let ax: f64 = x;
+    if ax < 0.0 { ax = 0.0 - ax; };
+    if ax == 0.0 { return sign << (63 as u64); };
+    if ax > 1.7976931348623157e308 {
+        return (sign << (63 as u64)) | ((2047 as u64) << (52 as u64));
+    };
+    let e: i64 = 0;
+    while ax >= 2.0 {
+        ax = ax / 2.0;
+        e = e + 1;
+    }
+    while ax < 1.0 {
+        ax = ax * 2.0;
+        e = e - 1;
+    }
+    let biased: i64 = e + 1023;
+    if biased >= 1 {
+        let frac: u64 = ((ax - 1.0) * 4503599627370496.0) as u64;
+        return (sign << (63 as u64)) | ((biased as u64) << (52 as u64)) | frac;
+    };
+    // Subnormal: value = ax * 2^e with ax in [1,2); the stored
+    // fraction is value / 2^-1074 = ax * 2^(e+1074), an integer.
+    let m: f64 = ax;
+    let steps: i64 = e + 1074;
+    let i: i64 = 0;
+    while i < steps {
+        m = m * 2.0;
+        i = i + 1;
+    }
+    return (sign << (63 as u64)) | (m as u64);
+}
+
+fn f64_from_bits(bits: u64) -> f64 {
+    let sign: u64 = bits >> (63 as u64);
+    let biased: u64 = (bits >> (52 as u64)) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    let v: f64 = 0.0;
+    if biased == 2047 {
+        if frac == 0 { v = 1.0 / 0.0; } else { v = 0.0 / 0.0; };
+    } else if biased == 0 {
+        v = frac as f64;
+        let i: i64 = 0;
+        while i < 1074 {
+            v = v / 2.0;
+            i = i + 1;
+        }
+    } else {
+        v = 1.0 + (frac as f64) / 4503599627370496.0;
+        let e: i64 = (biased as i64) - 1023;
+        let i: i64 = 0;
+        if e > 0 {
+            while i < e {
+                v = v * 2.0;
+                i = i + 1;
+            }
+        } else {
+            while i < (0 - e) {
+                v = v / 2.0;
+                i = i + 1;
+            }
+        };
+    };
+    if sign == 1 { v = v * -1.0; };
+    return v;
+}

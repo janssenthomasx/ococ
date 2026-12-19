@@ -20,7 +20,7 @@ the xiaomao-sla segment through the five gates, not here.
   owned `string` (copying bytes that must outlive the frame, like
   computed strings stored into fields already do).
 - Workaround: OCaml strings are represented as `Str` (ptr+len
-  over an owned buffer) in `sla/str_util.sla`, built with
+  over an owned buffer) in `sla/crates/str_util/src/str_util.sla`, built with
   `sa_string_from_bytes` / `sa_string_concat`. This is the
   sla_std Str surface; behavior is byte-exact.
 
@@ -93,10 +93,17 @@ the xiaomao-sla segment through the five gates, not here.
 - Expected: f64 stored in struct/enum/Vec payloads with exact
   IEEE-754 value preservation.
 - Workaround: aggregates store the f64 bit pattern as `u64`
-  (`sla/float_bits_util.sla` converts f64 <-> bits exactly for
-  all values except NaN payloads, which canonicalize to
-  0x7ff8000000000000 -- the same bits OCaml's `nan` carries).
-  Differential harness compares bit patterns.
+  (`sla/crates/float_bits_util/src/float_bits_util.sla` converts
+  f64 <-> bits exactly for every non-NaN value, subnormals and
+  infinities included). NaN sign/payload is unobservable in SLA
+  (probed 2026-12-19: `0.0/0.0` and its negation both print
+  "nan", all comparisons false) and unpreservable without a
+  bitcast, so NaN canonicalizes to 0x7ff8000000000000 on both
+  sides of the differential; OCaml's `nan` constant
+  (0x7ff0000000000001) is the one value whose bits differ, and
+  only `Int64.bits_of_float` can observe it. A f64 bitcast
+  (`f64_to_bits` / `f64_from_bits` intrinsics) or f64 aggregate
+  storage closes this completely.
 
 ## G7. Cyclic recursive values cannot be constructed
 
@@ -112,3 +119,35 @@ the xiaomao-sla segment through the five gates, not here.
   oracle records the cyclic case as separate evidence
   (error_summary_cycle_evidence.txt) and the SLA `from`
   implements the 8-entry cap, which bounds every chain.
+
+## G8. Spurious duplicate-function rejection with many same-signature functions
+
+- Construct: many `() -> Json` functions (one per test value),
+  defined and called.
+- Repro (2026-12-19): with `json_val_0`..`json_val_14`
+  (`() -> Json`) defined, adding and calling a 16th
+  `() -> Json` function rejects with "Redeclaration: duplicate
+  function `json_val_15` is already defined (identical
+  parameters and return type)" -- for any name and any body.
+  Defining without calling, or calling with a different
+  signature, passes. Minimal probes p_dup3..p_dup11.
+- Expected: distinct names never collide; overload groups keyed
+  by name + signature accept any count.
+- Workaround: test values are built by a few `(i64) -> Json`
+  dispatch functions instead of one function per value.
+
+## G9. Per-function instruction limit vs inlined deep-copy cost
+
+- Construct: `Vec<Json>` pushes / aggregate constructions in
+  bulk (test value tables, entry_json field assembly).
+- Repro: the SA referee traps `FnSizeLimitExceeded` above 5000
+  instructions per function; each `Vec<Json>` push inlines
+  ~700-1000 instructions of deep-copy/drop machinery, so a
+  21-push table function reaches ~19500. `error_entry_json`
+  reached 6721 before splitting.
+- Expected: shared (non-inlined) deep-copy helpers per type, or
+  a limit that accounts for generated code; either keeps
+  natural function granularity legal.
+- Workaround: port and harness code split into small functions
+  (per-field push helpers, per-value dispatch). Behavior is
+  unaffected; only code shape is constrained.

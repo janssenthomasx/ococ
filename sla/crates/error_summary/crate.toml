@@ -1,0 +1,4 @@
+name = "error_summary"
+deps = ["message"]
+entry = "src/error_summary.sla"
+oracle = "lib/error_summary.ml"
