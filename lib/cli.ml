@@ -7314,6 +7314,26 @@ let env_secret_retire name value =
   if value <> "" then
     env_secret_retired := (name, value) :: !env_secret_retired
 
+(* env-secret.ts set/remove: bus.publish(Event.Updated, {name,
+   scope, projectID?}, {global: true}) after a successful write;
+   remove publishes only when a row was actually deleted. The
+   HTTP path (server_gap experimental.secret routes) records the same
+   payload on the default state queue drained to SSE; the
+   cli/TUI paths (TUI /secret entry, request_secret form flow)
+   publish through the same queue so attached clients observe
+   the update whichever entry point stored the secret. *)
+let env_secret_publish_updated ?session ctx ~name ~scope =
+  Server_gap.record_event Server_gap.default_state "env_secret.updated"
+    (Json.Object
+       ([ ("name", Json.String name);
+          ( "scope",
+            Json.String (Tool_hooks.Env_secret.scope_to_string scope) ) ]
+       @
+       match scope with
+       | Tool_hooks.Env_secret.Project ->
+           [ ("projectID", Json.String (env_secret_project_id ?session ctx)) ]
+       | Global -> []))
+
 let env_secret_set ?session ctx ~name ~scope ~value =
   match env_secret_validate name value with
   | Error _ as e -> e
@@ -7333,6 +7353,7 @@ let env_secret_set ?session ctx ~name ~scope ~value =
              :: List.filter
                   (fun row -> not (row.name = name && row.scope = scope))
                   !env_secret_memory;
+           env_secret_publish_updated ?session ctx ~name ~scope;
            Ok { Tool_hooks.Env_secret.name; scope }
        | Some wired ->
            let db = Store_wiring.db wired in
@@ -7385,7 +7406,9 @@ let env_secret_set ?session ctx ~name ~scope ~value =
                 value = excluded.value, time_updated = excluded.time_updated;"
            in
             (match Sqlite_store.exec db sql with
-             | Ok _ -> Ok { Tool_hooks.Env_secret.name; scope }
+             | Ok _ ->
+                 env_secret_publish_updated ?session ctx ~name ~scope;
+                 Ok { Tool_hooks.Env_secret.name; scope }
              | Error error -> Error (Sqlite_store.error_to_string error))))
 
 let env_secret_remove ?session ctx ~name ~scope =
@@ -7397,12 +7420,19 @@ let env_secret_remove ?session ctx ~name ~scope =
   (match previous with
    | Some row -> env_secret_retire name row.value
    | None -> ());
+  let publish_if_deleted () =
+    (* env-secret.ts remove: no row deleted, no event *)
+    match previous with
+    | Some _ -> env_secret_publish_updated ?session ctx ~name ~scope
+    | None -> ()
+  in
   match ctx.wired with
   | None ->
       env_secret_memory :=
         List.filter
           (fun row -> not (row.name = name && row.scope = scope))
           !env_secret_memory;
+      publish_if_deleted ();
       Ok ()
   | Some wired ->
       let scope_key =
@@ -7417,7 +7447,9 @@ let env_secret_remove ?session ctx ~name ~scope =
            ^ Sqlite_store.sql_text scope_key ^ " AND name = "
            ^ Sqlite_store.sql_text name ^ ";")
        with
-       | Ok _ -> Ok ()
+       | Ok _ ->
+           publish_if_deleted ();
+           Ok ()
        | Error error -> Error (Sqlite_store.error_to_string error))
 
 let env_secret_handler_of ctx ~session =
