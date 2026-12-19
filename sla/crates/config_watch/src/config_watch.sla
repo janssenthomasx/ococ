@@ -1,0 +1,409 @@
+// Config_watch -- SLA port of lib/config_watch.ml (config
+// watch plan: directories to watch recursively and parent
+// entries to watch so missing candidates appearing or
+// disappearing is observable; the watcher stays with the
+// caller).
+//
+// The OCaml [inputs] takes a ?real_path callback (identity by
+// default) and returns a predicate closure. SLA has neither
+// first-class callbacks nor closures-as-values (GAPS.md G10 /
+// G12), so the port returns the keyed path set
+// (cw_inputs_paths_from, with the caller's resolved references
+// supplied as data) plus the membership test
+// (cw_inputs_contains_from). The cwd is explicit in the *_from
+// forms (Config_discovery.normalize reads Sys.getcwd).
+@import "../../str_util/src/str_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../fs_util/src/fs_util.sla"
+@import "../../config_discovery/src/config_discovery.sla"
+
+struct CwDirTarget {
+    path: Str,
+    ignore: Vec<Str>,
+}
+
+struct CwEntriesTarget {
+    path: Str,
+    names: Vec<Str>,
+}
+
+enum CwTarget {
+    Directory(CwDirTarget),
+    Entries(CwEntriesTarget),
+}
+
+// FSUtil.ignoredDirectories / ignoreGlobs (util/fs-util.ts).
+fn cw_ignored_directories() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(str_from_string("node_modules"));
+    out.push(str_from_string(".git"));
+    out.push(str_from_string(".venv"));
+    out.push(str_from_string("venv"));
+    out.push(str_from_string("__pycache__"));
+    return out;
+}
+
+fn cw_ignore_globs() -> Vec<Str> {
+    let ignored: Vec<Str> = cw_ignored_directories();
+    let joined: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(ignored) {
+        if i > 0 { joined = str_cat(joined, str_from_string(",")); };
+        joined = str_cat(joined, ignored[i]);
+        i = i + 1;
+    }
+    let out: Vec<Str> = cw_ignored_directories();
+    out.push(str_cat(str_cat(str_from_string("**/{"), joined),
+        str_from_string("}/**")));
+    return out;
+}
+
+// FSUtil.contains: child is parent itself or under it.
+fn cw_contains_from(cwd: Str, parent: Str, child: Str) -> bool {
+    let parent_n: Str = cd_normalize_from(cwd, parent);
+    let child_n: Str = cd_normalize_from(cwd, child);
+    if str_equal(child_n, parent_n) { return true; };
+    if child_n.len <= parent_n.len { return false; };
+    if !str_equal(str_sub(child_n, 0, parent_n.len), parent_n) { return false; };
+    if str_equal(parent_n, str_from_string("/")) { return true; };
+    return str_byte(child_n, parent_n.len) == 47;
+}
+
+fn cw_contains(parent: Str, child: Str) -> bool {
+    return cw_contains_from(gp_host_cwd(), parent, child);
+}
+
+// OCaml String.compare: byte-lexicographic, shorter prefix first.
+fn cw_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let d: i64 = str_byte(a, i) - str_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+// List.sort String.compare (names are distinct, so any correct
+// sort gives the same order).
+fn cw_sort_strs(list: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        let item: Str = list[i];
+        let pos: i64 = len(out);
+        let j: i64 = 0;
+        while j < len(out) {
+            if cw_str_compare(item, out[j]) < 0 {
+                pos = j;
+                j = len(out);
+            } else {
+                j = j + 1;
+            };
+        }
+        // Insert at pos by rebuilding.
+        let next: Vec<Str> = Vec::new();
+        let k: i64 = 0;
+        while k < pos {
+            next.push(out[k]);
+            k = k + 1;
+        }
+        next.push(item);
+        while k < len(out) {
+            next.push(out[k]);
+            k = k + 1;
+        }
+        out = next;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cw_strs_equal(a: Vec<Str>, b: Vec<Str>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    while i < len(a) {
+        if !str_equal(a[i], b[i]) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Structural equality: the original keys its dedup map by
+// JSON.stringify(target), which is structural for these shapes.
+fn cw_target_equal(a: CwTarget, b: CwTarget) -> bool {
+    return match a {
+        CwTarget::Directory(da) => {
+            match b {
+                CwTarget::Directory(db) => {
+                    str_equal(da.path, db.path) && cw_strs_equal(da.ignore, db.ignore)
+                },
+                CwTarget::Entries(eb) => { false }
+            }
+        },
+        CwTarget::Entries(ea) => {
+            match b {
+                CwTarget::Directory(db) => { false },
+                CwTarget::Entries(eb) => {
+                    str_equal(ea.path, eb.path) && cw_strs_equal(ea.names, eb.names)
+                }
+            }
+        }
+    };
+}
+
+
+fn cw_system_is_dir(sources: &CdSources) -> bool {
+    return match sources.system {
+        Some(entry) => { entry.is_dir },
+        None => { false }
+    };
+}
+
+fn cw_system_path(sources: &CdSources) -> Str {
+    return match sources.system {
+        Some(entry) => { entry.path },
+        None => { str_empty() }
+    };
+}
+
+fn cw_has_system(sources: &CdSources) -> bool {
+    return match sources.system {
+        Some(entry) => { true },
+        None => { false }
+    };
+}
+
+fn cw_opt_has(value: &Option<Str>) -> bool {
+    return match value {
+        Some(path) => { true },
+        None => { false }
+    };
+}
+
+fn cw_opt_str(value: &Option<Str>) -> Str {
+    return match value {
+        Some(path) => { path },
+        None => { str_empty() }
+    };
+}
+
+fn cw_plan_directories(sources: &CdSources) -> Vec<Str> {
+    let directories: Vec<Str> = Vec::new();
+    if cw_system_is_dir(sources) { directories.push(cw_system_path(sources)); };
+    if cw_opt_has(&sources.global) { directories.push(cw_opt_str(&sources.global)); };
+    let i: i64 = 0;
+    while i < len(sources.project) {
+        let pe: CdProjectEntry = sources.project[i];
+        if pe.present { directories.push(pe.path); };
+        i = i + 1;
+    }
+    return directories;
+}
+
+fn cw_plan_files(sources: &CdSources) -> Vec<Str> {
+    let files: Vec<Str> = Vec::new();
+    if cw_has_system(sources) { files.push(cw_system_path(sources)); };
+    let i: i64 = 0;
+    while i < len(sources.direct) {
+        files.push(sources.direct[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(sources.project) {
+        files.push(sources.project[i].path);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(sources.claude) {
+        files.push(sources.claude[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(sources.agents) {
+        files.push(sources.agents[i]);
+        i = i + 1;
+    }
+    if cw_opt_has(&sources.explicit) { files.push(cw_opt_str(&sources.explicit)); };
+    return files;
+}
+
+fn cw_plan_from(cwd: Str, sources: &CdSources) -> Vec<CwTarget> {
+    let directories: Vec<Str> = cw_plan_directories(sources);
+    let files: Vec<Str> = cw_plan_files(sources);
+    // Keep a parent watch for each root so deletion/recreation
+    // is observable; files already covered by a directory watch
+    // (other than the directory itself) need no parent entry.
+    let uncovered: Vec<Str> = Vec::new();
+    let fi: i64 = 0;
+    while fi < len(files) {
+        let file: Str = files[fi];
+        let covered: bool = false;
+        let di: i64 = 0;
+        while di < len(directories) {
+            if !str_equal(file, directories[di])
+                && cw_contains_from(cwd, directories[di], file) {
+                covered = true;
+            };
+            di = di + 1;
+        }
+        if !covered { uncovered.push(file); };
+        fi = fi + 1;
+    }
+    // Parent groups in first-seen parent order; names in
+    // encounter order, deduplicated.
+    let parents: Vec<CwEntriesTarget> = Vec::new();
+    let ui: i64 = 0;
+    while ui < len(uncovered) {
+        let parent: Str = filename_dirname(uncovered[ui]);
+        let name: Str = cd_basename(uncovered[ui]);
+        let found: i64 = -1;
+        let pi: i64 = 0;
+        while pi < len(parents) {
+            if str_equal(parents[pi].path, parent) { found = pi; };
+            pi = pi + 1;
+        }
+        if found < 0 {
+            let names: Vec<Str> = Vec::new();
+            names.push(name);
+            parents.push(CwEntriesTarget { path: parent, names: names });
+        } else {
+            if !cd_str_mem(&parents[found].names, name) {
+                let entry: CwEntriesTarget = parents[found];
+                entry.names.push(name);
+                parents[found] = entry;
+            };
+        };
+        ui = ui + 1;
+    }
+    let targets: Vec<CwTarget> = Vec::new();
+    let di: i64 = 0;
+    while di < len(directories) {
+        targets.push(CwTarget::Directory(CwDirTarget {
+            path: directories[di],
+            ignore: cw_ignore_globs(),
+        }));
+        di = di + 1;
+    }
+    let pi: i64 = 0;
+    while pi < len(parents) {
+        targets.push(CwTarget::Entries(CwEntriesTarget {
+            path: parents[pi].path,
+            names: cw_sort_strs(parents[pi].names),
+        }));
+        pi = pi + 1;
+    }
+    // Identical targets collapse, first position wins.
+    let out: Vec<CwTarget> = Vec::new();
+    let ti: i64 = 0;
+    while ti < len(targets) {
+        let seen: bool = false;
+        let oi: i64 = 0;
+        while oi < len(out) {
+            if cw_target_equal(out[oi], targets[ti]) { seen = true; };
+            oi = oi + 1;
+        }
+        if !seen { out.push(targets[ti]); };
+        ti = ti + 1;
+    }
+    return out;
+}
+
+fn cw_plan(sources: CdSources) -> Vec<CwTarget> {
+    return cw_plan_from(gp_host_cwd(), &sources);
+}
+
+// ConfigWatch.inputs: paths whose content or presence feeds
+// the loaded config. Case-insensitive everywhere. The keyed
+// path set; [resolved_references] is the caller's real_path
+// applied to [references] (identity when resolution fails, as
+// in the original orElseSucceed).
+fn cw_inputs_key_from(cwd: Str, file: Str) -> Str {
+    return fs_lowercase_ascii(cd_normalize_from(cwd, file));
+}
+
+fn cw_inputs_paths_from(
+    cwd: Str,
+    sources: &CdSources,
+    references: Vec<Str>,
+    resolved_references: Vec<Str>
+) -> Vec<Str> {
+    let roots: Vec<Str> = Vec::new();
+    if cw_has_system(sources) { roots.push(cw_system_path(sources)); };
+    if cw_opt_has(&sources.global) { roots.push(cw_opt_str(&sources.global)); };
+    let i: i64 = 0;
+    while i < len(sources.project) {
+        roots.push(sources.project[i].path);
+        i = i + 1;
+    }
+    let paths: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(roots) {
+        paths.push(roots[i]);
+        i = i + 1;
+    }
+    let names: Vec<Str> = cd_names();
+    i = 0;
+    while i < len(roots) {
+        let ni: i64 = 0;
+        while ni < len(names) {
+            paths.push(cd_join(roots[i], names[ni]));
+            ni = ni + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(sources.direct) {
+        paths.push(sources.direct[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(sources.claude) {
+        paths.push(sources.claude[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(sources.agents) {
+        paths.push(sources.agents[i]);
+        i = i + 1;
+    }
+    if cw_opt_has(&sources.explicit) { paths.push(cw_opt_str(&sources.explicit)); };
+    i = 0;
+    while i < len(references) {
+        paths.push(references[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(resolved_references) {
+        paths.push(resolved_references[i]);
+        i = i + 1;
+    }
+    let keyed: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(paths) {
+        keyed.push(cw_inputs_key_from(cwd, paths[i]));
+        i = i + 1;
+    }
+    return keyed;
+}
+
+fn cw_inputs_paths(
+    sources: &CdSources,
+    references: Vec<Str>,
+    resolved_references: Vec<Str>
+) -> Vec<Str> {
+    return cw_inputs_paths_from(gp_host_cwd(), &sources, references,
+        resolved_references);
+}
+
+fn cw_inputs_contains_from(cwd: Str, keyed_paths: &Vec<Str>, file: Str) -> bool {
+    return cd_str_mem(keyed_paths, cw_inputs_key_from(cwd, file));
+}
+
+fn cw_inputs_contains(keyed_paths: Vec<Str>, file: Str) -> bool {
+    return cw_inputs_contains_from(gp_host_cwd(), &keyed_paths, file);
+}

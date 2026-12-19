@@ -1,0 +1,4 @@
+name = "config_watch"
+deps = ["str_util", "filename_util", "fs_util", "config_discovery"]
+entry = "src/config_watch.sla"
+oracle = "lib/config_watch.ml"

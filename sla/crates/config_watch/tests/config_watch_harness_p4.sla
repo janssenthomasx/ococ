@@ -1,0 +1,186 @@
+// Differential harness for config_watch. Mirrors
+// config_watch_oracle.ml; cwd is $FIXDIR/proj.
+@import "../src/config_watch.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn bool_s(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn line(tag: string, value: Str) {
+    str_print(lit(tag));
+    str_print(value);
+    println("");
+}
+
+fn strs_join(list: Vec<Str>, sep: string) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(list) {
+        if i > 0 { out = str_cat(out, lit(sep)); };
+        out = str_cat(out, esc(list[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn strs_plain_join(list: Vec<Str>, sep: string) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(list) {
+        if i > 0 { out = str_cat(out, lit(sep)); };
+        out = str_cat(out, list[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn target_canon(t: CwTarget) -> Str {
+    return match t {
+        CwTarget::Directory(d) => {
+            str_cat(str_cat(str_cat(lit("dir("), esc(d.path)), lit(")[")), str_cat(strs_join(d.ignore, ";"), lit("]")))
+        },
+        CwTarget::Entries(e) => {
+            str_cat(str_cat(str_cat(lit("entries("), esc(e.path)), lit(")[")), str_cat(strs_join(e.names, ";"), lit("]")))
+        }
+    };
+}
+
+fn plan_case(cwd: Str, sources: &CdSources, tag: string) {
+    let targets: Vec<CwTarget> = cw_plan_from(cwd, sources);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(targets) {
+        if i > 0 { out = str_cat(out, lit(" | ")); };
+        out = str_cat(out, target_canon(targets[i]));
+        i = i + 1;
+    }
+    line(tag, out);
+}
+
+fn empty_sources() -> CdSources {
+    let direct: Vec<Str> = Vec::new();
+    let project: Vec<CdProjectEntry> = Vec::new();
+    let claude: Vec<Str> = Vec::new();
+    let agents: Vec<Str> = Vec::new();
+    return CdSources {
+        system: None,
+        global: None,
+        explicit: None,
+        direct: direct,
+        project: project,
+        claude: claude,
+        agents: agents,
+    };
+}
+
+fn strs1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(lit(a));
+    return out;
+}
+
+fn strs2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = strs1(a);
+    out.push(lit(b));
+    return out;
+}
+
+fn strs3(a: string, b: string, c: string) -> Vec<Str> {
+    let out: Vec<Str> = strs2(a, b);
+    out.push(lit(c));
+    return out;
+}
+
+fn proj2(p1: string, b1: bool, p2: string, b2: bool) -> Vec<CdProjectEntry> {
+    let out: Vec<CdProjectEntry> = Vec::new();
+    out.push(CdProjectEntry { path: lit(p1), present: b1 });
+    out.push(CdProjectEntry { path: lit(p2), present: b2 });
+    return out;
+}
+
+fn inputs_case(cwd: Str, sources: &CdSources, references: Vec<Str>,
+        resolved: Vec<Str>, probes: Vec<Str>, tag: string) {
+    let keyed: Vec<Str> = cw_inputs_paths_from(cwd, sources, references, resolved);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(probes) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        out = str_cat(out, esc(probes[i]));
+        out = str_cat(out, lit(":"));
+        out = str_cat(out, bool_s(cw_inputs_contains_from(cwd, &keyed, probes[i])));
+        i = i + 1;
+    }
+    line(tag, out);
+}
+
+fn cases_d(cwd: Str, fixdir: Str) {
+    let env: Vec<EnvPair> = Vec::new();
+    env.push(EnvPair { key: lit("HOME"), value: str_cat(fixdir, lit("/home")) });
+    let paths: GlobalPaths = gp_of_env_from(env, cwd, lit(""));
+    let discovered: CdSources = cd_discover_from(cwd, true, true, true, None,
+        paths, str_cat(fixdir, lit("/proj/a/b/c")));
+    plan_case(cwd, &discovered, "plan[discovered]=");
+    let no_refs: Vec<Str> = Vec::new();
+    let probes: Vec<Str> = Vec::new();
+    probes.push(str_cat(fixdir, lit("/proj/a/opencode.json")));
+    probes.push(str_cat(fixdir, lit("/proj/a/OPENCODE.JSON")));
+    probes.push(str_cat(fixdir, lit("/proj/a/b/c/opencode.jsonc")));
+    probes.push(str_cat(fixdir, lit("/home/.config/opencode/opencode.json")));
+    probes.push(str_cat(fixdir, lit("/proj/nope.json")));
+    probes.push(lit("/etc/opencode/opencode.json"));
+    let no_refs_b: Vec<Str> = Vec::new();
+    inputs_case(cwd, &discovered, no_refs, no_refs_b, probes, "inputs[discovered]=");
+    let s8: CdSources = empty_sources();
+    s8.global = Some(lit("/g/config"));
+    let p8: Vec<CdProjectEntry> = Vec::new();
+    p8.push(CdProjectEntry { path: lit("/p/.opencode"), present: false });
+    s8.project = p8;
+    s8.explicit = Some(lit("/x/custom.json"));
+    let probes2: Vec<Str> = Vec::new();
+    probes2.push(lit("/g/config"));
+    probes2.push(lit("/g/config/opencode.jsonc"));
+    probes2.push(lit("/p/.opencode/opencode.json"));
+    probes2.push(lit("/x/custom.json"));
+    probes2.push(lit("/refs/one.json"));
+    probes2.push(lit("/refs/two.json"));
+    probes2.push(lit("rel/refs/one.json"));
+    inputs_case(cwd, &s8, strs1("/refs/one.json"), strs1("/refs/one.json"),
+        probes2, "inputs[synthetic]=");
+    let s9: CdSources = empty_sources();
+    inputs_case(cwd, &s9, strs1("/refs/one.json"),
+        strs1("/real/one.json"),
+        strs3("/refs/one.json", "/real/one.json", "/real/two.json"),
+        "inputs[realpath]=");
+}
+
+fn main() {
+    let fixdir: Str = sys_getenv_opt(lit("FIXDIR")).unwrap();
+    let cwd: Str = str_cat(fixdir, lit("/proj"));
+    cases_d(cwd, fixdir);
+}
