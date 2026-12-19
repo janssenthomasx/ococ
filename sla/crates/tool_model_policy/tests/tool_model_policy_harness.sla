@@ -1,0 +1,127 @@
+// Differential harness for the tool_model_policy crate. Prints
+// canonical lines; tool_model_policy_oracle.ml prints the
+// identical format from the OCaml original.
+@import "../src/tool_model_policy.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn csv(v: Vec<Str>) -> Str {
+    if len(v) == 0 { return lit("-"); };
+    let s: Str = v[0];
+    let i: i64 = 1;
+    while i < len(v) {
+        s = str_cat(str_cat(s, lit(",")), v[i]);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn bit(b: bool) -> Str {
+    if b { return lit("1"); };
+    return lit("0");
+}
+
+struct Case {
+    has_model: bool,
+    id: Str,
+    model_id: Str,
+    websearch: bool,
+    full: bool,
+}
+
+fn case_model(id: string, model_id: string, ws: bool, full: bool) -> Case {
+    return Case { has_model: true, id: lit(id), model_id: lit(model_id), websearch: ws, full: full };
+}
+
+fn case_none(ws: bool, full: bool) -> Case {
+    return Case { has_model: false, id: lit(""), model_id: lit(""), websearch: ws, full: full };
+}
+
+fn case_at_0(k: i64) -> Case {
+    if k == 0 { return case_model("gpt-5", "gpt-5", true, true); };
+    if k == 1 { return case_model("dep", "gpt-6", true, true); };
+    if k == 2 { return case_model("gpt-4.1", "gpt-4.1", true, true); };
+    if k == 3 { return case_model("openai/gpt-oss-120b", "openai/gpt-oss-120b", true, true); };
+    if k == 4 { return case_model("gpt-dep", "gpt-4o", true, true); };
+    if k == 5 { return case_model("custom-sonnet", "custom-sonnet", true, true); };
+    if k == 6 { return case_model("opus", "opus", true, true); };
+    return case_model("gpt-5", "gpt-5", true, true);
+}
+
+fn case_at_1(k: i64) -> Case {
+    if k == 7 { return case_model("deepseek-reasoner", "deepseek-reasoner", true, true); };
+    if k == 8 { return case_model("glm-5.3", "glm-5.3", true, true); };
+    if k == 9 { return case_model("gemini-4-neon", "gemini-4-neon", true, true); };
+    if k == 10 { return case_model("gpt-5", "gpt-5", true, false); };
+    if k == 11 { return case_model("opus", "opus", false, false); };
+    if k == 12 { return case_none(true, true); };
+    if k == 13 { return case_none(false, true); };
+    return case_model("deepseek-reasoner", "deepseek-reasoner", true, true);
+}
+
+fn case_at_2(k: i64) -> Case {
+    if k == 14 { return case_none(true, false); };
+    if k == 15 { return case_none(false, false); };
+    if k == 16 { return case_model("GPT-5", "GPT-5", true, true); };
+    if k == 17 { return case_model("gpt-boss", "x", true, true); };
+    if k == 18 { return case_model("x", "GPT-4o", true, true); };
+    if k == 19 { return case_model("", "", true, true); };
+    if k == 20 { return case_model("gpt-", "gpt-", true, true); };
+    return case_none(true, false);
+}
+
+fn case_at_3(k: i64) -> Case {
+    if k == 21 { return case_model("oss", "gpt-5", true, true); };
+    if k == 22 { return case_model("gpt-5", "oss-model", true, true); };
+    if k == 23 { return case_model("mygpt-5", "y", true, true); };
+    if k == 24 { return case_model("gpt-4", "gpt-5", true, true); };
+    if k == 25 { return case_model("GPT-5", "GPT-5", false, false); };
+    if k == 26 { return case_model("gpt-5", "gpt-5", false, true); };
+    if k == 27 { return case_model("gpt-5", "gpt-5", false, false); };
+    return case_model("oss", "gpt-5", true, true);
+}
+
+fn case_at(k: i64) -> Case {
+    if k < 7 { return case_at_0(k); };
+    if k < 14 { return case_at_1(k); };
+    if k < 21 { return case_at_2(k); };
+    return case_at_3(k);
+}
+
+fn run_case(k: i64, c: Case) {
+    let model: Option<PolicyModel> = None;
+    if c.has_model {
+        model = Some(PolicyModel { id: c.id, model_id: c.model_id });
+    };
+    let r: PolicyResult = policy_model_tools(model, c.websearch, c.full);
+    let line: Str = lit("P");
+    line = str_cat(line, str_from_string(format("{}", k)));
+    line = str_cat(line, lit(" m="));
+    if c.has_model {
+        line = str_cat(line, c.id);
+        line = str_cat(line, lit("|"));
+        line = str_cat(line, c.model_id);
+    } else {
+        line = str_cat(line, lit("none"));
+    };
+    line = str_cat(line, lit(" ws="));
+    line = str_cat(line, bit(c.websearch));
+    line = str_cat(line, lit(" full="));
+    line = str_cat(line, bit(c.full));
+    line = str_cat(line, lit(" hidden="));
+    line = str_cat(line, csv(r.hidden));
+    line = str_cat(line, lit(" direct="));
+    line = str_cat(line, csv(r.direct));
+    str_println(line);
+}
+
+fn main() -> i32 {
+    let k: i64 = 0;
+    while k < 28 {
+        run_case(k, case_at(k));
+        k = k + 1;
+    }
+    return 0;
+}

@@ -1,0 +1,4 @@
+name = "tool_model_policy"
+deps = ["str_util"]
+entry = "src/tool_model_policy.sla"
+oracle = "lib/tool_model_policy.ml"

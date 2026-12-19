@@ -1,0 +1,99 @@
+// Tool_model_policy -- SLA port of lib/tool_model_policy.ml
+// (opencode packages/core/src/tool/model-policy.ts modelTools).
+// Behavior-equivalent: same hidden/direct lists in the same order.
+// OCaml `string` maps to Str (see str_util.sla); OCaml optional
+// labeled argument ?model maps to Option<PolicyModel>.
+@import "../../str_util/src/str_util.sla"
+
+struct PolicyModel {
+    id: Str,
+    model_id: Str,
+}
+
+struct PolicyResult {
+    hidden: Vec<Str>,
+    direct: Vec<Str>,
+}
+
+// OCaml String.lowercase_ascii: bytes 'A'..'Z' map to 'a'..'z',
+// every other byte unchanged.
+fn policy_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 {
+            out.push((b + 32) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// OCaml: contains haystack needle -- substring search;
+// empty needle is contained (nl = 0 shortcut).
+fn policy_contains(haystack: Str, needle: Str) -> bool {
+    let hl: u64 = haystack.len;
+    let nl: u64 = needle.len;
+    if nl == 0 { return true; };
+    let i: u64 = 0;
+    while i + nl <= hl {
+        if str_equal(str_sub(haystack, i, nl), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn policy_uses_patch(model: PolicyModel) -> bool {
+    let id: Str = policy_lowercase_ascii(model.id);
+    let model_id: Str = policy_lowercase_ascii(model.model_id);
+    let gpt: Str = str_from_string("gpt-");
+    let oss: Str = str_from_string("oss");
+    let gpt4: Str = str_from_string("gpt-4");
+    return (policy_contains(id, gpt) || policy_contains(model_id, gpt))
+        && !policy_contains(id, oss)
+        && !policy_contains(model_id, oss)
+        && !policy_contains(id, gpt4)
+        && !policy_contains(model_id, gpt4);
+}
+
+fn policy_add(hidden: Vec<Str>, name: Str) -> Vec<Str> {
+    let i: i64 = 0;
+    while i < len(hidden) {
+        if str_equal(hidden[i], name) { return hidden; };
+        i = i + 1;
+    }
+    hidden.push(name);
+    return hidden;
+}
+
+// OCaml: model_tools ?model ~websearch ~full_codemode ()
+fn policy_model_tools(model: Option<PolicyModel>, websearch: bool, full_codemode: bool) -> PolicyResult {
+    let hidden: Vec<Str> = Vec::new();
+    if !websearch {
+        hidden = policy_add(hidden, str_from_string("websearch"));
+    };
+    // Code Mode programs search and fetch through shell and their
+    // [fetch] global, so these tools only add noise.
+    if full_codemode {
+        hidden = policy_add(hidden, str_from_string("glob"));
+        hidden = policy_add(hidden, str_from_string("grep"));
+        hidden = policy_add(hidden, str_from_string("webfetch"));
+    };
+    // GPT-5+ edits with patch; every other model edits with edit
+    // and write.
+    match model {
+        Some(m) => {
+            if policy_uses_patch(m) {
+                hidden = policy_add(hidden, str_from_string("edit"));
+                hidden = policy_add(hidden, str_from_string("write"));
+            } else {
+                hidden = policy_add(hidden, str_from_string("patch"));
+            };
+        },
+        None => {}
+    }
+    return PolicyResult { hidden: hidden, direct: Vec::new() };
+}
