@@ -773,6 +773,8 @@ let fork state store ~session_id ~before ~default_location =
           forked.Session.location <- parent.Session.location;
           forked.Session.subpath <- parent.Session.subpath;
           forked.Session.metadata <- parent.Session.metadata;
+          (* projector.ts projectFork: permission inherits too. *)
+          forked.Session.permissions <- parent.Session.permissions;
           ignore (Session_store.put store forked);
           Hashtbl.replace state.forks (Session.id forked)
             (session_id, boundary_type, boundary_id);
@@ -801,8 +803,15 @@ let fork state store ~session_id ~before ~default_location =
            | None -> ());
           let location =
             Option.value (location_of state session_id)
-              ~default:default_location
+              ~default:
+                {
+                  directory = parent.Session.location.directory;
+                  workspace_id = parent.Session.location.workspaceID;
+                  project_id = parent.Session.projectID;
+                  subpath = parent.Session.subpath;
+                }
           in
+          ignore default_location;
           set_location state (Session.id forked) location;
           persist_location state (Session.id forked) location;
           Ok forked)
@@ -838,6 +847,21 @@ let rec find_git_root directory =
   else
     let parent = Filename.dirname directory in
     if parent = directory then None else find_git_root parent
+
+(* session.ts create / transfer.ts import: subpath is the location
+   directory relative to the project (git root) directory, "" at
+   the root itself. Info omits the empty subpath; the created
+   event carries it. *)
+let subpath_of_directory directory =
+  let directory = normalize_path directory in
+  let project_directory =
+    Option.value (find_git_root directory) ~default:directory
+  in
+  if directory = project_directory then ""
+  else
+    String.sub directory
+      (String.length project_directory + 1)
+      (String.length directory - String.length project_directory - 1)
 
 (* resolveDestination: trim, ~ expansion, relative against the
    session directory, stat checks, project + subpath resolve. *)

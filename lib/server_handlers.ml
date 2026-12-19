@@ -439,8 +439,9 @@ let info_json ctx session =
   | Json.Object fields ->
       let extra =
         (match location.subpath with
-         | Some subpath -> [ ("subpath", Json.String subpath) ]
-         | None -> [])
+         | Some subpath when subpath <> "" ->
+             [ ("subpath", Json.String subpath) ]
+         | _ -> [])
         @ (match Session_deep.fork_of ctx.deep (Session.id session) with
            | Some (parent_id, boundary_type, boundary_id) ->
                [
@@ -985,9 +986,17 @@ let session_create ctx request =
     | Some (Json.Object fields) -> Some fields
     | _ -> None
   in
+  (* session.ts create: subpath = location relative to project
+     root ("" at root, omitted from Info, carried by created). *)
+  let subpath =
+    Option.map
+      (fun (loc : Session.location) ->
+        Session_deep.subpath_of_directory loc.directory)
+      location
+  in
   match
     Session_store.create ctx.store ?id ?parentID ?projectID ?agent ?model
-      ?title ?location ?metadata ?permissions ()
+      ?title ?location ?subpath ?metadata ?permissions ()
   with
   | Ok session ->
       Option.iter (fun persist -> persist session) ctx.persist_session;
@@ -4171,29 +4180,66 @@ let session_import ctx request =
                  [ ("resource", Json.String id) ]
                  ("Session already exists: " ^ id))
           else
-            let parent_id =
-              match Json.find "parentID" info with
-              | Some (Json.String parent) -> Some parent
-              | _ -> None
+            (* transfer.ts import: agent/model/cost/tokens/metadata/
+               permissions/time.created and settled messages are
+               preserved; location/subpath/project resolve against
+               the import location (payload location, else info
+               location, else server directory). Session_cmd
+               import_into is the shared implementation. *)
+            let directory =
+              let loc_dir value =
+                match Json.find "location" value with
+                | Some loc -> (
+                    match Json.find "directory" loc with
+                    | Some (Json.String directory) -> Some directory
+                    | _ -> None)
+                | None -> None
+              in
+              match loc_dir payload with
+              | Some _ as found -> found
+              | None -> (
+                  match loc_dir info with
+                  | Some _ as found -> found
+                  | None -> Some ctx.directory)
             in
-            (match parent_id with
-            | Some parent when Session_store.get ctx.store parent = None ->
-                Error (session_not_found parent)
-            | _ ->
-                let title =
-                  match Json.find "title" info with
-                  | Some (Json.String title) -> Some title
-                  | _ -> None
-                in
-                (match
-                   Session_store.create ctx.store ~id ?parentID:parent_id
-                     ?title ()
-                 with
-                | Ok session ->
-      Option.iter (fun persist -> persist session) ctx.persist_session;
-      Ok (data_response (info_json ctx session))
-                | Error (Session_store.Not_found parent) ->
-                    Error (session_not_found parent)))
+            let project_id =
+              if ctx.project_id = "" then None else Some ctx.project_id
+            in
+            (match
+               Session_cmd.import_into ?directory ?project_id ctx.store
+                 (Json.to_string payload)
+             with
+            | Ok (Session_cmd.Imported session_id) -> (
+                match Session_store.get ctx.store session_id with
+                | Some session ->
+                    (match directory with
+                    | Some directory ->
+                        session.Session.subpath <-
+                          Some (Session_deep.subpath_of_directory directory)
+                    | None -> ());
+                    Option.iter
+                      (fun persist -> persist session)
+                      ctx.persist_session;
+                    Ok (data_response (info_json ctx session))
+                | None -> Error (session_not_found session_id))
+            | Ok Session_cmd.Already_exists ->
+                Error
+                  (error "ConflictError"
+                     [ ("resource", Json.String id) ]
+                     ("Session already exists: " ^ id))
+            | Error message -> (
+                (* import_into error strings: parent lookup and
+                   message-id conflicts keep their HTTP shapes. *)
+                let prefix = "Session not found: " in
+                if
+                  String.length message > String.length prefix
+                  && String.sub message 0 (String.length prefix) = prefix
+                then
+                  Error
+                    (session_not_found
+                       (String.sub message (String.length prefix)
+                          (String.length message - String.length prefix)))
+                else Error (invalid_request message)))
       | _ -> Error (invalid_request ~field:"info" "info.id is required"))
   | _ ->
       Error (invalid_request "info and messages are required")

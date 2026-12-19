@@ -402,7 +402,12 @@ let info_json ?project_id ?directory session =
      appended last: ..., time, title, subpath, metadata,
      permissions, revert, location (dual-serve v2.5.1, par114). *)
   let fields =
-    opt "subpath" (Option.map (fun v -> Json.String v) session.subpath) fields
+    (* Info omits the empty (root) subpath; created carries "". *)
+    opt "subpath"
+      (match session.subpath with
+      | Some subpath when subpath <> "" -> Some (Json.String subpath)
+      | _ -> None)
+      fields
   in
   let fields =
     opt "metadata"
