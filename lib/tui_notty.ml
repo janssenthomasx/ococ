@@ -1192,14 +1192,61 @@ let write_stdout_early text =
     ignore (Unix.write Unix.stdout bytes 0 (Bytes.length bytes))
   with Unix.Unix_error _ -> ()
 
+(* Terminal-mode restore on every exit path. The original's exit
+   sequence (captured from the v2.5.1 binary in a pty) turns off
+   mouse tracking (1003/1002/1000/1006), bracketed paste (2004)
+   and the alternate screen (1049), resets the cursor style and
+   shows the cursor. Ours additionally pops the kitty keyboard
+   stack and clears the modes notty enables (1005/1015) plus
+   focus (1004) and synchronized output (2026), so a crash or
+   kill mid-turn cannot leave the shell eating SGR mouse reports
+   (35;52;24M...) at the prompt. Emitted on normal release, from
+   at_exit (uncaught exception / exit), and from a C signal
+   handler for SIGINT/SIGTERM/SIGHUP/SIGQUIT and crash signals
+   (SIGSEGV/SIGABRT/SIGBUS/SIGFPE), where OCaml handlers never
+   run. The C handler is armed only while a term is active, so
+   editor suspend and non-TUI commands are unaffected. *)
+let restore_sequence =
+  "\027[<u"
+  ^ "\027[?1003l\027[?1002l\027[?1000l\027[?1005l\027[?1015l\
+     \027[?1006l"
+  ^ "\027[?2004l\027[?1004l\027[?2026l\027[?1049l"
+  ^ "\027[0 q\027[?25h\027[0m"
+
+external term_restore_install : string -> unit
+  = "ocaml_term_restore_install"
+
+external term_restore_set_active : bool -> unit
+  = "ocaml_term_restore_set_active"
+
+let term_active = ref false
+let restore_installed = ref false
+
+let install_term_restore () =
+  if not !restore_installed then begin
+    restore_installed := true;
+    (* Capture the pre-TUI termios before raw mode is set. *)
+    (try term_restore_install restore_sequence with _ -> ());
+    at_exit (fun () ->
+        if !term_active then begin
+          term_active := false;
+          write_stdout_early restore_sequence
+        end)
+  end
+
 let create_term ?(mouse = true) () =
+  install_term_restore ();
   disable_cr_translation ();
   let term = Notty_unix.Term.create ~mouse ~bpaste:true () in
   if mouse then write_stdout_early "\027[?1003h";
+  term_active := true;
+  (try term_restore_set_active true with _ -> ());
   term
 
 let release_term term =
-  write_stdout_early "\027[?1003l";
+  term_active := false;
+  (try term_restore_set_active false with _ -> ());
+  write_stdout_early restore_sequence;
   Notty_unix.Term.release term;
   match !saved_tc with
   | Some tc ->
@@ -1213,7 +1260,9 @@ let release_term term =
 let resume_term term =
   disable_cr_translation ();
   Notty_unix.Term.refresh term;
-  write_stdout_early "\027[?1003h"
+  write_stdout_early "\027[?1003h";
+  term_active := true;
+  try term_restore_set_active true with _ -> ()
 
 (* Plain return only: CR arrives as ASCII 'M' + ctrl alone.
    Modified return (shift/ctrl/alt+return, input.newline) is
