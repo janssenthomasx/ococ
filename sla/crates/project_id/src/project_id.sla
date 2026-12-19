@@ -39,17 +39,6 @@ fn pi_msg_byte(text: Str, total: u64, i: u64) -> u64 {
 
 fn pi_w_at(w: Vec<u64>, i: i64) -> u64 { return w[i]; }
 
-fn pi_hex8(x: u64) -> Str {
-    let out: Vec<u8> = Vec::new();
-    let i: i64 = 0;
-    while i < 8 {
-        let d: u64 = (x >> ((7 - i) * 4 as u64)) & 15;
-        if d < 10 { out.push((48 + d) as u8); } else { out.push((87 + d) as u8); };
-        i = i + 1;
-    }
-    return str_from_vec(out);
-}
-
 fn pi_sha1_hex(text: Str) -> Str {
     let len: u64 = text.len;
     let pad_len: u64 = (56 + 64 - ((len + 1) % 64)) % 64;
@@ -118,13 +107,18 @@ fn pi_sha1_hex(text: Str) -> Str {
         h = nh;
         block = block + 1;
     }
-    let out: Str = str_empty();
+    let out: Vec<u8> = Vec::new();
     let i: i64 = 0;
     while i < 5 {
-        out = str_cat(out, pi_hex8(h[i]));
+        let k: i64 = 0;
+        while k < 8 {
+            let d: u64 = (h[i] >> ((7 - k) * 4 as u64)) & 15;
+            if d < 10 { out.push((48 + d) as u8); } else { out.push((87 + d) as u8); };
+            k = k + 1;
+        }
         i = i + 1;
     }
-    return out;
+    return str_from_vec(out);
 }
 
 // --- string helpers (OCaml String.trim / lowercase_ascii) ---
@@ -158,22 +152,24 @@ fn pi_sub_eq(s: Str, start: u64, lit: string) -> bool {
     return str_equal(str_sub(s, start, l.len), l);
 }
 
-fn pi_strip_leading_slashes(s: Str) -> Str {
-    let i: u64 = 0;
-    while i < s.len && str_byte(s, i) == 47 { i = i + 1; };
-    return str_sub(s, i, s.len - i);
-}
-
-fn pi_strip_trailing_slashes(s: Str) -> Str {
+// leading=true strips leading slashes, false trailing (one
+// two-parameter function instead of two one-parameter ones:
+// the frontend's same-signature cap, GAPS.md G8).
+fn pi_strip_slashes(s: Str, leading: bool) -> Str {
+    if leading {
+        let i: u64 = 0;
+        while i < s.len && str_byte(s, i) == 47 { i = i + 1; };
+        return str_sub(s, i, s.len - i);
+    };
     let hi: u64 = s.len;
     while hi > 0 && str_byte(s, hi - 1) == 47 { hi = hi - 1; };
     return str_sub(s, 0, hi);
 }
 
 fn pi_parts(host: Str, name: Str) -> Option<Str> {
-    let n: Str = pi_strip_trailing_slashes(pi_strip_leading_slashes(name));
+    let n: Str = pi_strip_slashes(pi_strip_slashes(name, true), false);
     if n.len >= 4 && pi_sub_eq(n, n.len - 4, ".git") {
-        n = pi_strip_trailing_slashes(str_sub(n, 0, n.len - 4));
+        n = pi_strip_slashes(str_sub(n, 0, n.len - 4), false);
     };
     if host.len == 0 || n.len == 0 { return None; };
     return Some(str_cat(str_cat(pi_lowercase(host), pi_lit("/")), n));
