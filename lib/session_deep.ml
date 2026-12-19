@@ -550,6 +550,14 @@ let promote_inbox_locked ?(reach = `Steer) state (session : Session.t) =
 
 let admit_locked ?(wake_on_restart = false) state ~time_created ~session_id ~id ~kind ~payload ~delivery
     ~admitted_after =
+  (* Idempotent by id: a prompt parked by queue_submitted and
+     re-admitted by a second drain/ask path must not land in
+     the inbox twice and replay as a duplicate user message. *)
+  match
+    List.find_opt (fun (item : inbox_item) -> item.id = id) !(state.inbox)
+  with
+  | Some existing -> existing
+  | None ->
   let enqueued_seq = !(state.next_seq) in
   state.next_seq := enqueued_seq + 1;
   let item =

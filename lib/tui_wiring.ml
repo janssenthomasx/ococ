@@ -2253,8 +2253,19 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
         let rec wait () =
           draw ~force:true ();
           let event = next_event () in
-          let next, action = Tui_app.step_term_event !state event in
-          state := next;
+          (* step under the state lock like the main loop and the
+             drive poller: an unlocked read-modify-write here
+             raced the poller/ticker and could resurrect the
+             composer text a submit had just cleared, sending
+             the same prompt twice *)
+          let action =
+            Tui_app.with_state_lock (fun () ->
+                let next, action =
+                  Tui_app.step_term_event !state event
+                in
+                state := next;
+                action)
+          in
           match action with
           | Tui_app.Permission_reply reply ->
               state := Tui_app.set_permission_owner !state None;

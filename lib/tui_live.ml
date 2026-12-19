@@ -1570,9 +1570,9 @@ let drive ?(on_render = fun _ -> ()) ?(ask = fun _ -> (Permission.Reject, None))
   in
   if !interrupted then begin
     state := interrupt_turn !state;
+    on_render !state;
     on_settle
       (Option.value !state.turn_session ~default:!state.app.tui.session);
-    on_render !state;
     (!state, Error "interrupted")
   end
   else
@@ -1582,16 +1582,18 @@ let drive ?(on_render = fun _ -> ()) ?(ask = fun _ -> (Permission.Reject, None))
           Option.value !state.turn_session ~default:!state.app.tui.session
         in
         let state, _ = fail_turn !state message in
-        on_settle session;
         on_render state;
+        on_settle session;
         (state, Error message)
     | Ok () ->
         let session =
           Option.value !state.turn_session ~default:!state.app.tui.session
         in
         let state, error = finish_turn !state in
-        on_settle session;
+        (* paint the final frame before the settle persist: a
+           slow save must not freeze the completed answer *)
         on_render state;
+        on_settle session;
         (match error with
          | Some message -> (state, Error message)
          | None -> (state, Ok ()))

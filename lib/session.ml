@@ -174,8 +174,25 @@ let is_exact_root_fallback session =
 
 let touch session = session.time_updated <- Message.now_ms ()
 
+(* Idempotent by message id: the same admitted prompt can reach
+   history through more than one path (inbox promote at a step
+   boundary, dequeue admit at settle, a wake drain beside the
+   TUI drive, settle persist + reload). Re-adding an id already
+   in history replaces it in place instead of duplicating the
+   row (user prompt sent twice, 0.1.57). *)
 let add_message session message =
-  session.messages_rev <- message :: session.messages_rev;
+  let id = Message.id message in
+  if
+    List.exists
+      (fun existing -> Message.id existing = id)
+      session.messages_rev
+  then
+    session.messages_rev <-
+      List.map
+        (fun existing ->
+          if Message.id existing = id then message else existing)
+        session.messages_rev
+  else session.messages_rev <- message :: session.messages_rev;
   touch session;
   message
 

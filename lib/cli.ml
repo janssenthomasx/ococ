@@ -4743,11 +4743,15 @@ let project_worktree_of ctx project_id =
       | _ -> None)
   | None -> None
 
-(* Persist is a full-history rewrite (delete + reinsert): two
-   concurrent persists (title thread vs turn settle, compaction
-   settle vs notice) could interleave and the older snapshot
-   would erase the newest messages. Serialize, and snapshot
-   inside the lock. *)
+(* Persist is incremental (only new/changed messages rewrite),
+   but two concurrent persists (title thread vs turn settle,
+   compaction settle vs notice) could still interleave and the
+   older snapshot would erase the newest messages. Serialize,
+   and snapshot inside the lock. Failure is never swallowed:
+   retry, then log -- a silently dropped settle persist is
+   lost history on refresh. The incremental cache only
+   advances on success, so the next persist retries the same
+   messages. *)
 let persist_mutex = Mutex.create ()
 
 let persist_session ctx session =
@@ -4757,7 +4761,23 @@ let persist_session ctx session =
       Mutex.lock persist_mutex;
       Fun.protect
         ~finally:(fun () -> Mutex.unlock persist_mutex)
-        (fun () -> ignore (Store_wiring.put_session wired session))
+        (fun () ->
+          let rec attempt n =
+            match Store_wiring.put_session wired session with
+            | Ok _ -> ()
+            | Error error ->
+                if n < 3 then begin
+                  Thread.delay (0.05 *. float_of_int n);
+                  attempt (n + 1)
+                end
+                else
+                  append_log_line
+                    (Printf.sprintf
+                       "persist_session failed session=%s error=%s"
+                       session.Session.id
+                       (Store_wiring.error_to_string error))
+          in
+          attempt 1)
 
 let recent_model ctx =
   Session_store.list ctx.store ~parent:Session_store.Root ~limit:50 ()

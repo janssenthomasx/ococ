@@ -1028,15 +1028,15 @@ let run ?(ask = default_ask) ?(on_frame = fun _ -> ())
     match transport request emit ask_with_footer with
     | Ok () -> (
         let next_state, next, _error = finish_turn !state in
-        on_settle request.session;
         state := next_state;
         on_frame !state;
+        on_settle request.session;
         match next with Some prompt -> run_prompt prompt | None -> ())
     | Error message -> (
         let next_state, next, _error = fail_turn !state message in
-        on_settle request.session;
         state := next_state;
         on_frame !state;
+        on_settle request.session;
         match next with Some prompt -> run_prompt prompt | None -> ())
   in
   let submitted, action = submit_text !state text in
@@ -1469,10 +1469,10 @@ let rec engine_run_loop engine (prompt : Mini_service.prompt) =
   engine.seq <- engine.seq + 1;
   let seq = engine.seq in
   Mutex.unlock engine.mutex;
-  (* settled assistant message is in the session now; persist
-     before promoting/painting on, like the original runner *)
-  if not prompt.shell then engine.on_settle request.session;
+  (* paint the settled frame first, then persist: a slow save
+     must not freeze the completed answer *)
   engine.on_frame seq state;
+  if not prompt.shell then engine.on_settle request.session;
   match next with
   | Some prompt -> engine_run_loop engine prompt
   | None -> ()

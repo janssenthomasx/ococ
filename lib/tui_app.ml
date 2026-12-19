@@ -2166,9 +2166,12 @@ let diff_base_dialog state ~status names =
 (* routes/session openQueuedPrompts: this session's queued
    prompts in order, footer "i of n", actions delete (ctrl+d) /
    undo (ctrl+u); select steers (runs next). *)
-let pending_in_history state entry =
-  Session.history (tui state).Tui.session
+let pending_in_session session entry =
+  Session.history session
   |> List.exists (fun message -> Message.id message = entry.pending_id)
+
+let pending_in_history state entry =
+  pending_in_session (tui state).Tui.session entry
 
 (* This session's still-pending prompts: a steer promoted at a
    step boundary is already a history row, not pending. *)
@@ -6511,12 +6514,21 @@ let diff_base_timeout state =
    prompt; the rest stay parked for the next settle. A prompt
    typed for another session stays held until that session is
    current again. Entries already promoted into history drop. *)
-let next_pending state session_id =
+(* [session] is the drain target: promoted-into-history must be
+   judged against that session, not whichever tab is current --
+   after a tab switch the current history lacks the promoted
+   steer, so the entry survived and re-drove the same prompt. *)
+let next_pending ?session state session_id =
+  let in_history entry =
+    match session with
+    | Some session -> pending_in_session session entry
+    | None -> pending_in_history state entry
+  in
   let queued =
     List.filter
       (fun entry ->
         entry.pending_session_id <> session_id
-        || not (pending_in_history state entry))
+        || not (in_history entry))
       state.queued
   in
   let mine =
@@ -6693,8 +6705,15 @@ let queue_submitted state text =
       pending_admitted_at = admitted_at;
     }
   in
-  !pending_admit_hook entry;
-  { state with queued = state.queued @ [ entry ] }
+  if
+    List.exists
+      (fun e -> e.pending_id = entry.pending_id)
+      state.queued
+  then state
+  else begin
+    !pending_admit_hook entry;
+    { state with queued = state.queued @ [ entry ] }
+  end
 
 let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
     ?poll_interrupt ?poll_event ?on_pending_action ?on_settle ~transport
@@ -6942,7 +6961,9 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
                session even if another tab is current now. *)
             let next_entry target_id target_session =
               with_state_lock (fun () ->
-                  match next_pending !state target_id with
+                  match
+                    next_pending ~session:target_session !state target_id
+                  with
                   | next_state, Some entry ->
                       state := next_state;
                       let admit_state =

@@ -126,6 +126,15 @@ type t = {
      its pipes; scheduler/heartbeat/watch threads share the store
      with handlers, so scripts serialize here. *)
   mutex : Mutex.t;
+  (* Incremental save cache: session_id -> message_id ->
+     (physical message, seq) as last written/loaded. Messages
+     are immutable records, so physical identity means the row
+     (data, parts, assets, blob refs) is already in the DB.
+     Without this every settle persist deleted and reinserted
+     the whole history, freezing the UI at final on long
+     sessions (0.1.57). *)
+  saved_messages :
+    (string, (string, Message.t * int) Hashtbl.t) Hashtbl.t;
 }
 
 (* projector session delete: repl.releaseSession per deleted
@@ -801,6 +810,7 @@ let open_store ?(sqlite3 = "sqlite3") ?(schema = true) path =
       in_transaction = false;
       bootstrapped = false;
       mutex = Mutex.create ();
+      saved_messages = Hashtbl.create 16;
     }
   in
   match connect store with Ok () -> Ok store | Error e -> Error e
@@ -1814,6 +1824,10 @@ let append_message store session_id message =
       ^ " WHERE id = " ^ sql_text session_id ^ ";\nCOMMIT;"
     in
     let* _ = exec store script in
+    (match Hashtbl.find_opt store.saved_messages session_id with
+     | Some cache ->
+         Hashtbl.replace cache (Message.id message) (message, seq)
+     | None -> ());
     Ok seq
 
 let decode_message_row store = function
@@ -2221,42 +2235,125 @@ let delete_message store message_id =
     Ok true
 
 (* Row plus full history replacement, in one transaction. *)
+(* Incremental save: only new/changed messages are deleted and
+   reinserted (with their parts/assets/blob refs), seq-only
+   moves are UPDATEs, vanished messages are deleted. The old
+   full-history delete+reinsert ran on every turn settle (and
+   every intermediate step persist), so final completion froze
+   for a duration proportional to the whole conversation
+   (0.1.57). Unchanged detection is physical identity of the
+   immutable message record against the last written/loaded
+   copy; a cache miss (first save of a session this store has
+   not loaded) rewrites that message, never loses it. *)
 let save_session store ?location (session : Session.t) =
   let* _ = put_session store ?location session in
+  let session_id = session.Session.id in
   let history = Session.history session in
-  let* stored_history =
+  let cache =
+    match Hashtbl.find_opt store.saved_messages session_id with
+    | Some cache -> cache
+    | None ->
+        let cache = Hashtbl.create 64 in
+        Hashtbl.replace store.saved_messages session_id cache;
+        cache
+  in
+  let indexed = List.mapi (fun seq message -> (seq, message)) history in
+  let present = Hashtbl.create 64 in
+  List.iter
+    (fun (_, message) -> Hashtbl.replace present (Message.id message) ())
+    indexed;
+  let deleted =
+    Hashtbl.fold
+      (fun id _ acc -> if Hashtbl.mem present id then acc else id :: acc)
+      cache []
+  in
+  let changed, seq_only =
     List.fold_left
-      (fun acc message ->
-        match acc with
-        | Error _ as e -> e
-        | Ok items -> (
-            match externalize_for_store store message with
-            | Ok item -> Ok (item :: items)
-            | Error _ as e -> e))
-      (Ok []) history
-    |> Result.map List.rev
+      (fun (changed, seq_only) (seq, message) ->
+        match Hashtbl.find_opt cache (Message.id message) with
+        | Some (saved, saved_seq) when saved == message ->
+            if saved_seq = seq then (changed, seq_only)
+            else (changed, (seq, message) :: seq_only)
+        | _ -> ((seq, message) :: changed, seq_only))
+      ([], []) indexed
   in
-  let old_hashes =
-    referenced_hashes store ("r.session_id = " ^ sql_text session.Session.id)
-  in
-  let script =
-    "BEGIN IMMEDIATE;\nDELETE FROM session_asset WHERE session_id = "
-    ^ sql_text session.Session.id ^ ";\n"
-    ^ release_refs_sql ("session_id = " ^ sql_text session.Session.id)
-    ^ "\nDELETE FROM session_message WHERE session_id = "
-    ^ sql_text session.Session.id ^ ";\n"
-    ^ String.concat "\n"
-        (List.mapi
-           (fun seq (stored, blobs) ->
-             message_insert_sql session.Session.id seq stored ^ "\n"
-             ^ blob_refs_sql store session.Session.id seq stored blobs ^ "\n"
-             ^ asset_rows_sql store session.Session.id seq stored)
-           stored_history)
-    ^ "\nCOMMIT;"
-  in
-  let* _ = exec store script in
-  release_blob_files store old_hashes;
-  Ok session
+  let changed = List.rev changed in
+  if changed = [] && seq_only = [] && deleted = [] then Ok session
+  else
+    let* stored_changed =
+      List.fold_left
+        (fun acc (seq, message) ->
+          match acc with
+          | Error _ as e -> e
+          | Ok items -> (
+              match externalize_for_store store message with
+              | Ok (stored, blobs) -> Ok ((seq, stored, blobs) :: items)
+              | Error _ as e -> e))
+        (Ok []) changed
+      |> Result.map List.rev
+    in
+    let touched_ids =
+      deleted @ List.map (fun (_, message) -> Message.id message) changed
+    in
+    let old_hashes =
+      match touched_ids with
+      | [] -> []
+      | ids ->
+          referenced_hashes store
+            ("r.session_id = " ^ sql_text session_id
+             ^ " AND r.message_id IN ("
+             ^ String.concat ", " (List.map sql_text ids)
+             ^ ")")
+    in
+    let delete_message_sql id =
+      "DELETE FROM session_asset WHERE session_id = "
+      ^ sql_text session_id ^ " AND message_id = " ^ sql_text id
+      ^ ";\n"
+      ^ release_refs_sql
+          ("session_id = " ^ sql_text session_id
+           ^ " AND message_id = " ^ sql_text id)
+      ^ "\nDELETE FROM session_part WHERE session_id = "
+      ^ sql_text session_id ^ " AND message_id = " ^ sql_text id
+      ^ ";\nDELETE FROM session_message WHERE session_id = "
+      ^ sql_text session_id ^ " AND id = " ^ sql_text id ^ ";"
+    in
+    let script =
+      "BEGIN IMMEDIATE;\n"
+      ^ String.concat "\n" (List.map delete_message_sql touched_ids)
+      ^ "\n"
+      ^ String.concat "\n"
+          (List.map
+             (fun (seq, stored, blobs) ->
+               message_insert_sql session_id seq stored ^ "\n"
+               ^ blob_refs_sql store session_id seq stored blobs ^ "\n"
+               ^ asset_rows_sql store session_id seq stored)
+             stored_changed)
+      ^ "\n"
+      ^ String.concat "\n"
+          (List.map
+             (fun (seq, message) ->
+               let id = sql_text (Message.id message) in
+               "UPDATE session_message SET seq = " ^ sql_int seq
+               ^ " WHERE session_id = " ^ sql_text session_id
+               ^ " AND id = " ^ id
+               ^ ";\nUPDATE session_asset SET seq = " ^ sql_int seq
+               ^ " WHERE session_id = " ^ sql_text session_id
+               ^ " AND message_id = " ^ id
+               ^ ";\nUPDATE blob_ref_v2 SET seq = " ^ sql_int seq
+               ^ " WHERE session_id = " ^ sql_text session_id
+               ^ " AND message_id = " ^ id ^ ";")
+             seq_only)
+      ^ "\nCOMMIT;"
+    in
+    let* _ = exec store script in
+    (* cache only after the write lands *)
+    List.iter (fun id -> Hashtbl.remove cache id) deleted;
+    List.iter
+      (fun (seq, message) ->
+        Hashtbl.replace cache (Message.id message) (message, seq))
+      indexed;
+    release_blob_files store old_hashes;
+    Ok session
 
 let get_session store session_id =
   let* row =
@@ -2271,6 +2368,13 @@ let get_session store session_id =
         messages store session_id ~order:Session_store.Asc ()
       in
       session.Session.messages_rev <- List.rev history;
+      (* loaded rows are the incremental-save baseline *)
+      let cache = Hashtbl.create 64 in
+      List.iteri
+        (fun seq message ->
+          Hashtbl.replace cache (Message.id message) (message, seq))
+        history;
+      Hashtbl.replace store.saved_messages session_id cache;
       Ok (Some session)
 
 (* Session row without history, like a [list_sessions] entry: the
@@ -2425,6 +2529,9 @@ let remove_session store session_id =
     ignore
       (exec store
          "DELETE FROM codemode_repl_blob WHERE hash NOT IN (SELECT hash FROM codemode_repl_blob_ref);");
+    List.iter
+      (fun id -> Hashtbl.remove store.saved_messages id)
+      (session_id :: descendant_ids);
     List.iter !repl_release_hook (session_id :: descendant_ids);
     release_blob_files store hashes;
     Ok ()
