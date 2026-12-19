@@ -215,6 +215,10 @@ type state = {
   pip_moved : (int * int) option;
   media_tick_at : float;
   shell_copied : Tui_screens.shell_copy option;
+  (* DialogShellOutput target: (shell job id, last poll epoch);
+     shell-tab.tsx select opens it, dialog-shell-output.tsx polls
+     shell.get + shell.output every 1s while open *)
+  shell_job : (string * float) option;
   error_copied : bool;
   stash_to_delete : string option;
   workspace_to_delete : string option;
@@ -1290,6 +1294,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       pip_moved = None;
       media_tick_at = 0.;
       shell_copied = None;
+      shell_job = None;
       error_copied = false;
       stash_to_delete = None;
       workspace_to_delete = None;
@@ -2539,6 +2544,78 @@ let open_panel state kind =
            else state.screens.terminal_lines)
   in
   { state with panel = Some (kind, panel); dialog = None }
+
+(* DialogShellOutput (shell-tab.tsx select / mouse-up on a running
+   shell entry; component/dialog-shell-output.tsx): command +
+   status header, output tail page (last 64KiB, omitted marker),
+   1s poll while open. The in-process shell job carries its output
+   file path (tool_bash background register), so the tail read is
+   bounded to the page size, never the whole file. *)
+let shell_view_of_job (job : Background_jobs.job) =
+  let output, omitted, error =
+    match job.path with
+    | None -> (Some "", false, None)
+    | Some path -> (
+        try
+          let fd = Unix.openfile path [ Unix.O_RDONLY; Unix.O_CLOEXEC ] 0 in
+          Fun.protect
+            ~finally:(fun () -> Unix.close fd)
+            (fun () ->
+              let size = (Unix.fstat fd).Unix.st_size in
+              let start = max 0 (size - Tui_screens.shell_page_bytes) in
+              ignore (Unix.lseek fd start Unix.SEEK_SET);
+              let buffer = Bytes.create (size - start) in
+              let rec fill offset =
+                if offset < Bytes.length buffer then
+                  let read =
+                    Unix.read fd buffer offset (Bytes.length buffer - offset)
+                  in
+                  if read > 0 then fill (offset + read) else offset
+                else offset
+              in
+              let length = fill 0 in
+              ( Some (Bytes.sub_string buffer 0 length),
+                start > 0,
+                None ))
+        with Unix.Unix_error (Unix.ENOENT, _, _) ->
+          (None, false, Some Tui_screens.shell_missing)
+        | Unix.Unix_error _ -> (None, false, Some Tui_screens.shell_retrying))
+  in
+  let exit_code =
+    match List.assoc_opt "exit" !(job.notice_metadata) with
+    | Some (Json.Number text) -> int_of_string_opt text
+    | _ -> None
+  in
+  let status =
+    match job.status with
+    | Background_jobs.Running -> Tui_screens.Shell_running
+    | Background_jobs.Cancelled -> Tui_screens.Shell_killed
+    | Background_jobs.Completed | Background_jobs.Error_status ->
+        Tui_screens.Shell_exited exit_code
+  in
+  {
+    Tui_screens.shell_command = Option.value job.command ~default:"";
+    shell_status = status;
+    shell_output = output;
+    shell_omitted = omitted;
+    shell_error = error;
+  }
+
+let open_shell_output state job_id =
+  let session_id = (tui state).Tui.session.Session.id in
+  match Background_jobs.find session_id job_id with
+  | Some job when job.kind = Background_jobs.Shell ->
+      open_panel
+        {
+          state with
+          screens =
+            { state.screens with shell_view = Some (shell_view_of_job job) };
+          shell_job = Some (job_id, Unix.gettimeofday ());
+          shell_copied = None;
+          screen_scroll = 0;
+        }
+        Shell_output
+  | _ -> state
 
 (* DialogUsage: structured limits open the DialogSelect; loading /
    signed-out / session lines keep the info panel. *)
@@ -5672,6 +5749,43 @@ let request_permission state request =
 
 let tick ?now state =
   let now = Option.value now ~default:(Unix.gettimeofday ()) in
+  let state =
+    (* DialogShellOutput 1s poll (dialog-shell-output.tsx): while
+       the panel is open, re-read the job tail; a vanished job
+       shows the missing-output error, identity between polls *)
+    match (state.panel, state.shell_job) with
+    | Some (Shell_output, _), Some (job_id, last)
+      when now -. last >= 1.0 ->
+        let session_id = (tui state).Tui.session.Session.id in
+        let view =
+          match Background_jobs.find session_id job_id with
+          | Some job -> shell_view_of_job job
+          | None ->
+              let previous =
+                Option.value state.screens.shell_view
+                  ~default:
+                    {
+                      Tui_screens.shell_command = "";
+                      shell_status = Tui_screens.Shell_exited None;
+                      shell_output = None;
+                      shell_omitted = false;
+                      shell_error = None;
+                    }
+              in
+              {
+                previous with
+                Tui_screens.shell_error = Some Tui_screens.shell_missing;
+              }
+        in
+        open_panel
+          {
+            state with
+            screens = { state.screens with shell_view = Some view };
+            shell_job = Some (job_id, now);
+          }
+          Shell_output
+    | _ -> state
+  in
   let state =
     (* Title generation lands on the session object beside the
        turn (session/title.ts); the tab is a snapshot, so fold
@@ -14049,6 +14163,20 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
               (match action with
                | Tui_sidebar.Composer_continue -> (state, Continue)
                | Tui_sidebar.Close_composer -> (state, Continue)
+               | Tui_sidebar.Select_entry (Tui_sidebar.Shell, index) -> (
+                   (* shell-tab.tsx composer.shell.select (return):
+                      dialog.replace(DialogShellOutput) for the
+                      selected running shell *)
+                   match
+                     List.nth_opt
+                       (Option.value
+                          (List.assoc_opt Tui_sidebar.Shell
+                             state.composer.entry_ids)
+                          ~default:[])
+                       index
+                   with
+                   | Some job_id -> (open_shell_output state job_id, Continue)
+                   | None -> (state, Continue))
                | Tui_sidebar.Select_entry (tab, index) ->
                    (state, Composer_select (tab, index))
                | Tui_sidebar.Interrupt_entry (tab, index) ->
