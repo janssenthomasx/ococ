@@ -1,0 +1,4 @@
+name = "network_guard"
+deps = ["str_util"]
+entry = "src/network_guard.sla"
+oracle = "lib/network_guard.ml"

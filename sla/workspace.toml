@@ -49,5 +49,9 @@ members = [
 >>>>>>> 0a4fa8c (sla: port Web_shell_snapshot (web_shell_snapshot.ml) with differential harness)
 =======
     "json",
+<<<<<<< HEAD
 >>>>>>> 937cd96 (sla: port Json find/as_* face (json.ml) with differential harness; GAPS G10-G11)
+=======
+    "network_guard",
+>>>>>>> d88a22b (sla: port Network_guard (network_guard.ml) with differential harness)
 ]

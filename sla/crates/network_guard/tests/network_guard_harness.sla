@@ -1,0 +1,115 @@
+// Differential harness for the network_guard crate. The fetch
+// dispatch mirrors test_ut_core25's fetch: Ok ("real:" ^ url).
+@import "../src/network_guard.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn host_line(tag: Str, url: Str) {
+    let line: Str = str_cat(tag, lit(" host "));
+    line = str_cat(line, esc(url));
+    line = str_cat(line, lit(" -> "));
+    line = str_cat(line, esc(network_guard_hostname_of_url(url)));
+    line = str_cat(line, lit(" loop="));
+    line = str_cat(line, if network_guard_is_loopback_url(url) { lit("true") } else { lit("false") });
+    str_println(line);
+}
+
+fn hosts_a() {
+    host_line(lit("H00"), lit("https://models.opencode.ai/api.json"));
+    host_line(lit("H01"), lit("http://127.0.0.1:1234/"));
+    host_line(lit("H02"), lit("http://localhost:4096/x"));
+    host_line(lit("H03"), lit("http://[::1]:4096/x"));
+    host_line(lit("H04"), lit("https://example.invalid/"));
+    host_line(lit("H05"), lit("localhost"));
+    host_line(lit("H06"), lit("LOCALHOST"));
+    host_line(lit("H07"), lit("http://LOCALHOST:80/"));
+    host_line(lit("H08"), lit("http://127.0.0.1.evil.com/"));
+    host_line(lit("H09"), lit("http://user:pass@example.com:8080/p?q=1"));
+    host_line(lit("H10"), lit("http://user@[::1]:8080/"));
+    host_line(lit("H11"), lit("http://[::1"));
+    host_line(lit("H12"), lit("a:b"));
+    host_line(lit("H13"), lit("://x"));
+    host_line(lit("H14"), lit(""));
+}
+
+fn hosts_b() {
+    host_line(lit("H15"), lit("http://"));
+    host_line(lit("H16"), lit("http://a@b@c/"));
+    host_line(lit("H17"), lit("ftp://127.0.0.1:21/x"));
+    host_line(lit("H18"), lit("::1"));
+    host_line(lit("H19"), lit("http://::1/"));
+    host_line(lit("H20"), lit("https://sub.localhost/"));
+    host_line(lit("H21"), lit("http://127.0.0.1:1234"));
+    host_line(lit("H22"), lit("http:/one-slash"));
+    host_line(lit("H23"), lit("x://[fe80::1%25eth0]:9/"));
+    host_line(lit("H24"), lit("http://example.com@127.0.0.1/"));
+    host_line(lit("H25"), lit("http://127.0.0.1@example.com/"));
+    host_line(lit("H26"), lit("http://[]/"));
+    host_line(lit("H27"), lit("http://[a]b/"));
+    host_line(lit("H28"), lit("http://a:b:c/"));
+    host_line(lit("H29"), lit("http://h/p@th"));
+}
+
+// Caller-side dispatch mirroring the OCaml refuse_network call:
+// refused -> Error message; otherwise fetch runs.
+fn refuse_line(tag: Str, violations: Vec<Str>, method: Str, url: Str) -> Vec<Str> {
+    let outcome: GuardOutcome = network_guard_refuse(violations, method, url);
+    let line: Str = str_cat(tag, lit(" refuse "));
+    line = str_cat(line, esc(method));
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, esc(url));
+    line = str_cat(line, lit(" -> "));
+    if outcome.refused {
+        line = str_cat(line, lit("Error "));
+        line = str_cat(line, esc(outcome.message));
+    } else {
+        line = str_cat(line, lit("Ok real:"));
+        line = str_cat(line, esc(url));
+    };
+    line = str_cat(line, lit(" violations="));
+    line = str_cat(line, lit(format("{}", len(outcome.violations))));
+    str_println(line);
+    return outcome.violations;
+}
+
+fn main() {
+    hosts_a();
+    hosts_b();
+    let violations: Vec<Str> = Vec::new();
+    violations = refuse_line(lit("R0"), violations, lit("GET"), lit("https://models.opencode.ai/api.json"));
+    violations = refuse_line(lit("R1"), violations, lit("POST"), lit("https://example.invalid/"));
+    violations = refuse_line(lit("R2"), violations, lit("GET"), lit("http://127.0.0.1:1234/"));
+    violations = refuse_line(lit("R3"), violations, lit("DELETE"), lit("http://[::1]/x"));
+    violations = refuse_line(lit("R4"), violations, lit("PUT"), lit("http://localhost.evil.com/"));
+    let line: Str = lit("R5 violations-list -> ");
+    let i: i64 = 0;
+    while i < len(violations) {
+        if i > 0 { line = str_cat(line, lit(" | ")); };
+        line = str_cat(line, esc(violations[i]));
+        i = i + 1;
+    }
+    str_println(line);
+}

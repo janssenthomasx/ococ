@@ -1,0 +1,91 @@
+// Network_guard -- SLA port of lib/network_guard.ml (test harness
+// network guard): non-loopback requests are refused with a
+// recorded violation; loopback passes to the real fetch.
+//
+// The OCaml signature is
+//   refuse_network ~violations ~fetch ~method_ url
+// where violations is a string list ref and fetch is a callback.
+// SLA has no first-class functions or refs (GAPS G10), so the
+// port splits the boundary: network_guard_refuse performs the
+// guard decision and threads the violations list; the caller
+// dispatches the real fetch exactly when refused is false. The
+// observable behavior (which requests reach fetch, the violation
+// message text, append order) is identical.
+@import "../../str_util/src/str_util.sla"
+
+fn ng_rfind_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = (s.len as i64) - 1;
+    while i >= 0 {
+        if str_byte(s, i as u64) == byte { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn ng_sub_from(s: Str, start: u64) -> Str {
+    return str_sub(s, start, s.len - start);
+}
+
+fn ng_strip_scheme(url: Str) -> Str {
+    let i: i64 = str_find_byte(url, 0, 58);
+    if i >= 0 && (i + 2) < (url.len as i64) {
+        let slashes: Str = str_sub(url, (i + 1) as u64, 2);
+        if str_equal(slashes, str_from_string("//")) {
+            return ng_sub_from(url, (i + 3) as u64);
+        };
+    };
+    return url;
+}
+
+fn ng_authority(rest: Str) -> Str {
+    let i: i64 = str_find_byte(rest, 0, 47);
+    let authority: Str = rest;
+    if i >= 0 { authority = str_sub(rest, 0, i as u64); };
+    let at: i64 = ng_rfind_byte(authority, 64);
+    if at >= 0 { authority = ng_sub_from(authority, (at + 1) as u64); };
+    return authority;
+}
+
+fn network_guard_hostname_of_url(url: Str) -> Str {
+    let authority: Str = ng_authority(ng_strip_scheme(url));
+    if authority.len > 0 && str_byte(authority, 0) == 91 {
+        let i: i64 = str_find_byte(authority, 0, 93);
+        if i >= 0 { return str_sub(authority, 1, (i - 1) as u64); };
+        return authority;
+    };
+    let i: i64 = str_find_byte(authority, 0, 58);
+    if i >= 0 { return str_sub(authority, 0, i as u64); };
+    return authority;
+}
+
+fn network_guard_is_loopback_url(url: Str) -> bool {
+    let host: Str = network_guard_hostname_of_url(url);
+    if str_equal(host, str_from_string("localhost")) { return true; };
+    if str_equal(host, str_from_string("127.0.0.1")) { return true; };
+    if str_equal(host, str_from_string("::1")) { return true; };
+    return false;
+}
+
+struct GuardOutcome {
+    refused: bool,
+    message: Str,
+    violations: Vec<Str>,
+}
+
+fn ng_violation_message(method: Str, url: Str) -> Str {
+    let s: Str = str_from_string("test attempted network request: ");
+    s = str_cat(s, method);
+    s = str_cat(s, str_from_string(" "));
+    s = str_cat(s, url);
+    s = str_cat(s, str_from_string(" — provide an explicit HttpClient or disable the fetch"));
+    return s;
+}
+
+fn network_guard_refuse(violations: Vec<Str>, method: Str, url: Str) -> GuardOutcome {
+    if network_guard_is_loopback_url(url) {
+        return GuardOutcome { refused: false, message: str_empty(), violations: violations };
+    };
+    let message: Str = ng_violation_message(method, url);
+    violations.push(message);
+    return GuardOutcome { refused: true, message: message, violations: violations };
+}
