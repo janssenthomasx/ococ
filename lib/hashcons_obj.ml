@@ -37,8 +37,13 @@ module H = Hashtbl.Make (struct
   let hash a = Hashtbl.hash_param 20 100 a
 end)
 
-let share (v : 'a) : 'a =
-  let table = H.create 65536 in
+(* [sharer ()] is [share] with a table that outlives one call:
+   values shared through the same sharer share with each other.
+   A catalog decoded provider by provider is shared as each
+   provider is decoded, so the unshared ~12.7 MB catalog never
+   exists at once (startup peak, --mem 64 and below). *)
+let sharer ?(size = 65536) () : Obj.t -> Obj.t =
+  let table = H.create size in
   let rec go (o : Obj.t) : Obj.t =
     if not (Obj.is_block o) then o
     else
@@ -82,4 +87,8 @@ let share (v : 'a) : 'a =
             o
       end
   in
-  Obj.obj (go (Obj.repr v))
+  go
+
+let share (v : 'a) : 'a = Obj.obj (sharer () (Obj.repr v))
+
+let share_with (f : Obj.t -> Obj.t) (v : 'a) : 'a = Obj.obj (f (Obj.repr v))

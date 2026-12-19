@@ -1739,6 +1739,157 @@ let decode_catalog_text text =
   | Ok (catalog, _, _) -> Ok (Hashcons_obj.share catalog)
   | Error error -> Error error
 
+(* --- streamed catalog decode (--mem 64 and below) ---
+   [decode_catalog_text] still needs the whole 11 MB JSON text
+   resident, and shares only after the ~12.7 MB unshared catalog
+   exists: a ~34 MB heap high-water mark on a cold start, which by
+   itself breaks a 64 MB budget. Reading the members of the top
+   level object/array straight from a channel (gzip's stdout, a
+   cache file) and sharing each provider as it is decoded keeps
+   only one provider's text and tree plus the shared catalog live.
+   [None] on anything unusual (comments, truncation, a member that
+   does not parse); callers then fall back to the text path. *)
+exception Stream_fail
+
+let stream_members ic ~kind ~(want : string option -> bool)
+    (f : string option -> string -> unit) =
+  let chunk = 65536 in
+  let buf = Bytes.create chunk in
+  let len = ref 0 and pos = ref 0 and eof = ref false in
+  let acc = Buffer.create chunk in
+  let capturing = ref false in
+  let peek () =
+    if !pos >= !len && not !eof then begin
+      len := input ic buf 0 chunk;
+      pos := 0;
+      if !len = 0 then eof := true
+    end;
+    if !eof then '\000' else Bytes.unsafe_get buf !pos
+  in
+  let next () =
+    let c = peek () in
+    if !eof then raise Stream_fail;
+    incr pos;
+    if !capturing then Buffer.add_char acc c;
+    c
+  in
+  let rec skip_ws () =
+    match peek () with
+    | ' ' | '\t' | '\n' | '\r' -> ignore (next ()); skip_ws ()
+    | '/' -> raise Stream_fail
+    | _ -> ()
+  in
+  let rec string_body () =
+    match next () with
+    | '"' -> ()
+    | '\\' -> ignore (next ()); string_body ()
+    | _ -> string_body ()
+  in
+  let skip_value () =
+    skip_ws ();
+    match peek () with
+    | '"' -> ignore (next ()); string_body ()
+    | '{' | '[' ->
+        ignore (next ());
+        let depth = ref 1 in
+        while !depth > 0 do
+          match next () with
+          | '"' -> string_body ()
+          | '{' | '[' -> incr depth
+          | '}' | ']' -> decr depth
+          | _ -> ()
+        done
+    | '\000' -> raise Stream_fail
+    | _ ->
+        while
+          match peek () with
+          | ',' | '}' | ']' | ' ' | '\t' | '\n' | '\r' | '\000' -> false
+          | _ -> true
+        do
+          ignore (next ())
+        done
+  in
+  let key_buf = Buffer.create 64 in
+  let read_key () =
+    if peek () <> '"' then raise Stream_fail;
+    ignore (next ());
+    Buffer.clear key_buf;
+    let rec loop () =
+      match next () with
+      | '"' -> ()
+      | '\\' -> raise Stream_fail
+      | c -> Buffer.add_char key_buf c; loop ()
+    in
+    loop ();
+    Buffer.contents key_buf
+  in
+  let open_char, close_char =
+    match kind with `Object -> ('{', '}') | `Array -> ('[', ']')
+  in
+  try
+    skip_ws ();
+    if next () <> open_char then raise Stream_fail;
+    skip_ws ();
+    if peek () = close_char then ignore (next ())
+    else begin
+      let continue = ref true in
+      while !continue do
+        let key =
+          if kind = `Object then begin
+            skip_ws ();
+            let k = read_key () in
+            skip_ws ();
+            if next () <> ':' then raise Stream_fail;
+            Some k
+          end
+          else None
+        in
+        skip_ws ();
+        let keep = want key in
+        Buffer.clear acc;
+        capturing := keep;
+        skip_value ();
+        capturing := false;
+        if keep then f key (Buffer.contents acc);
+        skip_ws ();
+        match next () with
+        | ',' -> ()
+        | c when c = close_char -> continue := false
+        | _ -> raise Stream_fail
+      done
+    end;
+    skip_ws ();
+    if not (peek () = '\000' && !eof) then raise Stream_fail;
+    true
+  with Stream_fail | Failure _ | Invalid_argument _ -> false
+
+(* the provider-keyed models.dev object (bundled snapshot, fetched
+   body), decoded and shared provider by provider. [keep] filters
+   providers by id before they are parsed. *)
+let decode_catalog_channel ?(today = utc_day ()) ?(keep = fun _ -> true) ic =
+  let share = Hashcons_obj.sharer () in
+  let acc = ref [] in
+  let ok =
+    stream_members ic ~kind:`Object
+      ~want:(function Some id -> keep id | None -> true)
+      (fun _ text ->
+        match Json.parse text with
+        | Error _ -> raise Stream_fail
+        | Ok value ->
+            let value =
+              if is_v1_provider value then
+                Option.value (convert_v1_provider value) ~default:Json.Null
+              else value
+            in
+            (match decode_source_provider ~collect:false ~today value with
+             | Some (snapshot, _) ->
+                 acc := Hashcons_obj.share_with share snapshot :: !acc
+             | None -> ());
+            if String.length text > 262144 then Gc.minor ();
+            Thread.yield ())
+  in
+  if ok then Some (List.rev !acc) else None
+
 (* plugin/models-dev.ts snapshots(): deprecated aliases and models,
    non-text chat models, and Bedrock profile-only models are dropped. *)
 let bedrock_profile_only_ids =
@@ -3194,6 +3345,36 @@ let catalog_of_json_text text =
             | _ -> None)
       in
       loop [] spans
+
+(* [catalog_of_json_text] read from a channel (gunzipped cache
+   base), each snapshot shared as decoded; see [stream_members]. *)
+let catalog_of_json_channel ic =
+  let share = Hashcons_obj.sharer () in
+  let acc = ref [] in
+  let valid = function
+    | Json.Object _ as item ->
+        (match Json.find "info" item with
+         | Some (Json.Object _ as info) ->
+             Option.is_some (Option.bind (Json.find "id" info) Json.as_string)
+         | _ -> false)
+        && (match Json.find "models" item with
+            | Some (Json.Array _) -> true
+            | _ -> false)
+    | _ -> false
+  in
+  let ok =
+    stream_members ic ~kind:`Array ~want:(fun _ -> true) (fun _ text ->
+        match Json.parse text with
+        | Ok value when valid value ->
+            Thread.yield ();
+            (match snapshot_of_json value with
+             | Some snapshot ->
+                 acc := Hashcons_obj.share_with share snapshot :: !acc
+             | None -> ());
+            if String.length text > 262144 then Gc.minor ()
+        | _ -> raise Stream_fail)
+  in
+  if ok then Some (List.rev !acc) else None
 
 (* --- applying date costs / compiled snapshots --- *)
 

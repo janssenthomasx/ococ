@@ -252,6 +252,46 @@ let gunzip_text text =
       | _ -> None
       | exception Failure _ -> None)
 
+(* gzip -dc of [gz] as a channel for [f] (a streamed decode,
+   Models_catalog.stream_members): the gunzipped text, 11 MB for
+   the bundled catalog, is never one string. [None] when gzip is
+   missing, exits non-zero or [f] gives up. *)
+let gunzip_stream gz (f : in_channel -> 'a option) : 'a option =
+  match gzip_program () with
+  | None -> None
+  | Some gzip -> (
+      let tmp = Filename.temp_file "occ-cat" ".gz" in
+      Fun.protect
+        ~finally:(fun () -> try Sys.remove tmp with _ -> ())
+        (fun () ->
+          try
+            let oc = open_out_bin tmp in
+            output_string oc gz;
+            close_out oc;
+            let rd, wr = Unix.pipe ~cloexec:true () in
+            let null = Unix.openfile "/dev/null" [ Unix.O_RDWR; Unix.O_CLOEXEC ] 0 in
+            let pid =
+              Fun.protect
+                ~finally:(fun () -> Unix.close wr; Unix.close null)
+                (fun () ->
+                  Unix.create_process gzip [| gzip; "-dc"; tmp |] null wr null)
+            in
+            let ic = Unix.in_channel_of_descr rd in
+            let result =
+              Fun.protect ~finally:(fun () -> close_in_noerr ic) (fun () ->
+                  let r = f ic in
+                  (* drain on early stop so gzip is not left blocked *)
+                  (try
+                     let b = Bytes.create 65536 in
+                     while input ic b 0 65536 > 0 do () done
+                   with _ -> ());
+                  r)
+            in
+            match snd (Unix.waitpid [] pid) with
+            | Unix.WEXITED 0 -> result
+            | _ -> None
+          with Unix.Unix_error _ | Sys_error _ -> None))
+
 (* Cache base exactly as the original KV value: base64 gzipped JSON
    of the normalized snapshot array. Falls back to plain JSON text
    when gzip is unavailable so population never dies on cache write. *)
@@ -278,6 +318,12 @@ let encode_base catalog =
   | None -> Models_catalog.catalog_to_json_string catalog
 
 let decode_base base =
+  match
+    Option.bind (base64_decode base) (fun gz ->
+        gunzip_stream gz Models_catalog.catalog_of_json_channel)
+  with
+  | Some _ as streamed -> streamed
+  | None ->
   let text =
     match base64_decode base with
     | Some gz -> gunzip_text gz
@@ -783,6 +829,12 @@ let fetch_api t ~etag =
 
 let decode_bundled = function
   | Raw_gzip_base64 encoded -> (
+      match
+        Option.bind (base64_decode encoded) (fun gz ->
+            gunzip_stream gz (fun ic -> Models_catalog.decode_catalog_channel ic))
+      with
+      | Some _ as streamed -> streamed
+      | None ->
       match Option.bind (base64_decode encoded) gunzip_text with
       | Some text -> (
           match Models_catalog.decode_catalog_text text with
@@ -855,6 +907,10 @@ let read_file_catalog path =
     Fun.protect
       ~finally:(fun () -> close_in_noerr channel)
       (fun () ->
+        match Models_catalog.decode_catalog_channel channel with
+        | Some _ as streamed -> streamed
+        | None ->
+        seek_in channel 0;
         let text = really_input_string channel (in_channel_length channel) in
         match Models_catalog.decode_catalog_text text with
         | Ok catalog -> Some catalog
