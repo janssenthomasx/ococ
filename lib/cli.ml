@@ -2759,15 +2759,20 @@ let load_catalog ?on_refresh (paths : Global_paths.t) =
                then Gc.compact ();
                Thread.delay 50.0;
                let rec loop () =
-                 (match Catalog_fetch.refresh fetch with
-                  | Catalog_fetch.Refreshed_catalog raw ->
-                      List.iter
-                        (fun apply -> try apply raw with _ -> ())
-                        !(singleton.callbacks);
-                      (* Raw pending/bundled copies are duplicates
-                         once applied; do not keep them resident. *)
-                      Catalog_fetch.release_transient fetch
-                  | _ -> ());
+                 (* A refresh defect must not kill the thread:
+                    the next TTL tick retries, as the original's
+                    background refresh swallows errors. *)
+                 (try
+                    match Catalog_fetch.refresh fetch with
+                    | Catalog_fetch.Refreshed_catalog raw ->
+                        List.iter
+                          (fun apply -> try apply raw with _ -> ())
+                          !(singleton.callbacks);
+                        (* Raw pending/bundled copies are duplicates
+                           once applied; do not keep them resident. *)
+                        Catalog_fetch.release_transient fetch
+                    | _ -> ()
+                  with _ -> ());
                  (* catalog JSON parse churn leaves the major heap
                     mostly empty; compact so idle RSS returns the
                     pages instead of holding ~70MB. Only when the

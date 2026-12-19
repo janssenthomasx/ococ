@@ -35,6 +35,7 @@ type spawned = {
   err_fd : Unix.file_descr;
   engine : Sqrequest.engine;
   writer : Thread.t;
+  writer_done : bool ref;
   (* curl -D header pipe (spawn_stream): curl buffers the -i head
      until the first body byte on Content-Length responses, so
      streaming callers read the head from its own pipe and the
@@ -181,14 +182,25 @@ let spawn_gen ?(curl_path = "curl") ?stdin_text ~method_ ~url ~headers ~body
       Unix.close config_w;
       (* Writer thread: inline write-then-read deadlocks when the
          child fills stdout before consuming a >64KiB stdin. *)
+      let writer_done = ref false in
       let writer =
         Thread.create
           (fun () ->
             (try write_all body_w stdin_payload with _ -> ());
-            try Unix.close body_w with _ -> ())
+            (try Unix.close body_w with _ -> ());
+            writer_done := true)
           ()
       in
-      Ok { pid; out = out_r; err_fd; engine; writer; head_fd = head_r }
+      Ok
+        {
+          pid;
+          out = out_r;
+          err_fd;
+          engine;
+          writer;
+          writer_done;
+          head_fd = head_r;
+        }
 
 let spawn ?curl_path ?stdin_text ~method_ ~url ~headers ~body ~redirects
     ~curl_argv () =
@@ -218,9 +230,46 @@ let read_stderr err_fd =
     Bytes.sub_string bytes 0 got
   with _ -> ""
 
+(* Bounded reap: a child that closed stdout but never exits
+   (wedged sqrequest/curl, grandchild holding the session) used
+   to block [collect] in waitpid forever -- the catalog refresh
+   thread (and any caller joining it) froze with it. Poll
+   WNOHANG for a short grace after EOF, then SIGKILL. *)
+let reap_bounded ?(grace = 2.0) pid =
+  let deadline = Unix.gettimeofday () +. grace in
+  let rec loop () =
+    match Unix.waitpid [ Unix.WNOHANG ] pid with
+    | 0, _ ->
+        if Unix.gettimeofday () >= deadline then begin
+          (try Unix.kill pid Sys.sigkill with _ -> ());
+          try snd (Unix.waitpid [] pid)
+          with _ -> Unix.WEXITED 127
+        end
+        else begin
+          Thread.delay 0.01;
+          loop ()
+        end
+    | _, status -> status
+    | exception Unix.Unix_error _ -> Unix.WEXITED 127
+  in
+  loop ()
+
+(* Bounded writer join: the writer can block on a full stdin
+   pipe whose read end a grandchild inherited; abandoning the
+   thread after a grace beats freezing the caller forever. *)
+let join_writer_bounded ?(grace = 2.0) spawned =
+  let deadline = Unix.gettimeofday () +. grace in
+  while
+    (not !(spawned.writer_done)) && Unix.gettimeofday () < deadline
+  do
+    Thread.delay 0.01
+  done;
+  if !(spawned.writer_done) then
+    try Thread.join spawned.writer with _ -> ()
+
 let kill spawned =
   (try Unix.kill spawned.pid Sys.sigkill with _ -> ());
-  (try ignore (Unix.waitpid [] spawned.pid) with _ -> ());
+  ignore (reap_bounded spawned.pid);
   (try Unix.close spawned.out with _ -> ());
   (match spawned.head_fd with
    | Some fd -> (try Unix.close fd with _ -> ())
@@ -272,8 +321,8 @@ let collect ?deadline ?cap spawned =
   loop ();
   if !timed_out || !too_large then
     (try Unix.kill spawned.pid Sys.sigkill with _ -> ());
-  let _, status = Unix.waitpid [] spawned.pid in
-  Thread.join spawned.writer;
+  let status = reap_bounded spawned.pid in
+  join_writer_bounded spawned;
   Unix.close spawned.out;
   let stderr = read_stderr spawned.err_fd in
   Unix.close spawned.err_fd;
@@ -517,8 +566,8 @@ let read_chunk ?deadline ?(max = 65536) spawned =
 
 (* Reap after EOF: exit status + stderr. *)
 let finish_stream spawned =
-  let _, status = Unix.waitpid [] spawned.pid in
-  Thread.join spawned.writer;
+  let status = reap_bounded spawned.pid in
+  join_writer_bounded spawned;
   (try Unix.close spawned.out with _ -> ());
   let stderr = read_stderr spawned.err_fd in
   (try Unix.close spawned.err_fd with _ -> ());
@@ -528,4 +577,4 @@ let finish_stream spawned =
    child so no further bytes are produced or downloaded. *)
 let abort_stream spawned =
   kill spawned;
-  Thread.join spawned.writer
+  join_writer_bounded spawned

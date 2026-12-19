@@ -915,7 +915,16 @@ let get ?now_ms t =
               Ok catalog
           | Error _ as error -> error))
 
-let invalidate t = t.cached <- None
+(* State mutations take [get_mutex]: refresh runs on its own
+   thread while TUI/turn threads call [get]; unsynchronized
+   pending/cached writes raced populate's consume_pending. The
+   lock is only held for the field writes, never across fetch
+   or callbacks (callbacks may re-enter [get]). *)
+let with_state_lock t f =
+  Mutex.lock t.get_mutex;
+  Fun.protect ~finally:(fun () -> Mutex.unlock t.get_mutex) f
+
+let invalidate t = with_state_lock t (fun () -> t.cached <- None)
 
 (* After a refreshed catalog has been applied by the caller, the
    raw pending copy and the bundled decode are duplicate full
@@ -923,8 +932,9 @@ let invalidate t = t.cached <- None
    closure keeps it alive for the process lifetime). Dropping
    them keeps steady-state at one raw catalog (cached). *)
 let release_transient t =
-  t.pending <- None;
-  t.bundled_cache <- None
+  with_state_lock t (fun () ->
+      t.pending <- None;
+      t.bundled_cache <- None)
 
 (* --- refresh --- *)
 
@@ -981,7 +991,7 @@ let refresh ?(force = false) ?(now_ms = now_ms ()) ?on_event t =
              | Some meta -> response = None || meta.digest = digest
              | None -> false
         then begin
-          t.pending <- None;
+          with_state_lock t (fun () -> t.pending <- None);
           let meta = Option.get stored in
           ignore
             (write_meta t
@@ -1009,11 +1019,13 @@ let refresh ?(force = false) ?(now_ms = now_ms ()) ?on_event t =
                      { catalog; date_costs; etag; digest = _ }) ->
                   ignore
                     (write_cache ~date_costs t ~now_ms catalog ~etag ~digest);
-                  t.pending <- Some (catalog, date_costs);
-                  (* The refreshed catalog supersedes the bundled
-                     decode; do not keep both raw copies resident. *)
-                  t.bundled_cache <- None;
-                  invalidate t;
+                  with_state_lock t (fun () ->
+                      t.pending <- Some (catalog, date_costs);
+                      (* The refreshed catalog supersedes the
+                         bundled decode; do not keep both raw
+                         copies resident. *)
+                      t.bundled_cache <- None;
+                      t.cached <- None);
                   (match on_event with
                    | Some publish -> publish Refreshed
                    | None -> ());
