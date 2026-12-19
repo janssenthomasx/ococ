@@ -1,0 +1,583 @@
+// Kv -- SLA port of lib/kv.ml (KV service: JSON values in the kv
+// table, invalid JSON is a miss, prefix scans page in key order;
+// plus the Leader_lease module).
+//
+// The OCaml original talks to Sqlite_store (a sqlite3 CLI
+// subprocess store). That runtime face is a later slice, so this
+// port carries (a) the exact SQL text builders Kv generates
+// (sql_text hex encoding included, byte-identical), and (b) an
+// in-memory store model with SQLite's observable semantics for
+// Kv's queries: BINARY (byte) key ordering, upsert on conflict,
+// the lease claim's conditional update (owner match OR until
+// <= now, with json_extract NULL semantics for missing/invalid
+// fields), and RETURNING-key claim success. Time is explicit
+// (now_ms parameters) instead of the store clock.
+@import "../../str_util/src/str_util.sla"
+@import "json_val.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+// ---- prefix_end: smallest string greater than every string
+// with this prefix (increment the last code point below
+// U+10FFFF, truncating after it); None when no such code point.
+struct KvPoint {
+    pos: i64,
+    len: i64,
+    cp: i64,
+}
+
+fn kv_decode_points(prefix: Str) -> Vec<KvPoint> {
+    let points: Vec<KvPoint> = Vec::new();
+    let i: i64 = 0;
+    let n: i64 = prefix.len as i64;
+    while i < n {
+        let b: i64 = PTR_BYTE_AT(prefix.ptr as ptr, i) as i64;
+        let len: i64 = 1;
+        let cp: i64 = b;
+        if b < 128 {
+            len = 1; cp = b;
+        } else if b < 224 {
+            if i + 1 >= n { panic(9102); };
+            len = 2;
+            cp = ((b & 31) << 6) | ((PTR_BYTE_AT(prefix.ptr as ptr, i + 1) as i64) & 63);
+        } else if b < 240 {
+            if i + 2 >= n { panic(9102); };
+            len = 3;
+            cp = ((b & 15) << 12)
+                | (((PTR_BYTE_AT(prefix.ptr as ptr, i + 1) as i64) & 63) << 6)
+                | ((PTR_BYTE_AT(prefix.ptr as ptr, i + 2) as i64) & 63);
+        } else {
+            if i + 3 >= n { panic(9102); };
+            len = 4;
+            cp = ((b & 7) << 18)
+                | (((PTR_BYTE_AT(prefix.ptr as ptr, i + 1) as i64) & 63) << 12)
+                | (((PTR_BYTE_AT(prefix.ptr as ptr, i + 2) as i64) & 63) << 6)
+                | ((PTR_BYTE_AT(prefix.ptr as ptr, i + 3) as i64) & 63);
+        };
+        points.push(KvPoint { pos: i, len: len, cp: cp });
+        i = i + len;
+    }
+    return points;
+}
+
+fn kv_prefix_end(prefix: Str) -> Option<Str> {
+    let points: Vec<KvPoint> = kv_decode_points(prefix);
+    let found_pos: i64 = -1;
+    let found_cp: i64 = 0;
+    let i: i64 = len(points) - 1;
+    while i >= 0 {
+        if points[i].cp < 1114111 {
+            found_pos = points[i].pos;
+            found_cp = points[i].cp;
+            i = -1;
+        } else {
+            i = i - 1;
+        };
+    }
+    if found_pos < 0 { return None; };
+    let out: Vec<u8> = Vec::new();
+    let j: i64 = 0;
+    while j < found_pos {
+        out.push(PTR_BYTE_AT(prefix.ptr as ptr, j) as u8);
+        j = j + 1;
+    }
+    let cp: i64 = found_cp + 1;
+    out = jp_utf8_encode(out, cp);
+    return Some(str_from_vec(out));
+}
+
+// ---- SQL text builders (byte-identical to Kv + Sqlite_store
+// sql_text: CAST(x'<hex>' AS TEXT)).
+
+fn kv_hex_encode(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = PTR_BYTE_AT(s.ptr as ptr, i as i64) as i64;
+        let hi: i64 = b >> 4;
+        let lo: i64 = b & 15;
+        if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+        if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn kv_sql_text(s: Str) -> Str {
+    let out: Str = str_from_string("CAST(x'");
+    out = str_cat(out, kv_hex_encode(s));
+    out = str_cat(out, str_from_string("' AS TEXT)"));
+    return out;
+}
+
+fn kv_sql_get(key: Str) -> Str {
+    return str_cat(str_from_string("FROM kv WHERE key = "), kv_sql_text(key));
+}
+
+fn kv_sql_insert_head(key: Str, value_text: Str, now: i64) -> Str {
+    let out: Str = str_from_string("INSERT INTO kv (key, value, time_created, time_updated) VALUES (");
+    out = str_cat(out, kv_sql_text(key));
+    out = str_cat(out, str_from_string(", "));
+    out = str_cat(out, kv_sql_text(value_text));
+    out = str_cat(out, str_from_string(", "));
+    out = str_cat(out, str_from_string(format("{}", now)));
+    out = str_cat(out, str_from_string(", "));
+    out = str_cat(out, str_from_string(format("{}", now)));
+    return out;
+}
+
+fn kv_sql_set(key: Str, value_text: Str, now: i64) -> Str {
+    let out: Str = kv_sql_insert_head(key, value_text, now);
+    out = str_cat(out, str_from_string(") ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = excluded.time_updated;"));
+    return out;
+}
+
+fn kv_sql_remove(key: Str) -> Str {
+    let out: Str = str_from_string("DELETE FROM kv WHERE key = ");
+    out = str_cat(out, kv_sql_text(key));
+    out = str_cat(out, str_from_string(";"));
+    return out;
+}
+
+// limit is Option<f64> in the original; f64 aggregates are G6,
+// so it travels as (has_limit, f64 bits).
+fn kv_scan_limit(has_limit: bool, limit_bits: u64) -> i64 {
+    if !has_limit { return 100; };
+    let f: f64 = f64_from_bits(limit_bits);
+    if f != f { return 100; };
+    let fl: i64 = f as i64;
+    let floored: i64 = fl;
+    if (f - (fl as f64)) < 0.0 { floored = fl - 1; };
+    let clamped: i64 = floored;
+    if clamped < 1 { clamped = 1; };
+    if clamped > 1000 { clamped = 1000; };
+    return clamped;
+}
+
+fn kv_scan_conds(prefix: Str, after: Option<Str>) -> Vec<Str> {
+    let conds: Vec<Str> = Vec::new();
+    if prefix.len > 0 {
+        conds.push(str_cat(str_from_string("key >= "), kv_sql_text(prefix)));
+    };
+    let end_opt: Option<Str> = kv_prefix_end(prefix);
+    match end_opt {
+        Some(e) => { conds.push(str_cat(str_from_string("key < "), kv_sql_text(e))); },
+        None => {}
+    }
+    match after {
+        Some(a) => { conds.push(str_cat(str_from_string("key > "), kv_sql_text(a))); },
+        None => {}
+    }
+    return conds;
+}
+
+fn kv_sql_scan(prefix: Str, after: Option<Str>, limit: i64) -> Str {
+    let conds: Vec<Str> = kv_scan_conds(prefix, after);
+    let where: Str = str_empty();
+    if len(conds) > 0 {
+        where = str_from_string("WHERE ");
+        let i: i64 = 0;
+        while i < len(conds) {
+            if i > 0 { where = str_cat(where, str_from_string(" AND ")); };
+            where = str_cat(where, conds[i]);
+            i = i + 1;
+        }
+        where = str_cat(where, str_from_string(" "));
+    };
+    let out: Str = str_from_string("FROM kv ");
+    out = str_cat(out, where);
+    out = str_cat(out, str_from_string("ORDER BY key ASC LIMIT "));
+    out = str_cat(out, str_from_string(format("{}", limit + 1)));
+    return out;
+}
+
+fn kv_push_owner(fields: Vec<JsonField>, owner: Str) -> Vec<JsonField> {
+    fields.push(JsonField { key: str_from_string("owner"), value: JsonVal::JString(owner) });
+    return fields;
+}
+
+fn kv_push_until(fields: Vec<JsonField>, until: i64) -> Vec<JsonField> {
+    fields.push(JsonField { key: str_from_string("until"), value: JsonVal::Number(str_from_string(format("{}", until))) });
+    return fields;
+}
+
+fn kv_lease_fields(owner: Str, until: i64) -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    fields = kv_push_owner(fields, owner);
+    fields = kv_push_until(fields, until);
+    return fields;
+}
+
+fn kv_lease_value(owner: Str, until: i64) -> Str {
+    return json_to_string(JsonVal::Object(kv_lease_fields(owner, until)));
+}
+
+fn kv_sql_claim(key: Str, owner: Str, value_text: Str, now: i64) -> Str {
+    let out: Str = kv_sql_insert_head(key, value_text, now);
+    out = str_cat(out, str_from_string(") ON CONFLICT(key) DO UPDATE SET value = excluded.value, time_updated = excluded.time_updated WHERE json_extract(kv.value, '$.owner') = "));
+    out = str_cat(out, kv_sql_text(owner));
+    out = str_cat(out, str_from_string(" OR json_extract(kv.value, '$.until') <= "));
+    out = str_cat(out, str_from_string(format("{}", now)));
+    out = str_cat(out, str_from_string(" RETURNING key;"));
+    return out;
+}
+
+fn kv_sql_release(key: Str, owner: Str) -> Str {
+    let out: Str = str_from_string("DELETE FROM kv WHERE key = ");
+    out = str_cat(out, kv_sql_text(key));
+    out = str_cat(out, str_from_string(" AND json_extract(value, '$.owner') = "));
+    out = str_cat(out, kv_sql_text(owner));
+    out = str_cat(out, str_from_string(";"));
+    return out;
+}
+
+// ---- in-memory store model (SQLite observable semantics for
+// Kv's queries: byte-ordered keys, upsert, conditional lease
+// update with json_extract NULL semantics).
+
+struct KvRow {
+    key: Str,
+    value_text: Str,
+}
+
+struct KvStore {
+    rows: Vec<KvRow>,
+    last_sql: Str,
+}
+
+fn kv_store_make() -> KvStore {
+    return KvStore { rows: Vec::new(), last_sql: str_empty() };
+}
+
+fn kv_str_cmp(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let ba: i64 = PTR_BYTE_AT(a.ptr as ptr, i as i64) as i64;
+        let bb: i64 = PTR_BYTE_AT(b.ptr as ptr, i as i64) as i64;
+        if ba != bb { return ba - bb; };
+        i = i + 1;
+    }
+    if a.len == b.len { return 0; };
+    if a.len < b.len { return -1; };
+    return 1;
+}
+
+fn kv_find_row(store: KvStore, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(store.rows) {
+        if str_equal(store.rows[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn kv_swap_rows(store: KvStore, j: i64) -> KvStore {
+    let tmp: KvRow = store.rows[j - 1];
+    store.rows[j - 1] = store.rows[j];
+    store.rows[j] = tmp;
+    return store;
+}
+
+fn kv_sort_rows(store: KvStore) -> KvStore {
+    let i: i64 = 1;
+    while i < len(store.rows) {
+        let j: i64 = i;
+        while j > 0 && kv_str_cmp(store.rows[j - 1].key, store.rows[j].key) > 0 {
+            store = kv_swap_rows(store, j);
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    return store;
+}
+
+fn kv_upsert(store: KvStore, key: Str, value_text: Str) -> KvStore {
+    let idx: i64 = kv_find_row(store, key);
+    if idx >= 0 {
+        store.rows[idx] = KvRow { key: key, value_text: value_text };
+    } else {
+        store.rows.push(KvRow { key: key, value_text: value_text });
+        store = kv_sort_rows(store);
+    };
+    return store;
+}
+
+struct KvGet {
+    store: KvStore,
+    value: Option<JsonVal>,
+}
+
+fn kv_get(store: KvStore, on_invalid: Option<JsonVal>, key: Str) -> KvGet {
+    store.last_sql = kv_sql_get(key);
+    let idx: i64 = kv_find_row(store, key);
+    if idx < 0 {
+        return KvGet { store: store, value: None };
+    };
+    let value: Option<JsonVal> = kv_parse_row(store.rows[idx].value_text, on_invalid);
+    return KvGet { store: store, value: value };
+}
+
+fn kv_parse_row(raw: Str, on_invalid: Option<JsonVal>) -> Option<JsonVal> {
+    let r: Result<JsonVal, i64> = json_parse(raw);
+    if r.is_ok() {
+        return Some(r.unwrap());
+    };
+    return on_invalid;
+}
+
+fn kv_set(store: KvStore, key: Str, value: JsonVal, now: i64) -> KvStore {
+    let text: Str = json_to_string(value);
+    store.last_sql = kv_sql_set(key, text, now);
+    return kv_upsert(store, key, text);
+}
+
+fn kv_remove(store: KvStore, key: Str) -> KvStore {
+    store.last_sql = kv_sql_remove(key);
+    let kept: Vec<KvRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.rows) {
+        if !str_equal(store.rows[i].key, key) { kept.push(store.rows[i]); };
+        i = i + 1;
+    }
+    store.rows = kept;
+    return store;
+}
+
+struct KvEntry {
+    key: Str,
+    value: JsonVal,
+}
+
+struct KvScan {
+    store: KvStore,
+    entries: Vec<KvEntry>,
+    next: Option<Str>,
+}
+
+fn kv_row_matches(row_key: Str, prefix: Str, end_opt: Option<Str>, after: Option<Str>) -> bool {
+    if prefix.len > 0 && kv_str_cmp(row_key, prefix) < 0 { return false; };
+    let end_ok: bool = match end_opt {
+        Some(e) => { kv_str_cmp(row_key, e) < 0 },
+        None => { true }
+    };
+    if !end_ok { return false; };
+    let after_ok: bool = match after {
+        Some(a) => { kv_str_cmp(row_key, a) > 0 },
+        None => { true }
+    };
+    return after_ok;
+}
+
+
+fn kv_push_entry(entries: Vec<KvEntry>, key: Str, value: JsonVal) -> Vec<KvEntry> {
+    entries.push(KvEntry { key: key, value: value });
+    return entries;
+}
+
+fn kv_page_entries(rows: Vec<KvRow>, limit: i64) -> Vec<KvEntry> {
+    let page_count: i64 = len(rows);
+    if page_count > limit { page_count = limit; };
+    let entries: Vec<KvEntry> = Vec::new();
+    let j: i64 = 0;
+    while j < page_count {
+        let r: Result<JsonVal, i64> = json_parse(rows[j].value_text);
+        if r.is_ok() {
+            entries = kv_push_entry(entries, rows[j].key, r.unwrap());
+        };
+        j = j + 1;
+    }
+    return entries;
+}
+
+
+fn kv_collect_rows(store: KvStore, prefix: Str, after: Option<Str>, limit: i64) -> Vec<KvRow> {
+    let end_opt: Option<Str> = kv_prefix_end(prefix);
+    let rows: Vec<KvRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.rows) && len(rows) < limit + 1 {
+        if kv_row_matches(store.rows[i].key, prefix, end_opt, after) {
+            rows.push(store.rows[i]);
+        };
+        i = i + 1;
+    }
+    return rows;
+}
+
+fn kv_scan(store: KvStore, prefix: Str, after: Option<Str>, has_limit: bool, limit_bits: u64) -> KvScan {
+    let limit: i64 = kv_scan_limit(has_limit, limit_bits);
+    store.last_sql = kv_sql_scan(prefix, after, limit);
+    let rows: Vec<KvRow> = kv_collect_rows(store, prefix, after, limit);
+    let entries: Vec<KvEntry> = kv_page_entries(rows, limit);
+    let next: Option<Str> = None;
+    if len(rows) > limit && limit >= 1 {
+        next = Some(rows[limit - 1].key);
+    };
+    return KvScan { store: store, entries: entries, next: next };
+}
+
+struct KvScanAll {
+    store: KvStore,
+    entries: Vec<KvEntry>,
+}
+
+struct KvScanAllState {
+    store: KvStore,
+    has_limit: bool,
+    limit_bits: u64,
+    prefix: Str,
+    after: Option<Str>,
+    acc: Vec<KvEntry>,
+}
+
+fn kv_scan_all(store: KvStore, has_limit: bool, limit_bits: u64, prefix: Str) -> KvScanAll {
+    let st: KvScanAllState = KvScanAllState {
+        store: store, has_limit: has_limit, limit_bits: limit_bits,
+        prefix: prefix, after: None, acc: Vec::new(),
+    };
+    return kv_scan_all_loop(st);
+}
+
+fn kv_scan_all_loop(st: KvScanAllState) -> KvScanAll {
+    let page: KvScan = kv_scan(st.store, st.prefix, st.after, st.has_limit, st.limit_bits);
+    let store: KvStore = page.store;
+    let acc: Vec<KvEntry> = kv_append_entries(st.acc, page.entries);
+    return match page.next {
+        Some(n) => {
+            kv_scan_all_loop(KvScanAllState {
+                store: store, has_limit: st.has_limit, limit_bits: st.limit_bits,
+                prefix: st.prefix, after: Some(n), acc: acc,
+            })
+        },
+        None => { KvScanAll { store: store, entries: acc } }
+    };
+}
+
+fn kv_append_entries(acc: Vec<KvEntry>, entries: Vec<KvEntry>) -> Vec<KvEntry> {
+    let i: i64 = 0;
+    while i < len(entries) {
+        acc.push(entries[i]);
+        i = i + 1;
+    }
+    return acc;
+}
+
+// ---- Leader_lease ----
+
+struct KvLease {
+    key: Str,
+    owner: Str,
+    ttl: i64,
+}
+
+fn kv_lease_make(key: Str, owner: Str, ttl: i64) -> KvLease {
+    return KvLease { key: key, owner: owner, ttl: ttl };
+}
+
+// json_extract(value, '$.owner') as text: Some only for a JSON
+// object whose owner field is a string; NULL otherwise.
+fn kv_extract_owner(value_text: Str) -> Option<Str> {
+    let r: Result<JsonVal, i64> = json_parse(value_text);
+    if !r.is_ok() { return None; };
+    let f: Option<JsonVal> = json_find(r.unwrap(), str_from_string("owner"));
+    return match f {
+        Some(v) => {
+            match v {
+                JsonVal::JString(s) => { Some(s) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+// json_extract(value, '$.until') as number: Some only for a
+// numeric until; SQLite compares numerically.
+fn kv_extract_until(value_text: Str) -> Option<i64> {
+    let r: Result<JsonVal, i64> = json_parse(value_text);
+    if !r.is_ok() { return None; };
+    let f: Option<JsonVal> = json_find(r.unwrap(), str_from_string("until"));
+    return match f {
+        Some(v) => {
+            match v {
+                JsonVal::Number(raw) => { kv_parse_int(raw) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn kv_parse_int(raw: Str) -> Option<i64> {
+    let i: u64 = 0;
+    let neg: bool = false;
+    if raw.len > 0 && PTR_BYTE_AT(raw.ptr as ptr, 0) == 45 {
+        neg = true;
+        i = 1;
+    };
+    if i >= raw.len { return None; };
+    let v: i64 = 0;
+    while i < raw.len {
+        let b: i64 = PTR_BYTE_AT(raw.ptr as ptr, i as i64) as i64;
+        if b < 48 || b > 57 { return None; };
+        v = v * 10 + (b - 48);
+        i = i + 1;
+    }
+    if neg { v = 0 - v; };
+    return Some(v);
+}
+
+struct KvClaim {
+    store: KvStore,
+    claimed: bool,
+}
+
+
+fn kv_lease_can_take(existing: Str, owner: Str, now: i64) -> bool {
+    let owner_match: bool = match kv_extract_owner(existing) {
+        Some(o) => { str_equal(o, owner) },
+        None => { false }
+    };
+    if owner_match { return true; };
+    return match kv_extract_until(existing) {
+        Some(u) => { u <= now },
+        None => { false }
+    };
+}
+
+fn kv_lease_claim(store: KvStore, lease: KvLease, now: i64) -> KvClaim {
+    let value_text: Str = kv_lease_value(lease.owner, now + lease.ttl);
+    store.last_sql = kv_sql_claim(lease.key, lease.owner, value_text, now);
+    let idx: i64 = kv_find_row(store, lease.key);
+    if idx < 0 {
+        store = kv_upsert(store, lease.key, value_text);
+        return KvClaim { store: store, claimed: true };
+    };
+    return kv_lease_claim_existing(store, lease, value_text, idx, now);
+}
+
+
+fn kv_lease_claim_existing(store: KvStore, lease: KvLease, value_text: Str, idx: i64, now: i64) -> KvClaim {
+    let existing: Str = store.rows[idx].value_text;
+    if kv_lease_can_take(existing, lease.owner, now) {
+        store = kv_upsert(store, lease.key, value_text);
+        return KvClaim { store: store, claimed: true };
+    };
+    return KvClaim { store: store, claimed: false };
+}
+
+fn kv_lease_release(store: KvStore, lease: KvLease) -> KvStore {
+    store.last_sql = kv_sql_release(lease.key, lease.owner);
+    let idx: i64 = kv_find_row(store, lease.key);
+    if idx >= 0 {
+        let owner_match: bool = match kv_extract_owner(store.rows[idx].value_text) {
+            Some(o) => { str_equal(o, lease.owner) },
+            None => { false }
+        };
+        if owner_match {
+            store = kv_remove(store, lease.key);
+            store.last_sql = kv_sql_release(lease.key, lease.owner);
+        };
+    };
+    return store;
+}

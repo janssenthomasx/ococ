@@ -364,3 +364,65 @@ the xiaomao-sla segment through the five gates, not here.
   handoff_signal's system clock uses it; it matches
   int_of_float (gettimeofday *. 1000.) for positive epoch
   times.
+
+## G10. No threads / mutex / condition surface
+
+- Construct: OCaml `Mutex`/`Condition`/`Thread` (keyed_mutex
+  blocking acquire, shared_cache load threads and join,
+  Virtual_clock sleep-until-advance).
+- Repro: the SLA subset has no thread creation, mutex, or
+  condition-wait construct; a blocking `acquire` cannot be
+  expressed directly.
+- Expected: a thread/mutex/condition surface (or an async
+  equivalent) with the original's broadcast semantics.
+- Workaround: keyed_mutex and shared_cache port the exact queue
+  / cache state machines with explicit thread ids and virtual
+  time (acquire_step passes, synchronous load with modeled
+  loading flag and delivered slot). Every state transition,
+  queue order, retry/backoff amount, and delivery rule matches;
+  only the blocking itself is left to a future runtime driver.
+
+## G11. No first-class closures / polymorphic payloads
+
+- Construct: OCaml closures stored in records
+  (state_group's initial/notify/transforms/on_failure,
+  shared_cache's load/keep/transient callbacks) and polymorphic
+  payload types (`'a domain`, `('a, 'e) exit`, `Obj.t` erasure).
+- Repro: SLA functions are not values in the current subset;
+  a struct field cannot hold a function, and types cannot be
+  parameterized by a payload type.
+- Expected: closure values (or a defunctionalized equivalent
+  the frontend generates) and generic payloads.
+- Workaround: callbacks become data -- state_group transforms
+  are op-coded records over an i64 value domain, shared_cache
+  loads are scripted outcome tables with Str payloads and
+  kind-coded predicates. Control flow and observable results
+  match for the encoded algebra; widening to arbitrary closures
+  waits on the frontend.
+
+## G12. JSON parse error detail not carried (kv-local)
+
+- Construct: lib/json.ml `Json.parse` returns a structured
+  error (message, offset, line, column) and Bun-style syntax
+  error strings.
+- Repro: the kv crate's json_val parser collapses failures to
+  `Err(0)`; Kv only distinguishes Ok/Error, so no kv-observable
+  behavior differs, but the error text itself is not ported.
+- Expected: the json crate slice ports the full error surface.
+- Workaround: acceptance semantics (JSONC comments, trailing
+  commas, dedup, depth cap, surrogate handling) are ported
+  exactly; only the error payload is stubbed.
+
+## G13. FnSizeLimitExceeded pressure from deep-copy inlining (batch D note)
+
+- Construct: functions passing/returning structs containing
+  Vec<JsonVal>/Vec<JsonField>/Vec<SgDomain> by value.
+- Repro: frontend instruction counts of 2500-4500 for such
+  functions (jp_object_fields_loop, kv_append_entries,
+  sg_transform) trap the SA referee's 5000 limit after
+  deep-copy inlining; each Vec<aggregate> push costs roughly
+  700-1000 SA instructions.
+- Expected: shared deep-copy helpers (see G9).
+- Workaround: aggressive splitting -- per-push helper
+  functions, state-struct threading, recursive loop helpers --
+  as applied throughout batch D. Behavior is unaffected.

@@ -1,0 +1,243 @@
+// Differential harness for the kv crate. Mirrors kv_oracle.ml
+// against the in-memory store model.
+@import "../src/kv.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = PTR_BYTE_AT(s.ptr as ptr, i as i64) as i64;
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn bytes(v: Vec<u8>) -> Str { return str_from_vec(v); }
+
+fn prefix_at(i: i64) -> Str {
+    if i == 0 { return lit(""); };
+    if i == 1 { return lit("a"); };
+    if i == 2 { return lit("ab"); };
+    if i == 3 { return lit("abc"); };
+    if i == 4 { let v: Vec<u8> = Vec::new(); v.push(195); v.push(169); return bytes(v); };
+    if i == 5 { let v: Vec<u8> = Vec::new(); v.push(244); v.push(143); v.push(191); v.push(191); return bytes(v); };
+    if i == 6 { let v: Vec<u8> = Vec::new(); v.push(97); v.push(244); v.push(143); v.push(191); v.push(191); return bytes(v); };
+    if i == 7 { let v: Vec<u8> = Vec::new(); v.push(239); v.push(191); v.push(191); return bytes(v); };
+    if i == 8 {
+        let v: Vec<u8> = Vec::new();
+        v.push(97); v.push(98); v.push(244); v.push(143); v.push(191); v.push(191);
+        v.push(244); v.push(143); v.push(191); v.push(191);
+        return bytes(v);
+    };
+    if i == 9 { return lit("a/b"); };
+    if i == 10 { let v: Vec<u8> = Vec::new(); v.push(0); return bytes(v); };
+    let v: Vec<u8> = Vec::new(); v.push(97); v.push(0); return bytes(v);
+}
+
+fn part_prefix() {
+    let i: i64 = 0;
+    while i < 12 {
+        let e: Option<Str> = kv_prefix_end(prefix_at(i));
+        let line: Str = str_cat(lit("pend "), lit(format("{}", i)));
+        line = str_cat(line, lit(" "));
+        match e {
+            Some(s) => { line = str_cat(line, esc(s)); },
+            None => { line = str_cat(line, lit("none")); }
+        }
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn sql_line(tag: string, store: KvStore) {
+    let line: Str = str_cat(lit(tag), lit(" sql "));
+    line = str_cat(line, esc(store.last_sql));
+    str_println(line);
+}
+
+fn show_get(tag: string, v: Option<JsonVal>) {
+    let line: Str = str_cat(lit(tag), lit(" "));
+    match v {
+        Some(j) => { line = str_cat(line, esc(json_to_string(j))); },
+        None => { line = str_cat(line, lit("none")); }
+    }
+    str_println(line);
+}
+
+fn entries_str(entries: Vec<KvEntry>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(entries) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, esc(entries[i].key));
+        out = str_cat(out, lit("="));
+        out = str_cat(out, esc(json_to_string(entries[i].value)));
+        i = i + 1;
+    }
+    out = str_cat(out, lit("]"));
+    return out;
+}
+
+fn show_scan(tag: string, r: KvScan) -> KvStore {
+    let line: Str = str_cat(lit(tag), lit(" entries "));
+    line = str_cat(line, entries_str(r.entries));
+    line = str_cat(line, lit(" next "));
+    match r.next {
+        Some(k) => { line = str_cat(line, esc(k)); },
+        None => { line = str_cat(line, lit("none")); }
+    }
+    str_println(line);
+    return r.store;
+}
+
+fn part_a() -> KvStore {
+    let store: KvStore = kv_store_make();
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: lit("a"), value: JsonVal::Number(lit("1")) });
+    store = kv_set(store, lit("k1"), JsonVal::Object(fields), 1000);
+    sql_line("set1", store);
+    let g1: KvGet = kv_get(store, None, lit("k1"));
+    store = g1.store;
+    show_get("get1", g1.value);
+    sql_line("get1", store);
+    let g2: KvGet = kv_get(store, None, lit("nope"));
+    store = g2.store;
+    show_get("get-missing", g2.value);
+    return store;
+}
+
+fn part_a2(store: KvStore) -> KvStore {
+    store = kv_upsert(store, lit("k1"), lit("not json"));
+    let g3: KvGet = kv_get(store, None, lit("k1"));
+    store = g3.store;
+    show_get("get-invalid", g3.value);
+    let g4: KvGet = kv_get(store, Some(JsonVal::JString(lit("marker"))), lit("k1"));
+    store = g4.store;
+    show_get("get-invalid-marker", g4.value);
+    let items: Vec<JsonVal> = Vec::new();
+    items.push(JsonVal::Number(lit("1e3")));
+    items.push(JsonVal::JString(lit("x\ny")));
+    store = kv_set(store, lit("k1"), JsonVal::Array(items), 1000);
+    let g5: KvGet = kv_get(store, None, lit("k1"));
+    store = g5.store;
+    show_get("get2", g5.value);
+    store = kv_remove(store, lit("k1"));
+    sql_line("remove1", store);
+    let g6: KvGet = kv_get(store, None, lit("k1"));
+    store = g6.store;
+    show_get("get3", g6.value);
+    return store;
+}
+
+fn part_b(store: KvStore) -> KvStore {
+    store = kv_set(store, lit("a/1"), JsonVal::Number(lit("1")), 1000);
+    store = kv_set(store, lit("a/2"), JsonVal::JString(lit("x")), 1000);
+    store = kv_upsert(store, lit("a/3"), lit("{broken"));
+    store = kv_set(store, lit("b/1"), JsonVal::Bool(true), 1000);
+    let items: Vec<JsonVal> = Vec::new();
+    items.push(JsonVal::Number(lit("1")));
+    items.push(JsonVal::Number(lit("2")));
+    store = kv_set(store, lit("ab"), JsonVal::Array(items), 1000);
+    let s1: KvScan = kv_scan(store, lit("a/"), None, true, f64_to_bits(2.0));
+    store = show_scan("scan1", s1);
+    sql_line("scan1", store);
+    let s2: KvScan = kv_scan(store, lit("a/"), Some(lit("a/2")), true, f64_to_bits(2.0));
+    store = show_scan("scan2", s2);
+    return store;
+}
+
+fn part_b2(store: KvStore) -> KvStore {
+    let s3: KvScan = kv_scan(store, lit("a"), None, true, f64_to_bits(2.0));
+    store = show_scan("scan3", s3);
+    let all: KvScanAll = kv_scan_all(store, true, f64_to_bits(2.0), lit("a"));
+    store = all.store;
+    str_println(str_cat(lit("scanall "), entries_str(all.entries)));
+    return store;
+}
+
+fn part_c(store: KvStore) -> KvStore {
+    let nan: f64 = 0.0 / 0.0;
+    let s1: KvScan = kv_scan(store, lit(""), None, true, f64_to_bits(nan));
+    store = show_scan("scan-nan", s1);
+    let s2: KvScan = kv_scan(store, lit("a"), None, true, f64_to_bits(0.5));
+    store = show_scan("scan-half", s2);
+    let s3: KvScan = kv_scan(store, lit("a"), None, true, f64_to_bits(2000.0));
+    store = show_scan("scan-big", s3);
+    let s4: KvScan = kv_scan(store, lit("a"), None, true, f64_to_bits(-3.0));
+    store = show_scan("scan-neg", s4);
+    let s5: KvScan = kv_scan(store, lit("a"), None, true, f64_to_bits(2.9));
+    store = show_scan("scan-frac", s5);
+    store = kv_upsert(store, lit("jc"), lit("{\"a\":1,\"a\":2,} // tail"));
+    let g1: KvGet = kv_get(store, None, lit("jc"));
+    store = g1.store;
+    show_get("get-jsonc", g1.value);
+    store = kv_upsert(store, lit("uni"), lit("\"\\ud83d\\ude00\\ud800x\""));
+    let g2: KvGet = kv_get(store, None, lit("uni"));
+    store = g2.store;
+    show_get("get-uni", g2.value);
+    return store;
+}
+
+fn claim_line(tag: string, r: KvClaim) -> KvStore {
+    let b: Str = lit("false");
+    if r.claimed { b = lit("true"); };
+    str_println(str_cat(str_cat(lit(tag), lit(" ")), b));
+    return r.store;
+}
+
+fn part_d(store: KvStore) -> KvStore {
+    let l1: KvLease = kv_lease_make(lit("lease"), lit("o1"), 1000);
+    let l2: KvLease = kv_lease_make(lit("lease"), lit("o2"), 1000);
+    let c1: KvClaim = kv_lease_claim(store, l1, 100);
+    store = claim_line("claim1", c1);
+    sql_line("claim1", store);
+    let c2: KvClaim = kv_lease_claim(store, l2, 500);
+    store = claim_line("claim2", c2);
+    let c3: KvClaim = kv_lease_claim(store, l2, 1100);
+    store = claim_line("claim3", c3);
+    let c4: KvClaim = kv_lease_claim(store, l2, 1200);
+    store = claim_line("claim4", c4);
+    return store;
+}
+
+fn part_d2(store: KvStore) -> KvStore {
+    let l1: KvLease = kv_lease_make(lit("lease"), lit("o1"), 1000);
+    let l2: KvLease = kv_lease_make(lit("lease"), lit("o2"), 1000);
+    store = kv_lease_release(store, l1);
+    sql_line("release1", store);
+    let c5: KvClaim = kv_lease_claim(store, l2, 1300);
+    store = claim_line("claim5", c5);
+    store = kv_lease_release(store, l2);
+    let g: KvGet = kv_get(store, None, lit("lease"));
+    store = g.store;
+    show_get("get-lease-gone", g.value);
+    store = kv_upsert(store, lit("lease"), lit("garbage"));
+    let c6: KvClaim = kv_lease_claim(store, l1, 5000);
+    store = claim_line("claim-corrupt", c6);
+    store = kv_upsert(store, lit("lease"), lit("{\"other\":1}"));
+    let c7: KvClaim = kv_lease_claim(store, l1, 5000);
+    store = claim_line("claim-ownerless", c7);
+    return store;
+}
+
+fn main() {
+    part_prefix();
+    let store: KvStore = part_a();
+    store = part_a2(store);
+    store = part_b(store);
+    store = part_b2(store);
+    store = part_c(store);
+    store = part_d(store);
+    store = part_d2(store);
+}

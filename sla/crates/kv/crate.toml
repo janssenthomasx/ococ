@@ -1,0 +1,4 @@
+name = "kv"
+deps = ["str_util", "float_bits_util"]
+entry = "src/kv.sla"
+oracle = "lib/kv.ml"

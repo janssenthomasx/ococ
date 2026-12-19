@@ -1,0 +1,613 @@
+// Json_val -- the lib/json.ml value surface Kv needs: the Json.t
+// type (Number keeps source text), to_string with the original
+// escape rules, and parse with the original JSONC acceptance
+// (BOM, // and /* */ comments, trailing commas, duplicate-key
+// dedup keeping first position and last value, depth cap 512,
+// surrogate-pair handling with U+FFFD replacement). Parse errors
+// collapse to Err(unit): Kv only distinguishes Ok/Error (invalid
+// JSON is a miss); the original's error message/offset/line/
+// column fidelity belongs to the json crate slice (GAPS.md G12).
+@import "../../str_util/src/str_util.sla"
+
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Number(Str),
+    JString(Str),
+    Array(Vec<JsonVal>),
+    Object(Vec<JsonField>),
+}
+
+struct JsonField {
+    key: Str,
+    value: JsonVal,
+}
+
+fn json_escape_into(out: Vec<u8>, s: Str) -> Vec<u8> {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = PTR_BYTE_AT(s.ptr as ptr, i as i64) as i64;
+        if b == 34 { out.push(92); out.push(34); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else if b == 10 { out.push(92); out.push(110); }
+        else if b == 13 { out.push(92); out.push(114); }
+        else if b == 9 { out.push(92); out.push(116); }
+        else if b == 8 { out.push(92); out.push(98); }
+        else if b == 12 { out.push(92); out.push(102); }
+        else if b < 32 {
+            out.push(92); out.push(117); out.push(48); out.push(48);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        }
+        else { out.push(b as u8); };
+        i = i + 1;
+    }
+    out.push(34);
+    return out;
+}
+
+fn json_write(out: Vec<u8>, v: JsonVal) -> Vec<u8> {
+    return match v {
+        JsonVal::Null => {
+            let s: Str = str_from_string("null");
+            let i: u64 = 0;
+            while i < s.len { out.push(PTR_BYTE_AT(s.ptr as ptr, i as i64) as u8); i = i + 1; }
+            out
+        },
+        JsonVal::Bool(b) => {
+            let s: Str = str_from_string("false");
+            if b { s = str_from_string("true"); };
+            let i: u64 = 0;
+            while i < s.len { out.push(PTR_BYTE_AT(s.ptr as ptr, i as i64) as u8); i = i + 1; }
+            out
+        },
+        JsonVal::Number(raw) => {
+            let i: u64 = 0;
+            while i < raw.len { out.push(PTR_BYTE_AT(raw.ptr as ptr, i as i64) as u8); i = i + 1; }
+            out
+        },
+        JsonVal::JString(s) => { json_escape_into(out, s) },
+        JsonVal::Array(items) => { json_write_array(out, items) },
+        JsonVal::Object(fields) => { json_write_object(out, fields) }
+    };
+}
+
+
+fn json_write_array(out: Vec<u8>, items: Vec<JsonVal>) -> Vec<u8> {
+    out.push(91);
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out.push(44); };
+        out = json_write(out, items[i]);
+        i = i + 1;
+    }
+    out.push(93);
+    return out;
+}
+
+fn json_write_object(out: Vec<u8>, fields: Vec<JsonField>) -> Vec<u8> {
+    out.push(123);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out.push(44); };
+        out = json_escape_into(out, fields[i].key);
+        out.push(58);
+        out = json_write(out, fields[i].value);
+        i = i + 1;
+    }
+    out.push(125);
+    return out;
+}
+
+fn json_to_string(v: JsonVal) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out = json_write(out, v);
+    return str_from_vec(out);
+}
+
+fn json_find_fields(fields: Vec<JsonField>, key: Str) -> Option<JsonVal> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) {
+            return Some(fields[i].value);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn json_find(v: JsonVal, key: Str) -> Option<JsonVal> {
+    return match v {
+        JsonVal::Object(fields) => { json_find_fields(fields, key) },
+        _ => { None }
+    };
+}
+
+// ---- parser ----
+
+struct JsonParser {
+    input: Str,
+    pos: i64,
+    failed: bool,
+}
+
+fn jp_byte(p: JsonParser, at: i64) -> i64 {
+    if at < 0 || at >= (p.input.len as i64) { return -1; };
+    return PTR_BYTE_AT(p.input.ptr as ptr, at) as i64;
+}
+
+fn jp_peek(p: JsonParser, b: i64) -> bool {
+    return jp_byte(p, p.pos) == b;
+}
+
+
+fn jp_skip_block_comment(p: JsonParser) -> JsonParser {
+    p.pos = p.pos + 2;
+    let closed: bool = false;
+    while !closed {
+        if p.pos + 1 >= (p.input.len as i64) {
+            p.failed = true;
+            closed = true;
+        } else if jp_byte(p, p.pos) == 42 && jp_byte(p, p.pos + 1) == 47 {
+            p.pos = p.pos + 2;
+            closed = true;
+        } else {
+            p.pos = p.pos + 1;
+        };
+    }
+    return p;
+}
+
+fn jp_skip(p: JsonParser) -> JsonParser {
+    let done: bool = false;
+    while !done {
+        let b: i64 = jp_byte(p, p.pos);
+        if p.pos == 0 && p.input.len >= 3
+            && jp_byte(p, 0) == 239 && jp_byte(p, 1) == 187 && jp_byte(p, 2) == 191 {
+            p.pos = 3;
+        } else if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos = p.pos + 1;
+        } else if b == 47 && jp_byte(p, p.pos + 1) == 47 {
+            while p.pos < (p.input.len as i64) && jp_byte(p, p.pos) != 10 {
+                p.pos = p.pos + 1;
+            }
+        } else if b == 47 && jp_byte(p, p.pos + 1) == 42 {
+            p = jp_skip_block_comment(p);
+        } else {
+            done = true;
+        };
+    }
+    return p;
+}
+
+fn jp_expect(p: JsonParser, b: i64) -> JsonParser {
+    if jp_peek(p, b) {
+        p.pos = p.pos + 1;
+    } else {
+        p.failed = true;
+    };
+    return p;
+}
+
+fn jp_utf8_encode(out: Vec<u8>, code: i64) -> Vec<u8> {
+    if code < 128 {
+        out.push(code as u8);
+    } else if code < 2048 {
+        out.push((192 | (code >> 6)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else if code < 65536 {
+        out.push((224 | (code >> 12)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else {
+        out.push((240 | (code >> 18)) as u8);
+        out.push((128 | ((code >> 12) & 63)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    };
+    return out;
+}
+
+struct JpHex {
+    p: JsonParser,
+    value: i64,
+}
+
+fn jp_hex4(p: JsonParser) -> JpHex {
+    if p.pos + 4 > (p.input.len as i64) {
+        p.failed = true;
+        return JpHex { p: p, value: 0 };
+    };
+    let value: i64 = 0;
+    let i: i64 = 0;
+    while i < 4 {
+        let b: i64 = jp_byte(p, p.pos + i);
+        let digit: i64 = -1;
+        if b >= 48 && b <= 57 { digit = b - 48; };
+        if b >= 97 && b <= 102 { digit = b - 87; };
+        if b >= 65 && b <= 70 { digit = b - 55; };
+        if digit < 0 {
+            p.failed = true;
+            return JpHex { p: p, value: 0 };
+        };
+        value = value * 16 + digit;
+        i = i + 1;
+    }
+    p.pos = p.pos + 4;
+    return JpHex { p: p, value: value };
+}
+
+struct JpString {
+    p: JsonParser,
+    value: Str,
+}
+
+
+fn jp_string_unicode(p: JsonParser, out: Vec<u8>) -> JpString {
+    let h: JpHex = jp_hex4(p);
+    p = h.p;
+    let code: i64 = h.value;
+    if !p.failed {
+        if code >= 55296 && code <= 56319 {
+            if jp_byte(p, p.pos) == 92 && jp_byte(p, p.pos + 1) == 117 {
+                p.pos = p.pos + 2;
+                let h2: JpHex = jp_hex4(p);
+                p = h2.p;
+                if !p.failed {
+                    if h2.value >= 56320 && h2.value <= 57343 {
+                        out = jp_utf8_encode(out, 65536 + ((code - 55296) << 10) + (h2.value - 56320));
+                    } else {
+                        out = jp_utf8_encode(out, 65533);
+                    };
+                };
+            } else {
+                out = jp_utf8_encode(out, 65533);
+            };
+        } else if code >= 56320 && code <= 57343 {
+            out = jp_utf8_encode(out, 65533);
+        } else {
+            out = jp_utf8_encode(out, code);
+        };
+    };
+    return JpString { p: p, value: str_from_vec(out) };
+}
+
+fn jp_string_escape(p: JsonParser, out: Vec<u8>) -> JpString {
+    // p.pos is just past the backslash.
+    let esc: i64 = jp_byte(p, p.pos);
+    if esc < 0 {
+        p.failed = true;
+        return JpString { p: p, value: str_from_vec(out) };
+    };
+    p.pos = p.pos + 1;
+    if esc == 34 { out.push(34); }
+    else if esc == 92 { out.push(92); }
+    else if esc == 47 { out.push(47); }
+    else if esc == 98 { out.push(8); }
+    else if esc == 102 { out.push(12); }
+    else if esc == 110 { out.push(10); }
+    else if esc == 114 { out.push(13); }
+    else if esc == 116 { out.push(9); }
+    else if esc == 117 {
+        let r: JpString = jp_string_unicode(p, out);
+        p = r.p;
+        out = str_to_vec(r.value);
+    }
+    else { p.failed = true; };
+    return JpString { p: p, value: str_from_vec(out) };
+}
+
+fn jp_string(p: JsonParser) -> JpString {
+    p = jp_expect(p, 34);
+    let out: Vec<u8> = Vec::new();
+    let done: bool = false;
+    while !done && !p.failed {
+        let b: i64 = jp_byte(p, p.pos);
+        if b < 0 {
+            p.failed = true;
+        } else if b == 34 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else if b == 92 {
+            p.pos = p.pos + 1;
+            let r: JpString = jp_string_escape(p, out);
+            p = r.p;
+            out = str_to_vec(r.value);
+        } else if b < 32 {
+            p.failed = true;
+        } else {
+            out.push(b as u8);
+            p.pos = p.pos + 1;
+        };
+    }
+    return JpString { p: p, value: str_from_vec(out) };
+}
+
+fn str_to_vec(s: Str) -> Vec<u8> {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(PTR_BYTE_AT(s.ptr as ptr, i as i64) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jp_is_digit(p: JsonParser, at: i64) -> bool {
+    let b: i64 = jp_byte(p, at);
+    return b >= 48 && b <= 57;
+}
+
+struct JpValue {
+    p: JsonParser,
+    value: JsonVal,
+}
+
+
+fn jp_number_tail(p: JsonParser) -> JsonParser {
+    if jp_peek(p, 46) {
+        p.pos = p.pos + 1;
+        if !jp_is_digit(p, p.pos) {
+            p.failed = true;
+            return p;
+        };
+        while jp_is_digit(p, p.pos) { p.pos = p.pos + 1; }
+    };
+    let e: i64 = jp_byte(p, p.pos);
+    if e == 101 || e == 69 {
+        p.pos = p.pos + 1;
+        if jp_peek(p, 43) || jp_peek(p, 45) { p.pos = p.pos + 1; };
+        if !jp_is_digit(p, p.pos) {
+            p.failed = true;
+            return p;
+        };
+        while jp_is_digit(p, p.pos) { p.pos = p.pos + 1; }
+    };
+    return p;
+}
+
+fn jp_number(p: JsonParser) -> JpValue {
+    let start: i64 = p.pos;
+    if jp_peek(p, 45) { p.pos = p.pos + 1; };
+    let b: i64 = jp_byte(p, p.pos);
+    if b == 48 {
+        p.pos = p.pos + 1;
+    } else if b >= 49 && b <= 57 {
+        while jp_is_digit(p, p.pos) { p.pos = p.pos + 1; }
+    } else {
+        p.failed = true;
+        return JpValue { p: p, value: JsonVal::Null };
+    };
+    p = jp_number_tail(p);
+    if p.failed {
+        return JpValue { p: p, value: JsonVal::Null };
+    };
+    let raw: Str = str_sub(p.input, start as u64, (p.pos - start) as u64);
+    return JpValue { p: p, value: JsonVal::Number(raw) };
+}
+
+fn jp_literal(p: JsonParser, word: Str, value: JsonVal) -> JpValue {
+    let ok: bool = true;
+    let i: u64 = 0;
+    while i < word.len {
+        if jp_byte(p, p.pos + (i as i64)) != (PTR_BYTE_AT(word.ptr as ptr, i as i64) as i64) {
+            ok = false;
+        };
+        i = i + 1;
+    }
+    if ok {
+        p.pos = p.pos + (word.len as i64);
+        return JpValue { p: p, value: value };
+    };
+    p.failed = true;
+    return JpValue { p: p, value: JsonVal::Null };
+}
+
+fn jp_dedup(fields: Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let found: i64 = -1;
+        let j: i64 = 0;
+        while j < len(out) {
+            if str_equal(out[j].key, fields[i].key) { found = j; };
+            j = j + 1;
+        }
+        if found >= 0 {
+            out[found] = JsonField { key: out[found].key, value: fields[i].value };
+        } else {
+            out.push(fields[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+
+fn jp_value_scalar(p: JsonParser, b: i64) -> JpValue {
+    if b == 34 {
+        let r: JpString = jp_string(p);
+        return JpValue { p: r.p, value: JsonVal::JString(r.value) };
+    };
+    if b == 116 { return jp_literal(p, str_from_string("true"), JsonVal::Bool(true)); };
+    if b == 102 { return jp_literal(p, str_from_string("false"), JsonVal::Bool(false)); };
+    if b == 110 { return jp_literal(p, str_from_string("null"), JsonVal::Null); };
+    if b == 45 || (b >= 48 && b <= 57) { return jp_number(p); };
+    p.failed = true;
+    return JpValue { p: p, value: JsonVal::Null };
+}
+
+struct JpHead {
+    p: JsonParser,
+    b: i64,
+}
+
+fn jp_value_head(p: JsonParser, depth: i64) -> JpHead {
+    if depth > 512 {
+        p.failed = true;
+        return JpHead { p: p, b: -1 };
+    };
+    p = jp_skip(p);
+    if p.failed { return JpHead { p: p, b: -1 }; };
+    let b: i64 = jp_byte(p, p.pos);
+    if b < 0 {
+        p.failed = true;
+        return JpHead { p: p, b: -1 };
+    };
+    return JpHead { p: p, b: b };
+}
+
+fn jp_value(p: JsonParser, depth: i64) -> JpValue {
+    let head: JpHead = jp_value_head(p, depth);
+    p = head.p;
+    let b: i64 = head.b;
+    if b < 0 {
+        return JpValue { p: p, value: JsonVal::Null };
+    };
+    if b == 123 { return jp_object(p, depth); };
+    if b == 91 { return jp_array(p, depth); };
+    return jp_value_scalar(p, b);
+}
+
+
+struct JpSep {
+    p: JsonParser,
+    done: bool,
+}
+
+// After an element: ',' (with trailing-close allowed) or the
+// closing bracket; anything else fails.
+fn jp_sep(p: JsonParser, close_b: i64) -> JpSep {
+    p = jp_skip(p);
+    let b: i64 = jp_byte(p, p.pos);
+    if b == 44 {
+        p.pos = p.pos + 1;
+        p = jp_skip(p);
+        if jp_peek(p, close_b) {
+            p.pos = p.pos + 1;
+            return JpSep { p: p, done: true };
+        };
+        return JpSep { p: p, done: false };
+    };
+    if b == close_b {
+        p.pos = p.pos + 1;
+        return JpSep { p: p, done: true };
+    };
+    p.failed = true;
+    return JpSep { p: p, done: false };
+}
+
+
+
+fn jp_push_item(items: Vec<JsonVal>, v: JsonVal) -> Vec<JsonVal> {
+    items.push(v);
+    return items;
+}
+
+fn jp_array_items(p: JsonParser, depth: i64, items: Vec<JsonVal>) -> JpValue {
+    let done: bool = false;
+    while !done && !p.failed {
+        let r: JpValue = jp_value(p, depth + 1);
+        p = r.p;
+        if p.failed { return JpValue { p: p, value: JsonVal::Null }; };
+        items = jp_push_item(items, r.value);
+        let sep: JpSep = jp_sep(p, 93);
+        p = sep.p;
+        done = sep.done;
+    }
+    return JpValue { p: p, value: JsonVal::Array(items) };
+}
+
+fn jp_array(p: JsonParser, depth: i64) -> JpValue {
+    p = jp_expect(p, 91);
+    p = jp_skip(p);
+    let items: Vec<JsonVal> = Vec::new();
+    if jp_peek(p, 93) {
+        p.pos = p.pos + 1;
+        return JpValue { p: p, value: JsonVal::Array(items) };
+    };
+    let r: JpValue = jp_array_items(p, depth, items);
+    return r;
+}
+
+
+struct JpField {
+    p: JsonParser,
+    field: JsonField,
+    ok: bool,
+}
+
+fn jp_object_field(p: JsonParser, depth: i64) -> JpField {
+    let kr: JpString = jp_object_key(p);
+    p = kr.p;
+    if p.failed {
+        return JpField { p: p, field: JsonField { key: str_empty(), value: JsonVal::Null }, ok: false };
+    };
+    let vr: JpValue = jp_value(p, depth + 1);
+    p = vr.p;
+    if p.failed {
+        return JpField { p: p, field: JsonField { key: str_empty(), value: JsonVal::Null }, ok: false };
+    };
+    return JpField { p: p, field: JsonField { key: kr.value, value: vr.value }, ok: true };
+}
+
+fn jp_object_key(p: JsonParser) -> JpString {
+    p = jp_skip(p);
+    let kr: JpString = jp_string(p);
+    p = kr.p;
+    if p.failed {
+        return JpString { p: p, value: str_empty() };
+    };
+    p = jp_skip(p);
+    p = jp_expect(p, 58);
+    return JpString { p: p, value: kr.value };
+}
+
+fn jp_object_fields(p: JsonParser, depth: i64, fields: Vec<JsonField>) -> JpValue {
+    let r: JpValue = jp_object_fields_loop(p, depth, fields);
+    return r;
+}
+
+
+fn jp_push_field(fields: Vec<JsonField>, field: JsonField) -> Vec<JsonField> {
+    fields.push(field);
+    return fields;
+}
+
+fn jp_object_fields_loop(p: JsonParser, depth: i64, fields: Vec<JsonField>) -> JpValue {
+    let fr: JpField = jp_object_field(p, depth);
+    p = fr.p;
+    if !fr.ok { return JpValue { p: p, value: JsonVal::Null }; };
+    fields = jp_push_field(fields, fr.field);
+    let sep: JpSep = jp_sep(p, 125);
+    p = sep.p;
+    if sep.done {
+        return JpValue { p: p, value: JsonVal::Object(jp_dedup(fields)) };
+    };
+    return jp_object_fields_loop(p, depth, fields);
+}
+
+fn jp_object(p: JsonParser, depth: i64) -> JpValue {
+    p = jp_expect(p, 123);
+    p = jp_skip(p);
+    let fields: Vec<JsonField> = Vec::new();
+    if jp_peek(p, 125) {
+        p.pos = p.pos + 1;
+        return JpValue { p: p, value: JsonVal::Object(fields) };
+    };
+    let r: JpValue = jp_object_fields(p, depth, fields);
+    return r;
+}
+
+fn json_parse(input: Str) -> Result<JsonVal, i64> {
+    let p: JsonParser = JsonParser { input: input, pos: 0, failed: false };
+    let r: JpValue = jp_value(p, 0);
+    p = r.p;
+    if p.failed { return Err(0); };
+    p = jp_skip(p);
+    if p.failed || p.pos < (p.input.len as i64) { return Err(0); };
+    return Ok(r.value);
+}
