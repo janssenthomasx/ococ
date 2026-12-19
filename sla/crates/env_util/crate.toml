@@ -1,0 +1,4 @@
+name = "env_util"
+deps = ["str_util"]
+entry = "src/env_util.sla"
+oracle = "OCaml Sys.getenv_opt / List.assoc_opt (stdlib)"

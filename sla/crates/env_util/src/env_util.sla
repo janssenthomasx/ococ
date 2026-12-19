@@ -1,0 +1,40 @@
+// Env_util -- environment lookup surfaces for the ococ port.
+//
+// OCaml code passes `getenv : string -> string option` callbacks
+// (provider_env.lookup, which_util.which ?env, bun_path ?getenv).
+// SLA has no first-class functions yet (GAPS.md G10), so an
+// explicit environment is an assoc list Vec<EnvPair> and the
+// process environment is read through the real sa_std env
+// surface: sa_env_has distinguishes set-but-empty from unset,
+// matching Sys.getenv_opt (Some "" vs None).
+@import "../../str_util/src/str_util.sla"
+@import "sa_std/env.sai"
+
+struct EnvPair {
+    key: Str,
+    value: Str,
+}
+
+// List.assoc_opt over the assoc list (first match wins).
+fn env_assoc_opt(env: Vec<EnvPair>, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(env) {
+        if str_equal(env[i].key, name) { return Some(env[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+// Sys.getenv_opt: None when unset, Some "" when set empty.
+// sa_env_get returns 0 for unset and a buffer handle (possibly
+// length 0) for set variables; sa_env_has is status-style
+// (0 = present), probed 2026-12-19.
+fn sys_getenv_opt(name: Str) -> Option<Str> {
+    let h: u64 = sa_env_get(name.ptr as ptr, name.len);
+    if h == 0 { return None; };
+    return Some(Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) });
+}
+
+fn env_pair(key: string, value: string) -> EnvPair {
+    return EnvPair { key: str_from_string(key), value: str_from_string(value) };
+}
