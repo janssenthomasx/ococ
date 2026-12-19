@@ -1,0 +1,549 @@
+// Shell_select -- SLA port of lib/shell_select.ml: configured /
+// environment shell resolution (shell/select.ts). Windows
+// branches (gitbash, COMSPEC, app execution aliases) keep their
+// shape behind the platform parameter (0=Unix, 1=Darwin,
+// 2=Win32). Filesystem/environment effects (PATH search via
+// Which_util.which, stat/access/realpath, /etc/shells, SHELL /
+// COMSPEC env) enter as SsFacts (GAPS.md G25); the service
+// transforms are callback ids with injected outcomes (G22).
+@import "../../str_util/src/str_util.sla"
+@import "../../project_id/src/project_id.sla"
+
+struct SsMeta {
+    deny: bool,
+    login: bool,
+    ps: bool,
+}
+
+struct SsFile {
+    path: Str,
+    size: i64,
+}
+
+struct SsPair {
+    path: Str,
+    resolved: Str,
+}
+
+struct SsFacts {
+    path_env: Option<Str>,
+    path_alt_env: Option<Str>,
+    comspec_env: Option<Str>,
+    shell_env: Option<Str>,
+    etc_shells_text: Str,
+    execs: Vec<Str>,
+    files: Vec<SsFile>,
+    realpaths: Vec<SsPair>,
+}
+
+fn ss_windows_path(file: Str, _win: bool) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < file.len {
+        let b: i64 = str_byte(file, i);
+        if b == 92 { out.push(47); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ss_is_windows_named(platform: i64, file: Str) -> bool {
+    if platform == 2 { return true; };
+    let lower: Str = pi_lowercase(file);
+    if str_contains_byte(file, 92) { return true; };
+    if lower.len >= 4 && str_equal(str_sub(lower, lower.len - 4, 4), pi_lit(".exe")) { return true; };
+    if file.len >= 3 {
+        let b0: i64 = str_byte(file, 0);
+        let alpha: bool = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122);
+        if alpha && str_byte(file, 1) == 58 && (str_byte(file, 2) == 92 || str_byte(file, 2) == 47) {
+            return true;
+        };
+    };
+    return false;
+}
+
+fn ss_name(platform: i64, file: Str) -> Str {
+    // OCaml Filename.basename (Unix), inlined.
+    let path: Str = if ss_is_windows_named(platform, file) {
+        ss_windows_path(file, true)
+    } else {
+        file
+    };
+    let base: Str = pi_lit("");
+    if path.len == 0 {
+        base = pi_lit(".");
+    } else {
+        let hi: u64 = path.len;
+        while hi > 1 && str_byte(path, hi - 1) == 47 { hi = hi - 1; };
+        let s: Str = str_sub(path, 0, hi);
+        let slash: i64 = pi_rindex_byte(s, 47);
+        if slash < 0 {
+            base = s;
+        } else if slash == (s.len as i64) - 1 {
+            base = pi_lit("/");
+        } else {
+            base = str_sub(s, (slash + 1) as u64, s.len - (slash + 1) as u64);
+        };
+    };
+    let lower: Str = pi_lowercase(base);
+    if ss_is_windows_named(platform, file) && lower.len > 4
+        && str_equal(str_sub(lower, lower.len - 4, 4), pi_lit(".exe")) {
+        return str_sub(lower, 0, lower.len - 4);
+    };
+    return lower;
+}
+
+fn ss_meta(platform: i64, file: Str) -> Option<SsMeta> {
+    let n: Str = ss_name(platform, file);
+    if str_equal(n, pi_lit("bash")) { return Some(SsMeta { deny: false, login: true, ps: false }); };
+    if str_equal(n, pi_lit("dash")) { return Some(SsMeta { deny: false, login: true, ps: false }); };
+    if str_equal(n, pi_lit("fish")) { return Some(SsMeta { deny: true, login: true, ps: false }); };
+    if str_equal(n, pi_lit("ksh")) { return Some(SsMeta { deny: false, login: true, ps: false }); };
+    if str_equal(n, pi_lit("nu")) { return Some(SsMeta { deny: true, login: false, ps: false }); };
+    if str_equal(n, pi_lit("powershell")) { return Some(SsMeta { deny: false, login: false, ps: true }); };
+    if str_equal(n, pi_lit("pwsh")) { return Some(SsMeta { deny: false, login: false, ps: true }); };
+    if str_equal(n, pi_lit("sh")) { return Some(SsMeta { deny: false, login: true, ps: false }); };
+    if str_equal(n, pi_lit("zsh")) { return Some(SsMeta { deny: false, login: true, ps: false }); };
+    return None;
+}
+
+fn ss_compatible(platform: i64, file: Str) -> bool {
+    return match ss_meta(platform, file) {
+        Some(m) => { !m.deny },
+        None => { true }
+    };
+}
+
+fn ss_login(platform: i64, file: Str) -> bool {
+    return match ss_meta(platform, file) {
+        Some(m) => { m.login },
+        None => { false }
+    };
+}
+
+fn ss_ps(platform: i64, file: Str) -> bool {
+    return match ss_meta(platform, file) {
+        Some(m) => { m.ps },
+        None => { false }
+    };
+}
+
+fn ss_args(platform: i64, file: Str, command: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: Str = ss_name(platform, file);
+    if str_equal(n, pi_lit("cmd")) {
+        out.push(pi_lit("/c"));
+        out.push(command);
+        return out;
+    };
+    if ss_ps(platform, file) {
+        out.push(pi_lit("-NoLogo"));
+        out.push(pi_lit("-NoProfile"));
+        out.push(pi_lit("-NonInteractive"));
+        out.push(pi_lit("-Command"));
+        out.push(command);
+        return out;
+    };
+    if str_equal(n, pi_lit("zsh")) {
+        out.push(pi_lit("+o"));
+        out.push(pi_lit("nomatch"));
+        out.push(pi_lit("-c"));
+        out.push(command);
+        return out;
+    };
+    out.push(pi_lit("-c"));
+    out.push(command);
+    return out;
+}
+
+// --- Which_util.which over injected facts ---
+
+fn ss_is_executable(facts: SsFacts, path: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(facts.execs) {
+        if str_equal(facts.execs[i], path) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ss_split_colon(s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == 58 {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
+
+fn ss_which(facts: SsFacts, bin: Option<Str>, cmd: Str) -> Option<Str> {
+    let base: Str = match facts.path_env {
+        Some(p) => { p },
+        None => {
+            match facts.path_alt_env {
+                Some(p) => { p },
+                None => { pi_lit("") }
+            }
+        }
+    };
+    let search: Str = base;
+    match bin {
+        Some(b) => {
+            if base.len > 0 && b.len > 0 {
+                search = str_cat(str_cat(base, pi_lit(":")), b);
+            } else if base.len == 0 {
+                search = b;
+            };
+        },
+        None => {}
+    };
+    if str_contains_byte(cmd, 47) {
+        if ss_is_executable(facts, cmd) { return Some(cmd); };
+        return None;
+    };
+    let dirs: Vec<Str> = ss_split_colon(search);
+    let i: i64 = 0;
+    while i < len(dirs) {
+        let dir: Str = if dirs[i].len == 0 { pi_lit(".") } else { dirs[i] };
+        let candidate: Str = pi_concat(dir, cmd);
+        if ss_is_executable(facts, candidate) { return Some(candidate); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn ss_is_file(facts: SsFacts, path: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(facts.files) {
+        if str_equal(facts.files[i].path, path) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn ss_file_size(facts: SsFacts, path: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(facts.files) {
+        if str_equal(facts.files[i].path, path) { return facts.files[i].size; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn ss_realpath(facts: SsFacts, path: Str) -> Str {
+    let i: i64 = 0;
+    while i < len(facts.realpaths) {
+        if str_equal(facts.realpaths[i].path, path) { return facts.realpaths[i].resolved; };
+        i = i + 1;
+    }
+    return path;
+}
+
+fn ss_rooted(file: Str) -> bool {
+    let path: Str = ss_windows_path(file, true);
+    if !pi_is_relative(path) { return true; };
+    return path.len >= 3 && str_byte(path, 1) == 58 && str_byte(path, 2) == 47;
+}
+
+fn ss_gitbash(platform: i64, options_gitbash: Option<Str>, bin: Option<Str>, facts: SsFacts) -> Option<Str> {
+    if platform != 2 { return None; };
+    return match options_gitbash {
+        Some(f) => { Some(f) },
+        None => {
+            return match ss_which(facts, bin, pi_lit("git")) {
+                None => { None },
+                Some(git) => {
+                    let file: Str = pi_concat(pi_dirname(pi_dirname(git)), pi_concat(pi_lit("bin"), pi_lit("bash.exe")));
+                    if ss_file_size(facts, file) > 0 { Some(file) } else { None }
+                }
+            };
+        }
+    };
+}
+
+fn ss_opt_or(v: Option<Str>, fallback: Str) -> Str {
+    return match v { Some(x) => { x }, None => { fallback } };
+}
+
+fn ss_full(platform: i64, options_gitbash: Option<Str>, bin: Option<Str>, file: Str, facts: SsFacts) -> Str {
+    if platform != 2 { return file; };
+    let shell: Str = ss_windows_path(file, true);
+    if !str_equal(pi_dirname(shell), pi_lit(".")) {
+        if shell.len > 0 && str_byte(shell, 0) == 47 && str_equal(ss_name(platform, shell), pi_lit("bash")) {
+            return ss_opt_or(ss_gitbash(platform, options_gitbash, bin, facts), shell);
+        };
+        return shell;
+    };
+    if str_equal(ss_name(platform, shell), pi_lit("bash")) {
+        return match ss_gitbash(platform, options_gitbash, bin, facts) {
+            Some(f) => { f },
+            None => { ss_opt_or(ss_which(facts, bin, shell), shell) }
+        };
+    };
+    return ss_opt_or(ss_which(facts, bin, shell), shell);
+}
+
+fn ss_executable(platform: i64, options_gitbash: Option<Str>, bin: Option<Str>, file: Str, facts: SsFacts) -> Option<Str> {
+    let shell: Str = ss_full(platform, options_gitbash, bin, file, facts);
+    if ss_rooted(shell) {
+        if ss_is_file(facts, shell) { return Some(ss_realpath(facts, shell)); };
+        return None;
+    };
+    return ss_which(facts, bin, shell);
+}
+
+fn ss_dedup(items: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        let seen: bool = false;
+        let j: i64 = 0;
+        while j < len(out) {
+            if str_equal(out[j], items[i]) { seen = true; };
+            j = j + 1;
+        }
+        if !seen { out.push(items[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ss_win(platform: i64, options_gitbash: Option<Str>, bin: Option<Str>, facts: SsFacts) -> Vec<Str> {
+    let cands: Vec<Str> = Vec::new();
+    match ss_which(facts, bin, pi_lit("pwsh")) { Some(v) => { cands.push(v); }, None => {} };
+    match ss_which(facts, bin, pi_lit("powershell")) { Some(v) => { cands.push(v); }, None => {} };
+    match ss_gitbash(platform, options_gitbash, bin, facts) { Some(v) => { cands.push(v); }, None => {} };
+    cands.push(ss_opt_or(facts.comspec_env, pi_lit("cmd.exe")));
+    let fulls: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cands) {
+        fulls.push(ss_full(platform, options_gitbash, bin, cands[i], facts));
+        i = i + 1;
+    }
+    return ss_dedup(fulls);
+}
+
+fn ss_unix_shells(text: Str) -> Vec<Str> {
+    if text.len == 0 {
+        let out: Vec<Str> = Vec::new();
+        out.push(pi_lit("/bin/bash"));
+        out.push(pi_lit("/bin/zsh"));
+        out.push(pi_lit("/bin/sh"));
+        return out;
+    };
+    let lines: Vec<Str> = pi_split_lines(text);
+    let kept: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        let nonempty: bool = pi_trim(line).len > 0;
+        let comment: bool = line.len > 0 && str_byte(line, 0) == 35;
+        if nonempty && !comment { kept.push(line); };
+        i = i + 1;
+    }
+    return ss_dedup(kept);
+}
+
+fn ss_fallback(platform: i64, bin: Option<Str>, facts: SsFacts) -> Str {
+    if platform == 1 { return pi_lit("/bin/zsh"); };
+    return ss_opt_or(ss_which(facts, bin, pi_lit("bash")), pi_lit("/bin/sh"));
+}
+
+fn ss_select(platform: i64, options_gitbash: Option<Str>, bin: Option<Str>, compatible_only: bool, file: Option<Str>, facts: SsFacts) -> Str {
+    let found: Option<Str> = match file {
+        Some(f) => {
+            if compatible_only && !ss_compatible(platform, f) {
+                None
+            } else {
+                ss_executable(platform, options_gitbash, bin, f, facts)
+            }
+        },
+        None => { None }
+    };
+    return match found {
+        Some(s) => { s },
+        None => {
+            if platform == 2 {
+                let w: Vec<Str> = ss_win(platform, options_gitbash, bin, facts);
+                w[0]
+            } else {
+                ss_fallback(platform, bin, facts)
+            }
+        }
+    };
+}
+
+fn ss_environment(platform: i64, bin: Option<Str>, compatible_only: bool, facts: SsFacts) -> Str {
+    return ss_select(platform, None, bin, compatible_only, facts.shell_env, facts);
+}
+
+// --- resolve cache (priority: 0=Config, 1=Compat) ---
+
+struct SsCacheEntry {
+    bin: Option<Str>,
+    value: Str,
+}
+
+struct SsResolveCache {
+    configured: Option<SsCacheEntry>,
+    compatible: Option<SsCacheEntry>,
+}
+
+struct SsResolveOut {
+    value: Str,
+    cache: SsResolveCache,
+}
+
+fn ss_bin_eq(a: Option<Str>, b: Option<Str>) -> bool {
+    return match a {
+        Some(x) => {
+            match b { Some(y) => { str_equal(x, y) }, None => { false } }
+        },
+        None => {
+            match b { Some(y) => { false }, None => { true } }
+        }
+    };
+}
+
+fn ss_resolve(platform: i64, options_gitbash: Option<Str>, bin: Option<Str>, priority: i64, config_shell: Option<Str>, facts: SsFacts, cache: SsResolveCache) -> SsResolveOut {
+    let compatible_only: bool = priority == 1;
+    return match config_shell {
+        Some(shell) => {
+            SsResolveOut {
+                value: ss_select(platform, options_gitbash, bin, compatible_only, Some(shell), facts),
+                cache: cache,
+            }
+        },
+        None => {
+            let has_gitbash: bool = match options_gitbash { Some(g) => { true }, None => { false } };
+            if has_gitbash {
+                return SsResolveOut {
+                    value: ss_select(platform, options_gitbash, bin, compatible_only, facts.shell_env, facts),
+                    cache: cache,
+                };
+            };
+            let entry: Option<SsCacheEntry> = if compatible_only { cache.compatible } else { cache.configured };
+            let hit: bool = match entry {
+                Some(e) => { ss_bin_eq(e.bin, bin) },
+                None => { false }
+            };
+            if hit {
+                return match entry {
+                    Some(e) => { SsResolveOut { value: e.value, cache: cache } },
+                    None => { SsResolveOut { value: pi_lit(""), cache: cache } }
+                };
+            };
+            let value: Str = ss_environment(platform, bin, compatible_only, facts);
+            let new_entry: SsCacheEntry = SsCacheEntry { bin: bin, value: value };
+            let new_cache: SsResolveCache = if compatible_only {
+                SsResolveCache { configured: cache.configured, compatible: Some(new_entry) }
+            } else {
+                SsResolveCache { configured: Some(new_entry), compatible: cache.compatible }
+            };
+            SsResolveOut { value: value, cache: new_cache }
+        }
+    };
+}
+
+struct SsItem {
+    path: Str,
+    name: Str,
+    acceptable: bool,
+}
+
+fn ss_info(platform: i64, options_gitbash: Option<Str>, bin: Option<Str>, file: Str, facts: SsFacts) -> SsItem {
+    let item: Str = ss_full(platform, options_gitbash, bin, file, facts);
+    let n: Str = ss_name(platform, item);
+    let found: bool = match ss_executable(platform, options_gitbash, bin, n, facts) {
+        Some(v) => { true },
+        None => { false }
+    };
+    return SsItem {
+        path: item,
+        name: if found { n } else { item },
+        acceptable: ss_compatible(platform, item),
+    };
+}
+
+fn ss_list(platform: i64, options_gitbash: Option<Str>, bin: Option<Str>, facts: SsFacts) -> Vec<SsItem> {
+    let shells: Vec<Str> = if platform == 2 {
+        ss_win(platform, options_gitbash, bin, facts)
+    } else {
+        ss_unix_shells(facts.etc_shells_text)
+    };
+    let out: Vec<SsItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(shells) {
+        let ok: bool = match ss_executable(platform, options_gitbash, bin, shells[i], facts) {
+            Some(v) => { true },
+            None => { false }
+        };
+        if ok { out.push(ss_info(platform, options_gitbash, bin, shells[i], facts)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// --- service state (transforms as injected outcomes, G22) ---
+
+struct SsService {
+    shell: Option<Str>,
+    outcomes: Vec<Option<Str>>,
+    bin: Option<Str>,
+    options_gitbash: Option<Str>,
+}
+
+struct SsReloadOut {
+    service: SsService,
+    updated: bool,
+}
+
+fn ss_shell_eq(a: Option<Str>, b: Option<Str>) -> bool { return ss_bin_eq(a, b); }
+
+fn ss_service_reload(service: SsService) -> SsReloadOut {
+    let editor: Option<Str> = None;
+    let i: i64 = 0;
+    while i < len(service.outcomes) {
+        match service.outcomes[i] {
+            Some(v) => { editor = Some(v); },
+            None => {}
+        };
+        i = i + 1;
+    }
+    let updated: bool = !ss_shell_eq(editor, service.shell);
+    return SsReloadOut {
+        service: SsService {
+            shell: editor,
+            outcomes: service.outcomes,
+            bin: service.bin,
+            options_gitbash: service.options_gitbash,
+        },
+        updated: updated,
+    };
+}
+
+fn ss_service_transform(service: SsService, outcome: Option<Str>) -> SsReloadOut {
+    let outcomes: Vec<Option<Str>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(service.outcomes) {
+        outcomes.push(service.outcomes[i]);
+        i = i + 1;
+    }
+    outcomes.push(outcome);
+    return ss_service_reload(SsService {
+        shell: service.shell,
+        outcomes: outcomes,
+        bin: service.bin,
+        options_gitbash: service.options_gitbash,
+    });
+}
+
+fn ss_service_resolve(platform: i64, service: SsService, priority: i64, facts: SsFacts, cache: SsResolveCache) -> SsResolveOut {
+    return ss_resolve(platform, service.options_gitbash, service.bin, priority, service.shell, facts, cache);
+}

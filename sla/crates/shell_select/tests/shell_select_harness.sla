@@ -1,0 +1,279 @@
+// Differential harness for shell_select. Facts mirror the
+// oracle's temp filesystem under /tmp/ococ-ss-oracle.
+@import "../src/shell_select.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92); out.push(92);
+        } else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+
+fn line(label: Str, value: Str) {
+    str_print(label);
+    str_print(pi_lit("="));
+    str_print(esc(value));
+    println("");
+}
+
+fn bool_s(b: bool) -> Str { if b { return pi_lit("true"); }; return pi_lit("false"); }
+
+fn opt_s(v: Option<Str>) -> Str {
+    return match v { Some(s) => { s }, None => { pi_lit("<none>") } };
+}
+
+fn vec_s(v: Vec<Str>) -> Str {
+    let out: Str = pi_lit("");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, pi_lit(",")); };
+        out = str_cat(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn facts() -> SsFacts {
+    let execs: Vec<Str> = Vec::new();
+    execs.push(pi_lit("/tmp/ococ-ss-oracle/bin1/bash"));
+    execs.push(pi_lit("/tmp/ococ-ss-oracle/bin1/zsh"));
+    execs.push(pi_lit("/tmp/ococ-ss-oracle/bin1/fish"));
+    execs.push(pi_lit("/tmp/ococ-ss-oracle/bin1/custom"));
+    execs.push(pi_lit("/tmp/ococ-ss-oracle/bin2/pwsh"));
+    execs.push(pi_lit("/tmp/ococ-ss-oracle/gitroot/bin/git"));
+    execs.push(pi_lit("/bin/bash"));
+    execs.push(pi_lit("/bin/zsh"));
+    execs.push(pi_lit("/bin/sh"));
+    let files: Vec<SsFile> = Vec::new();
+    let i: i64 = 0;
+    while i < len(execs) {
+        files.push(SsFile { path: execs[i], size: 10 });
+        i = i + 1;
+    }
+    files.push(SsFile { path: pi_lit("/tmp/ococ-ss-oracle/gitroot/bin/bash.exe"), size: 2 });
+    files.push(SsFile { path: pi_lit("/tmp/ococ-ss-oracle/bin1/plain"), size: 5 });
+    let realpaths: Vec<SsPair> = Vec::new();
+    realpaths.push(SsPair { path: pi_lit("/bin/sh"), resolved: pi_lit("/usr/bin/dash") });
+    realpaths.push(SsPair { path: pi_lit("/bin/bash"), resolved: pi_lit("/usr/bin/bash") });
+    realpaths.push(SsPair { path: pi_lit("/bin/zsh"), resolved: pi_lit("/usr/bin/zsh") });
+    return SsFacts {
+        path_env: Some(pi_lit("/tmp/ococ-ss-oracle/bin1:/tmp/ococ-ss-oracle/bin2")),
+        path_alt_env: None,
+        comspec_env: None,
+        shell_env: Some(pi_lit("/tmp/ococ-ss-oracle/bin1/zsh")),
+        etc_shells_text: pi_lit("/bin/bash\n# comment\n/tmp/ococ-ss-oracle/bin1/zsh\n\n/tmp/ococ-ss-oracle/bin1/fish\n/tmp/ococ-ss-oracle/bin1/zsh\n/missing/sh\n"),
+        execs: execs,
+        files: files,
+        realpaths: realpaths,
+    };
+}
+
+fn name_case(label: string, platform: i64, file: string) {
+    line(pi_lit(label), ss_name(platform, pi_lit(file)));
+}
+
+fn meta_case(label: string, platform: i64, file: string) {
+    let m: Option<SsMeta> = ss_meta(platform, pi_lit(file));
+    let s: Str = match m {
+        Some(v) => { str_cat(str_cat(bool_s(v.deny), pi_lit(",")), str_cat(bool_s(v.login), str_cat(pi_lit(","), bool_s(v.ps)))) },
+        None => { pi_lit("<none>") }
+    };
+    line(pi_lit(label), s);
+}
+
+fn main() {
+    let f: SsFacts = facts();
+
+    name_case("name_unix_bash", 0, "/bin/bash");
+    name_case("name_unix_upper", 0, "/BIN/BASH");
+    name_case("name_win_exe", 2, "C:\\tools\\Bash.EXE");
+    name_case("name_unix_exe", 0, "/opt/pwsh.exe");
+    name_case("name_backslash", 0, "a\\b\\zsh");
+    name_case("name_trailing", 0, "/bin/zsh/");
+    name_case("name_bare", 0, "fish");
+    name_case("name_dot", 0, ".");
+    name_case("name_empty", 0, "");
+    name_case("name_root", 0, "/");
+    name_case("name_drive", 0, "D:/shells/nu.exe");
+
+    meta_case("meta_bash", 0, "bash");
+    meta_case("meta_fish", 0, "/x/fish");
+    meta_case("meta_nu", 0, "nu");
+    meta_case("meta_pwsh", 0, "pwsh");
+    meta_case("meta_unknown", 0, "elvish");
+    line(pi_lit("compat_fish"), bool_s(ss_compatible(0, pi_lit("fish"))));
+    line(pi_lit("compat_unknown"), bool_s(ss_compatible(0, pi_lit("elvish"))));
+    line(pi_lit("login_zsh"), bool_s(ss_login(0, pi_lit("zsh"))));
+    line(pi_lit("login_nu"), bool_s(ss_login(0, pi_lit("nu"))));
+    line(pi_lit("ps_pwsh"), bool_s(ss_ps(0, pi_lit("pwsh"))));
+    line(pi_lit("ps_bash"), bool_s(ss_ps(0, pi_lit("bash"))));
+
+    line(pi_lit("args_bash"), vec_s(ss_args(0, pi_lit("bash"), pi_lit("echo hi"))));
+    line(pi_lit("args_zsh"), vec_s(ss_args(0, pi_lit("/bin/zsh"), pi_lit("echo hi"))));
+    line(pi_lit("args_pwsh"), vec_s(ss_args(0, pi_lit("pwsh"), pi_lit("echo hi"))));
+    line(pi_lit("args_cmd"), vec_s(ss_args(2, pi_lit("cmd.exe"), pi_lit("echo hi"))));
+    line(pi_lit("args_fish"), vec_s(ss_args(0, pi_lit("fish"), pi_lit("echo hi"))));
+
+    line(pi_lit("which_bash"), opt_s(ss_which(f, None, pi_lit("bash"))));
+    line(pi_lit("which_pwsh"), opt_s(ss_which(f, None, pi_lit("pwsh"))));
+    line(pi_lit("which_missing"), opt_s(ss_which(f, None, pi_lit("nope"))));
+    line(pi_lit("which_slash"), opt_s(ss_which(f, None, pi_lit("/tmp/ococ-ss-oracle/bin1/custom"))));
+    line(pi_lit("which_plain"), opt_s(ss_which(f, None, pi_lit("plain"))));
+    line(pi_lit("which_bin"), opt_s(ss_which(f, Some(pi_lit("/tmp/ococ-ss-oracle/gitroot/bin")), pi_lit("git"))));
+
+    line(pi_lit("rooted_abs"), bool_s(ss_rooted(pi_lit("/bin/bash"))));
+    line(pi_lit("rooted_rel"), bool_s(ss_rooted(pi_lit("bash"))));
+    line(pi_lit("rooted_drive"), bool_s(ss_rooted(pi_lit("C:/tools/bash.exe"))));
+    line(pi_lit("rooted_drive_bs"), bool_s(ss_rooted(pi_lit("C:\\tools\\bash.exe"))));
+
+    line(pi_lit("gitbash_unix"), opt_s(ss_gitbash(0, None, None, f)));
+    line(pi_lit("gitbash_win"), opt_s(ss_gitbash(2, None, Some(pi_lit("/tmp/ococ-ss-oracle/gitroot/bin")), f)));
+    line(pi_lit("gitbash_opt"), opt_s(ss_gitbash(2, Some(pi_lit("/opt/gitbash.exe")), None, f)));
+    line(pi_lit("gitbash_nogit"), opt_s(ss_gitbash(2, None, None, f)));
+
+    line(pi_lit("full_unix"), ss_full(0, None, None, pi_lit("bash"), f));
+    line(pi_lit("full_win_bash"), ss_full(2, None, Some(pi_lit("/tmp/ococ-ss-oracle/gitroot/bin")), pi_lit("bash"), f));
+    line(pi_lit("full_win_slashbash"), ss_full(2, None, Some(pi_lit("/tmp/ococ-ss-oracle/gitroot/bin")), pi_lit("/bash"), f));
+    line(pi_lit("full_win_pwsh"), ss_full(2, None, None, pi_lit("pwsh"), f));
+    line(pi_lit("full_win_path"), ss_full(2, None, None, pi_lit("C:\\x\\zsh.exe"), f));
+
+    line(pi_lit("exec_unix_bash"), opt_s(ss_executable(0, None, None, pi_lit("bash"), f)));
+    line(pi_lit("exec_rooted_sh"), opt_s(ss_executable(0, None, None, pi_lit("/bin/sh"), f)));
+    line(pi_lit("exec_missing"), opt_s(ss_executable(0, None, None, pi_lit("nope"), f)));
+    line(pi_lit("exec_plain_file"), opt_s(ss_executable(0, None, None, pi_lit("/tmp/ococ-ss-oracle/bin1/plain"), f)));
+
+    line(pi_lit("win_list"), vec_s(ss_win(2, None, Some(pi_lit("/tmp/ococ-ss-oracle/gitroot/bin")), f)));
+    line(pi_lit("win_list_comspec"), vec_s(ss_win(2, None, None, facts_comspec())));
+
+    line(pi_lit("shells_parse"), vec_s(ss_unix_shells(f.etc_shells_text)));
+    line(pi_lit("shells_empty"), vec_s(ss_unix_shells(pi_lit(""))));
+    line(pi_lit("shells_comments"), vec_s(ss_unix_shells(pi_lit("# only\n\n  \n"))));
+
+    line(pi_lit("fallback_unix"), ss_fallback(0, None, f));
+    line(pi_lit("fallback_darwin"), ss_fallback(1, None, f));
+    line(pi_lit("fallback_nobash"), ss_fallback(0, None, facts_nobash()));
+
+    line(pi_lit("select_bash"), ss_select(0, None, None, false, Some(pi_lit("bash")), f));
+    line(pi_lit("select_fish_compat"), ss_select(0, None, None, true, Some(pi_lit("fish")), f));
+    line(pi_lit("select_fish_any"), ss_select(0, None, None, false, Some(pi_lit("fish")), f));
+    line(pi_lit("select_missing"), ss_select(0, None, None, false, Some(pi_lit("nope")), f));
+    line(pi_lit("select_none"), ss_select(0, None, None, false, None, f));
+    line(pi_lit("select_win_none"), ss_select(2, None, Some(pi_lit("/tmp/ococ-ss-oracle/gitroot/bin")), false, None, f));
+    line(pi_lit("select_darwin_none"), ss_select(1, None, None, false, None, f));
+    line(pi_lit("env_select"), ss_environment(0, None, false, f));
+    line(pi_lit("env_select_compat"), ss_environment(0, None, true, facts_fish_env()));
+
+    let cache0: SsResolveCache = SsResolveCache { configured: None, compatible: None };
+    let r1: SsResolveOut = ss_resolve(0, None, None, 0, None, f, cache0);
+    line(pi_lit("resolve_env"), r1.value);
+    let r2: SsResolveOut = ss_resolve(0, None, None, 0, None, facts_fish_env(), r1.cache);
+    line(pi_lit("resolve_cached"), r2.value);
+    let r3: SsResolveOut = ss_resolve(0, None, Some(pi_lit("/tmp/ococ-ss-oracle/gitroot/bin")), 0, None, facts_fish_env(), r2.cache);
+    line(pi_lit("resolve_bin_change"), r3.value);
+    let r4: SsResolveOut = ss_resolve(0, None, None, 1, None, facts_fish_env(), r3.cache);
+    line(pi_lit("resolve_compat"), r4.value);
+    let r5: SsResolveOut = ss_resolve(0, None, None, 0, Some(pi_lit("custom")), f, r4.cache);
+    line(pi_lit("resolve_config"), r5.value);
+    let r6: SsResolveOut = ss_resolve(0, Some(pi_lit("/opt/gitbash.exe")), None, 0, None, f, r5.cache);
+    line(pi_lit("resolve_gitbash_opt"), r6.value);
+
+    info_case("info_bash", ss_info(0, None, None, pi_lit("bash"), f));
+    info_case("info_missing", ss_info(0, None, None, pi_lit("nope"), f));
+    info_case("info_fish", ss_info(0, None, None, pi_lit("/tmp/ococ-ss-oracle/bin1/fish"), f));
+    line(pi_lit("list_unix"), items_s(ss_list(0, None, None, f)));
+    line(pi_lit("list_win"), items_s(ss_list(2, None, Some(pi_lit("/tmp/ococ-ss-oracle/gitroot/bin")), f)));
+
+    // Service scenarios.
+    let svc0: SsService = SsService { shell: None, outcomes: empty_outcomes(), bin: None, options_gitbash: None };
+    let t1: SsReloadOut = ss_service_transform(svc0, Some(pi_lit("zsh")));
+    line(pi_lit("svc_t1"), str_cat(opt_s(t1.service.shell), str_cat(pi_lit("|"), bool_s(t1.updated))));
+    let t2: SsReloadOut = ss_service_transform(t1.service, None);
+    line(pi_lit("svc_t2"), str_cat(opt_s(t2.service.shell), str_cat(pi_lit("|"), bool_s(t2.updated))));
+    let t3: SsReloadOut = ss_service_transform(t2.service, Some(pi_lit("bash")));
+    line(pi_lit("svc_t3"), str_cat(opt_s(t3.service.shell), str_cat(pi_lit("|"), bool_s(t3.updated))));
+    let svc3: SsService = SsService {
+        shell: t3.service.shell,
+        outcomes: clone_outcomes(&t3.service.outcomes),
+        bin: t3.service.bin,
+        options_gitbash: t3.service.options_gitbash,
+    };
+    let t4: SsReloadOut = ss_service_reload(t3.service);
+    line(pi_lit("svc_reload"), str_cat(opt_s(t4.service.shell), str_cat(pi_lit("|"), bool_s(t4.updated))));
+    let sr1: SsResolveOut = ss_service_resolve(0, svc3, 0, f, cache0);
+    line(pi_lit("svc_resolve"), sr1.value);
+}
+
+fn clone_outcomes(outcomes: &Vec<Option<Str>>) -> Vec<Option<Str>> {
+    let out: Vec<Option<Str>> = Vec::new();
+    let i: i64 = 0;
+    while i < len(outcomes) {
+        out.push(outcomes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn empty_outcomes() -> Vec<Option<Str>> {
+    let v: Vec<Option<Str>> = Vec::new();
+    return v;
+}
+
+fn facts_comspec() -> SsFacts {
+    let f: SsFacts = facts();
+    return SsFacts {
+        path_env: f.path_env, path_alt_env: f.path_alt_env,
+        comspec_env: Some(pi_lit("D:\\cmd.exe")), shell_env: f.shell_env,
+        etc_shells_text: f.etc_shells_text, execs: f.execs,
+        files: f.files, realpaths: f.realpaths,
+    };
+}
+
+fn facts_nobash() -> SsFacts {
+    let f: SsFacts = facts();
+    return SsFacts {
+        path_env: Some(pi_lit("/tmp/ococ-ss-oracle/bin2")), path_alt_env: None,
+        comspec_env: None, shell_env: None,
+        etc_shells_text: f.etc_shells_text, execs: f.execs,
+        files: f.files, realpaths: f.realpaths,
+    };
+}
+
+fn facts_fish_env() -> SsFacts {
+    let f: SsFacts = facts();
+    return SsFacts {
+        path_env: f.path_env, path_alt_env: f.path_alt_env,
+        comspec_env: None, shell_env: Some(pi_lit("/tmp/ococ-ss-oracle/bin1/fish")),
+        etc_shells_text: f.etc_shells_text, execs: f.execs,
+        files: f.files, realpaths: f.realpaths,
+    };
+}
+
+fn info_case(label: string, item: SsItem) {
+    line(pi_lit(label), str_cat(str_cat(item.path, pi_lit("|")), str_cat(item.name, str_cat(pi_lit("|"), bool_s(item.acceptable)))));
+}
+
+fn items_s(items: Vec<SsItem>) -> Str {
+    let out: Str = pi_lit("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, pi_lit(";")); };
+        out = str_cat(out, str_cat(str_cat(items[i].path, pi_lit("|")), str_cat(items[i].name, str_cat(pi_lit("|"), bool_s(items[i].acceptable)))));
+        i = i + 1;
+    }
+    return out;
+}

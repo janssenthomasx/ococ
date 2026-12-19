@@ -1,0 +1,4 @@
+name = "shell_select"
+deps = ["str_util"]
+entry = "src/shell_select.sla"
+oracle = "lib/shell_select.ml verbatim face with platform injected (tests/shell_select_face.ml) + lib/which_util.ml real"
