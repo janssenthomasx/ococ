@@ -20,6 +20,7 @@ let () =
       Gc.space_overhead = 80;
       Gc.max_overhead = 500;
     };
+  Ocaml_opencode_lib.Memdiag.start ();
   (* The same binary is the opencode-pty daemon when spawned as one
      (argv0 opencode-pty, or the marker the daemon transport sets when
      it execs itself): opencode-pty daemon --runtime-dir <root>
