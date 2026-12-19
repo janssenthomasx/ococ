@@ -1,0 +1,4 @@
+name = "npm_config"
+deps = ["str_util", "json"]
+entry = "src/npm_config.sla"
+oracle = "lib/npm_config.ml"
