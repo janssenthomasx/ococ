@@ -358,11 +358,11 @@ fn sha_hex(text: Str) -> Str {
 
 // --- Provider_gateway proper ---
 
-fn provider_gateway_gateway_url(input: Option<JsonValue>, suffix: Str) -> Option<Str> {
+fn provider_gateway_gateway_url(input: Option<JsonE>, suffix: Str) -> Option<Str> {
     return match input {
         Some(v) => {
             match v {
-                JsonValue::Text(value) => { pp_gateway_url(value, suffix) },
+                JsonE::Text(value) => { pp_gateway_url(value, suffix) },
                 _ => { None }
             }
         },

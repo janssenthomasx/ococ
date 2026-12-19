@@ -19,17 +19,17 @@ struct PtyInfo {
     exit_code: Option<i64>,
 }
 
-fn pi_string_field(value: JsonValue, key: Str) -> Option<Str> {
-    return match json_find(key, value) {
-        Some(v) => { json_as_string(v) },
+fn pi_string_field(value: JsonE, key: Str) -> Option<Str> {
+    return match jsone_find(key, value) {
+        Some(v) => { jsone_as_string(v) },
         None => { None }
     };
 }
 
-fn pi_non_negative_int(json: Option<JsonValue>) -> Option<i64> {
+fn pi_non_negative_int(json: Option<JsonE>) -> Option<i64> {
     return match json {
         Some(v) => {
-            match json_as_int(v) {
+            match jsone_as_int(v) {
                 Some(n) => {
                     if n >= 0 { Some(n) } else { None }
                 },
@@ -40,17 +40,17 @@ fn pi_non_negative_int(json: Option<JsonValue>) -> Option<i64> {
     };
 }
 
-fn pi_args_field(value: JsonValue) -> Option<Vec<JsonValue>> {
-    return match json_find(str_from_string("args"), value) {
-        Some(v) => { json_as_array(v) },
+fn pi_args_field(value: JsonE) -> Option<Vec<JsonE>> {
+    return match jsone_find(str_from_string("args"), value) {
+        Some(v) => { jsone_as_array(v) },
         None => { None }
     };
 }
 
-fn pi_args_strings_from(args: Vec<JsonValue>, i: i64, acc: Vec<Str>) -> Option<Vec<Str>> {
+fn pi_args_strings_from(args: Vec<JsonE>, i: i64, acc: Vec<Str>) -> Option<Vec<Str>> {
     if i >= len(args) { return Some(acc); };
     return match args[i] {
-        JsonValue::Text(s) => {
+        JsonE::Text(s) => {
             acc.push(s);
             pi_args_strings_from(args, i + 1, acc)
         },
@@ -60,8 +60,8 @@ fn pi_args_strings_from(args: Vec<JsonValue>, i: i64, acc: Vec<Str>) -> Option<V
 
 // Outer Some = exitCode acceptable (inner = the code); None =
 // present but invalid.
-fn pi_exit_code(value: JsonValue) -> Option<Option<i64>> {
-    return match json_find(str_from_string("exitCode"), value) {
+fn pi_exit_code(value: JsonE) -> Option<Option<i64>> {
+    return match jsone_find(str_from_string("exitCode"), value) {
         None => { Some(None) },
         Some(v) => {
             match pi_non_negative_int(Some(v)) {
@@ -97,7 +97,7 @@ struct PiHeadA {
     command: Str,
 }
 
-fn pi_head_a(value: JsonValue) -> Option<PiHeadA> {
+fn pi_head_a(value: JsonE) -> Option<PiHeadA> {
     let id: Option<Str> = pi_string_field(value, str_from_string("id"));
     let title: Option<Str> = pi_string_field(value, str_from_string("title"));
     let command: Option<Str> = pi_string_field(value, str_from_string("command"));
@@ -117,10 +117,10 @@ fn pi_head_a(value: JsonValue) -> Option<PiHeadA> {
     };
 }
 
-fn pi_head_b(value: JsonValue, a: PiHeadA) -> Option<PiHead> {
+fn pi_head_b(value: JsonE, a: PiHeadA) -> Option<PiHead> {
     let cwd: Option<Str> = pi_string_field(value, str_from_string("cwd"));
     let status: Option<Str> = pi_string_field(value, str_from_string("status"));
-    let pid: Option<i64> = pi_non_negative_int(json_find(str_from_string("pid"), value));
+    let pid: Option<i64> = pi_non_negative_int(jsone_find(str_from_string("pid"), value));
     return match cwd {
         Some(cwd_v) => {
             match status {
@@ -143,7 +143,7 @@ fn pi_head_b(value: JsonValue, a: PiHeadA) -> Option<PiHead> {
     };
 }
 
-fn pi_head(value: JsonValue) -> Option<PiHead> {
+fn pi_head(value: JsonE) -> Option<PiHead> {
     return match pi_head_a(value) {
         Some(a) => { pi_head_b(value, a) },
         None => { None }
@@ -163,14 +163,14 @@ fn pi_build_info(head: PiHead, args_v: Vec<Str>, exit_v: Option<i64>) -> PtyInfo
     };
 }
 
-fn pi_finish_exit(value: JsonValue, head: PiHead, args_v: Vec<Str>) -> Result<PtyInfo, Str> {
+fn pi_finish_exit(value: JsonE, head: PiHead, args_v: Vec<Str>) -> Result<PtyInfo, Str> {
     return match pi_exit_code(value) {
         Some(exit_v) => { Ok(pi_build_info(head, args_v, exit_v)) },
         None => { Err(str_from_string("Pty.Info: invalid args or exitCode")) }
     };
 }
 
-fn pi_finish(value: JsonValue, head: PiHead, args: Vec<JsonValue>) -> Result<PtyInfo, Str> {
+fn pi_finish(value: JsonE, head: PiHead, args: Vec<JsonE>) -> Result<PtyInfo, Str> {
     let acc: Vec<Str> = Vec::new();
     return match pi_args_strings_from(args, 0, acc) {
         Some(args_v) => { pi_finish_exit(value, head, args_v) },
@@ -178,9 +178,9 @@ fn pi_finish(value: JsonValue, head: PiHead, args: Vec<JsonValue>) -> Result<Pty
     };
 }
 
-fn pty_info_decode(value: JsonValue) -> Result<PtyInfo, Str> {
+fn pty_info_decode(value: JsonE) -> Result<PtyInfo, Str> {
     let head: Option<PiHead> = pi_head(value);
-    let args: Option<Vec<JsonValue>> = pi_args_field(value);
+    let args: Option<Vec<JsonE>> = pi_args_field(value);
     return match head {
         Some(head_v) => {
             match args {

@@ -26,7 +26,7 @@ fn esc(s: Str) -> Str {
 
 fn lit(s: string) -> Str { return str_from_string(s); }
 
-fn url_line(tag: Str, input: Option<JsonValue>, suffix: Str) {
+fn url_line(tag: Str, input: Option<JsonE>, suffix: Str) {
     let line: Str = str_cat(tag, lit(" url -> "));
     line = str_cat(line, match provider_gateway_gateway_url(input, suffix) {
         Some(u) => { esc(u) },
@@ -36,7 +36,7 @@ fn url_line(tag: Str, input: Option<JsonValue>, suffix: Str) {
 }
 
 fn text_url(tag: Str, input: Str, suffix: Str) {
-    url_line(tag, Some(JsonValue::Text(input)), suffix);
+    url_line(tag, Some(JsonE::Text(input)), suffix);
 }
 
 fn urls_a() {
@@ -69,9 +69,9 @@ fn urls_b() {
     text_url(lit("U23"), lit("http://a//v1"), lit("/v1"));
     text_url(lit("U24"), lit("http://a/b#"), lit("/b"));
     url_line(lit("U25"), None, lit("/v1"));
-    url_line(lit("U26"), Some(JsonValue::Number(lit("4000"))), lit("/v1"));
-    url_line(lit("U27"), Some(JsonValue::Bool(true)), lit("/v1"));
-    url_line(lit("U28"), Some(JsonValue::Null), lit("/v1"));
+    url_line(lit("U26"), Some(JsonE::Number(lit("4000"))), lit("/v1"));
+    url_line(lit("U27"), Some(JsonE::Bool(true)), lit("/v1"));
+    url_line(lit("U28"), Some(JsonE::Null), lit("/v1"));
 }
 
 fn fp_line(tag: Str, secret: Option<Str>) {

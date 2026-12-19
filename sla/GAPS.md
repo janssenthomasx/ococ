@@ -427,7 +427,7 @@ the xiaomao-sla segment through the five gates, not here.
   functions, state-struct threading, recursive loop helpers --
   as applied throughout batch D. Behavior is unaffected.
 
-## G10. No first-class functions (callbacks cannot be passed or stored)
+## G22. No first-class functions (callbacks cannot be passed or stored)
 
 - Construct: callback parameters and stored callbacks (OCaml
   `fetch` argument of `Network_guard.refuse_network`, the
@@ -450,7 +450,7 @@ the xiaomao-sla segment through the five gates, not here.
   Observable behavior (call order, reentrancy, disposal) is
   preserved at that boundary; the API shape differs.
 
-## G11. No float_of_string intrinsic (decimal parse rounding)
+## G23. No float_of_string intrinsic (decimal parse rounding)
 
 - Construct: OCaml `float_of_string_opt` on `Json.Number` source
   text (`Json.as_float` / `Json.as_int`).

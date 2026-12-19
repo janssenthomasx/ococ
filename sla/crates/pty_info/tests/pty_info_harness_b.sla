@@ -26,25 +26,25 @@ fn esc(s: Str) -> Str {
 
 fn lit(s: string) -> Str { return str_from_string(s); }
 
-fn push_pair(fields: Vec<JsonPair>, key: Str, value: JsonValue) -> Vec<JsonPair> {
-    fields.push(JsonPair { key: key, value: value });
+fn push_pair(fields: Vec<JsonEPair>, key: Str, value: JsonE) -> Vec<JsonEPair> {
+    fields.push(JsonEPair { key: key, value: value });
     return fields;
 }
 
-fn txt(s: Str) -> JsonValue { return JsonValue::Text(s); }
-fn num(s: Str) -> JsonValue { return JsonValue::Number(s); }
+fn txt(s: Str) -> JsonE { return JsonE::Text(s); }
+fn num(s: Str) -> JsonE { return JsonE::Number(s); }
 
-fn args_arr(items: Vec<JsonValue>) -> JsonValue { return JsonValue::Arr(items); }
+fn args_arr(items: Vec<JsonE>) -> JsonE { return JsonE::Arr(items); }
 
-fn base_fields_a(f: Vec<JsonPair>) -> Vec<JsonPair> {
+fn base_fields_a(f: Vec<JsonEPair>) -> Vec<JsonEPair> {
     f = push_pair(f, lit("id"), txt(lit("pty_1")));
     f = push_pair(f, lit("title"), txt(lit("shell")));
     f = push_pair(f, lit("command"), txt(lit("bash")));
     return f;
 }
 
-fn base_fields_b(f: Vec<JsonPair>) -> Vec<JsonPair> {
-    let a: Vec<JsonValue> = Vec::new();
+fn base_fields_b(f: Vec<JsonEPair>) -> Vec<JsonEPair> {
+    let a: Vec<JsonE> = Vec::new();
     a.push(txt(lit("-l")));
     f = push_pair(f, lit("args"), args_arr(a));
     f = push_pair(f, lit("cwd"), txt(lit("/home/u")));
@@ -53,12 +53,12 @@ fn base_fields_b(f: Vec<JsonPair>) -> Vec<JsonPair> {
     return f;
 }
 
-fn base_fields() -> Vec<JsonPair> {
-    let f: Vec<JsonPair> = Vec::new();
+fn base_fields() -> Vec<JsonEPair> {
+    let f: Vec<JsonEPair> = Vec::new();
     return base_fields_b(base_fields_a(f));
 }
 
-fn find_key_index(fields: Vec<JsonPair>, key: Str) -> i64 {
+fn find_key_index(fields: Vec<JsonEPair>, key: Str) -> i64 {
     let i: i64 = 0;
     while i < len(fields) {
         if str_equal(fields[i].key, key) { return i; };
@@ -67,28 +67,28 @@ fn find_key_index(fields: Vec<JsonPair>, key: Str) -> i64 {
     return -1;
 }
 
-fn with_field_fields(fields: Vec<JsonPair>, key: Str, value: JsonValue) -> Vec<JsonPair> {
+fn with_field_fields(fields: Vec<JsonEPair>, key: Str, value: JsonE) -> Vec<JsonEPair> {
     let idx: i64 = find_key_index(fields, key);
     if idx >= 0 {
-        fields[idx] = JsonPair { key: key, value: value };
+        fields[idx] = JsonEPair { key: key, value: value };
     } else {
-        fields.push(JsonPair { key: key, value: value });
+        fields.push(JsonEPair { key: key, value: value });
     };
     return fields;
 }
 
-fn with_field(fields: Vec<JsonPair>, key: Str, value: JsonValue) -> JsonValue {
-    return JsonValue::Obj(with_field_fields(fields, key, value));
+fn with_field(fields: Vec<JsonEPair>, key: Str, value: JsonE) -> JsonE {
+    return JsonE::Obj(with_field_fields(fields, key, value));
 }
 
-fn without_field(fields: Vec<JsonPair>, key: Str) -> JsonValue {
-    let out: Vec<JsonPair> = Vec::new();
+fn without_field(fields: Vec<JsonEPair>, key: Str) -> JsonE {
+    let out: Vec<JsonEPair> = Vec::new();
     let i: i64 = 0;
     while i < len(fields) {
         if !str_equal(fields[i].key, key) { out.push(fields[i]); };
         i = i + 1;
     }
-    return JsonValue::Obj(out);
+    return JsonE::Obj(out);
 }
 
 fn args_canon(args: Vec<Str>, i: i64, acc: Str) -> Str {
@@ -123,7 +123,7 @@ fn info_canon(info: PtyInfo) -> Str {
     return s;
 }
 
-fn decode_line(tag: Str, value: JsonValue) {
+fn decode_line(tag: Str, value: JsonE) {
     let line: Str = str_cat(tag, lit(" -> "));
     line = str_cat(line, match pty_info_decode(value) {
         Ok(info) => { str_cat(lit("Ok "), info_canon(info)) },
@@ -133,7 +133,7 @@ fn decode_line(tag: Str, value: JsonValue) {
 }
 
 fn cases_a_0() {
-    decode_line(lit("D00"), JsonValue::Obj(base_fields()));
+    decode_line(lit("D00"), JsonE::Obj(base_fields()));
     decode_line(lit("D01"), with_field(base_fields(), lit("pid"), num(lit("-1"))));
     decode_line(lit("D02"), with_field(base_fields(), lit("pid"), num(lit("42"))));
     decode_line(lit("D03"), with_field(base_fields(), lit("status"), txt(lit("exited"))));
@@ -173,14 +173,14 @@ fn cases_b_0() {
     decode_line(lit("D18"), with_field(base_fields(), lit("args"), txt(lit("-l"))));
 }
 
-fn bad_args_value() -> JsonValue {
-    let a: Vec<JsonValue> = Vec::new();
+fn bad_args_value() -> JsonE {
+    let a: Vec<JsonE> = Vec::new();
     a.push(num(lit("1")));
     return args_arr(a);
 }
 
-fn empty_args_value() -> JsonValue {
-    let a: Vec<JsonValue> = Vec::new();
+fn empty_args_value() -> JsonE {
+    let a: Vec<JsonE> = Vec::new();
     return args_arr(a);
 }
 
@@ -200,8 +200,8 @@ fn cases_b_2() {
 
 fn cases_b_3() {
     decode_line(lit("D27"), with_field(base_fields(), lit("id"), num(lit("7"))));
-    decode_line(lit("D28"), with_field(base_fields(), lit("cwd"), JsonValue::Null));
-    decode_line(lit("D29"), with_field(base_fields(), lit("exitCode"), JsonValue::Null));
+    decode_line(lit("D28"), with_field(base_fields(), lit("cwd"), JsonE::Null));
+    decode_line(lit("D29"), with_field(base_fields(), lit("exitCode"), JsonE::Null));
 }
 
 fn cases_b() {
