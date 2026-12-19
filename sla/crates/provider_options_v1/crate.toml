@@ -1,0 +1,4 @@
+name = "provider_options_v1"
+deps = ["str_util", "json"]
+entry = "src/provider_options_v1.sla"
+oracle = "lib/provider_options_v1.ml"

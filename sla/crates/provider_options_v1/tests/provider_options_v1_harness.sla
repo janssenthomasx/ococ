@@ -1,0 +1,212 @@
+// Differential harness for provider_options_v1. Canonical
+// dump format shared with provider_options_v1_oracle.ml.
+@import "../src/provider_options_v1.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn dump(j: JVal) -> Str {
+    return match j {
+        JVal::JNull => { lit("null") },
+        JVal::JBool(b) => {
+            if b { lit("true") } else { lit("false") }
+        },
+        JVal::JNumber(raw) => { str_cat(str_cat(lit("num<"), esc(raw)), lit(">")) },
+        JVal::JString(s) => { str_cat(str_cat(lit("str<"), esc(s)), lit(">")) },
+        JVal::JArray(items) => { dump_array(items) },
+        JVal::JObject(fields) => { dump_object(fields) }
+    };
+}
+
+fn dump_array(items: Vec<JVal>) -> Str {
+    let out: Str = lit("arr[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, dump(items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn dump_object(fields: Vec<JField>) -> Str {
+    let out: Str = lit("obj{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, esc(fields[i].key));
+        out = str_cat(out, lit("="));
+        out = str_cat(out, dump(fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, lit("}"));
+}
+
+fn fields_canon(fields: Vec<JField>) -> Str {
+    return dump_object(fields);
+}
+
+fn opt_fields_canon(v: Option<Vec<JField>>) -> Str {
+    return match v {
+        Some(fields) => { fields_canon(fields) },
+        None => { lit("-") }
+    };
+}
+
+fn opt_headers_canon(v: Option<Vec<HeaderPair>>) -> Str {
+    return match v {
+        Some(pairs) => {
+            let out: Str = lit("[");
+            let i: i64 = 0;
+            while i < len(pairs) {
+                if i > 0 { out = str_cat(out, lit(";")); };
+                out = str_cat(out, esc(pairs[i].key));
+                out = str_cat(out, lit("="));
+                out = str_cat(out, esc(pairs[i].value));
+                i = i + 1;
+            }
+            str_cat(out, lit("]"))
+        },
+        None => { lit("-") }
+    };
+}
+
+fn provider_case(options: JVal, tag: string) {
+    let r: ProviderOptionsResult = provider_options_provider(options);
+    let out: Str = lit("provider[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]=settings:"));
+    out = str_cat(out, fields_canon(r.settings));
+    out = str_cat(out, lit(",headers:"));
+    out = str_cat(out, opt_headers_canon(r.headers));
+    out = str_cat(out, lit(",body:"));
+    out = str_cat(out, opt_fields_canon(r.body));
+    str_println(out);
+}
+
+fn compatible_case(options: JVal, tag: string) {
+    let r: CompatibleResult = provider_options_compatible_model(options);
+    let out: Str = lit("compatible[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]=settings:"));
+    out = str_cat(out, fields_canon(r.compatible_settings));
+    out = str_cat(out, lit(",body:"));
+    out = str_cat(out, opt_fields_canon(r.compatible_body));
+    str_println(out);
+}
+
+fn is_record_case(options: JVal, tag: string) {
+    let out: Str = lit("is_record[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, if provider_options_is_record(options) { lit("true") } else { lit("false") });
+    str_println(out);
+}
+
+fn fields0() -> Vec<JField> {
+    let f: Vec<JField> = Vec::new();
+    return f;
+}
+
+fn push_f(fields: Vec<JField>, key: string, value: JVal) -> Vec<JField> {
+    fields.push(jfield(key, value));
+    return fields;
+}
+
+fn full_options() -> JVal {
+    let headers: Vec<JField> = fields0();
+    let h1: Vec<JField> = push_f(headers, "Authorization", jstr("Bearer x"));
+    let h2: Vec<JField> = push_f(h1, "X-Num", JVal::JNumber(lit("3")));
+    let h3: Vec<JField> = push_f(h2, "X-Bool", JVal::JBool(true));
+    let nested: Vec<JField> = push_f(fields0(), "a", JVal::JNumber(lit("1")));
+    let body: Vec<JField> = fields0();
+    let b1: Vec<JField> = push_f(body, "temp", JVal::JNumber(lit("0.7")));
+    let b2: Vec<JField> = push_f(b1, "nested", JVal::JObject(nested));
+    let f: Vec<JField> = fields0();
+    let f1: Vec<JField> = push_f(f, "apiKey", jstr("k"));
+    let f2: Vec<JField> = push_f(f1, "headers", JVal::JObject(h3));
+    let f3: Vec<JField> = push_f(f2, "body", JVal::JObject(b2));
+    let f4: Vec<JField> = push_f(f3, "baseURL", jstr("u"));
+    return JVal::JObject(f4);
+}
+
+fn dup_headers_options() -> JVal {
+    let h1: Vec<JField> = push_f(fields0(), "a", jstr("1"));
+    let h2: Vec<JField> = push_f(fields0(), "b", jstr("2"));
+    let f: Vec<JField> = fields0();
+    let f1: Vec<JField> = push_f(f, "headers", JVal::JObject(h1));
+    let f2: Vec<JField> = push_f(f1, "headers", JVal::JObject(h2));
+    let f3: Vec<JField> = push_f(f2, "x", JVal::JNumber(lit("1")));
+    return JVal::JObject(f3);
+}
+
+fn dup_body_options() -> JVal {
+    let b1: Vec<JField> = push_f(fields0(), "a", JVal::JNumber(lit("1")));
+    let b2: Vec<JField> = push_f(fields0(), "b", JVal::JNumber(lit("2")));
+    let f: Vec<JField> = fields0();
+    let f1: Vec<JField> = push_f(f, "body", JVal::JObject(b1));
+    let f2: Vec<JField> = push_f(f1, "body", JVal::JObject(b2));
+    return JVal::JObject(f2);
+}
+
+fn mixed_compatible() -> JVal {
+    let f: Vec<JField> = fields0();
+    let f1: Vec<JField> = push_f(f, "apiKey", jstr("k"));
+    let f2: Vec<JField> = push_f(f1, "custom1", JVal::JNumber(lit("1")));
+    let f3: Vec<JField> = push_f(f2, "timeout", JVal::JNumber(lit("30")));
+    let f4: Vec<JField> = push_f(f3, "custom2", jstr("z"));
+    let f5: Vec<JField> = push_f(f4, "headers", JVal::JObject(fields0()));
+    return JVal::JObject(f5);
+}
+
+fn main() {
+    provider_case(full_options(), "full");
+    provider_case(JVal::JObject(push_f(fields0(), "headers", jstr("nope"))), "headers-string");
+    provider_case(JVal::JObject(push_f(fields0(), "apiKey", jstr("k"))), "no-headers");
+    provider_case(JVal::JObject(push_f(fields0(), "body", JVal::JArray(items0()))), "body-array");
+    provider_case(dup_headers_options(), "dup-headers");
+    provider_case(dup_body_options(), "dup-body");
+    provider_case(JVal::JObject(push_f(fields0(), "headers", JVal::JObject(fields0()))), "headers-empty-obj");
+    provider_case(JVal::JObject(fields0()), "empty-obj");
+    provider_case(JVal::JArray(items0()), "array");
+    provider_case(jstr("s"), "string");
+    provider_case(JVal::JNull, "null");
+    provider_case(JVal::JNumber(lit("3")), "number");
+    is_record_case(full_options(), "obj");
+    is_record_case(JVal::JArray(items0()), "arr");
+    is_record_case(jstr("s"), "str");
+    str_println(str_cat(lit("model_identity="), dump(provider_options_model(full_options()))));
+    compatible_case(mixed_compatible(), "mixed");
+    compatible_case(JVal::JObject(push_f(fields0(), "apiKey", jstr("k"))), "all-compatible");
+    compatible_case(JVal::JObject(push_f(fields0(), "custom", JVal::JNumber(lit("1")))), "none-compatible");
+    compatible_case(JVal::JObject(fields0()), "empty");
+    compatible_case(jstr("s"), "non-object");
+    compatible_case(full_options(), "full");
+}
+
+fn items0() -> Vec<JVal> {
+    let v: Vec<JVal> = Vec::new();
+    return v;
+}

@@ -1,0 +1,147 @@
+// Provider_options_v1 -- SLA port of lib/provider_options_v1.ml
+// (v1 ConfigProviderOptionsV1). Pure over lib/json.ml Json.t
+// (json crate JVal). Entry order preserved exactly; assoc
+// lookups are first-match (List.assoc_opt). OCaml
+// (string * string) header pairs map to HeaderPair (G2).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+struct HeaderPair {
+    key: Str,
+    value: Str,
+}
+
+struct ProviderOptionsResult {
+    settings: Vec<JField>,
+    headers: Option<Vec<HeaderPair>>,
+    body: Option<Vec<JField>>,
+}
+
+struct CompatibleResult {
+    compatible_settings: Vec<JField>,
+    compatible_body: Option<Vec<JField>>,
+}
+
+fn provider_options_is_record(options: JVal) -> bool {
+    return json_is_object(options);
+}
+
+fn assoc_opt_field(entries: Vec<JField>, key: string) -> Option<JVal> {
+    let k: Str = str_from_string(key);
+    let i: i64 = 0;
+    while i < len(entries) {
+        if str_equal(entries[i].key, k) { return Some(entries[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn settings_without_overlays(entries: Vec<JField>) -> Vec<JField> {
+    let settings: Vec<JField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if !str_equal(entries[i].key, str_from_string("headers")) && !str_equal(entries[i].key, str_from_string("body")) {
+            settings.push(entries[i]);
+        };
+        i = i + 1;
+    }
+    return settings;
+}
+
+fn header_pairs_of(header_entries: Vec<JField>) -> Vec<HeaderPair> {
+    let pairs: Vec<HeaderPair> = Vec::new();
+    let j: i64 = 0;
+    while j < len(header_entries) {
+        match header_entries[j].value {
+            JVal::JString(v) => {
+                pairs.push(HeaderPair { key: header_entries[j].key, value: v });
+            },
+            _ => {}
+        }
+        j = j + 1;
+    }
+    return pairs;
+}
+
+fn header_overlay_of(headers: Option<JVal>) -> Option<Vec<HeaderPair>> {
+    return match headers {
+        Some(h) => {
+            match h {
+                JVal::JObject(header_entries) => { Some(header_pairs_of(header_entries)) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn body_overlay_of(body: Option<JVal>) -> Option<Vec<JField>> {
+    return match body {
+        Some(b) => {
+            match b {
+                JVal::JObject(body_entries) => { Some(body_entries) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn provider_options_provider(options: JVal) -> ProviderOptionsResult {
+    let entries: Vec<JField> = json_object_fields(options);
+    return ProviderOptionsResult {
+        settings: settings_without_overlays(entries),
+        headers: header_overlay_of(assoc_opt_field(entries, "headers")),
+        body: body_overlay_of(assoc_opt_field(entries, "body")),
+    };
+}
+
+// model is the identity in v1.
+fn provider_options_model(options: JVal) -> JVal {
+    return options;
+}
+
+fn compatible_key_list() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(str_from_string("apiKey"));
+    v.push(str_from_string("baseURL"));
+    v.push(str_from_string("headers"));
+    v.push(str_from_string("body"));
+    v.push(str_from_string("extraBody"));
+    v.push(str_from_string("timeout"));
+    v.push(str_from_string("chunkTimeout"));
+    v.push(str_from_string("headerTimeout"));
+    v.push(str_from_string("disabled"));
+    v.push(str_from_string("reasoningEffort"));
+    v.push(str_from_string("textVerbosity"));
+    v.push(str_from_string("user"));
+    v.push(str_from_string("strictJsonSchema"));
+    return v;
+}
+
+fn is_compatible_key(keys: Vec<Str>, key: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(keys) {
+        if str_equal(keys[i], key) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn provider_options_compatible_model(options: JVal) -> CompatibleResult {
+    let entries: Vec<JField> = json_object_fields(options);
+    let keys: Vec<Str> = compatible_key_list();
+    let settings: Vec<JField> = Vec::new();
+    let body: Vec<JField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if is_compatible_key(keys, entries[i].key) {
+            settings.push(entries[i]);
+        } else {
+            body.push(entries[i]);
+        };
+        i = i + 1;
+    }
+    let compatible_body: Option<Vec<JField>> = if len(body) == 0 { None } else { Some(body) };
+    return CompatibleResult { compatible_settings: settings, compatible_body: compatible_body };
+}
