@@ -82,3 +82,83 @@ CAMLprim value ocaml_opencode_trim_file_text(value unit) {
   return Val_long(0);
 #endif
 }
+
+/* The binary's own private file mappings that are not executable
+   (.data, .rodata/.data.rel.ro and, non-PIE, the static OCaml data):
+   drop only the pages that are still clean file pages -- present and
+   reported file-backed by /proc/self/pagemap (bit 61). A page this
+   process ever wrote is an anonymous COW copy (bit 61 clear) and is
+   left alone. Runs with the OCaml runtime lock held, so no OCaml
+   thread writes in between; a never-written page of the binary that
+   a C thread outside the runtime would write in the microseconds
+   between the pagemap read and the madvise is the only window.
+   Returns the bytes dropped. Linux only. */
+#if defined(__linux__)
+#include <fcntl.h>
+#include <stdint.h>
+#include <unistd.h>
+#endif
+
+CAMLprim value ocaml_opencode_trim_file_data(value unit) {
+  (void)unit;
+#if defined(__linux__)
+  char exe[4096];
+  ssize_t exe_len = readlink("/proc/self/exe", exe, sizeof exe - 1);
+  if (exe_len <= 0) return Val_long(0);
+  exe[exe_len] = '\0';
+  FILE *f = fopen("/proc/self/maps", "r");
+  if (f == NULL) return Val_long(0);
+  int pm = open("/proc/self/pagemap", O_RDONLY);
+  if (pm < 0) {
+    fclose(f);
+    return Val_long(0);
+  }
+  long page = sysconf(_SC_PAGESIZE);
+  char line[4096 + 256];
+  long total = 0;
+  uint64_t ent[512];
+  while (fgets(line, sizeof line, f) != NULL) {
+    unsigned long lo, hi, off;
+    char perms[8];
+    unsigned int major, minor;
+    unsigned long inode;
+    int path_at = 0;
+    if (sscanf(line, "%lx-%lx %7s %lx %x:%x %lu %n", &lo, &hi, perms, &off,
+               &major, &minor, &inode, &path_at) < 7)
+      continue;
+    if (inode == 0 || perms[3] != 'p' || perms[2] == 'x') continue;
+    char *path = line + path_at;
+    size_t pl = strlen(path);
+    while (pl > 0 && (path[pl - 1] == '\n' || path[pl - 1] == ' ')) path[--pl] = '\0';
+    if (strcmp(path, exe) != 0) continue;
+    unsigned long run_lo = 0, a = lo;
+    while (a < hi) {
+      unsigned long n = (hi - a) / (unsigned long)page;
+      if (n > 512) n = 512;
+      off_t at = (off_t)(a / (unsigned long)page) * 8;
+      ssize_t got = pread(pm, ent, n * 8, at);
+      if (got <= 0) break;
+      n = (unsigned long)got / 8;
+      for (unsigned long i = 0; i < n; i++, a += (unsigned long)page) {
+        int clean_file = (ent[i] >> 63) & 1 && (ent[i] >> 61) & 1;
+        if (clean_file) {
+          if (run_lo == 0) run_lo = a;
+        } else if (run_lo != 0) {
+          if (madvise((void *)run_lo, a - run_lo, MADV_DONTNEED) == 0)
+            total += (long)(a - run_lo);
+          run_lo = 0;
+        }
+      }
+    }
+    if (run_lo != 0 && a > run_lo) {
+      if (madvise((void *)run_lo, a - run_lo, MADV_DONTNEED) == 0)
+        total += (long)(a - run_lo);
+    }
+  }
+  close(pm);
+  fclose(f);
+  return Val_long(total);
+#else
+  return Val_long(0);
+#endif
+}

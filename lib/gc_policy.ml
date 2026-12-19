@@ -25,6 +25,7 @@
 external malloc_tune : int -> int -> bool = "ocaml_opencode_malloc_tune"
 external malloc_trim : unit -> bool = "ocaml_opencode_malloc_trim"
 external trim_file_text : unit -> int = "ocaml_opencode_trim_file_text"
+external trim_file_data : unit -> int = "ocaml_opencode_trim_file_data"
 
 let mem_total_kb () =
   try
@@ -149,7 +150,7 @@ let configure () =
       (Gc.get ()) with
       (* 40 (upstream 7e2dc3b, both modes): collect sooner than
          the 120 default *)
-      Gc.space_overhead = by_tier ~full:40 ~t128:40 ~t64:30 ~t32:20 ();
+      Gc.space_overhead = by_tier ~full:40 ~t128:40 ~t64:30 ~t32:12 ();
       (* emergency brake only; idle compaction does the real work *)
       Gc.max_overhead = 1000;
       (* minor heap: 256k words (2 MB) by default; 1 MB at 64,
@@ -165,7 +166,10 @@ let configure () =
   (* module initialisation faulted in ~18 MB of the binary's text
      (fault-around/readahead over 277 modules' init code); at 64
      and below hand the clean pages back right away *)
-  if tight () then ignore (trim_file_text ());
+  if tight () then begin
+    ignore (trim_file_text ());
+    ignore (trim_file_data ())
+  end;
   baseline_heap_words := (Gc.quick_stat ()).Gc.heap_words
 
 (* Ask the next idle window for a compaction (a background thread
@@ -173,27 +177,58 @@ let configure () =
    cannot compact itself without stalling the UI). *)
 let request_compact () = Atomic.set requested true
 
+(* OPENCODE_DEBUG_TIMING: one line per idle compaction (when, how
+   long, heap after) *)
+let trace_compact t0 =
+  match Sys.getenv_opt "OPENCODE_DEBUG_TIMING" with
+  | None -> ()
+  | Some path -> (
+      try
+        let oc =
+          open_out_gen [ Open_append; Open_creat; Open_text ] 0o644 path
+        in
+        Printf.fprintf oc "%.3f compact %.1fms heap_mb=%.1f\n" t0
+          ((Unix.gettimeofday () -. t0) *. 1000.)
+          (float_of_int ((Gc.quick_stat ()).Gc.heap_words * (Sys.word_size / 8))
+           /. 1048576.);
+        close_out oc
+      with _ -> ())
+
 let compact_now () =
+  let t0 = Unix.gettimeofday () in
   Gc.compact ();
   ignore (malloc_trim ());
   (* --mem tiers: also let go of the clean file pages (binary text,
      PIE relocation table) that were touched once and are not part
      of the working set; see mem_stubs.c *)
-  if low_mem () then ignore (trim_file_text ());
+  if low_mem () then begin
+    ignore (trim_file_text ());
+    (* and the binary's data pages that are still clean file
+       pages (non-PIE: ~9 MB of static OCaml data, 2-3 MB of it
+       read in a turn) *)
+    if tight () then ignore (trim_file_data ())
+  end;
   baseline_heap_words := (Gc.quick_stat ()).Gc.heap_words;
   last_compact_at := Unix.gettimeofday ();
   incr compactions;
-  Atomic.set requested false
+  Atomic.set requested false;
+  trace_compact t0
 
 let idle_after () = by_tier ~full:3.0 ~t128:1.5 ~t64:1.0 ~t32:1.0 ()
 
 (* minimum seconds between two idle compactions *)
-let compact_every () = by_tier ~full:10. ~t128:10. ~t64:5. ~t32:4. ()
+let compact_every () = by_tier ~full:10. ~t128:10. ~t64:5. ~t32:8. ()
 
 (* idle-compaction growth trigger: heap over baseline by
    1/[growth_div] + [slack_mb] *)
-let growth_div () = by_tier ~full:4 ~t128:8 ~t64:16 ~t32:32 ()
-let slack_mb () = by_tier ~full:4 ~t128:4 ~t64:2 ~t32:1 ()
+let growth_div () = by_tier ~full:4 ~t128:8 ~t64:16 ~t32:16 ()
+
+(* 32 tier: 2 MB slack and 8 s between idle compactions (was 1 MB /
+   4 s): right after a compaction the heap fits the live set, so one
+   major-heap increment (15 %, >= 1 MB) alone crossed a 1 MB slack.
+   The 32-tier idle CPU / first-key latency itself was the transcript
+   re-rendering every frame (Tui_message.height_cache), not this. *)
+let slack_mb () = by_tier ~full:4 ~t128:4 ~t64:2 ~t32:2 ()
 
 (* Called from the TUI loop on a quiet tick. [idle_for] is the
    time since the last input event or frame. Compacts when the

@@ -19,6 +19,7 @@ let global_flags =
       "  --completions <bash|zsh|fish|powershell|sh|pwsh>                    Print shell completion script (choices: bash, zsh, fish, powershell, sh, pwsh)";
       "  --log-level <all|trace|debug|info|warn|warning|error|fatal|none>    Sets the minimum log level (choices: all, trace, debug, info, warn, warning, error, fatal, none)";
       "  --print-logs                                                        Print logs to stderr (server logs require --standalone)";
+      "  --mem <MB>                                                          Memory budget tier: 128, 64, 32 or 16 MB (also OPENCODE_MEM; default from MemTotal)";
     ]
 
 let server_global_flags =

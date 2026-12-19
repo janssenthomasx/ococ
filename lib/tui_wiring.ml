@@ -1714,7 +1714,16 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             graphics_shown := false
           end);
       let frame_ms = (Unix.gettimeofday () -. t0) *. 1000. in
-      if frame_ms > 20. then timing_log "draw" t0;
+      if frame_ms > 20. then begin
+        let n, b, _ = Tui_message.cache_stats Tui_message.message_cache in
+        timing_log
+          (Printf.sprintf "%.3f draw miss=%d dyn=%d missb=%d cache=%d/%d" t0
+             !Tui_message.dbg_miss !Tui_message.dbg_dynamic
+             !Tui_message.dbg_miss_bytes n b)
+          t0;
+        Tui_message.dbg_miss := 0; Tui_message.dbg_dynamic := 0;
+        Tui_message.dbg_miss_bytes := 0
+      end;
       (* FPS overlay measures frame cadence while frames are
          being produced; an idle poll gap (500ms home-screen
          wait) is not a 2fps render rate and must not drag the

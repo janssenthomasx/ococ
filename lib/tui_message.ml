@@ -5471,8 +5471,48 @@ let message_cache =
      only the evicted (least recently drawn) messages *)
   bounded_cache ~entry_cap:65536
     ~byte_cap:
-      (Gc_policy.by_tier ~full:48 ~t128:16 ~t64:6 ~t32:2 () * 1024 * 1024)
+      (* 32 tier: 1 MB -- with height_cache only the visible
+         messages' lines are asked for each frame *)
+      (Gc_policy.by_tier ~full:(48 * 1024) ~t128:(16 * 1024) ~t64:(6 * 1024)
+         ~t32:1024 ()
+      * 1024)
     ~size_of:(fun entry -> lines_bytes entry.cached_lines)
+
+let dbg_miss = ref 0
+let dbg_dynamic = ref 0
+let dbg_miss_bytes = ref 0
+
+(* Per-message row count, kept apart from the rendered lines: the
+   windowed body (render_messages_window) needs every chunk's
+   height for the scroll total but the lines of the visible ones
+   only. With a transcript larger than the line cache (2 MB at
+   --mem 32) the line cache thrashed and every frame, the 1 s idle
+   tick included, re-rendered the whole history (~100 ms a frame,
+   7-11 % idle CPU, first key after idle ~100-140 ms). Heights are
+   a few words per message; validated like the line cache. *)
+type height_entry = {
+  mutable h_message : Message.t;
+  h_fingerprint : string;
+  h_theme : Tui_theme.t;
+  h_params : string;
+  h_context : string;
+  h_metric : int option * float option;
+  h_height : int;
+}
+
+(* --mem 64 and below only, where the line cache is small enough
+   to thrash on a long transcript. Larger tiers keep the eager path:
+   their line cache holds realistic histories, and the lazy chunks
+   cost a few words per message per frame (60k-message history:
+   22 -> 53 MB allocated per frame, test_memfix). *)
+let windowed_heights = lazy (Gc_policy.tight ())
+
+let height_cache =
+  (* params/context strings are shared with the frame, not owned:
+     ~ record + node + key + digest per entry *)
+  bounded_cache ~entry_cap:65536
+    ~byte_cap:(Gc_policy.by_tier ~full:4096 ~t128:4096 ~t64:2048 ~t32:1024 () * 1024)
+    ~size_of:(fun _ -> 120)
 
 let message_static = function
   | Message.Assistant { content; time_completed; _ } ->
@@ -5507,7 +5547,7 @@ let projection_cache :
     ref =
   ref None
 
-let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
+let message_chunks_lazy ?color ?theme ?thinking ?(tps = true)
     ?expanded_reasoning
     ?(expanded_groups = []) ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ?(copy_icons = false) ?copied_id ?diff_view ?diff_wrap
@@ -5707,8 +5747,15 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
           chunk_nodes.(index);
         !lines
       in
-      let lines =
-        if not chunk_static.(index) then render_chunk ()
+      (* one (message, height, lines) block per chunk, built
+         directly in each branch (no intermediate tuples: the
+         60k-message frame budget in test_memfix) *)
+      let entry =
+        if not chunk_static.(index) then begin
+          incr dbg_dynamic;
+          let lines = render_chunk () in
+          (message, chunk_height lines, Lazy.from_val lines)
+        end
         else begin
           let key =
             message_cache_id message ^ "|" ^ string_of_int width
@@ -5717,44 +5764,124 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
           let fingerprint_of () =
             Digest.string (Marshal.to_string message [])
           in
-          match cache_find message_cache key with
-          | Some entry
-            when (entry.cached_message == message
-                 || entry.cached_fingerprint = fingerprint_of ())
-                 && entry.cached_theme == theme_value
-                 && entry.cached_params = params
-                 && entry.cached_context = context
-                 && entry.cached_metric = metric ->
-              entry.cached_message <- message;
-              entry.cached_lines
-          | _ ->
+          if not (Lazy.force windowed_heights) then begin
+            (* the original eager path, kept allocation-for-allocation *)
+            let lines =
+              match cache_find message_cache key with
+              | Some entry
+                when (entry.cached_message == message
+                     || entry.cached_fingerprint = fingerprint_of ())
+                     && entry.cached_theme == theme_value
+                     && entry.cached_params = params
+                     && entry.cached_context = context
+                     && entry.cached_metric = metric ->
+                  entry.cached_message <- message;
+                  entry.cached_lines
+              | _ ->
+                  incr dbg_miss;
+                  let lines = render_chunk () in
+                  cache_put message_cache key
+                    {
+                      cached_message = message;
+                      cached_fingerprint = fingerprint_of ();
+                      cached_theme = theme_value;
+                      cached_params = params;
+                      cached_context = context;
+                      cached_metric = metric;
+                      cached_lines = lines;
+                    };
+                  lines
+            in
+            (message, chunk_height lines, Lazy.from_val lines)
+          end
+          else begin
+            let render_and_cache () =
+              incr dbg_miss;
               let lines = render_chunk () in
+              dbg_miss_bytes := !dbg_miss_bytes + lines_bytes lines;
+              let fingerprint = fingerprint_of () in
               cache_put message_cache key
                 {
                   cached_message = message;
-                  cached_fingerprint = fingerprint_of ();
+                  cached_fingerprint = fingerprint;
                   cached_theme = theme_value;
                   cached_params = params;
                   cached_context = context;
                   cached_metric = metric;
                   cached_lines = lines;
                 };
-              lines
+              (lines, fingerprint)
+            in
+            let line_entry () =
+              match cache_find message_cache key with
+              | Some entry
+                when (entry.cached_message == message
+                     || entry.cached_fingerprint = fingerprint_of ())
+                     && entry.cached_theme == theme_value
+                     && entry.cached_params = params
+                     && entry.cached_context = context
+                     && entry.cached_metric = metric ->
+                  entry.cached_message <- message;
+                  Some entry
+              | _ -> None
+            in
+            (* lines from the line cache (or rendered and cached),
+               with the fingerprint they were validated/stored under *)
+            let lines_now () =
+              match line_entry () with
+              | Some entry -> (entry.cached_lines, entry.cached_fingerprint)
+              | None -> render_and_cache ()
+            in
+            match cache_find height_cache key with
+            | Some entry
+              when (entry.h_message == message
+                   || entry.h_fingerprint = fingerprint_of ())
+                   && entry.h_theme == theme_value
+                   && entry.h_params = params
+                   && entry.h_context = context
+                   && entry.h_metric = metric ->
+                entry.h_message <- message;
+                (message, entry.h_height, lazy (fst (lines_now ())))
+            | _ ->
+                let lines, fingerprint = lines_now () in
+                let height = chunk_height lines in
+                cache_put height_cache key
+                  {
+                    h_message = message;
+                    h_fingerprint = fingerprint;
+                    h_theme = theme_value;
+                    h_params = params;
+                    h_context = context;
+                    h_metric = metric;
+                    h_height = height;
+                  };
+                (message, height, Lazy.from_val lines)
+          end
         end
       in
-      chunks_loop (index + 1) ((message, lines) :: acc) rest
+      chunks_loop (index + 1) (entry :: acc) rest
   in
   chunks_loop 0 [] messages
+
+let message_chunks_tagged ?color ?theme ?thinking ?tps ?expanded_reasoning
+    ?expanded_groups ?markdown ?animations ?frame ?agent_index
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
+    ?verbosity ?grouping ~width messages =
+  message_chunks_lazy ?color ?theme ?thinking ?tps ?expanded_reasoning
+    ?expanded_groups ?markdown ?animations ?frame ?agent_index
+    ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
+    ?verbosity ?grouping ~width messages
+  |> map_tail (fun (message, _, lines) -> (message, Lazy.force lines))
 
 let message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
     ?verbosity ?grouping ~width messages =
-  message_chunks_tagged ?color ?theme ?thinking ?tps ?expanded_reasoning
+  message_chunks_lazy ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
     ?verbosity ?grouping ~width messages
-  |> map_tail snd
+  |> map_tail (fun (_, _, lines) -> Lazy.force lines)
 
 (* (message id, footer row) for every assistant chunk, rows
    0-based within the history body (each non-empty chunk followed
@@ -5765,21 +5892,23 @@ let assistant_footer_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?model_name ?duration ?diff_view ?diff_wrap ?verbosity ?grouping ~width
     messages =
   let chunks =
-    message_chunks_tagged ?color ?theme ?thinking ?tps ?expanded_reasoning
+    message_chunks_lazy ?color ?theme ?thinking ?tps ?expanded_reasoning
       ?expanded_groups ?markdown ?animations ?frame ?agent_index
       ?model_name ?duration ~copy_icons:true ?diff_view ?diff_wrap ?verbosity
       ?grouping ~width messages
   in
+  (* chunk_height = lines + 1 separator, so the last line of a
+     non-empty chunk is at start + height - 2; no lines needed *)
   let _, rows =
     List.fold_left
-      (fun (start, acc) (message, lines) ->
+      (fun (start, acc) (message, height, _) ->
         let acc =
           match message with
-          | Message.Assistant _ when lines <> [] ->
-              (Message.id message, start + List.length lines - 1) :: acc
+          | Message.Assistant _ when height > 0 ->
+              (Message.id message, start + height - 2) :: acc
           | _ -> acc
         in
-        (start + chunk_height lines, acc))
+        (start + height, acc))
       (0, []) chunks
   in
   List.rev rows
@@ -5807,14 +5936,15 @@ let render_messages_window ?color ?theme ?thinking ?tps
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
     ?verbosity ?grouping ~width ~height ~offset messages =
+  (* heights for all, lines only for the chunks the window shows *)
   let chunks =
-    message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
+    message_chunks_lazy ?color ?theme ?thinking ?tps ?expanded_reasoning
       ?expanded_groups ?markdown ?animations ?frame ?agent_index
       ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
       ?verbosity ?grouping ~width messages
   in
   let total =
-    List.fold_left (fun acc lines -> acc + chunk_height lines) 0 chunks
+    List.fold_left (fun acc (_, height, _) -> acc + height) 0 chunks
   in
   let height = max 0 height in
   let max_offset = max 0 (total - height) in
@@ -5825,12 +5955,12 @@ let render_messages_window ?color ?theme ?thinking ?tps
   in
   let rec slice pos remaining acc = function
     | [] -> List.rev acc
-    | lines :: rest ->
-        let chunk_len = chunk_height lines in
+    | (_, chunk_len, lines) :: rest ->
         if remaining <= 0 then List.rev acc
         else if pos + chunk_len <= offset then
           slice (pos + chunk_len) remaining acc rest
         else begin
+          let lines = Lazy.force lines in
           let skip = max 0 (offset - pos) in
           let take = min remaining (chunk_len - skip) in
           let visible =
