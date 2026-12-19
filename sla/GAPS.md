@@ -221,3 +221,77 @@ the xiaomao-sla segment through the five gates, not here.
   acquired prefix). The blocking host lock remains a loud stub
   (panic 9301); WouldBlock is a model observation, not a blocking
   equivalent.
+
+## G10. No first-class functions / callbacks
+
+- Construct: function-typed parameters and stored callbacks
+  (OCaml `bind ~resolve`, `lookup ~getenv`, `which ?env`,
+  `bun_path ?getenv`, `List.find_map` predicates).
+- Repro: `fn twice(f: fn(i64) -> i64, x: i64) -> i64` rejects
+  at parse time ("expected a type, found 'fn'"), 2026-12-19.
+- Expected: function types with values that can be passed,
+  stored and called.
+- Workaround: callbacks become explicit data. An OCaml
+  `getenv : string -> string option` becomes a
+  `Vec<EnvPair>` assoc environment (`env_util` crate:
+  `env_assoc_opt`, first match wins, exactly `List.assoc_opt`)
+  or the real process env via `sys_getenv_opt`
+  (`sa_env_get`: 0 = unset, nonzero handle = value, empty
+  string included; `sa_env_has` is status-style 0 = present).
+  `Location.bind`'s resolver decomposes into the pure
+  `location_decision` (local/persist) + `location_assemble`
+  from a caller-computed `LocResolvedProject`, with
+  `location_bind_remote` wiring the one resolver the module
+  defines. Higher-order list operations are hand-written
+  loops. Behavior on every constructible input is identical;
+  only the API shape differs.
+
+## G11. No access(2) / getuid / getgid surface
+
+- Construct: `Unix.access path [X_OK]` (which_util
+  is_executable, bun_path executable).
+- Repro: the sa_std fs surface exposes metadata (lstat:
+  is_file/is_directory/is_symlink/mode) and read_link, but no
+  access(2) and no process uid/gid externs (checked
+  sla_import.ml extern list, 2026-12-19).
+- Expected: an access(2) equivalent honoring real uid/gid and
+  supplementary groups, or getuid/getgid + group list so the
+  permission class can be selected exactly.
+- Workaround: `fs_access_x_ok` (fs_util crate) = stat-follow
+  succeeds and any execute bit is set (`mode & 0o111 != 0`).
+  Divergence class: a file whose only execute bits belong to
+  a class the process does not fall into (e.g. owner-only
+  0o100 owned by another user) reads executable here but not
+  under access(2); ACLs and noexec mounts are likewise
+  invisible. Stat-follow itself is exact: the metadata
+  externs are lstat-shaped and canonicalize does not resolve
+  dangling/looping links (both probed), so fs_util follows
+  the final symlink chain manually with read_link, depth
+  cap 40 (kernel ELOOP), differential-verified against
+  Unix.stat/access on dir/file/exec/symlink/dangling/loop
+  fixtures (fs_util 9/9).
+
+## G12. Json.parse / Json.to_string_pretty and Global_paths not yet ported
+
+- Construct: model_preference load/save/file_path
+  (`Json.parse`, `Json.to_string_pretty`,
+  `Global_paths.of_env Sys.getenv_opt`).
+- Repro: the json crate ports only the Json.t value surface
+  (find/as_string) that provider_options_v1 and
+  model_preference decode/encode need. The JSONC parser
+  (lib/json.ml, 537 lines) and printer are a later slice, as
+  is Global_paths (lib/global_paths.ml).
+- Expected: full Json.parse/to_string_pretty ports and a
+  Global_paths port, after which load/save/file_path become
+  real (the sa_std fs surface already has read_file,
+  file write, rename and mkdir externs for the IO half).
+- Workaround: `model_pref_load` returns empty and
+  `model_pref_save` is a no-op -- both explicitly stubbed
+  and marked TODO(G12) in the source. load's stub matches
+  OCaml only when the file is missing/unreadable/unparseable.
+  Everything load/save compose (decode, encode,
+  with_variant, recent_models, favorite_models, toggle
+  enablement, file_path's Filename.concat tail) is ported
+  and differential-verified, including against the real
+  OCaml save_variant/toggle_favorite running through temp
+  files (model_preference 30/30).
