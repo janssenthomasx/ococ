@@ -1,0 +1,623 @@
+// Differential harness for the ai_llm_request crate.
+@import "../src/ai_llm_request.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn i64s(n: i64) -> Str {
+    return str_from_string(format("{}", n));
+}
+
+// Test-only compact JsonT printer mirroring Json.to_string
+// (escape_into semantics), used to canonicalize outputs.
+fn jesc_into(out: Vec<u8>, s: Str) -> Vec<u8> {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 {
+            out.push(92);
+            out.push(34);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b == 10 {
+            out.push(92);
+            out.push(110);
+        } else if b == 13 {
+            out.push(92);
+            out.push(114);
+        } else if b == 9 {
+            out.push(92);
+            out.push(116);
+        } else if b == 8 {
+            out.push(92);
+            out.push(98);
+        } else if b == 12 {
+            out.push(92);
+            out.push(102);
+        } else if b < 32 {
+            out.push(92);
+            out.push(117);
+            out.push(48);
+            out.push(48);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return out;
+}
+
+fn jpush_str(out: Vec<u8>, s: Str) -> Vec<u8> {
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(str_byte(s, i) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jprint_into(out: Vec<u8>, v: JsonT) -> Vec<u8> {
+    return match v {
+        JsonT::JNull => { jpush_str(out, lit("null")) },
+        JsonT::JBool(b) => {
+            if b { jpush_str(out, lit("true")) } else { jpush_str(out, lit("false")) }
+        },
+        JsonT::JNumber(raw) => { jpush_str(out, raw) },
+        JsonT::JString(s) => { jesc_into(out, s) },
+        JsonT::JArray(items) => { jprint_array(out, items) },
+        JsonT::JObject(fields) => { jprint_object(out, fields) }
+    };
+}
+
+fn jprint_array(out: Vec<u8>, items: Vec<JsonT>) -> Vec<u8> {
+    out.push(91);
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out.push(44); };
+        out = jprint_into(out, items[i]);
+        i = i + 1;
+    }
+    out.push(93);
+    return out;
+}
+
+fn jprint_object(out: Vec<u8>, fields: Vec<JsonTField>) -> Vec<u8> {
+    out.push(123);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out.push(44); };
+        out = jesc_into(out, fields[i].key);
+        out.push(58);
+        out = jprint_into(out, fields[i].value);
+        i = i + 1;
+    }
+    out.push(125);
+    return out;
+}
+
+fn jprint(v: JsonT) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out = jprint_into(out, v);
+    return str_from_vec(out);
+}
+
+fn mk_tool(name: string, description: string, schema: JsonT, async_: Option<bool>) -> LlmToolEntry {
+    return LlmToolEntry::Tool(LlmTool {
+        name: lit(name),
+        description: lit(description),
+        input_schema: schema,
+        async_: async_,
+    });
+}
+
+fn empty_obj() -> JsonT {
+    return llm_jobj(Vec::new());
+}
+
+fn entry_at_a1(k: i64) -> LlmToolEntry {
+    if k == 0 { return mk_tool("read", "Read a file", empty_obj(), None); };
+    let f: Vec<JsonTField> = Vec::new();
+    f = llm_jpush(f, "type", llm_jstr(lit("object")));
+    return mk_tool("write", "", llm_jobj(f), Some(true));
+}
+
+fn entry_at_a(k: i64) -> LlmToolEntry {
+    if k < 2 { return entry_at_a1(k); };
+    return mk_tool("x", "y", JsonT::JNull, Some(false));
+}
+
+fn entry_at_b1a_tools() -> Vec<LlmToolEntry> {
+    let tools: Vec<LlmToolEntry> = Vec::new();
+    tools.push(mk_tool("read", "r", empty_obj(), None));
+    return tools;
+}
+
+fn entry_at_b1a(k: i64) -> LlmToolEntry {
+    return LlmToolEntry::Namespace(LlmNamespace {
+        name: lit("fs"),
+        description: Some(lit("filesystem")),
+        tools: entry_at_b1a_tools(),
+    });
+}
+
+fn entry_at_b1(k: i64) -> LlmToolEntry {
+    if k == 3 { return entry_at_b1a(k); };
+    return LlmToolEntry::Namespace(LlmNamespace {
+        name: lit("empty"),
+        description: None,
+        tools: Vec::new(),
+    });
+}
+
+fn entry_at_b2_inner() -> Vec<LlmToolEntry> {
+    let arr: Vec<JsonT> = Vec::new();
+    arr = llm_jarr_push(arr, JsonT::JNumber(lit("1")));
+    let inner_tools: Vec<LlmToolEntry> = Vec::new();
+    inner_tools.push(mk_tool("deep", "d", llm_jarr(arr), None));
+    return inner_tools;
+}
+
+fn entry_at_b2_wrap() -> LlmToolEntry {
+    return LlmToolEntry::Namespace(LlmNamespace {
+        name: lit("inner"),
+        description: None,
+        tools: entry_at_b2_inner(),
+    });
+}
+
+fn entry_at_b2_outer_tools() -> Vec<LlmToolEntry> {
+    let outer_tools: Vec<LlmToolEntry> = Vec::new();
+    outer_tools.push(entry_at_b2_wrap());
+    return outer_tools;
+}
+
+fn entry_at_b2(k: i64) -> LlmToolEntry {
+    return LlmToolEntry::Namespace(LlmNamespace {
+        name: lit("outer"),
+        description: Some(lit("")),
+        tools: entry_at_b2_outer_tools(),
+    });
+}
+
+fn entry_at_b(k: i64) -> LlmToolEntry {
+    if k < 5 { return entry_at_b1(k); };
+    return entry_at_b2(k);
+}
+
+fn entry_at(k: i64) -> LlmToolEntry {
+    if k < 3 { return entry_at_a(k); };
+    return entry_at_b(k);
+}
+
+fn all_entries() -> Vec<LlmToolEntry> {
+    let out: Vec<LlmToolEntry> = Vec::new();
+    let k: i64 = 0;
+    while k < 6 {
+        out.push(entry_at(k));
+        k = k + 1;
+    }
+    return out;
+}
+
+fn json_input_at_a(k: i64) -> JsonT {
+    if k == 0 {
+        let inner: Vec<JsonTField> = Vec::new();
+        inner = llm_jpush(inner, "k", JsonT::JBool(true));
+        let f: Vec<JsonTField> = Vec::new();
+        f = llm_jpush(f, "type", llm_jstr(lit("tool")));
+        f = llm_jpush(f, "name", llm_jstr(lit("a")));
+        f = llm_jpush(f, "description", llm_jstr(lit("b")));
+        f = llm_jpush(f, "inputSchema", llm_jobj(inner));
+        f = llm_jpush(f, "async", JsonT::JBool(false));
+        return llm_jobj(f);
+    };
+    if k == 1 {
+        let f: Vec<JsonTField> = Vec::new();
+        f = llm_jpush(f, "name", llm_jstr(lit("only")));
+        return llm_jobj(f);
+    };
+    if k == 2 { return empty_obj(); };
+    if k == 3 { return llm_jstr(lit("nope")); };
+    if k == 4 { return llm_jarr(Vec::new()); };
+    return JsonT::JNull;
+}
+
+fn json_input_at_b1(k: i64) -> JsonT {
+    if k == 6 {
+        let t1f: Vec<JsonTField> = Vec::new();
+        t1f = llm_jpush(t1f, "name", llm_jstr(lit("t1")));
+        let tools: Vec<JsonT> = Vec::new();
+        tools = llm_jarr_push(tools, llm_jobj(t1f));
+        tools = llm_jarr_push(tools, JsonT::JNumber(lit("3")));
+        let f: Vec<JsonTField> = Vec::new();
+        f = llm_jpush(f, "type", llm_jstr(lit("namespace")));
+        f = llm_jpush(f, "name", llm_jstr(lit("ns")));
+        f = llm_jpush(f, "tools", llm_jarr(tools));
+        return llm_jobj(f);
+    };
+    if k == 7 {
+        let f: Vec<JsonTField> = Vec::new();
+        f = llm_jpush(f, "type", llm_jstr(lit("namespace")));
+        return llm_jobj(f);
+    };
+    let f: Vec<JsonTField> = Vec::new();
+    f = llm_jpush(f, "type", llm_jstr(lit("Namespace")));
+    f = llm_jpush(f, "name", llm_jstr(lit("cap")));
+    f = llm_jpush(f, "description", JsonT::JNumber(lit("9")));
+    f = llm_jpush(f, "async", llm_jstr(lit("yes")));
+    return llm_jobj(f);
+}
+
+fn json_input_at_b2(k: i64) -> JsonT {
+    if k == 9 {
+        let f: Vec<JsonTField> = Vec::new();
+        f = llm_jpush(f, "type", JsonT::JNumber(lit("1")));
+        f = llm_jpush(f, "name", JsonT::JBool(true));
+        f = llm_jpush(f, "inputSchema", llm_jstr(lit("raw")));
+        return llm_jobj(f);
+    };
+    if k == 10 {
+        let f: Vec<JsonTField> = Vec::new();
+        f = llm_jpush(f, "type", llm_jstr(lit("namespace")));
+        f = llm_jpush(f, "description", llm_jstr(lit("d")));
+        f = llm_jpush(f, "tools", empty_obj());
+        return llm_jobj(f);
+    };
+    let f: Vec<JsonTField> = Vec::new();
+    f = llm_jpush(f, "name", llm_jstr(lit("first")));
+    f = llm_jpush(f, "name", llm_jstr(lit("second")));
+    f = llm_jpush(f, "type", llm_jstr(lit("namespace")));
+    f = llm_jpush(f, "type", llm_jstr(lit("tool")));
+    return llm_jobj(f);
+}
+
+fn json_input_at_b(k: i64) -> JsonT {
+    if k < 9 { return json_input_at_b1(k); };
+    return json_input_at_b2(k);
+}
+
+fn json_input_at(k: i64) -> JsonT {
+    if k < 6 { return json_input_at_a(k); };
+    return json_input_at_b(k);
+}
+
+fn dump_entry(e: LlmToolEntry) -> Str {
+    return jprint(ai_llm_tool_entry_to_json(e));
+}
+
+fn dump_message(m: LlmMessage) -> Str {
+    let s: Str = str_cat(m.role, lit(":"));
+    let i: i64 = 0;
+    while i < len(m.content) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, jprint(m.content[i]));
+        i = i + 1;
+    }
+    return s;
+}
+
+fn opt_json_str(v: Option<JsonT>) -> Str {
+    return match v {
+        Some(x) => { jprint(x) },
+        None => { lit("none") }
+    };
+}
+
+fn dump_req_system(r: &LlmRequest) -> Str {
+    let s: Str = lit(" system=[");
+    let i: i64 = 0;
+    while i < len(r.system) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, jprint(r.system[i]));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn dump_req_messages(r: &LlmRequest) -> Str {
+    let s: Str = lit(" messages=[");
+    let i: i64 = 0;
+    while i < len(r.messages) {
+        if i > 0 { s = str_cat(s, lit(";")); };
+        s = str_cat(s, dump_message(r.messages[i]));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn dump_req_tools(r: &LlmRequest) -> Str {
+    let s: Str = lit(" tools=[");
+    let i: i64 = 0;
+    while i < len(r.tools) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, dump_entry(r.tools[i]));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn dump_request_head(r: &LlmRequest) -> Str {
+    let s: Str = lit("model=");
+    s = str_cat(s, r.model_id);
+    s = str_cat(s, lit(" provider="));
+    s = str_cat(s, r.provider);
+    s = str_cat(s, lit(" kind="));
+    s = str_cat(s, r.kind);
+    s = str_cat(s, dump_req_system(r));
+    s = str_cat(s, dump_req_messages(r));
+    s = str_cat(s, dump_req_tools(r));
+    return s;
+}
+
+fn dump_request_tail(r: &LlmRequest) -> Str {
+    let choice: Option<LlmToolChoice> = r.tool_choice;
+    let max_tokens: Option<i64> = r.max_tokens;
+    let temperature_bits: Option<u64> = r.temperature_bits;
+    let s: Str = lit(" choice=");
+    s = str_cat(s, match choice {
+        Some(c) => { jprint(ai_llm_tool_choice_to_json(c)) },
+        None => { lit("none") }
+    });
+    s = str_cat(s, lit(" max="));
+    s = str_cat(s, match max_tokens {
+        Some(n) => { i64s(n) },
+        None => { lit("none") }
+    });
+    s = str_cat(s, lit(" temp="));
+    s = str_cat(s, match temperature_bits {
+        Some(b) => { i64s(b as i64) },
+        None => { lit("none") }
+    });
+    s = str_cat(s, lit(" native="));
+    s = str_cat(s, opt_json_str(r.native));
+    s = str_cat(s, lit(" http="));
+    s = str_cat(s, opt_json_str(r.http));
+    s = str_cat(s, lit(" mopts="));
+    s = str_cat(s, opt_json_str(r.model_options));
+    s = str_cat(s, lit(" mcompat="));
+    s = str_cat(s, opt_json_str(r.model_compatibility));
+    return s;
+}
+
+fn dump_request(r: &LlmRequest) -> Str {
+    return str_cat(dump_request_head(r), dump_request_tail(r));
+}
+
+fn tc_input_at(k: i64) -> Str {
+    if k == 0 { return lit("auto"); };
+    if k == 1 { return lit("none"); };
+    if k == 2 { return lit("required"); };
+    if k == 3 { return lit("read"); };
+    if k == 4 { return str_empty(); };
+    if k == 5 { return lit("Auto"); };
+    if k == 6 { return lit("a\"b"); };
+    if k == 7 { return lit("back\\slash"); };
+    if k == 8 { return lit("tab\there"); };
+    if k == 9 { return lit("nl\nhere"); };
+    if k == 10 {
+        let v: Vec<u8> = Vec::new();
+        v.push(99);
+        v.push(116);
+        v.push(108);
+        v.push(1);
+        v.push(31);
+        v.push(127);
+        return str_from_vec(v);
+    };
+    let v: Vec<u8> = Vec::new();
+    v.push(117);
+    v.push(116);
+    v.push(102);
+    v.push(56);
+    v.push(45);
+    v.push(195);
+    v.push(169);
+    return str_from_vec(v);
+}
+
+fn tr_case(k: i64) -> JsonT {
+    if k == 0 { return ai_llm_tool_result_value(None, llm_jstr(lit("hello"))); };
+    if k == 1 { return ai_llm_tool_result_value(None, JsonT::JNumber(lit("42"))); };
+    if k == 2 { return ai_llm_tool_result_value(None, empty_obj()); };
+    if k == 3 { return ai_llm_tool_result_value(None, JsonT::JNull); };
+    if k == 4 { return ai_llm_tool_result_value(Some(lit("json")), llm_jstr(lit("hello"))); };
+    if k == 5 { return ai_llm_tool_result_value(Some(lit("text")), JsonT::JNumber(lit("1"))); };
+    return ai_llm_tool_result_value(Some(str_empty()), JsonT::JBool(true));
+}
+
+fn run_te_of() {
+    let k: i64 = 0;
+    while k < 6 {
+        str_println(str_cat(str_cat(lit("TE"), i64s(k)), str_cat(lit(" "), esc(dump_entry(entry_at(k))))));
+        k = k + 1;
+    }
+    k = 0;
+    while k < 12 {
+        str_println(str_cat(str_cat(lit("OF"), i64s(k)), str_cat(lit(" "), esc(dump_entry(ai_llm_tool_entry_of_json(json_input_at(k)))))));
+        k = k + 1;
+    }
+    let gf: Vec<Str> = ai_llm_generation_option_fields();
+    let gfs: Str = lit("GF ");
+    k = 0;
+    while k < len(gf) {
+        if k > 0 { gfs = str_cat(gfs, lit(",")); };
+        gfs = str_cat(gfs, gf[k]);
+        k = k + 1;
+    }
+    str_println(gfs);
+}
+
+fn run_tc_tr() {
+    let k: i64 = 0;
+    while k < 12 {
+        let line: Str = str_cat(lit("TC"), i64s(k));
+        line = str_cat(line, match ai_llm_tool_choice_of_string(tc_input_at(k)) {
+            Ok(c) => { str_cat(lit(" ok "), jprint(ai_llm_tool_choice_to_json(c))) },
+            Err(e) => { str_cat(lit(" err "), esc(e)) }
+        });
+        str_println(line);
+        k = k + 1;
+    }
+    str_println(str_cat(lit("TN "), jprint(ai_llm_tool_choice_to_json(LlmToolChoice::ToolNamed(lit("search"))))));
+    k = 0;
+    while k < 7 {
+        str_println(str_cat(str_cat(lit("TR"), i64s(k)), str_cat(lit(" "), esc(jprint(tr_case(k))))));
+        k = k + 1;
+    }
+    str_println(str_cat(lit("TP "), esc(jprint(ai_llm_tool_result_part(lit("c1"), lit("read"), None, llm_jstr(lit("out")))))));
+    str_println(str_cat(lit("TP2 "), esc(jprint(ai_llm_tool_result_part(lit("c2"), lit("run"), Some(lit("error")), llm_jarr(Vec::new()))))));
+    str_println(str_cat(lit("TX1 "), esc(jprint(ai_llm_text_part(None, lit("hi"))))));
+    str_println(str_cat(lit("TX2 "), esc(jprint(ai_llm_text_part(Some(lit("ephemeral")), lit("hi"))))));
+    str_println(str_cat(lit("TX3 "), esc(jprint(ai_llm_text_part(Some(str_empty()), str_empty())))));
+}
+
+fn rq1() -> Str {
+    let r: LlmRequest = LlmRequest {
+        model_id: str_empty(),
+        provider: str_empty(),
+        kind: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature_bits: None,
+        native: None,
+        http: None,
+        model_options: None,
+        model_compatibility: None,
+    };
+    ai_llm_make_request_into(&r,
+        lit("m1"), lit("p1"), None, None, Vec::new(), Vec::new(), None, None, None, None, None, None, None);
+    return dump_request(&r);
+}
+
+fn rq2a(r: &LlmRequest) {
+    let msgs: Vec<LlmMessage> = Vec::new();
+    msgs.push(ai_llm_assistant_message(lit("prev")));
+    llm_request_into_a(r, lit("m2"), lit("p2"), Some(lit("be nice")));
+    llm_request_into_b(r, Some(lit("do it")), msgs);
+    llm_request_into_c(r, all_entries(), Some(LlmToolChoice::Required));
+}
+
+fn rq2b(r: &LlmRequest) {
+    let native_f: Vec<JsonTField> = Vec::new();
+    native_f = llm_jpush(native_f, "x", JsonT::JNumber(lit("1")));
+    llm_request_into_d(r, Some(100), Some(f64_to_bits(0.7)), Some(llm_jobj(native_f)));
+    llm_request_into_e(r, Some(JsonT::JBool(true)), Some(llm_jstr(lit("mo"))), Some(JsonT::JNull));
+}
+
+fn rq2() -> Str {
+    let r: LlmRequest = LlmRequest {
+        model_id: str_empty(),
+        provider: str_empty(),
+        kind: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature_bits: None,
+        native: None,
+        http: None,
+        model_options: None,
+        model_compatibility: None,
+    };
+    rq2a(&r);
+    rq2b(&r);
+    return dump_request(&r);
+}
+
+fn rq3() -> Str {
+    let r: LlmRequest = LlmRequest {
+        model_id: str_empty(),
+        provider: str_empty(),
+        kind: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature_bits: None,
+        native: None,
+        http: None,
+        model_options: None,
+        model_compatibility: None,
+    };
+    ai_llm_make_request_into(&r,
+        lit(""), lit(""), None, Some(str_empty()), Vec::new(), Vec::new(), None, Some(0), Some(f64_to_bits(0.0 - 1.5)), None, None, None, None);
+    return dump_request(&r);
+}
+
+fn rq4() -> Str {
+    let r: LlmRequest = LlmRequest {
+        model_id: str_empty(),
+        provider: str_empty(),
+        kind: str_empty(),
+        system: Vec::new(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: None,
+        max_tokens: None,
+        temperature_bits: None,
+        native: None,
+        http: None,
+        model_options: None,
+        model_compatibility: None,
+    };
+    ai_llm_make_request_into(&r,
+        lit("m4"), lit("p4"), Some(str_empty()), None, Vec::new(), Vec::new(),
+        Some(LlmToolChoice::ToolNamed(lit("read"))), None, None, None, None, None, None);
+    return dump_request(&r);
+}
+
+fn run_msg_rq() {
+    str_println(str_cat(lit("MU "), esc(dump_message(ai_llm_user_message(lit("hello"))))));
+    str_println(str_cat(lit("MA "), esc(dump_message(ai_llm_assistant_message(lit("hi there"))))));
+    let sys_parts: Vec<JsonT> = Vec::new();
+    sys_parts = llm_jarr_push(sys_parts, ai_llm_text_part(None, lit("sys")));
+    str_println(str_cat(lit("MS "), esc(dump_message(ai_llm_system_message(sys_parts)))));
+    str_println(str_cat(lit("MT "), esc(dump_message(ai_llm_tool_message(Vec::new())))));
+    str_println(str_cat(lit("R1 "), esc(rq1())));
+    str_println(str_cat(lit("R2 "), esc(rq2())));
+    str_println(str_cat(lit("R3 "), esc(rq3())));
+    str_println(str_cat(lit("R4 "), esc(rq4())));
+}
+
+fn main() -> i32 {
+    run_te_of();
+    run_tc_tr();
+    run_msg_rq();
+    return 0;
+}

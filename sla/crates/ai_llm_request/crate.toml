@@ -1,0 +1,4 @@
+name = "ai_llm_request"
+deps = ["str_util", "json", "float_bits_util"]
+entry = "src/ai_llm_request.sla"
+oracle = "lib/ai_llm_request.ml"

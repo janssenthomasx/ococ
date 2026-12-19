@@ -1,0 +1,504 @@
+// Ai_llm_request -- SLA port of lib/ai_llm_request.ml (LLM
+// request constructors: tool entries with recursive namespaces,
+// tool-choice modes, tool-result values typed by shape, message
+// constructors, and ai.request normalization). Behavior-
+// equivalent: same JSON shapes and field orders, same defaults
+// (missing name/description -> "", missing inputSchema -> {},
+// non-object tool entries decode to the empty tool), same
+// tool-choice error text (Printf %S quoting reproduced).
+//
+// Representation mappings:
+//   - Json.t -> JsonT (json crate); string -> Str (G1).
+//   - temperature : float option -> Option<u64> of IEEE bits
+//     (GAPS.md G6); f64_to_bits/f64_from_bits convert exactly
+//     for every non-NaN value.
+//   - OCaml optional arguments become explicit Option
+//     parameters; make_request's labeled options become
+//     positional parameters in the same order.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+struct LlmTool {
+    name: Str,
+    description: Str,
+    input_schema: JsonT,
+    async_: Option<bool>,
+}
+
+struct LlmNamespace {
+    name: Str,
+    description: Option<Str>,
+    tools: Vec<LlmToolEntry>,
+}
+
+enum LlmToolEntry {
+    Tool(LlmTool),
+    Namespace(LlmNamespace),
+}
+
+enum LlmToolChoice {
+    Auto,
+    NoneChoice,
+    Required,
+    ToolNamed(Str),
+}
+
+struct LlmMessage {
+    role: Str,
+    content: Vec<JsonT>,
+}
+
+struct LlmRequest {
+    model_id: Str,
+    provider: Str,
+    kind: Str,
+    system: Vec<JsonT>,
+    messages: Vec<LlmMessage>,
+    tools: Vec<LlmToolEntry>,
+    tool_choice: Option<LlmToolChoice>,
+    max_tokens: Option<i64>,
+    temperature_bits: Option<u64>,
+    native: Option<JsonT>,
+    http: Option<JsonT>,
+    model_options: Option<JsonT>,
+    model_compatibility: Option<JsonT>,
+}
+
+// --- JsonT construction helpers (split per GAPS.md G9) ---
+
+fn llm_jstr(s: Str) -> JsonT {
+    return JsonT::JString(s);
+}
+
+fn llm_jfield(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: str_from_string(key), value: value };
+}
+
+fn llm_jpush(fields: Vec<JsonTField>, key: string, value: JsonT) -> Vec<JsonTField> {
+    fields.push(llm_jfield(key, value));
+    return fields;
+}
+
+fn llm_jobj(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+fn llm_jarr(items: Vec<JsonT>) -> JsonT {
+    return JsonT::JArray(items);
+}
+
+fn llm_jarr_push(items: Vec<JsonT>, value: JsonT) -> Vec<JsonT> {
+    items.push(value);
+    return items;
+}
+
+// --- tool entries ---
+
+fn llm_tool_fields_a(t: LlmTool) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = llm_jpush(fields, "type", llm_jstr(str_from_string("tool")));
+    fields = llm_jpush(fields, "name", llm_jstr(t.name));
+    fields = llm_jpush(fields, "description", llm_jstr(t.description));
+    return fields;
+}
+
+fn llm_tool_fields_b(fields: Vec<JsonTField>, t: LlmTool) -> Vec<JsonTField> {
+    let async_: Option<bool> = t.async_;
+    fields = llm_jpush(fields, "inputSchema", t.input_schema);
+    match async_ {
+        Some(a) => { fields = llm_jpush(fields, "async", JsonT::JBool(a)); },
+        None => {}
+    }
+    return fields;
+}
+
+fn llm_tool_to_json(t: LlmTool) -> JsonT {
+    return llm_jobj(llm_tool_fields_b(llm_tool_fields_a(t), t));
+}
+
+fn llm_ns_fields_a(ns: LlmNamespace) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = llm_jpush(fields, "type", llm_jstr(str_from_string("namespace")));
+    fields = llm_jpush(fields, "name", llm_jstr(ns.name));
+    return fields;
+}
+
+fn llm_ns_fields_b(fields: Vec<JsonTField>, ns: LlmNamespace) -> Vec<JsonTField> {
+    let description: Option<Str> = ns.description;
+    match description {
+        Some(d) => { fields = llm_jpush(fields, "description", llm_jstr(d)); },
+        None => {}
+    }
+    fields = llm_jpush(fields, "tools", llm_jarr(llm_tools_to_json(ns.tools)));
+    return fields;
+}
+
+fn llm_namespace_to_json(ns: LlmNamespace) -> JsonT {
+    return llm_jobj(llm_ns_fields_b(llm_ns_fields_a(ns), ns));
+}
+
+fn llm_tools_to_json(tools: Vec<LlmToolEntry>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tools) {
+        out = llm_jarr_push(out, ai_llm_tool_entry_to_json(tools[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ai_llm_tool_entry_to_json(entry: LlmToolEntry) -> JsonT {
+    return match entry {
+        LlmToolEntry::Tool(t) => { llm_tool_to_json(t) },
+        LlmToolEntry::Namespace(ns) => { llm_namespace_to_json(ns) }
+    };
+}
+
+fn llm_field_str(fields: Vec<JsonTField>, name: string) -> Str {
+    let fs: Vec<JsonTField> = fields;
+    return match json_find_in_fields(str_from_string(name), &fs) {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { s },
+                _ => { str_empty() }
+            }
+        },
+        None => { str_empty() }
+    };
+}
+
+fn llm_field_str_opt(fields: Vec<JsonTField>, name: string) -> Option<Str> {
+    let fs: Vec<JsonTField> = fields;
+    return match json_find_in_fields(str_from_string(name), &fs) {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { Some(s) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn llm_tools_of_json(items: Vec<JsonT>) -> Vec<LlmToolEntry> {
+    let out: Vec<LlmToolEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(ai_llm_tool_entry_of_json(items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn llm_ns_tools(fields: Vec<JsonTField>) -> Vec<LlmToolEntry> {
+    let fs: Vec<JsonTField> = fields;
+    match json_find_in_fields(str_from_string("tools"), &fs) {
+        Some(v) => {
+            match v {
+                JsonT::JArray(items) => { return llm_tools_of_json(items); },
+                _ => { return Vec::new(); }
+            }
+        },
+        None => { return Vec::new(); }
+    }
+    return Vec::new();
+}
+
+fn llm_ns_build(name: Str, description: Option<Str>, tools: Vec<LlmToolEntry>) -> LlmToolEntry {
+    return LlmToolEntry::Namespace(LlmNamespace {
+        name: name,
+        description: description,
+        tools: tools,
+    });
+}
+
+fn llm_namespace_of_json(fields: Vec<JsonTField>) -> LlmToolEntry {
+    let tools: Vec<LlmToolEntry> = llm_ns_tools(fields);
+    let name: Str = llm_field_str(fields, "name");
+    let description: Option<Str> = llm_field_str_opt(fields, "description");
+    return llm_ns_build(name, description, tools);
+}
+
+fn llm_tool_of_json(fields: Vec<JsonTField>) -> LlmToolEntry {
+    let fs: Vec<JsonTField> = fields;
+    let input_schema: JsonT = match json_find_in_fields(str_from_string("inputSchema"), &fs) {
+        Some(v) => { v },
+        None => { llm_jobj(Vec::new()) }
+    };
+    let async_: Option<bool> = match json_find_in_fields(str_from_string("async"), &fs) {
+        Some(v) => {
+            match v {
+                JsonT::JBool(b) => { Some(b) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+    return LlmToolEntry::Tool(LlmTool {
+        name: llm_field_str(fields, "name"),
+        description: llm_field_str(fields, "description"),
+        input_schema: input_schema,
+        async_: async_,
+    });
+}
+
+fn llm_empty_tool() -> LlmToolEntry {
+    return LlmToolEntry::Tool(LlmTool {
+        name: str_empty(),
+        description: str_empty(),
+        input_schema: llm_jobj(Vec::new()),
+        async_: None,
+    });
+}
+
+fn llm_entry_of_type_value(fields: Vec<JsonTField>, v: JsonT) -> LlmToolEntry {
+    match v {
+        JsonT::JString(t) => {
+            if str_equal(t, str_from_string("namespace")) {
+                return llm_namespace_of_json(fields);
+            };
+            return llm_tool_of_json(fields);
+        },
+        _ => { return llm_tool_of_json(fields); }
+    }
+    return llm_tool_of_json(fields);
+}
+
+fn llm_entry_of_fields(fields: Vec<JsonTField>) -> LlmToolEntry {
+    let fs: Vec<JsonTField> = fields;
+    match json_find_in_fields(str_from_string("type"), &fs) {
+        Some(v) => { return llm_entry_of_type_value(fields, v); },
+        None => { return llm_tool_of_json(fields); }
+    }
+    return llm_tool_of_json(fields);
+}
+
+fn ai_llm_tool_entry_of_json(json: JsonT) -> LlmToolEntry {
+    match json {
+        JsonT::JObject(fields) => { return llm_entry_of_fields(fields); },
+        _ => { return llm_empty_tool(); }
+    }
+    return llm_empty_tool();
+}
+
+fn ai_llm_generation_option_fields() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(str_from_string("maxTokens"));
+    out.push(str_from_string("temperature"));
+    out.push(str_from_string("topP"));
+    out.push(str_from_string("topK"));
+    out.push(str_from_string("frequencyPenalty"));
+    out.push(str_from_string("presencePenalty"));
+    out.push(str_from_string("seed"));
+    out.push(str_from_string("stop"));
+    return out;
+}
+
+// OCaml Printf %S: double-quoted with \" \\ \n \r \t \b named
+// escapes and \ddd (decimal) for other non-printable bytes.
+fn llm_quote_s(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 {
+            out.push(92);
+            out.push(34);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b == 10 {
+            out.push(92);
+            out.push(110);
+        } else if b == 13 {
+            out.push(92);
+            out.push(114);
+        } else if b == 9 {
+            out.push(92);
+            out.push(116);
+        } else if b == 8 {
+            out.push(92);
+            out.push(98);
+        } else if b >= 32 && b <= 126 {
+            out.push(b as u8);
+        } else {
+            out.push(92);
+            out.push((48 + b / 100) as u8);
+            out.push((48 + (b / 10) % 10) as u8);
+            out.push((48 + b % 10) as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return str_from_vec(out);
+}
+
+fn ai_llm_tool_choice_of_string(name: Str) -> Result<LlmToolChoice, Str> {
+    if str_equal(name, str_from_string("auto")) { return Ok(LlmToolChoice::Auto); };
+    if str_equal(name, str_from_string("none")) { return Ok(LlmToolChoice::NoneChoice); };
+    if str_equal(name, str_from_string("required")) { return Ok(LlmToolChoice::Required); };
+    let msg: Str = str_from_string("force a tool with { type: \"tool\", name: ");
+    msg = str_cat(msg, llm_quote_s(name));
+    msg = str_cat(msg, str_from_string(" }"));
+    return Err(msg);
+}
+
+fn llm_choice_obj(type_name: string) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = llm_jpush(fields, "type", llm_jstr(str_from_string(type_name)));
+    return llm_jobj(fields);
+}
+
+fn ai_llm_tool_choice_to_json(choice: LlmToolChoice) -> JsonT {
+    return match choice {
+        LlmToolChoice::Auto => { llm_choice_obj("auto") },
+        LlmToolChoice::NoneChoice => { llm_choice_obj("none") },
+        LlmToolChoice::Required => { llm_choice_obj("required") },
+        LlmToolChoice::ToolNamed(name) => {
+            let fields: Vec<JsonTField> = Vec::new();
+            fields = llm_jpush(fields, "type", llm_jstr(str_from_string("tool")));
+            fields = llm_jpush(fields, "name", llm_jstr(name));
+            llm_jobj(fields)
+        }
+    };
+}
+
+// --- tool results ---
+
+fn ai_llm_tool_result_value(result_type: Option<Str>, result: JsonT) -> JsonT {
+    let type_: Str = match result_type {
+        Some(t) => { t },
+        None => {
+            match result {
+                JsonT::JString(unused) => { str_from_string("text") },
+                _ => { str_from_string("json") }
+            }
+        }
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = llm_jpush(fields, "type", llm_jstr(type_));
+    fields = llm_jpush(fields, "value", result);
+    return llm_jobj(fields);
+}
+
+fn llm_trp_fields_a(id: Str, name: Str) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = llm_jpush(fields, "type", llm_jstr(str_from_string("tool-result")));
+    fields = llm_jpush(fields, "id", llm_jstr(id));
+    fields = llm_jpush(fields, "name", llm_jstr(name));
+    return fields;
+}
+
+fn ai_llm_tool_result_part(id: Str, name: Str, result_type: Option<Str>, result: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = llm_trp_fields_a(id, name);
+    fields = llm_jpush(fields, "result", ai_llm_tool_result_value(result_type, result));
+    return llm_jobj(fields);
+}
+
+fn llm_text_cache_field(fields: Vec<JsonTField>, c: Str) -> Vec<JsonTField> {
+    let inner: Vec<JsonTField> = Vec::new();
+    inner = llm_jpush(inner, "type", llm_jstr(c));
+    return llm_jpush(fields, "cache", llm_jobj(inner));
+}
+
+fn ai_llm_text_part(cache: Option<Str>, text: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = llm_jpush(fields, "type", llm_jstr(str_from_string("text")));
+    fields = llm_jpush(fields, "text", llm_jstr(text));
+    match cache {
+        Some(c) => { fields = llm_text_cache_field(fields, c); },
+        None => {}
+    }
+    return llm_jobj(fields);
+}
+
+fn llm_single_text_message(role: string, text: Str) -> LlmMessage {
+    let content: Vec<JsonT> = Vec::new();
+    content = llm_jarr_push(content, ai_llm_text_part(None, text));
+    return LlmMessage { role: str_from_string(role), content: content };
+}
+
+fn ai_llm_user_message(text: Str) -> LlmMessage {
+    return llm_single_text_message("user", text);
+}
+
+fn ai_llm_assistant_message(text: Str) -> LlmMessage {
+    return llm_single_text_message("assistant", text);
+}
+
+fn ai_llm_system_message(parts: Vec<JsonT>) -> LlmMessage {
+    return LlmMessage { role: str_from_string("system"), content: parts };
+}
+
+fn ai_llm_tool_message(parts: Vec<JsonT>) -> LlmMessage {
+    return LlmMessage { role: str_from_string("tool"), content: parts };
+}
+
+// --- request ---
+
+// LlmRequest is too large to return by value under the
+// 5000-instruction fn budget (G9): construction is the
+// caller's literal, ai_llm_make_request_into fills it
+// through a borrow (field assignment writes through).
+fn llm_request_into_a(r: &LlmRequest, model_id: Str, provider: Str, system: Option<Str>) {
+    r.model_id = model_id;
+    r.provider = provider;
+    r.kind = str_from_string("language");
+    let system_parts: Vec<JsonT> = Vec::new();
+    match system {
+        Some(text) => { system_parts = llm_jarr_push(system_parts, ai_llm_text_part(None, text)); },
+        None => {}
+    }
+    r.system = system_parts;
+}
+
+fn llm_request_into_b(r: &LlmRequest, prompt: Option<Str>, messages: Vec<LlmMessage>) {
+    let msgs: Vec<LlmMessage> = messages;
+    match prompt {
+        Some(text) => { msgs.push(ai_llm_user_message(text)); },
+        None => {}
+    }
+    r.messages = msgs;
+}
+
+fn llm_request_into_c(r: &LlmRequest, tools: Vec<LlmToolEntry>, tool_choice: Option<LlmToolChoice>) {
+    r.tools = tools;
+    r.tool_choice = tool_choice;
+}
+
+fn llm_request_into_d(r: &LlmRequest, max_tokens: Option<i64>, temperature_bits: Option<u64>, native: Option<JsonT>) {
+    r.max_tokens = max_tokens;
+    r.temperature_bits = temperature_bits;
+    r.native = native;
+}
+
+fn llm_request_into_e(r: &LlmRequest, http: Option<JsonT>, model_options: Option<JsonT>, model_compatibility: Option<JsonT>) {
+    r.http = http;
+    r.model_options = model_options;
+    r.model_compatibility = model_compatibility;
+}
+
+fn ai_llm_make_request_into(
+    r: &LlmRequest,
+    model_id: Str,
+    provider: Str,
+    system: Option<Str>,
+    prompt: Option<Str>,
+    messages: Vec<LlmMessage>,
+    tools: Vec<LlmToolEntry>,
+    tool_choice: Option<LlmToolChoice>,
+    max_tokens: Option<i64>,
+    temperature_bits: Option<u64>,
+    native: Option<JsonT>,
+    http: Option<JsonT>,
+    model_options: Option<JsonT>,
+    model_compatibility: Option<JsonT>
+) {
+    llm_request_into_a(r, model_id, provider, system);
+    llm_request_into_b(r, prompt, messages);
+    llm_request_into_c(r, tools, tool_choice);
+    llm_request_into_d(r, max_tokens, temperature_bits, native);
+    llm_request_into_e(r, http, model_options, model_compatibility);
+}
