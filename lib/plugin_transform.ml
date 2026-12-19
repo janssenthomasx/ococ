@@ -1,4 +1,4 @@
-(* Plugin context transform editors (agent/command/provider/model)
+(* Plugin context transform editors (agent/command/skill/provider/model)
    and the session/credential client API surface, transcribed from
    the original (read as plain text):
    - plugin/src/effect/{agent,command,provider,model,session}.ts
@@ -157,6 +157,65 @@ let command_editor state =
     fun () -> !current )
 
 let command_not_found name = "Command not found: " ^ name
+
+(* ---------- skill editor ---------- *)
+
+(* core/skill.ts Editor over the entries map: list/get/add/update/
+   remove. add replaces by id keeping the first position (Map.set);
+   update is a no-op for an absent id and forces info.id back;
+   remove deletes. A skill added without inline content is listed
+   with content "" until loaded (the wire shape carries content
+   inline, so a missing content field normalizes to ""). *)
+type skill_state = (string * json) list
+
+type skill_editor = {
+  skill_list : unit -> json list;
+  skill_get : string -> json option;
+  skill_add : json -> unit;
+  skill_update : string -> (json -> json) -> unit;
+  skill_remove : string -> unit;
+}
+
+let skill_editor state =
+  let current = ref state in
+  ( {
+      skill_list = (fun () -> List.map snd !current);
+      skill_get = (fun id -> List.assoc_opt id !current);
+      skill_add =
+        (fun skill ->
+          match string_field "id" skill with
+          | None -> ()
+          | Some id ->
+              let skill =
+                match field "content" skill with
+                | Some (Json.String _) -> skill
+                | _ -> set_field "content" (Json.String "") skill
+              in
+              current :=
+                (if List.mem_assoc id !current then
+                   List.map
+                     (fun (key, entry) ->
+                       if key = id then (key, skill) else (key, entry))
+                     !current
+                 else !current @ [ (id, skill) ]));
+      skill_update =
+        (fun id update ->
+          match List.assoc_opt id !current with
+          | None -> ()
+          | Some existing ->
+              let updated =
+                set_field "id" (Json.String id) (update (clone existing))
+              in
+              current :=
+                List.map
+                  (fun (key, entry) ->
+                    if key = id then (key, updated) else (key, entry))
+                  !current);
+      skill_remove =
+        (fun id ->
+          current := List.filter (fun (key, _) -> key <> id) !current);
+    },
+    fun () -> !current )
 
 (* ---------- provider editor ---------- *)
 
@@ -748,14 +807,16 @@ end
 
 (* ---------- domain registries over State ---------- *)
 
-(* The four transform domains as live registries seeded from the
-   real catalogs (agent/command/provider/model *.ts): initial state
-   is the seed, plugin transforms replay over it, notify publishes
-   the domain *.updated event through State.changes where the
-   original does (agent/command), provider/model notify directly. *)
+(* The transform domains as live registries seeded from the real
+   catalogs (agent/command/skill/provider/model *.ts): initial
+   state is the seed, plugin transforms replay over it, notify
+   publishes the domain *.updated event through State.changes
+   where the original does (agent/command/skill), provider/model
+   notify directly. *)
 type domain_registry = {
   agents : (agent_state ref, agent_editor) State.t;
   commands : (command_state ref, command_editor) State.t;
+  skills : (skill_state ref, skill_editor) State.t;
   providers : (provider_state ref, provider_editor) State.t;
   models : (model_state ref, model_editor) State.t;
   events : string list ref;
@@ -779,6 +840,15 @@ let command_state_of_json = function
       List.filter_map
         (fun command ->
           Option.map (fun name -> (name, command)) (string_field "name" command))
+        items
+  | Json.Object fields -> fields
+  | _ -> []
+
+let skill_state_of_json = function
+  | Json.Array items ->
+      List.filter_map
+        (fun skill ->
+          Option.map (fun id -> (id, skill)) (string_field "id" skill))
         items
   | Json.Object fields -> fields
   | _ -> []
@@ -862,6 +932,17 @@ let command_editor_ref cell =
   let editor, get = command_editor !cell in
   { command_add = (fun definition -> editor.command_add definition; cell := get ()) }
 
+let skill_editor_ref cell =
+  let editor, get = skill_editor !cell in
+  let sync () = cell := get () in
+  {
+    skill_list = editor.skill_list;
+    skill_get = editor.skill_get;
+    skill_add = (fun skill -> editor.skill_add skill; sync ());
+    skill_update = (fun id update -> editor.skill_update id update; sync ());
+    skill_remove = (fun id -> editor.skill_remove id; sync ());
+  }
+
 let provider_editor_ref cell =
   let editor, get = provider_editor !cell in
   let sync () = cell := get () in
@@ -905,6 +986,7 @@ let create_registry ?(seed = Json.Object []) ?on_event () =
   in
   let agent_seed = agent_state_of_json (seed_field "agent") in
   let command_seed = command_state_of_json (seed_field "command") in
+  let skill_seed = skill_state_of_json (seed_field "skill") in
   let provider_seed = provider_state_of_json (seed_field "provider") in
   let model_seed = model_state_of_json provider_seed (seed_field "model") in
   {
@@ -926,6 +1008,15 @@ let create_registry ?(seed = Json.Object []) ?on_event () =
              (fun cell -> Json.Array (List.map snd !cell))
              (fun _ -> publish "command.updated"))
         ();
+    skills =
+      State.create ~name:"skill"
+        ~initial:(fun () -> ref skill_seed)
+        ~editor:skill_editor_ref
+        ~notify:
+          (State.changes
+             (fun cell -> Json.Array (List.map snd !cell))
+             (fun _ -> publish "skill.updated"))
+        ();
     providers =
       State.create ~name:"provider"
         ~initial:(fun () -> ref provider_seed)
@@ -943,6 +1034,7 @@ let create_registry ?(seed = Json.Object []) ?on_event () =
 
 let registry_agents registry = !(State.get registry.agents)
 let registry_commands registry = !(State.get registry.commands)
+let registry_skills registry = !(State.get registry.skills)
 let registry_providers registry = !(State.get registry.providers)
 let registry_models registry = !(State.get registry.models)
 let registry_events registry = !(registry.events)
@@ -977,6 +1069,7 @@ let registry_seed_json registry =
            | Some default -> [ ("default", Json.String default) ]
            | None -> [])) );
       ("command", Json.Object (registry_commands registry));
+      ("skill", Json.Object (registry_skills registry));
       ("provider", Json.Object (List.map provider_json providers));
       ( "model",
         Json.Object
@@ -1036,6 +1129,16 @@ let apply_snapshot registry ~report snapshot =
                 State.transform registry.commands (fun editor ->
                     List.iter
                       (fun (_, value) -> editor.command_add (clone value))
+                      state)
+                :: !disposers
+          | None -> ());
+          (match field "skill" snapshot with
+          | Some skill ->
+              let state = skill_state_of_json skill in
+              disposers :=
+                State.transform registry.skills (fun editor ->
+                    List.iter
+                      (fun (_, value) -> editor.skill_add (clone value))
                       state)
                 :: !disposers
           | None -> ());

@@ -76,7 +76,7 @@ Plugin → host:
 
 Transforms: the `transforms` value in the load reply is the
 full seeded registry snapshot with the plugin's edits applied
-(agent/command/provider/model domains), not a delta. SDKs
+(agent/command/skill/provider/model domains), not a delta. SDKs
 provide `snapshot_of_seed(state)` to build it from the `state`
 load param.
 

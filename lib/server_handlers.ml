@@ -163,6 +163,25 @@ let location_response ctx value =
          ("data", value);
        ])
 
+(* Location envelope names the requested location
+   (server/src/location.ts response). *)
+let location_response_for ctx request value =
+  let directory =
+    match Http_server.query_param request "location[directory]" with
+    | Some directory when directory <> "" -> directory
+    | _ -> (
+        match Http_server.header request "x-opencode-directory" with
+        | Some directory when directory <> "" ->
+            Http_server.percent_decode directory
+        | _ -> ctx.directory)
+  in
+  Http_server.json_response
+    (Json.Object
+       [
+         ("location", Json.Object [ ("directory", Json.String directory) ]);
+         ("data", value);
+       ])
+
 let no_content = { Http_server.status = 204; headers = []; body = "" }
 
 (* TaggedError encode order follows protocol/errors.ts field order:
@@ -189,6 +208,19 @@ let session_not_found session_id =
   error "SessionNotFoundError"
     [ ("sessionID", Json.String session_id) ]
     ("Session not found: " ^ session_id)
+
+(* Session.ClosedError mapped by handlers/session.ts closedSession:
+   ConflictError resource=sessionID. requireOpen gates prompt,
+   shell, skill, compact and resume (session/session.ts); archived
+   sessions stay open, synthetic/command are not gated. *)
+let closed_conflict session_id =
+  error "ConflictError"
+    [ ("resource", Json.String session_id) ]
+    ("Session is closed and read-only: " ^ session_id)
+
+let require_open session =
+  if Codemode_agents_wire.require_open session then Ok ()
+  else Error (closed_conflict session.Session.id)
 
 (* handlers/session-error.ts failedMessageDecode policy: UnknownError
    with a log ref err_<8 hex>. *)
@@ -1185,6 +1217,7 @@ let session_prompt ctx request params =
           (invalid_request ~field:"delivery"
              "delivery must be steer or queue")
       else
+        let* () = require_open session in
         match Some text with
         | None -> Error (payload_missing [ "text" ])
         | Some text -> (
@@ -1731,7 +1764,8 @@ let provider_get ctx params =
                [ ("providerID", Json.String provider_id) ]
                ("Provider not found: " ^ provider_id)))
 
-let agent_list ctx = Ok (location_response ctx (Json.Array ctx.agents))
+let agent_list ctx request =
+  Ok (location_response_for ctx request (Json.Array ctx.agents))
 
 let agent_get ctx params =
   match param params "agentID" with
@@ -1863,10 +1897,11 @@ let session_move ctx request params =
               Ok no_content))
 
 let session_compact ctx request params =
-  with_session ctx params (fun session_id _session ->
+  with_session ctx params (fun session_id session ->
       let* payload = parse_body request in
       let* id = string_field payload "id" in
       let* delivery = delivery_field payload in
+      let* () = require_open session in
       (* A repeat compact returns the pending compaction item
          (same id, or one already pending) with no new admission
          and no second session.inbox.enqueued. *)
@@ -2410,15 +2445,9 @@ let session_command ctx request params =
           | None, _ -> Error (payload_missing [ "name" ])
           | _, None -> Error (payload_missing [ "text" ])))
 
-let closed_conflict session_id =
-  error "ConflictError"
-    [ ("resource", Json.String session_id) ]
-    ("Session is closed and read-only: " ^ session_id)
-
 let session_skill ctx request params =
   with_session ctx params (fun session_id session ->
-      (* requireOpen rejects closed/stopping workers only; an
-         archived session can still activate a skill. *)
+      let* () = require_open session in
       let* payload = parse_body request in
         let* id = string_field payload "id" in
         match id with
@@ -2560,11 +2589,9 @@ let shell_user_notification (info : Shell_registry.info) _output_text =
   (notification.text, Json.Object notification.metadata)
 let session_shell ctx request params =
   with_session ctx params (fun session_id session ->
-      if session.Session.time_archived <> None then
-        Error (closed_conflict session_id)
-      else
         let* payload = parse_body request in
         let* command = required_string_field payload "command" in
+        let* () = require_open session in
         match Some command with
         | None -> Error (payload_missing [ "command" ])
         | Some command ->
@@ -3928,12 +3955,24 @@ let session_stats ctx request =
                         ("from", Json.Number (string_of_int from));
                         ("to", Json.Number (string_of_int to_));
                       ] );
+                  (* Row-driven counting (stats.ts): a session with
+                     no user/assistant message in range (empty,
+                     synthetic-only, fork history before creation)
+                     counts in neither bucket. The SQL aggregate is
+                     the same join the original runs, so prefer it
+                     over the memory scan when it answered. *)
                   ( "sessions",
-                    Json.Number (string_of_int (Hashtbl.length session_ids))
-                  );
+                    Json.Number
+                      (string_of_int
+                         (match sql_main with
+                          | Some main -> main.Sqlite_store.main_sessions
+                          | None -> Hashtbl.length session_ids)) );
                   ( "subagents",
                     Json.Number
-                      (string_of_int (Hashtbl.length subagent_ids)) );
+                      (string_of_int
+                         (match sql_main with
+                          | Some main -> main.Sqlite_store.main_subagents
+                          | None -> Hashtbl.length subagent_ids)) );
                   ("prompts", Json.Number (string_of_int !prompts));
                   ("steps", Json.Number (string_of_int !steps));
                   ("tokens", tokens_json !tokens);
@@ -4414,8 +4453,11 @@ let register_gap_hooks ctx =
                     ("Automation target session no longer exists: "
                     ^ session_id)
               | Some session ->
-                  if session.Session.time_archived <> None then
-                    Error "Automation target session is archived"
+                  (* automation.ts promptTarget: requireOpen(target);
+                     archived targets stay admissible. *)
+                  if not (Codemode_agents_wire.require_open session) then
+                    Error
+                      ("Session is closed and read-only: " ^ session_id)
                   else admit session)
           | _, Some (Json.String agent) -> (
               let owner_id =
@@ -5425,7 +5467,7 @@ let handler ctx (request : Http_server.request) (route : Protocol.route)
     | "model.default" -> Some (model_default ctx)
     | "provider.list" -> Some (provider_list ctx)
     | "provider.get" -> Some (provider_get ctx params)
-    | "agent.list" -> Some (agent_list ctx)
+    | "agent.list" -> Some (agent_list ctx request)
     | "agent.get" -> Some (agent_get ctx params)
     | "config.get" -> Some (config_get ctx)
     | "worktree.list" | "worktree.create" | "worktree.remove"

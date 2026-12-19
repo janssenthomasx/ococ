@@ -132,11 +132,16 @@ let set_marker env (child : Session.t) ~kind ?output ?closed () =
         ]);
   env.persist child
 
-(* sessionMarker: only the child's own marker counts. *)
+(* sessionMarker: only the child's own marker counts, and only
+   with a boolean [structured] (codemode/agents.ts sessionMarker);
+   an inherited or malformed marker is no marker. *)
 let marker_of (session : Session.t) =
   match Option.bind session.metadata (List.assoc_opt metadata_key) with
   | Some (Json.Object fields)
-    when List.assoc_opt "childID" fields = Some (Json.String session.id) ->
+    when List.assoc_opt "childID" fields = Some (Json.String session.id)
+         && (match List.assoc_opt "structured" fields with
+             | Some (Json.Bool _) -> true
+             | _ -> false) ->
       Some fields
   | _ -> None
 
@@ -198,6 +203,45 @@ let is_closed_worker (session : Session.t) =
 
 let open_workers : (string, unit) Hashtbl.t = Hashtbl.create 8
 let is_open_worker id = Hashtbl.mem open_workers id
+
+(* Process-local stopping registry (codemode/agents.ts
+   stoppingCounts): a session being torn down by stopTree rejects
+   new work through requireOpen until the count drains. Counts,
+   not a set: nested stopTree frames each mark/unmark. *)
+let stopping_counts : (string, int) Hashtbl.t = Hashtbl.create 8
+let stopping_mutex = Mutex.create ()
+
+let mark_stopping id =
+  Mutex.lock stopping_mutex;
+  Hashtbl.replace stopping_counts id
+    (Option.value (Hashtbl.find_opt stopping_counts id) ~default:0 + 1);
+  Mutex.unlock stopping_mutex
+
+let unmark_stopping id =
+  Mutex.lock stopping_mutex;
+  (match Hashtbl.find_opt stopping_counts id with
+   | Some count when count > 1 -> Hashtbl.replace stopping_counts id (count - 1)
+   | _ -> Hashtbl.remove stopping_counts id);
+  Mutex.unlock stopping_mutex
+
+let is_stopping id =
+  Mutex.lock stopping_mutex;
+  let stopping =
+    Option.value (Hashtbl.find_opt stopping_counts id) ~default:0 > 0
+  in
+  Mutex.unlock stopping_mutex;
+  stopping
+
+(* Session.requireOpen (session/session.ts): only a durably closed
+   worker or a session currently stopping is read-only; archived
+   sessions stay open. *)
+let require_open (session : Session.t) =
+  not (is_closed_worker session) && not (is_stopping session.id)
+
+(* stopTree entry: mark stopping for the whole teardown. *)
+let stop_marked stop id =
+  mark_stopping id;
+  Fun.protect ~finally:(fun () -> unmark_stopping id) (fun () -> stop id)
 
 let prepare env ~agent ~model =
   match Session_store.get env.store env.parent_id with
@@ -340,7 +384,7 @@ let close_child env (child : Session.t) ~kind =
   Session_deep.repl_forget child.id;
   Hashtbl.remove open_workers child.id;
   set_marker env child ~kind ~closed:true ();
-  env.stop child.id
+  stop_marked env.stop child.id
 
 (* agent(): retries (handled by the agents handler) reuse the same
    child, as the original retries the task in the same session. *)
@@ -443,7 +487,7 @@ let start_worker env (input : CE.start_input) =
                                 ]))));
               stop =
                 (fun () ->
-                  env.stop child.id;
+                  stop_marked env.stop child.id;
                   Ok Message.Null);
               close =
                 (fun () ->
@@ -664,7 +708,7 @@ let agent_durable env : CE.agent_durable =
             | Some (Message.String id) -> (
                 match Session_store.get env.store id with
                 | Some child -> close_child env child ~kind:"agent"
-                | None -> env.stop id)
+                | None -> stop_marked env.stop id)
             | _ -> ())
         | _ -> ());
   }
@@ -681,7 +725,7 @@ let deliver_notice ~store ~persist ~resume ~session_id ~job_id ~status
   match Session_store.get store session_id with
   | None -> false
   | Some session ->
-      if is_closed_worker session then false
+      if is_closed_worker session || is_stopping session_id then false
       else
         let id = CE.notice_id job_id in
         let already =

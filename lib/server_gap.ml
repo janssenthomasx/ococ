@@ -230,6 +230,11 @@ type state = {
      answering, publishing config.updated when entries changed),
      fed by the serve wiring that owns the config context. *)
   mutable config_reload : (unit -> unit) option;
+  (* Per-location skill registry (handlers/skill.ts skill.list is
+     location-scoped): directory -> Skill.Info rows for that
+     location, fed by the cli skill discovery. Unfed, skill.list
+     answers the static seed for every location. *)
+  mutable skill_provider : (string -> Json.t list) option;
 }
 
 and automation_watch_update =
@@ -375,6 +380,7 @@ let make_state ?(password = None) ?(machines_enabled = false)
     asset_follow_locks = Hashtbl.create 8;
     asset_publish = None;
     config_reload = None;
+    skill_provider = None;
   }
 
 let default_state = make_state ()
@@ -451,6 +457,35 @@ let location_data state value =
            Json.Object [ ("directory", Json.String state.directory) ] );
          ("data", value);
        ])
+
+(* Location resolution (server/src/location.ts): location[directory]
+   query, then x-opencode-directory header, then the server default
+   directory. The response envelope names the resolved location,
+   not the serve directory. *)
+let requested_directory state request =
+  match Http_server.query_param request "location[directory]" with
+  | Some directory when directory <> "" -> directory
+  | _ -> (
+      match Http_server.header request "x-opencode-directory" with
+      | Some directory when directory <> "" ->
+          Http_server.percent_decode directory
+      | _ -> state.directory)
+
+let location_data_for state request value =
+  json
+    (Json.Object
+       [
+         ( "location",
+           Json.Object
+             [
+               ( "directory",
+                 Json.String (requested_directory state request) );
+             ] );
+         ("data", value);
+       ])
+
+let set_skill_provider state provider = state.skill_provider <- Some provider
+
 
 let no_content = { Http_server.status = 204; headers = []; body = "" }
 
@@ -1074,6 +1109,15 @@ let collection state name =
       items
 
 let seed state name items = (collection state name) := items
+
+(* Skill.Info rows for a location: the fed per-location registry
+   when the requested directory is not the seeded serve directory,
+   the static seed otherwise. *)
+let skill_rows state request =
+  let directory = requested_directory state request in
+  match state.skill_provider with
+  | Some provider when directory <> state.directory -> provider directory
+  | _ -> !(collection state "skill")
 
 let set_policies state policies = state.policies <- policies
 let set_flags state flags = state.flags <- flags
@@ -1984,7 +2028,7 @@ let crud state request route params ~wrap =
                 match item_id item with
                 | Some id -> not (denied "skill.use" id)
                 | None -> true)
-              !items
+              (skill_rows state request)
         | "integration.list" ->
             List.filter
               (fun item ->
@@ -4390,7 +4434,7 @@ let skill_file state request params =
     String.concat "/" (drop 6 parts)
   in
   let relative = Http_server.percent_decode raw in
-  let skills = !(collection state "skill") in
+  let skills = skill_rows state request in
   let skill =
     List.find_opt
       (fun item ->
@@ -11824,7 +11868,7 @@ let handler state (request : Http_server.request)
        record_location state directory
    | _ -> ());
   let operation = route.operation in
-  let loc value = location_data state value in
+  let loc value = location_data_for state request value in
   let plain value = data value in
   let bare value = json value in
   match Server_media.default_handler request route params with

@@ -81,7 +81,7 @@ type server_plugin = {
   tools : tool list;
   commands : command list;
   rpcs : rpc list;
-  (* Transform snapshot (agent/command/provider/model domains,
+  (* Transform snapshot (agent/command/skill/provider/model domains,
      shape as in Plugin_transform.apply_snapshot). A thunk,
      evaluated after [on_load], so it can depend on the seeded
      registry state [on_load] received. *)

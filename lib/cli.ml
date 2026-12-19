@@ -5289,9 +5289,74 @@ let skills_of ?directory ctx =
       ~agents:discovered.Config_discovery.agents
     |> List.concat_map Instructions.load_skill_directory
   in
+  (* Plugin transform skills (ctx.skill.transform editor.add):
+     registered over the seeded registry, so they override by id
+     keeping the first position and append when new; MCP skills
+     still never override an existing id. *)
+  let plugin_skills =
+    match ctx.plugin_wiring with
+    | None -> []
+    | Some wiring ->
+        Plugin_transform.registry_skills wiring.Plugin_wiring.registry
+        |> List.filter_map (fun (id, item) ->
+               let string_field name =
+                 match Json.find name item with
+                 | Some (Json.String value) -> Some value
+                 | _ -> None
+               in
+               Some
+                 ({
+                    Instructions.id;
+                    name = Option.value (string_field "name") ~default:id;
+                    description = string_field "description";
+                    autoinvoke =
+                      (match Json.find "autoinvoke" item with
+                       | Some (Json.Bool value) -> Some value
+                       | _ -> None);
+                    path =
+                      Option.value (string_field "path")
+                        ~default:("skill://" ^ id ^ "/SKILL.md");
+                    content =
+                      Option.value (string_field "content") ~default:"";
+                    files =
+                      (match Json.find "files" item with
+                       | Some (Json.Array files) ->
+                           List.filter_map
+                             (fun file ->
+                               match file with
+                               | Json.String name -> Some (name, "")
+                               | Json.Object _ -> (
+                                   match
+                                     ( Json.find "name" file,
+                                       Json.find "content" file )
+                                   with
+                                   | Some (Json.String name), Some (Json.String content) ->
+                                       Some (name, content)
+                                   | Some (Json.String name), _ ->
+                                       Some (name, "")
+                                   | _ -> None)
+                               | _ -> None)
+                             files
+                       | Some (Json.Object fields) ->
+                           List.filter_map
+                             (fun (name, value) ->
+                               match value with
+                               | Json.String content -> Some (name, content)
+                               | _ -> Some (name, ""))
+                             fields
+                       | _ -> []);
+                    origin_server = None;
+                  }
+                   : Instructions.skill))
+  in
   let local =
     Instructions.merge_skills
-      [ builtin_skills ctx; compat; Instructions.load_skills ~pull:Skill_discovery.pull_memoized sources ]
+      [
+        builtin_skills ctx;
+        compat;
+        Instructions.load_skills ~pull:Skill_discovery.pull_memoized sources;
+        plugin_skills;
+      ]
     |> List.filter (fun (skill : Instructions.skill) ->
            not
              (Managed_policy.denied
@@ -18471,6 +18536,11 @@ let server_agent_json (agent : Agent.info) =
       ])
 
 let seed_server_lists ctx (paths : Global_paths.t) directory =
+  (* skill.list / skill.file are location-scoped: a request naming
+     another directory answers that location's registry, not the
+     static seed for the serve directory. *)
+  Server_gap.set_skill_provider Server_gap.default_state (fun directory ->
+      Server_seed.skills (skills_of ~directory ctx));
   let mcp_registry =
     Mcp_wiring.of_config ~directory ~version
       ~managed:(Managed_policy.statements_of_entries ctx.config_entries)
