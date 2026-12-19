@@ -33,4 +33,5 @@ members = [
     "verbosity",
     "handoff_signal",
     "event_logger",
+    "session_environment",
 ]

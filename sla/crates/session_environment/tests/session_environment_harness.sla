@@ -1,0 +1,166 @@
+// Differential harness for the session_environment crate.
+@import "../src/session_environment.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn vars_canon(v: Vec<VarPair>) -> Str {
+    let s: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { s = str_cat(s, lit(",")); };
+        s = str_cat(s, lit("("));
+        s = str_cat(s, esc(v[i].key));
+        s = str_cat(s, lit("="));
+        s = str_cat(s, esc(v[i].value));
+        s = str_cat(s, lit(")"));
+        i = i + 1;
+    }
+    return str_cat(s, lit("]"));
+}
+
+fn report_get(label: string, t: SessionEnv, id: Str) {
+    let line: Str = lit(label);
+    line = str_cat(line, lit(" get("));
+    line = str_cat(line, esc(id));
+    line = str_cat(line, lit(")="));
+    line = str_cat(line, match session_env_get(t, id) {
+        Some(v) => { vars_canon(v) },
+        None => { lit("none") }
+    });
+    str_println(line);
+}
+
+fn push_pair(v: Vec<VarPair>, k: Str, val: Str) -> Vec<VarPair> {
+    v.push(VarPair { key: k, value: val });
+    return v;
+}
+
+fn vars_ab() -> Vec<VarPair> {
+    let v: Vec<VarPair> = Vec::new();
+    v = push_pair(v, lit("A"), lit("1"));
+    v = push_pair(v, lit("B"), lit("2"));
+    return v;
+}
+
+fn scenario_basic() {
+    let t: SessionEnv = session_env_create();
+    report_get("E0", t, lit("s1"));
+    session_env_set(t, lit("s1"), vars_ab());
+    report_get("E1", t, lit("s1"));
+    report_get("E2", t, lit("s2"));
+    let v: Vec<VarPair> = Vec::new();
+    let v2: Vec<VarPair> = push_pair(v, lit("C"), lit("3"));
+    session_env_set(t, lit("s1"), v2);
+    report_get("E3", t, lit("s1"));
+    session_env_set(t, lit("s2"), Vec::new());
+    report_get("E4", t, lit("s2"));
+    session_env_clear(t, lit("s1"));
+    report_get("E5", t, lit("s1"));
+    report_get("E6", t, lit("s2"));
+    session_env_clear(t, lit("missing"));
+    report_get("E7", t, lit("s2"));
+    session_env_set(t, lit("s1"), vars_ab());
+    report_get("E8", t, lit("s1"));
+}
+
+fn scenario_copy() {
+    let t: SessionEnv = session_env_create();
+    let v: Vec<VarPair> = vars_ab();
+    session_env_set(t, lit("s"), v);
+    let v2: Vec<VarPair> = push_pair(v, lit("EXTRA"), lit("x"));
+    report_get("E9", t, lit("s"));
+    let alias: SessionEnv = t;
+    session_env_set(alias, lit("s2"), vars_ab());
+    report_get("E10", t, lit("s2"));
+    session_env_clear(t, lit("s2"));
+    report_get("E11", alias, lit("s2"));
+}
+
+fn scenario_ids() {
+    let t: SessionEnv = session_env_create();
+    session_env_set(t, lit(""), vars_ab());
+    report_get("E12", t, lit(""));
+    report_get("E13", t, lit("x"));
+    let nul_id: Str = nul_id_str();
+    session_env_set(t, nul_id, vars_ab());
+    report_get("E14", t, nul_id_str());
+    report_get("E15", t, lit("a"));
+}
+
+fn nul_id_str() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(97);
+    v.push(0);
+    v.push(98);
+    return str_from_vec(v);
+}
+
+fn scenario_growth() {
+    let t: SessionEnv = session_env_create();
+    let i: i64 = 0;
+    while i < 40 {
+        let id: Str = str_cat(lit("sess-"), str_from_string(format("{}", i)));
+        let v: Vec<VarPair> = Vec::new();
+        let v2: Vec<VarPair> = push_pair(v, lit("IDX"), str_from_string(format("{}", i)));
+        session_env_set(t, id, v2);
+        i = i + 1;
+    }
+    report_get("E16", t, lit("sess-0"));
+    report_get("E17", t, lit("sess-17"));
+    report_get("E18", t, lit("sess-39"));
+    report_get("E19", t, lit("sess-40"));
+    let big: Vec<VarPair> = Vec::new();
+    let j: i64 = 0;
+    while j < 40 {
+        big = push_pair(big, str_from_string(format("K{}", j)), str_from_string(format("V{}", j)));
+        j = j + 1;
+    }
+    session_env_set(t, lit("big"), big);
+    report_get("E20", t, lit("big"));
+    let small: Vec<VarPair> = Vec::new();
+    let small2: Vec<VarPair> = push_pair(small, lit("ONLY"), lit("1"));
+    session_env_set(t, lit("big"), small2);
+    report_get("E21", t, lit("big"));
+    report_get("E22", t, lit("sess-5"));
+}
+
+fn scenario_global() {
+    session_env_set(session_env_global(), lit("g1"), vars_ab());
+    report_get("E23", session_env_global(), lit("g1"));
+    session_env_clear(session_env_global(), lit("g1"));
+    report_get("E24", session_env_global(), lit("g1"));
+}
+
+fn main() -> i32 {
+    scenario_basic();
+    scenario_copy();
+    scenario_ids();
+    scenario_growth();
+    scenario_global();
+    return 0;
+}

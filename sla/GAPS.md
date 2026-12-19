@@ -295,3 +295,72 @@ the xiaomao-sla segment through the five gates, not here.
   and differential-verified, including against the real
   OCaml save_variant/toggle_favorite running through temp
   files (model_preference 30/30).
+
+## G10. No module-level mutable state; no shared Vec growth through borrows
+
+- Construct: OCaml heap records with mutable fields and
+  module-level singletons (`Session_environment.global`,
+  `Handoff_signal.t` with `mutable expires_at`,
+  `Event_logger.t` listener list). Copies of the record alias
+  the same state.
+- Repro (2026-12-19, batch B probes): struct parameters copy by
+  value including Vec fields (caller sees no mutation); `&T`
+  borrows write scalar fields through but Vec pushes are not
+  visible to the caller (header updated locally); module-level
+  `let` rejects ("'let' declarations are not in the sla unit 7
+  subset"). Casting a plain u64 variable to ptr more than once
+  traps SA referee UseAfterMove; casting through a struct field
+  path works. A RAW_ALLOC block returned inside a struct also
+  traps UseAfterMove; blocks allocated through the Str fmt
+  buffer path (str_from_vec) return cleanly.
+- Expected: shared mutable aggregates (interior mutability with
+  aliasing) and module-level state, or a documented cell type
+  whose copies alias.
+- Workaround: raw-cell handles -- a struct { cell: u64 } whose
+  cell points at a state block allocated via str_from_vec
+  zero-fill; copies share the block exactly like OCaml record
+  aliasing. Vec-like state is hand-managed word arrays inside
+  the block (session_environment entries, event_logger
+  listeners). The process-global instance lives in a sa_std
+  modstate u64 slot (sa_modstate_get/set_u64, FNV-1a-64 key of
+  the qualified name); modstate slots are thread-local, which
+  is unobservable in the current single-threaded runtime but
+  differs from OCaml's process-global under real threads.
+
+## G11. No first-class closures (function fields, callback lists, unsubscribe closures)
+
+- Construct: `now : unit -> int` record field
+  (Handoff_signal.make ?now), `(event -> unit) list` listeners
+  with physical-identity unsubscribe (Event_logger.listen
+  returns `fun () -> filter (fun l -> l != listener)`).
+- Repro: SLA has no function values in the current subset
+  (closures are not first-class values; only named fn calls).
+- Expected: closure values with capture, storable in structs
+  and Vecs, callable through the value, with an identity
+  notion for unsubscribe-by-identity.
+- Workaround: handoff_signal's clock is an enum
+  Clock::System | Clock::Cell(ClockCell) -- the test-injected
+  `fun () -> !clock` maps to a settable ms cell; arbitrary
+  injected functions (e.g. auto-incrementing) are not
+  representable. event_logger listeners are registrations:
+  External(id) or the built-in LogSink; publish returns
+  deliveries (Notify(id) / Log(entry)) in registration order
+  for the caller to dispatch, preserving synchronous call
+  order; unsubscribe(id) removes every registration with that
+  id, matching the physical-identity filter when the same
+  closure is registered twice.
+
+## G12. sa_std time contracts not in the frontend's resolved import set
+
+- Construct: wall-clock milliseconds (Unix.gettimeofday).
+- Repro: `@import "sa_std/time/time.sai"` rejects ("import ...
+  is not resolved in sla unit 7"); `extern "C" fn
+  gettimeofday` compiles but the interpreter traps "unknown
+  extern 'gettimeofday'".
+- Expected: sa_std/time/time.sai (sa_time_unix_ms etc.) in the
+  resolved import set.
+- Workaround: declare `extern "C" fn sa_time_unix_ms() -> i64;`
+  inline -- the interpreter implements it (probed 2026-12-19).
+  handoff_signal's system clock uses it; it matches
+  int_of_float (gettimeofday *. 1000.) for positive epoch
+  times.

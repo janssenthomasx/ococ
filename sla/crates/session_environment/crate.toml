@@ -1,0 +1,4 @@
+name = "session_environment"
+deps = ["str_util"]
+entry = "src/session_environment.sla"
+oracle = "lib/session_environment.ml"
