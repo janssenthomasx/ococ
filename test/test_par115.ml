@@ -7,7 +7,13 @@
      inherited, cost/tokens reset, subpath kept.
    - import -> agent/model(variant)/cost/tokens/metadata/
      permissions/time.created preserved, messages present,
-     subpath from import location. *)
+     subpath from import location.
+   - import location = payload location else server directory;
+     info.location/info.projectID ignored (info in subdir or
+     elsewhere still lands at server root with server project);
+     payload location in another project carries that project's
+     id and no subpath. Create outside the server project
+     likewise. Fork without permissions stays absent. *)
 
 open Ocaml_opencode_lib
 
@@ -144,4 +150,64 @@ let () =
     (match field "cost" forked with
     | Some (Json.Number raw) -> float_of_string raw = 0.
     | _ -> false);
+  (* import without payload location: info.location ignored *)
+  let elsewhere = root ^ "-elsewhere" in
+  Unix.mkdir elsewhere 0o755;
+  let import2 =
+    Printf.sprintf
+      {|{"info":{"id":"ses_import115test0000000002","projectID":"prj_y","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"title":"imp2","location":{"directory":%S},"time":{"created":1700000000000,"updated":1700000001000}},"messages":[]}|}
+      deep
+  in
+  let imported2 =
+    data (call "POST" "/api/experimental/session/import" ~body:import2 ())
+  in
+  check "import info.location ignored subpath"
+    (field "subpath" imported2 = None);
+  check "import info.projectID ignored"
+    (field "projectID" imported2 = Some (Json.String "proj_115"));
+  check "import location is server root"
+    (match field "location" imported2 with
+    | Some loc -> field "directory" loc = Some (Json.String root)
+    | None -> false);
+  (* import payload location in another project *)
+  let import3 =
+    Printf.sprintf
+      {|{"info":{"id":"ses_import115test0000000003","projectID":"global","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"title":"imp3","location":{"directory":%S},"time":{"created":1700000000000,"updated":1700000001000}},"messages":[],"location":{"directory":%S}}|}
+      root elsewhere
+  in
+  let imported3 =
+    data (call "POST" "/api/experimental/session/import" ~body:import3 ())
+  in
+  check "import outside project id"
+    (match field "projectID" imported3 with
+    | Some (Json.String id) -> id <> "proj_115" && id <> "global"
+    | _ -> false);
+  check "import outside no subpath" (field "subpath" imported3 = None);
+  (* create outside the server project *)
+  let out_created =
+    data
+      (call "POST" "/api/session"
+         ~body:
+           (Printf.sprintf {|{"title":"out","location":{"directory":%S}}|}
+              elsewhere)
+         ())
+  in
+  check "create outside project id"
+    (field "projectID" out_created = field "projectID" imported3);
+  check "create outside no subpath" (field "subpath" out_created = None);
+  (* fork of a session without permissions: stays absent *)
+  let import4 =
+    Printf.sprintf
+      {|{"info":{"id":"ses_import115test0000000004","projectID":"global","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"title":"np","location":{"directory":%S},"time":{"created":1700000000000,"updated":1700000001000}},"messages":[{"id":"msg_import11500000000000004","type":"user","text":"hi","time":{"created":1700000000000}}],"location":{"directory":%S}}|}
+      sub sub
+  in
+  ignore (call "POST" "/api/experimental/session/import" ~body:import4 ());
+  let forked_np =
+    data
+      (call "POST" "/api/session/ses_import115test0000000004/fork"
+         ~body:"{}" ())
+  in
+  check "fork no permissions absent" (field "permissions" forked_np = None);
+  check "fork subpath kept"
+    (field "subpath" forked_np = Some (Json.String "sub"));
   print_endline "test_par115 ok"

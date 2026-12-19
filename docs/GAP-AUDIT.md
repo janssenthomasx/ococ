@@ -581,7 +581,10 @@ validation, free dialog/upsell/autocomplete). What remains:
    archive/unarchive durable events + session-list cursor
    pagination live coverage, dual-serve v2.5.1; par114 aligned
    session Info wire key order to PublicSessionInfo — location
-   last, after subpath/metadata/permissions/revert).
+   last, after subpath/metadata/permissions/revert; par115 fork
+   inherits permissions, subdir create carries subpath, HTTP
+   import preserves agent/model/cost/tokens/metadata/permissions
+   with location/project resolved from the payload location).
 3. Server depth: placement/environment cold-hot not split,
    backoff constant; stats SQL memory fallback when DB does
    not back all sessions; original web frontend JS bundle not

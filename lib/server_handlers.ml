@@ -929,6 +929,31 @@ let session_list ctx request =
 
 (* --- session create / get / remove / update --- *)
 
+(* projectID for a session location: the server project when the
+   directory is in the same project (same git root, or under the
+   server directory), else that directory's own project id
+   (project.ts resolve, dual-serve v2.5.1 par115: create/import
+   outside the server project carry the other project's id). *)
+let project_id_for_directory ctx directory =
+  if ctx.project_id = "" then None
+  else
+    let directory = Session_deep.normalize_path directory in
+    let server = Session_deep.normalize_path ctx.directory in
+    let same_project =
+      directory = server
+      || (match
+            ( Session_deep.find_git_root directory,
+              Session_deep.find_git_root server )
+          with
+         | Some a, Some b -> a = b
+         | _ ->
+             String.length directory > String.length server
+             && String.sub directory 0 (String.length server + 1)
+                = server ^ "/")
+    in
+    if same_project then Some ctx.project_id
+    else Some (Project_id.resolve directory)
+
 let session_create ctx request =
   let* payload = parse_body request in
   let* id = string_field payload "id" in
@@ -973,8 +998,15 @@ let session_create ctx request =
     | None, None ->
         Some { Session.directory = (ctx : context).directory; workspaceID = None }
   in
+  (* Project resolves from the session location (dual-serve
+     v2.5.1, par115): a location in another project carries that
+     project's id, not the server's; a child without a location
+     inherits the parent's. Same-project locations keep the
+     server project id. *)
   let projectID =
-    if ctx.project_id = "" then None else Some ctx.project_id
+    match location with
+    | None -> None
+    | Some loc -> project_id_for_directory ctx loc.directory
   in
   let permissions =
     match Json.find "permissions" payload with
@@ -4182,28 +4214,22 @@ let session_import ctx request =
           else
             (* transfer.ts import: agent/model/cost/tokens/metadata/
                permissions/time.created and settled messages are
-               preserved; location/subpath/project resolve against
-               the import location (payload location, else info
-               location, else server directory). Session_cmd
-               import_into is the shared implementation. *)
+               preserved. Location is the payload location, else
+               the server directory; info.location and
+               info.projectID are ignored, project/subpath resolve
+               from that location (dual-serve v2.5.1, par115).
+               Session_cmd import_into is the shared
+               implementation. *)
             let directory =
-              let loc_dir value =
-                match Json.find "location" value with
-                | Some loc -> (
-                    match Json.find "directory" loc with
-                    | Some (Json.String directory) -> Some directory
-                    | _ -> None)
-                | None -> None
-              in
-              match loc_dir payload with
-              | Some _ as found -> found
-              | None -> (
-                  match loc_dir info with
-                  | Some _ as found -> found
-                  | None -> Some ctx.directory)
+              match Json.find "location" payload with
+              | Some loc -> (
+                  match Json.find "directory" loc with
+                  | Some (Json.String directory) -> Some directory
+                  | _ -> Some ctx.directory)
+              | None -> Some ctx.directory
             in
             let project_id =
-              if ctx.project_id = "" then None else Some ctx.project_id
+              Option.bind directory (project_id_for_directory ctx)
             in
             (match
                Session_cmd.import_into ?directory ?project_id ctx.store
