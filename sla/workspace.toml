@@ -11,8 +11,8 @@ members = [
     "json",
     "float_bits_util",
     "model_ref",
-    "json",
     "message",
     "error_summary",
     "config_model",
+    "codemode_inventory",
 ]

@@ -1,0 +1,108 @@
+// Codemode_inventory -- SLA port of lib/codemode_inventory.ml.
+// Behavior-equivalent for the wrapping decision: only an object
+// options.codemode with idempotent exactly Bool true wraps, as does
+// an execute already marked idempotent; durable always wins.
+// OCaml tuples in inventory_tools map to CodemodeInventoryItem (G2).
+@import "../../json/src/json.sla"
+
+struct CodemodeRegistration {
+    name: Str,
+    description: Str,
+    codemode: Option<JsonValue>,
+    execute_idempotent: bool,
+    execute_durable: bool,
+}
+
+enum CodemodeExecuteShape {
+    Plain,
+    Idempotent,
+    Durable,
+}
+
+struct CodemodeInventoryItem {
+    name: Str,
+    shape: CodemodeExecuteShape,
+}
+
+fn codemode_registration(
+    name: Str,
+    description: Str,
+    codemode: Option<JsonValue>,
+    execute_idempotent: bool,
+    execute_durable: bool
+) -> CodemodeRegistration {
+    return CodemodeRegistration {
+        name: name,
+        description: description,
+        codemode: codemode,
+        execute_idempotent: execute_idempotent,
+        execute_durable: execute_durable,
+    };
+}
+
+// OCaml optional-argument defaults: no codemode, not idempotent,
+// not durable.
+fn codemode_registration_plain(name: Str, description: Str) -> CodemodeRegistration {
+    return codemode_registration(name, description, None, false, false);
+}
+
+fn codemode_object_value(value: JsonValue) -> Option<JsonValue> {
+    return match value {
+        JsonValue::Object(fields) => { Some(JsonValue::Object(fields)) },
+        _ => { None }
+    };
+}
+
+// codemodeOverrides: the object form only; Bool true is not overrides.
+fn codemode_overrides(registration: CodemodeRegistration) -> Option<JsonValue> {
+    return match registration.codemode {
+        Some(value) => { codemode_object_value(value) },
+        None => { None }
+    };
+}
+
+fn codemode_overrides_idempotent(overrides: JsonValue) -> bool {
+    return match json_value_find(str_from_string("idempotent"), overrides) {
+        Some(value) => { json_value_is_bool_true(value) },
+        None => { false }
+    };
+}
+
+fn codemode_code_mode_idempotent(registration: CodemodeRegistration) -> bool {
+    if registration.execute_idempotent { return true; };
+    return match codemode_overrides(registration) {
+        Some(overrides) => { codemode_overrides_idempotent(overrides) },
+        None => { false }
+    };
+}
+
+fn codemode_execute_tag(shape: CodemodeExecuteShape) -> Option<Str> {
+    return match shape {
+        CodemodeExecuteShape::Idempotent => { Some(str_from_string("CodeModeIdempotent")) },
+        CodemodeExecuteShape::Plain => { None },
+        CodemodeExecuteShape::Durable => { None }
+    };
+}
+
+fn codemode_adapt(registration: CodemodeRegistration) -> CodemodeExecuteShape {
+    if registration.execute_durable { return CodemodeExecuteShape::Durable; };
+    if codemode_code_mode_idempotent(registration) {
+        return CodemodeExecuteShape::Idempotent;
+    };
+    return CodemodeExecuteShape::Plain;
+}
+
+fn codemode_inventory_tools(
+    registrations: Vec<CodemodeRegistration>
+) -> Vec<CodemodeInventoryItem> {
+    let out: Vec<CodemodeInventoryItem> = Vec::new();
+    let i: i64 = 0;
+    while i < len(registrations) {
+        out.push(CodemodeInventoryItem {
+            name: registrations[i].name,
+            shape: codemode_adapt(registrations[i]),
+        });
+        i = i + 1;
+    }
+    return out;
+}

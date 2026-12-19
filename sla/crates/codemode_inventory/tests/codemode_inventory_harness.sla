@@ -1,0 +1,148 @@
+@import "../src/codemode_inventory.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn shape_name(shape: CodemodeExecuteShape) -> Str {
+    return match shape {
+        CodemodeExecuteShape::Plain => { lit("Plain") },
+        CodemodeExecuteShape::Idempotent => { lit("Idempotent") },
+        CodemodeExecuteShape::Durable => { lit("Durable") }
+    };
+}
+
+fn opt_canon(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn obj1(key: string, value: JsonValue) -> JsonValue {
+    let fields: Vec<JsonValueField> = Vec::new();
+    fields.push(json_value_field(lit(key), value));
+    return JsonValue::Object(fields);
+}
+
+fn obj_dup(first: bool, second: bool) -> JsonValue {
+    let fields: Vec<JsonValueField> = Vec::new();
+    fields.push(json_value_field(lit("idempotent"), JsonValue::Bool(first)));
+    fields.push(json_value_field(lit("idempotent"), JsonValue::Bool(second)));
+    return JsonValue::Object(fields);
+}
+
+fn reg(
+    name: string,
+    codemode: Option<JsonValue>,
+    execute_idempotent: bool,
+    execute_durable: bool
+) -> CodemodeRegistration {
+    return codemode_registration(lit(name), lit("d"), codemode, execute_idempotent, execute_durable);
+}
+
+fn case_0() -> CodemodeRegistration { return reg("absent", None, false, false); }
+fn case_1() -> CodemodeRegistration { return reg("true", Some(JsonValue::Bool(true)), false, false); }
+fn case_2() -> CodemodeRegistration { return reg("obj-true", Some(obj1("idempotent", JsonValue::Bool(true))), false, false); }
+fn case_3() -> CodemodeRegistration { return reg("obj-false", Some(obj1("idempotent", JsonValue::Bool(false))), false, false); }
+fn case_4() -> CodemodeRegistration { return reg("obj-string", Some(obj1("idempotent", JsonValue::Text(lit("true")))), false, false); }
+fn case_5() -> CodemodeRegistration { return reg("obj-missing", Some(obj1("other", JsonValue::Bool(true))), false, false); }
+fn case_6() -> CodemodeRegistration { return reg("dup-false-true", Some(obj_dup(false, true)), false, false); }
+fn case_7() -> CodemodeRegistration { return reg("dup-true-false", Some(obj_dup(true, false)), false, false); }
+fn case_8() -> CodemodeRegistration { return reg("exec-idem", None, true, false); }
+fn case_9() -> CodemodeRegistration { return reg("durable-obj", Some(obj1("idempotent", JsonValue::Bool(true))), false, true); }
+fn case_10() -> CodemodeRegistration { return reg("durable-exec", None, true, true); }
+fn case_11() -> CodemodeRegistration { return reg("array", Some(JsonValue::Array(Vec::new())), false, false); }
+
+fn case_at_a(i: i64) -> CodemodeRegistration {
+    if i == 0 { return case_0(); };
+    if i == 1 { return case_1(); };
+    if i == 2 { return case_2(); };
+    if i == 3 { return case_3(); };
+    if i == 4 { return case_4(); };
+    return case_5();
+}
+
+fn case_at_b(i: i64) -> CodemodeRegistration {
+    if i == 6 { return case_6(); };
+    if i == 7 { return case_7(); };
+    if i == 8 { return case_8(); };
+    if i == 9 { return case_9(); };
+    if i == 10 { return case_10(); };
+    return case_11();
+}
+
+fn case_at(i: i64) -> CodemodeRegistration {
+    if i < 6 { return case_at_a(i); };
+    return case_at_b(i);
+}
+
+fn build_cases() -> Vec<CodemodeRegistration> {
+    let cases: Vec<CodemodeRegistration> = Vec::new();
+    let i: i64 = 0;
+    while i < 12 {
+        cases.push(case_at(i));
+        i = i + 1;
+    }
+    return cases;
+}
+
+fn print_case(i: i64, r: CodemodeRegistration) {
+    let line: Str = lit("C");
+    line = str_cat(line, str_from_string(format("{}", i)));
+    line = str_cat(line, lit(" name="));
+    line = str_cat(line, esc(r.name));
+    line = str_cat(line, lit(" idem="));
+    if codemode_code_mode_idempotent(r) { line = str_cat(line, lit("1")); } else { line = str_cat(line, lit("0")); };
+    line = str_cat(line, lit(" shape="));
+    line = str_cat(line, shape_name(codemode_adapt(r)));
+    line = str_cat(line, lit(" tag="));
+    line = str_cat(line, opt_canon(codemode_execute_tag(codemode_adapt(r))));
+    str_println(line);
+}
+
+fn run_cases(cases: Vec<CodemodeRegistration>) {
+    let i: i64 = 0;
+    while i < len(cases) {
+        print_case(i, cases[i]);
+        i = i + 1;
+    }
+}
+
+fn print_inventory(cases: Vec<CodemodeRegistration>) {
+    let inv: Vec<CodemodeInventoryItem> = codemode_inventory_tools(cases);
+    let line: Str = lit("INV");
+    let j: i64 = 0;
+    while j < len(inv) {
+        line = str_cat(line, lit(" "));
+        line = str_cat(line, esc(inv[j].name));
+        line = str_cat(line, lit(":"));
+        line = str_cat(line, shape_name(inv[j].shape));
+        j = j + 1;
+    }
+    str_println(line);
+}
+
+fn main() -> i32 {
+    let cases: Vec<CodemodeRegistration> = build_cases();
+    run_cases(cases);
+    print_inventory(cases);
+    return 0;
+}

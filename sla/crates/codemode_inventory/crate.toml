@@ -1,0 +1,4 @@
+name = "codemode_inventory"
+deps = ["str_util", "json"]
+entry = "src/codemode_inventory.sla"
+oracle = "lib/codemode_inventory.ml"
