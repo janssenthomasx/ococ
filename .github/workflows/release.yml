@@ -61,6 +61,8 @@ jobs:
           ldd smoke/package/bin/opencode
           smoke/package/bin/opencode --version
           OPENCODE_LOW_MEM=1 smoke/package/bin/opencode --version
+          smoke/package/bin/opencode --mem 32 --version
+          smoke/package/bin/opencode --help | grep -- '--mem <MB>'
           smoke/package/bin/opencode --help | head -n 20
           # sqrequest is a stdin-driven helper; just make sure it loads and exits
           set +e; timeout 10 smoke/package/bin/sqrequest </dev/null; echo "sqrequest exit=$?"
