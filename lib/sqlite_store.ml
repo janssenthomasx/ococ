@@ -727,12 +727,18 @@ CREATE INDEX IF NOT EXISTS `space_tombstone_idx` ON `space` (`space`,`revision`,
 |}
 
 (* database.ts pragmas, in the original order. *)
-let bootstrap_sql =
+(* page cache: 64 MB in the original; the sqlite3 child is part of
+   the session budget on a --mem tier (Gc_policy.tier) *)
+let cache_size_pragma () =
+  Printf.sprintf "PRAGMA cache_size = -%d;\n"
+    (Gc_policy.by_tier ~full:64000 ~t128:8000 ~t64:2000 ~t32:512 ~t16:256 ())
+
+let bootstrap_sql () =
   ".bail on\n.mode list\n.headers off\n"
   ^ "PRAGMA journal_mode = WAL;\n"
   ^ "PRAGMA synchronous = NORMAL;\n"
   ^ "PRAGMA busy_timeout = 5000;\n"
-  ^ "PRAGMA cache_size = -64000;\n"
+  ^ cache_size_pragma ()
   ^ "PRAGMA foreign_keys = ON;\n" ^ schema_sql
 
 let mkdir_p dir =
@@ -772,7 +778,7 @@ let connect store =
      an SQL error must not resurrect dropped/corrupt tables and
      turn the failure into an empty result (par90d). *)
   let script =
-    if store.schema && not store.bootstrapped then bootstrap_sql
+    if store.schema && not store.bootstrapped then bootstrap_sql ()
     else
       (* Pragmas only: migrations own the schema on an existing
          database, and pre-creating subset tables would collide
@@ -781,7 +787,7 @@ let connect store =
       ^ "PRAGMA journal_mode = WAL;\n"
       ^ "PRAGMA synchronous = NORMAL;\n"
       ^ "PRAGMA busy_timeout = 5000;\n"
-      ^ "PRAGMA cache_size = -64000;\n"
+      ^ cache_size_pragma ()
       ^ "PRAGMA foreign_keys = ON;\n"
   in
   match run_script store script with

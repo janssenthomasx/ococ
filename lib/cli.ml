@@ -2670,7 +2670,13 @@ let catalog_fetch_of (paths : Global_paths.t) =
         Option.value (env_nonempty "OPENCODE_MODELS_URL")
           ~default:Models_catalog.default_source;
       file = env_nonempty "OPENCODE_MODELS_PATH";
-      fetch_enabled = not (truthy_env "OPENCODE_DISABLE_MODELS_FETCH");
+      (* --mem 64 and below: no models.dev download (a refresh is
+         an 11 MB body plus its decode, +40 MB transient) unless
+         OPENCODE_MODELS_FETCH=1; the bundled snapshot / existing
+         cache serve the catalog *)
+      fetch_enabled =
+        (not (truthy_env "OPENCODE_DISABLE_MODELS_FETCH"))
+        && ((not (Gc_policy.tight ())) || truthy_env "OPENCODE_MODELS_FETCH");
     }
   in
   let key =
@@ -4361,7 +4367,8 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                      poll every 5 min instead of 30 s (config
                      changes still retry at once, below) *)
                   Thread.delay
-                    (if Gc_policy.low_mem () then 300.0 else 30.0);
+                    (Gc_policy.by_tier ~full:30.0 ~t128:300.0 ~t64:600.0
+                       ~t32:1800.0 ());
                   loop ()
                 in
                 loop ())

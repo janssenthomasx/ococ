@@ -1018,7 +1018,8 @@ let diff_branches_search_result directory ~search ~limit =
    (the original renders such a diff, but a 1 MB+ added file is
    not readable in a terminal pane anyway). Low-memory mode: 256 KB. *)
 let untracked_patch_cap () =
-  if Gc_policy.low_mem () then 256 * 1024 else 1024 * 1024
+  Gc_policy.by_tier ~full:(1024 * 1024) ~t128:(256 * 1024) ~t64:(128 * 1024)
+    ~t32:(64 * 1024) ()
 
 let untracked_too_large ~directory file =
   let path =

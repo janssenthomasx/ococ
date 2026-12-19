@@ -47,17 +47,91 @@ let mem_total_kb () =
 
 let low_mem_threshold_kb = 1024 * 1024
 
-let low_mem =
-  lazy
-    (match Sys.getenv_opt "OPENCODE_LOW_MEM" with
-    | Some ("1" | "true" | "yes" | "on") -> true
-    | Some ("0" | "false" | "no" | "off") -> false
-    | _ -> (
-        match mem_total_kb () with
-        | Some kb -> kb < low_mem_threshold_kb
-        | None -> false))
+(* Memory tier: the budget (MB) the whole session -- TUI plus every
+   child process -- should fit in. Chosen, first match wins, by
+   - `occ --mem <MB>` (bin/main.ml turns it into OPENCODE_MEM, so
+     children and the pty daemon see the same tier);
+   - OPENCODE_MEM=<MB>;
+   - OPENCODE_LOW_MEM (alias kept from the first low-memory round):
+     1/true/yes/on = 128, 2 = 64, 0/false/no/off = no budget;
+   - MemTotal: < 128 MiB -> 32, < 256 MiB -> 64, < 1 GiB -> 128.
+   No budget (None) is the normal full-size behaviour. *)
+type tier = Full | T128 | T64 | T32 | T16
 
-let low_mem () = Lazy.force low_mem
+let parse_mb s =
+  let s = String.trim (String.lowercase_ascii s) in
+  let s =
+    if String.length s > 1 && (s.[String.length s - 1] = 'm') then
+      String.sub s 0 (String.length s - 1)
+    else s
+  in
+  match int_of_string_opt s with Some mb when mb > 0 -> Some mb | _ -> None
+
+(* --mem from argv directly: module initialisers (cache sizes in
+   Tui_message, ...) can force the tier before bin/main.ml has
+   stripped the flag and exported it *)
+let argv_mem () =
+  let n = Array.length Sys.argv in
+  let rec go i =
+    if i >= n then None
+    else
+      let a = Sys.argv.(i) in
+      if a = "--" then None
+      else if a = "--mem" && i + 1 < n then parse_mb Sys.argv.(i + 1)
+      else if String.length a > 6 && String.sub a 0 6 = "--mem=" then
+        parse_mb (String.sub a 6 (String.length a - 6))
+      else go (i + 1)
+  in
+  go 1
+
+let budget =
+  lazy
+    (match
+       match argv_mem () with
+       | Some _ as m -> m
+       | None -> Option.bind (Sys.getenv_opt "OPENCODE_MEM") parse_mb
+     with
+     | Some mb -> Some mb
+     | None -> (
+         match Sys.getenv_opt "OPENCODE_LOW_MEM" with
+         | Some ("1" | "true" | "yes" | "on") -> Some 128
+         | Some "2" -> Some 64
+         | Some ("0" | "false" | "no" | "off") -> None
+         | _ -> (
+             match mem_total_kb () with
+             | Some kb when kb < 128 * 1024 -> Some 32
+             | Some kb when kb < 256 * 1024 -> Some 64
+             | Some kb when kb < low_mem_threshold_kb -> Some 128
+             | _ -> None)))
+
+let budget_mb () = Lazy.force budget
+
+let tier () =
+  match budget_mb () with
+  | None -> Full
+  | Some mb when mb >= 1024 -> Full
+  | Some mb when mb >= 96 -> T128
+  | Some mb when mb >= 48 -> T64
+  | Some mb when mb >= 24 -> T32
+  | Some _ -> T16
+
+let tier_name () =
+  match tier () with
+  | Full -> "full" | T128 -> "128" | T64 -> "64" | T32 -> "32" | T16 -> "16"
+
+(* pick a size by tier; 16 uses the 32 value unless given *)
+let by_tier ~full ~t128 ~t64 ~t32 ?(t16 = t32) () =
+  match tier () with
+  | Full -> full | T128 -> t128 | T64 -> t64 | T32 -> t32 | T16 -> t16
+
+let low_mem () = tier () <> Full
+
+(* 64 MB and below: background work that is only nice to have
+   (models.dev refresh, discovery polls) is off unless asked for *)
+let tight () = match tier () with T64 | T32 | T16 -> true | _ -> false
+
+(* 32 MB and below: minimal UI (no sidebar, no animations) *)
+let minimal_ui () = match tier () with T32 | T16 -> true | _ -> false
 
 let word_bytes = Sys.word_size / 8
 
@@ -77,6 +151,12 @@ let configure () =
       Gc.space_overhead = 40;
       (* emergency brake only; idle compaction does the real work *)
       Gc.max_overhead = 1000;
+      (* minor heap: 256k words (2 MB) by default; 1 MB at 64,
+         256 KB at 32 and below *)
+      Gc.minor_heap_size =
+        by_tier ~full:(Gc.get ()).Gc.minor_heap_size
+          ~t128:(Gc.get ()).Gc.minor_heap_size ~t64:(128 * 1024)
+          ~t32:(32 * 1024) ();
     };
   (* own mmap per heap chunk (so a compaction really unmaps it);
      2 arenas instead of 8 x cores *)
@@ -97,6 +177,11 @@ let compact_now () =
   Atomic.set requested false
 
 let idle_after () = if low_mem () then 1.5 else 3.0
+
+(* idle-compaction growth trigger: heap over baseline by
+   1/[growth_div] + [slack_mb] *)
+let growth_div () = by_tier ~full:4 ~t128:8 ~t64:16 ~t32:32 ()
+let slack_mb () = by_tier ~full:4 ~t128:4 ~t64:2 ~t32:1 ()
 
 (* Called from the TUI loop on a quiet tick. [idle_for] is the
    time since the last input event or frame. Compacts when the
@@ -121,9 +206,9 @@ let idle_tick ~idle_for =
     if now -. !last_compact_at >= 10. then begin
       let heap = (Gc.quick_stat ()).Gc.heap_words in
       let base = !baseline_heap_words in
-      let slack = (4 * 1024 * 1024) / word_bytes in
+      let slack = (slack_mb () * 1024 * 1024) / word_bytes in
       let grown =
-        heap > base + (base / if low_mem () then 8 else 4) + slack
+        heap > base + (base / growth_div ()) + slack
       in
       if grown || Atomic.get requested then compact_now ()
     end
@@ -156,7 +241,10 @@ let with_burst_gc f =
     Gc.set
       {
         saved with
-        Gc.minor_heap_size = max saved.Gc.minor_heap_size (1 lsl 20);
+        Gc.minor_heap_size =
+          max saved.Gc.minor_heap_size
+            (by_tier ~full:(1 lsl 20) ~t128:(1 lsl 20) ~t64:(1 lsl 18)
+               ~t32:(1 lsl 16) ());
         space_overhead = min saved.Gc.space_overhead 40;
       };
     Fun.protect
