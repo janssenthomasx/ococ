@@ -18,7 +18,10 @@ cp lib/plugin_ocaml.ml sla/crates/plugin_ocaml/tests/plugin_ocaml_oracle.ml "$WO
 DIRPATH="$(grep '^resolve-server ' "$EVIDENCE/plugin_ocaml_ocaml_raw.txt" | sed 's|^resolve-server ||; s|/server$||')"
 sed "s|$DIRPATH|__DIR__|g" "$EVIDENCE/plugin_ocaml_ocaml_raw.txt" > "$EVIDENCE/plugin_ocaml_ocaml.txt"
 
-"$SLA_TEST_SLA" --run-file sla/crates/plugin_ocaml/tests/plugin_ocaml_harness.sla > "$EVIDENCE/plugin_ocaml_sla_raw.txt" 2> "$EVIDENCE/plugin_ocaml_sla_stderr.txt"
+# SLA side probes the same real directory the oracle created.
+sed "s|__DIR__|$DIRPATH|" sla/crates/plugin_ocaml/tests/plugin_ocaml_harness.sla > "$WORK/harness.sla"
+sed -i 's|@import "../src/plugin_ocaml.sla"|@import "'"$PWD"'/sla/crates/plugin_ocaml/src/plugin_ocaml.sla"|' "$WORK/harness.sla"
+"$SLA_TEST_SLA" --run-file "$WORK/harness.sla" > "$EVIDENCE/plugin_ocaml_sla_raw.txt" 2> "$EVIDENCE/plugin_ocaml_sla_stderr.txt"
 python3 - "$EVIDENCE/plugin_ocaml_sla_raw.txt" "$EVIDENCE/plugin_ocaml_sla.txt" <<'PY'
 import sys
 raw = open(sys.argv[1], "rb").read().decode("utf-8", "surrogateescape")
@@ -48,6 +51,7 @@ while i < len(body):
     out.append(c); i += 1
 open(sys.argv[2], "w", encoding="utf-8", newline="").write("".join(out))
 PY
+sed -i "s|$DIRPATH|__DIR__|g" "$EVIDENCE/plugin_ocaml_sla.txt"
 
 if diff -u "$EVIDENCE/plugin_ocaml_ocaml.txt" "$EVIDENCE/plugin_ocaml_sla.txt" > "$EVIDENCE/plugin_ocaml_diff.txt"; then
   echo "plugin_ocaml differential: PASS ($(wc -l < "$EVIDENCE/plugin_ocaml_ocaml.txt") canonical lines, 0 diff)"

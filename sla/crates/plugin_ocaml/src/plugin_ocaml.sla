@@ -7,16 +7,15 @@
 // tui_migration_error, source_error, and the entry-resolution
 // order (server: server/index/plugin; tui: tui).
 //
-// IO surface: is_executable_file (Unix.stat S_REG + access X_OK)
-// has no equivalent in the SLA subset used by this port yet, so
-// it is an explicit stub returning false (see GAPS.md G10);
-// classify / resolve_entry take the probe result through
-// plugin_classify_with / plugin_resolve_entry_with so the pure
-// decision logic is differential-verified, and the stub-backed
-// wrappers keep the OCaml signatures. Filename.concat on Linux
-// is dir + "/" + base (with the OCaml Filename.concat rules for
-// absolute base / trailing slash reproduced in plugin_concat).
+// IO surface: is_executable_file (Unix.stat S_REG + access
+// X_OK) is implemented over sa_std fs metadata (is_file + mode
+// exec bits). access(2) class selection by euid/egid has no
+// surface yet, so any exec bit counts (see GAPS.md G10);
+// classify / resolve_entry also expose _with forms taking the
+// probe result explicitly for differential verification.
+// Filename.concat rules are reproduced in plugin_concat.
 @import "../../str_util/src/str_util.sla"
+@import "sa_std/fs.sai"
 
 enum EntryKind {
     OcamlExecutable,
@@ -74,11 +73,18 @@ fn plugin_has_js_extension(path: Str) -> bool {
     return false;
 }
 
-// STUB (GAPS.md G10): OCaml is_executable_file stats the path
-// (S_REG) and checks X_OK access. No stat/access surface in the
-// SLA subset yet; returns false until the fs surface lands.
+// OCaml: (Unix.stat path).st_kind = S_REG && access X_OK,
+// Unix_error -> false. Ported over sa_std fs metadata: stat
+// failure -> false; S_REG -> is_file; X_OK -> any exec bit in
+// mode (access(2) euid/egid class selection unmodeled, G10).
 fn plugin_is_executable_file(path: Str) -> bool {
-    return false;
+    let r = sa_fs_metadata(path.ptr as ptr, path.len);
+    if !r.is_ok() { return false; };
+    let h: u64 = r.unwrap();
+    let is_file: u8 = sa_fs_metadata_is_file(h);
+    let mode: u32 = sa_fs_metadata_mode(h);
+    if is_file == 0 { return false; };
+    return (mode & 73) != 0;
 }
 
 fn plugin_classify_with(path: Str, is_executable: bool) -> EntryKind {
@@ -159,12 +165,15 @@ fn plugin_tui_bases() -> Vec<Str> {
     return v;
 }
 
-// Stub-backed wrappers (G10): with no fs probe every candidate
-// probes false, so resolution returns None, exactly as OCaml
-// does for a directory with no executable entries.
+// OCaml resolve_entry: List.find_map over is_executable_file.
 fn plugin_resolve_entry(directory: Str, bases: Vec<Str>) -> Option<Str> {
-    let executables: Vec<Str> = Vec::new();
-    return plugin_resolve_entry_with(directory, bases, executables);
+    let i: i64 = 0;
+    while i < len(bases) {
+        let candidate: Str = plugin_concat(directory, bases[i]);
+        if plugin_is_executable_file(candidate) { return Some(candidate); };
+        i = i + 1;
+    }
+    return None;
 }
 
 fn plugin_resolve_server_entry(directory: Str) -> Option<Str> {

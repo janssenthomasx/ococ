@@ -96,23 +96,18 @@ fn bases3(a: Str, b: Str, c: Str) -> Vec<Str> {
 
 fn run_fs(dir: Str) {
     let server: Str = plugin_concat(dir, lit("server"));
-    let tui: Str = plugin_concat(dir, lit("tui"));
     let plain: Str = plugin_concat(dir, lit("plain"));
     let evil: Str = plugin_concat(dir, lit("evil.js"));
-    let executables: Vec<Str> = Vec::new();
-    executables.push(server);
-    executables.push(tui);
-    executables.push(evil);
-    line3(lit("classify-exec"), lit("server"), kind(plugin_classify_with(server, true)));
-    line3(lit("classify-exec"), lit("plain"), kind(plugin_classify_with(plain, false)));
-    line3(lit("classify-exec"), lit("evil.js"), kind(plugin_classify_with(evil, true)));
-    line3(lit("classify-exec"), lit("dir"), kind(plugin_classify_with(dir, false)));
-    line2(lit("resolve-server"), opt(plugin_resolve_entry_with(dir, plugin_server_bases(), executables)));
-    line2(lit("resolve-tui"), opt(plugin_resolve_entry_with(dir, plugin_tui_bases(), executables)));
-    line2(lit("resolve-custom"), opt(plugin_resolve_entry_with(dir, bases3(lit("nope"), lit("index"), lit("tui")), executables)));
+    line3(lit("classify-exec"), lit("server"), kind(plugin_classify(server)));
+    line3(lit("classify-exec"), lit("plain"), kind(plugin_classify(plain)));
+    line3(lit("classify-exec"), lit("evil.js"), kind(plugin_classify(evil)));
+    line3(lit("classify-exec"), lit("dir"), kind(plugin_classify(dir)));
+    line2(lit("resolve-server"), opt(plugin_resolve_server_entry(dir)));
+    line2(lit("resolve-tui"), opt(plugin_resolve_tui_entry(dir)));
+    line2(lit("resolve-custom"), opt(plugin_resolve_entry(dir, bases3(lit("nope"), lit("index"), lit("tui")))));
     let one: Vec<Str> = Vec::new();
     one.push(lit("nope"));
-    line2(lit("resolve-none"), opt(plugin_resolve_entry_with(dir, one, executables)));
+    line2(lit("resolve-none"), opt(plugin_resolve_entry(dir, one)));
 }
 
 fn concat_case(d: Str, b: Str) {

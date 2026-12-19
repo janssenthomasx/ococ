@@ -497,22 +497,22 @@ the xiaomao-sla segment through the five gates, not here.
   ports build headers via Vec and append payloads with one
   concat, mirroring OCaml Buffer.add_string.
 
-## G10. No Unix.stat/access equivalent for executable-file probes
+## G10. access(2) class selection and sub-ms mtime unmodeled
 
-- Construct: OCaml `Unix.stat path` kind check + `Unix.access
-  path [X_OK]` (lib/plugin_ocaml.ml is_executable_file), and
-  the stat/mtime/readdir/unlink family (lib/shell_cleanup.ml).
-- Repro: the SLA subset used by this port exposes no stat,
-  access, readdir or unlink surface callable from .sla port
-  code (probed 2026-12-19: only sa_std string/fmt/io print
-  surfaces are imported by existing crates).
-- Expected: an fs surface (stat kind + mtime, access X_OK,
-  readdir, unlink, file_exists) with OCaml-compatible error
-  behavior (Unix_error -> false/ignored at call sites).
-- Workaround: decision logic is ported as pure cores taking
-  probe results explicitly (plugin_classify_with,
-  plugin_resolve_entry_with, shell_cleanup_plan); the
-  OCaml-signature wrappers are stubs (is_executable_file ->
-  false, cleanup -> plan-only) until the fs surface lands.
-  Pure cores are differential-verified against the OCaml
-  original driven with real temp files.
+- Construct: OCaml `Unix.access path [X_OK]` (lib/plugin_ocaml
+  is_executable_file) and `Unix.stat` st_mtime as float seconds
+  (lib/shell_cleanup.ml).
+- Repro: sa_std fs metadata (sa_fs_metadata / is_file /
+  modified_ms / mode) is callable from .sla port code and
+  runtime-verified (2026-12-19), but there is no euid/egid or
+  access(2) surface, and modified_ms is millisecond-resolution
+  where OCaml st_mtime is a float (sub-ms fractions lost).
+- Expected: an access(X_OK) surface (or geteuid/getegid to
+  select the mode class), and mtime at float-second precision.
+- Workaround: X_OK is emulated as "any exec bit in mode"
+  (differs from access(2) only when the exec bit is set solely
+  for a class the process does not belong to); mtime compares
+  use modified_ms / 1000.0. Decision logic additionally exists
+  as pure cores taking probe results explicitly
+  (plugin_classify_with, shell_cleanup_plan), differential-
+  verified against the OCaml original on real temp files.
