@@ -1,0 +1,4 @@
+name = "file_mutation"
+deps = ["str_util"]
+entry = "src/file_mutation.sla"
+oracle = "lib/file_mutation.ml"

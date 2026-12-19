@@ -1,0 +1,162 @@
+@import "../src/file_mutation.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+fn num(i: i64) -> Str { return str_from_string(format("{}", i)); }
+fn cwd() -> Str { return lit("/tmp/ococ-port-f-cwd"); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn print_key(i: i64, path: string) {
+    let p: Str = lit(path);
+    let line: Str = lit("K");
+    line = str_cat(line, num(i));
+    line = str_cat(line, lit(" in="));
+    line = str_cat(line, esc(p));
+    line = str_cat(line, lit(" key="));
+    line = str_cat(line, esc(file_mutation_key_from(cwd(), p)));
+    str_println(line);
+}
+
+fn keys_canon(keys: Vec<Str>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(keys) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, esc(keys[i]));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn print_sorted(label: string, paths: Vec<Str>) {
+    let line: Str = lit(label);
+    line = str_cat(line, lit(" keys="));
+    line = str_cat(line, keys_canon(file_mutation_sorted_keys_from(cwd(), paths)));
+    str_println(line);
+}
+
+fn paths_ba() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(lit("/b.txt"));
+    v.push(lit("/a.txt"));
+    v.push(lit("./a.txt"));
+    v.push(lit("/x/../a.txt"));
+    return v;
+}
+
+fn acquire_status_name(status: FileMutationAcquireStatus) -> Str {
+    return match status {
+        FileMutationAcquireStatus::Acquired => { lit("Acquired") },
+        FileMutationAcquireStatus::Reentrant => { lit("Reentrant") },
+        FileMutationAcquireStatus::WouldBlock => { lit("WouldBlock") }
+    };
+}
+
+fn release_status_name(status: FileMutationReleaseStatus) -> Str {
+    return match status {
+        FileMutationReleaseStatus::Released => { lit("Released") },
+        FileMutationReleaseStatus::StillHeld => { lit("StillHeld") },
+        FileMutationReleaseStatus::InvalidRelease => { lit("InvalidRelease") }
+    };
+}
+
+fn entry_canon(state: FileMutationLockState, key: Str) -> Str {
+    let i: i64 = file_mutation_find_entry(state, key);
+    if i < 0 { return lit("-"); };
+    let out: Str = lit("owner=");
+    out = str_cat(out, num(state.entries[i].owner));
+    out = str_cat(out, lit(",depth="));
+    out = str_cat(out, num(state.entries[i].depth));
+    return out;
+}
+
+fn print_acquire(label: string, result: FileMutationAcquireResult, key: Str) {
+    let line: Str = lit(label);
+    line = str_cat(line, lit(" status="));
+    line = str_cat(line, acquire_status_name(result.status));
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, entry_canon(result.state, key));
+    str_println(line);
+}
+
+fn print_release(label: string, result: FileMutationReleaseResult, key: Str) {
+    let line: Str = lit(label);
+    line = str_cat(line, lit(" status="));
+    line = str_cat(line, release_status_name(result.status));
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, entry_canon(result.state, key));
+    str_println(line);
+}
+
+fn run_state_machine() {
+    let key: Str = file_mutation_key_from(cwd(), lit("/a.txt"));
+    let state: FileMutationLockState = file_mutation_lock_state_new();
+    let r1: FileMutationAcquireResult = file_mutation_acquire(state, key, 7);
+    print_acquire("L1", r1, key);
+    let r2: FileMutationAcquireResult = file_mutation_acquire(r1.state, key, 7);
+    print_acquire("L2", r2, key);
+    let r3: FileMutationAcquireResult = file_mutation_acquire(r2.state, key, 9);
+    print_acquire("L3", r3, key);
+    let r4: FileMutationReleaseResult = file_mutation_release(r3.state, key, 7);
+    print_release("L4", r4, key);
+    let r5: FileMutationReleaseResult = file_mutation_release(r4.state, key, 7);
+    print_release("L5", r5, key);
+    let r6: FileMutationAcquireResult = file_mutation_acquire(r5.state, key, 9);
+    print_acquire("L6", r6, key);
+    let r7: FileMutationReleaseResult = file_mutation_release(r6.state, key, 7);
+    print_release("L7", r7, key);
+}
+
+fn run_keys_lock() {
+    let keys: Vec<Str> = file_mutation_sorted_keys_from(cwd(), paths_ba());
+    let state: FileMutationLockState = file_mutation_lock_state_new();
+    let got: FileMutationAcquireKeysResult = file_mutation_acquire_keys(state, keys, 7);
+    let line: Str = lit("LK acquired=");
+    line = str_cat(line, num(got.acquired));
+    line = str_cat(line, lit(" blocked="));
+    if got.blocked { line = str_cat(line, lit("1")); } else { line = str_cat(line, lit("0")); };
+    str_println(line);
+    let released: FileMutationLockState =
+        file_mutation_release_keys(got.state, keys, got.acquired, 7);
+    let line2: Str = lit("LK after-release");
+    let i: i64 = 0;
+    while i < len(keys) {
+        line2 = str_cat(line2, lit(" "));
+        line2 = str_cat(line2, esc(keys[i]));
+        line2 = str_cat(line2, lit(":"));
+        line2 = str_cat(line2, entry_canon(released, keys[i]));
+        i = i + 1;
+    }
+    str_println(line2);
+}
+
+fn main() -> i32 {
+    print_key(0, "/a/b/../c.txt");
+    print_key(1, "./shared.txt");
+    print_key(2, "shared.txt");
+    print_key(3, "/x/../a.txt");
+    print_key(4, "../up.txt");
+    print_key(5, "/");
+    print_key(6, "");
+    print_sorted("S1", paths_ba());
+    run_state_machine();
+    run_keys_lock();
+    return 0;
+}

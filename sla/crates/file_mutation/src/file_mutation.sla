@@ -1,0 +1,290 @@
+// File_mutation -- SLA port of lib/file_mutation.ml.
+// Ported exactly: lexical lock keys (relative paths anchored at the
+// working directory, "." / ".." normalized so spellings of one file
+// share a key) and sorted-unique multi-path lock order.
+// The blocking process-global mutex itself cannot be represented in
+// the SLA subset yet (no threads/mutexes/global mutable state or
+// first-class callbacks, GAPS.md G10/G11), so the lock discipline
+// is modelled as an explicit state machine: acquire reports
+// Acquired / Reentrant / WouldBlock instead of blocking, release
+// counts re-entry depth and reports Released / StillHeld, and the
+// host with_lock stub traps loudly rather than pretending to lock.
+@import "../../str_util/src/str_util.sla"
+
+fn file_mutation_segment(path: Str, start: u64, end: u64) -> Str {
+    return str_sub(path, start, end - start);
+}
+
+fn file_mutation_join_segments(segments: Vec<Str>) -> Str {
+    let out: Str = str_from_string("/");
+    let i: i64 = 0;
+    while i < len(segments) {
+        if i > 0 { out = str_cat(out, str_from_string("/")); };
+        out = str_cat(out, segments[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// key_of with the working directory supplied explicitly
+// (Sys.getcwd is a host effect, G10).
+fn file_mutation_key_from(cwd: Str, path: Str) -> Str {
+    let absolute: bool = path.len > 0 && str_byte(path, 0) == 47;
+    let full: Str = path;
+    if !absolute {
+        full = str_cat(str_cat(cwd, str_from_string("/")), path);
+    };
+    let segments: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i <= full.len {
+        if i == full.len || str_byte(full, i) == 47 {
+            let segment: Str = file_mutation_segment(full, start, i);
+            if segment.len == 0 || str_equal(segment, str_from_string(".")) {
+            } else if str_equal(segment, str_from_string("..")) {
+                if len(segments) > 0 {
+                    let dropped: Str = segments.pop().unwrap();
+                };
+            } else {
+                segments.push(segment);
+            };
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return file_mutation_join_segments(segments);
+}
+
+// OCaml String.compare: lexicographic by unsigned byte, then length.
+fn file_mutation_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let x: i64 = str_byte(a, i);
+        let y: i64 = str_byte(b, i);
+        if x < y { return -1; };
+        if x > y { return 1; };
+        i = i + 1;
+    }
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn file_mutation_sort_keys(keys: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = keys;
+    let i: i64 = 1;
+    while i < len(out) {
+        let j: i64 = i;
+        while j > 0 && file_mutation_str_compare(out[j - 1], out[j]) > 0 {
+            let tmp: Str = out[j - 1];
+            out[j - 1] = out[j];
+            out[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// with_lock lock order: keys mapped, sorted, deduplicated.
+fn file_mutation_sorted_keys_from(cwd: Str, paths: Vec<Str>) -> Vec<Str> {
+    let keys: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(paths) {
+        keys.push(file_mutation_key_from(cwd, paths[i]));
+        i = i + 1;
+    }
+    let sorted: Vec<Str> = file_mutation_sort_keys(keys);
+    let out: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(sorted) {
+        if j == 0 || !str_equal(sorted[j], sorted[j - 1]) {
+            out.push(sorted[j]);
+        };
+        j = j + 1;
+    }
+    return out;
+}
+
+struct FileMutationLockEntry {
+    key: Str,
+    owner: i64,
+    depth: i64,
+}
+
+struct FileMutationLockState {
+    entries: Vec<FileMutationLockEntry>,
+}
+
+enum FileMutationAcquireStatus {
+    Acquired,
+    Reentrant,
+    WouldBlock,
+}
+
+struct FileMutationAcquireResult {
+    state: FileMutationLockState,
+    status: FileMutationAcquireStatus,
+}
+
+enum FileMutationReleaseStatus {
+    Released,
+    StillHeld,
+    InvalidRelease,
+}
+
+struct FileMutationReleaseResult {
+    state: FileMutationLockState,
+    status: FileMutationReleaseStatus,
+}
+
+struct FileMutationAcquireKeysResult {
+    state: FileMutationLockState,
+    acquired: i64,
+    blocked: bool,
+}
+
+fn file_mutation_lock_state_new() -> FileMutationLockState {
+    return FileMutationLockState { entries: Vec::new() };
+}
+
+fn file_mutation_find_entry(state: FileMutationLockState, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(state.entries) {
+        if str_equal(state.entries[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn file_mutation_entry_or_create(
+    state: FileMutationLockState,
+    key: Str
+) -> FileMutationLockState {
+    let out: FileMutationLockState = state;
+    if file_mutation_find_entry(out, key) < 0 {
+        out.entries.push(FileMutationLockEntry { key: key, owner: -1, depth: 0 });
+    };
+    return out;
+}
+
+// acquire, modelled: same-owner re-entry increments depth, a free
+// entry is taken at depth 1, another owner's entry WouldBlocks
+// (the OCaml original blocks on the entry mutex instead).
+fn file_mutation_acquire(
+    state: FileMutationLockState,
+    key: Str,
+    thread_id: i64
+) -> FileMutationAcquireResult {
+    let out: FileMutationLockState = file_mutation_entry_or_create(state, key);
+    let i: i64 = file_mutation_find_entry(out, key);
+    if out.entries[i].owner == thread_id {
+        out.entries[i].depth = out.entries[i].depth + 1;
+        return FileMutationAcquireResult {
+            state: out,
+            status: FileMutationAcquireStatus::Reentrant,
+        };
+    };
+    if out.entries[i].owner == -1 {
+        out.entries[i].owner = thread_id;
+        out.entries[i].depth = 1;
+        return FileMutationAcquireResult {
+            state: out,
+            status: FileMutationAcquireStatus::Acquired,
+        };
+    };
+    return FileMutationAcquireResult {
+        state: out,
+        status: FileMutationAcquireStatus::WouldBlock,
+    };
+}
+
+// release, modelled: depth decrements; reaching 0 frees the entry.
+// A release by a non-owner (impossible through with_lock) is
+// reported InvalidRelease with the state unchanged.
+fn file_mutation_release(
+    state: FileMutationLockState,
+    key: Str,
+    thread_id: i64
+) -> FileMutationReleaseResult {
+    let out: FileMutationLockState = state;
+    let i: i64 = file_mutation_find_entry(out, key);
+    if i < 0 || out.entries[i].owner != thread_id {
+        return FileMutationReleaseResult {
+            state: out,
+            status: FileMutationReleaseStatus::InvalidRelease,
+        };
+    };
+    out.entries[i].depth = out.entries[i].depth - 1;
+    if out.entries[i].depth <= 0 {
+        out.entries[i].owner = -1;
+        return FileMutationReleaseResult {
+            state: out,
+            status: FileMutationReleaseStatus::Released,
+        };
+    };
+    return FileMutationReleaseResult {
+        state: out,
+        status: FileMutationReleaseStatus::StillHeld,
+    };
+}
+
+// Acquire keys in order, stopping at the first WouldBlock; the
+// caller owns the acquired prefix and must release it in reverse.
+fn file_mutation_acquire_keys(
+    state: FileMutationLockState,
+    keys: Vec<Str>,
+    thread_id: i64
+) -> FileMutationAcquireKeysResult {
+    let out: FileMutationLockState = state;
+    let i: i64 = 0;
+    while i < len(keys) {
+        let result: FileMutationAcquireResult =
+            file_mutation_acquire(out, keys[i], thread_id);
+        out = result.state;
+        match result.status {
+            FileMutationAcquireStatus::WouldBlock => {
+                return FileMutationAcquireKeysResult {
+                    state: out,
+                    acquired: i,
+                    blocked: true,
+                };
+            },
+            _ => {}
+        }
+        i = i + 1;
+    }
+    return FileMutationAcquireKeysResult {
+        state: out,
+        acquired: len(keys),
+        blocked: false,
+    };
+}
+
+// Release the first [count] keys in reverse order (with_lock's
+// finally clause, including the exception path).
+fn file_mutation_release_keys(
+    state: FileMutationLockState,
+    keys: Vec<Str>,
+    count: i64,
+    thread_id: i64
+) -> FileMutationLockState {
+    let out: FileMutationLockState = state;
+    let i: i64 = count - 1;
+    while i >= 0 {
+        let result: FileMutationReleaseResult =
+            file_mutation_release(out, keys[i], thread_id);
+        out = result.state;
+        i = i - 1;
+    }
+    return out;
+}
+
+// The blocking host lock (Mutex + Thread.id + Fun.protect) is not
+// available in the SLA subset (G11); this stub traps loudly.
+fn file_mutation_with_lock_host_stub(paths: Vec<Str>) -> bool {
+    panic(9301);
+    return false;
+}

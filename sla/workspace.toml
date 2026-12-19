@@ -18,4 +18,5 @@ members = [
     "pty_protocol",
     "fs_util",
     "command_service",
+    "file_mutation",
 ]
