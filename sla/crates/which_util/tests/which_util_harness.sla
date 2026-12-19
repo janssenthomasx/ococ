@@ -1,0 +1,106 @@
+// Differential harness for which_util. Runner sets FIXDIR
+// with binA/{mycmd(755),plain(644),dircmd(dir),linkcmd->mycmd}
+// and binB/{mycmd(755),onlyb(755)}; process PATH=$FIXDIR/binB
+// for the Sys fallback cases.
+@import "../src/which_util.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn bool_s(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn fixdir() -> Str {
+    return match sys_getenv_opt(lit("FIXDIR")) {
+        Some(d) => { d },
+        None => { lit("/nonexistent-fixdir") }
+    };
+}
+
+fn bin_a() -> Str { return filename_concat(fixdir(), lit("binA")); }
+fn bin_b() -> Str { return filename_concat(fixdir(), lit("binB")); }
+
+fn exec_case(path: Str, tag: string) {
+    let out: Str = lit("is_executable[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, bool_s(which_is_executable(path)));
+    str_println(out);
+}
+
+fn which_case(env: Option<Vec<EnvPair>>, bin: Option<Str>, cmd: Str, tag: string) {
+    let out: Str = lit("which[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, opt_esc(which_which(env, bin, cmd)));
+    str_println(out);
+}
+
+fn env1(key: string, value: Str) -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = Vec::new();
+    env.push(EnvPair { key: lit(key), value: value });
+    return env;
+}
+
+fn env0() -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = Vec::new();
+    return env;
+}
+
+fn main() {
+    exec_case(filename_concat(bin_a(), lit("mycmd")), "exec");
+    exec_case(filename_concat(bin_a(), lit("plain")), "plain");
+    exec_case(filename_concat(bin_a(), lit("dircmd")), "dir");
+    exec_case(filename_concat(bin_a(), lit("missing")), "missing");
+    exec_case(filename_concat(bin_a(), lit("linkcmd")), "symlink-exec");
+    str_println(str_cat(lit("alias="), bool_s(which_is_app_execution_alias(lit("x")))));
+    let path_ab: Str = str_cat(str_cat(bin_a(), lit(":")), bin_b());
+    which_case(Some(env1("PATH", path_ab)), None, lit("mycmd"), "path-ab");
+    which_case(Some(env1("PATH", bin_b())), None, lit("mycmd"), "path-b");
+    which_case(Some(env1("PATH", bin_a())), None, lit("onlyb"), "not-in-a");
+    which_case(Some(env1("PATH", bin_a())), Some(bin_b()), lit("onlyb"), "bin-append");
+    which_case(Some(env1("PATH", lit(""))), Some(bin_b()), lit("onlyb"), "bin-empty-base");
+    which_case(Some(env1("PATH", bin_a())), Some(lit("")), lit("mycmd"), "bin-empty");
+    which_case(Some(env1("Path", bin_b())), None, lit("onlyb"), "Path-casing");
+    which_case(Some(env0()), None, lit("onlyb"), "sys-fallback");
+    which_case(None, None, lit("onlyb"), "sys-env");
+    which_case(Some(env1("PATH", str_cat(lit(":"), bin_a()))), None, lit("mycmd"), "empty-elem");
+    which_case(Some(env1("PATH", lit(":"))), None, lit("mycmd"), "only-empty-elems");
+    which_case(Some(env1("PATH", bin_a())), None, filename_concat(bin_a(), lit("mycmd")), "slash-exec");
+    which_case(Some(env1("PATH", bin_a())), None, filename_concat(bin_a(), lit("plain")), "slash-plain");
+    which_case(Some(env1("PATH", bin_a())), None, lit("./mycmd"), "slash-dot");
+    which_case(Some(env1("PATH", bin_a())), None, lit("plain"), "plain-in-path");
+    which_case(Some(env1("PATH", bin_a())), None, lit("dircmd"), "dir-in-path");
+    which_case(Some(env1("PATH", bin_a())), None, lit("linkcmd"), "symlink-in-path");
+}

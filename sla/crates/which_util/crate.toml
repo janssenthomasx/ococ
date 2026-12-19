@@ -1,0 +1,4 @@
+name = "which_util"
+deps = ["str_util", "filename_util", "env_util", "fs_util"]
+entry = "src/which_util.sla"
+oracle = "lib/which_util.ml"

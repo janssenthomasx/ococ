@@ -1,0 +1,95 @@
+// Which_util -- SLA port of lib/which_util.ml (util/which.ts).
+//
+// is_executable is Unix.stat S_REG && Unix.access X_OK. The
+// sa_std fs surface has metadata (is_file, mode) but no
+// access(2) and no getuid/getgid, so X_OK is approximated by
+// "any execute bit set" (mode & 0o111 != 0); see GAPS.md G11
+// for the divergence class (files whose only execute bits do
+// not apply to the process's real uid/gid). Metadata follows
+// symlinks like Unix.stat; any error -> false, like the
+// Unix_error catch.
+//
+// The OCaml ?env assoc list becomes Option<Vec<EnvPair>>
+// (G10); Sys.getenv_opt fallbacks read the real process env.
+@import "../../str_util/src/str_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../env_util/src/env_util.sla"
+@import "../../fs_util/src/fs_util.sla"
+
+fn which_is_executable(path: Str) -> bool {
+    return match fs_stat_follow(path) {
+        Some(st) => { st.is_file && (st.mode & 73) != 0 },
+        None => { false }
+    };
+}
+
+// Windows-only in the original; always false on this platform.
+fn which_is_app_execution_alias(file: Str) -> bool {
+    return false;
+}
+
+fn which_getenv(env: Option<Vec<EnvPair>>, name: Str) -> Option<Str> {
+    return match env {
+        Some(pairs) => { env_assoc_opt(pairs, name) },
+        None => { sys_getenv_opt(name) }
+    };
+}
+
+// The base PATH selection: env PATH, else env Path, else the
+// process PATH, else the process Path, else "".
+fn which_base(env: Option<Vec<EnvPair>>) -> Str {
+    let path_name: Str = str_from_string("PATH");
+    let path_mixed: Str = str_from_string("Path");
+    return match which_getenv(env, path_name) {
+        Some(path) => { path },
+        None => {
+            match which_getenv(env, path_mixed) {
+                Some(path) => { path },
+                None => {
+                    match sys_getenv_opt(path_name) {
+                        Some(path) => { path },
+                        None => {
+                            match sys_getenv_opt(path_mixed) {
+                                Some(path) => { path },
+                                None => { str_empty() }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+
+fn which_search_string(base: Str, bin: Option<Str>) -> Str {
+    return match bin {
+        Some(b) => {
+            if base.len > 0 && b.len > 0 {
+                str_cat(str_cat(base, str_from_string(":")), b)
+            } else if base.len == 0 {
+                b
+            } else {
+                base
+            }
+        },
+        None => { base }
+    };
+}
+
+fn which_which(env: Option<Vec<EnvPair>>, bin: Option<Str>, cmd: Str) -> Option<Str> {
+    let search: Str = which_search_string(which_base(env), bin);
+    if str_contains_byte(cmd, 47) {
+        if which_is_executable(cmd) { return Some(cmd); };
+        return None;
+    };
+    let dirs: Vec<Str> = str_split_on_char(58, search);
+    let i: i64 = 0;
+    while i < len(dirs) {
+        let directory: Str = dirs[i];
+        let dir: Str = if directory.len == 0 { str_from_string(".") } else { directory };
+        let candidate: Str = filename_concat(dir, cmd);
+        if which_is_executable(candidate) { return Some(candidate); };
+        i = i + 1;
+    }
+    return None;
+}
