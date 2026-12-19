@@ -22,6 +22,14 @@ let live : (int, int * string) Hashtbl.t = Hashtbl.create 4096
 let live_lock = Mutex.create ()
 let next_id = ref 0
 
+(* The dump thread allocates while it holds [live_lock]; a sampled
+   allocation (or a dealloc callback run by its own GC work) would
+   re-enter the tracker on that thread and self-deadlock, after
+   which every other thread blocks on its next sample (the TUI
+   froze). Callbacks on the dumping thread are dropped instead. *)
+let dumping_thread = Atomic.make (-1)
+let on_dumper () = Atomic.get dumping_thread = Thread.id (Thread.self ())
+
 let site_of_callstack (cs : Printexc.raw_backtrace) : string =
   let slots =
     match Printexc.backtrace_slots cs with Some s -> s | None -> [||]
@@ -52,6 +60,7 @@ let site_of_callstack (cs : Printexc.raw_backtrace) : string =
 let start_memprof_full rate =
   ignore (Printexc.record_backtrace true);
   let track (info : Gc.Memprof.allocation) =
+    if on_dumper () then None else
     let words = info.Gc.Memprof.n_samples in
     let site = site_of_callstack info.Gc.Memprof.callstack in
     Mutex.lock live_lock;
@@ -62,9 +71,11 @@ let start_memprof_full rate =
     Some id
   in
   let untrack id =
-    Mutex.lock live_lock;
-    Hashtbl.remove live id;
-    Mutex.unlock live_lock
+    if not (on_dumper ()) then begin
+      Mutex.lock live_lock;
+      Hashtbl.remove live id;
+      Mutex.unlock live_lock
+    end
   in
   Gc.Memprof.start ~sampling_rate:rate ~callstack_size:24
     {
@@ -77,13 +88,18 @@ let start_memprof_full rate =
 
 let dump_memprof file rate =
   let by_site = Hashtbl.create 256 in
+  Atomic.set dumping_thread (Thread.id (Thread.self ()));
   Mutex.lock live_lock;
-  Hashtbl.iter
-    (fun _ (w, site) ->
-      let prev = try Hashtbl.find by_site site with Not_found -> 0 in
-      Hashtbl.replace by_site site (prev + w))
-    live;
-  Mutex.unlock live_lock;
+  Fun.protect
+    ~finally:(fun () ->
+      Mutex.unlock live_lock;
+      Atomic.set dumping_thread (-1))
+    (fun () ->
+      Hashtbl.iter
+        (fun _ (w, site) ->
+          let prev = try Hashtbl.find by_site site with Not_found -> 0 in
+          Hashtbl.replace by_site site (prev + w))
+        live);
   let rows = Hashtbl.fold (fun s w acc -> (w, s) :: acc) by_site [] in
   let rows = List.sort (fun (a, _) (b, _) -> compare b a) rows in
   let total = List.fold_left (fun acc (w, _) -> acc + w) 0 rows in
