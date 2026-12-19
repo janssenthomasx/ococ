@@ -5450,9 +5450,14 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
   in
   (* Params variants are frame constants: concatenating params
      per message per frame allocated a fresh string for every
-     history entry. The cache key only needs the copy-state
-     suffix -- params/context/metric/theme are validated against
-     the stored entry -- so the common key is the bare id. *)
+     history entry. The cache key carries width + copy-state
+     only -- the rest of params/context/metric/theme are
+     validated against the stored entry. Width must be in the
+     key: with a bare-id key, switching width overwrote the
+     entry, so returning to a seen width (resize, sidebar
+     toggle) re-rendered the whole history (stutter R3). The
+     cache is in-memory only and stays under its existing
+     65536-entry / 48MB caps, now split across widths. *)
   let params_copy = params ^ "|copy" in
   let params_check = params ^ "|check" in
   let params_of message =
@@ -5599,9 +5604,8 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
         if not chunk_static.(index) then render_chunk ()
         else begin
           let key =
-            match copy_state_of message with
-            | "" -> message_cache_id message
-            | suffix -> message_cache_id message ^ suffix
+            message_cache_id message ^ "|" ^ string_of_int width
+            ^ copy_state_of message
           in
           let fingerprint_of () =
             Digest.string (Marshal.to_string message [])

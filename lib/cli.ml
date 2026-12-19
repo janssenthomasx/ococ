@@ -3059,14 +3059,7 @@ let discovery_poll state =
           (Models_catalog.discovery_overlay ~base result)
       in
       let changed =
-        List.map
-          (fun snap ->
-            Json.to_string (Models_catalog.snapshot_to_json snap))
-          overlay
-        <> List.map
-             (fun snap ->
-               Json.to_string (Models_catalog.snapshot_to_json snap))
-             state.overlay
+        Models_catalog.discovery_changed overlay state.overlay
         || notify_key <> state.notify_key
       in
       state.overlay <- overlay;

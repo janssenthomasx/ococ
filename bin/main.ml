@@ -5,14 +5,20 @@ let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   (* Memory red line (low-spec machines, RSS far under 1G):
      trade a little CPU for a smaller major heap. Defaults are
-     space_overhead=120 / max_overhead=500, which let the heap
-     sit at several times the live data after catalog parse or
-     a long session; 80/200 collect and compact sooner. *)
+     space_overhead=120 / max_overhead=500; space_overhead=80
+     collects sooner. max_overhead stays at the 500 default:
+     at 200, once the catalog singleton fix shrank the live
+     set, free/live exceeded 200% at almost every major cycle
+     and the runtime ran a stop-the-world compaction each
+     time (35-60ms every ~5s idle, ~60 compactions per stream
+     -- stutter R1). 500 still compacts when the heap is
+     genuinely bloated, and the catalog refresh path compacts
+     explicitly when heap > 2x live. *)
   Gc.set
     {
       (Gc.get ()) with
       Gc.space_overhead = 80;
-      Gc.max_overhead = 200;
+      Gc.max_overhead = 500;
     };
   (* The same binary is the opencode-pty daemon when spawned as one
      (argv0 opencode-pty, or the marker the daemon transport sets when

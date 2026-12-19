@@ -2852,19 +2852,45 @@ let snapshot_to_json (snapshot : snapshot) =
    lands. [discovery_overlay] is the snapshots a discovery pass
    changed or added relative to its base; [apply_discovery_overlay]
    folds them over a (possibly newer) catalog. *)
+(* Serialized-form inequality, with cheap short-circuits first:
+   discovery stages pass unchanged snapshots through physically,
+   and a structurally equal copy serializes identically, so the
+   JSON comparison (the semantic arbiter -- it also decides
+   NaN-cost snapshots, where structural [<>] always differs)
+   only runs for snapshots that actually changed. Serializing
+   the whole catalog twice per 30s poll allocated tens of MB
+   under the runtime lock and stalled the UI (stutter R2).
+   The serialized fields themselves are unchanged. *)
+let snapshot_changed (other : snapshot) (snap : snapshot) : bool =
+  other != snap
+  && (try other <> snap with Invalid_argument _ -> true)
+  && Json.to_string (snapshot_to_json other)
+     <> Json.to_string (snapshot_to_json snap)
+
+(* Order-sensitive overlay comparison for the poll's changed
+   check, same short-circuit discipline as [snapshot_changed]. *)
+let discovery_changed (overlay : snapshot list)
+    (previous : snapshot list) : bool =
+  overlay != previous
+  && (try overlay <> previous with Invalid_argument _ -> true)
+  && List.map (fun snap -> Json.to_string (snapshot_to_json snap)) overlay
+     <> List.map
+          (fun snap -> Json.to_string (snapshot_to_json snap))
+          previous
+
 let discovery_overlay ~(base : snapshot list) (result : snapshot list) :
     snapshot list =
+  let base_by_id = Hashtbl.create (max 16 (List.length base)) in
+  List.iter
+    (fun (snap : snapshot) ->
+      if not (Hashtbl.mem base_by_id snap.provider.id) then
+        Hashtbl.replace base_by_id snap.provider.id snap)
+    base;
   List.filter
     (fun (snap : snapshot) ->
-      match
-        List.find_opt
-          (fun (other : snapshot) -> other.provider.id = snap.provider.id)
-          base
-      with
+      match Hashtbl.find_opt base_by_id snap.provider.id with
       | None -> true
-      | Some other ->
-          Json.to_string (snapshot_to_json other)
-          <> Json.to_string (snapshot_to_json snap))
+      | Some other -> snapshot_changed other snap)
     result
 
 (* One poll's overlay merge (local.ts refresh/attempt +
