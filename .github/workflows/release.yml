@@ -2,11 +2,15 @@ name: release-lowmem
 
 # Low-memory build release for the janssenthomasx/ococ fork.
 # - push a tag matching v*-lowmem* -> build linux-x64 + linux-arm64, publish a prerelease
+# - push to hark-lowmem-20261219 touching release files -> build only (no release)
 # - workflow_dispatch -> build only, or publish when `tag` is given;
 #   `build_windows` adds an experimental native windows-x64 (mingw) job.
 on:
   push:
     tags: ['v*-lowmem*']
+    # build-only check on the low-memory branch (no release is published)
+    branches: [hark-lowmem-20261219]
+    paths: ['.github/workflows/release.yml', 'release/**']
   workflow_dispatch:
     inputs:
       tag:
