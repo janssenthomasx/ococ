@@ -20350,8 +20350,21 @@ let server_command_registry ctx ~directory ~mcp_registry =
                    }))
             (Server_seed.scan_markdown_commands path))
     ctx.config_entries;
+  (* ctx.plugin_commands is the plugin transform snapshot seeded
+     with the builtin/config command list (seed_commands), so it
+     echoes init/review/automation/goal and every config command
+     back. Registering those as Command_plugin overwrote the
+     templates above and, worse, made /goal expand its objective
+     as a plain prompt instead of executing the goal plugin (no
+     goal was ever created, so the footer ◎ goal never showed).
+     Only genuinely new plugin commands register here; a config
+     command named goal already sits in the registry as a
+     template and keeps replacing the goal plugin, as in the
+     original registration order. *)
   List.iter
-    (fun (name, _description) -> add name Command_plugin)
+    (fun (name, _description) ->
+      if name <> "goal" && not (List.mem_assoc name !registry) then
+        add name Command_plugin)
     ctx.plugin_commands;
   !registry
 
