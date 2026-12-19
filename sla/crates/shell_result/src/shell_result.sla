@@ -1,0 +1,583 @@
+// Shell_result -- SLA port of lib/shell_result.ml: what the
+// model and the user read for a finished, killed or interrupted
+// shell command. Pure formatting/decision surface; Json values
+// use the JsonE face of the json crate (lib/json.ml Json.t).
+// Printf "%g" for the timeout seconds is implemented as sr_g6
+// (C %g, 6 significant digits) over the f64 the original
+// computes (timeout_ms / 1000).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+fn sr_lit(s: string) -> Str { return str_from_string(s); }
+
+struct SrInfo {
+    id: Str,
+    status: Str,
+    command: Str,
+    cwd: Str,
+    shell: Str,
+    file: Str,
+    exit: Option<i64>,
+    signal: Option<Str>,
+}
+
+struct SrCapture {
+    output: Str,
+    truncated: bool,
+    killed: Option<Str>,
+}
+
+struct SrResult {
+    info: SrInfo,
+    capture: Option<SrCapture>,
+}
+
+struct SrOutput {
+    output: Str,
+    truncated: bool,
+    exit: Option<i64>,
+    signal: Option<Str>,
+    timeout: bool,
+    killed: Option<Str>,
+}
+
+fn sr_i64_s(n: i64) -> Str {
+    if n == 0 { return sr_lit("0"); };
+    let neg: bool = n < 0;
+    let m: u64 = if neg { (0 - n) as u64 } else { n as u64 };
+    let v: Vec<u8> = Vec::new();
+    let t: u64 = m;
+    while t > 0 {
+        v.push((48 + (t % 10)) as u8);
+        t = t / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: i64 = len(v) - 1;
+    while i >= 0 {
+        out.push(v[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sr_no_output(exit: Option<i64>) -> Str {
+    return match exit {
+        Some(e) => {
+            if e == 0 { sr_lit("(no output, exit code 0)") } else { sr_lit("(no output)") }
+        },
+        None => { sr_lit("(no output)") }
+    };
+}
+
+fn sr_missing() -> Str { return sr_lit("Shell command output is no longer available."); }
+
+struct SrUnavailable {
+    output: Str,
+    cursor: i64,
+    size: i64,
+    truncated: bool,
+}
+
+fn sr_unavailable() -> SrUnavailable {
+    let m: Str = sr_missing();
+    return SrUnavailable { output: m, cursor: m.len as i64, size: m.len as i64, truncated: false };
+}
+
+fn sr_output(result: SrResult) -> SrOutput {
+    return match result.capture {
+        Some(cap) => {
+            SrOutput {
+                output: cap.output,
+                truncated: cap.truncated,
+                exit: result.info.exit,
+                signal: result.info.signal,
+                timeout: str_equal(result.info.status, sr_lit("timeout")),
+                killed: cap.killed,
+            }
+        },
+        None => {
+            SrOutput {
+                output: sr_missing(),
+                truncated: false,
+                exit: result.info.exit,
+                signal: result.info.signal,
+                timeout: str_equal(result.info.status, sr_lit("timeout")),
+                killed: None,
+            }
+        }
+    };
+}
+
+struct SrInterrupted {
+    output: Str,
+    notice: Str,
+    message: Str,
+}
+
+fn sr_interrupted(result: SrResult) -> SrInterrupted {
+    let stopping: Str = if str_equal(result.info.status, sr_lit("running")) {
+        sr_lit("; it is still being stopped")
+    } else {
+        sr_lit("")
+    };
+    let stopped: Str = str_cat(
+        str_cat(str_cat(sr_lit("Command interrupted by the user (shell ID: "), result.info.id), sr_lit(")")),
+        str_cat(stopping, sr_lit(".")));
+    let output: Str = sr_lit("");
+    let notice: Str = stopped;
+    match result.capture {
+        None => { output = sr_missing(); },
+        Some(cap) => {
+            if cap.truncated {
+                output = cap.output;
+            } else if cap.output.len == 0 {
+                output = sr_lit("");
+                notice = str_cat(
+                    str_cat(sr_lit("[no output; output file: "), result.info.file),
+                    str_cat(sr_lit("]\n\n"), stopped));
+            } else {
+                let text: Str = cap.output;
+                if str_byte(text, text.len - 1) == 10 {
+                    output = str_sub(text, 0, text.len - 1);
+                } else {
+                    output = text;
+                };
+                notice = str_cat(
+                    str_cat(sr_lit("[full output saved to "), result.info.file),
+                    str_cat(sr_lit("]\n\n"), stopped));
+            };
+        }
+    };
+    let message: Str = if output.len > 0 {
+        str_cat(str_cat(output, sr_lit("\n\n")), notice)
+    } else {
+        notice
+    };
+    return SrInterrupted { output: output, notice: notice, message: message };
+}
+
+// os.constants.signals on Linux (Shell_result.signal_number).
+fn sr_signal_number(name: Str) -> Option<i64> {
+    if str_equal(name, sr_lit("SIGHUP")) { return Some(1); };
+    if str_equal(name, sr_lit("SIGINT")) { return Some(2); };
+    if str_equal(name, sr_lit("SIGQUIT")) { return Some(3); };
+    if str_equal(name, sr_lit("SIGILL")) { return Some(4); };
+    if str_equal(name, sr_lit("SIGTRAP")) { return Some(5); };
+    if str_equal(name, sr_lit("SIGABRT")) { return Some(6); };
+    if str_equal(name, sr_lit("SIGIOT")) { return Some(6); };
+    if str_equal(name, sr_lit("SIGBUS")) { return Some(7); };
+    if str_equal(name, sr_lit("SIGFPE")) { return Some(8); };
+    if str_equal(name, sr_lit("SIGKILL")) { return Some(9); };
+    if str_equal(name, sr_lit("SIGUSR1")) { return Some(10); };
+    if str_equal(name, sr_lit("SIGSEGV")) { return Some(11); };
+    if str_equal(name, sr_lit("SIGUSR2")) { return Some(12); };
+    if str_equal(name, sr_lit("SIGPIPE")) { return Some(13); };
+    if str_equal(name, sr_lit("SIGALRM")) { return Some(14); };
+    if str_equal(name, sr_lit("SIGTERM")) { return Some(15); };
+    if str_equal(name, sr_lit("SIGSTKFLT")) { return Some(16); };
+    if str_equal(name, sr_lit("SIGCHLD")) { return Some(17); };
+    if str_equal(name, sr_lit("SIGCONT")) { return Some(18); };
+    if str_equal(name, sr_lit("SIGSTOP")) { return Some(19); };
+    if str_equal(name, sr_lit("SIGTSTP")) { return Some(20); };
+    if str_equal(name, sr_lit("SIGTTIN")) { return Some(21); };
+    if str_equal(name, sr_lit("SIGTTOU")) { return Some(22); };
+    if str_equal(name, sr_lit("SIGURG")) { return Some(23); };
+    if str_equal(name, sr_lit("SIGXCPU")) { return Some(24); };
+    if str_equal(name, sr_lit("SIGXFSZ")) { return Some(25); };
+    if str_equal(name, sr_lit("SIGVTALRM")) { return Some(26); };
+    if str_equal(name, sr_lit("SIGPROF")) { return Some(27); };
+    if str_equal(name, sr_lit("SIGWINCH")) { return Some(28); };
+    if str_equal(name, sr_lit("SIGIO")) { return Some(29); };
+    if str_equal(name, sr_lit("SIGPOLL")) { return Some(29); };
+    if str_equal(name, sr_lit("SIGLOST")) { return Some(29); };
+    if str_equal(name, sr_lit("SIGPWR")) { return Some(30); };
+    if str_equal(name, sr_lit("SIGSYS")) { return Some(31); };
+    if str_equal(name, sr_lit("SIGUNUSED")) { return Some(31); };
+    return None;
+}
+
+fn sr_exit_code(output: SrOutput) -> Str {
+    return match output.exit {
+        Some(e) => { sr_i64_s(e) },
+        None => {
+            return match output.signal {
+                None => { sr_lit("unknown") },
+                Some(signal) => {
+                    return match sr_signal_number(signal) {
+                        None => { sr_lit("unknown") },
+                        Some(n) => {
+                            str_cat(str_cat(sr_i64_s(128 + n), sr_lit(" (")), str_cat(signal, sr_lit(")")))
+                        }
+                    };
+                }
+            };
+        }
+    };
+}
+
+// C "%g" with default precision 6, computed exactly: the f64
+// is decomposed into m * 2^e and expanded to exact decimal
+// digits with a base-1e9 bignum, then rounded half-to-even
+// at 6 significant digits. (Scaling in f64 would move exact
+// ties like 1234565 across the rounding boundary.)
+fn sr_big_mul_small(limbs: Vec<u64>, n: u64) -> Vec<u64> {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(limbs) {
+        let cur: u64 = limbs[i] * n + carry;
+        limbs[i] = cur % 1000000000;
+        carry = cur / 1000000000;
+        i = i + 1;
+    }
+    while carry > 0 {
+        limbs.push(carry % 1000000000);
+        carry = carry / 1000000000;
+    }
+    return limbs;
+}
+
+fn sr_big_digits(limbs: Vec<u64>) -> Str {
+    let out: Str = sr_i64_s(limbs[len(limbs) - 1] as i64);
+    let i: i64 = len(limbs) - 2;
+    while i >= 0 {
+        let part: Str = sr_i64_s(limbs[i] as i64);
+        let pad: i64 = 9 - (part.len as i64);
+        let j: i64 = 0;
+        while j < pad { out = str_cat(out, sr_lit("0")); j = j + 1; };
+        out = str_cat(out, part);
+        i = i - 1;
+    }
+    return out;
+}
+
+struct SrG6Digits {
+    digits: Str,
+    exp10: i64,
+    sign: bool,
+    special: Str,
+}
+
+fn sr_g6_digits(x: f64) -> SrG6Digits {
+    let bits: u64 = f64_to_bits(x);
+    let sign: bool = (bits >> 63) == 1;
+    let exp_bits: u64 = (bits >> 52) & 2047;
+    let mantissa: u64 = bits & 4503599627370495;
+    if exp_bits == 2047 {
+        if mantissa != 0 { return SrG6Digits { digits: sr_lit(""), exp10: 0, sign: sign, special: sr_lit("nan") }; };
+        if sign { return SrG6Digits { digits: sr_lit(""), exp10: 0, sign: sign, special: sr_lit("-inf") }; };
+        return SrG6Digits { digits: sr_lit(""), exp10: 0, sign: sign, special: sr_lit("inf") };
+    };
+    if exp_bits == 0 && mantissa == 0 {
+        if sign { return SrG6Digits { digits: sr_lit(""), exp10: 0, sign: sign, special: sr_lit("-0") }; };
+        return SrG6Digits { digits: sr_lit(""), exp10: 0, sign: sign, special: sr_lit("0") };
+    };
+    let m: u64 = mantissa;
+    let e: i64 = 0;
+    if exp_bits == 0 {
+        e = -1074;
+    } else {
+        m = mantissa | 4503599627370496;
+        e = (exp_bits as i64) - 1075;
+    };
+    let limbs: Vec<u64> = Vec::new();
+    limbs.push(m % 1000000000);
+    limbs.push((m / 1000000000) % 1000000000);
+    limbs.push(m / 1000000000000000000);
+    if e >= 0 {
+        let i: i64 = 0;
+        while i < e { limbs = sr_big_mul_small(limbs, 2); i = i + 1; };
+    } else {
+        let i: i64 = 0;
+        while i < (0 - e) { limbs = sr_big_mul_small(limbs, 5); i = i + 1; };
+    };
+    let digits: Str = sr_big_digits(limbs);
+    let exp10: i64 = (digits.len as i64) - 1;
+    if e < 0 { exp10 = exp10 + e; };
+    return SrG6Digits { digits: digits, exp10: exp10, sign: sign, special: sr_lit("") };
+}
+
+struct SrG6Round {
+    keep: Str,
+    exp10: i64,
+}
+
+fn sr_g6_round(digits: Str, exp10: i64) -> SrG6Round {
+    if digits.len <= 6 {
+        return SrG6Round { keep: digits, exp10: exp10 };
+    };
+    let keep: Str = str_sub(digits, 0, 6);
+    let first_rest: u8 = str_byte(digits, 6);
+    let sticky: bool = false;
+    let i: u64 = 7;
+    while i < digits.len {
+        if str_byte(digits, i) != 48 { sticky = true; };
+        i = i + 1;
+    }
+    let up: bool = false;
+    if first_rest > 53 { up = true; };
+    if first_rest == 53 && sticky { up = true; };
+    if first_rest == 53 && !sticky && (str_byte(keep, 5) % 2) == 1 { up = true; };
+    if up {
+        let n: i64 = sr_parse_small(keep) + 1;
+        if n >= 1000000 {
+            return SrG6Round { keep: sr_lit("100000"), exp10: exp10 + 1 };
+        };
+        keep = sr_i64_s(n);
+        while keep.len < 6 { keep = str_cat(sr_lit("0"), keep); };
+    };
+    return SrG6Round { keep: keep, exp10: exp10 };
+}
+
+fn sr_g6(x: f64) -> Str {
+    let d: SrG6Digits = sr_g6_digits(x);
+    if d.special.len > 0 { return d.special; };
+    let r: SrG6Round = sr_g6_round(d.digits, d.exp10);
+    let body: Str = sr_g6_format(r.keep, r.exp10);
+    if d.sign { return str_cat(sr_lit("-"), body); };
+    return body;
+}
+
+fn sr_parse_small(s: Str) -> i64 {
+    let n: i64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        n = n * 10 + ((str_byte(s, i) - 48) as i64);
+        i = i + 1;
+    }
+    return n;
+}
+
+fn sr_g6_format(digits: Str, exp10: i64) -> Str {
+    if exp10 < -4 || exp10 >= 6 {
+        let mant: Str = sr_strip_trailing_zeros(str_cat(str_cat(str_sub(digits, 0, 1), sr_lit(".")), str_sub(digits, 1, digits.len - 1)));
+        let esign: Str = if exp10 < 0 { sr_lit("-") } else { sr_lit("+") };
+        let ea: i64 = if exp10 < 0 { 0 - exp10 } else { exp10 };
+        let edigits: Str = sr_i64_s(ea);
+        if edigits.len < 2 { edigits = str_cat(sr_lit("0"), edigits); };
+        return str_cat(str_cat(mant, sr_lit("e")), str_cat(esign, edigits));
+    };
+    if exp10 >= 0 {
+        let int_part: Str = str_sub(digits, 0, (exp10 + 1) as u64);
+        let frac_part: Str = sr_lit("");
+        if digits.len > (exp10 + 1) as u64 {
+            frac_part = sr_strip_trailing_zeros(str_sub(digits, (exp10 + 1) as u64, digits.len - (exp10 + 1) as u64));
+        };
+        if frac_part.len == 0 { return int_part; };
+        return str_cat(str_cat(int_part, sr_lit(".")), frac_part);
+    };
+    let zeros: Str = sr_lit("");
+    let i: i64 = 0;
+    while i < (0 - exp10 - 1) { zeros = str_cat(zeros, sr_lit("0")); i = i + 1; };
+    let frac_part: Str = sr_strip_trailing_zeros(digits);
+    return str_cat(str_cat(sr_lit("0."), zeros), frac_part);
+}
+
+// "%g" strips zeros after the point; a bare "." goes too.
+fn sr_strip_trailing_zeros(s: Str) -> Str {
+    let hi: u64 = s.len;
+    while hi > 0 && str_byte(s, hi - 1) == 48 { hi = hi - 1; };
+    if hi > 0 && str_byte(s, hi - 1) == 46 { hi = hi - 1; };
+    return str_sub(s, 0, hi);
+}
+
+fn sr_notice(output: SrOutput, timeout_ms: Option<i64>) -> Option<Str> {
+    return match output.killed {
+        Some(k) => { Some(k) },
+        None => {
+            if output.timeout {
+                let after: Str = sr_lit("");
+                match timeout_ms {
+                    Some(t) => {
+                        if t != 0 {
+                            let seconds: f64 = (t as f64) / 1000.0;
+                            let ti: i64 = seconds as i64;
+                            let rendered: Str = if (ti as f64) == seconds {
+                                sr_i64_s(ti)
+                            } else {
+                                sr_g6(seconds)
+                            };
+                            after = str_cat(str_cat(sr_lit(" after "), rendered), sr_lit(" seconds"));
+                        };
+                    },
+                    None => {}
+                };
+                Some(str_cat(
+                    str_cat(sr_lit("Command timed out"), after),
+                    str_cat(sr_lit(". If it needs longer and isn't waiting for input, rerun with a larger timeout.\nExit code: "), sr_exit_code(output))))
+            } else if sr_has_signal(output) || sr_failed_exit(output) {
+                Some(str_cat(sr_lit("Exit code: "), sr_exit_code(output)))
+            } else {
+                None
+            }
+        }
+    };
+}
+
+fn sr_has_signal(output: SrOutput) -> bool {
+    return match output.signal { Some(s) => { true }, None => { false } };
+}
+
+fn sr_failed_exit(output: SrOutput) -> bool {
+    return match output.exit { Some(e) => { e != 0 }, None => { false } };
+}
+
+fn sr_pair(key: string, value: JsonE) -> JsonEPair {
+    return JsonEPair { key: sr_lit(key), value: value };
+}
+
+// Single-push helpers: each Vec<JsonEPair> push inlines an
+// element deep copy in SA, so pushes are funneled through
+// one-site helpers to stay under the SA function-size limit.
+fn sr_push_pair(meta: Vec<JsonEPair>, pair: JsonEPair) -> Vec<JsonEPair> {
+    meta.push(pair);
+    return meta;
+}
+
+fn sr_push_text(meta: Vec<JsonEPair>, key: string, value: Str) -> Vec<JsonEPair> {
+    return sr_push_pair(meta, sr_pair(key, JsonE::Text(value)));
+}
+
+fn sr_push_bool(meta: Vec<JsonEPair>, key: string, value: bool) -> Vec<JsonEPair> {
+    return sr_push_pair(meta, sr_pair(key, JsonE::Bool(value)));
+}
+
+fn sr_push_num(meta: Vec<JsonEPair>, key: string, raw: Str) -> Vec<JsonEPair> {
+    return sr_push_pair(meta, sr_pair(key, JsonE::Number(raw)));
+}
+
+fn sr_append_pairs(meta: Vec<JsonEPair>, more: Vec<JsonEPair>) -> Vec<JsonEPair> {
+    let i: i64 = 0;
+    while i < len(more) {
+        meta.push(more[i]);
+        i = i + 1;
+    }
+    return meta;
+}
+
+fn sr_metadata(output: SrOutput) -> Vec<JsonEPair> {
+    let out: Vec<JsonEPair> = Vec::new();
+    out = sr_push_bool(out, "truncated", output.truncated);
+    match output.exit {
+        Some(e) => { out = sr_push_num(out, "exit", sr_i64_s(e)); },
+        None => {}
+    };
+    match output.signal {
+        Some(s) => { out = sr_push_text(out, "signal", s); },
+        None => {}
+    };
+    if output.timeout { out = sr_push_bool(out, "timeout", true); };
+    match output.killed {
+        Some(k) => { out = sr_push_bool(out, "killed", true); },
+        None => {}
+    };
+    return out;
+}
+
+// JS string length (UTF-16 code units).
+fn sr_utf16_length(s: Str) -> i64 {
+    let acc: i64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b < 128 { i = i + 1; acc = acc + 1; }
+        else if b < 224 { i = i + 2; acc = acc + 1; }
+        else if b < 240 { i = i + 3; acc = acc + 1; }
+        else { i = i + 4; acc = acc + 2; };
+    }
+    return acc;
+}
+
+fn sr_background_metadata(output: SrOutput) -> Vec<JsonEPair> {
+    let text: Str = if output.output.len > 0 { output.output } else { sr_no_output(output.exit) };
+    let out: Vec<JsonEPair> = Vec::new();
+    return sr_push_num(out, "outputLength", sr_i64_s(sr_utf16_length(text)));
+}
+
+fn sr_clone_output(output: &SrOutput) -> SrOutput {
+    return SrOutput {
+        output: output.output,
+        truncated: output.truncated,
+        exit: output.exit,
+        signal: output.signal,
+        timeout: output.timeout,
+        killed: output.killed,
+    };
+}
+
+fn sr_background_render(attributes: Str, body: Str) -> Str {
+    return str_cat(
+        str_cat(sr_lit("<background-result "), attributes),
+        str_cat(str_cat(sr_lit(">\n"), body), sr_lit("\n</background-result>")));
+}
+
+struct SrNotification {
+    text: Str,
+    metadata: Vec<JsonEPair>,
+}
+
+fn sr_notification(shell_id: Str, job_id: Option<Str>, command: Str, state: Str, text: Str, output: Option<SrOutput>) -> SrNotification {
+    let id: Str = match job_id { Some(j) => { j }, None => { shell_id } };
+    let attrs: Str = str_cat(
+        str_cat(sr_lit("kind=\"shell\" id=\""), id),
+        str_cat(str_cat(sr_lit("\" state=\""), state),
+            str_cat(str_cat(sr_lit("\" command=\""), command), sr_lit("\""))));
+    let meta: Vec<JsonEPair> = Vec::new();
+    meta = sr_push_text(meta, "source", sr_lit("shell"));
+    meta = sr_push_text(meta, "shellID", shell_id);
+    match job_id {
+        Some(j) => { meta = sr_push_text(meta, "jobID", j); },
+        None => {}
+    };
+    meta = sr_push_text(meta, "state", state);
+    match output {
+        Some(o) => {
+            meta = sr_append_pairs(meta, sr_metadata(sr_clone_output(&o)));
+            match job_id {
+                Some(j) => {
+                    meta = sr_append_pairs(meta, sr_background_metadata(o));
+                },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    return SrNotification { text: sr_background_render(attrs, text), metadata: meta };
+}
+
+fn sr_user_notification(result: SrResult) -> SrNotification {
+    let captured: SrOutput = sr_output(result);
+    let status: Str = sr_lit("");
+    let has_status: bool = false;
+    if str_equal(result.info.status, sr_lit("killed")) {
+        status = sr_lit("Cancelled");
+        has_status = true;
+    } else if sr_exit_is_zero(captured) {
+        has_status = false;
+    } else {
+        match sr_notice(captured, None) {
+            Some(n) => { status = n; has_status = true; },
+            None => { status = sr_lit("Exit code: unknown"); has_status = true; }
+        };
+    };
+    let first: Str = if captured.output.len > 0 { captured.output } else { sr_no_output(captured.exit) };
+    let body: Str = first;
+    if has_status && status.len > 0 {
+        if body.len > 0 {
+            body = str_cat(str_cat(body, sr_lit("\n\n")), status);
+        } else {
+            body = status;
+        };
+    };
+    let state: Str = if str_equal(result.info.status, sr_lit("killed")) { sr_lit("cancelled") } else { sr_lit("completed") };
+    let msg: SrNotification = sr_notification(result.info.id, None, result.info.command, state, body, Some(captured));
+    return SrNotification {
+        text: str_cat(sr_lit("The following shell command was executed by the user:\n"), msg.text),
+        metadata: msg.metadata,
+    };
+}
+
+fn sr_exit_is_zero(output: SrOutput) -> bool {
+    return match output.exit { Some(e) => { e == 0 }, None => { false } };
+}

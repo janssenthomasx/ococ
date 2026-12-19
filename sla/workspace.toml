@@ -66,4 +66,6 @@ members = [
     "shell_result",
     "debug_log",
     "shell_select",
+    "ai_media_outcomes",
+    "session_blob",
 ]

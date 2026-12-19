@@ -1,0 +1,4 @@
+name = "shell_result"
+deps = ["str_util", "json", "float_bits_util"]
+entry = "src/shell_result.sla"
+oracle = "lib/shell_result.ml + lib/json.ml (real modules)"

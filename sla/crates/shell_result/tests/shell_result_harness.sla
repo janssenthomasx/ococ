@@ -1,0 +1,199 @@
+// Differential harness for shell_result.
+@import "../src/shell_result.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92); out.push(92);
+        } else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+
+fn line(label: Str, value: Str) {
+    str_print(label);
+    str_print(sr_lit("="));
+    str_print(esc(value));
+    println("");
+}
+
+fn opt_line(label: string, value: Option<Str>) {
+    let l: Str = sr_lit(label);
+    match value {
+        Some(v) => { line(l, v) },
+        None => { line(l, sr_lit("<none>")) }
+    };
+}
+
+fn canon(v: JsonE) -> Str {
+    return match v {
+        JsonE::Null => { sr_lit("null") },
+        JsonE::Bool(b) => { if b { sr_lit("true") } else { sr_lit("false") } },
+        JsonE::Number(raw) => { str_cat(sr_lit("num:"), raw) },
+        JsonE::Text(s) => { str_cat(sr_lit("str:"), s) },
+        JsonE::Arr(items) => { sr_lit("arr") },
+        JsonE::Obj(fields) => { sr_lit("obj") }
+    };
+}
+
+fn meta_s(meta: Vec<JsonEPair>) -> Str {
+    let out: Str = sr_lit("");
+    let i: i64 = 0;
+    while i < len(meta) {
+        if i > 0 { out = str_cat(out, sr_lit(",")); };
+        out = str_cat(str_cat(out, meta[i].key), str_cat(sr_lit(":"), canon(meta[i].value)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn info(id: string, status: string, exit: Option<i64>, signal: Option<Str>) -> SrInfo {
+    return SrInfo {
+        id: sr_lit(id), status: sr_lit(status), command: sr_lit("ls -la"), cwd: sr_lit("/tmp"),
+        shell: sr_lit("/bin/bash"), file: sr_lit("/tmp/out.txt"), exit: exit, signal: signal,
+    };
+}
+
+fn cap(output: string, truncated: bool, killed: Option<Str>) -> Option<SrCapture> {
+    return Some(SrCapture { output: sr_lit(output), truncated: truncated, killed: killed });
+}
+
+fn out_s(o: SrOutput) -> Str {
+    let s: Str = str_cat(sr_lit("out="), o.output);
+    s = str_cat(s, str_cat(sr_lit("|trunc="), bool_s(o.truncated)));
+    s = str_cat(s, str_cat(sr_lit("|exit="), opt_i(o.exit, 0)));
+    s = str_cat(s, str_cat(sr_lit("|sig="), opt_s(o.signal)));
+    s = str_cat(s, str_cat(sr_lit("|to="), bool_s(o.timeout)));
+    s = str_cat(s, str_cat(sr_lit("|killed="), opt_s(o.killed)));
+    return s;
+}
+
+fn bool_s(b: bool) -> Str { if b { return sr_lit("true"); }; return sr_lit("false"); }
+
+fn opt_i(v: Option<i64>, _t: i64) -> Str {
+    return match v { Some(n) => { sr_i64_s(n) }, None => { sr_lit("<none>") } };
+}
+
+fn opt_s(v: Option<Str>) -> Str {
+    return match v { Some(s) => { s }, None => { sr_lit("<none>") } };
+}
+
+fn notice_case(label: string, o: SrOutput, t: Option<i64>) {
+    opt_line(label, sr_notice(o, t));
+}
+
+fn main() {
+    opt_line("no_output_0", Some(sr_no_output(Some(0))));
+    opt_line("no_output_3", Some(sr_no_output(Some(3))));
+    opt_line("no_output_none", Some(sr_no_output(None)));
+
+    let un: SrUnavailable = sr_unavailable();
+    line(sr_lit("unavailable"), str_cat(un.output, str_cat(sr_lit("|"), str_cat(sr_i64_s(un.cursor), str_cat(sr_lit("|"), sr_i64_s(un.size))))));
+
+    let r1: SrResult = SrResult { info: info("s1", "completed", Some(0), None), capture: cap("hello\n", false, None) };
+    line(sr_lit("output_r1"), out_s(sr_output(r1)));
+    let r2: SrResult = SrResult { info: info("s2", "timeout", None, Some(sr_lit("SIGTERM"))), capture: None };
+    line(sr_lit("output_r2"), out_s(sr_output(r2)));
+    let r3: SrResult = SrResult { info: info("s3", "killed", None, Some(sr_lit("SIGKILL"))), capture: cap("partial", true, Some(sr_lit("killed by user"))) };
+    line(sr_lit("output_r3"), out_s(sr_output(r3)));
+
+    int_case("int_r1", r1);
+    int_case("int_r2", r2);
+    int_case("int_r3", r3);
+    let r4: SrResult = SrResult { info: info("s4", "running", None, None), capture: cap("", false, None) };
+    int_case("int_r4", r4);
+    let r5: SrResult = SrResult { info: info("s5", "running", None, None), capture: cap("abc\n\n", false, None) };
+    int_case("int_r5", r5);
+    let r6: SrResult = SrResult { info: info("s6", "completed", Some(0), None), capture: cap("no-newline", false, None) };
+    int_case("int_r6", r6);
+
+    line(sr_lit("sig_kill"), opt_i(sr_signal_number(sr_lit("SIGKILL")), 0));
+    line(sr_lit("sig_iot"), opt_i(sr_signal_number(sr_lit("SIGIOT")), 0));
+    line(sr_lit("sig_poll"), opt_i(sr_signal_number(sr_lit("SIGPOLL")), 0));
+    line(sr_lit("sig_lower"), opt_i(sr_signal_number(sr_lit("sigterm")), 0));
+    line(sr_lit("sig_bogus"), opt_i(sr_signal_number(sr_lit("SIGBOGUS")), 0));
+    line(sr_lit("sig_empty"), opt_i(sr_signal_number(sr_lit("")), 0));
+
+    line(sr_lit("exitcode_0"), sr_exit_code(sr_output(r1)));
+    line(sr_lit("exitcode_sigterm"), sr_exit_code(sr_output(r2)));
+    line(sr_lit("exitcode_sigkill"), sr_exit_code(sr_output(r3)));
+    let r7: SrResult = SrResult { info: info("s7", "completed", None, Some(sr_lit("SIGBOGUS"))), capture: None };
+    line(sr_lit("exitcode_bogus"), sr_exit_code(sr_output(r7)));
+    let r8: SrResult = SrResult { info: info("s8", "completed", None, None), capture: None };
+    line(sr_lit("exitcode_none"), sr_exit_code(sr_output(r8)));
+
+    notice_case("notice_ok", sr_output(r1), None);
+    notice_case("notice_timeout_1500", sr_output(r2), Some(1500));
+    notice_case("notice_timeout_2000", sr_output(r2), Some(2000));
+    notice_case("notice_timeout_none", sr_output(r2), None);
+    notice_case("notice_timeout_0", sr_output(r2), Some(0));
+    notice_case("notice_timeout_123456", sr_output(r2), Some(123456));
+    notice_case("notice_timeout_1234567", sr_output(r2), Some(1234567));
+    notice_case("notice_timeout_100", sr_output(r2), Some(100));
+    notice_case("notice_timeout_1", sr_output(r2), Some(1));
+    notice_case("notice_timeout_999999", sr_output(r2), Some(999999));
+    notice_case("notice_timeout_1234565", sr_output(r2), Some(1234565));
+    notice_case("notice_timeout_1234575", sr_output(r2), Some(1234575));
+    notice_case("notice_timeout_2500", sr_output(r2), Some(2500));
+    notice_case("notice_timeout_100000000", sr_output(r2), Some(100000000));
+    notice_case("notice_killed", sr_output(r3), None);
+    let r9: SrResult = SrResult { info: info("s9", "completed", Some(2), None), capture: cap("err\n", false, None) };
+    notice_case("notice_exit2", sr_output(r9), None);
+    notice_case("notice_sigonly", sr_output(r7), None);
+
+    line(sr_lit("meta_r1"), meta_s(sr_metadata(sr_output(r1))));
+    line(sr_lit("meta_r2"), meta_s(sr_metadata(sr_output(r2))));
+    line(sr_lit("meta_r3"), meta_s(sr_metadata(sr_output(r3))));
+    line(sr_lit("meta_r9"), meta_s(sr_metadata(sr_output(r9))));
+
+    line(sr_lit("utf16_ascii"), sr_i64_s(sr_utf16_length(sr_lit("hello"))));
+    line(sr_lit("utf16_empty"), sr_i64_s(sr_utf16_length(sr_lit(""))));
+    line(sr_lit("utf16_mixed"), sr_i64_s(sr_utf16_length(utf16_sample())));
+    line(sr_lit("bgmeta_r1"), meta_s(sr_background_metadata(sr_output(r1))));
+    let r10: SrResult = SrResult { info: info("s10", "completed", Some(0), None), capture: cap("", false, None) };
+    line(sr_lit("bgmeta_empty"), meta_s(sr_background_metadata(sr_output(r10))));
+
+    line(sr_lit("render"), sr_background_render(sr_lit("a=\"1\""), sr_lit("body")));
+
+    notif_case("notif_plain", sr_notification(sr_lit("s1"), None, sr_lit("ls"), sr_lit("completed"), sr_lit("done"), None));
+    notif_case("notif_job", sr_notification(sr_lit("s1"), Some(sr_lit("job9")), sr_lit("ls -la"), sr_lit("completed"), sr_lit("done"), Some(sr_output(r1))));
+    notif_case("notif_nojob_out", sr_notification(sr_lit("s2"), None, sr_lit("sleep 9"), sr_lit("timeout"), sr_lit("t"), Some(sr_output(r2))));
+
+    notif_case("user_r1", sr_user_notification(r1));
+    notif_case("user_r3", sr_user_notification(r3));
+    notif_case("user_r9", sr_user_notification(r9));
+    notif_case("user_r10", sr_user_notification(r10));
+    notif_case("user_r8", sr_user_notification(r8));
+}
+
+fn int_case(label: string, r: SrResult) {
+    let v: SrInterrupted = sr_interrupted(r);
+    line(sr_lit(label), str_cat(str_cat(sr_lit("o="), v.output), str_cat(sr_lit("|n="), str_cat(v.notice, str_cat(sr_lit("|m="), v.message)))));
+}
+
+fn notif_case(label: string, n: SrNotification) {
+    line(sr_lit(label), str_cat(str_cat(sr_lit("t="), n.text), str_cat(sr_lit("|m="), meta_s(n.metadata))));
+}
+
+fn utf16_sample() -> Str {
+    // "a" + U+00E9 (2 bytes) + U+4E2D (3 bytes) + U+1F600 (4 bytes)
+    let v: Vec<u8> = Vec::new();
+    v.push(97);
+    v.push(195); v.push(169);
+    v.push(228); v.push(184); v.push(173);
+    v.push(240); v.push(159); v.push(152); v.push(128);
+    return str_from_vec(v);
+}
