@@ -1,0 +1,114 @@
+// Model_ref -- SLA port of lib/model_ref.ml (opencode Model.Ref /
+// Model.parse). Behavior-equivalent: same accept/reject decisions,
+// same field values, same error message text. OCaml `string` maps
+// to Str (see str_util.sla); OCaml `(string * string)` maps to
+// ModelPair (SLA has no tuple types yet, see GAPS.md);
+// OCaml `failwith message` in parse_exn maps to panic(9101)
+// because SLA panics carry no message (see GAPS.md) -- the success
+// path is identical, the failure message is not observable.
+@import "str_util.sla"
+
+struct ModelRef {
+    provider_id: Str,
+    model_id: Str,
+    variant: Option<Str>,
+}
+
+struct ModelPair {
+    provider: Str,
+    model: Str,
+}
+
+fn model_ref_make(provider_id: Str, model_id: Str, variant: Option<Str>) -> ModelRef {
+    return ModelRef { provider_id: provider_id, model_id: model_id, variant: variant };
+}
+
+fn model_ref_invalid(input: Str) -> Str {
+    return str_cat(str_from_string("Invalid model reference: "), input);
+}
+
+fn model_ref_contains_hash(s: Str) -> bool {
+    return str_contains_byte(s, 35);
+}
+
+fn model_ref_parse(input: Str) -> Result<ModelRef, Str> {
+    let slash: i64 = str_find_byte(input, 0, 47);
+    if slash <= 0 { return Err(model_ref_invalid(input)); };
+    let provider_id: Str = str_sub(input, 0, slash as u64);
+    let rest_start: u64 = (slash + 1) as u64;
+    let hash: i64 = str_find_byte(input, rest_start, 35);
+    let model_id: Str = str_empty();
+    let variant: Option<Str> = None;
+    if hash < 0 {
+        model_id = str_sub(input, rest_start, input.len - rest_start);
+    } else {
+        model_id = str_sub(input, rest_start, (hash as u64) - rest_start);
+        variant = Some(str_sub(input, (hash + 1) as u64, input.len - (hash + 1) as u64));
+    };
+    let variant_bad: bool = false;
+    match variant {
+        Some(v) => {
+            if v.len == 0 || model_ref_contains_hash(v) { variant_bad = true; };
+        },
+        None => {}
+    }
+    if model_id.len == 0 || model_ref_contains_hash(provider_id) || variant_bad {
+        return Err(model_ref_invalid(input));
+    };
+    return Ok(ModelRef { provider_id: provider_id, model_id: model_id, variant: variant });
+}
+
+fn model_ref_parse_exn(input: Str) -> ModelRef {
+    let r: Result<ModelRef, Str> = model_ref_parse(input);
+    if r.is_ok() { return r.unwrap(); };
+    // OCaml: failwith message. SLA panic carries no message (GAPS.md).
+    panic(9101);
+    return ModelRef { provider_id: str_empty(), model_id: str_empty(), variant: None };
+}
+
+fn model_ref_to_string(r: ModelRef) -> Str {
+    let base: Str = str_cat(str_cat(r.provider_id, str_from_string("/")), r.model_id);
+    return match r.variant {
+        Some(v) => { str_cat(str_cat(base, str_from_string("#")), v) },
+        None => { base }
+    };
+}
+
+fn model_ref_equal(a: ModelRef, b: ModelRef) -> bool {
+    if !str_equal(a.provider_id, b.provider_id) { return false; };
+    if !str_equal(a.model_id, b.model_id) { return false; };
+    return match a.variant {
+        Some(av) => {
+            match b.variant {
+                Some(bv) => { str_equal(av, bv) },
+                None => { false }
+            }
+        },
+        None => {
+            match b.variant {
+                Some(bv) => { false },
+                None => { true }
+            }
+        }
+    };
+}
+
+fn model_ref_parse_model(input: Str) -> ModelPair {
+    let slash: i64 = str_find_byte(input, 0, 47);
+    if slash < 0 {
+        return ModelPair { provider: input, model: str_empty() };
+    };
+    return ModelPair {
+        provider: str_sub(input, 0, slash as u64),
+        model: str_sub(input, (slash + 1) as u64, input.len - (slash + 1) as u64),
+    };
+}
+
+// Native-string entry points (copy into Str first).
+fn model_ref_parse_string(input: string) -> Result<ModelRef, Str> {
+    return model_ref_parse(str_from_string(input));
+}
+
+fn model_ref_parse_model_string(input: string) -> ModelPair {
+    return model_ref_parse_model(str_from_string(input));
+}

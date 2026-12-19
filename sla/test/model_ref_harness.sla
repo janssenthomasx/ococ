@@ -1,0 +1,212 @@
+// Differential harness for sla/model_ref.sla. Prints canonical
+// lines; sla/test/model_ref_oracle.ml prints the identical format
+// from the OCaml original. Compare with run_model_ref_diff.sh.
+@import "../model_ref.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn idx_str(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn ref_canon(r: ModelRef) -> Str {
+    let s: Str = lit("(");
+    s = str_cat(s, esc(r.provider_id));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, esc(r.model_id));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_esc(r.variant));
+    s = str_cat(s, lit(")"));
+    return s;
+}
+
+fn bytes_input() -> Str {
+    // "p/m\0x" -- NUL byte inside the model id.
+    let v: Vec<u8> = Vec::new();
+    v.push(112);
+    v.push(47);
+    v.push(109);
+    v.push(0);
+    v.push(120);
+    return str_from_vec(v);
+}
+
+fn build_inputs() -> Vec<Str> {
+    let inputs: Vec<Str> = Vec::new();
+    inputs.push(lit(""));
+    inputs.push(lit("model"));
+    inputs.push(lit("/model"));
+    inputs.push(lit("provider/"));
+    inputs.push(lit("provider/model#"));
+    inputs.push(lit("provider/model#a#b"));
+    inputs.push(lit("pro#vider/model"));
+    inputs.push(lit("anthropic/claude-sonnet-4-5"));
+    inputs.push(lit("openrouter/anthropic/claude-sonnet-4.5#high"));
+    inputs.push(lit("a/b/c/d"));
+    inputs.push(lit("a/b#c/d"));
+    inputs.push(lit("a#/b"));
+    inputs.push(lit("#a/b"));
+    inputs.push(lit("a/#b"));
+    inputs.push(lit("a/b##"));
+    inputs.push(lit("/"));
+    inputs.push(lit("//"));
+    inputs.push(lit("a//b"));
+    inputs.push(lit("a/b#v#"));
+    inputs.push(bytes_input());
+    inputs.push(lit("é/m"));
+    inputs.push(lit("p/mé#vé"));
+    inputs.push(lit(" p / m "));
+    inputs.push(lit("a/b#c#d"));
+    inputs.push(lit("##"));
+    inputs.push(lit("#"));
+    inputs.push(lit("a#"));
+    inputs.push(lit("/#"));
+    inputs.push(lit("a/b\nc"));
+    inputs.push(lit("a\tb/c"));
+    inputs.push(lit("a\\b/c"));
+    inputs.push(lit("x/y#z"));
+    return inputs;
+}
+
+fn run_inputs(inputs: Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(inputs) {
+        let input: Str = inputs[i];
+        let line: Str = lit("P");
+        line = str_cat(line, idx_str(i));
+        line = str_cat(line, lit(" in="));
+        line = str_cat(line, esc(input));
+        match model_ref_parse(input) {
+            Ok(r) => {
+                line = str_cat(line, lit(" -> OK "));
+                line = str_cat(line, ref_canon(r));
+                line = str_cat(line, lit(" ts="));
+                line = str_cat(line, esc(model_ref_to_string(r)));
+            },
+            Err(e) => {
+                line = str_cat(line, lit(" -> ERR "));
+                line = str_cat(line, esc(e));
+            }
+        }
+        str_println(line);
+
+        let pm: ModelPair = model_ref_parse_model(input);
+        let line2: Str = lit("M");
+        line2 = str_cat(line2, idx_str(i));
+        line2 = str_cat(line2, lit(" in="));
+        line2 = str_cat(line2, esc(input));
+        line2 = str_cat(line2, lit(" -> p="));
+        line2 = str_cat(line2, esc(pm.provider));
+        line2 = str_cat(line2, lit(" m="));
+        line2 = str_cat(line2, esc(pm.model));
+        str_println(line2);
+
+        let line3: Str = lit("X");
+        line3 = str_cat(line3, idx_str(i));
+        line3 = str_cat(line3, lit(" in="));
+        line3 = str_cat(line3, esc(input));
+        if model_ref_parse(input).is_ok() {
+            line3 = str_cat(line3, lit(" -> OK ts="));
+            line3 = str_cat(line3, esc(model_ref_to_string(model_ref_parse_exn(input))));
+        } else {
+            line3 = str_cat(line3, lit(" -> EXN"));
+        };
+        str_println(line3);
+
+        i = i + 1;
+    }
+}
+
+fn run_makes() {
+    let makes: Vec<ModelRef> = Vec::new();
+    makes.push(model_ref_make(lit("p"), lit("m"), None));
+    makes.push(model_ref_make(lit("p"), lit("m"), Some(lit("v"))));
+    makes.push(model_ref_make(lit(""), lit(""), None));
+    makes.push(model_ref_make(lit("p/x"), lit("m#y"), Some(lit(""))));
+    makes.push(model_ref_make(lit("é"), lit("mé"), Some(lit("vé"))));
+    let j: i64 = 0;
+    while j < len(makes) {
+        let r: ModelRef = makes[j];
+        let line: Str = lit("K");
+        line = str_cat(line, idx_str(j));
+        line = str_cat(line, lit(" "));
+        line = str_cat(line, ref_canon(r));
+        line = str_cat(line, lit(" ts="));
+        line = str_cat(line, esc(model_ref_to_string(r)));
+        str_println(line);
+        j = j + 1;
+    }
+}
+
+fn run_equals() {
+    let ea: Vec<ModelRef> = Vec::new();
+    let eb: Vec<ModelRef> = Vec::new();
+    ea.push(model_ref_make(lit("a"), lit("b"), None));
+    eb.push(model_ref_make(lit("a"), lit("b"), Some(lit(""))));
+    ea.push(model_ref_make(lit("a"), lit("b"), Some(lit("v"))));
+    eb.push(model_ref_make(lit("a"), lit("b"), Some(lit("v"))));
+    ea.push(model_ref_make(lit("a"), lit("b"), None));
+    eb.push(model_ref_make(lit("a"), lit("c"), None));
+    ea.push(model_ref_make(lit(""), lit(""), None));
+    eb.push(model_ref_make(lit(""), lit(""), None));
+    ea.push(model_ref_make(lit("a/b"), lit("c"), Some(lit("x#y"))));
+    eb.push(model_ref_make(lit("a/b"), lit("c"), Some(lit("x#y"))));
+    ea.push(model_ref_make(lit("a"), lit("b"), Some(lit("v"))));
+    eb.push(model_ref_make(lit("a"), lit("b"), None));
+    let k: i64 = 0;
+    while k < len(ea) {
+        let line: Str = lit("E");
+        line = str_cat(line, idx_str(k));
+        line = str_cat(line, lit(" a="));
+        line = str_cat(line, ref_canon(ea[k]));
+        line = str_cat(line, lit(" b="));
+        line = str_cat(line, ref_canon(eb[k]));
+        line = str_cat(line, lit(" eq="));
+        if model_ref_equal(ea[k], eb[k]) {
+            line = str_cat(line, lit("1"));
+        } else {
+            line = str_cat(line, lit("0"));
+        };
+        str_println(line);
+        k = k + 1;
+    }
+}
+
+fn main() -> i32 {
+    run_inputs(build_inputs());
+    run_makes();
+    run_equals();
+    return 0;
+}

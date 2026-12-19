@@ -1,0 +1,106 @@
+// Str -- byte-string value used by the ococ SLA port.
+//
+// OCaml `string` is an immutable byte sequence (arbitrary bytes,
+// NUL included). The SLA frontend's native `string` type has no
+// substring / slice-to-string conversion yet (see GAPS.md,
+// str_view_coerce), so the port represents OCaml strings as this
+// (ptr, len) pair over an owned buffer, mirroring sla_std/str.sla.
+// All constructors copy into a fresh owned buffer
+// (sa_string_from_bytes / sa_string_concat), so a Str never aliases
+// a caller frame buffer. Buffers are not freed, matching the
+// sla_std Str leak profile; values are immutable by convention.
+@import "sa_std/string.sai"
+@import "sa_std/fmt.sai"
+@import "sa_std/io/io.sai"
+
+struct Str {
+    ptr: u64,
+    len: u64,
+}
+
+fn str_empty() -> Str {
+    let h: u64 = sa_string_from_bytes(STR_PTR(""), 0);
+    return Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) };
+}
+
+// Copy a native SLA string (literal or parameter) into an owned Str.
+fn str_from_string(s: string) -> Str {
+    let h: u64 = sa_string_from_bytes(STR_PTR(s), STR_LEN(s));
+    return Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) };
+}
+
+// Copy bytes out of a Vec<u8> into an owned Str (empty-safe).
+// Vec<u8> elements live in 8-byte slots in this frontend (probed:
+// element i at VEC_AS_PTR+8*i), so the bytes are first packed
+// into a raw buffer; sa_string_from_bytes then copies them out.
+fn str_from_vec(v: Vec<u8>) -> Str {
+    let n: i64 = len(v);
+    if n == 0 { return str_empty(); };
+    let buf = RAW_ALLOC(n + 8);
+    let i: i64 = 0;
+    while i < n {
+        let chunk: u64 = 0;
+        let k: i64 = 0;
+        while k < 8 && i + k < n {
+            chunk = chunk | ((v[i + k] as u64) << ((8 * k) as u64));
+            k = k + 1;
+        }
+        PTR_WRITE_U64(PTR_BYTE_ADD(buf, i), chunk);
+        i = i + 8;
+    }
+    let h: u64 = sa_string_from_bytes(buf, n as u64);
+    return Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) };
+}
+
+// Copying substring: bytes [start, start+count) of s.
+// Callers guarantee the range is in bounds (as OCaml String.sub
+// callers in the ported modules do).
+fn str_sub(s: Str, start: u64, count: u64) -> Str {
+    let h: u64 = sa_string_from_bytes(PTR_BYTE_ADD(s.ptr as ptr, start as i64), count);
+    return Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) };
+}
+
+fn str_cat(a: Str, b: Str) -> Str {
+    let h: u64 = sa_string_concat(a.ptr as ptr, a.len, b.ptr as ptr, b.len);
+    return Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) };
+}
+
+// Raw byte at index i (0..255). Callers guarantee i < s.len.
+fn str_byte(s: Str, i: u64) -> i64 {
+    return PTR_BYTE_AT(s.ptr as ptr, i as i64) as i64;
+}
+
+// First index >= from whose byte equals `byte`, or -1.
+fn str_find_byte(s: Str, from: u64, byte: i64) -> i64 {
+    let i: u64 = from;
+    while i < s.len {
+        if str_byte(s, i) == byte { return i as i64; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn str_contains_byte(s: Str, byte: i64) -> bool {
+    return str_find_byte(s, 0, byte) >= 0;
+}
+
+// Byte-wise equality (OCaml string `=`). Named str_equal, not
+// str_eq: the frontend has a builtin str_eq call form.
+fn str_equal(a: Str, b: Str) -> bool {
+    if a.len != b.len { return false; };
+    let i: u64 = 0;
+    while i < a.len {
+        if str_byte(a, i) != str_byte(b, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn str_print(s: Str) {
+    sa_print_bytes(s.ptr as ptr, s.len);
+}
+
+fn str_println(s: Str) {
+    str_print(s);
+    println("");
+}
