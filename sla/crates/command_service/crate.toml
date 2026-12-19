@@ -1,0 +1,4 @@
+name = "command_service"
+deps = ["str_util"]
+entry = "src/command_service.sla"
+oracle = "lib/command_service.ml"

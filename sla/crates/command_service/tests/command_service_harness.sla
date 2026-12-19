@@ -1,0 +1,122 @@
+@import "../src/command_service.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+fn num(i: i64) -> Str { return str_from_string(format("{}", i)); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn info_canon(info: CommandInfo) -> Str {
+    let out: Str = lit("(");
+    out = str_cat(out, esc(info.name));
+    out = str_cat(out, lit(","));
+    out = str_cat(out, opt_esc(info.description));
+    out = str_cat(out, lit(")"));
+    return out;
+}
+
+fn opt_info_canon(v: Option<CommandInfo>) -> Str {
+    return match v {
+        Some(info) => { info_canon(info) },
+        None => { lit("-") }
+    };
+}
+
+fn list_canon(service: CommandService) -> Str {
+    let infos: Vec<CommandInfo> = command_service_list(service);
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(infos) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, info_canon(infos[i]));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn invocation() -> CommandInvocation {
+    let files: Vec<Str> = Vec::new();
+    files.push(lit("a.txt"));
+    files.push(lit("b.txt"));
+    return command_invocation_new(lit("ses_test"), lit("hello"), files, lit("steer"));
+}
+
+// Host dispatch simulation: execute_id 1 succeeds, 2 fails with the
+// callback message, 3 succeeds only when the invocation is intact.
+fn host_execute(definition: CommandDefinition, inv: CommandInvocation) -> Result<bool, Str> {
+    if definition.execute_id == 1 { return Ok(true); };
+    if definition.execute_id == 2 { return Err(lit("command failed")); };
+    if str_equal(inv.session_id, lit("ses_test"))
+        && str_equal(inv.prompt_text, lit("hello"))
+        && len(inv.prompt_files) == 2
+        && str_equal(inv.delivery, lit("steer")) {
+        return Ok(true);
+    };
+    return Err(lit("bad invocation"));
+}
+
+fn error_canon(e: CommandError) -> Str {
+    let out: Str = lit("err:");
+    out = str_cat(out, esc(command_error_tag(e)));
+    out = str_cat(out, lit(":"));
+    out = str_cat(out, esc(command_error_command(e)));
+    out = str_cat(out, lit(":"));
+    out = str_cat(out, esc(command_error_message(e)));
+    return out;
+}
+
+fn execute_canon(service: CommandService, name: string) -> Str {
+    let name_str: Str = lit(name);
+    return match command_service_execute_lookup(service, name_str) {
+        Err(e) => { error_canon(e) },
+        Ok(definition) => {
+            match command_service_execute_finish(name_str, host_execute(definition, invocation())) {
+                Ok(v) => { lit("ok") },
+                Err(e) => { error_canon(e) }
+            }
+        }
+    };
+}
+
+fn print_line(label: string, body: Str) {
+    str_println(str_cat(lit(label), body));
+}
+
+fn main() -> i32 {
+    let service: CommandService = command_service_create();
+    print_line("S0 list=", list_canon(service));
+    service = command_service_transform_add(service, command_definition_new(lit("goal"), Some(lit("First")), 1));
+    service = command_service_transform_add(service, command_definition_new(lit("other"), None, 3));
+    print_line("S1 list=", list_canon(service));
+    print_line("S1 get-goal=", opt_info_canon(command_service_get(service, lit("goal"))));
+    print_line("S1 get-missing=", opt_info_canon(command_service_get(service, lit("missing"))));
+    service = command_service_transform_add(service, command_definition_new(lit("goal"), Some(lit("Second")), 2));
+    print_line("S2 list=", list_canon(service));
+    print_line("E goal=", execute_canon(service, "goal"));
+    print_line("E other=", execute_canon(service, "other"));
+    print_line("E nope=", execute_canon(service, "nope"));
+    return 0;
+}

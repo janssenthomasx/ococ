@@ -1,0 +1,227 @@
+// Command_service -- SLA port of lib/command_service.ml.
+// Registry semantics are behavior-equivalent: transform-time add
+// replaces an earlier definition with the same name in place,
+// otherwise appends; get/list project to info; execution errors
+// surface as Execution with the callback message, missing commands
+// as NotFound with "Command not found: <name>".
+//
+// Representation mappings (GAPS.md G10): SLA closures cannot be
+// passed or stored and aggregates are by-value copies, so a
+// definition carries an execute_id for host dispatch, add returns
+// the updated service, and execute is two-phase (lookup, then
+// finish with the host callback result). The host dispatch stub
+// traps loudly; it never fabricates a callback result.
+@import "../../str_util/src/str_util.sla"
+
+struct CommandInvocation {
+    session_id: Str,
+    prompt_text: Str,
+    prompt_files: Vec<Str>,
+    delivery: Str,
+}
+
+struct CommandDefinition {
+    name: Str,
+    description: Option<Str>,
+    execute_id: i64,
+}
+
+struct CommandInfo {
+    name: Str,
+    description: Option<Str>,
+}
+
+struct CommandErrorFields {
+    command: Str,
+    message: Str,
+}
+
+enum CommandError {
+    NotFound(CommandErrorFields),
+    Execution(CommandErrorFields),
+}
+
+struct CommandService {
+    definitions: Vec<CommandDefinition>,
+}
+
+fn command_invocation_new(
+    session_id: Str,
+    prompt_text: Str,
+    prompt_files: Vec<Str>,
+    delivery: Str
+) -> CommandInvocation {
+    return CommandInvocation {
+        session_id: session_id,
+        prompt_text: prompt_text,
+        prompt_files: prompt_files,
+        delivery: delivery,
+    };
+}
+
+fn command_definition_new(
+    name: Str,
+    description: Option<Str>,
+    execute_id: i64
+) -> CommandDefinition {
+    return CommandDefinition {
+        name: name,
+        description: description,
+        execute_id: execute_id,
+    };
+}
+
+fn command_error_tag(error: CommandError) -> Str {
+    return match error {
+        CommandError::NotFound(fields) => { str_from_string("Command.NotFoundError") },
+        CommandError::Execution(fields) => { str_from_string("Command.ExecutionError") }
+    };
+}
+
+fn command_error_message(error: CommandError) -> Str {
+    return match error {
+        CommandError::NotFound(fields) => { fields.message },
+        CommandError::Execution(fields) => { fields.message }
+    };
+}
+
+fn command_error_command(error: CommandError) -> Str {
+    return match error {
+        CommandError::NotFound(fields) => { fields.command },
+        CommandError::Execution(fields) => { fields.command }
+    };
+}
+
+fn command_service_create() -> CommandService {
+    return CommandService { definitions: Vec::new() };
+}
+
+fn command_service_has(service: CommandService, name: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(service.definitions) {
+        if str_equal(service.definitions[i].name, name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// editor.add: replace in place when the name exists (every match,
+// mirroring List.map), otherwise append. Returns the updated
+// service because SLA aggregates are by-value copies (G10).
+fn command_service_add(
+    service: CommandService,
+    definition: CommandDefinition
+) -> CommandService {
+    let out: CommandService = service;
+    if command_service_has(out, definition.name) {
+        let i: i64 = 0;
+        while i < len(out.definitions) {
+            if str_equal(out.definitions[i].name, definition.name) {
+                out.definitions[i] = definition;
+            };
+            i = i + 1;
+        }
+    } else {
+        out.definitions.push(definition);
+    };
+    return out;
+}
+
+// transform with a callback cannot be represented (G10); callers
+// apply command_service_add once per editor.add in callback order.
+fn command_service_transform_add(
+    service: CommandService,
+    definition: CommandDefinition
+) -> CommandService {
+    return command_service_add(service, definition);
+}
+
+fn command_info_of(definition: CommandDefinition) -> CommandInfo {
+    return CommandInfo {
+        name: definition.name,
+        description: definition.description,
+    };
+}
+
+fn command_service_find_index(service: CommandService, name: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(service.definitions) {
+        if str_equal(service.definitions[i].name, name) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn command_service_get(service: CommandService, name: Str) -> Option<CommandInfo> {
+    let i: i64 = command_service_find_index(service, name);
+    if i < 0 { return None; };
+    return Some(command_info_of(service.definitions[i]));
+}
+
+fn command_service_list(service: CommandService) -> Vec<CommandInfo> {
+    let out: Vec<CommandInfo> = Vec::new();
+    let i: i64 = 0;
+    while i < len(service.definitions) {
+        out.push(command_info_of(service.definitions[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn command_not_found(name: Str) -> CommandError {
+    return CommandError::NotFound(CommandErrorFields {
+        command: name,
+        message: str_cat(str_from_string("Command not found: "), name),
+    });
+}
+
+// execute, phase 1: resolve the definition (or NotFound). The host
+// runs the callback for definition.execute_id only on Ok.
+fn command_service_execute_lookup(
+    service: CommandService,
+    name: Str
+) -> Result<CommandDefinition, CommandError> {
+    let i: i64 = command_service_find_index(service, name);
+    if i < 0 { return Err(command_not_found(name)); };
+    return Ok(service.definitions[i]);
+}
+
+// execute, phase 2: map the callback result. Ok(true) is the unit
+// success value; Err(message) becomes Execution with that message.
+fn command_service_execute_finish(
+    name: Str,
+    callback_result: Result<bool, Str>
+) -> Result<bool, CommandError> {
+    return match callback_result {
+        Ok(value) => { Ok(true) },
+        Err(message) => {
+            Err(CommandError::Execution(CommandErrorFields {
+                command: name,
+                message: message,
+            }))
+        }
+    };
+}
+
+// Convenience composition for hosts whose callback result is a pure
+// value; side-effecting hosts must use lookup/finish so the
+// callback never runs for a missing command.
+fn command_service_execute_with_callback_result(
+    service: CommandService,
+    name: Str,
+    callback_result: Result<bool, Str>
+) -> Result<bool, CommandError> {
+    return match command_service_execute_lookup(service, name) {
+        Ok(definition) => { command_service_execute_finish(name, callback_result) },
+        Err(error) => { Err(error) }
+    };
+}
+
+// Host callback dispatch is not available in the SLA subset (G10).
+fn command_service_host_execute_stub(
+    execute_id: i64,
+    invocation: CommandInvocation
+) -> Result<bool, Str> {
+    panic(9401);
+    return Ok(true);
+}
