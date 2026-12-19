@@ -47,4 +47,5 @@ members = [
     "ai_job_outcomes",
     "codemode_fetch",
     "oauth_page",
+    "drive_manifest",
 ]

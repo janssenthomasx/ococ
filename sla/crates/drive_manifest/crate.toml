@@ -1,0 +1,4 @@
+name = "drive_manifest"
+deps = ["str_util", "json", "env_util", "filename_util"]
+entry = "src/drive_manifest.sla"
+oracle = "lib/drive_manifest.ml (decode over parsed Json.t; Json.parse stubbed per G14)"

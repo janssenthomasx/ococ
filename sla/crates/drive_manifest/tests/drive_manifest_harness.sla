@@ -1,0 +1,368 @@
+// Differential harness for drive_manifest. The oracle drives
+// the real resolve over temp files under $FIXDIR; this harness
+// supplies the same env assoc and the mirrored read outcomes.
+// The runner rewrites the $FIXDIR prefix in both outputs.
+@import "../src/drive_manifest.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let run_start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            i = i + 1;
+        } else {
+            if i > run_start {
+                out = str_cat(out, str_sub(s, run_start, i - run_start));
+            };
+            if b == 92 {
+                out = str_cat(out, lit("\\\\"));
+            } else {
+                out = str_cat(out, esc_byte(b));
+            };
+            i = i + 1;
+            run_start = i;
+        };
+    }
+    if s.len > run_start {
+        out = str_cat(out, str_sub(s, run_start, s.len - run_start));
+    };
+    return out;
+}
+
+fn esc_byte(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(92);
+    v.push(120);
+    let hi: i64 = b >> 4;
+    let lo: i64 = b & 15;
+    if hi < 10 { v.push((48 + hi) as u8); } else { v.push((87 + hi) as u8); };
+    if lo < 10 { v.push((48 + lo) as u8); } else { v.push((87 + lo) as u8); };
+    return str_from_vec(v);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn bool_s(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn i64_s(n: i64) -> Str {
+    if n == 0 { return lit("0"); };
+    let neg: bool = n < 0;
+    let m: i64 = n;
+    if neg { m = 0 - n; };
+    let out: Vec<u8> = Vec::new();
+    while m > 0 {
+        out.push((48 + m % 10) as u8);
+        m = m / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    if neg { rev.push(45); };
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn line2(label: string, value: Str) {
+    str_println(str_cat(str_cat(lit(label), lit("=")), value));
+}
+
+fn manifest_dump(m: DriveManifest) -> Str {
+    let out: Str = str_cat(lit("ui="), esc(m.ui));
+    out = str_cat(out, lit(",backend="));
+    out = str_cat(out, esc(m.backend));
+    out = str_cat(out, lit(",viewport="));
+    out = str_cat(out, viewport_dump(m.viewport));
+    out = str_cat(out, lit(",timeline="));
+    out = str_cat(out, opt_str_dump(m.timeline));
+    return out;
+}
+
+fn viewport_dump(v: Option<DriveViewport>) -> Str {
+    return match v {
+        Some(vp) => {
+            str_cat(str_cat(str_cat(lit("("), i64_s(vp.cols)), lit(",")), str_cat(i64_s(vp.rows), lit(")")))
+        },
+        None => { lit("None") }
+    };
+}
+
+fn opt_str_dump(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { str_cat(str_cat(lit("Some("), esc(s)), lit(")")) },
+        None => { lit("None") }
+    };
+}
+
+fn error_dump(e: DriveError) -> Str {
+    let out: Str = str_cat(lit("reason="), esc(e.reason));
+    out = str_cat(out, lit(",path="));
+    out = str_cat(out, opt_str_dump(e.path));
+    out = str_cat(out, lit(",message="));
+    out = str_cat(out, esc(e.message));
+    return out;
+}
+
+fn resolve_dump(r: Result<DriveManifest, DriveError>) -> Str {
+    return match r {
+        Ok(m) => { str_cat(lit("Ok("), str_cat(manifest_dump(m), lit(")"))) },
+        Err(e) => { str_cat(lit("Error("), str_cat(error_dump(e), lit(")"))) }
+    };
+}
+
+fn decode_dump(r: Result<DriveManifest, Str>) -> Str {
+    return match r {
+        Ok(m) => { str_cat(lit("Ok("), str_cat(manifest_dump(m), lit(")"))) },
+        Err(msg) => { str_cat(str_cat(lit("Error("), esc(msg)), lit(")")) }
+    };
+}
+
+fn fixdir() -> Str {
+    return match sys_getenv_opt(lit("FIXDIR")) {
+        Some(v) => { v },
+        None => { lit("/fix") }
+    };
+}
+
+fn env0() -> Vec<EnvPair> {
+    let v: Vec<EnvPair> = Vec::new();
+    return v;
+}
+
+fn env_push(env: Vec<EnvPair>, key: string, value: Str) -> Vec<EnvPair> {
+    env.push(EnvPair { key: lit(key), value: value });
+    return env;
+}
+
+fn env_name(name: string) -> Vec<EnvPair> {
+    return env_push(env0(), "OPENCODE_DRIVE", lit(name));
+}
+
+fn env_name_reg(name: string) -> Vec<EnvPair> {
+    let e: Vec<EnvPair> = env_name(name);
+    return env_push(e, "DRIVE_REGISTRY_DIR", fixdir());
+}
+
+fn resolve_case(label: string, env: Vec<EnvPair>, read: DriveRead) {
+    line2(label, resolve_dump(drive_resolve(env, read)));
+}
+
+fn name_case(label: string, name: string) {
+    line2(label, bool_s(drive_valid_name(lit(name))));
+}
+
+fn endpoint_case(label: string, value: string) {
+    line2(label, bool_s(drive_valid_endpoint(lit(value))));
+}
+
+fn obj(fields: Vec<JField>) -> JVal {
+    return JVal::JObject(fields);
+}
+
+fn fld(k: string, v: JVal) -> JField {
+    return jfield(k, v);
+}
+
+fn fields1(a: JField) -> Vec<JField> {
+    let v: Vec<JField> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn fields2(a: JField, b: JField) -> Vec<JField> {
+    let v: Vec<JField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn fields3(a: JField, b: JField, c: JField) -> Vec<JField> {
+    let v: Vec<JField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn endpoints_obj(ui: string, backend: string) -> JVal {
+    return obj(fields1(fld("endpoints", obj(fields2(fld("ui", jstr(ui)), fld("backend", jstr(backend)))))));
+}
+
+fn manifest_full() -> JVal {
+    return obj(fields3(
+        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:40900")), fld("backend", jstr("ws://127.0.0.1:40950"))))),
+        fld("viewport", obj(fields2(fld("cols", JVal::JNumber(lit("120"))), fld("rows", JVal::JNumber(lit("40")))))),
+        fld("recording", obj(fields1(fld("timeline", jstr("/tmp/timeline.jsonl")))))
+    ));
+}
+
+fn manifest_viewport(cols: string, rows: string) -> JVal {
+    return obj(fields2(
+        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+        fld("viewport", obj(fields2(fld("cols", JVal::JNumber(lit(cols))), fld("rows", JVal::JNumber(lit(rows))))))
+    ));
+}
+
+fn decode_case(label: string, json: JVal) {
+    line2(label, decode_dump(drive_decode_json(json)));
+}
+
+fn main() {
+    name_cases();
+    endpoint_cases();
+    decode_cases_a();
+    decode_cases_b();
+    resolve_cases_a();
+    resolve_cases_b();
+}
+
+fn name_cases() {
+    name_case("name_empty", "");
+    name_case("name_one", "1");
+    name_case("name_simple", "inst-1.x_y");
+    name_case("name_dash_first", "-x");
+    name_case("name_dot_first", ".x");
+    name_case("name_slash", "a/b");
+    name_case("name_space", "a b");
+    name_case("name_64", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    name_case("name_65", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    name_case("name_upper", "AbC9");
+}
+
+fn endpoint_cases() {
+    endpoint_case("ep_ok", "ws://127.0.0.1:40900");
+    endpoint_case("ep_path", "ws://127.0.0.1:40900/ui");
+    endpoint_case("ep_port0", "ws://127.0.0.1:0");
+    endpoint_case("ep_no_port", "ws://127.0.0.1:");
+    endpoint_case("ep_slash_only", "ws://127.0.0.1:/x");
+    endpoint_case("ep_leading_zero", "ws://127.0.0.1:080");
+    endpoint_case("ep_plus", "ws://127.0.0.1:+80");
+    endpoint_case("ep_host", "ws://localhost:80");
+    endpoint_case("ep_wss", "wss://127.0.0.1:80");
+    endpoint_case("ep_max", "ws://127.0.0.1:4611686018427387903");
+    endpoint_case("ep_over", "ws://127.0.0.1:4611686018427387904");
+    endpoint_case("ep_huge", "ws://127.0.0.1:99999999999999999999999");
+    endpoint_case("ep_alpha", "ws://127.0.0.1:80a");
+    endpoint_case("ep_empty", "");
+    endpoint_case("ep_prefix_only", "ws://127.0.0.1:");
+}
+
+fn decode_cases_a() {
+    decode_case("dec_full", manifest_full());
+    decode_case("dec_minimal", endpoints_obj("ws://127.0.0.1:1", "ws://127.0.0.1:2"));
+    decode_case("dec_no_endpoints", obj(fields0()));
+    decode_case("dec_ui_missing", obj(fields1(fld("endpoints", obj(fields1(fld("backend", jstr("ws://127.0.0.1:2"))))))));
+    decode_case("dec_ui_number", obj(fields1(fld("endpoints", obj(fields2(fld("ui", JVal::JNumber(lit("3"))), fld("backend", jstr("ws://127.0.0.1:2"))))))));
+    decode_case("dec_ui_bad", endpoints_obj("http://127.0.0.1:1", "ws://127.0.0.1:2"));
+    decode_case("dec_nonobj", JVal::JArray(items0()));
+    decode_case("dec_endpoints_nonobj", obj(fields1(fld("endpoints", jstr("x")))));
+}
+
+fn fields0() -> Vec<JField> {
+    let v: Vec<JField> = Vec::new();
+    return v;
+}
+
+fn items0() -> Vec<JVal> {
+    let v: Vec<JVal> = Vec::new();
+    return v;
+}
+
+fn decode_cases_b() {
+    decode_case("dec_vp_ok", manifest_viewport("120", "40"));
+    decode_case("dec_vp_zero", manifest_viewport("0", "40"));
+    decode_case("dec_vp_neg", manifest_viewport("-3", "40"));
+    decode_case("dec_vp_float", manifest_viewport("5.0", "40"));
+    decode_case("dec_vp_exp", manifest_viewport("5e2", "40"));
+    decode_case("dec_vp_big", manifest_viewport("4611686018427387903", "1"));
+    decode_case("dec_vp_over", manifest_viewport("4611686018427387904", "1"));
+    decode_case("dec_vp_string", manifest_viewport_str());
+    decode_case("dec_vp_nonobj", manifest_viewport_nonobj());
+    decode_case("dec_tl_relative", manifest_timeline("relative/path"));
+    decode_case("dec_tl_empty", manifest_timeline(""));
+    decode_case("dec_tl_missing", manifest_recording_empty());
+    decode_case("dec_tl_number", manifest_timeline_num());
+    decode_case("dec_both_bad", manifest_both_bad());
+}
+
+fn manifest_viewport_str() -> JVal {
+    return obj(fields2(
+        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+        fld("viewport", obj(fields2(fld("cols", jstr("120")), fld("rows", JVal::JNumber(lit("40"))))))
+    ));
+}
+
+fn manifest_viewport_nonobj() -> JVal {
+    return obj(fields2(
+        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+        fld("viewport", JVal::JNumber(lit("3")))
+    ));
+}
+
+fn manifest_timeline(path: string) -> JVal {
+    return obj(fields2(
+        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+        fld("recording", obj(fields1(fld("timeline", jstr(path)))))
+    ));
+}
+
+fn manifest_recording_empty() -> JVal {
+    return obj(fields2(
+        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+        fld("recording", obj(fields0()))
+    ));
+}
+
+fn manifest_timeline_num() -> JVal {
+    return obj(fields2(
+        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+        fld("recording", obj(fields1(fld("timeline", JVal::JNumber(lit("3"))))))
+    ));
+}
+
+fn manifest_both_bad() -> JVal {
+    return obj(fields3(
+        fld("endpoints", obj(fields2(fld("ui", jstr("ws://127.0.0.1:1")), fld("backend", jstr("ws://127.0.0.1:2"))))),
+        fld("viewport", obj(fields2(fld("cols", JVal::JNumber(lit("0"))), fld("rows", JVal::JNumber(lit("40")))))),
+        fld("recording", obj(fields1(fld("timeline", jstr("relative")))))
+    ));
+}
+
+fn resolve_cases_a() {
+    resolve_case("res_unset", env0(), DriveRead::DriveReadFailed(false));
+    resolve_case("res_one", env_name("1"), DriveRead::DriveReadFailed(false));
+    resolve_case("res_invalid", env_name("-bad"), DriveRead::DriveReadFailed(false));
+    resolve_case("res_notfound", env_name_reg("inst1"), DriveRead::DriveReadFailed(false));
+    resolve_case("res_readerr", env_name_reg("inst2"), DriveRead::DriveReadFailed(true));
+    resolve_case("res_good", env_name_reg("inst1"), DriveRead::DriveParsed(manifest_full()));
+    resolve_case("res_bad_schema", env_name_reg("inst1"), DriveRead::DriveParsed(endpoints_obj("http://x", "ws://127.0.0.1:2")));
+}
+
+fn resolve_cases_b() {
+    resolve_case("res_xdg", env_xdg(), DriveRead::DriveReadFailed(false));
+    resolve_case("res_home", env_home(), DriveRead::DriveReadFailed(false));
+    resolve_case("res_nohome", env_name("inst1"), DriveRead::DriveReadFailed(false));
+    resolve_case("res_reg_empty", env_reg_empty(), DriveRead::DriveReadFailed(false));
+    resolve_case("res_good_minimal", env_name_reg("a.b-c_d"), DriveRead::DriveParsed(endpoints_obj("ws://127.0.0.1:9", "ws://127.0.0.1:10")));
+}
+
+fn env_xdg() -> Vec<EnvPair> {
+    let e: Vec<EnvPair> = env_name("inst1");
+    return env_push(e, "XDG_STATE_HOME", str_cat(fixdir(), lit("/state")));
+}
+
+fn env_home() -> Vec<EnvPair> {
+    let e: Vec<EnvPair> = env_name("inst1");
+    return env_push(e, "HOME", str_cat(fixdir(), lit("/home")));
+}
+
+fn env_reg_empty() -> Vec<EnvPair> {
+    let e: Vec<EnvPair> = env_name("inst1");
+    return env_push(e, "DRIVE_REGISTRY_DIR", lit(""));
+}

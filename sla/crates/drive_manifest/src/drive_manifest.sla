@@ -1,0 +1,390 @@
+// Drive_manifest -- SLA port of lib/drive_manifest.ml
+// (simulation/src/manifest.ts DriveManifest.resolve:
+// OPENCODE_DRIVE names an instance; "1" yields the default
+// endpoints, otherwise the manifest JSON is read from
+// $DRIVE_REGISTRY_DIR/<name>.json and schema-validated).
+//
+// Split per GAPS.md G10/G12/G14: the getenv callback becomes
+// an explicit Vec<EnvPair> (env_util), the file read becomes
+// a DriveRead outcome supplied by the host, and decode runs
+// over an already-parsed Json.t (JVal) because Json.parse is
+// not ported yet (G14) -- drive_decode over raw contents is
+// a loud stub. All validation logic, error reasons and
+// message text are ported exactly.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../env_util/src/env_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+
+struct DriveViewport {
+    cols: i64,
+    rows: i64,
+}
+
+struct DriveManifest {
+    ui: Str,
+    backend: Str,
+    viewport: Option<DriveViewport>,
+    timeline: Option<Str>,
+}
+
+struct DriveError {
+    reason: Str,
+    path: Option<Str>,
+    message: Str,
+}
+
+fn drive_defaults() -> DriveManifest {
+    return DriveManifest {
+        ui: str_from_string("ws://127.0.0.1:40900"),
+        backend: str_from_string("ws://127.0.0.1:40950"),
+        viewport: None,
+        timeline: None
+    };
+}
+
+fn drive_name_first_ok(b: i64) -> bool {
+    if b >= 97 && b <= 122 { return true; };
+    if b >= 65 && b <= 90 { return true; };
+    if b >= 48 && b <= 57 { return true; };
+    return false;
+}
+
+fn drive_name_rest_ok(b: i64) -> bool {
+    if drive_name_first_ok(b) { return true; };
+    return b == 46 || b == 95 || b == 45;
+}
+
+fn drive_valid_name(name: Str) -> bool {
+    if name.len < 1 || name.len > 64 { return false; };
+    if !drive_name_first_ok(str_byte(name, 0)) { return false; };
+    let i: u64 = 1;
+    while i < name.len {
+        if !drive_name_rest_ok(str_byte(name, i)) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Canonical port text: int_of_string succeeds, value >= 0,
+// and string_of_int value = text (so only canonical decimal
+// in [0, 2^62-1] passes).
+fn drive_valid_port_text(text: Str) -> bool {
+    if text.len == 0 { return false; };
+    if text.len > 1 && str_byte(text, 0) == 48 { return false; };
+    let value: u64 = 0;
+    let i: u64 = 0;
+    while i < text.len {
+        let b: i64 = str_byte(text, i);
+        if b < 48 || b > 57 { return false; };
+        value = value * 10 + (b - 48) as u64;
+        if value > 4611686018427387903 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn drive_valid_endpoint(value: Str) -> bool {
+    let prefix: Str = str_from_string("ws://127.0.0.1:");
+    if value.len <= prefix.len { return false; };
+    if !str_equal(str_sub(value, 0, prefix.len), prefix) { return false; };
+    let rest: Str = str_sub(value, prefix.len, value.len - prefix.len);
+    let slash: i64 = str_find_byte(rest, 0, 47);
+    let port_text: Str = rest;
+    if slash >= 0 { port_text = str_sub(rest, 0, slash as u64); };
+    return drive_valid_port_text(port_text);
+}
+
+// OCaml int_of_string_opt: optional sign, then decimal /
+// 0x hex / 0o octal / 0b binary digits with underscores
+// allowed between digits; range is the 63-bit OCaml int.
+// (Through Json.parse only JSON-number-shaped texts reach
+// this in decode; the full grammar is implemented anyway.)
+fn ocaml_int_of_string_opt(text: Str) -> Option<i64> {
+    let n: u64 = text.len;
+    if n == 0 { return None; };
+    let i: u64 = 0;
+    let neg: bool = false;
+    let b0: i64 = str_byte(text, 0);
+    if b0 == 43 {
+        i = 1;
+    } else if b0 == 45 {
+        neg = true;
+        i = 1;
+    };
+    if i >= n { return None; };
+    let base: i64 = 10;
+    if str_byte(text, i) == 48 && i + 1 < n {
+        let p: i64 = str_byte(text, i + 1);
+        if p == 120 || p == 88 {
+            base = 16;
+            i = i + 2;
+        } else if p == 111 || p == 79 {
+            base = 8;
+            i = i + 2;
+        } else if p == 98 || p == 66 {
+            base = 2;
+            i = i + 2;
+        };
+    };
+    return ocaml_int_digits(text, i, base, neg);
+}
+
+fn ocaml_int_digits(text: Str, start: u64, base: i64, neg: bool) -> Option<i64> {
+    let limit: u64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    let value: u64 = 0;
+    let digits: i64 = 0;
+    let prev_digit: bool = false;
+    let i: u64 = start;
+    while i < text.len {
+        let b: i64 = str_byte(text, i);
+        if b == 95 {
+            // Underscore only between digits.
+            if !prev_digit { return None; };
+            if i + 1 >= text.len { return None; };
+            if ocaml_digit_value(str_byte(text, i + 1), base) < 0 { return None; };
+            prev_digit = false;
+        } else {
+            let d: i64 = ocaml_digit_value(b, base);
+            if d < 0 { return None; };
+            value = value * (base as u64) + (d as u64);
+            if value > limit { return None; };
+            digits = digits + 1;
+            prev_digit = true;
+        };
+        i = i + 1;
+    }
+    if digits == 0 { return None; };
+    if neg { return Some(0 - (value as i64)); };
+    return Some(value as i64);
+}
+
+fn ocaml_digit_value(b: i64, base: i64) -> i64 {
+    let d: i64 = -1;
+    if b >= 48 && b <= 57 { d = b - 48; };
+    if b >= 97 && b <= 102 { d = b - 97 + 10; };
+    if b >= 65 && b <= 70 { d = b - 65 + 10; };
+    if d < 0 || d >= base { return -1; };
+    return d;
+}
+
+// ---- decode over a parsed Json.t ----
+
+fn drive_string_field(obj: Option<JVal>, name: Str) -> Option<Str> {
+    return match obj {
+        Some(o) => {
+            match jval_find(name, o) {
+                Some(v) => { jval_as_string(v) },
+                None => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn drive_decode_json(json: JVal) -> Result<DriveManifest, Str> {
+    let endpoints: Option<JVal> = jval_find(str_from_string("endpoints"), json);
+    let ui: Option<Str> = drive_string_field(endpoints, str_from_string("ui"));
+    let backend: Option<Str> = drive_string_field(endpoints, str_from_string("backend"));
+    return match ui {
+        Some(ui_v) => {
+            match backend {
+                Some(backend_v) => { drive_decode_endpoints(json, ui_v, backend_v) },
+                None => { drive_decode_endpoints_error() }
+            }
+        },
+        None => { drive_decode_endpoints_error() }
+    };
+}
+
+fn drive_decode_endpoints_error() -> Result<DriveManifest, Str> {
+    return Err(str_from_string("endpoints.ui/backend must be loopback WebSocket endpoints with an explicit port"));
+}
+
+fn drive_decode_endpoints(json: JVal, ui: Str, backend: Str) -> Result<DriveManifest, Str> {
+    if !drive_valid_endpoint(ui) || !drive_valid_endpoint(backend) {
+        return drive_decode_endpoints_error();
+    };
+    let viewport: Result<Option<DriveViewport>, Str> = drive_decode_viewport(json);
+    let timeline: Result<Option<Str>, Str> = drive_decode_timeline(json);
+    return match viewport {
+        Err(message) => { Err(message) },
+        Ok(vp) => {
+            match timeline {
+                Err(message) => { Err(message) },
+                Ok(tl) => {
+                    Ok(DriveManifest { ui: ui, backend: backend, viewport: vp, timeline: tl })
+                }
+            }
+        }
+    };
+}
+
+fn drive_decode_viewport(json: JVal) -> Result<Option<DriveViewport>, Str> {
+    return match jval_find(str_from_string("viewport"), json) {
+        None => { Ok(None) },
+        Some(obj) => {
+            let cols: Option<i64> = drive_positive_int(obj, str_from_string("cols"));
+            let rows: Option<i64> = drive_positive_int(obj, str_from_string("rows"));
+            match cols {
+                Some(c) => {
+                    match rows {
+                        Some(r) => { Ok(Some(DriveViewport { cols: c, rows: r })) },
+                        None => { Err(str_from_string("viewport cols/rows must be positive integers")) }
+                    }
+                },
+                None => { Err(str_from_string("viewport cols/rows must be positive integers")) }
+            }
+        }
+    };
+}
+
+fn drive_positive_int(obj: JVal, name: Str) -> Option<i64> {
+    return match jval_find(name, obj) {
+        Some(v) => {
+            match v {
+                JVal::JNumber(text) => {
+                    match ocaml_int_of_string_opt(text) {
+                        Some(value) => {
+                            if value > 0 { Some(value) } else { None }
+                        },
+                        None => { None }
+                    }
+                },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn drive_decode_timeline(json: JVal) -> Result<Option<Str>, Str> {
+    return match jval_find(str_from_string("recording"), json) {
+        None => { Ok(None) },
+        Some(obj) => {
+            match jval_find(str_from_string("timeline"), obj) {
+                Some(v) => {
+                    match v {
+                        JVal::JString(path) => {
+                            if path.len > 0 && str_byte(path, 0) == 47 {
+                                Ok(Some(path))
+                            } else {
+                                Err(str_from_string("recording.timeline must be an absolute path"))
+                            }
+                        },
+                        _ => { Err(str_from_string("recording.timeline must be an absolute path")) }
+                    }
+                },
+                None => { Err(str_from_string("recording.timeline must be an absolute path")) }
+            }
+        }
+    };
+}
+
+// decode over raw contents needs Json.parse (GAPS.md G14):
+// loud stub, never a fabricated parse.
+fn drive_decode(contents: Str) -> Result<DriveManifest, Str> {
+    panic(9601);
+    return drive_decode_json(JVal::JNull);
+}
+
+// ---- resolve ----
+
+enum DrivePlan {
+    DriveDefaults,
+    DriveFile(Str),
+}
+
+enum DriveRead {
+    DriveParsed(JVal),
+    DriveReadFailed(bool),
+}
+
+fn drive_config_error(message: string) -> DriveError {
+    return DriveError {
+        reason: str_from_string("config"),
+        path: None,
+        message: str_from_string(message)
+    };
+}
+
+fn drive_resolve_plan(env: Vec<EnvPair>) -> Result<DrivePlan, DriveError> {
+    return match env_assoc_opt(env, str_from_string("OPENCODE_DRIVE")) {
+        None => {
+            Err(drive_config_error("Invalid Drive configuration: OPENCODE_DRIVE is not set"))
+        },
+        Some(name) => { drive_resolve_plan_name(env, name) }
+    };
+}
+
+fn drive_resolve_plan_name(env: Vec<EnvPair>, name: Str) -> Result<DrivePlan, DriveError> {
+    if !drive_valid_name(name) {
+        return Err(drive_config_error("Invalid Drive configuration: OPENCODE_DRIVE must be a valid Drive instance name"));
+    };
+    if str_equal(name, str_from_string("1")) {
+        return Ok(DrivePlan::DriveDefaults);
+    };
+    let state: Str = drive_env_or(env, "XDG_STATE_HOME", drive_default_state(env));
+    let directory: Str = drive_env_or(env, "DRIVE_REGISTRY_DIR", filename_concat(state, str_from_string("opencode-drive/instances")));
+    let file: Str = filename_concat(directory, str_cat(name, str_from_string(".json")));
+    return Ok(DrivePlan::DriveFile(file));
+}
+
+fn drive_default_state(env: Vec<EnvPair>) -> Str {
+    let home: Str = drive_env_or(env, "HOME", str_empty());
+    return filename_concat(home, str_from_string(".local/state"));
+}
+
+fn drive_env_or(env: Vec<EnvPair>, name: string, fallback: Str) -> Str {
+    return match env_assoc_opt(env, str_from_string(name)) {
+        Some(v) => { v },
+        None => { fallback }
+    };
+}
+
+fn drive_resolve_finish(plan: DrivePlan, read: DriveRead) -> Result<DriveManifest, DriveError> {
+    return match plan {
+        DrivePlan::DriveDefaults => { Ok(drive_defaults()) },
+        DrivePlan::DriveFile(file) => { drive_resolve_file(file, read) }
+    };
+}
+
+fn drive_resolve_file(file: Str, read: DriveRead) -> Result<DriveManifest, DriveError> {
+    return match read {
+        DriveRead::DriveParsed(json) => {
+            match drive_decode_json(json) {
+                Ok(manifest) => { Ok(manifest) },
+                Err(message) => {
+                    Err(DriveError {
+                        reason: str_from_string("decode"),
+                        path: Some(file),
+                        message: str_cat(str_cat(str_cat(str_from_string("Invalid Drive manifest: "), file), str_from_string(": ")), message)
+                    })
+                }
+            }
+        },
+        DriveRead::DriveReadFailed(exists) => {
+            if exists {
+                Err(DriveError {
+                    reason: str_from_string("read"),
+                    path: Some(file),
+                    message: str_cat(str_from_string("Failed to read Drive manifest: "), file)
+                })
+            } else {
+                Err(DriveError {
+                    reason: str_from_string("not-found"),
+                    path: Some(file),
+                    message: str_cat(str_from_string("Drive manifest not found: "), file)
+                })
+            }
+        }
+    };
+}
+
+fn drive_resolve(env: Vec<EnvPair>, read: DriveRead) -> Result<DriveManifest, DriveError> {
+    return match drive_resolve_plan(env) {
+        Ok(plan) => { drive_resolve_finish(plan, read) },
+        Err(error) => { Err(error) }
+    };
+}
