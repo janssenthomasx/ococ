@@ -41,5 +41,9 @@ members = [
     "kv",
 =======
     "app",
+<<<<<<< HEAD
 >>>>>>> c743d06 (sla: port App (app.ml) with differential harness)
+=======
+    "web_shell_snapshot",
+>>>>>>> 0a4fa8c (sla: port Web_shell_snapshot (web_shell_snapshot.ml) with differential harness)
 ]

@@ -1,0 +1,9 @@
+// Differential harness for the web_shell_snapshot crate.
+@import "../src/web_shell_snapshot.sla"
+
+fn main() {
+    let b64: Str = web_shell_snapshot_gzip_base64();
+    println(format("raw_length={}", web_shell_snapshot_raw_length()));
+    println(format("b64_length={}", b64.len));
+    str_println(b64);
+}

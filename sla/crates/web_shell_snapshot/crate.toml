@@ -1,0 +1,4 @@
+name = "web_shell_snapshot"
+deps = ["str_util"]
+entry = "src/web_shell_snapshot.sla"
+oracle = "lib/web_shell_snapshot.ml"
