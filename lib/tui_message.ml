@@ -1271,7 +1271,117 @@ let syntax_constants =
     "undefined"; "NaN"; "Infinity";
   ]
 
-let rec syntax_line ~color ~theme line =
+(* Fence info string -> canonical language (opentui <code
+   filetype>: tree-sitter grammar chosen by the fence language;
+   no/unknown language renders plain code-block text). *)
+let normalize_syntax_lang = function
+  | None -> None
+  | Some raw ->
+      let raw =
+        match String.split_on_char ' ' (trim raw) with
+        | first :: _ -> String.lowercase_ascii first
+        | [] -> ""
+      in
+      let raw =
+        match String.split_on_char '{' raw with
+        | first :: _ -> first
+        | [] -> raw
+      in
+      (match raw with
+       | "" | "text" | "txt" | "plain" | "plaintext" | "none" -> None
+       | "ts" | "tsx" | "typescript" -> Some "typescript"
+       | "js" | "jsx" | "javascript" | "mjs" | "cjs" -> Some "javascript"
+       | "py" | "python" | "python3" -> Some "python"
+       | "sh" | "bash" | "zsh" | "shell" | "console" | "fish" -> Some "bash"
+       | "ps1" | "powershell" | "pwsh" -> Some "powershell"
+       | "yml" | "yaml" -> Some "yaml"
+       | "json" | "jsonc" | "json5" -> Some raw
+       | "md" | "markdown" | "mdx" -> Some "markdown"
+       | "diff" | "patch" -> Some "diff"
+       | "rs" | "rust" -> Some "rust"
+       | "ml" | "ocaml" -> Some "ocaml"
+       | "rb" | "ruby" -> Some "ruby"
+       | "golang" | "go" -> Some "go"
+       | "c" | "h" -> Some "c"
+       | "cpp" | "c++" | "cc" | "cxx" | "hpp" -> Some "cpp"
+       | "cs" | "csharp" -> Some "csharp"
+       | "kt" | "kotlin" -> Some "kotlin"
+       | "html" | "xml" | "svg" | "vue" | "svelte" -> Some "html"
+       | "css" | "scss" | "less" -> Some raw
+       | "sql" | "mysql" | "postgres" | "postgresql" | "sqlite" -> Some "sql"
+       | "toml" | "ini" | "conf" | "dockerfile" | "makefile" | "make"
+       | "lua" | "haskell" | "hs" | "java" | "php" | "swift" | "scala"
+       | "r" | "julia" | "elixir" | "erlang" | "perl" | "vim" | "graphql"
+       | "proto" | "protobuf" | "zig" | "nim" | "dart" | "groovy" ->
+           Some raw
+       | _ -> None)
+
+let syntax_lang_keywords = function
+  | Some "python" ->
+      [ "and"; "as"; "assert"; "async"; "await"; "break"; "class";
+        "continue"; "def"; "del"; "elif"; "else"; "except"; "finally";
+        "for"; "from"; "global"; "if"; "import"; "in"; "is"; "lambda";
+        "nonlocal"; "not"; "or"; "pass"; "raise"; "return"; "try";
+        "while"; "with"; "yield"; "match"; "case" ]
+  | Some ("bash" | "powershell") ->
+      [ "if"; "then"; "else"; "elif"; "fi"; "for"; "while"; "until";
+        "do"; "done"; "case"; "esac"; "function"; "return"; "local";
+        "export"; "in"; "select"; "time"; "coproc" ]
+  | Some ("javascript" | "typescript") ->
+      [ "async"; "await"; "break"; "case"; "catch"; "class"; "const";
+        "continue"; "debugger"; "default"; "delete"; "do"; "else";
+        "export"; "extends"; "finally"; "for"; "function"; "if";
+        "import"; "in"; "instanceof"; "let"; "new"; "of"; "return";
+        "static"; "super"; "switch"; "this"; "throw"; "try"; "typeof";
+        "var"; "void"; "while"; "yield"; "interface"; "type"; "enum";
+        "namespace"; "declare"; "readonly"; "abstract"; "implements";
+        "keyof"; "infer"; "satisfies"; "as"; "is"; "get"; "set" ]
+  | Some "go" ->
+      [ "break"; "case"; "chan"; "const"; "continue"; "default"; "defer";
+        "else"; "fallthrough"; "for"; "func"; "go"; "goto"; "if";
+        "import"; "interface"; "map"; "package"; "range"; "return";
+        "select"; "struct"; "switch"; "type"; "var" ]
+  | Some "rust" ->
+      [ "as"; "async"; "await"; "break"; "const"; "continue"; "crate";
+        "dyn"; "else"; "enum"; "extern"; "fn"; "for"; "if"; "impl";
+        "in"; "let"; "loop"; "match"; "mod"; "move"; "mut"; "pub";
+        "ref"; "return"; "self"; "static"; "struct"; "super"; "trait";
+        "type"; "unsafe"; "use"; "where"; "while" ]
+  | Some "ocaml" ->
+      [ "and"; "as"; "assert"; "begin"; "class"; "constraint"; "do";
+        "done"; "downto"; "else"; "end"; "exception"; "external";
+        "for"; "fun"; "function"; "functor"; "if"; "in"; "include";
+        "inherit"; "initializer"; "lazy"; "let"; "match"; "method";
+        "module"; "mutable"; "new"; "nonrec"; "object"; "of"; "open";
+        "or"; "private"; "rec"; "sig"; "struct"; "then"; "to"; "try";
+        "type"; "val"; "virtual"; "when"; "while"; "with" ]
+  | Some "sql" ->
+      [ "select"; "from"; "where"; "insert"; "into"; "update"; "delete";
+        "create"; "table"; "drop"; "alter"; "join"; "left"; "right";
+        "inner"; "outer"; "on"; "group"; "by"; "order"; "limit";
+        "offset"; "having"; "union"; "all"; "distinct"; "as"; "and";
+        "or"; "not"; "null"; "primary"; "key"; "values"; "set";
+        "case"; "when"; "then"; "else"; "end"; "between"; "like";
+        "in"; "is"; "exists"; "index"; "view"; "begin"; "commit";
+        "rollback"; "transaction" ]
+  | Some "ruby" ->
+      [ "alias"; "and"; "begin"; "break"; "case"; "class"; "def";
+        "defined"; "do"; "else"; "elsif"; "end"; "ensure"; "for"; "if";
+        "in"; "module"; "next"; "not"; "or"; "redo"; "rescue"; "retry";
+        "return"; "self"; "super"; "then"; "undef"; "unless"; "until";
+        "when"; "while"; "yield"; "require"; "attr_accessor" ]
+  | Some "lua" ->
+      [ "and"; "break"; "do"; "else"; "elseif"; "end"; "for";
+        "function"; "goto"; "if"; "in"; "local"; "not"; "or"; "repeat";
+        "return"; "then"; "until"; "while" ]
+  | Some ("c" | "cpp" | "java" | "csharp" | "kotlin" | "swift"
+         | "scala" | "php" | "dart" | "groovy" | "zig") ->
+      syntax_keywords
+  | Some _ -> syntax_keywords
+  | None -> []
+
+let rec syntax_line ?lang ~color ~theme line =
+  let lang = normalize_syntax_lang lang in
   let syn = theme.Tui_theme.syntax in
   let md = theme.Tui_theme.markdown in
   let error_fg = theme.Tui_theme.text_feedback_error.base in
@@ -1291,14 +1401,77 @@ let rec syntax_line ~color ~theme line =
   (* previous significant word, for function-definition names *)
   let prev_word = ref "" in
   let prev_char = ref ' ' in
+  let keywords = syntax_lang_keywords lang in
+  let hash_comment =
+    match lang with
+    | Some
+        ("python" | "bash" | "powershell" | "ruby" | "perl" | "yaml"
+        | "toml" | "r" | "julia" | "elixir" | "makefile" | "make"
+        | "dockerfile" | "ini" | "conf" | "vim") ->
+        true
+    | _ -> false
+  in
+  let slash_comment =
+    match lang with
+    | Some
+        ("javascript" | "typescript" | "java" | "c" | "cpp" | "go"
+        | "rust" | "php" | "swift" | "kotlin" | "scala" | "csharp"
+        | "scss" | "less" | "jsonc" | "json5" | "dart" | "groovy"
+        | "zig" | "proto" | "protobuf") ->
+        true
+    | _ -> false
+  in
+  let dash_comment =
+    match lang with Some ("sql" | "lua" | "haskell" | "hs") -> true | _ -> false
+  in
+  let block_comment =
+    match lang with
+    | Some
+        ("javascript" | "typescript" | "java" | "c" | "cpp" | "go"
+        | "rust" | "php" | "swift" | "kotlin" | "scala" | "csharp"
+        | "css" | "scss" | "less" | "sql" | "jsonc" | "json5" | "dart"
+        | "groovy" | "zig" | "proto" | "protobuf") ->
+        true
+    | _ -> false
+  in
+  (* whole-line languages: diff hunks, markdown source, plain *)
+  let whole_line =
+    match lang with
+    | None -> Some (md.code_block, false)
+    | Some "diff" ->
+        if starts_with "@@" line then
+          Some (theme.Tui_theme.text_feedback_info.base, true)
+        else if
+          starts_with "diff " line || starts_with "index " line
+          || starts_with "--- " line || starts_with "+++ " line
+          || starts_with "Binary " line
+        then Some (theme.Tui_theme.text_muted, true)
+        else if starts_with "+" line then
+          Some (theme.Tui_theme.text_feedback_success.base, false)
+        else if starts_with "-" line then
+          Some (theme.Tui_theme.text_feedback_error.base, false)
+        else Some (md.code_block, false)
+    | Some "markdown" ->
+        let t = trim line in
+        if starts_with "#" t then Some (md.heading, true)
+        else if starts_with "```" t || starts_with "~~~" t then
+          Some (theme.Tui_theme.text_muted, false)
+        else if starts_with ">" t then Some (md.block_quote, false)
+        else None
+    | _ -> None
+  in
   let rec go i =
     if i < n then
       let c = line.[i] in
       if
-        (c = '/' && i + 1 < n && line.[i + 1] = '/')
-        || (c = '#' && (i = 0 || line.[i - 1] = ' ' || line.[i - 1] = '\t'))
-        || (c = '-' && i + 1 < n && line.[i + 1] = '-'
-           && (i + 2 >= n || line.[i + 2] = ' '))
+        (slash_comment && c = '/' && i + 1 < n && line.[i + 1] = '/')
+        || (hash_comment && c = '#'
+           && (i = 0 || line.[i - 1] = ' ' || line.[i - 1] = '\t'
+              || lang = Some "bash"))
+        || (dash_comment && c = '-' && i + 1 < n && line.[i + 1] = '-'
+           && (i + 2 >= n || line.[i + 2] = ' ' || lang = Some "sql"))
+        || (lang = Some "html" && c = '<'
+           && starts_with "<!--" (String.sub line i (min 4 (n - i))))
       then
         let text = String.sub line i (n - i) in
         let fg, bold =
@@ -1311,7 +1484,7 @@ let rec syntax_line ~color ~theme line =
           else (syn.comment, false)
         in
         emit ~italic:true ~bold fg text
-      else if c = '/' && i + 1 < n && line.[i + 1] = '*' then begin
+      else if block_comment && c = '/' && i + 1 < n && line.[i + 1] = '*' then begin
         let rec stop j =
           if j + 1 >= n then n
           else if line.[j] = '*' && line.[j + 1] = '/' then j + 2
@@ -1322,7 +1495,7 @@ let rec syntax_line ~color ~theme line =
         prev_char := '/';
         go j
       end
-      else if c = '(' && i + 1 < n && line.[i + 1] = '*' then begin
+      else if lang = Some "ocaml" && c = '(' && i + 1 < n && line.[i + 1] = '*' then begin
         let rec stop j =
           if j + 1 >= n then n
           else if line.[j] = '*' && line.[j + 1] = ')' then j + 2
@@ -1341,6 +1514,21 @@ let rec syntax_line ~color ~theme line =
           else stop (j + 1)
         in
         let j = stop (i + 1) in
+        (* json/yaml/toml key string: property color, not string *)
+        let string_fg =
+          let rec after k =
+            if k < n && (line.[k] = ' ' || line.[k] = '\t') then after (k + 1)
+            else k
+          in
+          let k = after j in
+          if
+            (match lang with
+             | Some ("json" | "jsonc" | "json5" | "yaml" | "toml") -> true
+             | _ -> false)
+            && k < n && (line.[k] = ':' || line.[k] = '=')
+          then syn.variable
+          else syn.string_
+        in
         (* string.escape: keyword color inside the string *)
         let rec esc k =
           if k < j then
@@ -1352,7 +1540,7 @@ let rec syntax_line ~color ~theme line =
                 if m < j && line.[m] <> '\\' then run (m + 1) else m
               in
               let m = run k in
-              emit syn.string_ (String.sub line k (m - k));
+              emit string_fg (String.sub line k (m - k));
               esc m
             end
         in
@@ -1361,7 +1549,7 @@ let rec syntax_line ~color ~theme line =
         prev_char := c;
         go j
       end
-      else if c = '`' then begin
+      else if c = '`' && (lang = Some "javascript" || lang = Some "typescript") then begin
         (* template literal: string color, ${...} interpolation
            delimiters in operator color, inner code highlighted *)
         let rec scan j =
@@ -1386,7 +1574,7 @@ let rec syntax_line ~color ~theme line =
             in
             let k = depth (j + 2) 1 in
             Buffer.add_string buf
-              (syntax_line ~color ~theme
+              (syntax_line ?lang ~color ~theme
                  (String.sub line (j + 2) (k - j - 2)));
             if k < n then emit syn.operator "}";
             (* resume the literal after the interpolation *)
@@ -1409,7 +1597,7 @@ let rec syntax_line ~color ~theme line =
                 emit syn.operator "${";
                 let k2 = depth (m + 2) 1 in
                 Buffer.add_string buf
-                  (syntax_line ~color ~theme
+                  (syntax_line ?lang ~color ~theme
                      (String.sub line (m + 2) (k2 - m - 2)));
                 if k2 < n then emit syn.operator "}";
                 let rs = min n (k2 + 1) in
@@ -1483,24 +1671,68 @@ let rec syntax_line ~color ~theme line =
           in
           f j
         in
+        let word_key =
+          if lang = Some "sql" then String.lowercase_ascii word else word
+        in
         let fg, italic, bold =
-          if List.mem word syntax_import_keywords then (syn.keyword, false, false)
-          else if List.mem word syntax_constants then (syn.number, false, false)
-          else if List.mem word syntax_builtins then (error_fg, false, false)
-          else if List.mem word [ "function"; "fn"; "def" ] then
-            (syn.function_, false, false)
+          if
+            List.mem word_key
+              [ "import"; "from"; "export"; "require"; "use"; "mod";
+                "extern"; "package"; "include"; "open" ]
+            && List.mem word_key keywords
+          then (syn.keyword, false, false)
           else if
             List.mem word
+              (match lang with
+               | Some "python" -> [ "True"; "False"; "None" ]
+               | Some ("json" | "jsonc" | "json5" | "javascript"
+                      | "typescript") ->
+                   [ "true"; "false"; "null"; "undefined"; "NaN";
+                     "Infinity" ]
+               | Some "ocaml" -> [ "true"; "false" ]
+               | Some "ruby" -> [ "true"; "false"; "nil" ]
+               | Some "lua" -> [ "true"; "false"; "nil" ]
+               | Some "sql" -> []
+               | _ -> syntax_constants)
+            || (lang = Some "sql"
+               && List.mem word_key [ "true"; "false"; "null" ])
+          then (syn.number, false, false)
+          else if
+            (match lang with
+             | Some ("javascript" | "typescript" | "java" | "c" | "cpp"
+                    | "csharp" | "kotlin" | "swift" | "scala" | "go"
+                    | "rust") ->
+                 List.mem word syntax_builtins
+             | Some "python" ->
+                 List.mem word
+                   [ "print"; "len"; "range"; "str"; "int"; "float";
+                     "bool"; "list"; "dict"; "set"; "tuple"; "type";
+                     "isinstance"; "super"; "self" ]
+             | Some "ocaml" ->
+                 List.mem word
+                   [ "int"; "float"; "bool"; "char"; "string"; "unit";
+                     "list"; "array"; "option"; "Some"; "None"; "Ok";
+                     "Error" ]
+             | _ -> false)
+          then (error_fg, false, false)
+          else if
+            List.mem word_key [ "function"; "fn"; "def"; "func" ]
+            && List.mem word_key keywords
+          then (syn.function_, false, false)
+          else if
+            List.mem word_key
               [ "class"; "struct"; "enum"; "interface"; "trait";
-                "type"; "impl" ]
+                "type"; "impl"; "module"; "namespace" ]
+            && List.mem word_key keywords
           then (syn.type_, true, true)
-          else if List.mem word syntax_keywords then (syn.keyword, true, false)
+          else if List.mem word_key keywords then
+            (syn.keyword, true, false)
           else if
             List.mem !prev_word
-              [ "function"; "fn"; "def"; "class"; "struct"; "enum";
+              [ "function"; "fn"; "def"; "func"; "class"; "struct"; "enum";
                 "interface"; "trait"; "module"; "namespace"; "type" ]
           then
-            if List.mem !prev_word [ "function"; "fn"; "def" ] then
+            if List.mem !prev_word [ "function"; "fn"; "def"; "func" ] then
               (syn.function_, false, false)
             else (syn.type_, false, true)
           else if !prev_char = '.' then (syn.variable, false, false)
@@ -1516,6 +1748,12 @@ let rec syntax_line ~color ~theme line =
       end
       else if
         c = '@' && i + 1 < n && is_ident_start line.[i + 1]
+        && (match lang with
+            | Some ("python" | "java" | "javascript" | "typescript"
+                   | "csharp" | "kotlin" | "swift" | "scala" | "php"
+                   | "rust") ->
+                true
+            | _ -> false)
       then begin
         (* attribute/annotation: feedback.warning *)
         let rec stop j =
@@ -1531,6 +1769,12 @@ let rec syntax_line ~color ~theme line =
       else if
         c = '$' && i + 1 < n
         && (is_ident_start line.[i + 1] || line.[i + 1] = '{')
+        && (match lang with
+            | Some ("bash" | "powershell" | "php" | "perl"
+                   | "javascript" | "typescript" | "yaml" | "toml"
+                   | "makefile" | "make" | "dockerfile") ->
+                true
+            | _ -> false)
       then begin
         let j =
           if line.[i + 1] = '{' then
@@ -1552,6 +1796,10 @@ let rec syntax_line ~color ~theme line =
         c = '<' && i + 1 < n
         && (is_ident_start line.[i + 1] || line.[i + 1] = '/')
         && contains line ">"
+        && (match lang with
+            | Some ("html" | "javascript" | "typescript" | "markdown") ->
+                true
+            | _ -> false)
       then begin
         (* tag: feedback.error, tag.attribute keyword, delimiters
            operator, attribute values string *)
@@ -1633,7 +1881,9 @@ let rec syntax_line ~color ~theme line =
         go (i + 1)
       end
   in
-  go 0;
+  (match whole_line with
+   | Some (fg, bold) -> emit ~bold fg line
+   | None -> go 0);
   Buffer.contents buf
 
 let heading_level line =
@@ -2102,7 +2352,9 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
        | None -> "-")
   in
   let lines = String.split_on_char '\n' text in
-  (* fence state: (marker char, opening run length) *)
+  (* fence state: (marker char, opening run length, info-string
+     language); the language selects the syntax grammar, as
+     opentui markdown passes it to <code filetype> *)
   let fence_open line =
     let t = trim line in
     let n = String.length t in
@@ -2113,11 +2365,13 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
       let count = run 0 in
       (* a backtick fence's info string may not contain backticks *)
       if count >= 3 && not (t.[0] = '`' && contains (String.sub t count (n - count)) "`")
-      then Some (t.[0], count)
+      then
+        let info = trim (String.sub t count (n - count)) in
+        Some (t.[0], count, if info = "" then None else Some info)
       else None
     else None
   in
-  let fence_close (marker, count) line =
+  let fence_close (marker, count, _lang) line =
     let t = trim line in
     let n = String.length t in
     n >= count
@@ -2183,6 +2437,69 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
     then Some ""
     else None
   in
+  (* Paragraph soft-wrap reflow (CommonMark/opentui markdown):
+     consecutive paragraph lines are one paragraph -- soft line
+     breaks become spaces and the whole paragraph wraps at the
+     width, instead of each source line wrapping on its own.
+     Hard breaks (trailing backslash / two spaces) keep their
+     line boundary. Source mode stays verbatim per line. *)
+  let is_ref_def line =
+    let t = trim line in
+    starts_with "[" t && contains t "]:"
+  in
+  let is_para_line line =
+    let t = trim line in
+    t <> "" && fence_open line = None && heading_level line = None
+    && not (is_hr line) && list_item line = None
+    && setext_level line = None && not (starts_with ">" t)
+    && not (is_ref_def line)
+  in
+  let is_table_start line rest =
+    contains line "|"
+    &&
+    match rest with
+    | delim :: _ -> (
+        match table_delimiter delim with
+        | Some aligns ->
+            List.length (split_table_row line) = List.length aligns
+        | None -> false)
+    | [] -> false
+  in
+  let hard_break line =
+    let len = String.length line in
+    (len >= 2 && line.[len - 1] = ' ' && line.[len - 2] = ' ')
+    || (len >= 1 && line.[len - 1] = '\\'
+       && not (len >= 2 && line.[len - 2] = '\\'))
+  in
+  let para_segment_text lines =
+    lines
+    |> map_tail (fun line ->
+           let t = trim line in
+           let len = String.length t in
+           if len >= 1 && t.[len - 1] = '\\'
+              && not (len >= 2 && t.[len - 2] = '\\')
+           then trim (String.sub t 0 (len - 1))
+           else t)
+    |> List.filter (fun t -> t <> "")
+    |> String.concat " "
+  in
+  let render_paragraph lines =
+    (* split at hard breaks, reflow each segment *)
+    let rec segments acc cur = function
+      | [] -> List.rev (List.rev cur :: acc)
+      | line :: rest ->
+          if hard_break line then
+            segments (List.rev (line :: cur) :: acc) [] rest
+          else segments acc (line :: cur) rest
+    in
+    segments [] [] lines
+    |> concat_map_tail (fun segment ->
+           let text = para_segment_text segment in
+           if text = "" then []
+           else
+             wrap_styled width
+               (inline_markdown ~color ~theme ~mode ~base_fg text))
+  in
   let rec go_html terminator acc = function
     | [] -> List.rev acc
     | line :: rest ->
@@ -2207,8 +2524,10 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                    acc)
                 rest
             else
+              let _, _, lang = f in
               go fence false None
-                (syntax_line ~color ~theme (Tui.truncate width line) :: acc)
+                (syntax_line ?lang ~color ~theme (Tui.truncate width line)
+                 :: acc)
                 rest
         | None when prev_blank && html_block_start line <> None -> (
             match html_block_start line with
@@ -2222,6 +2541,28 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
                 then go None false None (rendered :: acc) rest
                 else go_html terminator (rendered :: acc) rest
             | None -> go_line prev_blank acc line rest)
+        | None
+          when mode = Rendered && is_para_line line
+               && not (prev_blank && starts_with "    " line)
+               && not (is_table_start line rest)
+               &&
+               (match rest with
+                | next :: next_rest ->
+                    is_para_line next
+                    && not (is_table_start next next_rest)
+                | [] -> false) ->
+            let rec collect acc = function
+              | next :: next_rest
+                when is_para_line next
+                     && not (is_table_start next next_rest) ->
+                  collect (next :: acc) next_rest
+              | remaining -> (List.rev acc, remaining)
+            in
+            let para_lines, remaining = collect [ line ] rest in
+            let rendered = render_paragraph para_lines in
+            go None false
+              (Some (para_segment_text para_lines, List.length rendered))
+              (List.rev_append rendered acc) remaining
         | None -> (
             (* GFM table: header row + delimiter row *)
             let table =

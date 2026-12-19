@@ -299,6 +299,11 @@ type state = {
   click_history : (float * int * int * int) option;
   sel_behavior : [ `Cell | `Word | `Line ];
   sel_anchor_span : ((int * int) * (int * int)) option;
+  (* selection clip column [lo, hi): transcript content column,
+     or the full width on diff/dialog surfaces (opentui
+     selection is renderer-global; only selectable=false
+     renderables -- tabs/logo/media -- are excluded) *)
+  sel_clip : (int * int) option;
   (* drag-selection edge autoscroll: (direction, pointer x,
      last step time); tick scrolls while pointer held beyond
      the transcript viewport edge *)
@@ -1441,6 +1446,7 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       click_history = None;
       sel_behavior = `Cell;
       sel_anchor_span = None;
+      sel_clip = None;
       sel_autoscroll = None;
       scrollbar_drag = None;
       tab_hovered = None;
@@ -10755,9 +10761,65 @@ let render_lines ?color ~width ~height state =
   if color = Some false then lines
   else
     let layout = layout_of ~width state in
-    apply_selection_highlight ~clip_lo:layout.tabs_width
-      ~clip_hi:(layout.tabs_width + layout.content_width)
-      state lines
+    let clip_lo, clip_hi =
+      match state.sel_clip with
+      | Some clip -> clip
+      | None ->
+          ( layout.tabs_width,
+            layout.tabs_width + layout.content_width )
+    in
+    apply_selection_highlight ~clip_lo ~clip_hi state lines
+
+(* Copy text for a selection. After edge autoscroll the anchor
+   row can sit off-viewport (negative / past the screen): the
+   original selection is over renderable content, so copy
+   includes the scrolled-off part. Reconstruct it by rendering
+   the transcript at each offset covering the selected content
+   rows and stitching the viewport slices. On-screen selections
+   (including diff/dialog surfaces) read the current frame. *)
+let selection_copy_text state selection =
+  let w = width state and h = height state in
+  let layout = layout_of ~width:w state in
+  let clip_lo, clip_hi =
+    match state.sel_clip with
+    | Some clip -> clip
+    | None ->
+        (layout.tabs_width, layout.tabs_width + layout.content_width)
+  in
+  let (x1, y1), (x2, y2) = selection_bounds selection in
+  if
+    state.dialog <> None || state.panel <> None
+    || (y1 >= 0 && y2 < h)
+  then
+    selection_text ~clip_lo ~clip_hi
+      (render_lines ~color:false ~width:w ~height:h state)
+      selection
+  else
+    let total, view, _, offset = transcript_metrics state in
+    let strip = if layout.tabs_horizontal then 1 else 0 in
+    let row_of y = max 0 (min (total - 1) (offset + y - strip)) in
+    let r1 = row_of y1 and r2 = row_of y2 in
+    let rows = Array.make (r2 - r1 + 1) "" in
+    let rec stitch chunk =
+      if chunk <= r2 then begin
+        let shifted = set_transcript_offset state chunk in
+        let _, _, _, actual = transcript_metrics shifted in
+        let lines =
+          render_lines ~color:false ~width:w ~height:h shifted
+        in
+        for i = 0 to view - 1 do
+          let row = actual + i in
+          if row >= r1 && row <= r2 then
+            match List.nth_opt lines (strip + i) with
+            | Some line -> rows.(row - r1) <- line
+            | None -> ()
+        done;
+        stitch (chunk + view)
+      end
+    in
+    stitch r1;
+    selection_text ~clip_lo ~clip_hi (Array.to_list rows)
+      ((x1, 0), (x2, r2 - r1))
 
 (* Cell-exact notty image: every panel and select dialog renders
    through Tui_pixel (dialog columns, button row, toast box,
@@ -11130,7 +11192,30 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
               && x < layout.tabs_width + layout.content_width
               && y >= strip && y < strip + view
             in
-            if not in_transcript then
+            (* diff viewer and dialogs are selectable surfaces
+               too (dialog.tsx: a selection release copies and
+               must not dismiss); clip is the full width there *)
+            let on_diff =
+              (match state.panel with
+               | Some (Diff, _) -> true
+               | _ -> false)
+              && state.connect_view = None
+              && not state.terminal_active
+            in
+            let on_dialog =
+              state.panel = None && state.dialog <> None
+              && state.connect_view = None
+              && not state.terminal_active
+            in
+            let clip =
+              if in_transcript then
+                Some
+                  ( layout.tabs_width,
+                    layout.tabs_width + layout.content_width )
+              else if on_diff || on_dialog then Some (0, width state)
+              else None
+            in
+            if clip = None then
               {
                 state with
                 mouse_press = Some (x, y);
@@ -11138,9 +11223,11 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                 click_history = None;
                 sel_behavior = `Cell;
                 sel_anchor_span = None;
+                sel_clip = None;
                 sel_autoscroll = None;
               }
             else
+              let clip_lo, clip_hi = Option.get clip in
               let count =
                 match state.click_history with
                 | Some (at, px, py, n)
@@ -11161,10 +11248,6 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                         ~width:(width state) ~height:(height state)
                         state
                     in
-                    let clip_lo = layout.tabs_width in
-                    let clip_hi =
-                      layout.tabs_width + layout.content_width
-                    in
                     if behavior = `Word then
                       word_span_at ~clip_lo ~clip_hi lines x y
                     else line_span_at ~clip_lo ~clip_hi lines y
@@ -11175,6 +11258,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                 click_history = Some (now, x, y, count);
                 sel_behavior = behavior;
                 sel_anchor_span = span;
+                sel_clip = clip;
                 sel_autoscroll = None;
                 text_selection = span;
                 text_selecting = span <> None;
@@ -11257,25 +11341,45 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
          rendered cells; release copies in select mode, manual
          mode copies on right-click / Ctrl+C. Scrollbar and tab
          drags keep precedence. *)
-      let sel_ok =
-        state.dialog = None && state.panel = None
-        && state.connect_view = None && not state.terminal_active
-        && state.scrollbar_drag = None && state.tab_dragging = None
+      let sel_surface =
+        state.connect_view = None && not state.terminal_active
+        && (state.dialog <> None
+           || (match state.panel with
+               | None -> true
+               | Some (Diff, _) -> true
+               | Some _ -> false))
       in
-      (* Selection belongs to the transcript layer only: every
-         layout is bounded, so a press in the tab strip/rail or
-         the sidebar never starts a selection, and the drag
-         endpoint clamps into the transcript column (highlight
-         and copy clip to the same bounds as a second guard). *)
+      let sel_ok =
+        sel_surface && state.scrollbar_drag = None
+        && state.tab_dragging = None
+      in
+      (* Every layout is bounded, so a press in the tab
+         strip/rail or the sidebar never starts a selection, and
+         the drag endpoint clamps into the surface clip
+         (highlight and copy clip to the same bounds as a second
+         guard). Diff/dialog surfaces clip to the full width and
+         the screen height; the transcript endpoint may run past
+         the bottom edge to arm autoscroll. *)
       let sel_layout = layout_of ~width:w state in
       let sel_strip = if sel_layout.tabs_horizontal then 1 else 0 in
-      let sel_lo = sel_layout.tabs_width in
-      let sel_hi = sel_lo + sel_layout.content_width - 1 in
+      let sel_lo, sel_hi =
+        match state.sel_clip with
+        | Some (lo, hi) -> (lo, hi - 1)
+        | None ->
+            ( sel_layout.tabs_width,
+              sel_layout.tabs_width + sel_layout.content_width - 1 )
+      in
       let in_transcript (px, py) =
-        px >= sel_lo && px <= sel_hi && py >= sel_strip
+        px >= sel_lo && px <= sel_hi
+        && (state.dialog <> None
+           || (match state.panel with Some (Diff, _) -> true | _ -> false)
+           || py >= sel_strip)
       in
       let clamp_sel (px, py) =
-        (max sel_lo (min sel_hi px), max sel_strip py)
+        if state.dialog <> None
+           || (match state.panel with Some (Diff, _) -> true | _ -> false)
+        then (max sel_lo (min sel_hi px), max 0 (min (h - 1) py))
+        else (max sel_lo (min sel_hi px), max sel_strip py)
       in
       let sel_dragging =
         sel_ok && kind = `Drag
@@ -11290,7 +11394,9 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
       (* pointer beyond the transcript edge while selecting:
          arm autoscroll (tick steps it); back inside disarms *)
       let autoscroll =
-        if sel_dragging || (sel_ok && kind = `Drag && state.text_selecting)
+        if
+          (sel_dragging || (sel_ok && kind = `Drag && state.text_selecting))
+          && state.dialog = None && state.panel = None
         then
           let layout = layout_of ~width:w state in
           let strip = if layout.tabs_horizontal then 1 else 0 in
@@ -11502,10 +11608,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
         let selection =
           match (state.sel_behavior, state.sel_anchor_span) with
           | (`Word | `Line) as behavior, Some span ->
-              let layout = layout_of ~width:w state in
               Some
-                (extend_span ~clip_lo:layout.tabs_width
-                   ~clip_hi:(layout.tabs_width + layout.content_width)
+                (extend_span ~clip_lo:sel_lo ~clip_hi:(sel_hi + 1)
                    (render_lines ~color:false ~width:w ~height:h state)
                    behavior span x y)
           | _ -> Some (anchor, (x, y))
@@ -11528,10 +11632,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                      | Some (px, py) ->
                          abs (x - px) > 2 || abs (y - py) > 1
                      | None -> false) ->
-              let layout = layout_of ~width:w state in
               Some
-                (extend_span ~clip_lo:layout.tabs_width
-                   ~clip_hi:(layout.tabs_width + layout.content_width)
+                (extend_span ~clip_lo:sel_lo ~clip_hi:(sel_hi + 1)
                    (render_lines ~color:false ~width:w ~height:h state)
                    behavior span x y)
           | (`Word | `Line), Some span -> Some span
@@ -11551,13 +11653,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
         if copy_on_select_enabled state then
           match selection with
           | Some sel ->
-              let layout = layout_of ~width:w state in
-              let text =
-                selection_text ~clip_lo:layout.tabs_width
-                  ~clip_hi:(layout.tabs_width + layout.content_width)
-                  (render_lines ~color:false ~width:w ~height:h state)
-                  sel
-              in
+              let text = selection_copy_text state sel in
               if text = "" then (state, Continue)
               else
                 ( show_toast state
@@ -11572,12 +11668,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
         && not (copy_on_select_enabled state)
         && state.text_selection <> None
       then
-        let layout = layout_of ~width:w state in
         let text =
-          selection_text ~clip_lo:layout.tabs_width
-            ~clip_hi:(layout.tabs_width + layout.content_width)
-            (render_lines ~color:false ~width:w ~height:h state)
-            (Option.get state.text_selection)
+          selection_copy_text state (Option.get state.text_selection)
         in
         if text = "" then (state, Continue)
         else
@@ -12142,6 +12234,11 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                         else (state, Continue)
                     | _ -> (state, Continue)))
            | _ -> (state, Continue))
+       | Some (Diff, _), _ ->
+           (* fullscreen diff viewer: no backdrop dismiss;
+              plain clicks land here only when they did not form
+              a selection (selection release copies above) *)
+           (state, Continue)
        | Some (_, panel), _ -> (
            (* backdrop / esc label closes the panel dialog *)
            let bw = Tui_pixel.box_width ~width:w panel.size in
@@ -12698,12 +12795,8 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
         match event with
         | `Key (`ASCII 'c', _)
           when not (copy_on_select_enabled state) ->
-            let layout = layout state in
             let text =
-              selection_text ~clip_lo:layout.tabs_width
-                ~clip_hi:(layout.tabs_width + layout.content_width)
-                (render_lines ~color:false ~width:(width state)
-                   ~height:(height state) state)
+              selection_copy_text state
                 (Option.get state.text_selection)
             in
             if text = "" then
@@ -15331,6 +15424,10 @@ let image_of_state state =
       base_lines state
   | None -> (
       match state.dialog with
+      | Some (_, _) when state.text_selection <> None ->
+          (* selection highlight lives in the line layer; the
+             pixel select image has no reverse-video overlay *)
+          base_lines state
       | Some (_, dialog) ->
           Tui_pixel.select_image ~new_designs:(new_designs state)
             ~base:
