@@ -2071,7 +2071,11 @@ let session_revert_stage ctx request params =
 let session_revert_clear ctx params =
   with_session ctx params (fun session_id _ ->
       match Session_deep.clear_revert ctx.deep ctx.store ~session_id with
-      | Ok () -> Ok no_content
+      | Ok () ->
+          (* session.ts clear always wakes execution after
+             (pending inbox work drains once unreverted). *)
+          Option.iter (fun wake -> wake session_id) ctx.prompt_wake;
+          Ok no_content
       | Error Session_deep.Revert_busy -> Error (session_busy session_id)
       | Error (Session_deep.Revert_message_not_found message_id) ->
           Error (message_not_found session_id message_id))

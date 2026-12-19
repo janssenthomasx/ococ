@@ -114,6 +114,8 @@ let publish_id producer ~metadata ~location:id_location ~id ~type_ ~data =
         "session.inbox.delivered";
         "session.synthetic";
         "session.skill.activated";
+        "session.revert.staged";
+        "session.revert.cleared";
         "project.updated";
         "integration.updated";
         "provider.updated";
@@ -371,6 +373,20 @@ let instructions_updated producer ~session_id ~delta ~text ~initial =
   in
   publish_with producer ?metadata ~type_:"session.instructions.updated" ~data ()
 
+
+(* session/revert.ts: staged/cleared publish inside the location
+   context (envelope location), committed publishes globally. *)
+let revert_staged producer ~session_id ~revert =
+  publish producer ~type_:"session.revert.staged"
+    ~data:(Json.Object (base session_id @ [ ("revert", revert) ]))
+
+let revert_cleared producer ~session_id =
+  publish producer ~type_:"session.revert.cleared"
+    ~data:(Json.Object (base session_id))
+
+let revert_committed producer ~session_id ~to_ =
+  publish producer ~type_:"session.revert.committed"
+    ~data:(Json.Object (base session_id @ [ ("to", Json.String to_) ]))
 
 let session_archived producer ~session_id =
   publish producer ~type_:"session.archived"
@@ -1819,6 +1835,10 @@ let handler ctx producer (request : Http_server.request)
   let previous_archived =
     Option.bind before (fun s -> s.Session.time_archived)
   in
+  let previous_revert_to =
+    Option.bind before (fun s ->
+        Option.map (fun r -> r.Session.messageID) s.Session.revert)
+  in
   (* Idempotent retries return the existing resource without
      publishing again (session.ts: existing -> return, no event). *)
   let body_id =
@@ -1923,7 +1943,28 @@ let handler ctx producer (request : Http_server.request)
                session_model_selected producer ~session_id:id ~model
                  ?previous:previous_model ()
            | _ -> ())
+       | "session.revert.stage", Some id -> (
+           match response_data response with
+           | Some revert -> revert_staged producer ~session_id:id ~revert
+           | None -> ())
+       | "session.revert.clear", Some id ->
+           (* revert.ts clear: no event when nothing was staged. *)
+           if previous_revert_to <> None then
+             revert_cleared producer ~session_id:id
+       | "session.revert.commit", Some id ->
+           Option.iter
+             (fun to_ -> revert_committed producer ~session_id:id ~to_)
+             previous_revert_to
        | (("session.prompt" | "session.synthetic" | "session.compact") as op), Some id -> (
+           (* Admission commits a staged revert first; its
+              committed event precedes inbox.enqueued. *)
+           (match previous_revert_to with
+            | Some to_
+              when (match Session_store.get ctx.store id with
+                    | Some s -> s.Session.revert = None
+                    | None -> false) ->
+                revert_committed producer ~session_id:id ~to_
+            | _ -> ());
            match response_data response with
            | Some item -> (
                match Json.find "id" item with
