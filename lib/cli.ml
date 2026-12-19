@@ -2751,7 +2751,8 @@ let load_catalog ?on_refresh (paths : Global_paths.t) =
                   model list updating a minute later. *)
                Thread.delay 60.0;
                let rec loop () =
-                 (match Catalog_fetch.refresh fetch with
+                 Gc_policy.with_burst_gc (fun () ->
+                 match Catalog_fetch.refresh fetch with
                   | Catalog_fetch.Refreshed_catalog raw ->
                       List.iter
                         (fun apply -> try apply raw with _ -> ())

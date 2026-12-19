@@ -125,3 +125,41 @@ let compact_if_bloated () =
   let heap = (Gc.quick_stat ()).Gc.heap_words in
   let base = !baseline_heap_words in
   if heap > (2 * base) + ((8 * 1024 * 1024) / word_bytes) then compact_now ()
+
+(* Run an allocation burst that is mostly short-lived (a catalog
+   refresh: parse the models.dev body provider by provider, decode,
+   prepare/merge copies) with a larger minor heap, so the parse
+   trees die young instead of being promoted, and a lower
+   space_overhead, so the major GC keeps pace instead of growing
+   the heap; restore after and leave the heap to the idle
+   compaction. Process-wide settings: other threads run under them
+   for the duration too (more minor GCs' worth of CPU, not more
+   memory). Nested or concurrent calls keep the first caller's
+   saved settings. *)
+let burst_depth = Atomic.make 0
+
+let with_burst_gc f =
+  if Atomic.fetch_and_add burst_depth 1 > 0 then
+    Fun.protect ~finally:(fun () -> Atomic.decr burst_depth) f
+  else begin
+    let saved = Gc.get () in
+    Gc.set
+      {
+        saved with
+        Gc.minor_heap_size = max saved.Gc.minor_heap_size (1 lsl 20);
+        space_overhead = min saved.Gc.space_overhead 40;
+      };
+    Fun.protect
+      ~finally:(fun () ->
+        let now = Gc.get () in
+        Gc.set
+          {
+            now with
+            Gc.minor_heap_size = saved.Gc.minor_heap_size;
+            space_overhead = saved.Gc.space_overhead;
+          };
+        Atomic.decr burst_depth;
+        request_compact ())
+      f
+  end
+
