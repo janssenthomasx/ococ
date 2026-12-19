@@ -2223,6 +2223,7 @@ type 'a cache_node = {
   mutable cn_size : int;
   mutable cn_prev : 'a cache_node option;
   mutable cn_next : 'a cache_node option;
+  mutable cn_ref : bool;
 }
 
 type 'a bounded_cache = {
@@ -2267,18 +2268,18 @@ let cache_push_head cache node =
    | None -> cache.bc_tail <- Some node);
   cache.bc_head <- Some node
 
-(* LRU: a hit promotes to head, so the visible/recent transcript
-   window survives eviction and only cold history re-renders.
-   FIFO evicted whatever was rendered first -- exactly the lines
-   a long session scrolls back to. *)
+(* Clock/second-chance LRU: a hit only sets the referenced
+   flag (no relink, no allocation -- promoting on every hit
+   relinked the whole history list every frame and allocated
+   option blocks per message). Eviction gives referenced nodes
+   a second chance by moving them to the head and clearing the
+   flag, so the visible/recent transcript window survives and
+   only cold history re-renders. *)
 let cache_find cache key =
   match Hashtbl.find_opt cache.bc_table key with
   | None -> None
   | Some node ->
-      if cache.bc_head != Some node then begin
-        cache_unlink cache node;
-        cache_push_head cache node
-      end;
+      node.cn_ref <- true;
       Some node.cn_value
 
 let cache_put cache key value =
@@ -2301,10 +2302,7 @@ let cache_put cache key value =
          cache.bc_bytes <- cache.bc_bytes - node.cn_size + size;
          node.cn_value <- value;
          node.cn_size <- size;
-         if cache.bc_head != Some node then begin
-           cache_unlink cache node;
-           cache_push_head cache node
-         end
+         node.cn_ref <- true
      | None ->
          let node =
            {
@@ -2313,6 +2311,7 @@ let cache_put cache key value =
              cn_size = size;
              cn_prev = None;
              cn_next = None;
+             cn_ref = true;
            }
          in
          Hashtbl.replace cache.bc_table key node;
@@ -2324,6 +2323,11 @@ let cache_put cache key value =
       && cache.bc_tail <> None
     do
       match cache.bc_tail with
+      | Some node when node.cn_ref && cache.bc_head != Some node ->
+          (* second chance: referenced since last sweep *)
+          node.cn_ref <- false;
+          cache_unlink cache node;
+          cache_push_head cache node
       | Some node ->
           cache_unlink cache node;
           Hashtbl.remove cache.bc_table node.cn_key;
@@ -2484,7 +2488,14 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
     |> String.concat " "
   in
   let render_paragraph lines =
-    (* split at hard breaks, reflow each segment *)
+    (* split at hard breaks, reflow each segment. Rendered
+       segments go through the same bounded line cache as single
+       lines: a completed paragraph is immutable, and re-running
+       inline_markdown + wrap_styled over the merged paragraph on
+       every frame was the dominant allocation source in long
+       transcripts (tens of MB per frame, GC pressure spikes on
+       send/stream). Returns lines plus the joined segment text
+       (setext source) so callers do not recompute it. *)
     let rec segments acc cur = function
       | [] -> List.rev (List.rev cur :: acc)
       | line :: rest ->
@@ -2492,13 +2503,29 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
             segments (List.rev (line :: cur) :: acc) [] rest
           else segments acc (line :: cur) rest
     in
-    segments [] [] lines
-    |> concat_map_tail (fun segment ->
-           let text = para_segment_text segment in
-           if text = "" then []
-           else
-             wrap_styled width
-               (inline_markdown ~color ~theme ~mode ~base_fg text))
+    let rendered_segments =
+      map_tail
+        (fun segment ->
+          let text = para_segment_text segment in
+          if text = "" then (text, [])
+          else
+            let cache_key = key_prefix ^ "para|" ^ text in
+            match cache_find markdown_line_cache cache_key with
+            | Some entry when entry.ml_theme == theme -> (text, entry.ml_lines)
+            | _ ->
+                let rendered =
+                  wrap_styled width
+                    (inline_markdown ~color ~theme ~mode ~base_fg text)
+                in
+                if String.length text <= 262144 then
+                  cache_put markdown_line_cache cache_key
+                    { ml_theme = theme; ml_lines = rendered; ml_fence = false };
+                (text, rendered))
+        (segments [] [] lines)
+    in
+    ( concat_map_tail snd rendered_segments,
+      String.concat " "
+        (List.filter (fun t -> t <> "") (map_tail fst rendered_segments)) )
   in
   let rec go_html terminator acc = function
     | [] -> List.rev acc
@@ -2559,9 +2586,9 @@ let markdown_lines ?(color = true) ?(theme = Tui_theme.default)
               | remaining -> (List.rev acc, remaining)
             in
             let para_lines, remaining = collect [ line ] rest in
-            let rendered = render_paragraph para_lines in
+            let rendered, para_text = render_paragraph para_lines in
             go None false
-              (Some (para_segment_text para_lines, List.length rendered))
+              (Some (para_text, List.length rendered))
               (List.rev_append rendered acc) remaining
         | None -> (
             (* GFM table: header row + delimiter row *)
@@ -4669,32 +4696,43 @@ let group_key_of ~level kind entry =
   | GExploration -> "exploration:" ^ base
   | GInstructions -> "instructions:" ^ Message.id entry.te_message
 
+(* Tail-recursive: recursion depth must not scale with history
+   length. The previous non-tail form overflowed the stack on
+   very long transcripts (200k entries -> Stack overflow; on a
+   thread with a smaller stack that can surface as a segfault at
+   the C boundary). Group nesting depth is bounded by the path
+   length (<= 2), so only the sibling walk needed the loop. *)
 let rec build_nodes ?(level = 0) entries =
-  match entries with
-  | [] -> []
-  | (entry, []) :: rest -> TEntry entry :: build_nodes ~level rest
-  | (entry, kind :: _) :: _ ->
-      let rec take acc = function
-        | (e, k :: path) :: rest when k = kind -> take ((e, path) :: acc) rest
-        | rest -> (List.rev acc, rest)
-      in
-      let group, rest = take [] entries in
-      let children = build_nodes ~level:(level + 1) group in
-      let completed =
-        rest <> []
-        ||
-        kind = GReasoning
-        && List.for_all
-             (fun (e, _) ->
-               match e.te_part with
-               | Some (Message.Reasoning { time_completed; _ }) ->
-                   time_completed <> None
-               | _ -> false)
-             group
-      in
-      TGroup
-        { kind; children; completed; key = group_key_of ~level kind entry }
-      :: build_nodes ~level rest
+  let rec loop acc = function
+    | [] -> List.rev acc
+    | (entry, []) :: rest -> loop (TEntry entry :: acc) rest
+    | (entry, kind :: _) :: _ as entries ->
+        let rec take acc = function
+          | (e, k :: path) :: rest when k = kind ->
+              take ((e, path) :: acc) rest
+          | rest -> (List.rev acc, rest)
+        in
+        let group, rest = take [] entries in
+        let children = build_nodes ~level:(level + 1) group in
+        let completed =
+          rest <> []
+          ||
+          kind = GReasoning
+          && List.for_all
+               (fun (e, _) ->
+                 match e.te_part with
+                 | Some (Message.Reasoning { time_completed; _ }) ->
+                     time_completed <> None
+                 | _ -> false)
+               group
+        in
+        loop
+          (TGroup
+             { kind; children; completed; key = group_key_of ~level kind entry }
+           :: acc)
+          rest
+  in
+  loop [] entries
 
 let rec node_entries = function
   | TEntry entry -> [ entry ]
@@ -5292,9 +5330,13 @@ let group_summary_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
    once per (message, width, display params, theme). Messages
    with frame-dependent content (running/streaming tools,
    unfinished reasoning, running shell/compaction) bypass it so
-   spinners keep animating. Bounded: LRU eviction past 8192
-   entries / 24MB (clear-all cliffed long sessions). Render
-   caches total 32MB, down from 48MB. *)
+   spinners keep animating. Bounded: LRU eviction past 65536
+   entries / 48MB (clear-all cliffed long sessions; the caps
+   must stay above realistic history length or every frame
+   re-renders the evicted tail -- measured 862MB of allocation
+   per frame at 60k messages when the caps thrashed, which is
+   exactly the send/stream GC spike that kills the process
+   under a tight memory limit). *)
 type message_cache_entry = {
   (* Content fingerprint, not physical identity: switching tabs
      reloads sessions from the store, so equal messages arrive as
@@ -5312,7 +5354,7 @@ type message_cache_entry = {
 }
 
 let message_cache =
-  bounded_cache ~entry_cap:8192 ~byte_cap:(24 * 1024 * 1024)
+  bounded_cache ~entry_cap:65536 ~byte_cap:(48 * 1024 * 1024)
     ~size_of:(fun entry -> lines_bytes entry.cached_lines)
 
 let message_static = function
@@ -5342,7 +5384,7 @@ let message_cache_id = Message.id
    assignment/signatures are built once per (messages, verbosity).
    Disclosure state rides in the per-chunk cache params. *)
 let projection_cache :
-    (Message.t list * verbosity * transcript_node list array * string list array
+    (Message.t list * verbosity * transcript_node list array * string array
      * bool array)
     option
     ref =
@@ -5396,6 +5438,19 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
           if copied_id = Some (Message.id message) then "|check" else "|copy"
       | _ -> ""
   in
+  (* Params variants are frame constants: concatenating params
+     per message per frame allocated a fresh string for every
+     history entry. The cache key only needs the copy-state
+     suffix -- params/context/metric/theme are validated against
+     the stored entry -- so the common key is the bare id. *)
+  let params_copy = params ^ "|copy" in
+  let params_check = params ^ "|check" in
+  let params_of message =
+    match copy_state_of message with
+    | "|copy" -> params_copy
+    | "|check" -> params_check
+    | _ -> params
+  in
   (* Projection nodes assigned to the chunk of their first entry;
      a chunk's lines also depend on grouped neighbours, so the
      cache signature covers every node touching the chunk. *)
@@ -5438,7 +5493,7 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
         in
         Printf.sprintf "group:%s:%s:%b:%s" kind_name key completed
           (concat_map_tail node_entries children
-           |> List.map entry_signature |> String.concat ";")
+           |> map_tail entry_signature |> String.concat ";")
   in
   let chunk_nodes, chunk_signatures, chunk_static =
     match !projection_cache with
@@ -5490,18 +5545,25 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
         Array.iteri
           (fun index nodes -> chunk_nodes.(index) <- List.rev nodes)
           chunk_nodes;
+        (* Join contexts once at build time: re-concatenating the
+           signature list for every message on every frame was
+           pure allocation churn proportional to history length. *)
+        let chunk_contexts =
+          Array.map
+            (fun signatures -> String.concat "|" (List.rev signatures))
+            chunk_signatures
+        in
         projection_cache :=
           Some
-            (messages, verbosity, chunk_nodes, chunk_signatures, chunk_static);
-        (chunk_nodes, chunk_signatures, chunk_static)
+            (messages, verbosity, chunk_nodes, chunk_contexts, chunk_static);
+        (chunk_nodes, chunk_contexts, chunk_static)
   in
-  List.mapi
-    (fun index message ->
+  let rec chunks_loop index acc = function
+    | [] -> List.rev acc
+    | message :: rest ->
       let metric = metric_of message in
-      let params = params ^ copy_state_of message in
-      let context =
-        String.concat "|" (List.rev chunk_signatures.(index))
-      in
+      let params = params_of message in
+      let context = chunk_signatures.(index) in
       let render_chunk () =
         let lines = ref [] in
         List.iter
@@ -5526,7 +5588,11 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
       let lines =
         if not chunk_static.(index) then render_chunk ()
         else begin
-          let key = message_cache_id message ^ "|" ^ params in
+          let key =
+            match copy_state_of message with
+            | "" -> message_cache_id message
+            | suffix -> message_cache_id message ^ suffix
+          in
           let fingerprint_of () =
             Digest.string (Marshal.to_string message [])
           in
@@ -5555,8 +5621,9 @@ let message_chunks_tagged ?color ?theme ?thinking ?(tps = true)
               lines
         end
       in
-      (message, lines))
-    messages
+      chunks_loop (index + 1) ((message, lines) :: acc) rest
+  in
+  chunks_loop 0 [] messages
 
 let message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
