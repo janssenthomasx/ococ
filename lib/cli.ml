@@ -4713,6 +4713,21 @@ let catalog_context_hook :
 let catalog_states : (string, (string * Json.t) list ref) Hashtbl.t =
   Hashtbl.create 8
 
+(* session.instructions.updated publish (instruction-state.ts
+   commit): the catalog persist below runs inside a turn, possibly
+   before serve mounts its SSE producer, so publish goes through
+   this hook like reference_publish_hook; serve installs it.
+   Without a producer (run/TUI local) there is no bus. *)
+let instructions_publish_hook :
+    (session_id:string ->
+    delta:Json.t ->
+    text:string ->
+    initial:bool ->
+    unit)
+    option
+    ref =
+  ref None
+
 let catalog_state_for ctx session =
   match session with
   | None -> (None, None)
@@ -4736,7 +4751,7 @@ let catalog_state_for ctx session =
             state
       in
       let persist delta hash_delta text initial =
-        match ctx.wired with
+        (match ctx.wired with
         | Some wired ->
             List.iter
               (fun (key, value) ->
@@ -4779,7 +4794,24 @@ let catalog_state_for ctx session =
                         ^ String.concat ", " sources)
                       text))
             end
-        | None -> ()
+        | None -> ());
+        (* instruction-state commit: initial baseline always
+           publishes; a later empty delta publishes nothing. *)
+        if initial || hash_delta <> [] then
+          Option.iter
+            (fun publish ->
+              publish ~session_id:session.id
+                ~delta:
+                  (Json.Object
+                     (List.map
+                        (fun (key, hash) ->
+                          ( key,
+                            match hash with
+                            | Some hash -> Json.String hash
+                            | None -> Json.String "removed" ))
+                        hash_delta))
+                ~text ~initial)
+            !instructions_publish_hook
       in
       (Some state, Some persist)
 
@@ -18207,6 +18239,11 @@ let serve_with_events paths (options : Service.serve_options) server_ctx =
               (fun () ->
                 Server_events.publish producer
                   ~type_:Reference.updated_event ~data:(Json.Object []));
+          instructions_publish_hook :=
+            Some
+              (fun ~session_id ~delta ~text ~initial ->
+                Server_events.instructions_updated producer ~session_id
+                  ~delta ~text ~initial);
           let last_check = ref (Unix.gettimeofday ()) in
           let replaced = ref false in
           (* server-process.ts waitForStdinClose: --stdio serves
@@ -19750,12 +19787,13 @@ let serve_command args =
                        Compaction_exec.wake (compaction_executor ctx)
                          ~session_id ())
                      ~prompt_wake
-                     ~on_inbox_enqueued:(fun ~session_id ~inbox_id ~item ->
-                       Option.iter
-                         (fun producer ->
-                           Server_events.inbox_enqueued producer
-                             ~session_id ~inbox_id ~item)
-                         !serve_event_producer)
+                     ~on_inbox_enqueued:
+                       (fun ~session_id ~inbox_id ~item ~location ->
+                         Option.iter
+                           (fun producer ->
+                             Server_events.inbox_enqueued producer ~location
+                               ~session_id ~inbox_id ~item)
+                           !serve_event_producer)
                      ~prompt_wake_inbox:(fun ~session_id ~inbox_id ->
                        wake_session_ids ctx ~inbox_ids:[ inbox_id ]
                          session_id)

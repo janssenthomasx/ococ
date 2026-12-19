@@ -286,7 +286,7 @@ let () =
   let ctx =
     Server_handlers.make_context ~directory:"/work" ~project_id:"proj_1"
       ~version:"2.5.1"
-      ~on_inbox_enqueued:(fun ~session_id ~inbox_id ~item:_ ->
+      ~on_inbox_enqueued:(fun ~session_id ~inbox_id ~item:_ ~location:_ ->
         log := ("enqueued:" ^ session_id ^ ":" ^ inbox_id) :: !log)
       ~prompt_wake_inbox:(fun ~session_id ~inbox_id ->
         log := ("wake:" ^ session_id ^ ":" ^ inbox_id) :: !log)

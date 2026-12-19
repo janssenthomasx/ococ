@@ -93,13 +93,13 @@ let () =
       ~version:"2.5.1" bus
   in
   let sub = Server_sse.subscribe bus () in
-  Server_events.inbox_enqueued producer ~session_id:"ses_1"
+  Server_events.inbox_enqueued producer ~location:true ~session_id:"ses_1"
     ~inbox_id:"msg_user1"
     ~item:
       (full_row ~id:"msg_user1" ~kind:"user"
          ~payload:(Json.Object [ ("text", Json.String "hi") ])
          ~delivery:"queue");
-  Server_events.inbox_enqueued producer ~session_id:"ses_1"
+  Server_events.inbox_enqueued producer ~location:true ~session_id:"ses_1"
     ~inbox_id:"msg_syn1"
     ~item:
       (full_row ~id:"msg_syn1" ~kind:"synthetic"
@@ -111,7 +111,7 @@ let () =
                 ("metadata", Json.Object [ ("m", Json.Number "1") ]);
               ])
          ~delivery:"steer");
-  Server_events.inbox_enqueued producer ~session_id:"ses_1"
+  Server_events.inbox_enqueued producer ~location:true ~session_id:"ses_1"
     ~inbox_id:"msg_cmp1"
     ~item:
       (full_row ~id:"msg_cmp1" ~kind:"compaction"
@@ -215,8 +215,8 @@ let () =
   let ctx3 =
     Server_handlers.make_context ~directory:"/work" ~project_id:"proj_1"
       ~version:"2.5.1"
-      ~on_inbox_enqueued:(fun ~session_id ~inbox_id ~item ->
-        Server_events.inbox_enqueued producer3 ~session_id ~inbox_id ~item)
+      ~on_inbox_enqueued:(fun ~session_id ~inbox_id ~item ~location ->
+        Server_events.inbox_enqueued producer3 ~location ~session_id ~inbox_id ~item)
       store3
   in
   let sub3 = Server_sse.subscribe bus3 () in

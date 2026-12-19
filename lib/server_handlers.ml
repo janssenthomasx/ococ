@@ -61,7 +61,12 @@ type context = {
      published at admission, before execution.wake, so the bus
      order is enqueued -> execution.started -> inbox.delivered. *)
   on_inbox_enqueued :
-    (session_id:string -> inbox_id:string -> item:Json.t -> unit) option;
+    (session_id:string ->
+    inbox_id:string ->
+    item:Json.t ->
+    location:bool ->
+    unit)
+    option;
   (* execution.wake naming the admitted item, so the drain can
      publish session.inbox.delivered for it. *)
   prompt_wake_inbox :
@@ -143,11 +148,16 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
    admission time (prompt/synthetic/compact/shell/background/
    automation/move); the publish layer projects the full inbox
    row down to the event item shape. *)
-let publish_enqueued ctx (item : Session_deep.inbox_item) =
+(* Envelope location follows the publishing context (dual-serve
+   v2.5.1, par110): prompt admission and shell/background/
+   automation/move synthetic publish inside a location context;
+   the synthetic and compact endpoints publish globally, so their
+   enqueued carries no location. *)
+let publish_enqueued ctx ?(location = true) (item : Session_deep.inbox_item) =
   match ctx.on_inbox_enqueued with
   | Some publish ->
       publish ~session_id:item.session_id ~inbox_id:item.id
-        ~item:(Session_deep.inbox_item_json item)
+        ~item:(Session_deep.inbox_item_json item) ~location
   | None -> ()
 
 (* --- envelopes --- *)
@@ -1445,6 +1455,7 @@ let session_prompt ctx request params =
                        publish ~session_id
                          ~inbox_id:(Message.id message)
                          ~item:(Session_deep.inbox_item_json item)
+                         ~location:true
                    | None -> ());
                   Ok (data_response (Session_deep.inbox_item_json item))
                 else begin
@@ -1453,6 +1464,7 @@ let session_prompt ctx request params =
                    | Some publish ->
                        publish ~session_id
                          ~inbox_id:(Message.id message) ~item:item_json
+                         ~location:true
                    | None -> ());
                   (match ctx.prompt_wake_inbox with
                    | Some wake ->
@@ -1927,7 +1939,7 @@ let session_compact ctx request params =
           (* Compaction admission publishes session.inbox.enqueued
              before execution wakes, like prompt/synthetic:
              enqueued -> execution.started -> inbox.delivered. *)
-          if not already_pending then publish_enqueued ctx item;
+          if not already_pending then publish_enqueued ctx ~location:false item;
           (* Session.compact wakes execution after admission; the
              drain consumes the control and runs the summary. *)
           (match ctx.compaction_wake with
@@ -2545,6 +2557,7 @@ let session_synthetic ctx request params =
                | Some publish ->
                    publish ~session_id ~inbox_id:id
                      ~item:(Session_deep.inbox_item_json item)
+                     ~location:false
                | None -> ());
               if Json.find "resume" payload <> Some (Json.Bool false) then
                 (match ctx.prompt_wake_inbox with

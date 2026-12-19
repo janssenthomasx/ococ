@@ -457,6 +457,21 @@ let durable_event_types =
 
 let is_durable_event_type type_ = List.mem type_ durable_event_types
 
+(* schema/session-event.ts durable version per definition: most
+   are version 1 (the shared options), these five are version 2. *)
+let durable_version type_ =
+  if
+    List.mem type_
+      [
+        "session.deleted";
+        "session.forked";
+        "session.instructions.updated";
+        "session.tool.success";
+        "session.tool.failed";
+      ]
+  then 2
+  else 1
+
 let event_types = session_event_types @ other_event_types
 
 let is_event_type type_ =

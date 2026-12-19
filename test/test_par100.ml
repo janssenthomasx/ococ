@@ -56,7 +56,7 @@ let () =
   let ctx =
     Server_handlers.make_context ~directory:dir ~project_id:"proj_1"
       ~version:"2.5.1"
-      ~on_inbox_enqueued:(fun ~session_id ~inbox_id ~item ->
+      ~on_inbox_enqueued:(fun ~session_id ~inbox_id ~item ~location:_ ->
         enqueued := (session_id, inbox_id, item) :: !enqueued)
       ~persist_session:(fun _session -> incr persisted)
       store

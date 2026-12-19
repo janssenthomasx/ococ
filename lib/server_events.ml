@@ -60,7 +60,7 @@ let bus producer = producer.bus
 let fallback_seq : (string, int) Hashtbl.t = Hashtbl.create 16
 let fallback_seq_mutex = Mutex.create ()
 
-let publish_id producer ~id ~type_ ~data =
+let publish_id producer ~metadata ~location:id_location ~id ~type_ ~data =
   let durable_event =
     Server_gap.record_durable_event Server_gap.default_state ~type_ ~data
   in
@@ -90,7 +90,8 @@ let publish_id producer ~id ~type_ ~data =
            [
              ("aggregateID", Json.String aggregate_id);
              ("seq", Json.Number (string_of_int seq));
-             ("version", Json.Number "1");
+             ( "version",
+               Json.Number (string_of_int (Protocol.durable_version type_)) );
            ])
   in
   (* Envelope location presence (dual-serve v2.5.1, par108): the
@@ -146,6 +147,9 @@ let publish_id producer ~id ~type_ ~data =
            "pty.";
          ]
   in
+  let with_location =
+    match id_location with Some value -> value | None -> with_location
+  in
   let location =
     if not with_location then None
     else
@@ -161,7 +165,7 @@ let publish_id producer ~id ~type_ ~data =
       Some (Json.Object [ ("directory", Json.String directory) ])
   in
   Server_sse.publish producer.bus
-    (Server_sse.make_event ~id ~type_ ~data ?durable ?location ());
+    (Server_sse.make_event ~id ~type_ ~data ?metadata ?durable ?location ());
   (* push/watcher.ts observes the same bus. *)
   let field name =
     match Json.find name data with
@@ -259,7 +263,12 @@ let publish_id producer ~id ~type_ ~data =
   | None -> ()
 
 let publish producer ~type_ ~data =
-  publish_id producer ~id:(Server_sse.create_event_id ()) ~type_ ~data
+  publish_id producer ~metadata:None ~location:None
+    ~id:(Server_sse.create_event_id ()) ~type_ ~data
+
+let publish_with producer ?metadata ?location ~type_ ~data () =
+  publish_id producer ~metadata ~location
+    ~id:(Server_sse.create_event_id ()) ~type_ ~data
 
 (* JSON numbers: string_of_float 0. is "0.", invalid JSON. *)
 (* JS JSON.stringify number rendering: shortest round-trip. *)
@@ -333,6 +342,31 @@ let session_renamed producer ~session_id ~title =
 let session_deleted producer ~session_id =
   publish producer ~type_:"session.deleted" ~data:(Json.Object (base session_id))
 
+(* session.instructions.updated (instruction-state.ts commit):
+   initial baseline carries envelope metadata
+   {instructions:{initial:true}} and no text; later deltas carry
+   the rendered text when non-empty. Durable version 2 and the
+   location stamp come from publish. *)
+let instructions_updated producer ~session_id ~delta ~text ~initial =
+  let data =
+    Json.Object
+      (base session_id @ [ ("delta", delta) ]
+      |> opt_string "text"
+           (if (not initial) && text <> "" then Some text else None))
+  in
+  let metadata =
+    if initial then
+      Some
+        (Json.Object
+           [
+             ( "instructions",
+               Json.Object [ ("initial", Json.Bool true) ] );
+           ])
+    else None
+  in
+  publish_with producer ?metadata ~type_:"session.instructions.updated" ~data ()
+
+
 let session_archived producer ~session_id =
   publish producer ~type_:"session.archived"
     ~data:(Json.Object (base session_id))
@@ -373,11 +407,11 @@ let enqueued_item_json item =
         [ ("type", type_); ("payload", payload); ("delivery", delivery) ]
   | _ -> item
 
-let inbox_enqueued producer ~session_id ~inbox_id ~item =
+let inbox_enqueued producer ~location ~session_id ~inbox_id ~item =
   if Hashtbl.length producer.enqueued_seen > 1024 then
     Hashtbl.clear producer.enqueued_seen;
   Hashtbl.replace producer.enqueued_seen (session_id, inbox_id) ();
-  publish producer ~type_:"session.inbox.enqueued"
+  publish_with producer ~location ~type_:"session.inbox.enqueued"
     ~data:
       (Json.Object
          [
@@ -385,6 +419,7 @@ let inbox_enqueued producer ~session_id ~inbox_id ~item =
            ("sessionID", Json.String session_id);
            ("item", enqueued_item_json item);
          ])
+    ()
 
 let inbox_delivered producer ~session_id ~inbox_id =
   publish producer ~type_:"session.inbox.delivered"
@@ -874,7 +909,8 @@ let publish_runner_event producer ?(assistant_message_id = "")
     (event : Session_runner.event) =
   match event with
   | Session_runner.Prompt_admitted item ->
-      inbox_enqueued producer ~session_id:item.session_id ~inbox_id:item.id
+      inbox_enqueued producer ~location:true
+        ~session_id:item.session_id ~inbox_id:item.id
         ~item:(inbox_item_json item)
   | Session_runner.Prompt_promoted item ->
       inbox_delivered producer ~session_id:item.session_id ~inbox_id:item.id;
@@ -1844,7 +1880,7 @@ let handler ctx producer (request : Http_server.request)
                session_model_selected producer ~session_id:id ~model
                  ?previous:previous_model ()
            | _ -> ())
-       | ("session.prompt" | "session.synthetic" | "session.compact"), Some id -> (
+       | (("session.prompt" | "session.synthetic" | "session.compact") as op), Some id -> (
            match response_data response with
            | Some item -> (
                match Json.find "id" item with
@@ -1855,8 +1891,9 @@ let handler ctx producer (request : Http_server.request)
                    then
                      Hashtbl.remove producer.enqueued_seen (id, inbox_id)
                    else
-                     inbox_enqueued producer ~session_id:id ~inbox_id
-                       ~item
+                     inbox_enqueued producer
+                       ~location:(op = "session.prompt")
+                       ~session_id:id ~inbox_id ~item
                | _ -> ())
            | None -> ())
        | _ -> ())
@@ -2020,7 +2057,8 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
     List.iter
       (fun (type_, data, id) ->
         match id with
-        | Some id -> publish_id producer ~id ~type_ ~data
+        | Some id ->
+            publish_id producer ~metadata:None ~location:None ~id ~type_ ~data
         | None -> publish producer ~type_ ~data)
       (Server_gap.drain_events_with_id Server_gap.default_state)
   in

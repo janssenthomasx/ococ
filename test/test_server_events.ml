@@ -62,7 +62,7 @@ let () =
     ~previous:{ Message.id = "gpt-x"; providerID = "openai"; variant = None }
     ();
   Server_events.session_renamed producer ~session_id:"ses_1" ~title:"renamed";
-  Server_events.inbox_enqueued producer ~session_id:"ses_1" ~inbox_id:"msg_1"
+  Server_events.inbox_enqueued producer ~location:true ~session_id:"ses_1" ~inbox_id:"msg_1"
     ~item:(Json.Object [ ("id", Json.String "msg_1") ]);
   Server_events.inbox_delivered producer ~session_id:"ses_1" ~inbox_id:"msg_1";
   Server_events.execution_started producer ~session_id:"ses_1";
