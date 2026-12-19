@@ -1,0 +1,239 @@
+// Session_environment -- SLA port of lib/session_environment.ml
+// (session/environment.ts SessionEnvironment): per-session
+// environment variable snapshots. set replaces the whole
+// snapshot for a session (a copy, so later mutation of the
+// caller's record cannot leak in); clear drops it.
+//
+// Representation: the OCaml state is a Hashtbl inside a heap
+// record -- copies alias the same table. SLA structs copy by
+// value and Vec growth through a borrow is not shared (probed
+// 2026-12-19), so the port uses a raw-cell handle like
+// handoff_signal: SessionEnv { cell } -> word0 = entries block
+// address; entries block = [count, cap, entry addrs...]; entry
+// block = [id.ptr, id.len, var_count, var_cap, (k.ptr, k.len,
+// v.ptr, v.len)...]. Copies of the handle share the table,
+// matching OCaml aliasing (GAPS.md G10). Blocks are allocated
+// through the Str buffer path and never freed (the sla_std Str
+// leak profile); growth copies into a fresh block. All pointer
+// casts go through struct field paths (plain u64 variable casts
+// trip the referee UseAfterMove). The process-global instance
+// lives in a sa_std modstate u64 slot (SLA has no module-level
+// mutable state; modstate slots are thread-local, which is
+// unobservable in the current single-threaded runtime -- see
+// GAPS.md G10). OCaml (string * string) pairs map to VarPair
+// (G2); lookup is a linear scan -- Hashtbl order is not
+// observable through this module's surface (no fold/iteration).
+@import "../../str_util/src/str_util.sla"
+@import "sa_std/modstate.sai"
+
+struct VarPair {
+    key: Str,
+    value: Str,
+}
+
+struct SessionEnv {
+    cell: u64,
+}
+
+struct BlockRef {
+    addr: u64,
+}
+
+// State blocks are allocated through str_from_vec, but
+// sa_string_from_bytes interns identical byte strings (probed
+// 2026-12-19: two 160-byte zero blocks returned the same
+// address), so each block is seeded with a unique counter in
+// its first word to force a distinct buffer. Callers overwrite
+// word 0 before use. Counter key = FNV-1a-64 of
+// "ococ.session_environment.alloc".
+fn se_alloc_words(nwords: i64) -> u64 {
+    let key: u64 = 7598440998030097998;
+    let ctr: u64 = sa_modstate_get_u64(key) + 1;
+    let rc: i32 = sa_modstate_set_u64(key, ctr);
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 8 {
+        v.push(((ctr >> ((i * 8) as u64)) & 255) as u8);
+        i = i + 1;
+    }
+    while i < nwords * 8 {
+        v.push(0);
+        i = i + 1;
+    }
+    let s: Str = str_from_vec(v);
+    return s.ptr;
+}
+
+fn se_word(b: BlockRef, idx: i64) -> u64 {
+    return PTR_READ_U64(PTR_BYTE_ADD(b.addr as ptr, idx * 8));
+}
+
+fn se_set_word(b: BlockRef, idx: i64, v: u64) {
+    PTR_WRITE_U64(PTR_BYTE_ADD(b.addr as ptr, idx * 8), v);
+}
+
+fn se_entries(t: SessionEnv) -> BlockRef {
+    let c: BlockRef = BlockRef { addr: t.cell };
+    return BlockRef { addr: se_word(c, 0) };
+}
+
+fn se_entry_at(entries: BlockRef, i: i64) -> BlockRef {
+    return BlockRef { addr: se_word(entries, 2 + i) };
+}
+
+fn se_entry_id(e: BlockRef) -> Str {
+    return Str { ptr: se_word(e, 0), len: se_word(e, 1) };
+}
+
+// Index of the entry for session_id, or -1.
+fn se_find(t: SessionEnv, session_id: Str) -> i64 {
+    let entries: BlockRef = se_entries(t);
+    let count: i64 = se_word(entries, 0) as i64;
+    let i: i64 = 0;
+    while i < count {
+        if str_equal(se_entry_id(se_entry_at(entries, i)), session_id) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn se_read_vars(e: BlockRef) -> Vec<VarPair> {
+    let out: Vec<VarPair> = Vec::new();
+    let count: i64 = se_word(e, 2) as i64;
+    let i: i64 = 0;
+    while i < count {
+        let base: i64 = 4 + i * 4;
+        let pair: VarPair = VarPair {
+            key: Str { ptr: se_word(e, base), len: se_word(e, base + 1) },
+            value: Str { ptr: se_word(e, base + 2), len: se_word(e, base + 3) },
+        };
+        out.push(pair);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Copy vars into entry block e (spine copy: pair words are
+// copied, Str buffers are shared but immutable). Grows the block
+// when needed and returns the (possibly new) block.
+fn se_write_vars(e: BlockRef, vars: &Vec<VarPair>) -> BlockRef {
+    let n: i64 = len(vars);
+    let cap: i64 = se_word(e, 3) as i64;
+    let block: BlockRef = e;
+    if n > cap {
+        let new_cap: i64 = cap * 2;
+        if new_cap < n { new_cap = n; };
+        let nb: BlockRef = BlockRef { addr: se_alloc_words(4 + new_cap * 4) };
+        se_set_word(nb, 0, se_word(e, 0));
+        se_set_word(nb, 1, se_word(e, 1));
+        se_set_word(nb, 3, new_cap as u64);
+        block = nb;
+    };
+    se_set_word(block, 2, n as u64);
+    let i: i64 = 0;
+    while i < n {
+        let base: i64 = 4 + i * 4;
+        se_set_word(block, base, vars[i].key.ptr);
+        se_set_word(block, base + 1, vars[i].key.len);
+        se_set_word(block, base + 2, vars[i].value.ptr);
+        se_set_word(block, base + 3, vars[i].value.len);
+        i = i + 1;
+    }
+    return block;
+}
+
+fn se_new_entry(session_id: Str, vars: &Vec<VarPair>) -> BlockRef {
+    let n: i64 = len(vars);
+    let cap: i64 = 4;
+    if cap < n { cap = n; };
+    let e: BlockRef = BlockRef { addr: se_alloc_words(4 + cap * 4) };
+    se_set_word(e, 0, session_id.ptr);
+    se_set_word(e, 1, session_id.len);
+    se_set_word(e, 3, cap as u64);
+    return se_write_vars(e, vars);
+}
+
+// Append entry block e, growing the entries block when full.
+fn se_append_entry(t: SessionEnv, e: BlockRef) {
+    let entries: BlockRef = se_entries(t);
+    let count: i64 = se_word(entries, 0) as i64;
+    let cap: i64 = se_word(entries, 1) as i64;
+    if count >= cap {
+        let new_cap: i64 = cap * 2;
+        let nb: BlockRef = BlockRef { addr: se_alloc_words(2 + new_cap) };
+        se_set_word(nb, 0, count as u64);
+        se_set_word(nb, 1, new_cap as u64);
+        let i: i64 = 0;
+        while i < count {
+            se_set_word(nb, 2 + i, se_word(entries, 2 + i));
+            i = i + 1;
+        }
+        let c: BlockRef = BlockRef { addr: t.cell };
+        se_set_word(c, 0, nb.addr);
+        entries = nb;
+    };
+    se_set_word(entries, 2 + count, e.addr);
+    se_set_word(entries, 0, (count + 1) as u64);
+}
+
+// OCaml: create ()
+fn session_env_create() -> SessionEnv {
+    let t: SessionEnv = SessionEnv { cell: se_alloc_words(1) };
+    let entries: BlockRef = BlockRef { addr: se_alloc_words(2 + 16) };
+    se_set_word(entries, 0, 0);
+    se_set_word(entries, 1, 16);
+    let c: BlockRef = BlockRef { addr: t.cell };
+    se_set_word(c, 0, entries.addr);
+    return t;
+}
+
+// OCaml: get t session_id
+fn session_env_get(t: SessionEnv, session_id: Str) -> Option<Vec<VarPair>> {
+    let idx: i64 = se_find(t, session_id);
+    if idx < 0 { return None; };
+    return Some(se_read_vars(se_entry_at(se_entries(t), idx)));
+}
+
+// OCaml: set t session_id variables (Hashtbl.replace with a
+// spine copy of the variables list)
+fn session_env_set(t: SessionEnv, session_id: Str, vars: Vec<VarPair>) {
+    let idx: i64 = se_find(t, session_id);
+    if idx < 0 {
+        se_append_entry(t, se_new_entry(session_id, &vars));
+        return;
+    };
+    let entries: BlockRef = se_entries(t);
+    let e: BlockRef = se_entry_at(entries, idx);
+    let ne: BlockRef = se_write_vars(e, &vars);
+    se_set_word(entries, 2 + idx, ne.addr);
+}
+
+// OCaml: clear t session_id (Hashtbl.remove; absent is a no-op)
+fn session_env_clear(t: SessionEnv, session_id: Str) {
+    let idx: i64 = se_find(t, session_id);
+    if idx < 0 { return; };
+    let entries: BlockRef = se_entries(t);
+    let count: i64 = se_word(entries, 0) as i64;
+    let i: i64 = idx;
+    while i + 1 < count {
+        se_set_word(entries, 2 + i, se_word(entries, 2 + i + 1));
+        i = i + 1;
+    }
+    se_set_word(entries, 0, (count - 1) as u64);
+}
+
+// The process-global instance the server routes and session
+// removal share. modstate key = FNV-1a-64 of
+// "ococ.session_environment.global".
+fn session_env_global() -> SessionEnv {
+    let key: u64 = 14688126467709863734;
+    let v: u64 = sa_modstate_get_u64(key);
+    if v == 0 {
+        let t: SessionEnv = session_env_create();
+        let rc: i32 = sa_modstate_set_u64(key, t.cell);
+        return t;
+    };
+    return SessionEnv { cell: v };
+}

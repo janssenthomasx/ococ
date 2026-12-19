@@ -23,6 +23,7 @@
 // (kind, id)...] with kind 0=External, 1=LogSink.
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
+@import "sa_std/modstate.sai"
 
 struct LogEvent {
     type_: Str,
@@ -42,9 +43,20 @@ struct ElBlock {
     addr: u64,
 }
 
+// Unique-seeded block allocation (sa_string_from_bytes interns
+// identical byte strings; see session_environment). Counter
+// key = FNV-1a-64 of "ococ.event_logger.alloc". Callers
+// overwrite word 0 before use.
 fn el_alloc_words(nwords: i64) -> u64 {
+    let key: u64 = 2178155000312479591;
+    let ctr: u64 = sa_modstate_get_u64(key) + 1;
+    let rc: i32 = sa_modstate_set_u64(key, ctr);
     let v: Vec<u8> = Vec::new();
     let i: i64 = 0;
+    while i < 8 {
+        v.push(((ctr >> ((i * 8) as u64)) & 255) as u8);
+        i = i + 1;
+    }
     while i < nwords * 8 {
         v.push(0);
         i = i + 1;
