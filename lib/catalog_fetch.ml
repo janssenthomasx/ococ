@@ -1077,14 +1077,7 @@ let refresh ?(force = false) ?(now_ms = now_ms ()) ?on_event t =
                   Gc_policy.trace "refresh.shared";
                   ignore
                     (write_cache ~date_costs t ~now_ms catalog ~etag ~digest);
-<<<<<<< HEAD
                   Gc_policy.trace "refresh.cache_written";
-                  t.pending <- Some (catalog, date_costs);
-                  (* The refreshed catalog supersedes the bundled
-                     decode; do not keep both raw copies resident. *)
-                  t.bundled_cache <- None;
-                  invalidate t;
-=======
                   with_state_lock t (fun () ->
                       t.pending <- Some (catalog, date_costs);
                       (* The refreshed catalog supersedes the
@@ -1092,7 +1085,6 @@ let refresh ?(force = false) ?(now_ms = now_ms ()) ?on_event t =
                          copies resident. *)
                       t.bundled_cache <- None;
                       t.cached <- None);
->>>>>>> origin/main
                   (match on_event with
                    | Some publish -> publish Refreshed
                    | None -> ());

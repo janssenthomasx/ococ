@@ -1727,21 +1727,16 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
       Tui_app.set_frame_stats ~fps:!fps_ema ~frame_ms
       end
     in
-    (* Lock order is state lock (Tui_app.with_state_lock, reentrant)
-       THEN draw_mutex, everywhere. The render itself takes the
-       state lock (tab status -> Tui_app.drive_running), and the
-       ticker thread takes state lock -> draw_mutex; taking
-       draw_mutex first here was an ABBA deadlock: a stream render
-       (drive thread / main loop) held draw_mutex and waited for
-       the state lock while the ticker held the state lock and
-       waited for draw_mutex. The TUI froze for good (main thread
-       in futex wait, no output) in ~1 of 8 busy runs. *)
+    (* draw_mutex only: since upstream b43c007 the drive registry has
+       its own leaf mutex, so the render path no longer takes the
+       state lock (the old ABBA was ticker: state -> draw_mutex vs
+       draw: draw_mutex -> state). Wrapping the whole render in the
+       state lock would only serialize state updates behind a frame. *)
     let draw ?force () =
-      Tui_app.with_state_lock (fun () ->
-          Mutex.lock draw_mutex;
-          Fun.protect
-            ~finally:(fun () -> Mutex.unlock draw_mutex)
-            (fun () -> draw_locked ?force ()))
+      Mutex.lock draw_mutex;
+      Fun.protect
+        ~finally:(fun () -> Mutex.unlock draw_mutex)
+        (fun () -> draw_locked ?force ())
     in
     let reader = ref (Tui_notty.create_input_reader !term) in
 
