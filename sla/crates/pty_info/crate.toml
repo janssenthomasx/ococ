@@ -1,0 +1,4 @@
+name = "pty_info"
+deps = ["str_util", "json"]
+entry = "src/pty_info.sla"
+oracle = "lib/pty_info.ml (+ Pty.info record type face from lib/pty.ml)"

@@ -1,0 +1,193 @@
+// Pty_info -- SLA port of lib/pty_info.ml (Pty.Info schema
+// decode): id is a PtyID (starts with "pty"), status is
+// running|exited, pid and exitCode are NonNegativeInt -- pid 0
+// is accepted because Windows ConPTY assigns the pid
+// asynchronously. Error texts are verbatim. PtyInfo mirrors the
+// Pty.info record (lib/pty.ml); its mutable fields there
+// (title/status/exit_code) are plain fields here.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+struct PtyInfo {
+    id: Str,
+    title: Str,
+    command: Str,
+    args: Vec<Str>,
+    cwd: Str,
+    status: Str,
+    pid: i64,
+    exit_code: Option<i64>,
+}
+
+fn pi_string_field(value: JsonValue, key: Str) -> Option<Str> {
+    return match json_find(key, value) {
+        Some(v) => { json_as_string(v) },
+        None => { None }
+    };
+}
+
+fn pi_non_negative_int(json: Option<JsonValue>) -> Option<i64> {
+    return match json {
+        Some(v) => {
+            match json_as_int(v) {
+                Some(n) => {
+                    if n >= 0 { Some(n) } else { None }
+                },
+                None => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn pi_args_field(value: JsonValue) -> Option<Vec<JsonValue>> {
+    return match json_find(str_from_string("args"), value) {
+        Some(v) => { json_as_array(v) },
+        None => { None }
+    };
+}
+
+fn pi_args_strings_from(args: Vec<JsonValue>, i: i64, acc: Vec<Str>) -> Option<Vec<Str>> {
+    if i >= len(args) { return Some(acc); };
+    return match args[i] {
+        JsonValue::Text(s) => {
+            acc.push(s);
+            pi_args_strings_from(args, i + 1, acc)
+        },
+        _ => { None }
+    };
+}
+
+// Outer Some = exitCode acceptable (inner = the code); None =
+// present but invalid.
+fn pi_exit_code(value: JsonValue) -> Option<Option<i64>> {
+    return match json_find(str_from_string("exitCode"), value) {
+        None => { Some(None) },
+        Some(v) => {
+            match pi_non_negative_int(Some(v)) {
+                Some(n) => { Some(Some(n)) },
+                None => { None }
+            }
+        }
+    };
+}
+
+fn pi_id_ok(id: Str) -> bool {
+    if id.len < 3 { return false; };
+    return str_equal(str_sub(id, 0, 3), str_from_string("pty"));
+}
+
+fn pi_status_ok(status: Str) -> bool {
+    if str_equal(status, str_from_string("running")) { return true; };
+    return str_equal(status, str_from_string("exited"));
+}
+
+struct PiHead {
+    id: Str,
+    title: Str,
+    command: Str,
+    cwd: Str,
+    status: Str,
+    pid: i64,
+}
+
+struct PiHeadA {
+    id: Str,
+    title: Str,
+    command: Str,
+}
+
+fn pi_head_a(value: JsonValue) -> Option<PiHeadA> {
+    let id: Option<Str> = pi_string_field(value, str_from_string("id"));
+    let title: Option<Str> = pi_string_field(value, str_from_string("title"));
+    let command: Option<Str> = pi_string_field(value, str_from_string("command"));
+    return match id {
+        Some(id_v) => {
+            match title {
+                Some(title_v) => {
+                    match command {
+                        Some(command_v) => { Some(PiHeadA { id: id_v, title: title_v, command: command_v }) },
+                        None => { None }
+                    }
+                },
+                None => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn pi_head_b(value: JsonValue, a: PiHeadA) -> Option<PiHead> {
+    let cwd: Option<Str> = pi_string_field(value, str_from_string("cwd"));
+    let status: Option<Str> = pi_string_field(value, str_from_string("status"));
+    let pid: Option<i64> = pi_non_negative_int(json_find(str_from_string("pid"), value));
+    return match cwd {
+        Some(cwd_v) => {
+            match status {
+                Some(status_v) => {
+                    match pid {
+                        Some(pid_v) => {
+                            if pi_id_ok(a.id) && pi_status_ok(status_v) {
+                                Some(PiHead { id: a.id, title: a.title, command: a.command, cwd: cwd_v, status: status_v, pid: pid_v })
+                            } else {
+                                None
+                            }
+                        },
+                        None => { None }
+                    }
+                },
+                None => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn pi_head(value: JsonValue) -> Option<PiHead> {
+    return match pi_head_a(value) {
+        Some(a) => { pi_head_b(value, a) },
+        None => { None }
+    };
+}
+
+fn pi_build_info(head: PiHead, args_v: Vec<Str>, exit_v: Option<i64>) -> PtyInfo {
+    return PtyInfo {
+        id: head.id,
+        title: head.title,
+        command: head.command,
+        args: args_v,
+        cwd: head.cwd,
+        status: head.status,
+        pid: head.pid,
+        exit_code: exit_v,
+    };
+}
+
+fn pi_finish_exit(value: JsonValue, head: PiHead, args_v: Vec<Str>) -> Result<PtyInfo, Str> {
+    return match pi_exit_code(value) {
+        Some(exit_v) => { Ok(pi_build_info(head, args_v, exit_v)) },
+        None => { Err(str_from_string("Pty.Info: invalid args or exitCode")) }
+    };
+}
+
+fn pi_finish(value: JsonValue, head: PiHead, args: Vec<JsonValue>) -> Result<PtyInfo, Str> {
+    let acc: Vec<Str> = Vec::new();
+    return match pi_args_strings_from(args, 0, acc) {
+        Some(args_v) => { pi_finish_exit(value, head, args_v) },
+        None => { Err(str_from_string("Pty.Info: invalid args or exitCode")) }
+    };
+}
+
+fn pty_info_decode(value: JsonValue) -> Result<PtyInfo, Str> {
+    let head: Option<PiHead> = pi_head(value);
+    let args: Option<Vec<JsonValue>> = pi_args_field(value);
+    return match head {
+        Some(head_v) => {
+            match args {
+                Some(args_v) => { pi_finish(value, head_v, args_v) },
+                None => { Err(str_from_string("Pty.Info: invalid info")) }
+            }
+        },
+        None => { Err(str_from_string("Pty.Info: invalid info")) }
+    };
+}

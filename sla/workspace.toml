@@ -61,5 +61,9 @@ members = [
 >>>>>>> 15305ae (sla: port Provider_gateway (provider_gateway.ml) with differential harness)
 =======
     "location_watcher_policy",
+<<<<<<< HEAD
 >>>>>>> d9007a8 (sla: port Location_watcher_policy (location_watcher_policy.ml) with differential harness)
+=======
+    "pty_info",
+>>>>>>> a10eb55 (sla: port Pty.Info decode (pty_info.ml) with differential harness)
 ]
