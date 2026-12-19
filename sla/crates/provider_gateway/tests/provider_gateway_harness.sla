@@ -1,0 +1,97 @@
+// Differential harness for the provider_gateway crate.
+@import "../src/provider_gateway.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn url_line(tag: Str, input: Option<JsonValue>, suffix: Str) {
+    let line: Str = str_cat(tag, lit(" url -> "));
+    line = str_cat(line, match provider_gateway_gateway_url(input, suffix) {
+        Some(u) => { esc(u) },
+        None => { lit("-") }
+    });
+    str_println(line);
+}
+
+fn text_url(tag: Str, input: Str, suffix: Str) {
+    url_line(tag, Some(JsonValue::Text(input)), suffix);
+}
+
+fn urls_a() {
+    text_url(lit("U00"), lit(" https://proxy.example.com/team/v1/?x=1#top "), lit("/v1"));
+    text_url(lit("U01"), lit("http://localhost:4000"), lit("/v1"));
+    text_url(lit("U02"), lit("https://kong.example.com/openai/chat/completions"), lit("/chat/completions"));
+    text_url(lit("U03"), lit("https://proxy.example.com/v1/v1"), lit("/v1"));
+    text_url(lit("U04"), lit("proxy.example.com"), lit("/v1"));
+    text_url(lit("U05"), lit("ftp://proxy.example.com"), lit("/v1"));
+    text_url(lit("U06"), lit(""), lit("/v1"));
+    text_url(lit("U07"), lit("http://"), lit("/v1"));
+    text_url(lit("U08"), lit("https://"), lit(""));
+    text_url(lit("U09"), lit("http://a"), lit(""));
+    text_url(lit("U10"), lit("http://a/"), lit(""));
+    text_url(lit("U11"), lit("http://a///"), lit(""));
+    text_url(lit("U12"), lit("http://a/b#frag"), lit(""));
+    text_url(lit("U13"), lit("http://a/b?query"), lit(""));
+    text_url(lit("U14"), lit("http://a/b?"), lit(""));
+}
+
+fn urls_b() {
+    text_url(lit("U15"), lit("http://a/v1"), lit("v1"));
+    text_url(lit("U16"), lit("http://a/v1"), lit("/v1/"));
+    text_url(lit("U17"), lit("http://a/V1"), lit("/v1"));
+    text_url(lit("U18"), lit("HTTP://a/v1"), lit("/v1"));
+    text_url(lit("U19"), lit("\t http://a/b \n"), lit(""));
+    text_url(lit("U20"), lit("http://a/b/v1?x=/v1"), lit("/v1"));
+    text_url(lit("U21"), lit("https://a"), lit("a"));
+    text_url(lit("U22"), lit("https://a"), lit("https://a"));
+    text_url(lit("U23"), lit("http://a//v1"), lit("/v1"));
+    text_url(lit("U24"), lit("http://a/b#"), lit("/b"));
+    url_line(lit("U25"), None, lit("/v1"));
+    url_line(lit("U26"), Some(JsonValue::Number(lit("4000"))), lit("/v1"));
+    url_line(lit("U27"), Some(JsonValue::Bool(true)), lit("/v1"));
+    url_line(lit("U28"), Some(JsonValue::Null), lit("/v1"));
+}
+
+fn fp_line(tag: Str, secret: Option<Str>) {
+    let line: Str = str_cat(tag, lit(" fp -> "));
+    line = str_cat(line, esc(provider_gateway_fingerprint(secret)));
+    str_println(line);
+}
+
+fn fps() {
+    fp_line(lit("P0"), Some(lit("sk-secret")));
+    fp_line(lit("P1"), None);
+    fp_line(lit("P2"), Some(lit("")));
+    fp_line(lit("P3"), Some(lit("a")));
+    fp_line(lit("P4"), Some(lit("abc")));
+    fp_line(lit("P5"), Some(lit("The quick brown fox jumps over the lazy dog")));
+    fp_line(lit("P6"), Some(lit("é")));
+}
+
+fn main() {
+    urls_a();
+    urls_b();
+    fps();
+}

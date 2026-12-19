@@ -1,0 +1,4 @@
+name = "provider_gateway"
+deps = ["str_util", "json"]
+entry = "src/provider_gateway.sla"
+oracle = "lib/provider_gateway.ml (+ verbatim dependency faces: provider_plugins.ml gateway_url helpers, provider_bedrock.ml sha256, shared_cache.ml fingerprint)"

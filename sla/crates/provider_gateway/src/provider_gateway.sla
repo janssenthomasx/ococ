@@ -1,0 +1,384 @@
+// Provider_gateway -- SLA port of lib/provider_gateway.ml
+// (gateway URL / fingerprint helpers at the unknown-input
+// boundary: non-string input and non-http(s) URLs are undefined,
+// a missing/empty secret fingerprints to "").
+//
+// Dependency faces ported inline (the modules themselves are
+// later slices):
+//   - Provider_plugins.gateway_url (lib/provider_plugins.ml:
+//     trim / strip_trailing_slashes / starts_with / ends_with /
+//     gateway_url), prefixed pp_ below.
+//   - Shared_cache.fingerprint = first 16 hex chars of
+//     Provider_bedrock.sha256_hex (lib/shared_cache.ml,
+//     lib/provider_bedrock.ml pure-OCaml SHA-256), prefixed
+//     sha_ below. 32-bit words ride in u64 masked to 32 bits.
+//     The K table and initial state are mechanically extracted
+//     from lib/provider_bedrock.ml.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+// --- Provider_plugins.gateway_url face ---
+
+fn pp_is_trim_byte(b: i64) -> bool {
+    // OCaml String.trim whitespace: ' ', '\t', '\n', '\r', '\012'.
+    if b == 32 { return true; };
+    if b == 9 { return true; };
+    if b == 10 { return true; };
+    if b == 13 { return true; };
+    if b == 12 { return true; };
+    return false;
+}
+
+fn pp_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && pp_is_trim_byte(str_byte(s, lo)) { lo = lo + 1; };
+    let hi: u64 = s.len;
+    while hi > lo && pp_is_trim_byte(str_byte(s, hi - 1)) { hi = hi - 1; };
+    return str_sub(s, lo, hi - lo);
+}
+
+fn pp_starts_with(prefix: Str, s: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+fn pp_ends_with(suffix: Str, s: Str) -> bool {
+    if s.len < suffix.len { return false; };
+    return str_equal(str_sub(s, s.len - suffix.len, suffix.len), suffix);
+}
+
+fn pp_strip_trailing_slashes(s: Str) -> Str {
+    let n: u64 = s.len;
+    while n > 0 && str_byte(s, n - 1) == 47 { n = n - 1; };
+    return str_sub(s, 0, n);
+}
+
+fn pp_cut_at_query_or_hash(s: Str) -> u64 {
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 63 || b == 35 { return i; };
+        i = i + 1;
+    }
+    return s.len;
+}
+
+fn pp_gateway_url(input: Str, suffix: Str) -> Option<Str> {
+    let input: Str = pp_trim(input);
+    let http: Str = str_from_string("http://");
+    let https: Str = str_from_string("https://");
+    if !pp_starts_with(http, input) && !pp_starts_with(https, input) {
+        return None;
+    };
+    let cut: u64 = pp_cut_at_query_or_hash(input);
+    let path: Str = pp_strip_trailing_slashes(str_sub(input, 0, cut));
+    let scheme_end: u64 = 7;
+    if pp_starts_with(https, path) { scheme_end = 8; };
+    if path.len <= scheme_end { return None; };
+    if suffix.len > 0 && pp_ends_with(suffix, path) {
+        return Some(str_sub(path, 0, path.len - suffix.len));
+    };
+    return Some(path);
+}
+
+// --- Provider_bedrock.sha256_hex face (pure SHA-256) ---
+
+fn sha_rotr(x: u64, n: u64) -> u64 {
+    return ((x >> n) | (x << (32 - n))) & 4294967295;
+}
+
+fn sha_add(a: u64, b: u64) -> u64 {
+    return (a + b) & 4294967295;
+}
+
+fn sha_k_0(k: Vec<u64>) -> Vec<u64> {
+    k.push(1116352408);
+    k.push(1899447441);
+    k.push(3049323471);
+    k.push(3921009573);
+    k.push(961987163);
+    k.push(1508970993);
+    k.push(2453635748);
+    k.push(2870763221);
+    return k;
+}
+
+fn sha_k_1(k: Vec<u64>) -> Vec<u64> {
+    k.push(3624381080);
+    k.push(310598401);
+    k.push(607225278);
+    k.push(1426881987);
+    k.push(1925078388);
+    k.push(2162078206);
+    k.push(2614888103);
+    k.push(3248222580);
+    return k;
+}
+
+fn sha_k_2(k: Vec<u64>) -> Vec<u64> {
+    k.push(3835390401);
+    k.push(4022224774);
+    k.push(264347078);
+    k.push(604807628);
+    k.push(770255983);
+    k.push(1249150122);
+    k.push(1555081692);
+    k.push(1996064986);
+    return k;
+}
+
+fn sha_k_3(k: Vec<u64>) -> Vec<u64> {
+    k.push(2554220882);
+    k.push(2821834349);
+    k.push(2952996808);
+    k.push(3210313671);
+    k.push(3336571891);
+    k.push(3584528711);
+    k.push(113926993);
+    k.push(338241895);
+    return k;
+}
+
+fn sha_k_4(k: Vec<u64>) -> Vec<u64> {
+    k.push(666307205);
+    k.push(773529912);
+    k.push(1294757372);
+    k.push(1396182291);
+    k.push(1695183700);
+    k.push(1986661051);
+    k.push(2177026350);
+    k.push(2456956037);
+    return k;
+}
+
+fn sha_k_5(k: Vec<u64>) -> Vec<u64> {
+    k.push(2730485921);
+    k.push(2820302411);
+    k.push(3259730800);
+    k.push(3345764771);
+    k.push(3516065817);
+    k.push(3600352804);
+    k.push(4094571909);
+    k.push(275423344);
+    return k;
+}
+
+fn sha_k_6(k: Vec<u64>) -> Vec<u64> {
+    k.push(430227734);
+    k.push(506948616);
+    k.push(659060556);
+    k.push(883997877);
+    k.push(958139571);
+    k.push(1322822218);
+    k.push(1537002063);
+    k.push(1747873779);
+    return k;
+}
+
+fn sha_k_7(k: Vec<u64>) -> Vec<u64> {
+    k.push(1955562222);
+    k.push(2024104815);
+    k.push(2227730452);
+    k.push(2361852424);
+    k.push(2428436474);
+    k.push(2756734187);
+    k.push(3204031479);
+    k.push(3329325298);
+    return k;
+}
+
+fn sha_k_table() -> Vec<u64> {
+    let k: Vec<u64> = Vec::new();
+    k = sha_k_0(k);
+    k = sha_k_1(k);
+    k = sha_k_2(k);
+    k = sha_k_3(k);
+    k = sha_k_4(k);
+    k = sha_k_5(k);
+    k = sha_k_6(k);
+    k = sha_k_7(k);
+    return k;
+}
+
+fn sha_padded(text: Str) -> Vec<u8> {
+    let length: u64 = text.len;
+    let padded_length: u64 = ((length + 9 + 63) / 64) * 64;
+    let padded: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < length {
+        padded.push(str_byte(text, i) as u8);
+        i = i + 1;
+    }
+    padded.push(128);
+    while (len(padded) as u64) < padded_length - 8 {
+        padded.push(0);
+    }
+    let bit_length: u64 = length * 8;
+    let j: i64 = 7;
+    while j >= 0 {
+        padded.push(((bit_length >> ((j * 8) as u64)) & 255) as u8);
+        j = j - 1;
+    }
+    return padded;
+}
+
+fn sha_word(padded: Vec<u8>, o: i64) -> u64 {
+    let w: u64 = (padded[o] as u64) << 24;
+    w = w | ((padded[o + 1] as u64) << 16);
+    w = w | ((padded[o + 2] as u64) << 8);
+    w = w | (padded[o + 3] as u64);
+    return w;
+}
+
+fn sha_schedule(padded: Vec<u8>, block: i64) -> Vec<u64> {
+    let w: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < 16 {
+        w.push(sha_word(padded, block * 64 + i * 4));
+        i = i + 1;
+    }
+    while i < 64 {
+        let s0: u64 = sha_rotr(w[i - 15], 7) ^ sha_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        let s1: u64 = sha_rotr(w[i - 2], 17) ^ sha_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w.push(sha_add(sha_add(w[i - 16], s0), sha_add(w[i - 7], s1)));
+        i = i + 1;
+    }
+    return w;
+}
+
+struct ShaState {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+}
+
+fn sha_round(st: ShaState, k: u64, w: u64) -> ShaState {
+    let s1: u64 = sha_rotr(st.e, 6) ^ sha_rotr(st.e, 11) ^ sha_rotr(st.e, 25);
+    let ch: u64 = (st.e & st.f) ^ ((st.e ^ 4294967295) & st.g);
+    let t1: u64 = sha_add(st.h, sha_add(s1, sha_add(ch, sha_add(k, w))));
+    let s0: u64 = sha_rotr(st.a, 2) ^ sha_rotr(st.a, 13) ^ sha_rotr(st.a, 22);
+    let maj: u64 = (st.a & st.b) ^ (st.a & st.c) ^ (st.b & st.c);
+    let t2: u64 = sha_add(s0, maj);
+    return ShaState {
+        a: sha_add(t1, t2),
+        b: st.a,
+        c: st.b,
+        d: st.c,
+        e: sha_add(st.d, t1),
+        f: st.e,
+        g: st.f,
+        h: st.g,
+    };
+}
+
+fn sha_compress(h: ShaState, k: Vec<u64>, w: Vec<u64>) -> ShaState {
+    let st: ShaState = h;
+    let i: i64 = 0;
+    while i < 64 {
+        st = sha_round(st, k[i], w[i]);
+        i = i + 1;
+    }
+    return ShaState {
+        a: sha_add(h.a, st.a),
+        b: sha_add(h.b, st.b),
+        c: sha_add(h.c, st.c),
+        d: sha_add(h.d, st.d),
+        e: sha_add(h.e, st.e),
+        f: sha_add(h.f, st.f),
+        g: sha_add(h.g, st.g),
+        h: sha_add(h.h, st.h),
+    };
+}
+
+fn sha_initial() -> ShaState {
+    return ShaState {
+        a: 1779033703,
+        b: 3144134277,
+        c: 1013904242,
+        d: 2773480762,
+        e: 1359893119,
+        f: 2600822924,
+        g: 528734635,
+        h: 1541459225
+    };
+}
+
+fn sha_push_word_bytes(out: Vec<u8>, word: u64) -> Vec<u8> {
+    out.push(((word >> 24) & 255) as u8);
+    out.push(((word >> 16) & 255) as u8);
+    out.push(((word >> 8) & 255) as u8);
+    out.push((word & 255) as u8);
+    return out;
+}
+
+fn sha_raw(text: Str) -> Vec<u8> {
+    let padded: Vec<u8> = sha_padded(text);
+    let k: Vec<u64> = sha_k_table();
+    let h: ShaState = sha_initial();
+    let blocks: i64 = len(padded) / 64;
+    let block: i64 = 0;
+    while block < blocks {
+        h = sha_compress(h, k, sha_schedule(padded, block));
+        block = block + 1;
+    }
+    let out: Vec<u8> = Vec::new();
+    out = sha_push_word_bytes(out, h.a);
+    out = sha_push_word_bytes(out, h.b);
+    out = sha_push_word_bytes(out, h.c);
+    out = sha_push_word_bytes(out, h.d);
+    out = sha_push_word_bytes(out, h.e);
+    out = sha_push_word_bytes(out, h.f);
+    out = sha_push_word_bytes(out, h.g);
+    out = sha_push_word_bytes(out, h.h);
+    return out;
+}
+
+fn sha_hex_digit(n: u64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+fn sha_hex(text: Str) -> Str {
+    let raw: Vec<u8> = sha_raw(text);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw) {
+        let b: u64 = raw[i] as u64;
+        out.push(sha_hex_digit(b >> 4));
+        out.push(sha_hex_digit(b & 15));
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// --- Provider_gateway proper ---
+
+fn provider_gateway_gateway_url(input: Option<JsonValue>, suffix: Str) -> Option<Str> {
+    return match input {
+        Some(v) => {
+            match v {
+                JsonValue::Text(value) => { pp_gateway_url(value, suffix) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn provider_gateway_fingerprint(secret: Option<Str>) -> Str {
+    return match secret {
+        Some(s) => {
+            if s.len > 0 {
+                str_sub(sha_hex(s), 0, 16)
+            } else {
+                str_empty()
+            }
+        },
+        None => { str_empty() }
+    };
+}

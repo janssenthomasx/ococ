@@ -53,5 +53,9 @@ members = [
 >>>>>>> 937cd96 (sla: port Json find/as_* face (json.ml) with differential harness; GAPS G10-G11)
 =======
     "network_guard",
+<<<<<<< HEAD
 >>>>>>> d88a22b (sla: port Network_guard (network_guard.ml) with differential harness)
+=======
+    "provider_gateway",
+>>>>>>> 15305ae (sla: port Provider_gateway (provider_gateway.ml) with differential harness)
 ]
