@@ -1,0 +1,407 @@
+// Private_executable -- SLA port of lib/private_executable.ml.
+//
+// Copies an executable embedded in the release binary into
+// <root>/<version>-<sha16>/<name>, in directories only the
+// current user can write, and returns its path. A copy already
+// there is checked against the expected sha256 before reuse.
+//
+// Porting notes:
+// - OCaml exceptions become Result<_, PeError>: failwith text is
+//   PeError::Fail with the message byte-for-byte; Unix_error is
+//   PeError::Unix(status) with the SA status code (3 =
+//   not-found class, the ENOENT arm of validate_if_present);
+//   Sys_error from the file read is PeError::Sys(status).
+// - The module-level counter ref is an explicit PeState
+//   (GAPS G11: no globals).
+// - Unix.getuid has no extern (GAPS G10): the uid is read from
+//   metadata(".") -- the process working directory is owned by
+//   the invoking user in every supported run, and the
+//   differential harness runs both sides in user-owned trees.
+// - Unix.getpid has no extern (GAPS G10): the pid slot of the
+//   temporary name is 0; uniqueness still comes from the
+//   counter and the microsecond field, as in the original.
+// - Unix.gettimeofday microseconds are sa_time_unix_ns()/1000
+//   (integer division; the original rounds through float --
+//   the field only feeds the temporary name).
+// - install's ~read callback is the PeRead seam: read_bytes is
+//   what read () returns, read_error = Some(msg) makes the
+//   read step fail with Fail(msg) at the same program point.
+// - Filename.dirname / Filename.concat are ported below with
+//   OCaml's semantics for the path shapes this module builds.
+@import "../../str_util/src/str_util.sla"
+@import "../../server_auth/src/server_auth.sla"
+@import "sa_std/fs.sai"
+@import "sa_std/time.sai"
+
+enum PeError {
+    Fail(Str),
+    Unix(i64),
+    Sys(i64),
+}
+
+struct PeState {
+    counter: i64,
+}
+
+fn pe_new_state() -> PeState {
+    return PeState { counter: 0 };
+}
+
+struct PeRead {
+    bytes: Str,
+    error: Option<Str>,
+}
+
+// ---- Filename faces ----
+
+fn pe_is_slash(s: Str, i: u64) -> bool {
+    return str_byte(s, i) == 47;
+}
+
+// OCaml Filename.dirname: strip trailing slashes (keeping a
+// lone "/"), cut at the last remaining slash; no slash -> ".",
+// slash at 0 -> "/".
+fn pe_dirname(path: Str) -> Str {
+    let end: u64 = path.len;
+    while end > 1 && pe_is_slash(path, end - 1) {
+        end = end - 1;
+    }
+    if end == 0 {
+        return str_from_string(".");
+    };
+    let i: i64 = (end as i64) - 1;
+    while i >= 0 {
+        if pe_is_slash(path, i as u64) {
+            if i == 0 {
+                return str_from_string("/");
+            };
+            return str_sub(path, 0, i as u64);
+        };
+        i = i - 1;
+    }
+    return str_from_string(".");
+}
+
+// OCaml Filename.concat: an empty first component yields the
+// second; a trailing slash on the first is not doubled; there
+// is no absolute-second-component special case (concat "/x"
+// "/f" = "/x//f", pinned by the differential).
+fn pe_concat(dir: Str, file: Str) -> Str {
+    if dir.len == 0 {
+        return file;
+    };
+    if pe_is_slash(dir, dir.len - 1) {
+        return str_cat(dir, file);
+    };
+    return str_cat(str_cat(dir, str_from_string("/")), file);
+}
+
+// ---- fs faces ----
+
+fn pe_exists(path: Str) -> bool {
+    return sa_std_fs_exists(path.ptr as ptr, path.len) == 0;
+}
+
+fn pe_mkdir_mode(path: Str, mode: u32) -> Result<bool, PeError> {
+    let st: i32 = sa_fs_make_dir_mode(path.ptr as ptr, path.len, mode);
+    if st == 0 {
+        return Ok(true);
+    };
+    return Err(PeError::Unix(st as i64));
+}
+
+struct PeStat {
+    is_dir: bool,
+    is_reg: bool,
+    uid: i64,
+}
+
+fn pe_lstat(path: Str) -> Result<PeStat, PeError> {
+    let h: u64 = 0;
+    let st: i32 = sa_std_fs_metadata(path.ptr as ptr, path.len, &h);
+    if st != 0 {
+        return Err(PeError::Unix(st as i64));
+    };
+    let out: PeStat = PeStat {
+        is_dir: sa_fs_metadata_is_directory(h) != 0,
+        is_reg: sa_fs_metadata_is_file(h) != 0,
+        uid: sa_fs_metadata_uid(h) as i64,
+    };
+    let freed: i32 = match sa_fs_metadata_free(h) {
+        Ok(v) => { v },
+        Err(e) => { e }
+    };
+    return Ok(out);
+}
+
+fn pe_uid() -> Result<i64, PeError> {
+    let dot: Str = str_from_string(".");
+    let h: u64 = 0;
+    let st: i32 = sa_std_fs_metadata(dot.ptr as ptr, dot.len, &h);
+    if st != 0 {
+        return Err(PeError::Unix(st as i64));
+    };
+    let uid: i64 = sa_fs_metadata_uid(h) as i64;
+    let freed: i32 = match sa_fs_metadata_free(h) {
+        Ok(v) => { v },
+        Err(e) => { e }
+    };
+    return Ok(uid);
+}
+
+fn pe_chmod(path: Str, mode: u32) -> Result<bool, PeError> {
+    let st: i32 = sa_fs_set_permissions(path.ptr as ptr, path.len, mode);
+    if st == 0 {
+        return Ok(true);
+    };
+    return Err(PeError::Unix(st as i64));
+}
+
+fn pe_read_file(path: Str) -> Result<Str, PeError> {
+    let buf: u64 = 0;
+    let st: i32 = sa_std_fs_read_file(path.ptr as ptr, path.len, 1073741824, &buf);
+    if st != 0 {
+        return Err(PeError::Sys(st as i64));
+    };
+    let n: u64 = sa_fs_read_buffer_len(buf);
+    if n == 0 {
+        return Ok(str_empty());
+    };
+    let h: u64 = sa_string_from_bytes(sa_fs_read_buffer_data(buf), n);
+    return Ok(Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) });
+}
+
+fn pe_remove(path: Str) {
+    let st: i32 = sa_fs_remove_file(path.ptr as ptr, path.len);
+}
+
+// ---- module faces ----
+
+fn pe_mkdir_p(mode: u32, path: Str) -> Result<bool, PeError> {
+    // Collect the missing ancestors, then create top-down.
+    // The original recurses: stop at "", ".", "/" or an
+    // existing path; mkdir tolerates EEXIST (the SA
+    // make_dir_mode already returns 0 for an existing path,
+    // including a broken symlink, matching the original's
+    // EEXIST catch).
+    let todo: Vec<Str> = Vec::new();
+    let cur: Str = path;
+    let stop: bool = false;
+    while !stop {
+        if cur.len == 0 || str_equal(cur, str_from_string(".")) || str_equal(cur, str_from_string("/")) {
+            stop = true;
+        } else if pe_exists(cur) {
+            stop = true;
+        } else {
+            todo.push(cur);
+            cur = pe_dirname(cur);
+        };
+    }
+    let i: i64 = len(todo) - 1;
+    while i >= 0 {
+        match pe_mkdir_mode(todo[i], mode) {
+            Ok(_) => {},
+            Err(e) => { return Err(e); }
+        };
+        i = i - 1;
+    }
+    return Ok(true);
+}
+
+fn pe_private_directory(directory: Str, name: Str) -> Result<bool, PeError> {
+    match pe_mkdir_p(448, directory) {
+        Ok(_) => {},
+        Err(e) => { return Err(e); }
+    };
+    let info: PeStat = match pe_lstat(directory) {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if !info.is_dir {
+        return Err(PeError::Fail(str_cat(str_cat(str_cat(
+            str_from_string("Unsafe "), name), str_from_string(" directory: ")), directory)));
+    };
+    let uid: i64 = match pe_uid() {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if info.uid != uid {
+        return Err(PeError::Fail(str_cat(str_cat(
+            name, str_from_string(" directory is owned by another user: ")), directory)));
+    };
+    return pe_chmod(directory, 448);
+}
+
+fn pe_validate(file: Str, expected: Str, name: Str) -> Result<Str, PeError> {
+    let info: PeStat = match pe_lstat(file) {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if !info.is_reg {
+        return Err(PeError::Fail(str_cat(str_cat(str_cat(
+            str_from_string("Unsafe "), name), str_from_string(" executable: ")), file)));
+    };
+    let uid: i64 = match pe_uid() {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if info.uid != uid {
+        return Err(PeError::Fail(str_cat(str_cat(
+            name, str_from_string(" executable is owned by another user: ")), file)));
+    };
+    let bytes: Str = match pe_read_file(file) {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if !str_equal(sauth_sha256_hex(bytes), expected) {
+        return Err(PeError::Fail(str_cat(str_cat(str_cat(
+            str_from_string("Cached "), name), str_from_string(" checksum mismatch: ")), file)));
+    };
+    match pe_chmod(file, 493) {
+        Ok(_) => {},
+        Err(e) => { return Err(e); }
+    };
+    return Ok(file);
+}
+
+fn pe_validate_if_present(file: Str, expected: Str, name: Str) -> Result<bool, PeError> {
+    return match pe_validate(file, expected, name) {
+        Ok(_) => { Ok(true) },
+        Err(e) => {
+            match e {
+                PeError::Unix(code) => {
+                    if code == 3 { Ok(false) } else { Err(e) }
+                },
+                PeError::Sys(code) => {
+                    if !pe_exists(file) { Ok(false) } else { Err(e) }
+                },
+                PeError::Fail(msg) => { Err(e) }
+            }
+        }
+    };
+}
+
+fn pe_write_all(fd: u64, bytes: Str) -> Result<bool, PeError> {
+    let offset: u64 = 0;
+    while offset < bytes.len {
+        let written: u64 = 0;
+        let st: i32 = sa_std_fs_file_write(fd, PTR_BYTE_ADD(bytes.ptr as ptr, offset as i64), bytes.len - offset, &written);
+        if st != 0 {
+            return Err(PeError::Unix(st as i64));
+        };
+        offset = offset + written;
+    }
+    return Ok(true);
+}
+
+fn pe_write_temp(temporary: Str, bytes: Str) -> Result<bool, PeError> {
+    let fd: u64 = 0;
+    let st: i32 = sa_std_fs_open_create_excl(temporary.ptr as ptr, temporary.len, &fd);
+    if st != 0 {
+        return Err(PeError::Unix(st as i64));
+    };
+    let result: Result<bool, PeError> = match pe_write_all(fd, bytes) {
+        Ok(_) => {
+            let sst: i32 = sa_fs_file_sync(fd);
+            if sst == 0 { Ok(true) } else { Err(PeError::Unix(sst as i64)) }
+        },
+        Err(e) => { Err(e) }
+    };
+    let cst: i32 = sa_fs_file_close(fd);
+    return match result {
+        Ok(_) => {
+            if cst == 0 {
+                Ok(true)
+            } else {
+                Err(PeError::Unix(cst as i64))
+            }
+        },
+        Err(e) => { Err(e) }
+    };
+}
+
+fn pe_temp_name(state: &PeState, directory: Str, name: Str) -> Str {
+    state.counter = state.counter + 1;
+    let micros: i64 = sa_time_unix_ns() / 1000;
+    let tail: i64 = micros & 16777215;
+    let leaf: Str = str_cat(name, str_from_string(".0."));
+    leaf = str_cat(leaf, str_from_string(format("{}", state.counter)));
+    leaf = str_cat(leaf, str_from_string("-"));
+    leaf = str_cat(leaf, str_from_string(format("{}", tail)));
+    leaf = str_cat(leaf, str_from_string(".tmp"));
+    return pe_concat(directory, leaf);
+}
+
+fn pe_write(state: &PeState, directory: Str, destination: Str, name: Str, bytes: Str, expected: Str) -> Result<Str, PeError> {
+    let temporary: Str = pe_temp_name(state, directory, name);
+    let stage: Result<bool, PeError> = match pe_write_temp(temporary, bytes) {
+        Ok(_) => {
+            match pe_chmod(temporary, 493) {
+                Ok(_) => {
+                    let rst: i32 = sa_fs_rename(temporary.ptr as ptr, temporary.len, destination.ptr as ptr, destination.len);
+                    if rst == 0 {
+                        Ok(true)
+                    } else {
+                        match pe_validate_if_present(destination, expected, name) {
+                            Ok(present) => {
+                                if present { Ok(true) } else { Err(PeError::Unix(rst as i64)) }
+                            },
+                            Err(e) => { Err(e) }
+                        }
+                    }
+                },
+                Err(e) => { Err(e) }
+            }
+        },
+        Err(e) => { Err(e) }
+    };
+    pe_remove(temporary);
+    match stage {
+        Ok(_) => {},
+        Err(e) => { return Err(e); }
+    };
+    return pe_validate(destination, expected, name);
+}
+
+fn pe_install(state: &PeState, platform: Str, replace_invalid: bool, root: Str, name: Str, version: Str, expected: Str, read: PeRead) -> Result<Str, PeError> {
+    match pe_private_directory(root, name) {
+        Ok(_) => {},
+        Err(e) => { return Err(e); }
+    };
+    let sha16_len: u64 = if expected.len < 16 { expected.len } else { 16 };
+    let leaf: Str = str_cat(str_cat(version, str_from_string("-")), str_sub(expected, 0, sha16_len));
+    let directory: Str = pe_concat(root, leaf);
+    match pe_private_directory(directory, name) {
+        Ok(_) => {},
+        Err(e) => { return Err(e); }
+    };
+    let file_name: Str = if str_equal(platform, str_from_string("win32")) {
+        str_cat(name, str_from_string(".exe"))
+    } else {
+        name
+    };
+    let destination: Str = pe_concat(directory, file_name);
+    let present: bool = if replace_invalid {
+        match pe_validate_if_present(destination, expected, name) {
+            Ok(v) => { v },
+            Err(e) => { false }
+        }
+    } else {
+        match pe_validate_if_present(destination, expected, name) {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        }
+    };
+    if present {
+        return Ok(destination);
+    };
+    let bytes: Str = match read.error {
+        Some(msg) => { return Err(PeError::Fail(msg)); },
+        None => { read.bytes }
+    };
+    if !str_equal(sauth_sha256_hex(bytes), expected) {
+        return Err(PeError::Fail(str_cat(str_cat(
+            str_from_string("Embedded "), name), str_from_string(" checksum mismatch"))));
+    };
+    return pe_write(state, directory, destination, name, bytes, expected);
+}

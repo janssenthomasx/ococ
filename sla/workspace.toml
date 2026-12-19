@@ -58,4 +58,6 @@ members = [
     "instruction_builtins",
     "server_auth",
     "session_execution",
+    "private_executable",
+    "live_overlay",
 ]

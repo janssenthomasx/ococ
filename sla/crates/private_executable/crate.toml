@@ -1,0 +1,11 @@
+name = "private_executable"
+deps = ["str_util", "server_auth"]
+entry = "src/private_executable.sla"
+oracle = "lib/private_executable.ml"
+# SHA-256 comes from the server_auth crate's port of
+# lib/provider_bedrock.ml lines 47-186, the same face
+# Private_executable.sha256 calls. Filesystem faces are the
+# sa_std fs.sai externs (real execution under test_sla
+# --run-file). No getuid/getpid extern exists (GAPS G10):
+# uid comes from metadata(".") and the pid slot in the
+# temporary name is 0.
