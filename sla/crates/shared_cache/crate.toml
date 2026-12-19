@@ -1,0 +1,4 @@
+name = "shared_cache"
+deps = ["str_util"]
+entry = "src/shared_cache.sla"
+oracle = "lib/shared_cache.ml"

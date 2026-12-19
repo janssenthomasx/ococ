@@ -1,0 +1,380 @@
+// Shared_cache -- SLA port of lib/shared_cache.ml (one load per
+// key joined by concurrent callers; a result stays fresh for the
+// caller's interval, 10 minutes by default; transient failures
+// retry 3 times with exponential backoff; a failure the caller
+// keeps preserves the last good value; entries unread for 24
+// hours, or two of their intervals if longer, are dropped;
+// interrupts and defects are never kept).
+//
+// The OCaml original runs loads on their own thread with a
+// mutex/condition join and Obj-erased polymorphic payloads. SLA
+// has no thread surface in the current subset (GAPS.md G10) and
+// no polymorphic payloads (G11), so this port is the exact
+// single-threaded state machine: payloads are Str values, the
+// clock is an explicit virtual clock (sleep_ms advances it and
+// records the sleep, matching the original's Virtual_clock
+// observable timing for sequential callers), and get_async runs
+// the load inline -- the loading flag and delivered-result slot
+// are still modeled so a re-entrant get_async during a load joins
+// instead of starting a second load. The load itself is supplied
+// as a scripted outcome table consumed in order (the caller's
+// load closure becomes data, as in state_group); keep/transient
+// predicates are kind codes: keep 0 = always keep (the original
+// default), 1 = never keep; transient_pred 0 = never transient
+// (the original default), 1 = the SharedCache.transient
+// classification below.
+@import "../../str_util/src/str_util.sla"
+@import "sha256_util.sla"
+
+// interval_ms default 600000; unread_ms 86400000 (literals: many
+// () -> i64 helpers trip the G8 duplicate-function rejection).
+
+// failure kinds
+
+struct ScFailure {
+    kind: i64,
+    code: i64,
+    msg: Str,
+}
+
+fn sc_failure_transport() -> ScFailure {
+    return ScFailure { kind: 0, code: 0, msg: str_empty() };
+}
+
+fn sc_failure_timeout() -> ScFailure {
+    return ScFailure { kind: 1, code: 0, msg: str_empty() };
+}
+
+fn sc_failure_status(code: i64) -> ScFailure {
+    return ScFailure { kind: 2, code: code, msg: str_empty() };
+}
+
+fn sc_failure_invalid_url() -> ScFailure {
+    return ScFailure { kind: 3, code: 0, msg: str_empty() };
+}
+
+fn sc_failure_message(msg: Str) -> ScFailure {
+    return ScFailure { kind: 4, code: 0, msg: msg };
+}
+
+fn sc_failure_number(n: i64) -> ScFailure {
+    return ScFailure { kind: 5, code: n, msg: str_empty() };
+}
+
+// SharedCache.transient classification.
+fn sc_transient(f: ScFailure) -> bool {
+    if f.kind == 0 || f.kind == 1 { return true; };
+    if f.kind == 2 {
+        return f.code == 408 || f.code == 429 || f.code == 500
+            || f.code == 502 || f.code == 503 || f.code == 504;
+    };
+    return false;
+}
+
+// exit kinds
+
+struct ScExit {
+    kind: i64,
+    value: Str,
+    failure: ScFailure,
+    die_msg: Str,
+}
+
+fn sc_exit_success(v: Str) -> ScExit {
+    return ScExit { kind: 0, value: v, failure: sc_failure_transport(), die_msg: str_empty() };
+}
+
+fn sc_exit_failure(f: ScFailure) -> ScExit {
+    return ScExit { kind: 1, value: str_empty(), failure: f, die_msg: str_empty() };
+}
+
+fn sc_exit_die(msg: Str) -> ScExit {
+    return ScExit { kind: 2, value: str_empty(), failure: sc_failure_transport(), die_msg: msg };
+}
+
+fn sc_exit_interrupt() -> ScExit {
+    return ScExit { kind: 3, value: str_empty(), failure: sc_failure_transport(), die_msg: str_empty() };
+}
+
+fn sc_fingerprint(secret: Str) -> Str {
+    let hex: Str = sha256_hex(secret);
+    return str_sub(hex, 0, 16);
+}
+
+struct ScLast {
+    exit: ScExit,
+    time: i64,
+}
+
+struct ScEntry {
+    key: Str,
+    has_last: bool,
+    last: ScLast,
+    loading: bool,
+    has_delivered: bool,
+    delivered: ScExit,
+    read: i64,
+    unread: i64,
+}
+
+struct ScCache {
+    now: i64,
+    entries: Vec<ScEntry>,
+    sleep_log: Vec<i64>,
+    load_calls: i64,
+}
+
+fn sc_make() -> ScCache {
+    return ScCache { now: 0, entries: Vec::new(), sleep_log: Vec::new(), load_calls: 0 };
+}
+
+fn sc_now(c: ScCache) -> i64 {
+    return c.now;
+}
+
+fn sc_advance(c: ScCache, ms: i64) -> ScCache {
+    c.now = c.now + ms;
+    return c;
+}
+
+fn sc_find(c: ScCache, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(c.entries) {
+        if str_equal(c.entries[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sc_drop_stale(c: ScCache) -> ScCache {
+    let kept: Vec<ScEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(c.entries) {
+        let stale: bool = !c.entries[i].loading && (c.now - c.entries[i].read > c.entries[i].unread);
+        if !stale { kept.push(c.entries[i]); };
+        i = i + 1;
+    }
+    c.entries = kept;
+    return c;
+}
+
+struct ScHandle {
+    key: Str,
+    has_result: bool,
+    result: ScExit,
+    pending: bool,
+}
+
+fn sc_handle_done(key: Str, result: ScExit) -> ScHandle {
+    return ScHandle { key: key, has_result: true, result: result, pending: false };
+}
+
+fn sc_handle_pending(key: Str) -> ScHandle {
+    return ScHandle { key: key, has_result: false, result: sc_exit_interrupt(), pending: true };
+}
+
+// poll: the handle's current result, if delivered.
+fn sc_poll(c: ScCache, h: ScHandle) -> Option<ScExit> {
+    if h.has_result { return Some(h.result); };
+    let idx: i64 = sc_find(c, h.key);
+    if idx >= 0 && c.entries[idx].has_delivered {
+        return Some(c.entries[idx].delivered);
+    };
+    return None;
+}
+
+struct ScJoin {
+    c: ScCache,
+    exit: ScExit,
+}
+
+// join: in the synchronous model the load has completed by the
+// time a pending handle can be joined from outside the load.
+fn sc_join(c: ScCache, h: ScHandle) -> ScJoin {
+    if h.has_result {
+        return ScJoin { c: c, exit: h.result };
+    };
+    let idx: i64 = sc_find(c, h.key);
+    if idx >= 0 && c.entries[idx].has_delivered {
+        let e: ScExit = c.entries[idx].delivered;
+        return ScJoin { c: c, exit: e };
+    };
+    return ScJoin { c: c, exit: sc_exit_interrupt() };
+}
+
+fn sc_keep(keep_kind: i64, f: ScFailure) -> bool {
+    if keep_kind == 1 { return false; };
+    return true;
+}
+
+fn sc_transient_pred(pred_kind: i64, f: ScFailure) -> bool {
+    if pred_kind == 1 { return sc_transient(f); };
+    return false;
+}
+
+struct ScLoad {
+    c: ScCache,
+    exit: ScExit,
+    next_outcome: i64,
+    outcomes: Vec<ScExit>,
+}
+
+// attempt loop: load, retry transient failures up to 3 times
+// with 1000<<retries backoff sleeps.
+fn sc_attempt(c: ScCache, outcomes: Vec<ScExit>, next_outcome: i64, pred_kind: i64) -> ScLoad {
+    let retries: i64 = 0;
+    let exit: ScExit = sc_exit_interrupt();
+    let done: bool = false;
+    while !done {
+        if next_outcome < len(outcomes) {
+            exit = outcomes[next_outcome];
+            next_outcome = next_outcome + 1;
+        } else {
+            exit = sc_exit_interrupt();
+        };
+        c.load_calls = c.load_calls + 1;
+        let retry: bool = exit.kind == 1 && sc_transient_pred(pred_kind, exit.failure) && retries < 3;
+        if retry {
+            let ms: i64 = 1000 << (retries as u64);
+            c.sleep_log.push(ms);
+            c.now = c.now + ms;
+            retries = retries + 1;
+        } else {
+            done = true;
+        };
+    }
+    return ScLoad { c: c, exit: exit, next_outcome: next_outcome, outcomes: outcomes };
+}
+
+struct ScGet {
+    c: ScCache,
+    handle: ScHandle,
+    next_outcome: i64,
+    outcomes: Vec<ScExit>,
+}
+
+struct ScGetArgs {
+    key: Str,
+    interval_ms: i64,
+    force: bool,
+    keep_kind: i64,
+    pred_kind: i64,
+    outcomes: Vec<ScExit>,
+    next_outcome: i64,
+}
+
+// get_async with explicit arguments (the original's optional
+// arguments: interval default 600000, force false, keep always,
+// transient never).
+struct ScPrep {
+    c: ScCache,
+    idx: i64,
+    now: i64,
+}
+
+// Drop stale entries, find-or-create the entry, stamp read and
+// widen the unread window to at least two intervals.
+fn sc_prep_entry(c: ScCache, key: Str, interval_ms: i64) -> ScPrep {
+    c = sc_drop_stale(c);
+    let now: i64 = c.now;
+    let idx: i64 = sc_find(c, key);
+    if idx < 0 {
+        c.entries.push(ScEntry {
+            key: key,
+            has_last: false,
+            last: ScLast { exit: sc_exit_interrupt(), time: 0 },
+            loading: false,
+            has_delivered: false,
+            delivered: sc_exit_interrupt(),
+            read: now,
+            unread: 86400000,
+        });
+        idx = len(c.entries) - 1;
+    };
+    c.entries[idx].read = now;
+    let two_interval: i64 = 2 * interval_ms;
+    if c.entries[idx].unread < two_interval {
+        c.entries[idx].unread = two_interval;
+    };
+    return ScPrep { c: c, idx: idx, now: now };
+}
+
+fn sc_get_async(c: ScCache, args: ScGetArgs) -> ScGet {
+    let prep: ScPrep = sc_prep_entry(c, args.key, args.interval_ms);
+    c = prep.c;
+    let idx: i64 = prep.idx;
+    let now: i64 = prep.now;
+    let fresh: bool = c.entries[idx].has_last && !args.force
+        && (now - c.entries[idx].last.time < args.interval_ms);
+    if fresh {
+        let e: ScExit = c.entries[idx].last.exit;
+        return ScGet { c: c, handle: sc_handle_done(args.key, e), next_outcome: args.next_outcome, outcomes: args.outcomes };
+    };
+    if c.entries[idx].loading {
+        return ScGet { c: c, handle: sc_handle_pending(args.key), next_outcome: args.next_outcome, outcomes: args.outcomes };
+    };
+    c.entries[idx].loading = true;
+    c.entries[idx].has_delivered = false;
+    let loaded: ScLoad = sc_attempt(c, args.outcomes, args.next_outcome, args.pred_kind);
+    c = loaded.c;
+    let exit: ScExit = loaded.exit;
+    let next_outcome: i64 = loaded.next_outcome;
+    // keep_kind threads through delivery.
+    c = sc_deliver_keep(c, idx, exit, args.keep_kind);
+    let delivered: ScExit = c.entries[idx].delivered;
+    let outcomes: Vec<ScExit> = loaded.outcomes;
+    return ScGet { c: c, handle: sc_handle_done(args.key, delivered), next_outcome: next_outcome, outcomes: outcomes };
+}
+
+fn sc_deliver_keep(c: ScCache, idx: i64, exit: ScExit, keep_kind: i64) -> ScCache {
+    let time: i64 = c.now;
+    c.entries[idx].read = time;
+    let delivered: ScExit = exit;
+    if exit.kind == 0 {
+        c.entries[idx].has_last = true;
+        c.entries[idx].last = ScLast { exit: exit, time: time };
+    } else if exit.kind == 1 {
+        let keep_prev: bool = c.entries[idx].has_last
+            && c.entries[idx].last.exit.kind == 0
+            && sc_keep(keep_kind, exit.failure);
+        if keep_prev {
+            delivered = c.entries[idx].last.exit;
+            c.entries[idx].last = ScLast { exit: delivered, time: time };
+        } else {
+            c.entries[idx].has_last = true;
+            c.entries[idx].last = ScLast { exit: exit, time: time };
+        };
+    };
+    c.entries[idx].loading = false;
+    c.entries[idx].has_delivered = true;
+    c.entries[idx].delivered = delivered;
+    return c;
+}
+
+struct ScGetResult {
+    c: ScCache,
+    exit: ScExit,
+    next_outcome: i64,
+    outcomes: Vec<ScExit>,
+}
+
+// get = join (get_async ...).
+fn sc_get(c: ScCache, args: ScGetArgs) -> ScGetResult {
+    let r: ScGet = sc_get_async(c, args);
+    let next_outcome: i64 = r.next_outcome;
+    let j: ScJoin = sc_join(r.c, r.handle);
+    let outcomes: Vec<ScExit> = r.outcomes;
+    return ScGetResult { c: j.c, exit: j.exit, next_outcome: next_outcome, outcomes: outcomes };
+}
+
+fn sc_default_args(key: Str, outcomes: Vec<ScExit>, next_outcome: i64) -> ScGetArgs {
+    return ScGetArgs {
+        key: key,
+        interval_ms: 600000,
+        force: false,
+        keep_kind: 0,
+        pred_kind: 0,
+        outcomes: outcomes,
+        next_outcome: next_outcome,
+    };
+}

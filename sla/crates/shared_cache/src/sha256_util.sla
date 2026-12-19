@@ -1,0 +1,198 @@
+// SHA-256 (FIPS 180-4) over Str bytes, hex output. Ported for
+// Shared_cache.fingerprint, which uses Provider_bedrock.sha256_hex
+// in the OCaml original; the algorithm and output are identical
+// (provider_bedrock itself is a later slice). Words are u64
+// values masked to 32 bits.
+@import "../../str_util/src/str_util.sla"
+
+fn sha_m32(x: u64) -> u64 {
+    return x & 4294967295;
+}
+
+fn sha_rotr(x: u64, n: u64) -> u64 {
+    return sha_m32((x >> n) | (x << (32 - n)));
+}
+
+fn sha_k(i: i64) -> u64 {
+    if i == 0 { return 1116352408; };
+    if i == 1 { return 1899447441; };
+    if i == 2 { return 3049323471; };
+    if i == 3 { return 3921009573; };
+    if i == 4 { return 961987163; };
+    if i == 5 { return 1508970993; };
+    if i == 6 { return 2453635748; };
+    if i == 7 { return 2870763221; };
+    if i == 8 { return 3624381080; };
+    if i == 9 { return 310598401; };
+    if i == 10 { return 607225278; };
+    if i == 11 { return 1426881987; };
+    if i == 12 { return 1925078388; };
+    if i == 13 { return 2162078206; };
+    if i == 14 { return 2614888103; };
+    if i == 15 { return 3248222580; };
+    if i == 16 { return 3835390401; };
+    if i == 17 { return 4022224774; };
+    if i == 18 { return 264347078; };
+    if i == 19 { return 604807628; };
+    if i == 20 { return 770255983; };
+    if i == 21 { return 1249150122; };
+    if i == 22 { return 1555081692; };
+    if i == 23 { return 1996064986; };
+    if i == 24 { return 2554220882; };
+    if i == 25 { return 2821834349; };
+    if i == 26 { return 2952996808; };
+    if i == 27 { return 3210313671; };
+    if i == 28 { return 3336571891; };
+    if i == 29 { return 3584528711; };
+    if i == 30 { return 113926993; };
+    if i == 31 { return 338241895; };
+    if i == 32 { return 666307205; };
+    if i == 33 { return 773529912; };
+    if i == 34 { return 1294757372; };
+    if i == 35 { return 1396182291; };
+    if i == 36 { return 1695183700; };
+    if i == 37 { return 1986661051; };
+    if i == 38 { return 2177026350; };
+    if i == 39 { return 2456956037; };
+    if i == 40 { return 2730485921; };
+    if i == 41 { return 2820302411; };
+    if i == 42 { return 3259730800; };
+    if i == 43 { return 3345764771; };
+    if i == 44 { return 3516065817; };
+    if i == 45 { return 3600352804; };
+    if i == 46 { return 4094571909; };
+    if i == 47 { return 275423344; };
+    if i == 48 { return 430227734; };
+    if i == 49 { return 506948616; };
+    if i == 50 { return 659060556; };
+    if i == 51 { return 883997877; };
+    if i == 52 { return 958139571; };
+    if i == 53 { return 1322822218; };
+    if i == 54 { return 1537002063; };
+    if i == 55 { return 1747873779; };
+    if i == 56 { return 1955562222; };
+    if i == 57 { return 2024104815; };
+    if i == 58 { return 2227730452; };
+    if i == 59 { return 2361852424; };
+    if i == 60 { return 2428436474; };
+    if i == 61 { return 2756734187; };
+    if i == 62 { return 3204031479; };
+    return 3329325298;
+}
+
+fn sha_h0(i: i64) -> u64 {
+    if i == 0 { return 1779033703; };
+    if i == 1 { return 3144134277; };
+    if i == 2 { return 1013904242; };
+    if i == 3 { return 2773480762; };
+    if i == 4 { return 1359893119; };
+    if i == 5 { return 2600822924; };
+    if i == 6 { return 528734635; };
+    return 1541459225;
+}
+
+// Padded message bytes: text || 0x80 || zeros || 64-bit BE bitlen.
+fn sha_padded(text: Str) -> Vec<u8> {
+    let len: u64 = text.len;
+    let padded_len: u64 = ((len + 9 + 63) / 64) * 64;
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < padded_len {
+        if i < len {
+            out.push(PTR_BYTE_AT(text.ptr as ptr, i as i64) as u8);
+        } else if i == len {
+            out.push(128);
+        } else if i >= padded_len - 8 {
+            let shift: u64 = (padded_len - 1 - i) * 8;
+            out.push(((len * 8) >> shift) as u8);
+        } else {
+            out.push(0);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sha_word_at(padded: Vec<u8>, o: i64) -> u64 {
+    let a: u64 = padded[o] as u64;
+    let b: u64 = padded[o + 1] as u64;
+    let c: u64 = padded[o + 2] as u64;
+    let d: u64 = padded[o + 3] as u64;
+    return (a << 24) | (b << 16) | (c << 8) | d;
+}
+
+fn sha_schedule(padded: Vec<u8>, block: i64) -> Vec<u64> {
+    let w: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < 16 {
+        w.push(sha_word_at(padded, (block * 64) + (i * 4)));
+        i = i + 1;
+    }
+    while i < 64 {
+        let s0: u64 = sha_rotr(w[i - 15], 7) ^ sha_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        let s1: u64 = sha_rotr(w[i - 2], 17) ^ sha_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w.push(sha_m32(w[i - 16] + s0 + w[i - 7] + s1));
+        i = i + 1;
+    }
+    return w;
+}
+
+struct ShaState {
+    a: u64, b: u64, c: u64, d: u64,
+    e: u64, f: u64, g: u64, h: u64,
+}
+
+fn sha_round(st: ShaState, wi: u64, ki: u64) -> ShaState {
+    let s1: u64 = sha_rotr(st.e, 6) ^ sha_rotr(st.e, 11) ^ sha_rotr(st.e, 25);
+    let ch: u64 = (st.e & st.f) ^ ((st.e ^ 4294967295) & st.g);
+    let t1: u64 = sha_m32(st.h + s1 + ch + ki + wi);
+    let s0: u64 = sha_rotr(st.a, 2) ^ sha_rotr(st.a, 13) ^ sha_rotr(st.a, 22);
+    let maj: u64 = (st.a & st.b) ^ (st.a & st.c) ^ (st.b & st.c);
+    let t2: u64 = sha_m32(s0 + maj);
+    return ShaState {
+        a: sha_m32(t1 + t2), b: st.a, c: st.b, d: st.c,
+        e: sha_m32(st.d + t1), f: st.e, g: st.f, h: st.g,
+    };
+}
+
+fn sha256_hex(text: Str) -> Str {
+    let padded: Vec<u8> = sha_padded(text);
+    let h: Vec<u64> = Vec::new();
+    let hi: i64 = 0;
+    while hi < 8 {
+        h.push(sha_h0(hi));
+        hi = hi + 1;
+    }
+    let blocks: i64 = len(padded) / 64;
+    let block: i64 = 0;
+    while block < blocks {
+        let w: Vec<u64> = sha_schedule(padded, block);
+        let st: ShaState = ShaState { a: h[0], b: h[1], c: h[2], d: h[3], e: h[4], f: h[5], g: h[6], h: h[7] };
+        let i: i64 = 0;
+        while i < 64 {
+            st = sha_round(st, w[i], sha_k(i));
+            i = i + 1;
+        }
+        h[0] = sha_m32(h[0] + st.a);
+        h[1] = sha_m32(h[1] + st.b);
+        h[2] = sha_m32(h[2] + st.c);
+        h[3] = sha_m32(h[3] + st.d);
+        h[4] = sha_m32(h[4] + st.e);
+        h[5] = sha_m32(h[5] + st.f);
+        h[6] = sha_m32(h[6] + st.g);
+        h[7] = sha_m32(h[7] + st.h);
+        block = block + 1;
+    }
+    let out: Vec<u8> = Vec::new();
+    let wi: i64 = 0;
+    while wi < 8 {
+        let nib: i64 = 7;
+        while nib >= 0 {
+            let v: u64 = (h[wi] >> ((nib * 4) as u64)) & 15;
+            if v < 10 { out.push((48 + v) as u8); } else { out.push((87 + v) as u8); };
+            nib = nib - 1;
+        }
+        wi = wi + 1;
+    }
+    return str_from_vec(out);
+}

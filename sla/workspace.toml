@@ -36,4 +36,6 @@ members = [
     "completions",
     "keyed_mutex",
     "state_group",
+    "shared_cache",
+    "kv",
 ]

@@ -1,0 +1,222 @@
+// Differential harness for the shared_cache crate. Mirrors the
+// oracle scenario on the synchronous model; attempt times are
+// cumulative sleep_log prefix sums (0, then each backoff added).
+@import "../src/shared_cache.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = PTR_BYTE_AT(s.ptr as ptr, i as i64) as i64;
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn show_exit(e: ScExit) -> Str {
+    if e.kind == 0 { return str_cat(lit("Success "), esc(e.value)); };
+    if e.kind == 2 { return str_cat(lit("Die "), esc(e.die_msg)); };
+    if e.kind == 3 { return lit("Interrupt"); };
+    if e.failure.kind == 0 { return lit("Failure transport"); };
+    if e.failure.kind == 1 { return lit("Failure timeout"); };
+    if e.failure.kind == 2 { return str_cat(lit("Failure status "), lit(format("{}", e.failure.code))); };
+    if e.failure.kind == 3 { return lit("Failure invalid_url"); };
+    if e.failure.kind == 4 { return str_cat(lit("Failure msg "), esc(e.failure.msg)); };
+    return str_cat(lit("Failure number "), lit(format("{}", e.failure.code)));
+}
+
+struct HState {
+    c: ScCache,
+    outcomes: Vec<ScExit>,
+    next_outcome: i64,
+}
+
+fn h_args(outcomes: Vec<ScExit>, next_outcome: i64, key: string, interval_ms: i64, force: bool, keep_kind: i64, pred_kind: i64) -> ScGetArgs {
+    return ScGetArgs {
+        key: lit(key),
+        interval_ms: interval_ms,
+        force: force,
+        keep_kind: keep_kind,
+        pred_kind: pred_kind,
+        outcomes: outcomes,
+        next_outcome: next_outcome,
+    };
+}
+
+// Attempt times for the just-finished get: 0 plus prefix sums of
+// the sleeps recorded since sleep_mark; one time per load call.
+fn times_str(sleep_log: Vec<i64>, load_calls: i64, sleep_mark: i64, calls_before: i64) -> Str {
+    let out: Str = lit("");
+    let attempts: i64 = load_calls - calls_before;
+    if attempts == 0 { return out; };
+    out = lit("0");
+    let acc: i64 = 0;
+    let i: i64 = sleep_mark;
+    while i < len(sleep_log) {
+        acc = acc + sleep_log[i];
+        out = str_cat(out, lit(","));
+        out = str_cat(out, lit(format("{}", acc)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_get(h: HState, tag: string, key: string, interval_ms: i64, force: bool, keep_kind: i64, pred_kind: i64) -> HState {
+    let sleep_mark: i64 = len(h.c.sleep_log);
+    let calls_before: i64 = h.c.load_calls;
+    let r: ScGetResult = sc_get(h.c, h_args(h.outcomes, h.next_outcome, key, interval_ms, force, keep_kind, pred_kind));
+    let calls_now: i64 = r.c.load_calls;
+    let times: Str = lit("");
+    if calls_now - calls_before > 0 {
+        times = lit("0");
+        let acc: i64 = 0;
+        let ti: i64 = sleep_mark;
+        while ti < len(r.c.sleep_log) {
+            acc = acc + r.c.sleep_log[ti];
+            times = str_cat(times, lit(","));
+            times = str_cat(times, lit(format("{}", acc)));
+            ti = ti + 1;
+        }
+    };
+    let line: Str = lit(tag);
+    line = str_cat(line, lit(" "));
+    line = str_cat(line, show_exit(r.exit));
+    line = str_cat(line, lit(" calls "));
+    line = str_cat(line, lit(format("{}", calls_now)));
+    line = str_cat(line, lit(" times "));
+    line = str_cat(line, times);
+    str_println(line);
+    return HState { c: r.c, outcomes: r.outcomes, next_outcome: r.next_outcome };
+}
+
+fn push_outcome(h: HState, e: ScExit) -> HState {
+    h.outcomes.push(e);
+    return h;
+}
+
+fn part_fp() {
+    str_println(str_cat(lit("fp abc "), sc_fingerprint(lit("abc"))));
+    str_println(str_cat(lit("fp empty "), sc_fingerprint(lit(""))));
+    str_println(str_cat(lit("fp secret-x "), sc_fingerprint(lit("secret-x"))));
+}
+
+fn tline(name: string, f: ScFailure) {
+    let b: Str = lit("false");
+    if sc_transient(f) { b = lit("true"); };
+    str_println(str_cat(str_cat(lit("transient "), lit(name)), str_cat(lit(" "), b)));
+}
+
+fn part_transient() {
+    tline("transport", sc_failure_transport());
+    tline("timeout", sc_failure_timeout());
+    tline("s408", sc_failure_status(408));
+    tline("s429", sc_failure_status(429));
+    tline("s500", sc_failure_status(500));
+    tline("s502", sc_failure_status(502));
+    tline("s503", sc_failure_status(503));
+    tline("s504", sc_failure_status(504));
+    tline("s200", sc_failure_status(200));
+    tline("s404", sc_failure_status(404));
+    tline("invalid", sc_failure_invalid_url());
+    tline("msg", sc_failure_message(lit("x")));
+    tline("num", sc_failure_number(500));
+}
+
+fn part_a() -> HState {
+    let h: HState = HState { c: sc_make(), outcomes: Vec::new(), next_outcome: 0 };
+    h = push_outcome(h, sc_exit_success(lit("v1")));
+    h = h_get(h, "s1", "k1", 600000, false, 0, 0);
+    h = h_get(h, "s2", "k1", 600000, false, 0, 0);
+    h.c = sc_advance(h.c, 600000);
+    h = push_outcome(h, sc_exit_success(lit("v2")));
+    h = h_get(h, "s3", "k1", 600000, false, 0, 0);
+    h = push_outcome(h, sc_exit_success(lit("v3")));
+    h = h_get(h, "s4", "k1", 600000, true, 0, 0);
+    return h;
+}
+
+fn part_b(h: HState) -> HState {
+    h = push_outcome(h, sc_exit_failure(sc_failure_status(503)));
+    h = push_outcome(h, sc_exit_failure(sc_failure_transport()));
+    h = push_outcome(h, sc_exit_success(lit("v4")));
+    h = h_get(h, "s5", "k1", 600000, true, 0, 1);
+    h = push_outcome(h, sc_exit_failure(sc_failure_status(500)));
+    h = push_outcome(h, sc_exit_failure(sc_failure_status(500)));
+    h = push_outcome(h, sc_exit_failure(sc_failure_status(500)));
+    h = push_outcome(h, sc_exit_failure(sc_failure_status(500)));
+    h = h_get(h, "s6", "k1", 600000, true, 1, 1);
+    return h;
+}
+
+fn part_c(h: HState) -> HState {
+    h = push_outcome(h, sc_exit_success(lit("v5")));
+    h = h_get(h, "s7", "k1", 600000, true, 0, 0);
+    h = push_outcome(h, sc_exit_failure(sc_failure_message(lit("x"))));
+    h = h_get(h, "s8", "k1", 600000, true, 0, 0);
+    h = push_outcome(h, sc_exit_failure(sc_failure_message(lit("x"))));
+    h = h_get(h, "s9", "k1", 600000, true, 1, 0);
+    h = push_outcome(h, sc_exit_die(lit("boom")));
+    h = h_get(h, "s10", "k1", 600000, true, 0, 0);
+    h = h_get(h, "s11", "k1", 600000, false, 0, 0);
+    return h;
+}
+
+fn part_d(h: HState) -> HState {
+    h.c = sc_advance(h.c, 600001);
+    h = push_outcome(h, sc_exit_success(lit("v6")));
+    h = h_get(h, "s12", "k1", 600000, false, 0, 0);
+    h = push_outcome(h, sc_exit_interrupt());
+    h = h_get(h, "s13", "k1", 600000, true, 0, 0);
+    h = h_get(h, "s14", "k1", 600000, false, 0, 0);
+    h = push_outcome(h, sc_exit_success(lit("w1")));
+    h = h_get(h, "s15", "k2", 600000, false, 0, 0);
+    return h;
+}
+
+fn part_e(h: HState) -> HState {
+    h.c = sc_advance(h.c, 90000000);
+    h = push_outcome(h, sc_exit_success(lit("x1")));
+    h = h_get(h, "s16", "k3", 600000, false, 0, 0);
+    h = push_outcome(h, sc_exit_failure(sc_failure_message(lit("gone"))));
+    h = h_get(h, "s17", "k2", 600000, true, 0, 0);
+    h = push_outcome(h, sc_exit_success(lit("y1")));
+    h = h_get(h, "s18", "k4", 172800000, false, 0, 0);
+    h.c = sc_advance(h.c, 259200000);
+    h = push_outcome(h, sc_exit_failure(sc_failure_message(lit("kept"))));
+    h = h_get(h, "s19", "k4", 172800000, true, 0, 0);
+    let r: ScGet = sc_get_async(h.c, h_args(h.outcomes, h.next_outcome, "k4", 172800000, false, 0, 0));
+    let calls_now: i64 = r.c.load_calls;
+    let next_outcome_now: i64 = r.next_outcome;
+    let p: Option<ScExit> = None;
+    if r.handle.has_result { p = Some(r.handle.result); };
+    let line: Str = lit("s20 poll ");
+    match p {
+        Some(e) => { line = str_cat(line, show_exit(e)); },
+        None => { line = str_cat(line, lit("none")); }
+    }
+    line = str_cat(line, lit(" calls "));
+    line = str_cat(line, lit(format("{}", calls_now)));
+    str_println(line);
+    return HState { c: r.c, outcomes: r.outcomes, next_outcome: next_outcome_now };
+}
+
+fn main() {
+    part_fp();
+    part_transient();
+    let h: HState = part_a();
+    h = part_b(h);
+    h = part_c(h);
+    h = part_d(h);
+    h = part_e(h);
+}
