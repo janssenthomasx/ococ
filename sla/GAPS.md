@@ -535,7 +535,7 @@ the xiaomao-sla segment through the five gates, not here.
   consulting host surfaces); instruction_builtins date
   formatting is exact given time parts.
 
-## G10. No getuid/getpid self externs
+## G27. No getuid/getpid self externs
 
 - Construct: OCaml `Unix.getuid ()` / `Unix.getpid ()`
   (private_executable ownership checks and temp naming).
@@ -551,7 +551,7 @@ the xiaomao-sla segment through the five gates, not here.
   (uniqueness still comes from the counter and microsecond
   fields, as in the original).
 
-## G11. No global variables
+## G28. No global variables
 
 - Construct: module-level mutable state (OCaml `let counter = ref 0`,
   `let table = Hashtbl.create ...`, session_execution's
@@ -566,7 +566,7 @@ the xiaomao-sla segment through the five gates, not here.
   and elements in place (probed), so the state-machine shape
   is preserved; only the API surface gains a parameter.
 
-## G12. No thread / mutex / condition surface
+## G29. No thread / mutex / condition surface
 
 - Construct: OCaml `Thread`, `Mutex`, `Condition` (session_execution's
   per-session execution serialization: try_run / await_idle).
@@ -583,7 +583,7 @@ the xiaomao-sla segment through the five gates, not here.
   completions. Every observable state transition matches; true
   blocking/interleaving is the repair-round item.
 
-## G13. No first-class closures
+## G30. No first-class closures
 
 - Construct: registering callbacks (`(unit -> unit) list ref`
   subscribers, hooks, transform editors, `~read` thunks).
@@ -598,7 +598,7 @@ the xiaomao-sla segment through the five gates, not here.
   private_executable's PeRead seam). Call order and effects
   match; arbitrary user closures remain a repair-round item.
 
-## G14. Large aggregate by-value copy glue exceeds the referee limit
+## G31. Large aggregate by-value copy glue exceeds the referee limit
 
 - Construct: by-value construction/copy of large aggregates:
   an 11-variant enum (`Message.t`), a 4-variant enum with
@@ -619,7 +619,7 @@ the xiaomao-sla segment through the five gates, not here.
   embedding them. Behavior is differential-verified; the API
   shape is the cost.
 
-## G15. No Sys.os_type / platform identity surface
+## G32. No Sys.os_type / platform identity surface
 
 - Construct: OCaml `Sys.os_type` ("Win32" / "Cygwin" / "Unix")
   in Permission.ignores_case.
