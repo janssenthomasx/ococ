@@ -220,7 +220,10 @@ let begin_prompt ?(now = Unix.gettimeofday ()) state
       mode = (if prompt.shell then Mini.Shell else Mini.Normal);
     }
   in
-  let mini, _ = Mini.submit mini in
+  let mini, _ =
+    Mini.submit ?message_id:prompt.Mini_service.message_id
+      ?admitted_at:prompt.Mini_service.admitted_at mini
+  in
   let mini =
     {
       mini with
@@ -339,7 +342,9 @@ let rec promote_next_locals state =
   match state.pending with
   | next :: rest ->
       let prompt =
-        Mini_service.prompt ~delivery:next.Mini_service.delivery next.text
+        Mini_service.prompt ~delivery:next.Mini_service.delivery
+          ~message_id:next.Mini_service.message_id
+          ~admitted_at:next.Mini_service.admitted_at next.text
       in
       let state = { state with pending = rest } in
       (begin_prompt state prompt, Some prompt, [])
@@ -441,10 +446,10 @@ let submit_text state ?delivery ?(shell = false) text =
   | Mini_service.Admit delivery ->
       let queued =
         {
-          Mini_service.message_id =
-            Printf.sprintf "msg_live_%d" state.next_id;
+          Mini_service.message_id = Message.create_id ();
           text;
           delivery;
+          admitted_at = Message.now_ms ();
         }
       in
       ( {

@@ -209,7 +209,8 @@ let switch_model session (model : Message.model_ref) =
        | None -> touch session);
       true
 
-let add_user session text = ignore (add_message session (Message.user text))
+let add_user ?id ?time_created session text =
+  ignore (add_message session (Message.user ?id ?time_created text))
 
 let add_system session text =
   ignore (add_message session (Message.system text))

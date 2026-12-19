@@ -150,11 +150,17 @@ type prompt = {
   has_file : bool;
   delivery : delivery option;
   skill_command : bool;
+  (* Durable admission identity (runtime.queue Admit): the user
+     message is created at admit time in the original, so a
+     promoted prompt keeps its admitted id + time.created instead
+     of being re-stamped at promotion. *)
+  message_id : string option;
+  admitted_at : int64 option;
 }
 
 let prompt ?(shell = false) ?(has_file = false) ?delivery
-    ?(skill_command = false) text =
-  { text; shell; has_file; delivery; skill_command }
+    ?(skill_command = false) ?message_id ?admitted_at text =
+  { text; shell; has_file; delivery; skill_command; message_id; admitted_at }
 
 type queue_state = {
   active : prompt option;
@@ -246,6 +252,7 @@ type queued_prompt = {
   message_id : string;
   text : string;
   delivery : delivery;
+  admitted_at : int64;
 }
 
 let pending_label queued =

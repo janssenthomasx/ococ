@@ -5321,6 +5321,16 @@ let acp_goal_hook :
     (session_id:string -> Goal.state option -> unit) option ref =
   ref None
 
+(* ACP session.renamed -> session_info_update title (sessions.ts) *)
+let acp_title_hook :
+    (session_id:string -> title:string -> unit) option ref =
+  ref None
+
+let notify_title_changed ~session_id ~title =
+  match !acp_title_hook with
+  | Some hook -> hook ~session_id ~title
+  | None -> ()
+
 (* ACP slash command execution (turn.ts submit -> session.command):
    execute_server_command is defined with the serve section below;
    filled at module load. Returns Error message on failure. *)
@@ -8942,7 +8952,9 @@ let maybe_generate_title ctx ~session ~model =
                       if title <> "" && still_untitled && still_stored then begin
                         session.Session.title <- Some title;
                         Session.touch session;
-                        persist_session ctx session
+                        persist_session ctx session;
+                        notify_title_changed ~session_id:session.Session.id
+                          ~title
                       end
                   | None -> ()
                 with _ -> ());
@@ -11494,6 +11506,21 @@ let build_goal ctx =
       (match !acp_goal_hook with
        | Some hook -> hook ~session_id goal
        | None -> ());
+      (* goal.tsx rpc changed: TUI footer/dialog update at once,
+         not on the next data refresh *)
+      Tui_app.notify_goal_changed ~session_id
+        (Option.map
+           (fun (state : Goal.state) ->
+             {
+               Tui_screens.goal_objective = state.Goal.objective;
+               goal_status =
+                 (match state.Goal.status with
+                  | Goal.Active -> Tui_screens.Goal_active
+                  | Goal.Paused -> Tui_screens.Goal_paused
+                  | Goal.Complete -> Tui_screens.Goal_complete);
+               goal_reason = state.Goal.reason;
+             })
+           goal);
       match !goal_event_producer with
       | Some producer ->
           Server_events.publish producer ~type_:"rpc.opencode.goal.changed"
@@ -12531,7 +12558,10 @@ let mini_live_terminal ctx ~options session =
                         files = [];
                         agents = [];
                         skills = [];
-                        delivery = Session_runner.Steer;
+                        delivery =
+                          (match request.Mini_live.delivery with
+                           | Mini_service.Steer -> Session_runner.Steer
+                           | Mini_service.Queue -> Session_runner.Queue);
                       }
                   with
                   | Error message -> Error message
@@ -13316,16 +13346,22 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       (string * string option * Message.model_ref option) option ref =
     ref None
   in
-  Tui_app.set_goal_command_hook (fun ~session_id ~text ->
+  Tui_app.set_goal_command_hook (fun ~session_id ~text ~files ~delivery ->
       match goal_of ctx with
       | Some goal ->
           Goal_wire.execute_outcome goal ~session_id
             {
               Goal_wire.text;
-              files = [];
+              files =
+                (match Prompt_attach.files_json files with
+                 | Some items -> List.map Acp.json_of_message items
+                 | None -> []);
               agents = [];
               skills = [];
-              delivery = Session_runner.Steer;
+              delivery =
+                (match delivery with
+                 | `Steer -> Session_runner.Steer
+                 | `Queue -> Session_runner.Queue);
             }
       | None -> Error "Command not found: goal");
   let transport (request : Tui_live.request) emit ask =
@@ -13378,15 +13414,26 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
     let goal_outcome =
       match (goal_text, goal_of ctx) with
       | Some text, Some goal ->
+          (* typed /goal composer attachments + delivery parked by
+             submit/dequeue (goal.ts attached kickoff prompt) *)
+          let files, delivery =
+            Tui_app.take_goal_submit ~session_id:session.Session.id
+          in
           Some
             (Goal_wire.execute_outcome goal
                ~session_id:session.Session.id
                {
                  Goal_wire.text;
-                 files = [];
+                 files =
+                   (match Prompt_attach.files_json files with
+                    | Some items -> List.map Acp.json_of_message items
+                    | None -> []);
                  agents = [];
                  skills = [];
-                 delivery = Session_runner.Steer;
+                 delivery =
+                   (match delivery with
+                    | `Steer -> Session_runner.Steer
+                    | `Queue -> Session_runner.Queue);
                })
       | _ -> None
     in
@@ -13968,6 +14015,7 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
                   target.Session.title <- Some title;
                   Session.touch target;
                   persist_session ctx target;
+                  notify_title_changed ~session_id ~title;
                   Ok ());
           on_session_delete =
             (fun session_id ->
@@ -16569,9 +16617,115 @@ let acp_command args =
                      if text <> "" then
                        Session.add_assistant ~agent:agent_id ~model session
                          text;
+                     (* turn.ts settle: usage_update before the
+                        response (used = last step total, size =
+                        model context limit, cost = session +
+                        subagents), response usage = turn sum.
+                        Step_finish is per step; Finish repeats the
+                        last step, so it only counts alone. *)
+                     let step_usages =
+                       List.filter_map
+                         (function
+                           | Turn.Step_finish { usage = Some usage; _ } ->
+                               Some usage
+                           | _ -> None)
+                         (List.rev !events)
+                     in
+                     let step_usages =
+                       match step_usages with
+                       | [] ->
+                           List.filter_map
+                             (function
+                               | Turn.Finish { usage = Some usage; _ } ->
+                                   Some usage
+                               | _ -> None)
+                             (List.rev !events)
+                       | usages -> usages
+                     in
+                     let step_tokens =
+                       List.map
+                         (fun (usage : Turn.usage) ->
+                           (Session_usage.record
+                              {
+                                Session_usage.non_cached_input_tokens =
+                                  usage.nonCachedInputTokens;
+                                cache_read_input_tokens =
+                                  usage.cacheReadInputTokens;
+                                cache_write_input_tokens =
+                                  usage.cacheWriteInputTokens;
+                                output_tokens = usage.outputTokens;
+                                reasoning_tokens = usage.reasoningTokens;
+                                context_tokens = usage.contextTokens;
+                                cost_usd = usage.cost_usd;
+                                cost_source = usage.cost_source;
+                                native = [];
+                              }
+                              [])
+                             .Session_usage.tokens)
+                         step_usages
+                     in
+                     let acp_usage =
+                       match step_tokens with
+                       | [] -> None
+                       | tokens ->
+                           let sum pick =
+                             List.fold_left
+                               (fun acc t -> acc +. pick t)
+                               0. tokens
+                           in
+                           Some
+                             {
+                               Acp.input_tokens =
+                                 int_of_float
+                                   (sum (fun t -> t.Message.input));
+                               output_tokens =
+                                 int_of_float
+                                   (sum (fun t -> t.Message.output));
+                               reasoning_tokens =
+                                 int_of_float
+                                   (sum (fun t -> t.Message.reasoning));
+                               cache_read_tokens =
+                                 int_of_float
+                                   (sum (fun t -> t.Message.cache_read));
+                               cache_write_tokens =
+                                 int_of_float
+                                   (sum (fun t -> t.Message.cache_write));
+                             }
+                     in
+                     (match List.rev step_tokens with
+                      | last :: _ ->
+                          let used =
+                            int_of_float (Acp.tokens_total last)
+                          in
+                          let size =
+                            match
+                              Models_catalog.find_model ctx.catalog
+                                model.providerID model.id
+                            with
+                            | Some info -> info.limit_context
+                            | None -> 0
+                          in
+                          if used > 0 && size > 0 then begin
+                            let rec subagent_cost session_id =
+                              Session_store.list ctx.store ~limit:100000 ()
+                              |> List.filter (fun (child : Session.t) ->
+                                     child.parentID = Some session_id)
+                              |> List.fold_left
+                                   (fun acc (child : Session.t) ->
+                                     acc +. child.cost
+                                     +. subagent_cost child.id)
+                                   0.
+                            in
+                            emit
+                              (Acp.usage_update ~used ~size
+                                 ~cost:
+                                   (session.Session.cost
+                                   +. subagent_cost session_id))
+                          end
+                      | [] -> ());
                      Ok
                        (Acp.prompt_response ~terminal:Acp.Succeeded ?finish
-                          ())))
+                          ?usage:acp_usage ())))
           in
           (* acp/catalog.ts: models/modes/commands for
              configOptions + available_commands_update. *)
@@ -16751,6 +16905,10 @@ let acp_command args =
                               | None -> Json.Null );
                           ])
                      ()));
+          acp_title_hook :=
+            Some
+              (fun ~session_id ~title ->
+                Acp.emit_title_update server ~session_id ~title);
           acp_wake_emit_hook :=
             Some
               (fun ~session_id ~cwd ->
@@ -16808,6 +16966,7 @@ let acp_command args =
           acp_child_emit_hook := None;
           acp_ask_hook := None;
           acp_goal_hook := None;
+          acp_title_hook := None;
           acp_wake_emit_hook := None;
           acp_elicit_hook := None;
           close_context ctx;

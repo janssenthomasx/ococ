@@ -2888,8 +2888,23 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
          let session = (Tui_app.tui !state).Tui.session in
          if Session.id session <> !last_session_id then begin
            last_session_id := Session.id session;
-           hooks.on_session_changed session
+           (* goal.tsx createEffect on sessionID: clear, then load;
+              the refresh below is the load, so the previous
+              session's goal never shows on the new one *)
+           state := Tui_app.set_goal !state None;
+           hooks.on_session_changed session;
+           refresh ()
          end
+       in
+       (* goal.tsx rpc changed subscription: apply the current
+          session's change at once, ignore other sessions' *)
+       let apply_goal_changed () =
+         let current = Session.id (Tui_app.tui !state).Tui.session in
+         List.iter
+           (fun (session_id, goal) ->
+             if session_id = current then
+               state := Tui_app.set_goal !state goal)
+           (Tui_app.take_goal_changed ())
        in
        (* Idle CPU: only paint when something changed. The old
           loop force-drew the full frame on every 500ms poll;
@@ -2901,6 +2916,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
        let pending_event = ref None in
        let rec loop () =
          notify_session_changed ();
+         apply_goal_changed ();
          let before_refresh = !state in
          apply_pending_refresh ();
          if !state != before_refresh then needs_draw := true;
@@ -3802,7 +3818,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                     hook
                       ~session_id:
                         (Session.id (Tui_app.tui !state).Tui.session)
-                      ~text
+                      ~text ~files:[] ~delivery:`Steer
                   with
                   | Ok _ -> ()
                   | Error message ->

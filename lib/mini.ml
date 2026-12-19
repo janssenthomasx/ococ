@@ -762,7 +762,7 @@ let push_history state text =
           history_draft = "";
         }
 
-let submit state =
+let submit ?message_id ?admitted_at state =
   let text = state.input in
   if trim text = "" then
     let message =
@@ -839,7 +839,7 @@ let submit state =
     in
     (state, Shell_submit text)
   else begin
-    Session.add_user state.session text;
+    Session.add_user ?id:message_id ?time_created:admitted_at state.session text;
     let state =
       push_history
         {

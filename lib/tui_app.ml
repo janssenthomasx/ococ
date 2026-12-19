@@ -494,10 +494,65 @@ let server_command_hook :
    cli fills this with the goal plugin execute; Ok true = a
    synthetic was admitted. *)
 let goal_command_hook :
-    (session_id:string -> text:string -> (bool, string) result) option ref =
+    (session_id:string ->
+     text:string ->
+     files:Tui_input.file_chip list ->
+     delivery:[ `Steer | `Queue ] ->
+     (bool, string) result)
+    option
+    ref =
   ref None
 
 let set_goal_command_hook hook = goal_command_hook := Some hook
+
+(* Typed /goal attachments for the idle/queued drive: submit
+   admits no user message (goal.ts synthetic notice only), so the
+   composer files + delivery park here keyed by session and the
+   transport's goal execute takes them for the kickoff prompt
+   (goal.ts attached branch). Busy /goal passes files straight
+   through the hook instead. *)
+let goal_submit_stash :
+    (string * Tui_input.file_chip list * [ `Steer | `Queue ]) list ref =
+  ref []
+
+let stash_goal_submit ~session_id ~files ~delivery =
+  goal_submit_stash :=
+    (session_id, files, delivery)
+    :: List.filter (fun (id, _, _) -> id <> session_id) !goal_submit_stash
+
+let take_goal_submit ~session_id =
+  match
+    List.find_opt (fun (id, _, _) -> id = session_id) !goal_submit_stash
+  with
+  | Some (_, files, delivery) ->
+      goal_submit_stash :=
+        List.filter (fun (id, _, _) -> id <> session_id) !goal_submit_stash;
+      (files, delivery)
+  | None -> ([], `Steer)
+
+(* goal.tsx createGoal: rpc changed events keep the footer/dialog
+   current without a data refresh. The goal plugin's emit_changed
+   lands here (latest per session wins); the wiring loop drains
+   on its idle tick and applies only the current session's. *)
+let goal_changed_mutex = Mutex.create ()
+
+let goal_changed_mailbox :
+    (string * Tui_screens.goal_view option) list ref =
+  ref []
+
+let notify_goal_changed ~session_id goal =
+  Mutex.lock goal_changed_mutex;
+  goal_changed_mailbox :=
+    (session_id, goal)
+    :: List.filter (fun (id, _) -> id <> session_id) !goal_changed_mailbox;
+  Mutex.unlock goal_changed_mutex
+
+let take_goal_changed () =
+  Mutex.lock goal_changed_mutex;
+  let pending = !goal_changed_mailbox in
+  goal_changed_mailbox := [];
+  Mutex.unlock goal_changed_mutex;
+  pending
 let debug_fps_is_enabled () = !debug_fps_enabled
 let set_frame_stats ~fps ~frame_ms = debug_fps_stats := (fps, frame_ms)
 
@@ -5863,7 +5918,7 @@ let submit_prompt ?(files = []) state text =
                           hook
                             ~session_id:
                               (Session.id (tui state).Tui.session)
-                            ~text:args
+                            ~text:args ~files ~delivery:`Steer
                         with
                         | Ok _ -> (state, Continue)
                         | Error message ->
@@ -5874,7 +5929,12 @@ let submit_prompt ?(files = []) state text =
                                    message),
                               Continue ))
                     | None -> submit_prompt_inner ~files state text
-                  else submit_prompt_inner ~files ~admit:false state text
+                  else begin
+                    stash_goal_submit
+                      ~session_id:(Session.id (tui state).Tui.session)
+                      ~files ~delivery:`Steer;
+                    submit_prompt_inner ~files ~admit:false state text
+                  end
               | None -> submit_prompt_inner ~files state text)))
   | None -> submit_prompt_inner ~files state text
 
@@ -6271,7 +6331,13 @@ let dequeue state =
   let session_id = Session.id (tui state).Tui.session in
   match next_pending state session_id with
   | state, Some entry ->
-      if not (is_goal_command_text entry.pending_text) then
+      if is_goal_command_text entry.pending_text then
+        stash_goal_submit ~session_id ~files:entry.pending_files
+          ~delivery:
+            (match entry.pending_delivery with
+             | Steer -> `Steer
+             | Queue -> `Queue)
+      else
         admit_user ~id:entry.pending_id ~files:entry.pending_files
           ~time_created:entry.pending_admitted_at state
           entry.pending_text;
@@ -6676,8 +6742,14 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
                             };
                         }
                       in
-                      if not (is_goal_command_text entry.pending_text)
-                      then
+                      if is_goal_command_text entry.pending_text then
+                        stash_goal_submit ~session_id:target_id
+                          ~files:entry.pending_files
+                          ~delivery:
+                            (match entry.pending_delivery with
+                             | Steer -> `Steer
+                             | Queue -> `Queue)
+                      else
                         admit_user ~id:entry.pending_id
                           ~files:entry.pending_files
                           ~time_created:entry.pending_admitted_at

@@ -669,6 +669,29 @@ let session_info_update ?title ?meta () =
     |> opt_field "title" (Option.map str title)
     |> opt_field "_meta" meta)
 
+(* turn.ts sendUsageUpdate: used = TokenUsage.total(last step),
+   size = model limit.context, cost.amount = session cost +
+   subagent sessions' cost, currency USD. Sent at settle, before
+   the prompt response; skipped when used or size is 0/absent. *)
+let usage_update ~used ~size ~cost =
+  obj
+    [
+      ("sessionUpdate", str "usage_update");
+      ("used", int used);
+      ("size", int size);
+      ( "cost",
+        obj
+          [
+            ("amount", Json.Number (Printf.sprintf "%g" cost));
+            ("currency", str "USD");
+          ] );
+    ]
+
+(* TokenUsage.total over one step's recorded tokens *)
+let tokens_total (tokens : Message.tokens) =
+  tokens.input +. tokens.output +. tokens.reasoning +. tokens.cache_read
+  +. tokens.cache_write
+
 (* --- prompt response (translate.ts response/resolveStopReason) --- *)
 
 type usage = {
@@ -2248,6 +2271,16 @@ let emit_child_live server ~root_session_id child event =
    session/update notifications on the root session. *)
 let emit_session_update server ~session_id update =
   emit_notification server (update_notification ~session_id update)
+
+(* sessions.ts session.renamed subscription: only attached
+   sessions get the title push *)
+let emit_title_update server ~session_id ~title =
+  let attached =
+    with_state server (fun () -> Hashtbl.mem server.attached session_id)
+  in
+  if attached then
+    emit_session_update server ~session_id
+      (session_info_update ~title ())
 
 let permission_reply_of_response response =
   match field "outcome" response with
