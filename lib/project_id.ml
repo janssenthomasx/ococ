@@ -192,26 +192,42 @@ let rec find_marker directory =
     let parent = Filename.dirname directory in
     if parent = directory then None else find_marker parent
 
-let resolve directory =
+let git_dir_of directory =
   let directory =
     try Unix.realpath directory with _ -> directory
   in
   match find_marker directory with
+  | None -> None
   | Some (root, git) ->
-      let git_dir =
-        if Sys.is_directory git then git
-        else
-          (* worktree/submodule: .git file with gitdir: <path> *)
-          match read_file git with
-          | Some text -> (
-              let text = trim text in
-              if String.length text > 8 && String.sub text 0 8 = "gitdir: " then
-                let path = trim (String.sub text 8 (String.length text - 8)) in
-                if Filename.is_relative path then Filename.concat root path
-                else path
-              else git)
-          | None -> git
-      in
+      Some
+        ( root,
+          if Sys.is_directory git then git
+          else
+            (* worktree/submodule: .git file with gitdir: <path> *)
+            match read_file git with
+            | Some text -> (
+                let text = trim text in
+                if String.length text > 8 && String.sub text 0 8 = "gitdir: "
+                then
+                  let path =
+                    trim (String.sub text 8 (String.length text - 8))
+                  in
+                  if Filename.is_relative path then Filename.concat root path
+                  else path
+                else git)
+            | None -> git )
+
+(* Normalized origin remote as host/path (project detection for
+   GitLab workflow discovery). *)
+let origin_normalized directory =
+  match git_dir_of directory with
+  | None -> None
+  | Some (_root, git_dir) ->
+      Option.bind (origin_url git_dir) normalize_remote
+
+let resolve directory =
+  match git_dir_of directory with
+  | Some (root, git_dir) ->
       (match Option.bind (origin_url git_dir) normalize_remote with
        | Some normalized -> sha1_hex ("git-remote:" ^ normalized)
        | None -> (

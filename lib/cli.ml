@@ -3076,6 +3076,16 @@ let discovery_poll state =
           (fun apply -> try apply overlay with _ -> ())
           state.callbacks
 
+(* Copilot discovery snapshot for Auto routing (github-copilot.ts
+   discovered.current): root/token/remotes/tiers from the last
+   successful /models + /meta pass. *)
+let copilot_discovered :
+    (string * string * Subscription_models.Copilot.remote list
+     * string list option)
+    option
+    ref =
+  ref None
+
 let load_context ?(defer_plugins = false) ?(defer_catalog = false)
     ?(tolerate_config_defect = false) () =
   let paths = Global_paths.current () in
@@ -3684,13 +3694,18 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                discovery_http ~method_:"GET" ~url:(root ^ "/models")
                  ~headers ~body:None
              in
-             let tiers =
+             let known_tiers =
                match
                  discovery_http ~method_:"GET" ~url:(root ^ "/meta")
                    ~headers ~body:None
                with
-               | Some json -> Subscription_models.Copilot.decode_tiers json
-               | None -> Subscription_models.Copilot.standard_tiers
+               | Some json ->
+                   Some (Subscription_models.Copilot.decode_tiers json)
+               | None -> None
+             in
+             let tiers =
+               Option.value known_tiers
+                 ~default:Subscription_models.Copilot.standard_tiers
              in
              (* A failed list keeps the previous overlay (the
                 routed catalog below is only the no-previous
@@ -3702,7 +3717,9 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                    Subscription_models.Copilot.decode_models json
                  in
                  if remotes = [] then (catalog, [])
-                 else
+                 else begin
+                   copilot_discovered :=
+                     Some (root, token, remotes, known_tiers);
                    ( replace_snapshot catalog
                        {
                          snapshot with
@@ -3710,7 +3727,8 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                            Subscription_models.Copilot.derive ~root
                              remotes snapshot.models tiers;
                        },
-                     [] ))
+                     [] )
+                 end)
              | None ->
                  ( replace_snapshot catalog
                      {
@@ -3877,6 +3895,151 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
     | Some google ->
         replace_snapshot catalog
           (Subscription_models.google_plan_snapshot google)
+  in
+  (* GitLab workflow discovery (gitlab.ts load): stored logins only,
+     instance pinned by OAuth metadata, project from the origin
+     remote, aiChatAvailableModels for its root namespace. Failure
+     keeps the previous overlay (failed list). *)
+  let discover_gitlab catalog =
+    match find_snapshot catalog "gitlab" with
+    | None -> (catalog, [])
+    | Some snapshot -> (
+        let credential = credential_for "gitlab" in
+        let auth, credential_instance =
+          match credential with
+          | Some { value = Credential.OAuth { access; metadata; _ }; _ } ->
+              ( Some (`Oauth access),
+                metadata_string metadata "instanceUrl" )
+          | Some { value = Credential.Key { key; _ }; _ } ->
+              (Some (`Key key), None)
+          | _ -> (None, None)
+        in
+        match auth with
+        | None -> (catalog, [])
+        | Some auth ->
+            let provider_instance =
+              Option.bind snapshot.provider.settings
+                (Models_catalog.field_string "instanceUrl")
+            in
+            let instance =
+              Subscription_models.Gitlab_discovery.instance_url
+                ~credential_instance ~provider_instance
+                ~env_instance:(Sys.getenv_opt "GITLAB_INSTANCE_URL")
+            in
+            let headers =
+              Subscription_models.Gitlab_discovery.headers auth
+              @ [ ("accept", "application/json");
+                  ("user-agent", user_agent ()) ]
+            in
+            let encode_path path =
+              let buffer = Buffer.create (String.length path * 3) in
+              String.iter
+                (fun ch ->
+                  match ch with
+                  | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' | '_' | '.'
+                  | '~' ->
+                      Buffer.add_char buffer ch
+                  | ch ->
+                      Buffer.add_string buffer
+                        (Printf.sprintf "%%%02X" (Char.code ch)))
+                path;
+              Buffer.contents buffer
+            in
+            let root_namespace =
+              match Project_id.origin_normalized start with
+              | None -> None
+              | Some normalized -> (
+                  match String.index_opt normalized '/' with
+                  | None -> None
+                  | Some slash ->
+                      let path =
+                        String.sub normalized (slash + 1)
+                          (String.length normalized - slash - 1)
+                      in
+                      let path =
+                        if
+                          String.length path > 4
+                          && String.sub path (String.length path - 4) 4
+                             = ".git"
+                        then String.sub path 0 (String.length path - 4)
+                        else path
+                      in
+                      match
+                        discovery_http ~method_:"GET"
+                          ~url:
+                            (instance ^ "/api/v4/projects/"
+                            ^ encode_path path)
+                          ~headers ~body:None
+                      with
+                      | None -> None
+                      | Some project -> (
+                          (* Root namespace is the first segment of
+                             the project's full path. *)
+                          let full_path =
+                            Option.bind (Json.find "path_with_namespace" project)
+                              Json.as_string
+                          in
+                          match full_path with
+                          | None -> None
+                          | Some full_path -> (
+                              let root_segment =
+                                match String.index_opt full_path '/' with
+                                | Some i -> String.sub full_path 0 i
+                                | None -> full_path
+                              in
+                              match
+                                discovery_http ~method_:"GET"
+                                  ~url:
+                                    (instance ^ "/api/v4/groups/"
+                                    ^ encode_path root_segment)
+                                  ~headers ~body:None
+                              with
+                              | None -> None
+                              | Some group -> (
+                                  match Json.find "id" group with
+                                  | Some (Json.Number id) ->
+                                      Some ("gid://gitlab/Group/" ^ id)
+                                  | _ -> None))))
+            in
+            (match root_namespace with
+             | None -> (catalog, [ "gitlab" ])
+             | Some root_namespace -> (
+                 let body =
+                   Json.Object
+                     [
+                       ( "query",
+                         Json.String
+                           Subscription_models.Gitlab_discovery.query );
+                       ( "variables",
+                         Json.Object
+                           [
+                             ( "rootNamespaceId",
+                               Json.String root_namespace );
+                           ] );
+                     ]
+                 in
+                 match
+                   discovery_http ~method_:"POST"
+                     ~url:(instance ^ "/api/graphql")
+                     ~headers:
+                       (("content-type", "application/json") :: headers)
+                     ~body:(Some (Json.to_string body))
+                 with
+                 | None -> (catalog, [ "gitlab" ])
+                 | Some json ->
+                     let discovered =
+                       Subscription_models.Gitlab_discovery.decode json
+                     in
+                     if discovered = [] then (catalog, [])
+                     else
+                       ( replace_snapshot catalog
+                           {
+                             snapshot with
+                             models =
+                               Subscription_models.gitlab_apply
+                                 snapshot.models discovered;
+                           },
+                         [] ))))
   in
   let discover_console catalog =
     let credential =
@@ -4080,6 +4243,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
     let catalog, failed'' = discover_copilot catalog in
     let catalog, failed''' = discover_digitalocean catalog in
     let catalog, failed'''' = discover_litellm catalog in
+    let catalog, failed''''' = discover_gitlab catalog in
     let catalog = discover_console catalog in
     let notify_key =
       match !console_entry with
@@ -4102,7 +4266,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                ])
     in
     ( catalog,
-      failed @ failed' @ failed'' @ failed''' @ failed'''',
+      failed @ failed' @ failed'' @ failed''' @ failed'''' @ failed''''',
       notify_key )
   in
   (* [apply_discovery] only makes sure the poller is running
@@ -9654,6 +9818,138 @@ let retry_hook_decision ctx ~session_id ~agent_id ~model ~attempt ~error
           | None -> proposed))
   | _ -> proposed
 
+(* Copilot Auto model resolution (github-copilot.ts
+   experimental.model.resolve + route): the Auto pseudo-model is
+   replaced by the router's pick for this session, cached until the
+   session token nears expiry, compaction, a tier change or an
+   account change. Without discovery the model is left alone. *)
+let resolve_copilot_auto ctx ~session (model : Message.model_ref) =
+  if model.providerID <> "github-copilot" || model.id <> "auto" then
+    Ok model
+  else
+    match !copilot_discovered with
+    | None -> Ok model
+    | Some (root, token, remotes, known_tiers) -> (
+        let tier =
+          match model.variant with
+          | None | Some "default" -> None
+          | Some variant -> Some variant
+        in
+        match
+          Subscription_models.Copilot_auto.tier_error ~tier ~known_tiers
+        with
+        | Some error -> Error error
+        | None ->
+            let now_ms = Unix.gettimeofday () *. 1000. in
+            let cached =
+              Subscription_models.Copilot_auto.get session.Session.id
+            in
+            let usable =
+              Option.bind cached
+                (Subscription_models.Copilot_auto.usable ~now_ms
+                   ~account:token ~tier)
+            in
+            let route_result =
+              match usable with
+              | Some route when not route.reroute -> Ok route
+              | _ ->
+                  let last_user =
+                    Session.history session
+                    |> List.rev
+                    |> List.find_map (function
+                         | Message.User _ as message -> Some message
+                         | _ -> None)
+                  in
+                  let prompt =
+                    Option.fold last_user ~none:"" ~some:Message.text_of
+                  in
+                  let has_image =
+                    match last_user with
+                    | Some (Message.User user) ->
+                        Option.value user.files ~default:[]
+                        |> List.exists (fun file ->
+                               match file with
+                               | Message.Object fields -> (
+                                   match List.assoc_opt "mime" fields with
+                                   | Some (Message.String mime) ->
+                                       String.length mime >= 6
+                                       && String.sub mime 0 6 = "image/"
+                                   | _ -> false)
+                               | _ -> false)
+                    | _ -> false
+                  in
+                  let body =
+                    Subscription_models.Copilot_auto.request_body ~prompt
+                      ~has_image ~tier
+                  in
+                  let headers =
+                    [
+                      ("authorization", "Bearer " ^ token);
+                      ("user-agent", user_agent ());
+                      ( "x-github-api-version",
+                        Subscription_models.Copilot.api_version );
+                      ("content-type", "application/json");
+                    ]
+                  in
+                  let picked =
+                    let curl_argv _config =
+                      [ "curl"; "-fsSL"; "--max-time"; "5"; "-X"; "POST" ]
+                      @ List.concat_map
+                          (fun (name, value) ->
+                            [ "-H"; name ^ ": " ^ value ])
+                          headers
+                      @ [ "--data-binary"; Json.to_string body; root ^ "/auto" ]
+                    in
+                    match
+                      Http_engine.request ~method_:"POST"
+                        ~url:(root ^ "/auto") ~headers
+                        ~body:(Some (Json.to_string body)) ~redirects:0
+                        ~curl_argv
+                        ~deadline:(Unix.gettimeofday () +. 5.0)
+                        ()
+                    with
+                    | Error _ -> None
+                    | Ok collected -> (
+                        let text =
+                          match collected.engine with
+                          | Sqrequest.Curl -> collected.raw
+                          | Sqrequest.Sqrequest _ -> (
+                              match Http_engine.split_head collected.raw with
+                              | Some (code, _headers, body)
+                                when code >= 200 && code < 300 ->
+                                  body
+                              | _ -> "")
+                        in
+                        match collected.status with
+                        | Unix.WEXITED 0 -> (
+                            match Json.parse text with
+                            | Ok json ->
+                                Subscription_models.Copilot_auto
+                                .decode_picked json
+                            | Error _ -> None)
+                        | _ -> None)
+                  in
+                  Subscription_models.Copilot_auto.decide ~now_ms
+                    ~account:token ~tier ~previous:usable ~picked
+                    ~available:
+                      (List.map
+                         (fun (r : Subscription_models.Copilot.remote) -> r.id)
+                         remotes)
+                    ~remotes
+            in
+            match route_result with
+            | Error _ as error -> error
+            | Ok route ->
+                Subscription_models.Copilot_auto.put ~now_ms
+                  session.Session.id route;
+                ignore ctx;
+                Ok
+                  {
+                    Message.id = route.model;
+                    providerID = "github-copilot";
+                    variant = None;
+                  })
+
 let rec stream_turn ?ask ?on_retry ?(settle_final = false) ctx ~session
     ~agent_id ~model ~emit =
   (* One drain per session: a concurrent turn for the same
@@ -9732,8 +10028,11 @@ let rec stream_turn ?ask ?on_retry ?(settle_final = false) ctx ~session
           emit event
         in
         let result =
-          stream_turn_depth ?ask ?on_retry ctx ~depth:0
-            ~overflow_recovered:false ~session ~agent_id ~model ~emit
+          match resolve_copilot_auto ctx ~session model with
+          | Error error -> Error error
+          | Ok model ->
+              stream_turn_depth ?ask ?on_retry ctx ~depth:0
+                ~overflow_recovered:false ~session ~agent_id ~model ~emit
         in
         (match result with
          | (Ok () | Error "Step interrupted") when settle_final -> (
@@ -11893,6 +12192,7 @@ let () =
    pending compaction inbox item (staged revert commits first),
    then the drain consumes it and runs the summary now. *)
 let compact_session_now ctx session_id =
+  Subscription_models.Copilot_auto.mark_reroute session_id;
   ignore
     (Cli_wire.compact_admission ~deep:ctx.deep ~store:ctx.store
        ~session_id);
@@ -11905,6 +12205,7 @@ let compact_session_now ctx session_id =
    screen; admit first, busy turns drain at the steer boundary,
    idle wake runs off the UI thread so queued -> running shows. *)
 let compact_session_tui ctx session_id =
+  Subscription_models.Copilot_auto.mark_reroute session_id;
   ignore
     (Cli_wire.compact_admission ~deep:ctx.deep ~store:ctx.store
        ~session_id);

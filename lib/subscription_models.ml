@@ -679,3 +679,504 @@ let gitlab_apply existing discovered =
            })
   in
   existing @ added
+
+(* ---------- Copilot Auto routing (github-copilot.ts route/resolve) ---------- *)
+
+module Copilot_auto = struct
+  type session_route = {
+    model : string;
+    account : string;
+    tier : string option;
+    token : string option;
+    until_ms : float;
+    reroute : bool;
+  }
+
+  (* POST {base}/auto body: prompt, has_image only when a file is an
+     image, tier only when set. *)
+  let request_body ~prompt ~has_image ~tier =
+    Json.Object
+      ([ ("prompt", Json.String prompt) ]
+       @ (if has_image then [ ("has_image", Json.Bool true) ] else [])
+       @ (match tier with
+          | Some tier -> [ ("tier", Json.String tier) ]
+          | None -> []))
+
+  type picked = { session_token : string; expires_at_s : float; model : string }
+
+  let decode_picked json =
+    match
+      ( fstring "session_token" json,
+        ffloat "expires_at" json,
+        Option.bind (field "selected_model" json) (fstring "id") )
+    with
+    | Some session_token, Some expires_at_s, Some model ->
+        Some { session_token; expires_at_s; model }
+    | _ -> None
+
+  (* route(): a usable pick wins; else keep the previous route while
+     its token is valid; a tiered request dies rather than silently
+     downgrading; untiered falls back to is_chat_fallback, then the
+     first auto-discount model, retrying routing in 5 minutes. *)
+  let decide ~now_ms ~account ~tier ~previous ~picked ~available ~remotes =
+    match picked with
+    | Some pick when List.mem pick.model available ->
+        Ok
+          {
+            model = pick.model;
+            account;
+            tier;
+            token = Some pick.session_token;
+            until_ms = (pick.expires_at_s *. 1000.) -. 300_000.;
+            reroute = false;
+          }
+    | _ -> (
+        match previous with
+        | Some route -> Ok route
+        | None -> (
+            match tier with
+            | Some tier ->
+                Error
+                  (match picked with
+                   | Some _ ->
+                       Printf.sprintf
+                         "Copilot Auto tier '%s' selected an unavailable model"
+                         tier
+                   | None ->
+                       Printf.sprintf "Copilot Auto could not select tier '%s'"
+                         tier)
+            | None -> (
+                let fallback =
+                  match
+                    List.find_opt
+                      (fun (r : Copilot.remote) -> r.fallback)
+                      remotes
+                  with
+                  | Some _ as found -> found
+                  | None ->
+                      List.find_opt
+                        (fun (r : Copilot.remote) -> r.auto_discount <> None)
+                        remotes
+                in
+                match fallback with
+                | None -> Error "Copilot Auto could not select a model"
+                | Some remote ->
+                    Ok
+                      {
+                        model = remote.id;
+                        account;
+                        tier = None;
+                        token = None;
+                        until_ms = now_ms +. 300_000.;
+                        reroute = false;
+                      })))
+
+  (* experimental.model.resolve: titles never route; an unknown tier
+     dies only when the account tier list is known. *)
+  let tier_error ~tier ~known_tiers =
+    match (tier, known_tiers) with
+    | Some tier, Some tiers when not (List.mem tier tiers) ->
+        Some
+          (Printf.sprintf
+             "Copilot Auto tier '%s' is not enabled for this account" tier)
+    | _ -> None
+
+  let usable ~now_ms ~account ~tier route =
+    if route.until_ms > now_ms && route.account = account && route.tier = tier
+    then Some route
+    else None
+
+  (* Per-session route cache; expired entries are swept on write,
+     compaction marks reroute (the compaction request itself still
+     carries the current pick's token). *)
+  let routes : (string, session_route) Hashtbl.t = Hashtbl.create 16
+  let routes_mutex = Mutex.create ()
+
+  let get session_id =
+    Mutex.lock routes_mutex;
+    let route = Hashtbl.find_opt routes session_id in
+    Mutex.unlock routes_mutex;
+    route
+
+  let put ~now_ms session_id route =
+    Mutex.lock routes_mutex;
+    let expired =
+      Hashtbl.fold
+        (fun id route acc -> if route.until_ms <= now_ms then id :: acc else acc)
+        routes []
+    in
+    List.iter (Hashtbl.remove routes) expired;
+    Hashtbl.replace routes session_id route;
+    Mutex.unlock routes_mutex
+
+  let mark_reroute session_id =
+    Mutex.lock routes_mutex;
+    (match Hashtbl.find_opt routes session_id with
+     | Some route ->
+         Hashtbl.replace routes session_id { route with reroute = true }
+     | None -> ());
+    Mutex.unlock routes_mutex
+
+  (* model.request hook: the session token rides only on requests
+     for the picked model. *)
+  let session_token_header session_id model_id =
+    match get session_id with
+    | Some { token = Some token; model; _ } when model = model_id ->
+        Some ("Copilot-Session-Token", token)
+    | _ -> None
+end
+
+(* ---------- Google AI plan quota (google-ai-plan.ts http hooks) ---------- *)
+
+module Google_quota = struct
+  let plan = "Google AI Ultra"
+  let name = plan ^ " plan"
+  let guide_url = "https://ai.dev/connect"
+  let plans_url = "https://ai.dev/ultra"
+  let burst = "Google is limiting requests right now. Retrying shortly."
+
+  let unavailable =
+    "This model or feature isn't available on the " ^ name
+    ^ ". Switch to another Gemini model or use a Gemini API key."
+
+  (* http.request: /interactions -> /interactions:createPerUserQuota,
+     x-goog-api-key becomes a bearer token, plain harness UA. *)
+  let rewrite_url url =
+    let suffix = "/interactions" in
+    let n = String.length url and m = String.length suffix in
+    if n >= m && String.sub url (n - m) m = suffix then
+      String.sub url 0 (n - m) ^ "/interactions:createPerUserQuota"
+    else url
+
+  let user_agent version =
+    let semver =
+      let parts = String.split_on_char '.' version in
+      match parts with
+      | a :: b :: c :: _ ->
+          let digits s =
+            s <> ""
+            && String.for_all (fun ch -> ch >= '0' && ch <= '9') s
+          in
+          digits a && digits b
+          && digits
+               (let rec take i =
+                  if i < String.length c && c.[i] >= '0' && c.[i] <= '9'
+                  then take (i + 1)
+                  else String.sub c 0 i
+                in
+                take 0)
+      | _ -> false
+    in
+    "opencode/" ^ if semver then version else "0.0.0"
+
+  let contains_ci haystack needle =
+    let haystack = String.lowercase_ascii haystack in
+    let needle = String.lowercase_ascii needle in
+    let n = String.length haystack and m = String.length needle in
+    let rec go i = i + m <= n && (String.sub haystack i m = needle || go (i + 1)) in
+    m = 0 || go 0
+
+  let retry_in text =
+    (* "19104s" (RetryInfo) or "Please retry in 5h18m24s". *)
+    let lower = String.lowercase_ascii (String.trim text) in
+    let start =
+      let marker = "retry in " in
+      let n = String.length lower and m = String.length marker in
+      let rec find i =
+        if i + m > n then None
+        else if String.sub lower i m = marker then Some (i + m)
+        else find (i + 1)
+      in
+      match find 0 with Some i -> i | None -> 0
+    in
+    let total = ref 0. and i = ref start and ok = ref false in
+    while !i < String.length lower do
+      let j = ref !i in
+      while
+        !j < String.length lower
+        && ((lower.[!j] >= '0' && lower.[!j] <= '9') || lower.[!j] = '.')
+      do
+        incr j
+      done;
+      if !j > !i && !j < String.length lower then begin
+        let unit =
+          match lower.[!j] with
+          | 'h' -> Some 3600.
+          | 'm' -> Some 60.
+          | 's' -> Some 1.
+          | _ -> None
+        in
+        match (unit, float_of_string_opt (String.sub lower !i (!j - !i))) with
+        | Some unit, Some value ->
+            total := !total +. (value *. unit);
+            ok := true;
+            i := !j + 1
+        | _ -> i := String.length lower
+      end
+      else i := String.length lower
+    done;
+    if !ok then !total else 0.
+
+  let duration seconds =
+    let total = max 1 (int_of_float (Float.round (seconds /. 60.))) in
+    if total >= 1440 then
+      Printf.sprintf "%dd %dh" (total / 1440) (total mod 1440 / 60)
+    else if total >= 60 then Printf.sprintf "%dh %dm" (total / 60) (total mod 60)
+    else Printf.sprintf "%dm" total
+
+  type violation = { quota_id : string option; quota_value : string option }
+
+  let allowance_id = function
+    | None -> false
+    | Some id ->
+        List.exists (contains_ci id) [ "Month"; "Per30Days"; "Week"; "PerDay" ]
+
+  (* describeLimit: Google's three 429s. *)
+  let describe_limit ~message ~violations ~wait =
+    let allowance =
+      contains_ci message "reached your monthly"
+      || contains_ci message "reached today's"
+    in
+    let sanitized_zero =
+      contains_ci message "rate limit exceeded"
+      && contains_ci message "(limit: 0 "
+    in
+    let sanitized =
+      contains_ci message "rate limit exceeded"
+      && (contains_ci message "per month)" || contains_ci message "per day)")
+    in
+    let violation =
+      match List.find_opt (fun v -> allowance_id v.quota_id) violations with
+      | Some _ as found -> found
+      | None -> ( match violations with v :: _ -> Some v | [] -> None)
+    in
+    let upgrade_only =
+      contains_ci message "please upgrade your tier"
+      && not (contains_ci message "please retry in")
+      && wait <= 0.
+    in
+    if
+      sanitized_zero
+      || ((not allowance)
+          && ((match violation with
+               | Some { quota_value = Some "0"; _ } -> true
+               | _ -> false)
+              || upgrade_only))
+    then unavailable
+    else if
+      (not allowance) && (not sanitized)
+      && not (allowance_id (Option.bind violation (fun v -> v.quota_id)))
+      && wait < 300.
+    then burst
+    else
+      let reset =
+        if wait >= 300. then " It resets in " ^ duration wait ^ "." else ""
+      in
+      "You've reached your monthly " ^ plan
+      ^ " allowance in third-party apps." ^ reset
+      ^ " Switch to a Gemini API key (https://aistudio.google.com/apikey) or \
+         wait for it to reset. Learn more: " ^ guide_url
+
+  let describe ~status ~message ~body =
+    if status = 400 then
+      if
+        contains_ci message "not supported for per-user quota"
+        || contains_ci message "isn't supported for this request"
+        || contains_ci message "aren't supported for this request"
+      then Some unavailable
+      else if
+        contains_ci message "location is not supported"
+        || contains_ci message "not available in your current location"
+      then
+        Some
+          "Gemini API access isn't available in your region. See \
+           https://ai.google.dev/gemini-api/docs/available-regions."
+      else None
+    else if
+      List.exists (contains_ci body)
+        [ "scope"; "SERVICE_DISABLED"; "serviceusage";
+          "oauth client is not authorized" ]
+    then None
+    else
+      Some
+        ("Your Google account doesn't have an eligible " ^ name ^ ". Upgrade to "
+       ^ plan ^ " at " ^ plans_url ^ " or use a Gemini API key.")
+
+  (* http.response hook: 400/402/403/429 with a Google error body are
+     rewritten; burst keeps 429 + Retry-After (default 15s), the rest
+     become 402 quota errors shown once. Returns (status, message,
+     retry_after_s option). *)
+  let rewrite_error ~status ~body ~retry_after_header =
+    if not (List.mem status [ 400; 402; 403; 429 ]) then None
+    else
+      match Json.parse body with
+      | Error _ -> None
+      | Ok json -> (
+          match field "error" json with
+          | None -> None
+          | Some (Json.String message) ->
+              let wait =
+                match retry_after_header with
+                | Some seconds -> seconds
+                | None -> retry_in message
+              in
+              let copy =
+                if status = 429 then
+                  Some (describe_limit ~message ~violations:[] ~wait)
+                else describe ~status ~message ~body
+              in
+              Option.map
+                (fun copy ->
+                  if copy = burst then
+                    (429, copy, Some (max wait 15. |> ceil))
+                  else (402, copy, None))
+                copy
+          | Some error ->
+              let message =
+                Option.value (fstring "message" error) ~default:""
+              in
+              let details = farray "details" error in
+              let violations =
+                details
+                |> List.filter (fun detail ->
+                       match fstring "@type" detail with
+                       | Some type_ ->
+                           let suffix = "google.rpc.QuotaFailure" in
+                           String.length type_ >= String.length suffix
+                           && String.sub type_
+                                (String.length type_ - String.length suffix)
+                                (String.length suffix)
+                              = suffix
+                       | None -> false)
+                |> List.concat_map (fun detail ->
+                       farray "violations" detail
+                       |> List.map (fun violation ->
+                              {
+                                quota_id = fstring "quotaId" violation;
+                                quota_value =
+                                  (match field "quotaValue" violation with
+                                   | Some (Json.String value) -> Some value
+                                   | Some (Json.Number value) -> Some value
+                                   | _ -> None);
+                              }))
+              in
+              let retry_delay =
+                details
+                |> List.find_map (fun detail ->
+                       match fstring "@type" detail with
+                       | Some type_
+                         when contains_ci type_ "google.rpc.RetryInfo" ->
+                           fstring "retryDelay" detail
+                       | _ -> None)
+                |> Option.value ~default:""
+              in
+              let wait =
+                match retry_after_header with
+                | Some seconds when seconds > 0. -> seconds
+                | _ ->
+                    let from_info = retry_in retry_delay in
+                    if from_info > 0. then from_info else retry_in message
+              in
+              let copy =
+                if status = 429 then
+                  Some (describe_limit ~message ~violations ~wait)
+                else describe ~status ~message ~body
+              in
+              Option.map
+                (fun copy ->
+                  if copy = burst then
+                    (429, copy, Some (ceil (if wait > 0. then wait else 15.)))
+                  else (402, copy, None))
+                copy)
+end
+
+(* ---------- GitLab workflow discovery (gitlab.ts + SDK) ---------- *)
+
+module Gitlab_discovery = struct
+  (* Only stored logins drive discovery; ambient GITLAB_TOKEN and
+     configured apiKey are not probed. OAuth pins its instance. *)
+  let instance_url ~credential_instance ~provider_instance ~env_instance =
+    match credential_instance with
+    | Some url when url <> "" -> url
+    | _ -> (
+        match provider_instance with
+        | Some url when url <> "" -> url
+        | _ -> (
+            match env_instance with
+            | Some url when url <> "" -> url
+            | _ -> "https://gitlab.com"))
+
+  let headers = function
+    | `Oauth access -> [ ("Authorization", "Bearer " ^ access) ]
+    | `Key key -> [ ("PRIVATE-TOKEN", key) ]
+
+  (* aiChatAvailableModels (GitLab 18.4+): selectable + default +
+     pinned models for a root namespace. *)
+  let query =
+    "query($rootNamespaceId: ID!) { aiChatAvailableModels(rootNamespaceId: \
+     $rootNamespaceId) { defaultModel { name ref } selectableModels { name \
+     ref } pinnedModel { name ref } } }"
+
+  let slug_of_ref ref =
+    (* duo-workflow-<ref with _ and / as ->, lowercased *)
+    let buffer = Buffer.create (String.length ref) in
+    String.iter
+      (fun ch ->
+        Buffer.add_char buffer
+          (match ch with
+           | '_' | '/' | '.' -> '-'
+           | ch -> Char.lowercase_ascii ch))
+      ref;
+    Buffer.contents buffer
+
+  let decode json =
+    let data = Option.value (field "data" json) ~default:Json.Null in
+    let available = field "aiChatAvailableModels" data in
+    match available with
+    | None -> []
+    | Some available ->
+        let model json =
+          match (fstring "name" json, fstring "ref" json) with
+          | Some name, Some ref when ref <> "" ->
+              Some
+                {
+                  id = "duo-workflow-" ^ slug_of_ref ref;
+                  name;
+                  ref;
+                  context = 200_000;
+                  output = 64_000;
+                }
+          | _ -> None
+        in
+        let selectable =
+          farray "selectableModels" available |> List.filter_map model
+        in
+        let pinned =
+          Option.bind (field "pinnedModel" available) model
+        in
+        let default =
+          Option.bind (field "defaultModel" available) model
+        in
+        (* The canonical duo-workflow-default entry points at the
+           effective (pinned > default) ref. *)
+        let effective =
+          match (pinned, default) with
+          | Some model, _ -> Some model
+          | None, found -> found
+        in
+        let default_entry =
+          match effective with
+          | Some model ->
+              [
+                {
+                  id = "duo-workflow-default";
+                  name = "Default";
+                  ref = model.ref;
+                  context = 200_000;
+                  output = 64_000;
+                };
+              ]
+          | None -> []
+        in
+        selectable @ default_entry
+end

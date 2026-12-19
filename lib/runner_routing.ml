@@ -966,13 +966,26 @@ let resolve config (request : Session_runner.request) =
                                | Some (secret, `Bearer) ->
                                    Provider_transport.api_key secret
                                | Some (secret, `Api_key) ->
-                                   Provider_transport.api_key
-                                     ~header:"x-goog-api-key" secret
+                                   (* google-ai-plan http.request: the
+                                      per-user-quota endpoint takes a
+                                      bearer token, rejects keys. *)
+                                   if snapshot.provider.id = "google-ai-plan"
+                                   then Provider_transport.api_key secret
+                                   else
+                                     Provider_transport.api_key
+                                       ~header:"x-goog-api-key" secret
                                | None -> Provider_transport.No_auth)
                              ~base_url
                              ~url:
-                               (join_path base_url
-                                  Provider_google_inter.google_path)
+                               (let url =
+                                  join_path base_url
+                                    Provider_google_inter.google_path
+                                in
+                                if snapshot.provider.id = "google-ai-plan"
+                                then
+                                  Subscription_models.Google_quota
+                                  .rewrite_url url
+                                else url)
                              ())
                    | Venice_chat | Venice_responses -> (
                        let base =
@@ -3655,6 +3668,7 @@ let google_error_of (e : Provider_google_inter.error) : Provider_openai.error =
    budget without progress, stored-owner continuation; HTTP errors
    never resume (google-interactions.ts transport). *)
 let stream_google ?(metadata_key = "google") ?route ?(include_raw = false)
+    ?(provider_id = "google")
     (transport_request : Provider_transport.request) ~on_event =
   let parser =
     Provider_google_inter.create_google_parser ~metadata_key ?route
@@ -3827,7 +3841,8 @@ let stream_google ?(metadata_key = "google") ?route ?(include_raw = false)
           then
             match last_error with
             | None -> Error (incomplete_stream ())
-            | Some error -> Error (RP.error_of_transport error)
+            | Some error ->
+                Error (RP.error_of_transport_for provider_id error)
           else begin
             List.iter on_event
               (Provider_google_inter.google_next_request parser);
@@ -3865,7 +3880,8 @@ let stream_google ?(metadata_key = "google") ?route ?(include_raw = false)
           end
         else
           match result with
-          | Error error -> Error (RP.error_of_transport error)
+          | Error error ->
+              Error (RP.error_of_transport_for provider_id error)
           | Ok _ ->
               if parser.finished then Ok ()
               else Error (incomplete_stream ())
@@ -4132,7 +4148,9 @@ let stream ?on_event ?(include_raw = false) config request =
                     })
               ~on_event:emit
         | Google_interactions ->
-            stream_google ~include_raw transport_request ~on_event:emit
+            stream_google ~include_raw
+              ~provider_id:resolved.model.provider_id transport_request
+              ~on_event:emit
         | Vertex_interactions ->
             stream_google ~metadata_key:"vertex"
               ~route:"google-vertex/interactions" ~include_raw
