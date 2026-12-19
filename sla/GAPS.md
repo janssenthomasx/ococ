@@ -496,3 +496,23 @@ the xiaomao-sla segment through the five gates, not here.
   referee (oauth_page documents, websocket 64K frames);
   ports build headers via Vec and append payloads with one
   concat, mirroring OCaml Buffer.add_string.
+
+## G10. No Unix.stat/access equivalent for executable-file probes
+
+- Construct: OCaml `Unix.stat path` kind check + `Unix.access
+  path [X_OK]` (lib/plugin_ocaml.ml is_executable_file), and
+  the stat/mtime/readdir/unlink family (lib/shell_cleanup.ml).
+- Repro: the SLA subset used by this port exposes no stat,
+  access, readdir or unlink surface callable from .sla port
+  code (probed 2026-12-19: only sa_std string/fmt/io print
+  surfaces are imported by existing crates).
+- Expected: an fs surface (stat kind + mtime, access X_OK,
+  readdir, unlink, file_exists) with OCaml-compatible error
+  behavior (Unix_error -> false/ignored at call sites).
+- Workaround: decision logic is ported as pure cores taking
+  probe results explicitly (plugin_classify_with,
+  plugin_resolve_entry_with, shell_cleanup_plan); the
+  OCaml-signature wrappers are stubs (is_executable_file ->
+  false, cleanup -> plan-only) until the fs surface lands.
+  Pure cores are differential-verified against the OCaml
+  original driven with real temp files.

@@ -1,0 +1,4 @@
+name = "plugin_ocaml"
+deps = ["str_util"]
+entry = "src/plugin_ocaml.sla"
+oracle = "lib/plugin_ocaml.ml"

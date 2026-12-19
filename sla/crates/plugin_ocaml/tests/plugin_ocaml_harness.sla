@@ -1,0 +1,139 @@
+// Differential harness for plugin_ocaml. The oracle's real-fs
+// cases are mirrored by passing the probe results explicitly
+// (plugin_classify_with / plugin_resolve_entry_with); the
+// temp dir path is injected by the runner via DIR below.
+@import "../src/plugin_ocaml.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn num(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn kind(k: EntryKind) -> Str {
+    return match k {
+        EntryKind::OcamlExecutable => { lit("Ocaml_executable") },
+        EntryKind::JsEntry => { lit("Js_entry") },
+        EntryKind::OcamlSource => { lit("Ocaml_source") },
+        EntryKind::Other => { lit("Other") }
+    };
+}
+
+fn opt(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { s },
+        None => { lit("-") }
+    };
+}
+
+fn line2(a: Str, b: Str) {
+    str_println(str_cat(str_cat(a, lit(" ")), b));
+}
+
+fn line3(a: Str, b: Str, c: Str) {
+    let s: Str = str_cat(a, lit(" "));
+    s = str_cat(s, b);
+    s = str_cat(s, lit(" "));
+    s = str_cat(s, c);
+    str_println(s);
+}
+
+fn path_at(i: i64) -> Str {
+    if i == 0 { return lit("plugin.js"); };
+    if i == 1 { return lit("PLUGIN.JS"); };
+    if i == 2 { return lit("a/b/c.mjs"); };
+    if i == 3 { return lit("x.cjs"); };
+    if i == 4 { return lit("x.jsx"); };
+    if i == 5 { return lit("x.ts"); };
+    if i == 6 { return lit("x.tsx"); };
+    if i == 7 { return lit("x.mts"); };
+    if i == 8 { return lit("x.cts"); };
+    if i == 9 { return lit("x.TS"); };
+    if i == 10 { return lit("x.js.map"); };
+    if i == 11 { return lit("js"); };
+    if i == 12 { return lit(".js"); };
+    if i == 13 { return lit("x.ml"); };
+    if i == 14 { return lit("x.ML"); };
+    if i == 15 { return lit("dir/x.ml"); };
+    if i == 16 { return lit("server"); };
+    if i == 17 { return lit("tui"); };
+    if i == 18 { return lit("index"); };
+    if i == 19 { return lit("x.txt"); };
+    if i == 20 { return lit(""); };
+    if i == 21 { return lit("a/b/"); };
+    if i == 22 { return lit("x.mli"); };
+    if i == 23 { return lit("x.json"); };
+    if i == 24 { return lit("x.jsx.bak"); };
+    return lit("UPPER.MJS");
+}
+
+fn run_pure() {
+    let i: i64 = 0;
+    while i < 26 {
+        let p: Str = path_at(i);
+        if plugin_has_js_extension(p) {
+            line3(lit("js"), num(i), lit("true"));
+        } else {
+            line3(lit("js"), num(i), lit("false"));
+        };
+        line3(lit("classify"), num(i), kind(plugin_classify(p)));
+        line3(lit("mig"), num(i), plugin_migration_error(p));
+        line3(lit("tuimig"), num(i), plugin_tui_migration_error(p));
+        line3(lit("srcerr"), num(i), plugin_source_error(p));
+        i = i + 1;
+    }
+}
+
+fn bases3(a: Str, b: Str, c: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn run_fs(dir: Str) {
+    let server: Str = plugin_concat(dir, lit("server"));
+    let tui: Str = plugin_concat(dir, lit("tui"));
+    let plain: Str = plugin_concat(dir, lit("plain"));
+    let evil: Str = plugin_concat(dir, lit("evil.js"));
+    let executables: Vec<Str> = Vec::new();
+    executables.push(server);
+    executables.push(tui);
+    executables.push(evil);
+    line3(lit("classify-exec"), lit("server"), kind(plugin_classify_with(server, true)));
+    line3(lit("classify-exec"), lit("plain"), kind(plugin_classify_with(plain, false)));
+    line3(lit("classify-exec"), lit("evil.js"), kind(plugin_classify_with(evil, true)));
+    line3(lit("classify-exec"), lit("dir"), kind(plugin_classify_with(dir, false)));
+    line2(lit("resolve-server"), opt(plugin_resolve_entry_with(dir, plugin_server_bases(), executables)));
+    line2(lit("resolve-tui"), opt(plugin_resolve_entry_with(dir, plugin_tui_bases(), executables)));
+    line2(lit("resolve-custom"), opt(plugin_resolve_entry_with(dir, bases3(lit("nope"), lit("index"), lit("tui")), executables)));
+    let one: Vec<Str> = Vec::new();
+    one.push(lit("nope"));
+    line2(lit("resolve-none"), opt(plugin_resolve_entry_with(dir, one, executables)));
+}
+
+fn concat_case(d: Str, b: Str) {
+    let s: Str = lit("concat [");
+    s = str_cat(s, d);
+    s = str_cat(s, lit("] ["));
+    s = str_cat(s, b);
+    s = str_cat(s, lit("] = ["));
+    s = str_cat(s, plugin_concat(d, b));
+    s = str_cat(s, lit("]"));
+    str_println(s);
+}
+
+fn main() -> i32 {
+    run_pure();
+    run_fs(lit("__DIR__"));
+    concat_case(lit("a"), lit("b"));
+    concat_case(lit("a/"), lit("b"));
+    concat_case(lit(""), lit("b"));
+    concat_case(lit("a"), lit("/abs"));
+    concat_case(lit("/"), lit("b"));
+    concat_case(lit("a//"), lit("b"));
+    return 0;
+}

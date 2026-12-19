@@ -1,0 +1,176 @@
+// Plugin_ocaml -- SLA port of lib/plugin_ocaml.ml (OCaml plugin
+// entry conventions; JS/TS entries fail with an explicit
+// migration error, never spawn Bun/Node).
+//
+// Ported exactly: js_extensions, has_js_extension (ASCII
+// lowercase + suffix), classify, migration_error,
+// tui_migration_error, source_error, and the entry-resolution
+// order (server: server/index/plugin; tui: tui).
+//
+// IO surface: is_executable_file (Unix.stat S_REG + access X_OK)
+// has no equivalent in the SLA subset used by this port yet, so
+// it is an explicit stub returning false (see GAPS.md G10);
+// classify / resolve_entry take the probe result through
+// plugin_classify_with / plugin_resolve_entry_with so the pure
+// decision logic is differential-verified, and the stub-backed
+// wrappers keep the OCaml signatures. Filename.concat on Linux
+// is dir + "/" + base (with the OCaml Filename.concat rules for
+// absolute base / trailing slash reproduced in plugin_concat).
+@import "../../str_util/src/str_util.sla"
+
+enum EntryKind {
+    OcamlExecutable,
+    JsEntry,
+    OcamlSource,
+    Other,
+}
+
+fn plugin_js_extension_at(i: i64) -> Str {
+    if i == 0 { return str_from_string(".js"); };
+    if i == 1 { return str_from_string(".mjs"); };
+    if i == 2 { return str_from_string(".cjs"); };
+    if i == 3 { return str_from_string(".jsx"); };
+    if i == 4 { return str_from_string(".ts"); };
+    if i == 5 { return str_from_string(".tsx"); };
+    if i == 6 { return str_from_string(".mts"); };
+    return str_from_string(".cts");
+}
+
+// OCaml String.lowercase_ascii: A-Z -> a-z, other bytes unchanged.
+fn plugin_lowercase_ascii(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 {
+            out.push((b + 32) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// OCaml String.ends_with ~suffix.
+fn plugin_ends_with(s: Str, suffix: Str) -> bool {
+    if suffix.len > s.len { return false; };
+    let start: u64 = s.len - suffix.len;
+    let i: u64 = 0;
+    while i < suffix.len {
+        if str_byte(s, start + i) != str_byte(suffix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn plugin_has_js_extension(path: Str) -> bool {
+    let lower: Str = plugin_lowercase_ascii(path);
+    let i: i64 = 0;
+    while i < 8 {
+        if plugin_ends_with(lower, plugin_js_extension_at(i)) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// STUB (GAPS.md G10): OCaml is_executable_file stats the path
+// (S_REG) and checks X_OK access. No stat/access surface in the
+// SLA subset yet; returns false until the fs surface lands.
+fn plugin_is_executable_file(path: Str) -> bool {
+    return false;
+}
+
+fn plugin_classify_with(path: Str, is_executable: bool) -> EntryKind {
+    if plugin_has_js_extension(path) { return EntryKind::JsEntry; };
+    if plugin_ends_with(path, str_from_string(".ml")) { return EntryKind::OcamlSource; };
+    if is_executable { return EntryKind::OcamlExecutable; };
+    return EntryKind::Other;
+}
+
+fn plugin_classify(path: Str) -> EntryKind {
+    return plugin_classify_with(path, plugin_is_executable_file(path));
+}
+
+fn plugin_migration_error(path: Str) -> Str {
+    let s: Str = str_from_string("JS/TS plugin ");
+    s = str_cat(s, path);
+    s = str_cat(s, str_from_string(" is not supported: opencode-fast 0.1.13 removed the Bun/Node plugin runtime. Migrate the plugin to OCaml: ship a compiled OCaml executable named \"server\" (and/or \"tui\") in the plugin directory speaking the NDJSON plugin protocol (see docs/PLUGIN-OCAML.md)."));
+    return s;
+}
+
+fn plugin_tui_migration_error(path: Str) -> Str {
+    let s: Str = str_from_string("JS/TS TUI plugin ");
+    s = str_cat(s, path);
+    s = str_cat(s, str_from_string(" is not supported: opencode-fast 0.1.13 removed the Bun/Node plugin runtime. Migrate the plugin to OCaml: ship a compiled OCaml executable named \"tui\" in the plugin directory speaking the NDJSON TUI plugin protocol (see docs/PLUGIN-OCAML.md)."));
+    return s;
+}
+
+fn plugin_source_error(path: Str) -> Str {
+    let s: Str = str_from_string("OCaml plugin source ");
+    s = str_cat(s, path);
+    s = str_cat(s, str_from_string(" must be compiled first: build it with ocamlopt/dune and ship the executable as \"server\" (and/or \"tui\") in the plugin directory (see docs/PLUGIN-OCAML.md)."));
+    return s;
+}
+
+// OCaml Filename.concat (Unix): dir + "/" + base, with no extra
+// slash when dir ends in "/" or dir is empty (empty dir yields
+// base). An absolute base does NOT win: concat "a" "/abs" is
+// "a//abs" (differential-verified against Filename.concat).
+fn plugin_concat(dir: Str, base: Str) -> Str {
+    if dir.len == 0 { return base; };
+    if str_byte(dir, dir.len - 1) == 47 { return str_cat(dir, base); };
+    return str_cat(str_cat(dir, str_from_string("/")), base);
+}
+
+// Pure resolution core: first base whose candidate is in the
+// executable set (the IO probe's positive results), mirroring
+// List.find_map over is_executable_file.
+fn plugin_resolve_entry_with(directory: Str, bases: Vec<Str>, executables: Vec<Str>) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(bases) {
+        let candidate: Str = plugin_concat(directory, bases[i]);
+        if plugin_str_mem(candidate, executables) { return Some(candidate); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn plugin_str_mem(s: Str, xs: Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(xs) {
+        if str_equal(s, xs[i]) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn plugin_server_bases() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(str_from_string("server"));
+    v.push(str_from_string("index"));
+    v.push(str_from_string("plugin"));
+    return v;
+}
+
+fn plugin_tui_bases() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(str_from_string("tui"));
+    return v;
+}
+
+// Stub-backed wrappers (G10): with no fs probe every candidate
+// probes false, so resolution returns None, exactly as OCaml
+// does for a directory with no executable entries.
+fn plugin_resolve_entry(directory: Str, bases: Vec<Str>) -> Option<Str> {
+    let executables: Vec<Str> = Vec::new();
+    return plugin_resolve_entry_with(directory, bases, executables);
+}
+
+fn plugin_resolve_server_entry(directory: Str) -> Option<Str> {
+    return plugin_resolve_entry(directory, plugin_server_bases());
+}
+
+fn plugin_resolve_tui_entry(directory: Str) -> Option<Str> {
+    return plugin_resolve_entry(directory, plugin_tui_bases());
+}
