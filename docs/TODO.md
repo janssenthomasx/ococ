@@ -28,3 +28,12 @@ core stays 1:1, split view ships as the OCaml plugin example
 (right-click menu -> split current session). Plugin API gaps to
 check first: TUI slot/panel bindings for a second transcript
 region, mouse/context-menu hooks, focus routing.
+
+## --lite mode (planned, user 2026-12-19, not started)
+
+User plan: add --lite for low-memory machines — no animations,
+no right sidebar, lower render cache caps, catalog lazy decode
+(only configured/free providers at startup, full decode on
+/models). Default behavior stays 1:1. Target toward 35MiB RSS
+(current floor ~60MiB cold idle after lowmem; catalog live
+13MiB + text 14MiB). Do not start until user directs.

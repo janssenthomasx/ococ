@@ -950,6 +950,13 @@ let get ?now_ms t =
           match populate ?now_ms t with
           | Ok catalog ->
               t.cached <- Some catalog;
+              (* Catalog decode churn (11MB JSON text + Json tree)
+                 expands the major heap far past the ~13MiB live
+                 catalog; without compaction those pages stay in
+                 RSS for the process lifetime (TUI idle ~71MiB).
+                 One compaction on first load returns them; ~50ms
+                 on the catalog thread, before steady state. *)
+              Gc_policy.compact_if_heap_over ~mb:24;
               Ok catalog
           | Error _ as error -> error))
 

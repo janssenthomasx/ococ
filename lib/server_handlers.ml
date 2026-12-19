@@ -4261,7 +4261,17 @@ let session_import ctx request =
                 (* import_into error strings: parent lookup and
                    message-id conflicts keep their HTTP shapes. *)
                 let prefix = "Session not found: " in
+                let conflict_prefix = "Session messages already exist: " in
                 if
+                  String.length message > String.length conflict_prefix
+                  && String.sub message 0 (String.length conflict_prefix)
+                     = conflict_prefix
+                then
+                  Error
+                    (error "ConflictError"
+                       [ ("resource", Json.String id) ]
+                       message)
+                else if
                   String.length message > String.length prefix
                   && String.sub message 0 (String.length prefix) = prefix
                 then
@@ -4292,11 +4302,111 @@ let session_export ctx request params =
         |> List.map (fun m ->
                if sanitize then Session_cmd.sanitize_message m else m)
       in
+      let info =
+        let raw = info_json ctx session in
+        if not sanitize then raw
+        else
+          (* transfer.ts sanitize info: title/metadata/location
+             directory/revert files redacted (dual-serve v2.5.1,
+             par118); Session_cmd.export does the same for CLI. *)
+          let redact kind value =
+            if String.trim value = "" then value
+            else Printf.sprintf "[redacted:%s:%s]" kind _session_id
+          in
+          match raw with
+          | Json.Object fields ->
+              Json.Object
+                (List.map
+                   (fun (key, value) ->
+                     match (key, value) with
+                     | "title", Json.String title ->
+                         (key, Json.String (redact "session-title" title))
+                     | "metadata", Json.Object (_ :: _) ->
+                         ( key,
+                           Json.Object
+                             [
+                               ( "redacted",
+                                 Json.String
+                                   ("session-metadata:" ^ _session_id) );
+                             ] )
+                     | "location", Json.Object loc ->
+                         ( key,
+                           Json.Object
+                             (List.map
+                                (fun (k, v) ->
+                                  match (k, v) with
+                                  | "directory", Json.String directory ->
+                                      ( k,
+                                        Json.String
+                                          ("/"
+                                          ^ redact "session-directory"
+                                              directory) )
+                                  | _ -> (k, v))
+                                loc) )
+                     | "revert", Json.Object revert ->
+                         ( key,
+                           Json.Object
+                             (List.map
+                                (fun (k, v) ->
+                                  match (k, v) with
+                                  | "files", Json.Array files ->
+                                      ( k,
+                                        Json.Array
+                                          (List.mapi
+                                             (fun index file ->
+                                               match file with
+                                               | Json.Object ff ->
+                                                   Json.Object
+                                                     (List.map
+                                                        (fun (fk, fv) ->
+                                                          match (fk, fv) with
+                                                          | ( "file",
+                                                              Json.String t )
+                                                            ->
+                                                              ( fk,
+                                                                Json.String
+                                                                  (if
+                                                                     String.trim
+                                                                       t
+                                                                     = ""
+                                                                   then t
+                                                                   else
+                                                                     Printf
+                                                                     .sprintf
+                                                                       "[redacted:revert-file:%d]"
+                                                                       index)
+                                                              )
+                                                          | ( "patch",
+                                                              Json.String t )
+                                                            ->
+                                                              ( fk,
+                                                                Json.String
+                                                                  (if
+                                                                     String.trim
+                                                                       t
+                                                                     = ""
+                                                                   then t
+                                                                   else
+                                                                     Printf
+                                                                     .sprintf
+                                                                       "[redacted:revert-patch:%d]"
+                                                                       index)
+                                                              )
+                                                          | _ -> (fk, fv))
+                                                        ff)
+                                               | other -> other)
+                                             files) )
+                                  | _ -> (k, v))
+                                revert) )
+                     | _ -> (key, value))
+                   fields)
+          | other -> other
+      in
       Ok
         (data_response
            (Json.Object
               [
-                ("info", info_json ctx session);
+                ("info", info);
                 ( "messages",
                   Json.Array
                     (List.map
@@ -5205,10 +5315,48 @@ let pv_validate operation (request : Http_server.request) =
              | None -> pv_missing [ pv_k "info" ]
              | Some (Json.Object _ as info) ->
                  pv_first
-                   [ pv_req_string ~prefix:[ pv_k "info" ] info "id";
+                   [ (match Json.find "id" info with
+                      | None -> pv_missing [ pv_k "info"; pv_k "id" ]
+                      | Some (Json.String id)
+                        when String.length id >= 3
+                             && String.sub id 0 3 = "ses" ->
+                          None
+                      | Some (Json.String _) ->
+                          pv_expected "a string starting with \"ses\""
+                            [ pv_k "info"; pv_k "id" ]
+                      | Some _ ->
+                          pv_expected "Session.ID" [ pv_k "info"; pv_k "id" ]);
                      pv_req_string ~prefix:[ pv_k "info" ] info "projectID" ]
              | Some _ -> pv_expected "Session.Info" [ pv_k "info" ]);
-            pv_array ~required:true p "messages";
+            (match Json.find "messages" p with
+             | Some (Json.Array items) ->
+                 List.find_map
+                   (fun (index, item) ->
+                     let at = [ pv_k "messages"; string_of_int index ] in
+                     match item with
+                     | Json.Object _ -> (
+                         (* Message union decode: no type tag reports
+                            the union; a tagged message reports its
+                            id field (dual-serve v2.5.1, par118). *)
+                         match Json.find "type" item with
+                         | Some (Json.String _) -> (
+                             match Json.find "id" item with
+                             | None -> pv_missing (at @ [ pv_k "id" ])
+                             | Some (Json.String id)
+                               when String.length id >= 4
+                                    && String.sub id 0 4 = "msg_" ->
+                                 None
+                             | Some (Json.String _) ->
+                                 pv_expected
+                                   "a string starting with \"msg_\""
+                                   (at @ [ pv_k "id" ])
+                             | Some _ ->
+                                 pv_expected "Session.Message.ID"
+                                   (at @ [ pv_k "id" ]))
+                         | _ -> pv_expected "Session.Message.Info" at)
+                     | _ -> pv_expected "Session.Message.Info" at)
+                   (List.mapi (fun i x -> (i, x)) items)
+             | _ -> pv_array ~required:true p "messages");
             pv_location ~null_ok:true p "location" ])
   | "experimental.session.instructions.entry.put" ->
       with_payload (fun p ->

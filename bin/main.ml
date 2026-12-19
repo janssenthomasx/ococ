@@ -3,11 +3,11 @@ let () =
      child, closed stdout) must surface as EPIPE, not kill
      the process with SIGPIPE (audit test_tool_web rc=141). *)
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
-  (* Memory red line (low-spec machines): space_overhead 80
-     (60 in low-memory mode), automatic compaction only as an
-     emergency brake, idle-time compaction from the TUI loop --
-     see lib/gc_policy.ml (stutter R1 without the memory cost of
-     never compacting). *)
+  (* Memory red line (low-spec machines): space_overhead 40
+     (upstream 7e2dc3b), automatic compaction only as an emergency
+     brake, idle-time compaction from the TUI loop -- see
+     lib/gc_policy.ml (stutter R1 without the memory cost of never
+     compacting). *)
   Ocaml_opencode_lib.Gc_policy.configure ();
   Ocaml_opencode_lib.Memdiag.start ();
   (* The same binary is the opencode-pty daemon when spawned as one

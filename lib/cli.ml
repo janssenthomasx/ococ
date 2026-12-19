@@ -34,7 +34,7 @@ let root_help =
   String.concat "\n"
     [
       "DESCRIPTION";
-      "  OpenCode command line interface (opencode-fast 0.1.55)";
+      "  OpenCode command line interface (opencode-fast 0.1.59)";
       "";
       "USAGE";
       "  opencode <subcommand> [flags] [<directory>]";
@@ -2749,7 +2749,13 @@ let load_catalog ?on_refresh (paths : Global_paths.t) =
                   in the background on the 5min TTL; the exact
                   first-run offset is not user-visible beyond the
                   model list updating a minute later. *)
-               Thread.delay 60.0;
+               (* Startup build_data/plugin churn re-expands the
+                  heap after the catalog-load compaction; one more
+                  compaction once startup settles returns those
+                  pages too (~50ms, once, 10s in). *)
+               Thread.delay 10.0;
+               Gc_policy.compact_if_heap_over ~mb:28;
+               Thread.delay 50.0;
                let rec loop () =
                  (* low-memory mode: only when the TUI is idle *)
                  Gc_policy.wait_for_idle ();
@@ -4754,11 +4760,15 @@ let project_worktree_of ctx project_id =
       | _ -> None)
   | None -> None
 
-(* Persist is a full-history rewrite (delete + reinsert): two
-   concurrent persists (title thread vs turn settle, compaction
-   settle vs notice) could interleave and the older snapshot
-   would erase the newest messages. Serialize, and snapshot
-   inside the lock. *)
+(* Persist is incremental (only new/changed messages rewrite),
+   but two concurrent persists (title thread vs turn settle,
+   compaction settle vs notice) could still interleave and the
+   older snapshot would erase the newest messages. Serialize,
+   and snapshot inside the lock. Failure is never swallowed:
+   retry, then log -- a silently dropped settle persist is
+   lost history on refresh. The incremental cache only
+   advances on success, so the next persist retries the same
+   messages. *)
 let persist_mutex = Mutex.create ()
 
 let persist_session ctx session =
@@ -4768,7 +4778,23 @@ let persist_session ctx session =
       Mutex.lock persist_mutex;
       Fun.protect
         ~finally:(fun () -> Mutex.unlock persist_mutex)
-        (fun () -> ignore (Store_wiring.put_session wired session))
+        (fun () ->
+          let rec attempt n =
+            match Store_wiring.put_session wired session with
+            | Ok _ -> ()
+            | Error error ->
+                if n < 3 then begin
+                  Thread.delay (0.05 *. float_of_int n);
+                  attempt (n + 1)
+                end
+                else
+                  append_log_line
+                    (Printf.sprintf
+                       "persist_session failed session=%s error=%s"
+                       session.Session.id
+                       (Store_wiring.error_to_string error))
+          in
+          attempt 1)
 
 let recent_model ctx =
   Session_store.list ctx.store ~parent:Session_store.Root ~limit:50 ()
@@ -13489,7 +13515,8 @@ let mini_live_terminal ctx ~options session =
             Mutex.unlock paint_mutex
           in
           let engine =
-            Mini_live.create_engine ~on_frame:paint_state ~shell transport
+            Mini_live.create_engine ~on_frame:paint_state ~shell
+              ~on_settle:(persist_session ctx) transport
               (Mini_live.create ~options session)
           in
           let paint_current () =
@@ -15264,6 +15291,7 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
                      persist_session ctx session)
                    ());
               Ok ());
+          on_turn_settled = persist_session ctx;
           on_session_changed =
             (fun session ->
               current_session := session;

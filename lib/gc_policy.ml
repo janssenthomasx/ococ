@@ -16,8 +16,9 @@
    compaction. A compaction pause the user cannot see is free.
 
    Low-memory mode (OPENCODE_LOW_MEM=1, or auto when MemTotal is
-   under 1 GiB; OPENCODE_LOW_MEM=0 forces it off) collects harder
-   (smaller space_overhead), compacts sooner, and lets other
+   under 1 GiB; OPENCODE_LOW_MEM=0 forces it off) compacts sooner,
+   uses one malloc arena, defers the catalog refresh to idle, and
+   lets other
    subsystems pick smaller caches and slower background polls
    through [low_mem ()]. *)
 
@@ -71,8 +72,9 @@ let configure () =
   Gc.set
     {
       (Gc.get ()) with
-      (* 80 (low-mem 60): collect sooner than the 120 default *)
-      Gc.space_overhead = (if low then 60 else 80);
+      (* 40 (upstream 7e2dc3b, both modes): collect sooner than
+         the 120 default *)
+      Gc.space_overhead = 40;
       (* emergency brake only; idle compaction does the real work *)
       Gc.max_overhead = 1000;
     };
@@ -231,3 +233,14 @@ let wait_for_idle ?(min_idle = 5.0) ?(max_wait = 600.0) () =
       Thread.delay 1.0
     done
   end
+
+(* Upstream 7e2dc3b compacts once the heap is past a threshold
+   after the catalog load and 10 s into the session. With a TUI
+   loop running, that stop-the-world pause would land wherever the
+   background thread happens to be (typing, first frame), so it is
+   handed to the idle window instead; without a TUI (run/serve,
+   tests) it compacts right away as upstream does. *)
+let compact_if_heap_over ~mb =
+  let s = Gc.quick_stat () in
+  if s.Gc.heap_words * word_bytes > mb * 1024 * 1024 then
+    if has_idle_loop () then request_compact () else compact_now ()

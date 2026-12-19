@@ -1007,7 +1007,8 @@ let default_ask _request =
    settled scrollback; tests capture frames to assert the streaming
    scrollback. Permission requests raised by the transport put the
    blocker footer up before [ask] answers. *)
-let run ?(ask = default_ask) ?(on_frame = fun _ -> ()) state transport text =
+let run ?(ask = default_ask) ?(on_frame = fun _ -> ())
+    ?(on_settle = fun _ -> ()) state transport text =
   let state = ref state in
   let emit event =
     state := on_turn_event !state event;
@@ -1029,11 +1030,13 @@ let run ?(ask = default_ask) ?(on_frame = fun _ -> ()) state transport text =
         let next_state, next, _error = finish_turn !state in
         state := next_state;
         on_frame !state;
+        on_settle request.session;
         match next with Some prompt -> run_prompt prompt | None -> ())
     | Error message -> (
         let next_state, next, _error = fail_turn !state message in
         state := next_state;
         on_frame !state;
+        on_settle request.session;
         match next with Some prompt -> run_prompt prompt | None -> ())
   in
   let submitted, action = submit_text !state text in
@@ -1150,6 +1153,7 @@ type engine = {
   mutable seq : int;
   transport : transport;
   shell : shell_runner;
+  on_settle : Session.t -> unit;
   on_frame : int -> state -> unit;
   mutable thread_active : bool;
   mutable interrupt_requested : bool;
@@ -1166,7 +1170,7 @@ let default_shell_runner ~register_kill state command =
     ~register_kill command
 
 let create_engine ?(on_frame = fun _ _ -> ()) ?(shell = default_shell_runner)
-    transport state =
+    ?(on_settle = fun _ -> ()) transport state =
   {
     mutex = Mutex.create ();
     cond = Condition.create ();
@@ -1174,6 +1178,7 @@ let create_engine ?(on_frame = fun _ _ -> ()) ?(shell = default_shell_runner)
     seq = 0;
     transport;
     shell;
+    on_settle;
     on_frame;
     thread_active = false;
     interrupt_requested = false;
@@ -1464,7 +1469,10 @@ let rec engine_run_loop engine (prompt : Mini_service.prompt) =
   engine.seq <- engine.seq + 1;
   let seq = engine.seq in
   Mutex.unlock engine.mutex;
+  (* paint the settled frame first, then persist: a slow save
+     must not freeze the completed answer *)
   engine.on_frame seq state;
+  if not prompt.shell then engine.on_settle request.session;
   match next with
   | Some prompt -> engine_run_loop engine prompt
   | None -> ()
