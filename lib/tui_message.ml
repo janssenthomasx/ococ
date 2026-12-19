@@ -5298,9 +5298,19 @@ let message_lines ?color ?theme ?thinking ?tps ?expanded_reasoning
   | [ lines ], _ -> lines
   | _ -> []
 
-(* Summary rows in history-body coordinates (each chunk followed
-   by one blank separator): (group key, row). The app maps a
-   click on a summary row back to its disclosure key. *)
+(* History-body height of one message chunk: its lines plus one
+   blank separator. An empty chunk (every part folded into a
+   group owned by an earlier message) contributes nothing --
+   the original renders one row per group/entry with a single
+   marginTop gap (SessionRowView), so grouped messages must not
+   each leave a blank line behind or the next row (e.g. a
+   Running command summary) floats far below its group. *)
+let chunk_height lines =
+  match lines with [] -> 0 | _ -> List.length lines + 1
+
+(* Summary rows in history-body coordinates (each non-empty chunk
+   followed by one blank separator): (group key, row). The app
+   maps a click on a summary row back to its disclosure key. *)
 let group_summary_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index ?model_name
     ?duration ?diff_view ?diff_wrap ?verbosity ?grouping ~width messages =
@@ -5314,7 +5324,7 @@ let group_summary_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
     let _, starts =
       List.fold_left
         (fun (offset, acc) lines ->
-          (offset + List.length lines + 1, offset :: acc))
+          (offset + chunk_height lines, offset :: acc))
         (0, []) chunks
     in
     Array.of_list (List.rev starts)
@@ -5636,9 +5646,9 @@ let message_chunks ?color ?theme ?thinking ?tps ?expanded_reasoning
   |> map_tail snd
 
 (* (message id, footer row) for every assistant chunk, rows
-   0-based within the history body (each chunk followed by one
-   blank separator). The app layer maps a click on the copy
-   glyph back to its message with this. *)
+   0-based within the history body (each non-empty chunk followed
+   by one blank separator). The app layer maps a click on the
+   copy glyph back to its message with this. *)
 let assistant_footer_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ?diff_view ?diff_wrap ?verbosity ?grouping ~width
@@ -5658,7 +5668,7 @@ let assistant_footer_rows ?color ?theme ?thinking ?tps ?expanded_reasoning
               (Message.id message, start + List.length lines - 1) :: acc
           | _ -> acc
         in
-        (start + List.length lines + 1, acc))
+        (start + chunk_height lines, acc))
       (0, []) chunks
   in
   List.rev rows
@@ -5671,11 +5681,13 @@ let render_messages ?color ?theme ?thinking ?tps ?expanded_reasoning
     ?expanded_groups ?markdown ?animations ?frame ?agent_index
     ?model_name ?duration ?copy_icons ?copied_id ?diff_view ?diff_wrap
     ?verbosity ?grouping ~width messages
-  |> concat_map_tail (fun lines -> append_tail lines [ "" ])
+  |> concat_map_tail (function
+       | [] -> []
+       | lines -> append_tail lines [ "" ])
 
 
-(* Window over the chunk stream (each chunk followed by one
-   blank separator line): returns (total_lines, offset_used,
+(* Window over the chunk stream (each non-empty chunk followed
+   by one blank separator line): returns (total_lines, offset_used,
    visible_lines). [offset] None sticks to the bottom. Only
    visible lines are concatenated; off-screen chunks cost one
    cache lookup + length each. *)
@@ -5691,7 +5703,7 @@ let render_messages_window ?color ?theme ?thinking ?tps
       ?verbosity ?grouping ~width messages
   in
   let total =
-    List.fold_left (fun acc lines -> acc + List.length lines + 1) 0 chunks
+    List.fold_left (fun acc lines -> acc + chunk_height lines) 0 chunks
   in
   let height = max 0 height in
   let max_offset = max 0 (total - height) in
@@ -5703,7 +5715,7 @@ let render_messages_window ?color ?theme ?thinking ?tps
   let rec slice pos remaining acc = function
     | [] -> List.rev acc
     | lines :: rest ->
-        let chunk_len = List.length lines + 1 in
+        let chunk_len = chunk_height lines in
         if remaining <= 0 then List.rev acc
         else if pos + chunk_len <= offset then
           slice (pos + chunk_len) remaining acc rest
