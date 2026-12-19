@@ -1,0 +1,495 @@
+// Config_discovery -- SLA port of lib/config_discovery.ml
+// (opencode config/discovery.ts, Linux paths).
+//
+// Host inputs are explicit where the original reads them
+// implicitly: the cwd (Sys.getcwd in normalize) is a parameter
+// of the *_from forms, with host wrappers using
+// sa_env_current_dir. resolve mirrors Unix.realpath with the
+// normalize fallback: sa_std_fs_canonicalize resolves symlinks
+// for existing paths but happily normalizes missing ones and
+// keeps relative paths relative (probed 2026-12-19), so resolve
+// canonicalizes the normalized absolute path only when
+// stat-follow succeeds -- exactly the cases where realpath
+// succeeds -- and falls back to normalize otherwise (missing
+// components, symlink loops).
+@import "../../str_util/src/str_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../fs_util/src/fs_util.sla"
+@import "../../global_paths/src/global_paths.sla"
+@import "sa_std/fs.sai"
+
+struct CdSystemEntry {
+    path: Str,
+    is_dir: bool,
+}
+
+struct CdProjectEntry {
+    path: Str,
+    present: bool,
+}
+
+struct CdSources {
+    system: Option<CdSystemEntry>,
+    global: Option<Str>,
+    explicit: Option<Str>,
+    direct: Vec<Str>,
+    project: Vec<CdProjectEntry>,
+    claude: Vec<Str>,
+    agents: Vec<Str>,
+}
+
+struct CdDiscovered {
+    item: Str,
+    resolved: Str,
+    missing: bool,
+}
+
+fn cd_names() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(str_from_string("opencode.json"));
+    out.push(str_from_string("opencode.jsonc"));
+    return out;
+}
+
+// Config_discovery.join is Global_paths.join.
+fn cd_join(dir: Str, name: Str) -> Str {
+    return gp_join(dir, name);
+}
+
+// Sys.is_directory with Sys_error -> false (stat-follow).
+fn cd_is_dir(path: Str) -> bool {
+    return fs_path_is_dir(path);
+}
+
+// Sys.file_exists (stat-follow; dangling links read missing).
+fn cd_exists(path: Str) -> bool {
+    return match fs_stat_follow(path) {
+        Some(st) => { true },
+        None => { false }
+    };
+}
+
+fn cd_normalize_from(cwd: Str, path: Str) -> Str {
+    let absolute: Str = path;
+    if !gp_is_absolute(path) {
+        absolute = gp_join(cwd, path);
+    };
+    return gp_collapse(absolute);
+}
+
+fn cd_normalize(path: Str) -> Str {
+    return cd_normalize_from(gp_host_cwd(), path);
+}
+
+fn cd_canonicalize(path: Str) -> Option<Str> {
+    let h: u64 = 0;
+    let rc: i32 = sa_std_fs_canonicalize(path.ptr as ptr, path.len, &h);
+    if rc != 0 { return None; };
+    return Some(Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) });
+}
+
+fn cd_resolve_from(cwd: Str, path: Str) -> Str {
+    let normalized: Str = cd_normalize_from(cwd, path);
+    let found: bool = match fs_stat_follow(normalized) {
+        Some(st) => { true },
+        None => { false }
+    };
+    if !found { return normalized; };
+    return match cd_canonicalize(normalized) {
+        Some(real) => { real },
+        None => { normalized }
+    };
+}
+
+fn cd_resolve(path: Str) -> Str {
+    return cd_resolve_from(gp_host_cwd(), path);
+}
+
+fn cd_parent_from(cwd: Str, dir: Str) -> Str {
+    let normalized: Str = cd_normalize_from(cwd, dir);
+    if str_equal(normalized, str_from_string("/")) { return normalized; };
+    return filename_dirname(normalized);
+}
+
+fn cd_parent(dir: Str) -> Str {
+    return cd_parent_from(gp_host_cwd(), dir);
+}
+
+// Directories from [start] up to the root, nearest first.
+fn cd_directories_up_from(cwd: Str, start: Str) -> Vec<Str> {
+    let acc: Vec<Str> = Vec::new();
+    let dir: Str = start;
+    while true {
+        dir = cd_normalize_from(cwd, dir);
+        acc.push(dir);
+        let up: Str = cd_parent_from(cwd, dir);
+        if str_equal(up, dir) { return acc; };
+        dir = up;
+    }
+    return acc;
+}
+
+fn cd_directories_up(start: Str) -> Vec<Str> {
+    return cd_directories_up_from(gp_host_cwd(), start);
+}
+
+// First-occurrence dedup (the OCaml Hashtbl seen-set).
+fn cd_dedup(list: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(list) {
+        let item: Str = list[i];
+        let seen: bool = false;
+        let j: i64 = 0;
+        while j < len(out) {
+            if str_equal(out[j], item) { seen = true; };
+            j = j + 1;
+        }
+        if !seen { out.push(item); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// OCaml Filename.basename.
+fn cd_basename(path: Str) -> Str {
+    let end: u64 = path.len;
+    while end > 0 && str_byte(path, end - 1) == 47 {
+        end = end - 1;
+    }
+    if end == 0 {
+        if path.len == 0 { return str_from_string("."); };
+        return str_from_string("/");
+    };
+    let slash: i64 = -1;
+    let i: u64 = 0;
+    while i < end {
+        if str_byte(path, i) == 47 { slash = i as i64; };
+        i = i + 1;
+    }
+    if slash < 0 { return str_sub(path, 0, end); };
+    return str_sub(path, (slash as u64) + 1, end - (slash as u64) - 1);
+}
+
+fn cd_str_mem(list: &Vec<Str>, item: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], item) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn cd_rev_strs(list: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = len(list) - 1;
+    while i >= 0 {
+        out.push(list[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn cd_rev_discovered(list: Vec<CdDiscovered>) -> Vec<CdDiscovered> {
+    let out: Vec<CdDiscovered> = Vec::new();
+    let i: i64 = len(list) - 1;
+    while i >= 0 {
+        out.push(list[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn cd_system_directory() -> Str {
+    return str_from_string("/etc/opencode");
+}
+
+fn cd_global_roots_from(cwd: Str, config_directories: Vec<Str>,
+    global_claude: Str, global_agents: Str) -> Vec<Str> {
+    let roots: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(config_directories) {
+        roots.push(cd_resolve_from(cwd, config_directories[i]));
+        i = i + 1;
+    }
+    roots.push(cd_resolve_from(cwd, global_claude));
+    roots.push(cd_resolve_from(cwd, global_agents));
+    return roots;
+}
+
+fn cd_global_files_from(cwd: Str, config_directories: Vec<Str>) -> Vec<Str> {
+    let names: Vec<Str> = cd_names();
+    let files: Vec<Str> = Vec::new();
+    let fi: i64 = 0;
+    while fi < len(config_directories) {
+        let ni: i64 = 0;
+        while ni < len(names) {
+            files.push(cd_resolve_from(cwd,
+                cd_join(config_directories[fi], names[ni])));
+            ni = ni + 1;
+        }
+        fi = fi + 1;
+    }
+    return files;
+}
+
+fn cd_resolved_dirs_from(cwd: Str, config_directories: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(config_directories) {
+        out.push(cd_resolve_from(cwd, config_directories[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cd_directories_from(cwd: Str, project_enabled: bool,
+    resolved_config_dirs: Vec<Str>, start: Str) -> Vec<Str> {
+    let directories: Vec<Str> = Vec::new();
+    if project_enabled {
+        let current: Str = cd_resolve_from(cwd, start);
+        if cd_str_mem(&resolved_config_dirs, current) {
+            directories.push(cd_normalize_from(cwd, start));
+        } else {
+            directories = cd_directories_up_from(cwd, start);
+        };
+    };
+    return directories;
+}
+
+fn cd_discovered_from(cwd: Str, directories: Vec<Str>) -> Vec<CdDiscovered> {
+    // Candidate order per directory in the original:
+    // .claude, .agents, .opencode, then names reversed.
+    let candidates: Vec<Str> = Vec::new();
+    candidates.push(str_from_string(".claude"));
+    candidates.push(str_from_string(".agents"));
+    candidates.push(str_from_string(".opencode"));
+    candidates.push(str_from_string("opencode.jsonc"));
+    candidates.push(str_from_string("opencode.json"));
+    let discovered: Vec<CdDiscovered> = Vec::new();
+    let di: i64 = 0;
+    while di < len(directories) {
+        let ki: i64 = 0;
+        while ki < len(candidates) {
+            let item: Str = cd_join(directories[di], candidates[ki]);
+            discovered.push(CdDiscovered {
+                item: item,
+                resolved: cd_resolve_from(cwd, item),
+                missing: !cd_exists(item),
+            });
+            ki = ki + 1;
+        }
+        di = di + 1;
+    }
+    return discovered;
+}
+
+fn cd_entry_visible(global_enabled: bool, global_roots: Vec<Str>,
+    global_files: Vec<Str>, entry: CdDiscovered) -> bool {
+    if global_enabled {
+        if cd_str_mem(&global_roots, entry.resolved)
+            || cd_str_mem(&global_files, entry.resolved) {
+            return false;
+        };
+        return true;
+    };
+    let ri: i64 = 0;
+    while ri < len(global_roots) {
+        let root: Str = global_roots[ri];
+        if str_equal(entry.resolved, root) { return false; };
+        if entry.resolved.len > root.len {
+            let prefix: Str = str_sub(entry.resolved, 0, root.len + 1);
+            if str_equal(prefix, str_cat(root, str_from_string("/"))) {
+                return false;
+            };
+        };
+        ri = ri + 1;
+    }
+    return true;
+}
+
+fn cd_visible_entries_from(global_enabled: bool, global_roots: Vec<Str>,
+    global_files: Vec<Str>, discovered: Vec<CdDiscovered>) -> Vec<CdDiscovered> {
+    let out: Vec<CdDiscovered> = Vec::new();
+    let vi: i64 = 0;
+    while vi < len(discovered) {
+        let entry: CdDiscovered = discovered[vi];
+        if cd_entry_visible(global_enabled, global_roots, global_files, entry) {
+            out.push(entry);
+        };
+        vi = vi + 1;
+    }
+    return out;
+}
+
+fn cd_visible_items(visible_entries: Vec<CdDiscovered>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let wi: i64 = 0;
+    while wi < len(visible_entries) {
+        out.push(visible_entries[wi].item);
+        wi = wi + 1;
+    }
+    return out;
+}
+
+fn cd_direct_from(project_enabled: bool, visible: Vec<Str>) -> Vec<Str> {
+    let direct: Vec<Str> = Vec::new();
+    if project_enabled {
+        let kept: Vec<Str> = Vec::new();
+        let xi: i64 = 0;
+        while xi < len(visible) {
+            let base: Str = cd_basename(visible[xi]);
+            if !str_equal(base, str_from_string(".agents"))
+                && !str_equal(base, str_from_string(".claude"))
+                && !str_equal(base, str_from_string(".opencode")) {
+                kept.push(visible[xi]);
+            };
+            xi = xi + 1;
+        }
+        direct = cd_rev_strs(kept);
+    };
+    return direct;
+}
+
+fn cd_project_from(project_enabled: bool,
+    visible_entries: Vec<CdDiscovered>) -> Vec<CdProjectEntry> {
+    let project: Vec<CdProjectEntry> = Vec::new();
+    if project_enabled {
+        let kept: Vec<CdDiscovered> = Vec::new();
+        let xi: i64 = 0;
+        while xi < len(visible_entries) {
+            if str_equal(cd_basename(visible_entries[xi].item),
+                str_from_string(".opencode")) {
+                kept.push(visible_entries[xi]);
+            };
+            xi = xi + 1;
+        }
+        let rev: Vec<CdDiscovered> = cd_rev_discovered(kept);
+        let yi: i64 = 0;
+        while yi < len(rev) {
+            let present: bool = false;
+            if !rev[yi].missing { present = cd_is_dir(rev[yi].item); };
+            project.push(CdProjectEntry { path: rev[yi].item, present: present });
+            yi = yi + 1;
+        }
+    };
+    return project;
+}
+
+fn cd_claude_from(global_enabled: bool, claude_enabled: bool,
+    global_claude: Str, visible: Vec<Str>) -> Vec<Str> {
+    let claude: Vec<Str> = Vec::new();
+    if claude_enabled {
+        let all: Vec<Str> = Vec::new();
+        if global_enabled { all.push(global_claude); };
+        let kept: Vec<Str> = Vec::new();
+        let xi: i64 = 0;
+        while xi < len(visible) {
+            if str_equal(cd_basename(visible[xi]), str_from_string(".claude")) {
+                kept.push(visible[xi]);
+            };
+            xi = xi + 1;
+        }
+        let rev: Vec<Str> = cd_rev_strs(kept);
+        let yi: i64 = 0;
+        while yi < len(rev) {
+            all.push(rev[yi]);
+            yi = yi + 1;
+        }
+        claude = cd_dedup(all);
+    };
+    return claude;
+}
+
+fn cd_agents_from(global_enabled: bool, global_agents: Str,
+    visible: Vec<Str>) -> Vec<Str> {
+    let all: Vec<Str> = Vec::new();
+    if global_enabled { all.push(global_agents); };
+    let kept: Vec<Str> = Vec::new();
+    let xi: i64 = 0;
+    while xi < len(visible) {
+        if str_equal(cd_basename(visible[xi]), str_from_string(".agents")) {
+            kept.push(visible[xi]);
+        };
+        xi = xi + 1;
+    }
+    let rev: Vec<Str> = cd_rev_strs(kept);
+    let yi: i64 = 0;
+    while yi < len(rev) {
+        all.push(rev[yi]);
+        yi = yi + 1;
+    }
+    return cd_dedup(all);
+}
+
+fn cd_discover_from(
+    cwd: Str,
+    global_enabled: bool,
+    project_enabled: bool,
+    claude_enabled: bool,
+    explicit: Option<Str>,
+    paths: GlobalPaths,
+    start: Str
+) -> CdSources {
+    let global_directory: Str = paths.config;
+    let global_claude: Str = cd_join(paths.home, str_from_string(".claude"));
+    let global_agents: Str = cd_join(paths.home, str_from_string(".agents"));
+    let config_directories: Vec<Str> = Vec::new();
+    config_directories.push(cd_system_directory());
+    config_directories.push(global_directory);
+    let global_roots: Vec<Str> = cd_global_roots_from(cwd,
+        config_directories, global_claude, global_agents);
+    let global_files: Vec<Str> = cd_global_files_from(cwd, config_directories);
+    let directories: Vec<Str> = cd_directories_from(cwd, project_enabled,
+        cd_resolved_dirs_from(cwd, config_directories), start);
+    let visible_entries: Vec<CdDiscovered> = cd_visible_entries_from(
+        global_enabled, global_roots, global_files,
+        cd_discovered_from(cwd, directories));
+    let visible: Vec<Str> = cd_visible_items(visible_entries);
+    let system: Option<CdSystemEntry> = None;
+    if global_enabled {
+        system = Some(CdSystemEntry {
+            path: cd_system_directory(),
+            is_dir: cd_is_dir(cd_system_directory()),
+        });
+    };
+    let global: Option<Str> = None;
+    if global_enabled { global = Some(global_directory); };
+    let explicit_out: Option<Str> = match explicit {
+        Some(path) => { Some(cd_normalize_from(cwd, path)) },
+        None => { None }
+    };
+    return CdSources {
+        system: system,
+        global: global,
+        explicit: explicit_out,
+        direct: cd_direct_from(project_enabled, visible),
+        project: cd_project_from(project_enabled, visible_entries),
+        claude: cd_claude_from(global_enabled, claude_enabled,
+            global_claude, visible),
+        agents: cd_agents_from(global_enabled, global_agents, visible),
+    };
+}
+
+fn cd_discover(
+    global_enabled: bool,
+    project_enabled: bool,
+    claude_enabled: bool,
+    explicit: Option<Str>,
+    paths: GlobalPaths,
+    start: Str
+) -> CdSources {
+    return cd_discover_from(gp_host_cwd(), global_enabled, project_enabled,
+        claude_enabled, explicit, paths, start);
+}
+
+fn cd_global_files(paths: GlobalPaths) -> Vec<Str> {
+    let names: Vec<Str> = cd_names();
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        out.push(cd_join(paths.config, names[i]));
+        i = i + 1;
+    }
+    return out;
+}

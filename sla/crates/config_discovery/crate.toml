@@ -1,0 +1,4 @@
+name = "config_discovery"
+deps = ["str_util", "filename_util", "fs_util", "global_paths"]
+entry = "src/config_discovery.sla"
+oracle = "lib/config_discovery.ml"

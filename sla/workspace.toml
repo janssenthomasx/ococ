@@ -81,4 +81,6 @@ members = [
     "global_paths",
     "flag_service",
     "push_crypto",
+    "config_discovery",
+    "config_watch",
 ]
