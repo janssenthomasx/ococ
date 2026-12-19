@@ -808,9 +808,10 @@ validation, free dialog/upsell/autocomplete). What remains:
   (SDK not in repo) and the skills extension ID unverified;
   JSON-schema matcher is a subset ($ref uninspectable); events
   list_changed shares the tools/prompts/resources listen stream;
-  cli does not yet pass form_state/kv_db/workspace_id into
-  Mcp_wiring.create, so production elicitation/saved-tools are
-  not fed; retry backoff not wired into lifecycle revive.
+  cli passes form_state/kv_db into Mcp_wiring.create
+  (workspace_id stays undefined for local locations, as in the
+  original) and retry backoff is wired into lifecycle revive
+  (par105).
 - Protocol details: proxy CONNECT handling in
   mcp_remote/catalog_fetch/web paths not fully fixed; HTML entity
   table subset; image resize bytes not Photon-identical; YAML

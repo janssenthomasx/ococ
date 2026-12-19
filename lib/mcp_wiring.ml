@@ -208,6 +208,13 @@ type server_state = {
   (* Last listed tools/instructions/skills, kept across a drop or
      restart and seeded from the saved listing (resilience.ts). *)
   mutable retained : Mcp_resilience.retained option;
+  (* Scheduled reconnect backoff (index.ts failed/revive): set on a
+     failed start, cleared on connect; a request revives the server
+     only once retry_at has passed. *)
+  mutable retry : Mcp_resilience.retry option;
+  (* entry.connected: a remote server that once connected treats a
+     later 404/410 as a restart, not as gone. *)
+  mutable ever_connected : bool;
   (* Serializes lifecycle operations per server (index.ts locks). *)
   lock : Mutex.t;
 }
@@ -405,6 +412,8 @@ let create ~directory ?(version = "unknown") ~credentials
               instructions = None;
               skills = [];
               retained = None;
+              retry = None;
+              ever_connected = false;
               lock = Mutex.create ();
             })
           config.servers;
@@ -705,6 +714,10 @@ let remove_saved registry server =
 
 (* Capture the live listing as retained and persist it. *)
 let capture_listing registry server =
+  if server.connection <> None then begin
+    server.retry <- None;
+    server.ever_connected <- true
+  end;
   if server.tools <> [] || server.connection <> None then begin
     server.retained <-
       Some
@@ -716,6 +729,37 @@ let capture_listing registry server =
     save_listing registry server
   end
 
+
+(* index.ts events.failed: schedule the reconnect backoff a later
+   request revives on. A gone server (missing refusal, never
+   connected remotely) loses its saved listing and is not retried;
+   a server holding retained tools retries on the short backoff; a
+   cold start that may come back retries on the long one; needs_auth
+   and an answered remote refusal carry no retry. *)
+let note_connect_failure registry server ~refusal =
+  let remote =
+    match server.config with Mcp.Remote _ -> true | Mcp.Local _ -> false
+  in
+  let gone =
+    refusal = Some Mcp.Refusal_missing && not (server.ever_connected && remote)
+  in
+  if gone then begin
+    remove_saved registry server;
+    server.retained <- None;
+    apply_retained server;
+    server.retry <- None
+  end
+  else
+    let now = Int64.to_int (Sqlite_store.now_ms ()) in
+    server.retry <-
+      (match server.status with
+       | Mcp.Needs_auth _ -> None
+       | Mcp.Failed _ ->
+           if server.retained <> None then
+             Some (Mcp_resilience.next_retry server.retry now)
+           else if refusal = Some Mcp.Refusal_answered && remote then None
+           else Mcp_resilience.next_cold_start_retry server.retry now
+       | _ -> None)
 
 (* The ask a registry elicits through: the injected seam, else the
    Form service state (forms.ask), else none and elicitation is not
@@ -962,10 +1006,16 @@ let with_pool_lock f =
 (* A pooled open in flight (pool.ts slot outcome): concurrent
    joiners wait for the outcome instead of opening a second shared
    connection for the same key. *)
-type pool_outcome = Pool_connected | Pool_private | Pool_failed of string
+type pool_outcome =
+  | Pool_connected
+  | Pool_private
+  | Pool_failed of string * Mcp.connect_refusal option
 
 type pool_opening = {
   mutable outcome : pool_outcome option;
+  (* pool.ts outcome carries the refusal so waiting holders fail
+     the same way the opener did. *)
+  mutable failure_refusal : Mcp.connect_refusal option;
   mutable holders : (t * server_state) list;
   condition : Condition.t;
 }
@@ -1142,6 +1192,7 @@ and connect_pooled registry server key =
                 let opening =
                   {
                     outcome = None;
+                    failure_refusal = None;
                     holders = [ (registry, server) ];
                     condition = Condition.create ();
                   }
@@ -1164,8 +1215,9 @@ and connect_pooled registry server key =
            | Some `Legacy ->
                connect_private registry server ~force_protocol:Mcp.Legacy ()
            | _ -> connect_private registry server ())
-       | Some (Pool_failed message) ->
+       | Some (Pool_failed (message, refusal)) ->
            server.status <- Mcp.Failed message;
+           note_connect_failure registry server ~refusal;
            Error message
        | None -> connect_private registry server ())
   | `Opening opening ->
@@ -1175,7 +1227,7 @@ and connect_pooled registry server key =
         else if Hashtbl.mem pool_unpoolable key then Pool_private
         else
           match result with
-          | Error message -> Pool_failed message
+          | Error message -> Pool_failed (message, opening.failure_refusal)
           | Ok () -> Pool_private
       in
       Mutex.lock pool_mutex;
@@ -1390,9 +1442,9 @@ and connect_pooled_open registry server key opening =
             connect_private registry server ()
           end
           else begin
-            if failure.Mcp.refusal = Some Mcp.Refusal_missing then
-              remove_saved registry server;
+            opening.failure_refusal <- failure.Mcp.refusal;
             server.status <- Mcp.Failed failure.Mcp.message;
+            note_connect_failure registry server ~refusal:failure.Mcp.refusal;
             Error failure.Mcp.message
           end
       | Error (`Remote_failed failure) ->
@@ -1401,9 +1453,10 @@ and connect_pooled_open registry server key opening =
             connect_private registry server ()
           end
           else begin
-            if failure.Mcp_remote.refusal = Some Mcp.Refusal_missing then
-              remove_saved registry server;
+            opening.failure_refusal <- failure.Mcp_remote.refusal;
             server.status <- Mcp_remote.status_of_error failure.Mcp_remote.error;
+            note_connect_failure registry server
+              ~refusal:failure.Mcp_remote.refusal;
             Error (Mcp_remote.error_to_string failure.Mcp_remote.error)
           end
       | Ok (connection, title, instructions, tools_result) -> (
@@ -1411,6 +1464,7 @@ and connect_pooled_open registry server key opening =
           | Error message ->
               close_connection connection;
               server.status <- Mcp.Failed message;
+              note_connect_failure registry server ~refusal:None;
               Error message
           | Ok tools ->
               let slot =
@@ -1497,6 +1551,7 @@ and connect_private registry server ?force_protocol () =
     | Error message ->
         close_connection connection;
         server.status <- Mcp.Failed message;
+        note_connect_failure registry server ~refusal:None;
         Error message
   in
   match server.config with
@@ -1507,15 +1562,16 @@ and connect_private registry server ?force_protocol () =
         | None -> local
       in
       match
-        Mcp.connect_local ~version:registry.version ?elicitation
+        Mcp.connect_local_ex ~version:registry.version ?elicitation
           ~on_tools_changed ~on_prompts_changed ~on_resources_changed
           ~events:true ~skills:true ~apps:registry.apps
           ~directory:registry.directory ~name:server.name
           ~global_timeout:registry.global_timeout local
       with
-      | Error message ->
-          server.status <- Mcp.Failed message;
-          Error message
+      | Error failure ->
+          server.status <- Mcp.Failed failure.Mcp.message;
+          note_connect_failure registry server ~refusal:failure.Mcp.refusal;
+          Error failure.Mcp.message
       | Ok client ->
           finish (Local_client client) (Mcp.server_title client)
             (Mcp.instructions client)
@@ -1538,16 +1594,18 @@ and connect_private registry server ?force_protocol () =
          (connection.ts endpointLoads). *)
       with_endpoint_load remote.url (fun () ->
       match
-        Mcp_remote.connect_remote ~version:registry.version
+        Mcp_remote.connect_remote_ex ~version:registry.version
           ~provider:(auth_provider registry server) ?elicitation
           ~on_tools_changed ~on_prompts_changed ~on_resources_changed
           ~events:true ~skills:true ~apps:registry.apps
           ~directory:registry.directory ~name:server.name
           ~global_timeout:registry.global_timeout remote
       with
-      | Error error ->
-          server.status <- Mcp_remote.status_of_error error;
-          Error (Mcp_remote.error_to_string error)
+      | Error failure ->
+          server.status <- Mcp_remote.status_of_error failure.Mcp_remote.error;
+          note_connect_failure registry server
+            ~refusal:failure.Mcp_remote.refusal;
+          Error (Mcp_remote.error_to_string failure.Mcp_remote.error)
       | Ok client -> (
           match
             Mcp_remote.tools_list ~codemode
@@ -1620,6 +1678,46 @@ let connect_all registry =
   List.iter (fun server -> ignore (connect registry server)) registry.servers;
   statuses registry
 
+(* index.ts ensureReady/revive: a request reconnects a failed
+   server only once its backoff has passed; a needs_auth server
+   first checks for an account another process selected. *)
+let ensure_ready registry server =
+  if server.connection = None then
+    match server.status with
+    | Mcp.Needs_auth _ -> reauthenticate registry server.name
+    | _ -> (
+        match server.retry with
+        | Some scheduled
+          when Int64.to_int (Sqlite_store.now_ms ()) >= scheduled.retry_at ->
+            (* Revive under the server lock, rechecking inside it:
+               concurrent requests share one attempt (index.ts). *)
+            registry.started <- true;
+            with_server_lock server (fun () ->
+                if server.connection = None then
+                  match server.retry with
+                  | Some scheduled
+                    when Int64.to_int (Sqlite_store.now_ms ())
+                         >= scheduled.retry_at ->
+                      ignore (connect_locked registry server)
+                  | _ -> ())
+        | _ -> ())
+
+(* index.ts awaitStartup: servers without retained tools have
+   nothing a call could revive, so a due cold-start retry runs
+   here (forked, like the original; it never holds a step). *)
+let await_startup registry =
+  let now = Int64.to_int (Sqlite_store.now_ms ()) in
+  List.iter
+    (fun server ->
+      match server.retry with
+      | Some scheduled
+        when server.retained = None && server.connection = None
+             && now >= scheduled.retry_at ->
+          ignore
+            (Thread.create (fun () -> ensure_ready registry server) ())
+      | _ -> ())
+    registry.servers
+
 let connect_one registry name =
   match find registry name with
   | None -> Error (Mcp_remote.auth_not_found name)
@@ -1628,6 +1726,8 @@ let connect_one registry name =
 (* ---------- tools for the loop and the provider ---------- *)
 
 let all_tools registry =
+  (* tool/mcp.ts flush: a catalog read runs awaitStartup first. *)
+  await_startup registry;
   List.concat_map (fun server -> server.tools) registry.servers
 
 (* tool/mcp.ts: with MCP Apps enabled, app-only tools (visibility
@@ -1793,6 +1893,9 @@ let execute registry context (call : Tool_loop.call) =
       None
   | None -> None
   | Some tool -> (
+      (match find registry tool.server with
+       | Some server -> ensure_ready registry server
+       | None -> ());
       match find registry tool.server with
       | Some ({ connection = Some connection; _ } as server) ->
           let settled =
@@ -2192,6 +2295,7 @@ let prompt registry ~server ~name ~args =
   match find registry server with
   | None -> Error (not_found server)
   | Some entry -> (
+      ensure_ready registry entry;
       match entry.connection with
       | None -> Ok None
       | Some connection ->
@@ -2280,6 +2384,7 @@ let resources registry ~server =
   match find registry server with
   | None -> Error (not_found server)
   | Some entry -> (
+      ensure_ready registry entry;
       match entry.connection with
       | None -> Ok empty_catalog
       | Some connection -> catalog_of registry entry connection)
@@ -2310,6 +2415,7 @@ let read_resource registry ~server ~uri =
   match find registry server with
   | None -> Error (not_found server)
   | Some entry -> (
+      ensure_ready registry entry;
       match entry.connection with
       | None -> Ok None
       | Some connection ->
@@ -2572,6 +2678,7 @@ let app_call registry ~authorize ~server:server_name ~name ~input =
           (Printf.sprintf "MCP server %S has no tool %S its app can call"
              server_name name)
     | Some server -> (
+        ensure_ready registry server;
         let tool =
           List.find_opt
             (fun (tool : Mcp.tool) ->
@@ -2677,6 +2784,7 @@ let get_skill registry ~server:server_name ~uri =
   match find registry server_name with
   | None -> Error (not_found server_name)
   | Some server -> (
+      ensure_ready registry server;
       let timeout = catalog_timeout_of registry server in
       let operation connection =
         match connection with
@@ -2695,6 +2803,7 @@ let read_skill registry ~server:server_name (skill : Mcp.skill) ?ref () =
   match find registry server_name with
   | None -> Error (`Failed (not_found server_name))
   | Some server -> (
+      ensure_ready registry server;
       let timeout = execution_timeout registry server in
       match server.connection with
       | Some (Local_client client) ->
@@ -2707,6 +2816,7 @@ let events_list registry ~server:server_name =
   match find registry server_name with
   | None -> Error (not_found server_name)
   | Some server -> (
+      ensure_ready registry server;
       let timeout = catalog_timeout_of registry server in
       let operation connection =
         match connection with
@@ -2726,6 +2836,7 @@ let events_stream registry ~server:server_name ~name ?arguments ?cursor
   match find registry server_name with
   | None -> Error (Mcp.Event_failed (not_found server_name))
   | Some server -> (
+      ensure_ready registry server;
       let timeout = execution_timeout registry server in
       match server.connection with
       | Some (Local_client client) ->

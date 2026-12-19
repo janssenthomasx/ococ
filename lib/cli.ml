@@ -19162,7 +19162,15 @@ let () =
                      ~managed:
                        (Managed_policy.statements_of_entries
                           ctx.config_entries)
-                     ~credentials:ctx.credentials ctx.config)
+                     ~apps:(flag_enabled ctx "mcp_apps") ~form_state:ctx.deep
+                     ?kv_db:(Option.map Store_wiring.db ctx.wired)
+                     ?workspace_id:None
+                     ~credentials:ctx.credentials
+                     ?identity_service:(identity_service_of ctx)
+                     ~identities:
+                       (Identity_wire.configured
+                          (Cli_wire.entries_configs ctx.config_entries))
+                     ctx.config)
             ~session_id ~name ~text
             ~payload:(Json.Object [ ("delivery", Json.String "steer") ])
         with
