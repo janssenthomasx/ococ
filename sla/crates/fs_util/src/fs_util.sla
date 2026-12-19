@@ -209,3 +209,89 @@ fn fs_is_file(outcome: FsStrOutcome) -> bool {
         FsStrOutcome::Failed(failure) => { false }
     };
 }
+
+// ---- stat-follow surface (batch C merge): lstat semantics via
+// ---- read_link chain; fs_is_dir(path) renamed fs_path_is_dir to
+// ---- avoid colliding with the outcome-based fs_is_dir above.
+@import "../../filename_util/src/filename_util.sla"
+@import "sa_std/fs.sai"
+
+struct FsStat {
+    is_dir: bool,
+    is_file: bool,
+    mode: u32,
+}
+
+fn fs_lstat(path: Str) -> Option<FsStat> {
+    let handle: u64 = 0;
+    let rc: i32 = sa_std_fs_metadata(path.ptr as ptr, path.len, &handle);
+    if rc != 0 { return None; };
+    let is_dir: u8 = sa_fs_metadata_is_directory(handle);
+    let is_file: u8 = sa_fs_metadata_is_file(handle);
+    let mode: u32 = sa_fs_metadata_mode(handle);
+    sa_std_fs_metadata_free(handle);
+    return Some(FsStat { is_dir: is_dir != 0, is_file: is_file != 0, mode: mode });
+}
+
+fn fs_is_symlink(path: Str) -> bool {
+    let handle: u64 = 0;
+    let rc: i32 = sa_std_fs_metadata(path.ptr as ptr, path.len, &handle);
+    if rc != 0 { return false; };
+    let is_link: u8 = sa_fs_metadata_is_symlink(handle);
+    sa_std_fs_metadata_free(handle);
+    return is_link != 0;
+}
+
+fn fs_read_link(path: Str) -> Option<Str> {
+    let handle: u64 = 0;
+    let rc: i32 = sa_std_fs_read_link(path.ptr as ptr, path.len, &handle);
+    if rc != 0 { return None; };
+    return Some(Str { ptr: sa_fmt_buffer_data(handle) as u64, len: sa_fmt_buffer_len(handle) });
+}
+
+fn fs_stat_follow(path: Str) -> Option<FsStat> {
+    let cur: Str = path;
+    let depth: i64 = 0;
+    while true {
+        let st: Option<FsStat> = fs_lstat(cur);
+        match st {
+            None => { return None; },
+            Some(s) => {
+                if !fs_is_symlink(cur) { return Some(s); };
+            }
+        }
+        if depth >= 40 { return None; };
+        let target: Option<Str> = fs_read_link(cur);
+        match target {
+            None => { return None; },
+            Some(t) => {
+                if t.len > 0 && str_byte(t, 0) == 47 {
+                    cur = t;
+                } else {
+                    cur = filename_concat(filename_dirname(cur), t);
+                };
+            }
+        }
+        depth = depth + 1;
+    }
+    return None;
+}
+
+// Unix.stat st_kind = S_DIR, errors -> false.
+fn fs_path_is_dir(path: Str) -> bool {
+    return match fs_stat_follow(path) {
+        Some(st) => { st.is_dir },
+        None => { false }
+    };
+}
+
+// Unix.access X_OK approximation: the sa_std surface has no
+// access(2) and no getuid/getgid, so this is "stat-follow
+// succeeds and any execute bit is set" (mode & 0o111 != 0).
+// See GAPS.md G11 for the divergence class.
+fn fs_access_x_ok(path: Str) -> bool {
+    return match fs_stat_follow(path) {
+        Some(st) => { (st.mode & 73) != 0 },
+        None => { false }
+    };
+}
