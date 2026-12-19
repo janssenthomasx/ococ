@@ -4257,6 +4257,16 @@ let close_context ctx =
 
 let project_id_of directory = Project_id.resolve directory
 
+(* ProjectTable.worktree lookup for session.list subpath="" root
+   rows (session/store.ts). *)
+let project_worktree_of ctx project_id =
+  match ctx.wired with
+  | Some wired -> (
+      match Sqlite_store.get_project (Store_wiring.db wired) project_id with
+      | Ok (Some project) -> Some project.Sqlite_store.worktree
+      | _ -> None)
+  | None -> None
+
 (* Persist is a full-history rewrite (delete + reinsert): two
    concurrent persists (title thread vs turn settle, compaction
    settle vs notice) could interleave and the older snapshot
@@ -9761,6 +9771,7 @@ and ensure_codemode ?ask ?saved ctx (session : Session.t) ~agent_id
         let server_ctx =
           Server_handlers.make_context ~directory
             ~project_id:(project_id_of directory) ~version
+            ~project_worktree:(project_worktree_of ctx)
             ~deep:ctx.deep
             ~prompt_wake:(wake_session ctx ~current_session_id:session.id)
             ~compaction_wake:(fun session_id ->
@@ -19097,6 +19108,7 @@ let serve_command args =
                  let server_ctx =
                    Server_handlers.make_context ~directory
                      ~project_id:(project_id_of directory) ~version
+                     ~project_worktree:(project_worktree_of ctx)
                      ~tmp:paths.tmp ~worktree ~deep:ctx.deep ~models
                      ~providers ~all_providers ?default_model
                      ~agents:

@@ -267,13 +267,12 @@ let install_backend store =
              ~archived ~limit ->
           if not (live ()) then []
           else
-            (* sqlite list_sessions has no subpath filter and treats
-               an empty search as absent, while Session_store
-               semantics filter on both; fetch all metadata and
-               post-filter in those cases so the returned rows are
-               exactly the top-[limit] matches. *)
-            let post_filter = subpath <> None || search = Some "" in
-            let fetch_limit = if post_filter then max_int else limit in
+            (* sqlite list_sessions has no subpath filter; fetch all
+               metadata and post-filter in that case so the returned
+               rows are exactly the top-[limit] matches. An empty
+               search is absent in store.ts (if (input.search)), so
+               untitled rows stay. *)
+            let fetch_limit = if subpath <> None then max_int else limit in
             match
               Sqlite_store.list_sessions db ~order ~parent ?search
                 ?directory ?project_id ?archived ~limit:fetch_limit ()
@@ -282,10 +281,9 @@ let install_backend store =
             | Ok rows ->
                 rows
                 |> List.filter (fun (session : Session.t) ->
-                       (match subpath with
-                        | None -> true
-                        | Some sp -> session.Session.subpath = Some sp)
-                       && (search <> Some "" || session.Session.title <> None))
+                       match subpath with
+                       | None -> true
+                       | Some sp -> session.Session.subpath = Some sp)
                 |> Session_store.take limit);
       save =
         (fun session ->

@@ -87,6 +87,9 @@ type context = {
      services fail per request; defect-response.ts answers the
      empty 500 with an UnknownError body + ref. *)
   config_defect : string option;
+  (* ProjectTable.worktree by project id (session/store.ts subpath=""
+     root rows); None when no project table is wired. *)
+  project_worktree : (string -> string option) option;
 }
 
 let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
@@ -95,7 +98,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     ?(agents = [])
     ?(config_entries = []) ?worktree ?(deep = Session_deep.make_state ())
     ?compaction_wake ?prompt_wake ?on_inbox_enqueued ?prompt_wake_inbox
-    ?on_skill_activated ?skill_registry ?skill_resolve ?prompt_hook ?persist_session ?remove_session ?config_defect store =
+    ?on_skill_activated ?skill_registry ?skill_resolve ?prompt_hook ?persist_session ?remove_session ?config_defect ?project_worktree store =
   {
     store;
     directory;
@@ -125,6 +128,7 @@ let make_context ?(directory = Sys.getcwd ()) ?(project_id = "")
     persist_session;
     remove_session;
     config_defect;
+    project_worktree;
   }
 
 (* --- envelopes --- *)
@@ -442,12 +446,16 @@ let list_cursor_make cursor =
     @ (match cursor.directory with
        | Some directory -> [ ("directory", Json.String directory) ]
        | None -> [])
-    @ (match cursor.project with
-       | Some project -> [ ("project", Json.String project) ]
-       | None -> [])
-    @ (match cursor.subpath with
-       | Some subpath -> [ ("subpath", Json.String subpath) ]
-       | None -> [])
+    (* ListCursorInput is a union tried directory-first
+       (schema/session.ts): with a directory the project/subpath
+       keys are excess and stripped on encode, even though the
+       first page's store query applied them. *)
+    @ (match (cursor.directory, cursor.project) with
+       | None, Some project -> [ ("project", Json.String project) ]
+       | _ -> [])
+    @ (match (cursor.directory, cursor.project, cursor.subpath) with
+       | None, Some _, Some subpath -> [ ("subpath", Json.String subpath) ]
+       | _ -> [])
     @ [
         ( "anchor",
           Json.Object
@@ -464,67 +472,120 @@ let list_cursor_make cursor =
   in
   base64url_encode (Json.to_string (Json.Object fields))
 
+(* ListCursor.parse (schema/session.ts): base64url JSON decoded
+   against the ListCursorInput union -- directory variant first,
+   then project (+ optional subpath), then bare filter. Struct
+   excess keys are stripped, so keys outside the matched variant
+   (including wrongly-typed ones) are ignored; the shared filter
+   fields and the anchor must decode strictly. Optional fields
+   accept an absent key or JSON null (Schema.optional encoded
+   form). Duplicate JSON keys keep the last value (JSON.parse). *)
 let list_cursor_parse raw =
+  let invalid = Error "Invalid cursor" in
   match base64url_decode raw with
-  | None -> Error "Invalid cursor"
+  | None -> invalid
   | Some text -> (
       match Json.parse text with
-      | Error _ -> Error "Invalid cursor"
-      | Ok json -> (
-          let anchor = Json.find "anchor" json in
-          match anchor with
-          | Some anchor -> (
-              match
-                ( Json.find "id" anchor,
-                  Json.find "time" anchor,
-                  Json.find "direction" anchor )
-              with
-              | Some (Json.String id), Some time, Some (Json.String direction)
-                when direction = "previous" || direction = "next" -> (
-                  match Json.as_float time with
-                  | Some anchor_time ->
-                      let order =
-                        match Json.find "order" json with
-                        | Some (Json.String ("asc" | "desc" as order)) ->
-                            Some order
-                        | _ -> None
-                      in
-                      Ok
-                        {
-                          search =
-                            (match Json.find "search" json with
-                             | Some (Json.String s) -> Some s
-                             | _ -> None);
-                          order;
-                          parent_id =
-                            (match Json.find "parentID" json with
-                             | Some (Json.String "null") -> Some None
-                             | Some (Json.String parent) -> Some (Some parent)
-                             | _ -> None);
-                          archived =
-                            (match Json.find "archived" json with
-                             | Some (Json.String "true") -> Some true
-                             | Some (Json.String "false") -> Some false
-                             | _ -> None);
-                          directory =
-                            (match Json.find "directory" json with
-                             | Some (Json.String s) -> Some s
-                             | _ -> None);
-                          project =
-                            (match Json.find "project" json with
-                             | Some (Json.String s) -> Some s
-                             | _ -> None);
-                          subpath =
-                            (match Json.find "subpath" json with
-                             | Some (Json.String s) -> Some s
-                             | _ -> None);
-                          anchor_id = id;
-                          anchor_time;
-                          anchor_direction = direction;
-                        }
-                  | None -> Error "Invalid cursor")
-              | _ -> Error "Invalid cursor")
-          | None -> Error "Invalid cursor"))
+      | Error _ -> invalid
+      | Ok (Json.Object fields) -> (
+          let find name =
+            List.fold_left
+              (fun acc (key, value) ->
+                if key = name then Some value else acc)
+              None fields
+          in
+          let anchor =
+            match find "anchor" with
+            | Some (Json.Object anchor_fields) -> (
+                let afind name =
+                  List.fold_left
+                    (fun acc (key, value) ->
+                      if key = name then Some value else acc)
+                    None anchor_fields
+                in
+                match (afind "id", afind "time", afind "direction") with
+                | Some (Json.String id), Some time,
+                  Some (Json.String direction)
+                  when String.length id >= 3
+                       && String.sub id 0 3 = "ses"
+                       && (direction = "previous" || direction = "next") -> (
+                    match Json.as_float time with
+                    | Some anchor_time when Float.is_finite anchor_time ->
+                        Some (id, anchor_time, direction)
+                    | _ -> None)
+                | _ -> None)
+            | _ -> None
+          in
+          (* Shared ListFilterFields: [Some value] decodes, [None]
+             fails the whole cursor. *)
+          let order =
+            match find "order" with
+            | None | Some Json.Null -> Some None
+            | Some (Json.String ("asc" | "desc" as order)) -> Some (Some order)
+            | Some _ -> None
+          in
+          let search =
+            match find "search" with
+            | None | Some Json.Null -> Some None
+            | Some (Json.String search) -> Some (Some search)
+            | Some _ -> None
+          in
+          let parent_id =
+            match find "parentID" with
+            | None | Some Json.Null -> Some None
+            | Some (Json.String "null") -> Some (Some None)
+            | Some (Json.String parent)
+              when String.length parent >= 3
+                   && String.sub parent 0 3 = "ses" ->
+                Some (Some (Some parent))
+            | Some _ -> None
+          in
+          let archived =
+            match find "archived" with
+            | None | Some Json.Null -> Some None
+            | Some (Json.String "true") -> Some (Some true)
+            | Some (Json.String "false") -> Some (Some false)
+            | Some _ -> None
+          in
+          match (anchor, order, search, parent_id, archived) with
+          | Some (anchor_id, anchor_time, anchor_direction), Some order,
+            Some search, Some parent_id, Some archived ->
+              let directory, project, subpath =
+                match find "directory" with
+                | Some (Json.String directory) ->
+                    (Some directory, None, None)
+                | _ -> (
+                    match find "project" with
+                    | Some (Json.String project) ->
+                        let subpath =
+                          match find "subpath" with
+                          | Some (Json.String subpath) -> Some (Some subpath)
+                          | None | Some Json.Null -> Some None
+                          | Some _ -> None
+                        in
+                        (match subpath with
+                         | Some subpath -> (None, Some project, subpath)
+                         | None -> (None, None, None))
+                    | _ -> (None, None, None))
+              in
+              (* A project variant with a wrongly-typed subpath
+                 falls through to the bare variant: project and
+                 subpath are stripped there. *)
+              Ok
+                {
+                  search;
+                  order;
+                  parent_id;
+                  archived;
+                  directory;
+                  project;
+                  subpath;
+                  anchor_id;
+                  anchor_time;
+                  anchor_direction;
+                }
+          | _ -> invalid)
+      | Ok _ -> invalid)
 
 (* --- session list --- *)
 
@@ -533,55 +594,83 @@ let duplicate_query request name =
   > 1
 
 let session_list ctx request =
-  let* () =
-    if duplicate_query request "limit" then
-      Error (kind_error "Query" "Expected string\n  at [\"limit\"]")
+  (* SessionsQuery decode (protocol/groups/session.ts) runs before
+     the handler in schema field order -- limit, order, search,
+     parentID, archived, directory, project, subpath, cursor -- so
+     an invalid filter is a 400 even beside a cursor that would
+     make the handler ignore it, and a repeated parameter decodes
+     as an array where a string is expected. *)
+  let q name = Http_server.query_param request name in
+  let q_dup name =
+    if duplicate_query request name then
+      Error
+        (kind_error "Query"
+           (Printf.sprintf "Expected string\n  at [%S]" name))
     else Ok ()
   in
+  let* () = q_dup "limit" in
+  (* limit: NumberFromString then PositiveInt -- JS Number parsing
+     (1e3, 0x10, surrounding space), integer-valued, greater than 0,
+     no upper bound. *)
+  let* limit =
+    match q "limit" with
+    | None -> Ok 50
+    | Some raw -> (
+        match Http_server.js_number_of_string raw with
+        | Some value when Float.is_finite value && Float.is_integer value ->
+            if value <= 0. then
+              Error
+                (kind_error "Query"
+                   "Expected a value greater than 0\n  at [\"limit\"]")
+            else if value >= float_of_int (max_int / 2) then Ok max_int
+            else Ok (int_of_float value)
+        | _ ->
+            Error
+              (kind_error "Query" "Expected an integer\n  at [\"limit\"]"))
+  in
+  let* () = q_dup "order" in
   let* () =
-    match Http_server.query_param request "archived" with
-    | None | Some "true" | Some "false" -> Ok ()
+    match q "order" with
+    | None | Some "asc" | Some "desc" -> Ok ()
     | Some _ ->
         Error
-          (kind_error "Query"
-             "Expected \"true\" | \"false\"\n  at [\"archived\"]")
+          (kind_error "Query" "Expected \"asc\" | \"desc\"\n  at [\"order\"]")
   in
+  let* () = q_dup "search" in
+  let* () = q_dup "parentID" in
   let* () =
-    match Http_server.query_param request "parentID" with
+    match q "parentID" with
     | None | Some "null" -> Ok ()
-    | Some id
-      when String.length id >= 3 && String.sub id 0 3 = "ses" ->
+    | Some id when String.length id >= 3 && String.sub id 0 3 = "ses" ->
         Ok ()
     | Some _ ->
         Error
           (kind_error "Query"
              "Expected a string starting with \"ses\"\n  at [\"parentID\"]")
   in
-  let order =
-    match Http_server.query_param request "order" with
-    | None | Some "desc" -> Ok Session_store.Desc
-    | Some "asc" -> Ok Session_store.Asc
+  let* () = q_dup "archived" in
+  let* () =
+    match q "archived" with
+    | None | Some "true" | Some "false" -> Ok ()
     | Some _ ->
         Error
           (kind_error "Query"
-             "Expected \"asc\" | \"desc\"\n  at [\"order\"]")
+             "Expected \"true\" | \"false\"\n  at [\"archived\"]")
   in
-  let* _order_query = order in
-  let* limit = query_int request "limit" in
-  let limit = Option.value limit ~default:50 in
-  if limit < 1 then
-    Error (kind_error "Query" "Expected a value greater than 0\n  at [\"limit\"]")
-  else
-    (* Cursor carries all filters + order + anchor (schema/session.ts);
-       with a cursor, query filters other than limit are ignored. *)
-    let cursor =
-      match Http_server.query_param request "cursor" with
-      | None -> Ok None
-      | Some raw -> (
-          match list_cursor_parse raw with
-          | Ok cursor -> Ok (Some cursor)
-          | Error _ -> Error (invalid_cursor "Invalid cursor"))
-    in
+  let* () = q_dup "directory" in
+  let* () = q_dup "project" in
+  let* () = q_dup "subpath" in
+  let* () = q_dup "cursor" in
+  (* Cursor carries all filters + order + anchor (schema/session.ts);
+     with a cursor, query filters other than limit are ignored. *)
+  let cursor =
+    match q "cursor" with
+    | None -> Ok None
+    | Some raw -> (
+        match list_cursor_parse raw with
+        | Ok cursor -> Ok (Some cursor)
+        | Error _ -> Error (invalid_cursor "Invalid cursor"))
+  in
     let* cursor = cursor in
     let filters =
       match cursor with
@@ -642,13 +731,24 @@ let session_list ctx request =
         ?archived ~limit:max_int ()
       |> List.filter (fun session ->
              (* subpath="" also matches root rows: path null and
-                directory = project worktree (here: server dir). *)
+                directory = the project's worktree (store.ts
+                ProjectTable subquery; a missing project row matches
+                nothing). Without a wired project table only the
+                server's own project resolves, to the server dir. *)
              match (project, subpath) with
-             | Some _, Some "" ->
+             | Some project_id, Some "" ->
+                 let worktree =
+                   match (ctx : context).project_worktree with
+                   | Some lookup -> lookup project_id
+                   | None ->
+                       if project_id = (ctx : context).project_id then
+                         Some (ctx : context).directory
+                       else None
+                 in
                  session.Session.subpath = Some ""
                  || (session.Session.subpath = None
-                    && session.Session.location.Session.directory
-                       = (ctx : context).directory)
+                    && Some session.Session.location.Session.directory
+                       = worktree)
              | _ -> true)
     in
     (* (time_updated, id) tuple boundary in sort order. *)

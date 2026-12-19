@@ -480,24 +480,60 @@ let create store ?id ?parentID ?projectID ?agent ?model ?title ?location
           in
           Ok (put store session))
 
-let lowercase = String.lowercase_ascii
+(* store.ts titlePattern: a search character matches itself plus its
+   single-character lower/upper forms (JS toLowerCase/toUpperCase,
+   multi-character forms dropped); % and _ are the only wildcards.
+   Lowercase reuses Fuzzy.lowercase_cp's ranges; uppercase mirrors
+   them plus the single-character specials. *)
+let uppercase_cp cp =
+  if cp >= 0x61 && cp <= 0x7A then [ cp - 32 ]
+  else if cp = 0xDF then [ 0x53; 0x53 ] (* ß -> SS, dropped by caller *)
+  else if cp = 0x131 then [ 0x49 ] (* ı -> I *)
+  else if cp = 0x17F then [ 0x53 ] (* ſ -> S *)
+  else if cp >= 0xE0 && cp <= 0xFE && cp <> 0xF7 then [ cp - 32 ]
+  else if cp = 0xFF then [ 0x178 ]
+  else if cp = 0xB5 then [ 0x39C ] (* µ -> Μ *)
+  else if cp >= 0x101 && cp <= 0x12F && cp mod 2 = 1 then [ cp - 1 ]
+  else if cp >= 0x133 && cp <= 0x137 && cp mod 2 = 1 then [ cp - 1 ]
+  else if cp >= 0x13A && cp <= 0x148 && cp mod 2 = 0 then [ cp - 1 ]
+  else if cp >= 0x14B && cp <= 0x177 && cp mod 2 = 1 then [ cp - 1 ]
+  else if cp >= 0x17A && cp <= 0x17E && cp mod 2 = 0 then [ cp - 1 ]
+  else if cp >= 0x3B1 && cp <= 0x3C1 then [ cp - 32 ]
+  else if cp = 0x3C2 then [ 0x3A3 ] (* ς -> Σ *)
+  else if cp >= 0x3C3 && cp <= 0x3CB then [ cp - 32 ]
+  else if cp >= 0x450 && cp <= 0x45F then [ cp - 80 ]
+  else if cp >= 0x430 && cp <= 0x44F then [ cp - 32 ]
+  else if cp >= 0xFF41 && cp <= 0xFF5A then [ cp - 32 ]
+  else [ cp ]
 
-(* % matches any run, _ matches one character, case-insensitive,
-   as in the original title search. *)
+let title_case_variants cp =
+  let single = function [ one ] -> [ one ] | _ -> [] in
+  List.fold_left
+    (fun acc variant ->
+      if List.mem variant acc then acc else acc @ [ variant ])
+    []
+    ([ cp ] @ single (Fuzzy.lowercase_cp cp) @ single (uppercase_cp cp))
+
+(* % matches any run, _ matches one character (code point),
+   case-insensitive, as in the original title search. *)
 let title_matches search title =
-  let pattern = lowercase search and text = lowercase title in
-  let plen = String.length pattern and tlen = String.length text in
+  let pattern = Array.of_list (Fuzzy.codepoints search) in
+  let text = Array.of_list (Fuzzy.codepoints title) in
+  let plen = Array.length pattern and tlen = Array.length text in
   let rec go pi ti =
     if pi = plen then ti = tlen
     else
-      match pattern.[pi] with
-      | '%' ->
+      match pattern.(pi) with
+      | 0x25 (* % *) ->
           let rec try_from k =
             k <= tlen && (go (pi + 1) k || try_from (k + 1))
           in
           try_from ti
-      | '_' -> ti < tlen && go (pi + 1) (ti + 1)
-      | c -> ti < tlen && text.[ti] = c && go (pi + 1) (ti + 1)
+      | 0x5F (* _ *) -> ti < tlen && go (pi + 1) (ti + 1)
+      | cp ->
+          ti < tlen
+          && List.mem text.(ti) (title_case_variants cp)
+          && go (pi + 1) (ti + 1)
   in
   go 0 0
 

@@ -2287,27 +2287,28 @@ let get_session_metadata store session_id =
       Ok (Some session)
 
 (* store.ts titlePattern: % -> *, _ -> ?, cased letters become a
-   case class, GLOB metacharacters stay literal. ASCII case folding
-   here; the original also folds single-char Unicode case forms. *)
+   case class of their single-character case forms, GLOB
+   metacharacters stay literal. *)
 let title_pattern search =
   let buf = Buffer.create (String.length search + 2) in
   Buffer.add_char buf '*';
-  String.iter
-    (fun c ->
-      match c with
-      | '%' -> Buffer.add_char buf '*'
-      | '_' -> Buffer.add_char buf '?'
-      | ('a' .. 'z' | 'A' .. 'Z') as c ->
+  List.iter
+    (fun cp ->
+      match cp with
+      | 0x25 (* % *) -> Buffer.add_char buf '*'
+      | 0x5F (* _ *) -> Buffer.add_char buf '?'
+      | 0x2A | 0x3F | 0x5B (* * ? [ *) ->
           Buffer.add_char buf '[';
-          Buffer.add_char buf (Char.lowercase_ascii c);
-          Buffer.add_char buf (Char.uppercase_ascii c);
+          Fuzzy.encode_cp buf cp;
           Buffer.add_char buf ']'
-      | ('*' | '?' | '[') as c ->
-          Buffer.add_char buf '[';
-          Buffer.add_char buf c;
-          Buffer.add_char buf ']'
-      | c -> Buffer.add_char buf c)
-    search;
+      | cp -> (
+          match Session_store.title_case_variants cp with
+          | [ _ ] -> Fuzzy.encode_cp buf cp
+          | variants ->
+              Buffer.add_char buf '[';
+              List.iter (Fuzzy.encode_cp buf) variants;
+              Buffer.add_char buf ']'))
+    (Fuzzy.codepoints search);
   Buffer.add_char buf '*';
   Buffer.contents buf
 
