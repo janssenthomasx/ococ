@@ -13351,7 +13351,11 @@ let mini_live_terminal ctx ~options session =
                       ~session_id:session.Session.id
                       {
                         Goal_wire.text;
-                        files = [];
+                        files =
+                          List.map Acp.json_of_message
+                            (Option.value
+                               (Prompt_attach.files_json request.files)
+                               ~default:[]);
                         agents = [];
                         skills = [];
                         delivery =
@@ -13533,8 +13537,12 @@ let mini_live_terminal ctx ~options session =
                               text =
                                 Printf.sprintf
                                   "Settings\nverbosity quiet\nthinking \
-                                   hide\ntools hide\nshell_output %s\n\
+                                   %s\ntools %s\nshell_output %s\n\
                                    turn_summary %s"
+                                  (if options.Mini.thinking_show then "show"
+                                   else "hide")
+                                  (if options.Mini.tools_show then "show"
+                                   else "hide")
                                   (if options.Mini.shell_output_show then
                                      "show"
                                    else "hide")
@@ -13868,22 +13876,64 @@ let mini_command args =
                    close_context ctx;
                    Mini.fail message
                | Ok session ->
+               (* handlers/mini.ts + cli config: replay/replayLimit
+                  resolve flag ?? config.mini.* (cli.json merged with
+                  OPENCODE_CLI_CONFIG_CONTENT); the other mini
+                  settings come from the same config section. The
+                  last of --replay/--no-replay wins, as the boolean
+                  flag's final occurrence. *)
+               let flag_replay =
+                 List.fold_left
+                   (fun acc arg ->
+                     match arg with
+                     | "--replay" -> Some true
+                     | "--no-replay" -> Some false
+                     | _ -> acc)
+                   None args
+               in
+               let cli_config_text path =
+                 try
+                   let ic = open_in_bin path in
+                   let text =
+                     really_input_string ic (in_channel_length ic)
+                   in
+                   close_in ic;
+                   Some text
+                 with Sys_error _ -> None
+               in
+               let mini_config =
+                 let paths = Global_paths.current () in
+                 let file =
+                   Option.bind
+                     (cli_config_text
+                        (Filename.concat paths.Global_paths.config
+                           "cli.json"))
+                     Mini.mini_config_of_text
+                 in
+                 let content =
+                   match Sys.getenv_opt "OPENCODE_CLI_CONFIG_CONTENT" with
+                   | Some text when text <> "" ->
+                       Mini.mini_config_of_text text
+                   | _ -> None
+                 in
+                 Mini.merge_mini_config file content
+               in
                let options =
-                 {
-                   Mini.default_options with
-                   continue_ =
-                     has_bool parsed "--continue" || has_bool parsed "-c";
-                   session_id = value_of parsed "--session";
-                   fork = has_bool parsed "--fork";
-                   replay = not (has_bool parsed "--no-replay");
-                   replay_limit;
-                   model = value_of parsed "--model";
-                   agent = value_of parsed "--agent";
-                   prompt = value_of parsed "--prompt";
-                   directory = Sys.getcwd ();
-                   version;
-                   demo = has_bool parsed "--demo";
-                 }
+                 Mini.apply_mini_config
+                   {
+                     Mini.default_options with
+                     continue_ =
+                       has_bool parsed "--continue" || has_bool parsed "-c";
+                     session_id = value_of parsed "--session";
+                     fork = has_bool parsed "--fork";
+                     model = value_of parsed "--model";
+                     agent = value_of parsed "--agent";
+                     prompt = value_of parsed "--prompt";
+                     directory = Sys.getcwd ();
+                     version;
+                     demo = has_bool parsed "--demo";
+                   }
+                   mini_config ~flag_replay ~flag_replay_limit:replay_limit
                in
                let code = mini_live_terminal ctx ~options session in
                persist_session ctx session;
@@ -18415,9 +18465,42 @@ let acp_command args =
                           ?usage:acp_usage ())))
           in
           (* acp/catalog.ts: models/modes/commands for
-             configOptions + available_commands_update. *)
-          let acp_catalog () =
+             configOptions + available_commands_update, loaded
+             per session location (catalog.get(cwd)): agents,
+             commands and skills come from that directory's
+             config discovery, not the process startup directory.
+             Models stay on the live ctx catalog (provider config
+             overlay is not re-derived per location). *)
+          let acp_catalog ~cwd =
             ensure_catalog ctx;
+            let paths = Global_paths.current () in
+            let config, config_entries, agents =
+              if
+                Acp.resolve_directory cwd
+                = Acp.resolve_directory (Sys.getcwd ())
+              then (ctx.config, ctx.config_entries, ctx.agents)
+              else
+                try
+                  let sources = discover_sources paths cwd in
+                  let loaded =
+                    Config_load.load
+                      ?content:(Sys.getenv_opt "OPENCODE_CONFIG_CONTENT")
+                      ~paths ~sources ~start:cwd ()
+                  in
+                  let entries =
+                    insert_remote_entries loaded.Config_load.entries
+                  in
+                  let agents =
+                    Agent.apply_documents ~home:paths.home
+                      (Agent.registry_of
+                         (Agent.builtins ~home:paths.home
+                            ~full_codemode:(flag_of ctx "full_codemode")
+                            ()))
+                      (agent_documents entries)
+                  in
+                  (loaded.Config_load.config, entries, agents)
+                with _ -> (ctx.config, ctx.config_entries, ctx.agents)
+            in
             let available =
               Models_catalog.available_catalog ~getenv:Sys.getenv_opt
                 ~connected_ids:ctx.connected_ids ctx.catalog
@@ -18448,7 +18531,7 @@ let acp_command args =
                      })
             in
             let modes =
-              Agent.list ctx.agents
+              Agent.list agents
               |> List.filter (fun (agent : Agent.info) ->
                      (agent.mode = Agent.Primary || agent.mode = Agent.All)
                      && not agent.hidden)
@@ -18470,7 +18553,7 @@ let acp_command args =
             let acp_commands =
               Server_seed.commands_with
                 ~plugin_commands:ctx.plugin_commands
-                ~entries:ctx.config_entries ~mcp_prompts ctx.config
+                ~entries:config_entries ~mcp_prompts config
               |> List.filter_map (fun command ->
                      match Json.find "name" command with
                      | Some (Json.String name) when name <> "compact" ->
@@ -18489,25 +18572,49 @@ let acp_command args =
                   else
                     Some
                       (skill.id, Option.value skill.description ~default:""))
-                (skills_of ctx)
+                (skills_of ~directory:cwd ctx)
             in
             {
               Acp.models;
               modes;
+              (* catalog.ts read: the preferred default (the
+                 location config's model, else model.default) when
+                 it is in the enabled list, else the first model. *)
               default_model =
-                (match Models_catalog.available_models available with
-                | model :: _ -> Some (model.provider_id, model.id)
-                | [] -> None);
+                (let preferred =
+                   match config.Config.model with
+                   | Some (ref : Model_ref.t) ->
+                       Some (ref.provider_id, ref.model_id)
+                   | None ->
+                       Option.map
+                         (fun (ref : Message.model_ref) ->
+                           (ref.providerID, ref.id))
+                         (default_model_ref ctx)
+                 in
+                 match preferred with
+                 | Some (provider_id, model_id)
+                   when List.exists
+                          (fun (model : Acp.catalog_model) ->
+                            model.provider_id = provider_id
+                            && model.model_id = model_id)
+                          models ->
+                     preferred
+                 | _ -> (
+                     match models with
+                     | model :: _ ->
+                         Some (model.provider_id, model.model_id)
+                     | [] -> None));
               default_mode =
                 Option.map
                   (fun (agent : Agent.info) -> agent.id)
-                  (Agent.selected_default ctx.agents);
+                  (Agent.selected_default agents);
               commands = acp_commands;
               skills = acp_skills;
             }
           in
           let server =
-            Acp.create_server ~version ~turn ~catalog:acp_catalog
+            Acp.create_server ~version ~turn
+              ~catalog_for:(fun ~cwd -> Ok (acp_catalog ~cwd))
               ~store:ctx.store ~persist:(persist_session ctx)
               ?db:(Option.map Store_wiring.db ctx.wired) ()
           in

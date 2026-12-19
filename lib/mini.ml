@@ -42,6 +42,9 @@ type options = {
      turn_summary show (default) / hide *)
   shell_output_show : bool;
   turn_summary_show : bool;
+  (* runtime.boot.ts resolveMiniSettings: thinking show, tools hide *)
+  thinking_show : bool;
+  tools_show : bool;
 }
 
 let default_options =
@@ -63,9 +66,167 @@ let default_options =
     demo = false;
     shell_output_show = false;
     turn_summary_show = true;
+    thinking_show = true;
+    tools_show = false;
   }
 
 let default_replay_limit = 200
+
+(* cli config mini section (tui/src/config/index.tsx Info.mini +
+   cli/src/config/config.ts merge): cli.json deep-merged with
+   OPENCODE_CLI_CONFIG_CONTENT (content wins per key, records merge
+   recursively). A document whose mini section fails the schema
+   (wrong literal/bool, replay_limit not a positive int) fails the
+   whole Info decode in the original, so that document drops out
+   and the other one stands. Unknown keys are ignored here (the
+   schema decode is the boundary for the fields mini reads). *)
+type mini_config = {
+  cfg_replay : bool option;
+  cfg_replay_limit : int option;
+  cfg_mono : bool option;
+  cfg_footer_show : bool option;
+  cfg_splash_show : bool option;
+  cfg_shell_output_show : bool option;
+  cfg_turn_summary_show : bool option;
+  cfg_thinking_show : bool option;
+  cfg_tools_show : bool option;
+}
+
+let empty_mini_config =
+  {
+    cfg_replay = None;
+    cfg_replay_limit = None;
+    cfg_mono = None;
+    cfg_footer_show = None;
+    cfg_splash_show = None;
+    cfg_shell_output_show = None;
+    cfg_turn_summary_show = None;
+    cfg_thinking_show = None;
+    cfg_tools_show = None;
+  }
+
+(* Some config when the document is a record whose mini section
+   (if present) is schema-valid; None when it drops out. *)
+let mini_config_of_json = function
+  | Json.Object fields -> (
+      match List.assoc_opt "mini" fields with
+      | None -> Some empty_mini_config
+      | Some (Json.Object mini) ->
+          let valid = ref true in
+          let show_hide key =
+            match List.assoc_opt key mini with
+            | None -> None
+            | Some (Json.String "show") -> Some true
+            | Some (Json.String "hide") -> Some false
+            | Some _ ->
+                valid := false;
+                None
+          in
+          let bool_field key =
+            match List.assoc_opt key mini with
+            | None -> None
+            | Some (Json.Bool value) -> Some value
+            | Some _ ->
+                valid := false;
+                None
+          in
+          let replay_limit =
+            match List.assoc_opt "replay_limit" mini with
+            | None -> None
+            | Some (Json.Number text) -> (
+                match int_of_string_opt text with
+                | Some n when n > 0 -> Some n
+                | _ ->
+                    valid := false;
+                    None)
+            | Some _ ->
+                valid := false;
+                None
+          in
+          (* work_spinner is schema-checked even though the pure
+             renderer does not animate it yet *)
+          (match List.assoc_opt "work_spinner" mini with
+           | None -> ()
+           | Some (Json.String value)
+             when List.mem value
+                    [
+                      "block-soft-slide"; "block-soft-sweep";
+                      "block-low-comet"; "block-low-duet"; "block-shuttle";
+                      "block-bridge"; "block-squeeze"; "small-toggle";
+                      "square-toggle"; "grow-shrink"; "quadrant-orbit";
+                      "crosshatch"; "density-wave"; "seed";
+                    ] ->
+               ()
+           | Some _ -> valid := false);
+          let config =
+            {
+              cfg_replay = bool_field "replay";
+              cfg_replay_limit = replay_limit;
+              cfg_mono = bool_field "mono";
+              cfg_footer_show = show_hide "footer";
+              cfg_splash_show = show_hide "splash";
+              cfg_shell_output_show = show_hide "shell_output";
+              cfg_turn_summary_show = show_hide "turn_summary";
+              cfg_thinking_show = show_hide "thinking";
+              cfg_tools_show = show_hide "tools";
+            }
+          in
+          if !valid then Some config else None
+      | Some _ -> None)
+  | _ -> None
+
+let mini_config_of_text text =
+  match Json.parse text with
+  | Ok json -> mini_config_of_json json
+  | Error _ -> None
+
+(* mergeRecords(file, content) restricted to the mini section:
+   content keys win, absent keys keep the file value. A dropped
+   (invalid) document contributes nothing. *)
+let merge_mini_config file content =
+  let pick a b = match b with Some _ -> b | None -> a in
+  let file = Option.value file ~default:empty_mini_config in
+  let content = Option.value content ~default:empty_mini_config in
+  {
+    cfg_replay = pick file.cfg_replay content.cfg_replay;
+    cfg_replay_limit = pick file.cfg_replay_limit content.cfg_replay_limit;
+    cfg_mono = pick file.cfg_mono content.cfg_mono;
+    cfg_footer_show = pick file.cfg_footer_show content.cfg_footer_show;
+    cfg_splash_show = pick file.cfg_splash_show content.cfg_splash_show;
+    cfg_shell_output_show =
+      pick file.cfg_shell_output_show content.cfg_shell_output_show;
+    cfg_turn_summary_show =
+      pick file.cfg_turn_summary_show content.cfg_turn_summary_show;
+    cfg_thinking_show = pick file.cfg_thinking_show content.cfg_thinking_show;
+    cfg_tools_show = pick file.cfg_tools_show content.cfg_tools_show;
+  }
+
+(* handlers/mini.ts: replay = flag ?? config.mini.replay ?? true,
+   replayLimit = flag ?? config.mini.replay_limit; the remaining
+   settings resolve through resolveMiniSettings defaults, already
+   in [options]. *)
+let apply_mini_config options config ~flag_replay ~flag_replay_limit =
+  let or_default value current = Option.value value ~default:current in
+  {
+    options with
+    replay =
+      (match flag_replay with
+       | Some value -> value
+       | None -> or_default config.cfg_replay true);
+    replay_limit =
+      (match flag_replay_limit with
+       | Some _ -> flag_replay_limit
+       | None -> config.cfg_replay_limit);
+    mono = or_default config.cfg_mono options.mono;
+    footer_show = or_default config.cfg_footer_show options.footer_show;
+    splash_show = or_default config.cfg_splash_show options.splash_show;
+    shell_output_show =
+      or_default config.cfg_shell_output_show options.shell_output_show;
+    turn_summary_show =
+      or_default config.cfg_turn_summary_show options.turn_summary_show;
+    thinking_show = or_default config.cfg_thinking_show options.thinking_show;
+    tools_show = or_default config.cfg_tools_show options.tools_show;
+  }
 let history_limit = 200
 let textarea_max_rows = 6
 let footer_menu_rows = 8
@@ -115,6 +276,11 @@ type state = {
   history : string list; (* prompt history, chronological *)
   history_index : int option;
   history_draft : string;
+  (* Pasted file attachments (footer.prompt.tsx draftParts file
+     parts): chips whose label text sits in [input]; synced against
+     the input text at submit (syncParts drops a chip whose label
+     was edited away). *)
+  attachments : Tui_input.file_chip list;
 }
 
 let trim = String.trim
@@ -178,41 +344,207 @@ let take_last limit list =
   if len <= limit then list
   else List.filteri (fun i _ -> i >= len - limit) list
 
-let entry_of_message message =
-  let kind =
-    match Message.type_name message with
-    | "user" -> User
-    | "assistant" -> Assistant
-    | "system" | "synthetic" -> System
-    | _ -> System
-  in
-  { kind; text = Message.text_of message }
+(* stream-v2.transport.ts renderMessage over the projected
+   messages: only user/assistant/compaction/skill/shell replay
+   (bookkeeping rows render nothing and do not count toward the
+   limit); user text renders when non-blank, then one image entry
+   per visible image attachment (stream-v2.image.ts
+   userImageCommits, deduplicated by mime+name+mention+data);
+   skill rows only with tools shown; assistant text is suppressed
+   when the message has tools and tools are hidden, reasoning only
+   with thinking shown, tool rows only with tools shown, and the
+   settled error last. *)
+let file_json_string files key =
+  match files with
+  | Message.Object fields -> (
+      match List.assoc_opt key fields with
+      | Some (Message.String value) -> Some value
+      | _ -> None)
+  | _ -> None
 
-(* Replay restores session history into scrollback on resume/resize,
-   limited to the newest replay-limit messages (default 200). With
-   --no-replay the scrollback starts empty. *)
+let user_image_entries files =
+  let images =
+    Option.value files ~default:[]
+    |> List.filter_map (fun file ->
+           match file_json_string file "uri" with
+           | Some uri
+             when String.length uri > 11
+                  && String.sub uri 0 11 = "data:image/" ->
+               let mime =
+                 match String.index_opt uri ';' with
+                 | Some i -> String.sub uri 5 (i - 5)
+                 | None -> "image/png"
+               in
+               let mention =
+                 match file with
+                 | Message.Object fields -> (
+                     match List.assoc_opt "mention" fields with
+                     | Some mention -> file_json_string mention "text"
+                     | None -> None)
+                 | _ -> None
+               in
+               Some (mime, file_json_string file "name", mention, uri)
+           | _ -> None)
+  in
+  let deduped =
+    List.fold_left
+      (fun acc ((mime, name, mention, uri) as image) ->
+        (* deduplicateVisibleImages: only mention-carrying inline
+           images dedupe, on mime+name+mention+payload *)
+        if
+          mention <> None
+          && List.exists
+               (fun (m, n, t, u) -> m = mime && n = name && t = mention && u = uri)
+               acc
+        then acc
+        else acc @ [ image ])
+      [] images
+  in
+  List.mapi
+    (fun index (_mime, name, mention, _uri) ->
+      {
+        kind = User;
+        text =
+          (match (name, mention) with
+           | Some name, _ -> name
+           | None, Some mention -> mention
+           | None, None -> Printf.sprintf "[Image %d]" (index + 1));
+      })
+    deduped
+
+let entries_of_message options message =
+  match message with
+  | Message.User { text; files; _ } ->
+      (if trim text = "" then [] else [ { kind = User; text } ])
+      @ user_image_entries files
+  | Message.Skill { name; _ } ->
+      if options.tools_show then
+        [ { kind = System; text = Printf.sprintf "\xe2\x86\x92 Skill \"%s\"" name } ]
+      else []
+  | Message.Shell { command; status; exit; output; _ } ->
+      let start = [ { kind = System; text = "$ " ^ command } ] in
+      let body =
+        match output with
+        | Some output when options.shell_output_show && output.output <> "" ->
+            [ { kind = System; text = String.trim output.output } ]
+        | _ -> []
+      in
+      let terminal =
+        if status = "exited" && exit = Some 0. then []
+        else if status = "exited" then
+          [
+            {
+              kind = Error_entry;
+              text =
+                Printf.sprintf "Shell exited with code %s"
+                  (match exit with
+                   | Some code -> string_of_int (int_of_float code)
+                   | None -> "unknown");
+            };
+          ]
+        else if status = "running" then []
+        else [ { kind = Error_entry; text = "Shell " ^ status } ]
+      in
+      start @ body @ terminal
+  | Message.Compaction { status; _ } -> (
+      let header = { kind = System; text = "Compaction" } in
+      match status with
+      | Message.Compaction_failed { error; _ } ->
+          if error.Message.type_ = "aborted" then []
+          else [ header; { kind = Error_entry; text = error.message } ]
+      | Message.Compaction_running { summary }
+      | Message.Compaction_completed { summary; _ } ->
+          header
+          :: (if summary = "" then []
+              else [ { kind = Assistant; text = summary } ]))
+  | Message.Assistant { content; error; _ } ->
+      let has_tools =
+        List.exists
+          (function Message.Tool _ -> true | _ -> false)
+          content
+      in
+      let entries =
+        List.filter_map
+          (function
+            | Message.Text { text; _ } ->
+                if text = "" || (has_tools && not options.tools_show) then
+                  None
+                else Some { kind = Assistant; text }
+            | Message.Reasoning { text; _ } ->
+                if trim text = "" || not options.thinking_show then None
+                else
+                  Some
+                    {
+                      kind = Reasoning;
+                      text =
+                        (if
+                           String.length text >= 9
+                           && String.sub text 0 9 = "Thinking:"
+                         then text
+                         else "Thinking: " ^ text);
+                    }
+            | Message.Tool { name; _ } ->
+                if options.tools_show then Some { kind = Tool; text = name }
+                else None
+            | Message.Compaction_part _ -> None)
+          content
+      in
+      entries
+      @ (match error with
+         | Some error -> [ { kind = Error_entry; text = error.message } ]
+         | None -> [])
+  | _ -> []
+
+let entry_of_message message =
+  match entries_of_message default_options message with
+  | entry :: _ -> entry
+  | [] -> { kind = System; text = Message.text_of message }
+
+(* projectedMessages: newest replay-limit replayed-type messages;
+   the paging loop only changes how many pages are fetched, never
+   which messages land. With --no-replay scrollback starts empty
+   (history is still hydrated silently in the original, so prompt
+   history and first-turn state are unaffected). *)
+let replayed_type = function
+  | "user" | "assistant" | "compaction" | "skill" | "shell" -> true
+  | _ -> false
+
 let replay_entries options session =
   if not options.replay then []
   else
     let limit =
       Option.value options.replay_limit ~default:default_replay_limit
     in
-    Session.history session |> take_last limit |> List.map entry_of_message
+    Session.history session
+    |> List.filter (fun message -> replayed_type (Message.type_name message))
+    |> take_last limit
+    |> List.concat_map (entries_of_message options)
 
+(* session.shared.ts sessionHistory: user prompts with text or a
+   file part, adjacent duplicates (text+parts) dropped, newest 200.
+   The ring stores text here; attachment chips do not restore. *)
 let prompt_history_of_session session =
   Session.history session
-  |> List.filter_map (fun message ->
-         if Message.type_name message = "user" then
-           let text = Message.text_of message in
-           if trim text = "" then None else Some text
-         else None)
+  |> List.filter_map (function
+       | Message.User { text; files; _ } ->
+           let has_file =
+             match files with Some (_ :: _) -> true | _ -> false
+           in
+           if trim text = "" && not has_file then None
+           else
+             Some
+               ( text,
+                 Option.value files ~default:[]
+                 |> List.filter_map (fun file -> file_json_string file "uri") )
+       | _ -> None)
   |> List.fold_left
-       (fun acc text ->
+       (fun acc item ->
          match List.rev acc with
-         | last :: _ when last = text -> acc
-         | _ -> acc @ [ text ])
+         | last :: _ when last = item -> acc
+         | _ -> acc @ [ item ])
        []
   |> take_last history_limit
+  |> List.map fst
 
 let create ?(options = default_options) session =
   let model, provider, variant =
@@ -243,6 +575,7 @@ let create ?(options = default_options) session =
     history = prompt_history_of_session session;
     history_index = None;
     history_draft = "";
+    attachments = [];
   }
 
 (* --- pure rendering --- *)
@@ -762,6 +1095,116 @@ let push_history state text =
           history_draft = "";
         }
 
+
+(* --- prompt attachments (footer.prompt.tsx paste/pasteAttachment) --- *)
+
+(* promptAttachmentLabel: an identical image (same uri+name) reuses
+   its existing label; otherwise [Image/PDF/Video N] past the
+   highest existing number. *)
+let attachment_label state uri name =
+  match
+    List.find_opt
+      (fun (chip : Tui_input.file_chip) -> chip.uri = uri && chip.name = name)
+      state.attachments
+  with
+  | Some chip -> Some chip.label
+  | None -> Prompt_attach.label_for state.attachments uri
+
+let attach_file state ~uri ~name ~path =
+  match attachment_label state uri name with
+  | None -> state
+  | Some label ->
+      let start = state.cursor in
+      let state = insert_at_cursor state (label ^ " ") in
+      {
+        state with
+        attachments =
+          state.attachments
+          @ [
+              {
+                Tui_input.uri;
+                name;
+                path;
+                label;
+                start;
+                stop = start + String.length label;
+              };
+            ];
+      }
+
+(* syncParts: a chip survives only while its label text is still in
+   the input; surviving mention offsets are the label's current
+   position (codepoint offsets, as the textarea extmarks report). *)
+let sync_attachments input attachments =
+  let codepoint_offset byte =
+    List.length (codepoints (String.sub input 0 byte))
+  in
+  let find_from from label =
+    let n = String.length input and m = String.length label in
+    let rec go i =
+      if i + m > n then None
+      else if String.sub input i m = label then Some i
+      else go (i + 1)
+    in
+    go from
+  in
+  let _, kept =
+    List.fold_left
+      (fun (from, acc) (chip : Tui_input.file_chip) ->
+        match find_from from chip.label with
+        | None -> (from, acc)
+        | Some byte ->
+            let start = codepoint_offset byte in
+            ( byte + String.length chip.label,
+              acc
+              @ [
+                  {
+                    chip with
+                    Tui_input.start;
+                    stop = start + String.length chip.label;
+                  };
+                ] ))
+      (0, []) attachments
+  in
+  kept
+
+(* footer.prompt.tsx paste(): shell pastes stay text; otherwise a
+   pasted local image/PDF path becomes a chip, SVG folds in as its
+   text content, anything else inserts as text. Mini never enables
+   the video branch (resolvePastedAttachments default). *)
+let paste_text state text =
+  let text = clean_text text in
+  if text = "" then state
+  else if state.mode = Shell then insert_at_cursor state text
+  else
+    match Prompt_attach.resolve_pasted text with
+    | None -> insert_at_cursor state text
+    | Some attachments ->
+        List.fold_left
+          (fun state attachment ->
+            match attachment with
+            | Prompt_attach.Svg_text { content; _ } ->
+                insert_at_cursor state content
+            | Prompt_attach.File_data { uri; filename; path } ->
+                attach_file state ~uri ~name:(Some filename)
+                  ~path:(Some path))
+          state attachments
+
+(* Empty bracketed paste reads the clipboard (onPaste with no
+   bytes): an image becomes a "clipboard" chip, unavailable in
+   shell mode with the original status wording. *)
+let paste_clipboard state =
+  match Prompt_attach.read_clipboard () with
+  | Some (Prompt_attach.Image (mime, data)) ->
+      if state.mode = Shell then
+        { state with notice = "image attachments are unavailable in shell mode" }
+      else
+        attach_file state
+          ~uri:("data:" ^ mime ^ ";base64," ^ data)
+          ~name:(Some "clipboard") ~path:None
+  | Some (Prompt_attach.Text text) -> paste_text state text
+  | None -> state
+
 let submit ?message_id ?admitted_at state =
   let text = state.input in
   if trim text = "" then
@@ -772,9 +1215,9 @@ let submit ?message_id ?admitted_at state =
     ({ state with notice = message }, Status message)
   else if state.mode <> Shell && is_exit_command text then (state, Exit)
   else if state.mode <> Shell && is_settings_command text then
-    ({ state with input = ""; cursor = 0 }, Settings)
+    ({ state with input = ""; cursor = 0; attachments = [] }, Settings)
   else if state.mode <> Shell && is_editor_command text then
-    ({ state with input = ""; cursor = 0 }, Editor)
+    ({ state with input = ""; cursor = 0; attachments = [] }, Editor)
   else if state.mode <> Shell && is_new_command text then begin
     (* /new creates a fresh session (new id, empty history); the
        old session keeps its history in the store. Clearing the
@@ -798,11 +1241,12 @@ let submit ?message_id ?admitted_at state =
         history_index = None;
         history_draft = "";
         notice = "";
+        attachments = [];
       },
       New_session )
   end
   else if state.mode <> Shell && is_compact_command text then
-    ( push_history { state with input = ""; cursor = 0 } text,
+    ( push_history { state with input = ""; cursor = 0; attachments = [] } text,
       Compact )
   else if state.mode <> Shell && is_goal_command text then
     (* server command: no user message; transport executes the
@@ -815,6 +1259,7 @@ let submit ?message_id ?admitted_at state =
           cursor = 0;
           first = false;
           notice = "";
+          attachments = [];
         }
         text
     in
@@ -833,13 +1278,18 @@ let submit ?message_id ?admitted_at state =
           first = false;
           notice = "";
           mode = Normal;
+          attachments = [];
           entries = state.entries @ [ { kind = System; text = "$ " ^ text } ];
         }
         text
     in
     (state, Shell_submit text)
   else begin
-    Session.add_user ?id:message_id ?time_created:admitted_at state.session text;
+    let files = sync_attachments text state.attachments in
+    ignore
+      (Session.add_message state.session
+         (Message.user ?id:message_id ?time_created:admitted_at
+            ?files:(Prompt_attach.files_json files) text));
     let state =
       push_history
         {
@@ -848,7 +1298,10 @@ let submit ?message_id ?admitted_at state =
           cursor = 0;
           first = false;
           notice = "";
-          entries = state.entries @ [ { kind = User; text } ];
+          attachments = [];
+          entries =
+            state.entries @ [ { kind = User; text } ]
+            @ user_image_entries (Prompt_attach.files_json files);
         }
         text
     in
@@ -859,7 +1312,8 @@ let request_exit state =
   (* prompt.clear: ctrl+c clears a live draft first; otherwise the
      two-press exit pattern (5s window in the terminal loop). *)
   if state.input <> "" then
-    ({ state with input = ""; cursor = 0; exit_armed = false }, Continue)
+    ( { state with input = ""; cursor = 0; exit_armed = false; attachments = [] },
+      Continue )
   else if state.exit_armed then (state, Exit)
   else ({ state with exit_armed = true; interrupt_armed = false }, Continue)
 
@@ -887,10 +1341,11 @@ let step state key =
   match key with
   | Eof -> (state, Exit)
   | Paste text ->
-      (* bracketed paste inserts whole, never submits per line *)
-      let text = clean_text text in
-      if text = "" then (state, Continue)
-      else (insert_at_cursor state text, Continue)
+      (* bracketed paste inserts whole, never submits per line;
+         attachment paths become chips, empty paste reads the
+         clipboard (footer.prompt.tsx onPaste) *)
+      if text = "" then (paste_clipboard state, Continue)
+      else (paste_text state text, Continue)
   | Tab -> (state, Continue)
   | Ctrl_x -> (state, Continue)
   | Ctrl_a -> ({ state with cursor = 0 }, Continue)
@@ -998,6 +1453,7 @@ let step state key =
         ( {
             state with
             input = List.nth state.history index;
+            attachments = [];
             cursor = 0;
             history_index = Some index;
             history_draft = draft;

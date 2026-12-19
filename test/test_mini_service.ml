@@ -115,8 +115,8 @@ let () =
   assert abort_shell;
   let pending =
     [
-      { S.message_id = "msg_1"; text = "a"; delivery = S.Queue; admitted_at = 1L };
-      { S.message_id = "msg_2"; text = "b"; delivery = S.Queue; admitted_at = 2L };
+      { S.message_id = "msg_1"; text = "a"; delivery = S.Queue; admitted_at = 1L; files = [] };
+      { S.message_id = "msg_2"; text = "b"; delivery = S.Queue; admitted_at = 2L; files = [] };
     ]
   in
   assert (S.pending_label pending = Some "2 pending");

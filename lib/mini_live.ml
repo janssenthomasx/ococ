@@ -21,6 +21,7 @@ type request = {
      after /new the captured object is the old conversation. *)
   session : Session.t;
   prompt : string;
+  files : Tui_input.file_chip list;
   shell : bool;
   agent : string;
   model : Message.model_ref;
@@ -144,6 +145,7 @@ let request_of_prompt state (prompt : Mini_service.prompt) =
     session_id = Session.id state.mini.Mini.session;
     session = state.mini.Mini.session;
     prompt = prompt.text;
+    files = prompt.files;
     shell = prompt.shell;
     agent = state.mini.Mini.agent;
     model = model_ref state;
@@ -168,14 +170,17 @@ let tool_entry_text name state =
       if String.trim text = "" then name else name ^ "\n" ^ text
   | Message.Error { error; _ } -> name ^ ": " ^ error.Message.message
 
-let entries_of_content content =
+let entries_of_content options content =
+  let has_tools =
+    List.exists (function Message.Tool _ -> true | _ -> false) content
+  in
   content
   |> List.filter_map (function
        | Message.Text { text; _ } ->
-           if text = "" then None
+           if text = "" || (has_tools && not options.Mini.tools_show) then None
            else Some { Mini.kind = Mini.Assistant; text }
        | Message.Reasoning { text; _ } ->
-           if String.trim text = "" then None
+           if String.trim text = "" || not options.Mini.thinking_show then None
            else
              Some
                {
@@ -188,13 +193,15 @@ let entries_of_content content =
                     else "Thinking: " ^ text);
                }
        | Message.Tool { name; state; _ } ->
-           Some { Mini.kind = Mini.Tool; text = tool_entry_text name state }
+           if options.Mini.tools_show then
+             Some { Mini.kind = Mini.Tool; text = tool_entry_text name state }
+           else None
        | Message.Compaction_part _ -> None)
 
 let live_entries state =
   match state.turn with
   | None -> []
-  | Some turn -> entries_of_content (Turn.content turn)
+  | Some turn -> entries_of_content state.mini.Mini.options (Turn.content turn)
 
 let live_message state =
   match state.turn with
@@ -216,6 +223,7 @@ let begin_prompt ?(now = Unix.gettimeofday ()) state
     {
       state.mini with
       Mini.input = prompt.text;
+      attachments = prompt.files;
       cursor = List.length (Mini.codepoints prompt.text);
       mode = (if prompt.shell then Mini.Shell else Mini.Normal);
     }
@@ -343,6 +351,7 @@ let rec promote_next_locals state =
   | next :: rest ->
       let prompt =
         Mini_service.prompt ~delivery:next.Mini_service.delivery
+          ~files:next.Mini_service.files
           ~message_id:next.Mini_service.message_id
           ~admitted_at:next.Mini_service.admitted_at next.text
       in
@@ -416,7 +425,17 @@ let interrupt_turn state =
 
 (* --- submit / queue --- *)
 
-let submit_text state ?delivery ?(shell = false) text =
+let submit_text state ?delivery ?(shell = false) ?files text =
+  let files =
+    match files with
+    | Some files -> files
+    | None ->
+        if shell then []
+        else Mini.sync_attachments text state.mini.Mini.attachments
+  in
+  let state =
+    { state with mini = { state.mini with Mini.attachments = [] } }
+  in
   (* /settings and /editor are local footer actions, never model
      prompts (footer.prompt.tsx slash actions). *)
   if
@@ -430,7 +449,7 @@ let submit_text state ?delivery ?(shell = false) text =
     ( { state with mini },
       if Mini.is_settings_command text then Settings else Editor )
   else
-  let prompt = Mini_service.prompt ~shell ?delivery text in
+  let prompt = Mini_service.prompt ~shell ~files ?delivery text in
   match Mini_service.submit_decision state.queue prompt with
   | Mini_service.Ignore ->
       let message =
@@ -450,6 +469,7 @@ let submit_text state ?delivery ?(shell = false) text =
           text;
           delivery;
           admitted_at = Message.now_ms ();
+          files;
         }
       in
       ( {

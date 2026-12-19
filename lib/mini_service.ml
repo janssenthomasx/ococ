@@ -148,6 +148,9 @@ type prompt = {
   text : string;
   shell : bool;
   has_file : bool;
+  (* Prompt file attachments (RunPrompt parts file entries),
+     carried through queue/admit so promotion sends them once. *)
+  files : Tui_input.file_chip list;
   delivery : delivery option;
   skill_command : bool;
   (* Durable admission identity (runtime.queue Admit): the user
@@ -158,9 +161,18 @@ type prompt = {
   admitted_at : int64 option;
 }
 
-let prompt ?(shell = false) ?(has_file = false) ?delivery
+let prompt ?(shell = false) ?has_file ?(files = []) ?delivery
     ?(skill_command = false) ?message_id ?admitted_at text =
-  { text; shell; has_file; delivery; skill_command; message_id; admitted_at }
+  {
+    text;
+    shell;
+    has_file = Option.value has_file ~default:(files <> []);
+    files;
+    delivery;
+    skill_command;
+    message_id;
+    admitted_at;
+  }
 
 type queue_state = {
   active : prompt option;
@@ -253,6 +265,7 @@ type queued_prompt = {
   text : string;
   delivery : delivery;
   admitted_at : int64;
+  files : Tui_input.file_chip list;
 }
 
 let pending_label queued =

@@ -117,6 +117,21 @@ let server_unavailable =
     ~data:(obj [ ("errorName", str "ServerUnavailable") ])
     "OpenCode server is unavailable"
 
+(* error.ts CatalogNotReadyError + agent.ts mapping: a catalog that
+   still has no models (or no primary agents) after the load poll
+   surfaces as a service failure, not invalid params. *)
+type catalog_not_ready_reason = Models | Agents
+
+let catalog_not_ready reason =
+  service_failure ~error_name:"CatalogNotReady"
+    (match reason with
+     | Models -> "No models are available"
+     | Agents -> "No primary agents are available")
+
+let is_catalog_not_ready error =
+  error.code = -32603
+  && field "errorName" error.data = Some (Json.String "CatalogNotReady")
+
 (* error.ts fromUnknown: never leak raw defect details. *)
 let from_unknown () = service_failure "Internal service failure"
 
@@ -268,6 +283,23 @@ let parse_cwd cwd =
 let has_glob path =
   String.contains path '*' || String.contains path '?'
 
+(* FSUtil.resolve: lexical normalization (., .., duplicate and
+   trailing slashes); catalog entries and directory dedupe key on
+   the resolved form, so /a/b, /a/b/ and /a/./b are one location. *)
+let resolve_directory path =
+  let parts =
+    String.split_on_char '/' path
+    |> List.fold_left
+         (fun acc part ->
+           match part with
+           | "" | "." -> acc
+           | ".." -> ( match acc with _ :: rest -> rest | [] -> [])
+           | part -> part :: acc)
+         []
+    |> List.rev
+  in
+  "/" ^ String.concat "/" parts
+
 let parse_directories ~cwd additional =
   match parse_cwd cwd with
   | Error e -> Error e
@@ -281,45 +313,44 @@ let parse_directories ~cwd additional =
       | None ->
           (* directories.ts: resolve each (., .., trailing slash),
              dedupe, drop the cwd root itself *)
-          let resolve path =
-            let parts =
-              String.split_on_char '/' path
-              |> List.fold_left
-                   (fun acc part ->
-                     match part with
-                     | "" | "." -> acc
-                     | ".." -> (
-                         match acc with _ :: rest -> rest | [] -> [])
-                     | part -> part :: acc)
-                   []
-              |> List.rev
-            in
-            "/" ^ String.concat "/" parts
-          in
-          let root = resolve cwd in
+          let root = resolve_directory cwd in
           let dedup =
             List.fold_left
               (fun acc d ->
-                let d = resolve d in
+                let d = resolve_directory d in
                 if d = root || List.mem d acc then acc else acc @ [ d ])
               [] additional
           in
           Ok dedup)
 
-(* service.ts supportedMcpServers: stdio (no type) and http only. *)
+(* service.ts supportedMcpServers: a server is supported iff it has
+   no [type] field at all (stdio) or [type] is exactly "http";
+   "sse", "acp" and any other present value (null, number, ...)
+   reject the whole request before any session is created/loaded.
+   A non-array mcpServers or non-object entry never reaches the
+   service in the original (the SDK schema rejects it first); it
+   is rejected here with the same field instead of being silently
+   dropped. *)
 let supported_mcp_servers params =
-  let servers = Option.value (array_field "mcpServers" params) ~default:[] in
-  let supported server =
-    match string_field "type" server with
-    | None -> true
-    | Some "http" -> true
-    | Some _ -> false
-  in
-  if List.for_all supported servers then Ok servers
-  else
+  let unsupported =
     Error
       (invalid_request ~field:"mcpServers"
          "Only stdio and HTTP MCP servers are supported")
+  in
+  match field "mcpServers" params with
+  | None -> Ok []
+  | Some (Json.Array servers) ->
+      let supported server =
+        match server with
+        | Json.Object _ -> (
+            match field "type" server with
+            | None -> true
+            | Some (Json.String "http") -> true
+            | Some _ -> false)
+        | _ -> false
+      in
+      if List.for_all supported servers then Ok servers else unsupported
+  | Some _ -> unsupported
 
 (* --- prompt content (acp/prompt.ts, content.ts subset) --- *)
 
@@ -760,8 +791,12 @@ type turn =
   (Json.t, rpc_error) result
 
 (* acp/catalog.ts Catalog + config-option.ts: models/modes the
-   client can pick from, wired by cli.ml from the live catalog.
-   Empty lists keep the injected config_options seam (tests). *)
+   client can pick from. The catalog is location-scoped: the host
+   wires [catalog_for] (cli.ml) to load it for a session cwd, and
+   entries are cached per resolved cwd like catalog.ts. The plain
+   [catalog] seam stays for tests that inject a fixed catalog;
+   with no [catalog_for] there is no location and no NotReady
+   gate, matching the injected config_options seam. *)
 type catalog_model = {
   provider_id : string;
   provider_name : string;
@@ -792,6 +827,14 @@ let empty_catalog =
 type server = {
   version : string;
   catalog : unit -> catalog;
+  (* catalog.ts Interface.get/reload, host-wired per location. *)
+  catalog_for : (cwd:string -> (catalog, rpc_error) result) option;
+  catalog_entries : (string, catalog) Hashtbl.t;
+  catalog_mutex : Mutex.t;
+  (* catalog.ts poll: retry a NotReady load every 25ms for up to
+     5s while a cold location activates. *)
+  catalog_poll_spacing : float;
+  catalog_poll_budget : float;
   store : Session_store.t;
   attached : (string, attached) Hashtbl.t;
   mutable capabilities : capabilities;
@@ -844,11 +887,17 @@ type server = {
 }
 
 let create_server ?(version = default_version) ?(config_options = fun _ -> [])
-    ?(catalog = fun () -> empty_catalog) ?store ?(persist = fun _ -> ()) ?db
-    ~turn () =
+    ?(catalog = fun () -> empty_catalog) ?catalog_for
+    ?(catalog_poll = (0.025, 5.0)) ?store ?(persist = fun _ -> ()) ?db ~turn
+    () =
   {
     version;
     catalog;
+    catalog_for;
+    catalog_entries = Hashtbl.create 8;
+    catalog_mutex = Mutex.create ();
+    catalog_poll_spacing = fst catalog_poll;
+    catalog_poll_budget = snd catalog_poll;
     store = Option.value store ~default:(Session_store.create_store ());
     attached = Hashtbl.create 16;
     capabilities = no_capabilities;
@@ -872,6 +921,86 @@ let create_server ?(version = default_version) ?(config_options = fun _ -> [])
 let with_state server f =
   Mutex.lock server.state_mutex;
   Fun.protect ~finally:(fun () -> Mutex.unlock server.state_mutex) f
+
+(* catalog.ts read: no enabled models (or no default among them)
+   is NotReady(models); no primary agents is NotReady(agents).
+   Models are checked first. The host returns the location's raw
+   lists; readiness is decided here, once. *)
+let catalog_ready catalog =
+  if catalog.models = [] then Error (catalog_not_ready Models)
+  else if catalog.modes = [] then Error (catalog_not_ready Agents)
+  else Ok catalog
+
+(* catalog.ts load: poll while NotReady (a cold location lists no
+   plugins/models until activation finishes), 25ms spaced for up
+   to 5s. Other load failures surface immediately. *)
+let load_catalog server cwd =
+  match server.catalog_for with
+  | None -> Ok (server.catalog ())
+  | Some catalog_for ->
+      let deadline = Unix.gettimeofday () +. server.catalog_poll_budget in
+      let rec attempt () =
+        let result =
+          match catalog_for ~cwd with
+          | Ok catalog -> catalog_ready catalog
+          | Error _ as error -> error
+        in
+        match result with
+        | Error error
+          when is_catalog_not_ready error
+               && Unix.gettimeofday () < deadline ->
+            Unix.sleepf server.catalog_poll_spacing;
+            attempt ()
+        | result -> result
+      in
+      attempt ()
+
+(* catalog.ts entry/get: one cached entry per resolved cwd; a
+   failed first load is not cached, so the next request retries
+   the whole load. The load runs under the catalog mutex (the
+   original coalesces concurrent loads of one location behind a
+   single Deferred; serializing all locations is the simple
+   equivalent at ACP request rates). *)
+let get_catalog server cwd =
+  match server.catalog_for with
+  | None -> Ok (server.catalog ())
+  | Some _ ->
+      let key = resolve_directory cwd in
+      Mutex.lock server.catalog_mutex;
+      Fun.protect
+        ~finally:(fun () -> Mutex.unlock server.catalog_mutex)
+        (fun () ->
+          match Hashtbl.find_opt server.catalog_entries key with
+          | Some catalog -> Ok catalog
+          | None -> (
+              match load_catalog server cwd with
+              | Ok catalog ->
+                  Hashtbl.replace server.catalog_entries key catalog;
+                  Ok catalog
+              | Error _ as error -> error))
+
+(* catalog.ts reload (service.ts withReload): re-read the location
+   after an invalid model/mode/effort selection. A failed reload
+   keeps the previous entry and is ignored, so the retried
+   selection fails against the old catalog exactly as the
+   original; with no previous entry the load error propagates. *)
+let reload_catalog server cwd =
+  match server.catalog_for with
+  | None -> Ok (server.catalog ())
+  | Some _ ->
+      let key = resolve_directory cwd in
+      Mutex.lock server.catalog_mutex;
+      Fun.protect
+        ~finally:(fun () -> Mutex.unlock server.catalog_mutex)
+        (fun () ->
+          match load_catalog server cwd with
+          | Ok catalog ->
+              Hashtbl.replace server.catalog_entries key catalog;
+              Ok catalog
+          | Error _ as error -> (
+              match Hashtbl.find_opt server.catalog_entries key with
+              | Some catalog -> Ok catalog
+              | None -> error))
 
 (* elicitation/create round trip (acp/elicitation.ts ask): only
    when the client advertised form elicitation and a stdio channel
@@ -2329,10 +2458,10 @@ let require_attached server session_id =
    provider then name), effort select when the current model has
    variants, mode select. Falls back to the injected seam when
    no catalog is wired. *)
-let config_options_of server attached =
-  let catalog = server.catalog () in
-  if catalog.models = [] && catalog.modes = [] then
-    server.config_options attached
+let config_options_of server attached catalog =
+  if
+    server.catalog_for = None && catalog.models = [] && catalog.modes = []
+  then server.config_options attached
   else
     let session = attached.session in
     let current =
@@ -2488,8 +2617,7 @@ let invalid_mode mode =
 (* sessions.ts attach: after new/load/resume/fork the client gets
    available_commands_update only; config_option_update is sent
    when catalog/selection actually changes. *)
-let queue_attach_updates server attached =
-  let catalog = server.catalog () in
+let queue_attach_updates server attached catalog =
   begin
     let session_id = attached.session.Session.id in
     let commands =
@@ -2526,7 +2654,47 @@ let additional_of params =
   Option.value (array_field "additionalDirectories" params) ~default:[]
   |> List.filter_map Json.as_string
 
-let session_params server params ~create =
+(* service.ts newSession order: directories, mcpServers, catalog
+   load for params.cwd (a catalog failure leaves no session),
+   then create + attach. *)
+let new_session server params =
+  let cwd = Option.value (string_field "cwd" params) ~default:"" in
+  match parse_directories ~cwd (additional_of params) with
+  | Error e -> Error e
+  | Ok additional -> (
+      match supported_mcp_servers params with
+      | Error e -> Error e
+      | Ok _ -> (
+          match get_catalog server cwd with
+          | Error e -> Error e
+          | Ok catalog ->
+              let location =
+                { Session.directory = cwd; workspaceID = None }
+              in
+              let session =
+                match Session_store.create server.store ~location () with
+                | Ok session -> session
+                | Error _ -> Session.create_new ~location ()
+              in
+              let attached = attach server session cwd additional in
+              server.persist attached.session;
+              queue_attach_updates server attached catalog;
+              Ok
+                (obj
+                   [
+                     ("sessionId", str attached.session.Session.id);
+                     ( "configOptions",
+                       arr (config_options_of server attached catalog) );
+                   ])))
+
+(* service.ts load/resume/fork order: directories, mcpServers,
+   then getSession (decodeSessionID + lookup + directory check),
+   then attach, whose catalog loads for the session's own
+   location directory -- not params.cwd. Fork attaches the forked
+   session, so it passes [~attach_catalog:false] and checks the
+   catalog after the fork exists, as the original does. *)
+let get_existing server params ~attach_catalog =
+  let session_id = Option.value (string_field "sessionId" params) ~default:"" in
   let cwd = Option.value (string_field "cwd" params) ~default:"" in
   match parse_directories ~cwd (additional_of params) with
   | Error e -> Error e
@@ -2534,93 +2702,78 @@ let session_params server params ~create =
       match supported_mcp_servers params with
       | Error e -> Error e
       | Ok _ ->
-          let location =
-            { Session.directory = cwd; workspaceID = None }
-          in
-          let session =
-            if create then
-              match Session_store.create server.store ~location () with
-              | Ok session -> session
-              | Error _ -> Session.create_new ~location ()
-            else Session.create_new ~location ()
-          in
-          Ok (attach server session cwd additional))
-
-let new_session server params =
-  match session_params server params ~create:true with
-  | Error e -> Error e
-  | Ok attached ->
-      server.persist attached.session;
-      queue_attach_updates server attached;
-      Ok
-        (obj
-           [
-             ("sessionId", str attached.session.Session.id);
-             ( "configOptions",
-               arr (config_options_of server attached) );
-           ])
-
-let get_existing server params =
-  let session_id = Option.value (string_field "sessionId" params) ~default:"" in
-  let cwd = Option.value (string_field "cwd" params) ~default:"" in
-  (* ACPClient.decodeSessionID: a non-"ses" id is an invalid
-     request on the sessionID field, before any lookup. *)
-  if
-    String.length session_id < 3 || String.sub session_id 0 3 <> "ses"
-  then Error (invalid_request ~field:"sessionID" "Invalid session ID")
-  else
-  match parse_directories ~cwd (additional_of params) with
-  | Error e -> Error e
-  | Ok additional -> (
-      match supported_mcp_servers params with
-      | Error e -> Error e
-      | Ok _ -> (
-          match Session_store.get server.store session_id with
-          | None -> Error (session_not_found session_id)
-          | Some session ->
-              let known_cwd =
-                match
-                  with_state server (fun () ->
-                      Hashtbl.find_opt server.attached session_id)
-                with
-                | Some attached -> attached.cwd
-                | None -> session.Session.location.directory
-              in
-              if known_cwd <> cwd then
-                Error
-                  (session_directory_mismatch ~session_id ~cwd
-                     ~directory:known_cwd)
-              else Ok (attach server session cwd additional)))
+          (* ACPClient.decodeSessionID: a non-"ses" id is an
+             invalid request on the sessionID field. *)
+          if
+            String.length session_id < 3
+            || String.sub session_id 0 3 <> "ses"
+          then
+            Error (invalid_request ~field:"sessionID" "Invalid session ID")
+          else
+            match Session_store.get server.store session_id with
+            | None -> Error (session_not_found session_id)
+            | Some session ->
+                let known_cwd =
+                  match
+                    with_state server (fun () ->
+                        Hashtbl.find_opt server.attached session_id)
+                  with
+                  | Some attached -> attached.cwd
+                  | None -> session.Session.location.directory
+                in
+                if resolve_directory known_cwd <> resolve_directory cwd
+                then
+                  Error
+                    (session_directory_mismatch ~session_id ~cwd
+                       ~directory:session.Session.location.directory)
+                else if not attach_catalog then Ok (session, additional, None)
+                else
+                  match
+                    get_catalog server session.Session.location.directory
+                  with
+                  | Error e -> Error e
+                  | Ok catalog -> Ok (session, additional, Some catalog))
 
 (* session/load replays history as session/update notifications
    before the response (replay.ts history); resume does not. *)
 let load_session server ~emit params =
-  match get_existing server params with
+  match get_existing server params ~attach_catalog:true with
   | Error e -> Error e
-  | Ok attached ->
+  | Ok (session, additional, Some catalog) ->
+      let attached =
+        attach server session session.Session.location.directory additional
+      in
       List.iter
         (List.iter emit)
         (replay_pages ~compaction:server.capabilities.compaction
            ~cwd:attached.cwd attached.session);
-      queue_attach_updates server attached;
-      Ok (obj [ ("configOptions", arr (config_options_of server attached)) ])
+      queue_attach_updates server attached catalog;
+      Ok
+        (obj
+           [ ("configOptions", arr (config_options_of server attached catalog)) ])
+  | Ok (_, _, None) -> Error (from_unknown ())
 
 let resume_session server params =
-  match get_existing server params with
+  match get_existing server params ~attach_catalog:true with
   | Error e -> Error e
-  | Ok attached ->
-      queue_attach_updates server attached;
-      Ok (obj [ ("configOptions", arr (config_options_of server attached)) ])
+  | Ok (session, additional, Some catalog) ->
+      let attached =
+        attach server session session.Session.location.directory additional
+      in
+      queue_attach_updates server attached catalog;
+      Ok
+        (obj
+           [ ("configOptions", arr (config_options_of server attached catalog)) ])
+  | Ok (_, _, None) -> Error (from_unknown ())
 
 (* session/fork: a new root session carrying a copy of the source
    history (fresh message ids, fork boundary recorded), inheriting
    project/location/agent/model. An empty child session made the
    model answer the follow-up with no context at all. *)
 let fork_session server params =
-  match get_existing server params with
+  match get_existing server params ~attach_catalog:false with
   | Error e -> Error e
-  | Ok source -> (
-      let parent = source.session in
+  | Ok (parent, additional, _) -> (
       match
         Session_store.create server.store ?agent:parent.Session.agent
           ?model:parent.Session.model
@@ -2670,16 +2823,24 @@ let fork_session server params =
                 ~target_id:forked.Session.id
                 ~through_seq:(Some copied_seq)
           | _ -> ());
-          let attached =
-            attach server forked source.cwd source.additional_directories
-          in
-          queue_attach_updates server attached;
-          Ok
-            (obj
-               [
-                 ("sessionId", str forked.Session.id);
-                 ("configOptions", arr (config_options_of server attached));
-               ]))
+          (* attach loads the catalog for the forked session's
+             location; a failure leaves the fork in the store,
+             as in the original. *)
+          match get_catalog server forked.Session.location.directory with
+          | Error e -> Error e
+          | Ok catalog ->
+              let attached =
+                attach server forked forked.Session.location.directory
+                  additional
+              in
+              queue_attach_updates server attached catalog;
+              Ok
+                (obj
+                   [
+                     ("sessionId", str forked.Session.id);
+                     ( "configOptions",
+                       arr (config_options_of server attached catalog) );
+                   ]))
 
 let iso_of_ms ms =
   let seconds = Int64.to_float ms /. 1000.0 in
@@ -2796,20 +2957,33 @@ let set_mode server params =
   | Ok attached -> (
       match string_field "modeId" params with
       | None -> Error (invalid_request ~field:"modeId" "modeId is required")
-      | Some mode ->
-          let catalog = server.catalog () in
-          if
-            catalog.modes <> []
-            && not
-                 (List.exists
-                    (fun (item : catalog_mode) -> item.mode_id = mode)
-                    catalog.modes)
-          then Error (invalid_mode mode)
-          else begin
-            attached.session.Session.agent <- Some mode;
-            server.persist attached.session;
-            Ok (obj [])
-          end)
+      | Some mode -> (
+          (* service.ts setSessionMode: select against the
+             attached location's catalog, reloading once on an
+             invalid mode (withReload). *)
+          let attempt catalog =
+            if
+              catalog.modes <> []
+              && not
+                   (List.exists
+                      (fun (item : catalog_mode) -> item.mode_id = mode)
+                      catalog.modes)
+            then Error (invalid_mode mode)
+            else begin
+              attached.session.Session.agent <- Some mode;
+              server.persist attached.session;
+              Ok (obj [])
+            end
+          in
+          match get_catalog server attached.cwd with
+          | Error e -> Error e
+          | Ok catalog -> (
+              match attempt catalog with
+              | Ok _ as ok -> ok
+              | Error _ -> (
+                  match reload_catalog server attached.cwd with
+                  | Error e -> Error e
+                  | Ok catalog -> attempt catalog))))
 
 let set_config_option server params =
   let session_id = Option.value (string_field "sessionId" params) ~default:"" in
@@ -2821,18 +2995,18 @@ let set_config_option server params =
       in
       match field "value" params with
       | Some (Json.String value) -> (
-          (* config-option.ts resolveChange *)
-          let catalog = server.catalog () in
+          (* config-option.ts resolveChange against the attached
+             location's catalog; service.ts withReload retries
+             once after a catalog reload on invalid model, mode
+             or effort (not on an unknown config option). *)
           let session = attached.session in
-          let reply () =
-            server.persist attached.session;
-            Ok
-              (obj
-                 [ ("configOptions", arr (config_options_of server attached)) ])
-          in
-          if catalog.models = [] && catalog.modes = [] then reply ()
-          else
-            match config_id with
+          let attempt catalog =
+            if
+              server.catalog_for = None && catalog.models = []
+              && catalog.modes = []
+            then Ok ()
+            else
+              match config_id with
             | "model" -> (
                 (* config-option.ts parseModelSelection: exact
                    provider/model, else provider/model/variant by
@@ -2874,7 +3048,7 @@ let set_config_option server params =
                 in
                 match base with
                 | None ->
-                    Error (invalid_model ~provider_id ~model_id:value)
+                    Error (true, invalid_model ~provider_id ~model_id:value)
                 | Some item ->
                     let variant =
                       match variant with
@@ -2899,7 +3073,7 @@ let set_config_option server params =
                           providerID = item.provider_id;
                           variant;
                         };
-                    reply ())
+                    Ok ())
             | "effort" -> (
                 let current =
                   match session.Session.model with
@@ -2926,8 +3100,8 @@ let set_config_option server params =
                           providerID = provider;
                           variant = Some value;
                         };
-                    reply ()
-                | _ -> Error (invalid_effort value))
+                    Ok ()
+                | _ -> Error (true, invalid_effort value))
             | "mode" ->
                 if
                   List.exists
@@ -2935,10 +3109,33 @@ let set_config_option server params =
                     catalog.modes
                 then begin
                   session.Session.agent <- Some value;
-                  reply ()
+                  Ok ()
                 end
-                else Error (invalid_mode value)
-            | _ -> Error (unknown_config_option config_id))
+                else Error (true, invalid_mode value)
+            | _ -> Error (false, unknown_config_option config_id)
+          in
+          let reply catalog =
+            server.persist attached.session;
+            Ok
+              (obj
+                 [
+                   ( "configOptions",
+                     arr (config_options_of server attached catalog) );
+                 ])
+          in
+          match get_catalog server attached.cwd with
+          | Error e -> Error e
+          | Ok catalog -> (
+              match attempt catalog with
+              | Ok () -> reply catalog
+              | Error (false, e) -> Error e
+              | Error (true, _) -> (
+                  match reload_catalog server attached.cwd with
+                  | Error e -> Error e
+                  | Ok catalog -> (
+                      match attempt catalog with
+                      | Ok () -> reply catalog
+                      | Error (_, e) -> Error e))))
       | _ -> Error (unknown_config_option config_id))
 
 let prompt server ~emit params =
@@ -2947,53 +3144,58 @@ let prompt server ~emit params =
   | Error e -> Error e
   | Ok attached -> (
       let blocks = Option.value (array_field "prompt" params) ~default:[] in
-      match prepare_prompt blocks with
-      | Error e -> Error e
-      | Ok prepared ->
-          (* turn.ts prompt: synchronous FiberMap claim, a second
-             concurrent prompt for the session fails. The host
-             turn admits the prepared prompt (files/synthetic/
-             slash/skill) itself; adding bare text here discarded
-             everything but the visible text. *)
-          let claimed =
-            with_state server (fun () ->
-                if Hashtbl.mem server.active_prompts session_id then false
-                else begin
-                  Hashtbl.replace server.active_prompts session_id ();
-                  true
-                end)
-          in
-          if not claimed then
-            Error
-              (service_failure ~service:"session"
-                 ("Session already has an active ACP prompt: " ^ session_id))
-          else begin
-            attached.prompted <- true;
-            attached.cancelled <- false;
-            let result =
-              Fun.protect
-                ~finally:(fun () ->
-                  with_state server (fun () ->
-                      Hashtbl.remove server.active_prompts session_id))
-                (fun () -> server.turn ~session_id ~prompt:prepared ~emit)
-            in
-            server.persist attached.session;
-            match result with
-            | Ok response when attached.cancelled ->
-                (* settle: interrupted terminal, whatever the turn
-                   folded before the interrupt landed. *)
-                Ok
-                  (obj
-                     (List.map
-                        (fun (name, value) ->
-                          if name = "stopReason" then
-                            (name, str "cancelled")
-                          else (name, value))
-                        (match response with
-                         | Json.Object fields -> fields
-                         | _ -> [])))
-            | result -> result
-          end)
+      (* turn.ts prompt: synchronous FiberMap claim, a second
+         concurrent prompt for the session fails; then the
+         location catalog loads before the prompt is prepared,
+         so a NotReady catalog fails the prompt. The host turn
+         admits the prepared prompt (files/synthetic/slash/skill)
+         itself; adding bare text here discarded everything but
+         the visible text. *)
+      let claimed =
+        with_state server (fun () ->
+            if Hashtbl.mem server.active_prompts session_id then false
+            else begin
+              Hashtbl.replace server.active_prompts session_id ();
+              true
+            end)
+      in
+      if not claimed then
+        Error
+          (service_failure ~service:"session"
+             ("Session already has an active ACP prompt: " ^ session_id))
+      else begin
+        attached.prompted <- true;
+        attached.cancelled <- false;
+        let result =
+          Fun.protect
+            ~finally:(fun () ->
+              with_state server (fun () ->
+                  Hashtbl.remove server.active_prompts session_id))
+            (fun () ->
+              match get_catalog server attached.cwd with
+              | Error e -> Error e
+              | Ok _ -> (
+                  match prepare_prompt blocks with
+                  | Error e -> Error e
+                  | Ok prepared ->
+                      server.turn ~session_id ~prompt:prepared ~emit))
+        in
+        server.persist attached.session;
+        match result with
+        | Ok response when attached.cancelled ->
+            (* settle: interrupted terminal, whatever the turn
+               folded before the interrupt landed. *)
+            Ok
+              (obj
+                 (List.map
+                    (fun (name, value) ->
+                      if name = "stopReason" then (name, str "cancelled")
+                      else (name, value))
+                    (match response with
+                     | Json.Object fields -> fields
+                     | _ -> [])))
+        | result -> result
+      end)
 
 let cancel server params =
   let session_id = Option.value (string_field "sessionId" params) ~default:"" in
