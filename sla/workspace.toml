@@ -15,4 +15,5 @@ members = [
     "error_summary",
     "config_model",
     "codemode_inventory",
+    "pty_protocol",
 ]

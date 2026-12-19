@@ -1,0 +1,4 @@
+name = "pty_protocol"
+deps = ["str_util"]
+entry = "src/pty_protocol.sla"
+oracle = "lib/pty_protocol.ml"

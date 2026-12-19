@@ -1,0 +1,179 @@
+@import "../src/pty_protocol.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+fn num(i: i64) -> Str { return str_from_string(format("{}", i)); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Sparse checksum (every 997th byte + length): the SA interpreter
+// is too slow for per-byte checksums over 64KiB frames in a light
+// differential; chunk lengths plus sampled bytes pin the slicing.
+fn checksum(s: Str) -> i64 {
+    let acc: i64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        acc = (acc * 33 + str_byte(s, i) + 1) % 1000003;
+        i = i + 997;
+    }
+    return (acc * 33 + s.len as i64) % 1000003;
+}
+
+fn print_meta(cursor: i64) {
+    let line: Str = lit("M cursor=");
+    line = str_cat(line, num(cursor));
+    line = str_cat(line, lit(" frame="));
+    line = str_cat(line, esc(pty_meta_frame(cursor)));
+    str_println(line);
+}
+
+fn pattern_block() -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 256 {
+        let m: i64 = 256;
+        v.push(((i * 37 + 11) % m) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+// The byte formula has period 256, so larger patterns repeat the
+// block (doubling keeps construction near-linear in the harness).
+fn pattern(n: i64) -> Str {
+    let block: Str = pattern_block();
+    if n <= 256 { return str_sub(block, 0, n as u64); };
+    while block.len < n as u64 {
+        block = str_cat(block, block);
+    }
+    return str_sub(block, 0, n as u64);
+}
+
+fn checksum_frames(frames: Vec<Str>) -> i64 {
+    let acc: i64 = 0;
+    let offset: i64 = 0;
+    let i: i64 = 0;
+    while i < len(frames) {
+        let rem: i64 = offset % 997;
+        let j: u64 = 0;
+        if rem != 0 { j = (997 - rem) as u64; };
+        while j < frames[i].len {
+            acc = (acc * 33 + str_byte(frames[i], j) + 1) % 1000003;
+            j = j + 997;
+        }
+        offset = offset + frames[i].len as i64;
+        i = i + 1;
+    }
+    return (acc * 33 + offset) % 1000003;
+}
+
+fn print_chunks(label: string, data: Str) {
+    let frames: Vec<Str> = pty_chunks(data);
+    let line: Str = lit("CH ");
+    line = str_cat(line, lit(label));
+    line = str_cat(line, lit(" n="));
+    line = str_cat(line, num(len(frames)));
+    let i: i64 = 0;
+    while i < len(frames) {
+        line = str_cat(line, lit(" ["));
+        line = str_cat(line, num(frames[i].len as i64));
+        line = str_cat(line, lit(":"));
+        line = str_cat(line, num(checksum(frames[i])));
+        line = str_cat(line, lit("]"));
+        i = i + 1;
+    }
+    line = str_cat(line, lit(" joined="));
+    line = str_cat(line, num(checksum_frames(frames)));
+    line = str_cat(line, lit(" orig="));
+    line = str_cat(line, num(checksum(data)));
+    str_println(line);
+}
+
+fn bytes_of(a: i64, b: i64, c: i64, d: i64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    if n > 0 { v.push(a as u8); };
+    if n > 1 { v.push(b as u8); };
+    if n > 2 { v.push(c as u8); };
+    if n > 3 { v.push(d as u8); };
+    return str_from_vec(v);
+}
+
+fn utf8_case(i: i64) -> Str {
+    if i == 0 { return lit(""); };
+    if i == 1 { return lit("hello"); };
+    if i == 2 { return bytes_of(194, 128, 0, 0, 2); };
+    if i == 3 { return bytes_of(223, 191, 0, 0, 2); };
+    if i == 4 { return bytes_of(192, 128, 0, 0, 2); };
+    if i == 5 { return bytes_of(193, 191, 0, 0, 2); };
+    if i == 6 { return bytes_of(224, 160, 128, 0, 3); };
+    if i == 7 { return bytes_of(224, 159, 191, 0, 3); };
+    if i == 8 { return bytes_of(237, 159, 191, 0, 3); };
+    if i == 9 { return bytes_of(237, 160, 128, 0, 3); };
+    if i == 10 { return bytes_of(240, 144, 128, 128, 4); };
+    if i == 11 { return bytes_of(240, 143, 191, 191, 4); };
+    if i == 12 { return bytes_of(244, 143, 191, 191, 4); };
+    if i == 13 { return bytes_of(244, 144, 128, 128, 4); };
+    if i == 14 { return bytes_of(245, 128, 128, 128, 4); };
+    if i == 15 { return bytes_of(226, 130, 0, 0, 2); };
+    if i == 16 { return bytes_of(128, 0, 0, 0, 1); };
+    if i == 17 { return lit("aé€😀z"); };
+    if i == 18 { return bytes_of(255, 254, 253, 0, 3); };
+    return bytes_of(97, 195, 40, 0, 3);
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn run_utf8() {
+    let i: i64 = 0;
+    while i < 20 {
+        let s: Str = utf8_case(i);
+        let line: Str = lit("U");
+        line = str_cat(line, num(i));
+        line = str_cat(line, lit(" in="));
+        line = str_cat(line, esc(s));
+        line = str_cat(line, lit(" valid="));
+        if pty_valid_utf8(s) { line = str_cat(line, lit("1")); } else { line = str_cat(line, lit("0")); };
+        line = str_cat(line, lit(" bin="));
+        line = str_cat(line, opt_esc(pty_decode_input(PtyInput::Binary(s))));
+        line = str_cat(line, lit(" text="));
+        line = str_cat(line, opt_esc(pty_decode_input(PtyInput::Text(s))));
+        str_println(line);
+        i = i + 1;
+    }
+}
+
+fn main() -> i32 {
+    print_meta(-1);
+    print_meta(0);
+    print_meta(42);
+    print_meta(2147483647);
+    print_chunks("empty", lit(""));
+    print_chunks("small", lit("abc"));
+    print_chunks("65535", pattern(65535));
+    print_chunks("65536", pattern(65536));
+    print_chunks("65537", pattern(65537));
+    print_chunks("131073", pattern(131073));
+    run_utf8();
+    return 0;
+}
