@@ -547,3 +547,96 @@ fn jsone_as_int(value: JsonE) -> Option<i64> {
         None => { None }
     };
 }
+
+// ---- JsonG surface (batch G merge): Json.t value type +
+// ---- canonical printing (session_view, tool_updates).
+// JsonG -- minimal equivalent surface of `JsonG.t` in lib/json.ml,
+// covering exactly what batch-G modules (tool_updates) carry:
+//
+//   type t =
+//     | Null | Bool of bool | Number of string | String of string
+//     | Array of t list | Object of (string * t) list
+//
+// Numbers keep their source text (Str), so printing round-trips
+// exactly as in the original. The parser/printer of lib/json.ml
+// is a later slice; this crate is the value type plus the
+// canonical printer used by differentials. OCaml `string` maps
+// to Str (see str_util.sla); Object fields keep list order.
+
+enum JsonG {
+    Null,
+    Bool(bool),
+    Number(Str),
+    Text(Str),
+    Arr(Vec<JsonG>),
+    Obj(Vec<JsonGField>),
+}
+
+struct JsonGField {
+    key: Str,
+    value: JsonG,
+}
+
+// Canonical compact printing (differential form): strings escaped
+// as \xNN outside printable ASCII, backslash doubled.
+fn jsong_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn jsong_canon(j: JsonG) -> Str {
+    return match j {
+        JsonG::Null => { str_from_string("null") },
+        JsonG::Bool(b) => {
+            if b { str_from_string("true") } else { str_from_string("false") }
+        },
+        JsonG::Number(n) => { str_cat(str_from_string("num:"), n) },
+        JsonG::Text(s) => {
+            str_cat(str_cat(str_from_string("str:\""), jsong_esc(s)), str_from_string("\""))
+        },
+        JsonG::Arr(items) => { jsong_canon_arr(items) },
+        JsonG::Obj(fields) => { jsong_canon_obj(fields) }
+    };
+}
+
+fn jsong_canon_arr(items: Vec<JsonG>) -> Str {
+    let s: Str = str_from_string("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { s = str_cat(s, str_from_string(",")); };
+        s = str_cat(s, jsong_canon(items[i]));
+        i = i + 1;
+    }
+    return str_cat(s, str_from_string("]"));
+}
+
+fn jsong_canon_obj(fields: Vec<JsonGField>) -> Str {
+    let s: Str = str_from_string("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { s = str_cat(s, str_from_string(",")); };
+        s = str_cat(s, jsong_esc(fields[i].key));
+        s = str_cat(s, str_from_string(":"));
+        s = str_cat(s, jsong_canon(fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(s, str_from_string("}"));
+}

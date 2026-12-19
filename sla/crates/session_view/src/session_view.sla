@@ -1,0 +1,164 @@
+// Session_view -- SLA port of lib/session_view.ml (Session.view
+// watermark semantics). Behavior-equivalent: viewing copies the
+// observed idle time into viewed without touching updated/recency;
+// a stale watermark never regresses viewed; a watermark newer
+// than idle is ignored; execution succeeded/failed/
+// interrupted(user) set idle+outcome, interrupted(shutdown)
+// leaves both unchanged.
+//
+// OCaml `int64 option` maps to Option<i64>; `string option` to
+// Option<Str>. The OCaml apply_view / apply_execution mutate a
+// live Session.t in place; SLA value semantics port them as
+// pure transforms over SessionViewState (the four Session fields
+// they read/write: time_idle, time_viewed, outcome,
+// time_updated). apply_view returns the new time_viewed;
+// apply_execution returns the new (time_idle, outcome) pair as a
+// SessionViewState. The projector advance rule (a new terminal
+// must advance time_idle even within one millisecond:
+// max(now, time_idle + 1), except interrupted(shutdown)) is
+// preserved exactly.
+@import "../../str_util/src/str_util.sla"
+
+struct Attention {
+    idle: Option<i64>,
+    viewed: Option<i64>,
+    outcome: Option<Str>,
+    updated: i64,
+}
+
+struct SessionViewState {
+    time_idle: Option<i64>,
+    time_viewed: Option<i64>,
+    outcome: Option<Str>,
+    time_updated: i64,
+}
+
+fn session_view_empty(updated: i64) -> Attention {
+    return Attention { idle: None, viewed: None, outcome: None, updated: updated };
+}
+
+fn session_view_view(attention: Attention, idle: i64) -> Attention {
+    return match attention.idle {
+        None => { attention },
+        Some(current) => {
+            if idle > current {
+                attention
+            } else {
+                let viewed: Option<i64> = match attention.viewed {
+                    Some(v) => {
+                        if v >= idle { Some(v) } else { Some(idle) }
+                    },
+                    None => { Some(idle) }
+                };
+                Attention {
+                    idle: attention.idle,
+                    viewed: viewed,
+                    outcome: attention.outcome,
+                    updated: attention.updated,
+                }
+            }
+        }
+    };
+}
+
+fn session_view_execution_succeeded(attention: Attention, now: i64) -> Attention {
+    return Attention {
+        idle: Some(now),
+        viewed: attention.viewed,
+        outcome: Some(str_from_string("succeeded")),
+        updated: attention.updated,
+    };
+}
+
+fn session_view_execution_failed(attention: Attention, now: i64) -> Attention {
+    return Attention {
+        idle: Some(now),
+        viewed: attention.viewed,
+        outcome: Some(str_from_string("failed")),
+        updated: attention.updated,
+    };
+}
+
+fn session_view_execution_interrupted(attention: Attention, now: i64, reason: Str) -> Attention {
+    if str_equal(reason, str_from_string("shutdown")) {
+        return attention;
+    };
+    return Attention {
+        idle: Some(now),
+        viewed: attention.viewed,
+        outcome: Some(str_from_string("interrupted")),
+        updated: attention.updated,
+    };
+}
+
+fn session_view_unread(attention: Attention) -> bool {
+    return match attention.idle {
+        Some(idle) => {
+            match attention.viewed {
+                Some(viewed) => { idle > viewed },
+                None => { true }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn session_view_attention_of(session: SessionViewState) -> Attention {
+    return Attention {
+        idle: session.time_idle,
+        viewed: session.time_viewed,
+        outcome: session.outcome,
+        updated: session.time_updated,
+    };
+}
+
+// OCaml: session.time_viewed <- (view attention ~idle).viewed
+fn session_view_apply_view(session: SessionViewState, idle: i64) -> Option<i64> {
+    let attention: Attention = session_view_view(session_view_attention_of(session), idle);
+    return attention.viewed;
+}
+
+// OCaml apply_execution: terminal transition + projector advance
+// of time_idle (max(now, previous + 1)) except interrupted
+// (shutdown); outcome always becomes next.outcome.
+fn session_view_apply_execution(session: SessionViewState, now: i64, outcome: Str, reason: Str) -> SessionViewState {
+    let attention: Attention = session_view_attention_of(session);
+    let next: Attention = session_view_next(attention, now, outcome, reason);
+    let new_idle: Option<i64> = session_view_advance_idle(next, session, outcome, reason);
+    return SessionViewState {
+        time_idle: new_idle,
+        time_viewed: session.time_viewed,
+        outcome: next.outcome,
+        time_updated: session.time_updated,
+    };
+}
+
+fn session_view_next(attention: Attention, now: i64, outcome: Str, reason: Str) -> Attention {
+    if str_equal(outcome, str_from_string("succeeded")) {
+        return session_view_execution_succeeded(attention, now);
+    };
+    if str_equal(outcome, str_from_string("failed")) {
+        return session_view_execution_failed(attention, now);
+    };
+    return session_view_execution_interrupted(attention, now, reason);
+}
+
+fn session_view_advance_idle(next: Attention, session: SessionViewState, outcome: Str, reason: Str) -> Option<i64> {
+    let shutdown_interrupt: bool = str_equal(outcome, str_from_string("interrupted"))
+        && str_equal(reason, str_from_string("shutdown"));
+    return match next.idle {
+        Some(idle) => {
+            match session.time_idle {
+                Some(previous) => {
+                    if idle <= previous && !shutdown_interrupt {
+                        Some(previous + 1)
+                    } else {
+                        next.idle
+                    }
+                },
+                None => { next.idle }
+            }
+        },
+        None => { next.idle }
+    };
+}

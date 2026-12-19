@@ -1,0 +1,196 @@
+// Differential harness for session_view. Prints the canonical
+// lines of session_view_oracle.ml for the identical case table.
+@import "../src/session_view.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn num(i: i64) -> Str {
+    return str_from_string(format("{}", i));
+}
+
+fn opt_i64(v: Option<i64>) -> Str {
+    return match v {
+        Some(x) => { num(x) },
+        None => { lit("-") }
+    };
+}
+
+fn opt_str(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { s },
+        None => { lit("-") }
+    };
+}
+
+fn canon_attention(a: Attention) -> Str {
+    let s: Str = lit("(");
+    s = str_cat(s, opt_i64(a.idle));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_i64(a.viewed));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, opt_str(a.outcome));
+    s = str_cat(s, lit(","));
+    s = str_cat(s, num(a.updated));
+    s = str_cat(s, lit(")"));
+    return s;
+}
+
+fn canon_session(s: SessionViewState) -> Str {
+    let out: Str = lit("(");
+    out = str_cat(out, opt_i64(s.time_idle));
+    out = str_cat(out, lit(","));
+    out = str_cat(out, opt_i64(s.time_viewed));
+    out = str_cat(out, lit(","));
+    out = str_cat(out, opt_str(s.outcome));
+    out = str_cat(out, lit(","));
+    out = str_cat(out, num(s.time_updated));
+    out = str_cat(out, lit(")"));
+    return out;
+}
+
+fn line(parts: Vec<Str>) {
+    let s: Str = lit("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { s = str_cat(s, lit(" ")); };
+        s = str_cat(s, parts[i]);
+        i = i + 1;
+    }
+    str_println(s);
+}
+
+fn att(idle: Option<i64>, viewed: Option<i64>, outcome: Option<Str>, updated: i64) -> Attention {
+    return Attention { idle: idle, viewed: viewed, outcome: outcome, updated: updated };
+}
+
+fn case_at(i: i64) -> Attention {
+    if i == 0 { return att(None, None, None, 100); };
+    if i == 1 { return att(Some(50), None, None, 100); };
+    if i == 2 { return att(Some(50), Some(40), Some(lit("succeeded")), 100); };
+    if i == 3 { return att(Some(50), Some(50), None, 100); };
+    if i == 4 { return att(Some(50), Some(60), Some(lit("failed")), 100); };
+    return att(Some(0), Some(0), None, 0);
+}
+
+fn idle_at(j: i64) -> i64 {
+    if j == 0 { return 0; };
+    if j == 1 { return 40; };
+    if j == 2 { return 50; };
+    if j == 3 { return 51; };
+    return 60;
+}
+
+fn run_attention_cases() {
+    let i: i64 = 0;
+    while i < 6 {
+        let a: Attention = case_at(i);
+        let p: Vec<Str> = Vec::new();
+        p.push(lit("empty"));
+        p.push(num(i));
+        p.push(canon_attention(session_view_empty(777)));
+        line(p);
+        let j: i64 = 0;
+        while j < 5 {
+            let idle: i64 = idle_at(j);
+            let q: Vec<Str> = Vec::new();
+            q.push(lit("view"));
+            q.push(num(i));
+            q.push(num(idle));
+            q.push(canon_attention(session_view_view(a, idle)));
+            line(q);
+            j = j + 1;
+        }
+        let p2: Vec<Str> = Vec::new();
+        p2.push(lit("succ"));
+        p2.push(num(i));
+        p2.push(canon_attention(session_view_execution_succeeded(a, 200)));
+        line(p2);
+        let p3: Vec<Str> = Vec::new();
+        p3.push(lit("fail"));
+        p3.push(num(i));
+        p3.push(canon_attention(session_view_execution_failed(a, 200)));
+        line(p3);
+        let p4: Vec<Str> = Vec::new();
+        p4.push(lit("int-user"));
+        p4.push(num(i));
+        p4.push(canon_attention(session_view_execution_interrupted(a, 200, lit("user"))));
+        line(p4);
+        let p5: Vec<Str> = Vec::new();
+        p5.push(lit("int-shutdown"));
+        p5.push(num(i));
+        p5.push(canon_attention(session_view_execution_interrupted(a, 200, lit("shutdown"))));
+        line(p5);
+        let p6: Vec<Str> = Vec::new();
+        p6.push(lit("unread"));
+        p6.push(num(i));
+        if session_view_unread(a) { p6.push(lit("true")); } else { p6.push(lit("false")); };
+        line(p6);
+        i = i + 1;
+    }
+}
+
+fn session_at(i: i64) -> SessionViewState {
+    if i == 0 {
+        return SessionViewState { time_idle: None, time_viewed: None, outcome: None, time_updated: 100 };
+    };
+    if i == 1 {
+        return SessionViewState { time_idle: Some(50), time_viewed: Some(40), outcome: Some(lit("failed")), time_updated: 100 };
+    };
+    return SessionViewState { time_idle: Some(200), time_viewed: Some(200), outcome: Some(lit("succeeded")), time_updated: 100 };
+}
+
+fn with_viewed(s: SessionViewState, v: Option<i64>) -> SessionViewState {
+    return SessionViewState {
+        time_idle: s.time_idle,
+        time_viewed: v,
+        outcome: s.outcome,
+        time_updated: s.time_updated,
+    };
+}
+
+fn exec_case(s: SessionViewState, i: i64, now: i64, outcome: Str, reason: Str) {
+    let next: SessionViewState = session_view_apply_execution(s, now, outcome, reason);
+    let p: Vec<Str> = Vec::new();
+    p.push(lit("apply_exec"));
+    p.push(num(i));
+    p.push(num(now));
+    p.push(outcome);
+    p.push(reason);
+    p.push(canon_session(next));
+    line(p);
+}
+
+fn run_session_cases() {
+    let i: i64 = 0;
+    while i < 3 {
+        let s: SessionViewState = session_at(i);
+        let p: Vec<Str> = Vec::new();
+        p.push(lit("apply_view"));
+        p.push(num(i));
+        p.push(num(45));
+        p.push(canon_session(with_viewed(s, session_view_apply_view(s, 45))));
+        line(p);
+        let p2: Vec<Str> = Vec::new();
+        p2.push(lit("apply_view"));
+        p2.push(num(i));
+        p2.push(num(999));
+        p2.push(canon_session(with_viewed(s, session_view_apply_view(s, 999))));
+        line(p2);
+        exec_case(s, i, 200, lit("succeeded"), lit(""));
+        exec_case(s, i, 50, lit("succeeded"), lit(""));
+        exec_case(s, i, 49, lit("failed"), lit(""));
+        exec_case(s, i, 200, lit("interrupted"), lit("user"));
+        exec_case(s, i, 200, lit("interrupted"), lit("shutdown"));
+        exec_case(s, i, 50, lit("interrupted"), lit("shutdown"));
+        exec_case(s, i, 200, lit("other"), lit("user"));
+        i = i + 1;
+    }
+}
+
+fn main() -> i32 {
+    run_attention_cases();
+    run_session_cases();
+    return 0;
+}

@@ -1,0 +1,4 @@
+name = "session_view"
+deps = ["str_util"]
+entry = "src/session_view.sla"
+oracle = "lib/session_view.ml"
