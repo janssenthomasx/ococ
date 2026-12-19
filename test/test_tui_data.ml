@@ -34,7 +34,7 @@ let () =
   assert_eq "open title" "Parent" (List.hd sessions).title;
   assert ((List.hd sessions).in_tab && (List.hd sessions).running);
   let projects = Tui_data.open_projects_of ~directory:tmp sessions in
-  assert_eq "open projects dedupe" "1" (string_of_int (List.length projects));
+  assert_eq "open projects dedupe" "2" (string_of_int (List.length projects));
   assert_eq "matched id"
     (Option.value (Tui_data.open_matched_id_of_filter store parent.id)
        ~default:"none")
@@ -181,6 +181,7 @@ let () =
       server_urls = [ "http://127.0.0.1:49374" ];
       signed_in = false;
       fetch_limits = (fun () -> None);
+      project_info = None;
       fetch_update = (fun _ -> Ok {|{"version":"2.5.1"}|});
       model_name = None;
       tokens = Some 10;

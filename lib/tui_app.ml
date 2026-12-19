@@ -226,6 +226,8 @@ type state = {
   experiments_saving : bool;
   connect_view : connect_view option;
   model_integration : string option; (* DialogModel integrationID *)
+  model_discover_until : float option; (* dialog-model.tsx 10s discovering *)
+  session_search_due : float option; (* dialog-session-list.tsx 150ms debounce *)
   (* feature dialogs (dialog-go-upsell, btw, goal, dialog-execute,
      dialog-alert, dialog-export-*, dialog-workspace-file-changes):
      caller-fed snapshots, app layer owns keys/actions *)
@@ -1302,6 +1304,8 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       experiments_saving = false;
       connect_view = None;
       model_integration = None;
+      model_discover_until = None;
+      session_search_due = None;
       go_selected = "subscribe";
     go_reset = None;
       go_attempt = None;
@@ -2027,6 +2031,32 @@ let queued_for_current state =
   pending_for_current state
   |> List.filter (fun (_, entry) -> entry.pending_delivery = Queue)
 
+(* util/project.ts projectName: stored project name, else the
+   canonical root basename (not the cwd subdirectory). *)
+let current_project_name state =
+  let tui = tui state in
+  match
+    List.find_opt
+      (fun (project : Tui_screens.open_project) ->
+        project.project_id = Some state.screens.workspace_project_id)
+      state.screens.open_projects
+  with
+  | Some project -> (
+      match project.name with
+      | Some name when name <> "" -> name
+      | _ ->
+          if project.canonical = "/" then Filename.basename tui.Tui.directory
+          else Filename.basename project.canonical)
+  | None -> Filename.basename tui.Tui.directory
+
+let palette_projects state =
+  List.filter_map
+    (fun (project : Tui_screens.open_project) ->
+      Option.map
+        (fun id -> (id, project.name, Some project.canonical))
+        project.project_id)
+    state.screens.open_projects
+
 let open_dialog state kind =
   let tui = tui state in
   let theme = tui.Tui.theme and color_enabled = tui.Tui.color_enabled in
@@ -2067,7 +2097,7 @@ let open_dialog state kind =
                (fun (model : Tui_dialog.model_entry) ->
                  not (model.free && model.provider_id = "opencode"))
                state.models)
-          ()
+          ~sessions:state.sessions ~projects:(palette_projects state) ()
     | Models ->
         let current =
           if tui.Tui.model = "" then None
@@ -2079,25 +2109,44 @@ let open_dialog state kind =
               not (model.free && model.provider_id = "opencode"))
             state.models
         in
-        let models =
+        let filtered =
           match state.model_integration with
           | None -> state.models
           | Some integration ->
-              let filtered =
-                List.filter
-                  (fun (model : Tui_dialog.model_entry) ->
-                    model.provider_id = integration
-                    || (integration = "opencode"
-                       && model.provider_id = "opencode-go"))
-                  state.models
-              in
-              (* dialog-model.tsx: an integration with no provider
-                 (web search key) falls back to every model *)
-              if filtered = [] then state.models else filtered
+              List.filter
+                (fun (model : Tui_dialog.model_entry) ->
+                  model.provider_id = integration
+                  || (integration = "opencode"
+                     && model.provider_id = "opencode-go"))
+                state.models
         in
-        Tui_dialog.model_dialog ~theme ~color_enabled ?current
-          ~connected:(connected || state.model_integration <> None)
-          models
+        (* dialog-model.tsx: right after sign-in an empty
+           integration list is Loading models… for 10s; only
+           then does a provider-less integration (web search
+           key) fall back to every model (tick clears it). *)
+        let discovering =
+          state.model_integration <> None && filtered = []
+          && state.model_discover_until <> None
+        in
+        let models =
+          if state.model_integration <> None && filtered = []
+             && not discovering
+          then state.models
+          else filtered
+        in
+        let integration_name =
+          match state.model_integration with
+          | None -> None
+          | Some id ->
+              Option.map
+                (fun (item : Connect.integration) -> item.name)
+                (List.find_opt
+                   (fun (item : Connect.integration) -> item.id = id)
+                   state.integrations)
+        in
+        Tui_dialog.model_dialog ~theme ~color_enabled ?current ~connected
+          ?integration_id:state.model_integration ?integration_name
+          ~discovering models
     | Agents ->
         Tui_dialog.agent_dialog ~theme ~color_enabled
           ~current:tui.Tui.agent state.agents
@@ -2110,7 +2159,7 @@ let open_dialog state kind =
           ?to_delete:state.session_to_delete
           ~directory:tui.Tui.directory
           ~project_id:state.screens.workspace_project_id
-          ~project_name:(Filename.basename tui.Tui.directory)
+          ~project_name:(current_project_name state)
           state.sessions
     | Connect ->
         Connect.dialog ~theme ~color_enabled state.integrations
@@ -2258,6 +2307,9 @@ let open_dialog state kind =
       diff_base_status = `Loading;
       diff_base_due = Some (Unix.gettimeofday (), "", true);
     }
+  else if kind = Sessions then
+    (* dialog-session-list.tsx: initial resource load *)
+    { state with session_search_due = Some (Unix.gettimeofday () +. 0.15) }
   else state
 
 (* dialog-select.tsx preserveSelection: rebuilding a dialog
@@ -2319,12 +2371,89 @@ let rebuild_sessions_dialog state =
           ~pinned:state.session_pinned
           ?to_delete:state.session_to_delete ~filter:dialog.filter
           ~selected:dialog.selected ~navigated:dialog.navigated
+          ~search_state:
+            (match state.session_search_due with
+             | Some due when due > Unix.gettimeofday () ->
+                 if String.trim dialog.filter = "" then `Loading
+                 else `Searching
+             | _ -> `Idle)
           ~directory:tui.Tui.directory
           ~project_id:state.screens.workspace_project_id
-          ~project_name:(Filename.basename tui.Tui.directory)
+          ~project_name:(current_project_name state)
           state.sessions
       in
+      let rebuilt =
+        {
+          rebuilt with
+          Tui_dialog.scroll_offset = dialog.scroll_offset;
+          scroll_reveal = dialog.scroll_reveal;
+        }
+      in
       { state with dialog = Some (Sessions, rebuilt) }
+  | _ -> state
+
+(* command-palette.tsx rebuilds its options from the filter:
+   an exact session id prepends the session row. *)
+let rebuild_palette_dialog state =
+  match state.dialog with
+  | Some (Palette, dialog) ->
+      let state = open_dialog state Palette in
+      (match state.dialog with
+       | Some (Palette, rebuilt) ->
+           let rebuilt =
+             if dialog.filter = "" then rebuilt
+             else
+               (* re-run with the typed filter for the session row *)
+               let tui = tui state in
+               Tui_dialog.command_palette ~theme:tui.Tui.theme
+                 ~color_enabled:tui.Tui.color_enabled
+                 ~commands:state.commands ~home:(is_home state)
+                 ~settings:
+                   (List.map
+                      (fun (setting : Tui_dialogs.setting) ->
+                        {
+                          Tui_dialog.setting_id =
+                            Tui_dialogs.setting_id setting;
+                          setting_title = setting.title;
+                          setting_category = setting.category;
+                          setting_keywords = setting.keywords;
+                        })
+                      Tui_dialogs.settings)
+                 ~has_sessions:(state.sessions <> [])
+                 ~has_variants:
+                   (match
+                      List.assoc_opt
+                        (tui.Tui.provider ^ "/" ^ tui.Tui.model)
+                        state.model_variants
+                    with
+                    | Some (_ :: _) -> true
+                    | _ -> false)
+                 ~connected:
+                   (List.exists
+                      (fun (model : Tui_dialog.model_entry) ->
+                        not (model.free && model.provider_id = "opencode"))
+                      state.models)
+                 ~sessions:state.sessions
+                 ~projects:(palette_projects state) ~filter:dialog.filter ()
+           in
+           let count =
+             List.length (Tui_dialog.visible_options rebuilt)
+           in
+           {
+             state with
+             dialog =
+               Some
+                 ( Palette,
+                   {
+                     rebuilt with
+                     Tui_dialog.selected =
+                       max 0 (min dialog.selected (max 0 (count - 1)));
+                     navigated = dialog.navigated;
+                     scroll_offset = dialog.scroll_offset;
+                     scroll_reveal = dialog.scroll_reveal;
+                   } );
+           }
+       | _ -> state)
   | _ -> state
 
 let close_dialog state =
@@ -4292,7 +4421,7 @@ let rec dispatch_command state command =
       else (state, Continue)
   | "command.palette.show" -> (open_dialog state Palette, Continue)
   | "model.list" ->
-      (open_dialog { state with model_integration = None } Models, Continue)
+      (open_dialog { state with model_integration = None; model_discover_until = None } Models, Continue)
   | "agent.list" -> (open_dialog state Agents, Continue)
   | "session.list" -> (open_dialog state Sessions, Continue)
   | "theme.switch" -> (open_dialog state Themes, Continue)
@@ -5226,7 +5355,15 @@ let select_dialog state kind value =
                   Continue )
               end
               else (state, Continue)))
-  | Palette -> dispatch_command state value
+  | Palette ->
+      if
+        String.length value > 8 && String.sub value 0 8 = "session:"
+      then
+        (* command-palette.tsx session onSelect: navigate *)
+        let id = String.sub value 8 (String.length value - 8) in
+        let tabs, _ = Tui_sidebar.activate state.tabs id in
+        ({ state with tabs }, Activate_session id)
+      else dispatch_command state value
   | Models ->
       let provider, model =
         match String.index_opt value '/' with
@@ -5524,7 +5661,11 @@ let open_after_sign_in state integration_id =
       { state with dialog = None }
   | None ->
       open_dialog
-        { state with model_integration = Some integration_id }
+        {
+          state with
+          model_integration = Some integration_id;
+          model_discover_until = Some (Unix.gettimeofday () +. 10.0);
+        }
         Models
 
 (* --- submit / turn passthrough --- *)
@@ -5976,6 +6117,7 @@ let tick ?now state =
           }
     | _ -> state
   in
+  let state =
   (* DiffBaseDialog debounce/resource phases *)
   match (state.dialog, state.diff_base_due) with
   | Some (Diff_base, dialog), Some (due, query, execute) when now >= due ->
@@ -6026,12 +6168,64 @@ let tick ?now state =
           diff_base_due = None;
         }
   | _ -> state
+  in
+  let state =
+    (* dialog-session-list.tsx 150ms search debounce settles *)
+    match (state.dialog, state.session_search_due) with
+    | Some (Sessions, _), Some due when now >= due ->
+        rebuild_sessions_dialog { state with session_search_due = None }
+    | _, Some due when now >= due -> { state with session_search_due = None }
+    | _ -> state
+  in
+  (* dialog-model.tsx discovering window: after 10s a
+     provider-less integration lists every model *)
+  match (state.dialog, state.model_discover_until) with
+  | Some (Models, dialog), Some due when now >= due ->
+      let state = { state with model_discover_until = None } in
+      let has_models =
+        match state.model_integration with
+        | None -> true
+        | Some integration ->
+            List.exists
+              (fun (model : Tui_dialog.model_entry) ->
+                model.provider_id = integration
+                || (integration = "opencode"
+                   && model.provider_id = "opencode-go"))
+              state.models
+      in
+      if has_models then state
+      else
+        let state =
+          open_dialog { state with model_integration = None } Models
+        in
+        (match state.dialog with
+         | Some (Models, rebuilt) ->
+             {
+               state with
+               dialog =
+                 Some (Models, { rebuilt with Tui_dialog.filter = dialog.filter });
+             }
+         | _ -> state)
+  | _, Some due when now >= due -> { state with model_discover_until = None }
+  | _ -> state
 
 (* Seconds until the next diff-base phase, for the idle loop *)
 let diff_base_timeout state =
-  match state.diff_base_due with
-  | Some (due, _, _) -> Some (max 0.01 (due -. Unix.gettimeofday ()))
-  | None -> None
+  let dues =
+    List.filter_map
+      (fun due -> due)
+      [
+        Option.map (fun (due, _, _) -> due) state.diff_base_due;
+        state.session_search_due;
+        state.model_discover_until;
+      ]
+  in
+  match dues with
+  | [] -> None
+  | _ ->
+      Some
+        (max 0.01
+           (List.fold_left min max_float dues -. Unix.gettimeofday ()))
 
 (* After a turn settles, pending prompts for the current session
    deliver in inbox-plan order: steers first (one that no step
@@ -11708,12 +11902,13 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
            let state = { state with footer_hover } in
            match (kind, mouse_kind) with
            | `Press (`Scroll direction), _ ->
-               (* scrollbox wheel: move the selection into view *)
+               (* dialog-select.tsx scrollbox wheel: view scrolls,
+                  selection stays *)
                let delta = match direction with `Down -> 3 | `Up -> -3 in
-               let dialog = Tui_dialog.move dialog delta in
-               ( dialog_on_move
-                   { state with dialog = Some (dialog_kind, dialog) }
-                   dialog_kind dialog,
+               let dialog =
+                 Tui_dialog.wheel_step ~width:w ~height:h dialog delta
+               in
+               ( { state with dialog = Some (dialog_kind, dialog) },
                  Continue )
            | _, None -> (state, Continue)
            | _, Some mouse_kind -> (
@@ -14088,6 +14283,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                 (event_key_string event) dialog
                 (Tui_notty.dialog_key_of_event event)
             in
+            let dialog =
+              Tui_dialog.sync_scroll ~width:(width state)
+                ~height:(height state) dialog
+            in
             match action with
             | Tui_dialog.Continue ->
                 (* DiffBaseDialog onFilter: skipFilter; the search
@@ -14111,7 +14310,10 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                     kind dialog
                 in
                 let state =
-                  if kind = Plugins_list then
+                  if kind = Palette
+                     && dialog.filter <> _dialog_filter_before
+                  then rebuild_palette_dialog state
+                  else if kind = Plugins_list then
                     rebuild_plugins_dialog state dialog
                   else if kind = Sessions then
                     (* search/scope rebuild; moving selection
@@ -14125,6 +14327,11 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                     rebuild_sessions_dialog
                       {
                         state with
+                        session_search_due =
+                          (if dialog.filter <> _dialog_filter_before
+                           then
+                             Some (Unix.gettimeofday () +. 0.15)
+                           else state.session_search_due);
                         session_to_delete =
                           (if state.session_to_delete = selected then
                              state.session_to_delete

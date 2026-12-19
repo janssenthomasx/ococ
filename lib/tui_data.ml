@@ -49,17 +49,40 @@ let git_cached key compute =
 
 (* ---------- DialogOpen ---------- *)
 
+(* util/project.ts projectName over the stored project row:
+   name, else canonical (worktree) basename. *)
+type project_info = string -> (string option * string) option
+
+let project_name_of ?project_info ~project_id ~directory () =
+  match Option.bind project_info (fun lookup -> lookup project_id) with
+  | Some (Some name, canonical) when name <> "" -> (Some name, Some canonical)
+  | Some (None, canonical) ->
+      ( Some
+          (if canonical = "/" then Filename.basename directory
+           else Filename.basename canonical),
+        Some canonical )
+  | Some (Some _, canonical) -> (Some (Filename.basename canonical), Some canonical)
+  | None -> (Some (Filename.basename directory), Some directory)
+
 let open_sessions_of_store ?(directory = Sys.getcwd ()) ?current_id
-    ?(tabs = []) ?(attention = []) store =
+    ?(tabs = []) ?(attention = []) ?project_info store =
   Session_store.list store ~parent:Session_store.Root ~limit:50 ()
   |> List.map (fun (session : Session.t) ->
+         let directory =
+           if session.location.directory = "" then directory
+           else session.location.directory
+         in
+         let project_name, project_canonical =
+           project_name_of ?project_info ~project_id:session.projectID
+             ~directory ()
+         in
          {
            Tui_screens.session_id = session.id;
            title =
              Option.value session.title ~default:"Untitled session";
            directory;
-           project_name = Some (Filename.basename directory);
-           project_canonical = Some directory;
+           project_name;
+           project_canonical;
            updated_ms = Int64.to_float session.time_updated;
            attention = List.mem session.id attention;
            running = Some session.id = current_id;
@@ -71,7 +94,7 @@ let open_sessions_of_store ?(directory = Sys.getcwd ()) ?current_id
 (* project.sync(): the current project plus every distinct
    directory the recent sessions belong to; canonical dedupe and
    "/" exclusion happen in Tui_screens. *)
-let open_projects_of ~directory sessions =
+let open_projects_of ?project_info ~directory sessions =
   let dirs =
     directory
     :: List.map (fun (s : Tui_screens.open_session) -> s.directory) sessions
@@ -85,11 +108,23 @@ let open_projects_of ~directory sessions =
            true
          end)
   |> List.map (fun dir ->
+         let project_id = Project_id.resolve dir in
+         let name, canonical =
+           match
+             Option.bind project_info (fun lookup -> lookup project_id)
+           with
+           | Some (name, canonical) ->
+               ( (match name with
+                  | Some name when name <> "" -> Some name
+                  | _ -> Some (Filename.basename canonical)),
+                 canonical )
+           | None -> (Some (Filename.basename dir), dir)
+         in
          {
-           Tui_screens.project_id = Some (Project_id.resolve dir);
-           canonical = dir;
-           name = Some (Filename.basename dir);
-           vcs_git = Sys.file_exists (Filename.concat dir ".git");
+           Tui_screens.project_id = Some project_id;
+           canonical;
+           name;
+           vcs_git = Sys.file_exists (Filename.concat canonical ".git");
          })
 
 let open_matched_id_of_filter store filter =
@@ -671,6 +706,7 @@ type env = {
   server_urls : string list;
   signed_in : bool;
   fetch_limits : unit -> Json.t option;
+  project_info : project_info option;
   fetch_update : string -> (string, string) result;
   model_name : string option;
   tokens : int option;
@@ -1174,6 +1210,7 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
   let config = Tui_effects.load_config (tui_config_path env.paths) in
   let sessions =
     open_sessions_of_store ~directory:env.directory
+      ?project_info:env.project_info
       ?current_id:env.current_session_id
       ~tabs:
         (match env.current_session_id with
@@ -1222,7 +1259,7 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
     Tui_screens.default_data with
     home = env.paths.home;
     open_sessions = sessions;
-    open_projects = open_projects_of ~directory:env.directory sessions;
+    open_projects = open_projects_of ?project_info:env.project_info ~directory:env.directory sessions;
     workspace_current_directory = Some env.directory;
     workspace_project_id = Project_id.resolve env.directory;
     highlights_version = env.version;

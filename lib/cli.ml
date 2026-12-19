@@ -13428,6 +13428,16 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       server_urls = Tui_data.server_urls ~port:0xc0de ();
       signed_in = ctx.connected;
       fetch_limits = (fun () -> None);
+      project_info =
+        Option.map
+          (fun wired project_id ->
+            match
+              Sqlite_store.get_project (Store_wiring.db wired) project_id
+            with
+            | Ok (Some project) ->
+                Some (project.Sqlite_store.name, project.worktree)
+            | _ -> None)
+          ctx.wired;
       fetch_update = Tui_data.curl_fetch;
       model_name = model;
       tokens;

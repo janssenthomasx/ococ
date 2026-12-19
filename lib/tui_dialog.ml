@@ -84,6 +84,9 @@ type state = {
   footer_actions : (string * string) list; (* title, key label *)
   footer_secondary : int; (* leading actions on the left (selection none) *)
   navigated : bool; (* false until move/filter: initial current centered *)
+  scroll_offset : int; (* scrollbox view offset, in entry rows *)
+  scroll_reveal : bool; (* keyboard move reveals selection minimally;
+                           wheel scrolls the view alone *)
   description : string option; (* muted line under the title *)
   search_in_title : bool;
   render_filter : bool;
@@ -154,6 +157,8 @@ let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     footer_actions;
     footer_secondary;
     navigated = false;
+    scroll_offset = 0;
+    scroll_reveal = true;
     description;
     search_in_title;
     render_filter;
@@ -225,7 +230,14 @@ let visible_options (state : state) =
                  })
         in
         suggested
-        @ List.filter (fun item -> not (is_setting_option item)) enabled
+        @ List.filter
+            (fun item ->
+              (not (is_setting_option item))
+              && not
+                   (item.category = Some "Session"
+                   && String.length item.value > 8
+                   && String.sub item.value 0 8 = "session:"))
+            enabled
     | Model | Agent | Sessions -> enabled)
   else if state.kind = Model then
     (* dialog-model.tsx search: fuzzysort keys title/category
@@ -412,9 +424,71 @@ type palette_setting = {
   setting_keywords : string list;
 }
 
+type session_entry = {
+  id : string;
+  title : string;
+  directory : string;
+  project_id : string;
+  subpath : string option;
+  parent_id : string option;
+  archived : bool;
+  created_ms : int64;
+  updated_ms : int64;
+  footer : string option;
+  gutter : string option;
+}
+
+let make_session_entry ?(directory = "") ?(project_id = "") ?subpath
+    ?parent_id ?(archived = false) ?(created_ms = 0L) ?(updated_ms = 0L)
+    ?footer ?gutter ~id ~title () =
+  {
+    id;
+    title;
+    directory;
+    project_id;
+    subpath;
+    parent_id;
+    archived;
+    created_ms;
+    updated_ms;
+    footer;
+    gutter;
+  }
+
+(* util/session-mention.ts parseSessionID: a complete
+   @session:ses_<26 alnum> mention, or a raw ses_ id longer
+   than 20 chars without whitespace. *)
+let parse_session_id text =
+  let trimmed = String.trim text in
+  let mention_prefix = "@session:" in
+  let is_alnum c =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    || (c >= '0' && c <= '9')
+  in
+  if
+    String.length trimmed = String.length mention_prefix + 30
+    && String.sub trimmed 0 (String.length mention_prefix) = mention_prefix
+    && String.sub trimmed (String.length mention_prefix) 4 = "ses_"
+    && String.for_all is_alnum
+         (String.sub trimmed (String.length mention_prefix + 4) 26)
+  then
+    Some
+      (String.sub trimmed (String.length mention_prefix)
+         (String.length trimmed - String.length mention_prefix))
+  else if
+    String.length trimmed > 20
+    && String.sub trimmed 0 4 = "ses_"
+    && not (String.exists (fun c -> c = ' ' || c = '\t' || c = '\n') trimmed)
+  then Some trimmed
+  else None
+
+let truncate_chars limit text =
+  if Tui.text_width text <= limit then text else Tui.truncate limit text
+
 let command_palette ?theme ?color_enabled ?(commands = default_commands)
     ?(home = false) ?(has_sessions = false) ?(connected = false)
-    ?(has_variants = false) ?(settings = []) () =
+    ?(has_variants = false) ?(settings = []) ?(sessions = [])
+    ?(projects = []) ?(filter = "") () =
   let command_options =
     commands
     |> List.filter (fun item ->
@@ -453,10 +527,64 @@ let command_palette ?theme ?color_enabled ?(commands = default_commands)
           ())
       settings
   in
-  create ?theme ?color_enabled ~kind:Commands ~title:"Commands"
-    ~title_placeholder:"Search commands" ~flat:true ~filter_threshold:0.7
-    ~search_in_title:true
-    (command_options @ setting_options)
+  (* command-palette.tsx: an exact session id in the filter
+     prepends that session (local hit, else the remote lookup
+     shows Searching session… as the no-match view). *)
+  let session_id = parse_session_id filter in
+  let matched =
+    match session_id with
+    | Some id ->
+        List.find_opt
+          (fun (session : session_entry) -> session.id = id)
+          sessions
+    | None -> None
+  in
+  let session_options =
+    match matched with
+    | None -> []
+    | Some session ->
+        let project_name, canonical =
+          match
+            List.find_opt
+              (fun (id, _, _) -> id = session.project_id)
+              projects
+          with
+          | Some (_, name, canonical) -> (name, canonical)
+          | None -> (None, None)
+        in
+        let basename = Filename.basename session.directory in
+        let label =
+          match project_name with
+          | Some name
+            when Some session.directory <> canonical
+                 && String.lowercase_ascii name
+                    <> String.lowercase_ascii basename ->
+              name ^ " \u{00b7} " ^ basename
+          | Some name -> name
+          | None -> basename
+        in
+        let search_footer =
+          (if session.archived then "Archived session" else "Session")
+          ^ if label = "" then ""
+            else " \u{00b7} " ^ truncate_chars 30 label
+        in
+        [
+          make_item ~value:("session:" ^ session.id) ~title:session.title
+            ~category:"Session" ~search_text:(String.trim filter)
+            ~search_footer ();
+        ]
+  in
+  let dialog =
+    create ?theme ?color_enabled ~kind:Commands ~title:"Commands"
+      ~title_placeholder:"Search commands" ~flat:true
+      ~filter_threshold:0.7 ~search_in_title:true
+      ?no_match_view:
+        (if session_id <> None && matched = None then
+           Some "Searching session\u{2026}"
+         else None)
+      (session_options @ command_options @ setting_options)
+  in
+  { dialog with filter }
 
 type model_entry = {
   provider_id : string;
@@ -474,8 +602,9 @@ type model_entry = {
    category provider name (Free group last for opencode free models),
    favorite marker * in the trailing slot, footer actions
    connect integration ctrl+a / favorite ctrl+f. *)
-let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
-  if not connected then
+let model_dialog ?theme ?color_enabled ?current ?(connected = true)
+    ?integration_id ?integration_name ?(discovering = false) models =
+  if (not connected) && integration_id = None then
     (* dialog-model-free.tsx: no connected provider -> Free models,
        flat list, description, connect provider action *)
     (* dialog-model-free.tsx: favorites first, then most
@@ -552,9 +681,14 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
        name, free first within a provider, server order otherwise)
        with the opencode Free group last. The input list is the
        server's Model.available order (newest release first). *)
-    let free_group model = model.free && model.provider_id = "opencode" in
+    let show_sections = connected && integration_id = None in
+    let free_group model =
+      integration_id = None && model.free && model.provider_id = "opencode"
+    in
     let category_of model =
-      if free_group model then "Free" else model.provider_name
+      if not connected then ""
+      else if free_group model then "Free"
+      else model.provider_name
     in
     let item_of ~category ?description model =
       make_item
@@ -572,17 +706,21 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
        section follows local.model.favorite() order (most
        recently favorited first), not server order *)
     let favorites =
-      models
-      |> List.filter (fun model -> model.favorite)
+      if not show_sections then []
+      else
+        models
+        |> List.filter (fun model -> model.favorite)
       |> List.sort (fun a b ->
              compare
                (Option.value a.favorite_rank ~default:max_int)
                (Option.value b.favorite_rank ~default:max_int))
     in
     let recents =
-      models
-      |> List.filter (fun model ->
-             (not model.favorite) && model.recent_rank <> None)
+      if not show_sections then []
+      else
+        models
+        |> List.filter (fun model ->
+               (not model.favorite) && model.recent_rank <> None)
       |> List.sort (fun a b ->
              compare
                (Option.value a.recent_rank ~default:max_int)
@@ -591,7 +729,8 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
     let listed =
       models
       |> List.filter (fun model ->
-             (not model.favorite) && model.recent_rank = None)
+             (not show_sections)
+             || ((not model.favorite) && model.recent_rank = None))
       |> List.mapi (fun index model -> (index, model))
       |> List.sort (fun (ia, a) (ib, b) ->
              let provider_rank model =
@@ -628,11 +767,18 @@ let model_dialog ?theme ?color_enabled ?current ?(connected = true) models =
           listed
     in
     create ?theme ?color_enabled ?current ~kind:Model
-      ~title:"Select model" ~title_placeholder:"Search models" ~flat:true
-      ~search_in_title:true
+      ~title:
+        (match integration_name with
+         | Some name when name <> "" -> name
+         | _ -> "Select model")
+      ~title_placeholder:"Search models" ~flat:true ~search_in_title:true
+      ?empty_view:
+        (if discovering then Some "Loading models\u{2026}" else None)
       ~footer_actions:
         [
-          ("connect integration", "ctrl+a");
+          ( (if connected then "connect integration"
+             else "view all integrations"),
+            "ctrl+a" );
           ( (if
                List.exists
                  (fun model ->
@@ -657,37 +803,6 @@ let agent_dialog ?theme ?color_enabled ?current agents =
   in
   create ?theme ?color_enabled ?current ~kind:Agent ~title:"Select agent"
     ~title_placeholder:"Search agents" ~search_in_title:true options
-
-type session_entry = {
-  id : string;
-  title : string;
-  directory : string;
-  project_id : string;
-  subpath : string option;
-  parent_id : string option;
-  archived : bool;
-  created_ms : int64;
-  updated_ms : int64;
-  footer : string option;
-  gutter : string option;
-}
-
-let make_session_entry ?(directory = "") ?(project_id = "") ?subpath
-    ?parent_id ?(archived = false) ?(created_ms = 0L) ?(updated_ms = 0L)
-    ?footer ?gutter ~id ~title () =
-  {
-    id;
-    title;
-    directory;
-    project_id;
-    subpath;
-    parent_id;
-    archived;
-    created_ms;
-    updated_ms;
-    footer;
-    gutter;
-  }
 
 (* dialog-session-list.tsx: server list limit 50 desc, parentID
    null, archived false, scoped to the picker project/directory
@@ -738,14 +853,7 @@ let session_matches query (session : session_entry) =
   query = "" || session_contains session.title query
   || session_contains session.id query
 
-let session_exact_id query =
-  let query = String.trim query in
-  if
-    String.length query > 4
-    && String.sub query 0 4 = "ses_"
-    && not (String.contains query ' ')
-  then Some query
-  else None
+let session_exact_id = parse_session_id
 
 let session_options ?theme ?(now_ms = Message.now_ms ()) ?(all_projects = false)
     ?(tabs_enabled = true) ?(pinned = []) ?to_delete ~directory ~project_id
@@ -859,8 +967,8 @@ let session_options ?theme ?(now_ms = Message.now_ms ()) ?(all_projects = false)
 
 let session_dialog ?theme ?color_enabled ?current ?(all_projects = false)
     ?(tabs_enabled = true) ?(pinned = []) ?to_delete ?(filter = "")
-    ?(selected = 0) ?(navigated = false) ~directory ~project_id
-    ?project_name sessions =
+    ?(selected = 0) ?(navigated = false) ?(search_state = `Idle)
+    ~directory ~project_id ?project_name sessions =
   let options =
     session_options ?theme ~all_projects ~tabs_enabled ~pinned ?to_delete
       ~directory ~project_id ~filter sessions
@@ -872,17 +980,33 @@ let session_dialog ?theme ?color_enabled ?current ?(all_projects = false)
     @ (if tabs_enabled then [] else [ ("pin/unpin", "ctrl+f") ])
     @ [ ("delete", "ctrl+d"); ("rename", "ctrl+r") ]
   in
+  (* dialog-session-list.tsx searchState wording *)
+  let query = String.trim filter in
+  let message, message_error =
+    match search_state with
+    | `Loading -> ("Loading sessions\u{2026}", false)
+    | `Searching -> ("Searching sessions\u{2026}", false)
+    | `Error ->
+        ( (if query = "" then "Could not load sessions."
+           else "Could not search sessions. Change the search to try again."),
+          true )
+    | `Idle ->
+        ((if query = "" then "No sessions available" else "No sessions found"), false)
+  in
   let dialog =
-    create ?theme ?color_enabled ~kind:Sessions ~title:"Sessions"
+    create ?theme ?color_enabled ~kind:Sessions
+      ~title:
+        (match (all_projects, project_name) with
+         | false, Some name when name <> "" -> "Sessions for " ^ name
+         | _ -> "Sessions")
       ~title_placeholder:
         (match (all_projects, project_name) with
          | false, Some name when name <> "" ->
              "Search sessions in " ^ name
          | _ -> "Search sessions")
       ~size:Large ~search_in_title:true ~skip_filter:true
-      ~empty_view:
-        (if String.trim filter = "" then "No sessions available"
-         else "No sessions found")
+      ~empty_view:message ~no_match_view:message
+      ~empty_error:message_error
       ~footer_actions ~footer_secondary:1 options
   in
   {
@@ -936,7 +1060,7 @@ let move (state : state) delta =
        jumps to the opposite end, not modulo (page keys) *)
     let raw = state.selected + delta in
     let next = if raw < 0 then count - 1 else if raw >= count then 0 else raw in
-    { state with selected = next; navigated = true }
+    { state with selected = next; navigated = true; scroll_reveal = true }
 
 (* Delete one grapheme cluster, not one code point: combining
    marks / ZWJ emoji / flags must not split (2.6.1 non-ASCII
@@ -961,10 +1085,10 @@ let step_bound bindings key_string (state : state) key =
   else if bound "dialog.select.page_up" then (move state (-10), Continue)
   else if bound "dialog.select.page_down" then (move state 10, Continue)
   else if bound "dialog.select.home" then
-    ({ state with selected = 0; navigated = true }, Continue)
+    ({ state with selected = 0; navigated = true; scroll_reveal = true }, Continue)
   else if bound "dialog.select.end" then
     let count = List.length (visible_options state) in
-    ({ state with selected = max 0 (count - 1); navigated = true }, Continue)
+    ({ state with selected = max 0 (count - 1); navigated = true; scroll_reveal = true }, Continue)
   else if bound "dialog.select.submit" then
     match selected_option state with
     | None -> (state, Continue)
@@ -975,37 +1099,37 @@ let step_bound bindings key_string (state : state) key =
     | Ctrl_c when state.filter <> "" ->
         (* ui/dialog.tsx: ctrl+c clears the focused editor text
            before it closes the dialog *)
-        ({ state with filter = ""; selected = 0; navigated = true }, Continue)
+        ({ state with filter = ""; selected = 0; navigated = true; scroll_offset = 0; scroll_reveal = true }, Continue)
     | Ctrl_c -> (state, Close)
     | Backspace when state.render_filter ->
-        ( { state with filter = drop_last_char state.filter; selected = 0; navigated = true },
+        ( { state with filter = drop_last_char state.filter; selected = 0; navigated = true; scroll_offset = 0; scroll_reveal = true },
           Continue )
     | Char text when state.render_filter ->
-        ({ state with filter = state.filter ^ text; selected = 0; navigated = true }, Continue)
+        ({ state with filter = state.filter ^ text; selected = 0; navigated = true; scroll_offset = 0; scroll_reveal = true }, Continue)
     | _ -> (state, Continue)
 
 let step (state : state) key =
   match key with
   | Escape -> (state, Close)
   | Ctrl_c when state.filter <> "" ->
-      ({ state with filter = ""; selected = 0; navigated = true }, Continue)
+      ({ state with filter = ""; selected = 0; navigated = true; scroll_offset = 0; scroll_reveal = true }, Continue)
   | Ctrl_c -> (state, Close)
   | Up | Ctrl_p -> (move state (-1), Continue)
   | Down | Ctrl_n -> (move state 1, Continue)
   | Page_up -> (move state (-10), Continue)
   | Page_down -> (move state 10, Continue)
-  | Home -> ({ state with selected = 0; navigated = true }, Continue)
+  | Home -> ({ state with selected = 0; navigated = true; scroll_reveal = true }, Continue)
   | End ->
       let count = List.length (visible_options state) in
-      ({ state with selected = max 0 (count - 1); navigated = true }, Continue)
+      ({ state with selected = max 0 (count - 1); navigated = true; scroll_reveal = true }, Continue)
   | Enter -> (
       match selected_option state with
       | None -> (state, Continue)
       | Some item -> (state, Select (strip_suggested item.value)))
   | Backspace when state.render_filter ->
-      ({ state with filter = drop_last_char state.filter; selected = 0; navigated = true }, Continue)
+      ({ state with filter = drop_last_char state.filter; selected = 0; navigated = true; scroll_offset = 0; scroll_reveal = true }, Continue)
   | Char text when state.render_filter ->
-      ({ state with filter = state.filter ^ text; selected = 0; navigated = true }, Continue)
+      ({ state with filter = state.filter ^ text; selected = 0; navigated = true; scroll_offset = 0; scroll_reveal = true }, Continue)
   | Backspace | Char _ | Left | Right | Ctrl_r | Ctrl_d | Tab | Other ->
       (state, Continue)
 
@@ -1268,13 +1392,23 @@ let layout ~width ~height (state : state) =
   let scroll_offset =
     if list_height <= 0 then 0
     else
-      let desired =
+      let base =
         if (not state.navigated) && state.current <> None then
           (* dialog-select.tsx scrollAfterLayout(center=true) on open *)
           selected_row - (list_height / 2)
-        else if selected_row >= list_height then
+        else state.scroll_offset
+      in
+      (* scrollToSelection(center=false): scroll only when the
+         selection leaves the view; reveal at the near edge,
+         first option scrolls to 0 (category header visible).
+         Wheel sets scroll_reveal=false: view moves alone. *)
+      let desired =
+        if not state.scroll_reveal then base
+        else if selected_row < base then
+          if state.selected = 0 then 0 else selected_row
+        else if selected_row >= base + list_height then
           selected_row - list_height + 1
-        else 0
+        else base
       in
       max 0 (min (max 0 (total_rows - list_height)) desired)
   in
@@ -1319,6 +1453,27 @@ let option_at ~width ~height (state : state) ~x ~y =
           else go (row + h) rest
     in
     go 0 (entries state)
+
+(* Persist the effective view offset after a keyboard move, like
+   the original scrollbox: the next reveal starts from here. *)
+let sync_scroll ~width ~height (state : state) =
+  let lay = layout ~width ~height state in
+  if lay.scroll_offset = state.scroll_offset then state
+  else { state with scroll_offset = lay.scroll_offset }
+
+(* dialog-select.tsx scrollbox wheel: the view scrolls, the
+   selection stays (scrollAcceleration default step 3 rows). *)
+let wheel_step ~width ~height (state : state) delta =
+  let lay = layout ~width ~height state in
+  let total_rows =
+    List.fold_left (fun acc e -> acc + entry_height e) 0 (entries state)
+  in
+  let max_offset = max 0 (total_rows - lay.list_height) in
+  {
+    state with
+    scroll_offset = max 0 (min max_offset (lay.scroll_offset + delta));
+    scroll_reveal = false;
+  }
 
 let inside_box ~width ~height (state : state) ~x ~y =
   let lay = layout ~width ~height state in
@@ -1384,12 +1539,26 @@ let mouse_step ~width ~height (state : state) kind ~x ~y =
   match kind with
   | Mouse_move | Mouse_down -> (
       match option_at ~width ~height state ~x ~y with
-      | Some (index, _) -> ({ state with selected = index }, Mouse_continue)
+      | Some (index, _) ->
+          let lay = layout ~width ~height state in
+          ( {
+              state with
+              selected = index;
+              scroll_offset = lay.scroll_offset;
+              scroll_reveal = false;
+            },
+            Mouse_continue )
       | None -> (state, Mouse_continue))
   | Mouse_up -> (
       match option_at ~width ~height state ~x ~y with
       | Some (index, item) ->
-          ( { state with selected = index },
+          let lay = layout ~width ~height state in
+          ( {
+              state with
+              selected = index;
+              scroll_offset = lay.scroll_offset;
+              scroll_reveal = false;
+            },
             Mouse_select (strip_suggested item.value) )
       | None ->
           if close_at ~width ~height state ~x ~y then (state, Mouse_close)
@@ -1630,6 +1799,20 @@ let render_lines ?color ~width ~height (state : state) =
       else []
   in
   let pad = if tight then [] else [ dialog_line [] ] in
+  let list_lines =
+    if state.hide_list then list_lines
+    else
+      let window =
+        list_lines
+        |> List.filteri (fun i _ ->
+               i >= lay.scroll_offset
+               && i < lay.scroll_offset + lay.list_height)
+      in
+      window
+      @ List.init
+          (max 0 (lay.list_height - List.length window))
+          (fun _ -> dialog_line [])
+  in
   let dialog =
     pad
     @ (if state.search_in_title then [ header ] else body_lines)

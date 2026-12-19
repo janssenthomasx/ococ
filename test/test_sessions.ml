@@ -27,8 +27,8 @@ let sessions =
     entry ~updated:(Int64.sub now 1000L) "ses_beta" "Beta bug hunt";
     entry ~updated:(Int64.sub now (Int64.mul 3L day)) "ses_old"
       "Old thing";
-    entry ~archived:true "ses_arch" "Archived thing";
-    entry ~parent_id:"ses_alpha" "ses_child" "Child session";
+    entry ~archived:true "ses_arch000000000000000000" "Archived thing";
+    entry ~parent_id:"ses_alpha" "ses_child00000000000000000" "Child session";
     entry ~directory:"/tmp/other" ~project_id:"proj2"
       ~footer:"other" "ses_other" "Other project";
   ]
@@ -57,8 +57,8 @@ let () =
       ~directory:"/tmp/proj" ~project_id:"proj1" ~filter:"" sessions
   in
   assert (List.mem "ses_other" (values options));
-  assert (not (List.mem "ses_arch" (values options)));
-  assert (not (List.mem "ses_child" (values options)));
+  assert (not (List.mem "ses_arch000000000000000000" (values options)));
+  assert (not (List.mem "ses_child00000000000000000" (values options)));
   let other =
     List.find (fun (i : Tui_dialog.item) -> i.value = "ses_other") options
   in
@@ -77,14 +77,14 @@ let () =
   (* exact id finds child/archived/outside scope, prepended *)
   let options =
     Tui_dialog.session_options ~now_ms:now ~directory:"/tmp/proj"
-      ~project_id:"proj1" ~filter:"ses_child" sessions
+      ~project_id:"proj1" ~filter:"ses_child00000000000000000" sessions
   in
-  assert (List.hd (values options) = "ses_child");
+  assert (List.hd (values options) = "ses_child00000000000000000");
   let options =
     Tui_dialog.session_options ~now_ms:now ~directory:"/tmp/proj"
-      ~project_id:"proj1" ~filter:"ses_arch" sessions
+      ~project_id:"proj1" ~filter:"ses_arch000000000000000000" sessions
   in
-  assert (List.hd (values options) = "ses_arch");
+  assert (List.hd (values options) = "ses_arch000000000000000000");
   (* pins lead when tabs disabled, slot gutter; hidden with tabs *)
   let options =
     Tui_dialog.session_options ~now_ms:now ~tabs_enabled:false
