@@ -6697,7 +6697,8 @@ let queue_submitted state text =
   { state with queued = state.queued @ [ entry ] }
 
 let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
-    ?poll_interrupt ?poll_event ?on_pending_action ~transport ~session
+    ?poll_interrupt ?poll_event ?on_pending_action ?on_settle ~transport
+    ~session
     ~live prompt =
   let state = shared_state in
   let pending : action list ref = ref [] in
@@ -6755,7 +6756,8 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
                      (fun () ->
                        ignore
                          (drive_impl ~shared_state:state ~on_render ?ask
-                            ?on_pending_action ~transport ~session ~live
+                            ?on_pending_action ?on_settle ~transport ~session
+                            ~live
                             text))
                      ())
             in
@@ -6932,7 +6934,7 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
                 (fun () ->
                   Tui_live.drive
                     ~on_render:(fun live -> on_render (merge_live live))
-                    ?ask ~poll_interrupt ~transport live0 prompt)
+                    ?ask ~poll_interrupt ?on_settle ~transport live0 prompt)
             in
             ignore (merge_live live);
             (* Drain this session's parked prompts (steer first,
@@ -7010,7 +7012,7 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
   run ~session ~live prompt
 
 let drive ?shared_state ?on_render ?ask ?poll_interrupt ?poll_event
-    ?on_pending_action ~transport state prompt =
+    ?on_pending_action ?on_settle ~transport state prompt =
   let shared_state =
     match shared_state with Some ref_ -> ref_ | None -> ref state
   in
@@ -7019,7 +7021,7 @@ let drive ?shared_state ?on_render ?ask ?poll_interrupt ?poll_event
   in
   let result =
     drive_impl ~shared_state ?on_render ?ask ?poll_interrupt ?poll_event
-      ?on_pending_action ~transport ~session ~live prompt
+      ?on_pending_action ?on_settle ~transport ~session ~live prompt
   in
   (!shared_state, result)
 

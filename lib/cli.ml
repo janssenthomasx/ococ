@@ -13478,7 +13478,8 @@ let mini_live_terminal ctx ~options session =
             Mutex.unlock paint_mutex
           in
           let engine =
-            Mini_live.create_engine ~on_frame:paint_state ~shell transport
+            Mini_live.create_engine ~on_frame:paint_state ~shell
+              ~on_settle:(persist_session ctx) transport
               (Mini_live.create ~options session)
           in
           let paint_current () =
@@ -15253,6 +15254,7 @@ let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
                      persist_session ctx session)
                    ());
               Ok ());
+          on_turn_settled = persist_session ctx;
           on_session_changed =
             (fun session ->
               current_session := session;

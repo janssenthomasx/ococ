@@ -1518,8 +1518,16 @@ exception Interrupted
    rendered) before [ask] is consulted, and cleared with its reply.
    [poll_interrupt], when given, is consulted after every event;
    returning true aborts the transport and settles interrupted. *)
+(* [on_settle] runs right after the settled assistant message
+   lands in the session (finish, failure and interrupt alike):
+   the host persists there, like the original runner persisting
+   each step message as it settles. Without it the final step
+   lived only in memory until exit, so a refresh/restart after
+   a completed answer lost the latter half of the conversation
+   (intermediate steps were already persisted). *)
 let drive ?(on_render = fun _ -> ()) ?(ask = fun _ -> (Permission.Reject, None))
-    ?(poll_interrupt = fun _ -> false) ~transport state prompt =
+    ?(poll_interrupt = fun _ -> false) ?(on_settle = fun _ -> ()) ~transport
+    state prompt =
   let state = ref (begin_turn state prompt) in
   on_render !state;
   let request = request_of_prompt !state prompt in
@@ -1562,17 +1570,27 @@ let drive ?(on_render = fun _ -> ()) ?(ask = fun _ -> (Permission.Reject, None))
   in
   if !interrupted then begin
     state := interrupt_turn !state;
+    on_settle
+      (Option.value !state.turn_session ~default:!state.app.tui.session);
     on_render !state;
     (!state, Error "interrupted")
   end
   else
     match result with
     | Error message ->
+        let session =
+          Option.value !state.turn_session ~default:!state.app.tui.session
+        in
         let state, _ = fail_turn !state message in
+        on_settle session;
         on_render state;
         (state, Error message)
     | Ok () ->
+        let session =
+          Option.value !state.turn_session ~default:!state.app.tui.session
+        in
         let state, error = finish_turn !state in
+        on_settle session;
         on_render state;
         (match error with
          | Some message -> (state, Error message)

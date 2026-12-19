@@ -1326,6 +1326,9 @@ type hooks = {
     (Tui_plugin_js.dialog_request -> Json.t) -> bool;
   (* mid-turn prompt admission (steer/queue) into the session
      inbox, and delivery change / cancel *)
+  (* turn settled (final assistant message in session): host
+     persists immediately, not only at exit *)
+  on_turn_settled : Session.t -> unit;
   on_pending_admit : Tui_app.pending_prompt -> unit;
   on_pending_update :
     string -> string -> [ `Steer | `Queue | `Cancel ] -> unit;
@@ -1384,6 +1387,7 @@ let default_hooks =
     on_refresh_data = (fun () -> None);
     on_startup_data = (fun () -> None);
     on_plugin_pending_dialogs = (fun _ -> false);
+    on_turn_settled = (fun _ -> ());
     on_pending_admit = (fun _ -> ());
     on_pending_update = (fun _ _ _ -> ());
   }
@@ -1591,7 +1595,8 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             | Tui_app.Exit -> 0
             | Tui_app.Submit prompt ->
                 let next, _ =
-                  Tui_app.drive ~transport !state prompt
+                  Tui_app.drive ~on_settle:hooks.on_turn_settled ~transport
+                    !state prompt
                 in
                 state := next;
                 lines ()
@@ -2329,7 +2334,8 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
             let next, _ =
               Tui_app.drive ~shared_state:state
                 ~on_render:(fun _ -> draw ())
-                ~ask ~poll_event ~on_pending_action ~transport !state
+                ~ask ~poll_event ~on_pending_action
+                ~on_settle:hooks.on_turn_settled ~transport !state
                 prompt
             in
             state := next;
