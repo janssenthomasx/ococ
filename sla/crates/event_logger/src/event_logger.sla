@@ -27,12 +27,12 @@
 
 struct LogEvent {
     type_: Str,
-    data: Json,
+    data: JsonB,
 }
 
 enum Delivery {
     Notify(i64),
-    Log(Json),
+    Log(JsonB),
 }
 
 struct EventLogger {
@@ -98,29 +98,29 @@ fn event_logger_is_logged(event_type: Str) -> bool {
         || str_equal(event_type, str_from_string("config.updated"));
 }
 
-fn el_push_field(f: Vec<JsonField>, k: string, v: Json) -> Vec<JsonField> {
-    f.push(JsonField { key: str_from_string(k), value: v });
+fn el_push_field(f: Vec<JsonBField>, k: string, v: JsonB) -> Vec<JsonBField> {
+    f.push(JsonBField { key: str_from_string(k), value: v });
     return f;
 }
 
-fn el_push_json(v: Vec<Json>, j: Json) -> Vec<Json> {
+fn el_push_json(v: Vec<JsonB>, j: JsonB) -> Vec<JsonB> {
     v.push(j);
     return v;
 }
 
 // OCaml: log_entry event -- the structured log entry for a
 // listed event: ["event"; {event}] like Logger.formatStructured.
-fn event_logger_log_entry(event: LogEvent) -> Option<Json> {
+fn event_logger_log_entry(event: LogEvent) -> Option<JsonB> {
     if !event_logger_is_logged(event.type_) { return None; };
-    let inner: Vec<JsonField> = Vec::new();
-    let inner2: Vec<JsonField> = el_push_field(inner, "type", Json::Text(event.type_));
-    let inner3: Vec<JsonField> = el_push_field(inner2, "data", event.data);
-    let mid: Vec<JsonField> = Vec::new();
-    let mid2: Vec<JsonField> = el_push_field(mid, "event", Json::Obj(inner3));
-    let arr: Vec<Json> = Vec::new();
-    let arr2: Vec<Json> = el_push_json(arr, Json::Text(str_from_string("event")));
-    let arr3: Vec<Json> = el_push_json(arr2, Json::Obj(mid2));
-    return Some(Json::Arr(arr3));
+    let inner: Vec<JsonBField> = Vec::new();
+    let inner2: Vec<JsonBField> = el_push_field(inner, "type", JsonB::Text(event.type_));
+    let inner3: Vec<JsonBField> = el_push_field(inner2, "data", event.data);
+    let mid: Vec<JsonBField> = Vec::new();
+    let mid2: Vec<JsonBField> = el_push_field(mid, "event", JsonB::Obj(inner3));
+    let arr: Vec<JsonB> = Vec::new();
+    let arr2: Vec<JsonB> = el_push_json(arr, JsonB::Text(str_from_string("event")));
+    let arr3: Vec<JsonB> = el_push_json(arr2, JsonB::Obj(mid2));
+    return Some(JsonB::Arr(arr3));
 }
 
 // OCaml: create ()

@@ -146,46 +146,46 @@ fn run_ocase(k: i64) {
     str_println(line);
 }
 
-// Json option codes: 0=None, 1=obj without textVerbosity,
+// JsonB option codes: 0=None, 1=obj without textVerbosity,
 // 2=obj textVerbosity=null, 3=obj textVerbosity="high",
 // 4=Number 1, 5=obj with nested-only textVerbosity.
-fn fld_push(f: Vec<JsonField>, k: string, v: Json) -> Vec<JsonField> {
-    f.push(JsonField { key: lit(k), value: v });
+fn fld_push(f: Vec<JsonBField>, k: string, v: JsonB) -> Vec<JsonBField> {
+    f.push(JsonBField { key: lit(k), value: v });
     return f;
 }
 
-fn json_nested_tv() -> Json {
-    let inner: Vec<JsonField> = Vec::new();
-    let inner2: Vec<JsonField> = fld_push(inner, "textVerbosity", Json::Text(lit("high")));
-    return Json::Obj(inner2);
+fn json_nested_tv() -> JsonB {
+    let inner: Vec<JsonBField> = Vec::new();
+    let inner2: Vec<JsonBField> = fld_push(inner, "textVerbosity", JsonB::Text(lit("high")));
+    return JsonB::Obj(inner2);
 }
 
-fn json_opt_obj_temp() -> Json {
-    let f: Vec<JsonField> = Vec::new();
-    return Json::Obj(fld_push(f, "temperature", Json::Number(lit("1"))));
+fn json_opt_obj_temp() -> JsonB {
+    let f: Vec<JsonBField> = Vec::new();
+    return JsonB::Obj(fld_push(f, "temperature", JsonB::Number(lit("1"))));
 }
 
-fn json_opt_obj_tv_null() -> Json {
-    let f: Vec<JsonField> = Vec::new();
-    return Json::Obj(fld_push(f, "textVerbosity", Json::Null));
+fn json_opt_obj_tv_null() -> JsonB {
+    let f: Vec<JsonBField> = Vec::new();
+    return JsonB::Obj(fld_push(f, "textVerbosity", JsonB::Null));
 }
 
-fn json_opt_obj_tv_high() -> Json {
-    let f: Vec<JsonField> = Vec::new();
-    return Json::Obj(fld_push(f, "textVerbosity", Json::Text(lit("high"))));
+fn json_opt_obj_tv_high() -> JsonB {
+    let f: Vec<JsonBField> = Vec::new();
+    return JsonB::Obj(fld_push(f, "textVerbosity", JsonB::Text(lit("high"))));
 }
 
-fn json_opt_obj_nested() -> Json {
-    let f: Vec<JsonField> = Vec::new();
-    return Json::Obj(fld_push(f, "nested", json_nested_tv()));
+fn json_opt_obj_nested() -> JsonB {
+    let f: Vec<JsonBField> = Vec::new();
+    return JsonB::Obj(fld_push(f, "nested", json_nested_tv()));
 }
 
-fn json_opt_at(code: i64) -> Option<Json> {
+fn json_opt_at(code: i64) -> Option<JsonB> {
     if code == 0 { return None; };
     if code == 1 { return Some(json_opt_obj_temp()); };
     if code == 2 { return Some(json_opt_obj_tv_null()); };
     if code == 3 { return Some(json_opt_obj_tv_high()); };
-    if code == 4 { return Some(Json::Number(lit("1"))); };
+    if code == 4 { return Some(JsonB::Number(lit("1"))); };
     return Some(json_opt_obj_nested());
 }
 

@@ -30,20 +30,20 @@ fn esc(s: Str) -> Str {
     return str_from_vec(out);
 }
 
-fn canon(j: &Json) -> Str {
+fn canon(j: &JsonB) -> Str {
     return match *j {
-        Json::Null => { lit("null") },
-        Json::Bool(b) => {
+        JsonB::Null => { lit("null") },
+        JsonB::Bool(b) => {
             if b { lit("true") } else { lit("false") }
         },
-        Json::Number(raw) => { str_cat(str_cat(lit("num("), esc(raw)), lit(")")) },
-        Json::Text(s) => { str_cat(str_cat(lit("str("), esc(s)), lit(")")) },
-        Json::Arr(items) => { canon_arr(items) },
-        Json::Obj(fields) => { canon_obj(fields) }
+        JsonB::Number(raw) => { str_cat(str_cat(lit("num("), esc(raw)), lit(")")) },
+        JsonB::Text(s) => { str_cat(str_cat(lit("str("), esc(s)), lit(")")) },
+        JsonB::Arr(items) => { canon_arr(items) },
+        JsonB::Obj(fields) => { canon_obj(fields) }
     };
 }
 
-fn canon_arr(items: Vec<Json>) -> Str {
+fn canon_arr(items: Vec<JsonB>) -> Str {
     let s: Str = lit("[");
     let i: i64 = 0;
     while i < len(items) {
@@ -54,7 +54,7 @@ fn canon_arr(items: Vec<Json>) -> Str {
     return str_cat(s, lit("]"));
 }
 
-fn canon_obj(fields: Vec<JsonField>) -> Str {
+fn canon_obj(fields: Vec<JsonBField>) -> Str {
     let s: Str = lit("{");
     let i: i64 = 0;
     while i < len(fields) {
@@ -98,15 +98,15 @@ fn report_publish(label: string, t: EventLogger, event: LogEvent) {
     str_println(line);
 }
 
-fn ev(type_: Str, data: Json) -> LogEvent {
+fn ev(type_: Str, data: JsonB) -> LogEvent {
     return LogEvent { type_: type_, data: data };
 }
 
-fn data_obj() -> Json {
-    let f: Vec<JsonField> = Vec::new();
-    let f2: Vec<JsonField> = el_push_field(f, "id", Json::Text(lit("x1")));
-    let f3: Vec<JsonField> = el_push_field(f2, "n", Json::Number(lit("3")));
-    return Json::Obj(f3);
+fn data_obj() -> JsonB {
+    let f: Vec<JsonBField> = Vec::new();
+    let f2: Vec<JsonBField> = el_push_field(f, "id", JsonB::Text(lit("x1")));
+    let f3: Vec<JsonBField> = el_push_field(f2, "n", JsonB::Number(lit("3")));
+    return JsonB::Obj(f3);
 }
 
 fn run_is_logged() {
@@ -144,9 +144,9 @@ fn push_str(v: Vec<Str>, s: string) -> Vec<Str> {
 
 fn run_log_entry() {
     report_entry("G0", ev(lit("model.updated"), data_obj()));
-    report_entry("G1", ev(lit("model.updated"), Json::Null));
+    report_entry("G1", ev(lit("model.updated"), JsonB::Null));
     report_entry("G2", ev(lit("session.created"), data_obj()));
-    report_entry("G3", ev(lit("config.updated"), Json::Text(lit("hi"))));
+    report_entry("G3", ev(lit("config.updated"), JsonB::Text(lit("hi"))));
 }
 
 fn report_entry(label: string, event: LogEvent) {
@@ -163,19 +163,19 @@ fn report_entry(label: string, event: LogEvent) {
 
 fn scenario_listen() {
     let t: EventLogger = event_logger_create();
-    report_publish("P0", t, ev(lit("model.updated"), Json::Null));
+    report_publish("P0", t, ev(lit("model.updated"), JsonB::Null));
     let u1: i64 = event_logger_listen(t, 1);
     let u2: i64 = event_logger_listen(t, 2);
-    report_publish("P1", t, ev(lit("model.updated"), Json::Null));
-    report_publish("P2", t, ev(lit("session.created"), Json::Null));
+    report_publish("P1", t, ev(lit("model.updated"), JsonB::Null));
+    report_publish("P2", t, ev(lit("session.created"), JsonB::Null));
     let u1b: i64 = event_logger_listen(t, 1);
-    report_publish("P3", t, ev(lit("agent.updated"), Json::Null));
+    report_publish("P3", t, ev(lit("agent.updated"), JsonB::Null));
     event_logger_unsubscribe(t, u1);
-    report_publish("P4", t, ev(lit("agent.updated"), Json::Null));
+    report_publish("P4", t, ev(lit("agent.updated"), JsonB::Null));
     event_logger_unsubscribe(t, 999);
-    report_publish("P5", t, ev(lit("agent.updated"), Json::Null));
+    report_publish("P5", t, ev(lit("agent.updated"), JsonB::Null));
     event_logger_unsubscribe(t, u2);
-    report_publish("P6", t, ev(lit("agent.updated"), Json::Null));
+    report_publish("P6", t, ev(lit("agent.updated"), JsonB::Null));
 }
 
 fn scenario_attach() {
@@ -185,12 +185,12 @@ fn scenario_attach() {
     report_publish("P7", t, ev(lit("provider.updated"), data_obj()));
     report_publish("P8", t, ev(lit("session.created"), data_obj()));
     let a2: i64 = event_logger_attach(t);
-    report_publish("P9", t, ev(lit("command.updated"), Json::Null));
+    report_publish("P9", t, ev(lit("command.updated"), JsonB::Null));
     event_logger_unsubscribe(t, a1);
-    report_publish("P10", t, ev(lit("command.updated"), Json::Null));
+    report_publish("P10", t, ev(lit("command.updated"), JsonB::Null));
     event_logger_unsubscribe(t, a2);
-    report_publish("P11", t, ev(lit("command.updated"), Json::Null));
-    report_publish("P12", t, ev(lit("config.updated"), Json::Bool(true)));
+    report_publish("P11", t, ev(lit("command.updated"), JsonB::Null));
+    report_publish("P12", t, ev(lit("config.updated"), JsonB::Bool(true)));
 }
 
 fn scenario_growth() {
@@ -200,12 +200,12 @@ fn scenario_growth() {
         let u: i64 = event_logger_listen(t, i);
         i = i + 1;
     }
-    report_publish("P13", t, ev(lit("model.updated"), Json::Null));
+    report_publish("P13", t, ev(lit("model.updated"), JsonB::Null));
     event_logger_unsubscribe(t, 10);
-    report_publish("P14", t, ev(lit("model.updated"), Json::Null));
+    report_publish("P14", t, ev(lit("model.updated"), JsonB::Null));
     let alias: EventLogger = t;
     let u99: i64 = event_logger_listen(alias, 99);
-    report_publish("P15", t, ev(lit("model.updated"), Json::Null));
+    report_publish("P15", t, ev(lit("model.updated"), JsonB::Null));
 }
 
 fn main() -> i32 {

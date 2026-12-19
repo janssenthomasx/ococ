@@ -128,12 +128,12 @@ fn verbosity_supports(id: Str) -> bool {
     return verbosity_scan(id);
 }
 
-// OCaml: has_text_verbosity -- Json.find "textVerbosity" present
+// OCaml: has_text_verbosity -- JsonB.find "textVerbosity" present
 // (an explicit null counts as present).
-fn verbosity_has_text_verbosity(j: Option<Json>) -> bool {
+fn verbosity_has_text_verbosity(j: Option<JsonB>) -> bool {
     return match j {
         Some(v) => {
-            match json_find(str_from_string("textVerbosity"), v) {
+            match jsonb_find(str_from_string("textVerbosity"), v) {
                 Some(x) => { true },
                 None => { false }
             }
@@ -143,8 +143,8 @@ fn verbosity_has_text_verbosity(j: Option<Json>) -> bool {
 }
 
 // The settings/variant half of default, split out so each
-// function carries at most two by-value Json copies (G9).
-fn verbosity_decide(id: Str, settings: Option<Json>, variant_settings: Option<Json>) -> Option<Str> {
+// function carries at most two by-value JsonB copies (G9).
+fn verbosity_decide(id: Str, settings: Option<JsonB>, variant_settings: Option<JsonB>) -> Option<Str> {
     if !verbosity_supports(id) { return None; };
     if verbosity_has_text_verbosity(settings) { return None; };
     if verbosity_has_text_verbosity(variant_settings) { return None; };
@@ -153,7 +153,7 @@ fn verbosity_decide(id: Str, settings: Option<Json>, variant_settings: Option<Js
 
 // OCaml: default ~package ~model_id ~options ~settings
 // ~variant_settings -- Some "low" when the default applies.
-fn verbosity_default(package: Str, model_id: Str, options: Option<Json>, settings: Option<Json>, variant_settings: Option<Json>) -> Option<Str> {
+fn verbosity_default(package: Str, model_id: Str, options: Option<JsonB>, settings: Option<JsonB>, variant_settings: Option<JsonB>) -> Option<Str> {
     if verbosity_has_text_verbosity(options) { return None; };
     let id_opt: Option<Str> = verbosity_openai_model_id(package, model_id);
     return match id_opt {

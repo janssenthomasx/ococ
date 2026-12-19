@@ -296,7 +296,7 @@ the xiaomao-sla segment through the five gates, not here.
   OCaml save_variant/toggle_favorite running through temp
   files (model_preference 30/30).
 
-## G10. No module-level mutable state; no shared Vec growth through borrows
+## G15. No module-level mutable state; no shared Vec growth through borrows
 
 - Construct: OCaml heap records with mutable fields and
   module-level singletons (`Session_environment.global`,
@@ -327,7 +327,7 @@ the xiaomao-sla segment through the five gates, not here.
   is unobservable in the current single-threaded runtime but
   differs from OCaml's process-global under real threads.
 
-## G11. No first-class closures (function fields, callback lists, unsubscribe closures)
+## G16. No first-class closures (function fields, callback lists, unsubscribe closures)
 
 - Construct: `now : unit -> int` record field
   (Handoff_signal.make ?now), `(event -> unit) list` listeners
@@ -350,7 +350,7 @@ the xiaomao-sla segment through the five gates, not here.
   id, matching the physical-identity filter when the same
   closure is registered twice.
 
-## G12. sa_std time contracts not in the frontend's resolved import set
+## G17. sa_std time contracts not in the frontend's resolved import set
 
 - Construct: wall-clock milliseconds (Unix.gettimeofday).
 - Repro: `@import "sa_std/time/time.sai"` rejects ("import ...
