@@ -48,4 +48,5 @@ members = [
     "codemode_fetch",
     "oauth_page",
     "drive_manifest",
+    "websocket",
 ]

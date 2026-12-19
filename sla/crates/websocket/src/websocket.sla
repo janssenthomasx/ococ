@@ -1,0 +1,435 @@
+// Websocket -- SLA port of lib/websocket.ml: the RFC 6455 wire
+// codec for the PTY connect routes (handshake accept key,
+// frame encoding, incremental frame parser). Only the codec;
+// connection handling lives with the PTY routes.
+//
+// Project_id.sha1_hex (lib/project_id.ml) is not ported as its
+// own crate yet; the SHA-1 it implements (standard FIPS 180-1,
+// Int32 arithmetic) is ported here as ws_sha1_hex with u64
+// values masked to 32 bits, differential-verified against the
+// original. The OCaml parser is a mutable record; SLA has no
+// mutable aliasing (GAPS.md G10), so ws_feed takes and returns
+// the parser value (on Protocol_error the returned parser is
+// the unchanged input, exactly as the original leaves
+// parser.pending untouched on that path). OCaml Char.chr
+// raises Invalid_argument for out-of-range opcode/code bytes;
+// the port panics loudly (9801/9802) instead (GAPS.md G3).
+@import "../../str_util/src/str_util.sla"
+
+fn ws_guid() -> Str {
+    return str_from_string("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+}
+
+fn ws_base64_encode(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let a: i64 = str_byte(s, i);
+        let b: i64 = 0;
+        if i + 1 < s.len { b = str_byte(s, i + 1); };
+        let c: i64 = 0;
+        if i + 2 < s.len { c = str_byte(s, i + 2); };
+        out.push(ws_b64_char(a >> 2));
+        out.push(ws_b64_char(((a & 3) << 4) | (b >> 4)));
+        if i + 1 < s.len {
+            out.push(ws_b64_char(((b & 15) << 2) | (c >> 6)));
+        } else {
+            out.push(61);
+        };
+        if i + 2 < s.len {
+            out.push(ws_b64_char(c & 63));
+        } else {
+            out.push(61);
+        };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+fn ws_b64_char(n: i64) -> u8 {
+    if n < 26 { return (65 + n) as u8; };
+    if n < 52 { return (71 + n) as u8; };
+    if n < 62 { return (n - 4) as u8; };
+    if n == 62 { return 43; };
+    return 47;
+}
+
+fn ws_hex_value(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 97 + 10; };
+    if b >= 65 && b <= 70 { return b - 65 + 10; };
+    return 0;
+}
+
+fn ws_hex_to_bytes(hex: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let n: u64 = hex.len / 2;
+    let i: u64 = 0;
+    while i < n {
+        let hi: i64 = ws_hex_value(str_byte(hex, 2 * i));
+        let lo: i64 = ws_hex_value(str_byte(hex, 2 * i + 1));
+        out.push(((hi << 4) | lo) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// ---- SHA-1 (Project_id.sha1_hex) ----
+
+fn ws_rol(x: u64, n: u64) -> u64 {
+    return ((x << n) | (x >> (32 - n))) & 4294967295;
+}
+
+fn ws_sha1_byte(text: Str, total: u64, i: u64) -> i64 {
+    if i < text.len { return str_byte(text, i); };
+    if i == text.len { return 128; };
+    if i >= total - 8 {
+        let bitlen: u64 = text.len * 8;
+        let shift: u64 = (total - 1 - i) * 8;
+        return ((bitlen >> shift) & 255) as i64;
+    };
+    return 0;
+}
+
+fn ws_sha1_hex(text: Str) -> Str {
+    let len: u64 = text.len;
+    let pad_len: u64 = (56 - ((len + 1) % 64) + 64) % 64;
+    let total: u64 = len + 1 + pad_len + 8;
+    let h0: u64 = 1732584193;
+    let h1: u64 = 4023233417;
+    let h2: u64 = 2562383102;
+    let h3: u64 = 271733878;
+    let h4: u64 = 3285377520;
+    let block: u64 = 0;
+    while block < total / 64 {
+        let w: Vec<u64> = ws_sha1_schedule(text, total, block);
+        let a: u64 = h0;
+        let b: u64 = h1;
+        let c: u64 = h2;
+        let d: u64 = h3;
+        let e: u64 = h4;
+        let i: i64 = 0;
+        while i < 80 {
+            let f: u64 = ws_sha1_f(i, b, c, d);
+            let k: u64 = ws_sha1_k(i);
+            let tmp: u64 = (ws_rol(a, 5) + f + e + k + w[i]) & 4294967295;
+            e = d;
+            d = c;
+            c = ws_rol(b, 30);
+            b = a;
+            a = tmp;
+            i = i + 1;
+        }
+        h0 = (h0 + a) & 4294967295;
+        h1 = (h1 + b) & 4294967295;
+        h2 = (h2 + c) & 4294967295;
+        h3 = (h3 + d) & 4294967295;
+        h4 = (h4 + e) & 4294967295;
+        block = block + 1;
+    }
+    let out: Str = ws_hex8(h0);
+    out = str_cat(out, ws_hex8(h1));
+    out = str_cat(out, ws_hex8(h2));
+    out = str_cat(out, ws_hex8(h3));
+    out = str_cat(out, ws_hex8(h4));
+    return out;
+}
+
+fn ws_sha1_schedule(text: Str, total: u64, block: u64) -> Vec<u64> {
+    let w: Vec<u64> = Vec::new();
+    let i: i64 = 0;
+    while i < 16 {
+        let o: u64 = block * 64 + (i as u64) * 4;
+        let word: u64 =
+            ((ws_sha1_byte(text, total, o) as u64) << 24)
+            | ((ws_sha1_byte(text, total, o + 1) as u64) << 16)
+            | ((ws_sha1_byte(text, total, o + 2) as u64) << 8)
+            | (ws_sha1_byte(text, total, o + 3) as u64);
+        w.push(word);
+        i = i + 1;
+    }
+    while i < 80 {
+        w.push(ws_rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1));
+        i = i + 1;
+    }
+    return w;
+}
+
+fn ws_sha1_f(i: i64, b: u64, c: u64, d: u64) -> u64 {
+    if i < 20 { return (b & c) | ((b ^ 4294967295) & d); };
+    if i < 40 { return b ^ c ^ d; };
+    if i < 60 { return (b & c) | (b & d) | (c & d); };
+    return b ^ c ^ d;
+}
+
+fn ws_sha1_k(i: i64) -> u64 {
+    if i < 20 { return 1518500249; };
+    if i < 40 { return 1859775393; };
+    if i < 60 { return 2400959708; };
+    return 3395469782;
+}
+
+fn ws_hex8(x: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 28;
+    while shift >= 0 {
+        let d: u64 = (x >> (shift as u64)) & 15;
+        if d < 10 { out.push((48 + d as i64) as u8); } else { out.push((87 + d as i64) as u8); };
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn ws_accept_key(key: Str) -> Str {
+    return ws_base64_encode(ws_hex_to_bytes(ws_sha1_hex(str_cat(key, ws_guid()))));
+}
+
+fn ws_handshake_response(key: Str) -> Str {
+    let out: Str = str_from_string("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
+    out = str_cat(out, ws_accept_key(key));
+    out = str_cat(out, str_from_string("\r\n\r\n"));
+    return out;
+}
+
+// ---- frames ----
+
+enum WsOpcode {
+    WsContinuation,
+    WsText,
+    WsBinary,
+    WsClose,
+    WsPing,
+    WsPong,
+    WsOther(i64),
+}
+
+fn ws_opcode_of_int(n: i64) -> WsOpcode {
+    if n == 0 { return WsOpcode::WsContinuation; };
+    if n == 1 { return WsOpcode::WsText; };
+    if n == 2 { return WsOpcode::WsBinary; };
+    if n == 8 { return WsOpcode::WsClose; };
+    if n == 9 { return WsOpcode::WsPing; };
+    if n == 10 { return WsOpcode::WsPong; };
+    return WsOpcode::WsOther(n);
+}
+
+fn ws_int_of_opcode(opcode: WsOpcode) -> i64 {
+    return match opcode {
+        WsOpcode::WsContinuation => { 0 },
+        WsOpcode::WsText => { 1 },
+        WsOpcode::WsBinary => { 2 },
+        WsOpcode::WsClose => { 8 },
+        WsOpcode::WsPing => { 9 },
+        WsOpcode::WsPong => { 10 },
+        WsOpcode::WsOther(n) => { n }
+    };
+}
+
+struct WsFrame {
+    fin: bool,
+    opcode: WsOpcode,
+    payload: Str,
+}
+
+// Server frames are unmasked; payload lengths use the
+// 7/16/64-bit forms.
+fn ws_encode_frame(fin: bool, opcode: WsOpcode, payload: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let first: i64 = ws_int_of_opcode(opcode);
+    let byte0: i64 = first;
+    if fin { byte0 = first | 128; };
+    if byte0 < 0 || byte0 > 255 { panic(9801); };
+    out.push(byte0 as u8);
+    let len: u64 = payload.len;
+    if len < 126 {
+        out.push(len as u8);
+    } else if len <= 65535 {
+        out.push(126);
+        out.push((len >> 8) as u8);
+        out.push((len & 255) as u8);
+    } else {
+        out.push(127);
+        let i: i64 = 7;
+        while i >= 0 {
+            out.push(((len >> ((8 * i) as u64)) & 255) as u8);
+            i = i - 1;
+        }
+    };
+    // Header bytes via Vec, payload appended with one concat
+    // (OCaml Buffer.add_string copies the payload wholesale;
+    // per-byte pushes would be quadratic in this runtime).
+    return str_cat(str_from_vec(out), payload);
+}
+
+fn ws_text_frame(payload: Str) -> Str {
+    return ws_encode_frame(true, WsOpcode::WsText, payload);
+}
+
+fn ws_binary_frame(payload: Str) -> Str {
+    return ws_encode_frame(true, WsOpcode::WsBinary, payload);
+}
+
+fn ws_pong_frame(payload: Str) -> Str {
+    return ws_encode_frame(true, WsOpcode::WsPong, payload);
+}
+
+fn ws_close_frame(code: i64, reason: Str) -> Str {
+    if code < 0 || code > 65535 { panic(9802); };
+    let out: Vec<u8> = Vec::new();
+    out.push((code >> 8) as u8);
+    out.push((code & 255) as u8);
+    let payload: Str = str_cat(str_from_vec(out), reason);
+    return ws_encode_frame(true, WsOpcode::WsClose, payload);
+}
+
+fn ws_close_code(payload: Str) -> Option<i64> {
+    if payload.len >= 2 {
+        return Some((str_byte(payload, 0) << 8) | str_byte(payload, 1));
+    };
+    return None;
+}
+
+// ---- incremental parser ----
+
+struct WsParser {
+    pending: Str,
+}
+
+fn ws_make_parser() -> WsParser {
+    return WsParser { pending: str_empty() };
+}
+
+enum WsFeedResult {
+    WsFrames(Vec<WsFrame>),
+    WsProtocolError(Str),
+}
+
+struct WsFeed {
+    parser: WsParser,
+    result: WsFeedResult,
+}
+
+// Feed raw bytes, get complete frames. Client frames must be
+// masked (RFC 6455 5.3); unmasked input is a protocol error
+// the caller answers with close 1002.
+fn ws_feed(parser: WsParser, chunk: Str) -> WsFeed {
+    let data: Str = str_cat(parser.pending, chunk);
+    let frames: Vec<WsFrame> = Vec::new();
+    let offset: u64 = 0;
+    let error: Str = str_empty();
+    let has_error: bool = false;
+    let done: bool = false;
+    while !done {
+        let step: WsStep = ws_feed_step(data, offset);
+        if step.kind == 0 {
+            // incomplete: keep the rest as pending
+            offset = step.next_offset;
+            done = true;
+        } else if step.kind == 1 {
+            error = step.error;
+            has_error = true;
+            done = true;
+        } else {
+            frames.push(step.frame);
+            offset = step.next_offset;
+        };
+    }
+    if has_error {
+        return WsFeed { parser: parser, result: WsFeedResult::WsProtocolError(error) };
+    };
+    let rest: Str = str_sub(data, offset, data.len - offset);
+    return WsFeed {
+        parser: WsParser { pending: rest },
+        result: WsFeedResult::WsFrames(frames)
+    };
+}
+
+struct WsStep {
+    kind: i64,
+    next_offset: u64,
+    frame: WsFrame,
+    error: Str,
+}
+
+fn ws_step_wait(offset: u64) -> WsStep {
+    return WsStep {
+        kind: 0,
+        next_offset: offset,
+        frame: WsFrame { fin: false, opcode: WsOpcode::WsContinuation, payload: str_empty() },
+        error: str_empty()
+    };
+}
+
+fn ws_step_error(message: string) -> WsStep {
+    return WsStep {
+        kind: 1,
+        next_offset: 0,
+        frame: WsFrame { fin: false, opcode: WsOpcode::WsContinuation, payload: str_empty() },
+        error: str_from_string(message)
+    };
+}
+
+fn ws_feed_step(data: Str, offset: u64) -> WsStep {
+    let len: u64 = data.len;
+    if len - offset < 2 { return ws_step_wait(offset); };
+    let b0: i64 = str_byte(data, offset);
+    let b1: i64 = str_byte(data, offset + 1);
+    let fin: bool = (b0 & 128) != 0;
+    let opcode: WsOpcode = ws_opcode_of_int(b0 & 15);
+    let masked: bool = (b1 & 128) != 0;
+    let short_len: i64 = b1 & 127;
+    let header: WsHeader = ws_feed_header(data, offset, short_len);
+    if header.header_len < 0 { return ws_step_wait(offset); };
+    if !masked { return ws_step_error("unmasked client frame"); };
+    if header.payload_len < 0 || header.payload_len > 67108864 {
+        return ws_step_error("frame too large");
+    };
+    let mask_offset: u64 = offset + (header.header_len as u64);
+    let payload_offset: u64 = mask_offset + 4;
+    if len < payload_offset + (header.payload_len as u64) {
+        return ws_step_wait(offset);
+    };
+    let payload: Str = ws_feed_unmask(data, mask_offset, payload_offset, header.payload_len as u64);
+    return WsStep {
+        kind: 2,
+        next_offset: payload_offset + (header.payload_len as u64),
+        frame: WsFrame { fin: fin, opcode: opcode, payload: payload },
+        error: str_empty()
+    };
+}
+
+struct WsHeader {
+    header_len: i64,
+    payload_len: i64,
+}
+
+fn ws_feed_header(data: Str, offset: u64, short_len: i64) -> WsHeader {
+    let len: u64 = data.len;
+    if short_len < 126 {
+        return WsHeader { header_len: 2, payload_len: short_len };
+    };
+    if short_len == 126 {
+        if len - offset < 4 { return WsHeader { header_len: -1, payload_len: 0 }; };
+        let plen: i64 = (str_byte(data, offset + 2) << 8) | str_byte(data, offset + 3);
+        return WsHeader { header_len: 4, payload_len: plen };
+    };
+    if len - offset < 10 { return WsHeader { header_len: -1, payload_len: 0 }; };
+    let value: i64 = 0;
+    let i: u64 = 0;
+    while i < 8 {
+        value = (value << 8) | str_byte(data, offset + 2 + i);
+        i = i + 1;
+    }
+    return WsHeader { header_len: 10, payload_len: value };
+}
+
+fn ws_feed_unmask(data: Str, mask_offset: u64, payload_offset: u64, payload_len: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < payload_len {
+        let b: i64 = str_byte(data, payload_offset + i) ^ str_byte(data, mask_offset + (i % 4));
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}

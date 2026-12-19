@@ -1,0 +1,460 @@
+// Differential harness for websocket (wire codec).
+@import "../src/websocket.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let run_start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            i = i + 1;
+        } else {
+            if i > run_start {
+                out = str_cat(out, str_sub(s, run_start, i - run_start));
+            };
+            if b == 92 {
+                out = str_cat(out, lit("\\\\"));
+            } else {
+                out = str_cat(out, esc_byte(b));
+            };
+            i = i + 1;
+            run_start = i;
+        };
+    }
+    if s.len > run_start {
+        out = str_cat(out, str_sub(s, run_start, s.len - run_start));
+    };
+    return out;
+}
+
+fn esc_byte(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(92);
+    v.push(120);
+    let hi: i64 = b >> 4;
+    let lo: i64 = b & 15;
+    if hi < 10 { v.push((48 + hi) as u8); } else { v.push((87 + hi) as u8); };
+    if lo < 10 { v.push((48 + lo) as u8); } else { v.push((87 + lo) as u8); };
+    return str_from_vec(v);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn bool_s(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn i64_s(n: i64) -> Str {
+    if n == 0 { return lit("0"); };
+    let neg: bool = n < 0;
+    let m: i64 = n;
+    if neg { m = 0 - n; };
+    let out: Vec<u8> = Vec::new();
+    while m > 0 {
+        out.push((48 + m % 10) as u8);
+        m = m / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    if neg { rev.push(45); };
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn u64_s(n: u64) -> Str {
+    if n == 0 { return lit("0"); };
+    let out: Vec<u8> = Vec::new();
+    let m: u64 = n;
+    while m > 0 {
+        out.push((48 + (m % 10) as i64) as u8);
+        m = m / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn fnv1a(s: Str) -> u64 {
+    let h: u64 = 14695981039346656037;
+    let i: u64 = 0;
+    while i < s.len {
+        h = (h ^ (str_byte(s, i) as u64)) * 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn u64_hex(n: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let d: u64 = (n >> (shift as u64)) & 15;
+        if d < 10 { out.push((48 + d as i64) as u8); } else { out.push((87 + d as i64) as u8); };
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn line2(label: string, value: Str) {
+    str_println(str_cat(str_cat(lit(label), lit("=")), value));
+}
+
+// Bytes dump: full esc for short, len+hash+segments for long.
+fn bytes_dump(s: Str) -> Str {
+    if s.len <= 200 { return esc(s); };
+    let out: Str = str_cat(lit("len:"), u64_s(s.len));
+    out = str_cat(out, lit(":h:"));
+    out = str_cat(out, u64_hex(fnv1a(s)));
+    out = str_cat(out, lit(":head:"));
+    out = str_cat(out, esc(str_sub(s, 0, 40)));
+    out = str_cat(out, lit(":tail:"));
+    out = str_cat(out, esc(str_sub(s, s.len - 40, 40)));
+    return out;
+}
+
+// (i*37+11) mod 251 has period 251; build one period and
+// repeat it by concat-doubling (per-byte pushes of 64K are
+// quadratic in this runtime).
+fn pattern_bytes(n: u64) -> Str {
+    if n == 0 { return str_empty(); };
+    let block: Str = pattern_block();
+    let out: Str = block;
+    while out.len < n {
+        out = str_cat(out, out);
+    }
+    return str_sub(out, 0, n);
+}
+
+fn pattern_block() -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < 251 {
+        out.push(((i * 37 + 11) % 251) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn opcode_dump(o: WsOpcode) -> Str {
+    return match o {
+        WsOpcode::WsContinuation => { lit("Continuation") },
+        WsOpcode::WsText => { lit("Text") },
+        WsOpcode::WsBinary => { lit("Binary") },
+        WsOpcode::WsClose => { lit("Close") },
+        WsOpcode::WsPing => { lit("Ping") },
+        WsOpcode::WsPong => { lit("Pong") },
+        WsOpcode::WsOther(n) => { str_cat(str_cat(lit("Other("), i64_s(n)), lit(")")) }
+    };
+}
+
+fn frame_dump(f: WsFrame) -> Str {
+    let out: Str = str_cat(lit("fin="), bool_s(f.fin));
+    out = str_cat(out, lit(",op="));
+    out = str_cat(out, opcode_dump(f.opcode));
+    out = str_cat(out, lit(",payload="));
+    out = str_cat(out, bytes_dump(f.payload));
+    return out;
+}
+
+fn feed_dump(r: WsFeedResult) -> Str {
+    return match r {
+        WsFeedResult::WsProtocolError(msg) => {
+            str_cat(str_cat(lit("Protocol_error("), esc(msg)), lit(")"))
+        },
+        WsFeedResult::WsFrames(frames) => { feed_frames_dump(frames) }
+    };
+}
+
+fn feed_frames_dump(frames: Vec<WsFrame>) -> Str {
+    let out: Str = str_cat(lit("Frames["), u64_s(len(frames) as u64));
+    let i: i64 = 0;
+    while i < len(frames) {
+        out = str_cat(out, lit(";"));
+        out = str_cat(out, frame_dump(frames[i]));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn feed_case(label: string, chunks: Vec<Str>) {
+    let parser: WsParser = ws_make_parser();
+    let out: Str = lit(label);
+    let i: i64 = 0;
+    while i < len(chunks) {
+        let feed: WsFeed = ws_feed(parser, chunks[i]);
+        parser = feed.parser;
+        out = str_cat(out, lit("|"));
+        out = str_cat(out, feed_dump(feed.result));
+        i = i + 1;
+    }
+    out = str_cat(out, lit("|pending="));
+    out = str_cat(out, bytes_dump(parser.pending));
+    str_println(out);
+}
+
+// Build a masked client frame (mask key bytes m0..m3).
+fn client_frame(fin: bool, opcode: i64, payload: Str, len_form: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let b0: i64 = opcode;
+    if fin { b0 = opcode | 128; };
+    out.push(b0 as u8);
+    let len: u64 = payload.len;
+    if len_form == 0 {
+        out.push((128 + len) as u8);
+    } else if len_form == 1 {
+        out.push(254);
+        out.push((len >> 8) as u8);
+        out.push((len & 255) as u8);
+    } else {
+        out.push(255);
+        let i: i64 = 7;
+        while i >= 0 {
+            out.push(((len >> ((8 * i) as u64)) & 255) as u8);
+            i = i - 1;
+        }
+    };
+    out.push(17);
+    out.push(34);
+    out.push(51);
+    out.push(68);
+    let mask: Vec<u8> = Vec::new();
+    mask.push(17);
+    mask.push(34);
+    mask.push(51);
+    mask.push(68);
+    let j: u64 = 0;
+    while j < payload.len {
+        out.push((str_byte(payload, j) ^ (mask[(j % 4) as i64] as i64)) as u8);
+        j = j + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn chunks1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn chunks2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn chunks3(a: Str, b: Str, c: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn main() {
+    codec_cases();
+    sha_cases();
+    encode_cases_a();
+    encode_cases_b();
+    feed_cases_a();
+    feed_cases_b();
+    feed_cases_c();
+}
+
+fn codec_cases() {
+    line2("b64_empty", esc(ws_base64_encode(lit(""))));
+    line2("b64_f", esc(ws_base64_encode(lit("f"))));
+    line2("b64_fo", esc(ws_base64_encode(lit("fo"))));
+    line2("b64_foo", esc(ws_base64_encode(lit("foo"))));
+    line2("b64_foob", esc(ws_base64_encode(lit("foob"))));
+    line2("b64_fooba", esc(ws_base64_encode(lit("fooba"))));
+    line2("b64_foobar", esc(ws_base64_encode(lit("foobar"))));
+    line2("b64_pattern", bytes_dump(ws_base64_encode(pattern_bytes(64))));
+    line2("hex_empty", esc(ws_hex_to_bytes(lit(""))));
+    line2("hex_one", esc(ws_hex_to_bytes(lit("0"))));
+    line2("hex_zz", esc(ws_hex_to_bytes(lit("zz"))));
+    line2("hex_0g", esc(ws_hex_to_bytes(lit("0g"))));
+    line2("hex_ff00", esc(ws_hex_to_bytes(lit("FF00"))));
+    line2("hex_abc", esc(ws_hex_to_bytes(lit("abc"))));
+    line2("hex_mixed", esc(ws_hex_to_bytes(lit("aB3f"))));
+}
+
+fn sha_cases() {
+    line2("sha_empty", esc(ws_sha1_hex(lit(""))));
+    line2("sha_abc", esc(ws_sha1_hex(lit("abc"))));
+    line2("sha_fox", esc(ws_sha1_hex(lit("The quick brown fox jumps over the lazy dog"))));
+    line2("sha_55", esc(ws_sha1_hex(pattern_bytes(55))));
+    line2("sha_56", esc(ws_sha1_hex(pattern_bytes(56))));
+    line2("sha_64", esc(ws_sha1_hex(pattern_bytes(64))));
+    line2("sha_65", esc(ws_sha1_hex(pattern_bytes(65))));
+    line2("sha_1000", esc(ws_sha1_hex(pattern_bytes(1000))));
+    line2("accept_rfc", esc(ws_accept_key(lit("dGhlIHNhbXBsZSBub25jZQ=="))));
+    line2("accept_empty", esc(ws_accept_key(lit(""))));
+    line2("handshake", esc(ws_handshake_response(lit("dGhlIHNhbXBsZSBub25jZQ=="))));
+}
+
+fn encode_cases_a() {
+    line2("enc_text_empty", bytes_dump(ws_text_frame(lit(""))));
+    line2("enc_text_hi", bytes_dump(ws_text_frame(lit("hi"))));
+    line2("enc_binary_125", bytes_dump(ws_binary_frame(pattern_bytes(125))));
+    line2("enc_binary_126", bytes_dump(ws_binary_frame(pattern_bytes(126))));
+    line2("enc_binary_127", bytes_dump(ws_binary_frame(pattern_bytes(127))));
+    line2("enc_nofin", bytes_dump(ws_encode_frame(false, WsOpcode::WsText, lit("part"))));
+    line2("enc_other3", bytes_dump(ws_encode_frame(true, WsOpcode::WsOther(3), lit("x"))));
+    line2("enc_pong", bytes_dump(ws_pong_frame(lit("pingdata"))));
+}
+
+fn big_header_dump(frame: Str) -> Str {
+    let out: Str = str_cat(lit("len:"), u64_s(frame.len));
+    out = str_cat(out, lit(":hdr:"));
+    out = str_cat(out, esc(str_sub(frame, 0, 10)));
+    out = str_cat(out, lit(":tail:"));
+    out = str_cat(out, esc(str_sub(frame, frame.len - 8, 8)));
+    return out;
+}
+
+fn encode_cases_b() {
+    line2("enc_binary_65535", big_header_dump(ws_binary_frame(pattern_bytes(65535))));
+    line2("enc_binary_65536", big_header_dump(ws_binary_frame(pattern_bytes(65536))));
+    line2("enc_close_1000", bytes_dump(ws_close_frame(1000, lit(""))));
+    line2("enc_close_1002_reason", bytes_dump(ws_close_frame(1002, lit("protocol error"))));
+    line2("enc_close_0", bytes_dump(ws_close_frame(0, lit(""))));
+    line2("enc_close_max", bytes_dump(ws_close_frame(65535, lit("x"))));
+    line2("close_code_empty", opt_i64_s(ws_close_code(lit(""))));
+    line2("close_code_1", opt_i64_s(ws_close_code(pattern_bytes(1))));
+    line2("close_code_2", opt_i64_s(ws_close_code(str_sub(close_payload(1006), 0, 2))));
+    line2("close_code_3", opt_i64_s(ws_close_code(close_payload(1006))));
+    line2("opcode_roundtrip", opcode_roundtrip_dump());
+}
+
+fn close_payload(code: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push((code >> 8) as u8);
+    v.push((code & 255) as u8);
+    v.push(120);
+    return str_from_vec(v);
+}
+
+fn opt_i64_s(o: Option<i64>) -> Str {
+    return match o {
+        Some(n) => { str_cat(str_cat(lit("Some("), i64_s(n)), lit(")")) },
+        None => { lit("None") }
+    };
+}
+
+fn opcode_roundtrip_dump() -> Str {
+    let out: Str = lit("");
+    let i: i64 = 0;
+    while i < 12 {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, i64_s(ws_int_of_opcode(ws_opcode_of_int(i))));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn feed_cases_a() {
+    feed_case("feed_text", chunks1(client_frame(true, 1, lit("hi"), 0)));
+    feed_case("feed_empty_chunk", chunks1(lit("")));
+    feed_case("feed_two_frames", chunks1(str_cat(client_frame(true, 1, lit("a"), 0), client_frame(true, 2, lit("bc"), 0))));
+    feed_case("feed_unmasked", chunks1(ws_text_frame(lit("hi"))));
+    feed_case("feed_unmasked_incomplete", chunks1(unmasked_header_only()));
+    feed_case("feed_split", chunks3(str_sub(client_frame(true, 1, lit("hello"), 0), 0, 1), str_sub(client_frame(true, 1, lit("hello"), 0), 1, 3), str_sub(client_frame(true, 1, lit("hello"), 0), 4, 7)));
+}
+
+fn unmasked_header_only() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(129);
+    v.push(5);
+    v.push(104);
+    return str_from_vec(v);
+}
+
+fn feed_cases_b() {
+    feed_case("feed_16bit", chunks1(client_frame(true, 2, pattern_bytes(300), 1)));
+    feed_case("feed_64bit_small", chunks1(client_frame(true, 1, lit("yo"), 2)));
+    feed_case("feed_64bit_huge", chunks1(huge_len_header()));
+    feed_case("feed_64bit_64mib1", chunks1(mib1_header()));
+    feed_case("feed_incomplete_ext", chunks1(incomplete_ext_header()));
+    feed_case("feed_incomplete_ext_then", chunks2(incomplete_ext_header(), ext_rest()));
+}
+
+fn huge_len_header() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(129);
+    v.push(255);
+    let i: i64 = 0;
+    while i < 8 {
+        v.push(255);
+        i = i + 1;
+    }
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.push(4);
+    return str_from_vec(v);
+}
+
+fn mib1_header() -> Str {
+    // 64-bit length 67108865 (64MiB + 1), masked, no payload yet.
+    let v: Vec<u8> = Vec::new();
+    v.push(129);
+    v.push(255);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(0);
+    v.push(4);
+    v.push(0);
+    v.push(0);
+    v.push(1);
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.push(4);
+    return str_from_vec(v);
+}
+
+fn incomplete_ext_header() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(129);
+    v.push(254);
+    v.push(0);
+    return str_from_vec(v);
+}
+
+fn ext_rest() -> Str {
+    let full: Str = client_frame(true, 1, lit("abc"), 1);
+    return str_sub(full, 3, full.len - 3);
+}
+
+fn feed_cases_c() {
+    feed_case("feed_ping", chunks1(client_frame(true, 9, lit("p"), 0)));
+    feed_case("feed_continuation", chunks2(client_frame(false, 1, lit("he"), 0), client_frame(true, 0, lit("llo"), 0)));
+    feed_case("feed_other_op", chunks1(client_frame(true, 3, lit("z"), 0)));
+    feed_case("feed_rsv", chunks1(rsv_frame()));
+    feed_case("feed_zero_payload", chunks1(client_frame(true, 1, lit(""), 0)));
+    feed_case("feed_partial_payload", chunks2(str_sub(client_frame(true, 1, lit("hello"), 0), 0, 8), str_sub(client_frame(true, 1, lit("hello"), 0), 8, 3)));
+    feed_case("feed_error_then_more", chunks2(ws_text_frame(lit("hi")), client_frame(true, 1, lit("ok"), 0)));
+}
+
+fn rsv_frame() -> Str {
+    let f: Str = client_frame(true, 1, lit("r"), 0);
+    let v: Vec<u8> = Vec::new();
+    v.push(193);
+    let i: u64 = 1;
+    while i < f.len {
+        v.push(str_byte(f, i) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}

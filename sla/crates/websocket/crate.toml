@@ -1,0 +1,4 @@
+name = "websocket"
+deps = ["str_util"]
+entry = "src/websocket.sla"
+oracle = "lib/websocket.ml (+ Project_id.sha1_hex from lib/project_id.ml, ported locally)"
