@@ -1223,6 +1223,38 @@ let admit_compaction state store ~session_id ?id ?(delivery = "steer") () =
 
 let form_id_create () = "frm_" ^ Message.Identifier.ascending ()
 
+(* Form.Field wire order (schema decode): base keys, then type,
+   then variant keys; external is key/type/url/title/description. *)
+let form_field_json field =
+  match field with
+  | Json.Object fields ->
+      let base = [ "key"; "title"; "description"; "required"; "hidden"; "when" ] in
+      let order =
+        match List.assoc_opt "type" fields with
+        | Some (Json.String "external") ->
+            [ "key"; "type"; "url"; "title"; "description" ]
+        | Some (Json.String "string") ->
+            base
+            @ [ "type"; "format"; "minLength"; "maxLength"; "pattern";
+                "placeholder"; "default"; "options"; "custom" ]
+        | Some (Json.String "multiselect") ->
+            base @ [ "type"; "options"; "minItems"; "maxItems"; "custom"; "default" ]
+        | Some (Json.String ("number" | "integer")) ->
+            base @ [ "type"; "minimum"; "maximum"; "default" ]
+        | _ -> base @ [ "type"; "default"; "options"; "custom" ]
+      in
+      let ranked =
+        List.filter_map
+          (fun key ->
+            Option.map (fun value -> (key, value)) (List.assoc_opt key fields))
+          order
+      in
+      let rest =
+        List.filter (fun (key, _) -> not (List.mem key order)) fields
+      in
+      Json.Object (ranked @ rest)
+  | other -> other
+
 let form_info_json entry =
   Json.Object
     ([ ("id", Json.String entry.form_id);
@@ -1231,7 +1263,7 @@ let form_info_json entry =
     @ (match entry.metadata with
        | Some metadata -> [ ("metadata", metadata) ]
        | None -> [])
-    @ [ ("fields", Json.Array entry.fields) ])
+    @ [ ("fields", Json.Array (List.map form_field_json entry.fields)) ])
 
 let form_detail_json entry =
   match form_info_json entry with

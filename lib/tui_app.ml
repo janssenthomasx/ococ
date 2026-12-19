@@ -6604,8 +6604,13 @@ let drive_mutex = Mutex.create ()
 let drive_lock_owner = ref (-1)
 let drive_lock_depth = ref 0
 
-(* Reentrant: render runs under the lock (draw_locked) and tab
-   status reads the drive registry from inside the render. *)
+(* Reentrant for nested state read-modify-writes on one thread.
+   Render must NOT take this lock: draw() holds draw_mutex while
+   rendering, and the drive ticker holds this lock while taking
+   draw_mutex -- if render (tab status) also took this lock the
+   two threads deadlock AB-BA (permanent TUI freeze, seen around
+   catalog-refresh/model-switch redraws). The drive registry
+   therefore has its own leaf mutex below. *)
 let with_state_lock f =
   let me = Thread.id (Thread.self ()) in
   if !drive_lock_owner = me then (
@@ -6624,12 +6629,20 @@ let with_state_lock f =
         Mutex.unlock drive_mutex)
       f)
 
-(* session id -> (owner thread, interrupt flag, claim depth) *)
+(* session id -> (owner thread, interrupt flag, claim depth).
+   Leaf lock: registry helpers never call out, so any lock order
+   (state -> registry, draw -> registry) is safe. *)
 let drive_registry : (string, int * bool ref * int ref) Hashtbl.t =
   Hashtbl.create 8
 
+let drive_registry_mutex = Mutex.create ()
+
+let with_registry_lock f =
+  Mutex.lock drive_registry_mutex;
+  Fun.protect ~finally:(fun () -> Mutex.unlock drive_registry_mutex) f
+
 let drive_claim session_id =
-  with_state_lock (fun () ->
+  with_registry_lock (fun () ->
       let me = Thread.id (Thread.self ()) in
       match Hashtbl.find_opt drive_registry session_id with
       | None ->
@@ -6642,7 +6655,7 @@ let drive_claim session_id =
       | Some _ -> None)
 
 let drive_release session_id =
-  with_state_lock (fun () ->
+  with_registry_lock (fun () ->
       match Hashtbl.find_opt drive_registry session_id with
       | Some (owner, _, depth) when owner = Thread.id (Thread.self ()) ->
           decr depth;
@@ -6650,13 +6663,13 @@ let drive_release session_id =
       | _ -> ())
 
 let drive_interrupt session_id =
-  with_state_lock (fun () ->
+  with_registry_lock (fun () ->
       match Hashtbl.find_opt drive_registry session_id with
       | Some (_, flag, _) -> flag := true
       | None -> ())
 
 let drive_running session_id =
-  with_state_lock (fun () -> Hashtbl.mem drive_registry session_id)
+  with_registry_lock (fun () -> Hashtbl.mem drive_registry session_id)
 
 (* One pending ask owns the terminal at a time. *)
 let ask_mutex = Mutex.create ()
@@ -6767,7 +6780,7 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
                  [drive_mutex]. *)
               let session = (tui !state).Tui.session in
               let live = !state.live in
-              if Hashtbl.mem drive_registry (Session.id session) then
+              if drive_running (Session.id session) then
                 state := queue_submitted !state text
               else
                 ignore
@@ -6806,11 +6819,7 @@ let rec drive_impl ~shared_state ?(on_render = fun _ -> ()) ?ask
                     in
                     (match action with
                      | Interrupt ->
-                         (match
-                            Hashtbl.find_opt drive_registry current_id
-                          with
-                          | Some (_, flag, _) -> flag := true
-                          | None -> ());
+                         drive_interrupt current_id;
                          if current_id = session_id then
                            interrupt_flag := true
                      | Submit text when current_id <> session_id ->
