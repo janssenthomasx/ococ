@@ -1860,12 +1860,21 @@ let handler ctx producer (request : Http_server.request)
            | None -> ())
        | "session.remove", Some id -> session_deleted producer ~session_id:id
        | "session.update", Some id -> (
-           match Session_store.get ctx.store id with
-           | Some session -> (
-               match session.title with
-               | Some title when Some title <> previous_title ->
-                   session_renamed producer ~session_id:id ~title
-               | _ -> ())
+           (* Session.rename publishes unconditionally: a PATCH
+              carrying a non-empty title emits session.renamed
+              even when the title is unchanged; metadata-only
+              updates do not. *)
+           let requested_title =
+             match Json.parse request.Http_server.body with
+             | Ok json -> (
+                 match Json.find "title" json with
+                 | Some (Json.String title) when title <> "" -> Some title
+                 | _ -> None)
+             | Error _ -> None
+           in
+           ignore previous_title;
+           match requested_title with
+           | Some title -> session_renamed producer ~session_id:id ~title
            | None -> ())
        | "session.switchAgent", Some id -> (
            match Session_store.get ctx.store id with

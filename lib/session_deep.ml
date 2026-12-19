@@ -35,6 +35,7 @@ type inbox_item = {
   time_created : int64;
   admitted_after : int; (* session history length at admission *)
   enqueued_seq : int; (* session_inbox.enqueued_seq *)
+  mutable wake_on_restart : bool;
 }
 
 type revert = {
@@ -195,7 +196,7 @@ let persist_inbox_insert state (item : inbox_item) =
                  Sqlite_store.sql_text item.kind;
                  Sqlite_store.sql_text (Json.to_string item.payload);
                  Sqlite_store.sql_text item.delivery;
-                 "0";
+                 (if item.wake_on_restart then "1" else "0");
                  string_of_int item.enqueued_seq;
                  Int64.to_string item.time_created;
                ]
@@ -284,14 +285,14 @@ let attach_db state db =
   (match
      Sqlite_store.query db
        [ "id"; "session_id"; "type"; "payload"; "delivery"; "enqueued_seq";
-         "time_created" ]
+         "time_created"; "wake_on_restart" ]
        "FROM session_inbox ORDER BY enqueued_seq ASC"
    with
    | Ok rows ->
        List.iter
          (function
            | [ Some id; Some session_id; Some kind; Some payload;
-               Some delivery; Some seq; Some created ] ->
+               Some delivery; Some seq; Some created; wake ] ->
                let enqueued_seq =
                  Option.value (int_of_string_opt seq) ~default:0
                in
@@ -320,6 +321,7 @@ let attach_db state db =
                              ~default:0L;
                          admitted_after = 0;
                          enqueued_seq;
+                         wake_on_restart = wake = Some "1";
                        };
                      ]
            | _ -> ())
@@ -546,7 +548,7 @@ let promote_inbox_locked ?(reach = `Steer) state (session : Session.t) =
     items;
   !promoted
 
-let admit_locked state ~time_created ~session_id ~id ~kind ~payload ~delivery
+let admit_locked ?(wake_on_restart = false) state ~time_created ~session_id ~id ~kind ~payload ~delivery
     ~admitted_after =
   let enqueued_seq = !(state.next_seq) in
   state.next_seq := enqueued_seq + 1;
@@ -560,6 +562,7 @@ let admit_locked state ~time_created ~session_id ~id ~kind ~payload ~delivery
       time_created;
       admitted_after;
       enqueued_seq;
+      wake_on_restart;
     }
   in
   state.inbox := !(state.inbox) @ [ item ];
@@ -577,10 +580,28 @@ let with_inbox_lock state f =
 let promote_inbox ?reach state session =
   with_inbox_lock state (fun () -> promote_inbox_locked ?reach state session)
 
-let admit state ~session_id ~id ~kind ~payload ~delivery ~admitted_after =
+let admit ?wake_on_restart state ~session_id ~id ~kind ~payload ~delivery
+    ~admitted_after =
   with_inbox_lock state (fun () ->
-      admit_locked state ~time_created:(Message.now_ms ()) ~session_id ~id
-        ~kind ~payload ~delivery ~admitted_after)
+      admit_locked ?wake_on_restart state ~time_created:(Message.now_ms ())
+        ~session_id ~id ~kind ~payload ~delivery ~admitted_after)
+
+(* synthetic.ts: after admit, mark wake_on_restart so a wake lost
+   to shutdown/crash replays on next boot until delivered. *)
+let set_wake_on_restart state ~session_id ~id =
+  match find_inbox state id with
+  | Some item when item.session_id = session_id && item.kind = "synthetic" ->
+      item.wake_on_restart <- true;
+      (match !(state.db) with
+       | None -> ()
+       | Some db ->
+           ignore
+             (Sqlite_store.exec db
+                ("UPDATE session_inbox SET wake_on_restart = 1 WHERE id = "
+                ^ Sqlite_store.sql_text id ^ " AND session_id = "
+                ^ Sqlite_store.sql_text session_id
+                ^ " AND type = 'synthetic';")))
+  | _ -> ()
 
 (* TUI pending admission already stamped the entry; the inbox item
    carries that same admit time so promote/dequeue agree. *)

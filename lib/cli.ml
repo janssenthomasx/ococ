@@ -4686,15 +4686,30 @@ let identity_service_of ctx =
           Some service)
 
 let goal_of ctx =
-  match !(ctx.goal) with
-  | Some goal -> Some goal
-  | None -> (
-      match !goal_hook with
-      | None -> None
-      | Some build ->
-          let goal = build ctx in
-          ctx.goal := Some goal;
-          Some goal)
+  (* config "-opencode.goal" (plugin supervisor remove) disables
+     the builtin goal plugin: no command, hooks, rpc or sweep;
+     re-adding it re-enables. Checked per call so config reload
+     takes effect; disabling disposes timers + the loaded
+     instance reachability, as scope disposal does. *)
+  if not (Plugin.builtin_enabled_of_config ctx.config Goal.plugin_id) then begin
+    (match !(ctx.goal) with
+     | Some goal -> Goal_wire.clear_current goal
+     | None -> ());
+    Cli_wire.disarm_all_timers ();
+    None
+  end
+  else
+    match !(ctx.goal) with
+    | Some goal ->
+        Goal_wire.set_current goal;
+        Some goal
+    | None -> (
+        match !goal_hook with
+        | None -> None
+        | Some build ->
+            let goal = build ctx in
+            ctx.goal := Some goal;
+            Some goal)
 
 (* Code Mode catalog context (gates/mode/media/artifact) for the
    runner's system-prompt catalog; builders live below
@@ -5725,9 +5740,17 @@ let acp_title_hook :
     (session_id:string -> title:string -> unit) option ref =
   ref None
 
+(* session.renamed funnel (session.ts rename + title.ts): every
+   title write publishes to ACP (session_info_update) and serve
+   SSE (session.renamed) alike; producers register here. *)
+let title_event_producer : Server_events.t option ref = ref None
+
 let notify_title_changed ~session_id ~title =
-  match !acp_title_hook with
-  | Some hook -> hook ~session_id ~title
+  (match !acp_title_hook with
+   | Some hook -> hook ~session_id ~title
+   | None -> ());
+  match !title_event_producer with
+  | Some producer -> Server_events.session_renamed producer ~session_id ~title
   | None -> ()
 
 (* ACP slash command execution (turn.ts submit -> session.command):
@@ -7713,6 +7736,7 @@ let namespace_handler_of ctx ~session ~run_child =
   Tool_namespace_wire.artifact_record_db :=
     Option.map Store_wiring.db ctx.wired;
   Tool_namespace_wire.depth_limit := subagent_depth_limit ctx;
+  Tool_namespace_wire.on_title_changed := Some notify_title_changed;
   let env : Tool_namespace_wire.env =
     {
       session_id = session.Session.id;
@@ -11262,11 +11286,33 @@ and stream_turn_depth ?ask ?on_retry ctx ~depth ~overflow_recovered ~session
                           }
                       else None)
              in
-             jobs @ children
+             let codemode =
+               Codemode_exec.all_job_snapshots ()
+               |> List.filter_map
+                    (fun (job : Codemode_exec.job_snapshot) ->
+                      if
+                        job.session_id = session.Session.id
+                        && job.status = "running"
+                      then
+                        Some
+                          {
+                            Goal.kind = Goal.Codemode;
+                            session_id = session.Session.id;
+                            command = "";
+                          }
+                      else None)
+             in
+             jobs @ codemode @ children
            in
            Goal_wire.idle goal ~session_id:session.Session.id
              ~background;
-           if Session.count session > before then
+           (* continuation synthetic admitted to the inbox:
+              promote at this idle boundary, then recurse *)
+           let promoted =
+             Session_deep.promote_inbox ~reach:`Input ctx.deep session
+           in
+           if promoted > 0 then persist_session ctx session;
+           if promoted > 0 || Session.count session > before then
              stream_turn_depth ?ask ?on_retry ctx ~depth:(depth + 1)
               ~overflow_recovered:false ~session ~agent_id ~model ~emit
            else Ok ()
@@ -11919,7 +11965,22 @@ let build_goal ctx =
           Error "ContextOverflow"
         else Error error.Session_runner.error.message
   in
-  Cli_wire.goal_create ~store:ctx.store
+  Cli_wire.goal_create ~deep:ctx.deep
+    ~wake:(fun ~session_id ~inbox_id ->
+      (* synthetic.ts wake: a drain another thread owns coalesces
+         the steer and a successor drain delivers it; idle/owner
+         callers drive themselves (see Cli_wire.goal_ops) *)
+      if
+        Session_execution.is_active session_id
+        && not (Session_execution.is_owner session_id)
+      then wake_session_ids ctx ~inbox_ids:[ inbox_id ] session_id)
+    ~on_enqueued:(fun ~session_id ~inbox_id ~item ->
+      Option.iter
+        (fun producer ->
+          Server_events.inbox_enqueued producer ~session_id ~inbox_id
+            ~item)
+        !serve_event_producer)
+    ~on_title_changed:notify_title_changed ~store:ctx.store
     ~db:(Option.map Store_wiring.db ctx.wired)
     ~generate
     ~emit_changed:(fun ~session_id goal ->
@@ -11955,7 +12016,7 @@ let build_goal ctx =
                  ])
       | None -> ())
     ~persist:(persist_session ctx)
-    ~compact:(fun ~session_id -> compact_session_now ctx session_id)
+    ~compact:(fun ~session_id -> compact_session_now ctx session_id) ()
 
 let () = goal_hook := Some build_goal
 
@@ -14074,7 +14135,10 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
         current_session_id = Some !current_session.Session.id;
       }
     in
-    Tui_wiring.data_of ~light ~directory ~mcp_servers:(mcp_servers ())
+    Tui_wiring.data_of ~light ~directory
+      ~goal_enabled:
+        (Plugin.builtin_enabled_of_config ctx.config Goal.plugin_id)
+      ~mcp_servers:(mcp_servers ())
       ~skills:
         (if light then Tui_dialogs.Loaded []
          else
@@ -17060,16 +17124,36 @@ let acp_command args =
                        (Session.add_message session
                           (Message.user ?files ?skills prepared.Acp.text));
                      persist_session ctx session;
-                (match
+                (let turn_result =
                    stream_turn
                      ~ask:acp_ask
                      ctx ~session ~agent_id ~model ~emit:emit_event
-                 with
-                 | Error message -> (
-                     (* acp/translate.ts failure(): the SessionError
-                        rides as service/errorName/status/
-                        retryAfterMs data. *)
-                     match take_turn_error session_id message with
+                 in
+                 (* acp/turn.ts settle + translate.ts failure():
+                    interrupted (aborted) and content-filter are
+                    not failures -- usage_update still goes out
+                    before a cancelled response carrying turn
+                    usage. Other errors ride as service/errorName/
+                    status/retryAfterMs data. *)
+                 let turn_error =
+                   match turn_result with
+                   | Error message -> take_turn_error session_id message
+                   | Ok () -> None
+                 in
+                 let interrupted =
+                   match turn_error with
+                   | Some error -> error.Message.type_ = "aborted"
+                   | None -> false
+                 in
+                 let content_filter =
+                   match turn_error with
+                   | Some error ->
+                       error.Message.type_ = "provider.content-filter"
+                   | None -> false
+                 in
+                 match turn_result with
+                 | Error message when not (interrupted || content_filter) -> (
+                     match turn_error with
                      | Some error
                        when error.Message.type_ = "provider.auth" ->
                          Error Acp.auth_required
@@ -17083,7 +17167,7 @@ let acp_command args =
                                  "OpenCode prompt failed"
                                else error.Message.message))
                      | None -> Error (Acp.service_failure message))
-                 | Ok () ->
+                 | _ ->
                      let finish, text =
                        match Turn.complete (Turn.fold (List.rev !events)) with
                        | Ok turn ->
@@ -17097,7 +17181,7 @@ let acp_command args =
                              |> String.concat "" )
                        | Error _ -> (None, "")
                      in
-                     if text <> "" then
+                     if text <> "" && turn_result = Ok () then
                        Session.add_assistant ~agent:agent_id ~model session
                          text;
                      (* turn.ts settle: usage_update before the
@@ -17207,7 +17291,15 @@ let acp_command args =
                           end
                       | [] -> ());
                      Ok
-                       (Acp.prompt_response ~terminal:Acp.Succeeded ?finish
+                       (Acp.prompt_response
+                          ~terminal:
+                            (if interrupted then Acp.Interrupted
+                             else Acp.Succeeded)
+                          ?finish
+                          ?error:
+                            (if content_filter then
+                               Some "provider.content-filter"
+                             else None)
                           ?usage:acp_usage ())))
           in
           (* acp/catalog.ts: models/modes/commands for
@@ -18234,6 +18326,7 @@ let serve_with_events paths (options : Service.serve_options) server_ctx =
           in
           goal_event_producer := Some producer;
           serve_event_producer := Some producer;
+          title_event_producer := Some producer;
           reference_publish_hook :=
             Some
               (fun () ->
@@ -18649,11 +18742,6 @@ let seed_server_lists ctx (paths : Global_paths.t) directory =
              | Ok operation -> Some operation
              | Error _ -> None)
     in
-    let removes =
-      List.filter_map
-        (function Plugin.Remove target -> Some target | Plugin.Add _ -> None)
-        operations
-    in
     let targets =
       operations
       |> Plugin.apply_operations
@@ -18706,7 +18794,7 @@ let seed_server_lists ctx (paths : Global_paths.t) directory =
     in
     (* supervisor.ts: pre builtins, package plugins, post builtins;
        a duplicate id becomes a failed row after the active rows *)
-    let pre, post = Plugin.builtin_infos ~removes in
+    let pre, post = Plugin.builtin_infos_of_operations operations in
     let rows = pre @ external_rows @ post in
     let seen = Hashtbl.create 128 in
     let active, failed =

@@ -177,6 +177,7 @@ let is_builtin_server_command name =
   List.mem_assoc name builtin_server_commands
 
 let completion_options ?(server = []) ?(plugin = []) ?(in_session = true)
+    ?(goal_enabled = true)
     ?(highlights = false) ?(update = false) ?(restart = false) () :
     Tui_input.completion_option list =
   let enabled c =
@@ -208,7 +209,9 @@ let completion_options ?(server = []) ?(plugin = []) ?(in_session = true)
             server_description = Some description;
           }
           :: acc)
-      server builtin_server_commands
+      server
+      (if goal_enabled then builtin_server_commands
+       else List.filter (fun (name, _) -> name <> "goal") builtin_server_commands)
   in
   let server_options =
     List.map

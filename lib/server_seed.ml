@@ -329,7 +329,11 @@ let commands_with ?(plugin_commands = []) ~entries ~mcp_prompts (config : Config
               if key = name then (key, description) else (key, value))
             acc
         else acc @ [ (name, description) ])
-      (builtin_commands @ mcp_commands)
+      ((if Plugin.builtin_enabled_of_config config "opencode.goal" then
+          builtin_commands
+        else
+          List.filter (fun (name, _) -> name <> "goal") builtin_commands)
+      @ mcp_commands)
       (configured @ plugin_commands)
   in
   List.map (fun (name, description) -> command_info name description) merged

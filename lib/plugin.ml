@@ -952,6 +952,40 @@ let builtin_infos ~removes =
   (List.map builtin_info (kept builtin_pre_ids),
    List.map builtin_info (kept builtin_post_ids))
 
+(* supervisor.ts sequential evaluation: operations apply in
+   order, a later Add of the id (exact, "<prefix>.*" or "*")
+   re-enables a removed builtin; guarded builtins stay enabled. *)
+let builtin_enabled operations id =
+  if List.mem id guarded_builtin_ids then true
+  else
+    List.fold_left
+      (fun enabled operation ->
+        match operation with
+        | Remove target ->
+            if remove_matches target id then false else enabled
+        | Add { target; _ } ->
+            if remove_matches target id then true else enabled)
+      true operations
+
+let builtin_enabled_of_config (config : Config.t) id =
+  let entries, _ = entries_of_config config in
+  let operations =
+    List.filter_map
+      (fun entry ->
+        match operation_of_entry entry with
+        | Ok operation -> Some operation
+        | Error _ -> None)
+      entries
+  in
+  builtin_enabled operations id
+
+let builtin_infos_of_operations operations =
+  let kept ids =
+    List.filter (fun id -> builtin_enabled operations id) ids
+  in
+  (List.map builtin_info (kept builtin_pre_ids),
+   List.map builtin_info (kept builtin_post_ids))
+
 let updated_event_type = "plugin.updated"
 
 (* --- load diagnostics (core/plugin/module.ts) --- *)

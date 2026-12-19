@@ -76,6 +76,14 @@ let create ops =
   current := Some t;
   t
 
+(* config disable (plugin supervisor remove): the loaded instance
+   stops being reachable through execute_server_command /
+   notify_deleted, mirroring scope disposal in the original. *)
+let clear_current t =
+  match !current with Some current_t when current_t == t -> current := None | _ -> ()
+
+let set_current t = current := Some t
+
 let read t session_id =
   Option.bind (t.ops.storage.get (Goal.storage_key session_id))
     Goal.state_of_json

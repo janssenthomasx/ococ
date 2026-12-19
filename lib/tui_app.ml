@@ -3046,6 +3046,18 @@ let open_goal state goal =
 
 let set_goal state goal = { state with goal_view = goal }
 
+(* goal.tsx rpc changed subscription: drain the mailbox and
+   apply the current session's change at once (other sessions'
+   are ignored), whether idle or mid-drive -- the drive ticker
+   calls this every frame so footer/dialog track pause/clear/
+   watchdog settles without waiting for the turn to end. *)
+let apply_goal_changed state =
+  let current = Session.id (tui state).Tui.session in
+  List.fold_left
+    (fun state (session_id, goal) ->
+      if session_id = current then set_goal state goal else state)
+    state (take_goal_changed ())
+
 let open_execute state view =
   open_panel
     {

@@ -286,8 +286,12 @@ let boot_id =
    model call, [emit_changed] publishes rpc changed, [persist]
    writes a session through after synthetic/prompt/title changes,
    [compact] admits compaction for the session. *)
-let goal_ops ~store ~db ~generate ~emit_changed ~persist ~compact :
-    Goal_wire.ops =
+let disarm_all_timers () =
+  timers.entries <- [];
+  if !timers_installed then schedule_alarm ()
+
+let goal_ops ?deep ?wake ?on_enqueued ?on_title_changed ~store ~db ~generate
+    ~emit_changed ~persist ~compact () : Goal_wire.ops =
   let append session_id message =
     match Session_store.get store session_id with
     | Some session ->
@@ -295,26 +299,121 @@ let goal_ops ~store ~db ~generate ~emit_changed ~persist ~compact :
         persist session
     | None -> ()
   in
+  let delivery_string = function
+    | Session_runner.Steer -> "steer"
+    | Session_runner.Queue -> "queue"
+  in
+  let metadata_json metadata =
+    Json.Object
+      (List.map
+         (fun (name, value) ->
+           (name, Runner_provider.json_of_message_json value))
+         metadata)
+  in
+  (* session/synthetic.ts + session prompt admission: goal
+     synthetics/prompts go through the inbox (delivery honored,
+     enqueued event, wake_on_restart for synthetics), never a
+     direct history append. A staged revert suppresses the
+     synthetic wake; a prompt commits the revert first. The
+     [wake] callback supplied by cli only wakes a session whose
+     drain another thread owns -- idle callers drive the turn
+     themselves (TUI/mini/ACP transport, serve handler wake,
+     goal idle recursion), so waking here too would double-drive. *)
+  let admit ~session_id ~kind ~payload ~delivery =
+    match deep with
+    | None -> None
+    | Some deep ->
+        let session = Session_store.get store session_id in
+        let id = Message.create_id () in
+        let item =
+          Session_deep.admit deep ~session_id ~id ~kind ~payload
+            ~delivery:(delivery_string delivery)
+            ~admitted_after:
+              (match session with
+               | Some session -> Session.count session
+               | None -> 0)
+        in
+        (match on_enqueued with
+         | Some publish ->
+             publish ~session_id ~inbox_id:id
+               ~item:(Session_deep.inbox_item_json item)
+         | None -> ());
+        Some (deep, session, id)
+  in
+  let staged_revert deep session_id session =
+    Session_deep.revert_of deep session_id <> None
+    ||
+    match session with
+    | Some session -> session.Session.revert <> None
+    | None -> false
+  in
   {
     Goal_wire.storage = goal_storage ~db ();
     emit_changed;
     synthetic =
-      (fun ~session_id ~text ~description ~metadata ~delivery:_ ->
-        append session_id
-          (Message.synthetic ~metadata ?description text));
+      (fun ~session_id ~text ~description ~metadata ~delivery ->
+        let payload =
+          Json.Object
+            ([ ("text", Json.String text) ]
+            @ (match description with
+               | Some description ->
+                   [ ("description", Json.String description) ]
+               | None -> [])
+            @ [ ("metadata", metadata_json metadata) ])
+        in
+        match admit ~session_id ~kind:"synthetic" ~payload ~delivery with
+        | Some (deep, session, id) ->
+            if not (staged_revert deep session_id session) then begin
+              Session_deep.set_wake_on_restart deep ~session_id ~id;
+              match wake with
+              | Some wake -> wake ~session_id ~inbox_id:id
+              | None -> ()
+            end
+        | None ->
+            append session_id
+              (Message.synthetic ~metadata ?description text));
     prompt =
       (fun ~session_id ~input ~text ~metadata ->
-        let convert items =
-          match items with
-          | [] -> None
-          | items ->
-              Some
-                (List.map Runner_provider.message_json_of_json items)
+        let payload =
+          Json.Object
+            ([ ("text", Json.String text);
+               ("metadata", metadata_json metadata) ]
+            @ (match input.Goal_wire.files with
+               | [] -> []
+               | files -> [ ("files", Json.Array files) ])
+            @ (match input.agents with
+               | [] -> []
+               | agents -> [ ("agents", Json.Array agents) ])
+            @ (match input.skills with
+               | [] -> []
+               | skills -> [ ("skills", Json.Array skills) ]))
         in
-        append session_id
-          (Message.user ~metadata ?files:(convert input.Goal_wire.files)
-             ?agents:(convert input.agents) ?skills:(convert input.skills)
-             text));
+        (match deep with
+         | Some deep ->
+             ignore
+               (Session_deep.commit_revert deep store ~session_id)
+         | None -> ());
+        match
+          admit ~session_id ~kind:"user" ~payload
+            ~delivery:input.delivery
+        with
+        | Some (_deep, _session, id) -> (
+            match wake with
+            | Some wake -> wake ~session_id ~inbox_id:id
+            | None -> ())
+        | None ->
+            let convert items =
+              match items with
+              | [] -> None
+              | items ->
+                  Some
+                    (List.map Runner_provider.message_json_of_json items)
+            in
+            append session_id
+              (Message.user ~metadata
+                 ?files:(convert input.Goal_wire.files)
+                 ?agents:(convert input.agents)
+                 ?skills:(convert input.skills) text));
     generate;
     compact;
     get_session = (fun session_id -> Session_store.get store session_id);
@@ -324,7 +423,10 @@ let goal_ops ~store ~db ~generate ~emit_changed ~persist ~compact :
         | Some session ->
             session.Session.title <- Some title;
             Session.touch session;
-            persist session
+            persist session;
+            (match on_title_changed with
+             | Some notify -> notify ~session_id ~title
+             | None -> ())
         | None -> ());
     history =
       (fun ~session_id ->
@@ -340,10 +442,12 @@ let goal_ops ~store ~db ~generate ~emit_changed ~persist ~compact :
     log_warning = (fun message -> prerr_endline message);
   }
 
-let goal_create ~store ~db ~generate ~emit_changed ~persist ~compact =
+let goal_create ?deep ?wake ?on_enqueued ?on_title_changed ~store ~db
+    ~generate ~emit_changed ~persist ~compact () =
   let goal =
     Goal_wire.create
-      (goal_ops ~store ~db ~generate ~emit_changed ~persist ~compact)
+      (goal_ops ?deep ?wake ?on_enqueued ?on_title_changed ~store ~db
+         ~generate ~emit_changed ~persist ~compact ())
   in
   Goal_wire.sweep goal;
   goal

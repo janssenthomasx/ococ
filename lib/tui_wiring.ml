@@ -420,7 +420,7 @@ type reference_candidate = {
 }
 
 let candidates_of ?(files = true) ?(skills = []) ?(references = [])
-    ?(server_commands = []) ~plugin_commands ~directory ~agents
+    ?(server_commands = []) ?(goal_enabled = true) ~plugin_commands ~directory ~agents
     ~commands () =
   ignore commands;
   {
@@ -490,7 +490,7 @@ let candidates_of ?(files = true) ?(skills = []) ?(references = [])
          (display "/name", padded, aliases, argument commands
          insert); palette-only commands have no slash entry.
          [commands] still drives the command palette. *)
-      Tui_slash.completion_options
+      Tui_slash.completion_options ~goal_enabled
         ~server:
           (List.map
              (fun (name, description) ->
@@ -728,6 +728,7 @@ let tabs_scope_of settings_stored =
   | None -> "cwd"
 
 let data_of ?commands ?(plugin_commands = []) ?(server_commands = [])
+    ?(goal_enabled = true)
     ?(plugin_slot_texts = []) ?plugin_panel
     ?default_model ?goal
     ?workspace_name
@@ -808,7 +809,7 @@ let data_of ?commands ?(plugin_commands = []) ?(server_commands = [])
       (let t = Unix.gettimeofday () in
        let result =
          candidates_of ~files:(not light) ~plugin_commands
-           ~server_commands ~directory
+           ~server_commands ~goal_enabled ~directory
            ~skills:
              (match skills with
               | Tui_dialogs.Loaded loaded -> loaded
@@ -2270,6 +2271,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                     Fun.protect
                       ~finally:(fun () -> Mutex.unlock draw_mutex)
                       (fun () ->
+                        state := Tui_app.apply_goal_changed !state;
                         let now = Unix.gettimeofday () in
                         if now -. !last_tick_at >= 0.04 then begin
                           last_tick_at := now;
@@ -2925,22 +2927,19 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
            refresh ()
          end
        in
+       let needs_draw = ref true in
        (* goal.tsx rpc changed subscription: apply the current
           session's change at once, ignore other sessions' *)
        let apply_goal_changed () =
-         let current = Session.id (Tui_app.tui !state).Tui.session in
-         List.iter
-           (fun (session_id, goal) ->
-             if session_id = current then
-               state := Tui_app.set_goal !state goal)
-           (Tui_app.take_goal_changed ())
+         let before = !state in
+         state := Tui_app.apply_goal_changed !state;
+         if !state != before then needs_draw := true
        in
        (* Idle CPU: only paint when something changed. The old
           loop force-drew the full frame on every 500ms poll;
           with a long transcript that alone was ~5% CPU at rest
           (official idles ~1%). Events, animation, toast expiry,
           terminal output and landed async data mark dirty. *)
-       let needs_draw = ref true in
        (* one-event stash for motion coalescing below *)
        let pending_event = ref None in
        let rec loop () =

@@ -260,7 +260,7 @@ let () =
       ~emit_changed:(fun ~session_id goal ->
         changed := (session_id, goal) :: !changed)
       ~persist:(fun _ -> ())
-      ~compact:(fun ~session_id:_ -> ())
+      ~compact:(fun ~session_id:_ -> ()) ()
   in
   (match
      Goal_wire.execute goal ~session_id:(Session.id goal_session)

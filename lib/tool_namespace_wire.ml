@@ -153,6 +153,11 @@ let session_not_found session_id = "Session not found: " ^ session_id
    (same pattern as search_db); default until then. *)
 let depth_limit = ref Tool_task.Subagent.default_depth_limit
 
+(* session.renamed funnel, installed by cli wiring
+   (notify_title_changed: ACP + serve SSE). *)
+let on_title_changed : (session_id:string -> title:string -> unit) option ref =
+  ref None
+
 let caller env =
   match Session_store.get env.store env.session_id with
   | None -> Error (session_not_found env.session_id)
@@ -188,6 +193,9 @@ let rename env input =
           session.Session.title <- Some title;
           Session.touch session;
           env.persist session;
+          (match !on_title_changed with
+           | Some notify -> notify ~session_id ~title
+           | None -> ());
           ok
             ~output:
               (Message.Object
