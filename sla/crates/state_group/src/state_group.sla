@@ -1,0 +1,413 @@
+// State_group -- SLA port of lib/state_group.ml (state groups:
+// transforms registered into a group detach together when any
+// grouped transform fails on replay; the failure is reported once
+// with the failing domain name; a refresh effect notifies every
+// affected domain once, deduplicated; a disabled group ignores
+// later registrations; notification failure after successful
+// replay does not disable; batch coalesces notifications until
+// the outermost batch exits).
+//
+// The OCaml original is polymorphic in the domain value type and
+// stores closures (initial/notify/transforms/on_failure). SLA has
+// no first-class closures or value polymorphism in the current
+// subset (GAPS.md G11), so this port fixes the value type to i64
+// and encodes transforms as data: SgTransform { id, op, arg }
+// with op 0 = add arg, 1 = set to arg, 2 = fail (the transform
+// raises; message text is supplied by arg code: 0 = "Failure(x)"
+// style text carried in fail_msg). Domain initial value is an
+// i64; notify is a counter plus a fail flag (notify_fail makes
+// notify raise after a successful replay, matching the original's
+// "notification failure propagates without disabling"). The
+// group's on_failure is recorded as (state, message) plus a
+// refresh counter: refresh_of notifies every deduplicated domain
+// notifier once. Every control-flow decision of the original --
+// registration order, detach order, rebuild-on-detach with
+// swallowed errors, disable-once, disabled-group no-op
+// registration, batch nesting -- is preserved; only the closure
+// bodies become data, which the fix round can widen when SLA
+// grows closures.
+@import "../../str_util/src/str_util.sla"
+
+struct SgTransform {
+    id: i64,
+    op: i64,
+    arg: i64,
+    fail_msg: Str,
+}
+
+struct SgDomain {
+    name: Str,
+    initial: i64,
+    notify_fail: bool,
+    notify_count: i64,
+    transforms: Vec<SgTransform>,
+    value: i64,
+    next_id: i64,
+}
+
+struct SgFailure {
+    state: Str,
+    message: Str,
+}
+
+struct SgGroup {
+    disabled: bool,
+    member_domains: Vec<Str>,
+    member_ids: Vec<i64>,
+    domains: Vec<Str>,
+    notifier_domains: Vec<Str>,
+    failures: Vec<SgFailure>,
+    refresh_calls: i64,
+}
+
+fn sg_op_add() -> i64 { return 0; }
+fn sg_op_set() -> i64 { return 1; }
+fn sg_op_fail() -> i64 { return 2; }
+
+fn sg_transform_add(arg: i64) -> SgTransform {
+    return SgTransform { id: -1, op: 0, arg: arg, fail_msg: str_empty() };
+}
+
+fn sg_transform_set(arg: i64) -> SgTransform {
+    return SgTransform { id: -1, op: 1, arg: arg, fail_msg: str_empty() };
+}
+
+fn sg_transform_fail(msg: Str) -> SgTransform {
+    return SgTransform { id: -1, op: 2, arg: 0, fail_msg: msg };
+}
+
+fn sg_create_domain(name: Str, initial: i64, notify_fail: bool) -> SgDomain {
+    return SgDomain {
+        name: name,
+        initial: initial,
+        notify_fail: notify_fail,
+        notify_count: 0,
+        transforms: Vec::new(),
+        value: initial,
+        next_id: 0,
+    };
+}
+
+fn sg_get(d: SgDomain) -> i64 {
+    return d.value;
+}
+
+struct SgRebuild {
+    d: SgDomain,
+    failed: bool,
+    message: Str,
+}
+
+// OCaml rebuild: value := initial(); apply transforms in order.
+// A failing transform raises; domain.value keeps its old value
+// (the assignment happens only after all transforms ran).
+fn sg_rebuild(d: SgDomain) -> SgRebuild {
+    let v: i64 = d.initial;
+    let i: i64 = 0;
+    while i < len(d.transforms) {
+        let op: i64 = d.transforms[i].op;
+        if op == 2 {
+            let msg: Str = d.transforms[i].fail_msg;
+            return SgRebuild { d: d, failed: true, message: msg };
+        };
+        if op == 0 { v = v + d.transforms[i].arg; };
+        if op == 1 { v = d.transforms[i].arg; };
+        i = i + 1;
+    }
+    d.value = v;
+    return SgRebuild { d: d, failed: false, message: str_empty() };
+}
+
+fn sg_group() -> SgGroup {
+    return SgGroup {
+        disabled: false,
+        member_domains: Vec::new(),
+        member_ids: Vec::new(),
+        domains: Vec::new(),
+        notifier_domains: Vec::new(),
+        failures: Vec::new(),
+        refresh_calls: 0,
+    };
+}
+
+// Field-indexed membership checks (a Vec<Str> by-value parameter
+// would be consumed inside loops, unit 19 move rules).
+fn sg_group_has_domain(g: SgGroup, name: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(g.domains) {
+        if str_equal(g.domains[i], name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sg_group_has_notifier(g: SgGroup, name: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(g.notifier_domains) {
+        if str_equal(g.notifier_domains[i], name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// detach for one registration: drop the transform, rebuild with
+// errors swallowed. Returns the domain.
+fn sg_detach(d: SgDomain, id: i64) -> SgDomain {
+    let kept: Vec<SgTransform> = Vec::new();
+    let i: i64 = 0;
+    while i < len(d.transforms) {
+        if d.transforms[i].id != id { kept.push(d.transforms[i]); };
+        i = i + 1;
+    }
+    d.transforms = kept;
+    let r: SgRebuild = sg_rebuild(d);
+    return r.d;
+}
+
+// refresh_of: notify every deduplicated domain notifier once.
+// The caller supplies the domains so counters land on them.
+struct SgRefresh {
+    domains: Vec<SgDomain>,
+    g: SgGroup,
+}
+
+fn sg_refresh(domains: Vec<SgDomain>, g: SgGroup) -> SgRefresh {
+    g.refresh_calls = g.refresh_calls + 1;
+    let i: i64 = 0;
+    while i < len(domains) {
+        if sg_group_has_notifier(g, domains[i].name) {
+            domains[i].notify_count = domains[i].notify_count + 1;
+        };
+        i = i + 1;
+    }
+    return SgRefresh { domains: domains, g: g };
+}
+
+
+// Detach every group member, newest-first (the original prepends
+// detach thunks and iterates the list).
+fn sg_detach_all_members(domains: Vec<SgDomain>, g: SgGroup) -> SgRefresh {
+    let mi: i64 = len(g.member_ids) - 1;
+    while mi >= 0 {
+        let id: i64 = g.member_ids[mi];
+        let di: i64 = 0;
+        while di < len(domains) {
+            if str_equal(domains[di].name, g.member_domains[mi]) {
+                domains[di] = sg_detach(domains[di], id);
+            };
+            di = di + 1;
+        }
+        mi = mi - 1;
+    }
+    return SgRefresh { domains: domains, g: g };
+}
+
+// disable: once only; detach every member (in registration
+// order of g.members, which the original builds by prepending,
+// so detach runs newest-first), clear members, then on_failure
+// with the refresh effect. The refresh effect is applied by the
+// caller through sg_refresh when it chooses (the original hands
+// the thunk to on_failure; here failures are recorded and the
+// harness invokes refresh explicitly, matching a handler that
+// calls refresh immediately).
+fn sg_disable(domains: Vec<SgDomain>, g: SgGroup, failure: SgFailure) -> SgRefresh {
+    if g.disabled {
+        return SgRefresh { domains: domains, g: g };
+    };
+    g.disabled = true;
+    let detached: SgRefresh = sg_detach_all_members(domains, g);
+    domains = detached.domains;
+    g = detached.g;
+    g.member_domains = Vec::new();
+    g.member_ids = Vec::new();
+    g.failures.push(failure);
+    return sg_refresh(domains, g);
+}
+
+
+fn sg_group_join(g: SgGroup, dname: Str, id: i64) -> SgGroup {
+    g.member_domains.push(dname);
+    g.member_ids.push(id);
+    if !sg_group_has_domain(g, dname) {
+        g.domains.push(dname);
+        g.notifier_domains.push(dname);
+    };
+    return g;
+}
+
+
+// Grouped replay failure: disable the group (detaches all
+// members, reports once, refreshes), then rebuild this domain
+// without the grouped transforms, errors swallowed.
+fn sg_handle_grouped_failure(domains: Vec<SgDomain>, g: SgGroup, domain_index: i64, rmsg: Str) -> SgRefresh {
+    let dname: Str = domains[domain_index].name;
+    let dis: SgRefresh = sg_disable(domains, g, SgFailure { state: dname, message: rmsg });
+    domains = dis.domains;
+    g = dis.g;
+    let r2: SgRebuild = sg_rebuild(domains[domain_index]);
+    domains[domain_index] = r2.d;
+    return SgRefresh { domains: domains, g: g };
+}
+
+struct SgRegister {
+    domains: Vec<SgDomain>,
+    g: SgGroup,
+    has_group: bool,
+    dispose_id: i64,
+    raised: bool,
+    raise_message: Str,
+    notify_raised: bool,
+}
+
+// transform_grouped_opt. group_index < 0 means no group (plain).
+// Domains are addressed by index into the domains vec so group
+// detach/refresh can reach every member domain.
+fn sg_transform(domains: Vec<SgDomain>, g: SgGroup, has_group: bool, domain_index: i64, f: SgTransform) -> SgRegister {
+    if has_group && g.disabled {
+        return SgRegister { domains: domains, g: g, has_group: has_group, dispose_id: -1, raised: false, raise_message: str_empty(), notify_raised: false };
+    };
+    let id: i64 = domains[domain_index].next_id;
+    domains[domain_index].next_id = id + 1;
+    let t: SgTransform = SgTransform { id: id, op: f.op, arg: f.arg, fail_msg: f.fail_msg };
+    domains[domain_index].transforms.push(t);
+    if has_group {
+        g = sg_group_join(g, domains[domain_index].name, id);
+    };
+    let r: SgRebuild = sg_rebuild(domains[domain_index]);
+    let rfailed: bool = r.failed;
+    let rmsg: Str = r.message;
+    domains[domain_index] = r.d;
+    return sg_finish_register(SgTail { domains: domains, g: g, has_group: has_group, domain_index: domain_index, id: id, rfailed: rfailed, rmsg: rmsg });
+}
+
+struct SgTail {
+    domains: Vec<SgDomain>,
+    g: SgGroup,
+    has_group: bool,
+    domain_index: i64,
+    id: i64,
+    rfailed: bool,
+    rmsg: Str,
+}
+
+fn sg_finish_register(tail: SgTail) -> SgRegister {
+    let domains: Vec<SgDomain> = tail.domains;
+    let g: SgGroup = tail.g;
+    let has_group: bool = tail.has_group;
+    let domain_index: i64 = tail.domain_index;
+    let id: i64 = tail.id;
+    let rfailed: bool = tail.rfailed;
+    let rmsg: Str = tail.rmsg;
+    if rfailed {
+        if has_group {
+            let handled: SgRefresh = sg_handle_grouped_failure(domains, g, domain_index, rmsg);
+            domains = handled.domains;
+            g = handled.g;
+        } else {
+            return SgRegister { domains: domains, g: g, has_group: has_group, dispose_id: id, raised: true, raise_message: rmsg, notify_raised: false };
+        };
+    };
+    // Notification after replay: counted; failure propagates
+    // without disabling (notify_raised), group stays enabled.
+    domains[domain_index].notify_count = domains[domain_index].notify_count + 1;
+    let nfail: bool = domains[domain_index].notify_fail;
+    return SgRegister { domains: domains, g: g, has_group: has_group, dispose_id: id, raised: false, raise_message: str_empty(), notify_raised: nfail };
+}
+
+struct SgReload {
+    domains: Vec<SgDomain>,
+    g: SgGroup,
+    raised: bool,
+    raise_message: Str,
+}
+
+// reload (plain): rebuild, raise on failure. The original's
+// ?group argument is ignored.
+fn sg_reload(domains: Vec<SgDomain>, domain_index: i64) -> SgReload {
+    let r: SgRebuild = sg_rebuild(domains[domain_index]);
+    let rfailed: bool = r.failed;
+    let rmsg: Str = r.message;
+    domains[domain_index] = r.d;
+    return SgReload { domains: domains, g: sg_group(), raised: rfailed, raise_message: rmsg };
+}
+
+// reload_grouped: failure disables the group instead of raising.
+fn sg_reload_grouped(domains: Vec<SgDomain>, g: SgGroup, domain_index: i64) -> SgReload {
+    let r: SgRebuild = sg_rebuild(domains[domain_index]);
+    let rfailed: bool = r.failed;
+    let rmsg: Str = r.message;
+    domains[domain_index] = r.d;
+    if rfailed {
+        let handled: SgRefresh = sg_handle_grouped_failure(domains, g, domain_index, rmsg);
+        domains = handled.domains;
+        g = handled.g;
+    };
+    return SgReload { domains: domains, g: g, raised: false, raise_message: str_empty() };
+}
+
+// Batch state (the original uses module-level refs; here the
+// caller threads SgBatch explicitly).
+struct SgBatch {
+    depth: i64,
+    pending: Vec<Str>,
+}
+
+fn sg_batch_make() -> SgBatch {
+    return SgBatch { depth: 0, pending: Vec::new() };
+}
+
+fn sg_batch_begin(b: SgBatch) -> SgBatch {
+    b.depth = b.depth + 1;
+    return b;
+}
+
+// Notify inside a batch: queued (prepended, as the original);
+// outside: immediate count.
+struct SgNotifyBatched {
+    domains: Vec<SgDomain>,
+    b: SgBatch,
+}
+
+fn sg_notify_batched(domains: Vec<SgDomain>, b: SgBatch, domain_index: i64) -> SgNotifyBatched {
+    if b.depth > 0 {
+        let pending: Vec<Str> = Vec::new();
+        pending.push(domains[domain_index].name);
+        let i: i64 = 0;
+        while i < len(b.pending) {
+            pending.push(b.pending[i]);
+            i = i + 1;
+        }
+        b.pending = pending;
+    } else {
+        domains[domain_index].notify_count = domains[domain_index].notify_count + 1;
+    };
+    return SgNotifyBatched { domains: domains, b: b };
+}
+
+// Batch exit: depth -= 1; at 0, flush pending in original call
+// order (the original reverses its prepended list). On exception
+// the original decrements and re-raises without flushing; the
+// caller models that by calling sg_batch_abort instead.
+fn sg_batch_end(domains: Vec<SgDomain>, b: SgBatch) -> SgNotifyBatched {
+    b.depth = b.depth - 1;
+    if b.depth == 0 {
+        let i: i64 = len(b.pending) - 1;
+        while i >= 0 {
+            let di: i64 = 0;
+            while di < len(domains) {
+                if str_equal(domains[di].name, b.pending[i]) {
+                    domains[di].notify_count = domains[di].notify_count + 1;
+                };
+                di = di + 1;
+            }
+            i = i - 1;
+        }
+        b.pending = Vec::new();
+    };
+    return SgNotifyBatched { domains: domains, b: b };
+}
+
+fn sg_batch_abort(b: SgBatch) -> SgBatch {
+    b.depth = b.depth - 1;
+    return b;
+}

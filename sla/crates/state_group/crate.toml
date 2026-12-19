@@ -1,0 +1,4 @@
+name = "state_group"
+deps = ["str_util"]
+entry = "src/state_group.sla"
+oracle = "lib/state_group.ml"

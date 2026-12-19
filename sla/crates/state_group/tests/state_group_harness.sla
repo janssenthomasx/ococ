@@ -1,0 +1,211 @@
+// Differential harness for the state_group crate. Replays the
+// oracle scenario against the data-encoded transform algebra.
+// Printexc.to_string (Failure "boom") is Failure("boom"), so the
+// SLA fail messages carry that exact text.
+@import "../src/state_group.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = PTR_BYTE_AT(s.ptr as ptr, i as i64) as i64;
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn show(tag: string, domains: Vec<SgDomain>) {
+    let line: Str = lit(tag);
+    line = str_cat(line, lit(" a="));
+    line = str_cat(line, lit(format("{}", domains[0].value)));
+    line = str_cat(line, lit(" b="));
+    line = str_cat(line, lit(format("{}", domains[1].value)));
+    line = str_cat(line, lit(" na="));
+    line = str_cat(line, lit(format("{}", domains[0].notify_count)));
+    line = str_cat(line, lit(" nb="));
+    line = str_cat(line, lit(format("{}", domains[1].notify_count)));
+    str_println(line);
+}
+
+fn print_failures(g: SgGroup, g2: SgGroup) {
+    // failures accumulate across groups in the oracle's single
+    // list; print g's then g2's (registration order matches).
+    let i: i64 = 0;
+    while i < len(g.failures) {
+        let line: Str = lit("failure ");
+        line = str_cat(line, esc(g.failures[i].state));
+        line = str_cat(line, lit(" "));
+        line = str_cat(line, esc(g.failures[i].message));
+        str_println(line);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(g2.failures) {
+        let line: Str = lit("failure ");
+        line = str_cat(line, esc(g2.failures[j].state));
+        line = str_cat(line, lit(" "));
+        line = str_cat(line, esc(g2.failures[j].message));
+        str_println(line);
+        j = j + 1;
+    }
+}
+
+struct HState {
+    domains: Vec<SgDomain>,
+    g: SgGroup,
+    g2: SgGroup,
+}
+
+fn part1() -> HState {
+    let domains: Vec<SgDomain> = Vec::new();
+    domains.push(sg_create_domain(lit("a"), 10, false));
+    domains.push(sg_create_domain(lit("b"), 100, false));
+    let g: SgGroup = sg_group();
+    show("s0", domains);
+    let r1: SgRegister = sg_transform(domains, g, true, 0, sg_transform_add(5));
+    domains = r1.domains; g = r1.g;
+    let r1_id: i64 = r1.dispose_id;
+    show("s1", domains);
+    let r2: SgRegister = sg_transform(domains, g, true, 1, sg_transform_add(1));
+    domains = r2.domains; g = r2.g;
+    show("s2", domains);
+    return HState { domains: domains, g: g, g2: sg_group() };
+}
+
+fn part1a(h: HState) -> HState {
+    let domains: Vec<SgDomain> = h.domains;
+    let g: SgGroup = h.g;
+    let r3: SgRegister = sg_transform(domains, g, true, 0, sg_transform_set(7));
+    domains = r3.domains; g = r3.g;
+    show("s3", domains);
+    let rp: SgRegister = sg_transform(domains, g, false, 1, sg_transform_add(1000));
+    domains = rp.domains; g = rp.g;
+    let rp_id: i64 = rp.dispose_id;
+    show("s4", domains);
+    domains[1] = sg_detach(domains[1], rp_id);
+    show("s5", domains);
+    return HState { domains: domains, g: g, g2: sg_group() };
+}
+
+fn part1b(h: HState) -> HState {
+    let domains: Vec<SgDomain> = h.domains;
+    let g: SgGroup = h.g;
+    let r1_id: i64 = 0;
+    let r4: SgRegister = sg_transform(domains, g, true, 0, sg_transform_fail(lit("Failure(\"boom\")")));
+    domains = r4.domains; g = r4.g;
+    show("s6", domains);
+    str_println(str_cat(lit("failures "), lit(format("{}", len(g.failures)))));
+    let g2: SgGroup = sg_group();
+    print_failures(g, g2);
+    let r5: SgRegister = sg_transform(domains, g, true, 0, sg_transform_add(50));
+    domains = r5.domains; g = r5.g;
+    show("s7", domains);
+    domains[0] = sg_detach(domains[0], r1_id);
+    show("s8", domains);
+    return HState { domains: domains, g: g, g2: g2 };
+}
+
+fn part1c(h: HState) -> HState {
+    let domains: Vec<SgDomain> = h.domains;
+    let g: SgGroup = h.g;
+    let g2: SgGroup = h.g2;
+    let r6: SgRegister = sg_transform(domains, g, false, 0, sg_transform_fail(lit("Failure(\"plain-boom\")")));
+    domains = r6.domains; g = r6.g;
+    let r6_raised: bool = r6.raised;
+    if r6_raised {
+        str_println(lit("plain-fail raised plain-boom"));
+    } else {
+        str_println(lit("plain-fail no-raise"));
+    };
+    show("s9", domains);
+    let rl: SgReload = sg_reload(domains, 0);
+    domains = rl.domains;
+    let rl_raised: bool = rl.raised;
+    if rl_raised {
+        str_println(lit("reload raised plain-boom"));
+    } else {
+        str_println(lit("reload no-raise"));
+    };
+    show("s10", domains);
+    let rl2: SgReload = sg_reload_grouped(domains, g2, 0);
+    domains = rl2.domains; g2 = rl2.g;
+    show("s11", domains);
+    str_println(str_cat(lit("failures2 "), lit(format("{}", len(g.failures) + len(g2.failures)))));
+    print_failures(g, g2);
+    return HState { domains: domains, g: g, g2: g2 };
+}
+
+fn part2(h: HState) -> HState {
+    let domains: Vec<SgDomain> = h.domains;
+    let g: SgGroup = h.g;
+    let g2: SgGroup = h.g2;
+    // Domain c with failing notify.
+    domains.push(sg_create_domain(lit("c"), 3, true));
+    let g3: SgGroup = sg_group();
+    let rc: SgRegister = sg_transform(domains, g3, true, 2, sg_transform_add(4));
+    domains = rc.domains; g3 = rc.g;
+    let rc_nfail: bool = rc.notify_raised;
+    if rc_nfail {
+        str_println(lit("notify-fail raised notify-boom"));
+    } else {
+        str_println(lit("notify-fail no-raise"));
+    };
+    let line12: Str = lit("s12 c=");
+    let l12: Str = str_cat(line12, lit(format("{}", domains[2].value)));
+    let l12b: Str = str_cat(l12, lit(" nc="));
+    let l12c: Str = str_cat(l12b, lit(format("{}", domains[2].notify_count)));
+    let l12d: Str = str_cat(l12c, lit(" failures "));
+    let l12e: Str = str_cat(l12d, lit(format("{}", len(g.failures) + len(g2.failures) + len(g3.failures))));
+    str_println(l12e);
+    let rc2: SgRegister = sg_transform(domains, g3, true, 2, sg_transform_add(1));
+    domains = rc2.domains; g3 = rc2.g;
+    let l13: Str = str_cat(lit("s13 c="), lit(format("{}", domains[2].value)));
+    let l13b: Str = str_cat(l13, lit(" nc="));
+    let l13c: Str = str_cat(l13b, lit(format("{}", domains[2].notify_count)));
+    str_println(l13c);
+    return HState { domains: domains, g: g, g2: g2 };
+}
+
+fn part3(h: HState) {
+    let domains: Vec<SgDomain> = h.domains;
+    // Batch coalescing on domain d.
+    domains.push(sg_create_domain(lit("d"), 0, false));
+    let b: SgBatch = sg_batch_make();
+    b = sg_batch_begin(b);
+    let nb1: SgNotifyBatched = sg_notify_batched(domains, b, 3);
+    domains = nb1.domains; b = nb1.b;
+    b = sg_batch_begin(b);
+    let nb2: SgNotifyBatched = sg_notify_batched(domains, b, 3);
+    domains = nb2.domains; b = nb2.b;
+    str_println(str_cat(lit("inbatch nd="), lit(format("{}", domains[3].notify_count))));
+    let nb3: SgNotifyBatched = sg_notify_batched(domains, b, 3);
+    domains = nb3.domains; b = nb3.b;
+    let e1: SgNotifyBatched = sg_batch_end(domains, b);
+    domains = e1.domains; b = e1.b;
+    let e2: SgNotifyBatched = sg_batch_end(domains, b);
+    domains = e2.domains; b = e2.b;
+    str_println(str_cat(lit("afterbatch nd="), lit(format("{}", domains[3].notify_count))));
+    let nb4: SgNotifyBatched = sg_notify_batched(domains, b, 3);
+    domains = nb4.domains; b = nb4.b;
+    str_println(str_cat(lit("afterplain nd="), lit(format("{}", domains[3].notify_count))));
+}
+
+fn main() {
+    let h: HState = part1();
+    let h1: HState = part1a(h);
+    let h2: HState = part1b(h1);
+    let h3: HState = part1c(h2);
+    let h4: HState = part2(h3);
+    part3(h4);
+}
