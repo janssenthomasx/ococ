@@ -104,8 +104,16 @@ let idle_after () = if low_mem () then 1.5 else 3.0
 let idle_loop = Atomic.make false
 let has_idle_loop () = Atomic.get idle_loop
 
+(* when the current idle stretch began and when the TUI loop last
+   reported it (quiet ticks come every ~0.5 s; activity stops them) *)
+let idle_since = Atomic.make 0.
+let idle_reported_at = Atomic.make 0.
+
 let idle_tick ~idle_for =
   Atomic.set idle_loop true;
+  let reported = Unix.gettimeofday () in
+  Atomic.set idle_since (reported -. idle_for);
+  Atomic.set idle_reported_at reported;
   if idle_for >= idle_after () then begin
     let now = Unix.gettimeofday () in
     if now -. !last_compact_at >= 10. then begin
@@ -202,3 +210,24 @@ let reclaim_gently () =
     end
   in
   loop 400
+
+(* Seconds the TUI has been idle (no input, no frames, no turn), 0
+   while it is busy or when no TUI loop reports. *)
+let idle_for_now () =
+  let now = Unix.gettimeofday () in
+  if now -. Atomic.get idle_reported_at > 2.0 then 0.
+  else now -. Atomic.get idle_since
+
+(* Low-memory mode: hold a background burst (catalog refresh) until
+   the TUI has been idle [min_idle] seconds, so its transient peak
+   does not stack on a turn's (large tool result, long render) and
+   its CPU does not land on typing. Gives up waiting after
+   [max_wait] seconds. No-op outside low-memory mode or without a
+   TUI loop. *)
+let wait_for_idle ?(min_idle = 5.0) ?(max_wait = 600.0) () =
+  if low_mem () && has_idle_loop () then begin
+    let deadline = Unix.gettimeofday () +. max_wait in
+    while idle_for_now () < min_idle && Unix.gettimeofday () < deadline do
+      Thread.delay 1.0
+    done
+  end

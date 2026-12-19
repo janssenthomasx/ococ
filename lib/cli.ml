@@ -2751,6 +2751,8 @@ let load_catalog ?on_refresh (paths : Global_paths.t) =
                   model list updating a minute later. *)
                Thread.delay 60.0;
                let rec loop () =
+                 (* low-memory mode: only when the TUI is idle *)
+                 Gc_policy.wait_for_idle ();
                  Gc_policy.with_burst_gc (fun () ->
                  match Catalog_fetch.refresh fetch with
                   | Catalog_fetch.Refreshed_catalog raw ->
