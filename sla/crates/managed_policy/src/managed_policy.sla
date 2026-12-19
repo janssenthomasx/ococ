@@ -1,0 +1,777 @@
+// Managed_policy -- SLA port of lib/managed_policy.ml, with
+// the dependency faces it touches ported alongside:
+// - Json.t / Json.find / Json.as_string (lib/json.ml): six
+//   variants, Number keeps the source text, find takes the
+//   first matching field.
+// - Permission.wildcard_match and the managed faces
+//   (lib/permission.ml): UTF-8 decoded to UTF-16 code units
+//   (astral = surrogate pair, invalid bytes = 0x110000 + c),
+//   two-row DP, trailing " *" optional group, JS simple case
+//   folding, ignores_case path rules.
+// - Config reduced to the policies field; Config_load.entry;
+//   Credential value/entry/store with active_entry ordering
+//   (active desc, seq desc, id desc).
+//
+// Platform note: Sys.os_type has no extern in the SA surface,
+// so the Win32/Cygwin tests are the Unix constant false.
+// platform_ignores_case keeps the original's real
+// /System/Library/CoreServices existence probe via fs.sai.
+// evaluate_options.machine_case_insensitive (a closure) is the
+// MpOptions.machine_rules table seam: None = no function,
+// Some(rules) = first rule with a matching prefix decides
+// (a prefix with no rule is the function returning None).
+@import "../../str_util/src/str_util.sla"
+@import "sa_std/fs.sai"
+
+// ---- Json face (lib/json.ml) ----
+
+enum MpJson {
+    Null,
+    Bool(bool),
+    Number(Str),
+    Text(Str),
+    Arr(Vec<MpJson>),
+    Obj(Vec<MpField>),
+}
+
+struct MpField {
+    key: Str,
+    value: MpJson,
+}
+
+fn mp_json_find_index(fields: &Vec<MpField>, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn mp_json_obj_value(fields: &Vec<MpField>, idx: i64) -> MpJson {
+    return fields[idx].value;
+}
+
+fn mp_json_find_obj(fields: &Vec<MpField>, key: Str) -> Option<MpJson> {
+    let idx: i64 = mp_json_find_index(fields, key);
+    if idx < 0 { return None; };
+    return Some(mp_json_obj_value(fields, idx));
+}
+
+fn mp_json_find(key: Str, json: &MpJson) -> Option<MpJson> {
+    return match json {
+        MpJson::Obj(fields) => { mp_json_find_obj(&fields, key) },
+        MpJson::Null => { None },
+        MpJson::Bool(b) => { None },
+        MpJson::Number(n) => { None },
+        MpJson::Text(t) => { None },
+        MpJson::Arr(items) => { None }
+    };
+}
+
+fn mp_json_as_string(json: &MpJson) -> Option<Str> {
+    return match json {
+        MpJson::Text(s) => { Some(s) },
+        MpJson::Null => { None },
+        MpJson::Bool(b) => { None },
+        MpJson::Number(n) => { None },
+        MpJson::Arr(items) => { None },
+        MpJson::Obj(fields) => { None }
+    };
+}
+
+fn mp_json_string_field(key: Str, json: &MpJson) -> Option<Str> {
+    return match mp_json_find(key, json) {
+        Some(v) => { mp_json_as_string(&v) },
+        None => { None }
+    };
+}
+
+// ---- Wildcard face (lib/permission.ml) ----
+
+fn mp_normalize_slashes(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 92 {
+            out.push(47);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn mp_push_unit(units: &Vec<i64>, cp: i64) {
+    if cp < 65536 {
+        units.push(cp);
+    } else {
+        let v: i64 = cp - 65536;
+        units.push(55296 + (v >> 10));
+        units.push(56320 + (v & 1023));
+    };
+}
+
+fn mp_cont(s: Str, i: u64) -> i64 {
+    if i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 128 && c < 192 {
+            return c & 63;
+        };
+    };
+    return 0 - 1;
+}
+
+fn mp_code_units(s: Str) -> Vec<i64> {
+    let units: Vec<i64> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c < 128 {
+            mp_push_unit(&units, c);
+            i = i + 1;
+        } else if c >= 194 && c < 224 {
+            let a: i64 = mp_cont(s, i + 1);
+            if a >= 0 {
+                mp_push_unit(&units, ((c & 31) << 6) | a);
+                i = i + 2;
+            } else {
+                mp_push_unit(&units, 1114112 + c);
+                i = i + 1;
+            };
+        } else if c >= 224 && c < 240 {
+            let a: i64 = mp_cont(s, i + 1);
+            let b: i64 = mp_cont(s, i + 2);
+            if a >= 0 && b >= 0 {
+                mp_push_unit(&units, ((c & 15) << 12) | (a << 6) | b);
+                i = i + 3;
+            } else {
+                mp_push_unit(&units, 1114112 + c);
+                i = i + 1;
+            };
+        } else if c >= 240 && c < 245 {
+            let a: i64 = mp_cont(s, i + 1);
+            let b: i64 = mp_cont(s, i + 2);
+            let d: i64 = mp_cont(s, i + 3);
+            if a >= 0 && b >= 0 && d >= 0 {
+                mp_push_unit(&units, ((c & 7) << 18) | (a << 12) | (b << 6) | d);
+                i = i + 4;
+            } else {
+                mp_push_unit(&units, 1114112 + c);
+                i = i + 1;
+            };
+        } else {
+            mp_push_unit(&units, 1114112 + c);
+            i = i + 1;
+        };
+    }
+    return units;
+}
+
+fn mp_fold_unit(u: i64) -> i64 {
+    if u >= 65 && u <= 90 { return u + 32; };
+    if u >= 192 && u <= 222 && u != 215 { return u + 32; };
+    if u >= 913 && u <= 929 { return u + 32; };
+    if u >= 931 && u <= 939 { return u + 32; };
+    if u >= 1040 && u <= 1071 { return u + 32; };
+    if u == 8490 { return 107; };
+    if u == 376 { return 255; };
+    if u == 383 { return 115; };
+    return u;
+}
+
+// kind: 0 Lit (unit), 1 Star, 2 Quest
+struct MpToken {
+    kind: i64,
+    unit: i64,
+}
+
+fn mp_tokens_of_pattern(pattern: Str) -> Vec<MpToken> {
+    let units: Vec<i64> = mp_code_units(pattern);
+    let tokens: Vec<MpToken> = Vec::new();
+    let i: i64 = 0;
+    while i < len(units) {
+        if units[i] == 42 {
+            tokens.push(MpToken { kind: 1, unit: 0 });
+        } else if units[i] == 63 {
+            tokens.push(MpToken { kind: 2, unit: 0 });
+        } else {
+            tokens.push(MpToken { kind: 0, unit: units[i] });
+        };
+        i = i + 1;
+    }
+    return tokens;
+}
+
+fn mp_row(n: i64) -> Vec<bool> {
+    let row: Vec<bool> = Vec::new();
+    let i: i64 = 0;
+    while i <= n {
+        row.push(false);
+        i = i + 1;
+    }
+    return row;
+}
+
+fn mp_match_star(prev: &Vec<bool>, cur: &Vec<bool>, n: i64) {
+    cur[0] = prev[0];
+    let j: i64 = 1;
+    while j <= n {
+        cur[j] = prev[j] || cur[j - 1];
+        j = j + 1;
+    }
+}
+
+fn mp_match_quest(prev: &Vec<bool>, cur: &Vec<bool>, n: i64) {
+    let j: i64 = 1;
+    while j <= n {
+        cur[j] = prev[j - 1];
+        j = j + 1;
+    }
+}
+
+fn mp_match_lit(ignore_case: bool, c0: i64, input: &Vec<i64>, prev: &Vec<bool>, cur: &Vec<bool>, n: i64) {
+    let c: i64 = if ignore_case { mp_fold_unit(c0) } else { c0 };
+    let j: i64 = 1;
+    while j <= n {
+        let d0: i64 = input[j - 1];
+        let d: i64 = if ignore_case { mp_fold_unit(d0) } else { d0 };
+        cur[j] = prev[j - 1] && c == d;
+        j = j + 1;
+    }
+}
+
+fn mp_match_tokens(ignore_case: bool, tokens: Vec<MpToken>, input: &Vec<i64>) -> bool {
+    let n: i64 = len(input);
+    let prev: Vec<bool> = mp_row(n);
+    prev[0] = true;
+    let t: i64 = 0;
+    while t < len(tokens) {
+        let cur: Vec<bool> = mp_row(n);
+        if tokens[t].kind == 1 {
+            mp_match_star(&prev, &cur, n);
+        } else if tokens[t].kind == 2 {
+            mp_match_quest(&prev, &cur, n);
+        } else {
+            mp_match_lit(ignore_case, tokens[t].unit, input, &prev, &cur, n);
+        };
+        let j: i64 = 0;
+        while j <= n {
+            prev[j] = cur[j];
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+    return prev[n];
+}
+
+fn mp_wildcard_match(ignore_case: bool, input: Str, pattern: Str) -> bool {
+    let units: Vec<i64> = mp_code_units(mp_normalize_slashes(input));
+    let pat: Str = mp_normalize_slashes(pattern);
+    if pat.len >= 2 && str_byte(pat, pat.len - 2) == 32 && str_byte(pat, pat.len - 1) == 42 {
+        let prefix: Str = str_sub(pat, 0, pat.len - 2);
+        if mp_match_tokens(ignore_case, mp_tokens_of_pattern(prefix), &units) {
+            return true;
+        };
+        let extended: Vec<MpToken> = mp_tokens_of_pattern(prefix);
+        extended.push(MpToken { kind: 0, unit: 32 });
+        extended.push(MpToken { kind: 1, unit: 0 });
+        return mp_match_tokens(ignore_case, extended, &units);
+    };
+    return mp_match_tokens(ignore_case, mp_tokens_of_pattern(pat), &units);
+}
+
+// ---- ignores_case face ----
+
+fn mp_is_path_action(action: Str) -> bool {
+    return str_equal(action, str_from_string("external_directory"))
+        || str_equal(action, str_from_string("read"))
+        || str_equal(action, str_from_string("edit"));
+}
+
+fn mp_is_alpha(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+fn mp_is_windows_rest(s: Str) -> bool {
+    if s.len >= 3 && mp_is_alpha(str_byte(s, 0)) && str_byte(s, 1) == 58
+        && (str_byte(s, 2) == 47 || str_byte(s, 2) == 92) {
+        return true;
+    };
+    if s.len >= 2 && str_byte(s, 0) == 47 && str_byte(s, 1) == 47 {
+        return true;
+    };
+    if s.len >= 2 && str_byte(s, 0) == 92 && str_byte(s, 1) == 92 {
+        return true;
+    };
+    return false;
+}
+
+fn mp_is_workspace_id(s: Str) -> bool {
+    if s.len <= 4 {
+        return false;
+    };
+    if !str_equal(str_sub(s, 0, 4), str_from_string("wrk_")) {
+        return false;
+    };
+    let i: u64 = 4;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if !(mp_is_alpha(b) || (b >= 48 && b <= 57) || b == 95 || b == 45) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn mp_is_machine_name(s: Str) -> bool {
+    if s.len < 2 || s.len > 63 {
+        return false;
+    };
+    if str_equal(s, str_from_string("local")) {
+        return false;
+    };
+    let b0: i64 = str_byte(s, 0);
+    if b0 < 97 || b0 > 122 {
+        return false;
+    };
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn mp_is_machine_rest(s: Str) -> bool {
+    if str_equal(s, str_from_string("*")) {
+        return true;
+    };
+    if s.len >= 1 && str_byte(s, 0) == 126 {
+        return true;
+    };
+    if s.len >= 1 && str_byte(s, 0) == 92 {
+        return true;
+    };
+    if s.len >= 1 && str_byte(s, 0) == 47 && (s.len == 1 || str_byte(s, 1) != 47) {
+        return true;
+    };
+    if s.len >= 3 && mp_is_alpha(str_byte(s, 0)) && str_byte(s, 1) == 58
+        && (str_byte(s, 2) == 47 || str_byte(s, 2) == 92) {
+        return true;
+    };
+    return false;
+}
+
+fn mp_platform_ignores_case() -> bool {
+    // Sys.os_type Win32/Cygwin tests are false on Unix; the
+    // CoreServices probe is real.
+    let probe: Str = str_from_string("/System/Library/CoreServices");
+    return sa_std_fs_exists(probe.ptr as ptr, probe.len) == 0;
+}
+
+struct MpMachineRule {
+    prefix: Str,
+    value: Option<bool>,
+}
+
+struct MpOptions {
+    case_insensitive: Option<bool>,
+    machine_rules: Option<Vec<MpMachineRule>>,
+}
+
+fn mp_default_options() -> MpOptions {
+    return MpOptions { case_insensitive: None, machine_rules: None };
+}
+
+fn mp_case_default(options: &MpOptions) -> bool {
+    return match options.case_insensitive {
+        Some(v) => { v },
+        None => { mp_platform_ignores_case() }
+    };
+}
+
+fn mp_machine_lookup(options: &MpOptions, prefix: Str) -> Option<bool> {
+    return match options.machine_rules {
+        Some(rules) => {
+            let i: i64 = 0;
+            let found: Option<bool> = None;
+            while i < len(rules) {
+                if str_equal(rules[i].prefix, prefix) {
+                    found = rules[i].value;
+                    i = len(rules);
+                } else {
+                    i = i + 1;
+                };
+            }
+            found
+        },
+        None => { None }
+    };
+}
+
+fn mp_ignores_case_resource(options: &MpOptions, resource: Str) -> bool {
+    if mp_is_windows_rest(resource) {
+        return true;
+    };
+    let colon: i64 = str_find_byte(resource, 0, 58);
+    if colon > 1 {
+        let prefix: Str = str_sub(resource, 0, colon as u64);
+        let rest: Str = str_sub(resource, (colon + 1) as u64, resource.len - (colon + 1) as u64);
+        if (str_equal(prefix, str_from_string("local")) || mp_is_machine_name(prefix) || mp_is_workspace_id(prefix))
+            && mp_is_windows_rest(rest) {
+            return true;
+        };
+        if mp_is_workspace_id(prefix) {
+            return false;
+        };
+        if mp_is_machine_name(prefix) && mp_is_machine_rest(rest) {
+            return match mp_machine_lookup(options, prefix) {
+                Some(v) => { v },
+                None => { mp_case_default(options) }
+            };
+        };
+        return mp_case_default(options);
+    };
+    return mp_case_default(options);
+}
+
+fn mp_ignores_case(options: &MpOptions, action: Str, resource: Option<Str>) -> bool {
+    if !mp_is_path_action(action) {
+        return false;
+    };
+    return match resource {
+        Some(r) => { mp_ignores_case_resource(options, r) },
+        None => { mp_case_default(options) }
+    };
+}
+
+// ---- managed faces ----
+
+struct MpStatement {
+    action: Str,
+    resource: Str,
+    effect: Str,
+    message: Str,
+}
+
+fn mp_policy_blocked_message(organization: Option<Str>) -> Str {
+    return match organization {
+        Some(name) => {
+            if name.len == 0 {
+                str_from_string("Blocked by your organization's policy")
+            } else {
+                str_cat(str_cat(str_from_string("Blocked by "), name), str_from_string("'s policy"))
+            }
+        },
+        None => { str_from_string("Blocked by configuration policy") }
+    };
+}
+
+fn mp_managed_match(statements: &Vec<MpStatement>, options: &MpOptions, tool_action: Option<Str>, tool_resource: Option<Str>, action: Str, resource: Str) -> i64 {
+    let effective_action: Str = match tool_action {
+        Some(a) => { a },
+        None => { action }
+    };
+    let ignore_case: bool = mp_ignores_case(options, effective_action, tool_resource);
+    let i: i64 = 0;
+    while i < len(statements) {
+        if str_equal(statements[i].action, action)
+            && mp_wildcard_match(ignore_case, resource, statements[i].resource) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn mp_managed_decision(statements: &Vec<MpStatement>, action: Str, resource: Str) -> Str {
+    let options: MpOptions = mp_default_options();
+    let idx: i64 = mp_managed_match(statements, &options, None, None, action, resource);
+    if idx < 0 {
+        return str_from_string("allow");
+    };
+    return statements[idx].effect;
+}
+
+fn mp_decision(statements: &Vec<MpStatement>, action: Str, resource: Str) -> Str {
+    return mp_managed_decision(statements, action, resource);
+}
+
+fn mp_denied(statements: &Vec<MpStatement>, action: Str, resource: Str) -> bool {
+    return str_equal(mp_decision(statements, action, resource), str_from_string("deny"));
+}
+
+// ---- statements_of_json / entries ----
+
+fn mp_statement_of_json(default_message: Str, policy: &MpJson) -> Option<MpStatement> {
+    let action: Option<Str> = mp_json_string_field(str_from_string("action"), policy);
+    let resource: Option<Str> = mp_json_string_field(str_from_string("resource"), policy);
+    let effect: Option<Str> = mp_json_string_field(str_from_string("effect"), policy);
+    return match action {
+        Some(a) => {
+            match resource {
+                Some(r) => {
+                    match effect {
+                        Some(e) => {
+                            if str_equal(e, str_from_string("allow")) || str_equal(e, str_from_string("deny")) {
+                                let message: Str = match mp_json_string_field(str_from_string("message"), policy) {
+                                    Some(m) => { m },
+                                    None => { default_message }
+                                };
+                                Some(MpStatement { action: a, resource: r, effect: e, message: message })
+                            } else {
+                                None
+                            }
+                        },
+                        None => { None }
+                    }
+                },
+                None => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn mp_statements_of_json(message: Option<Str>, policies: &Vec<MpJson>) -> Vec<MpStatement> {
+    let default_message: Str = match message {
+        Some(m) => { m },
+        None => { str_from_string("Blocked by configuration policy") }
+    };
+    let out: Vec<MpStatement> = Vec::new();
+    let i: i64 = 0;
+    while i < len(policies) {
+        match mp_statement_of_json(default_message, &policies[i]) {
+            Some(s) => { out.push(s); },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+enum MpEntry {
+    Directory(Str),
+    Integration(MpIntegrationEntry),
+    Wellknown(Option<Vec<MpJson>>),
+    Document(Option<Vec<MpJson>>),
+}
+
+struct MpIntegrationEntry {
+    organization: Option<Str>,
+    policies: Option<Vec<MpJson>>,
+}
+
+fn mp_rev_statements(statements: Vec<MpStatement>, out: &Vec<MpStatement>) {
+    let i: i64 = len(statements) - 1;
+    while i >= 0 {
+        out.push(statements[i]);
+        i = i - 1;
+    }
+}
+
+fn mp_entry_statements(entry: &MpEntry, out: &Vec<MpStatement>) {
+    match entry {
+        MpEntry::Directory(path) => {},
+        MpEntry::Integration(e) => {
+            let org: Option<Str> = match e.organization {
+                Some(o) => { Some(o) },
+                None => { Some(str_empty()) }
+            };
+            let message: Str = mp_policy_blocked_message(org);
+            let policies: Vec<MpJson> = match e.policies {
+                Some(p) => { p },
+                None => { Vec::new() }
+            };
+            mp_rev_statements(mp_statements_of_json(Some(message), &policies), out);
+        },
+        MpEntry::Wellknown(policies_opt) => {
+            let policies: Vec<MpJson> = match policies_opt {
+                Some(p) => { p },
+                None => { Vec::new() }
+            };
+            mp_rev_statements(mp_statements_of_json(None, &policies), out);
+        },
+        MpEntry::Document(policies_opt) => {
+            let policies: Vec<MpJson> = match policies_opt {
+                Some(p) => { p },
+                None => { Vec::new() }
+            };
+            mp_rev_statements(mp_statements_of_json(None, &policies), out);
+        }
+    }
+}
+
+fn mp_statements_of_entries(entries: &Vec<MpEntry>) -> Vec<MpStatement> {
+    let out: Vec<MpStatement> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        mp_entry_statements(&entries[i], &out);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- integration / credential faces ----
+
+fn mp_integration_resource(integration_id: Str, account: Option<Str>) -> Str {
+    return match account {
+        Some(a) => { str_cat(str_cat(integration_id, str_from_string("#")), a) },
+        None => { integration_id }
+    };
+}
+
+enum MpCredValue {
+    Key(Option<Vec<MpField>>),
+    OAuth(Option<Vec<MpField>>),
+    External(Option<Vec<MpField>>),
+}
+
+fn mp_cred_metadata(value: &MpCredValue) -> Option<Vec<MpField>> {
+    return match value {
+        MpCredValue::Key(m) => { m },
+        MpCredValue::OAuth(m) => { m },
+        MpCredValue::External(m) => { m }
+    };
+}
+
+fn mp_metadata_field(fields: &Vec<MpField>, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) {
+            return match fields[i].value {
+                MpJson::Text(s) => {
+                    if s.len == 0 { None } else { Some(s) }
+                },
+                MpJson::Null => { None },
+                MpJson::Bool(b) => { None },
+                MpJson::Number(n) => { None },
+                MpJson::Arr(items) => { None },
+                MpJson::Obj(f) => { None }
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn mp_account_of_value(value: &MpCredValue) -> Option<Str> {
+    return match mp_cred_metadata(value) {
+        Some(fields) => {
+            match mp_metadata_field(&fields, str_from_string("orgID")) {
+                Some(v) => { Some(v) },
+                None => { mp_metadata_field(&fields, str_from_string("accountID")) }
+            }
+        },
+        None => { None }
+    };
+}
+
+struct MpCredRow {
+    id: Str,
+    integration_id: Str,
+    active: bool,
+    seq: i64,
+    value: MpCredValue,
+}
+
+// Bytewise String.compare: lexicographic by byte, shorter
+// first on a common prefix.
+fn mp_str_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = if a.len < b.len { a.len } else { b.len };
+    let i: u64 = 0;
+    while i < n {
+        let x: i64 = str_byte(a, i);
+        let y: i64 = str_byte(b, i);
+        if x != y {
+            return x - y;
+        };
+        i = i + 1;
+    }
+    if a.len == b.len {
+        return 0;
+    };
+    if a.len < b.len {
+        return 0 - 1;
+    };
+    return 1;
+}
+
+// active_entry ordering: active desc, seq desc, id desc; the
+// first row of that order wins. Returns the row index or -1.
+fn mp_active_entry(rows: &Vec<MpCredRow>, integration_id: Str) -> i64 {
+    let best: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i < len(rows) {
+        if str_equal(rows[i].integration_id, integration_id) {
+            if best < 0 {
+                best = i;
+            } else if rows[i].active && !rows[best].active {
+                best = i;
+            } else if rows[i].active == rows[best].active {
+                if rows[i].seq > rows[best].seq {
+                    best = i;
+                } else if rows[i].seq == rows[best].seq
+                    && mp_str_compare(rows[i].id, rows[best].id) > 0 {
+                    best = i;
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return best;
+}
+
+fn mp_integration_denied(statements: &Vec<MpStatement>, rows: &Vec<MpCredRow>, integration_id: Str) -> bool {
+    let idx: i64 = mp_active_entry(rows, integration_id);
+    let account: Option<Str> = if idx < 0 {
+        None
+    } else {
+        mp_account_of_value(&rows[idx].value)
+    };
+    return mp_denied(statements, str_from_string("integration.use"), mp_integration_resource(integration_id, account));
+}
+
+// ---- plugin face ----
+
+fn mp_is_relative(path: Str) -> bool {
+    if path.len == 0 {
+        return true;
+    };
+    return str_byte(path, 0) != 47;
+}
+
+fn mp_plugin_matches(statement: &MpStatement, target: Str, spec: Str) -> bool {
+    if str_equal(statement.effect, str_from_string("deny")) {
+        return mp_wildcard_match(false, target, statement.resource)
+            || mp_wildcard_match(false, spec, statement.resource);
+    };
+    if !str_equal(statement.resource, str_from_string("*"))
+        && (str_contains_byte(statement.resource, 42) || str_contains_byte(statement.resource, 63))
+        && mp_is_relative(target)
+        && str_contains_byte(target, 58) {
+        return false;
+    };
+    return mp_wildcard_match(false, target, statement.resource);
+}
+
+fn mp_plugin_denied(statements: &Vec<MpStatement>, target: Str, spec: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(statements) {
+        if str_equal(statements[i].action, str_from_string("plugin.use"))
+            && mp_plugin_matches(&statements[i], target, spec) {
+            return str_equal(statements[i].effect, str_from_string("deny"));
+        };
+        i = i + 1;
+    }
+    return false;
+}

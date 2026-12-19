@@ -60,4 +60,5 @@ members = [
     "session_execution",
     "private_executable",
     "live_overlay",
+    "managed_policy",
 ]

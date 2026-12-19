@@ -1,0 +1,13 @@
+name = "managed_policy"
+deps = ["str_util"]
+entry = "src/managed_policy.sla"
+oracle = "lib/managed_policy.ml"
+# Dependency faces ported inside the crate, since their home
+# modules are later slices: Json.t/find/as_string from
+# lib/json.ml; Permission's wildcard + managed faces from
+# lib/permission.ml (lines 172-393, 758-787); Config reduced
+# to its policies field, Config_load.entry and Credential's
+# value/entry/store/active_entry faces as minimal types.
+# Sys.os_type has no extern: the Win32/Cygwin tests are the
+# Unix constant false; platform_ignores_case keeps the real
+# /System/Library/CoreServices existence check via fs.sai.

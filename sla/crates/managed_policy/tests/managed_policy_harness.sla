@@ -1,0 +1,471 @@
+// Differential harness for the managed_policy crate. Mirrors
+// managed_policy_oracle.ml scenario for scenario.
+@import "../src/managed_policy.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn b(v: bool) -> Str {
+    if v { return lit("1"); };
+    return lit("0");
+}
+
+fn line_s(tag: Str, value: Str) {
+    str_println(str_cat(str_cat(tag, lit("=")), value));
+}
+
+fn line(tag: string, value: Str) {
+    line_s(lit(tag), value);
+}
+
+fn ub1(a: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    return str_from_vec(v);
+}
+
+fn ub2(a: i64, c: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    v.push(c as u8);
+    return str_from_vec(v);
+}
+
+fn ub3(a: i64, c: i64, d: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    v.push(c as u8);
+    v.push(d as u8);
+    return str_from_vec(v);
+}
+
+fn ub4(a: i64, c: i64, d: i64, e: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(a as u8);
+    v.push(c as u8);
+    v.push(d as u8);
+    v.push(e as u8);
+    return str_from_vec(v);
+}
+
+fn wm(i: i64, input: Str, pattern: Str, ic: bool) {
+    line_s(str_from_string(format("wm{}", i)), b(mp_wildcard_match(ic, input, pattern)));
+}
+
+fn part_wm(seed: u64) {
+    wm(0, lit("abc"), lit("abc"), false);
+    wm(1, lit("abc"), lit("a?c"), false);
+    wm(2, lit("abc"), lit("a*"), false);
+    wm(3, lit("abc"), lit("*c"), false);
+    wm(4, lit("abc"), lit("a*d"), false);
+    wm(5, lit(""), lit("*"), false);
+    wm(6, lit(""), lit("?"), false);
+    wm(7, lit("a"), lit("?"), false);
+    wm(8, lit("ab"), lit("?"), false);
+    wm(9, lit("foo"), lit("foo *"), false);
+    wm(10, lit("foo bar"), lit("foo *"), false);
+    wm(11, lit("foobar"), lit("foo *"), false);
+    wm(12, lit("foo "), lit("foo *"), false);
+    wm(13, lit("a\\b"), lit("a/b"), false);
+    wm(14, lit("a/b"), lit("a\\b"), false);
+    wm(15, lit("aaab"), lit("*a*a*b"), false);
+    wm(16, lit("aaac"), lit("*a*a*b"), false);
+    wm(17, ub4(240, 157, 132, 158), lit("?"), false);
+    wm(18, ub4(240, 157, 132, 158), lit("??"), false);
+    wm(19, ub4(240, 157, 132, 158), ub4(240, 157, 132, 158), false);
+    wm(20, ub2(255, 97), ub2(255, 97), false);
+    wm(21, ub1(255), lit("?"), false);
+    wm(22, ub1(195), lit("?"), false);
+    wm(23, ub2(195, 169), lit("?"), false);
+    wm(24, ub2(192, 128), lit("??"), false);
+    wm(25, lit("*"), lit("*"), false);
+    wm(26, lit("a*b"), lit("a?b"), false);
+    wm(27, lit("foo  x"), lit("foo *"), false);
+    wm(28, lit(""), lit(" *"), false);
+    wm(29, lit(" x"), lit(" *"), false);
+    wm(30, lit("AbC"), lit("aBc"), true);
+    wm(31, ub2(195, 128), ub2(195, 160), true);
+    wm(32, ub2(195, 151), ub2(195, 151), true);
+    wm(33, ub2(206, 145), ub2(206, 177), true);
+    wm(34, ub2(208, 144), ub2(208, 176), true);
+    wm(35, ub3(226, 132, 170), lit("k"), true);
+    wm(36, ub2(197, 184), ub2(195, 191), true);
+    wm(37, ub2(197, 191), lit("s"), true);
+    wm(38, ub2(206, 163), ub2(207, 130), true);
+    wm(39, ub2(207, 131), ub2(206, 163), true);
+    wm(40, lit("AbC"), lit("abc"), false);
+}
+
+fn ic(i: i64, action: Str, resource: Option<Str>, options: &MpOptions) {
+    line_s(str_from_string(format("ic{}", i)), b(mp_ignores_case(options, action, resource)));
+}
+
+fn ci_true() -> MpOptions {
+    return MpOptions { case_insensitive: Some(true), machine_rules: None };
+}
+
+fn mach(name: Str, value: Option<bool>) -> MpOptions {
+    let rules: Vec<MpMachineRule> = Vec::new();
+    rules.push(MpMachineRule { prefix: name, value: value });
+    return MpOptions { case_insensitive: None, machine_rules: Some(rules) };
+}
+
+fn mach_ci(name: Str, value: Option<bool>) -> MpOptions {
+    let rules: Vec<MpMachineRule> = Vec::new();
+    rules.push(MpMachineRule { prefix: name, value: value });
+    return MpOptions { case_insensitive: Some(true), machine_rules: Some(rules) };
+}
+
+fn part_ic(seed: i64) {
+    let d: MpOptions = mp_default_options();
+    ic(0, lit("tool.use"), None, &d);
+    ic(1, lit("read"), None, &d);
+    ic(2, lit("read"), Some(lit("C:/x")), &d);
+    ic(3, lit("read"), Some(lit("C:\\x")), &d);
+    ic(4, lit("read"), Some(lit("//srv/x")), &d);
+    ic(5, lit("read"), Some(lit("\\\\srv")), &d);
+    ic(6, lit("read"), Some(lit("/home/x")), &d);
+    ic(7, lit("read"), Some(lit("local:C:/x")), &d);
+    ic(8, lit("read"), Some(lit("wrk_abc:C:/x")), &d);
+    ic(9, lit("read"), Some(lit("wrk_abc:/x")), &d);
+    ic(10, lit("read"), Some(lit("myhost:/x")), &d);
+    ic(11, lit("read"), Some(lit("myhost:~")), &d);
+    ic(12, lit("read"), Some(lit("myhost:*")), &d);
+    ic(13, lit("read"), Some(lit("myhost:relative")), &d);
+    ic(14, lit("read"), Some(lit("x:/y")), &d);
+    ic(15, lit("read"), Some(lit("a:b:c")), &d);
+    ic(16, lit("edit"), Some(lit("C:/x")), &d);
+    ic(17, lit("external_directory"), Some(lit("wrk_x")), &d);
+    let ct: MpOptions = ci_true();
+    ic(18, lit("read"), Some(lit("/x")), &ct);
+    ic(19, lit("read"), Some(lit("wrk_abc:/x")), &ct);
+    let m1: MpOptions = mach(lit("myhost"), Some(true));
+    ic(20, lit("read"), Some(lit("myhost:/x")), &m1);
+    let m2: MpOptions = mach_ci(lit("myhost"), Some(false));
+    ic(21, lit("read"), Some(lit("myhost:/x")), &m2);
+    let m3: MpOptions = mach(lit("other"), Some(true));
+    ic(22, lit("read"), Some(lit("myhost:/x")), &m3);
+    ic(23, lit("read"), Some(lit("LOCAL:C:/x")), &d);
+    ic(24, lit("read"), Some(lit("wrk_:C:/x")), &d);
+    ic(25, lit("read"), Some(lit("a-b:C:/x")), &d);
+}
+
+fn push_jf(fields: &Vec<MpField>, k: string, v: MpJson) {
+    fields.push(MpField { key: lit(k), value: v });
+}
+
+fn jtext(s: string) -> MpJson {
+    return MpJson::Text(lit(s));
+}
+
+fn policy(action: string, resource: string, effect: string) -> MpJson {
+    let fields: Vec<MpField> = Vec::new();
+    push_jf(&fields, "action", jtext(action));
+    push_jf(&fields, "resource", jtext(resource));
+    push_jf(&fields, "effect", jtext(effect));
+    return MpJson::Obj(fields);
+}
+
+fn policy_msg() -> MpJson {
+    let fields: Vec<MpField> = Vec::new();
+    push_jf(&fields, "action", jtext("read"));
+    push_jf(&fields, "resource", jtext("/secret/*"));
+    push_jf(&fields, "effect", jtext("deny"));
+    push_jf(&fields, "message", jtext("no secrets"));
+    return MpJson::Obj(fields);
+}
+
+fn policy_dup() -> MpJson {
+    let fields: Vec<MpField> = Vec::new();
+    push_jf(&fields, "action", jtext("dup"));
+    push_jf(&fields, "action", jtext("dup2"));
+    push_jf(&fields, "resource", jtext("r"));
+    push_jf(&fields, "effect", jtext("deny"));
+    return MpJson::Obj(fields);
+}
+
+fn policy_two() -> MpJson {
+    let fields: Vec<MpField> = Vec::new();
+    push_jf(&fields, "action", jtext("x"));
+    push_jf(&fields, "effect", jtext("deny"));
+    return MpJson::Obj(fields);
+}
+
+fn show_statements(tag: string, statements: &Vec<MpStatement>) {
+    let tag2: string = format("{}", tag);
+    line_s(str_cat(lit(tag), lit("_count")), str_from_string(format("{}", len(statements))));
+    let i: i64 = 0;
+    while i < len(statements) {
+        let s: Str = statements[i].action;
+        s = str_cat(s, lit("|"));
+        s = str_cat(s, statements[i].resource);
+        s = str_cat(s, lit("|"));
+        s = str_cat(s, statements[i].effect);
+        s = str_cat(s, lit("|"));
+        s = str_cat(s, statements[i].message);
+        line_s(str_from_string(format("{}_{}", tag2, i)), s);
+        i = i + 1;
+    }
+}
+
+fn policies1a(v: &Vec<MpJson>) {
+    v.push(policy("tool.use", "shell:*", "deny"));
+    v.push(policy("tool.use", "*", "allow"));
+    v.push(policy_msg());
+    v.push(policy("read", "*", "allow"));
+}
+
+fn policies1b(v: &Vec<MpJson>) {
+    v.push(policy("bad", "x", "maybe"));
+    v.push(policy_two());
+    v.push(MpJson::Text(lit("notanobject")));
+    v.push(policy_dup());
+}
+
+fn policies1() -> Vec<MpJson> {
+    let v: Vec<MpJson> = Vec::new();
+    policies1a(&v);
+    policies1b(&v);
+    return v;
+}
+
+fn part_managed(flag: bool) {
+    let pol1: Vec<MpJson> = policies1();
+    let statements: Vec<MpStatement> = mp_statements_of_json(None, &pol1);
+    show_statements("st1", &statements);
+    line("dec_shell", mp_decision(&statements, lit("tool.use"), lit("shell:ls")));
+    line("dec_tool", mp_decision(&statements, lit("tool.use"), lit("read:x")));
+    line("dec_secret", mp_decision(&statements, lit("read"), lit("/secret/k")));
+    line("dec_public", mp_decision(&statements, lit("read"), lit("/public")));
+    line("dec_unknown", mp_decision(&statements, lit("unknown"), lit("x")));
+    line("denied_shell", b(mp_denied(&statements, lit("tool.use"), lit("shell:ls"))));
+    let one: Vec<MpJson> = Vec::new();
+    one.push(policy("tool.use", "C:/Data/*", "deny"));
+    let ci_statements: Vec<MpStatement> = mp_statements_of_json(None, &one);
+    let d: MpOptions = mp_default_options();
+    let idx1: i64 = mp_managed_match(&ci_statements, &d, Some(lit("read")), Some(lit("C:/Data/x")), lit("tool.use"), lit("c:/data/x"));
+    line("match_toolface", if idx1 >= 0 { lit("some") } else { lit("none") });
+    let idx2: i64 = mp_managed_match(&ci_statements, &d, None, None, lit("tool.use"), lit("c:/data/x"));
+    line("match_plain", if idx2 >= 0 { lit("some") } else { lit("none") });
+}
+
+fn some_policies(v: Vec<MpJson>) -> Option<Vec<MpJson>> {
+    return Some(v);
+}
+
+fn push_document(entries: &Vec<MpEntry>, policies: Option<Vec<MpJson>>) {
+    entries.push(MpEntry::Document(policies));
+}
+
+fn push_wellknown(entries: &Vec<MpEntry>, policies: Option<Vec<MpJson>>) {
+    entries.push(MpEntry::Wellknown(policies));
+}
+
+fn push_integration(entries: &Vec<MpEntry>, organization: Option<Str>, policies: Option<Vec<MpJson>>) {
+    entries.push(MpEntry::Integration(MpIntegrationEntry { organization: organization, policies: policies }));
+}
+
+fn push_directory(entries: &Vec<MpEntry>, path: Str) {
+    entries.push(MpEntry::Directory(path));
+}
+
+fn entries_e1() {
+    let p1: Vec<MpJson> = Vec::new();
+    p1.push(policy("tool.use", "*", "allow"));
+    p1.push(policy("tool.use", "shell:*", "deny"));
+    let entries1: Vec<MpEntry> = Vec::new();
+    push_document(&entries1, some_policies(p1));
+    let e1: Vec<MpStatement> = mp_statements_of_entries(&entries1);
+    show_statements("e1", &e1);
+    line("e1_dec", mp_decision(&e1, lit("tool.use"), lit("shell:ls")));
+}
+
+fn entries_e2(seed: i64) {
+    let pa: Vec<MpJson> = Vec::new();
+    pa.push(policy("tool.use", "shell:*", "deny"));
+    let pb: Vec<MpJson> = Vec::new();
+    pb.push(policy("tool.use", "*", "allow"));
+    let entries2: Vec<MpEntry> = Vec::new();
+    push_document(&entries2, some_policies(pa));
+    push_document(&entries2, some_policies(pb));
+    let e2: Vec<MpStatement> = mp_statements_of_entries(&entries2);
+    line("e2_dec", mp_decision(&e2, lit("tool.use"), lit("shell:ls")));
+}
+
+fn entries_e3(flag: bool) {
+    let p3: Vec<MpJson> = Vec::new();
+    p3.push(policy("provider.use", "*", "deny"));
+    let entries3: Vec<MpEntry> = Vec::new();
+    push_integration(&entries3, Some(lit("Acme")), some_policies(p3));
+    let e3: Vec<MpStatement> = mp_statements_of_entries(&entries3);
+    show_statements("e3", &e3);
+}
+
+fn entries_e4(tag: Str) {
+    let p4: Vec<MpJson> = Vec::new();
+    p4.push(policy("provider.use", "*", "deny"));
+    let entries4: Vec<MpEntry> = Vec::new();
+    push_integration(&entries4, None, some_policies(p4));
+    let e4: Vec<MpStatement> = mp_statements_of_entries(&entries4);
+    show_statements("e4", &e4);
+}
+
+fn entries_e5(seed: u64, flag: bool) {
+    let p5: Vec<MpJson> = Vec::new();
+    p5.push(policy("websearch.use", "*", "deny"));
+    let entries5: Vec<MpEntry> = Vec::new();
+    push_wellknown(&entries5, some_policies(p5));
+    let e5: Vec<MpStatement> = mp_statements_of_entries(&entries5);
+    show_statements("e5", &e5);
+}
+
+fn entries_e6(x: i64, y: bool) {
+    let entries6: Vec<MpEntry> = Vec::new();
+    push_directory(&entries6, lit("/x"));
+    push_document(&entries6, None);
+    let empty: Vec<MpJson> = Vec::new();
+    push_document(&entries6, some_policies(empty));
+    let e6: Vec<MpStatement> = mp_statements_of_entries(&entries6);
+    show_statements("e6", &e6);
+}
+
+fn part_entries(tag: Str) {
+    entries_e1();
+    entries_e2(2);
+    entries_e3(true);
+    entries_e4(lit("e4"));
+    entries_e5(5, false);
+    entries_e6(6, true);
+}
+
+fn meta2(k1: string, v1: MpJson, k2: string, v2: MpJson) -> Option<Vec<MpField>> {
+    let f: Vec<MpField> = Vec::new();
+    push_jf(&f, k1, v1);
+    push_jf(&f, k2, v2);
+    return Some(f);
+}
+
+fn push_row(rows: &Vec<MpCredRow>, row: MpCredRow) {
+    rows.push(row);
+}
+
+fn row_b() -> MpCredRow {
+    return MpCredRow {
+        id: lit("cred_b"), integration_id: lit("anthropic"), active: false, seq: 5,
+        value: MpCredValue::OAuth(meta2("orgID", jtext("org1"), "accountID", jtext("acc1"))),
+    };
+}
+
+fn row_a() -> MpCredRow {
+    let f2: Vec<MpField> = Vec::new();
+    push_jf(&f2, "accountID", jtext("acc2"));
+    return MpCredRow {
+        id: lit("cred_a"), integration_id: lit("anthropic"), active: true, seq: 1,
+        value: MpCredValue::Key(Some(f2)),
+    };
+}
+
+fn row_c() -> MpCredRow {
+    return MpCredRow {
+        id: lit("cred_c"), integration_id: lit("anthropic"), active: true, seq: 1,
+        value: MpCredValue::External(meta2("orgID", jtext(""), "accountID", jtext("acc3"))),
+    };
+}
+
+fn row_d() -> MpCredRow {
+    return MpCredRow {
+        id: lit("cred_d"), integration_id: lit("openai"), active: true, seq: 9,
+        value: MpCredValue::Key(None),
+    };
+}
+
+fn cred_rows() -> Vec<MpCredRow> {
+    let rows: Vec<MpCredRow> = Vec::new();
+    push_row(&rows, row_b());
+    push_row(&rows, row_a());
+    push_row(&rows, row_c());
+    push_row(&rows, row_d());
+    return rows;
+}
+
+fn show_opt(tag: Str, v: Option<Str>) {
+    match v {
+        Some(s) => { line_s(tag, s); },
+        None => { line_s(tag, lit("-")); }
+    }
+}
+
+fn part_cred(x: i64, y: bool) {
+    let rows: Vec<MpCredRow> = cred_rows();
+    let i: i64 = 0;
+    while i < len(rows) {
+        show_opt(str_from_string(format("acct{}", i)), mp_account_of_value(&rows[i].value));
+        i = i + 1;
+    }
+    let v_ns: MpCredValue = MpCredValue::Key(meta2("orgID", MpJson::Number(lit("7")), "accountID", MpJson::Text(lit("acc9"))));
+    show_opt(lit("acct_nonstring"), mp_account_of_value(&v_ns));
+    let v_dup: MpCredValue = MpCredValue::Key(meta2("orgID", MpJson::Text(lit("")), "orgID", MpJson::Text(lit("org2"))));
+    show_opt(lit("acct_dupkey"), mp_account_of_value(&v_dup));
+    let idx: i64 = mp_active_entry(&rows, lit("anthropic"));
+    if idx >= 0 {
+        line("active_anthropic", rows[idx].id);
+    } else {
+        line("active_anthropic", lit("-"));
+    };
+    line("res_acct", mp_integration_resource(lit("anthropic"), Some(lit("acc3"))));
+    line("res_bare", mp_integration_resource(lit("anthropic"), None));
+    let p1: Vec<MpJson> = Vec::new();
+    p1.push(policy("integration.use", "anthropic#acc3", "deny"));
+    let deny_acct: Vec<MpStatement> = mp_statements_of_json(None, &p1);
+    let p2: Vec<MpJson> = Vec::new();
+    p2.push(policy("integration.use", "anthropic", "deny"));
+    let deny_bare: Vec<MpStatement> = mp_statements_of_json(None, &p2);
+    let p3: Vec<MpJson> = Vec::new();
+    p3.push(policy("integration.use", "openai", "deny"));
+    let deny_openai: Vec<MpStatement> = mp_statements_of_json(None, &p3);
+    line("intdenied_acct", b(mp_integration_denied(&deny_acct, &rows, lit("anthropic"))));
+    line("intdenied_bare", b(mp_integration_denied(&deny_bare, &rows, lit("anthropic"))));
+    line("intdenied_openai", b(mp_integration_denied(&deny_openai, &rows, lit("openai"))));
+    line("intdenied_missing", b(mp_integration_denied(&deny_openai, &rows, lit("missing"))));
+}
+
+fn stmts2(a: MpJson, c: MpJson) -> Vec<MpStatement> {
+    let v: Vec<MpJson> = Vec::new();
+    v.push(a);
+    v.push(c);
+    return mp_statements_of_json(None, &v);
+}
+
+fn stmts1(a: MpJson) -> Vec<MpStatement> {
+    let v: Vec<MpJson> = Vec::new();
+    v.push(a);
+    return mp_statements_of_json(None, &v);
+}
+
+fn part_plugin(tag: Str) {
+    let st1: Vec<MpStatement> = stmts2(policy("plugin.use", "npm:evil*", "deny"), policy("plugin.use", "*", "allow"));
+    line("plug1", b(mp_plugin_denied(&st1, lit("npm:evil-pkg"), lit("npm:evil-pkg@1"))));
+    line("plug2", b(mp_plugin_denied(&st1, lit("npm:good"), lit("npm:good@1"))));
+    let st2: Vec<MpStatement> = stmts1(policy("plugin.use", "git+https://x/*", "deny"));
+    line("plug3", b(mp_plugin_denied(&st2, lit("git+https://x/repo"), lit("git+https://x/repo"))));
+    let st3: Vec<MpStatement> = stmts2(policy("plugin.use", "git:*", "allow"), policy("plugin.use", "*", "deny"));
+    line("plug4", b(mp_plugin_denied(&st3, lit("git+https://h/r"), lit("git+https://h/r"))));
+    line("plug5", b(mp_plugin_denied(&st3, lit("/abs/path"), lit("/abs/path"))));
+    let st4: Vec<MpStatement> = stmts1(policy("plugin.use", "*", "allow"));
+    line("plug6", b(mp_plugin_denied(&st4, lit("git+x"), lit("git+x"))));
+    let st5: Vec<MpStatement> = stmts2(policy("plugin.use", "a*", "allow"), policy("plugin.use", "*", "deny"));
+    line("plug7", b(mp_plugin_denied(&st5, lit("abc"), lit("abc"))));
+    let st6: Vec<MpStatement> = stmts1(policy("tool.use", "*", "deny"));
+    line("plug8", b(mp_plugin_denied(&st6, lit("x"), lit("x"))));
+    let st7: Vec<MpStatement> = stmts1(policy("plugin.use", "spec-only", "deny"));
+    line("plug9", b(mp_plugin_denied(&st7, lit("resolved"), lit("spec-only"))));
+}
+
+fn main() -> i64 {
+    part_wm(7);
+    part_ic(0);
+    part_managed(true);
+    part_entries(lit("e"));
+    part_cred(1, false);
+    part_plugin(lit("p"));
+    return 0;
+}
