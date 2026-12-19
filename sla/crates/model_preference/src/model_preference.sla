@@ -1,0 +1,291 @@
+// Model_preference -- SLA port of lib/model_preference.ml
+// (state/model.json {recent, favorite, variant}).
+//
+// Ported exactly: key, normalize_variant, decode, encode,
+// resolve_variant, recent_models (first-occurrence dedup by
+// key, cap 10 -- the OCaml Hashtbl seen-set), favorite_models,
+// and the variant-update transform inside save_variant.
+// OCaml (string * string) variant pairs map to VariantPair (G2).
+//
+// NOT ported yet (GAPS.md G12): load/save/file_path IO.
+// load needs Json.parse and save needs Json.to_string_pretty
+// (lib/json.ml, not ported) and file_path needs
+// Global_paths.of_env (not ported). The wrappers below are
+// explicit stubs: load returns empty and save is a no-op,
+// which matches OCaml only when the file is missing or
+// unreadable. file_path_from_state is the pure tail of
+// file_path (Filename.concat state "model.json").
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../filename_util/src/filename_util.sla"
+
+struct PrefModel {
+    provider_id: Str,
+    model_id: Str,
+}
+
+struct VariantPair {
+    name: Str,
+    value: Str,
+}
+
+struct ModelPref {
+    recent: Vec<PrefModel>,
+    favorite: Vec<PrefModel>,
+    variant: Vec<VariantPair>,
+}
+
+fn model_pref_empty() -> ModelPref {
+    let recent: Vec<PrefModel> = Vec::new();
+    let favorite: Vec<PrefModel> = Vec::new();
+    let variant: Vec<VariantPair> = Vec::new();
+    return ModelPref { recent: recent, favorite: favorite, variant: variant };
+}
+
+fn model_pref_key(model: PrefModel) -> Str {
+    return str_cat(str_cat(model.provider_id, str_from_string("/")), model.model_id);
+}
+
+fn model_pref_normalize_variant(value: Option<Str>) -> Option<Str> {
+    return match value {
+        Some(v) => {
+            if str_equal(v, str_from_string("default")) { None } else { Some(v) }
+        },
+        None => { None }
+    };
+}
+
+fn decode_model_item(item: JVal) -> Option<PrefModel> {
+    let pid: Option<Str> = match json_find(str_from_string("providerID"), item) {
+        Some(pv) => { json_as_string(pv) },
+        None => { None }
+    };
+    let mid: Option<Str> = match json_find(str_from_string("modelID"), item) {
+        Some(mv) => { json_as_string(mv) },
+        None => { None }
+    };
+    return match pid {
+        Some(p) => {
+            match mid {
+                Some(m) => {
+                    if p.len > 0 && m.len > 0 {
+                        Some(PrefModel { provider_id: p, model_id: m })
+                    } else {
+                        None
+                    }
+                },
+                None => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn decode_model_items(items: Vec<JVal>) -> Vec<PrefModel> {
+    let out: Vec<PrefModel> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        match decode_model_item(items[i]) {
+            Some(m) => { out.push(m); },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn decode_models(json: JVal, name: string) -> Vec<PrefModel> {
+    return match json_find(str_from_string(name), json) {
+        Some(v) => {
+            match v {
+                JVal::JArray(items) => { decode_model_items(items) },
+                _ => {
+                    let empty: Vec<PrefModel> = Vec::new();
+                    empty
+                }
+            }
+        },
+        None => {
+            let empty: Vec<PrefModel> = Vec::new();
+            empty
+        }
+    };
+}
+
+fn decode_variant_fields(fields: Vec<JField>) -> Vec<VariantPair> {
+    let variant: Vec<VariantPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        match json_as_string(fields[i].value) {
+            Some(value) => {
+                if fields[i].key.len > 0 && value.len > 0 {
+                    variant.push(VariantPair { name: fields[i].key, value: value });
+                };
+            },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return variant;
+}
+
+fn model_pref_decode(json: JVal) -> ModelPref {
+    let variant: Vec<VariantPair> = match json_find(str_from_string("variant"), json) {
+        Some(v) => {
+            match v {
+                JVal::JObject(fields) => { decode_variant_fields(fields) },
+                _ => {
+                    let empty: Vec<VariantPair> = Vec::new();
+                    empty
+                }
+            }
+        },
+        None => {
+            let empty: Vec<VariantPair> = Vec::new();
+            empty
+        }
+    };
+    return ModelPref {
+        recent: decode_models(json, "recent"),
+        favorite: decode_models(json, "favorite"),
+        variant: variant,
+    };
+}
+
+fn encode_model_item(model: PrefModel) -> JVal {
+    let fields: Vec<JField> = Vec::new();
+    fields.push(jfield("providerID", JVal::JString(model.provider_id)));
+    fields.push(jfield("modelID", JVal::JString(model.model_id)));
+    return JVal::JObject(fields);
+}
+
+fn encode_models(models: Vec<PrefModel>) -> JVal {
+    let items: Vec<JVal> = Vec::new();
+    let i: i64 = 0;
+    while i < len(models) {
+        items.push(encode_model_item(models[i]));
+        i = i + 1;
+    }
+    return JVal::JArray(items);
+}
+
+fn encode_variant_fields(variant: Vec<VariantPair>) -> Vec<JField> {
+    let variant_fields: Vec<JField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(variant) {
+        variant_fields.push(JField { key: variant[i].name, value: JVal::JString(variant[i].value) });
+        i = i + 1;
+    }
+    return variant_fields;
+}
+
+fn model_pref_encode(pref: ModelPref) -> JVal {
+    let fields: Vec<JField> = Vec::new();
+    fields.push(jfield("recent", encode_models(pref.recent)));
+    fields.push(jfield("favorite", encode_models(pref.favorite)));
+    fields.push(jfield("variant", JVal::JObject(encode_variant_fields(pref.variant))));
+    return JVal::JObject(fields);
+}
+
+fn variant_assoc_opt(variant: Vec<VariantPair>, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(variant) {
+        if str_equal(variant[i].name, name) { return Some(variant[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn model_pref_resolve_variant(pref: ModelPref, model: PrefModel) -> Option<Str> {
+    return model_pref_normalize_variant(variant_assoc_opt(pref.variant, model_pref_key(model)));
+}
+
+// The pure transform inside save_variant: stored is the
+// normalized value or "default"; the pair moves to the front,
+// older pairs for the same key drop out.
+fn model_pref_with_variant(pref: ModelPref, model: PrefModel, value: Option<Str>) -> ModelPref {
+    let stored: Str = match model_pref_normalize_variant(value) {
+        Some(v) => { v },
+        None => { str_from_string("default") }
+    };
+    let k: Str = model_pref_key(model);
+    let variant: Vec<VariantPair> = Vec::new();
+    variant.push(VariantPair { name: k, value: stored });
+    let i: i64 = 0;
+    while i < len(pref.variant) {
+        if !str_equal(pref.variant[i].name, k) { variant.push(pref.variant[i]); };
+        i = i + 1;
+    }
+    return ModelPref { recent: pref.recent, favorite: pref.favorite, variant: variant };
+}
+
+fn key_seen(seen: Vec<Str>, k: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(seen) {
+        if str_equal(seen[i], k) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// model :: recent, deduped by key (first occurrence wins),
+// capped at 10.
+fn model_pref_recent_models(model: PrefModel, recent: Vec<PrefModel>) -> Vec<PrefModel> {
+    let seen: Vec<Str> = Vec::new();
+    let out: Vec<PrefModel> = Vec::new();
+    let k0: Str = model_pref_key(model);
+    seen.push(k0);
+    out.push(model);
+    let i: i64 = 0;
+    while i < len(recent) {
+        let k: Str = model_pref_key(recent[i]);
+        if !key_seen(seen, k) {
+            seen.push(k);
+            out.push(recent[i]);
+        };
+        i = i + 1;
+    }
+    let capped: Vec<PrefModel> = Vec::new();
+    let j: i64 = 0;
+    while j < len(out) && j < 10 {
+        capped.push(out[j]);
+        j = j + 1;
+    }
+    return capped;
+}
+
+fn model_pref_favorite_models(model: PrefModel, favorite: Vec<PrefModel>, enabled: bool) -> Vec<PrefModel> {
+    let k: Str = model_pref_key(model);
+    let current: Vec<PrefModel> = Vec::new();
+    let i: i64 = 0;
+    while i < len(favorite) {
+        if !str_equal(model_pref_key(favorite[i]), k) { current.push(favorite[i]); };
+        i = i + 1;
+    }
+    if !enabled { return current; };
+    let out: Vec<PrefModel> = Vec::new();
+    out.push(model);
+    let j: i64 = 0;
+    while j < len(current) {
+        out.push(current[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+// Pure tail of file_path: Filename.concat state "model.json".
+// The state dir itself comes from Global_paths.of_env (G12).
+fn model_pref_file_path_from_state(state_dir: Str) -> Str {
+    return filename_concat(state_dir, str_from_string("model.json"));
+}
+
+// TODO(G12): load needs Json.parse; stub returns empty, which
+// matches OCaml only for a missing/unreadable/unparseable file.
+fn model_pref_load(path: Str) -> ModelPref {
+    return model_pref_empty();
+}
+
+// TODO(G12): save needs Json.to_string_pretty + atomic rename;
+// stub is a no-op.
+fn model_pref_save(path: Str, pref: ModelPref) {
+}

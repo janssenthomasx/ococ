@@ -1,0 +1,4 @@
+name = "model_preference"
+deps = ["str_util", "json", "filename_util"]
+entry = "src/model_preference.sla"
+oracle = "lib/model_preference.ml (pure surface; load/save stubbed per G12)"
