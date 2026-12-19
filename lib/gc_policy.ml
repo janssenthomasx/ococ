@@ -163,3 +163,42 @@ let with_burst_gc f =
       f
   end
 
+
+(* OPENCODE_DEBUG_TIMING=<file>: one line per traced step with the
+   major heap size, for attributing a background burst (catalog
+   refresh) to its steps. Off (one getenv) otherwise. *)
+let trace_path = lazy (Sys.getenv_opt "OPENCODE_DEBUG_TIMING")
+
+let trace label =
+  match Lazy.force trace_path with
+  | None -> ()
+  | Some path -> (
+      try
+        let s = Gc.quick_stat () in
+        let oc =
+          open_out_gen [ Open_append; Open_creat; Open_text ] 0o644 path
+        in
+        Printf.fprintf oc "%.3f gc %s heap_mb=%.1f top_mb=%.1f\n"
+          (Unix.gettimeofday ()) label
+          (float_of_int (s.Gc.heap_words * word_bytes) /. 1048576.)
+          (float_of_int (s.Gc.top_heap_words * word_bytes) /. 1048576.);
+        close_out oc
+      with _ -> ())
+
+(* Finish the current major cycle and one more (blocks allocated
+   while marking survive the cycle they were born in) in small
+   slices, yielding between them so other threads (the TUI) keep
+   the runtime lock most of the time. For a background burst that
+   just turned a large transient (the fetched response chunks)
+   into garbage: the next phase (catalog decode) then reuses those
+   pages instead of growing the heap past them. *)
+let reclaim_gently () =
+  let start = (Gc.quick_stat ()).Gc.major_collections in
+  let rec loop n =
+    if n > 0 && (Gc.quick_stat ()).Gc.major_collections < start + 2 then begin
+      ignore (Gc.major_slice 0);
+      Thread.yield ();
+      loop (n - 1)
+    end
+  in
+  loop 400

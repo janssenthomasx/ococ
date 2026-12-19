@@ -2755,7 +2755,9 @@ let load_catalog ?on_refresh (paths : Global_paths.t) =
                  match Catalog_fetch.refresh fetch with
                   | Catalog_fetch.Refreshed_catalog raw ->
                       List.iter
-                        (fun apply -> try apply raw with _ -> ())
+                        (fun apply ->
+                          (try apply raw with _ -> ());
+                          Gc_policy.trace "refresh.applied")
                         !(singleton.callbacks);
                       (* Raw pending/bundled copies are duplicates
                          once applied; do not keep them resident. *)
@@ -4552,15 +4554,17 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
   in
   catalog_refresh_apply :=
     (fun raw ->
-      let base =
-        discover_models
-          (fst
-             (Models_catalog.apply_config (Models_catalog.prepare raw) config))
-      in
+      let prepared = Models_catalog.prepare raw in
+      Gc_policy.trace "refresh.apply.prepared";
+      let configured = fst (Models_catalog.apply_config prepared config) in
+      Gc_policy.trace "refresh.apply.configured";
+      let base = discover_models configured in
+      Gc_policy.trace "refresh.apply.discovered";
       catalog_base := base;
       merged_base := base;
       ctx.config_entries <- insert_console_entry ctx.config_entries;
-      ctx.catalog <- finalize_catalog base);
+      ctx.catalog <- finalize_catalog base;
+      Gc_policy.trace "refresh.apply.finalized");
   let refresh_agents () =
     ctx.agents <-
       Agent.apply_documents ~home:paths.home

@@ -50,6 +50,11 @@ type collected = {
   timed_out : bool;
   too_large : bool;
   engine : Sqrequest.engine;
+  (* [collect ~split_head:true]: the curl -i header blocks (proxy
+     CONNECT, redirects, final response; without the blank line
+     after the last one) and [raw] is the body only, so a large
+     body is never copied out of a head+body string. *)
+  head : string option;
 }
 
 let curl_escape value =
@@ -231,9 +236,49 @@ let kill spawned =
    status. [deadline] (gettimeofday) kills the child on expiry;
    [cap] keeps at most that many raw bytes and kills the child
    past it (too_large), so oversized bodies stay bounded. *)
-let collect ?deadline ?cap spawned =
+(* End offset of the last curl -i header block in [text] (the
+   index of its blank line) and where the body starts, when the
+   whole head is inside [text]; a block followed by "HTTP/" is an
+   interim/proxy/redirect block. *)
+let final_head_end text =
+  let length = String.length text in
+  let rec blank from =
+    if from + 4 > length then None
+    else if
+      text.[from] = '\r'
+      && text.[from + 1] = '\n'
+      && text.[from + 2] = '\r'
+      && text.[from + 3] = '\n'
+    then Some from
+    else blank (from + 1)
+  in
+  let rec go from =
+    match blank from with
+    | None -> None
+    | Some at ->
+        let body = at + 4 in
+        if body + 5 <= length && String.sub text body 5 = "HTTP/" then go body
+        else if body + 5 > length && body < length then
+          (* cannot tell yet whether another block follows *)
+          None
+        else Some (at, body)
+  in
+  go 0
+
+let collect ?deadline ?cap ?(split_head = false) spawned =
   Unix.set_nonblock spawned.out;
-  let raw = Buffer.create 8192 in
+  (* Read chunks kept as-is and joined once into an exactly sized
+     string: a Buffer doubles past the body (8 MB capacity for the
+     7 MB models.dev catalog, 4 + 8 MB live while it grows) and
+     Buffer.contents then copies it again (~15.5 MB transient vs
+     ~14.2 MB here, and no 4/8 MB major-heap holes). *)
+  let parts = ref [] and total = ref 0 in
+  let add_part chunk n =
+    if n > 0 then begin
+      parts := Bytes.sub chunk 0 n :: !parts;
+      total := !total + n
+    end
+  in
   let chunk = Bytes.create 65536 in
   let timed_out = ref false in
   let too_large = ref false in
@@ -260,11 +305,11 @@ let collect ?deadline ?cap spawned =
           | 0 -> ()
           | n ->
               (match cap with
-               | Some cap when Buffer.length raw + n > cap ->
+               | Some cap when !total + n > cap ->
                    too_large := true;
-                   let keep = max 0 (cap - Buffer.length raw) in
-                   Buffer.add_subbytes raw chunk 0 keep
-               | _ -> Buffer.add_subbytes raw chunk 0 n);
+                   let keep = max 0 (cap - !total) in
+                   add_part chunk keep
+               | _ -> add_part chunk n);
               if !too_large then () else loop ()
           | exception Unix.Unix_error (Unix.EAGAIN, _, _) -> loop ()
           | exception Unix.Unix_error _ -> ())
@@ -277,8 +322,54 @@ let collect ?deadline ?cap spawned =
   Unix.close spawned.out;
   let stderr = read_stderr spawned.err_fd in
   Unix.close spawned.err_fd;
+  (* bytes [skip, total) of the chunks, joined into one string *)
+  let join ~skip =
+    let size = !total - skip in
+    if size <= 0 then ""
+    else
+      match !parts with
+      | [ only ] when skip = 0 -> Bytes.unsafe_to_string only
+      | parts ->
+          let out = Bytes.create size in
+          ignore
+            (List.fold_left
+               (fun stop part ->
+                 let start = stop - Bytes.length part in
+                 let from = max start skip in
+                 if from < stop then
+                   Bytes.blit part (from - start) out (from - skip)
+                     (stop - from);
+                 start)
+               !total parts);
+          Bytes.unsafe_to_string out
+  in
+  let head, raw =
+    if not split_head then (None, join ~skip:0)
+    else
+      (* heads are small: look for the final one in the first
+         64 KB; anything else keeps the plain head+body shape *)
+      let prefix_length = min !total 65536 in
+      let prefix =
+        let buf = Bytes.create prefix_length in
+        ignore
+          (List.fold_left
+             (fun stop part ->
+               let start = stop - Bytes.length part in
+               (if start < prefix_length then
+                  let len = min stop prefix_length - start in
+                  Bytes.blit part 0 buf start len);
+               start)
+             !total !parts);
+        Bytes.unsafe_to_string buf
+      in
+      match final_head_end prefix with
+      | Some (at, body) -> (Some (String.sub prefix 0 at), join ~skip:body)
+      | None -> (None, join ~skip:0)
+  in
+  parts := [];
   {
-    raw = Buffer.contents raw;
+    head;
+    raw;
     stderr;
     status;
     timed_out = !timed_out;
@@ -287,14 +378,14 @@ let collect ?deadline ?cap spawned =
   }
 
 (* spawn + collect in one call. *)
-let request ?curl_path ?stdin_text ?deadline ?cap ~method_ ~url ~headers
-    ~body ~redirects ~curl_argv () =
+let request ?curl_path ?stdin_text ?deadline ?cap ?split_head ~method_ ~url
+    ~headers ~body ~redirects ~curl_argv () =
   match
     spawn ?curl_path ?stdin_text ~method_ ~url ~headers ~body ~redirects
       ~curl_argv ()
   with
   | Error _ as error -> error
-  | Ok spawned -> Ok (collect ?deadline ?cap spawned)
+  | Ok spawned -> Ok (collect ?deadline ?cap ?split_head spawned)
 
 let exit_code status =
   match status with

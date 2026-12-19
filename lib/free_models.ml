@@ -304,117 +304,98 @@ type fetch_response = {
    bodyDigest. Implemented here so the digest in cache metadata is
    byte-identical to the original. *)
 let body_digest text =
+  (* Native-int SHA-256 straight over the string: the body is the
+     whole models.dev catalog (~7 MB). The previous Int32 version
+     copied it into a padded Bytes (+7 MB transient at the refresh
+     peak) and boxed every Int32 intermediate (hundreds of MB of
+     minor allocation per digest, ~1 s CPU on small ARM hosts). *)
   let k =
     [|
-      0x428a2f98l; 0x71374491l; 0xb5c0fbcfl; 0xe9b5dba5l; 0x3956c25bl;
-      0x59f111f1l; 0x923f82a4l; 0xab1c5ed5l; 0xd807aa98l; 0x12835b01l;
-      0x243185bel; 0x550c7dc3l; 0x72be5d74l; 0x80deb1fel; 0x9bdc06a7l;
-      0xc19bf174l; 0xe49b69c1l; 0xefbe4786l; 0x0fc19dc6l; 0x240ca1ccl;
-      0x2de92c6fl; 0x4a7484aal; 0x5cb0a9dcl; 0x76f988dal; 0x983e5152l;
-      0xa831c66dl; 0xb00327c8l; 0xbf597fc7l; 0xc6e00bf3l; 0xd5a79147l;
-      0x06ca6351l; 0x14292967l; 0x27b70a85l; 0x2e1b2138l; 0x4d2c6dfcl;
-      0x53380d13l; 0x650a7354l; 0x766a0abbl; 0x81c2c92el; 0x92722c85l;
-      0xa2bfe8a1l; 0xa81a664bl; 0xc24b8b70l; 0xc76c51a3l; 0xd192e819l;
-      0xd6990624l; 0xf40e3585l; 0x106aa070l; 0x19a4c116l; 0x1e376c08l;
-      0x2748774cl; 0x34b0bcb5l; 0x391c0cb3l; 0x4ed8aa4al; 0x5b9cca4fl;
-      0x682e6ff3l; 0x748f82eel; 0x78a5636fl; 0x84c87814l; 0x8cc70208l;
-      0x90befffal; 0xa4506cebl; 0xbef9a3f7l; 0xc67178f2l;
+      0x428a2f98; 0x71374491; 0xb5c0fbcf; 0xe9b5dba5; 0x3956c25b;
+      0x59f111f1; 0x923f82a4; 0xab1c5ed5; 0xd807aa98; 0x12835b01;
+      0x243185be; 0x550c7dc3; 0x72be5d74; 0x80deb1fe; 0x9bdc06a7;
+      0xc19bf174; 0xe49b69c1; 0xefbe4786; 0x0fc19dc6; 0x240ca1cc;
+      0x2de92c6f; 0x4a7484aa; 0x5cb0a9dc; 0x76f988da; 0x983e5152;
+      0xa831c66d; 0xb00327c8; 0xbf597fc7; 0xc6e00bf3; 0xd5a79147;
+      0x06ca6351; 0x14292967; 0x27b70a85; 0x2e1b2138; 0x4d2c6dfc;
+      0x53380d13; 0x650a7354; 0x766a0abb; 0x81c2c92e; 0x92722c85;
+      0xa2bfe8a1; 0xa81a664b; 0xc24b8b70; 0xc76c51a3; 0xd192e819;
+      0xd6990624; 0xf40e3585; 0x106aa070; 0x19a4c116; 0x1e376c08;
+      0x2748774c; 0x34b0bcb5; 0x391c0cb3; 0x4ed8aa4a; 0x5b9cca4f;
+      0x682e6ff3; 0x748f82ee; 0x78a5636f; 0x84c87814; 0x8cc70208;
+      0x90befffa; 0xa4506ceb; 0xbef9a3f7; 0xc67178f2;
     |]
   in
   let h =
     [|
-      0x6a09e667l; 0xbb67ae85l; 0x3c6ef372l; 0xa54ff53al; 0x510e527fl;
-      0x9b05688cl; 0x1f83d9abl; 0x5be0cd19l;
+      0x6a09e667; 0xbb67ae85; 0x3c6ef372; 0xa54ff53a; 0x510e527f;
+      0x9b05688c; 0x1f83d9ab; 0x5be0cd19;
     |]
   in
-  let rotr x n =
-    Int32.logor (Int32.shift_right_logical x n) (Int32.shift_left x (32 - n))
-  in
-  let length = String.length text in
-  let padded_length = ((length + 9 + 63) / 64) * 64 in
-  let padded = Bytes.make padded_length '\000' in
-  Bytes.blit_string text 0 padded 0 length;
-  Bytes.set padded length '\128';
-  let bit_length = Int64.mul (Int64.of_int length) 8L in
-  for i = 0 to 7 do
-    Bytes.set padded
-      (padded_length - 1 - i)
-      (Char.chr
-         (Int64.to_int
-            (Int64.logand
-               (Int64.shift_right_logical bit_length (8 * i))
-               0xffL)))
-  done;
-  let w = Array.make 64 0l in
-  for block = 0 to padded_length / 64 - 1 do
+  let m = 0xffffffff in
+  let rotr x n = ((x lsr n) lor (x lsl (32 - n))) land m in
+  let w = Array.make 64 0 in
+  let compress (b : Bytes.t) off =
     for i = 0 to 15 do
-      let offset = block * 64 + i * 4 in
+      let o = off + (i * 4) in
       w.(i) <-
-        List.fold_left
-          (fun acc j ->
-            Int32.logor (Int32.shift_left acc 8)
-              (Int32.of_int (Char.code (Bytes.get padded (offset + j)))))
-          0l [ 0; 1; 2; 3 ]
+        (Char.code (Bytes.get b o) lsl 24)
+        lor (Char.code (Bytes.get b (o + 1)) lsl 16)
+        lor (Char.code (Bytes.get b (o + 2)) lsl 8)
+        lor Char.code (Bytes.get b (o + 3))
     done;
     for i = 16 to 63 do
-      let s0 =
-        Int32.logxor (rotr w.(i - 15) 7)
-          (Int32.logxor (rotr w.(i - 15) 18)
-             (Int32.shift_right_logical w.(i - 15) 3))
-      in
-      let s1 =
-        Int32.logxor (rotr w.(i - 2) 17)
-          (Int32.logxor (rotr w.(i - 2) 19)
-             (Int32.shift_right_logical w.(i - 2) 10))
-      in
-      w.(i) <-
-        Int32.add
-          (Int32.add w.(i - 16) s0)
-          (Int32.add w.(i - 7) s1)
+      let x = w.(i - 15) and y = w.(i - 2) in
+      let s0 = rotr x 7 lxor rotr x 18 lxor (x lsr 3) in
+      let s1 = rotr y 17 lxor rotr y 19 lxor (y lsr 10) in
+      w.(i) <- (w.(i - 16) + s0 + w.(i - 7) + s1) land m
     done;
-    let a = ref h.(0) and b = ref h.(1) and c = ref h.(2) and d = ref h.(3) in
+    let a = ref h.(0) and b' = ref h.(1) and c = ref h.(2) and d = ref h.(3) in
     let e = ref h.(4) and f = ref h.(5) and g = ref h.(6) and hh = ref h.(7) in
     for i = 0 to 63 do
-      let s1 =
-        Int32.logxor (rotr !e 6) (Int32.logxor (rotr !e 11) (rotr !e 25))
-      in
-      let ch =
-        Int32.logxor (Int32.logand !e !f)
-          (Int32.logand (Int32.lognot !e) !g)
-      in
-      let temp1 =
-        Int32.add !hh
-          (Int32.add s1 (Int32.add ch (Int32.add k.(i) w.(i))))
-      in
-      let s0 =
-        Int32.logxor (rotr !a 2) (Int32.logxor (rotr !a 13) (rotr !a 22))
-      in
-      let maj =
-        Int32.logxor (Int32.logand !a !b)
-          (Int32.logxor (Int32.logand !a !c) (Int32.logand !b !c))
-      in
-      let temp2 = Int32.add s0 maj in
+      let ev = !e and av = !a in
+      let s1 = rotr ev 6 lxor rotr ev 11 lxor rotr ev 25 in
+      let ch = (ev land !f) lxor (lnot ev land m land !g) in
+      let temp1 = (!hh + s1 + ch + k.(i) + w.(i)) land m in
+      let s0 = rotr av 2 lxor rotr av 13 lxor rotr av 22 in
+      let maj = (av land !b') lxor (av land !c) lxor (!b' land !c) in
       hh := !g;
       g := !f;
-      f := !e;
-      e := Int32.add !d temp1;
+      f := ev;
+      e := (!d + temp1) land m;
       d := !c;
-      c := !b;
-      b := !a;
-      a := Int32.add temp1 temp2
+      c := !b';
+      b' := av;
+      a := (temp1 + s0 + maj) land m
     done;
-    h.(0) <- Int32.add h.(0) !a;
-    h.(1) <- Int32.add h.(1) !b;
-    h.(2) <- Int32.add h.(2) !c;
-    h.(3) <- Int32.add h.(3) !d;
-    h.(4) <- Int32.add h.(4) !e;
-    h.(5) <- Int32.add h.(5) !f;
-    h.(6) <- Int32.add h.(6) !g;
-    h.(7) <- Int32.add h.(7) !hh
+    h.(0) <- (h.(0) + !a) land m;
+    h.(1) <- (h.(1) + !b') land m;
+    h.(2) <- (h.(2) + !c) land m;
+    h.(3) <- (h.(3) + !d) land m;
+    h.(4) <- (h.(4) + !e) land m;
+    h.(5) <- (h.(5) + !f) land m;
+    h.(6) <- (h.(6) + !g) land m;
+    h.(7) <- (h.(7) + !hh) land m
+  in
+  let length = String.length text in
+  let full = length / 64 in
+  (* read-only view; [compress] never writes *)
+  let src = Bytes.unsafe_of_string text in
+  for block = 0 to full - 1 do
+    compress src (block * 64)
   done;
-  Array.to_list h
-  |> List.map (fun word -> Printf.sprintf "%08lx" word)
-  |> String.concat ""
+  let rem = length - (full * 64) in
+  let tail_length = if rem + 9 <= 64 then 64 else 128 in
+  let tail = Bytes.make tail_length '\000' in
+  Bytes.blit_string text (full * 64) tail 0 rem;
+  Bytes.set tail rem '\128';
+  let bits = length * 8 in
+  for i = 0 to 7 do
+    Bytes.set tail (tail_length - 1 - i) (Char.chr ((bits lsr (8 * i)) land 0xff))
+  done;
+  compress tail 0;
+  if tail_length = 128 then compress tail 64;
+  String.concat "" (Array.to_list (Array.map (Printf.sprintf "%08x") h))
 
 type fetch_outcome =
   | Not_modified

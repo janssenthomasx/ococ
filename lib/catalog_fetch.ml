@@ -592,31 +592,41 @@ let write_meta t (meta : Models_catalog.cache_meta) =
 type fetch_error = { message : string; status : int option }
 
 let parse_http_response raw =
-  (* curl -i -L: one header block per response; the last one wins. *)
-  let rec split_blocks text acc =
-    match String.index_opt text '\n' with
-    | None -> List.rev acc
-    | Some _ -> (
-        let marker = "\r\n\r\n" in
-        let rec find from =
-          if from + 4 > String.length text then None
-          else if String.sub text from 4 = marker then Some from
-          else find (from + 1)
-        in
-        match find 0 with
-        | None -> List.rev acc
-        | Some at ->
-            let head = String.sub text 0 at in
-            let rest =
-              String.sub text (at + 4) (String.length text - at - 4)
-            in
-            if String.length rest >= 5 && String.sub rest 0 5 = "HTTP/" then
-              split_blocks rest acc
-            else List.rev ((head, rest) :: acc))
+  (* curl -i -L: one header block per response (proxy CONNECT,
+     redirects, the final response); the last one wins. Works on
+     offsets and copies only the final head and the body once: the
+     previous version copied the whole remaining text per header
+     block (3 x 7 MB for the models.dev catalog behind a proxy). *)
+  let length = String.length raw in
+  let rec find_blank from =
+    if from + 4 > length then None
+    else if
+      String.unsafe_get raw from = '\r'
+      && String.unsafe_get raw (from + 1) = '\n'
+      && String.unsafe_get raw (from + 2) = '\r'
+      && String.unsafe_get raw (from + 3) = '\n'
+    then Some from
+    else find_blank (from + 1)
   in
-  match split_blocks raw [] with
-  | [] -> None
-  | (head, body) :: _ ->
+  let rec last_block start =
+    if not (String.contains_from raw start '\n') then None
+    else
+      match find_blank start with
+      | None -> None
+      | Some at ->
+          let body = at + 4 in
+          if body + 5 <= length && String.sub raw body 5 = "HTTP/" then
+            last_block body
+          else Some (start, at, body)
+  in
+  match (if length = 0 then None else last_block 0) with
+  | None -> None
+  | Some (start, at, body_start) ->
+      let head = String.sub raw start (at - start) in
+      let body =
+        if body_start = 0 then raw
+        else String.sub raw body_start (length - body_start)
+      in
       let lines =
         String.split_on_char '\n' head |> List.map String.trim
       in
@@ -671,14 +681,25 @@ let curl_once t ~url ~etag =
       ~headers ~body:None ~redirects:20 ~curl_argv
       ~deadline:
         (Unix.gettimeofday () +. float_of_int t.options.timeout_seconds)
-      ()
+      ~split_head:true ()
   with
   | Error message -> Error { message; status = None }
   | Ok collected ->
       let code = Http_engine.exit_code collected.status in
-      let out = collected.raw and err = collected.stderr in
+      let err = collected.stderr in
+      (* split_head: the ~7 MB catalog body arrives as its own
+         string instead of being cut out of a head+body copy *)
+      let parsed =
+        match collected.head with
+        | Some head -> (
+            match parse_http_response (head ^ "\r\n\r\n") with
+            | Some (status, headers, _) ->
+                Some (status, headers, collected.raw)
+            | None -> None)
+        | None -> parse_http_response collected.raw
+      in
       (
-      match parse_http_response out with
+      match parsed with
       | Some (status, headers, body) ->
           Ok
             {
@@ -983,9 +1004,17 @@ let refresh ?(force = false) ?(now_ms = now_ms ()) ?on_event t =
         | _ -> None
       else None
     in
+    Gc_policy.trace "refresh.fetch_start";
     match fetch_api t ~etag with
     | Error error -> Failed error
     | Ok response ->
+        Gc_policy.trace "refresh.fetched";
+        (* the read chunks are garbage now; let the decode reuse
+           their pages instead of growing the heap past them *)
+        if Option.is_some response then begin
+          Gc_policy.reclaim_gently ();
+          Gc_policy.trace "refresh.reclaimed"
+        end;
         let digest =
           Option.map
             (fun (r : Free_models.fetch_response) ->
@@ -1026,9 +1055,12 @@ let refresh ?(force = false) ?(now_ms = now_ms ()) ?on_event t =
                      { catalog; date_costs; etag; digest = _ }) ->
                   (* stays resident (pending, callbacks): share it
                      like the startup decode *)
+                  Gc_policy.trace "refresh.decoded";
                   let catalog = Hashcons_obj.share catalog in
+                  Gc_policy.trace "refresh.shared";
                   ignore
                     (write_cache ~date_costs t ~now_ms catalog ~etag ~digest);
+                  Gc_policy.trace "refresh.cache_written";
                   t.pending <- Some (catalog, date_costs);
                   (* The refreshed catalog supersedes the bundled
                      decode; do not keep both raw copies resident. *)
