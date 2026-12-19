@@ -12,6 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 OCAMLC="${OCAMLC:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlc.opt}"
+export CAML_LD_LIBRARY_PATH="${CAML_LD_LIBRARY_PATH:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml/stublibs}"
 export OCAMLLIB="${OCAMLLIB:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml}"
 SLA_TEST_SLA="${SLA_TEST_SLA:-$HOME/workspace/goals/goal/hidden_files/ocaml-sci-sla-59527-s4b3clean/_build/default/test/test_sla.exe}"
 EVIDENCE="${EVIDENCE:-/tmp/ococ-sla-evidence}"
@@ -26,7 +27,7 @@ mkdir -p "$OROOT" "$SROOT"
 cp lib/private_executable.ml sla/crates/server_auth/tests/provider_bedrock.ml "$WORK/"
 sed "s|__ROOT__|$OROOT|g" sla/crates/private_executable/tests/private_executable_oracle.ml > "$WORK/private_executable_oracle.ml"
 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma "$WORK/provider_bedrock.ml" "$WORK/private_executable.ml" "$WORK/private_executable_oracle.ml"
-"$WORK/oracle" > "$EVIDENCE/private_executable_ocaml_raw.txt" 2> "$EVIDENCE/private_executable_exn_evidence.txt"
+"$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlrun" "$WORK/oracle" > "$EVIDENCE/private_executable_ocaml_raw.txt" 2> "$EVIDENCE/private_executable_exn_evidence.txt"
 
 sed -e "s|__ROOT__|$SROOT|g" -e "s|@import \"../src/private_executable.sla\"|@import \"$PWD/sla/crates/private_executable/src/private_executable.sla\"|" sla/crates/private_executable/tests/private_executable_harness.sla > "$WORK/private_executable_harness.sla"
 "$SLA_TEST_SLA" --run-file "$WORK/private_executable_harness.sla" > "$EVIDENCE/private_executable_sla_raw.txt" 2> "$EVIDENCE/private_executable_sla_stderr.txt"

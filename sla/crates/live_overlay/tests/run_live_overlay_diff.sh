@@ -6,6 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 OCAMLC="${OCAMLC:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlc.opt}"
+export CAML_LD_LIBRARY_PATH="${CAML_LD_LIBRARY_PATH:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml/stublibs}"
 export OCAMLLIB="${OCAMLLIB:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml}"
 SLA_TEST_SLA="${SLA_TEST_SLA:-$HOME/workspace/goals/goal/hidden_files/ocaml-sci-sla-59527-s4b3clean/_build/default/test/test_sla.exe}"
 EVIDENCE="${EVIDENCE:-/tmp/ococ-sla-evidence}"
@@ -15,7 +16,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 cp lib/message.ml lib/live_overlay.ml sla/crates/live_overlay/tests/live_overlay_oracle.ml "$WORK/"
 "$OCAMLC" -thread unix.cma threads.cma -I "$WORK" -o "$WORK/oracle" "$WORK/message.ml" "$WORK/live_overlay.ml" "$WORK/live_overlay_oracle.ml"
-"$WORK/oracle" > "$EVIDENCE/live_overlay_ocaml.txt" 2> "$EVIDENCE/live_overlay_exn_evidence.txt"
+"$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlrun" "$WORK/oracle" > "$EVIDENCE/live_overlay_ocaml.txt" 2> "$EVIDENCE/live_overlay_exn_evidence.txt"
 
 "$SLA_TEST_SLA" --run-file sla/crates/live_overlay/tests/live_overlay_harness.sla > "$EVIDENCE/live_overlay_sla_raw.txt" 2> "$EVIDENCE/live_overlay_sla_stderr.txt"
 python3 - "$EVIDENCE/live_overlay_sla_raw.txt" "$EVIDENCE/live_overlay_sla.txt" <<'PY'

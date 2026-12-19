@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 OCAMLC="${OCAMLC:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlc.opt}"
 export OCAMLLIB="${OCAMLLIB:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml}"
+export CAML_LD_LIBRARY_PATH="${CAML_LD_LIBRARY_PATH:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml/stublibs}"
 SLA_TEST_SLA="${SLA_TEST_SLA:-$HOME/workspace/goals/goal/hidden_files/ocaml-sci-sla-59527-s4b3clean/_build/default/test/test_sla.exe}"
 EVIDENCE="${EVIDENCE:-/tmp/ococ-sla-evidence-g}"
 mkdir -p "$EVIDENCE"
@@ -13,11 +14,8 @@ trap 'rm -rf "$WORK"' EXIT
 
 cp lib/json.ml lib/tool_updates.ml sla/crates/tool_updates/tests/tool_updates_oracle.ml "$WORK/"
 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma "$WORK/json.ml" "$WORK/tool_updates.ml" "$WORK/tool_updates_oracle.ml"
-if command -v ocamlrun >/dev/null 2>&1; then
-  ocamlrun "$WORK/oracle" > "$EVIDENCE/tool_updates_ocaml.txt"
-else
-  "$WORK/oracle" > "$EVIDENCE/tool_updates_ocaml.txt"
-fi
+OCAMLRUN="${OCAMLRUN:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlrun}"
+"$OCAMLRUN" "$WORK/oracle" > "$EVIDENCE/tool_updates_ocaml.txt"
 
 # Harness split in three programs: referee cost is
 # superlinear in program size for this crate (G9); outputs

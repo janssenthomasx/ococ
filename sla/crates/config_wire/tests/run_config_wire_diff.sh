@@ -12,6 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 OCAMLC="${OCAMLC:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlc.opt}"
+export CAML_LD_LIBRARY_PATH="${CAML_LD_LIBRARY_PATH:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml/stublibs}"
 export OCAMLLIB="${OCAMLLIB:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml}"
 SLA_TEST_SLA="${SLA_TEST_SLA:-$HOME/workspace/goals/goal/hidden_files/ocaml-sci-sla-59527-s4b3clean/_build/default/test/test_sla.exe}"
 EVIDENCE="${EVIDENCE:-/tmp/ococ-sla-evidence}"
@@ -27,7 +28,7 @@ mkdir -p "$SROOT/proj/sub" "$SROOT/proj/.git" "${SROOT}2/plain"
 cp lib/json.ml lib/config_wire.ml lib/config_observers.ml sla/crates/config_wire/tests/config.ml sla/crates/config_wire/tests/config_load.ml sla/crates/config_wire/tests/global_paths.ml sla/crates/config_wire/tests/system_prompt.ml sla/crates/config_wire/tests/shell_select.ml sla/crates/config_wire/tests/tool_output.ml sla/crates/config_wire/tests/snapshot.ml "$WORK/"
 sed "s|__ROOT__|$OROOT|g" sla/crates/config_wire/tests/config_wire_oracle.ml > "$WORK/config_wire_oracle.ml"
 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma "$WORK/json.ml" "$WORK/config.ml" "$WORK/config_load.ml" "$WORK/global_paths.ml" "$WORK/system_prompt.ml" "$WORK/shell_select.ml" "$WORK/tool_output.ml" "$WORK/snapshot.ml" "$WORK/config_observers.ml" "$WORK/config_wire.ml" "$WORK/config_wire_oracle.ml"
-"$WORK/oracle" > "$EVIDENCE/config_wire_ocaml_raw.txt" 2> "$EVIDENCE/config_wire_exn_evidence.txt"
+"$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlrun" "$WORK/oracle" > "$EVIDENCE/config_wire_ocaml_raw.txt" 2> "$EVIDENCE/config_wire_exn_evidence.txt"
 
 sed -e "s|__ROOT__|$SROOT|g" -e "s|@import \"../src/config_wire.sla\"|@import \"$PWD/sla/crates/config_wire/src/config_wire.sla\"|" sla/crates/config_wire/tests/config_wire_harness.sla > "$WORK/config_wire_harness.sla"
 "$SLA_TEST_SLA" --run-file "$WORK/config_wire_harness.sla" > "$EVIDENCE/config_wire_sla_raw.txt" 2> "$EVIDENCE/config_wire_sla_stderr.txt"

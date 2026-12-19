@@ -6,6 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 OCAMLC="${OCAMLC:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlc.opt}"
+export CAML_LD_LIBRARY_PATH="${CAML_LD_LIBRARY_PATH:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml/stublibs}"
 export OCAMLLIB="${OCAMLLIB:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml}"
 SLA_TEST_SLA="${SLA_TEST_SLA:-$HOME/workspace/goals/goal/hidden_files/ocaml-sci-sla-59527-s4b3clean/_build/default/test/test_sla.exe}"
 EVIDENCE="${EVIDENCE:-/tmp/ococ-sla-evidence}"
@@ -15,7 +16,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 cp lib/session_execution.ml sla/crates/session_execution/tests/session_execution_oracle.ml "$WORK/"
 "$OCAMLC" -thread unix.cma threads.cma -I "$WORK" -o "$WORK/oracle" "$WORK/session_execution.ml" "$WORK/session_execution_oracle.ml"
-"$WORK/oracle" > "$EVIDENCE/session_execution_ocaml.txt" 2> "$EVIDENCE/session_execution_exn_evidence.txt"
+"$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlrun" "$WORK/oracle" > "$EVIDENCE/session_execution_ocaml.txt" 2> "$EVIDENCE/session_execution_exn_evidence.txt"
 
 "$SLA_TEST_SLA" --run-file sla/crates/session_execution/tests/session_execution_harness.sla > "$EVIDENCE/session_execution_sla_raw.txt" 2> "$EVIDENCE/session_execution_sla_stderr.txt"
 python3 - "$EVIDENCE/session_execution_sla_raw.txt" "$EVIDENCE/session_execution_sla.txt" <<'PY'

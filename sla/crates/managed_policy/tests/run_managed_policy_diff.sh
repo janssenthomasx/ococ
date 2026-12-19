@@ -9,6 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 OCAMLC="${OCAMLC:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlc.opt}"
+export CAML_LD_LIBRARY_PATH="${CAML_LD_LIBRARY_PATH:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml/stublibs}"
 export OCAMLLIB="${OCAMLLIB:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml}"
 SLA_TEST_SLA="${SLA_TEST_SLA:-$HOME/workspace/goals/goal/hidden_files/ocaml-sci-sla-59527-s4b3clean/_build/default/test/test_sla.exe}"
 EVIDENCE="${EVIDENCE:-/tmp/ococ-sla-evidence}"
@@ -18,7 +19,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 cp lib/managed_policy.ml lib/json.ml sla/crates/managed_policy/tests/managed_policy_oracle.ml sla/crates/managed_policy/tests/permission.ml sla/crates/managed_policy/tests/config.ml sla/crates/managed_policy/tests/config_load.ml sla/crates/managed_policy/tests/credential.ml "$WORK/"
 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma "$WORK/json.ml" "$WORK/permission.ml" "$WORK/config.ml" "$WORK/config_load.ml" "$WORK/credential.ml" "$WORK/managed_policy.ml" "$WORK/managed_policy_oracle.ml"
-"$WORK/oracle" > "$EVIDENCE/managed_policy_ocaml.txt" 2> "$EVIDENCE/managed_policy_exn_evidence.txt"
+"$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlrun" "$WORK/oracle" > "$EVIDENCE/managed_policy_ocaml.txt" 2> "$EVIDENCE/managed_policy_exn_evidence.txt"
 
 "$SLA_TEST_SLA" --run-file sla/crates/managed_policy/tests/managed_policy_harness.sla > "$EVIDENCE/managed_policy_sla_raw.txt" 2> "$EVIDENCE/managed_policy_sla_stderr.txt"
 python3 - "$EVIDENCE/managed_policy_sla_raw.txt" "$EVIDENCE/managed_policy_sla.txt" <<'PY'

@@ -6,6 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 OCAMLC="${OCAMLC:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlc.opt}"
+export CAML_LD_LIBRARY_PATH="${CAML_LD_LIBRARY_PATH:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml/stublibs}"
 export OCAMLLIB="${OCAMLLIB:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/lib/ocaml}"
 SLA_TEST_SLA="${SLA_TEST_SLA:-$HOME/workspace/goals/goal/hidden_files/ocaml-sci-sla-59527-s4b3clean/_build/default/test/test_sla.exe}"
 EVIDENCE="${EVIDENCE:-/tmp/ococ-sla-evidence}"
@@ -15,7 +16,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 cp lib/server_auth.ml sla/crates/server_auth/tests/server_auth_oracle.ml sla/crates/server_auth/tests/provider_bedrock.ml "$WORK/"
 "$OCAMLC" -I "$WORK" -o "$WORK/oracle" "$WORK/provider_bedrock.ml" "$WORK/server_auth.ml" "$WORK/server_auth_oracle.ml"
-"$WORK/oracle" > "$EVIDENCE/server_auth_ocaml.txt" 2> "$EVIDENCE/server_auth_exn_evidence.txt"
+"$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlrun" "$WORK/oracle" > "$EVIDENCE/server_auth_ocaml.txt" 2> "$EVIDENCE/server_auth_exn_evidence.txt"
 
 "$SLA_TEST_SLA" --run-file sla/crates/server_auth/tests/server_auth_harness.sla > "$EVIDENCE/server_auth_sla_raw.txt" 2> "$EVIDENCE/server_auth_sla_stderr.txt"
 python3 - "$EVIDENCE/server_auth_sla_raw.txt" "$EVIDENCE/server_auth_sla.txt" <<'PY'
