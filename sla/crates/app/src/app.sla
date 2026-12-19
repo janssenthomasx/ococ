@@ -1,0 +1,39 @@
+// App -- SLA port of lib/app.ml (app metadata: Info record,
+// defaults, user-agent formatting). OCaml optional arguments
+// (?name ?version ?channel) map to Option<Str> parameters;
+// Option.value ~default maps to the same defaulting here.
+// OCaml `string` maps to Str (see str_util.sla).
+@import "../../str_util/src/str_util.sla"
+
+struct AppInfo {
+    name: Str,
+    version: Str,
+    channel: Str,
+}
+
+fn app_make(name: Option<Str>, version: Option<Str>, channel: Option<Str>) -> AppInfo {
+    let n: Str = match name {
+        Some(v) => { v },
+        None => { str_from_string("opencode") }
+    };
+    let ver: Str = match version {
+        Some(v) => { v },
+        None => { str_from_string("unknown") }
+    };
+    let ch: Str = match channel {
+        Some(v) => { v },
+        None => { str_from_string("unknown") }
+    };
+    return AppInfo { name: n, version: ver, channel: ch };
+}
+
+// Printf.sprintf "opencode/%s/%s/%s" channel version name.
+fn app_useragent(app: AppInfo) -> Str {
+    let s: Str = str_from_string("opencode/");
+    s = str_cat(s, app.channel);
+    s = str_cat(s, str_from_string("/"));
+    s = str_cat(s, app.version);
+    s = str_cat(s, str_from_string("/"));
+    s = str_cat(s, app.name);
+    return s;
+}

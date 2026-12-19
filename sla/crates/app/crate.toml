@@ -1,0 +1,4 @@
+name = "app"
+deps = ["str_util"]
+entry = "src/app.sla"
+oracle = "lib/app.ml"

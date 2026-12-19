@@ -16,6 +16,7 @@ members = [
     "model_ref",
     "message",
     "error_summary",
+<<<<<<< HEAD
     "config_model",
     "codemode_inventory",
     "pty_protocol",
@@ -38,4 +39,7 @@ members = [
     "state_group",
     "shared_cache",
     "kv",
+=======
+    "app",
+>>>>>>> c743d06 (sla: port App (app.ml) with differential harness)
 ]

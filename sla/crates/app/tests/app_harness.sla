@@ -1,0 +1,52 @@
+// Differential harness for the app crate. Prints canonical lines;
+// app_oracle.ml prints the identical format from the OCaml
+// original. Compare with run_app_diff.sh.
+@import "../src/app.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn case_line(tag: Str, app: AppInfo) {
+    let line: Str = str_cat(tag, lit(" info=("));
+    line = str_cat(line, esc(app.name));
+    line = str_cat(line, lit(","));
+    line = str_cat(line, esc(app.version));
+    line = str_cat(line, lit(","));
+    line = str_cat(line, esc(app.channel));
+    line = str_cat(line, lit(") ua="));
+    line = str_cat(line, esc(app_useragent(app)));
+    str_println(line);
+}
+
+fn main() {
+    case_line(lit("A0"), app_make(None, None, None));
+    case_line(lit("A1"), app_make(Some(lit("sdk")), Some(lit("1.2.3")), Some(lit("beta"))));
+    case_line(lit("A2"), app_make(Some(lit("")), None, None));
+    case_line(lit("A3"), app_make(None, Some(lit("")), None));
+    case_line(lit("A4"), app_make(None, None, Some(lit(""))));
+    case_line(lit("A5"), app_make(Some(lit("a/b")), Some(lit("v\n1")), Some(lit("c\td"))));
+    case_line(lit("A6"), app_make(Some(lit("é")), Some(lit("0.0.0")), Some(lit("stable"))));
+    case_line(lit("A7"), app_make(Some(lit("opencode")), Some(lit("unknown")), Some(lit("unknown"))));
+}
