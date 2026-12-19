@@ -11,3 +11,8 @@
  (name test_tls3)
  (modules test_tls3 bear_tls_server bear_chacha bear_mlkem)
  (libraries unix threads))
+
+(test
+ (name test_emberhang)
+ (modules test_emberhang sq_tls bear_tls_server bear_chacha bear_mlkem)
+ (libraries unix threads))

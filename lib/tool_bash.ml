@@ -650,22 +650,34 @@ let truncate_file ?(max_lines = max_lines) ?(max_bytes = max_bytes) ~full_output
     in
     protect (fun () ->
         let size = (Unix.fstat fd).Unix.st_size in
-        (* Count lines in fixed-size chunks. *)
+        (* Count lines in fixed-size chunks, bounded to the size
+           snapshot: a daemon the command left behind may keep
+           appending to the output file after the shell exited,
+           and chasing its writes here would never reach EOF --
+           the tool call (and turn) hangs in Thinking. *)
         let chunk = Bytes.create 65536 in
-        let rec count_loop count last =
-          let read = Unix.read fd chunk 0 (Bytes.length chunk) in
-          if read = 0 then
+        let rec count_loop count last remaining =
+          if remaining <= 0 then
             if last = -1 then 0
             else count + if last = Char.code '\n' then 0 else 1
-          else begin
-            let count = ref count in
-            for i = 0 to read - 1 do
-              if Bytes.get chunk i = '\n' then incr count
-            done;
-            count_loop !count (Char.code (Bytes.get chunk (read - 1)))
-          end
+          else
+            let read =
+              Unix.read fd chunk 0 (min remaining (Bytes.length chunk))
+            in
+            if read = 0 then
+              if last = -1 then 0
+              else count + if last = Char.code '\n' then 0 else 1
+            else begin
+              let count = ref count in
+              for i = 0 to read - 1 do
+                if Bytes.get chunk i = '\n' then incr count
+              done;
+              count_loop !count
+                (Char.code (Bytes.get chunk (read - 1)))
+                (remaining - read)
+            end
         in
-        let total = count_loop 0 (-1) in
+        let total = count_loop 0 (-1) size in
         if size <= max_bytes && total <= max_lines then
           (utf8_lossy (read_range fd 0 size), false)
         else
@@ -1153,7 +1165,14 @@ let execute ~authorize ~cwd ?session_id ?(extra_env = []) ?shell
             | _, Unix.WEXITED code -> `Exited (Some code, None)
             | _, Unix.WSIGNALED signal ->
                 `Exited (None, Some (signal_name signal))
-            | _, Unix.WSTOPPED _ -> wait ()
+            | _, Unix.WSTOPPED _ ->
+                Unix.sleepf 0.02;
+                wait ()
+            | exception Unix.Unix_error (Unix.ECHILD, _, _) ->
+                (* Already reaped elsewhere (concurrent poll /
+                   SIGCHLD): settle instead of raising into the
+                   turn, which left it stuck in Thinking. *)
+                `Exited (None, None)
           in
           let wait_result = wait () in
           Background_jobs.unregister_blocking shell_id;

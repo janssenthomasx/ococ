@@ -461,6 +461,7 @@ type conn = {
   write_all : string -> unit;
   close : unit -> unit;
   resumed : bool; (* PSK session resumption was accepted *)
+  set_read_timeout : float -> unit;
 }
 
 type aead = { key : string; iv : string; mutable seq : int64 }
@@ -1352,6 +1353,7 @@ let conn_of_state ?(resumed = false) ?(on_ticket = fun _ -> ()) st =
   in
   {
     resumed;
+    set_read_timeout = (fun _ -> ());
     read = read_app;
     write_all =
       (fun s ->
@@ -1763,6 +1765,119 @@ let connect_over ~host ~port ~raw_read ~raw_write_all ~raw_close =
      | Invalid_argument msg -> Error ("sqrequest: " ^ msg)
      | e -> raise e)
 
+(* Connect budget / phase timeouts. A blocking connect with no
+   timeout hangs for minutes when the first resolved address is
+   blackholed (e.g. an IPv6 route that drops SYNs, seen on
+   Colab): the kernel retransmits for ~2 minutes per address,
+   tried sequentially. Bun/undici race address families
+   (Happy Eyeballs) with a bounded connect timeout; do the
+   same: stagger attempts by 250ms, first success wins, total
+   budget 30s. Likewise a peer that accepts then never speaks
+   (proxy CONNECT / TLS handshake / response head) must not
+   block forever: sockets start with a 60s read/write phase
+   timeout, raised to the 900s chunk budget once the response
+   head is in (see sqrequest perform). Env overrides exist for
+   tests. *)
+let env_ms name default =
+  match Sys.getenv_opt name with
+  | Some s -> (
+      match int_of_string_opt (String.trim s) with
+      | Some n when n > 0 -> float_of_int n /. 1000.
+      | _ -> default)
+  | None -> default
+
+let connect_budget_s () = env_ms "SQREQUEST_CONNECT_TIMEOUT_MS" 30.
+let phase_timeout_s () = env_ms "SQREQUEST_PHASE_TIMEOUT_MS" 60.
+
+let set_fd_timeouts fd secs =
+  (try Unix.setsockopt_float fd Unix.SO_RCVTIMEO secs with _ -> ());
+  try Unix.setsockopt_float fd Unix.SO_SNDTIMEO secs with _ -> ()
+
+let race_connect ~host addrs =
+  let deadline = Unix.gettimeofday () +. connect_budget_s () in
+  let pending = ref [] in
+  let last_err = ref None in
+  let close_pending () =
+    List.iter (fun fd -> try Unix.close fd with _ -> ()) !pending;
+    pending := []
+  in
+  let start_attempt ai_addr =
+    let fd =
+      Unix.socket (Unix.domain_of_sockaddr ai_addr) Unix.SOCK_STREAM 0
+    in
+    Unix.set_close_on_exec fd;
+    Unix.set_nonblock fd;
+    match Unix.connect fd ai_addr with
+    | () -> `Connected fd
+    | exception Unix.Unix_error (Unix.EINPROGRESS, _, _) ->
+        pending := fd :: !pending;
+        `Pending
+    | exception Unix.Unix_error (err, fn, arg) ->
+        (try Unix.close fd with _ -> ());
+        last_err := Some (err, fn, arg);
+        `Failed
+  in
+  let rec loop addrs next_start =
+    let now = Unix.gettimeofday () in
+    if now >= deadline then begin
+      close_pending ();
+      raise
+        (Unix.Unix_error
+           (Unix.ETIMEDOUT, "connect", host))
+    end;
+    match addrs with
+    | ai :: rest when now >= next_start -> (
+        match start_attempt ai.Unix.ai_addr with
+        | `Connected fd ->
+            close_pending ();
+            Unix.clear_nonblock fd;
+            fd
+        | `Pending -> loop rest (now +. 0.25)
+        | `Failed -> loop rest now)
+    | _ -> (
+        if !pending = [] && addrs = [] then
+          match !last_err with
+          | Some (err, fn, arg) ->
+              raise (Unix.Unix_error (err, fn, arg))
+          | None -> fail "sqrequest: cannot connect to %s" host
+        else if !pending = [] then
+          (* Every started attempt failed fast; start the next
+             address now instead of waiting out the stagger. *)
+          loop addrs now
+        else
+          let wait =
+            let until_deadline = deadline -. now in
+            match addrs with
+            | [] -> until_deadline
+            | _ -> min until_deadline (max 0. (next_start -. now))
+          in
+          match Unix.select [] !pending [] wait with
+          | exception Unix.Unix_error (Unix.EINTR, _, _) ->
+              loop addrs next_start
+          | _, writable, _ ->
+              let winner = ref None in
+              List.iter
+                (fun fd ->
+                   if List.mem fd writable then
+                     match Unix.getsockopt_error fd with
+                     | None ->
+                         if !winner = None then winner := Some fd
+                     | Some err ->
+                         last_err := Some (err, "connect", host);
+                         pending :=
+                           List.filter (fun f -> f <> fd) !pending;
+                         try Unix.close fd with _ -> ())
+                !pending;
+              (match !winner with
+               | Some fd ->
+                   pending := List.filter (fun f -> f <> fd) !pending;
+                   close_pending ();
+                   Unix.clear_nonblock fd;
+                   fd
+               | None -> loop addrs next_start))
+  in
+  loop addrs 0.
+
 (* Direct TCP + TLS to [host:port]. *)
 let connect ~host ~port =
   try
@@ -1774,25 +1889,11 @@ let connect ~host ~port =
         fail "ENOTFOUND: sqrequest: cannot resolve %s" host
     in
     if addrs = [] then fail "ENOTFOUND: sqrequest: cannot resolve %s" host;
-    let rec try_connect = function
-      | [] -> fail "sqrequest: cannot connect to %s" host
-      | { Unix.ai_addr; _ } :: rest ->
-          let fd =
-            Unix.socket (Unix.domain_of_sockaddr ai_addr)
-              Unix.SOCK_STREAM 0
-          in
-          Unix.set_close_on_exec fd;
-          (try
-             Unix.connect fd ai_addr;
-             fd
-           with Unix.Unix_error (err, fn, arg) ->
-             Unix.close fd;
-             if rest = [] then raise (Unix.Unix_error (err, fn, arg))
-             else try_connect rest)
-    in
-    let fd = try_connect addrs in
+    let fd = race_connect ~host addrs in
+    set_fd_timeouts fd (phase_timeout_s ());
     let closed = ref false in
-    connect_over ~host ~port
+    (match
+       connect_over ~host ~port
       ~raw_read:(fun buf off len -> Unix.read fd buf off len)
       ~raw_write_all:
         (fun s ->
@@ -1802,12 +1903,20 @@ let connect ~host ~port =
               go (off + Unix.write fd b off (Bytes.length b - off))
           in
           go 0)
-      ~raw_close:
-        (fun () ->
-          if not !closed then begin
-            closed := true;
-            try Unix.close fd with _ -> ()
-          end)
+         ~raw_close:
+           (fun () ->
+             if not !closed then begin
+               closed := true;
+               try Unix.close fd with _ -> ()
+             end)
+     with
+     | Ok c ->
+         Ok
+           {
+             c with
+             set_read_timeout = (fun secs -> set_fd_timeouts fd secs);
+           }
+     | Error e -> Error e)
   with
   | Tls_error msg -> Error msg
   | Unix.Unix_error (err, _, _) ->
@@ -1815,7 +1924,8 @@ let connect ~host ~port =
         ((match err with
           | Unix.ECONNREFUSED -> "ECONNREFUSED: "
           | Unix.ECONNRESET -> "ECONNRESET: "
-          | Unix.ETIMEDOUT -> "ETIMEDOUT: "
+          | Unix.ETIMEDOUT | Unix.EAGAIN | Unix.EWOULDBLOCK ->
+              "ETIMEDOUT: "
           | Unix.EHOSTUNREACH -> "EHOSTUNREACH: "
           | Unix.ENETUNREACH -> "ENETUNREACH: "
           | Unix.ENETDOWN -> "ENETDOWN: "

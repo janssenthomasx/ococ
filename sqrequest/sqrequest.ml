@@ -354,6 +354,7 @@ type channel = {
   write_all : string -> unit;
   close : unit -> unit;
   shutdown : unit -> unit;
+  set_read_timeout : float -> unit;
 }
 
 let connect_plain ~host ~port =
@@ -366,23 +367,11 @@ let connect_plain ~host ~port =
   in
   if addrs = [] then
     failwith ("ENOTFOUND: sqrequest: cannot resolve " ^ host);
-  let rec try_connect = function
-    | [] -> failwith ("sqrequest: cannot connect to " ^ host)
-    | { Unix.ai_addr; _ } :: rest ->
-        let fd =
-          Unix.socket (Unix.domain_of_sockaddr ai_addr)
-            Unix.SOCK_STREAM 0
-        in
-        Unix.set_close_on_exec fd;
-        (try
-           Unix.connect fd ai_addr;
-           fd
-         with Unix.Unix_error (err, fn, arg) ->
-           Unix.close fd;
-           if rest = [] then raise (Unix.Unix_error (err, fn, arg))
-           else try_connect rest)
-  in
-  let fd = try_connect addrs in
+  (* Happy-Eyeballs race + bounded budget, and a phase read/write
+     timeout so a silent peer (proxy CONNECT, response head)
+     cannot block forever; see Sq_tls.race_connect. *)
+  let fd = Tls.race_connect ~host addrs in
+  Tls.set_fd_timeouts fd (Tls.phase_timeout_s ());
   let closed = ref false in
   {
     read = (fun buf off len -> Unix.read fd buf off len);
@@ -402,6 +391,7 @@ let connect_plain ~host ~port =
         end);
     shutdown =
       (fun () -> try Unix.shutdown fd Unix.SHUTDOWN_ALL with _ -> ());
+    set_read_timeout = (fun secs -> Tls.set_fd_timeouts fd secs);
   }
 
 let channel_of_tls c =
@@ -410,6 +400,7 @@ let channel_of_tls c =
     write_all = c.Tls.write_all;
     close = c.Tls.close;
     shutdown = c.Tls.close;
+    set_read_timeout = c.Tls.set_read_timeout;
   }
 
 let connect url =
@@ -1158,7 +1149,13 @@ let connect_target url =
                ~raw_write_all:tunnel.write_all
                ~raw_close:tunnel.close
            with
-           | Ok c -> (channel_of_tls c, url.path, [])
+           | Ok c ->
+               ( {
+                   (channel_of_tls c) with
+                   set_read_timeout = proxy_ch.set_read_timeout;
+                 },
+                 url.path,
+                 [] )
            | Error e -> failwith e
          with e ->
            (try proxy_ch.close () with _ -> ());
@@ -1988,6 +1985,9 @@ let rec perform ~meth ~url_s ~headers ~body ~redirects cb =
       else (status, text, resp_headers)
     in
     let status, text, resp_headers = read_final_head () in
+    (* Head is in: body streaming gets the original 900s chunk
+       budget instead of the 60s connect/head phase timeout. *)
+    ch.set_read_timeout 900.;
     let src = body_source r ~meth ~status ~headers:resp_headers in
     if
       List.mem status [ 301; 302; 303; 307; 308 ]
@@ -2073,6 +2073,10 @@ let read_all_stdin () =
   Buffer.contents buf
 
 let error_message_of = function
+  | Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK), _, _) ->
+      "ETIMEDOUT: sqrequest: timed out waiting for peer"
+  | Unix.Unix_error (Unix.ETIMEDOUT, _, _) ->
+      "ETIMEDOUT: sqrequest: connection timed out"
   | Unix.Unix_error (err, _, _) -> Unix.error_message err
   | Failure msg -> msg
   | e -> Printexc.to_string e
@@ -2181,6 +2185,7 @@ let run_host () =
       write_all = (fun _ -> ());
       close = (fun () -> ());
       shutdown = (fun () -> ());
+      set_read_timeout = (fun _ -> ());
     }
   in
   let stdin_reader = make_reader stdin_channel in
@@ -2410,6 +2415,7 @@ let run_ws () =
       write_all = (fun _ -> ());
       close = (fun () -> ());
       shutdown = (fun () -> ());
+      set_read_timeout = (fun _ -> ());
     }
   in
   let stdin_reader = make_reader stdin_channel in
@@ -2458,6 +2464,7 @@ let run_ws () =
   if status <> 101 then
     failwith
       (Printf.sprintf "sqrequest ws: handshake status %d" status);
+  ch.set_read_timeout 900.;
   emit "{\"ready\":true}";
   let send_mutex = Mutex.create () in
   let send_frame opcode payload =
