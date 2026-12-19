@@ -1,0 +1,4 @@
+name = "global_paths"
+deps = ["str_util", "env_util", "filename_util"]
+entry = "src/global_paths.sla"
+oracle = "lib/global_paths.ml"

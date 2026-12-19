@@ -78,4 +78,5 @@ members = [
     "auth_models",
     "media_limit_wire",
     "repository_cache",
+    "global_paths",
 ]

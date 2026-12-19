@@ -1,0 +1,210 @@
+// Differential harness for global_paths. Mirrors
+// global_paths_oracle.ml case for case; the pure core takes the
+// cwd ($FIXDIR/cwd) and passwd home ($PASSWD_HOME) explicitly.
+@import "../src/global_paths.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn opt_esc(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn line(tag: string, value: Str) {
+    str_print(lit(tag));
+    str_print(value);
+    println("");
+}
+
+fn env1(k1: string, v1: string) -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = Vec::new();
+    env.push(env_pair(k1, v1));
+    return env;
+}
+
+fn env2(k1: string, v1: string, k2: string, v2: string) -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = env1(k1, v1);
+    env.push(env_pair(k2, v2));
+    return env;
+}
+
+fn env6(k1: string, v1: string, k2: string, v2: string, k3: string, v3: string,
+        k4: string, v4: string, k5: string, v5: string, k6: string, v6: string) -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = env2(k1, v1, k2, v2);
+    env.push(env_pair(k3, v3));
+    env.push(env_pair(k4, v4));
+    env.push(env_pair(k5, v5));
+    env.push(env_pair(k6, v6));
+    return env;
+}
+
+fn entries_canon(paths: GlobalPaths) -> Str {
+    let entries: Vec<EnvPair> = gp_entries(paths);
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        out = str_cat(out, entries[i].key);
+        out = str_cat(out, lit("="));
+        out = str_cat(out, esc(entries[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn of_env_case(env: Vec<EnvPair>, cwd: Str, passwd_home: Str, tag: string) {
+    line(tag, entries_canon(gp_of_env_from(env, cwd, passwd_home)));
+}
+
+fn cases_a(cwd: Str, passwd_home: Str, no_env: Vec<EnvPair>) {
+    line("join[empty-dir]=", esc(gp_join(lit(""), lit("x"))));
+    line("join[root]=", esc(gp_join(lit("/"), lit("x"))));
+    line("join[trailing]=", esc(gp_join(lit("/a/"), lit("x"))));
+    line("join[plain]=", esc(gp_join(lit("/a"), lit("x"))));
+    line("join[empty-name]=", esc(gp_join(lit("/a"), lit(""))));
+    line("join[relative]=", esc(gp_join(lit("rel"), lit("x"))));
+    line("join_all=", esc(gp_join_all(lit("/h"), gp_parts2(".local", "share"))));
+    let no_parts: Vec<Str> = Vec::new();
+    line("join_all_empty=", esc(gp_join_all(lit("/h"), no_parts)));
+    line("env_or[set]=", esc(gp_env_or(env1("X", "v"), lit("X"), lit("fb"))));
+    line("env_or[empty]=", esc(gp_env_or(env1("X", ""), lit("X"), lit("fb"))));
+    line("env_or[unset]=", esc(gp_env_or(no_env, lit("X"), lit("fb"))));
+    line("resolve[abs-rel]=", esc(gp_resolve_path_from(cwd, lit("/data"), lit("f.db"))));
+    line("resolve[abs-abs]=", esc(gp_resolve_path_from(cwd, lit("/data"), lit("/abs/f.db"))));
+    line("resolve[rel-rel]=", esc(gp_resolve_path_from(cwd, lit("relbase"), lit("f.db"))));
+    line("resolve[empty-name]=", esc(gp_resolve_path_from(cwd, lit("/data"), lit(""))));
+    line("resolve[dotdot]=", esc(gp_resolve_path_from(cwd, lit("/data"), lit("../up.db"))));
+    line("resolve[dotdot-overflow]=", esc(gp_resolve_path_from(cwd, lit("/a/b"), lit("../../x"))));
+    line("resolve[dots]=", esc(gp_resolve_path_from(cwd, lit("/a//b/"), lit("./c/./d"))));
+    line("resolve[root-base]=", esc(gp_resolve_path_from(cwd, lit("/"), lit("x"))));
+    line("resolve[empty-base]=", esc(gp_resolve_path_from(cwd, lit(""), lit("x"))));
+    line("resolve[collapse]=", esc(gp_resolve_path_from(cwd, lit("/data"), lit("a/b/../../c"))));
+}
+fn cases_b(cwd: Str, passwd_home: Str, no_env: Vec<EnvPair>) {    line("db[default]=", esc(gp_database_path_from(cwd, no_env, lit("/data"))));
+    line("db[memory]=", esc(gp_database_path_from(cwd, env1("OPENCODE_DB", ":memory:"), lit("/data"))));
+    line("db[empty]=", esc(gp_database_path_from(cwd, env1("OPENCODE_DB", ""), lit("/data"))));
+    line("db[rel]=", esc(gp_database_path_from(cwd, env1("OPENCODE_DB", "rel.db"), lit("/data"))));
+    line("db[abs]=", esc(gp_database_path_from(cwd, env1("OPENCODE_DB", "/abs/x.db"), lit("/data"))));
+    line("db[dotdot]=", esc(gp_database_path_from(cwd, env1("OPENCODE_DB", "../up.db"), lit("/data"))));
+    line("db[dots]=", esc(gp_database_path_from(cwd, env1("OPENCODE_DB", "a/./b/../c.db"), lit("/data"))));
+    line("db[rel-data]=", esc(gp_database_path_from(cwd, env1("OPENCODE_DB", "rel.db"), lit("reldata"))));
+    line("os_home[set]=", esc(gp_os_home_from(env1("HOME", "/home/u"), passwd_home)));
+    line("os_home[empty-passwd]=", esc(gp_os_home_from(env1("HOME", ""), passwd_home)));
+    line("os_home[unset-passwd]=", esc(gp_os_home_from(no_env, passwd_home)));
+}
+fn of_env_env(idx: i64) -> Vec<EnvPair> {
+    if idx == 0 { return env1("HOME", "/home/u"); };
+    if idx == 1 {
+        return env6("HOME", "/home/u", "XDG_DATA_HOME", "/xdg/data",
+            "XDG_CACHE_HOME", "/xdg/cache", "XDG_CONFIG_HOME", "/xdg/config",
+            "XDG_STATE_HOME", "/xdg/state", "TMPDIR", "/scratch");
+    };
+    if idx == 2 {
+        return env6("HOME", "/home/u", "XDG_DATA_HOME", "",
+            "XDG_CACHE_HOME", "", "XDG_CONFIG_HOME", "",
+            "XDG_STATE_HOME", "", "TMPDIR", "");
+    };
+    if idx == 3 { return env2("HOME", "/home/u", "OPENCODE_TEST_HOME", "/test/home"); };
+    if idx == 4 { return env2("HOME", "/home/u", "OPENCODE_TEST_HOME", ""); };
+    if idx == 5 { return env2("HOME", "/home/u", "OPENCODE_CONFIG_DIR", "/cfg/dir"); };
+    if idx == 6 { return env2("HOME", "/home/u", "OPENCODE_CONFIG_DIR", ""); };
+    if idx == 7 { let e: Vec<EnvPair> = Vec::new(); return e; };
+    if idx == 8 { return env1("HOME", ""); };
+    if idx == 9 { return env1("HOME", "/"); };
+    if idx == 10 { return env2("HOME", "/home/u", "XDG_DATA_HOME", "relxdg"); };
+    if idx == 11 { return env2("HOME", "/home/u/", "TMPDIR", "/tmp/"); };
+    if idx == 12 { return env2("HOME", "/home/u", "OPENCODE_DB", ":memory:"); };
+    return env2("HOME", "/home/u", "OPENCODE_DB", "");
+}
+
+fn of_env_tag(idx: i64) -> string {
+    if idx == 0 { return "of_env[plain]="; };
+    if idx == 1 { return "of_env[xdg]="; };
+    if idx == 2 { return "of_env[xdg-empty]="; };
+    if idx == 3 { return "of_env[test-home]="; };
+    if idx == 4 { return "of_env[test-home-empty]="; };
+    if idx == 5 { return "of_env[config-dir]="; };
+    if idx == 6 { return "of_env[config-dir-empty]="; };
+    if idx == 7 { return "of_env[passwd]="; };
+    if idx == 8 { return "of_env[passwd-empty-home]="; };
+    if idx == 9 { return "of_env[root-home]="; };
+    if idx == 10 { return "of_env[rel-xdg]="; };
+    if idx == 11 { return "of_env[trailing-slashes]="; };
+    if idx == 12 { return "of_env[db-memory]="; };
+    return "of_env[db-empty]=";
+}
+
+fn cases_c(cwd: Str, passwd_home: Str, no_env: Vec<EnvPair>) {
+    let idx: i64 = 0;
+    while idx < 14 {
+        of_env_case(of_env_env(idx), cwd, passwd_home, of_env_tag(idx));
+        idx = idx + 1;
+    }
+}
+
+fn cases_d(cwd: Str, passwd_home: Str) {    let names: Vec<Str> = gp_names();
+    let names_out: Str = str_empty();
+    let ni: i64 = 0;
+    while ni < len(names) {
+        if ni > 0 { names_out = str_cat(names_out, lit(",")); };
+        names_out = str_cat(names_out, names[ni]);
+        ni = ni + 1;
+    }
+    line("names=", names_out);
+    let paths: GlobalPaths = gp_of_env_from(env1("HOME", "/home/u"), cwd, passwd_home);
+    line("get[home]=", opt_esc(gp_get(paths, lit("home"))));
+    line("get[db]=", opt_esc(gp_get(paths, lit("db"))));
+    line("get[log]=", opt_esc(gp_get(paths, lit("log"))));
+    line("get[nope]=", opt_esc(gp_get(paths, lit("nope"))));
+    line("get[]=", opt_esc(gp_get(paths, lit(""))));
+    line("get[HOME]=", opt_esc(gp_get(paths, lit("HOME"))));
+}
+fn cases_ensure(fixdir: Str, cwd: Str, passwd_home: Str) {    // ensure_directories / ensure_dirs on a fixture tree; the
+    // runner compares the created directory listing.
+    let root: Str = str_cat(fixdir, lit("/gp_sla"));
+    let home: Str = str_cat(root, lit("/home"));
+    let env: Vec<EnvPair> = Vec::new();
+    env.push(EnvPair { key: lit("HOME"), value: home });
+    let fixture_paths: GlobalPaths = gp_of_env_from(env, cwd, passwd_home);
+    gp_ensure_directories(fixture_paths);
+    gp_ensure_dirs(fixture_paths);
+    line("ensure_done=", lit("1"));
+
+}
+fn main() {
+
+    let fixdir: Str = sys_getenv_opt(lit("FIXDIR")).unwrap();
+    let passwd_home: Str = sys_getenv_opt(lit("PASSWD_HOME")).unwrap();
+    let cwd: Str = str_cat(fixdir, lit("/cwd"));
+    let no_env: Vec<EnvPair> = Vec::new();
+    cases_a(cwd, passwd_home, no_env);
+    cases_b(cwd, passwd_home, no_env);
+    cases_c(cwd, passwd_home, no_env);
+    cases_d(cwd, passwd_home);
+    cases_ensure(fixdir, cwd, passwd_home);
+}

@@ -1,0 +1,332 @@
+// Global_paths -- SLA port of lib/global_paths.ml (opencode
+// global.ts / global-roots.ts paths and [debug paths] order).
+//
+// The OCaml module takes `env : string -> string option`
+// callbacks; SLA has no first-class functions (GAPS.md G12), so
+// the pure core takes an explicit Vec<EnvPair> environment plus
+// the two host inputs the original reads implicitly: the cwd
+// (Sys.getcwd in resolve_path) and the passwd home
+// (Unix.getpwuid in os_home). gp_of_env / gp_current wire the
+// real process environment, sa_env_current_dir, and a passwd
+// fallback stub: the sa_std surface has no getpwuid (GAPS.md
+// G15), so the host os_home returns "" when HOME is unset or
+// empty, matching OCaml only when its passwd lookup also fails.
+// The pure core is differential-verified including the passwd
+// fallback value.
+//
+// mkdir_p / ensure_directories / ensure_dirs run on the real
+// sa_std fs surface (sa_std_fs_exists, sa_fs_make_dir_mode).
+// sa_fs_make_dir_mode creates missing parents and reports
+// success for an existing directory (probed 2026-12-19), so the
+// EEXIST distinction in ensure_dirs is unobservable here; both
+// recursions keep the OCaml structure and swallow mkdir errors
+// exactly where the original does.
+@import "../../str_util/src/str_util.sla"
+@import "../../env_util/src/env_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "sa_std/fs.sai"
+
+struct GlobalPaths {
+    home: Str,
+    data: Str,
+    cache: Str,
+    config: Str,
+    state: Str,
+    tmp: Str,
+    bin: Str,
+    log: Str,
+    repos: Str,
+    db: Str,
+}
+
+fn gp_join(dir: Str, name: Str) -> Str {
+    if dir.len == 0 { return name; };
+    if str_byte(dir, dir.len - 1) == 47 { return str_cat(dir, name); };
+    return str_cat(str_cat(dir, str_from_string("/")), name);
+}
+
+fn gp_join_all(dir: Str, parts: Vec<Str>) -> Str {
+    let out: Str = dir;
+    let i: i64 = 0;
+    while i < len(parts) {
+        out = gp_join(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// JavaScript [process.env.X || fallback]: empty string falls back.
+fn gp_env_or(env: Vec<EnvPair>, name: Str, fallback: Str) -> Str {
+    return match env_assoc_opt(env, name) {
+        Some(value) => {
+            if value.len != 0 { value } else { fallback }
+        },
+        None => { fallback }
+    };
+}
+
+fn gp_is_absolute(path: Str) -> bool {
+    return path.len > 0 && str_byte(path, 0) == 47;
+}
+
+// Collapse "." / ".." / empty segments of an absolute path:
+// "/" ^ concat "/" (go [] parts), OCaml resolve_path's tail.
+fn gp_collapse(path: Str) -> Str {
+    let parts: Vec<Str> = str_split_on_char(47, path);
+    let acc: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: Str = parts[i];
+        if part.len == 0 || str_equal(part, str_from_string(".")) {
+        } else if str_equal(part, str_from_string("..")) {
+            if len(acc) > 0 {
+                let dropped: Str = acc.pop().unwrap();
+            };
+        } else {
+            acc.push(part);
+        };
+        i = i + 1;
+    }
+    let out: Str = str_from_string("/");
+    let j: i64 = 0;
+    while j < len(acc) {
+        if j > 0 { out = str_cat(out, str_from_string("/")); };
+        out = str_cat(out, acc[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+// Node path.resolve(data, filename) with the cwd explicit.
+fn gp_resolve_path_from(cwd: Str, base: Str, name: Str) -> Str {
+    let path: Str = name;
+    if gp_is_absolute(name) {
+        path = name;
+    } else if gp_is_absolute(base) {
+        path = gp_join(base, name);
+    } else {
+        path = gp_join(gp_join(cwd, base), name);
+    };
+    return gp_collapse(path);
+}
+
+fn gp_host_cwd() -> Str {
+    let h: u64 = sa_env_current_dir();
+    if h == 0 { return str_from_string("/"); };
+    return Str { ptr: sa_fmt_buffer_data(h) as u64, len: sa_fmt_buffer_len(h) };
+}
+
+fn gp_resolve_path(base: Str, name: Str) -> Str {
+    return gp_resolve_path_from(gp_host_cwd(), base, name);
+}
+
+fn gp_database_path_from(cwd: Str, env: Vec<EnvPair>, data: Str) -> Str {
+    let filename: Str = match env_assoc_opt(env, str_from_string("OPENCODE_DB")) {
+        Some(value) => { value },
+        None => { str_from_string("opencode.db") }
+    };
+    if str_equal(filename, str_from_string(":memory:")) { return filename; };
+    return gp_resolve_path_from(cwd, data, filename);
+}
+
+fn gp_database_path(env: Vec<EnvPair>, data: Str) -> Str {
+    return gp_database_path_from(gp_host_cwd(), env, data);
+}
+
+// os.homedir(): $HOME when set and non-empty, else the passwd
+// entry for the current uid (supplied explicitly; see G15).
+fn gp_os_home_from(env: Vec<EnvPair>, passwd_home: Str) -> Str {
+    return match env_assoc_opt(env, str_from_string("HOME")) {
+        Some(value) => {
+            if value.len != 0 { value } else { passwd_home }
+        },
+        None => { passwd_home }
+    };
+}
+
+// Host passwd fallback: no getpwuid surface (G15); "" matches
+// OCaml when its passwd lookup fails (Not_found / Unix_error).
+fn gp_host_passwd_home() -> Str {
+    return str_from_string("");
+}
+
+fn gp_os_home(env: Vec<EnvPair>) -> Str {
+    return gp_os_home_from(env, gp_host_passwd_home());
+}
+
+fn gp_exists(path: Str) -> bool {
+    return sa_std_fs_exists(path.ptr as ptr, path.len) == 0;
+}
+
+fn gp_mkdir_p(dir: Str) {
+    if dir.len == 0 || str_equal(dir, str_from_string("/"))
+        || str_equal(dir, str_from_string(".")) {
+        return;
+    };
+    if gp_exists(dir) { return; };
+    gp_mkdir_p(filename_dirname(dir));
+    let rc: i32 = sa_fs_make_dir_mode(dir.ptr as ptr, dir.len, 493);
+}
+
+// Global.acquire creates every global directory before any
+// command runs (even --help/--version).
+fn gp_ensure_directories(paths: GlobalPaths) {
+    gp_mkdir_p(paths.data);
+    gp_mkdir_p(paths.config);
+    gp_mkdir_p(paths.state);
+    gp_mkdir_p(paths.log);
+    gp_mkdir_p(paths.bin);
+    gp_mkdir_p(paths.repos);
+    gp_mkdir_p(paths.tmp);
+}
+
+fn gp_of_env_from(env: Vec<EnvPair>, cwd: Str, passwd_home: Str) -> GlobalPaths {
+    let os_home: Str = gp_os_home_from(env, passwd_home);
+    // OPENCODE_TEST_HOME only overrides the reported home; the
+    // XDG roots still resolve from os.homedir().
+    let home: Str = match env_assoc_opt(env, str_from_string("OPENCODE_TEST_HOME")) {
+        Some(value) => { value },
+        None => { os_home }
+    };
+    let root_home: Str = os_home;
+    let data: Str = gp_join(
+        gp_env_or(env, str_from_string("XDG_DATA_HOME"),
+            gp_join_all(root_home, gp_parts2(".local", "share"))),
+        str_from_string("opencode"));
+    let cache: Str = gp_join(
+        gp_env_or(env, str_from_string("XDG_CACHE_HOME"),
+            gp_join(root_home, str_from_string(".cache"))),
+        str_from_string("opencode"));
+    let config_root: Str = gp_join(
+        gp_env_or(env, str_from_string("XDG_CONFIG_HOME"),
+            gp_join(root_home, str_from_string(".config"))),
+        str_from_string("opencode"));
+    // cli/index.ts passes OPENCODE_CONFIG_DIR only when truthy,
+    // so an empty value falls back to the XDG config root.
+    let config: Str = match env_assoc_opt(env, str_from_string("OPENCODE_CONFIG_DIR")) {
+        Some(value) => {
+            if value.len != 0 { value } else { config_root }
+        },
+        None => { config_root }
+    };
+    let state: Str = gp_join(
+        gp_env_or(env, str_from_string("XDG_STATE_HOME"),
+            gp_join_all(root_home, gp_parts2(".local", "state"))),
+        str_from_string("opencode"));
+    let tmp: Str = gp_join(
+        gp_env_or(env, str_from_string("TMPDIR"), str_from_string("/tmp")),
+        str_from_string("opencode"));
+    return GlobalPaths {
+        home: home,
+        data: data,
+        cache: cache,
+        config: config,
+        state: state,
+        tmp: tmp,
+        bin: gp_join(cache, str_from_string("bin")),
+        log: gp_join(data, str_from_string("log")),
+        repos: gp_join(data, str_from_string("repos")),
+        db: gp_database_path_from(cwd, env, data),
+    };
+}
+
+fn gp_parts2(a: string, b: string) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(str_from_string(a));
+    parts.push(str_from_string(b));
+    return parts;
+}
+
+fn gp_of_env(env: Vec<EnvPair>) -> GlobalPaths {
+    return gp_of_env_from(env, gp_host_cwd(), gp_host_passwd_home());
+}
+
+// The process environment restricted to the variables of_env
+// reads, as an assoc list (set-but-empty stays present).
+fn gp_process_env() -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = Vec::new();
+    env = gp_push_env(env, "HOME");
+    env = gp_push_env(env, "OPENCODE_TEST_HOME");
+    env = gp_push_env(env, "XDG_DATA_HOME");
+    env = gp_push_env(env, "XDG_CACHE_HOME");
+    env = gp_push_env(env, "XDG_CONFIG_HOME");
+    env = gp_push_env(env, "OPENCODE_CONFIG_DIR");
+    env = gp_push_env(env, "XDG_STATE_HOME");
+    env = gp_push_env(env, "TMPDIR");
+    env = gp_push_env(env, "OPENCODE_DB");
+    return env;
+}
+
+fn gp_push_env(env: Vec<EnvPair>, name: string) -> Vec<EnvPair> {
+    let key: Str = str_from_string(name);
+    match sys_getenv_opt(key) {
+        Some(value) => { env.push(EnvPair { key: key, value: value }); },
+        None => {}
+    }
+    return env;
+}
+
+fn gp_current() -> GlobalPaths {
+    return gp_of_env(gp_process_env());
+}
+
+// Same order as [opencode debug paths].
+fn gp_entries(paths: GlobalPaths) -> Vec<EnvPair> {
+    let out: Vec<EnvPair> = Vec::new();
+    out.push(EnvPair { key: str_from_string("home"), value: paths.home });
+    out.push(EnvPair { key: str_from_string("data"), value: paths.data });
+    out.push(EnvPair { key: str_from_string("cache"), value: paths.cache });
+    out.push(EnvPair { key: str_from_string("config"), value: paths.config });
+    out.push(EnvPair { key: str_from_string("state"), value: paths.state });
+    out.push(EnvPair { key: str_from_string("tmp"), value: paths.tmp });
+    out.push(EnvPair { key: str_from_string("bin"), value: paths.bin });
+    out.push(EnvPair { key: str_from_string("log"), value: paths.log });
+    out.push(EnvPair { key: str_from_string("repos"), value: paths.repos });
+    out.push(EnvPair { key: str_from_string("db"), value: paths.db });
+    return out;
+}
+
+fn gp_names() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(str_from_string("db"));
+    out.push(str_from_string("home"));
+    out.push(str_from_string("data"));
+    out.push(str_from_string("config"));
+    out.push(str_from_string("cache"));
+    out.push(str_from_string("state"));
+    out.push(str_from_string("tmp"));
+    out.push(str_from_string("bin"));
+    out.push(str_from_string("log"));
+    out.push(str_from_string("repos"));
+    return out;
+}
+
+fn gp_get(paths: GlobalPaths, name: Str) -> Option<Str> {
+    return env_assoc_opt(gp_entries(paths), name);
+}
+
+// global.ts acquire: data/config/state/log/bin/repos/tmp are
+// created recursively on every CLI start (even --help). The
+// OCaml inner mkdir_p swallows only EEXIST and lets other
+// errors reach the per-directory outer catch; the sa_std
+// mkdir reports success for existing dirs and creates parents,
+// so per-directory outcomes match (see header note).
+fn gp_ensure_dirs_mkdir_p(dir: Str) {
+    if dir.len == 0 || str_equal(dir, str_from_string("."))
+        || str_equal(dir, str_from_string("/")) {
+        return;
+    };
+    if gp_exists(dir) { return; };
+    gp_ensure_dirs_mkdir_p(filename_dirname(dir));
+    let rc: i32 = sa_fs_make_dir_mode(dir.ptr as ptr, dir.len, 493);
+}
+
+fn gp_ensure_dirs(paths: GlobalPaths) {
+    gp_ensure_dirs_mkdir_p(paths.data);
+    gp_ensure_dirs_mkdir_p(paths.config);
+    gp_ensure_dirs_mkdir_p(paths.state);
+    gp_ensure_dirs_mkdir_p(paths.log);
+    gp_ensure_dirs_mkdir_p(paths.bin);
+    gp_ensure_dirs_mkdir_p(paths.repos);
+    gp_ensure_dirs_mkdir_p(paths.tmp);
+}
