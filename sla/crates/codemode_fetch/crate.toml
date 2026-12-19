@@ -1,0 +1,4 @@
+name = "codemode_fetch"
+deps = ["str_util", "json"]
+entry = "src/codemode_fetch.sla"
+oracle = "lib/codemode_fetch.ml"

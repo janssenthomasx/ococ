@@ -45,4 +45,5 @@ members = [
     "location_watcher_policy",
     "pty_info",
     "ai_job_outcomes",
+    "codemode_fetch",
 ]

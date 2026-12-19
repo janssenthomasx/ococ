@@ -1,0 +1,400 @@
+// Codemode_fetch -- SLA port of lib/codemode_fetch.ml
+// (codemode/fetch.ts CodeModeFetch pure decisions: the per-call
+// idempotency predicate, the display shape, and the fetch.ts
+// request decisions). The request execution itself (permission
+// ask, redirect following, streaming) lives with the Code Mode
+// host and is not part of this module. Json is lib/json.ml's
+// Json.t (json crate JVal surface). OCaml (string * string)
+// results map to small structs (GAPS.md G2).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+fn codemode_fetch_timeout_ms() -> i64 { return 30000; }
+
+fn codemode_fetch_max_redirects() -> i64 { return 20; }
+
+fn codemode_fetch_redirect_statuses() -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(301);
+    v.push(302);
+    v.push(303);
+    v.push(307);
+    v.push(308);
+    return v;
+}
+
+fn fetch_is_redirect_status(status: i64) -> bool {
+    let statuses: Vec<i64> = codemode_fetch_redirect_statuses();
+    let i: i64 = 0;
+    while i < len(statuses) {
+        if statuses[i] == status { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fetch_is_record(j: JVal) -> bool {
+    return jval_is_object(j);
+}
+
+fn ascii_upper(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 97 && b <= 122 { out.push((b - 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn ascii_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Field lookup over borrowed fields (first match wins, copy
+// out only the found value). By-value Vec<JField> parameters
+// inline a recursive deep copy per call site and trip the
+// per-function instruction limit (GAPS.md G9); borrowing is
+// behavior-identical for OCaml's immutable lists.
+fn fetch_find_field(fields: &Vec<JField>, key: Str) -> Option<JVal> {
+    let found: Option<JVal> = None;
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) && !done {
+        if str_equal(fields[i].key, key) {
+            found = Some(fields[i].value);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+// Only a GET or HEAD in flight is aborted and sent again when
+// the run resumes; anything else is not retried. fetch only
+// accepts a string method, and a request with anything else may
+// be a write it would reject: never treat one as a read. [args]
+// is the host call's argument list: [input] or [input; init].
+fn fetch_idempotent(args: &Vec<JVal>) -> bool {
+    if len(args) < 2 { return true; };
+    return match args[1] {
+        JVal::JObject(fields) => { fetch_idempotent_fields(&fields) },
+        _ => { true }
+    };
+}
+
+fn fetch_idempotent_fields(fields: &Vec<JField>) -> bool {
+    return match fetch_find_field(fields, str_from_string("method")) {
+        None => { true },
+        Some(v) => {
+            match v {
+                JVal::JString(m) => {
+                    let up: Str = ascii_upper(m);
+                    str_equal(up, str_from_string("GET")) || str_equal(up, str_from_string("HEAD"))
+                },
+                _ => { false }
+            }
+        }
+    };
+}
+
+struct FetchDisplay {
+    method_: Str,
+    url: Str,
+}
+
+// JS String() for the Json shapes a script can pass.
+fn fetch_js_string(j: &JVal) -> Str {
+    return match j {
+        JVal::JString(s) => { s },
+        JVal::JNumber(raw) => { raw },
+        JVal::JBool(b) => {
+            if b { str_from_string("true") } else { str_from_string("false") }
+        },
+        JVal::JNull => { str_from_string("null") },
+        JVal::JArray(items) => { fetch_js_string_array(&items) },
+        JVal::JObject(fields) => { str_from_string("[object Object]") }
+    };
+}
+
+fn fetch_js_string_item(j: &JVal) -> Str {
+    return match j {
+        JVal::JString(s) => { s },
+        JVal::JNumber(raw) => { raw },
+        JVal::JBool(b) => {
+            if b { str_from_string("true") } else { str_from_string("false") }
+        },
+        JVal::JNull => { str_empty() },
+        JVal::JArray(items) => { str_from_string("[object Object]") },
+        JVal::JObject(fields) => { str_from_string("[object Object]") }
+    };
+}
+
+fn fetch_js_string_array(items: &Vec<JVal>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, str_from_string(",")); };
+        let item: JVal = items[i];
+        out = str_cat(out, fetch_js_string_item(&item));
+        i = i + 1;
+    }
+    return out;
+}
+
+// What to show for a fetch call: its method and URL. The
+// original stringifies a non-string method (String(init.method)).
+fn fetch_display(args: &Vec<JVal>) -> FetchDisplay {
+    let input: JVal = JVal::JNull;
+    if len(args) >= 1 { input = args[0]; };
+    let method_: Str = str_from_string("GET");
+    if len(args) >= 2 {
+        let init: JVal = args[1];
+        method_ = fetch_display_method(&init);
+    };
+    return FetchDisplay { method_: method_, url: fetch_js_string(&input) };
+}
+
+fn fetch_display_method(init: &JVal) -> Str {
+    return match init {
+        JVal::JObject(fields) => {
+            match fetch_find_field(&fields, str_from_string("method")) {
+                Some(v) => { ascii_upper(fetch_js_string(&v)) },
+                None => { str_from_string("GET") }
+            }
+        },
+        _ => { str_from_string("GET") }
+    };
+}
+
+// ---- fetch.ts request decisions ----
+
+fn fetch_strip_fragment(url: Str) -> Str {
+    let i: i64 = str_find_byte(url, 0, 35);
+    if i >= 0 { return str_sub(url, 0, i as u64); };
+    return url;
+}
+
+fn fetch_scheme_of(url: Str) -> Option<Str> {
+    let i: i64 = str_find_byte(url, 0, 58);
+    if i > 0 {
+        return Some(str_cat(ascii_lower(str_sub(url, 0, i as u64)), str_from_string(":")));
+    };
+    return None;
+}
+
+// Substring url[start..] (start <= len).
+fn str_from(s: Str, start: u64) -> Str {
+    return str_sub(s, start, s.len - start);
+}
+
+fn fetch_authority(rest: Str) -> Str {
+    // rest starts with "//": authority is up to the first '/'.
+    let auth: Str = str_from(rest, 2);
+    let j: i64 = str_find_byte(auth, 0, 47);
+    if j >= 0 { return str_sub(auth, 0, j as u64); };
+    return auth;
+}
+
+fn fetch_has_credentials(url: Str) -> bool {
+    let i: i64 = str_find_byte(url, 0, 58);
+    if i < 0 { return false; };
+    let rest: Str = str_from(url, (i + 1) as u64);
+    if rest.len >= 2 && str_equal(str_sub(rest, 0, 2), str_from_string("//")) {
+        return str_contains_byte(fetch_authority(rest), 64);
+    };
+    return false;
+}
+
+// Initial URL validation (fetch.ts): file: and credential URLs
+// are refused before permission; opencode: is handled by the
+// api path.
+fn fetch_validate_initial(url: Str) -> Result<Str, Str> {
+    let stripped: Str = fetch_strip_fragment(url);
+    return match fetch_scheme_of(stripped) {
+        Some(scheme) => {
+            if str_equal(scheme, str_from_string("file:")) {
+                Err(str_from_string("fetch cannot be used for filesystem access."))
+            } else {
+                fetch_validate_initial_creds(stripped)
+            }
+        },
+        None => { fetch_validate_initial_creds(stripped) }
+    };
+}
+
+fn fetch_validate_initial_creds(url: Str) -> Result<Str, Str> {
+    if fetch_has_credentials(url) {
+        return Err(str_from_string("fetch cannot be used with credentials in the URL."));
+    };
+    return Ok(url);
+}
+
+fn fetch_validate_redirect(from: Str, next: Str) -> Result<Str, Str> {
+    return match fetch_scheme_of(next) {
+        Some(protocol) => {
+            if str_equal(protocol, str_from_string("http:")) || str_equal(protocol, str_from_string("https:")) {
+                if fetch_has_credentials(next) {
+                    Err(str_from_string("fetch cannot follow a redirect with credentials in the URL."))
+                } else {
+                    Ok(fetch_strip_fragment(next))
+                }
+            } else {
+                Err(str_cat(str_cat(str_from_string("fetch cannot follow a redirect to "), protocol), str_from_string(" URLs.")))
+            }
+        },
+        None => { Err(str_from_string("fetch cannot follow a redirect to  URLs.")) }
+    };
+}
+
+struct RedirectedMethod {
+    method_: Str,
+    drop_body: bool,
+}
+
+// redirected(): 303 (except HEAD) and 301/302 after POST become
+// GET without body/content headers.
+fn fetch_redirected_method(status: i64, method_: Str) -> RedirectedMethod {
+    let up: Str = ascii_upper(method_);
+    if status == 303 && !str_equal(up, str_from_string("HEAD")) {
+        return RedirectedMethod { method_: str_from_string("GET"), drop_body: true };
+    };
+    if (status == 301 || status == 302) && str_equal(up, str_from_string("POST")) {
+        return RedirectedMethod { method_: str_from_string("GET"), drop_body: true };
+    };
+    return RedirectedMethod { method_: up, drop_body: false };
+}
+
+fn fetch_origin_of(url: Str) -> Str {
+    let i: i64 = str_find_byte(url, 0, 58);
+    if i < 0 { return url; };
+    let rest: Str = str_from(url, (i + 1) as u64);
+    if rest.len >= 2 && str_equal(str_sub(rest, 0, 2), str_from_string("//")) {
+        let authority: Str = fetch_authority(rest);
+        let host: Str = fetch_strip_userinfo(authority);
+        return str_cat(str_cat(ascii_lower(str_sub(url, 0, i as u64)), str_from_string("://")), host);
+    };
+    return url;
+}
+
+fn fetch_strip_userinfo(authority: Str) -> Str {
+    let at: i64 = -1;
+    let i: u64 = 0;
+    while i < authority.len {
+        if str_byte(authority, i) == 64 { at = i as i64; };
+        i = i + 1;
+    }
+    if at >= 0 { return str_from(authority, (at + 1) as u64); };
+    return authority;
+}
+
+fn fetch_encode_uri_component(value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < value.len {
+        let b: i64 = str_byte(value, i);
+        if fetch_uri_unreserved(b) {
+            out.push(b as u8);
+        } else {
+            out.push(37);
+            out.push(fetch_hex_digit(b >> 4));
+            out.push(fetch_hex_digit(b & 15));
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn fetch_uri_unreserved(b: i64) -> bool {
+    if b >= 65 && b <= 90 { return true; };
+    if b >= 97 && b <= 122 { return true; };
+    if b >= 48 && b <= 57 { return true; };
+    // - _ . ! ~ * ' ( )
+    return b == 45 || b == 95 || b == 46 || b == 33 || b == 126 || b == 42 || b == 39 || b == 40 || b == 41;
+}
+
+fn fetch_hex_digit(n: i64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (55 + n) as u8;
+}
+
+fn fetch_contains_sub(text: Str, needle: Str) -> bool {
+    if needle.len == 0 { return true; };
+    if needle.len > text.len { return false; };
+    let i: u64 = 0;
+    while i + needle.len <= text.len {
+        if str_equal(str_sub(text, i, needle.len), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+struct HeaderPair {
+    name: Str,
+    value: Str,
+}
+
+fn header_pair(name: string, value: string) -> HeaderPair {
+    return HeaderPair { name: str_from_string(name), value: str_from_string(value) };
+}
+
+// fetch.ts fetchOpencode headers: user headers normalized the
+// way Headers does (lowercase names, later wins), then
+// x-opencode-directory is injected (encodeURIComponent of the
+// session directory) unless already present or the path already
+// carries location[directory]=. The OCaml fold (prepend +
+// remove_assoc, then rev) yields entries ordered by last
+// occurrence; the remove-then-append loop below is the same
+// order.
+fn fetch_opencode_headers(directory: Str, path: Str, headers: Vec<HeaderPair>) -> Vec<HeaderPair> {
+    let normalized: Vec<HeaderPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        let name: Str = ascii_lower(headers[i].name);
+        normalized = fetch_headers_without(normalized, name);
+        normalized.push(HeaderPair { name: name, value: headers[i].value });
+        i = i + 1;
+    }
+    if fetch_headers_has(normalized, str_from_string("x-opencode-directory")) {
+        return normalized;
+    };
+    if fetch_contains_sub(path, str_from_string("location[directory]=")) {
+        return normalized;
+    };
+    normalized.push(HeaderPair {
+        name: str_from_string("x-opencode-directory"),
+        value: fetch_encode_uri_component(directory)
+    });
+    return normalized;
+}
+
+// Entries without this name (the name is unique by
+// construction, so this is List.remove_assoc's effect here).
+fn fetch_headers_without(headers: Vec<HeaderPair>, name: Str) -> Vec<HeaderPair> {
+    let kept: Vec<HeaderPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        if !str_equal(headers[i].name, name) {
+            kept.push(headers[i]);
+        };
+        i = i + 1;
+    }
+    return kept;
+}
+
+fn fetch_headers_has(headers: Vec<HeaderPair>, name: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(headers) {
+        if str_equal(headers[i].name, name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}

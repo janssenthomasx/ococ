@@ -1,0 +1,423 @@
+// Differential harness for codemode_fetch (pure surface).
+@import "../src/codemode_fetch.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn bool_s(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn opt_s(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { str_cat(str_cat(lit("Some("), esc(s)), lit(")")) },
+        None => { lit("None") }
+    };
+}
+
+fn res_s(r: Result<Str, Str>) -> Str {
+    return match r {
+        Ok(s) => { str_cat(str_cat(lit("Ok("), esc(s)), lit(")")) },
+        Err(e) => { str_cat(str_cat(lit("Error("), esc(e)), lit(")")) }
+    };
+}
+
+fn line2(label: string, value: Str) {
+    str_println(str_cat(str_cat(lit(label), lit("=")), value));
+}
+
+fn args0() -> Vec<JVal> {
+    let v: Vec<JVal> = Vec::new();
+    return v;
+}
+
+fn args1(a: JVal) -> Vec<JVal> {
+    let v: Vec<JVal> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn args2(a: JVal, b: JVal) -> Vec<JVal> {
+    let v: Vec<JVal> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn args3(a: JVal, b: JVal, c: JVal) -> Vec<JVal> {
+    let v: Vec<JVal> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn init_method(m: JVal) -> JVal {
+    return obj1("method", m);
+}
+
+fn obj1(k: string, v: JVal) -> JVal {
+    let f: Vec<JField> = Vec::new();
+    f.push(jfield(k, v));
+    return JVal::JObject(f);
+}
+
+fn obj0() -> JVal {
+    let f: Vec<JField> = Vec::new();
+    return JVal::JObject(f);
+}
+
+fn mixed_array_a() -> Vec<JVal> {
+    let v: Vec<JVal> = Vec::new();
+    v.push(jstr("a"));
+    v.push(JVal::JNumber(lit("1")));
+    v.push(JVal::JNull);
+    return v;
+}
+
+fn mixed_array() -> JVal {
+    let v: Vec<JVal> = mixed_array_a();
+    v.push(JVal::JBool(true));
+    v.push(obj0());
+    let inner: Vec<JVal> = Vec::new();
+    v.push(JVal::JArray(inner));
+    return JVal::JArray(v);
+}
+
+fn idem_case(label: string, args: &Vec<JVal>) {
+    line2(label, bool_s(fetch_idempotent(args)));
+}
+
+fn disp_case(label: string, args: &Vec<JVal>) {
+    let d: FetchDisplay = fetch_display(args);
+    let line: Str = str_cat(lit(label), lit("="));
+    line = str_cat(line, esc(d.method_));
+    line = str_cat(line, lit("|"));
+    line = str_cat(line, esc(d.url));
+    str_println(line);
+}
+
+fn url_case(label: string, url: string) {
+    let u: Str = lit(url);
+    let line: Str = str_cat(lit(label), lit("="));
+    line = str_cat(line, esc(fetch_strip_fragment(u)));
+    line = str_cat(line, lit("|scheme="));
+    line = str_cat(line, opt_s(fetch_scheme_of(u)));
+    line = str_cat(line, lit("|cred="));
+    line = str_cat(line, bool_s(fetch_has_credentials(u)));
+    line = str_cat(line, lit("|init="));
+    line = str_cat(line, res_s(fetch_validate_initial(u)));
+    line = str_cat(line, lit("|redir="));
+    line = str_cat(line, res_s(fetch_validate_redirect(lit("http://from.example/"), u)));
+    line = str_cat(line, lit("|origin="));
+    line = str_cat(line, esc(fetch_origin_of(u)));
+    str_println(line);
+}
+
+fn redir_method_case(label: string, status: i64, method_: string) {
+    let r: RedirectedMethod = fetch_redirected_method(status, lit(method_));
+    let line: Str = str_cat(lit(label), lit("="));
+    line = str_cat(line, esc(r.method_));
+    line = str_cat(line, lit("|drop="));
+    line = str_cat(line, bool_s(r.drop_body));
+    str_println(line);
+}
+
+fn headers_dump(hs: Vec<HeaderPair>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(hs) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, esc(hs[i].name));
+        out = str_cat(out, lit(":"));
+        out = str_cat(out, esc(hs[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn headers_case(label: string, directory: string, path: string, hs: Vec<HeaderPair>) {
+    line2(label, headers_dump(fetch_opencode_headers(lit(directory), lit(path), hs)));
+}
+
+fn hpairs0() -> Vec<HeaderPair> {
+    let v: Vec<HeaderPair> = Vec::new();
+    return v;
+}
+
+fn i64_s(n: i64) -> Str {
+    if n == 0 { return lit("0"); };
+    let neg: bool = n < 0;
+    let m: i64 = n;
+    if neg { m = 0 - n; };
+    let out: Vec<u8> = Vec::new();
+    while m > 0 {
+        out.push((48 + m % 10) as u8);
+        m = m / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    if neg { rev.push(45); };
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn main() {
+    line2("timeout_ms", i64_s(codemode_fetch_timeout_ms()));
+    line2("max_redirects", i64_s(codemode_fetch_max_redirects()));
+    // constants via behavior
+    line2("is_redirect_301", bool_s(fetch_is_redirect_status(301)));
+    line2("is_redirect_304", bool_s(fetch_is_redirect_status(304)));
+    line2("is_redirect_308", bool_s(fetch_is_redirect_status(308)));
+    line2("is_record_obj", bool_s(fetch_is_record(obj0())));
+    line2("is_record_arr", bool_s(fetch_is_record(mixed_array())));
+    line2("is_record_null", bool_s(fetch_is_record(JVal::JNull)));
+    idem_c1();
+    idem_c2();
+    idem_c3();
+    idem_c4();
+    idem_c5();
+    idem_c6();
+    idem_c7();
+    idem_c8();
+    idem_c9();
+    idem_c10();
+    idem_c11();
+    disp_c1();
+    disp_c2();
+    disp_c3();
+    disp_c4();
+    disp_c5();
+    disp_c6();
+    disp_c7();
+    disp_c8();
+    disp_c9();
+    disp_c10();
+    disp_c11();
+    disp_c12();
+    disp_c13();
+    url_cases();
+    rest_cases();
+}
+
+fn idem_c1() {
+    let a: Vec<JVal> = args0();
+    idem_case("idem_empty", &a);
+}
+
+fn idem_c2() {
+    let a: Vec<JVal> = args1(jstr("http://x/"));
+    idem_case("idem_input_only", &a);
+}
+
+fn idem_c3() {
+    let a: Vec<JVal> = args2(jstr("http://x/"), obj0());
+    idem_case("idem_init_empty", &a);
+}
+
+fn idem_c4() {
+    let a: Vec<JVal> = args2(jstr("http://x/"), init_method(jstr("get")));
+    idem_case("idem_get", &a);
+}
+
+fn idem_c5() {
+    let a: Vec<JVal> = args2(jstr("http://x/"), init_method(jstr("HEAD")));
+    idem_case("idem_head", &a);
+}
+
+fn idem_c6() {
+    let a: Vec<JVal> = args2(jstr("http://x/"), init_method(jstr("POST")));
+    idem_case("idem_post", &a);
+}
+
+fn idem_c7() {
+    let a: Vec<JVal> = args2(jstr("http://x/"), init_method(jstr(" head")));
+    idem_case("idem_space_head", &a);
+}
+
+fn idem_c8() {
+    let a: Vec<JVal> = args2(jstr("http://x/"), init_method(JVal::JNumber(lit("3"))));
+    idem_case("idem_method_num", &a);
+}
+
+fn idem_c9() {
+    let a: Vec<JVal> = args2(jstr("http://x/"), init_method(JVal::JNull));
+    idem_case("idem_method_null", &a);
+}
+
+fn idem_c10() {
+    let a: Vec<JVal> = args2(jstr("http://x/"), jstr("POST"));
+    idem_case("idem_init_string", &a);
+}
+
+fn idem_c11() {
+    let a: Vec<JVal> = args3(jstr("http://x/"), init_method(jstr("DELETE")), jstr("z"));
+    idem_case("idem_three_args", &a);
+}
+
+fn disp_c1() {
+    let a: Vec<JVal> = args0();
+    disp_case("disp_empty", &a);
+}
+
+fn disp_c2() {
+    let a: Vec<JVal> = args1(jstr("http://x/y"));
+    disp_case("disp_url", &a);
+}
+
+fn disp_c3() {
+    let a: Vec<JVal> = args2(jstr("http://x/y"), init_method(jstr("post")));
+    disp_case("disp_post", &a);
+}
+
+fn disp_c4() {
+    let a: Vec<JVal> = args2(jstr("http://x/y"), init_method(JVal::JNumber(lit("3"))));
+    disp_case("disp_method_num", &a);
+}
+
+fn disp_c5() {
+    let a: Vec<JVal> = args2(jstr("http://x/y"), init_method(JVal::JBool(true)));
+    disp_case("disp_method_bool", &a);
+}
+
+fn disp_c6() {
+    let a: Vec<JVal> = args2(jstr("http://x/y"), init_method(JVal::JNull));
+    disp_case("disp_method_null", &a);
+}
+
+fn disp_c7() {
+    let a: Vec<JVal> = args2(jstr("http://x/y"), init_method(mixed_array()));
+    disp_case("disp_method_array", &a);
+}
+
+fn disp_c8() {
+    let a: Vec<JVal> = args2(jstr("http://x/y"), init_method(obj0()));
+    disp_case("disp_method_obj", &a);
+}
+
+fn disp_c9() {
+    let a: Vec<JVal> = args1(JVal::JNumber(lit("42")));
+    disp_case("disp_input_num", &a);
+}
+
+fn disp_c10() {
+    let a: Vec<JVal> = args1(mixed_array());
+    disp_case("disp_input_array", &a);
+}
+
+fn disp_c11() {
+    let a: Vec<JVal> = args1(obj0());
+    disp_case("disp_input_obj", &a);
+}
+
+fn disp_c12() {
+    let a: Vec<JVal> = args2(jstr("http://x/y"), jstr("POST"));
+    disp_case("disp_init_string", &a);
+}
+
+fn disp_c13() {
+    let a: Vec<JVal> = args2(jstr("http://x/y"), obj1("body", jstr("b")));
+    disp_case("disp_init_no_method", &a);
+}
+
+fn url_cases() {
+    // url decisions
+    url_case("url_file", "file:///etc/passwd");
+    url_case("url_file_upper", "FILE://host/x");
+    url_case("url_creds", "http://user:pass@host/x");
+    url_case("url_frag", "https://host/x#frag");
+    url_case("url_opencode", "opencode://api/path");
+    url_case("url_colon_first", "://x");
+    url_case("url_no_slashes_at", "a:b@c");
+    url_case("url_multi_at", "http://host@evil@x/");
+    url_case("url_ftp", "ftp://host/x");
+    url_case("url_no_scheme", "example.com/x");
+    url_case("url_plain_http", "HTTP://H.Example/X#f");
+    url_case("url_empty", "");
+    url_case("url_fragment_only", "#x");
+    url_case("url_at_path", "http://host/p@th");
+    url_case("url_userinfo_port", "https://u:p@h:8443/a?b=c#d");
+}
+
+fn rest_cases() {
+    // redirected_method
+    redir_method_case("rm_303_post", 303, "POST");
+    redir_method_case("rm_303_head", 303, "head");
+    redir_method_case("rm_303_get", 303, "GET");
+    redir_method_case("rm_301_post", 301, "post");
+    redir_method_case("rm_302_put", 302, "PUT");
+    redir_method_case("rm_307_post", 307, "POST");
+    redir_method_case("rm_308_delete", 308, "delete");
+    // encode_uri_component
+    line2("enc_path", esc(fetch_encode_uri_component(lit("/home/u/My Docs"))));
+    line2("enc_utf8", esc(fetch_encode_uri_component(utf8_cafe())));
+    line2("enc_marks", esc(fetch_encode_uri_component(lit("!~*'()"))));
+    line2("enc_pct_plus", esc(fetch_encode_uri_component(lit("100%+x"))));
+    line2("enc_empty", esc(fetch_encode_uri_component(lit(""))));
+    // opencode_headers
+    headers_case("hdr_empty", "/work dir", "/api/x", hpairs0());
+    headers_case("hdr_dup_case", "/w", "/api/x", dup_headers());
+    headers_case("hdr_has_dir", "/w", "/api/x", has_dir_headers());
+    headers_case("hdr_path_carries", "/w", "/api/x?location[directory]=/z", hpairs0());
+    headers_case("hdr_order", "/w", "/api/x", order_headers());
+}
+
+fn utf8_cafe() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(99);
+    v.push(97);
+    v.push(102);
+    v.push(195);
+    v.push(169);
+    return str_from_vec(v);
+}
+
+fn dup_headers() -> Vec<HeaderPair> {
+    let v: Vec<HeaderPair> = Vec::new();
+    v.push(header_pair("X-Test", "1"));
+    v.push(header_pair("Accept", "a"));
+    v.push(header_pair("x-test", "2"));
+    return v;
+}
+
+fn has_dir_headers() -> Vec<HeaderPair> {
+    let v: Vec<HeaderPair> = Vec::new();
+    v.push(header_pair("X-OpenCode-Directory", "/preset"));
+    return v;
+}
+
+fn order_headers() -> Vec<HeaderPair> {
+    let v: Vec<HeaderPair> = Vec::new();
+    v.push(header_pair("B", "1"));
+    v.push(header_pair("A", "2"));
+    v.push(header_pair("b", "3"));
+    v.push(header_pair("C", "4"));
+    v.push(header_pair("a", "5"));
+    return v;
+}
