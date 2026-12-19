@@ -354,15 +354,26 @@ let parse_request raw =
                     (match body_result with
                      | Error _ as error -> error
                      | Ok body ->
-                         let path, query = split_target target in
-                         let path = percent_decode_path path in
+                         let raw_path, query = split_target target in
+                         let path = percent_decode_path raw_path in
                          Ok
                            {
                              method_;
                              path;
                              query;
                              headers =
-                               ("x-http-version", version) :: headers;
+                               (* The web fallback classifies on the
+                                  raw target (web-ui.ts reads
+                                  request.url / URL pathname, where
+                                  percent encoding survives); routing
+                                  keeps the decoded path. The pseudo
+                                  header is ours: a client-supplied
+                                  one is dropped. *)
+                               ("x-http-version", version)
+                               :: ("x-raw-path", raw_path)
+                               :: List.filter
+                                    (fun (name, _) -> name <> "x-raw-path")
+                                    headers;
                              body;
                            }))
           | [ _; _; _ ] -> Error "unsupported HTTP version"
@@ -927,45 +938,125 @@ let favicon_ico =
   for _ = 1 to size * 4 do Buffer.add_char buf '\x00' done;
   Buffer.contents buf
 
-let web_ui_response request =
-  let path = request.path in
-  (* WHATWG URL dot-segment resolution decides web-vs-API:
-     /./api/info and /x/../api/info are API paths (plain 404, no
-     route), /api/../info is the web shell. Routing itself still
-     sees the unresolved path. *)
-  let normalized =
-    let segments = String.split_on_char '/' path in
-    let rec resolve acc = function
-      | [] -> List.rev acc
-      | ("" | ".") :: rest -> resolve acc rest
-      | ".." :: rest -> (
-          match acc with
-          | _ :: tail -> resolve tail rest
-          | [] -> resolve [] rest)
-      | segment :: rest -> resolve (segment :: acc) rest
-    in
-    "/" ^ String.concat "/" (resolve [] segments)
+(* web-ui.ts handler: URL.parse of request.url against a
+   localhost base decides web-vs-API and serveUI looks assets
+   up by url.pathname. Reproduce that pathname from the raw
+   target: double-slash targets go to the API outright;
+   slash-backslash and double-backslash open an authority (the
+   next segment is the host); absolute http(s) targets drop
+   scheme and authority; backslashes separate segments; dot
+   segments (single, double, and their %2e spellings) resolve
+   while empty segments and trailing slashes survive; percent
+   encoding is preserved, and characters the URL path
+   percent-encode set covers are encoded. Routing itself still
+   sees the decoded, unresolved path. *)
+let web_pathname raw =
+  let length = String.length raw in
+  let starts_at index prefix =
+    length >= index + String.length prefix
+    && String.sub raw index (String.length prefix) = prefix
   in
+  let is_separator c = c = '/' || c = '\\' in
+  (* Drop an authority: leading separators, then up to the next
+     separator. *)
+  let drop_authority index =
+    let rec skip_separators i =
+      if i < length && is_separator raw.[i] then skip_separators (i + 1)
+      else i
+    in
+    let rec skip_host i =
+      if i < length && not (is_separator raw.[i]) then skip_host (i + 1)
+      else i
+    in
+    let rest = skip_host (skip_separators index) in
+    if rest >= length then "/" else String.sub raw rest (length - rest)
+  in
+  let lower = String.lowercase_ascii raw in
+  let path =
+    if
+      length >= 2 && is_separator raw.[0] && is_separator raw.[1]
+      && not (starts_at 0 "//")
+    then drop_authority 0
+    else if
+      String.length lower >= 7 && String.sub lower 0 7 = "http://"
+    then drop_authority 5
+    else if
+      String.length lower >= 8 && String.sub lower 0 8 = "https://"
+    then drop_authority 6
+    else raw
+  in
+  let path =
+    String.map (fun c -> if c = '\\' then '/' else c) path
+  in
+  let path = if path = "" || path.[0] <> '/' then "/" ^ path else path in
+  let encode_segment segment =
+    let buf = Buffer.create (String.length segment) in
+    String.iter
+      (fun c ->
+        let code = Char.code c in
+        if
+          code <= 0x20 || code >= 0x7f
+          || String.contains "\"#<>?^`{}" c
+        then Printf.bprintf buf "%%%02X" code
+        else Buffer.add_char buf c)
+      segment;
+    Buffer.contents buf
+  in
+  let single_dot segment =
+    let lower = String.lowercase_ascii segment in
+    lower = "." || lower = "%2e"
+  in
+  let double_dot segment =
+    let lower = String.lowercase_ascii segment in
+    lower = ".." || lower = ".%2e" || lower = "%2e." || lower = "%2e%2e"
+  in
+  let segments =
+    match String.split_on_char '/' path with
+    | "" :: rest -> rest
+    | segments -> segments
+  in
+  let rec resolve acc = function
+    | [] -> List.rev acc
+    | [ segment ] when double_dot segment -> (
+        match acc with
+        | _ :: tail -> List.rev ("" :: tail)
+        | [] -> [ "" ])
+    | [ segment ] when single_dot segment -> List.rev ("" :: acc)
+    | segment :: rest when double_dot segment -> (
+        match acc with
+        | _ :: tail -> resolve tail rest
+        | [] -> resolve [] rest)
+    | segment :: rest when single_dot segment -> resolve acc rest
+    | segment :: rest -> resolve (encode_segment segment :: acc) rest
+  in
+  "/" ^ String.concat "/" (resolve [] segments)
+
+let web_ui_response request =
+  let raw_path =
+    match header request "x-raw-path" with
+    | Some raw -> raw
+    | None -> request.path
+  in
+  let normalized = web_pathname raw_path in
   let starts prefix =
     String.length normalized >= String.length prefix
     && String.sub normalized 0 (String.length prefix) = prefix
   in
   if
-    starts "//" || normalized = "/api" || starts "/api/"
-    || starts "/auth/" || normalized = "/openapi.json"
+    (String.length raw_path >= 2 && String.sub raw_path 0 2 = "//")
+    || normalized = "/api" || starts "/api/" || starts "/auth/"
+    || normalized = "/openapi.json"
   then None
   else
     let key =
-      if String.length path > 0 && path.[0] = '/' then
-        String.sub path 1 (String.length path - 1)
-      else path
+      String.sub normalized 1 (String.length normalized - 1)
     in
     if not (web_bundle_available ()) then
       (* No bundle: do not serve the shell snapshot, whose
          /_assets references would all 404 and white-screen.
          The API stays up; say so plainly (the original
          headless build answers an empty 404 here). *)
-      if Server9.is_static_asset_path key then
+      if key <> "favicon.ico" && Server9.is_static_asset_path key then
         Some
           {
             status = 404;
@@ -1063,7 +1154,13 @@ let web_ui_response request =
               ];
             body = (if request.method_ = "HEAD" then "" else favicon_ico);
           }
-    else if Server9.is_static_asset_path key && requested = None then
+    (* favicon.ico is not in the original static set: a bundle
+       without one falls back to the shell (the synthesized icon
+       above only stands in for our embedded bundle). *)
+    else if
+      key <> "favicon.ico" && Server9.is_static_asset_path key
+      && requested = None
+    then
       Some
         {
           status = 404;
@@ -1385,10 +1482,21 @@ let rec handle_inner ?password ~(handler : handler) request =
 
 and handle_inner_dispatch ?password ~(handler : handler) request =
   (* Web UI before authentication, but API routes win: a path
-     the protocol knows is never the shell. *)
+     the protocol knows is never the shell. A double-slash
+     target goes to the API in the original and matches no
+     route there (plain 404 after authentication), even though
+     segment matching would collapse it onto a known route. *)
+  let raw_path =
+    match header request "x-raw-path" with
+    | Some raw -> raw
+    | None -> request.path
+  in
   match
-    ( Protocol.match_route ~method_:request.method_ ~path:request.path,
-      allowed_methods request.path )
+    if String.length raw_path >= 2 && String.sub raw_path 0 2 = "//" then
+      (None, [])
+    else
+      ( Protocol.match_route ~method_:request.method_ ~path:request.path,
+        allowed_methods request.path )
   with
   | None, [] -> (
       match web_ui_response request with

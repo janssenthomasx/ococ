@@ -176,8 +176,10 @@ let is_web_asset path =
   in
   is_static_asset_path key
 
-(* FSUtil.mimeType subset + web-ui contentType overrides. *)
+(* FSUtil.mimeType subset + web-ui contentType overrides.
+   mime-types lookup lowercases the extension first. *)
 let asset_content_type path =
+  let path = String.lowercase_ascii path in
   let ends ext =
     let n = String.length path and m = String.length ext in
     n >= m && String.sub path (n - m) m = ext
@@ -341,7 +343,7 @@ let accepts_brotli header =
                            String.sub param 2 (String.length param - 2)
                          in
                          q = "0"
-                         || (String.length q > 2
+                         || (String.length q >= 2
                             && String.sub q 0 2 = "0."
                             && String.for_all (fun c -> c = '0')
                                  (String.sub q 2 (String.length q - 2)))))
