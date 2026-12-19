@@ -1,0 +1,473 @@
+// Session_usage -- SLA port of lib/session_usage.ml (opencode
+// SessionUsage recording + Usage.visibleOutputTokens).
+//
+// Providers report the lifetime of new cache writes, not an
+// absolute expiry or the TTL of reads. Catalog pricing is the
+// fallback for endpoints that don't report what they charged;
+// a reported zero cost is authoritative. Stored tokens are
+// context-sized while cost stays billed-accurate.
+//
+// Representation (GAPS.md G6): every OCaml float field is
+// stored as its u64 IEEE-754 bit pattern (float_bits_util);
+// arithmetic runs on f64 scalars converted at the boundary,
+// so results are bit-exact except NaN payloads, which
+// canonicalize (unobservable in OCaml arithmetic except via
+// Int64.bits_of_float). Message.tokens maps to MsgTokens
+// with the same five fields. OCaml generic max/min/compare
+// on floats follow the total order (NaN greater than every
+// number); ocaml_max_f64 / ocaml_min_f64 / ocaml_compare_f64
+// reproduce that exactly. Float.floor is implemented via
+// truncation toward zero (exact: |x| >= 2^52 is already
+// integral).
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../message/src/message.sla"
+
+struct Usage {
+    non_cached_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_write_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    context_tokens: Option<u64>,
+    cost_usd: Option<u64>,
+    cost_source: Option<Str>,
+    native: Vec<NativePair>,
+}
+
+struct NativePair {
+    key: Str,
+    value: Json,
+}
+
+struct UsageCost {
+    tier_context_size: Option<u64>,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+struct MsgTokens {
+    input: u64,
+    output: u64,
+    reasoning: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+struct Recorded {
+    tokens: MsgTokens,
+    cost: u64,
+}
+
+fn usage_empty() -> Usage {
+    let native: Vec<NativePair> = Vec::new();
+    return Usage {
+        non_cached_input_tokens: None,
+        cache_read_input_tokens: None,
+        cache_write_input_tokens: None,
+        output_tokens: None,
+        reasoning_tokens: None,
+        context_tokens: None,
+        cost_usd: None,
+        cost_source: None,
+        native: native
+    };
+}
+
+fn usage_opt_f64(o: Option<u64>) -> f64 {
+    return match o {
+        Some(bits) => { f64_from_bits(bits) },
+        None => { 0.0 }
+    };
+}
+
+fn usage_finite(value: f64) -> f64 {
+    if usage_is_finite(value) { return value; };
+    return 0.0;
+}
+
+fn usage_is_finite(value: f64) -> bool {
+    if value != value { return false; };
+    if value > 1.7976931348623157e308 { return false; };
+    if value < -1.7976931348623157e308 { return false; };
+    return true;
+}
+
+// OCaml Stdlib.max on floats (total order: NaN is greatest).
+fn ocaml_max_f64(a: f64, b: f64) -> f64 {
+    if a != a { return a; };
+    if b != b { return b; };
+    if a >= b { return a; };
+    return b;
+}
+
+// OCaml Stdlib.min on floats (total order: NaN is greatest,
+// so min returns the non-NaN side).
+fn ocaml_min_f64(a: f64, b: f64) -> f64 {
+    if a != a { return b; };
+    if b != b { return a; };
+    if a <= b { return a; };
+    return b;
+}
+
+// OCaml Float.compare (total order: NaN greatest; -0 = 0).
+fn ocaml_compare_f64(a: f64, b: f64) -> i64 {
+    if a != a {
+        if b != b { return 0; };
+        return 1;
+    };
+    if b != b { return -1; };
+    if a < b { return -1; };
+    if a > b { return 1; };
+    return 0;
+}
+
+fn usage_safe(o: Option<u64>) -> f64 {
+    return match o {
+        None => { 0.0 },
+        Some(bits) => { ocaml_max_f64(0.0, usage_finite(f64_from_bits(bits))) }
+    };
+}
+
+fn usage_safe_f64(value: f64) -> f64 {
+    return ocaml_max_f64(0.0, usage_finite(value));
+}
+
+// outputTokens minus reasoningTokens, clamped to zero.
+fn usage_visible_output_tokens(usage: Usage) -> f64 {
+    let diff: f64 = usage_opt_f64(usage.output_tokens) - usage_opt_f64(usage.reasoning_tokens);
+    return ocaml_max_f64(0.0, diff);
+}
+
+fn usage_tokens(usage: Usage) -> MsgTokens {
+    return MsgTokens {
+        input: f64_to_bits(usage_safe(usage.non_cached_input_tokens)),
+        output: f64_to_bits(usage_safe_f64(usage_visible_output_tokens(usage))),
+        reasoning: f64_to_bits(usage_safe(usage.reasoning_tokens)),
+        cache_read: f64_to_bits(usage_safe(usage.cache_read_input_tokens)),
+        cache_write: f64_to_bits(usage_safe(usage.cache_write_input_tokens))
+    };
+}
+
+// ---- cache_ttl over Message.json native payloads ----
+
+fn usage_json_field(name: Str, json: Json) -> Option<Json> {
+    return match json {
+        Json::Obj(fields) => { usage_json_field_in(fields, name) },
+        _ => { None }
+    };
+}
+
+fn usage_json_field_index(fields: &Vec<JsonField>, name: Str) -> Option<i64> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) { return Some(i); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn usage_json_field_in(fields: Vec<JsonField>, name: Str) -> Option<Json> {
+    return match usage_json_field_index(&fields, name) {
+        Some(i) => { Some(fields[i].value) },
+        None => { None }
+    };
+}
+
+// First of two keys, in key-priority order, one consumption.
+fn usage_json_field2_in(fields: Vec<JsonField>, name1: Str, name2: Str) -> Option<Json> {
+    return match usage_json_field_index(&fields, name1) {
+        Some(i) => { Some(fields[i].value) },
+        None => {
+            match usage_json_field_index(&fields, name2) {
+                Some(i) => { Some(fields[i].value) },
+                None => { None }
+            }
+        }
+    };
+}
+
+fn usage_json_field2(name1: Str, name2: Str, json: Json) -> Option<Json> {
+    return match json {
+        Json::Obj(fields) => { usage_json_field2_in(fields, name1, name2) },
+        _ => { None }
+    };
+}
+
+// Option<f64> is not in the subset (G6); bits travel instead.
+fn usage_json_number(json: Json) -> Option<u64> {
+    return match json {
+        Json::Int(n) => { Some(f64_to_bits(n as f64)) },
+        Json::Float(bits) => { Some(bits) },
+        _ => { None }
+    };
+}
+
+fn usage_positive_field(name: Str, json: Json) -> bool {
+    return match usage_json_field(name, json) {
+        Some(v) => {
+            match usage_json_number(v) {
+                Some(bits) => { f64_from_bits(bits) > 0.0 },
+                None => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn usage_native_lookup(usage: Usage, key: Str) -> Option<Json> {
+    let i: i64 = 0;
+    while i < len(usage.native) {
+        if str_equal(usage.native[i].key, key) { return Some(usage.native[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn usage_cache_ttl(usage: Usage, key: Str) -> Option<Str> {
+    return match usage_native_lookup(usage, key) {
+        None => { None },
+        Some(raw) => { usage_cache_ttl_raw(raw) }
+    };
+}
+
+fn usage_cache_ttl_raw(raw: Json) -> Option<Str> {
+    let from_creation: Option<Str> = match usage_json_field(str_from_string("cache_creation"), raw) {
+        Some(creation) => { usage_ttl_from_creation(creation) },
+        None => { None }
+    };
+    return match from_creation {
+        Some(ttl) => { Some(ttl) },
+        None => { usage_ttl_from_details(raw) }
+    };
+}
+
+fn usage_ttl_from_creation(creation: Json) -> Option<Str> {
+    return match creation {
+        Json::Obj(fields) => {
+            if usage_positive_field(str_from_string("ephemeral_1h_input_tokens"), creation) {
+                Some(str_from_string("1h"))
+            } else if usage_positive_field(str_from_string("ephemeral_5m_input_tokens"), creation) {
+                Some(str_from_string("5m"))
+            } else {
+                None
+            }
+        },
+        _ => { None }
+    };
+}
+
+fn usage_ttl_from_details(raw: Json) -> Option<Str> {
+    let details: Option<Json> = usage_json_field2(str_from_string("input_tokens_details"), str_from_string("prompt_tokens_details"), raw);
+    return match details {
+        Some(d) => {
+            match usage_json_field(str_from_string("cache_write_tokens_details"), d) {
+                Some(writes) => { usage_ttl_from_writes(writes) },
+                None => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn usage_ttl_from_writes(writes: Json) -> Option<Str> {
+    return match writes {
+        Json::Obj(fields) => {
+            // A long-lived prefix can be followed by
+            // shorter-lived conversation history: the shorter
+            // lifetime wins.
+            if usage_positive_field(str_from_string("ttl_30m_tokens"), writes) {
+                Some(str_from_string("30m"))
+            } else if usage_positive_field(str_from_string("ttl_12h_tokens"), writes) {
+                Some(str_from_string("12h"))
+            } else {
+                None
+            }
+        },
+        _ => { None }
+    };
+}
+
+// ---- cost calculation ----
+
+struct TierEntry {
+    size_bits: u64,
+    cost: UsageCost,
+}
+
+fn usage_calculate_cost(costs: Vec<UsageCost>, usage: MsgTokens, context_tokens: Option<u64>) -> f64 {
+    let input: f64 = f64_from_bits(usage.input);
+    let cache_read: f64 = f64_from_bits(usage.cache_read);
+    let cache_write: f64 = f64_from_bits(usage.cache_write);
+    let context: f64 = match context_tokens {
+        None => { input + cache_read + cache_write },
+        Some(bits) => { usage_safe_f64(f64_from_bits(bits)) }
+    };
+    let tiers: Vec<TierEntry> = usage_tiers_sorted(costs, context);
+    let chosen: Option<UsageCost> = usage_choose_tier(costs, tiers);
+    return match chosen {
+        None => { 0.0 },
+        Some(cost) => { usage_cost_total(cost, usage) }
+    };
+}
+
+// Filter to tiers whose context size the context exceeds,
+// sorted descending by size (OCaml List.sort is stable).
+fn usage_tiers_sorted(costs: Vec<UsageCost>, context: f64) -> Vec<TierEntry> {
+    let tiers: Vec<TierEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(costs) {
+        let keep: bool = match costs[i].tier_context_size {
+            Some(bits) => { context > f64_from_bits(bits) },
+            None => { false }
+        };
+        if keep {
+            let size: f64 = usage_opt_f64(costs[i].tier_context_size);
+            tiers = usage_tier_insert(tiers, TierEntry { size_bits: f64_to_bits(size), cost: costs[i] });
+        };
+        i = i + 1;
+    }
+    return tiers;
+}
+
+// Stable insertion into descending order: insert before the
+// first strictly-smaller size, so equal sizes keep their
+// original relative order.
+fn usage_tier_insert(tiers: Vec<TierEntry>, entry: TierEntry) -> Vec<TierEntry> {
+    let out: Vec<TierEntry> = Vec::new();
+    let inserted: bool = false;
+    let i: i64 = 0;
+    while i < len(tiers) {
+        if !inserted && ocaml_compare_f64(f64_from_bits(entry.size_bits), f64_from_bits(tiers[i].size_bits)) > 0 {
+            out.push(entry);
+            inserted = true;
+        };
+        out.push(tiers[i]);
+        i = i + 1;
+    }
+    if !inserted { out.push(entry); };
+    return out;
+}
+
+fn usage_choose_tier(costs: Vec<UsageCost>, tiers: Vec<TierEntry>) -> Option<UsageCost> {
+    if len(tiers) > 0 { return Some(tiers[0].cost); };
+    let i: i64 = 0;
+    while i < len(costs) {
+        let is_default: bool = match costs[i].tier_context_size {
+            None => { true },
+            Some(bits) => { false }
+        };
+        if is_default { return Some(costs[i]); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn usage_cost_total(cost: UsageCost, usage: MsgTokens) -> f64 {
+    let input: f64 = f64_from_bits(usage.input);
+    let output: f64 = f64_from_bits(usage.output);
+    let reasoning: f64 = f64_from_bits(usage.reasoning);
+    let cache_read: f64 = f64_from_bits(usage.cache_read);
+    let cache_write: f64 = f64_from_bits(usage.cache_write);
+    let total: f64 =
+        input * usage_finite(f64_from_bits(cost.input))
+        + (output + reasoning) * usage_finite(f64_from_bits(cost.output))
+        + cache_read * usage_finite(f64_from_bits(cost.cache_read))
+        + cache_write * usage_finite(f64_from_bits(cost.cache_write));
+    return total / 1000000.0;
+}
+
+fn usage_floor(value: f64) -> f64 {
+    if value != value { return value; };
+    if value >= 4503599627370496.0 { return value; };
+    if value <= -4503599627370496.0 { return value; };
+    let t: f64 = (value as i64) as f64;
+    if t > value { return t - 1.0; };
+    return t;
+}
+
+fn usage_round_half_up(value: f64) -> f64 {
+    return usage_floor(value + 0.5);
+}
+
+fn usage_context_sized_tokens(billed: MsgTokens, context_tokens: Option<u64>) -> MsgTokens {
+    let input: f64 = f64_from_bits(billed.input);
+    let cache_read: f64 = f64_from_bits(billed.cache_read);
+    let cache_write: f64 = f64_from_bits(billed.cache_write);
+    let prompt: f64 = input + cache_read + cache_write;
+    return match context_tokens {
+        None => { billed },
+        Some(bits) => { usage_context_sized_some(billed, f64_from_bits(bits), prompt) }
+    };
+}
+
+fn usage_context_sized_some(billed: MsgTokens, context: f64, prompt: f64) -> MsgTokens {
+    let input: f64 = f64_from_bits(billed.input);
+    let cache_read: f64 = f64_from_bits(billed.cache_read);
+    let cache_write: f64 = f64_from_bits(billed.cache_write);
+    if context == prompt { return billed; };
+    if context > prompt {
+        return MsgTokens {
+            input: f64_to_bits(input + (context - prompt)),
+            output: billed.output,
+            reasoning: billed.reasoning,
+            cache_read: billed.cache_read,
+            cache_write: billed.cache_write
+        };
+    };
+    let ratio: f64 = context / prompt;
+    let read: f64 = usage_round_half_up(cache_read * ratio);
+    let write: f64 = ocaml_min_f64(context - read, usage_round_half_up(cache_write * ratio));
+    return MsgTokens {
+        input: f64_to_bits(ocaml_max_f64(0.0, context - read - write)),
+        output: billed.output,
+        reasoning: billed.reasoning,
+        cache_read: f64_to_bits(read),
+        cache_write: f64_to_bits(write)
+    };
+}
+
+fn usage_record(usage: Usage, costs: Vec<UsageCost>) -> Recorded {
+    let billed: MsgTokens = usage_tokens(usage);
+    let context_tokens: Option<u64> = match usage.context_tokens {
+        Some(bits) => { Some(f64_to_bits(usage_safe_f64(f64_from_bits(bits)))) },
+        None => { None }
+    };
+    let cost: f64 = usage_record_cost(usage, costs, billed, context_tokens);
+    return Recorded {
+        tokens: usage_context_sized_tokens(billed, context_tokens),
+        cost: f64_to_bits(cost)
+    };
+}
+
+fn usage_record_cost(usage: Usage, costs: Vec<UsageCost>, billed: MsgTokens, context_tokens: Option<u64>) -> f64 {
+    let provider_cost: Option<u64> = match usage.cost_source {
+        Some(source) => {
+            if str_equal(source, str_from_string("provider")) {
+                usage.cost_usd
+            } else {
+                None
+            }
+        },
+        None => { None }
+    };
+    return match provider_cost {
+        Some(usd_bits) => { f64_from_bits(usd_bits) },
+        None => { usage_calculate_cost(costs, billed, context_tokens) }
+    };
+}
+
+fn usage_add(a: Recorded, b: Recorded) -> Recorded {
+    return Recorded {
+        tokens: MsgTokens {
+            input: f64_to_bits(f64_from_bits(a.tokens.input) + f64_from_bits(b.tokens.input)),
+            output: f64_to_bits(f64_from_bits(a.tokens.output) + f64_from_bits(b.tokens.output)),
+            reasoning: f64_to_bits(f64_from_bits(a.tokens.reasoning) + f64_from_bits(b.tokens.reasoning)),
+            cache_read: f64_to_bits(f64_from_bits(a.tokens.cache_read) + f64_from_bits(b.tokens.cache_read)),
+            cache_write: f64_to_bits(f64_from_bits(a.tokens.cache_write) + f64_from_bits(b.tokens.cache_write))
+        },
+        cost: f64_to_bits(f64_from_bits(a.cost) + f64_from_bits(b.cost))
+    };
+}

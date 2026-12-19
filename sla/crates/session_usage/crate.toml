@@ -1,0 +1,4 @@
+name = "session_usage"
+deps = ["str_util", "float_bits_util", "message"]
+entry = "src/session_usage.sla"
+oracle = "lib/session_usage.ml (+ Message.tokens/json from lib/message.ml)"

@@ -49,4 +49,5 @@ members = [
     "oauth_page",
     "drive_manifest",
     "websocket",
+    "session_usage",
 ]

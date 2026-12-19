@@ -1,0 +1,242 @@
+// Differential harness for session_usage. Floats are dumped
+// as IEEE-754 bit patterns (NaN canonicalized to "nan": NaN
+// payloads are unobservable in SLA, GAPS.md G6).
+@import "../src/session_usage.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn f64_dump(x: f64) -> Str {
+    if x != x { return lit("nan"); };
+    return u64_hex(f64_to_bits(x));
+}
+
+fn u64_hex(n: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let d: u64 = (n >> (shift as u64)) & 15;
+        if d < 10 { out.push((48 + d as i64) as u8); } else { out.push((87 + d as i64) as u8); };
+        shift = shift - 4;
+    }
+    return str_from_vec(out);
+}
+
+fn bits_dump(bits: u64) -> Str {
+    return f64_dump(f64_from_bits(bits));
+}
+
+fn tokens_dump(t: MsgTokens) -> Str {
+    let out: Str = str_cat(lit("in="), bits_dump(t.input));
+    out = str_cat(out, lit(",out="));
+    out = str_cat(out, bits_dump(t.output));
+    out = str_cat(out, lit(",rs="));
+    out = str_cat(out, bits_dump(t.reasoning));
+    out = str_cat(out, lit(",cr="));
+    out = str_cat(out, bits_dump(t.cache_read));
+    out = str_cat(out, lit(",cw="));
+    out = str_cat(out, bits_dump(t.cache_write));
+    return out;
+}
+
+fn recorded_dump(r: Recorded) -> Str {
+    let out: Str = str_cat(lit("cost="), bits_dump(r.cost));
+    out = str_cat(out, lit("|"));
+    out = str_cat(out, tokens_dump(r.tokens));
+    return out;
+}
+
+fn opt_str_dump(o: Option<Str>) -> Str {
+    return match o {
+        Some(s) => { str_cat(str_cat(lit("Some("), s), lit(")")) },
+        None => { lit("None") }
+    };
+}
+
+fn line2(label: string, value: Str) {
+    str_println(str_cat(str_cat(lit(label), lit("=")), value));
+}
+
+fn some_f(x: f64) -> Option<u64> {
+    return Some(f64_to_bits(x));
+}
+
+fn usage_with(input: Option<u64>, output: Option<u64>, reasoning: Option<u64>, cr: Option<u64>, cw: Option<u64>) -> Usage {
+    let u: Usage = usage_empty();
+    u.non_cached_input_tokens = input;
+    u.output_tokens = output;
+    u.reasoning_tokens = reasoning;
+    u.cache_read_input_tokens = cr;
+    u.cache_write_input_tokens = cw;
+    return u;
+}
+
+fn cost(tier: Option<u64>, input: f64, output: f64, cr: f64, cw: f64) -> UsageCost {
+    return UsageCost {
+        tier_context_size: tier,
+        input: f64_to_bits(input),
+        output: f64_to_bits(output),
+        cache_read: f64_to_bits(cr),
+        cache_write: f64_to_bits(cw)
+    };
+}
+
+fn costs0() -> Vec<UsageCost> {
+    let v: Vec<UsageCost> = Vec::new();
+    return v;
+}
+
+fn costs1(a: UsageCost) -> Vec<UsageCost> {
+    let v: Vec<UsageCost> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn costs2(a: UsageCost, b: UsageCost) -> Vec<UsageCost> {
+    let v: Vec<UsageCost> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn costs3(a: UsageCost, b: UsageCost, c: UsageCost) -> Vec<UsageCost> {
+    let v: Vec<UsageCost> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn tokens_of(input: f64, output: f64, reasoning: f64, cr: f64, cw: f64) -> MsgTokens {
+    return MsgTokens {
+        input: f64_to_bits(input),
+        output: f64_to_bits(output),
+        reasoning: f64_to_bits(reasoning),
+        cache_read: f64_to_bits(cr),
+        cache_write: f64_to_bits(cw)
+    };
+}
+
+fn main() {
+    tokens_cases();
+    ttl_cases();
+    cost_cases();
+    sized_cases();
+    record_cases();
+}
+
+fn tokens_cases() {
+    line2("tokens_empty", tokens_dump(usage_tokens(usage_empty())));
+    line2("tokens_basic", tokens_dump(usage_tokens(usage_with(some_f(100.0), some_f(50.0), some_f(20.0), some_f(30.0), some_f(10.0)))));
+    line2("tokens_neg", tokens_dump(usage_tokens(usage_with(some_f(-5.0), some_f(10.0), some_f(30.0), some_f(-1.0), None))));
+    line2("tokens_inf", tokens_dump(usage_tokens(usage_with(some_f(1.0 / 0.0), some_f(1.0 / 0.0), some_f(1.0 / 0.0), some_f(-1.0 / 0.0), some_f(0.0 / 0.0)))));
+    line2("visible_basic", f64_dump(usage_visible_output_tokens(usage_with(None, some_f(50.0), some_f(20.0), None, None))));
+    line2("visible_neg", f64_dump(usage_visible_output_tokens(usage_with(None, some_f(10.0), some_f(30.0), None, None))));
+    line2("visible_inf_inf", f64_dump(usage_visible_output_tokens(usage_with(None, some_f(1.0 / 0.0), some_f(1.0 / 0.0), None, None))));
+    line2("visible_nan", f64_dump(usage_visible_output_tokens(usage_with(None, some_f(0.0 / 0.0), None, None, None))));
+    line2("visible_none", f64_dump(usage_visible_output_tokens(usage_empty())));
+}
+
+fn jfield_s(key: string, value: Json) -> JsonField {
+    return JsonField { key: lit(key), value: value };
+}
+
+fn jobj1(k: string, v: Json) -> Json {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(jfield_s(k, v));
+    return Json::Obj(f);
+}
+
+fn jobj2(k1: string, v1: Json, k2: string, v2: Json) -> Json {
+    let f: Vec<JsonField> = Vec::new();
+    f.push(jfield_s(k1, v1));
+    f.push(jfield_s(k2, v2));
+    return Json::Obj(f);
+}
+
+fn usage_native(raw: Json) -> Usage {
+    let u: Usage = usage_empty();
+    let native: Vec<NativePair> = Vec::new();
+    native.push(NativePair { key: lit("anthropic"), value: raw });
+    u.native = native;
+    return u;
+}
+
+fn ttl_case(label: string, raw: Json) {
+    line2(label, opt_str_dump(usage_cache_ttl(usage_native(raw), lit("anthropic"))));
+}
+
+fn ttl_cases() {
+    line2("ttl_missing_key", opt_str_dump(usage_cache_ttl(usage_empty(), lit("anthropic"))));
+    ttl_case("ttl_1h", jobj1("cache_creation", jobj1("ephemeral_1h_input_tokens", Json::Int(5))));
+    ttl_case("ttl_5m", jobj1("cache_creation", jobj1("ephemeral_5m_input_tokens", Json::Float(f64_to_bits(2.5)))));
+    ttl_case("ttl_1h_wins", jobj1("cache_creation", jobj2("ephemeral_5m_input_tokens", Json::Int(5), "ephemeral_1h_input_tokens", Json::Int(1))));
+    ttl_case("ttl_zero", jobj1("cache_creation", jobj1("ephemeral_1h_input_tokens", Json::Int(0))));
+    ttl_case("ttl_neg", jobj1("cache_creation", jobj1("ephemeral_1h_input_tokens", Json::Float(f64_to_bits(-3.0)))));
+    ttl_case("ttl_creation_nonobj", jobj1("cache_creation", Json::Int(7)));
+    ttl_case("ttl_details_30m", jobj1("input_tokens_details", jobj1("cache_write_tokens_details", jobj1("ttl_30m_tokens", Json::Int(1)))));
+    ttl_case("ttl_details_12h", jobj1("prompt_tokens_details", jobj1("cache_write_tokens_details", jobj1("ttl_12h_tokens", Json::Int(1)))));
+    ttl_case("ttl_details_both", jobj1("input_tokens_details", jobj1("cache_write_tokens_details", jobj2("ttl_12h_tokens", Json::Int(9), "ttl_30m_tokens", Json::Int(9)))));
+    ttl_case("ttl_details_nonobj", jobj1("input_tokens_details", Json::Text(lit("x"))));
+    ttl_case("ttl_raw_nonobj", Json::Int(3));
+    ttl_case("ttl_string_val", jobj1("cache_creation", jobj1("ephemeral_1h_input_tokens", Json::Text(lit("5")))));
+}
+
+fn cost_cases() {
+    let t: MsgTokens = tokens_of(1000000.0, 500000.0, 100000.0, 200000.0, 50000.0);
+    line2("cost_none", f64_dump(usage_calculate_cost(costs0(), t, None)));
+    line2("cost_default", f64_dump(usage_calculate_cost(costs1(cost(None, 3.0, 15.0, 0.3, 3.75)), t, None)));
+    line2("cost_tier_miss", f64_dump(usage_calculate_cost(costs2(cost(None, 3.0, 15.0, 0.3, 3.75), cost(some_f(2000000.0), 6.0, 30.0, 0.6, 7.5)), t, None)));
+    line2("cost_tier_hit", f64_dump(usage_calculate_cost(costs2(cost(None, 3.0, 15.0, 0.3, 3.75), cost(some_f(1000000.0), 6.0, 30.0, 0.6, 7.5)), t, None)));
+    line2("cost_tier_boundary", f64_dump(usage_calculate_cost(costs2(cost(None, 3.0, 15.0, 0.3, 3.75), cost(some_f(1250000.0), 6.0, 30.0, 0.6, 7.5)), t, None)));
+    line2("cost_two_tiers", f64_dump(usage_calculate_cost(costs3(cost(None, 1.0, 1.0, 1.0, 1.0), cost(some_f(500000.0), 2.0, 2.0, 2.0, 2.0), cost(some_f(1000000.0), 4.0, 4.0, 4.0, 4.0)), t, None)));
+    line2("cost_tier_nan", f64_dump(usage_calculate_cost(costs3(cost(some_f(500000.0), 2.0, 2.0, 2.0, 2.0), cost(Some(9221120237041090560), 8.0, 8.0, 8.0, 8.0), cost(None, 1.0, 1.0, 1.0, 1.0)), t, None)));
+    line2("cost_tier_tie", f64_dump(usage_calculate_cost(costs3(cost(some_f(500000.0), 2.0, 2.0, 2.0, 2.0), cost(some_f(500000.0), 8.0, 8.0, 8.0, 8.0), cost(None, 1.0, 1.0, 1.0, 1.0)), t, None)));
+    line2("cost_no_default", f64_dump(usage_calculate_cost(costs1(cost(some_f(999999999.0), 6.0, 30.0, 0.6, 7.5)), t, None)));
+    line2("cost_ctx_some", f64_dump(usage_calculate_cost(costs2(cost(None, 3.0, 15.0, 0.3, 3.75), cost(some_f(1000000.0), 6.0, 30.0, 0.6, 7.5)), t, some_f(10.0))));
+    line2("cost_ctx_neg", f64_dump(usage_calculate_cost(costs1(cost(None, 3.0, 15.0, 0.3, 3.75)), t, some_f(-5.0))));
+    line2("cost_inf_price", f64_dump(usage_calculate_cost(costs1(cost(None, 1.0 / 0.0, 0.0 / 0.0, 0.3, 3.75)), t, None)));
+}
+
+fn sized_cases() {
+    let billed: MsgTokens = tokens_of(10.0, 7.0, 3.0, 5.0, 5.0);
+    line2("sized_none", tokens_dump(usage_context_sized_tokens(billed, None)));
+    line2("sized_equal", tokens_dump(usage_context_sized_tokens(billed, some_f(20.0))));
+    line2("sized_greater", tokens_dump(usage_context_sized_tokens(billed, some_f(35.0))));
+    line2("sized_half", tokens_dump(usage_context_sized_tokens(billed, some_f(10.0))));
+    line2("sized_zero", tokens_dump(usage_context_sized_tokens(billed, some_f(0.0))));
+    line2("sized_neg", tokens_dump(usage_context_sized_tokens(billed, some_f(-10.0))));
+    line2("sized_prompt0", tokens_dump(usage_context_sized_tokens(tokens_of(0.0, 7.0, 3.0, 0.0, 0.0), some_f(5.0))));
+    line2("sized_round", tokens_dump(usage_context_sized_tokens(tokens_of(3.0, 0.0, 0.0, 3.0, 3.0), some_f(6.0))));
+    line2("round_half_up_25", f64_dump(usage_round_half_up(2.5)));
+    line2("round_half_up_neg", f64_dump(usage_round_half_up(-2.5)));
+    line2("round_half_up_big", f64_dump(usage_round_half_up(4503599627370496.0)));
+}
+
+fn record_cases() {
+    let costs: Vec<UsageCost> = costs1(cost(None, 3.0, 15.0, 0.3, 3.75));
+    let u: Usage = usage_with(some_f(100.0), some_f(50.0), some_f(20.0), some_f(30.0), some_f(10.0));
+    line2("record_estimate", recorded_dump(usage_record(u, costs)));
+    let u2: Usage = usage_with(some_f(100.0), some_f(50.0), some_f(20.0), some_f(30.0), some_f(10.0));
+    u2.cost_source = Some(lit("provider"));
+    u2.cost_usd = some_f(0.0);
+    line2("record_provider_zero", recorded_dump(usage_record(u2, costs)));
+    let u3: Usage = usage_with(some_f(100.0), some_f(50.0), some_f(20.0), some_f(30.0), some_f(10.0));
+    u3.cost_source = Some(lit("provider"));
+    u3.cost_usd = some_f(-2.5);
+    u3.context_tokens = some_f(70.0);
+    line2("record_provider_neg_ctx", recorded_dump(usage_record(u3, costs)));
+    let u4: Usage = usage_with(some_f(100.0), some_f(50.0), some_f(20.0), some_f(30.0), some_f(10.0));
+    u4.cost_source = Some(lit("provider"));
+    line2("record_provider_nousd", recorded_dump(usage_record(u4, costs)));
+    let u5: Usage = usage_with(some_f(100.0), some_f(50.0), some_f(20.0), some_f(30.0), some_f(10.0));
+    u5.cost_source = Some(lit("estimate"));
+    u5.cost_usd = some_f(99.0);
+    u5.context_tokens = some_f(1000.0);
+    line2("record_estimate_ctx", recorded_dump(usage_record(u5, costs)));
+    let r1: Recorded = usage_record(u, costs);
+    let r2: Recorded = usage_record(u2, costs);
+    line2("add_basic", recorded_dump(usage_add(r1, r2)));
+    let rinf: Recorded = Recorded { tokens: tokens_of(1.0 / 0.0, 0.0, 0.0, 0.0, 0.0), cost: f64_to_bits(1.0 / 0.0) };
+    let r1b: Recorded = usage_record(u, costs);
+    line2("add_inf", recorded_dump(usage_add(r1b, rinf)));
+}
