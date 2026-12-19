@@ -1013,6 +1013,43 @@ let create_state ?width ?height ?agent ?model ?provider ?variant
     ~themes:data.themes
     ~theme_name:data.theme_name ~theme_mode:data.theme_mode tui
 
+(* Sidebar Context is reactive in the original (context.tsx memo
+   over the message list): each step finish lands usage on the
+   assistant message and the tokens/percent/cost rows update
+   mid-turn, not only when the turn settles. The drive ticker
+   calls this on its tick; unchanged usage returns the same
+   state so the draw skip still applies. *)
+let refresh_sidebar_usage state data =
+  let tui = Tui_app.tui state in
+  let tokens, cost, last_model = usage_of_session tui.Tui.session in
+  let limit =
+    match last_model with
+    | Some m ->
+        List.assoc_opt (m.Message.providerID ^ "/" ^ m.Message.id)
+          data.context_limits
+    | None -> None
+  in
+  let limit = match limit with Some _ -> limit | None -> tui.Tui.context_limit in
+  let percent =
+    match (tokens, limit) with
+    | Some tokens, Some limit when limit > 0 ->
+        Some
+          (int_of_float
+             (Float.round (float_of_int tokens /. float_of_int limit *. 100.)))
+    | _ -> None
+  in
+  let sidebar = state.Tui_app.sidebar in
+  if sidebar.Tui_sidebar.tokens = tokens
+     && sidebar.Tui_sidebar.percent = percent
+     && sidebar.Tui_sidebar.cost = cost
+  then state
+  else
+    {
+      state with
+      Tui_app.sidebar =
+        { sidebar with Tui_sidebar.tokens; percent; cost };
+    }
+
 (* Refresh the caller-fed snapshots in place (catalog/store may
    have changed under a running turn); dialog and input survive.
    The diff viewer's session-local picks (base/source/detail and
@@ -2272,6 +2309,7 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
                       ~finally:(fun () -> Mutex.unlock draw_mutex)
                       (fun () ->
                         state := Tui_app.apply_goal_changed !state;
+                        state := refresh_sidebar_usage !state data;
                         let now = Unix.gettimeofday () in
                         if now -. !last_tick_at >= 0.04 then begin
                           last_tick_at := now;
