@@ -1,0 +1,4 @@
+name = "project_id"
+deps = ["str_util"]
+entry = "src/project_id.sla"
+oracle = "lib/project_id.ml (real module; resolve driven over temp dirs)"

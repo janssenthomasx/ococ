@@ -1,0 +1,382 @@
+// Project_id -- SLA port of lib/project_id.ml: project ID
+// resolution for the x-opencode-project header. A git checkout is
+// identified by sha1("git-remote:<host>/<path>") of its origin
+// remote, else the cached id in <git-dir>/opencode, else the root
+// commit, else sha1("directory:<dir>").
+//
+// Pure surface ported in full: sha1_hex (FIPS 180-1; the OCaml
+// original uses Int32 arithmetic, ported here with u64 values
+// masked to 32 bits, GAPS.md G24), normalize_remote, the
+// git-config origin parse, the cached-id parse, and the resolve
+// decision tree. Filesystem/process effects (read_file,
+// Sys.file_exists/is_directory, Unix.realpath, the git
+// rev-list spawn) have no SLA runtime surface yet (GAPS.md G13,
+// G25): they enter as injected facts (PiFacts / PiGitDir), so the
+// decision logic stays behavior-identical and the harness drives
+// it with the same scenarios the oracle builds on disk.
+@import "../../str_util/src/str_util.sla"
+
+fn pi_lit(s: string) -> Str { return str_from_string(s); }
+
+// --- SHA-1 (Project_id.sha1_hex) ---
+
+fn pi_rol(x: u64, n: u64) -> u64 {
+    return (((x << n) | (x >> (32 - n))) & 4294967295);
+}
+
+fn pi_add(a: u64, b: u64) -> u64 { return (a + b) & 4294967295; }
+
+fn pi_msg_byte(text: Str, total: u64, i: u64) -> u64 {
+    if i < text.len { return str_byte(text, i) as u64; };
+    if i == text.len { return 128; };
+    if i + 8 >= total {
+        let bitlen: u64 = text.len * 8;
+        let shift: u64 = (total - 1 - i) * 8;
+        return (bitlen >> shift) & 255;
+    };
+    return 0;
+}
+
+fn pi_w_at(w: Vec<u64>, i: i64) -> u64 { return w[i]; }
+
+fn pi_hex8(x: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 8 {
+        let d: u64 = (x >> ((7 - i) * 4 as u64)) & 15;
+        if d < 10 { out.push((48 + d) as u8); } else { out.push((87 + d) as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pi_sha1_hex(text: Str) -> Str {
+    let len: u64 = text.len;
+    let pad_len: u64 = (56 + 64 - ((len + 1) % 64)) % 64;
+    let total: u64 = len + 1 + pad_len + 8;
+    let h: Vec<u64> = Vec::new();
+    h.push(1732584193);
+    h.push(4023233417);
+    h.push(2562383102);
+    h.push(271733878);
+    h.push(3285377520);
+    let block: u64 = 0;
+    while block * 64 < total {
+        let w: Vec<u64> = Vec::new();
+        let i: i64 = 0;
+        while i < 16 {
+            let o: u64 = block * 64 + (i as u64) * 4;
+            let v: u64 = (pi_msg_byte(text, total, o) << 24)
+                | (pi_msg_byte(text, total, o + 1) << 16)
+                | (pi_msg_byte(text, total, o + 2) << 8)
+                | pi_msg_byte(text, total, o + 3);
+            w.push(v);
+            i = i + 1;
+        }
+        while i < 80 {
+            let x: u64 = pi_w_at(w, i - 3) ^ pi_w_at(w, i - 8)
+                ^ pi_w_at(w, i - 14) ^ pi_w_at(w, i - 16);
+            w.push(pi_rol(x, 1));
+            i = i + 1;
+        }
+        let a: u64 = h[0];
+        let b: u64 = h[1];
+        let c: u64 = h[2];
+        let d: u64 = h[3];
+        let e: u64 = h[4];
+        let j: i64 = 0;
+        while j < 80 {
+            let f: u64 = 0;
+            let k: u64 = 0;
+            if j < 20 {
+                f = (b & c) | ((b ^ 4294967295) & d);
+                k = 1518500249;
+            } else if j < 40 {
+                f = b ^ c ^ d;
+                k = 1859775393;
+            } else if j < 60 {
+                f = (b & c) | (b & d) | (c & d);
+                k = 2400959708;
+            } else {
+                f = b ^ c ^ d;
+                k = 3395469782;
+            };
+            let tmp: u64 = pi_add(pi_add(pi_add(pi_add(pi_rol(a, 5), f), e), k), w[j]);
+            e = d;
+            d = c;
+            c = pi_rol(b, 30);
+            b = a;
+            a = tmp;
+            j = j + 1;
+        }
+        let nh: Vec<u64> = Vec::new();
+        nh.push(pi_add(h[0], a));
+        nh.push(pi_add(h[1], b));
+        nh.push(pi_add(h[2], c));
+        nh.push(pi_add(h[3], d));
+        nh.push(pi_add(h[4], e));
+        h = nh;
+        block = block + 1;
+    }
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < 5 {
+        out = str_cat(out, pi_hex8(h[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// --- string helpers (OCaml String.trim / lowercase_ascii) ---
+
+fn pi_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+fn pi_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && pi_is_trim_byte(str_byte(s, lo)) { lo = lo + 1; };
+    let hi: u64 = s.len;
+    while hi > lo && pi_is_trim_byte(str_byte(s, hi - 1)) { hi = hi - 1; };
+    return str_sub(s, lo, hi - lo);
+}
+
+fn pi_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pi_sub_eq(s: Str, start: u64, lit: string) -> bool {
+    let l: Str = pi_lit(lit);
+    if start + l.len > s.len { return false; };
+    return str_equal(str_sub(s, start, l.len), l);
+}
+
+fn pi_strip_leading_slashes(s: Str) -> Str {
+    let i: u64 = 0;
+    while i < s.len && str_byte(s, i) == 47 { i = i + 1; };
+    return str_sub(s, i, s.len - i);
+}
+
+fn pi_strip_trailing_slashes(s: Str) -> Str {
+    let hi: u64 = s.len;
+    while hi > 0 && str_byte(s, hi - 1) == 47 { hi = hi - 1; };
+    return str_sub(s, 0, hi);
+}
+
+fn pi_parts(host: Str, name: Str) -> Option<Str> {
+    let n: Str = pi_strip_trailing_slashes(pi_strip_leading_slashes(name));
+    if n.len >= 4 && pi_sub_eq(n, n.len - 4, ".git") {
+        n = pi_strip_trailing_slashes(str_sub(n, 0, n.len - 4));
+    };
+    if host.len == 0 || n.len == 0 { return None; };
+    return Some(str_cat(str_cat(pi_lowercase(host), pi_lit("/")), n));
+}
+
+fn pi_rindex_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = (s.len as i64) - 1;
+    while i >= 0 {
+        if str_byte(s, i as u64) == byte { return i; };
+        i = i - 1;
+    }
+    return -1;
+}
+
+// Project_id.normalize_remote: host lowercased, pathname without
+// leading/trailing slashes or a trailing .git.
+fn pi_normalize_remote(value: Str) -> Option<Str> {
+    let v: Str = pi_trim(value);
+    if v.len == 0 { return None; };
+    let colon: i64 = str_find_byte(v, 0, 58);
+    if colon < 0 { return None; };
+    let scheme: Str = str_sub(v, 0, colon as u64);
+    let rest: Str = str_sub(v, (colon + 1) as u64, v.len - (colon + 1) as u64);
+    if rest.len >= 2 && pi_sub_eq(rest, 0, "//") {
+        if str_equal(scheme, pi_lit("file")) { return None; };
+        let ap: Str = str_sub(rest, 2, rest.len - 2);
+        let slash: i64 = str_find_byte(ap, 0, 47);
+        if slash < 0 { return None; };
+        let authority: Str = str_sub(ap, 0, slash as u64);
+        let host: Str = authority;
+        let at: i64 = pi_rindex_byte(authority, 64);
+        if at >= 0 {
+            host = str_sub(authority, (at + 1) as u64, authority.len - (at + 1) as u64);
+        };
+        let port: i64 = str_find_byte(host, 0, 58);
+        if port >= 0 { host = str_sub(host, 0, port as u64); };
+        return pi_parts(host, str_sub(ap, slash as u64, ap.len - slash as u64));
+    };
+    // scp-like [user@]host:path
+    let at: i64 = pi_rindex_byte(scheme, 64);
+    if at >= 0 {
+        return pi_parts(str_sub(scheme, (at + 1) as u64, scheme.len - (at + 1) as u64), rest);
+    };
+    return pi_parts(scheme, rest);
+}
+
+// --- git config / cached id parses (read_file injected) ---
+
+fn pi_split_lines(text: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < text.len {
+        if str_byte(text, i) == 10 {
+            out.push(str_sub(text, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(text, start, text.len - start));
+    return out;
+}
+
+// Project_id.origin_url over the config file text.
+fn pi_origin_url_of_text(text: Str) -> Option<Str> {
+    let lines: Vec<Str> = pi_split_lines(text);
+    let in_origin: bool = false;
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = pi_trim(lines[i]);
+        if line.len > 0 && str_byte(line, 0) == 91 {
+            in_origin = str_equal(line, pi_lit("[remote \"origin\"]"));
+        } else if in_origin {
+            let eq: i64 = str_find_byte(line, 0, 61);
+            if eq >= 0 && str_equal(pi_trim(str_sub(line, 0, eq as u64)), pi_lit("url")) {
+                return Some(pi_trim(str_sub(line, (eq + 1) as u64, line.len - (eq + 1) as u64)));
+            };
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn pi_origin_url(config_text: Option<Str>) -> Option<Str> {
+    return match config_text {
+        Some(text) => { pi_origin_url_of_text(text) },
+        None => { None }
+    };
+}
+
+fn pi_cached_id(cached_text: Option<Str>) -> Option<Str> {
+    return match cached_text {
+        Some(text) => {
+            let v: Str = pi_trim(text);
+            if v.len == 0 { None } else { Some(v) }
+        },
+        None => { None }
+    };
+}
+
+// --- Filename helpers (OCaml Filename on Unix) ---
+
+fn pi_concat(dir: Str, name: Str) -> Str {
+    if name.len > 0 && str_byte(name, 0) == 47 { return name; };
+    if dir.len == 0 { return name; };
+    if str_byte(dir, dir.len - 1) == 47 { return str_cat(dir, name); };
+    return str_cat(str_cat(dir, pi_lit("/")), name);
+}
+
+fn pi_dirname(path: Str) -> Str {
+    if path.len == 0 { return pi_lit("."); };
+    let hi: u64 = path.len;
+    while hi > 1 && str_byte(path, hi - 1) == 47 { hi = hi - 1; };
+    let s: Str = str_sub(path, 0, hi);
+    let slash: i64 = pi_rindex_byte(s, 47);
+    if slash < 0 { return pi_lit("."); };
+    if slash == 0 { return pi_lit("/"); };
+    let hi2: u64 = slash as u64;
+    while hi2 > 1 && str_byte(s, hi2 - 1) == 47 { hi2 = hi2 - 1; };
+    return str_sub(s, 0, hi2);
+}
+
+fn pi_is_relative(path: Str) -> bool {
+    return path.len == 0 || str_byte(path, 0) != 47;
+}
+
+// --- git dir resolution over injected filesystem facts ---
+
+struct PiGitDir {
+    root: Str,
+    git_dir: Str,
+}
+
+// One ancestor level's .git probe result.
+struct PiMarker {
+    root: Str,
+    git_is_dir: bool,
+    git_file_text: Option<Str>,
+}
+
+// Project_id.find_marker + git_dir_of: markers are the ancestor
+// probes from the (realpath-resolved) directory upward; the first
+// existing .git wins. realpath failure falls back to the raw
+// directory in the original, so callers pass the resolved value.
+fn pi_git_dir_of(markers: Vec<PiMarker>) -> Option<PiGitDir> {
+    if len(markers) == 0 { return None; };
+    let m: PiMarker = markers[0];
+    let git: Str = pi_concat(m.root, pi_lit(".git"));
+    if m.git_is_dir {
+        return Some(PiGitDir { root: m.root, git_dir: git });
+    };
+    return match m.git_file_text {
+        Some(text) => {
+            let t: Str = pi_trim(text);
+            if t.len > 8 && pi_sub_eq(t, 0, "gitdir: ") {
+                let path: Str = pi_trim(str_sub(t, 8, t.len - 8));
+                if pi_is_relative(path) {
+                    Some(PiGitDir { root: m.root, git_dir: pi_concat(m.root, path) })
+                } else {
+                    Some(PiGitDir { root: m.root, git_dir: path })
+                }
+            } else {
+                Some(PiGitDir { root: m.root, git_dir: git })
+            }
+        },
+        None => { Some(PiGitDir { root: m.root, git_dir: git }) }
+    };
+}
+
+fn pi_origin_normalized(git: Option<PiGitDir>, config_text: Option<Str>) -> Option<Str> {
+    return match git {
+        Some(g) => {
+            return match pi_origin_url(config_text) {
+                Some(url) => { pi_normalize_remote(url) },
+                None => { None }
+            };
+        },
+        None => { None }
+    };
+}
+
+// Project_id.resolve: root_commit_line is the trimmed first line
+// of `git rev-list --max-parents=0 HEAD` ("" on failure); the
+// original accepts it only at exactly 40 chars.
+fn pi_resolve(directory: Str, git: Option<PiGitDir>, config_text: Option<Str>, cached_text: Option<Str>, root_commit_line: Str) -> Str {
+    return match git {
+        Some(g) => {
+            return match pi_origin_normalized(Some(g), config_text) {
+                Some(normalized) => { pi_sha1_hex(str_cat(pi_lit("git-remote:"), normalized)) },
+                None => {
+                    return match pi_cached_id(cached_text) {
+                        Some(id) => { id },
+                        None => {
+                            if root_commit_line.len == 40 {
+                                root_commit_line
+                            } else {
+                                pi_sha1_hex(str_cat(pi_lit("directory:"), g.root))
+                            }
+                        }
+                    };
+                }
+            };
+        },
+        None => { pi_sha1_hex(str_cat(pi_lit("directory:"), directory)) }
+    };
+}

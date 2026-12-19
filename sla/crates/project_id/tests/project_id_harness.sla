@@ -1,0 +1,133 @@
+// Differential harness for project_id.
+@import "../src/project_id.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92); out.push(92);
+        } else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn line(label: Str, value: Str) {
+    str_print(label);
+    str_print(lit("="));
+    str_print(esc(value));
+    println("");
+}
+
+fn opt_line(label: string, value: Option<Str>) {
+    let l: Str = lit(label);
+    match value {
+        Some(v) => { line(l, v) },
+        None => { line(l, lit("<none>")) }
+    };
+}
+
+fn sha_case(label: string, text: Str) { line(lit(label), pi_sha1_hex(text)); }
+
+fn norm_case(label: string, value: string) {
+    opt_line(label, pi_normalize_remote(lit(value)));
+}
+
+fn rep(byte: u8, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n { v.push(byte); i = i + 1; };
+    return str_from_vec(v);
+}
+
+fn main() {
+    sha_case("sha_empty", lit(""));
+    sha_case("sha_abc", lit("abc"));
+    sha_case("sha_56", lit("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"));
+    sha_case("sha_1000a", rep(97, 1000));
+    sha_case("sha_55a", rep(97, 55));
+    sha_case("sha_64a", rep(97, 64));
+    sha_case("sha_remote", lit("git-remote:github.com/foo/bar"));
+
+    norm_case("norm_https", "https://github.com/Foo/Bar.git");
+    norm_case("norm_scp", "git@github.com:Foo/Bar.git");
+    norm_case("norm_ssh_port", "ssh://git@GitHub.COM:22/foo/bar/");
+    norm_case("norm_user_port", "https://user@host.xz:8080/a/b.git/");
+    norm_case("norm_file", "file:///tmp/x");
+    norm_case("norm_hostpath", "host:path");
+    norm_case("norm_ab", "a:b/c");
+    norm_case("norm_empty", "");
+    norm_case("norm_spaces", "  https://h/p  ");
+    norm_case("norm_nopath", "https://h");
+    norm_case("norm_rootpath", "https://h/");
+    norm_case("norm_scp_empty", "git@h:");
+    norm_case("norm_dotgit_only", "https://h/.git");
+    norm_case("norm_nocolon", "noslash");
+    norm_case("norm_dblslash", "https://h/a//");
+    norm_case("norm_drive", "C:\\x");
+    norm_case("norm_git_suffix_mid", "https://h/a.git/b");
+    norm_case("norm_at_in_path", "https://h/a@b/c");
+    norm_case("norm_scp_at2", "a@b@c:path/x");
+
+    opt_line("origin_basic", pi_origin_url_of_text(lit("[remote \"origin\"]\n\turl = https://github.com/foo/bar.git\n")));
+    opt_line("origin_upstream_first", pi_origin_url_of_text(lit("[remote \"upstream\"]\nurl = https://up/x\n[remote \"origin\"]\nurl = git@github.com:foo/bar.git\n")));
+    opt_line("origin_no_section", pi_origin_url_of_text(lit("url = https://x/y\n")));
+    opt_line("origin_nospace", pi_origin_url_of_text(lit("[remote \"origin\"]\nurl=https://x/y\n")));
+    opt_line("origin_urlx", pi_origin_url_of_text(lit("[remote \"origin\"]\nurlx = https://x/y\n")));
+    opt_line("origin_section_trailing", pi_origin_url_of_text(lit("[remote \"origin\"]  \nurl = https://x/y\n")));
+    opt_line("origin_other_key_first", pi_origin_url_of_text(lit("[remote \"origin\"]\nfetch = +refs/*\nurl = https://x/y\n")));
+    opt_line("origin_core_after", pi_origin_url_of_text(lit("[remote \"origin\"]\nurl = https://x/y\n[core]\nurl = https://z/w\n")));
+    opt_line("origin_eq_in_url", pi_origin_url_of_text(lit("[remote \"origin\"]\nurl = https://x/y?a=b\n")));
+    opt_line("origin_empty", pi_origin_url_of_text(lit("")));
+
+    opt_line("cached_trim", pi_cached_id(Some(lit(" abc123 \n"))));
+    opt_line("cached_empty", pi_cached_id(Some(lit(""))));
+    opt_line("cached_blank", pi_cached_id(Some(lit("  \n"))));
+    opt_line("cached_none", pi_cached_id(None));
+
+    // git_dir_of over injected markers (oracle builds the same
+    // shapes on disk under /tmp/ococ-pi-oracle-*).
+    let ms: Vec<PiMarker> = Vec::new();
+    ms.push(PiMarker { root: lit("/tmp/ococ-pi-oracle-a"), git_is_dir: true, git_file_text: None });
+    gd_line("gd_dir", pi_git_dir_of(ms));
+    let ms2: Vec<PiMarker> = Vec::new();
+    ms2.push(PiMarker { root: lit("/tmp/ococ-pi-oracle-b"), git_is_dir: false, git_file_text: Some(lit("gitdir: ../.git/modules/b\n")) });
+    gd_line("gd_file_rel", pi_git_dir_of(ms2));
+    let ms3: Vec<PiMarker> = Vec::new();
+    ms3.push(PiMarker { root: lit("/tmp/ococ-pi-oracle-c"), git_is_dir: false, git_file_text: Some(lit("gitdir: /abs/gitdir\n")) });
+    gd_line("gd_file_abs", pi_git_dir_of(ms3));
+    let ms4: Vec<PiMarker> = Vec::new();
+    ms4.push(PiMarker { root: lit("/tmp/ococ-pi-oracle-d"), git_is_dir: false, git_file_text: Some(lit("junk\n")) });
+    gd_line("gd_file_junk", pi_git_dir_of(ms4));
+    let ms5: Vec<PiMarker> = Vec::new();
+    gd_line("gd_none", pi_git_dir_of(ms5));
+
+    // resolve scenarios matching the oracle's temp dirs.
+    let g_a: Option<PiGitDir> = Some(PiGitDir { root: lit("/tmp/ococ-pi-oracle-a"), git_dir: lit("/tmp/ococ-pi-oracle-a/.git") });
+    line(lit("resolve_origin"), pi_resolve(lit("/tmp/ococ-pi-oracle-a"), g_a, Some(lit("[remote \"origin\"]\nurl = https://github.com/Foo/Bar.git\n")), None, lit("")));
+    line(lit("resolve_cached"), pi_resolve(lit("/tmp/ococ-pi-oracle-a"), g_a, Some(lit("[core]\nbare = false\n")), Some(lit("cached-id-42\n")), lit("")));
+    line(lit("resolve_dirsha"), pi_resolve(lit("/tmp/ococ-pi-oracle-a"), g_a, Some(lit("[core]\nbare = false\n")), Some(lit("\n")), lit("")));
+    line(lit("resolve_rootcommit"), pi_resolve(lit("/tmp/ococ-pi-oracle-a"), g_a, None, None, lit("0123456789abcdef0123456789abcdef01234567")));
+    line(lit("resolve_nogit"), pi_resolve(lit("/tmp/ococ-pi-oracle-z"), None, None, None, lit("")));
+    line(lit("resolve_file_origin_cached"), pi_resolve(lit("/tmp/ococ-pi-oracle-a"), g_a, Some(lit("[remote \"origin\"]\nurl = file:///tmp/x\n")), Some(lit("fallback-id\n")), lit("")));
+}
+
+fn gd_line(label: string, g: Option<PiGitDir>) {
+    let l: Str = lit(label);
+    match g {
+        Some(v) => { line(l, str_cat(str_cat(v.root, lit("|")), v.git_dir)) },
+        None => { line(l, lit("<none>")) }
+    };
+}

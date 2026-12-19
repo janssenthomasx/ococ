@@ -62,4 +62,8 @@ members = [
     "live_overlay",
     "managed_policy",
     "config_wire",
+    "project_id",
+    "shell_result",
+    "debug_log",
+    "shell_select",
 ]
