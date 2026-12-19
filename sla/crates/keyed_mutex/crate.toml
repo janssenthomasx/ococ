@@ -1,0 +1,4 @@
+name = "keyed_mutex"
+deps = ["str_util"]
+entry = "src/keyed_mutex.sla"
+oracle = "lib/keyed_mutex.ml"

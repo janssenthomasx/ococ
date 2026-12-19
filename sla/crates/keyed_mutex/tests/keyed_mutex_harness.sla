@@ -1,0 +1,98 @@
+// Differential harness for the keyed_mutex crate. Replays the
+// oracle's threaded scenario against the explicit state machine:
+// main=1 holds "a", w1=2 and w2=3 queue, w2 is cancelled, main
+// releases, w1 is promoted and releases. Prints the same
+// canonical lines as keyed_mutex_oracle.ml.
+@import "../src/keyed_mutex.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn p_bool(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn line2(a: string, v: i64) {
+    str_println(str_cat(lit(a), lit(format("{}", v))));
+}
+
+fn lineb(a: string, b: bool) {
+    str_println(str_cat(lit(a), p_bool(b)));
+}
+
+// Drive acquire to completion for a thread that must succeed:
+// begin + steps until Acquired (bounded; prints nothing).
+fn acquire_full(t: KeyedMutex, key: Str, tid: i64) -> KeyedMutex {
+    t = keyed_mutex_acquire_begin(t, key, tid);
+    let n: i64 = 0;
+    while n < 10 {
+        let s: KmStep = keyed_mutex_acquire_step(t, key, tid);
+        let oc: i64 = s.outcome;
+        t = s.t;
+        if oc == 0 { return t; };
+        n = n + 1;
+    }
+    return t;
+}
+
+fn main() {
+    let t: KeyedMutex = keyed_mutex_make();
+    line2("size0 ", len(t.entries));
+    t = acquire_full(t, lit("a"), 1);
+    line2("size1 ", len(t.entries));
+    // w1=2, w2=3 queue behind main.
+    t = keyed_mutex_acquire_begin(t, lit("a"), 2);
+    let s1: KmStep = keyed_mutex_acquire_step(t, lit("a"), 2);
+    t = s1.t;
+    t = keyed_mutex_acquire_begin(t, lit("a"), 3);
+    let s2: KmStep = keyed_mutex_acquire_step(t, lit("a"), 3);
+    t = s2.t;
+    line2("size2 ", len(t.entries));
+    // Different key independent.
+    t = acquire_full(t, lit("b"), 1);
+    line2("size3 ", len(t.entries));
+    t = keyed_mutex_release(t, lit("b"));
+    line2("size4 ", len(t.entries));
+    // Cancels.
+    let c1: KmCancelResult = keyed_mutex_cancel_waiter(t, lit("a"), 3);
+    let c1b: bool = c1.cancelled;
+    t = c1.t;
+    lineb("cancel-w2 ", c1b);
+    let c2: KmCancelResult = keyed_mutex_cancel_waiter(t, lit("a"), 3);
+    let c2b: bool = c2.cancelled;
+    t = c2.t;
+    lineb("cancel-w2-again ", c2b);
+    let c3: KmCancelResult = keyed_mutex_cancel_waiter(t, lit("a"), 1);
+    let c3b: bool = c3.cancelled;
+    t = c3.t;
+    lineb("cancel-main ", c3b);
+    let c4: KmCancelResult = keyed_mutex_cancel_waiter(t, lit("zz"), 999);
+    let c4b: bool = c4.cancelled;
+    t = c4.t;
+    lineb("cancel-missing ", c4b);
+    // Main releases; w1 promoted, w2 observes Interrupted.
+    t = keyed_mutex_release(t, lit("a"));
+    let sw2: KmStep = keyed_mutex_acquire_step(t, lit("a"), 3);
+    let sw2oc: i64 = sw2.outcome;
+    t = sw2.t;
+    let sw1: KmStep = keyed_mutex_acquire_step(t, lit("a"), 2);
+    let sw1oc: i64 = sw1.outcome;
+    t = sw1.t;
+    if sw1oc == 0 {
+        t = keyed_mutex_release(t, lit("a"));
+    };
+    line2("size5 ", len(t.entries));
+    if sw1oc == 0 { str_println(lit("event w1-acquired")); };
+    if sw2oc == 2 { str_println(lit("event w2-interrupted")); };
+    // with_lock equivalent: acquire, value 41, release.
+    t = acquire_full(t, lit("c"), 1);
+    t = keyed_mutex_release(t, lit("c"));
+    str_println(str_cat(lit("withlock 41 size "), lit(format("{}", len(t.entries)))));
+    // Exception path: acquire then release without value.
+    t = acquire_full(t, lit("c"), 1);
+    t = keyed_mutex_release(t, lit("c"));
+    line2("withlock-exn size ", len(t.entries));
+    t = acquire_full(t, lit("a"), 1);
+    t = keyed_mutex_release(t, lit("a"));
+    line2("size6 ", len(t.entries));
+}

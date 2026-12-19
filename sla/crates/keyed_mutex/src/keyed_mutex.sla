@@ -1,0 +1,213 @@
+// Keyed_mutex -- SLA port of lib/keyed_mutex.ml (one lock per key;
+// same key queues FIFO, different keys independent; entries removed
+// when no holder or waiter remains; cancel_waiter removes a queued
+// waiter without dropping the holder's lock and makes the waiter's
+// acquire raise Interrupted).
+//
+// The OCaml original blocks threads on a Mutex+Condition. SLA has
+// no thread/mutex/condition surface in the current subset (GAPS.md
+// G10), so this port carries the exact queue state machine with
+// explicit thread ids: acquire_step performs one pass of the
+// original's wait loop (cancel check first, then owner/head
+// promotion), and a runtime driver repeats it after each broadcast
+// until Acquired or Interrupted. Every state transition, queue
+// order, users count, and entry-removal rule matches the original;
+// only the blocking itself is the driver's job (stubbed runtime
+// face, fix round). Keys are Str (the port's OCaml string); the
+// original is polymorphic in the key with Hashtbl hashing -- the
+// observable semantics (per-key independence, FIFO per key) are
+// preserved by linear key lookup.
+@import "../../str_util/src/str_util.sla"
+
+struct KmEntry {
+    key: Str,
+    owner: Option<i64>,
+    queue: Vec<i64>,
+    users: i64,
+}
+
+struct KmCancel {
+    key: Str,
+    tid: i64,
+}
+
+struct KeyedMutex {
+    entries: Vec<KmEntry>,
+    cancelled: Vec<KmCancel>,
+}
+
+// acquire_step outcomes.
+fn km_out_acquired() -> i64 { return 0; }
+fn km_out_waiting() -> i64 { return 1; }
+fn km_out_interrupted() -> i64 { return 2; }
+
+fn keyed_mutex_make() -> KeyedMutex {
+    return KeyedMutex { entries: Vec::new(), cancelled: Vec::new() };
+}
+
+fn km_find(t: KeyedMutex, key: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(t.entries) {
+        if str_equal(t.entries[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn keyed_mutex_size(t: KeyedMutex) -> i64 {
+    return len(t.entries);
+}
+
+fn km_queue_contains(q: Vec<i64>, tid: i64) -> bool {
+    let i: i64 = 0;
+    while i < len(q) {
+        if q[i] == tid { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn km_queue_remove(q: Vec<i64>, tid: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(q) {
+        if q[i] != tid { out.push(q[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+// First half of OCaml acquire: register the caller (users += 1;
+// owner when free and queue empty, else enqueue). Returns the
+// entry index. Call acquire_step repeatedly afterwards.
+fn keyed_mutex_acquire_begin(t: KeyedMutex, key: Str, self_tid: i64) -> KeyedMutex {
+    let idx: i64 = km_find(t, key);
+    if idx < 0 {
+        t.entries.push(KmEntry { key: key, owner: None, queue: Vec::new(), users: 0 });
+        idx = len(t.entries) - 1;
+    };
+    t.entries[idx].users = t.entries[idx].users + 1;
+    let free: bool = match t.entries[idx].owner {
+        Some(o) => { false },
+        None => { len(t.entries[idx].queue) == 0 }
+    };
+    if free {
+        t.entries[idx].owner = Some(self_tid);
+    } else {
+        t.entries[idx].queue.push(self_tid);
+    };
+    return t;
+}
+
+fn km_is_cancelled(t: KeyedMutex, key: Str, tid: i64) -> bool {
+    let i: i64 = 0;
+    while i < len(t.cancelled) {
+        if t.cancelled[i].tid == tid && str_equal(t.cancelled[i].key, key) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn km_drop_cancel(t: KeyedMutex, key: Str, tid: i64) -> KeyedMutex {
+    let out: Vec<KmCancel> = Vec::new();
+    let i: i64 = 0;
+    while i < len(t.cancelled) {
+        if !(t.cancelled[i].tid == tid && str_equal(t.cancelled[i].key, key)) {
+            out.push(t.cancelled[i]);
+        };
+        i = i + 1;
+    }
+    t.cancelled = out;
+    return t;
+}
+
+struct KmStep {
+    t: KeyedMutex,
+    outcome: i64,
+}
+
+// One pass of the original wait loop. Cancel check first (the
+// cancelled record is consumed and Interrupted raised), then:
+// owner==self -> Acquired; owner None and self at queue head ->
+// promoted to owner, Acquired; otherwise Waiting (the runtime
+// driver blocks on the condition and retries after a broadcast).
+fn keyed_mutex_acquire_step(t: KeyedMutex, key: Str, self_tid: i64) -> KmStep {
+    if km_is_cancelled(t, key, self_tid) {
+        return KmStep { t: km_drop_cancel(t, key, self_tid), outcome: km_out_interrupted() };
+    };
+    let idx: i64 = km_find(t, key);
+    if idx < 0 {
+        // Entry vanished (cancel_waiter removed it at users==0
+        // while this waiter was the only user is impossible: the
+        // waiter itself counts in users. Treat as waiting.)
+        return KmStep { t: t, outcome: km_out_waiting() };
+    };
+    let owner_is_self: bool = match t.entries[idx].owner {
+        Some(o) => { o == self_tid },
+        None => { false }
+    };
+    if owner_is_self {
+        return KmStep { t: t, outcome: km_out_acquired() };
+    };
+    let owner_none: bool = match t.entries[idx].owner {
+        Some(o) => { false },
+        None => { true }
+    };
+    if owner_none && len(t.entries[idx].queue) > 0 && t.entries[idx].queue[0] == self_tid {
+        let rest: Vec<i64> = Vec::new();
+        let i: i64 = 1;
+        while i < len(t.entries[idx].queue) {
+            rest.push(t.entries[idx].queue[i]);
+            i = i + 1;
+        }
+        t.entries[idx].queue = rest;
+        t.entries[idx].owner = Some(self_tid);
+        return KmStep { t: t, outcome: km_out_acquired() };
+    };
+    return KmStep { t: t, outcome: km_out_waiting() };
+}
+
+fn km_remove_entry(t: KeyedMutex, idx: i64) -> KeyedMutex {
+    let out: Vec<KmEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(t.entries) {
+        if i != idx { out.push(t.entries[i]); };
+        i = i + 1;
+    }
+    t.entries = out;
+    return t;
+}
+
+// OCaml release: owner := None, users -= 1, remove entry at 0,
+// broadcast (the broadcast is the runtime driver's part).
+fn keyed_mutex_release(t: KeyedMutex, key: Str) -> KeyedMutex {
+    let idx: i64 = km_find(t, key);
+    if idx >= 0 {
+        t.entries[idx].owner = None;
+        t.entries[idx].users = t.entries[idx].users - 1;
+        if t.entries[idx].users == 0 {
+            t = km_remove_entry(t, idx);
+        };
+    };
+    return t;
+}
+
+struct KmCancelResult {
+    t: KeyedMutex,
+    cancelled: bool,
+}
+
+// OCaml cancel_waiter: only when thread_id is queued on key.
+fn keyed_mutex_cancel_waiter(t: KeyedMutex, key: Str, thread_id: i64) -> KmCancelResult {
+    let idx: i64 = km_find(t, key);
+    if idx >= 0 && km_queue_contains(t.entries[idx].queue, thread_id) {
+        t.entries[idx].queue = km_queue_remove(t.entries[idx].queue, thread_id);
+        t.entries[idx].users = t.entries[idx].users - 1;
+        if t.entries[idx].users == 0 {
+            t = km_remove_entry(t, idx);
+        };
+        t.cancelled.push(KmCancel { key: key, tid: thread_id });
+        return KmCancelResult { t: t, cancelled: true };
+    };
+    return KmCancelResult { t: t, cancelled: false };
+}
