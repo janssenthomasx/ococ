@@ -130,8 +130,7 @@ let escape_into buf s =
     s;
   Buffer.add_char buf '"'
 
-let to_string value =
-  let buf = Buffer.create 256 in
+let to_buffer buf value =
   let rec go = function
     | Null -> Buffer.add_string buf "null"
     | Bool true -> Buffer.add_string buf "true"
@@ -157,7 +156,11 @@ let to_string value =
           fields;
         Buffer.add_char buf '}'
   in
-  go value;
+  go value
+
+let to_string value =
+  let buf = Buffer.create 256 in
+  to_buffer buf value;
   Buffer.contents buf
 
 let to_string_pretty value =

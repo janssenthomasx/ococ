@@ -2952,6 +2952,34 @@ let apply_discovery_overlay (catalog : snapshot list)
 
 let catalog_to_json catalog = Json.Array (List.map snapshot_to_json catalog)
 
+(* [Json.to_string (catalog_to_json catalog)], byte for byte, built
+   one snapshot at a time: the whole-catalog Json tree was the
+   largest transient of a catalog refresh's cache write (tens of
+   MB on top of the decoded catalog and the response body). *)
+let catalog_to_json_string catalog =
+  let buf = Buffer.create (1 lsl 20) in
+  Buffer.add_char buf '[';
+  List.iteri
+    (fun i snapshot ->
+      if i > 0 then Buffer.add_char buf ',';
+      Json.to_buffer buf (snapshot_to_json snapshot))
+    catalog;
+  Buffer.add_char buf ']';
+  Buffer.contents buf
+
+(* Same bytes, streamed to a channel: no whole-catalog string. *)
+let output_catalog_json channel catalog =
+  let buf = Buffer.create 65536 in
+  output_char channel '[';
+  List.iteri
+    (fun i snapshot ->
+      if i > 0 then output_char channel ',';
+      Buffer.clear buf;
+      Json.to_buffer buf (snapshot_to_json snapshot);
+      Buffer.output_buffer channel buf)
+    catalog;
+  output_char channel ']'
+
 let cost_of_json value =
   match (field_float "input" value, field_float "output" value) with
   | Some input, Some output ->

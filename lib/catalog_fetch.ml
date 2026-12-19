@@ -82,7 +82,11 @@ let utc_day () =
 
 (* --- subprocess capture (temp files, no pipe deadlock) --- *)
 
-let run_capture prog args input =
+let rec run_capture prog args input =
+  run_capture_with prog args
+    (Option.map (fun text channel -> output_string channel text) input)
+
+and run_capture_with prog args write_input =
   let in_path = Filename.temp_file "catalog-fetch-in" ".tmp" in
   let out_path = Filename.temp_file "catalog-fetch-out" ".tmp" in
   let err_path = Filename.temp_file "catalog-fetch-err" ".tmp" in
@@ -92,11 +96,12 @@ let run_capture prog args input =
         (fun path -> try Sys.remove path with Sys_error _ -> ())
         [ in_path; out_path; err_path ])
     (fun () ->
-      (match input with
-       | Some text ->
+      (match write_input with
+       | Some write ->
            let channel = open_out_bin in_path in
-           output_string channel text;
-           close_out channel
+           Fun.protect
+             ~finally:(fun () -> close_out_noerr channel)
+             (fun () -> write channel)
        | None -> ());
       let in_fd = Unix.openfile in_path [ Unix.O_CLOEXEC; Unix.O_RDONLY ] 0 in
       let out_fd = Unix.openfile out_path [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
@@ -251,10 +256,26 @@ let gunzip_text text =
    of the normalized snapshot array. Falls back to plain JSON text
    when gzip is unavailable so population never dies on cache write. *)
 let encode_base catalog =
-  let json = Json.to_string (Models_catalog.catalog_to_json catalog) in
-  match gzip_text json with
+  (* the JSON goes straight to gzip's input file, one provider at
+     a time: neither the whole-catalog Json tree nor the ~9 MB JSON
+     string is ever resident (catalog refresh transient) *)
+  let gz =
+    match gzip_program () with
+    | None -> None
+    | Some gzip -> (
+        match
+          run_capture_with gzip [ "-cn" ]
+            (Some
+               (fun channel ->
+                 Models_catalog.output_catalog_json channel catalog))
+        with
+        | 0, out, _ -> Some out
+        | _ -> None
+        | exception Failure _ -> None)
+  in
+  match gz with
   | Some gz -> base64_encode gz
-  | None -> json
+  | None -> Models_catalog.catalog_to_json_string catalog
 
 let decode_base base =
   let text =
@@ -1003,6 +1024,9 @@ let refresh ?(force = false) ?(now_ms = now_ms ()) ?on_event t =
               | Ok
                   (Free_models.Updated
                      { catalog; date_costs; etag; digest = _ }) ->
+                  (* stays resident (pending, callbacks): share it
+                     like the startup decode *)
+                  let catalog = Hashcons_obj.share catalog in
                   ignore
                     (write_cache ~date_costs t ~now_ms catalog ~etag ~digest);
                   t.pending <- Some (catalog, date_costs);
