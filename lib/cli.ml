@@ -21395,7 +21395,44 @@ let write_plugin_config path spec =
   | Ok (`Present (text, _), entries) ->
       if List.exists (entry_matches spec) entries then Ok false
       else begin
-        write_plugins path text (entries @ [ Json.String spec ]);
+        (* add.ts configured(): a previous registry entry for the
+           same package (name or name@spec) is replaced in place,
+           preserving object options; never duplicated. *)
+        let previous =
+          match plugin_target_kind spec with
+          | `Registry name ->
+              List.find_opt
+                (fun entry ->
+                  match plugin_entry_target entry with
+                  | Some target ->
+                      target = name
+                      || (String.starts_with ~prefix:(name ^ "@") target
+                          && plugin_target_kind target = `Registry name)
+                  | None -> false)
+                entries
+          | _ -> None
+        in
+        let entries =
+          match previous with
+          | None -> entries @ [ Json.String spec ]
+          | Some old ->
+              List.map
+                (fun entry ->
+                  if entry <> old then entry
+                  else
+                    match entry with
+                    | Json.Object fields ->
+                        Json.Object
+                          (List.map
+                             (fun (key, value) ->
+                               if key = "package" then
+                                 (key, Json.String spec)
+                               else (key, value))
+                             fields)
+                    | _ -> Json.String spec)
+                entries
+        in
+        write_plugins path text entries;
         Ok true
       end
 
@@ -21825,6 +21862,13 @@ let plugin_update_command args =
    whole inventory and returns fresh entries (outdated flags
    applied directly); update installs the target into a fresh
    generation then refetches. Toggle is local TUI gating. *)
+let tui_config_targets paths =
+  cli_config_plugins (tui_config_path paths)
+  |> List.filter_map plugin_entry_target
+
+let tui_plugin_enabled paths id =
+  Plugin.tui_enabled_of_targets (tui_config_targets paths) id
+
 let plugin_entries_checked ctx paths =
   match plugin_inventory ctx paths None with
   | Error message -> Error message
@@ -21861,8 +21905,19 @@ let plugin_entries_checked ctx paths =
       in
       Ok
         (Tui_feature.builtin_plugin_entries
-           ~active:Tui_feature.builtin_tui_plugins
-        @ Tui_feature.plugin_entries_of_infos infos)
+           ~active:
+             (List.filter (tui_plugin_enabled paths)
+                Tui_feature.builtin_tui_plugins)
+        @ List.map
+            (fun (entry : Tui_feature.plugin_entry) ->
+              match entry.id with
+              | Some id
+                when entry.runtime = `Tui
+                     && entry.status = "active"
+                     && not (tui_plugin_enabled paths id) ->
+                  { entry with status = "inactive" }
+              | _ -> entry)
+            (Tui_feature.plugin_entries_of_infos infos))
 
 let plugin_update_install paths (item : Plugin.inventory_item) =
   (* Update installs into a fresh generation. *)
@@ -21946,6 +22001,7 @@ let () =
                 match (info.id, info.state) with
                 | Some id, Plugin.Active
                   when info.features.tui
+                       && tui_plugin_enabled (Global_paths.current ()) id
                        && not (Hashtbl.mem tui_plugin_hosts id) -> (
                     let already_inactive =
                       match Hashtbl.find_opt tui_plugin_registrations id with

@@ -1358,10 +1358,43 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
     diff_source_detail;
     diff_loading = light;
     plugin_entries =
-      Tui_feature.sort_plugin_entries
-        (Tui_feature.builtin_plugin_entries
-           ~active:Tui_feature.builtin_tui_plugins
-        @ Tui_feature.plugin_entries_of_infos plugin_infos);
+      (let targets_of json =
+         match Json.find "plugins" json with
+         | Some (Json.Array entries) ->
+             List.filter_map
+               (function
+                 | Json.String target -> Some target
+                 | Json.Object fields -> (
+                     match List.assoc_opt "package" fields with
+                     | Some (Json.String target) -> Some target
+                     | _ -> None)
+                 | _ -> None)
+               entries
+         | _ -> []
+       in
+       let targets =
+         match Sys.getenv_opt "OPENCODE_CLI_CONFIG_CONTENT" with
+         | Some text when text <> "" -> (
+             match Json.parse text with
+             | Ok json when Json.find "plugins" json <> None ->
+                 targets_of json
+             | _ -> targets_of config)
+         | _ -> targets_of config
+       in
+       let enabled id = Plugin.tui_enabled_of_targets targets id in
+       Tui_feature.sort_plugin_entries
+         (Tui_feature.builtin_plugin_entries
+            ~active:
+              (List.filter enabled Tui_feature.builtin_tui_plugins)
+          @ List.map
+              (fun (entry : Tui_feature.plugin_entry) ->
+                match entry.id with
+                | Some id
+                  when entry.runtime = `Tui && entry.status = "active"
+                       && not (enabled id) ->
+                    { entry with status = "inactive" }
+                | _ -> entry)
+              (Tui_feature.plugin_entries_of_infos plugin_infos)));
     stats_input;
     keybinds = Tui_keybind.resolve config;
     leader_timeout_ms = leader_timeout_of_config config;

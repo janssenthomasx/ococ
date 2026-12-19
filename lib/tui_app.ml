@@ -1508,7 +1508,13 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       plugin_detail = None;
       plugin_checking = false;
       plugin_updating = [];
-      plugin_disabled = [];
+      plugin_disabled =
+        List.filter_map
+          (fun (entry : Tui_feature.plugin_entry) ->
+            if entry.runtime = `Tui && entry.status = "inactive" then
+              entry.id
+            else None)
+          screens.plugin_entries;
       terminal_active = false;
       terminal_title = "";
       terminal_screen = None;
