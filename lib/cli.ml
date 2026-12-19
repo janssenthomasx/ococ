@@ -15643,10 +15643,24 @@ let oauth_env ctx : Oauth_exec.env =
           in
           let path = oauth_storage_path () in
           (try Unix.mkdir (Filename.dirname path) 0o700 with _ -> ());
-          let oc = open_out_bin path in
-          output_string oc (Json.to_string (Json.Object fields));
-          close_out oc;
-          Unix.chmod path 0o600);
+          (* Atomic replace via pid-unique tmp: a direct truncate
+             write torn by a crash or a concurrent process reads
+             back as empty storage and loses every oauth entry. *)
+          let tmp =
+            Printf.sprintf "%s.%d.tmp" path (Unix.getpid ())
+          in
+          let fd =
+            Unix.openfile tmp
+              [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ]
+              0o600
+          in
+          Fun.protect
+            ~finally:(fun () -> Unix.close fd)
+            (fun () ->
+              let oc = Unix.out_channel_of_descr fd in
+              output_string oc (Json.to_string (Json.Object fields));
+              flush oc);
+          Unix.rename tmp path);
       active_credential =
         (fun integration_id ->
           Credential.all ctx.credentials

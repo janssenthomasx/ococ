@@ -334,7 +334,7 @@ let decoded_cache_write options payload catalog =
   try
     ensure_dir options.cache_dir;
     let path = decoded_cache_path options payload in
-    let tmp = path ^ ".tmp" in
+    let tmp = Printf.sprintf "%s.%d.tmp" path (Unix.getpid ()) in
     let fd =
       Unix.openfile tmp [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
     in
@@ -389,7 +389,7 @@ let kv_set options key text =
   try
     ensure_dir options.cache_dir;
     let path = kv_path options key in
-    let tmp = path ^ ".tmp" in
+    let tmp = Printf.sprintf "%s.%d.tmp" path (Unix.getpid ()) in
     let fd =
       Unix.openfile tmp [ Unix.O_CLOEXEC; Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600
     in
