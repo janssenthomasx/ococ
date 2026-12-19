@@ -1,0 +1,344 @@
+// Ai_job_outcomes -- SLA port of lib/ai_job_outcomes.ml
+// (opencode packages/ai identity.status / identity.unfinished
+// and the per-protocol STATUS/FAILURE tables).
+//
+// Behavior-equivalent: an unknown state fails Invalid_output
+// rather than reading as running; a failed job's classification
+// defaults to an internal Provider failure; result_failure on an
+// unfinished job is JobIncomplete, except a failed job, which
+// fails with its own classified tag. Json is lib/json.ml's
+// Json.t (json crate JVal surface); field lookup is
+// List.assoc_opt over Object fields (first match wins), exactly
+// jval_find. The OCaml `%S` conversion in the unknown-status
+// message is reproduced byte-exactly (ocaml_quote_s).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+enum JobOutcome {
+    JobRunning,
+    JobCompleted,
+    JobCancelled,
+    JobExpired,
+    JobFailed(Str),
+    JobInvalidOutput(Str),
+}
+
+struct JobPair {
+    key: Str,
+    value: Str,
+}
+
+fn job_pair(key: string, value: string) -> JobPair {
+    return JobPair { key: str_from_string(key), value: str_from_string(value) };
+}
+
+// List.assoc_opt over a (string * string) table (first match).
+// Done-flag loop: the early-return-inside-match form trips a
+// spurious duplicate-function rejection (GAPS.md G8 addendum).
+fn job_assoc_opt(table: Vec<JobPair>, key: Str) -> Option<Str> {
+    let found: Option<Str> = None;
+    let done: bool = false;
+    let i: i64 = 0;
+    while i < len(table) && !done {
+        if str_equal(table[i].key, key) {
+            found = Some(table[i].value);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn job_state_of(table: Vec<JobPair>, raw: Str) -> Str {
+    return match job_assoc_opt(table, raw) {
+        Some(state) => { state },
+        None => { str_from_string("unknown") }
+    };
+}
+
+fn job_failure_of(table: Vec<JobPair>, code: Option<Str>) -> Str {
+    return match code {
+        Some(c) => {
+            match job_assoc_opt(table, c) {
+                Some(failure) => { failure },
+                None => { str_from_string("Provider") }
+            }
+        },
+        None => { str_from_string("Provider") }
+    };
+}
+
+// OCaml Printf %S: the string in OCaml syntax, double quotes
+// included. Escapes: \" \\ \n \r \t \b named; every other byte
+// below 0x20 or at/above 0x7f as \ddd (three-digit decimal);
+// printable ASCII literal.
+fn ocaml_quote_s(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 {
+            out.push(92);
+            out.push(34);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else if b == 10 {
+            out.push(92);
+            out.push(110);
+        } else if b == 13 {
+            out.push(92);
+            out.push(114);
+        } else if b == 9 {
+            out.push(92);
+            out.push(116);
+        } else if b == 8 {
+            out.push(92);
+            out.push(98);
+        } else if b < 32 || b >= 127 {
+            out.push(92);
+            out.push((48 + b / 100) as u8);
+            out.push((48 + (b / 10) % 10) as u8);
+            out.push((48 + b % 10) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return str_from_vec(out);
+}
+
+// identity.status
+fn job_status(name: Str, table: Vec<JobPair>, raw: Str, failed_tag: Str) -> JobOutcome {
+    return match job_assoc_opt(table, raw) {
+        None => {
+            JobOutcome::JobInvalidOutput(
+                str_cat(str_cat(name, str_from_string(" reported an unknown job status: ")), ocaml_quote_s(raw))
+            )
+        },
+        Some(state) => { job_status_of_state(name, state, failed_tag) }
+    };
+}
+
+fn job_status_of_state(name: Str, state: Str, failed_tag: Str) -> JobOutcome {
+    if str_equal(state, str_from_string("failed")) {
+        return JobOutcome::JobFailed(failed_tag);
+    };
+    if str_equal(state, str_from_string("running")) {
+        return JobOutcome::JobRunning;
+    };
+    if str_equal(state, str_from_string("completed")) {
+        return JobOutcome::JobCompleted;
+    };
+    if str_equal(state, str_from_string("cancelled")) {
+        return JobOutcome::JobCancelled;
+    };
+    if str_equal(state, str_from_string("expired")) {
+        return JobOutcome::JobExpired;
+    };
+    return JobOutcome::JobInvalidOutput(
+        str_cat(name, str_from_string(" reported an unknown job status"))
+    );
+}
+
+// identity.unfinished: what result() fails with
+fn job_result_failure(outcome: JobOutcome) -> Str {
+    return match outcome {
+        JobOutcome::JobFailed(tag) => { tag },
+        JobOutcome::JobInvalidOutput(msg) => { str_from_string("InvalidOutput") },
+        JobOutcome::JobRunning => { str_from_string("JobIncomplete") },
+        JobOutcome::JobCancelled => { str_from_string("JobIncomplete") },
+        JobOutcome::JobExpired => { str_from_string("JobIncomplete") },
+        JobOutcome::JobCompleted => { str_from_string("Completed") }
+    };
+}
+
+fn job_unfinished_message(name: Str, id: Str, outcome: JobOutcome) -> Str {
+    let ended: Str = match outcome {
+        JobOutcome::JobRunning => { str_from_string("has not finished; await it before reading the result") },
+        JobOutcome::JobCancelled => { str_from_string("was cancelled") },
+        JobOutcome::JobExpired => { str_from_string("expired") },
+        _ => { str_empty() }
+    };
+    return str_cat(
+        str_cat(str_cat(str_cat(name, str_from_string(" generation ")), id), str_from_string(" ")),
+        ended
+    );
+}
+
+// ---- xAI video (protocols/xai-video.ts) ----
+
+fn xai_video_status_table() -> Vec<JobPair> {
+    let t: Vec<JobPair> = Vec::new();
+    t.push(job_pair("pending", "running"));
+    t.push(job_pair("queued", "running"));
+    t.push(job_pair("running", "running"));
+    t.push(job_pair("processing", "running"));
+    t.push(job_pair("in_progress", "running"));
+    t.push(job_pair("done", "completed"));
+    t.push(job_pair("completed", "completed"));
+    t.push(job_pair("cancelled", "cancelled"));
+    t.push(job_pair("canceled", "cancelled"));
+    t.push(job_pair("failed", "failed"));
+    t.push(job_pair("expired", "expired"));
+    return t;
+}
+
+fn xai_video_failure_table() -> Vec<JobPair> {
+    let t: Vec<JobPair> = Vec::new();
+    t.push(job_pair("invalid_argument", "InvalidRequest"));
+    t.push(job_pair("failed_precondition", "InvalidRequest"));
+    t.push(job_pair("permission_denied", "Authentication"));
+    t.push(job_pair("imagine:content-moderated", "ContentFilter"));
+    return t;
+}
+
+fn job_field_string(body: JVal, key: Str) -> Option<Str> {
+    return match jval_find(key, body) {
+        Some(v) => { jval_as_string(v) },
+        None => { None }
+    };
+}
+
+fn job_field(body: JVal, key: Str) -> Option<JVal> {
+    return jval_find(key, body);
+}
+
+fn xai_video_status(body: JVal) -> JobOutcome {
+    return match job_field_string(body, str_from_string("status")) {
+        None => {
+            JobOutcome::JobInvalidOutput(str_from_string("xAI Video returned an invalid response"))
+        },
+        Some(raw) => {
+            let code: Option<Str> = match job_field(body, str_from_string("error")) {
+                Some(error) => { job_field_string(error, str_from_string("code")) },
+                None => { None }
+            };
+            job_status(
+                str_from_string("xAI Video"),
+                xai_video_status_table(),
+                raw,
+                job_failure_of(xai_video_failure_table(), code)
+            )
+        }
+    };
+}
+
+// ---- MiniMax video (protocols/minimax-video.ts) ----
+
+fn minimax_video_status_table() -> Vec<JobPair> {
+    let t: Vec<JobPair> = Vec::new();
+    t.push(job_pair("queued", "running"));
+    t.push(job_pair("running", "running"));
+    t.push(job_pair("succeeded", "completed"));
+    t.push(job_pair("failed", "failed"));
+    t.push(job_pair("cancelled", "cancelled"));
+    t.push(job_pair("expired", "expired"));
+    return t;
+}
+
+fn minimax_video_failure_table() -> Vec<JobPair> {
+    let t: Vec<JobPair> = Vec::new();
+    t.push(job_pair("1002", "RateLimit"));
+    t.push(job_pair("1004", "Authentication"));
+    t.push(job_pair("1026", "ContentFilter"));
+    t.push(job_pair("1027", "ContentFilter"));
+    t.push(job_pair("1039", "RateLimit"));
+    t.push(job_pair("2013", "InvalidRequest"));
+    t.push(job_pair("2049", "Authentication"));
+    return t;
+}
+
+// The task document nests under [task]; a task without a status
+// is an invalid response, not a running job.
+fn minimax_video_status(body: JVal) -> JobOutcome {
+    let task: JVal = match job_field(body, str_from_string("task")) {
+        Some(t) => { t },
+        None => { body }
+    };
+    return match job_field_string(task, str_from_string("status")) {
+        None => {
+            JobOutcome::JobInvalidOutput(str_from_string("MiniMax Video returned an invalid response"))
+        },
+        Some(raw) => {
+            let code: Option<Str> = match job_field(task, str_from_string("error")) {
+                Some(error) => { minimax_error_code(error) },
+                None => { None }
+            };
+            job_status(
+                str_from_string("MiniMax Video"),
+                minimax_video_status_table(),
+                raw,
+                job_failure_of(minimax_video_failure_table(), code)
+            )
+        }
+    };
+}
+
+fn minimax_error_code(error: JVal) -> Option<Str> {
+    return match job_field(error, str_from_string("code")) {
+        Some(v) => {
+            match v {
+                JVal::JNumber(n) => { Some(n) },
+                JVal::JString(s) => { Some(s) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+// ---- Queued image (test/lib/queued-image.ts protocol shape) ----
+
+fn queued_image_status_table() -> Vec<JobPair> {
+    let t: Vec<JobPair> = Vec::new();
+    t.push(job_pair("pending", "running"));
+    t.push(job_pair("done", "completed"));
+    t.push(job_pair("failed", "failed"));
+    return t;
+}
+
+fn queued_image_status(body: JVal) -> JobOutcome {
+    return match job_field_string(body, str_from_string("status")) {
+        None => {
+            JobOutcome::JobInvalidOutput(str_from_string("Queued Image returned an invalid response"))
+        },
+        Some(raw) => {
+            job_status(
+                str_from_string("Queued Image"),
+                queued_image_status_table(),
+                raw,
+                str_from_string("Provider")
+            )
+        }
+    };
+}
+
+// ---- AssemblyAI transcription (protocols/assemblyai-transcription.ts) ----
+
+fn assemblyai_status_table() -> Vec<JobPair> {
+    let t: Vec<JobPair> = Vec::new();
+    t.push(job_pair("queued", "running"));
+    t.push(job_pair("processing", "running"));
+    t.push(job_pair("completed", "completed"));
+    t.push(job_pair("error", "failed"));
+    return t;
+}
+
+fn assemblyai_status(body: JVal) -> JobOutcome {
+    return match job_field_string(body, str_from_string("status")) {
+        None => {
+            JobOutcome::JobInvalidOutput(str_from_string("AssemblyAI returned an invalid response"))
+        },
+        Some(raw) => {
+            job_status(
+                str_from_string("AssemblyAI"),
+                assemblyai_status_table(),
+                raw,
+                str_from_string("Provider")
+            )
+        }
+    };
+}

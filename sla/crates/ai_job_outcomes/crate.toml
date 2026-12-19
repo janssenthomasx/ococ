@@ -1,0 +1,4 @@
+name = "ai_job_outcomes"
+deps = ["str_util", "json"]
+entry = "src/ai_job_outcomes.sla"
+oracle = "lib/ai_job_outcomes.ml"

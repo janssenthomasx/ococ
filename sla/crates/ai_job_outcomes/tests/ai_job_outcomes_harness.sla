@@ -1,0 +1,174 @@
+// Differential harness for ai_job_outcomes (pure surface).
+@import "../src/ai_job_outcomes.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn outcome_dump(o: JobOutcome) -> Str {
+    return match o {
+        JobOutcome::JobRunning => { lit("Running") },
+        JobOutcome::JobCompleted => { lit("Completed") },
+        JobOutcome::JobCancelled => { lit("Cancelled") },
+        JobOutcome::JobExpired => { lit("Expired") },
+        JobOutcome::JobFailed(tag) => { str_cat(str_cat(lit("Failed("), esc(tag)), lit(")")) },
+        JobOutcome::JobInvalidOutput(msg) => { str_cat(str_cat(lit("Invalid_output("), esc(msg)), lit(")")) }
+    };
+}
+
+fn case_line(label: string, o: JobOutcome) {
+    let line: Str = str_cat(lit(label), lit("="));
+    line = str_cat(line, outcome_dump(o));
+    line = str_cat(line, lit("|rf="));
+    line = str_cat(line, esc(job_result_failure(o)));
+    str_println(line);
+}
+
+fn fields0() -> Vec<JField> {
+    let f: Vec<JField> = Vec::new();
+    return f;
+}
+
+fn push_f(f: Vec<JField>, k: string, v: JVal) -> Vec<JField> {
+    f.push(jfield(k, v));
+    return f;
+}
+
+fn obj1(k: string, v: JVal) -> JVal {
+    return JVal::JObject(push_f(fields0(), k, v));
+}
+
+fn status_body(raw: string) -> JVal {
+    return obj1("status", jstr(raw));
+}
+
+fn status_body_str(raw: Str) -> JVal {
+    return obj1("status", JVal::JString(raw));
+}
+
+fn xai_err_body(raw: string, code: JVal) -> JVal {
+    let f: Vec<JField> = push_f(fields0(), "status", jstr(raw));
+    return JVal::JObject(push_f(f, "error", obj1("code", code)));
+}
+
+fn weird_raw() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(97);
+    v.push(34);
+    v.push(92);
+    v.push(1);
+    v.push(9);
+    v.push(127);
+    v.push(195);
+    v.push(169);
+    v.push(10);
+    v.push(8);
+    return str_from_vec(v);
+}
+
+fn unfinished_case(label: string, o: JobOutcome) {
+    let line: Str = str_cat(lit(label), lit("="));
+    line = str_cat(line, esc(job_unfinished_message(lit("XAI"), lit("job-9"), o)));
+    str_println(line);
+}
+
+fn main() {
+    // xAI video
+    case_line("xai_pending", xai_video_status(status_body("pending")));
+    case_line("xai_done", xai_video_status(status_body("done")));
+    case_line("xai_canceled", xai_video_status(status_body("canceled")));
+    case_line("xai_expired", xai_video_status(status_body("expired")));
+    case_line("xai_failed_nocode", xai_video_status(status_body("failed")));
+    case_line("xai_failed_mod", xai_video_status(xai_err_body("failed", jstr("imagine:content-moderated"))));
+    case_line("xai_failed_unknowncode", xai_video_status(xai_err_body("failed", jstr("weird"))));
+    case_line("xai_failed_numcode", xai_video_status(xai_err_body("failed", JVal::JNumber(lit("42")))));
+    case_line("xai_unknown", xai_video_status(status_body("melting")));
+    case_line("xai_unknown_weird", xai_video_status(status_body_str(weird_raw())));
+    case_line("xai_nostatus", xai_video_status(obj1("x", jstr("y"))));
+    case_line("xai_status_num", xai_video_status(obj1("status", JVal::JNumber(lit("3")))));
+    case_line("xai_nonobj", xai_video_status(JVal::JArray(fields0_items())));
+    case_line("xai_dup_status", xai_video_status(dup_status_body()));
+    // MiniMax video
+    case_line("mm_queued", minimax_video_status(mm_task_body("queued", JVal::JNull, false)));
+    case_line("mm_succeeded", minimax_video_status(mm_task_body("succeeded", JVal::JNull, false)));
+    case_line("mm_failed_num", minimax_video_status(mm_task_body("failed", JVal::JNumber(lit("1026")), true)));
+    case_line("mm_failed_str", minimax_video_status(mm_task_body("failed", jstr("2049"), true)));
+    case_line("mm_failed_bool", minimax_video_status(mm_task_body("failed", JVal::JBool(true), true)));
+    case_line("mm_flat", minimax_video_status(status_body("running")));
+    case_line("mm_task_nonobj", minimax_video_status(obj1("task", jstr("nope"))));
+    case_line("mm_task_nostatus", minimax_video_status(obj1("task", obj1("x", jstr("y")))));
+    case_line("mm_unknown", minimax_video_status(mm_task_body("paused", JVal::JNull, false)));
+    // Queued image
+    case_line("qi_pending", queued_image_status(status_body("pending")));
+    case_line("qi_done", queued_image_status(status_body("done")));
+    case_line("qi_failed", queued_image_status(status_body("failed")));
+    case_line("qi_running_unknown", queued_image_status(status_body("running")));
+    case_line("qi_nostatus", queued_image_status(JVal::JNull));
+    // AssemblyAI
+    case_line("aai_queued", assemblyai_status(status_body("queued")));
+    case_line("aai_error", assemblyai_status(status_body("error")));
+    case_line("aai_completed", assemblyai_status(status_body("completed")));
+    case_line("aai_unknown", assemblyai_status(status_body("transcribing")));
+    // direct status/state_of/failure_of
+    case_line("direct_weird_state", job_status(lit("Proto"), weird_table(), lit("paused"), lit("Provider")));
+    case_line("direct_failed", job_status(lit("Proto"), weird_table(), lit("dead"), lit("Auth")));
+    str_println(str_cat(lit("state_of_hit="), esc(job_state_of(xai_video_status_table(), lit("done")))));
+    str_println(str_cat(lit("state_of_miss="), esc(job_state_of(xai_video_status_table(), lit("zzz")))));
+    str_println(str_cat(lit("failure_of_none="), esc(job_failure_of(xai_video_failure_table(), None))));
+    str_println(str_cat(lit("failure_of_hit="), esc(job_failure_of(xai_video_failure_table(), Some(lit("permission_denied"))))));
+    str_println(str_cat(lit("failure_of_miss="), esc(job_failure_of(xai_video_failure_table(), Some(lit("nope"))))));
+    // unfinished messages
+    unfinished_case("unf_running", JobOutcome::JobRunning);
+    unfinished_case("unf_cancelled", JobOutcome::JobCancelled);
+    unfinished_case("unf_expired", JobOutcome::JobExpired);
+    unfinished_case("unf_completed", JobOutcome::JobCompleted);
+    unfinished_case("unf_failed", JobOutcome::JobFailed(lit("Provider")));
+    unfinished_case("unf_invalid", JobOutcome::JobInvalidOutput(lit("m")));
+}
+
+fn fields0_items() -> Vec<JVal> {
+    let v: Vec<JVal> = Vec::new();
+    return v;
+}
+
+fn dup_status_body() -> JVal {
+    let f: Vec<JField> = push_f(fields0(), "status", jstr("done"));
+    return JVal::JObject(push_f(f, "status", jstr("failed")));
+}
+
+fn mm_task_body(raw: string, code: JVal, with_code: bool) -> JVal {
+    let t: Vec<JField> = push_f(fields0(), "status", jstr(raw));
+    let t2: Vec<JField> = t;
+    if with_code {
+        t2 = push_f(t, "error", obj1("code", code));
+    };
+    return obj1("task", JVal::JObject(t2));
+}
+
+fn weird_table() -> Vec<JobPair> {
+    let t: Vec<JobPair> = Vec::new();
+    t.push(job_pair("paused", "suspended"));
+    t.push(job_pair("dead", "failed"));
+    return t;
+}
