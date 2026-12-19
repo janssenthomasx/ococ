@@ -1,0 +1,4 @@
+name = "completions"
+deps = ["str_util"]
+entry = "src/completions.sla"
+oracle = "lib/completions.ml"

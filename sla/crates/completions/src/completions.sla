@@ -1,0 +1,82 @@
+// Completions -- SLA port of lib/completions.ml (shell completion
+// scripts for --completions, byte-aligned with opencode v2.5.1).
+// The four scripts are static text: completions_data.sla holds
+// them as mechanically extracted chunks (OCaml oracle dump of the
+// original lazy values), assembled by concatenation. OCaml `lazy`
+// forcing is unobservable here (pure constants), so script()
+// returns the assembled text directly.
+@import "../../str_util/src/str_util.sla"
+@import "completions_data.sla"
+
+fn completions_shells() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(str_from_string("bash"));
+    v.push(str_from_string("zsh"));
+    v.push(str_from_string("fish"));
+    v.push(str_from_string("powershell"));
+    v.push(str_from_string("sh"));
+    v.push(str_from_string("pwsh"));
+    return v;
+}
+
+fn completions_normalize(s: Str) -> Option<Str> {
+    if str_equal(s, str_from_string("bash")) || str_equal(s, str_from_string("sh")) {
+        return Some(str_from_string("bash"));
+    };
+    if str_equal(s, str_from_string("zsh")) { return Some(str_from_string("zsh")); };
+    if str_equal(s, str_from_string("fish")) { return Some(str_from_string("fish")); };
+    if str_equal(s, str_from_string("powershell")) || str_equal(s, str_from_string("pwsh")) {
+        return Some(str_from_string("powershell"));
+    };
+    return None;
+}
+
+// OCaml Printf %S: double-quoted, String.escaped body.
+fn completions_quote_s(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 { out.push(92); out.push(34); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else if b == 10 { out.push(92); out.push(110); }
+        else if b == 13 { out.push(92); out.push(114); }
+        else if b == 9 { out.push(92); out.push(116); }
+        else if b == 8 { out.push(92); out.push(98); }
+        else if b >= 32 && b <= 126 { out.push(b as u8); }
+        else {
+            out.push(92);
+            out.push((48 + (b / 100)) as u8);
+            out.push((48 + ((b / 10) % 10)) as u8);
+            out.push((48 + (b % 10)) as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return str_from_vec(out);
+}
+
+fn completions_invalid_message(value: Str) -> Str {
+    let s: Str = str_from_string("Invalid value for flag --completions: ");
+    s = str_cat(s, completions_quote_s(value));
+    s = str_cat(s, str_from_string(". Expected: \"bash\" | \"zsh\" | \"fish\" | \"powershell\" | \"sh\" | \"pwsh\""));
+    return s;
+}
+
+fn completions_missing_message() -> Str {
+    return str_from_string("Missing value for flag --completions. Expected: bash | zsh | fish | powershell | sh | pwsh");
+}
+
+fn completions_script(shell: Str) -> Option<Str> {
+    let n: Option<Str> = completions_normalize(shell);
+    return match n {
+        Some(name) => {
+            if str_equal(name, str_from_string("bash")) { Some(comp_script_bash()) }
+            else if str_equal(name, str_from_string("zsh")) { Some(comp_script_zsh()) }
+            else if str_equal(name, str_from_string("fish")) { Some(comp_script_fish()) }
+            else { Some(comp_script_powershell()) }
+        },
+        None => { None }
+    };
+}

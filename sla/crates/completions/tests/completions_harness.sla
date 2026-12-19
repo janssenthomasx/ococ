@@ -1,0 +1,128 @@
+// Differential harness for the completions crate.
+@import "../src/completions.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v { Some(s) => { esc(s) }, None => { lit("-") } };
+}
+
+fn input_at(i: i64) -> Str {
+    if i == 0 { return lit("bash"); };
+    if i == 1 { return lit("sh"); };
+    if i == 2 { return lit("zsh"); };
+    if i == 3 { return lit("fish"); };
+    if i == 4 { return lit("powershell"); };
+    if i == 5 { return lit("pwsh"); };
+    if i == 6 { return lit(""); };
+    if i == 7 { return lit("BASH"); };
+    if i == 8 { return lit("bash "); };
+    if i == 9 { return lit("tcsh"); };
+    if i == 10 { return lit("a\"b"); };
+    if i == 11 { return lit("a\\b"); };
+    if i == 12 { return lit("a\nb"); };
+    if i == 13 {
+        let v: Vec<u8> = Vec::new(); v.push(195); v.push(169); return str_from_vec(v);
+    };
+    if i == 14 {
+        let v: Vec<u8> = Vec::new(); v.push(97); v.push(0); v.push(98); return str_from_vec(v);
+    };
+    if i == 15 {
+        let v: Vec<u8> = Vec::new(); v.push(127); return str_from_vec(v);
+    };
+    let v: Vec<u8> = Vec::new(); v.push(1); v.push(2); return str_from_vec(v);
+}
+
+fn shell_at(i: i64) -> Str {
+    if i == 0 { return lit("bash"); };
+    if i == 1 { return lit("zsh"); };
+    if i == 2 { return lit("fish"); };
+    if i == 3 { return lit("powershell"); };
+    if i == 4 { return lit("sh"); };
+    if i == 5 { return lit("pwsh"); };
+    return lit("tcsh");
+}
+
+fn print_script(sh: Str) {
+    let r: Option<Str> = completions_script(sh);
+    match r {
+        None => {
+            let line: Str = str_cat(str_cat(lit("script "), sh), lit(" none"));
+            str_println(line);
+        },
+        Some(s) => {
+            let line: Str = str_cat(str_cat(str_cat(lit("script "), sh), lit(" len ")), lit(format("{}", s.len)));
+            str_println(line);
+            let i: u64 = 0;
+            let k: i64 = 0;
+            while i < s.len {
+                let take: u64 = 512;
+                if s.len - i < 512 { take = s.len - i; };
+                let fnv: u64 = 1469598103934665603;
+                let wsum: u64 = 0;
+                let j: u64 = 0;
+                while j < take {
+                    let b: u64 = PTR_BYTE_AT(s.ptr as ptr, (i + j) as i64) as u64;
+                    fnv = (fnv ^ b) * 1099511628211;
+                    wsum = wsum + b * (j + 1);
+                    j = j + 1;
+                }
+                let l2: Str = str_cat(str_cat(str_cat(str_cat(lit("chunk "), sh), lit(" ")), lit(format("{}", k))), lit(" "));
+                l2 = str_cat(l2, lit(format("{}", fnv as i64)));
+                l2 = str_cat(l2, lit(" "));
+                l2 = str_cat(l2, lit(format("{}", wsum as i64)));
+                str_println(l2);
+                i = i + take;
+                k = k + 1;
+            }
+        }
+    }
+}
+
+fn main() {
+    let shells: Vec<Str> = completions_shells();
+    let line: Str = lit("shells ");
+    let i: i64 = 0;
+    while i < len(shells) {
+        if i > 0 { line = str_cat(line, lit(",")); };
+        line = str_cat(line, esc(shells[i]));
+        i = i + 1;
+    }
+    str_println(line);
+    let j: i64 = 0;
+    while j < 17 {
+        let v: Str = input_at(j);
+        let l1: Str = str_cat(str_cat(lit("norm "), lit(format("{}", j))), lit(" "));
+        l1 = str_cat(l1, opt_esc(completions_normalize(v)));
+        str_println(l1);
+        let l2: Str = str_cat(str_cat(lit("inv "), lit(format("{}", j))), lit(" "));
+        l2 = str_cat(l2, esc(completions_invalid_message(v)));
+        str_println(l2);
+        j = j + 1;
+    }
+    str_println(str_cat(lit("missing "), esc(completions_missing_message())));
+    let k: i64 = 0;
+    while k < 7 {
+        print_script(shell_at(k));
+        k = k + 1;
+    }
+}

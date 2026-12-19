@@ -29,9 +29,11 @@ members = [
     "provider_options_v1",
     "model_preference",
     "tool_model_policy",
-    "json",
     "verbosity",
     "handoff_signal",
     "event_logger",
     "session_environment",
+    "completions",
+    "keyed_mutex",
+    "state_group",
 ]
