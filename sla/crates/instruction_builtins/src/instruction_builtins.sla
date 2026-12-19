@@ -1,0 +1,296 @@
+// Instruction_builtins -- SLA port of
+// lib/instruction_builtins.ml (built-in instructions aligned
+// with opencode packages/core/src/instructions/builtins.ts:
+// core/date and core/environment).
+//
+// Behavior-equivalent: the <env> box shapes (local, paired
+// machine, other-directory), the JS Date.toDateString format
+// ("Wed Jun 03 2026", zero-padded day, host-local time parts),
+// load's two entries, initial render (blank-line join) and
+// update render (only changed entries, changed form).
+//
+// Representation: OCaml entry.changed is a string->string
+// closure; SLA has no first-class closures in this subset, so
+// it maps to the InstrChangedKind tag plus
+// instr_apply_changed, producing identical strings.
+// Unix.localtime has no sa_std surface yet (GAPS.md G11):
+// date_string is ported over explicit time parts
+// (instr_date_string_parts); instr_load_with_parts is the
+// differential-verified core.
+@import "../../str_util/src/str_util.sla"
+
+struct InstrCwd {
+    path: Str,
+    machine: Option<Str>,
+}
+
+struct InstrLocal {
+    directory: Str,
+    project_directory: Str,
+    git: bool,
+    platform: Str,
+    temporary: Str,
+}
+
+enum InstrChangedKind {
+    DateChanged,
+    EnvChanged,
+}
+
+struct InstrEntry {
+    key: Str,
+    value: Str,
+    initial: Str,
+    changed: InstrChangedKind,
+}
+
+fn instr_apply_changed(kind: InstrChangedKind, value: Str) -> Str {
+    return match kind {
+        InstrChangedKind::DateChanged => {
+            str_cat(str_from_string("Today's date is now: "), value)
+        },
+        InstrChangedKind::EnvChanged => {
+            str_cat(str_from_string("The environment you are running in is now:\n"), value)
+        }
+    };
+}
+
+fn instr_box(lines: Vec<Str>) -> Str {
+    let s: Str = str_from_string("<env>");
+    let i: i64 = 0;
+    while i < len(lines) {
+        s = str_cat(s, str_from_string("\n"));
+        s = str_cat(s, lines[i]);
+        i = i + 1;
+    }
+    return str_cat(s, str_from_string("\n</env>"));
+}
+
+fn instr_prefer_temporary(path: Str) -> Str {
+    let s: Str = str_from_string("  Prefer ");
+    s = str_cat(s, path);
+    s = str_cat(s, str_from_string(" over generic system temporary directories such as /tmp; it is pre-created and approved for external access."));
+    return s;
+}
+
+fn instr_push_str(v: Vec<Str>, item: Str) -> Vec<Str> {
+    v.push(item);
+    return v;
+}
+
+fn instr_local_box(local: InstrLocal) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines = instr_push_str(lines, str_cat(str_from_string("  Working directory: "), local.directory));
+    lines = instr_push_str(lines, str_cat(str_from_string("  Workspace root folder: "), local.project_directory));
+    lines = instr_push_str(lines, instr_git_line(local.git));
+    lines = instr_push_str(lines, str_cat(str_from_string("  Platform: "), local.platform));
+    lines = instr_push_str(lines, instr_prefer_temporary(local.temporary));
+    return instr_box(lines);
+}
+
+fn instr_git_line(git: bool) -> Str {
+    if git {
+        return str_from_string("  Is directory a git repo: yes");
+    };
+    return str_from_string("  Is directory a git repo: no");
+}
+
+fn instr_environment(cwd: Option<InstrCwd>, local: InstrLocal) -> Str {
+    match cwd {
+        None => {
+            return instr_local_box(local);
+        },
+        Some(c) => {
+            return instr_environment_some(c, local);
+        }
+    }
+    return instr_local_box(local);
+}
+
+fn instr_environment_some(c: InstrCwd, local: InstrLocal) -> Str {
+    match c.machine {
+        Some(machine) => {
+            return instr_machine_box(c.path, machine);
+        },
+        None => {
+            if str_equal(c.path, local.directory) {
+                return instr_local_box(local);
+            };
+            return instr_other_dir_box(c.path, local);
+        }
+    }
+    return instr_local_box(local);
+}
+
+fn instr_machine_box(path: Str, machine: Str) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines = instr_push_str(lines, str_cat(str_from_string("  Working directory: "), path));
+    lines = instr_push_str(lines, str_cat(str_from_string("  Machine: "), machine));
+    lines = instr_push_str(lines, instr_machine_note(machine));
+    return instr_box(lines);
+}
+
+fn instr_machine_note(machine: Str) -> Str {
+    let s: Str = str_from_string("  Commands and relative paths run on ");
+    s = str_cat(s, machine);
+    s = str_cat(s, str_from_string(", not on this server."));
+    return s;
+}
+
+fn instr_other_dir_box(path: Str, local: InstrLocal) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines = instr_push_str(lines, str_cat(str_from_string("  Working directory: "), path));
+    lines = instr_push_str(lines, str_cat(str_from_string("  Platform: "), local.platform));
+    lines = instr_push_str(lines, instr_prefer_temporary(local.temporary));
+    return instr_box(lines);
+}
+
+fn instr_weekday(wday: i64) -> Str {
+    if wday == 0 { return str_from_string("Sun"); };
+    if wday == 1 { return str_from_string("Mon"); };
+    if wday == 2 { return str_from_string("Tue"); };
+    if wday == 3 { return str_from_string("Wed"); };
+    if wday == 4 { return str_from_string("Thu"); };
+    if wday == 5 { return str_from_string("Fri"); };
+    return str_from_string("Sat");
+}
+
+fn instr_month(mon: i64) -> Str {
+    if mon == 0 { return str_from_string("Jan"); };
+    if mon == 1 { return str_from_string("Feb"); };
+    if mon == 2 { return str_from_string("Mar"); };
+    if mon == 3 { return str_from_string("Apr"); };
+    if mon == 4 { return str_from_string("May"); };
+    if mon == 5 { return str_from_string("Jun"); };
+    if mon == 6 { return str_from_string("Jul"); };
+    if mon == 7 { return str_from_string("Aug"); };
+    if mon == 8 { return str_from_string("Sep"); };
+    if mon == 9 { return str_from_string("Oct"); };
+    if mon == 10 { return str_from_string("Nov"); };
+    return str_from_string("Dec");
+}
+
+// Printf "%02d" for day-of-month (1..31) and "%04d" for year.
+fn instr_pad2(n: i64) -> Str {
+    if n < 10 {
+        return str_cat(str_from_string("0"), str_from_string(format("{}", n)));
+    };
+    return str_from_string(format("{}", n));
+}
+
+fn instr_pad4(n: i64) -> Str {
+    if n < 10 {
+        return str_cat(str_from_string("000"), str_from_string(format("{}", n)));
+    };
+    if n < 100 {
+        return str_cat(str_from_string("00"), str_from_string(format("{}", n)));
+    };
+    if n < 1000 {
+        return str_cat(str_from_string("0"), str_from_string(format("{}", n)));
+    };
+    return str_from_string(format("{}", n));
+}
+
+// JS Date.toDateString from host-local time parts:
+// tm_wday 0..6 (Sun first), tm_mon 0..11, tm_mday, tm_year
+// (years since 1900).
+fn instr_date_string_parts(wday: i64, mon: i64, mday: i64, year_since_1900: i64) -> Str {
+    let s: Str = instr_weekday(wday);
+    s = str_cat(s, str_from_string(" "));
+    s = str_cat(s, instr_month(mon));
+    s = str_cat(s, str_from_string(" "));
+    s = str_cat(s, instr_pad2(mday));
+    s = str_cat(s, str_from_string(" "));
+    s = str_cat(s, instr_pad4(year_since_1900 + 1900));
+    return s;
+}
+
+fn instr_push_entry(v: Vec<InstrEntry>, e: InstrEntry) -> Vec<InstrEntry> {
+    v.push(e);
+    return v;
+}
+
+fn instr_date_entry(date: Str) -> InstrEntry {
+    return InstrEntry {
+        key: str_from_string("core/date"),
+        value: date,
+        initial: str_cat(str_from_string("Today's date: "), date),
+        changed: InstrChangedKind::DateChanged,
+    };
+}
+
+fn instr_env_entry(env: Str) -> InstrEntry {
+    return InstrEntry {
+        key: str_from_string("core/environment"),
+        value: env,
+        initial: str_cat(str_from_string("Here is some useful information about the environment you are running in:\n"), env),
+        changed: InstrChangedKind::EnvChanged,
+    };
+}
+
+// load core with explicit date string (the OCaml load derives
+// it from Unix.localtime now; see G11).
+fn instr_load_with_date(cwd: Option<InstrCwd>, date: Str, local: InstrLocal) -> Vec<InstrEntry> {
+    let entries: Vec<InstrEntry> = Vec::new();
+    entries = instr_push_entry(entries, instr_date_entry(date));
+    entries = instr_push_entry(entries, instr_env_entry(instr_environment(cwd, local)));
+    return entries;
+}
+
+fn instr_load_with_parts(cwd: Option<InstrCwd>, wday: i64, mon: i64, mday: i64, year_since_1900: i64, local: InstrLocal) -> Vec<InstrEntry> {
+    return instr_load_with_date(cwd, instr_date_string_parts(wday, mon, mday, year_since_1900), local);
+}
+
+fn instr_join_blank(parts: Vec<Str>) -> Str {
+    let s: Str = str_from_string("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { s = str_cat(s, str_from_string("\n\n")); };
+        s = str_cat(s, parts[i]);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn instr_render_initial(entries: Vec<InstrEntry>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        parts = instr_push_str(parts, entries[i].initial);
+        i = i + 1;
+    }
+    return instr_join_blank(parts);
+}
+
+struct InstrUpdate {
+    any: bool,
+    text: Str,
+}
+
+// OCaml render_update returns (changed <> [], concat). The
+// pair maps to InstrUpdate (no tuple types, G2).
+fn instr_render_update(previous: Vec<InstrEntry>, entries: Vec<InstrEntry>) -> InstrUpdate {
+    let changed: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if instr_entry_changed(previous, entries[i]) {
+            changed = instr_push_str(changed, instr_apply_changed(entries[i].changed, entries[i].value));
+        };
+        i = i + 1;
+    }
+    return InstrUpdate {
+        any: len(changed) > 0,
+        text: instr_join_blank(changed),
+    };
+}
+
+fn instr_entry_changed(previous: Vec<InstrEntry>, entry: InstrEntry) -> bool {
+    let i: i64 = 0;
+    while i < len(previous) {
+        if str_equal(previous[i].key, entry.key) {
+            return !str_equal(previous[i].value, entry.value);
+        };
+        i = i + 1;
+    }
+    return true;
+}

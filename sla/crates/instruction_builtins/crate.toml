@@ -1,0 +1,4 @@
+name = "instruction_builtins"
+deps = ["str_util"]
+entry = "src/instruction_builtins.sla"
+oracle = "lib/instruction_builtins.ml"
