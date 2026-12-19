@@ -1,0 +1,4 @@
+name = "model_ref"
+deps = ["str_util"]
+entry = "src/model_ref.sla"
+oracle = "lib/model_ref.ml"

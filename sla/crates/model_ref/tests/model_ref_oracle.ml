@@ -1,4 +1,4 @@
-(* Differential oracle for sla/model_ref.sla: prints the canonical
+(* Differential oracle for the model_ref crate: prints the canonical
    lines from the OCaml original (lib/model_ref.ml). Failure
    messages from parse_exn go to stderr as EXNMSG evidence (the SLA
    port cannot observe them; see sla/GAPS.md). *)

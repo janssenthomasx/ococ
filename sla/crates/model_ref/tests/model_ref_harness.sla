@@ -1,7 +1,7 @@
-// Differential harness for sla/model_ref.sla. Prints canonical
-// lines; sla/test/model_ref_oracle.ml prints the identical format
+// Differential harness for the model_ref crate. Prints canonical
+// lines; model_ref_oracle.ml prints the identical format
 // from the OCaml original. Compare with run_model_ref_diff.sh.
-@import "../model_ref.sla"
+@import "../src/model_ref.sla"
 
 fn esc(s: Str) -> Str {
     let out: Vec<u8> = Vec::new();

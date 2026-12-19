@@ -6,7 +6,7 @@
 // OCaml `failwith message` in parse_exn maps to panic(9101)
 // because SLA panics carry no message (see GAPS.md) -- the success
 // path is identical, the failure message is not observable.
-@import "str_util.sla"
+@import "../../str_util/src/str_util.sla"
 
 struct ModelRef {
     provider_id: Str,

@@ -1,0 +1,15 @@
+# ococ SLA port workspace.
+#
+# One crate per ported OCaml module (plus shared util crates).
+# Each crate: crate.toml (name, deps, entry), src/<module>.sla,
+# tests/ with the differential harness (SLA harness + OCaml
+# oracle + runner) for that crate.
+#
+# Members are listed in dependency order: leaves first.
+members = [
+    "str_util",
+    "float_bits_util",
+    "model_ref",
+    "message",
+    "error_summary",
+]

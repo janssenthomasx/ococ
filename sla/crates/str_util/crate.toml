@@ -1,0 +1,6 @@
+name = "str_util"
+deps = []
+entry = "src/str_util.sla"
+# Shared byte-string surface for the port (OCaml `string` maps to
+# Str); no single OCaml oracle module. Exercised through the
+# differential tests of every dependent crate.
