@@ -2749,7 +2749,15 @@ let load_catalog ?on_refresh (paths : Global_paths.t) =
                   in the background on the 5min TTL; the exact
                   first-run offset is not user-visible beyond the
                   model list updating a minute later. *)
-               Thread.delay 60.0;
+               (* Startup build_data/plugin churn re-expands the
+                  heap after the catalog-load compaction; one more
+                  compaction once startup settles returns those
+                  pages too (~50ms, once, 10s in). *)
+               Thread.delay 10.0;
+               let stat = Gc.quick_stat () in
+               if stat.Gc.heap_words * (Sys.word_size / 8) > 28 * 1024 * 1024
+               then Gc.compact ();
+               Thread.delay 50.0;
                let rec loop () =
                  (match Catalog_fetch.refresh fetch with
                   | Catalog_fetch.Refreshed_catalog raw ->

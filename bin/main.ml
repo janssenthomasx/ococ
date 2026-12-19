@@ -5,7 +5,7 @@ let () =
   Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
   (* Memory red line (low-spec machines, RSS far under 1G):
      trade a little CPU for a smaller major heap. Defaults are
-     space_overhead=120 / max_overhead=500; space_overhead=80
+     space_overhead=120 / max_overhead=500; space_overhead=40
      collects sooner. max_overhead stays at the 500 default:
      at 200, once the catalog singleton fix shrank the live
      set, free/live exceeded 200% at almost every major cycle
@@ -17,7 +17,7 @@ let () =
   Gc.set
     {
       (Gc.get ()) with
-      Gc.space_overhead = 80;
+      Gc.space_overhead = 40;
       Gc.max_overhead = 500;
     };
   (* The same binary is the opencode-pty daemon when spawned as one
