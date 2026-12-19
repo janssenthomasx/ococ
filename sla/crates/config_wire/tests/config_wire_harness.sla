@@ -1,0 +1,239 @@
+// Differential harness for the config_wire crate. Mirrors
+// config_wire_oracle.ml scenario for scenario. The runner
+// substitutes __ROOT__ with this side's scratch root (which
+// holds proj/.git) and normalizes it out of both outputs.
+@import "../src/config_wire.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn root() -> Str { return lit("__ROOT__"); }
+
+fn jf(k: string, v: CwJson) -> CwField {
+    return CwField { key: lit(k), value: v };
+}
+
+fn push_jf(fields: &Vec<CwField>, k: string, v: CwJson) {
+    fields.push(jf(k, v));
+}
+
+fn jobj1(a: CwField) -> CwJson {
+    let v: Vec<CwField> = Vec::new();
+    v.push(a);
+    return CwJson::Obj(v);
+}
+
+fn jobj2(a: CwField, b: CwField) -> CwJson {
+    let v: Vec<CwField> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return CwJson::Obj(v);
+}
+
+fn image_obj() -> CwJson {
+    let v: Vec<CwField> = Vec::new();
+    push_jf(&v, "auto_resize", CwJson::Bool(true));
+    push_jf(&v, "max_width", CwJson::Number(lit("800")));
+    push_jf(&v, "max_height", CwJson::Number(lit("600.0")));
+    push_jf(&v, "max_base64_bytes", CwJson::Text(lit("x")));
+    return CwJson::Obj(v);
+}
+
+fn compaction_obj() -> CwJson {
+    let v: Vec<CwField> = Vec::new();
+    push_jf(&v, "auto", CwJson::Bool(true));
+    push_jf(&v, "background", CwJson::Bool(false));
+    push_jf(&v, "buffer", CwJson::Number(lit("2048")));
+    push_jf(&v, "keep", jobj1(jf("tokens", CwJson::Number(lit("1000")))));
+    return CwJson::Obj(v);
+}
+
+fn ignore_arr() -> CwJson {
+    let v: Vec<CwJson> = Vec::new();
+    v.push(CwJson::Text(lit("*.log")));
+    v.push(CwJson::Number(lit("5")));
+    v.push(CwJson::Text(lit("tmp")));
+    return CwJson::Arr(v);
+}
+
+fn cfg_a() -> CwConfig {
+    let extra: Vec<CwField> = Vec::new();
+    push_jf(&extra, "media", jobj1(jf("image", image_obj())));
+    push_jf(&extra, "compaction", compaction_obj());
+    push_jf(&extra, "watcher", jobj1(jf("ignore", ignore_arr())));
+    push_jf(&extra, "worktree", jobj1(jf("directory", CwJson::Text(lit("~/wt")))));
+    push_jf(&extra, "tool_output", jobj2(jf("max_lines", CwJson::Number(lit("50"))), jf("max_bytes", CwJson::Number(lit("4096.5")))));
+    push_jf(&extra, "websearch", jobj1(jf("provider", CwJson::Text(lit("exa")))));
+    return CwConfig { id: lit("A"), shell: Some(lit("zsh")), snapshots: Some(true), extra: extra };
+}
+
+fn cfg_b() -> CwConfig {
+    let extra: Vec<CwField> = Vec::new();
+    push_jf(&extra, "media", jobj1(jf("image", jobj1(jf("max_width", CwJson::Number(lit("1024")))))));
+    let ig: Vec<CwJson> = Vec::new();
+    ig.push(CwJson::Text(lit("build")));
+    push_jf(&extra, "watcher", jobj1(jf("ignore", CwJson::Arr(ig))));
+    push_jf(&extra, "worktree", jobj1(jf("directory", CwJson::Text(lit("rel/path")))));
+    push_jf(&extra, "websearch", CwJson::Bool(false));
+    return CwConfig { id: lit("B"), shell: None, snapshots: Some(false), extra: extra };
+}
+
+fn cfg_c() -> CwConfig {
+    let extra: Vec<CwField> = Vec::new();
+    push_jf(&extra, "media", jobj1(jf("image", jobj1(jf("max_height", CwJson::Number(lit("1200")))))));
+    push_jf(&extra, "compaction", jobj1(jf("keep", jobj1(jf("tokens", CwJson::Text(lit("900")))))));
+    return CwConfig { id: lit("C"), shell: Some(lit("fish")), snapshots: None, extra: extra };
+}
+
+fn cfg_d() -> CwConfig {
+    let extra: Vec<CwField> = Vec::new();
+    push_jf(&extra, "media", jobj1(jf("image", jobj1(jf("max_width", CwJson::Number(lit("640")))))));
+    push_jf(&extra, "websearch", jobj1(jf("provider", CwJson::Text(lit("random")))));
+    push_jf(&extra, "tool_output", jobj1(jf("max_bytes", CwJson::Number(lit("8192")))));
+    let ig: Vec<CwJson> = Vec::new();
+    push_jf(&extra, "watcher", jobj1(jf("ignore", CwJson::Arr(ig))));
+    push_jf(&extra, "worktree", jobj1(jf("directory", CwJson::Text(lit("/abs/wt")))));
+    return CwConfig { id: lit("D"), shell: Some(lit("bash")), snapshots: None, extra: extra };
+}
+
+fn cfg_e() -> CwConfig {
+    return CwConfig { id: lit("E"), shell: None, snapshots: None, extra: Vec::new() };
+}
+
+fn add_config(state: &CwState, config: CwConfig) -> i64 {
+    state.configs.push(config);
+    return len(state.configs) - 1;
+}
+
+fn load_doc(idx: i64) -> CwLoadEntry {
+    return CwLoadEntry { kind: 0, config_idx: idx, path: str_empty() };
+}
+
+fn load_dir(path: Str) -> CwLoadEntry {
+    return CwLoadEntry { kind: 1, config_idx: 0 - 1, path: path };
+}
+
+fn load_int(idx: i64) -> CwLoadEntry {
+    return CwLoadEntry { kind: 2, config_idx: idx, path: str_empty() };
+}
+
+fn load_well(idx: i64) -> CwLoadEntry {
+    return CwLoadEntry { kind: 3, config_idx: idx, path: str_empty() };
+}
+
+fn print_log_from(state: &CwState, from: i64) -> i64 {
+    let i: i64 = from;
+    while i < len(state.log) {
+        str_println(state.log[i]);
+        i = i + 1;
+    }
+    return len(state.log);
+}
+
+fn print_final(state: &CwState) {
+    str_println(str_cat(lit("final_shell="), cw_opt_str(&state.core.shell.shell)));
+    str_println(str_cat(lit("final_snapshot_enabled="), cw_bool(cw_snapshot_enabled(state))));
+    str_println(str_cat(str_cat(lit("final_limits="), str_from_string(format("{}", state.core.tool_output.max_lines))), str_cat(lit("/"), str_from_string(format("{}", state.core.tool_output.max_bytes)))));
+    str_println(str_cat(lit("final_selection="), cw_render_selection(&state.core.websearch.selection)));
+    str_println(str_cat(lit("final_ws_default="), cw_ws_default(state)));
+    str_println(str_cat(lit("final_ws_available="), cw_bool(cw_ws_available(state))));
+    str_println(str_cat(lit("final_"), cw_render_image(state)));
+    str_println(str_cat(lit("final_"), cw_render_compaction(state)));
+    str_println(str_cat(lit("final_watcher="), cw_render_strs(&state.core.watcher_ignore)));
+    str_println(str_cat(lit("final_worktree="), cw_opt_str(&state.core.worktree_directory)));
+    str_println(str_cat(lit("final_loaded="), cw_render_entries(state, &state.core.loaded.entries)));
+    str_println(str_cat(lit("final_subscribers="), str_from_string(format("{}", len(state.subscribers)))));
+}
+
+fn entries1(state: &CwState) -> Vec<CwLoadEntry> {
+    let v: Vec<CwLoadEntry> = Vec::new();
+    v.push(load_doc(add_config(state, cfg_a())));
+    v.push(load_dir(str_cat(root(), lit("/d1"))));
+    v.push(load_int(add_config(state, cfg_b())));
+    v.push(load_well(add_config(state, cfg_c())));
+    return v;
+}
+
+fn part_main(state: &CwState) -> i64 {
+    let paths: CwPaths = CwPaths { home: str_cat(root(), lit("/home")), data: str_cat(root(), lit("/data")) };
+    cw_create_into(state, paths, str_cat(root(), lit("/proj/sub")), lit("prj1"), entries1(state));
+    let printed: i64 = print_log_from(state, 0);
+    print_final(state);
+    cw_ws_add(state, lit("exa"), lit("Exa"));
+    cw_ws_add(state, lit("brave"), lit("Brave"));
+    str_println(str_cat(lit("after_add_default="), cw_ws_default(state)));
+    str_println(str_cat(lit("after_add_available="), cw_bool(cw_ws_available(state))));
+    cw_add_subscriber(state, 99);
+    let e2: Vec<CwLoadEntry> = Vec::new();
+    e2.push(load_doc(add_config(state, cfg_d())));
+    cw_reload(state, e2);
+    printed = print_log_from(state, printed);
+    print_final(state);
+    let e3: Vec<CwLoadEntry> = Vec::new();
+    e3.push(load_doc(add_config(state, cfg_e())));
+    cw_reload(state, e3);
+    printed = print_log_from(state, printed);
+    print_final(state);
+    return printed;
+}
+
+fn cfg_width(id: string, width: string) -> CwConfig {
+    let extra: Vec<CwField> = Vec::new();
+    push_jf(&extra, "media", jobj1(jf("image", jobj1(jf("max_width", CwJson::Number(lit(width)))))));
+    return CwConfig { id: lit(id), shell: None, snapshots: None, extra: extra };
+}
+
+fn part_layers(state: &CwState, flag: bool) {
+    let i_idx: i64 = add_config(state, cfg_width("I", "100"));
+    let j_idx: i64 = add_config(state, cfg_width("J", "200"));
+    let e1: Vec<CwObsEntry> = Vec::new();
+    e1.push(cw_obs_integration_document(i_idx));
+    e1.push(cw_obs_document(j_idx));
+    state.core.loaded.entries = e1;
+    state.core.image_limits = cw_empty_image();
+    cw_apply_image(state);
+    str_println(str_cat(lit("layers1:"), cw_render_image(state)));
+    let e2: Vec<CwObsEntry> = Vec::new();
+    e2.push(cw_obs_document(j_idx));
+    e2.push(cw_obs_integration_document(i_idx));
+    state.core.loaded.entries = e2;
+    state.core.image_limits = cw_empty_image();
+    cw_apply_image(state);
+    str_println(str_cat(lit("layers2:"), cw_render_image(state)));
+}
+
+fn ai(i: i64, raw: string) {
+    let v: CwJson = CwJson::Number(lit(raw));
+    let parsed: Option<i64> = cw_json_as_int(&v);
+    str_println(str_cat(str_from_string(format("ai{}=", i)), cw_opt_int(&parsed)));
+}
+
+fn part_ai(seed: u64, flag: bool) {
+    ai(0, "600.0");
+    ai(1, "4096.5");
+    ai(2, "1e3");
+    ai(3, "-5");
+    ai(4, "9007199254740992");
+    ai(5, "9007199254740991");
+    ai(6, "0.5e1");
+    ai(7, "10e-1");
+    ai(8, "15e-1");
+    ai(9, "0");
+    ai(10, "-0");
+}
+
+fn part_second(state: &CwState, seed: u64) {
+    let paths: CwPaths = CwPaths { home: str_cat(root(), lit("/home")), data: str_cat(root(), lit("/data")) };
+    let empty: Vec<CwLoadEntry> = Vec::new();
+    cw_create_into(state, paths, str_cat(root(), lit("2/plain")), lit("prj2"), empty);
+    let printed: i64 = print_log_from(state, 0);
+}
+
+fn main() -> i64 {
+    let state: CwState = cw_empty_state();
+    let printed: i64 = part_main(&state);
+    part_layers(&state, true);
+    part_ai(0, false);
+    let state2: CwState = cw_empty_state();
+    part_second(&state2, 2);
+    return 0;
+}

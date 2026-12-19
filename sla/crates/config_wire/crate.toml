@@ -1,0 +1,14 @@
+name = "config_wire"
+deps = ["str_util", "private_executable"]
+entry = "src/config_wire.sla"
+oracle = "lib/config_wire.ml"
+# Dependency faces ported inside the crate, since their home
+# modules are later slices: Config_observers' observe/latest/
+# layers/apply_* faces and websearch state (lib/config_observers.ml),
+# Shell_select/Tool_output/Snapshot transform-reload faces,
+# System_prompt.is_git_directory, Config reduced to the fields
+# the observers read (shell, snapshots, extra), Config_load.entry,
+# Global_paths reduced to home/data. Tool_output.cleanup (the
+# 7-day retention sweep) is a logged seam: the sweep itself is
+# Tool_output's slice. Filename.concat/dirname and fs existence
+# come from the private_executable crate.

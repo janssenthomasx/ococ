@@ -61,4 +61,5 @@ members = [
     "private_executable",
     "live_overlay",
     "managed_policy",
+    "config_wire",
 ]
