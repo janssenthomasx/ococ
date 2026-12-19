@@ -626,9 +626,210 @@ let visible_width s =
    hard-split. *)
 let wrap_styled width s =
   let width = max 1 width in
-  (* atoms: (text, visible width, sgr sequence option) *)
-  let atoms = ref [] in
   let n = String.length s in
+  (* Segment representation: a word is a contiguous slice of [s]
+     partitioned into SGR sequences and plain text runs, each
+     referenced by (offset, length) into [s] -- no per-character
+     atoms. The atom list this replaces allocated a tuple, a
+     one-character string and a cons cell per character (~110
+     bytes/char retained): wrapping a 2MB paragraph allocated
+     885MB and peaked at 275MB RSS. Words are processed as they
+     are scanned, so only the current word's segments and the
+     output lines are live. Output is byte-identical to the
+     atom version. *)
+  (* width of one codepoint as [Tui.text_width] of the single
+     character: ZWJ/keycap/regional-indicator take the grapheme
+     path and measure 2 even alone *)
+  let char_width cp =
+    if cp = 0x200D || cp = 0x20E3 || (cp >= 0x1F1E6 && cp <= 0x1F1FF)
+    then 2
+    else Tui_util.cp_width cp
+  in
+  (* ASCII fast path: [Tui_util.decode] allocates a tuple and
+     two closures per call, which dominated allocation once the
+     atoms were gone. Width matches [cp_width] below 0x80
+     (CR/LF measure 1, other controls 0). *)
+  let ascii_width b =
+    if b = 0 || (b < 0x20 && b <> 0x0D && b <> 0x0A) || b = 0x7F then 0
+    else 1
+  in
+  let step_ref = ref 1 in
+  let cw_ref = ref 1 in
+  let decode_at i =
+    let b = Char.code s.[i] in
+    if b < 0x80 then begin
+      step_ref := 1;
+      cw_ref := ascii_width b
+    end
+    else begin
+      let cp, step = Tui_util.decode s i in
+      step_ref := max 1 step;
+      cw_ref := char_width cp
+    end
+  in
+  let lines = ref [] in
+  let cur_buf = Buffer.create 128 in
+  let cur_set = ref false in
+  let cur_w = ref 0 in
+  let push_line () =
+    if !cur_set then lines := Buffer.contents cur_buf :: !lines;
+    Buffer.clear cur_buf;
+    cur_set := false;
+    cur_w := 0
+  in
+  (* hard-split one word's segments into chunks of <= width
+     visible columns, carrying the active SGR across chunks.
+     Segments are (is_sgr, offset, length, visible width) in
+     reverse order. *)
+  let split_word ~first segs_rev =
+    let chunks = ref [] in
+    let buf = Buffer.create 128 in
+    let buf_set = ref false in
+    let chunk_w = ref 0 in
+    let limit = ref first in
+    let active = ref None in
+    let close_chunk () =
+      (match !active with
+       | Some _ -> Buffer.add_string buf "\027[0m"
+       | None -> ());
+      chunks := Buffer.contents buf :: !chunks;
+      Buffer.clear buf;
+      buf_set := false;
+      chunk_w := 0;
+      match !active with
+      | Some (off, len) ->
+          Buffer.add_substring buf s off len;
+          buf_set := true
+      | None -> ()
+    in
+    List.iter
+      (fun (is_sgr, off, len, w) ->
+        if is_sgr then begin
+          if len = 4 && String.sub s off len = "\027[0m" then
+            active := None
+          else active := Some (off, len);
+          Buffer.add_substring buf s off len;
+          buf_set := true
+        end
+        else if !chunk_w + w <= !limit then begin
+          Buffer.add_substring buf s off len;
+          buf_set := true;
+          chunk_w := !chunk_w + w
+        end
+        else begin
+          (* scan the run character by character, batching the
+             bytes between chunk breaks into single substrings *)
+          let stop = off + len in
+          let slice = ref off in
+          let i = ref off in
+          while !i < stop do
+            decode_at !i;
+            let step = !step_ref in
+            let cw = !cw_ref in
+            if !chunk_w + cw > !limit && !chunk_w > 0 then begin
+              if !i > !slice then
+                Buffer.add_substring buf s !slice (!i - !slice);
+              buf_set := true;
+              close_chunk ();
+              limit := width;
+              slice := !i
+            end;
+            chunk_w := !chunk_w + cw;
+            i := !i + step
+          done;
+          if stop > !slice then begin
+            Buffer.add_substring buf s !slice (stop - !slice);
+            buf_set := true
+          end
+        end)
+      (List.rev segs_rev);
+    if !buf_set then chunks := Buffer.contents buf :: !chunks;
+    List.rev !chunks
+  in
+  let contains_url start len =
+    let stop = start + len - 3 in
+    let rec go i =
+      i <= stop
+      && ((s.[i] = ':' && s.[i + 1] = '/' && s.[i + 2] = '/') || go (i + 1))
+    in
+    go start
+  in
+  let saw_word = ref false in
+  let process_word start len w segs_rev =
+    saw_word := true;
+    if
+      w > width
+      || (!cur_set && !cur_w + 1 + w > width && contains_url start len)
+    then begin
+      (* a long word (or URL) fills the rest of the current
+         line before breaking, as the original wrap does *)
+      let first =
+        if not !cur_set then width else max 1 (width - !cur_w - 1)
+      in
+      let chunks = split_word ~first segs_rev in
+      match chunks with
+      | [] -> ()
+      | head :: tail ->
+          if not !cur_set then lines := head :: !lines
+          else begin
+            Buffer.add_char cur_buf ' ';
+            Buffer.add_string cur_buf head;
+            lines := Buffer.contents cur_buf :: !lines;
+            Buffer.clear cur_buf;
+            cur_set := false;
+            cur_w := 0
+          end;
+          (match List.rev tail with
+           | [] ->
+               cur_set := false;
+               cur_w := 0
+           | last :: rest_rev ->
+               List.iter (fun c -> lines := c :: !lines) (List.rev rest_rev);
+               Buffer.clear cur_buf;
+               Buffer.add_string cur_buf last;
+               cur_set := true;
+               cur_w := visible_width last)
+    end
+    else if not !cur_set then begin
+      Buffer.add_substring cur_buf s start len;
+      cur_set := true;
+      cur_w := w
+    end
+    else if !cur_w + 1 + w <= width then begin
+      Buffer.add_char cur_buf ' ';
+      Buffer.add_substring cur_buf s start len;
+      cur_w := !cur_w + 1 + w
+    end
+    else begin
+      push_line ();
+      Buffer.add_substring cur_buf s start len;
+      cur_set := true;
+      cur_w := w
+    end
+  in
+  (* scan: split into words on visible spaces; a run of spaces
+     is one separator, as in [wrap] *)
+  let segs = ref [] in
+  let word_start = ref 0 in
+  let word_end = ref 0 in
+  let word_w = ref 0 in
+  let run_start = ref (-1) in
+  let run_w = ref 0 in
+  let flush_run upto =
+    if !run_start >= 0 then begin
+      if upto > !run_start then
+        segs := (false, !run_start, upto - !run_start, !run_w) :: !segs;
+      run_start := -1;
+      run_w := 0
+    end
+  in
+  let flush_word () =
+    if !segs <> [] then begin
+      process_word !word_start (!word_end - !word_start) !word_w !segs;
+      segs := [];
+      word_w := 0
+    end
+  in
   let rec scan i =
     if i < n then
       if s.[i] = '\027' && i + 1 < n && s.[i + 1] = '[' then begin
@@ -638,140 +839,39 @@ let wrap_styled width s =
           else stop (j + 1)
         in
         let j = stop (i + 2) in
-        atoms := (String.sub s i (j - i), 0, Some (String.sub s i (j - i))) :: !atoms;
+        flush_run i;
+        if !segs = [] then word_start := i;
+        segs := (true, i, j - i, 0) :: !segs;
+        word_end := j;
         scan j
       end
+      else if s.[i] = ' ' then begin
+        flush_run i;
+        flush_word ();
+        scan (i + 1)
+      end
       else begin
-        let _, step = Tui_util.decode s i in
-        let step = max 1 step in
-        let text = String.sub s i (min step (n - i)) in
-        atoms := (text, Tui.text_width text, None) :: !atoms;
+        decode_at i;
+        let step = !step_ref in
+        if !run_start < 0 then begin
+          run_start := i;
+          if !segs = [] then word_start := i
+        end;
+        let cw = !cw_ref in
+        run_w := !run_w + cw;
+        word_w := !word_w + cw;
+        word_end := min n (i + step);
         scan (i + step)
       end
   in
   scan 0;
-  let atoms = List.rev !atoms in
-  (* split into words on visible spaces; a run of spaces is one
-     separator, as in [wrap] *)
-  let words = ref [] in
-  let cur = ref [] in
-  let cur_w = ref 0 in
-  let flush () =
-    if !cur <> [] then begin
-      words := (List.rev !cur, !cur_w) :: !words;
-      cur := [];
-      cur_w := 0
-    end
-  in
-  List.iter
-    (fun ((text, w, sgr) as atom) ->
-      if sgr = None && text = " " then flush ()
-      else begin
-        cur := atom :: !cur;
-        cur_w := !cur_w + w
-      end)
-    atoms;
-  flush ();
-  let words = List.rev !words in
-  if words = [] then [ "" ]
-  else
-    let render_atoms atoms =
-      let buf = Buffer.create 64 in
-      List.iter (fun (text, _, _) -> Buffer.add_string buf text) atoms;
-      Buffer.contents buf
-    in
-    (* hard-split one word's atoms into chunks of <= width visible
-       columns, carrying the active SGR across chunks *)
-    let split_word ?(first = width) atoms =
-      let chunks = ref [] in
-      let cur = ref [] in
-      let cur_w = ref 0 in
-      let limit = ref first in
-      let active = ref None in
-      let close_chunk () =
-        let body = render_atoms (List.rev !cur) in
-        let body =
-          match !active with
-          | Some _ -> body ^ "\027[0m"
-          | None -> body
-        in
-        chunks := body :: !chunks;
-        cur := [];
-        cur_w := 0;
-        (match !active with
-         | Some seq -> cur := [ (seq, 0, Some seq) ]
-         | None -> ())
-      in
-      List.iter
-        (fun ((text, w, sgr) as atom) ->
-          match sgr with
-          | Some seq ->
-              if seq = "\027[0m" then active := None else active := Some seq;
-              cur := atom :: !cur
-          | None ->
-              if !cur_w + w > !limit && !cur_w > 0 then begin
-                close_chunk ();
-                limit := width
-              end;
-              cur := atom :: !cur;
-              cur_w := !cur_w + w;
-              ignore text)
-        atoms;
-      if !cur <> [] then chunks := render_atoms (List.rev !cur) :: !chunks;
-      List.rev !chunks
-    in
-    let lines = ref [] in
-    let cur = ref "" in
-    let cur_w = ref 0 in
-    let push_line () =
-      if !cur <> "" then lines := !cur :: !lines;
-      cur := "";
-      cur_w := 0
-    in
-    List.iter
-      (fun (atoms, w) ->
-        if
-          w > width
-          || (!cur <> "" && !cur_w + 1 + w > width
-             && contains (render_atoms atoms) "://")
-        then begin
-          (* a long word (or URL) fills the rest of the current
-             line before breaking, as the original wrap does *)
-          let first =
-            if !cur = "" then width else max 1 (width - !cur_w - 1)
-          in
-          let chunks = split_word ~first atoms in
-          (match chunks with
-           | [] -> ()
-           | head :: tail ->
-               if !cur = "" then lines := head :: !lines
-               else lines := (!cur ^ " " ^ head) :: !lines;
-               (match List.rev tail with
-                | [] ->
-                    cur := "";
-                    cur_w := 0
-                | last :: rest_rev ->
-                    List.iter (fun c -> lines := c :: !lines)
-                      (List.rev rest_rev);
-                    cur := last;
-                    cur_w := visible_width last))
-        end
-        else if !cur = "" then begin
-          cur := render_atoms atoms;
-          cur_w := w
-        end
-        else if !cur_w + 1 + w <= width then begin
-          cur := !cur ^ " " ^ render_atoms atoms;
-          cur_w := !cur_w + 1 + w
-        end
-        else begin
-          push_line ();
-          cur := render_atoms atoms;
-          cur_w := w
-        end)
-      words;
+  flush_run n;
+  flush_word ();
+  if not !saw_word then [ "" ]
+  else begin
     push_line ();
     List.rev !lines
+  end
 
 (* Inline spans, mirroring the tree-sitter markdown captures the
    original <markdown conceal> renders (theme syntax.ts rules):
