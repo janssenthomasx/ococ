@@ -471,7 +471,7 @@ the xiaomao-sla segment through the five gates, not here.
   19 digits with large exponents; hex/inf/nan spellings are not
   accepted (JSON numbers never carry them). Differential: json
   crate 40/40 lines, 0 diff.
-## G15. No f64 floor/round or Float.compare surface; Int32 arithmetic absent
+## G24. No f64 floor/round or Float.compare surface; Int32 arithmetic absent
 
 - Construct: `Float.floor` (session_usage round_half_up),
   OCaml total-order float compare behind generic max/min
