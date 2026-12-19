@@ -14072,7 +14072,200 @@ let refresh_connected ctx =
       Free_models.prepare ~getenv:Sys.getenv_opt ~connected:false
         ctx.catalog
 
-let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
+(* ServerConnection.resolve failure shape (services/server-connection.ts
+   connectError + Cause.pretty), shared by api/reload handlers;
+   chunk/definition frames differ per handler file. *)
+let server_connection_error ?(handler_frames = true) ~handler ~chunk
+    ~resolve_at ~definition_at message =
+  let frames =
+    Printf.sprintf
+      "\n    at cli.server-connection.resolve (/$bunfs/root/%s:%s)\n    at cli.server-connection.resolve (definition) (/$bunfs/root/chunk-11a2388v.js:2:471)"
+      chunk resolve_at
+    ^
+    if handler_frames then
+      Printf.sprintf
+        "\n    at cli.%s (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n    at cli.%s (definition) (/$bunfs/root/%s:%s)"
+        handler handler chunk definition_at
+    else ""
+  in
+  if message = "--server and --standalone cannot be combined" then
+    Handler_pretty
+      ( Fail,
+        "Error: " ^ message
+        ^ "\n    at <anonymous> (/$bunfs/root/chunk-11a2388v.js:2:651)"
+        ^ frames )
+  else if String.starts_with ~prefix:"Could not reach server at " message then
+    let detail =
+      "ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
+    in
+    Handler_pretty
+      ( Fail,
+        "Error: "
+        ^ (if
+             String.length message >= String.length detail
+             && String.sub message
+                  (String.length message - String.length detail)
+                  (String.length detail)
+                = detail
+           then message
+           else message ^ ": " ^ detail)
+        ^ frames
+        ^ " {\n  [cause]: ClientError: Transport: " ^ detail
+        ^ "\n      at <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1067)\n      at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315) {\n    [cause]: TypeError: "
+        ^ detail
+        ^ "\n        at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1031)\n        at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315)\n  }\n}" )
+  else
+    (* health/unauthorized/version classes (401 included): the
+       resolve message carries the client reason after the colon
+       and the encoded cause after \x00 (service.ml). *)
+    let headline, cause =
+      match String.index_opt message '\x00' with
+      | Some i ->
+          ( String.sub message 0 i,
+            Some
+              (String.sub message (i + 1)
+                 (String.length message - i - 1)) )
+      | None -> (message, None)
+    in
+    let cause_text =
+      match cause with
+      | Some encoded -> (
+          match String.split_on_char '\x01' encoded with
+          | [ text; status ] ->
+              (* UnexpectedStatus *)
+              "ClientError: "
+              ^ String.sub text 13 (String.length text - 13)
+              ^ "\n      at <anonymous> \
+                 (/$bunfs/root/chunk-yskkk1tv.js:2:1215) {\n    \
+                 [cause]: Error: {\"status\":" ^ status ^ "}\n  }"
+          | _ ->
+              if encoded = "ClientError: UnsupportedContentType" then
+                encoded
+                ^ "\n      at v \
+                   (/$bunfs/root/chunk-yskkk1tv.js:13:41698)\n      \
+                   at async <anonymous> \
+                   (/$bunfs/root/chunk-yskkk1tv.js:2:1164)"
+              else
+                encoded
+                ^ "\n      at k \
+                   (/$bunfs/root/chunk-yskkk1tv.js:13:41998)\n      \
+                   at <anonymous> \
+                   (/$bunfs/root/chunk-yskkk1tv.js:2:1156)")
+      | None ->
+          let reason =
+            match String.index_opt headline ':' with
+            | Some i when String.starts_with ~prefix:"Server at " headline
+              ->
+                String.sub headline (i + 1)
+                  (String.length headline - i - 1)
+                |> String.trim
+            | _ -> headline
+          in
+          "ClientError: " ^ reason
+          ^ "\n      at <anonymous> \
+             (/$bunfs/root/chunk-yskkk1tv.js:2:1067)\n      at async \
+             <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315)"
+    in
+    Handler_pretty
+      (Fail, "Error: " ^ headline ^ frames ^ " {\n  [cause]: " ^ cause_text ^ "\n}")
+
+
+(* Explicit --server for one-shot commands (models/session/auth/
+   stats/mcp/plugin): resolve the connection like the original
+   handlers (server-connection.ts) and talk to its HTTP API
+   instead of silently reading local state. [None] means no
+   explicit --server: the local path runs as before. *)
+let explicit_server_endpoint parsed =
+  match value_of parsed "--server" with
+  | None -> Ok None
+  | Some url -> (
+      if has_bool parsed "--standalone" then
+        Error "--server and --standalone cannot be combined"
+      else
+        match
+          Service.resolve_connection (Global_paths.current ())
+            ~server:
+              (match Service.infer_server_url url with
+               | Ok inferred -> inferred
+               | Error _ -> url)
+            ~standalone:false ~autostart:false ~mismatch:`Ignore ~version ()
+        with
+        | Ok connection -> Ok (Some (Service.connection_endpoint connection))
+        | Error message -> Error message)
+
+let remote_request endpoint ~method_ path body =
+  let base =
+    let url = endpoint.Service.url in
+    if String.length url > 0 && url.[String.length url - 1] = '/' then
+      String.sub url 0 (String.length url - 1)
+    else url
+  in
+  let headers =
+    Service.auth_headers endpoint
+    @ [ ("content-type", "application/json");
+        ("x-opencode-directory", Sys.getcwd ()) ]
+  in
+  let curl_argv _config =
+    [ "curl"; "-sS"; "-i"; "--max-time"; "30"; "-X"; method_ ]
+    @ List.concat_map
+        (fun (name, value) -> [ "-H"; name ^ ": " ^ value ])
+        headers
+    @ (match body with Some _ -> [ "--data-binary"; "@-" ] | None -> [])
+    @ [ base ^ path ]
+  in
+  match
+    Http_engine.request ~method_ ~url:(base ^ path) ~headers ~body
+      ~redirects:0 ~curl_argv
+      ~deadline:(Unix.gettimeofday () +. 30.0)
+      ()
+  with
+  | Error _ -> None
+  | Ok collected -> (
+      match Http_engine.split_head collected.raw with
+      | Some (code, _headers, text) -> Some (code, text)
+      | None -> None)
+
+let remote_data endpoint ~method_ path body =
+  match remote_request endpoint ~method_ path body with
+  | Some (code, text) when code >= 200 && code < 300 -> (
+      if String.trim text = "" then Ok Json.Null
+      else
+        match Json.parse text with
+        | Ok json ->
+            Ok (match Json.find "data" json with Some data -> data | None -> json)
+        | Error _ -> Error "Invalid response from server")
+  | Some (code, text) -> (
+      match Json.parse text with
+      | Ok json -> (
+          match Json.find "message" json with
+          | Some (Json.String message) -> Error message
+          | _ -> Error (Printf.sprintf "HTTP %d" code))
+      | Error _ -> Error (Printf.sprintf "HTTP %d" code))
+  | None -> Error "Could not reach server"
+
+let remote_location_query () =
+  let encode value =
+    let buf = Buffer.create (String.length value) in
+    String.iter
+      (fun c ->
+        match c with
+        | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' | '_' | '.' | '~' ->
+            Buffer.add_char buf c
+        | c -> Printf.bprintf buf "%%%02X" (Char.code c))
+      value;
+    Buffer.contents buf
+  in
+  "directory=" ^ encode (Sys.getcwd ())
+
+let remote_string json name =
+  match Json.find name json with Some (Json.String v) -> Some v | _ -> None
+
+let remote_int json name =
+  match Json.find name json with
+  | Some (Json.Number raw) -> int_of_string_opt raw
+  | _ -> None
+
+let root_tui ~server_endpoint ~auto ~directory ~prompt ~session_id ~continue_ =
   let ctx = load_context ~defer_plugins:true ~defer_catalog:true () in
   (* plugin/context.tsx: external TUI plugins activate
      asynchronously after the first frame (plugin loading never
@@ -14082,6 +14275,44 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
    | Some start ->
        start ctx ~paths:(Global_paths.current ()) ~directory
    | None -> ());
+  (* root --server: the TUI reads the remote server's sessions
+     (directory-scoped) and drives prompts over its API, like
+     the original root handler connected to that server. Seed
+     remote session rows into the local store so tabs/session
+     list render them; the transport below submits remotely. *)
+  (match server_endpoint with
+   | None -> ()
+   | Some endpoint -> (
+       match
+         remote_data endpoint ~method_:"GET"
+           ("/api/session?limit=100&order=desc&" ^ remote_location_query ())
+           None
+       with
+       | Ok (Json.Array rows) ->
+           List.iter
+             (fun row ->
+               match remote_string row "id" with
+               | Some id when Session_store.get ctx.store id = None ->
+                   let time name =
+                     match Json.find "time" row with
+                     | Some t -> (
+                         match Json.find name t with
+                         | Some (Json.Number raw) -> Int64.of_string_opt raw
+                         | _ -> None)
+                     | None -> None
+                   in
+                   ignore
+                     (Session_store.put ctx.store
+                        (Session.create
+                           ~projectID:
+                             (Option.value (remote_string row "projectID")
+                                ~default:"global")
+                           ?title:(remote_string row "title")
+                           ?time_created:(time "created")
+                           ?time_updated:(time "updated") id))
+               | _ -> ())
+             rows
+       | _ -> ()));
   let session =
     match session_id with
     | Some id -> (
@@ -14259,6 +14490,179 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       else ask request
     in
     Tui_live.set_structured_error None;
+    match server_endpoint with
+    | Some endpoint ->
+        (* Remote drive: admit the prompt on the server session
+           (creating it with the local id when new), then poll
+           its messages and emit assistant text as it lands. *)
+        let session_id = session.Session.id in
+        let ensure_remote () =
+          match
+            remote_request endpoint ~method_:"GET"
+              ("/api/session/" ^ session_id) None
+          with
+          | Some (200, _) -> Ok ()
+          | _ ->
+              let payload =
+                Json.Object
+                  ([ ("id", Json.String session_id);
+                     ( "location",
+                       Json.Object
+                         [ ("directory", Json.String directory) ] );
+                     ("agent", Json.String agent_id) ]
+                   @
+                   if model.Message.id <> "" then
+                     [ ( "model",
+                         Json.Object
+                           ([ ("providerID", Json.String model.providerID);
+                              ("id", Json.String model.id) ]
+                            @
+                            match model.variant with
+                            | Some variant ->
+                                [ ("variant", Json.String variant) ]
+                            | None -> []) ) ]
+                   else [])
+              in
+              (match
+                 remote_request endpoint ~method_:"POST" "/api/session"
+                   (Some (Json.to_string payload))
+               with
+               | Some (code, _) when code >= 200 && code < 300 -> Ok ()
+               | Some (code, _) ->
+                   Error (Printf.sprintf "HTTP %d" code)
+               | None -> Error "Could not reach server")
+        in
+        (match ensure_remote () with
+         | Error message -> Error message
+         | Ok () ->
+             let message_id = Message.create_id () in
+             let payload =
+               Json.Object
+                 [ ("id", Json.String message_id);
+                   ("text", Json.String request.prompt);
+                   ("delivery", Json.String "steer") ]
+             in
+             (match
+                remote_request endpoint ~method_:"POST"
+                  ("/api/session/" ^ session_id ^ "/prompt")
+                  (Some (Json.to_string payload))
+              with
+              | Some (code, _) when code >= 200 && code < 300 ->
+                  emit (Turn.Step_start { index = 1 });
+                  let emitted = Hashtbl.create 8 in
+                  let deadline = Unix.gettimeofday () +. 600. in
+                  let rec poll () =
+                    if Unix.gettimeofday () > deadline then
+                      Error "Timed out waiting for the remote session"
+                    else
+                      match
+                        remote_data endpoint ~method_:"GET"
+                          ("/api/session/" ^ session_id
+                           ^ "/message?limit=200&order=asc")
+                          None
+                      with
+                      | Ok (Json.Array messages) ->
+                          let after =
+                            let rec go seen = function
+                              | [] -> []
+                              | m :: rest ->
+                                  if seen then m :: go true rest
+                                  else if
+                                    Json.find "id" m
+                                    = Some (Json.String message_id)
+                                  then go true rest
+                                  else go false rest
+                            in
+                            go false messages
+                          in
+                          List.iter
+                            (fun m ->
+                              if
+                                Json.find "type" m
+                                = Some (Json.String "assistant")
+                              then
+                                match
+                                  (remote_string m "id", Json.find "content" m)
+                                with
+                                | Some mid, Some (Json.Array parts) ->
+                                    let text =
+                                      String.concat ""
+                                        (List.filter_map
+                                           (fun part ->
+                                             match
+                                               ( Json.find "type" part,
+                                                 Json.find "text" part )
+                                             with
+                                             | Some (Json.String "text"),
+                                               Some (Json.String text) ->
+                                                 Some text
+                                             | _ -> None)
+                                           parts)
+                                    in
+                                    let already =
+                                      Option.value
+                                        (Hashtbl.find_opt emitted mid)
+                                        ~default:0
+                                    in
+                                    if String.length text > already then begin
+                                      if already = 0 then
+                                        emit
+                                          (Turn.Text_start
+                                             { id = mid; native = None });
+                                      emit
+                                        (Turn.Text_delta
+                                           {
+                                             id = mid;
+                                             text =
+                                               String.sub text already
+                                                 (String.length text - already);
+                                             native = None;
+                                           });
+                                      Hashtbl.replace emitted mid
+                                        (String.length text)
+                                    end
+                                | _ -> ())
+                            after;
+                          (match
+                             List.find_opt
+                               (fun m ->
+                                 Json.find "type" m
+                                 = Some (Json.String "idle"))
+                               after
+                           with
+                           | None ->
+                               Thread.delay 0.2;
+                               poll ()
+                           | Some idle ->
+                               Hashtbl.iter
+                                 (fun mid _ ->
+                                   emit
+                                     (Turn.Text_end
+                                        { id = mid; text = None; native = None }))
+                                 emitted;
+                               let outcome =
+                                 Option.value (remote_string idle "outcome")
+                                   ~default:"succeeded"
+                               in
+                               if outcome = "succeeded" then Ok ()
+                               else
+                                 let message =
+                                   match Json.find "error" idle with
+                                   | Some error ->
+                                       Option.value
+                                         (remote_string error "message")
+                                         ~default:("Session " ^ outcome)
+                                   | None -> "Session " ^ outcome
+                                 in
+                                 Error message)
+                      | _ ->
+                          Thread.delay 0.2;
+                          poll ()
+                  in
+                  poll ()
+              | Some (code, _) -> Error (Printf.sprintf "HTTP %d" code)
+              | None -> Error "Could not reach server"))
+    | None ->
     ensure_catalog ctx;
     match
       stream_turn ~ask ctx ~session ~agent_id ~model ~emit
@@ -14280,7 +14684,10 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
       store = ctx.store;
       deep = Some ctx.deep;
       current_session_id = Some session.id;
-      server_urls = Tui_data.server_urls ~port:0xc0de ();
+      server_urls =
+        (match server_endpoint with
+         | Some endpoint -> [ endpoint.Service.url ]
+         | None -> Tui_data.server_urls ~port:0xc0de ());
       signed_in = ctx.connected;
       fetch_limits = (fun () -> None);
       project_info =
@@ -16780,11 +17187,64 @@ let auth_list_command args =
               | Some "json" -> Auth_models.Json
               | _ -> Auth_models.Default
             in
+            (match explicit_server_endpoint parsed with
+            | Error message -> prerr_endline message; 1
+            | Ok (Some endpoint) -> (
+                match remote_data endpoint ~method_:"GET" "/api/integration" None with
+                | Error message -> prerr_endline message; 1
+                | Ok (Json.Array rows) ->
+                    let integrations =
+                      List.filter_map
+                        (fun row ->
+                          match (remote_string row "id", remote_string row "name") with
+                          | Some id, Some name ->
+                              let connections =
+                                match Json.find "connections" row with
+                                | Some (Json.Array conns) ->
+                                    List.filter_map
+                                      (fun conn ->
+                                        match remote_string conn "type" with
+                                        | Some "credential" -> (
+                                            match
+                                              ( remote_string conn "id",
+                                                remote_string conn "label",
+                                                remote_string conn "method" )
+                                            with
+                                            | Some cid, Some label, Some meth ->
+                                                Some
+                                                  (Auth_models.Credential_connection
+                                                     {
+                                                       id = cid;
+                                                       label;
+                                                       method_name = meth;
+                                                       status = None;
+                                                       identity = None;
+                                                     })
+                                            | _ -> None)
+                                        | Some "env" -> (
+                                            match remote_string conn "name" with
+                                            | Some name ->
+                                                Some
+                                                  (Auth_models.Env_connection
+                                                     { name; status = None })
+                                            | None -> None)
+                                        | _ -> None)
+                                      conns
+                                | _ -> []
+                              in
+                              Some { Auth_models.id; name; connections }
+                          | _ -> None)
+                        rows
+                    in
+                    print_string (Auth_models.auth_list_output ~format integrations);
+                    0
+                | Ok _ -> prerr_endline "Invalid response from server"; 1)
+            | Ok None ->
             let ctx = load_context () in
             print_string
               (Auth_models.auth_list_output ~format (integrations ctx));
             close_context ctx;
-            0
+            0)
         | Some other ->
             error_exit auth_list_help
               (Printf.sprintf
@@ -16820,7 +17280,32 @@ let models_command args =
         if parsed.positionals <> [] then
           error_exit models_help
             (unexpected_positionals parsed.positionals)
-        else begin
+        else
+          match explicit_server_endpoint parsed with
+          | Error message ->
+              raise
+                (server_connection_error ~handler:"models"
+                   ~chunk:"chunk-bkn7n8f0.js" ~resolve_at:"2:1046"
+                   ~definition_at:"2:1005" message)
+          | Ok (Some endpoint) -> (
+              match remote_data endpoint ~method_:"GET" "/api/model" None with
+              | Error message -> prerr_endline message; 1
+              | Ok (Json.Array rows) ->
+                  let models =
+                    List.filter_map
+                      (fun row ->
+                        match
+                          (remote_string row "providerID", remote_string row "id")
+                        with
+                        | Some provider_id, Some id ->
+                            Some { Auth_models.provider_id; id }
+                        | _ -> None)
+                      rows
+                  in
+                  print_string (Auth_models.models_output models);
+                  0
+              | Ok _ -> prerr_endline "Invalid response from server"; 1)
+          | Ok None -> begin
           let ctx = load_context () in
           let available =
             Free_models.available_catalog ~getenv:Sys.getenv_opt
@@ -16885,6 +17370,65 @@ let session_list_command args =
             error_exit session_list_help message
         | Ok format, Ok max_count ->
             require_positionals ~help:session_list_help ~max:0 parsed;
+            (match explicit_server_endpoint parsed with
+             | Error message -> prerr_endline message; 1
+             | Ok (Some endpoint) -> (
+                 let limit = Option.value max_count ~default:100 in
+                 match
+                   remote_data endpoint ~method_:"GET"
+                     (Printf.sprintf "/api/session?limit=%d&order=desc&%s" limit
+                       (remote_location_query ()))
+                     None
+                 with
+                 | Error message -> prerr_endline message; 1
+                 | Ok (Json.Array rows) ->
+                     let directory = Sys.getcwd () in
+                     let entries =
+                       List.filter_map
+                         (fun row ->
+                           match remote_string row "id" with
+                           | None -> None
+                           | Some id ->
+                               let time name =
+                                 match Json.find "time" row with
+                                 | Some t -> (
+                                     match Json.find name t with
+                                     | Some (Json.Number raw) ->
+                                         Int64.of_string_opt raw
+                                     | _ -> None)
+                                 | None -> None
+                               in
+                               let session =
+                                 Session.create
+                                   ~projectID:
+                                     (Option.value
+                                        (remote_string row "projectID")
+                                        ~default:"global")
+                                   ?title:(remote_string row "title")
+                                   ?time_created:(time "created")
+                                   ?time_updated:(time "updated") id
+                               in
+                               Some
+                                 {
+                                   Session_cmd.session;
+                                   project_id =
+                                     Option.value
+                                       (remote_string row "projectID")
+                                       ~default:"global";
+                                   directory =
+                                     (match Json.find "location" row with
+                                      | Some loc ->
+                                          Option.value
+                                            (remote_string loc "directory")
+                                            ~default:directory
+                                      | None -> directory);
+                                 })
+                         rows
+                     in
+                     print_string (Session_cmd.list_output format entries);
+                     0
+                 | Ok _ -> prerr_endline "Invalid response from server"; 1)
+             | Ok None ->
             let ctx = load_context () in
             let directory = Sys.getcwd () in
             print_string
@@ -16892,7 +17436,7 @@ let session_list_command args =
                  ~project_id:(project_id_of directory) ~directory ?max_count
                  ~format ());
             close_context ctx;
-            0)
+            0))
 
 let session_delete_command args =
   if has_help args then begin
@@ -16930,6 +17474,24 @@ let session_delete_command args =
               1
             end
             else
+            match explicit_server_endpoint parsed with
+            | Error message -> prerr_endline message; 1
+            | Ok (Some endpoint) -> (
+                match
+                  remote_request endpoint ~method_:"DELETE"
+                    ("/api/session/" ^ session_id) None
+                with
+                | Some (code, _) when code >= 200 && code < 300 ->
+                    Printf.printf "Session %s deleted\n" session_id;
+                    0
+                | Some (404, _) ->
+                    prerr_endline ("Session not found: " ^ session_id);
+                    1
+                | Some (code, _) ->
+                    prerr_endline (Printf.sprintf "HTTP %d" code);
+                    1
+                | None -> prerr_endline "Could not reach server"; 1)
+            | Ok None ->
             let ctx = load_context () in
             let result = Session_cmd.delete ctx.store session_id in
             (match result with
@@ -16942,6 +17504,136 @@ let session_delete_command args =
              | Error message -> prerr_endline message);
             close_context ctx;
             (match result with Ok _ -> 0 | Error _ -> 1))
+
+(* Export picker (handlers/session/export.ts clack select on
+   stderr): typing filters, arrows move, Enter exports the
+   focused session, Escape cancels with exit 130. *)
+let export_picker sessions =
+  let render filter index =
+    let filtered =
+      List.filter
+        (fun (id, title, _updated) ->
+          filter = ""
+          || String.lowercase_ascii (title ^ " " ^ id)
+             |> fun haystack ->
+             let needle = String.lowercase_ascii filter in
+             let rec go i =
+               i + String.length needle <= String.length haystack
+               && (String.sub haystack i (String.length needle) = needle
+                   || go (i + 1))
+             in
+             go 0)
+        sessions
+    in
+    let lines =
+      [ "┌  Export session"; "│"; "◆  Select session to export"; "";
+        "│  Search: " ^ filter ]
+      @ List.mapi
+          (fun i (id, title, updated) ->
+            if i = index then
+              let short =
+                if String.length id > 8 then
+                  String.sub id (String.length id - 8) 8
+                else id
+              in
+              Printf.sprintf "│  ● %s (%s - %s)" title
+                (Session_cmd.format_updated updated) short
+            else "│  ○ " ^ title)
+          filtered
+      @ [ "│  ↑/↓ to select • Enter: confirm • Type: to search"; "└" ]
+    in
+    (filtered, lines)
+  in
+  let original = Unix.tcgetattr Unix.stdin in
+  let raw =
+    { original with Unix.c_icanon = false; c_echo = false; c_vmin = 1;
+      c_vtime = 0 }
+  in
+  Unix.tcsetattr Unix.stdin Unix.TCSANOW raw;
+  let restore () = Unix.tcsetattr Unix.stdin Unix.TCSANOW original in
+  let drawn = ref 0 in
+  let draw lines =
+    if !drawn > 0 then
+      Printf.eprintf "\027[%dA" !drawn;
+    List.iter
+      (fun line -> Printf.eprintf "\r\027[2K%s\n" line)
+      lines;
+    flush stderr;
+    drawn := List.length lines
+  in
+  let finish lines =
+    let extra = max 0 (!drawn - List.length lines) in
+    draw (lines @ List.init extra (fun _ -> ""));
+    restore ()
+  in
+  let rec loop filter index =
+    let filtered, _lines = render filter index in
+    let index =
+      if filtered = [] then 0 else min index (List.length filtered - 1)
+    in
+    let filtered, lines = render filter index in
+    draw lines;
+    let buf = Bytes.create 1 in
+    match Unix.read Unix.stdin buf 0 1 with
+    | 0 ->
+        finish
+          [ "┌  Export session"; "│"; "■  Select session to export";
+            "│"; "└  Cancelled" ];
+        None
+    | _ -> (
+        match Bytes.get buf 0 with
+        | '\027' -> (
+            (* arrow keys arrive as ESC [ A/B; a bare Escape cancels *)
+            let ready, _, _ = Unix.select [ Unix.stdin ] [] [] 0.05 in
+            if ready = [] then begin
+              finish
+                [ "┌  Export session"; "│";
+                  "■  Select session to export"; "│"; "└  Cancelled" ];
+              None
+            end
+            else
+              let seq = Bytes.create 2 in
+              let n = Unix.read Unix.stdin seq 0 2 in
+              if n = 2 && Bytes.get seq 0 = '[' && Bytes.get seq 1 = 'B'
+              then
+                loop filter
+                  (min (index + 1) (max 0 (List.length filtered - 1)))
+              else if
+                n = 2 && Bytes.get seq 0 = '[' && Bytes.get seq 1 = 'A'
+              then loop filter (max 0 (index - 1))
+              else loop filter index)
+        | '\003' ->
+            finish
+              [ "┌  Export session"; "│";
+                "■  Select session to export"; "│"; "└  Cancelled" ];
+            None
+        | '\r' | '\n' -> (
+            match List.nth_opt filtered index with
+            | Some (id, _, _) ->
+                finish
+                  [ "┌  Export session"; "│";
+                    "■  Select session to export"; "│";
+                    "└  Exporting session..." ];
+                Some id
+            | None -> loop filter index)
+        | '\127' | '\008' ->
+            let filter =
+              if filter = "" then filter
+              else String.sub filter 0 (String.length filter - 1)
+            in
+            loop filter 0
+        | c when c >= ' ' && c <= '~' -> loop (filter ^ String.make 1 c) 0
+        | _ -> loop filter index)
+  in
+  match sessions with
+  | [] ->
+      Printf.eprintf
+        "┌  Export session\n│\n■  No sessions found\n│\n└  Done\n";
+      flush stderr;
+      restore ();
+      `Empty
+  | _ -> (
+      match loop "" 0 with Some id -> `Selected id | None -> `Cancelled)
 
 let session_export_command args =
   if has_help args then begin
@@ -16957,15 +17649,35 @@ let session_export_command args =
     | Error message -> error_exit session_export_help message
     | Ok parsed -> (
         require_positionals ~help:session_export_help ~max:1 parsed;
-        match parsed.positionals with
-        | [] ->
-            if Unix.isatty Unix.stdin && Unix.isatty Unix.stdout then
-              error_exit session_export_help
-                "Missing required argument: session"
-            else begin
-              prerr_endline Session_cmd.export_no_id_error;
+        let sanitize = has_bool parsed "--sanitize" in
+        let export_remote endpoint session_id =
+          let path =
+            "/api/experimental/session/" ^ session_id ^ "/export"
+            ^ if sanitize then "?sanitize=true" else ""
+          in
+          match remote_data endpoint ~method_:"GET" path None with
+          | Ok data ->
+              print_string (Json.to_string_pretty data ^ "\n");
+              0
+          | Error message ->
+              prerr_endline message;
               1
-            end
+        in
+        let export_local session_id =
+          let ctx = load_context () in
+          let directory = Sys.getcwd () in
+          let result =
+            Session_cmd.export_by_id ctx.store
+              ~project_id:(project_id_of directory) ~directory ~sanitize
+              session_id
+          in
+          (match result with
+           | Ok output -> print_string output
+           | Error message -> prerr_endline message);
+          close_context ctx;
+          match result with Ok _ -> 0 | Error _ -> 1
+        in
+        match parsed.positionals with
         | session_id :: _ ->
             if
               String.length session_id < 3
@@ -16975,19 +17687,90 @@ let session_export_command args =
               prerr_endline "  at [\"sessionID\"]";
               1
             end
-            else
-            let ctx = load_context () in
-            let directory = Sys.getcwd () in
-            let result =
-              Session_cmd.export_by_id ctx.store
-                ~project_id:(project_id_of directory) ~directory
-                ~sanitize:(has_bool parsed "--sanitize") session_id
-            in
-            (match result with
-             | Ok output -> print_string output
-             | Error message -> prerr_endline message);
-            close_context ctx;
-            (match result with Ok _ -> 0 | Error _ -> 1))
+            else (
+              match explicit_server_endpoint parsed with
+              | Error message ->
+                  prerr_endline message;
+                  1
+              | Ok (Some endpoint) -> export_remote endpoint session_id
+              | Ok None -> export_local session_id)
+        | [] ->
+            if not (Unix.isatty Unix.stdin && Unix.isatty Unix.stderr) then begin
+              (* an explicit --server still resolves first, like
+                 the original handler *)
+              match explicit_server_endpoint parsed with
+              | Error message ->
+                  prerr_endline message;
+                  1
+              | Ok _ ->
+                  prerr_endline Session_cmd.export_no_id_error;
+                  1
+            end
+            else (
+              match explicit_server_endpoint parsed with
+              | Error message ->
+                  prerr_endline message;
+                  1
+              | Ok endpoint ->
+                  let sessions =
+                    match endpoint with
+                    | Some endpoint -> (
+                        match
+                          remote_data endpoint ~method_:"GET"
+                            ("/api/session?limit=100&order=desc&"
+                             ^ remote_location_query ())
+                            None
+                        with
+                        | Ok (Json.Array rows) ->
+                            List.filter_map
+                              (fun row ->
+                                match remote_string row "id" with
+                                | None -> None
+                                | Some id ->
+                                    let updated =
+                                      match Json.find "time" row with
+                                      | Some t -> (
+                                          match Json.find "updated" t with
+                                          | Some (Json.Number raw) ->
+                                              Option.value
+                                                (Int64.of_string_opt raw)
+                                                ~default:0L
+                                          | _ -> 0L)
+                                      | None -> 0L
+                                    in
+                                    Some
+                                      ( id,
+                                        Option.value
+                                          (remote_string row "title")
+                                          ~default:"Untitled session",
+                                        updated ))
+                              rows
+                        | _ -> [])
+                    | None ->
+                        let ctx = load_context () in
+                        let listed =
+                          Session_store.list ctx.store
+                            ~parent:Session_store.Root ~limit:100 ()
+                        in
+                        let sessions =
+                          List.map
+                            (fun session ->
+                              ( session.Session.id,
+                                Option.value session.Session.title
+                                  ~default:"Untitled session",
+                                session.Session.time_updated ))
+                            listed
+                        in
+                        close_context ctx;
+                        sessions
+                  in
+                  match export_picker sessions with
+                  | `Empty -> 0
+                  | `Cancelled -> 130
+                  | `Selected session_id -> (
+                      match endpoint with
+                      | Some endpoint -> export_remote endpoint session_id
+                      | None -> export_local session_id)))
 
 let read_file path =
   let channel = open_in_bin path in
@@ -18144,10 +18927,41 @@ let stats_command args =
                 1
             | Ok options ->
                 require_positionals ~help:stats_help ~max:0 parsed;
-                let ctx = load_context () in
                 let now_ms = Unix.gettimeofday () *. 1000. in
                 let range = Stats_debug.stats_range ~now_ms options in
-                let stats = stats_of_store ctx.store options range in
+                let remote_stats =
+                  match explicit_server_endpoint parsed with
+                  | Error message -> `Error message
+                  | Ok None -> `Local
+                  | Ok (Some endpoint) ->
+                      let tools_mode =
+                        if options.tools || options.full then "detail"
+                        else "summary"
+                      in
+                      let path =
+                        Printf.sprintf
+                          "/api/experimental/session/stats?tools=%s&to=%.0f%s"
+                          tools_mode range.to_ms
+                          (match range.from_ms with
+                           | Some from_ms -> Printf.sprintf "&from=%.0f" from_ms
+                           | None -> "")
+                      in
+                      (match remote_data endpoint ~method_:"GET" path None with
+                       | Ok data -> `Remote (Stats_debug.stats_of_json data)
+                       | Error message -> `Error message)
+                in
+                match remote_stats with
+                | `Error message -> prerr_endline message; 1
+                | (`Local | `Remote _) as source ->
+                let ctx =
+                  match source with `Local -> Some (load_context ()) | _ -> None
+                in
+                let stats =
+                  match (source, ctx) with
+                  | `Remote stats, _ -> stats
+                  | _, Some ctx -> stats_of_store ctx.store options range
+                  | _ -> assert false
+                in
                 let width =
                   match Sys.getenv_opt "COLUMNS" with
                   | Some text ->
@@ -18160,7 +18974,7 @@ let stats_command args =
                 print_endline
                   (Stats_debug.stats_output stats options ~label:range.label
                      ~color ~width ~colorfgbg:(Sys.getenv_opt "COLORFGBG"));
-                close_context ctx;
+                Option.iter close_context ctx;
                 0))
 
 (* --- service / serve --- *)
@@ -20328,6 +21142,55 @@ let mcp_list_command args =
     | Error message -> error_exit mcp_list_help message
     | Ok parsed ->
         require_positionals ~help:mcp_list_help ~max:0 parsed;
+        match explicit_server_endpoint parsed with
+        | Error message ->
+            raise
+              (server_connection_error ~handler:"mcp.list"
+                 ~chunk:"chunk-0kyyhqd9.js" ~resolve_at:"2:1022"
+                 ~definition_at:"2:969" message)
+        | Ok (Some endpoint) -> (
+            match remote_data endpoint ~method_:"GET" "/api/mcp" None with
+            | Error message -> prerr_endline message; 1
+            | Ok (Json.Array rows) ->
+                let servers =
+                  List.filter_map
+                    (fun row ->
+                      match remote_string row "name" with
+                      | None -> None
+                      | Some name ->
+                          let status =
+                            match Json.find "status" row with
+                            | Some (Json.Object _ as st) -> (
+                                match remote_string st "status" with
+                                | Some "connected" -> Mcp.Connected
+                                | Some "disabled" -> Mcp.Disabled
+                                | Some "failed" ->
+                                    Mcp.Failed
+                                      (Option.value
+                                         (remote_string st "error")
+                                         ~default:"")
+                                | Some "needs_auth" ->
+                                    Mcp.Needs_auth
+                                      (Option.value
+                                         (remote_string st "error")
+                                         ~default:"")
+                                | _ -> Mcp.Pending)
+                            | Some (Json.String "connected") -> Mcp.Connected
+                            | Some (Json.String "disabled") -> Mcp.Disabled
+                            | _ -> Mcp.Pending
+                          in
+                          Some
+                            {
+                              Mcp.name;
+                              status;
+                              title = remote_string row "title";
+                            })
+                    rows
+                in
+                print_string (Mcp.render_list servers);
+                0
+            | Ok _ -> prerr_endline "Invalid response from server"; 1)
+        | Ok None ->
         let ctx = load_context () in
         let config = Mcp.of_config ctx.config in
         let servers =
@@ -21208,6 +22071,56 @@ let plugin_list_command args =
     | Error message -> error_exit plugin_list_help message
     | Ok parsed ->
         require_positionals ~help:plugin_list_help ~max:0 parsed;
+        match explicit_server_endpoint parsed with
+        | Error message ->
+            raise
+              (server_connection_error ~handler:"plugin.list"
+                 ~chunk:"chunk-a1hjtrtz.js" ~resolve_at:"2:1572"
+                 ~definition_at:"2:1515" message)
+        | Ok (Some endpoint) -> (
+            match remote_data endpoint ~method_:"GET" "/api/plugin" None with
+            | Error message -> prerr_endline message; 1
+            | Ok (Json.Array rows) ->
+                let builtin = has_bool parsed "--builtin" in
+                let plugins =
+                  List.map
+                    (fun row ->
+                      let source =
+                        match Json.find "source" row with
+                        | Some source -> (
+                            match remote_string source "type" with
+                            | Some "package" ->
+                                Plugin.Package
+                                  {
+                                    target =
+                                      Option.value
+                                        (remote_string source "target")
+                                        ~default:"-";
+                                    version = remote_string source "version";
+                                    outdated = false;
+                                    updating = false;
+                                  }
+                            | Some "local" ->
+                                Plugin.Local
+                                  (Option.value
+                                     (remote_string source "path")
+                                     ~default:"-")
+                            | Some "sdk" -> Plugin.Sdk
+                            | _ -> Plugin.Builtin)
+                        | None -> Plugin.Builtin
+                      in
+                      {
+                        Plugin.id = remote_string row "id";
+                        source;
+                        features = Plugin.no_features;
+                        state = Plugin.Active;
+                      })
+                    rows
+                in
+                print_endline (Plugin.list_output ~builtin plugins []);
+                0
+            | Ok _ -> prerr_endline "Invalid response from server"; 1)
+        | Ok None ->
         let ctx = load_context () in
         let plugins = plugins_of_ctx ctx in
         print_endline
@@ -23488,103 +24401,6 @@ let percent_encode value =
     value;
   Buffer.contents buf
 
-(* ServerConnection.resolve failure shape (services/server-connection.ts
-   connectError + Cause.pretty), shared by api/reload handlers;
-   chunk/definition frames differ per handler file. *)
-let server_connection_error ?(handler_frames = true) ~handler ~chunk
-    ~resolve_at ~definition_at message =
-  let frames =
-    Printf.sprintf
-      "\n    at cli.server-connection.resolve (/$bunfs/root/%s:%s)\n    at cli.server-connection.resolve (definition) (/$bunfs/root/chunk-11a2388v.js:2:471)"
-      chunk resolve_at
-    ^
-    if handler_frames then
-      Printf.sprintf
-        "\n    at cli.%s (/$bunfs/root/chunk-q3t3fa98.js:7:24446)\n    at cli.%s (definition) (/$bunfs/root/%s:%s)"
-        handler handler chunk definition_at
-    else ""
-  in
-  if message = "--server and --standalone cannot be combined" then
-    Handler_pretty
-      ( Fail,
-        "Error: " ^ message
-        ^ "\n    at <anonymous> (/$bunfs/root/chunk-11a2388v.js:2:651)"
-        ^ frames )
-  else if String.starts_with ~prefix:"Could not reach server at " message then
-    let detail =
-      "ECONNREFUSED: Unable to connect. Is the computer able to access the url?"
-    in
-    Handler_pretty
-      ( Fail,
-        "Error: "
-        ^ (if
-             String.length message >= String.length detail
-             && String.sub message
-                  (String.length message - String.length detail)
-                  (String.length detail)
-                = detail
-           then message
-           else message ^ ": " ^ detail)
-        ^ frames
-        ^ " {\n  [cause]: ClientError: Transport: " ^ detail
-        ^ "\n      at <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1067)\n      at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315) {\n    [cause]: TypeError: "
-        ^ detail
-        ^ "\n        at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1031)\n        at async <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315)\n  }\n}" )
-  else
-    (* health/unauthorized/version classes (401 included): the
-       resolve message carries the client reason after the colon
-       and the encoded cause after \x00 (service.ml). *)
-    let headline, cause =
-      match String.index_opt message '\x00' with
-      | Some i ->
-          ( String.sub message 0 i,
-            Some
-              (String.sub message (i + 1)
-                 (String.length message - i - 1)) )
-      | None -> (message, None)
-    in
-    let cause_text =
-      match cause with
-      | Some encoded -> (
-          match String.split_on_char '\x01' encoded with
-          | [ text; status ] ->
-              (* UnexpectedStatus *)
-              "ClientError: "
-              ^ String.sub text 13 (String.length text - 13)
-              ^ "\n      at <anonymous> \
-                 (/$bunfs/root/chunk-yskkk1tv.js:2:1215) {\n    \
-                 [cause]: Error: {\"status\":" ^ status ^ "}\n  }"
-          | _ ->
-              if encoded = "ClientError: UnsupportedContentType" then
-                encoded
-                ^ "\n      at v \
-                   (/$bunfs/root/chunk-yskkk1tv.js:13:41698)\n      \
-                   at async <anonymous> \
-                   (/$bunfs/root/chunk-yskkk1tv.js:2:1164)"
-              else
-                encoded
-                ^ "\n      at k \
-                   (/$bunfs/root/chunk-yskkk1tv.js:13:41998)\n      \
-                   at <anonymous> \
-                   (/$bunfs/root/chunk-yskkk1tv.js:2:1156)")
-      | None ->
-          let reason =
-            match String.index_opt headline ':' with
-            | Some i when String.starts_with ~prefix:"Server at " headline
-              ->
-                String.sub headline (i + 1)
-                  (String.length headline - i - 1)
-                |> String.trim
-            | _ -> headline
-          in
-          "ClientError: " ^ reason
-          ^ "\n      at <anonymous> \
-             (/$bunfs/root/chunk-yskkk1tv.js:2:1067)\n      at async \
-             <anonymous> (/$bunfs/root/chunk-yskkk1tv.js:2:1315)"
-    in
-    Handler_pretty
-      (Fail, "Error: " ^ headline ^ frames ^ " {\n  [cause]: " ^ cause_text ^ "\n}")
-
 let api_command args =
   match
     parse_command ~help:api_help ~command:"opencode api"
@@ -24676,10 +25492,10 @@ let root_command args =
         let start directory =
           (* --server connects (and fails) before the session
              schema check and the TUI, like the original root
-             handler; a reachable server still renders the local
-             TUI (remote TUI data path is a known gap). *)
+             handler; the TUI then reads/drives that server. *)
+          let server_endpoint =
           (match value_of parsed "--server" with
-           | None -> ()
+           | None -> None
            | Some url ->
                if has_bool parsed "--standalone" then
                  raise
@@ -24698,20 +25514,22 @@ let root_command args =
                      ~standalone:false ~mismatch:`Ignore
                      ~version ()
                  with
-                 | Ok _ -> ()
+                 | Ok connection ->
+                     Some (Service.connection_endpoint connection)
                  | Error message ->
                      raise
                        (server_connection_error ~handler_frames:false
                           ~handler:"root" ~chunk:"chunk-2j4be997.js"
                           ~resolve_at:"3:6726" ~definition_at:"2:471"
-                          message));
+                          message))
+          in
           match session_error with
           | Some message ->
               prerr_endline message;
               1
           | None ->
               flush_deps_gate ();
-              root_tui
+              root_tui ~server_endpoint
                 ~auto:
                   (has_bool parsed "--auto" || has_bool parsed "--yolo"
                   || has_bool parsed "--dangerously-skip-permissions")

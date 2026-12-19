@@ -2109,7 +2109,14 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
      only itself (Node async semantics). Handler execution stays
      serialized on handler_mutex, preserving the single-threaded
      handler discipline; SSE/WS/log connections register with the
-     select loop below. Keep-alive loops on the connection thread. *)
+     select loop below. Keep-alive loops on the connection thread.
+     Long-blocking operations (session.shell waits for the command,
+     experimental.session.wait waits for idle, session.generate
+     waits for the model) run outside handler_mutex like the
+     original async handlers: a running shell stays visible in
+     the message/shell lists while it runs. Their mutations take
+     Server_handlers.mutation_mutex, which every serialized
+     handler also takes inside handler_mutex. *)
   let handle_accept client =
     let owned = ref false in
     (try
@@ -2281,13 +2288,27 @@ let serve_fd ?password ?(heartbeat = Server_sse.heartbeat_interval)
                    let keep_alive =
                      Http_server.keep_alive_of_request request
                    in
+                   let long_blocking =
+                     match matched with
+                     | Some (route, _) ->
+                         List.mem route.operation
+                           [ "session.shell"; "experimental.session.wait";
+                             "session.generate" ]
+                     | None -> false
+                   in
                    let response =
-                     Mutex.lock handler_mutex;
-                     Fun.protect
-                       ~finally:(fun () -> Mutex.unlock handler_mutex)
-                       (fun () ->
-                         Http_server.handle ?password
-                           ~handler:(handler ctx producer) request)
+                     if long_blocking then
+                       Http_server.handle ?password
+                         ~handler:(handler ctx producer) request
+                     else begin
+                       Mutex.lock handler_mutex;
+                       Fun.protect
+                         ~finally:(fun () -> Mutex.unlock handler_mutex)
+                         (fun () ->
+                           Server_handlers.with_mutation_lock (fun () ->
+                               Http_server.handle ?password
+                                 ~handler:(handler ctx producer) request))
+                     end
                    in
                    Http_server.write_all client
                      (Http_server.render_response ~keep_alive response);

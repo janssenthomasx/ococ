@@ -26,6 +26,20 @@
    the runner segment, so session.active is empty and interrupt
    reports {interrupted: false} for an existing idle session. *)
 
+(* Mutation lock for long-blocking handlers (session.shell):
+   serve_fd runs those outside its handler_mutex so a running
+   shell stays visible over HTTP like the original async server;
+   the shell handler takes this lock only around its admission
+   and settle mutations, and serve_fd takes it (inside
+   handler_mutex) for every other operation, so session/store
+   mutations stay serialized while the shell wait itself blocks
+   nobody. *)
+let mutation_mutex = Mutex.create ()
+
+let with_mutation_lock f =
+  Mutex.lock mutation_mutex;
+  Fun.protect ~finally:(fun () -> Mutex.unlock mutation_mutex) f
+
 type context = {
   store : Session_store.t;
   directory : string;
@@ -2719,8 +2733,13 @@ let session_shell ctx request params =
               Option.iter (fun persist -> persist session)
                 ctx.persist_session
             in
-            (match
-               Shell_registry.create registry
+            (* Admission under the mutation lock; the wait below
+               runs unlocked so other HTTP requests observe the
+               running shell (original async handler). *)
+            let admission =
+              with_mutation_lock (fun () ->
+                  match
+                    Shell_registry.create registry
                  {
                    Shell_registry.command;
                    cwd = Some directory;
@@ -2747,7 +2766,7 @@ let session_shell ctx request params =
                    (error "ServiceUnavailableError"
                       [ ("service", Json.String "shell") ]
                       message)
-             | Ok info ->
+                  | Ok info ->
                  (* message-updater.ts: session.shell.started appends
                     the Shell message (running, metadata
                     background:true from the shell metadata) so the
@@ -2773,6 +2792,11 @@ let session_shell ctx request params =
                         ("shell", Shell_registry.info_json info);
                       ]);
                  persist ();
+                 Ok (info, created))
+            in
+            match admission with
+            | Error _ as error -> error
+            | Ok (info, created) ->
                  let rec wait () =
                    match Shell_registry.get registry info.Shell_registry.id with
                    | Some current
@@ -2802,6 +2826,7 @@ let session_shell ctx request params =
                            ("truncated", Json.Bool false);
                          ]
                  in
+                 with_mutation_lock (fun () ->
                  Server_gap.record_event Server_gap.default_state
                    "session.shell.ended"
                    (Json.Object

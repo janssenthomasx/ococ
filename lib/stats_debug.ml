@@ -799,6 +799,153 @@ let stats_json (stats : stats) =
                      ("tokens", tokens_json item.tokens);
                      ("cost", Json.Number (Printf.sprintf "%g" item.cost)) ])) ) ]
 
+(* Parse the session.stats API payload (same shape stats_json
+   emits) for stats --server. *)
+let stats_of_json json =
+  let num name value =
+    match Json.find name value with
+    | Some (Json.Number raw) -> float_of_string_opt raw
+    | _ -> None
+  in
+  let int name value =
+    Option.map int_of_float (num name value)
+  in
+  let tokens_of value =
+    match value with
+    | Some tokens ->
+        let cache = Json.find "cache" tokens in
+        {
+          input = Option.value (num "input" tokens) ~default:0.;
+          output = Option.value (num "output" tokens) ~default:0.;
+          reasoning = Option.value (num "reasoning" tokens) ~default:0.;
+          cache_read =
+            (match cache with
+             | Some cache -> Option.value (num "read" cache) ~default:0.
+             | None -> 0.);
+          cache_write =
+            (match cache with
+             | Some cache -> Option.value (num "write" cache) ~default:0.
+             | None -> 0.);
+        }
+    | None -> zero_tokens
+  in
+  let totals_of value =
+    {
+      t_calls = Option.value (int "calls" value) ~default:0;
+      t_succeeded = Option.value (int "succeeded" value) ~default:0;
+      t_failed = Option.value (int "failed" value) ~default:0;
+      t_unfinished = Option.value (int "unfinished" value) ~default:0;
+    }
+  in
+  let tools =
+    match Json.find "tools" json with
+    | Some tools -> (
+        match Json.find "mode" tools with
+        | Some (Json.String "detail") ->
+            let usage =
+              match Json.find "usage" tools with
+              | Some (Json.Array rows) ->
+                  List.filter_map
+                    (fun row ->
+                      match Json.find "name" row with
+                      | Some (Json.String name) ->
+                          Some
+                            {
+                              name;
+                              calls =
+                                Option.value (int "calls" row) ~default:0;
+                              succeeded =
+                                Option.value (int "succeeded" row)
+                                  ~default:0;
+                              failed =
+                                Option.value (int "failed" row) ~default:0;
+                              unfinished =
+                                Option.value (int "unfinished" row)
+                                  ~default:0;
+                              duration_p50 = num "durationP50" row;
+                            }
+                      | _ -> None)
+                    rows
+              | _ -> []
+            in
+            Tools_detail
+              ( totals_of
+                  (Option.value (Json.find "totals" tools)
+                     ~default:Json.Null),
+                usage )
+        | Some (Json.String "summary") ->
+            Tools_summary
+              (totals_of
+                 (Option.value (Json.find "totals" tools) ~default:Json.Null))
+        | _ -> Tools_none)
+    | None -> Tools_none
+  in
+  let range = Json.find "range" json in
+  {
+    range_from_ms =
+      (match range with
+       | Some range -> Option.value (num "from" range) ~default:0.
+       | None -> 0.);
+    range_to_ms =
+      (match range with
+       | Some range -> Option.value (num "to" range) ~default:0.
+       | None -> 0.);
+    sessions = Option.value (int "sessions" json) ~default:0;
+    subagents = Option.value (int "subagents" json) ~default:0;
+    prompts = Option.value (int "prompts" json) ~default:0;
+    steps = Option.value (int "steps" json) ~default:0;
+    tokens = tokens_of (Json.find "tokens" json);
+    cost = Option.value (num "cost" json) ~default:0.;
+    tools;
+    active_days = Option.value (int "activeDays" json) ~default:0;
+    streak = Option.value (int "streak" json) ~default:0;
+    activity =
+      (match Json.find "activity" json with
+       | Some (Json.Array rows) ->
+           List.filter_map
+             (fun row ->
+               match Json.find "date" row with
+               | Some (Json.String date) ->
+                   Some
+                     {
+                       date;
+                       steps = Option.value (int "steps" row) ~default:0;
+                     }
+               | _ -> None)
+             rows
+       | _ -> []);
+    models =
+      (match Json.find "models" json with
+       | Some (Json.Array rows) ->
+           List.filter_map
+             (fun row ->
+               match Json.find "model" row with
+               | Some model -> (
+                   match
+                     (Json.find "id" model, Json.find "providerID" model)
+                   with
+                   | Some (Json.String model_id), Some (Json.String provider_id)
+                     ->
+                       Some
+                         {
+                           provider_id;
+                           model_id;
+                           variant =
+                             (match Json.find "variant" model with
+                              | Some (Json.String v) -> Some v
+                              | _ -> None);
+                           steps =
+                             Option.value (int "steps" row) ~default:0;
+                           tokens = tokens_of (Json.find "tokens" row);
+                           cost =
+                             Option.value (num "cost" row) ~default:0.;
+                         }
+                   | _ -> None)
+               | None -> None)
+             rows
+       | _ -> []);
+  }
+
 let stats_output stats o ~label ~color ~width ~colorfgbg =
   if o.json then Json.to_string_pretty (stats_json stats)
   else
