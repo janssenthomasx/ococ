@@ -55,35 +55,24 @@ let error_to_string = function
 let create_event_id () = "evt_" ^ Message.Identifier.ascending ()
 
 let make_event ?id ?metadata ?location ?durable ~type_ ~data () =
-  (* PayloadBase: created (ms) is required on every event except
-     the server.connected handshake frame. *)
-  let fields =
-    [
-      ("id", Json.String (Option.value id ~default:(create_event_id ())));
-      ("type", Json.String type_);
-    ]
+  (* Envelope key order (dual-serve v2.5.1, par108):
+     id, created, metadata?, type, location?, data, durable?.
+     PayloadBase: created (ms) is required on every event except
+     the server.connected handshake frame (id, type, data). *)
+  let opt name = function Some value -> [ (name, value) ] | None -> [] in
+  Json.Object
+    ([ ("id", Json.String (Option.value id ~default:(create_event_id ()))) ]
     @ (if type_ = "server.connected" then []
        else
          [
            ( "created",
              Json.Number (Int64.to_string (Message.now_ms ())) );
          ])
+    @ opt "metadata" metadata
+    @ [ ("type", Json.String type_) ]
+    @ opt "location" location
     @ [ ("data", data) ]
-    @ (match durable with
-      | Some durable -> [ ("durable", durable) ]
-      | None -> [])
-  in
-  let fields =
-    match metadata with
-    | Some metadata -> fields @ [ ("metadata", metadata) ]
-    | None -> fields
-  in
-  let fields =
-    match location with
-    | Some location -> fields @ [ ("location", location) ]
-    | None -> fields
-  in
-  Json.Object fields
+    @ opt "durable" durable)
 
 let event_type event =
   match Json.find "type" event with

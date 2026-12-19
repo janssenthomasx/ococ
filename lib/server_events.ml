@@ -93,11 +93,75 @@ let publish_id producer ~id ~type_ ~data =
              ("version", Json.Number "1");
            ])
   in
+  (* Envelope location presence (dual-serve v2.5.1, par108): the
+     original stamps location only on events published inside a
+     location context. Session lifecycle mutations published
+     globally (renamed/agent/model selected/forked/moved/archived/
+     deleted/execution) carry none; creation, inbox admission/
+     delivery, instructions, step/text/reasoning/tool/compaction/
+     shell streaming, catalog updated and shell/pty events do. *)
+  let has_prefix prefix =
+    String.length type_ >= String.length prefix
+    && String.sub type_ 0 (String.length prefix) = prefix
+  in
+  let with_location =
+    List.mem type_
+      [
+        "session.created";
+        "session.instructions.updated";
+        "session.inbox.enqueued";
+        "session.inbox.delivered";
+        "session.synthetic";
+        "session.skill.activated";
+        "project.updated";
+        "integration.updated";
+        "provider.updated";
+        "model.updated";
+        "agent.updated";
+        "command.updated";
+        "skill.updated";
+        "artifact.updated";
+        "websearch.updated";
+        "reference.updated";
+        "plugin.updated";
+        "config.updated";
+        "worktree.updated";
+        "permission.asked";
+        "permission.replied";
+        "form.created";
+        "form.replied";
+        "form.cancelled";
+      ]
+    || List.exists has_prefix
+         [
+           "session.step.";
+           "session.text.";
+           "session.reasoning.";
+           "session.tool.";
+           "session.compaction.";
+           "session.shell.";
+           "session.retry.";
+           "session.message.";
+           "shell.";
+           "pty.";
+         ]
+  in
+  let location =
+    if not with_location then None
+    else
+      (* session.created stamps the session's own location. *)
+      let directory =
+        match Json.find "location" data with
+        | Some loc -> (
+            match Json.find "directory" loc with
+            | Some (Json.String directory) -> directory
+            | _ -> producer.directory)
+        | None -> producer.directory
+      in
+      Some (Json.Object [ ("directory", Json.String directory) ])
+  in
   Server_sse.publish producer.bus
-    (Server_sse.make_event ~id ~type_ ~data ?durable
-       ~location:
-         (Json.Object [ ("directory", Json.String producer.directory) ])
-       ());
+    (Server_sse.make_event ~id ~type_ ~data ?durable ?location ());
   (* push/watcher.ts observes the same bus. *)
   let field name =
     match Json.find name data with
