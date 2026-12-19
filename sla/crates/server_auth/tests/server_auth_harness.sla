@@ -1,0 +1,236 @@
+// Differential harness for the server_auth crate. Prints
+// canonical lines; server_auth_oracle.ml prints the identical
+// format from the OCaml original. Compare with
+// run_server_auth_diff.sh.
+@import "../src/server_auth.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn line2(tag: Str, v: Str) {
+    str_println(str_cat(str_cat(tag, lit("=")), esc(v)));
+}
+
+fn lineb(tag: Str, v: bool) {
+    if v { line2(tag, lit("true")); } else { line2(tag, lit("false")); };
+}
+
+fn linei(tag: Str, v: i64) {
+    line2(tag, sauth_int_str(v));
+}
+
+fn line_opt(tag: Str, v: Option<Str>) {
+    match v {
+        Some(s) => { line2(tag, s); },
+        None => { line2(tag, lit("None")); }
+    }
+}
+
+fn line_opti(tag: Str, v: Option<i64>) {
+    match v {
+        Some(n) => { linei(tag, n); },
+        None => { line2(tag, lit("None")); }
+    }
+}
+
+fn bytes_range(n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let m: i64 = i % 256;
+        v.push(m as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn repeat_byte(b: i64, n: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        v.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn cfg(pw: Option<Str>) -> AuthConfig {
+    return AuthConfig { password: pw, username: lit("opencode") };
+}
+
+fn part_crypto() {
+    // SHA-256 / HMAC surface (Provider_bedrock crypto face).
+    line2(lit("sha_empty"), sauth_sha256_hex(lit("")));
+    line2(lit("sha_abc"), sauth_sha256_hex(lit("abc")));
+    line2(lit("sha_55"), sauth_sha256_hex(repeat_byte(97, 55)));
+    line2(lit("sha_56"), sauth_sha256_hex(repeat_byte(97, 56)));
+    line2(lit("sha_64"), sauth_sha256_hex(repeat_byte(97, 64)));
+    line2(lit("sha_65"), sauth_sha256_hex(repeat_byte(97, 65)));
+    line2(lit("sha_1000"), sauth_sha256_hex(bytes_range(1000)));
+    line2(lit("sha_bin256"), sauth_sha256_hex(bytes_range(256)));
+    line2(lit("hmac_short"), sauth_hex_of_raw(sauth_hmac_sha256(lit("key"), lit("msg"))));
+    line2(lit("hmac_emptykey"), sauth_hex_of_raw(sauth_hmac_sha256(lit(""), lit("msg"))));
+    line2(lit("hmac_emptymsg"), sauth_hex_of_raw(sauth_hmac_sha256(lit("key"), lit(""))));
+    line2(lit("hmac_longkey"), sauth_hex_of_raw(sauth_hmac_sha256(repeat_byte(107, 100), lit("msg"))));
+    line2(lit("hmac_64key"), sauth_hex_of_raw(sauth_hmac_sha256(repeat_byte(107, 64), lit("msg"))));
+    line2(lit("hmac_65key"), sauth_hex_of_raw(sauth_hmac_sha256(repeat_byte(107, 65), lit("msg"))));
+
+}
+
+fn part_b64_ct() {
+    // base64url.
+    line2(lit("b64_0"), sauth_base64url_encode(lit("")));
+    line2(lit("b64_1"), sauth_base64url_encode(bytes_range(1)));
+    line2(lit("b64_2"), sauth_base64url_encode(bytes_range(2)));
+    line2(lit("b64_3"), sauth_base64url_encode(bytes_range(3)));
+    line2(lit("b64_4"), sauth_base64url_encode(bytes_range(4)));
+    line2(lit("b64_5"), sauth_base64url_encode(bytes_range(5)));
+    line2(lit("b64_6"), sauth_base64url_encode(bytes_range(6)));
+    line2(lit("b64_7"), sauth_base64url_encode(bytes_range(7)));
+    line2(lit("b64_ff"), sauth_base64url_encode(repeat_byte(255, 5)));
+    line2(lit("b64_text"), sauth_base64url_encode(lit("hello world?")));
+
+    // ct_equal / equal_secret.
+    lineb(lit("ct_eq"), sauth_ct_equal(lit("abc"), lit("abc")));
+    lineb(lit("ct_ne"), sauth_ct_equal(lit("abc"), lit("abd")));
+    lineb(lit("ct_len"), sauth_ct_equal(lit("abc"), lit("abcd")));
+    lineb(lit("ct_empty"), sauth_ct_equal(lit(""), lit("")));
+    lineb(lit("ct_empty1"), sauth_ct_equal(lit(""), lit("a")));
+    lineb(lit("sec_eq"), sauth_equal_secret(lit("pw"), lit("pw")));
+    lineb(lit("sec_ne"), sauth_equal_secret(lit("pw"), lit("px")));
+    lineb(lit("sec_empty"), sauth_equal_secret(lit(""), lit("")));
+
+}
+
+fn part_pw_sign() {
+    // password_of / required.
+    line_opt(lit("pw_none"), sauth_password_of(cfg(None)));
+    line_opt(lit("pw_empty"), sauth_password_of(cfg(Some(lit("")))));
+    line_opt(lit("pw_set"), sauth_password_of(cfg(Some(lit("secret")))));
+    lineb(lit("req_none"), sauth_required(cfg(None)));
+    lineb(lit("req_empty"), sauth_required(cfg(Some(lit("")))));
+    lineb(lit("req_set"), sauth_required(cfg(Some(lit("secret")))));
+
+    // sign.
+    line2(lit("sign1"), sauth_sign(lit("secret"), lit("1700000000")));
+    line2(lit("sign_label"), sauth_sign_label(
+        lit("opencode-machine-file-v1"), lit("secret"), lit("1700000000\n/etc/passwd")));
+
+}
+
+fn part_sessions() {
+    // issue_session across now_ms values.
+    line_opt(lit("sess_none"), sauth_issue_session(cfg(None), 1700000000000));
+    line_opt(lit("sess_empty"), sauth_issue_session(cfg(Some(lit(""))), 1700000000000));
+    line_opt(lit("sess_0"), sauth_issue_session(cfg(Some(lit("secret"))), 0));
+    line_opt(lit("sess_999"), sauth_issue_session(cfg(Some(lit("secret"))), 999));
+    line_opt(lit("sess_1000"), sauth_issue_session(cfg(Some(lit("secret"))), 1000));
+    line_opt(lit("sess_now"), sauth_issue_session(cfg(Some(lit("secret"))), 1700000000000));
+    line_opt(lit("sess_neg1"), sauth_issue_session(cfg(Some(lit("secret"))), 0 - 1));
+    line_opt(lit("sess_neg1000"), sauth_issue_session(cfg(Some(lit("secret"))), 0 - 1000));
+    line_opt(lit("sess_neg1001"), sauth_issue_session(cfg(Some(lit("secret"))), 0 - 1001));
+
+    // verify_session / verify_signature.
+    let tok: Str = match sauth_issue_session(cfg(Some(lit("secret"))), 1700000000000) {
+        Some(t) => { t },
+        None => { lit("BAD") }
+    };
+    lineb(lit("vs_ok"), sauth_verify_session(tok, cfg(Some(lit("secret")))));
+    lineb(lit("vs_wrongpw"), sauth_verify_session(tok, cfg(Some(lit("other")))));
+    lineb(lit("vs_nopw"), sauth_verify_session(tok, cfg(None)));
+    line_opti(lit("vsg_ok"), sauth_verify_signature(tok, 0, lit("secret"), lit("")));
+    let tampered: Str = str_cat(tok, lit("x"));
+    lineb(lit("vs_tamper"), sauth_verify_session(tampered, cfg(Some(lit("secret")))));
+    line_opti(lit("vsg_3parts"), sauth_verify_signature(lit("1.2.3"), 0, lit("secret"), lit("")));
+    line_opti(lit("vsg_nodot"), sauth_verify_signature(lit("123"), 0, lit("secret"), lit("")));
+    line_opti(lit("vsg_dotonly"), sauth_verify_signature(lit("."), 0, lit("secret"), lit("")));
+    line_opti(lit("vsg_emptystamp"), sauth_verify_signature(lit(".abc"), 0, lit("secret"), lit("")));
+    line_opti(lit("vsg_emptymac"), sauth_verify_signature(lit("123."), 0, lit("secret"), lit("")));
+    line_opti(lit("vsg_alpha"), sauth_verify_signature(lit("12a3.abc"), 0, lit("secret"), lit("")));
+    line_opti(lit("vsg_space"), sauth_verify_signature(lit(" 123.abc"), 0, lit("secret"), lit("")));
+    line_opti(lit("vsg_plus"), sauth_verify_signature(lit("+123.abc"), 0, lit("secret"), lit("")));
+    line_opti(lit("vsg_overflow"), sauth_verify_signature(
+        str_cat(lit("4611686018427387904."), sauth_sign(lit("secret"), lit("4611686018427387904"))),
+        0, lit("secret"), lit("")));
+    line_opti(lit("vsg_maxint"), sauth_verify_signature(
+        str_cat(lit("4611686018427387903."), sauth_sign(lit("secret"), lit("4611686018427387903"))),
+        0, lit("secret"), lit("")));
+    line_opti(lit("vsg_leadzero"), sauth_verify_signature(
+        str_cat(lit("00123."), sauth_sign(lit("secret"), lit("00123"))),
+        0, lit("secret"), lit("")));
+    line_opti(lit("vsg_huge"), sauth_verify_signature(
+        lit("99999999999999999999999999.abc"), 0, lit("secret"), lit("")));
+
+}
+
+fn part_tickets_auth() {
+    let tok: Str = match sauth_issue_session(cfg(Some(lit("secret"))), 1700000000000) {
+        Some(t) => { t },
+        None => { lit("BAD") }
+    };
+    // file tickets.
+    let ft: Option<FileTicket> = sauth_issue_file_ticket(
+        cfg(Some(lit("secret"))), lit("/tmp/file.txt"), 1700000000000);
+    match ft {
+        Some(t) => {
+            line2(lit("ft_token"), t.token);
+            linei(lit("ft_expires"), t.expires_ms);
+            lineb(lit("ft_verify_before"), sauth_verify_file_ticket(
+                t.token, lit("/tmp/file.txt"), cfg(Some(lit("secret"))), t.expires_ms - 1));
+            lineb(lit("ft_verify_at"), sauth_verify_file_ticket(
+                t.token, lit("/tmp/file.txt"), cfg(Some(lit("secret"))), t.expires_ms));
+            lineb(lit("ft_verify_after"), sauth_verify_file_ticket(
+                t.token, lit("/tmp/file.txt"), cfg(Some(lit("secret"))), t.expires_ms + 1));
+            lineb(lit("ft_verify_path"), sauth_verify_file_ticket(
+                t.token, lit("/tmp/other.txt"), cfg(Some(lit("secret"))), 1700000000000));
+            lineb(lit("ft_verify_nopw"), sauth_verify_file_ticket(
+                t.token, lit("/tmp/file.txt"), cfg(None), 1700000000000));
+        },
+        None => { line2(lit("ft_token"), lit("None")); }
+    }
+    match sauth_issue_file_ticket(cfg(None), lit("/x"), 0) {
+        Some(_) => { line2(lit("ft_none"), lit("Some")); },
+        None => { line2(lit("ft_none"), lit("None")); }
+    }
+
+    // authorized matrix.
+    lineb(lit("auth_nopw"), sauth_authorized(lit("opencode"), lit("secret"), cfg(None)));
+    lineb(lit("auth_emptypw"), sauth_authorized(lit("opencode"), lit(""), cfg(Some(lit("")))));
+    lineb(lit("auth_ok"), sauth_authorized(lit("opencode"), lit("secret"), cfg(Some(lit("secret")))));
+    lineb(lit("auth_wrongpw"), sauth_authorized(lit("opencode"), lit("nope"), cfg(Some(lit("secret")))));
+    lineb(lit("auth_wronguser"), sauth_authorized(lit("admin"), lit("secret"), cfg(Some(lit("secret")))));
+    lineb(lit("auth_token"), sauth_authorized(lit("opencode"), tok, cfg(Some(lit("secret")))));
+    lineb(lit("auth_token_user"), sauth_authorized(lit("admin"), tok, cfg(Some(lit("secret")))));
+    lineb(lit("auth_case"), sauth_authorized(lit("OpenCode"), lit("secret"), cfg(Some(lit("secret")))));
+}
+
+fn main() -> i64 {
+    part_crypto();
+    part_b64_ct();
+    part_pw_sign();
+    part_sessions();
+    part_tickets_auth();
+    return 0;
+}

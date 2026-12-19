@@ -1,0 +1,7 @@
+name = "server_auth"
+deps = ["str_util"]
+entry = "src/server_auth.sla"
+oracle = "lib/server_auth.ml"
+# SHA-256/HMAC-SHA256 ported from lib/provider_bedrock.ml lines
+# 47-186 (the crypto face server_auth calls); the rest of
+# Provider_bedrock is a later slice.
