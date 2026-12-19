@@ -2163,7 +2163,28 @@ type host_entry = {
   close_fn : (unit -> unit) option ref;
 }
 
+(* --mem tier (OPENCODE_MEM, inherited from occ): smaller minor heap
+   and a tighter major GC under a small session budget *)
+let tune_gc () =
+  let mb =
+    match Sys.getenv_opt "OPENCODE_MEM" with
+    | Some s -> (try int_of_string (String.trim s) with _ -> 0)
+    | None -> (
+        match Sys.getenv_opt "OPENCODE_LOW_MEM" with
+        | Some ("1" | "true" | "yes" | "on") -> 128
+        | Some "2" -> 64
+        | _ -> 0)
+  in
+  if mb > 0 && mb < 1024 then
+    Gc.set
+      {
+        (Gc.get ()) with
+        Gc.space_overhead = 40;
+        minor_heap_size = (if mb < 96 then 32 * 1024 else 64 * 1024);
+      }
+
 let run_host () =
+  tune_gc ();
   let stdout_mutex = Mutex.create () in
   let registry : (int, host_entry) Hashtbl.t = Hashtbl.create 16 in
   let registry_mutex = Mutex.create () in
@@ -2210,7 +2231,15 @@ let run_host () =
       (match Hashtbl.find_opt registry id with
        | Some e when e == entry -> Hashtbl.remove registry id
        | _ -> ());
-      Mutex.unlock registry_mutex
+      let idle = Hashtbl.length registry = 0 in
+      Mutex.unlock registry_mutex;
+      (* resident host: a request body (the whole conversation,
+         MBs on a long session) and its copies would otherwise
+         keep the heap at its high-water mark for the life of the
+         process; with nothing in flight, give it back (a few ms,
+         off the TUI's process) *)
+      if idle && (Gc.quick_stat ()).Gc.heap_words > 512 * 1024 then
+        Gc.compact ()
     in
     (try
        let url_s =
