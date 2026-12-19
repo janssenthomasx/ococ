@@ -35,7 +35,7 @@ type panel_kind =
   | Error_details | Usage_model | Secret
   | Go_upsell | Go_upsell_connect | Btw | Btw_prompt | Worktree_name | Goal_panel | Execute_panel
   | Alert | Export_options | Export_result | Workspace_changes
-  | Compact | Diff | Plugins | Stats | Terminal
+  | Compact | Diff | Plugins | Stats | Terminal | Open_new_worktree
 
 (* dialog-integration.tsx subviews: account management, method
    selection, key/OAuth/command/external flows and form fields.
@@ -267,6 +267,10 @@ type state = {
   (* DiffBaseDialog resource: debounced search phases *)
   diff_base_status : [ `Idle | `Loading | `Error ];
   diff_base_due : (float * string * bool) option;
+  (* dialog-open.tsx view: None = projects, Some id = worktrees
+     subview; snapshot restores filter/selection on back *)
+  open_view_project : string option;
+  open_snapshot : (string * string option) option;
   plugin_selected : int;
   plugin_show_internal : bool;
   plugin_detail : Tui_feature.plugin_entry option;
@@ -373,6 +377,7 @@ type action =
   | Secret_submit of string * string (* name, value (masked entry) *)
   | Secret_remove of string (* name *)
   | Open_selected of Tui_screens.open_target
+  | Open_new_worktree of string * string option (* project id, name *)
   | Workspace_selected of Worktree.selection
   | Workspace_new
   | Workspace_delete of string
@@ -1412,6 +1417,8 @@ let create ?(width = 80) ?(height = 24) ?sidebar ?tabs ?composer
       diff_g_pending = false;
       diff_base_status = `Idle;
       diff_base_due = None;
+      open_view_project = None;
+      open_snapshot = None;
       plugin_selected = 0;
       plugin_show_internal = false;
       plugin_detail = None;
@@ -2229,13 +2236,36 @@ let open_dialog state kind =
         Tui_dialogs.config_dialog ~theme ~color_enabled
           ?current:state.settings_current
           ~new_designs:(new_designs state) ~stored:state.settings_stored ()
-    | Open ->
-        Tui_screens.open_dialog ~theme ~color_enabled
-          ~now_ms:(Unix.gettimeofday () *. 1000.0) ~home:state.screens.home
-          ~current_directory:tui.Tui.directory
-          ~current_session_id:(Some (Session.id tui.Tui.session))
-          ~filter:"" ~matched_id:state.screens.open_matched_id
-          state.screens.open_sessions state.screens.open_projects
+    | Open -> (
+        match state.open_view_project with
+        | Some project_id ->
+            let project =
+              List.find_opt
+                (fun (p : Tui_screens.open_project) ->
+                  p.project_id = Some project_id)
+                state.screens.open_projects
+            in
+            let directories =
+              Option.value
+                (List.assoc_opt project_id state.screens.open_worktrees)
+                ~default:[]
+            in
+            Tui_screens.open_worktrees_dialog ~theme ~color_enabled
+              ~home:state.screens.home
+              ~project_name:(Option.bind project (fun p -> p.name))
+              ~canonical:
+                (match project with
+                 | Some p -> p.canonical
+                 | None -> tui.Tui.directory)
+              ~current_directory:tui.Tui.directory directories
+        | None ->
+            Tui_screens.open_dialog ~theme ~color_enabled
+              ~now_ms:(Unix.gettimeofday () *. 1000.0)
+              ~home:state.screens.home
+              ~current_directory:tui.Tui.directory
+              ~current_session_id:(Some (Session.id tui.Tui.session))
+              ~filter:"" ~matched_id:state.screens.open_matched_id
+              state.screens.open_sessions state.screens.open_projects)
     | Workspaces ->
         Tui_screens.workspaces_dialog ~theme ~color_enabled
           ~load:state.screens.workspace_load
@@ -2353,6 +2383,7 @@ let open_dialog state kind =
               ~description:"create a new session" ();
           ]
   in
+  let dialog = { dialog with Tui_dialog.new_designs = new_designs state } in
   let state =
     { state with dialog = Some (kind, dialog); panel = None; footer_hover = None }
   in
@@ -2600,6 +2631,7 @@ let open_panel state kind =
         match state.screens.error_details with
         | Some details ->
             Tui_screens.error_panel ~theme ~color_enabled
+              ~new_designs:(new_designs state)
               ~copied:state.error_copied ~width:(width state)
               ~offset:state.screen_scroll details
         | None ->
@@ -2717,6 +2749,28 @@ let open_panel state kind =
              state.screens.stats_lines
            else if state.usage_lines <> [] then state.usage_lines
            else [ "No usage yet" ])
+    | Open_new_worktree ->
+        (* dialog-open.tsx creation DialogPrompt (large) *)
+        let project_name =
+          match state.open_view_project with
+          | Some project_id ->
+              List.find_opt
+                (fun (p : Tui_screens.open_project) ->
+                  p.project_id = Some project_id)
+                state.screens.open_projects
+              |> Option.fold ~none:None ~some:(fun (p : Tui_screens.open_project) -> p.name)
+          | None -> None
+        in
+        Tui_dialogs.make_panel ~theme ~color_enabled
+          ~title:(Tui_screens.open_new_worktree_title project_name)
+          ~size:Tui_dialog.Large
+          ~footer_actions:[ ("submit", "enter") ]
+          [
+            (if state.rename_text = "" then
+               Tui_screens.open_new_worktree_placeholder
+             else state.rename_text);
+            Tui_screens.open_new_worktree_description;
+          ]
     | Terminal ->
         (* component/session-frame.tsx session.terminal /
            routes/session/composer/terminals-tab.tsx *)
@@ -2726,6 +2780,9 @@ let open_panel state kind =
           (if state.screens.terminal_lines = [] then
              [ "+ New terminal" ]
            else state.screens.terminal_lines)
+  in
+  let panel =
+    { panel with Tui_dialogs.new_designs = new_designs state }
   in
   { state with panel = Some (kind, panel); dialog = None }
 
@@ -3427,7 +3484,7 @@ let plugins_dialog state ?filter ?selected () =
     Tui_dialog.create ~theme:tui.Tui.theme
       ~color_enabled:tui.Tui.color_enabled ~kind:Tui_dialog.Commands
       ~title:"Plugins" ~title_placeholder:"Search"
-      ~size:Tui_dialog.Large ~footer_actions
+      ~size:Tui_dialog.Large ~new_designs:(new_designs state) ~footer_actions
       ~footer_secondary:(List.length secondary) options
   in
   {
@@ -3470,7 +3527,7 @@ let open_plugin_detail state entry index =
         Some
           (Printf.sprintf "Plugin: %s\nStatus: failed\nRuntime: %s\nSource: %s"
              (plugin_display_label entry) runtime source);
-      diagnostic_ref = None;
+      diagnostic_ref = entry.error_ref;
     }
   in
   open_panel
@@ -12419,7 +12476,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
         (match (state.connect_view, state.panel, state.dialog) with
          | Some view, _, _ ->
              step_connect_view state view (Tui_dialog.Char text)
-         | None, Some ((Rename | Secret | Btw_prompt | Worktree_name), _), _ ->
+         | None, Some ((Rename | Secret | Btw_prompt | Worktree_name | Open_new_worktree), _), _ ->
              let cursor =
                max 0
                  (min state.rename_cursor
@@ -12642,7 +12699,7 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                       Debug_copy
                         (Tui_dialogs.debug_copy_text state.debug_entries) )
                 | `Continue -> (state, Continue))
-            | (Rename | Secret | Btw_prompt | Worktree_name) as panel_kind -> (
+            | (Rename | Secret | Btw_prompt | Worktree_name | Open_new_worktree) as panel_kind -> (
                 match key with
                 | Tui_dialog.Ctrl_c when state.rename_text <> "" ->
                     (* ui/dialog.tsx: ctrl+c clears editor text first *)
@@ -12651,9 +12708,29 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
                         panel_kind,
                       Continue )
                 | Tui_dialog.Escape | Tui_dialog.Ctrl_c ->
-                    (close_dialog { state with rename_text = "" }, Continue)
+                    if panel_kind = Open_new_worktree then
+                      (* cancelCreation: back to the worktrees view *)
+                      ( open_dialog
+                          { state with rename_text = ""; rename_cursor = 0 }
+                          Open,
+                        Continue )
+                    else
+                      (close_dialog { state with rename_text = "" }, Continue)
                 | Tui_dialog.Enter -> (
-                    if panel_kind = Worktree_name then
+                    if panel_kind = Open_new_worktree then
+                      let name = String.trim state.rename_text in
+                      ( close_dialog
+                          {
+                            state with
+                            rename_text = "";
+                            rename_cursor = 0;
+                            open_view_project = None;
+                            open_snapshot = None;
+                          },
+                        Open_new_worktree
+                          ( Option.value state.open_view_project ~default:"",
+                            if name = "" then None else Some name ) )
+                    else if panel_kind = Worktree_name then
                       (* dialog-worktree-name.tsx onConfirm:
                          slugify(value) || Slug.create() *)
                       let slug = Worktree.slugify state.rename_text in
@@ -14027,6 +14104,105 @@ let rec step_term_event ?(now = Unix.gettimeofday ()) ?(hover = false)
         | Some (Settings, dialog)
           when Tui_notty.dialog_key_of_event event = Tui_dialog.Right ->
             change_setting state dialog 1
+        | Some (Open, dialog)
+          when state.open_view_project = None
+               && Tui_notty.dialog_key_of_event event = Tui_dialog.Right -> (
+            (* dialog-open.tsx right: show project worktrees
+               (git projects only), snapshot for back *)
+            match Tui_dialog.selected_option dialog with
+            | Some item -> (
+                match Tui_screens.open_decode_target item.Tui_dialog.value with
+                | Some
+                    (Tui_screens.Open_project
+                       { directory; project_id = Some project_id }) ->
+                    let state =
+                      {
+                        state with
+                        open_view_project = Some project_id;
+                        open_snapshot =
+                          Some (dialog.Tui_dialog.filter, Some item.value);
+                      }
+                    in
+                    let state = open_dialog state Open in
+                    (* focus the canonical row like restore() *)
+                    let state =
+                      match state.dialog with
+                      | Some (Open, rebuilt) ->
+                          let target =
+                            Tui_screens.open_encode_target
+                              (Tui_screens.Open_project
+                                 { directory; project_id = None })
+                          in
+                          let options =
+                            Tui_dialog.visible_options rebuilt
+                          in
+                          let rec find i = function
+                            | [] -> rebuilt.Tui_dialog.selected
+                            | (o : Tui_dialog.item) :: rest ->
+                                if o.value = target then i
+                                else find (i + 1) rest
+                          in
+                          {
+                            state with
+                            dialog =
+                              Some
+                                ( Open,
+                                  {
+                                    rebuilt with
+                                    Tui_dialog.selected = find 0 options;
+                                    navigated = true;
+                                  } );
+                          }
+                      | _ -> state
+                    in
+                    (state, Continue)
+                | _ -> (state, Continue))
+            | None -> (state, Continue))
+        | Some (Open, _dialog)
+          when state.open_view_project <> None
+               && (Tui_notty.dialog_key_of_event event = Tui_dialog.Left
+                   || Tui_notty.dialog_key_of_event event
+                      = Tui_dialog.Escape) ->
+            (* left / onCancel: back to projects, restore snapshot *)
+            let snapshot = state.open_snapshot in
+            let state =
+              open_dialog
+                { state with open_view_project = None; open_snapshot = None }
+                Open
+            in
+            let state =
+              match (snapshot, state.dialog) with
+              | Some (filter, selected), Some (Open, rebuilt) ->
+                  let rebuilt = { rebuilt with Tui_dialog.filter } in
+                  let options = Tui_dialog.visible_options rebuilt in
+                  let rec find i = function
+                    | [] -> rebuilt.Tui_dialog.selected
+                    | (o : Tui_dialog.item) :: rest ->
+                        if Some o.value = selected then i
+                        else find (i + 1) rest
+                  in
+                  {
+                    state with
+                    dialog =
+                      Some
+                        ( Open,
+                          {
+                            rebuilt with
+                            Tui_dialog.selected = find 0 options;
+                            navigated = true;
+                          } );
+                  }
+              | _ -> state
+            in
+            (state, Continue)
+        | Some (Open, _dialog)
+          when state.open_view_project <> None
+               && Tui_notty.is_ctrl 'n' event ->
+            (* ctrl+n: new worktree prompt *)
+            ( open_panel
+                { state with rename_text = ""; rename_cursor = 0 }
+                Open_new_worktree,
+              Continue )
         | Some (Mcps, dialog)
           when Tui_notty.dialog_key_of_event event = Tui_dialog.Char " " ->
             (* dialog.mcp.toggle = space *)
@@ -14935,6 +15111,28 @@ let image_of_state state =
         ~title:Worktree.name_dialog_title
         ~placeholder:Worktree.name_dialog_placeholder
         ~value:state.rename_text ~cursor:state.rename_cursor ()
+  | Some (Open_new_worktree, _) ->
+      let project_name =
+        match state.open_view_project with
+        | Some project_id ->
+            List.find_opt
+              (fun (p : Tui_screens.open_project) ->
+                p.project_id = Some project_id)
+              state.screens.open_projects
+            |> Option.fold ~none:None
+                 ~some:(fun (p : Tui_screens.open_project) -> p.name)
+        | None -> None
+      in
+      Tui_pixel.prompt_image ~base:(base ())
+        ~new_designs:(new_designs state) ~theme ~width ~height
+        ~size:Tui_dialog.Large
+        ~description:(fun ~width ->
+          Tui_pixel.paragraph ~fg:theme.text_muted
+            ~bg:theme.dialog_background_base ~width
+            Tui_screens.open_new_worktree_description)
+        ~title:(Tui_screens.open_new_worktree_title project_name)
+        ~placeholder:Tui_screens.open_new_worktree_placeholder
+        ~value:state.rename_text ~cursor:state.rename_cursor ()
   | Some (Btw, _) ->
       Tui_pixel.btw_image ~base:(base ())
         ~new_designs:(new_designs state) ~theme ~width ~height
@@ -15123,7 +15321,7 @@ let cursor_style_param state =
   | _, false -> Some 2
 
 let cursor_of_state state =
-  if match state.panel with Some ((Rename | Secret | Btw_prompt | Worktree_name), _) -> true | _ -> false then
+  if match state.panel with Some ((Rename | Secret | Btw_prompt | Worktree_name | Open_new_worktree), _) -> true | _ -> false then
     Some
       (Tui_pixel.prompt_cursor ~width:(width state)
          ~height:(height state) ~value:state.rename_text

@@ -14352,6 +14352,57 @@ let root_tui ~auto ~directory ~prompt ~session_id ~continue_ =
               in
               ignore
                 (Worktree.refresh wiring.Worktree_wire.service project));
+          on_open_new_worktree =
+            (fun project_id name ->
+              (* dialog-open.tsx onConfirm: worktree.create then
+                 navigate home at the created directory *)
+              let wiring, _current =
+                workspace_wiring_for_session ctx !current_session
+              in
+              let checkout =
+                match ctx.wired with
+                | Some wired -> (
+                    match
+                      Sqlite_store.get_project (Store_wiring.db wired)
+                        project_id
+                    with
+                    | Ok (Some project) -> Some project.Sqlite_store.worktree
+                    | _ -> None)
+                | None -> None
+              in
+              match checkout with
+              | None -> Error "Unable to determine project"
+              | Some checkout ->
+                  let project =
+                    Cli_wire.worktree_project
+                      ~db:(Option.map Store_wiring.db ctx.wired)
+                      ~id:project_id ~worktree:checkout
+                  in
+                  (match
+                     Worktree.create wiring.Worktree_wire.service project
+                       {
+                         Worktree.project_id;
+                         from = Some checkout;
+                         branch = None;
+                         directory = None;
+                         name;
+                       }
+                   with
+                   | Error error -> Error (Worktree.error_message error)
+                   | Ok created ->
+                       let fresh =
+                         Session.create_new ~projectID:project_id
+                           ~location:
+                             {
+                               Session.directory = created.Worktree.directory;
+                               workspaceID = None;
+                             }
+                           ()
+                       in
+                       ignore (Session_store.put ctx.store fresh);
+                       persist_session ctx fresh;
+                       current_session := fresh;
+                       Ok fresh));
           on_workspace_move =
             (fun state mode selection ->
               let session = !current_session in

@@ -493,6 +493,7 @@ type plugin_entry = {
   target : string;
   status : string; (* active | inactive | failed *)
   error : string option;
+  error_ref : string option; (* server failed state.ref *)
   version : string option;
   outdated : bool;
   updating : bool;
@@ -565,10 +566,10 @@ let plugin_entries_of_infos (infos : Plugin.info list) =
            | Plugin.Builtin -> ("builtin", None, false, false, None, false)
            | Plugin.Sdk -> ("sdk", None, false, false, None, false)
          in
-         let status, error =
+         let status, error, error_ref =
            match info.state with
-           | Plugin.Active -> ("active", None)
-           | Plugin.Failed { error; _ } -> ("failed", Some error)
+           | Plugin.Active -> ("active", None, None)
+           | Plugin.Failed { error; ref_ } -> ("failed", Some error, ref_)
          in
          let base =
            {
@@ -579,6 +580,7 @@ let plugin_entries_of_infos (infos : Plugin.info list) =
              target;
              status;
              error;
+             error_ref;
              version;
              outdated;
              updating;
@@ -593,6 +595,7 @@ let plugin_entries_of_infos (infos : Plugin.info list) =
                 base with
                 key = "tui:" ^ label;
                 runtime = `Tui;
+                error_ref = None;
                 version = None;
                 outdated = false;
                 updating = false;
@@ -629,6 +632,7 @@ let builtin_plugin_entries ~active =
            target = id;
            status = (if List.mem id active then "active" else "inactive");
            error = None;
+           error_ref = None;
            version = None;
            outdated = false;
            updating = false;

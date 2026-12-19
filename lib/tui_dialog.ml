@@ -99,6 +99,7 @@ type state = {
   hide_list : bool; (* alert/confirm/prompt body, no select list *)
   centered : bool; (* ui/dialog.tsx centered: justifyContent center *)
   fit : bool; (* ui/dialog.tsx fit: raise top gap, then tight *)
+  new_designs : bool; (* config useNewDesigns: on unless turned off *)
   theme : Tui_theme.t;
   color_enabled : bool;
 }
@@ -127,7 +128,7 @@ let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     ?(footer_actions = []) ?(footer_secondary = 0) ?description ?(search_in_title = false) ?(render_filter = true)
     ?empty_view ?no_match_view ?(empty_error = false) ?(skip_filter = false)
     ?(buttons = []) ?footer_text ?(hide_list = false) ?(centered = false)
-    ?(fit = false)
+    ?(fit = false) ?(new_designs = true)
     ?(theme = Tui_theme.default)
     ?(color_enabled = true) ~kind ~title ~title_placeholder options =
   let selected =
@@ -171,6 +172,7 @@ let create ?(flat = false) ?(filter_threshold = 0.0) ?current ?(size = Medium)
     hide_list;
     centered;
     fit;
+    new_designs;
     theme;
     color_enabled;
   }
@@ -1312,11 +1314,16 @@ let wrap_line_count width text =
            total + lines)
          0
 
+(* dialog-select.tsx searchInTitle: new-designs only, and not
+   when renderFilter is off *)
+let search_in_title (state : state) =
+  state.new_designs && state.search_in_title && state.render_filter
+
 let header_height ~width (state : state) =
-  if state.search_in_title then 1
+  if search_in_title state then 1
   else
     1
-    + (match state.description with
+    + (match if state.new_designs then state.description else None with
        | Some text ->
            let inner = max 1 (min (dialog_width state.size) (max 1 (width - 2)) - (2 * dialog_list_inset)) in
            max 1 (wrap_line_count inner text)
@@ -1329,7 +1336,85 @@ let detail_text (state : state) =
   | None -> None
 
 let has_detail (state : state) =
-  List.exists (fun (item : item) -> item.detail <> None) (visible_options state)
+  state.new_designs
+  && List.exists (fun (item : item) -> item.detail <> None) (visible_options state)
+
+(* --- DialogFooter geometry (ui/dialog.tsx) ---
+   secondary actions left, primary right. New designs: raised
+   band, each item padded 1 cell a side (hover), secondary
+   columnGap 1 / primary gap 1, secondary wraps. Legacy: plain
+   text, gap 2, no band/padding. Narrow (<60): secondary group
+   stacks in a column. [inset] is the DialogFooter inset prop
+   (1 for DialogSelect, 0 for DialogLayout panels); the layout
+   itself pads DIALOG_INSET, and the band gives back the item
+   padding cell so labels keep their column. Cells are
+   (action index, row, x, width) with x relative to the box. *)
+let footer_item_width (title, key) =
+  text_width title + if key = "" then 0 else 1 + text_width key
+
+let footer_cells ~new_designs ~inset ~box_width ~width ~secondary actions =
+  let indexed = List.mapi (fun i action -> (i, action)) actions in
+  let rec split n acc = function
+    | rest when n <= 0 -> (List.rev acc, rest)
+    | [] -> (List.rev acc, [])
+    | item :: rest -> split (n - 1) (item :: acc) rest
+  in
+  let secondary_items, primary_items = split secondary [] indexed in
+  let pad = if new_designs then 1 else 0 in
+  let cell_w action = footer_item_width action + (2 * pad) in
+  let left = dialog_inset + inset - pad in
+  let right = box_width - dialog_inset - inset + pad in
+  let narrow = width < 60 in
+  let primary_gap = if new_designs then 1 else 2 in
+  let primary_width =
+    List.fold_left (fun acc (_, a) -> acc + cell_w a) 0 primary_items
+    + (primary_gap * max 0 (List.length primary_items - 1))
+  in
+  let primary_cells =
+    let start = right - primary_width in
+    let _, cells =
+      List.fold_left
+        (fun (x, acc) (index, action) ->
+          (x + cell_w action + primary_gap, (index, 0, x, cell_w action) :: acc))
+        (start, []) primary_items
+    in
+    List.rev cells
+  in
+  let secondary_cells =
+    if narrow then
+      List.mapi
+        (fun row (index, action) -> (index, row, left, cell_w action))
+        secondary_items
+    else
+      let gap = if new_designs then 1 else 2 in
+      (* secondary wraps within the space left of the primary
+         group (flexWrap + flexShrink under new designs; legacy
+         keeps one row and may overflow like the original) *)
+      let limit =
+        if new_designs && primary_items <> [] then right - primary_width - 2
+        else right
+      in
+      let _, _, cells =
+        List.fold_left
+          (fun (x, row, acc) (index, action) ->
+            let w = cell_w action in
+            let x, row =
+              if x > left && x + w > limit then (left, row + 1) else (x, row)
+            in
+            (x + w + gap, row, (index, row, x, w) :: acc))
+          (left, 0, []) secondary_items
+      in
+      List.rev cells
+  in
+  secondary_cells @ primary_cells
+
+let footer_rows ~new_designs ~inset ~box_width ~width ~secondary actions =
+  match actions with
+  | [] -> 0
+  | _ ->
+      footer_cells ~new_designs ~inset ~box_width ~width ~secondary actions
+      |> List.fold_left (fun acc (_, row, _, _) -> max acc (row + 1)) 1
+
 
 let layout ~width ~height (state : state) =
   let width = max 1 width and height = max 1 height in
@@ -1362,9 +1447,16 @@ let layout ~width ~height (state : state) =
   in
   (* loose box: pad + header + gap + list + detail + footer
      gap/band or trailing pad (DialogLayout chrome) *)
+  let footer_row_count =
+    if state.footer_actions <> [] then
+      footer_rows ~new_designs:state.new_designs ~inset:1 ~box_width:bw
+        ~width ~secondary:state.footer_secondary state.footer_actions
+    else if has_footer then 1
+    else 0
+  in
   let loose_height =
     1 + header_h + 1 + list_height + detail_height
-    + if has_footer then 4 else 1
+    + if has_footer then 3 + footer_row_count else 1
   in
   (* ui/dialog.tsx fit/tight: tight once content exceeds the
      terminal, dropping pad/gap/trailing rows; top gap raised
@@ -1487,41 +1579,19 @@ let close_at ~width ~height (state : state) ~x ~y =
   && x >= lay.box_x + lay.box_width - dialog_list_inset - 3
   && x < lay.box_x + lay.box_width - dialog_list_inset
 
-(* Footer action index at a cell (band content row, primary group
-   right-aligned like the pixel footer band). *)
+(* Footer action index at a cell: the exact cells the footer
+   renders (footer_cells), including narrow stacking. *)
 let footer_action_at ~width ~height (state : state) ~x ~y =
   let lay = layout ~width ~height state in
   match lay.footer_y with
-  | Some fy when y = fy ->
-      let widths =
-        List.map
-          (fun (title, key) ->
-            text_width title + if key = "" then 0 else 1 + text_width key)
-          state.footer_actions
-      in
-      let group_width ws =
-        List.fold_left ( + ) 0 ws + (2 * max 0 (List.length ws - 1))
-      in
-      let secondary, primary =
-        let rec split n acc = function
-          | rest when n <= 0 -> (List.rev acc, rest)
-          | [] -> (List.rev acc, [])
-          | w :: rest -> split (n - 1) (w :: acc) rest
-        in
-        split state.footer_secondary [] widths
-      in
-      let primary_start =
-        lay.box_x + lay.box_width - dialog_list_inset - group_width primary
-      in
-      let rec go index cursor = function
-        | [] -> None
-        | w :: rest ->
-            if x >= cursor && x < cursor + w then Some index
-            else go (index + 1) (cursor + w + 2) rest
-      in
-      (match go 0 (lay.box_x + dialog_list_inset) secondary with
-       | Some _ as hit -> hit
-       | None -> go (List.length secondary) primary_start primary)
+  | Some fy when y >= fy ->
+      footer_cells ~new_designs:state.new_designs ~inset:1
+        ~box_width:lay.box_width ~width
+        ~secondary:state.footer_secondary state.footer_actions
+      |> List.find_map (fun (index, row, cx, w) ->
+             if y = fy + row && x >= lay.box_x + cx && x < lay.box_x + cx + w
+             then Some index
+             else None)
   | _ -> None
 
 (* --- mouse (dialog-select.tsx onMouseMove/Down/Up, dialog.tsx
@@ -1588,11 +1658,11 @@ let render_lines ?color ~width ~height (state : state) =
     ^ styled ?color state ~bg (String.make (max 0 (box_width - visible)) ' ')
     ^ String.make (max 0 (width - left - box_width)) ' '
   in
-  let inset_line text fg bold =
-    let visible = truncate (box_width - (dialog_list_inset * 2)) text in
+  let inset_line ?(inset = dialog_list_inset) text fg bold =
+    let visible = truncate (box_width - (inset * 2)) text in
     dialog_line
       [
-        (dialog_list_inset, styled ?color state ~bg (String.make dialog_list_inset ' '));
+        (inset, styled ?color state ~bg (String.make inset ' '));
         (text_width visible, styled ?color state ~fg ~bg ~bold visible);
       ]
   in
@@ -1629,7 +1699,10 @@ let render_lines ?color ~width ~height (state : state) =
       if active then theme.background_action_primary.focused else bg
     in
     let title_fg =
-      if active then theme.text_action_primary.focused else theme.text_base
+      if active then theme.text_action_primary.focused
+      else if current && not state.new_designs then
+        theme.text_formfield.selected
+      else theme.text_base
     in
     let secondary_fg =
       if active then theme.text_action_secondary.focused else theme.text_muted
@@ -1639,8 +1712,12 @@ let render_lines ?color ~width ~height (state : state) =
         theme.text_feedback_error.base
       else secondary_fg
     in
-    let bar = if active then "┃" else " " in
-    let marker = if current then "▪" else " " in
+    (* legacy rows have no selection bar (1-cell scroll pad) and
+       mark current with ●; new designs ┃ + ▪ *)
+    let bar = if active && state.new_designs then "┃" else " " in
+    let marker =
+      if current then if state.new_designs then "▪" else "●" else " "
+    in
     (* bar(1) + padding to list inset, marker in the gutter cell *)
     let title_col = dialog_list_inset in
     let footer_text = Option.value footer ~default:"" in
@@ -1668,7 +1745,9 @@ let render_lines ?color ~width ~height (state : state) =
         (1, styled ?color state ~bg:row_bg " ");
         (1, styled ?color state ~fg:theme.text_formfield.selected ~bg:row_bg marker);
         (1, styled ?color state ~bg:row_bg " ");
-        (text_width title_visible, styled ?color state ~fg:title_fg ~bg:row_bg title_visible);
+        ( text_width title_visible,
+          styled ?color state ~fg:title_fg ~bg:row_bg
+            ~bold:(active && not state.new_designs) title_visible );
         ( text_width description_visible,
           styled ?color state ~fg:secondary_fg ~bg:row_bg description_visible );
         (gap, styled ?color state ~bg:row_bg (String.make gap ' '));
@@ -1752,37 +1831,67 @@ let render_lines ?color ~width ~height (state : state) =
         @ [ inset_line footer theme.text_muted false ]
     | _, _, [] -> []
     | _, _, actions ->
-        let band_bg = theme.dialog_background_raised_high in
-        let rendered =
-          actions
-          |> List.map (fun (title, key) ->
-                 styled ?color state ~fg:theme.text_base ~bg:band_bg (" " ^ title)
-                 ^ styled ?color state ~fg:theme.text_muted ~bg:band_bg (" " ^ key ^ " "))
-          |> String.concat
-               (styled ?color state ~bg:band_bg " ")
+        (* DialogFooter: secondary left, primary right; raised
+           band + hover padding under new designs, plain legacy *)
+        let band_bg =
+          if state.new_designs then theme.dialog_background_raised_high
+          else bg
         in
-        let visible =
-          actions
-          |> List.map (fun (title, key) -> text_width title + text_width key + 3)
-          |> List.fold_left ( + ) 0
+        let cells =
+          footer_cells ~new_designs:state.new_designs ~inset:1 ~box_width
+            ~width ~secondary:state.footer_secondary actions
         in
-        (if tight then [] else [ dialog_line [] ])
-        @ [
+        let rows =
+          List.fold_left (fun acc (_, row, _, _) -> max acc (row + 1)) 1 cells
+        in
+        let pad = if state.new_designs then 1 else 0 in
+        let render_row row =
+          let row_cells =
+            cells
+            |> List.filter (fun (_, r, _, _) -> r = row)
+            |> List.sort (fun (_, _, a, _) (_, _, b, _) -> compare a b)
+          in
+          let segments, _ =
+            List.fold_left
+              (fun (segments, cursor) (index, _, cx, w) ->
+                let title, key = List.nth actions index in
+                let gap = max 0 (cx - cursor) in
+                let label =
+                  styled ?color state ~bg:band_bg (String.make pad ' ')
+                  ^ styled ?color state ~fg:theme.text_base ~bg:band_bg title
+                  ^ (if key = "" then ""
+                     else
+                       styled ?color state ~fg:theme.text_muted ~bg:band_bg
+                         (" " ^ key))
+                  ^ styled ?color state ~bg:band_bg (String.make pad ' ')
+                in
+                ( segments
+                  @ [
+                      (gap, styled ?color state ~bg:band_bg (String.make gap ' '));
+                      (w, label);
+                    ],
+                  cx + w ))
+              ([], 0) row_cells
+          in
+          (* band spans the whole box; legacy line is dialog bg *)
           String.make left ' '
-          ^ styled ?color state ~bg:band_bg (String.make dialog_inset ' ')
-          ^ rendered
+          ^ String.concat "" (List.map snd segments)
           ^ styled ?color state ~bg:band_bg
               (String.make
-                 (max 0 (box_width - dialog_inset - visible))
+                 (max 0
+                    (box_width
+                    - List.fold_left (fun acc (w, _) -> acc + w) 0 segments))
                  ' ')
-          ^ String.make (max 0 (width - left - box_width)) ' ';
-        ]
+          ^ String.make (max 0 (width - left - box_width)) ' '
+        in
+        (if tight then [] else [ dialog_line [] ])
+        @ List.init rows render_row
   in
   let body_lines =
-    if state.search_in_title then []
+    if search_in_title state then []
     else
-      inset_line state.title theme.text_base true
-      :: (match state.description with
+      inset_line state.title theme.text_base (not state.new_designs)
+      :: (match if state.new_designs then state.description else None with
           | Some text -> [ inset_line text theme.text_muted false ]
           | None -> [])
       @
@@ -1815,7 +1924,7 @@ let render_lines ?color ~width ~height (state : state) =
   in
   let dialog =
     pad
-    @ (if state.search_in_title then [ header ] else body_lines)
+    @ (if search_in_title state then [ header ] else body_lines)
     @ pad @ list_lines @ footer_lines @ pad
   in
   let dialog =

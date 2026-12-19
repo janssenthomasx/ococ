@@ -733,16 +733,31 @@ type panel = {
   title : string;
   close_label : string;
   lines : string list;
+  muted_lines : int list; (* line indices in muted color *)
   footer_actions : (string * string) list;
+  footer_secondary : int; (* leading actions on the left *)
   size : Tui_dialog.size;
+  new_designs : bool;
   theme : Tui_theme.t;
   color_enabled : bool;
 }
 
 let make_panel ?(close_label = "esc") ?(footer_actions = [])
-    ?(size = Tui_dialog.Medium) ?(theme = Tui_theme.default)
-    ?(color_enabled = true) ~title lines =
-  { title; close_label; lines; footer_actions; size; theme; color_enabled }
+    ?(footer_secondary = 0) ?(muted_lines = [])
+    ?(size = Tui_dialog.Medium) ?(new_designs = true)
+    ?(theme = Tui_theme.default) ?(color_enabled = true) ~title lines =
+  {
+    title;
+    close_label;
+    lines;
+    muted_lines;
+    footer_actions;
+    footer_secondary;
+    size;
+    new_designs;
+    theme;
+    color_enabled;
+  }
 
 let help_panel ?theme ?color_enabled palette_shortcut =
   make_panel ?theme ?color_enabled ~title:help_title
@@ -780,7 +795,7 @@ let render_panel_lines ~width ~height (panel : panel) =
     ^ styled ~bg (String.make (max 0 (box_width - visible)) ' ')
     ^ String.make (max 0 (width - left - box_width)) ' '
   in
-  let inset = Tui_dialog.dialog_list_inset in
+  let inset = Tui_dialog.dialog_inset in
   let header =
     let inner = box_width - (inset * 2) in
     let shown = Tui.truncate (max 0 (inner - String.length panel.close_label - 1)) panel.title in
@@ -790,7 +805,8 @@ let render_panel_lines ~width ~height (panel : panel) =
     dialog_line
       [
         (inset, styled ~bg (String.make inset ' '));
-        (Tui.text_width shown, styled ~fg:theme.text_base ~bg ~bold:true shown);
+        ( Tui.text_width shown,
+          styled ~fg:theme.text_base ~bg ~bold:(not panel.new_designs) shown );
         (gap, styled ~bg (String.make gap ' '));
         ( String.length panel.close_label,
           styled ~fg:theme.text_muted ~bg panel.close_label );
@@ -798,44 +814,71 @@ let render_panel_lines ~width ~height (panel : panel) =
   in
   let body =
     panel.lines
-    |> List.map (fun line ->
+    |> List.mapi (fun index line ->
            let visible = Tui.truncate (box_width - (inset * 2)) line in
+           let fg =
+             if List.mem index panel.muted_lines then theme.text_muted
+             else theme.text_base
+           in
            dialog_line
              [
                (inset, styled ~bg (String.make inset ' '));
-               (Tui.text_width visible, styled ~fg:theme.text_base ~bg visible);
+               (Tui.text_width visible, styled ~fg ~bg visible);
              ])
   in
   let footer =
     match panel.footer_actions with
     | [] -> []
     | actions ->
-        let band_bg = theme.dialog_background_raised_high in
-        let rendered =
-          actions
-          |> List.map (fun (title, key) ->
-                 styled ~fg:theme.text_base ~bg:band_bg (" " ^ title)
-                 ^ styled ~fg:theme.text_muted ~bg:band_bg (" " ^ key ^ " "))
-          |> String.concat (styled ~bg:band_bg " ")
+        let band_bg =
+          if panel.new_designs then theme.dialog_background_raised_high
+          else bg
         in
-        let visible =
-          actions
-          |> List.map (fun (title, key) ->
-                 Tui.text_width title + Tui.text_width key + 3)
-          |> List.fold_left ( + ) 0
+        let cells =
+          Tui_dialog.footer_cells ~new_designs:panel.new_designs ~inset:0
+            ~box_width ~width ~secondary:panel.footer_secondary actions
         in
-        [
-          dialog_line [];
+        let rows =
+          List.fold_left (fun acc (_, row, _, _) -> max acc (row + 1)) 1 cells
+        in
+        let pad = if panel.new_designs then 1 else 0 in
+        let render_row row =
+          let row_cells =
+            cells
+            |> List.filter (fun (_, r, _, _) -> r = row)
+            |> List.sort (fun (_, _, a, _) (_, _, b, _) -> compare a b)
+          in
+          let segments, _ =
+            List.fold_left
+              (fun (segments, cursor) (index, _, cx, w) ->
+                let title, key = List.nth actions index in
+                let gap = max 0 (cx - cursor) in
+                let label =
+                  styled ~bg:band_bg (String.make pad ' ')
+                  ^ styled ~fg:theme.text_base ~bg:band_bg title
+                  ^ (if key = "" then ""
+                     else styled ~fg:theme.text_muted ~bg:band_bg (" " ^ key))
+                  ^ styled ~bg:band_bg (String.make pad ' ')
+                in
+                ( segments
+                  @ [
+                      (gap, styled ~bg:band_bg (String.make gap ' '));
+                      (w, label);
+                    ],
+                  cx + w ))
+              ([], 0) row_cells
+          in
           String.make left ' '
-          ^ styled ~bg:band_bg
-              (String.make Tui_dialog.dialog_inset ' ')
-          ^ rendered
+          ^ String.concat "" (List.map snd segments)
           ^ styled ~bg:band_bg
               (String.make
-                 (max 0 (box_width - Tui_dialog.dialog_inset - visible))
+                 (max 0
+                    (box_width
+                    - List.fold_left (fun acc (w, _) -> acc + w) 0 segments))
                  ' ')
-          ^ String.make (max 0 (width - left - box_width)) ' ';
-        ]
+          ^ String.make (max 0 (width - left - box_width)) ' '
+        in
+        dialog_line [] :: List.init rows render_row
   in
   let dialog =
     [ dialog_line []; header; dialog_line [] ] @ body @ footer

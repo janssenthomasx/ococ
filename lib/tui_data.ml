@@ -1255,11 +1255,45 @@ let screens_of_env ?(plugin_lines = []) ?(plugin_infos = [])
           git_cached ("diff_branches:" ^ env.directory) (fun () ->
               diff_branches_of env.directory))
   in
+  let open_projects =
+    open_projects_of ?project_info:env.project_info ~directory:env.directory
+      sessions
+  in
   {
     Tui_screens.default_data with
     home = env.paths.home;
     open_sessions = sessions;
-    open_projects = open_projects_of ?project_info:env.project_info ~directory:env.directory sessions;
+    open_projects;
+    open_worktrees =
+      (if light then []
+       else
+         open_projects
+         |> List.filter_map (fun (project : Tui_screens.open_project) ->
+                match project.project_id with
+                | Some id when project.vcs_git ->
+                    let directories =
+                      git_cached ("worktrees:" ^ project.canonical)
+                        (fun () ->
+                          let code, stdout, _ =
+                            Worktree.git_run ~cwd:project.canonical
+                              [ "worktree"; "list"; "--porcelain" ]
+                          in
+                          if code <> 0 then []
+                          else
+                            String.split_on_char '\n' stdout
+                            |> List.filter_map (fun line ->
+                                   if
+                                     String.length line > 9
+                                     && String.sub line 0 9 = "worktree "
+                                   then
+                                     Some
+                                       (String.trim
+                                          (String.sub line 9
+                                             (String.length line - 9)))
+                                   else None))
+                    in
+                    Some (id, directories)
+                | _ -> None));
     workspace_current_directory = Some env.directory;
     workspace_project_id = Project_id.resolve env.directory;
     highlights_version = env.version;

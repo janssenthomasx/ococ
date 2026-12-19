@@ -307,7 +307,9 @@ let open_worktrees_dialog ?theme ?color_enabled ~home ~project_name ~canonical
   Tui_dialog.create ?theme ?color_enabled ~kind:Tui_dialog.Commands
     ~size:Tui_dialog.Large
     ~title:(Option.value project_name ~default:"Project" ^ " / Worktrees")
-    ~title_placeholder:open_worktrees_placeholder items
+    ~title_placeholder:open_worktrees_placeholder
+    ~footer_actions:[ ("new worktree", "ctrl+n") ] ~footer_secondary:1
+    ~empty_view:open_empty ~no_match_view:open_no_matching_worktrees items
 
 let open_new_worktree_title project_name =
   Option.value project_name ~default:"Project" ^ " / New worktree"
@@ -1266,26 +1268,46 @@ let error_details_prompt details =
 
 let error_max_height = 20
 
-let error_panel ?theme ?color_enabled ~copied ~width ~offset details =
+(* DialogErrorDetails: same large dialog as the list it came
+   from; source is a muted FilePath line under the header,
+   error scrolls in a maxHeight-20 box, Reference muted below.
+   New designs: primary investigate/copy. Legacy footer:
+   secondary investigate/copy, primary scroll ↑/↓. *)
+let error_panel ?theme ?color_enabled ?(new_designs = true) ~copied ~width
+    ~offset details =
+  let box_width = min (Tui_dialog.dialog_width Tui_dialog.Large) (max 1 (width - 2)) in
+  let inner = max 1 (box_width - (2 * Tui_dialog.dialog_inset)) in
   let body =
     details.error |> String.split_on_char '\n'
-    |> List.concat_map (wrap_words (max 1 (width - 8)))
+    |> List.concat_map (wrap_words inner)
   in
   let _, shown = scroll_window ~max_height:error_max_height ~offset body in
-  let lines =
-    (match details.source with Some source -> [ source ] | None -> [])
-    @ shown
-    @ (match details.diagnostic_ref with
-       | Some ref_ -> [ "Reference: " ^ ref_ ]
-       | None -> [])
+  let source_lines =
+    match details.source with
+    | Some source -> [ Tui.truncate inner source ]
+    | None -> []
+  in
+  let reference_lines =
+    match details.diagnostic_ref with
+    | Some ref_ -> [ "Reference: " ^ ref_ ]
+    | None -> []
+  in
+  let lines = source_lines @ shown @ reference_lines in
+  let muted_lines =
+    (if source_lines = [] then [] else [ 0 ])
+    @ (if reference_lines = [] then []
+       else [ List.length lines - 1 ])
+  in
+  let copy_action =
+    if copied then ("✓ copied", "") else ("copy details", "c")
+  in
+  let footer_actions, footer_secondary =
+    if new_designs then ([ ("investigate", "i"); copy_action ], 0)
+    else ([ ("investigate", "i"); copy_action; ("scroll", "↑/↓") ], 2)
   in
   Tui_dialogs.make_panel ?theme ?color_enabled ~title:details.error_title
-    ~footer_actions:
-      [
-        ("investigate", "i");
-        (if copied then ("✓ copied", "") else ("copy details", "c"));
-      ]
-    lines
+    ~size:Tui_dialog.Large ~new_designs ~muted_lines ~footer_actions
+    ~footer_secondary lines
 
 (* ---------- DialogGoUpsell (component/dialog-go-upsell.tsx) ---------- *)
 
@@ -1724,6 +1746,8 @@ type data = {
   home : string;
   open_sessions : open_session list;
   open_projects : open_project list;
+  (* dialog-open worktrees subview: project id -> directories *)
+  open_worktrees : (string * string list) list;
   open_matched_id : string option;
   workspace_roots : Worktree.directory_entry list;
   workspace_sessions : Worktree.session_binding list;
@@ -1790,6 +1814,7 @@ let default_data =
     home = "";
     open_sessions = [];
     open_projects = [];
+    open_worktrees = [];
     open_matched_id = None;
     workspace_roots = [];
     workspace_sessions = [];

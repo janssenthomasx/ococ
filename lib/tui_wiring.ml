@@ -1224,6 +1224,9 @@ type hooks = {
   on_secret_submit : string -> string -> (unit, string) result;
   on_secret_remove : string -> (unit, string) result;
   on_open_selected : Tui_screens.open_target -> Session.t option;
+  (* dialog-open ctrl+n: create worktree, navigate home there *)
+  on_open_new_worktree :
+    string -> string option -> (Session.t, string) result;
   on_experiment_changed : string -> bool -> unit;
   on_stash_selected : string -> string option;
   on_stash_delete : string -> unit;
@@ -1311,6 +1314,7 @@ let default_hooks =
     on_secret_submit = (fun _ _ -> Ok ());
     on_secret_remove = (fun _ -> Ok ());
     on_open_selected = (fun _ -> None);
+    on_open_new_worktree = (fun _ _ -> Error "Worktrees unavailable");
     on_experiment_changed = (fun _ _ -> ());
     on_stash_selected = (fun _ -> None);
     on_stash_delete = (fun _ -> ());
@@ -3610,6 +3614,18 @@ let run ?agent ?model ?provider ?variant ?directory ?color_enabled
               | Some session ->
                   state := Tui_app.switch_session !state session
               | None -> ());
+             loop ()
+         | Open_new_worktree (project_id, name) ->
+             (match hooks.on_open_new_worktree project_id name with
+              | Ok session ->
+                  state := Tui_app.switch_session !state session
+              | Error message ->
+                  state :=
+                    Tui_app.show_toast !state
+                      (Tui_screens.toast_make
+                         ~title:
+                           Tui_screens.open_creating_worktree_failed_title
+                         ~variant:Tui_screens.Toast_error message));
              loop ()
          | Experiment_changed (id, next) ->
              hooks.on_experiment_changed id next;

@@ -3231,7 +3231,7 @@ let select_image ?base ?(new_designs = true) ~theme ~width ~height
         header_image ~new_designs ~theme ~width:inner state.title
       in
       let description =
-        match state.description with
+        match if new_designs then state.description else None with
         | Some text ->
             [ paragraph ~fg:theme.text_muted ~bg ~width:inner text ]
         | None -> []
@@ -3469,41 +3469,61 @@ let select_image ?base ?(new_designs = true) ~theme ~width ~height
           fill ~width:bw ~height:1 bg;
         ]
     | _, _, [] -> [ fill ~width:bw ~height:1 bg ]
-    | _, _, actions when new_designs ->
-        [
-          fill ~width:bw ~height:1 bg;
-          footer_band_image ~theme ~box_width:bw
-            ~secondary:
-              (List.filteri (fun i _ -> i < state.footer_secondary) actions)
-            ~primary:
-              (List.filteri (fun i _ -> i >= state.footer_secondary) actions)
-            ?hovered:footer_hovered ~band_inset:inset ();
-        ]
     | _, _, actions ->
-        (* legacyFooter: DialogFooter inset 1 inside the layout
-           inset, labels at the list column, bottom padding row *)
-        [
-          fill ~width:bw ~height:1 bg;
-          exact ~bg ~width:bw ~height:1
-            (I.hcat
-               [
-                 fill ~width:list_inset ~height:1 bg;
-                 legacy_footer_image ~theme
-                   ~width:(max 0 (bw - (2 * list_inset)))
-                   ~terminal_width:width
-                   ~secondary:
-                     (List.filteri
-                        (fun i _ -> i < state.footer_secondary)
-                        actions)
-                   ~primary:
-                     (List.filteri
-                        (fun i _ -> i >= state.footer_secondary)
-                        actions)
-                   ();
-                 fill ~width:list_inset ~height:1 bg;
-               ]);
-          fill ~width:bw ~height:1 bg;
-        ]
+        (* DialogFooter cells: secondary left / primary right,
+           narrow secondary column, new-designs band + hover pad,
+           legacy plain. Same geometry as footer_action_at. *)
+        let band =
+          if new_designs then theme.dialog_background_raised_high else bg
+        in
+        let cells =
+          Tui_dialog.footer_cells ~new_designs ~inset:1 ~box_width:bw
+            ~width ~secondary:state.footer_secondary actions
+        in
+        let rows =
+          List.fold_left (fun acc (_, row, _, _) -> max acc (row + 1)) 1 cells
+        in
+        let pad = if new_designs then 1 else 0 in
+        let render_row row =
+          let row_cells =
+            cells
+            |> List.filter (fun (_, r, _, _) -> r = row)
+            |> List.sort (fun (_, _, a, _) (_, _, b, _) -> compare a b)
+          in
+          let segments, _ =
+            List.fold_left
+              (fun (segments, cursor) (index, _, cx, w) ->
+                let title, key = List.nth actions index in
+                let cell_bg =
+                  if new_designs && footer_hovered = Some index then
+                    theme.dialog_action_hovered
+                  else band
+                in
+                let gap = max 0 (cx - cursor) in
+                let label =
+                  I.hcat
+                    [
+                      fill ~width:pad ~height:1 cell_bg;
+                      text ~fg:theme.text_base ~bg:cell_bg
+                        ~width:(Tui.text_width title) title;
+                      (if key = "" then blank ~width:0 ~height:1
+                       else
+                         text ~fg:theme.text_muted ~bg:cell_bg
+                           ~width:(1 + Tui.text_width key) (" " ^ key));
+                      fill ~width:pad ~height:1 cell_bg;
+                    ]
+                in
+                ( segments
+                  @ [ fill ~width:gap ~height:1 band; label ],
+                  cx + w ))
+              ([], 0) row_cells
+          in
+          exact ~bg:band ~width:bw ~height:1 (I.hcat segments)
+        in
+        [ fill ~width:bw ~height:1 bg ]
+        @ (if new_designs then [ fill ~width:bw ~height:1 band ] else [])
+        @ List.init rows render_row
+        @ [ fill ~width:bw ~height:1 (if new_designs then band else bg) ]
   in
   let box =
     I.vcat
@@ -3549,10 +3569,11 @@ let prompt_layout ~width ~height ?(busy = false) () =
    spinner line), DialogButtons [Submit] active right-aligned.
    Long values scroll horizontally to keep the cursor visible. *)
 let prompt_image ?base ?(new_designs = true) ?description ?(hints = [])
-    ?(fit = false) ~theme ~width ~height ?(busy = false)
-    ?(busy_text = "Working…") ~title ~placeholder ~value ~cursor () =
+    ?(fit = false) ?(size = Tui_dialog.Medium) ~theme ~width ~height
+    ?(busy = false) ?(busy_text = "Working…") ~title ~placeholder ~value
+    ~cursor () =
   let bg = theme.Tui_theme.dialog_background_base in
-  let bw = box_width ~width Tui_dialog.Medium in
+  let bw = box_width ~width size in
   let inner = max 0 (bw - (2 * inset)) in
   let input =
     if value = "" then
