@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 <<<<<<< HEAD
+<<<<<<< HEAD
 # Differential run: OCaml original (lib/json.ml Json.t/find/as_string)
 # vs SLA port (sla/crates/json/src/json.sla). Exit 0 iff canonical
 # outputs are identical.
@@ -8,11 +9,16 @@
 # json.ml references Thread.yield, so the oracle links
 # unix.cma + threads.cma.
 =======
+=======
+>>>>>>> 937cd96 (sla: port Json find/as_* face (json.ml) with differential harness; GAPS G10-G11)
 # Differential run: OCaml original (lib/json.ml) vs SLA port
 # (sla/crates/json/src/json.sla). Exit 0 iff canonical outputs are identical.
 # Env: OCAMLC (default: home toolchain ocamlc.opt), SLA_TEST_SLA
 # (default: ocaml-sci clean-tree test_sla.exe), EVIDENCE dir.
+<<<<<<< HEAD
 >>>>>>> f3f18a6 (sla: port Json value type + find/accessors stub (batch B))
+=======
+>>>>>>> 937cd96 (sla: port Json find/as_* face (json.ml) with differential harness; GAPS G10-G11)
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 OCAMLC="${OCAMLC:-$HOME/workspace/toolchain-ocaml-4.14.1/root/usr/bin/ocamlc.opt}"

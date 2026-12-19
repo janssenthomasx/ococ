@@ -426,3 +426,48 @@ the xiaomao-sla segment through the five gates, not here.
 - Workaround: aggressive splitting -- per-push helper
   functions, state-struct threading, recursive loop helpers --
   as applied throughout batch D. Behavior is unaffected.
+
+## G10. No first-class functions (callbacks cannot be passed or stored)
+
+- Construct: callback parameters and stored callbacks (OCaml
+  `fetch` argument of `Network_guard.refuse_network`, the
+  `editor` record of functions and listener list of
+  `Location_watcher_policy`, `Plugin_transform.State` transform
+  and notify closures, dispose closures returned by
+  `State.transform` / `observe`).
+- Repro (2026-12-19): `fn apply(f: fn(i64) -> i64, x: i64)`
+  rejects at parse time ("expected a type, found 'fn'"); a struct
+  field `f: fn(i64) -> i64` rejects the same way. Closure
+  literals exist (unit 12) but are let-bound only: passing,
+  storing or returning a closure rejects loudly
+  (docs/SLA_FRONTEND.md unit 12).
+- Expected: function-pointer types or first-class closures with
+  capture, so callback-taking APIs port directly.
+- Workaround: callback-id + explicit dispatch. The ported crate
+  owns the state machine and exposes transitions; callbacks are
+  i64 ids and the caller (harness now, the eventual top-level
+  wiring later) dispatches by id, threading state explicitly.
+  Observable behavior (call order, reentrancy, disposal) is
+  preserved at that boundary; the API shape differs.
+
+## G11. No float_of_string intrinsic (decimal parse rounding)
+
+- Construct: OCaml `float_of_string_opt` on `Json.Number` source
+  text (`Json.as_float` / `Json.as_int`).
+- Repro: SLA has f64 literals and arithmetic but no string ->
+  f64 conversion. A naive f64 digit accumulation mis-rounds:
+  "9007199254740991.0" accumulated digit-by-digit gives
+  9007199254740990, while OCaml's correctly-rounded parse gives
+  9007199254740991 (observed 2026-12-19, json crate I27).
+- Expected: a `float_of_string` intrinsic with correct rounding
+  (strtod semantics), including OCaml's full grammar (hex
+  floats, "inf"/"nan", underscores).
+- Workaround: `json_parse_number_bits` accumulates the mantissa
+  exactly in u64 (digits past u64 range round half-up), folds
+  trailing zeros into the decimal exponent, and scales by exact
+  powers of ten (10^k exact for k <= 22) in chunks. This matches
+  correct rounding for the JSON number shapes lib/json.ml
+  produces except possibly in the last ulp for mantissas over
+  19 digits with large exponents; hex/inf/nan spellings are not
+  accepted (JSON numbers never carry them). Differential: json
+  crate 40/40 lines, 0 diff.

@@ -1,4 +1,5 @@
 name = "json"
+<<<<<<< HEAD
 deps = ["str_util"]
 entry = "src/json.sla"
 oracle = "lib/json.ml"
@@ -8,3 +9,11 @@ oracle = "lib/json.ml"
 # the surface verbosity/event_logger need. parse/to_string/equal/
 # as_float/as_int land with the full json slice.
 >>>>>>> f3f18a6 (sla: port Json value type + find/accessors stub (batch B))
+=======
+deps = ["str_util", "float_bits_util"]
+entry = "src/json.sla"
+oracle = "lib/json.ml (value type + find/as_* face; parser/printer are later slices)"
+# Minimal face of lib/json.ml needed by provider_gateway and
+# pty_info in batch E. The main-clone slice2 builds a json crate
+# for config_model too; the parent reconciles the two at merge.
+>>>>>>> 937cd96 (sla: port Json find/as_* face (json.ml) with differential harness; GAPS G10-G11)
