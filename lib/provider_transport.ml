@@ -712,6 +712,35 @@ let write_all fd text =
   in
   go 0
 
+(* Bounded write for the pooled host stdin (fd must be nonblock).
+   A wedged host -- reader thread parked in queue backpressure,
+   host blocked writing stdout, nobody draining stdin -- used to
+   block the requesting thread forever inside write_all on the
+   cancel frame (par66 terminal stop aborts every successful
+   stream) or on a large request frame, leaving the turn stuck
+   in Thinking with esc interrupt showing. Returns false on
+   timeout/error instead of hanging. *)
+let write_all_bounded fd text timeout_s =
+  let deadline = Unix.gettimeofday () +. timeout_s in
+  let rec go pos =
+    if pos >= String.length text then true
+    else
+      match
+        Unix.write_substring fd text pos (String.length text - pos)
+      with
+      | n -> go (pos + n)
+      | exception Unix.Unix_error (Unix.EAGAIN, _, _) ->
+          let remaining = deadline -. Unix.gettimeofday () in
+          if remaining <= 0. then false
+          else (
+            match Unix.select [] [ fd ] [] remaining with
+            | _, [], _ -> false
+            | _ -> go pos
+            | exception Unix.Unix_error (Unix.EINTR, _, _) -> go pos)
+      | exception Unix.Unix_error _ -> false
+  in
+  go 0
+
 (* --- resident sqrequest host (multiplexed) ---
 
    One long-lived sqrequest host process serves every provider
@@ -793,7 +822,7 @@ let pool_enqueue host entry item =
    | Pool_chunk text ->
        while
          entry.queue_bytes > pool_queue_cap
-         && (not entry.cancelled) && not host.dead
+         && (not entry.cancelled) && (not entry.closed) && not host.dead
        do
          Condition.wait host.queue_cond host.entries_mutex
        done;
@@ -976,6 +1005,7 @@ let pool_start path =
   in
   Unix.close stdin_r;
   Unix.close stdout_w;
+  Unix.set_nonblock stdin_w;
   let host =
     {
       path;
@@ -1067,14 +1097,15 @@ let pool_submit host (request : request) headers =
     in
     Mutex.lock host.write_mutex;
     let written =
-      (not host.dead)
-      &&
-      try
-        write_all host.stdin_w frame;
-        true
-      with Unix.Unix_error _ -> false
+      (not host.dead) && write_all_bounded host.stdin_w frame 10.0
     in
     Mutex.unlock host.write_mutex;
+    (* A frame that cannot be written means the host is wedged;
+       kill it so the reader fails pending entries (pre-head
+       requests replay one-shot) instead of every later request
+       queueing behind the same blocked stdin. *)
+    if not written then
+      (try Unix.kill host.pid Sys.sigkill with _ -> ());
     if written then Some entry
     else begin
       pool_remove host entry;
@@ -1094,10 +1125,14 @@ let pool_cancel host entry =
   Condition.broadcast host.queue_cond;
   Mutex.unlock host.entries_mutex;
   Mutex.lock host.write_mutex;
-  if not host.dead then
-    (try write_all host.stdin_w (Sqrequest.cancel_frame ~id:entry.id)
-     with Unix.Unix_error _ -> ());
-  Mutex.unlock host.write_mutex
+  let written =
+    host.dead
+    || write_all_bounded host.stdin_w
+         (Sqrequest.cancel_frame ~id:entry.id) 2.0
+  in
+  Mutex.unlock host.write_mutex;
+  if not written then
+    (try Unix.kill host.pid Sys.sigkill with _ -> ())
 
 let pool_finish_entry host entry =
   pool_remove host entry;
@@ -1105,11 +1140,15 @@ let pool_finish_entry host entry =
   let already = entry.closed in
   entry.closed <- true;
   Condition.broadcast host.queue_cond;
-  Mutex.unlock host.entries_mutex;
+  (* Close inside entries_mutex: pool_enqueue writes the wake
+     byte under the same mutex after checking closed, so the fd
+     cannot be closed (and reused by an unrelated pipe) between
+     its check and its write. *)
   if not already then begin
     (try Unix.close entry.wake_r with _ -> ());
     (try Unix.close entry.wake_w with _ -> ())
-  end
+  end;
+  Mutex.unlock host.entries_mutex
 
 let pool_pop host entry =
   Mutex.lock host.entries_mutex;
