@@ -296,7 +296,17 @@ let missing_message () =
   missing_message_of ~searched ~path_dirs:!last_path_dirs
     ~nonexecutable:!last_nonexecutable
 
-let find () =
+(* Discovery memo: resolve() runs on every transport selection
+   (5x during TUI startup, then per request path), each time
+   stat-ing every candidate in every search dir + PATH. The
+   result only changes with OPENCODE_SQREQUEST/PATH/argv0, so
+   cache keyed by those; a cached hit is revalidated with one
+   executable check, a cached miss is retried (the binary may
+   be installed mid-session). *)
+let find_cache : (string * string option) option ref = ref None
+let find_cache_mutex = Mutex.create ()
+
+let find_uncached () =
   let debug = Debug_log.enabled () in
   let dirs = search_dirs () in
   let path_dirs = path_dirs_of (Sys.getenv_opt "PATH") in
@@ -368,6 +378,32 @@ let find () =
                   "sqrequest discovery: not found (env, exe dir \
                    candidates, PATH all missed)";
               None))
+
+let find () =
+  let key =
+    String.concat "\000"
+      [
+        Option.value (Sys.getenv_opt "OPENCODE_SQREQUEST") ~default:"";
+        Option.value (Sys.getenv_opt "PATH") ~default:"";
+        Sys.argv.(0);
+      ]
+  in
+  Mutex.lock find_cache_mutex;
+  let cached =
+    match !find_cache with
+    | Some (cached_key, Some path) when cached_key = key && executable path ->
+        Some (Some path)
+    | _ -> None
+  in
+  Mutex.unlock find_cache_mutex;
+  match cached with
+  | Some found -> found
+  | None ->
+      let found = find_uncached () in
+      Mutex.lock find_cache_mutex;
+      find_cache := Some (key, found);
+      Mutex.unlock find_cache_mutex;
+      found
 
 let last_engine : engine option ref = ref None
 

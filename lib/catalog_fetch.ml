@@ -66,6 +66,11 @@ type t = {
   mutable memory_meta : Models_catalog.cache_meta option;
   mutable cached : Models_catalog.catalog option;
   mutable bundled_cache : (string * Models_catalog.catalog) option;
+  (* Single-flight: TUI startup calls get from the main thread,
+     build_data and discovery threads concurrently; without the
+     lock every caller that misses [cached] re-decodes the 11MB
+     bundled catalog in parallel (cold-start CPU burst). *)
+  get_mutex : Mutex.t;
 }
 
 let now_ms () = Unix.gettimeofday () *. 1000.
@@ -427,7 +432,14 @@ let evict_old_keys options =
 
 let create options =
   evict_old_keys options;
-  { options; pending = None; memory_meta = None; cached = None; bundled_cache = None }
+  {
+    options;
+    pending = None;
+    memory_meta = None;
+    cached = None;
+    bundled_cache = None;
+    get_mutex = Mutex.create ();
+  }
 
 let evict_cache t =
   kv_remove t.options (cache_key t.options);
@@ -848,14 +860,18 @@ let populate ?(now_ms = now_ms ()) t =
                        (Models_catalog.apply_date_costs catalog date_costs))))
 
 let get ?now_ms t =
-  match t.cached with
-  | Some catalog -> Ok catalog
-  | None -> (
-      match populate ?now_ms t with
-      | Ok catalog ->
-          t.cached <- Some catalog;
-          Ok catalog
-      | Error _ as error -> error)
+  Mutex.lock t.get_mutex;
+  Fun.protect
+    ~finally:(fun () -> Mutex.unlock t.get_mutex)
+    (fun () ->
+      match t.cached with
+      | Some catalog -> Ok catalog
+      | None -> (
+          match populate ?now_ms t with
+          | Ok catalog ->
+              t.cached <- Some catalog;
+              Ok catalog
+          | Error _ as error -> error))
 
 let invalidate t = t.cached <- None
 

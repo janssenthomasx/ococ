@@ -2741,6 +2741,15 @@ let load_catalog ?on_refresh (paths : Global_paths.t) =
                   model added upstream appears without a restart
                   (previously the refreshed catalog only landed in
                   the cache for the next start). *)
+               (* First refresh deferred 60s: a cold/stale refresh
+                  re-decodes + re-encodes the whole catalog
+                  (~2s CPU on a fast machine, 5-12s on Colab-class
+                  CPUs) and landed inside the startup/idle window,
+                  reading as TUI idle spin. The original refreshes
+                  in the background on the 5min TTL; the exact
+                  first-run offset is not user-visible beyond the
+                  model list updating a minute later. *)
+               Thread.delay 60.0;
                let rec loop () =
                  (match Catalog_fetch.refresh fetch with
                   | Catalog_fetch.Refreshed_catalog raw ->
