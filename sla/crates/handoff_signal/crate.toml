@@ -1,0 +1,4 @@
+name = "handoff_signal"
+deps = ["str_util"]
+entry = "src/handoff_signal.sla"
+oracle = "lib/handoff_signal.ml"

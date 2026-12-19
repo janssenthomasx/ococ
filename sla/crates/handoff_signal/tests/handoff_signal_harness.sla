@@ -1,0 +1,114 @@
+// Differential harness for the handoff_signal crate. Cell-clock
+// scenarios print canonical lines; the OCaml oracle drives the
+// same scenarios with a ref clock.
+@import "../src/handoff_signal.sla"
+
+fn lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn bit(b: bool) -> Str {
+    if b { return lit("1"); };
+    return lit("0");
+}
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn report(label: string, t: HandoffSignal) {
+    let line: Str = lit(label);
+    line = str_cat(line, lit(" active="));
+    line = str_cat(line, bit(handoff_active(t)));
+    str_println(line);
+}
+
+fn scenario_default_ttl() {
+    let cell: ClockCell = handoff_clock_cell_new(1000);
+    let t: HandoffSignal = handoff_make(handoff_ttl_ms(), Clock::Cell(cell));
+    report("H0 fresh", t);
+    handoff_begin(t);
+    report("H1 begun@1000", t);
+    handoff_clock_cell_set(cell, 120999);
+    report("H2 @120999", t);
+    handoff_clock_cell_set(cell, 121000);
+    report("H3 @121000-expiry", t);
+    handoff_clock_cell_set(cell, 121001);
+    report("H4 @121001", t);
+    handoff_clock_cell_set(cell, 5000);
+    handoff_begin(t);
+    report("H5 rebegun@5000", t);
+    handoff_clear(t);
+    report("H6 cleared", t);
+    handoff_clock_cell_set(cell, 0);
+    report("H7 cleared@0", t);
+}
+
+fn scenario_custom_ttl() {
+    let cell: ClockCell = handoff_clock_cell_new(100);
+    let t: HandoffSignal = handoff_make(5000, Clock::Cell(cell));
+    handoff_begin(t);
+    handoff_clock_cell_set(cell, 5099);
+    report("H8 ttl5000@5099", t);
+    handoff_clock_cell_set(cell, 5100);
+    report("H9 ttl5000@5100", t);
+    let t0: HandoffSignal = handoff_make(0, Clock::Cell(cell));
+    handoff_clock_cell_set(cell, 42);
+    handoff_begin(t0);
+    report("H10 ttl0@42", t0);
+    let tn: HandoffSignal = handoff_make(-5, Clock::Cell(cell));
+    handoff_begin(tn);
+    report("H11 ttl-5@42", tn);
+}
+
+fn scenario_alias() {
+    let cell: ClockCell = handoff_clock_cell_new(1000);
+    let t: HandoffSignal = handoff_make(10000, Clock::Cell(cell));
+    let alias: HandoffSignal = t;
+    handoff_begin(alias);
+    report("H12 alias-begun orig", t);
+    handoff_clear(t);
+    report("H13 orig-cleared alias", alias);
+}
+
+fn scenario_system() {
+    let t: HandoffSignal = handoff_make_default();
+    report("H14 system fresh", t);
+    handoff_begin(t);
+    report("H15 system begun", t);
+    handoff_clear(t);
+    report("H16 system cleared", t);
+}
+
+fn main() -> i32 {
+    let line: Str = lit("ttl_ms=");
+    line = str_cat(line, str_from_string(format("{}", handoff_ttl_ms())));
+    str_println(line);
+    let line2: Str = lit("refused=");
+    line2 = str_cat(line2, esc(handoff_refused()));
+    str_println(line2);
+    scenario_default_ttl();
+    scenario_custom_ttl();
+    scenario_alias();
+    scenario_system();
+    return 0;
+}

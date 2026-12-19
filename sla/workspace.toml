@@ -31,4 +31,5 @@ members = [
     "tool_model_policy",
     "json",
     "verbosity",
+    "handoff_signal",
 ]

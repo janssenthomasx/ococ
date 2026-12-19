@@ -1,0 +1,131 @@
+// Handoff_signal -- SLA port of lib/handoff_signal.ml
+// (codemode/handoff-signal.ts ServerHandoff): "this server is
+// handing its Code Mode scripts to the next one".
+//
+// Representation: the OCaml record { ttl; now; mutable
+// expires_at } is a heap reference -- copies alias the same
+// mutable state (codemode_exec keeps one process-wide instance).
+// SLA structs copy by value, so the port uses a raw-cell handle:
+// HandoffSignal { cell } points at a state block
+// [ttl, expires_at, clock_kind, clock_cell]; copies of the
+// handle share the block, exactly like OCaml record aliasing
+// (see GAPS.md G10). The OCaml `now : unit -> int` function field
+// maps to Clock: System (wall clock) or Cell (a u64 ms cell the
+// caller sets -- the test-injected clock; SLA has no first-class
+// closures, see GAPS.md G11). The system clock is
+// sa_time_unix_ms, matching int_of_float (gettimeofday *. 1000.)
+// for positive epoch times.
+@import "../../str_util/src/str_util.sla"
+
+extern "C" fn sa_time_unix_ms() -> i64;
+
+// The process daemon's ticket lifetime; a Code Mode handoff lasts
+// as long as the ticket it replaces. Duration.seconds(120), in ms.
+fn handoff_ttl_ms() -> i64 {
+    return 120000;
+}
+
+// The error a Code Mode script reports when a server handoff
+// refuses to start it.
+fn handoff_refused() -> Str {
+    return str_from_string("The server is restarting, so this Code Mode script was not started. Run it again after the restart.");
+}
+
+// A test clock cell: a one-word state block holding unix-ms.
+// Field-path casts (c.addr as ptr) are required -- casting a
+// plain u64 variable to ptr twice trips the SA referee
+// UseAfterMove (probed 2026-12-19, batch B).
+struct ClockCell {
+    addr: u64,
+}
+
+enum Clock {
+    System,
+    Cell(ClockCell),
+}
+
+// Zero-filled state block of nwords u64 words, allocated through
+// the Str buffer path (RAW_ALLOC provenance returned in a struct
+// trips the referee; the fmt-buffer path is the proven one).
+fn handoff_alloc_words(nwords: i64) -> u64 {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < nwords * 8 {
+        v.push(0);
+        i = i + 1;
+    }
+    let s: Str = str_from_vec(v);
+    return s.ptr;
+}
+
+struct HandoffSignal {
+    cell: u64,
+}
+
+fn handoff_word(t: HandoffSignal, idx: i64) -> u64 {
+    return PTR_READ_U64(PTR_BYTE_ADD(t.cell as ptr, idx * 8));
+}
+
+fn handoff_set_word(t: HandoffSignal, idx: i64, v: u64) {
+    PTR_WRITE_U64(PTR_BYTE_ADD(t.cell as ptr, idx * 8), v);
+}
+
+// A test clock cell holding unix-ms as u64 bits of i64.
+fn handoff_clock_cell_new(initial: i64) -> ClockCell {
+    let c: ClockCell = ClockCell { addr: handoff_alloc_words(1) };
+    PTR_WRITE_U64(c.addr as ptr, initial as u64);
+    return c;
+}
+
+fn handoff_clock_cell_set(cell: ClockCell, v: i64) {
+    PTR_WRITE_U64(cell.addr as ptr, v as u64);
+}
+
+fn handoff_clock_cell_get(cell: ClockCell) -> i64 {
+    return PTR_READ_U64(cell.addr as ptr) as i64;
+}
+
+// OCaml: make ?ttl_ms ?now () -- visible for tests so the clock
+// and lifetime can be controlled.
+fn handoff_make(ttl: i64, clock: Clock) -> HandoffSignal {
+    let t: HandoffSignal = HandoffSignal { cell: handoff_alloc_words(4) };
+    handoff_set_word(t, 0, ttl as u64);
+    handoff_set_word(t, 1, 0);
+    match clock {
+        Clock::System => {
+            handoff_set_word(t, 2, 0);
+            handoff_set_word(t, 3, 0);
+        },
+        Clock::Cell(c) => {
+            handoff_set_word(t, 2, 1);
+            handoff_set_word(t, 3, c.addr);
+        }
+    }
+    return t;
+}
+
+fn handoff_make_default() -> HandoffSignal {
+    return handoff_make(handoff_ttl_ms(), Clock::System);
+}
+
+fn handoff_now(t: HandoffSignal) -> i64 {
+    if handoff_word(t, 2) == 1 {
+        let c: ClockCell = ClockCell { addr: handoff_word(t, 3) };
+        return handoff_clock_cell_get(c);
+    };
+    return sa_time_unix_ms();
+}
+
+// Starts a handoff whose signal stays active until it expires or
+// is cleared.
+fn handoff_begin(t: HandoffSignal) {
+    handoff_set_word(t, 1, (handoff_now(t) + (handoff_word(t, 0) as i64)) as u64);
+}
+
+fn handoff_clear(t: HandoffSignal) {
+    handoff_set_word(t, 1, 0);
+}
+
+fn handoff_active(t: HandoffSignal) -> bool {
+    return handoff_now(t) < (handoff_word(t, 1) as i64);
+}
