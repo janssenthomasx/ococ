@@ -1,0 +1,1311 @@
+// Ai_media_outcomes -- SLA port of lib/ai_media_outcomes.ml:
+// media call outcomes (Google finish reasons, collect* stream
+// completion, compaction checkpoint replay, SSE chunk-size
+// invariance).
+//
+// Json values use the JsonE face. Json.parse (lib/json.ml,
+// JSONC) and Stream.Json.parse_opt (lib/stream.ml, strict) are
+// ported locally as amo_parse_jsonc / amo_parse_strict because
+// the json crate has no parse surface yet (GAPS.md G14); error
+// detail is not carried (G20), only success/failure, which is
+// all this module observes. The SSE framer is the whole-body
+// equivalent of Stream.parse_all_result (feed + finish): BOM
+// strip, CR/LF/CRLF lines, held trailing CR, WHATWG dispatch
+// with the original's data filters, default_terminal sniffing,
+// and the 64MiB line/event caps as framing errors. The strict
+// parser caps nesting at 512 where the original recurses
+// unbounded (a >512-deep terminal candidate is treated as
+// non-terminal instead of overflowing; see GAPS.md G26).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+fn amo_lit(s: string) -> Str { return str_from_string(s); }
+
+// ---------- JSON parsers (local, G14) ----------
+
+struct AmoParse {
+    value: JsonE,
+    pos: u64,
+    ok: bool,
+}
+
+fn amo_fail(pos: u64) -> AmoParse {
+    return AmoParse { value: JsonE::Null, pos: pos, ok: false };
+}
+
+fn amo_at(input: Str, pos: u64) -> i64 {
+    if pos >= input.len { return -1; };
+    return str_byte(input, pos);
+}
+
+fn amo_skip_ws(input: Str, pos: u64, jsonc: bool) -> AmoParse {
+    let p: u64 = pos;
+    if jsonc && p == 0 && input.len >= 3
+        && str_byte(input, 0) == 239 && str_byte(input, 1) == 187
+        && str_byte(input, 2) == 191 {
+        p = 3;
+    };
+    let ok: bool = true;
+    let cont: bool = true;
+    while cont {
+        let b: i64 = amo_at(input, p);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p = p + 1;
+        } else if jsonc && b == 47 && amo_at(input, p + 1) == 47 {
+            while p < input.len && str_byte(input, p) != 10 { p = p + 1; };
+        } else if jsonc && b == 47 && amo_at(input, p + 1) == 42 {
+            let start: u64 = p;
+            p = p + 2;
+            let closed: bool = false;
+            while p + 1 < input.len && !closed {
+                if str_byte(input, p) == 42 && str_byte(input, p + 1) == 47 {
+                    p = p + 2;
+                    closed = true;
+                } else {
+                    p = p + 1;
+                };
+            }
+            if !closed { ok = false; cont = false; };
+        } else {
+            cont = false;
+        };
+    }
+    return AmoParse { value: JsonE::Null, pos: p, ok: ok };
+}
+
+fn amo_utf8_encode(out: Vec<u8>, code: i64) -> Vec<u8> {
+    if code < 128 {
+        out.push(code as u8);
+    } else if code < 2048 {
+        out.push((192 | (code >> 6)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else if code < 65536 {
+        out.push((224 | (code >> 12)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else {
+        out.push((240 | (code >> 18)) as u8);
+        out.push((128 | ((code >> 12) & 63)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    };
+    return out;
+}
+
+fn amo_hex4(input: Str, pos: u64) -> AmoParse {
+    // value carries the code in a Number raw for transport.
+    if pos + 4 > input.len { return amo_fail(pos); };
+    let v: i64 = 0;
+    let i: u64 = 0;
+    while i < 4 {
+        let b: i64 = str_byte(input, pos + i);
+        let d: i64 = -1;
+        if b >= 48 && b <= 57 { d = b - 48; }
+        else if b >= 97 && b <= 102 { d = b - 97 + 10; }
+        else if b >= 65 && b <= 70 { d = b - 65 + 10; };
+        if d < 0 { return amo_fail(pos); };
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return AmoParse { value: JsonE::Number(amo_i64_s(v)), pos: pos + 4, ok: true };
+}
+
+fn amo_i64_s(n: i64) -> Str {
+    if n == 0 { return amo_lit("0"); };
+    let neg: bool = n < 0;
+    let t: u64 = if neg { (0 - n) as u64 } else { n as u64 };
+    let v: Vec<u8> = Vec::new();
+    while t > 0 {
+        v.push((48 + (t % 10)) as u8);
+        t = t / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: i64 = len(v) - 1;
+    while i >= 0 { out.push(v[i]); i = i - 1; };
+    return str_from_vec(out);
+}
+
+struct AmoStrState {
+    out: Vec<u8>,
+    pos: u64,
+    ok: bool,
+}
+
+fn amo_unicode_step(input: Str, p0: u64, out0: Vec<u8>, jsonc: bool) -> AmoStrState {
+    // p0 at first hex digit of a \u escape.
+    let out: Vec<u8> = out0;
+    let h: AmoParse = amo_hex4(input, p0);
+    if !h.ok { return AmoStrState { out: out, pos: p0, ok: false }; };
+    let code: i64 = amo_number_value(h.value);
+    let p: u64 = h.pos;
+    if code >= 55296 && code <= 56319 {
+        // High surrogate: try a following \uXXXX low.
+        // Stream.Json (strict) only attempts the pair
+        // when p + 5 < len and leaves a non-low second
+        // escape unconsumed (it is then reprocessed);
+        // lib/json.ml (jsonc) consumes it either way.
+        let attempt: bool = amo_at(input, p) == 92 && amo_at(input, p + 1) == 117;
+        if !jsonc && p + 5 >= input.len { attempt = false; };
+        if attempt {
+            let h2: AmoParse = amo_hex4(input, p + 2);
+            if !h2.ok { return AmoStrState { out: out, pos: p, ok: false }; };
+            let low: i64 = amo_number_value(h2.value);
+            if low >= 56320 && low <= 57343 {
+                out = amo_utf8_encode(out, 65536 + ((code - 55296) << 10) + (low - 56320));
+                return AmoStrState { out: out, pos: h2.pos, ok: true };
+            };
+            out = amo_utf8_encode(out, 65533);
+            if jsonc { return AmoStrState { out: out, pos: h2.pos, ok: true }; };
+            return AmoStrState { out: out, pos: p, ok: true };
+        };
+        out = amo_utf8_encode(out, 65533);
+        return AmoStrState { out: out, pos: p, ok: true };
+    };
+    if code >= 56320 && code <= 57343 {
+        out = amo_utf8_encode(out, 65533);
+        return AmoStrState { out: out, pos: p, ok: true };
+    };
+    out = amo_utf8_encode(out, code);
+    return AmoStrState { out: out, pos: p, ok: true };
+}
+
+fn amo_escape_step(input: Str, p0: u64, out0: Vec<u8>, jsonc: bool) -> AmoStrState {
+    // p0 at the backslash.
+    let out: Vec<u8> = out0;
+    let e: i64 = amo_at(input, p0 + 1);
+    if e < 0 { return AmoStrState { out: out, pos: p0, ok: false }; };
+    let p: u64 = p0 + 2;
+    if e == 34 { out.push(34); }
+    else if e == 92 { out.push(92); }
+    else if e == 47 { out.push(47); }
+    else if e == 98 { out.push(8); }
+    else if e == 102 { out.push(12); }
+    else if e == 110 { out.push(10); }
+    else if e == 114 { out.push(13); }
+    else if e == 116 { out.push(9); }
+    else if e == 117 { return amo_unicode_step(input, p, out, jsonc); }
+    else { return AmoStrState { out: out, pos: p, ok: false }; };
+    return AmoStrState { out: out, pos: p, ok: true };
+}
+
+fn amo_parse_string(input: Str, pos: u64, jsonc: bool) -> AmoParse {
+    // pos at opening quote.
+    let p: u64 = pos + 1;
+    let out: Vec<u8> = Vec::new();
+    let cont: bool = true;
+    while cont {
+        let b: i64 = amo_at(input, p);
+        if b < 0 { return amo_fail(p); };
+        if b == 34 {
+            return AmoParse { value: JsonE::Text(str_from_vec(out)), pos: p + 1, ok: true };
+        };
+        if b == 92 {
+            let st: AmoStrState = amo_escape_step(input, p, out, jsonc);
+            if !st.ok { return amo_fail(st.pos); };
+            out = st.out;
+            p = st.pos;
+        } else {
+            if jsonc && b < 32 { return amo_fail(p); };
+            out.push(b as u8);
+            p = p + 1;
+        };
+    }
+    return amo_fail(p);
+}
+
+fn amo_number_value(v: JsonE) -> i64 {
+    return match v {
+        JsonE::Number(raw) => { amo_parse_i64(raw) },
+        _ => { 0 }
+    };
+}
+
+fn amo_parse_i64(raw: Str) -> i64 {
+    let neg: bool = raw.len > 0 && str_byte(raw, 0) == 45;
+    let v: i64 = 0;
+    let i: u64 = if neg { 1 } else { 0 };
+    while i < raw.len {
+        v = v * 10 + (str_byte(raw, i) - 48);
+        i = i + 1;
+    }
+    if neg { return 0 - v; };
+    return v;
+}
+
+fn amo_is_digit(b: i64) -> bool { return b >= 48 && b <= 57; }
+
+// lib/json.ml number grammar (jsonc mode).
+fn amo_parse_number_jsonc(input: Str, pos: u64) -> AmoParse {
+    let start: u64 = pos;
+    let p: u64 = pos;
+    if amo_at(input, p) == 45 { p = p + 1; };
+    let b: i64 = amo_at(input, p);
+    if b == 48 {
+        p = p + 1;
+    } else if b >= 49 && b <= 57 {
+        while amo_is_digit(amo_at(input, p)) { p = p + 1; };
+    } else {
+        return amo_fail(start);
+    };
+    if amo_at(input, p) == 46 {
+        p = p + 1;
+        if !amo_is_digit(amo_at(input, p)) { return amo_fail(p); };
+        while amo_is_digit(amo_at(input, p)) { p = p + 1; };
+    };
+    let e: i64 = amo_at(input, p);
+    if e == 101 || e == 69 {
+        p = p + 1;
+        let s: i64 = amo_at(input, p);
+        if s == 43 || s == 45 { p = p + 1; };
+        if !amo_is_digit(amo_at(input, p)) { return amo_fail(p); };
+        while amo_is_digit(amo_at(input, p)) { p = p + 1; };
+    };
+    return AmoParse { value: JsonE::Number(str_sub(input, start, p - start)), pos: p, ok: true };
+}
+
+// Stream.Json number: greedy [0-9+\-.eE]+ then int/float
+// acceptance (int_of_string_opt / float_of_string_opt).
+fn amo_stream_number_ok(text: Str) -> bool {
+    // int: -?digits+ (OCaml int is 63-bit; overflow falls to float)
+    if amo_int_ok(text) { return true; };
+    return amo_float_ok(text);
+}
+
+fn amo_int_ok(text: Str) -> bool {
+    let i: u64 = 0;
+    if amo_at(text, i) == 45 { i = i + 1; };
+    if i >= text.len { return false; };
+    let v: u64 = 0;
+    let digits: i64 = 0;
+    while i < text.len {
+        let b: i64 = str_byte(text, i);
+        if !amo_is_digit(b) { return false; };
+        digits = digits + 1;
+        if digits > 19 { return false; };
+        v = v * 10 + (b - 48) as u64;
+        i = i + 1;
+    }
+    // OCaml int range: -(2^62) .. 2^62-1
+    let neg: bool = text.len > 0 && str_byte(text, 0) == 45;
+    if neg { return v <= 4611686018427387904; };
+    return v <= 4611686018427387903;
+}
+
+fn amo_float_ok(text: Str) -> bool {
+    let i: u64 = 0;
+    if amo_at(text, i) == 45 || amo_at(text, i) == 43 { i = i + 1; };
+    let int_digits: i64 = 0;
+    while amo_is_digit(amo_at(text, i)) { i = i + 1; int_digits = int_digits + 1; };
+    let frac_digits: i64 = 0;
+    if amo_at(text, i) == 46 {
+        i = i + 1;
+        while amo_is_digit(amo_at(text, i)) { i = i + 1; frac_digits = frac_digits + 1; };
+    };
+    if int_digits == 0 && frac_digits == 0 { return false; };
+    let e: i64 = amo_at(text, i);
+    if e == 101 || e == 69 {
+        i = i + 1;
+        let s: i64 = amo_at(text, i);
+        if s == 43 || s == 45 { i = i + 1; };
+        let exp_digits: i64 = 0;
+        while amo_is_digit(amo_at(text, i)) { i = i + 1; exp_digits = exp_digits + 1; };
+        if exp_digits == 0 { return false; };
+    };
+    return i == text.len;
+}
+
+fn amo_parse_number_strict(input: Str, pos: u64) -> AmoParse {
+    let p: u64 = pos;
+    let cont: bool = true;
+    while cont && p < input.len {
+        let b: i64 = str_byte(input, p);
+        if amo_is_digit(b) || b == 45 || b == 43 || b == 46 || b == 101 || b == 69 {
+            p = p + 1;
+        } else {
+            cont = false;
+        };
+    }
+    let text: Str = str_sub(input, pos, p - pos);
+    if !amo_stream_number_ok(text) { return amo_fail(pos); };
+    return AmoParse { value: JsonE::Number(text), pos: p, ok: true };
+}
+
+fn amo_parse_literal(input: Str, pos: u64, word: Str, value: JsonE) -> AmoParse {
+    if pos + word.len <= input.len
+        && str_equal(str_sub(input, pos, word.len), word) {
+        return AmoParse { value: value, pos: pos + word.len, ok: true };
+    };
+    return amo_fail(pos);
+}
+
+fn amo_dedup_fields(fields: Vec<JsonEPair>) -> Vec<JsonEPair> {
+    // JS object semantics: first position, last value.
+    let out: Vec<JsonEPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let found: i64 = -1;
+        let j: i64 = 0;
+        while j < len(out) {
+            if str_equal(out[j].key, fields[i].key) { found = j; };
+            j = j + 1;
+        }
+        if found >= 0 {
+            let rebuilt: Vec<JsonEPair> = Vec::new();
+            let k: i64 = 0;
+            while k < len(out) {
+                if k == found {
+                    rebuilt.push(JsonEPair { key: out[k].key, value: fields[i].value });
+                } else {
+                    rebuilt.push(out[k]);
+                };
+                k = k + 1;
+            }
+            out = rebuilt;
+        } else {
+            out.push(fields[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn amo_parse_scalar(input: Str, p: u64, jsonc: bool, b: i64) -> AmoParse {
+    let r: AmoParse = amo_fail(p);
+    if b == 34 { r = amo_parse_string(input, p, jsonc); }
+    else if b == 116 { r = amo_parse_literal(input, p, amo_lit("true"), JsonE::Bool(true)); }
+    else if b == 102 { r = amo_parse_literal(input, p, amo_lit("false"), JsonE::Bool(false)); }
+    else if b == 110 { r = amo_parse_literal(input, p, amo_lit("null"), JsonE::Null); }
+    else if b == 45 || amo_is_digit(b) {
+        if jsonc { r = amo_parse_number_jsonc(input, p); }
+        else { r = amo_parse_number_strict(input, p); };
+    };
+    return r;
+}
+
+fn amo_parse_value(input: Str, pos: u64, jsonc: bool, depth: i64) -> AmoParse {
+    if depth > 512 { return amo_fail(pos); };
+    let ws: AmoParse = amo_skip_ws(input, pos, jsonc);
+    if !ws.ok { return ws; };
+    let p: u64 = ws.pos;
+    let b: i64 = amo_at(input, p);
+    if b == 123 { return amo_parse_object(input, p, jsonc, depth); };
+    if b == 91 { return amo_parse_array(input, p, jsonc, depth); };
+    return amo_parse_scalar(input, p, jsonc, b);
+}
+
+fn amo_push_json(items: Vec<JsonE>, value: JsonE) -> Vec<JsonE> {
+    items.push(value);
+    return items;
+}
+
+fn amo_array_sep(input: Str, p0: u64, jsonc: bool) -> AmoObjSep {
+    // p0 just past an element. state: 0 = comma, continue;
+    // 1 = closing bracket at pos; 2 = fail at pos.
+    let ws2: AmoParse = amo_skip_ws(input, p0, jsonc);
+    if !ws2.ok { return AmoObjSep { pos: ws2.pos, state: 2 }; };
+    let p: u64 = ws2.pos;
+    let b: i64 = amo_at(input, p);
+    if b == 93 { return AmoObjSep { pos: p, state: 1 }; };
+    if b != 44 { return AmoObjSep { pos: p, state: 2 }; };
+    p = p + 1;
+    if jsonc {
+        let ws3: AmoParse = amo_skip_ws(input, p, jsonc);
+        if !ws3.ok { return AmoObjSep { pos: ws3.pos, state: 2 }; };
+        p = ws3.pos;
+        if amo_at(input, p) == 93 { return AmoObjSep { pos: p, state: 1 }; };
+    };
+    return AmoObjSep { pos: p, state: 0 };
+}
+
+fn amo_array_loop(input: Str, p0: u64, jsonc: bool, depth: i64, items0: Vec<JsonE>) -> AmoParse {
+    let v: AmoParse = amo_parse_value(input, p0, jsonc, depth + 1);
+    if !v.ok { return v; };
+    let items: Vec<JsonE> = amo_push_json(items0, v.value);
+    let sep: AmoObjSep = amo_array_sep(input, v.pos, jsonc);
+    if sep.state == 2 { return amo_fail(sep.pos); };
+    if sep.state == 1 {
+        return AmoParse { value: JsonE::Arr(items), pos: sep.pos + 1, ok: true };
+    };
+    return amo_array_loop(input, sep.pos, jsonc, depth, items);
+}
+
+fn amo_parse_array(input: Str, pos: u64, jsonc: bool, depth: i64) -> AmoParse {
+    let ws: AmoParse = amo_skip_ws(input, pos + 1, jsonc);
+    if !ws.ok { return ws; };
+    let p: u64 = ws.pos;
+    if amo_at(input, p) == 93 {
+        let empty: Vec<JsonE> = Vec::new();
+        return AmoParse { value: JsonE::Arr(empty), pos: p + 1, ok: true };
+    };
+    let items: Vec<JsonE> = Vec::new();
+    return amo_array_loop(input, p, jsonc, depth, items);
+}
+
+struct AmoFieldStep {
+    key: Str,
+    value: JsonE,
+    pos: u64,
+    ok: bool,
+}
+
+fn amo_push_pair(fields: Vec<JsonEPair>, key: Str, value: JsonE) -> Vec<JsonEPair> {
+    fields.push(JsonEPair { key: key, value: value });
+    return fields;
+}
+
+fn amo_field_fail(pos: u64) -> AmoFieldStep {
+    return AmoFieldStep { key: amo_lit(""), value: JsonE::Null, pos: pos, ok: false };
+}
+
+fn amo_field_key(input: Str, p0: u64, jsonc: bool) -> AmoFieldStep {
+    let wsk: AmoParse = amo_skip_ws(input, p0, jsonc);
+    if !wsk.ok { return amo_field_fail(wsk.pos); };
+    let p: u64 = wsk.pos;
+    if amo_at(input, p) != 34 { return amo_field_fail(p); };
+    let k: AmoParse = amo_parse_string(input, p, jsonc);
+    if !k.ok { return amo_field_fail(k.pos); };
+    return AmoFieldStep { key: amo_text_value(k.value, 0), value: JsonE::Null, pos: k.pos, ok: true };
+}
+
+fn amo_object_field(input: Str, p0: u64, jsonc: bool, depth: i64) -> AmoFieldStep {
+    let ks: AmoFieldStep = amo_field_key(input, p0, jsonc);
+    if !ks.ok { return ks; };
+    let ws2: AmoParse = amo_skip_ws(input, ks.pos, jsonc);
+    if !ws2.ok { return amo_field_fail(ws2.pos); };
+    let p: u64 = ws2.pos;
+    if amo_at(input, p) != 58 { return amo_field_fail(p); };
+    let v: AmoParse = amo_parse_value(input, p + 1, jsonc, depth + 1);
+    if !v.ok { return amo_field_fail(v.pos); };
+    return AmoFieldStep { key: ks.key, value: v.value, pos: v.pos, ok: true };
+}
+
+fn amo_obj_ok(fields: Vec<JsonEPair>, pos: u64, jsonc: bool) -> AmoParse {
+    let out_fields: Vec<JsonEPair> = if jsonc { amo_dedup_fields(fields) } else { fields };
+    return AmoParse { value: JsonE::Obj(out_fields), pos: pos, ok: true };
+}
+
+struct AmoObjSep {
+    pos: u64,
+    state: i64,
+}
+
+fn amo_object_sep(input: Str, p0: u64, jsonc: bool) -> AmoObjSep {
+    // p0 just past a field value. state: 0 = comma, continue;
+    // 1 = closing brace at pos; 2 = fail at pos.
+    let ws3: AmoParse = amo_skip_ws(input, p0, jsonc);
+    if !ws3.ok { return AmoObjSep { pos: ws3.pos, state: 2 }; };
+    let p: u64 = ws3.pos;
+    let b: i64 = amo_at(input, p);
+    if b == 125 { return AmoObjSep { pos: p, state: 1 }; };
+    if b != 44 { return AmoObjSep { pos: p, state: 2 }; };
+    p = p + 1;
+    if jsonc {
+        let ws4: AmoParse = amo_skip_ws(input, p, jsonc);
+        if !ws4.ok { return AmoObjSep { pos: ws4.pos, state: 2 }; };
+        p = ws4.pos;
+        if amo_at(input, p) == 125 { return AmoObjSep { pos: p, state: 1 }; };
+    };
+    return AmoObjSep { pos: p, state: 0 };
+}
+
+fn amo_object_loop(input: Str, p0: u64, jsonc: bool, depth: i64, fields0: Vec<JsonEPair>) -> AmoParse {
+    let step: AmoFieldStep = amo_object_field(input, p0, jsonc, depth);
+    if !step.ok { return amo_fail(step.pos); };
+    let fields: Vec<JsonEPair> = amo_push_pair(fields0, step.key, step.value);
+    let sep: AmoObjSep = amo_object_sep(input, step.pos, jsonc);
+    if sep.state == 2 { return amo_fail(sep.pos); };
+    if sep.state == 1 { return amo_obj_ok(fields, sep.pos + 1, jsonc); };
+    return amo_object_loop(input, sep.pos, jsonc, depth, fields);
+}
+
+fn amo_parse_object(input: Str, pos: u64, jsonc: bool, depth: i64) -> AmoParse {
+    let ws: AmoParse = amo_skip_ws(input, pos + 1, jsonc);
+    if !ws.ok { return ws; };
+    let p: u64 = ws.pos;
+    if amo_at(input, p) == 125 {
+        let empty: Vec<JsonEPair> = Vec::new();
+        return AmoParse { value: JsonE::Obj(empty), pos: p + 1, ok: true };
+    };
+    let fields: Vec<JsonEPair> = Vec::new();
+    return amo_object_loop(input, p, jsonc, depth, fields);
+}
+
+fn amo_text_value(v: JsonE, _t: i64) -> Str {
+    return match v {
+        JsonE::Text(s) => { s },
+        _ => { amo_lit("") }
+    };
+}
+
+fn amo_depth_exceeds(input: Str, jsonc: bool) -> bool {
+    // String/comment-aware bracket depth pre-scan. The recursive
+    // parser caps value depth at 512 (amo_parse_value); scanning
+    // first keeps >512 documents from recursing ~513 levels into
+    // the SA interpreter stack (trap 236 observed at 600 deep).
+    // Accept/reject equivalence: a value nested inside 513
+    // containers has depth 513 and fails the cap; bracket depth
+    // <= 512 never trips it. Mismatched brackets still fail in
+    // the real parse below.
+    let depth: i64 = 0;
+    let i: u64 = 0;
+    let in_str: bool = false;
+    let esc: bool = false;
+    while i < input.len {
+        let b: i64 = amo_at(input, i);
+        if in_str {
+            if esc { esc = false; }
+            else if b == 92 { esc = true; }
+            else if b == 34 { in_str = false; };
+            i = i + 1;
+        } else if b == 34 {
+            in_str = true;
+            i = i + 1;
+        } else if jsonc && b == 47 && amo_at(input, i + 1) == 47 {
+            i = i + 2;
+            while i < input.len && amo_at(input, i) != 10 { i = i + 1; }
+        } else if jsonc && b == 47 && amo_at(input, i + 1) == 42 {
+            i = i + 2;
+            let closed: bool = false;
+            while i < input.len && !closed {
+                if amo_at(input, i) == 42 && amo_at(input, i + 1) == 47 {
+                    closed = true;
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                };
+            }
+        } else if b == 91 || b == 123 {
+            depth = depth + 1;
+            if depth > 512 { return true; };
+            i = i + 1;
+        } else if b == 93 || b == 125 {
+            depth = depth - 1;
+            i = i + 1;
+        } else {
+            i = i + 1;
+        };
+    }
+    return false;
+}
+
+fn amo_parse_top(input: Str, jsonc: bool) -> AmoParse {
+    if amo_depth_exceeds(input, jsonc) { return amo_fail(0); };
+    let v: AmoParse = amo_parse_value(input, 0, jsonc, 0);
+    if !v.ok { return v; };
+    let ws: AmoParse = amo_skip_ws(input, v.pos, jsonc);
+    if !ws.ok { return ws; };
+    if ws.pos != input.len { return amo_fail(ws.pos); };
+    return AmoParse { value: v.value, pos: ws.pos, ok: true };
+}
+
+fn amo_parse_jsonc(input: Str) -> Option<JsonE> {
+    let v: AmoParse = amo_parse_top(input, true);
+    if v.ok { return Some(v.value); };
+    return None;
+}
+
+fn amo_parse_strict(input: Str) -> Option<JsonE> {
+    let v: AmoParse = amo_parse_top(input, false);
+    if v.ok { return Some(v.value); };
+    return None;
+}
+
+// ---------- JsonE field access ----------
+
+fn amo_field(name: Str, json: &JsonE) -> Option<JsonE> {
+    return match json {
+        JsonE::Obj(fields) => { jsone_find_from(fields, name, 0) },
+        _ => { None }
+    };
+}
+
+fn amo_text_opt(v: &JsonE) -> Option<Str> {
+    match v {
+        JsonE::Text(s) => { return Some(s); },
+        _ => { return None; }
+    }
+    return None;
+}
+
+fn amo_obj_fields(json: &JsonE) -> Vec<JsonEPair> {
+    match json {
+        JsonE::Obj(fields) => { return fields; },
+        _ => { return Vec::new(); }
+    }
+    return Vec::new();
+}
+
+fn amo_string_field(name: Str, json: &JsonE) -> Option<Str> {
+    let fields: Vec<JsonEPair> = amo_obj_fields(json);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) {
+            let val: JsonE = fields[i].value;
+            return amo_text_opt(&val);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn amo_first_of_array(v: Option<JsonE>) -> Option<JsonE> {
+    match v {
+        Some(x) => {
+            if amo_arr_len(&x) > 0 { return Some(amo_arr_at(&x, 0)); };
+            return None;
+        },
+        None => { return None; }
+    }
+    return None;
+}
+
+// ---------- Google media outcome ----------
+
+struct AmoGoogle {
+    ok: bool,
+    reason: Str,
+    partial: Option<Str>,
+}
+
+fn amo_google_mk(ok: bool, reason: Str, partial: Option<Str>) -> AmoGoogle {
+    return AmoGoogle { ok: ok, reason: reason, partial: partial };
+}
+
+fn amo_finish_class(f: Str) -> i64 {
+    // 0 = MAX_TOKENS, 1 = content filter, 2 = stop, 3 = other.
+    if str_equal(f, amo_lit("MAX_TOKENS")) { return 0; };
+    if str_equal(f, amo_lit("SAFETY")) || str_equal(f, amo_lit("PROHIBITED_CONTENT"))
+        || str_equal(f, amo_lit("BLOCKLIST")) || str_equal(f, amo_lit("SPII")) { return 1; };
+    if str_equal(f, amo_lit("STOP")) || str_equal(f, amo_lit("FINISH_REASON_UNSPECIFIED")) { return 2; };
+    return 3;
+}
+
+fn amo_google_media_outcome(modality: Str, body: JsonE) -> AmoGoogle {
+    let candidate: Option<JsonE> = amo_first_of_array(amo_field(amo_lit("candidates"), &body));
+    let finish: Option<Str> = match candidate {
+        Some(c) => { amo_string_field(amo_lit("finishReason"), &c) },
+        None => { None }
+    };
+    let parts: Vec<JsonE> = amo_candidate_parts(candidate);
+    let partial_text: Option<Str> = if str_equal(modality, amo_lit("transcription")) {
+        amo_transcription_partial(parts)
+    } else {
+        Some(amo_lit(""))
+    };
+    match finish {
+        Some(f) => {
+            let cls: i64 = amo_finish_class(f);
+            if cls == 0 { return amo_google_mk(false, amo_lit("Incomplete"), partial_text); };
+            if cls == 1 { return amo_google_mk(false, amo_lit("ContentFilter"), None); };
+            if cls == 2 { return amo_google_mk(true, amo_lit(""), None); };
+            return amo_google_mk(false, amo_lit("Provider"), None);
+        },
+        None => { return amo_google_mk(false, amo_lit("Provider"), None); }
+    }
+    return amo_google_mk(false, amo_lit("Provider"), None);
+}
+
+fn amo_arr_len(v: &JsonE) -> i64 {
+    match v {
+        JsonE::Arr(items) => { return len(items); },
+        _ => { return -1; }
+    }
+    return -1;
+}
+
+fn amo_arr_at(v: &JsonE, i: i64) -> JsonE {
+    match v {
+        JsonE::Arr(items) => { return items[i]; },
+        _ => { return JsonE::Null; }
+    }
+    return JsonE::Null;
+}
+
+fn amo_arr_items(v: &JsonE) -> Vec<JsonE> {
+    let n: i64 = amo_arr_len(v);
+    let out: Vec<JsonE> = Vec::new();
+    if n < 0 { return out; };
+    let i: i64 = 0;
+    while i < n {
+        out = amo_push_json(out, amo_arr_at(v, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn amo_parts_of(content: JsonE) -> Vec<JsonE> {
+    match amo_field(amo_lit("parts"), &content) {
+        Some(p) => { return amo_arr_items(&p); },
+        None => { return Vec::new(); }
+    }
+    return Vec::new();
+}
+
+fn amo_candidate_parts(candidate: Option<JsonE>) -> Vec<JsonE> {
+    match candidate {
+        Some(c) => {
+            match amo_field(amo_lit("content"), &c) {
+                Some(content) => { return amo_parts_of(content); },
+                None => { return Vec::new(); }
+            }
+        },
+        None => { return Vec::new(); }
+    }
+    return Vec::new();
+}
+
+fn amo_transcription_partial(parts: Vec<JsonE>) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part: JsonE = parts[i];
+        match amo_field(amo_lit("audioTranscription"), &part) {
+            Some(at) => {
+                match amo_string_field(amo_lit("text"), &at) {
+                    Some(t) => { return Some(t); },
+                    None => {}
+                };
+            },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+// ---------- collect outcomes ----------
+
+struct AmoCollect {
+    ok: bool,
+    events: Vec<Str>,
+    reason: Str,
+    problem: Str,
+    retryable: bool,
+}
+
+fn amo_collect_media_response(events: Vec<Str>) -> AmoCollect {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(events) {
+        if str_equal(events[i], amo_lit("finish")) { found = true; };
+        i = i + 1;
+    }
+    if found {
+        return AmoCollect { ok: true, events: events, reason: amo_lit(""), problem: amo_lit(""), retryable: false };
+    };
+    let empty: Vec<Str> = Vec::new();
+    return AmoCollect {
+        ok: false, events: empty, reason: amo_lit("Provider"),
+        problem: amo_lit("incomplete-stream"), retryable: true,
+    };
+}
+
+fn amo_collect_response(modality: Str, events: Vec<Str>) -> AmoCollect {
+    let r: AmoCollect = amo_collect_media_response(events);
+    if r.ok { return r; };
+    return AmoCollect {
+        ok: false, events: r.events, reason: r.reason,
+        problem: str_cat(str_cat(amo_lit("The "), modality), amo_lit(" stream completed without a finish event")),
+        retryable: r.retryable,
+    };
+}
+
+fn amo_compaction_checkpoint(body: JsonE) -> Option<JsonE> {
+    return amo_first_of_array(amo_field(amo_lit("output"), &body));
+}
+
+fn amo_replay_input(checkpoint: JsonE, items: Vec<JsonE>) -> Vec<JsonE> {
+    let out: Vec<JsonE> = Vec::new();
+    out.push(checkpoint);
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn amo_tool_result_item(id: Str, output: Str) -> JsonE {
+    let fields: Vec<JsonEPair> = Vec::new();
+    fields.push(JsonEPair { key: amo_lit("type"), value: JsonE::Text(amo_lit("function_call_output")) });
+    fields.push(JsonEPair { key: amo_lit("call_id"), value: JsonE::Text(id) });
+    fields.push(JsonEPair { key: amo_lit("output"), value: JsonE::Text(output) });
+    return JsonE::Obj(fields);
+}
+
+fn amo_chunk_bytes(bytes: Str, size: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if size <= 0 {
+        out.push(bytes);
+        return out;
+    };
+    let offset: u64 = 0;
+    while offset < bytes.len {
+        let remaining: u64 = bytes.len - offset;
+        let take: u64 = if (size as u64) < remaining { size as u64 } else { remaining };
+        out.push(str_sub(bytes, offset, take));
+        offset = offset + take;
+    }
+    return out;
+}
+
+// ---------- SSE framer (Stream.parse_all_result equivalent) ----------
+
+struct AmoFrame {
+    payloads: Vec<Str>,
+    framing_error: bool,
+}
+
+fn amo_contains_sub(s: Str, needle: Str) -> bool {
+    if needle.len == 0 || needle.len > s.len { return false; };
+    let i: u64 = 0;
+    while i + needle.len <= s.len {
+        if str_equal(str_sub(s, i, needle.len), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn amo_mentions_quoted(payload: Str) -> bool {
+    let i: u64 = 0;
+    while i < payload.len {
+        if str_byte(payload, i) == 34 {
+            if amo_match_at(payload, i, amo_lit("\"error\"")) { return true; };
+            if amo_match_at(payload, i, amo_lit("\"response.completed\"")) { return true; };
+            if amo_match_at(payload, i, amo_lit("\"response.incomplete\"")) { return true; };
+            if amo_match_at(payload, i, amo_lit("\"response.failed\"")) { return true; };
+            if amo_match_at(payload, i, amo_lit("\"message-end\"")) { return true; };
+            if amo_match_at(payload, i, amo_lit("\"interaction.completed\"")) { return true; };
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn amo_match_at(s: Str, i: u64, literal: Str) -> bool {
+    if i + literal.len > s.len { return false; };
+    return str_equal(str_sub(s, i, literal.len), literal);
+}
+
+fn amo_default_terminal(payload: Str) -> bool {
+    if str_equal(payload, amo_lit("[DONE]")) { return true; };
+    if !amo_mentions_quoted(payload) { return false; };
+    return match amo_parse_strict(payload) {
+        Some(json) => {
+            let type_ok: bool = match amo_string_field(amo_lit("type"), &json) {
+                Some(t) => {
+                    str_equal(t, amo_lit("error"))
+                        || str_equal(t, amo_lit("response.completed"))
+                        || str_equal(t, amo_lit("response.incomplete"))
+                        || str_equal(t, amo_lit("response.failed"))
+                        || str_equal(t, amo_lit("message-end"))
+                },
+                None => { false }
+            };
+            if type_ok { return true; };
+            let ev_ok: bool = match amo_string_field(amo_lit("event_type"), &json) {
+                Some(t) => { str_equal(t, amo_lit("interaction.completed")) },
+                None => { false }
+            };
+            if !ev_ok { return false; };
+            let status: Option<Str> = match amo_field(amo_lit("interaction"), &json) {
+                Some(inter) => { amo_string_field(amo_lit("status"), &inter) },
+                None => { None }
+            };
+            match status {
+                Some(s) => { !str_equal(s, amo_lit("requires_continuation")) },
+                None => { true }
+            }
+        },
+        None => { false }
+    };
+}
+
+struct AmoDispatch {
+    payloads: Vec<Str>,
+    stopped: bool,
+    framing_error: bool,
+}
+
+fn amo_join_lines(lines: Vec<Str>) -> Str {
+    // lines are stored in arrival order; join with \n (WHATWG:
+    // data buffer accumulates each data line plus a trailing LF,
+    // and dispatch strips the final LF).
+    let out: Str = amo_lit("");
+    let i: i64 = 0;
+    while i < len(lines) {
+        if i > 0 { out = str_cat(out, amo_lit("\n")); };
+        out = str_cat(out, lines[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn amo_sse_payloads(body: Str, include_done: bool) -> AmoFrame {
+    // BOM strip (whole body).
+    let text: Str = body;
+    if text.len < 3 {
+        if text.len == 0 { return AmoFrame { payloads: amo_empty_strs(), framing_error: false }; };
+        let bom_prefix: bool = true;
+        let i: u64 = 0;
+        while i < text.len {
+            let bom_byte: i64 = if i == 0 { 239 } else if i == 1 { 187 } else { 191 };
+            if str_byte(text, i) != bom_byte { bom_prefix = false; };
+            i = i + 1;
+        }
+        if bom_prefix {
+            return AmoFrame { payloads: amo_empty_strs(), framing_error: false };
+        };
+    } else if str_byte(text, 0) == 239 && str_byte(text, 1) == 187 && str_byte(text, 2) == 191 {
+        text = str_sub(text, 3, text.len - 3);
+    };
+    let payloads: Vec<Str> = Vec::new();
+    let data_lines: Vec<Str> = Vec::new();
+    let data_bytes: i64 = 0;
+    let event_name: Str = amo_lit("message");
+    let stopped: bool = false;
+    let framing_error: bool = false;
+    let pos: u64 = 0;
+    let cont: bool = true;
+    while cont && !stopped && !framing_error {
+        // Find next terminator.
+        let i: u64 = pos;
+        let term: i64 = -1;
+        while i < text.len {
+            let b: i64 = str_byte(text, i);
+            if b == 13 || b == 10 { term = i as i64; i = text.len; } else { i = i + 1; };
+        }
+        if term < 0 {
+            if (text.len - pos) as i64 > 67108864 { framing_error = true; };
+            cont = false;
+        } else {
+            let ti: u64 = term as u64;
+            if str_byte(text, ti) == 13 && ti + 1 == text.len {
+                // Held trailing CR: line not processed.
+                if (ti - pos) as i64 > 67108864 { framing_error = true; };
+                cont = false;
+            } else {
+                if (ti - pos) as i64 > 67108864 { framing_error = true; };
+                let line: Str = str_sub(text, pos, ti - pos);
+                let tlen: u64 = if str_byte(text, ti) == 13 && str_byte(text, ti + 1) == 10 { 2 } else { 1 };
+                pos = ti + tlen;
+                if line.len == 0 {
+                    // dispatch
+                    if len(data_lines) > 0 {
+                        let data: Str = amo_join_lines(data_lines);
+                        let emit: bool = data.len > 0
+                            && !str_equal(data, amo_lit("null"))
+                            && !str_equal(data, amo_lit(": keepalive"))
+                            && (!str_equal(data, amo_lit("[DONE]")) || include_done);
+                        if emit {
+                            payloads.push(data);
+                            if amo_default_terminal(data) { stopped = true; };
+                        };
+                    };
+                    data_lines = amo_empty_strs();
+                    data_bytes = 0;
+                    event_name = amo_lit("message");
+                } else if str_byte(line, 0) == 58 {
+                    // comment
+                } else {
+                    let colon: i64 = str_find_byte(line, 0, 58);
+                    if colon < 0 {
+                        if str_equal(line, amo_lit("data")) {
+                            data_bytes = data_bytes + 1;
+                            if data_bytes > 67108864 { framing_error = true; };
+                            data_lines.push(amo_lit(""));
+                        } else if str_equal(line, amo_lit("event")) {
+                            event_name = amo_lit("");
+                        };
+                    } else {
+                        let field: Str = str_sub(line, 0, colon as u64);
+                        let rest: Str = str_sub(line, (colon + 1) as u64, line.len - (colon + 1) as u64);
+                        let value: Str = if rest.len > 0 && str_byte(rest, 0) == 32 {
+                            str_sub(rest, 1, rest.len - 1)
+                        } else {
+                            rest
+                        };
+                        if str_equal(field, amo_lit("data")) {
+                            data_bytes = data_bytes + (value.len as i64) + 1;
+                            if data_bytes > 67108864 { framing_error = true; };
+                            data_lines.push(value);
+                        } else if str_equal(field, amo_lit("event")) {
+                            event_name = value;
+                        };
+                    };
+                };
+            };
+        };
+    }
+    if framing_error {
+        return AmoFrame { payloads: amo_empty_strs(), framing_error: true };
+    };
+    return AmoFrame { payloads: payloads, framing_error: false };
+}
+
+fn amo_empty_strs() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    return v;
+}
+
+fn amo_sse_payloads_of_chunks(chunks: Vec<Str>) -> Vec<Str> {
+    let body: Str = amo_lit("");
+    let i: i64 = 0;
+    while i < len(chunks) {
+        body = str_cat(body, chunks[i]);
+        i = i + 1;
+    }
+    let frame: AmoFrame = amo_sse_payloads(body, true);
+    if frame.framing_error { return amo_empty_strs(); };
+    return frame.payloads;
+}
+
+fn amo_sse_events(body: Str) -> Vec<JsonE> {
+    let frame: AmoFrame = amo_sse_payloads(body, false);
+    let out: Vec<JsonE> = Vec::new();
+    if frame.framing_error { return out; };
+    let i: i64 = 0;
+    while i < len(frame.payloads) {
+        match amo_parse_jsonc(frame.payloads[i]) {
+            Some(json) => { out.push(json); },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn amo_starts_with(s: Str, prefix: Str) -> bool {
+    if prefix.len > s.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+fn amo_is_sse_body(body: Str) -> bool {
+    if amo_starts_with(body, amo_lit("data:")) { return true; };
+    if amo_starts_with(body, amo_lit("event:")) { return true; };
+    if amo_starts_with(body, amo_lit(":")) { return true; };
+    return amo_contains_sub(body, amo_lit("\ndata:"));
+}
+
+// ---------- image / transcription collect ----------
+
+struct AmoImage {
+    b64: Str,
+    format: Str,
+}
+
+struct AmoImageCollect {
+    ok: bool,
+    images: Vec<AmoImage>,
+    usage: Option<JsonE>,
+    reason: Str,
+    problem: Str,
+    retryable: bool,
+}
+
+fn amo_error_message(event: JsonE) -> Str {
+    return match amo_field(amo_lit("error"), &event) {
+        Some(err) => {
+            match amo_string_field(amo_lit("message"), &err) {
+                Some(m) => { m },
+                None => { amo_lit("unknown error") }
+            }
+        },
+        None => { amo_lit("unknown error") }
+    };
+}
+
+struct AmoImageState {
+    images: Vec<AmoImage>,
+    usage: Option<JsonE>,
+    failed: bool,
+    problem: Str,
+}
+
+fn amo_push_image(images: Vec<AmoImage>, b64: Str, format: Str) -> Vec<AmoImage> {
+    images.push(AmoImage { b64: b64, format: format });
+    return images;
+}
+
+fn amo_image_completed(event: JsonE, st: AmoImageState) -> AmoImageState {
+    match amo_string_field(amo_lit("b64_json"), &event) {
+        Some(b64) => {
+            let format: Str = match amo_string_field(amo_lit("output_format"), &event) {
+                Some(f) => { f },
+                None => { amo_lit("png") }
+            };
+            st.images = amo_push_image(st.images, b64, format);
+            match amo_field(amo_lit("usage"), &event) {
+                Some(u) => { st.usage = Some(u); },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    return st;
+}
+
+fn amo_image_step(route_name: Str, event: JsonE, st: AmoImageState) -> AmoImageState {
+    match amo_string_field(amo_lit("type"), &event) {
+        Some(t) => {
+            if str_equal(t, amo_lit("image_generation.completed")) || str_equal(t, amo_lit("image_edit.completed")) {
+                return amo_image_completed(event, st);
+            };
+            if str_equal(t, amo_lit("error")) {
+                st.failed = true;
+                st.problem = str_cat(str_cat(route_name, amo_lit(" stream failed: ")), amo_error_message(event));
+                return st;
+            };
+            return st;
+        },
+        None => { return st; }
+    }
+    return st;
+}
+
+fn amo_image_collect_mk(ok: bool, images: Vec<AmoImage>, usage: Option<JsonE>, reason: Str, problem: Str, retryable: bool) -> AmoImageCollect {
+    return AmoImageCollect {
+        ok: ok, images: images, usage: usage,
+        reason: reason, problem: problem, retryable: retryable,
+    };
+}
+
+fn amo_collect_image_events(route_name: Str, events: Vec<JsonE>) -> AmoImageCollect {
+    let st: AmoImageState = AmoImageState {
+        images: Vec::new(), usage: None, failed: false, problem: amo_lit(""),
+    };
+    let i: i64 = 0;
+    while i < len(events) {
+        st = amo_image_step(route_name, events[i], st);
+        if st.failed {
+            let empty: Vec<AmoImage> = Vec::new();
+            return amo_image_collect_mk(false, empty, None, amo_lit("Provider"), st.problem, false);
+        };
+        i = i + 1;
+    }
+    if len(st.images) == 0 {
+        let empty: Vec<AmoImage> = Vec::new();
+        return amo_image_collect_mk(false, empty, None, amo_lit("Provider"),
+            amo_lit("The image stream completed without a finish event"), true);
+    };
+    return amo_image_collect_mk(true, st.images, st.usage, amo_lit(""), amo_lit(""), false);
+}
+
+struct AmoTranscriptionCollect {
+    ok: bool,
+    text: Str,
+    language: Option<Str>,
+    duration_bits: Option<u64>,
+    usage: Option<JsonE>,
+    reason: Str,
+    problem: Str,
+    retryable: bool,
+}
+
+
+fn amo_duration_bits(event: JsonE) -> Option<u64> {
+    match amo_field(amo_lit("durationSeconds"), &event) {
+        Some(v) => {
+            match v {
+                JsonE::Number(raw) => { return jsone_parse_number_bits(raw); },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    match amo_field(amo_lit("duration"), &event) {
+        Some(v) => {
+            match v {
+                JsonE::Number(raw) => { return jsone_parse_number_bits(raw); },
+                _ => { return None; }
+            };
+        },
+        None => { return None; }
+    };
+}
+
+struct AmoTransState {
+    found: bool,
+    text: Str,
+    language: Option<Str>,
+    duration_bits: Option<u64>,
+    usage: Option<JsonE>,
+    failed: bool,
+    problem: Str,
+}
+
+fn amo_lowercase_str(x: Str, _t: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let li: u64 = 0;
+    while li < x.len {
+        let lb: u8 = str_byte(x, li);
+        if lb >= 65 && lb <= 90 { out.push(lb + 32); } else { out.push(lb); };
+        li = li + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn amo_trans_done(event: JsonE, st: AmoTransState) -> AmoTransState {
+    st.found = true;
+    st.text = match amo_string_field(amo_lit("text"), &event) {
+        Some(x) => { x },
+        None => { amo_lit("") }
+    };
+    st.language = match amo_string_field(amo_lit("language"), &event) {
+        Some(x) => { Some(amo_lowercase_str(x, 0)) },
+        None => { None }
+    };
+    st.duration_bits = amo_duration_bits(event);
+    st.usage = amo_field(amo_lit("usage"), &event);
+    return st;
+}
+
+fn amo_trans_step(route_name: Str, event: JsonE, st: AmoTransState) -> AmoTransState {
+    match amo_string_field(amo_lit("type"), &event) {
+        Some(t) => {
+            if str_equal(t, amo_lit("transcript.text.done")) {
+                return amo_trans_done(event, st);
+            };
+            if str_equal(t, amo_lit("error")) {
+                st.failed = true;
+                st.problem = str_cat(str_cat(route_name, amo_lit(" stream failed: ")), amo_error_message(event));
+                return st;
+            };
+            return st;
+        },
+        None => { return st; }
+    }
+    return st;
+}
+
+fn amo_trans_mk(ok: bool, text: Str, language: Option<Str>, duration_bits: Option<u64>, usage: Option<JsonE>, reason: Str, problem: Str, retryable: bool) -> AmoTranscriptionCollect {
+    return AmoTranscriptionCollect {
+        ok: ok, text: text, language: language,
+        duration_bits: duration_bits, usage: usage,
+        reason: reason, problem: problem, retryable: retryable,
+    };
+}
+
+fn amo_collect_transcription_events(route_name: Str, events: Vec<JsonE>) -> AmoTranscriptionCollect {
+    let st: AmoTransState = AmoTransState {
+        found: false, text: amo_lit(""), language: None,
+        duration_bits: None, usage: None, failed: false, problem: amo_lit(""),
+    };
+    let i: i64 = 0;
+    while i < len(events) {
+        st = amo_trans_step(route_name, events[i], st);
+        if st.failed {
+            return amo_trans_mk(false, amo_lit(""), None, None, None,
+                amo_lit("Provider"), st.problem, false);
+        };
+        i = i + 1;
+    }
+    if st.found {
+        return amo_trans_mk(true, st.text, st.language, st.duration_bits, st.usage,
+            amo_lit(""), amo_lit(""), false);
+    };
+    return amo_trans_mk(false, amo_lit(""), None, None, None,
+        amo_lit("Provider"),
+        amo_lit("The transcription stream completed without a finish event"), true);
+}

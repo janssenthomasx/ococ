@@ -1,0 +1,4 @@
+name = "ai_media_outcomes"
+deps = ["str_util", "json", "float_bits_util"]
+entry = "src/ai_media_outcomes.sla"
+oracle = "lib/ai_media_outcomes.ml + lib/json.ml + lib/stream.ml (real modules; Message stub type-only)"

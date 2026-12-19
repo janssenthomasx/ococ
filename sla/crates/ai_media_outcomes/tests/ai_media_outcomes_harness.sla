@@ -1,0 +1,366 @@
+// Differential harness for ai_media_outcomes.
+@import "../src/ai_media_outcomes.sla"
+
+fn esc(s: Str, _t: i64, _u: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92); out.push(92);
+        } else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+
+fn line(label: Str, value: Str) {
+    str_print(label);
+    str_print(amo_lit("="));
+    str_print(esc(value, 0, 0));
+    println("");
+}
+
+fn bool_s(b: bool, _t: i64) -> Str { if b { return amo_lit("true"); }; return amo_lit("false"); }
+
+fn opt_s(v: Option<Str>, _t: i64) -> Str {
+    return match v { Some(s) => { s }, None => { amo_lit("<none>") } };
+}
+
+fn canon(v: JsonE, _t: i64) -> Str {
+    return match v {
+        JsonE::Null => { amo_lit("null") },
+        JsonE::Bool(b) => { bool_s(b, 0) },
+        JsonE::Number(raw) => { str_cat(amo_lit("num:"), raw) },
+        JsonE::Text(s) => { str_cat(amo_lit("str:"), s) },
+        JsonE::Arr(items) => { canon_arr(items, 0, 0) },
+        JsonE::Obj(fields) => { canon_obj(fields, 0, 0) }
+    };
+}
+
+fn canon_arr(items: Vec<JsonE>, _d: i64, _e: i64) -> Str {
+    let out: Str = amo_lit("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, amo_lit(",")); };
+        out = str_cat(out, canon(items[i], 0));
+        i = i + 1;
+    }
+    return str_cat(out, amo_lit("]"));
+}
+
+fn canon_obj(fields: Vec<JsonEPair>, _d: i64, _e: i64) -> Str {
+    let out: Str = amo_lit("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, amo_lit(",")); };
+        out = str_cat(str_cat(out, fields[i].key), str_cat(amo_lit(":"), canon(fields[i].value, 0)));
+        i = i + 1;
+    }
+    return str_cat(out, amo_lit("}"));
+}
+
+fn opt_canon(v: Option<JsonE>, _t: i64) -> Str {
+    return match v { Some(x) => { canon(x, 0) }, None => { amo_lit("<none>") } };
+}
+
+fn j(s: string) -> JsonE {
+    return match amo_parse_jsonc(amo_lit(s)) {
+        Some(v) => { v },
+        None => { JsonE::Null }
+    };
+}
+
+fn google_case(label: string, modality: string, body: string) {
+    let r: AmoGoogle = amo_google_media_outcome(amo_lit(modality), j(body));
+    line(amo_lit(label), str_cat(str_cat(bool_s(r.ok, 0), amo_lit("|")), str_cat(r.reason, str_cat(amo_lit("|"), opt_s(r.partial, 0)))));
+}
+
+fn strs(items: Vec<Str>, _t: i64, _u: i64) -> Str {
+    let out: Str = amo_lit("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, amo_lit("~")); };
+        out = str_cat(out, items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn ev_list(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    let av: Str = amo_lit(a);
+    if av.len != 0 { v.push(av); };
+    let bv: Str = amo_lit(b);
+    if bv.len != 0 { v.push(bv); };
+    let cv: Str = amo_lit(c);
+    if cv.len != 0 { v.push(cv); };
+    return v;
+}
+
+fn collect_case(label: string, modality: string, events: Vec<Str>) {
+    let r: AmoCollect = amo_collect_response(amo_lit(modality), events);
+    let out: Str = bool_s(r.ok, 0);
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, strs(r.events, 0, 0));
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, r.reason);
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, r.problem);
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, bool_s(r.retryable, 0));
+    line(amo_lit(label), out);
+}
+
+fn payloads_case(label: string, body: Str) {
+    let sizes: Vec<i64> = Vec::new();
+    sizes.push(1);
+    sizes.push(2);
+    sizes.push(3);
+    sizes.push(7);
+    sizes.push(1000);
+    let out: Str = amo_lit("");
+    let i: i64 = 0;
+    while i < len(sizes) {
+        if i > 0 { out = str_cat(out, amo_lit("#")); };
+        out = str_cat(out, strs(amo_sse_payloads_of_chunks(amo_chunk_bytes(body, sizes[i])), 0, 0));
+        i = i + 1;
+    }
+    line(amo_lit(label), out);
+}
+
+fn events_case(label: string, body: Str) {
+    let evs: Vec<JsonE> = amo_sse_events(body);
+    let out: Str = amo_lit("");
+    let i: i64 = 0;
+    while i < len(evs) {
+        if i > 0 { out = str_cat(out, amo_lit("~")); };
+        out = str_cat(out, canon(evs[i], 0));
+        i = i + 1;
+    }
+    line(amo_lit(label), out);
+}
+
+fn main_google_cases() {
+    google_case("g_stop_speech", "speech", "{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"inlineData\":{\"data\":\"AA\"}}]}}]}");
+    google_case("g_max_transcription", "transcription", "{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\",\"content\":{\"parts\":[{\"text\":\"x\"},{\"audioTranscription\":{\"text\":\"partial words\"}}]}}]}");
+    google_case("g_max_speech", "speech", "{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\",\"content\":{\"parts\":[]}}]}");
+    google_case("g_max_trans_none", "transcription", "{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}");
+    google_case("g_safety", "speech", "{\"candidates\":[{\"finishReason\":\"SAFETY\"}]}");
+    google_case("g_prohibited", "image", "{\"candidates\":[{\"finishReason\":\"PROHIBITED_CONTENT\"}]}");
+    google_case("g_blocklist", "image", "{\"candidates\":[{\"finishReason\":\"BLOCKLIST\"}]}");
+    google_case("g_spii", "image", "{\"candidates\":[{\"finishReason\":\"SPII\"}]}");
+    google_case("g_unspecified", "speech", "{\"candidates\":[{\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}");
+    google_case("g_other", "speech", "{\"candidates\":[{\"finishReason\":\"OTHER\"}]}");
+    google_case("g_missing", "speech", "{\"candidates\":[{\"content\":{\"parts\":[]}}]}");
+    google_case("g_no_candidates", "speech", "{}");
+    google_case("g_empty_candidates", "speech", "{\"candidates\":[]}");
+    google_case("g_finish_number", "speech", "{\"candidates\":[{\"finishReason\":3}]}");
+
+}
+
+fn main_collect_cases() {
+    collect_case("c_finish", "image", ev_list("start", "finish", ""));
+    collect_case("c_no_finish", "image", ev_list("start", "delta", ""));
+    collect_case("c_empty", "speech", ev_list("", "", ""));
+    collect_case("c_transcription", "transcription", ev_list("delta", "", ""));
+
+}
+
+fn main_checkpoint_cases() {
+    line(amo_lit("checkpoint_first"), opt_canon(amo_compaction_checkpoint(j("{\"output\":[{\"type\":\"compaction\",\"id\":\"c1\"},{\"type\":\"message\"}]}")), 0));
+    line(amo_lit("checkpoint_empty"), opt_canon(amo_compaction_checkpoint(j("{\"output\":[]}")), 0));
+    line(amo_lit("checkpoint_none"), opt_canon(amo_compaction_checkpoint(j("{}")), 0));
+    let items: Vec<JsonE> = Vec::new();
+    items.push(j("{\"a\":1}"));
+    items.push(j("{\"b\":2}"));
+    line(amo_lit("replay"), canon_arr(amo_replay_input(j("{\"type\":\"compaction\"}"), items), 0, 0));
+    line(amo_lit("tool_result"), canon(amo_tool_result_item(amo_lit("call_1"), amo_lit("done")), 0));
+
+}
+
+fn main_chunk_cases() {
+    line(amo_lit("chunk_3"), strs(amo_chunk_bytes(amo_lit("abcdefg"), 3), 0, 0));
+    line(amo_lit("chunk_0"), strs(amo_chunk_bytes(amo_lit("abc"), 0), 0, 0));
+    line(amo_lit("chunk_neg"), strs(amo_chunk_bytes(amo_lit("abc"), -1), 0, 0));
+    line(amo_lit("chunk_big"), strs(amo_chunk_bytes(amo_lit("abc"), 10), 0, 0));
+    line(amo_lit("chunk_empty"), strs(amo_chunk_bytes(amo_lit(""), 3), 0, 0));
+
+}
+
+fn main_sse_cases() {
+    payloads_case("sse_done", amo_lit("data: {\"a\":1}\n\ndata: [DONE]\n\ndata: after\n\n"));
+    payloads_case("sse_keepalive", amo_lit(": keepalive\n\ndata: x\n\ndata: null\n\ndata: : keepalive\n\n"));
+    payloads_case("sse_event_name", amo_lit("event: foo\ndata: y\n\ndata: z\n\n"));
+    payloads_case("sse_terminal", amo_lit("data: {\"type\":\"response.completed\"}\n\ndata: after\n\n"));
+    payloads_case("sse_terminal_x", amo_lit("data: {\"type\":\"response.completed\",\"x\":1}\n\ndata: after\n\n"));
+    payloads_case("sse_interaction_cont", amo_lit("data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_continuation\"}}\n\ndata: after\n\n"));
+    payloads_case("sse_interaction_done", amo_lit("data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"done\"}}\n\ndata: after\n\n"));
+    payloads_case("sse_multiline", amo_lit("data: multi\ndata: line\n\n"));
+    payloads_case("sse_crlf", amo_lit("data: a\r\n\r\ndata: b\r\n\r\n"));
+    payloads_case("sse_cr_only", amo_lit("data: a\r\rdata: b\r\r"));
+    payloads_case("sse_unterminated", amo_lit("data: a\ndata: b"));
+    payloads_case("sse_bom", bom_body());
+    payloads_case("sse_bare_data", amo_lit("data\ndata: b\n\n"));
+    payloads_case("sse_error_terminal", amo_lit("data: {\"type\":\"error\"}\n\ndata: after\n\n"));
+    payloads_case("sse_mention_only", amo_lit("data: {\"type\":\"response.output_text.delta\",\"delta\":\"response.completed\"}\n\ndata: after\n\n"));
+    payloads_case("sse_malformed_mention", amo_lit("data: {\"type\":\"response.completed\"\n\ndata: after\n\n"));
+    payloads_case("sse_message_end", amo_lit("data: {\"type\":\"message-end\"}\n\ndata: after\n\n"));
+    payloads_case("sse_empty", amo_lit(""));
+    payloads_case("sse_no_space", amo_lit("data:x\n\ndata:  y\n\n"));
+    payloads_case("sse_field_only_event", amo_lit("event\ndata: q\n\n"));
+
+}
+
+fn main_events_cases() {
+    events_case("ev_jsonc", amo_lit("data: {\"a\":1, /* c */ \"b\":[1,2,],}\n\n"));
+    events_case("ev_invalid_filtered", amo_lit("data: notjson\n\ndata: {\"ok\":true}\n\n"));
+    events_case("ev_done_excluded", amo_lit("data: {\"a\":1}\n\ndata: [DONE]\n\ndata: {\"b\":2}\n\n"));
+    events_case("ev_terminal_stop", amo_lit("data: {\"type\":\"response.completed\"}\n\ndata: {\"b\":2}\n\n"));
+    events_case("ev_dup_keys", amo_lit("data: {\"a\":1,\"b\":2,\"a\":3}\n\n"));
+    events_case("ev_string_escapes", amo_lit("data: {\"s\":\"a\\u00e9b\\ud83d\\ude00\"}\n\n"));
+    events_case("ev_numbers", amo_lit("data: {\"n\":-0.5e+10,\"m\":0,\"k\":123456789012345678901234567890}\n\n"));
+    events_case("ev_deep", deep_body());
+
+}
+
+fn main_ssebody_cases() {
+    line(amo_lit("is_sse_data"), bool_s(amo_is_sse_body(amo_lit("data: x")), 0));
+    line(amo_lit("is_sse_event"), bool_s(amo_is_sse_body(amo_lit("event: x")), 0));
+    line(amo_lit("is_sse_colon"), bool_s(amo_is_sse_body(amo_lit(": hi")), 0));
+    line(amo_lit("is_sse_mid"), bool_s(amo_is_sse_body(amo_lit("x\ndata: y")), 0));
+    line(amo_lit("is_sse_plain"), bool_s(amo_is_sse_body(amo_lit("plain")), 0));
+    line(amo_lit("is_sse_empty"), bool_s(amo_is_sse_body(amo_lit("")), 0));
+    line(amo_lit("is_sse_nocolon"), bool_s(amo_is_sse_body(amo_lit("data")), 0));
+
+}
+
+fn main_image_cases() {
+    image_case("img_ok", "openai-images", img_events(0));
+    image_case("img_edit_default", "openai-images", img_events(1));
+    image_case("img_error", "openai-images", img_events(2));
+    image_case("img_error_nomsg", "route-x", img_events(3));
+    image_case("img_no_finish", "openai-images", img_events(4));
+    image_case("img_completed_nob64", "openai-images", img_events(5));
+
+    trans_case("tr_ok", "openai-transcription", tr_events(0));
+    trans_case("tr_duration_fallback", "r", tr_events(1));
+    trans_case("tr_duration_string", "r", tr_events(2));
+    trans_case("tr_error", "r", tr_events(3));
+    trans_case("tr_no_done", "r", tr_events(4));
+    trans_case("tr_done_twice", "r", tr_events(5));
+    trans_case("tr_huge_duration", "r", tr_events(6));
+}
+
+fn bom_body() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(239); v.push(187); v.push(191);
+    return str_cat(str_from_vec(v), amo_lit("data: a\n\n"));
+}
+
+fn deep_body() -> Str {
+    let s: Str = amo_lit("data: ");
+    let i: i64 = 0;
+    while i < 600 { s = str_cat(s, amo_lit("[")); i = i + 1; };
+    i = 0;
+    while i < 600 { s = str_cat(s, amo_lit("]")); i = i + 1; };
+    return str_cat(s, amo_lit("\n\n"));
+}
+
+fn image_case(label: string, route: string, events: Vec<JsonE>) {
+    let r: AmoImageCollect = amo_collect_image_events(amo_lit(route), events);
+    let imgs: Str = amo_lit("");
+    let i: i64 = 0;
+    while i < len(r.images) {
+        if i > 0 { imgs = str_cat(imgs, amo_lit(",")); };
+        imgs = str_cat(str_cat(imgs, r.images[i].b64), str_cat(amo_lit(":"), r.images[i].format));
+        i = i + 1;
+    }
+    let out: Str = bool_s(r.ok, 0);
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, imgs);
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, opt_canon(r.usage, 0));
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, r.reason);
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, r.problem);
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, bool_s(r.retryable, 0));
+    line(amo_lit(label), out);
+}
+
+fn trans_case(label: string, route: string, events: Vec<JsonE>) {
+    let r: AmoTranscriptionCollect = amo_collect_transcription_events(amo_lit(route), events);
+    let dur: Str = match r.duration_bits {
+        Some(b) => { amo_i64_s(b as i64) },
+        None => { amo_lit("<none>") }
+    };
+    let out: Str = bool_s(r.ok, 0);
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, r.text);
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, opt_s(r.language, 0));
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, dur);
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, opt_canon(r.usage, 0));
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, r.reason);
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, r.problem);
+    out = str_cat(out, amo_lit("|"));
+    out = str_cat(out, bool_s(r.retryable, 0));
+    line(amo_lit(label), out);
+}
+
+fn evs(a: string, b: string, c: string) -> Vec<JsonE> {
+    let v: Vec<JsonE> = Vec::new();
+    if amo_lit(format("{}", a)).len != 0 { v.push(j(a)); };
+    if amo_lit(format("{}", b)).len != 0 { v.push(j(b)); };
+    if amo_lit(format("{}", c)).len != 0 { v.push(j(c)); };
+    return v;
+}
+
+fn img_events(n: i64) -> Vec<JsonE> {
+    if n == 0 { return evs("{\"type\":\"image_generation.partial_image\",\"partial_image_index\":0}",
+        "{\"type\":\"image_generation.completed\",\"b64_json\":\"QUJD\",\"output_format\":\"jpeg\",\"usage\":{\"total_tokens\":5}}", ""); };
+    if n == 1 { return evs("{\"type\":\"image_edit.completed\",\"b64_json\":\"REVG\"}", "", ""); };
+    if n == 2 { return evs("{\"type\":\"image_generation.partial_image\"}",
+        "{\"type\":\"error\",\"error\":{\"message\":\"boom\"}}", ""); };
+    if n == 3 { return evs("{\"type\":\"error\",\"error\":{}}", "", ""); };
+    if n == 4 { return evs("{\"type\":\"image_generation.partial_image\"}", "{\"type\":\"other\"}", ""); };
+    return evs("{\"type\":\"image_generation.completed\"}", "", "");
+}
+
+fn tr_events(n: i64) -> Vec<JsonE> {
+    if n == 0 { return evs("{\"type\":\"transcript.text.delta\",\"delta\":\"he\"}",
+        "{\"type\":\"transcript.text.done\",\"text\":\"hello\",\"language\":\"EN\",\"durationSeconds\":12.5,\"usage\":{\"seconds\":13}}", ""); };
+    if n == 1 { return evs("{\"type\":\"transcript.text.done\",\"text\":\"x\",\"durationSeconds\":\"no\",\"duration\":3}", "", ""); };
+    if n == 2 { return evs("{\"type\":\"transcript.text.done\",\"text\":\"x\",\"duration\":\"2\"}", "", ""); };
+    if n == 3 { return evs("{\"type\":\"error\",\"error\":{\"message\":\"bad audio\"}}", "", ""); };
+    if n == 4 { return evs("{\"type\":\"transcript.text.delta\",\"delta\":\"he\"}", "", ""); };
+    if n == 5 { return evs("{\"type\":\"transcript.text.done\",\"text\":\"first\"}",
+        "{\"type\":\"transcript.text.done\",\"text\":\"second\",\"language\":\"fr\"}", ""); };
+    return evs("{\"type\":\"transcript.text.done\",\"text\":\"x\",\"durationSeconds\":1e999}", "", "");
+}
+
+fn main() {
+    main_google_cases();
+    main_collect_cases();
+    main_checkpoint_cases();
+    main_chunk_cases();
+    main_sse_cases();
+    main_events_cases();
+    main_ssebody_cases();
+    main_image_cases();
+}
