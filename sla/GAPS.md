@@ -365,7 +365,7 @@ the xiaomao-sla segment through the five gates, not here.
   int_of_float (gettimeofday *. 1000.) for positive epoch
   times.
 
-## G10. No threads / mutex / condition surface
+## G18. No threads / mutex / condition surface
 
 - Construct: OCaml `Mutex`/`Condition`/`Thread` (keyed_mutex
   blocking acquire, shared_cache load threads and join,
@@ -382,7 +382,7 @@ the xiaomao-sla segment through the five gates, not here.
   queue order, retry/backoff amount, and delivery rule matches;
   only the blocking itself is left to a future runtime driver.
 
-## G11. No first-class closures / polymorphic payloads
+## G19. No first-class closures / polymorphic payloads
 
 - Construct: OCaml closures stored in records
   (state_group's initial/notify/transforms/on_failure,
@@ -400,7 +400,7 @@ the xiaomao-sla segment through the five gates, not here.
   match for the encoded algebra; widening to arbitrary closures
   waits on the frontend.
 
-## G12. JSON parse error detail not carried (kv-local)
+## G20. JSON parse error detail not carried (kv-local)
 
 - Construct: lib/json.ml `Json.parse` returns a structured
   error (message, offset, line, column) and Bun-style syntax
@@ -413,7 +413,7 @@ the xiaomao-sla segment through the five gates, not here.
   commas, dedup, depth cap, surrogate handling) are ported
   exactly; only the error payload is stubbed.
 
-## G13. FnSizeLimitExceeded pressure from deep-copy inlining (batch D note)
+## G21. FnSizeLimitExceeded pressure from deep-copy inlining (batch D note)
 
 - Construct: functions passing/returning structs containing
   Vec<JsonVal>/Vec<JsonField>/Vec<SgDomain> by value.
