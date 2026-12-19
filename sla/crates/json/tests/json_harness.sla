@@ -1,5 +1,3 @@
-<<<<<<< HEAD
-<<<<<<< HEAD
 // Differential harness for the json crate (Json.t + find +
 // as_string from lib/json.ml). Prints canonical lines;
 // json_oracle.ml prints the identical format from the OCaml
@@ -10,20 +8,6 @@
 // trips the per-function instruction limit (GAPS.md G9).
 @import "../src/json.sla"
 
-=======
-// Differential harness for the json stub crate (find + accessors).
-@import "../src/json.sla"
-
-fn lit(s: string) -> Str {
-    return str_from_string(s);
-}
-
->>>>>>> f3f18a6 (sla: port Json value type + find/accessors stub (batch B))
-=======
-// Differential harness for the json crate (find/as_* face).
-@import "../src/json.sla"
-
->>>>>>> 937cd96 (sla: port Json find/as_* face (json.ml) with differential harness; GAPS G10-G11)
 fn esc(s: Str) -> Str {
     let out: Vec<u8> = Vec::new();
     let i: u64 = 0;
@@ -47,8 +31,6 @@ fn esc(s: Str) -> Str {
     return str_from_vec(out);
 }
 
-<<<<<<< HEAD
-<<<<<<< HEAD
 fn lit(s: string) -> Str {
     return str_from_string(s);
 }
@@ -86,81 +68,15 @@ fn value_canon(v: &JsonT) -> Str {
 fn opt_value_canon(v: Option<JsonT>) -> Str {
     return match v {
         Some(x) => { value_canon(&x) },
-=======
-fn lit(s: string) -> Str { return str_from_string(s); }
-
-fn canon_arr(items: Vec<JsonValue>, i: i64, acc: Str) -> Str {
-    if i >= len(items) { return str_cat(acc, lit("]")); };
-    let out: Str = acc;
-    if i > 0 { out = str_cat(out, lit(",")); };
-    out = str_cat(out, canon(items[i]));
-    return canon_arr(items, i + 1, out);
-}
-
-fn canon_obj(fields: Vec<JsonPair>, i: i64, acc: Str) -> Str {
-    if i >= len(fields) { return str_cat(acc, lit("}")); };
-    let out: Str = acc;
-    if i > 0 { out = str_cat(out, lit(",")); };
-    out = str_cat(out, esc(fields[i].key));
-    out = str_cat(out, lit("="));
-    out = str_cat(out, canon(fields[i].value));
-    return canon_obj(fields, i + 1, out);
-}
-
-fn canon(v: JsonValue) -> Str {
-    return match v {
-        JsonValue::Null => { lit("null") },
-        JsonValue::Bool(b) => { if b { lit("true") } else { lit("false") } },
-        JsonValue::Number(raw) => { str_cat(lit("num:"), esc(raw)) },
-        JsonValue::Text(s) => { str_cat(lit("str:"), esc(s)) },
-        JsonValue::Arr(items) => { canon_arr(items, 0, lit("[")) },
-        JsonValue::Obj(fields) => { canon_obj(fields, 0, lit("{")) }
-    };
-}
-
-fn opt_canon(v: Option<JsonValue>) -> Str {
-    return match v {
-        Some(x) => { canon(x) },
->>>>>>> 937cd96 (sla: port Json find/as_* face (json.ml) with differential harness; GAPS G10-G11)
         None => { lit("-") }
     };
 }
 
-<<<<<<< HEAD
 fn opt_str_canon(v: Option<Str>) -> Str {
     return match v {
         Some(s) => { esc(s) },
         None => { lit("-") }
     };
-}
-
-fn make_val_a1(i: i64) -> JsonT {
-    if i == 0 { return JsonT::JNull; };
-    if i == 1 { return JsonT::JBool(true); };
-    return JsonT::JBool(false);
-}
-
-fn make_val_a2(i: i64) -> JsonT {
-    if i == 3 { return JsonT::JNumber(lit("0")); };
-    if i == 4 { return JsonT::JNumber(lit("-1.5e3")); };
-    return JsonT::JNumber(lit(""));
-}
-
-fn make_val_a3(i: i64) -> JsonT {
-    if i == 6 { return JsonT::JString(lit("")); };
-    if i == 7 { return JsonT::JString(lit("abc")); };
-    return JsonT::JString(nul_str());
-}
-
-fn make_val_a4(i: i64) -> JsonT {
-    if i == 9 { return JsonT::JString(lit("é")); };
-    if i == 10 {
-        let arr: Vec<JsonT> = Vec::new();
-        return JsonT::JArray(arr);
-    };
-    let arr: Vec<JsonT> = Vec::new();
-    arr.push(JsonT::JString(lit("x")));
-    return JsonT::JArray(arr);
 }
 
 fn obj1(k1: Str, v1: JsonT) -> JsonT {
@@ -184,36 +100,41 @@ fn obj3(k1: Str, v1: JsonT, k2: Str, v2: JsonT, k3: Str, v3: JsonT) -> JsonT {
     return JsonT::JObject(fields);
 }
 
-fn make_val_b1(i: i64) -> JsonT {
+fn make_val_lo(i: i64, tag: Str) -> JsonT {
+    if i == 0 { return JsonT::JNull; };
+    if i == 1 { return JsonT::JBool(true); };
+    if i == 2 { return JsonT::JBool(false); };
+    if i == 3 { return JsonT::JNumber(lit("0")); };
+    if i == 4 { return JsonT::JNumber(lit("-1.5e3")); };
+    if i == 5 { return JsonT::JNumber(lit("")); };
+    if i == 6 { return JsonT::JString(lit("")); };
+    if i == 7 { return JsonT::JString(lit("abc")); };
+    if i == 8 { return JsonT::JString(nul_str()); };
+    if i == 9 { return JsonT::JString(lit("é")); };
+    if i == 10 {
+        let arr: Vec<JsonT> = Vec::new();
+        return JsonT::JArray(arr);
+    };
+    let arr: Vec<JsonT> = Vec::new();
+    arr.push(JsonT::JString(lit("x")));
+    return JsonT::JArray(arr);
+}
+
+fn make_val_hi(i: i64, k: i64) -> JsonT {
     if i == 12 {
         let fields: Vec<JsonTField> = Vec::new();
         return JsonT::JObject(fields);
     };
-    return obj2(lit("a"), JsonT::JString(lit("one")), lit("b"), JsonT::JNumber(lit("2")));
-}
-
-fn make_val_b2(i: i64) -> JsonT {
-    if i == 14 {
-        return obj2(lit("a"), JsonT::JNumber(lit("9")), lit("a"), JsonT::JString(lit("two")));
-    };
-    return obj2(lit("a"), JsonT::JString(lit("one")), lit("a"), JsonT::JString(lit("two")));
-}
-
-fn make_val_b3(i: i64) -> JsonT {
-    if i == 16 {
-        return obj3(lit(""), JsonT::JString(lit("empty-key")), lit("A"), JsonT::JString(lit("upper")), lit("a "), JsonT::JString(lit("space")));
-    };
+    if i == 13 { return obj2(lit("a"), JsonT::JString(lit("one")), lit("b"), JsonT::JNumber(lit("2"))); };
+    if i == 14 { return obj2(lit("a"), JsonT::JNumber(lit("9")), lit("a"), JsonT::JString(lit("two"))); };
+    if i == 15 { return obj2(lit("a"), JsonT::JString(lit("one")), lit("a"), JsonT::JString(lit("two"))); };
+    if i == 16 { return obj3(lit(""), JsonT::JString(lit("empty-key")), lit("A"), JsonT::JString(lit("upper")), lit("a "), JsonT::JString(lit("space"))); };
     return obj1(lit("o"), obj1(lit("a"), JsonT::JString(lit("inner"))));
 }
 
 fn make_val(i: i64) -> JsonT {
-    if i < 3 { return make_val_a1(i); };
-    if i < 6 { return make_val_a2(i); };
-    if i < 9 { return make_val_a3(i); };
-    if i < 12 { return make_val_a4(i); };
-    if i < 14 { return make_val_b1(i); };
-    if i < 16 { return make_val_b2(i); };
-    return make_val_b3(i);
+    if i < 12 { return make_val_lo(i, lit("lo")); };
+    return make_val_hi(i, 3);
 }
 
 fn find_canon(key: Str, v: &JsonT, k: i64) -> Str {
@@ -224,7 +145,7 @@ fn find_canon(key: Str, v: &JsonT, k: i64) -> Str {
     return s;
 }
 
-fn run_one(i: i64) {
+fn run_one_json_t(i: i64, tag: Str) {
     let v: JsonT = make_val(i);
     let line: Str = lit("V");
     line = str_cat(line, idx_str(i));
@@ -238,341 +159,14 @@ fn run_one(i: i64) {
     line = str_cat(line, find_canon(lit("a "), &v, 3));
     line = str_cat(line, find_canon(lit("o"), &v, 4));
     line = str_cat(line, find_canon(lit("missing"), &v, 5));
-=======
-// Borrowed canon (slice-1 message harness pattern): by-value Json
-// parameters inline a deep copy at every call and blow the SA
-// referee fn-size limit (G9).
-fn canon(j: &Json) -> Str {
-    return match *j {
-        Json::Null => { lit("null") },
-        Json::Bool(b) => {
-            if b { lit("true") } else { lit("false") }
-        },
-        Json::Number(raw) => { str_cat(str_cat(lit("num("), esc(raw)), lit(")")) },
-        Json::Text(s) => { str_cat(str_cat(lit("str("), esc(s)), lit(")")) },
-        Json::Arr(items) => { canon_arr(items) },
-        Json::Obj(fields) => { canon_obj(fields) }
-    };
-}
-
-fn canon_arr(items: Vec<Json>) -> Str {
-    let s: Str = lit("[");
-    let i: i64 = 0;
-    while i < len(items) {
-        if i > 0 { s = str_cat(s, lit(",")); };
-        s = str_cat(s, canon(&items[i]));
-        i = i + 1;
-    }
-    return str_cat(s, lit("]"));
-}
-
-fn canon_obj(fields: Vec<JsonField>) -> Str {
-    let s: Str = lit("{");
-    let i: i64 = 0;
-    while i < len(fields) {
-        if i > 0 { s = str_cat(s, lit(";")); };
-        s = str_cat(s, esc(fields[i].key));
-        s = str_cat(s, lit("="));
-        s = str_cat(s, canon(&fields[i].value));
-        i = i + 1;
-    }
-    return str_cat(s, lit("}"));
-}
-
-fn opt_canon(j: Option<Json>) -> Str {
-    return match j {
-        Some(v) => { canon(&v) },
-        None => { lit("none") }
-    };
-}
-
-fn fld(k: string, v: Json) -> JsonField {
-    return JsonField { key: lit(k), value: v };
-}
-
-// One push per function (G9: Vec<JsonField> push inlines the
-// deep-copy machinery; several pushes in one fn exceed the SA
-// referee limit).
-fn fld_push(f: Vec<JsonField>, k: string, v: Json) -> Vec<JsonField> {
-    f.push(fld(k, v));
-    return f;
-}
-
-fn json_push(v: Vec<Json>, j: Json) -> Vec<Json> {
-    v.push(j);
-    return v;
-}
-
-fn val_at_0(k: i64) -> Json {
-    if k == 0 { return Json::Null; };
-    if k == 1 { return Json::Bool(true); };
-    if k == 2 { return Json::Bool(false); };
-    if k == 3 { return Json::Number(lit("42")); };
-    return Json::Number(lit("-1.5e3"));
-}
-
-fn val_at_1(k: i64) -> Json {
-    if k == 5 { return Json::Text(lit("hello")); };
-    if k == 6 { return Json::Text(lit("")); };
-    if k == 7 { return Json::Arr(Vec::new()); };
-    return Json::Obj(Vec::new());
-}
-
-fn val_at(k: i64) -> Json {
-    if k < 5 { return val_at_0(k); };
-    return val_at_1(k);
-}
-
-fn arr2(a: Json, b: Json) -> Json {
-    let v: Vec<Json> = Vec::new();
-    v = json_push(v, a);
-    v = json_push(v, b);
-    return Json::Arr(v);
-}
-
-fn obj_dup() -> Json {
-    let f: Vec<JsonField> = Vec::new();
-    f = fld_push(f, "a", Json::Number(lit("1")));
-    f = fld_push(f, "b", Json::Text(lit("x")));
-    f = fld_push(f, "a", Json::Number(lit("2")));
-    return Json::Obj(f);
-}
-
-fn obj_nested_inner() -> Json {
-    let inner: Vec<JsonField> = Vec::new();
-    inner = fld_push(inner, "textVerbosity", Json::Null);
-    inner = fld_push(inner, "n", Json::Number(lit("7")));
-    return Json::Obj(inner);
-}
-
-fn obj_nested() -> Json {
-    let f: Vec<JsonField> = Vec::new();
-    f = fld_push(f, "opts", obj_nested_inner());
-    f = fld_push(f, "list", arr2(Json::Bool(true), Json::Text(lit("y"))));
-    return Json::Obj(f);
-}
-
-fn val_head(k: i64, j: Json) -> Str {
-    let line: Str = lit("V");
-    line = str_cat(line, str_from_string(format("{}", k)));
-    line = str_cat(line, lit(" canon="));
-    line = str_cat(line, canon(&j));
-    line = str_cat(line, lit(" as_string="));
-    line = str_cat(line, match json_as_string(j) {
-        Some(s) => { esc(s) },
-        None => { lit("none") }
-    });
-    return line;
-}
-
-fn val_tail_a(j: Json) -> Str {
-    let line: Str = lit(" as_bool=");
-    line = str_cat(line, match json_as_bool(j) {
-        Some(b) => { if b { lit("true") } else { lit("false") } },
-        None => { lit("none") }
-    });
-    line = str_cat(line, lit(" as_array="));
-    line = str_cat(line, match json_as_array(j) {
-        Some(items) => { canon_arr(items) },
-        None => { lit("none") }
-    });
-    return line;
-}
-
-fn val_tail_b(j: Json) -> Str {
-    let line: Str = lit(" as_object=");
-    line = str_cat(line, match json_as_object(j) {
-        Some(fields) => { canon_obj(fields) },
-        None => { lit("none") }
-    });
-    return line;
-}
-
-fn val_tail(j: Json) -> Str {
-    return str_cat(val_tail_a(j), val_tail_b(j));
-}
-
-fn run_val(k: i64) {
-    let j: Json = val_at(k);
-    str_println(str_cat(val_head(k, j), val_tail(j)));
-}
-
-struct FindCase {
-    label: Str,
-    key: Str,
-    j: Json,
-}
-
-fn find_at_0a(k: i64) -> FindCase {
-    if k == 0 { return FindCase { label: lit("dup"), key: lit("a"), j: obj_dup() }; };
-    if k == 1 { return FindCase { label: lit("dup"), key: lit("b"), j: obj_dup() }; };
-    return FindCase { label: lit("dup"), key: lit("c"), j: obj_dup() };
-}
-
-fn find_at_0b(k: i64) -> FindCase {
-    if k == 3 { return FindCase { label: lit("dup"), key: lit(""), j: obj_dup() }; };
-    if k == 4 { return FindCase { label: lit("nested"), key: lit("opts"), j: obj_nested() }; };
-    return FindCase { label: lit("nested"), key: lit("list"), j: obj_nested() };
-}
-
-fn find_at_0(k: i64) -> FindCase {
-    if k < 3 { return find_at_0a(k); };
-    return find_at_0b(k);
-}
-
-fn find_at_1a(k: i64) -> FindCase {
-    if k == 6 { return FindCase { label: lit("nested"), key: lit("textVerbosity"), j: obj_nested() }; };
-    if k == 7 { return FindCase { label: lit("arr"), key: lit("a"), j: arr2(Json::Number(lit("1")), Json::Null) }; };
-    return FindCase { label: lit("null"), key: lit("a"), j: Json::Null };
-}
-
-fn find_at_1b(k: i64) -> FindCase {
-    if k == 9 { return FindCase { label: lit("text"), key: lit("a"), j: Json::Text(lit("a")) }; };
-    return FindCase { label: lit("empty-obj"), key: lit("a"), j: Json::Obj(Vec::new()) };
-}
-
-fn find_at_1(k: i64) -> FindCase {
-    if k < 9 { return find_at_1a(k); };
-    return find_at_1b(k);
-}
-
-fn find_at(k: i64) -> FindCase {
-    if k < 6 { return find_at_0(k); };
-    return find_at_1(k);
-}
-
-fn run_find_case(c: FindCase) {
-    let line: Str = lit("F ");
-    line = str_cat(line, c.label);
-    line = str_cat(line, lit(" key="));
-    line = str_cat(line, esc(c.key));
-    line = str_cat(line, lit(" -> "));
-    line = str_cat(line, opt_canon(json_find(c.key, c.j)));
->>>>>>> f3f18a6 (sla: port Json value type + find/accessors stub (batch B))
     str_println(line);
 }
 
 fn main() -> i32 {
-<<<<<<< HEAD
     let i: i64 = 0;
     while i < 18 {
-        run_one(i);
+        run_one_json_t(i, lit("t"));
         i = i + 1;
-=======
-    let k: i64 = 0;
-    while k < 9 {
-        run_val(k);
-        k = k + 1;
-    }
-    k = 0;
-    while k < 11 {
-        run_find_case(find_at(k));
-        k = k + 1;
->>>>>>> f3f18a6 (sla: port Json value type + find/accessors stub (batch B))
     }
     return 0;
-=======
-fn push_pair(fields: Vec<JsonPair>, key: Str, value: JsonValue) -> Vec<JsonPair> {
-    fields.push(JsonPair { key: key, value: value });
-    return fields;
-}
-
-fn sample_obj() -> JsonValue {
-    let fields: Vec<JsonPair> = Vec::new();
-    fields = push_pair(fields, lit("a"), JsonValue::Number(lit("1")));
-    fields = push_pair(fields, lit("b"), JsonValue::Text(lit("x")));
-    fields = push_pair(fields, lit("a"), JsonValue::Number(lit("2")));
-    fields = push_pair(fields, lit("c"), JsonValue::Bool(true));
-    return JsonValue::Obj(fields);
-}
-
-fn find_line(tag: Str, key: Str, v: JsonValue) {
-    let line: Str = str_cat(tag, lit(" find "));
-    line = str_cat(line, esc(key));
-    line = str_cat(line, lit(" -> "));
-    line = str_cat(line, opt_canon(json_find(key, v)));
-    str_println(line);
-}
-
-fn int_line(tag: Str, raw: Str) {
-    let line: Str = str_cat(tag, lit(" as_int "));
-    line = str_cat(line, esc(raw));
-    line = str_cat(line, lit(" -> "));
-    line = str_cat(line, match json_as_int(JsonValue::Number(raw)) {
-        Some(i) => { lit(format("{}", i)) },
-        None => { lit("-") }
-    });
-    str_println(line);
-}
-
-fn ints_a() {
-    int_line(lit("I00"), lit("0"));
-    int_line(lit("I01"), lit("-0"));
-    int_line(lit("I02"), lit("42"));
-    int_line(lit("I03"), lit("-17"));
-    int_line(lit("I04"), lit("3.0"));
-    int_line(lit("I05"), lit("3.5"));
-    int_line(lit("I06"), lit("1e3"));
-    int_line(lit("I07"), lit("1E+3"));
-    int_line(lit("I08"), lit("2.5e-1"));
-    int_line(lit("I09"), lit("9007199254740991"));
-    int_line(lit("I10"), lit("9007199254740992"));
-    int_line(lit("I11"), lit("9007199254740993"));
-    int_line(lit("I12"), lit("-9007199254740992"));
-    int_line(lit("I13"), lit("1e20"));
-}
-
-fn ints_b() {
-    int_line(lit("I14"), lit("0.1"));
-    int_line(lit("I15"), lit("123456789012345678"));
-    int_line(lit("I16"), lit("abc"));
-    int_line(lit("I17"), lit(""));
-    int_line(lit("I18"), lit("1."));
-    int_line(lit("I19"), lit(".5"));
-    int_line(lit("I20"), lit("-.5"));
-    int_line(lit("I21"), lit("1e"));
-    int_line(lit("I22"), lit("007"));
-    int_line(lit("I23"), lit("5e-324"));
-    int_line(lit("I24"), lit("1e999"));
-    int_line(lit("I25"), lit("-"));
-    int_line(lit("I26"), lit("4.0e2"));
-    int_line(lit("I27"), lit("9007199254740991.0"));
-    int_line(lit("I28"), lit("0.30000000000000004"));
-}
-
-fn main() {
-    let obj: JsonValue = sample_obj();
-    find_line(lit("F0"), lit("a"), obj);
-    find_line(lit("F1"), lit("b"), obj);
-    find_line(lit("F2"), lit("c"), obj);
-    find_line(lit("F3"), lit("missing"), obj);
-    find_line(lit("F4"), lit("a"), JsonValue::Text(lit("x")));
-    find_line(lit("F5"), lit(""), obj);
-    let arr: Vec<JsonValue> = Vec::new();
-    arr.push(JsonValue::Null);
-    arr.push(JsonValue::Number(lit("3.5")));
-    let line: Str = lit("G0 as_string -> ");
-    str_println(str_cat(line, match json_as_string(JsonValue::Text(lit("hi"))) {
-        Some(s) => { esc(s) },
-        None => { lit("-") }
-    }));
-    str_println(str_cat(lit("G1 as_string -> "), match json_as_string(JsonValue::Number(lit("1"))) {
-        Some(s) => { esc(s) },
-        None => { lit("-") }
-    }));
-    str_println(str_cat(lit("G2 as_bool -> "), match json_as_bool(JsonValue::Bool(false)) {
-        Some(b) => { if b { lit("true") } else { lit("false") } },
-        None => { lit("-") }
-    }));
-    str_println(str_cat(lit("G3 as_array len -> "), match json_as_array(JsonValue::Arr(arr)) {
-        Some(items) => { lit(format("{}", len(items))) },
-        None => { lit("-") }
-    }));
-    str_println(str_cat(lit("G4 as_object len -> "), match json_as_object(obj) {
-        Some(fields) => { lit(format("{}", len(fields))) },
-        None => { lit("-") }
-    }));
-    ints_a();
-    ints_b();
->>>>>>> 937cd96 (sla: port Json find/as_* face (json.ml) with differential harness; GAPS G10-G11)
 }

@@ -1,3 +1,18 @@
+// Json -- SLA port of lib/json.ml value faces, merged from
+// five batch surfaces that coexist until the full json slice
+// unifies them (parse/print/equality land there):
+//   JsonT/JsonTField      (slice2: config_model)
+//   JVal/JField, jval_*   (batch C: provider_options_v1,
+//                          model_preference)
+//   JsonValue, json_value_* (batch F: codemode_inventory)
+//   JsonB, jsonb_*        (batch B: verbosity, event_logger)
+//   JsonE/JsonEPair, jsone_* (batch E: find/as_* incl. exact
+//                          as_int/as_float_bits)
+// Number keeps its source text (Str) exactly like the OCaml
+// original in every face; object field order is preserved.
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
 // Json -- SLA port of the Json.t value type and the find /
 // as_string accessors from lib/json.ml, the minimal surface
 // config_model (and later config consumers) need. This is a
@@ -27,28 +42,8 @@
 //     per-function instruction limit (GAPS.md G9). find still
 //     returns an owned copy of the found value, as an OCaml
 //     caller observes an immutable value either way.
-@import "../../str_util/src/str_util.sla"
 
 enum JsonT {
-// Json -- minimal equivalent surface of lib/json.ml's Json.t,
-// covering what provider_options_v1 and model_preference use:
-//
-//   type t =
-//     | Null | Bool of bool | Number of string
-//     | String of string | Array of t list
-//     | Object of (string * t) list
-//
-// Number keeps its source text (Str), exactly like the OCaml
-// type. This is NOT Message.json (message crate): lib/json.ml
-// is the config JSONC value type. Named JVal/JField because the
-// message crate already defines Json/JsonField in the same
-// program namespace.
-//
-// Ported here: find (first match wins), as_string. Json.parse /
-// Json.to_string_pretty are NOT ported yet (GAPS.md G12);
-// model_preference load/save stay stubbed on them.
-
-enum JVal {
     JNull,
     JBool(bool),
     JNumber(Str),
@@ -80,133 +75,46 @@ fn json_find_in_fields(key: Str, fields: &Vec<JsonTField>) -> Option<JsonT> {
     return found;
 }
 
-fn jval_find(key: Str, value: &JsonT) -> Option<JsonT> {
+fn json_find(key: Str, value: &JsonT) -> Option<JsonT> {
     return match value {
         JsonT::JObject(fields) => {
             let fs: Vec<JsonTField> = fields;
             json_find_in_fields(key, &fs)
-// Json -- PARTIAL SLA port of lib/json.ml (batch B stub).
-//
-// Ported surface: the value type and the lookup/accessor
-// functions (find, as_string, as_bool, as_array, as_object),
-// which is what verbosity and event_logger use. NOT yet ported:
-// parse/parse_exn, to_string/to_string_pretty, equal, as_float,
-// as_int, error/syntax_error_string -- those land with the full
-// json slice; nothing here approximates them.
-//
-// Representation mappings (behavior identical for the ported
-// surface): OCaml String -> Text(Str); Number keeps its source
-// text as Str exactly like the original; Object fields keep list
-// order in Vec<JsonField>; Array keeps order in Vec<Json>.
-@import "../../str_util/src/str_util.sla"
-
-enum Json {
-    Null,
-    Bool(bool),
-    Number(Str),
-    Text(Str),
-    Arr(Vec<Json>),
-    Obj(Vec<JsonField>),
-}
-
-struct JsonField {
-    key: Str,
-    value: Json,
-}
-
-// OCaml: find key -- first field whose key String.equal key wins;
-// non-objects yield None.
-fn json_find(key: Str, j: Json) -> Option<Json> {
-    return match j {
-        Json::Obj(fields) => {
-            let i: i64 = 0;
-            let found: Option<Json> = None;
-            while i < len(fields) {
-                if str_equal(fields[i].key, key) {
-                    found = Some(fields[i].value);
-                    i = len(fields);
-                } else {
-                    i = i + 1;
-                };
-            }
-            found
         },
         _ => { None }
     };
 }
 
-fn jval_as_string(value: &JsonT) -> Option<Str> {
+fn json_as_string(value: &JsonT) -> Option<Str> {
     return match value {
         JsonT::JString(s) => { Some(s) },
-fn json_as_string(j: Json) -> Option<Str> {
-    return match j {
-        Json::Text(s) => { Some(s) },
         _ => { None }
     };
 }
 
-// ---- JsonValue surface (batch F merge): same Json.t semantics,
-// ---- JsonValue naming used by batch F crates. Union kept until
-// ---- the full json slice unifies the two.
-// Json -- minimal SLA face of lib/json.ml (JSON/JSONC values).
-// Ported here: the value type and the find/as_* accessors that
-// provider_gateway and pty_info use. The parser, printer, equal
-// and error shaping of lib/json.ml are later slices.
+// Json -- minimal equivalent surface of lib/json.ml's Json.t,
+// covering what provider_options_v1 and model_preference use:
 //
-//   type t = Null | Bool of bool | Number of string
-//          | String of string | Array of t list
-//          | Object of (string * t) list
+//   type t =
+//     | Null | Bool of bool | Number of string
+//     | String of string | Array of t list
+//     | Object of (string * t) list
 //
-// Number keeps its source text exactly (Str), as in the original.
-// as_float returns f64 bits (Option<f64> is not in the SLA subset,
-// GAPS G6); as_int mirrors the original: float_of_string_opt, then
-// Float.is_integer and |f| < 2^53, then int_of_float.
-@import "../../str_util/src/str_util.sla"
-@import "../../float_bits_util/src/float_bits_util.sla"
+// Number keeps its source text (Str), exactly like the OCaml
+// type. This is NOT Message.json (message crate): lib/json.ml
+// is the config JSONC value type. Named JVal/JField because the
+// message crate already defines Json/JsonField in the same
+// program namespace.
+//
+// Ported here: find (first match wins), as_string. Json.parse /
+// Json.to_string_pretty are NOT ported yet (GAPS.md G12);
+// model_preference load/save stay stubbed on them.
 
-enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(Str),
-    Text(Str),
-    Array(Vec<JsonValue>),
-    Object(Vec<JsonValueField>),
-}
-
-struct JsonValueField {
-    Arr(Vec<JsonValue>),
-    Obj(Vec<JsonPair>),
-}
-
-struct JsonPair {
-    key: Str,
-    value: JsonValue,
-}
-
-fn json_value_field(key: Str, value: JsonValue) -> JsonValueField {
-    return JsonValueField { key: key, value: value };
-}
-
-fn json_value_find_index(key: Str, fields: Vec<JsonValueField>) -> i64 {
-    let i: i64 = 0;
-    while i < len(fields) {
-        if str_equal(fields[i].key, key) { return i; };
-        i = i + 1;
-    }
-    return -1;
-}
-
-fn json_value_find_fields(key: Str, fields: Vec<JsonValueField>) -> Option<JsonValue> {
-    let i: i64 = json_value_find_index(key, fields);
-    if i < 0 { return None; };
-    return Some(fields[i].value);
-}
-
-// lib/json.ml Json.find: first matching object field wins; every
-// non-object value yields None.
-fn json_value_find(key: Str, value: JsonValue) -> Option<JsonValue> {
-    return match value {
-        JsonValue::Object(fields) => { json_value_find_fields(key, fields) },
+enum JVal {
+    JNull,
+    JBool(bool),
+    JNumber(Str),
+    JString(Str),
     JArray(Vec<JVal>),
     JObject(Vec<JField>),
 }
@@ -229,38 +137,13 @@ fn jval_find_in(fields: Vec<JField>, key: Str) -> Option<JVal> {
 fn jval_find(key: Str, j: JVal) -> Option<JVal> {
     return match j {
         JVal::JObject(fields) => { jval_find_in(fields, key) },
-fn json_as_bool(j: Json) -> Option<bool> {
-    return match j {
-        Json::Bool(b) => { Some(b) },
-// List.find_map over Object fields: first matching key wins.
-fn json_find_from(fields: Vec<JsonPair>, key: Str, i: i64) -> Option<JsonValue> {
-    if i >= len(fields) { return None; };
-    if str_equal(fields[i].key, key) { return Some(fields[i].value); };
-    return json_find_from(fields, key, i + 1);
-}
-
-fn json_find(key: Str, value: JsonValue) -> Option<JsonValue> {
-    return match value {
-        JsonValue::Obj(fields) => { json_find_from(fields, key, 0) },
         _ => { None }
     };
 }
 
-fn json_value_is_bool_true(value: JsonValue) -> bool {
-    return match value {
-        JsonValue::Bool(b) => { b },
-        _ => { false }
-    };
-}
 fn jval_as_string(j: JVal) -> Option<Str> {
     return match j {
         JVal::JString(s) => { Some(s) },
-fn json_as_array(j: Json) -> Option<Vec<Json>> {
-    return match j {
-        Json::Arr(items) => { Some(items) },
-fn json_as_string(value: JsonValue) -> Option<Str> {
-    return match value {
-        JsonValue::Text(s) => { Some(s) },
         _ => { None }
     };
 }
@@ -292,19 +175,75 @@ fn jfield(key: string, value: JVal) -> JField {
 fn jstr(s: string) -> JVal {
     return JVal::JString(str_from_string(s));
 }
-fn json_as_object(j: Json) -> Option<Vec<JsonField>> {
-    return match j {
-        Json::Obj(fields) => { Some(fields) },
-fn json_as_bool(value: JsonValue) -> Option<bool> {
+
+// Json -- minimal SLA surface for lib/json.ml `Json.t`, covering the
+// constructors and first-match object lookup used by batch F.
+// OCaml mapping: Number keeps source text as Str; String is Text(Str)
+// (JsonValue avoids colliding with Message.json's Json type); Object
+// preserves field order and duplicate keys exactly.
+
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(Str),
+    Text(Str),
+    Array(Vec<JsonValue>),
+    Object(Vec<JsonValueField>),
+}
+
+struct JsonValueField {
+    key: Str,
+    value: JsonValue,
+}
+
+fn json_value_field(key: Str, value: JsonValue) -> JsonValueField {
+    return JsonValueField { key: key, value: value };
+}
+
+fn json_value_find_index(key: Str, fields: Vec<JsonValueField>) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn json_value_find_fields(key: Str, fields: Vec<JsonValueField>) -> Option<JsonValue> {
+    let i: i64 = json_value_find_index(key, fields);
+    if i < 0 { return None; };
+    return Some(fields[i].value);
+}
+
+// lib/json.ml Json.find: first matching object field wins; every
+// non-object value yields None.
+fn json_value_find(key: Str, value: JsonValue) -> Option<JsonValue> {
     return match value {
-        JsonValue::Bool(b) => { Some(b) },
+        JsonValue::Object(fields) => { json_value_find_fields(key, fields) },
         _ => { None }
     };
 }
 
-// ---- JsonB surface (batch B merge): Json.t value type +
-// ---- find/accessors as used by verbosity/event_logger;
-// ---- renamed JsonB/jsonb_* to coexist with JsonT/JsonValue/JVal.
+fn json_value_is_bool_true(value: JsonValue) -> bool {
+    return match value {
+        JsonValue::Bool(b) => { b },
+        _ => { false }
+    };
+}
+
+// JsonB -- PARTIAL SLA port of lib/json.ml (batch B stub).
+//
+// Ported surface: the value type and the lookup/accessor
+// functions (find, as_string, as_bool, as_array, as_object),
+// which is what verbosity and event_logger use. NOT yet ported:
+// parse/parse_exn, to_string/to_string_pretty, equal, as_float,
+// as_int, error/syntax_error_string -- those land with the full
+// json slice; nothing here approximates them.
+//
+// Representation mappings (behavior identical for the ported
+// surface): OCaml String -> Text(Str); Number keeps its source
+// text as Str exactly like the original; Object fields keep list
+// order in Vec<JsonBField>; Array keeps order in Vec<JsonB>.
 
 enum JsonB {
     Null,
@@ -366,194 +305,22 @@ fn jsonb_as_object(j: JsonB) -> Option<Vec<JsonBField>> {
     return match j {
         JsonB::Obj(fields) => { Some(fields) },
         _ => { None }
-fn json_as_array(value: JsonValue) -> Option<Vec<JsonValue>> {
-    return match value {
-        JsonValue::Arr(items) => { Some(items) },
-        _ => { None }
     };
 }
 
-fn json_as_object(value: JsonValue) -> Option<Vec<JsonPair>> {
-    return match value {
-        JsonValue::Obj(fields) => { Some(fields) },
-        _ => { None }
-    };
-}
-
-// Decimal float parse for Number source text (the JSON number
-// shapes lib/json.ml's parser produces, plus float_of_string's
-// "1." / ".5" forms). Returns f64 bits. The mantissa is
-// accumulated exactly in u64 (digits beyond u64 range round
-// half-up into the last kept digit), trailing zeros fold into
-// the decimal exponent, and scaling uses exact powers of ten
-// (10^k is exact in f64 for k <= 22) in chunks, so results match
-// OCaml's correctly-rounded float_of_string except possibly in
-// the last ulp for mantissas needing more than 19 digits with
-// large exponents (GAPS G11).
-struct NumScan {
-    mantissa: u64,
-    digits: i64,
-    dropped_first: i64,
-    dropped: i64,
-    next: u64,
-}
-
-fn json_scan_digits(raw: Str, from: u64, mantissa: u64, dropped_first: i64, dropped: i64) -> NumScan {
-    let i: u64 = from;
-    let m: u64 = mantissa;
-    let digits: i64 = 0;
-    let df: i64 = dropped_first;
-    let dr: i64 = dropped;
-    let scanning: bool = true;
-    while scanning && i < raw.len {
-        let b: i64 = str_byte(raw, i);
-        if b >= 48 && b <= 57 {
-            let d: u64 = (b - 48) as u64;
-            if m <= 1844674407370955160 {
-                m = m * 10 + d;
-            } else {
-                if dr == 0 { df = b - 48; };
-                dr = dr + 1;
-            };
-            digits = digits + 1;
-            i = i + 1;
-        } else {
-            scanning = false;
-        };
-    }
-    return NumScan { mantissa: m, digits: digits, dropped_first: df, dropped: dr, next: i };
-}
-
-struct ExpScan {
-    exp: i64,
-    ok: bool,
-    next: u64,
-}
-
-fn json_scan_exp(raw: Str, from: u64) -> ExpScan {
-    // raw[from] is 'e' or 'E'.
-    let i: u64 = from + 1;
-    let exp_neg: bool = false;
-    if i < raw.len && str_byte(raw, i) == 43 { i = i + 1; };
-    if i < raw.len && str_byte(raw, i) == 45 { exp_neg = true; i = i + 1; };
-    let exp: i64 = 0;
-    let exp_digits: i64 = 0;
-    let scanning: bool = true;
-    while scanning && i < raw.len {
-        let b: i64 = str_byte(raw, i);
-        if b >= 48 && b <= 57 {
-            if exp < 100000 { exp = exp * 10 + (b - 48); };
-            exp_digits = exp_digits + 1;
-            i = i + 1;
-        } else {
-            scanning = false;
-        };
-    }
-    if exp_digits == 0 { return ExpScan { exp: 0, ok: false, next: i }; };
-    if exp_neg { exp = 0 - exp; };
-    return ExpScan { exp: exp, ok: true, next: i };
-}
-
-fn json_pow10(k: i64) -> f64 {
-    // Exact for 0 <= k <= 22.
-    let v: f64 = 1.0;
-    let i: i64 = 0;
-    while i < k { v = v * 10.0; i = i + 1; };
-    return v;
-}
-
-fn json_scale_pow10(value: f64, exp: i64) -> f64 {
-    let v: f64 = value;
-    let e: i64 = exp;
-    while e > 0 {
-        let step: i64 = 22;
-        if e < 22 { step = e; };
-        v = v * json_pow10(step);
-        e = e - step;
-    };
-    while e < 0 {
-        let step: i64 = 22;
-        if e > -22 { step = 0 - e; };
-        v = v / json_pow10(step);
-        e = e + step;
-    };
-    return v;
-}
-
-fn json_parse_number_bits(raw: Str) -> Option<u64> {
-    let n: u64 = raw.len;
-    let neg: bool = n > 0 && str_byte(raw, 0) == 45;
-    let start: u64 = 0;
-    if neg { start = 1; };
-    let int_scan: NumScan = json_scan_digits(raw, start, 0, -1, 0);
-    let mantissa: u64 = int_scan.mantissa;
-    let digits: i64 = int_scan.digits;
-    let dropped_first: i64 = int_scan.dropped_first;
-    let dropped: i64 = int_scan.dropped;
-    let i: u64 = int_scan.next;
-    let exp10: i64 = 0;
-    if i < n && str_byte(raw, i) == 46 {
-        let frac_scan: NumScan = json_scan_digits(raw, i + 1, mantissa, dropped_first, dropped);
-        mantissa = frac_scan.mantissa;
-        digits = digits + frac_scan.digits;
-        dropped_first = frac_scan.dropped_first;
-        dropped = frac_scan.dropped;
-        exp10 = exp10 - frac_scan.digits;
-        i = frac_scan.next;
-    };
-    if digits == 0 { return None; };
-    if i < n && (str_byte(raw, i) == 101 || str_byte(raw, i) == 69) {
-        let es: ExpScan = json_scan_exp(raw, i);
-        if !es.ok { return None; };
-        exp10 = exp10 + es.exp;
-        i = es.next;
-    };
-    if i != n { return None; };
-    if dropped > 0 {
-        exp10 = exp10 + dropped;
-        if dropped_first >= 5 { mantissa = mantissa + 1; };
-    };
-    while mantissa != 0 && mantissa % 10 == 0 {
-        mantissa = mantissa / 10;
-        exp10 = exp10 + 1;
-    };
-    let value: f64 = json_scale_pow10(mantissa as f64, exp10);
-    if neg { value = 0.0 - value; };
-    return Some(f64_to_bits(value));
-}
-
-// Json.as_float, as bits: Number raw -> float_of_string_opt raw.
-fn json_as_float_bits(value: JsonValue) -> Option<u64> {
-    return match value {
-        JsonValue::Number(raw) => { json_parse_number_bits(raw) },
-        _ => { None }
-    };
-}
-
-// Json.as_int: Some (int_of_float f) when f is integer-valued and
-// |f| < 9007199254740992 (2^53); None otherwise (NaN included:
-// the bound comparison is false for NaN).
-fn json_as_int(value: JsonValue) -> Option<i64> {
-    let bits: Option<u64> = json_as_float_bits(value);
-    return match bits {
-        Some(b) => {
-            let f: f64 = f64_from_bits(b);
-            let bound: f64 = 9007199254740992.0;
-            if f < bound && f > (0.0 - bound) {
-                let i: i64 = f as i64;
-                if (i as f64) == f { Some(i) } else { None }
-            } else {
-                None
-            }
-        },
-        None => { None }
-    };
-}
-
-// ---- JsonE surface (batch E merge): Json.t value type +
-// ---- find/as_* incl. exact as_int/as_float_bits; renamed
-// ---- JsonE/jsone_* to coexist with JsonT/JsonValue/JVal/JsonB.
-@import "../../float_bits_util/src/float_bits_util.sla"
+// Json -- minimal SLA face of lib/json.ml (JSON/JSONC values).
+// Ported here: the value type and the find/as_* accessors that
+// provider_gateway and pty_info use. The parser, printer, equal
+// and error shaping of lib/json.ml are later slices.
+//
+//   type t = Null | Bool of bool | Number of string
+//          | String of string | Array of t list
+//          | Object of (string * t) list
+//
+// Number keeps its source text exactly (Str), as in the original.
+// as_float returns f64 bits (Option<f64> is not in the SLA subset,
+// GAPS G6); as_int mirrors the original: float_of_string_opt, then
+// Float.is_integer and |f| < 2^53, then int_of_float.
 
 enum JsonE {
     Null,
