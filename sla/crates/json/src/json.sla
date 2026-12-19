@@ -77,3 +77,56 @@ fn json_as_string(value: &JsonT) -> Option<Str> {
         _ => { None }
     };
 }
+
+// ---- JsonValue surface (batch F merge): same Json.t semantics,
+// ---- JsonValue naming used by batch F crates. Union kept until
+// ---- the full json slice unifies the two.
+
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(Str),
+    Text(Str),
+    Array(Vec<JsonValue>),
+    Object(Vec<JsonValueField>),
+}
+
+struct JsonValueField {
+    key: Str,
+    value: JsonValue,
+}
+
+fn json_value_field(key: Str, value: JsonValue) -> JsonValueField {
+    return JsonValueField { key: key, value: value };
+}
+
+fn json_value_find_index(key: Str, fields: Vec<JsonValueField>) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn json_value_find_fields(key: Str, fields: Vec<JsonValueField>) -> Option<JsonValue> {
+    let i: i64 = json_value_find_index(key, fields);
+    if i < 0 { return None; };
+    return Some(fields[i].value);
+}
+
+// lib/json.ml Json.find: first matching object field wins; every
+// non-object value yields None.
+fn json_value_find(key: Str, value: JsonValue) -> Option<JsonValue> {
+    return match value {
+        JsonValue::Object(fields) => { json_value_find_fields(key, fields) },
+        _ => { None }
+    };
+}
+
+fn json_value_is_bool_true(value: JsonValue) -> bool {
+    return match value {
+        JsonValue::Bool(b) => { b },
+        _ => { false }
+    };
+}

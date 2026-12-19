@@ -8,6 +8,7 @@
 # Members are listed in dependency order: leaves first.
 members = [
     "str_util",
+    "json",
     "float_bits_util",
     "model_ref",
     "json",

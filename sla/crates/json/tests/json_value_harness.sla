@@ -1,0 +1,81 @@
+@import "../src/json.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 { out.push(b as u8); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else {
+            out.push(92); out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn canon(v: JsonValue) -> Str {
+    return match v {
+        JsonValue::Null => { lit("null") },
+        JsonValue::Bool(b) => { if b { lit("true") } else { lit("false") } },
+        JsonValue::Number(n) => { str_cat(lit("num:"), esc(n)) },
+        JsonValue::Text(s) => { str_cat(lit("str:"), esc(s)) },
+        JsonValue::Array(items) => {
+            let out: Str = lit("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, lit(",")); };
+                out = str_cat(out, canon(items[i]));
+                i = i + 1;
+            }
+            str_cat(out, lit("]"))
+        },
+        JsonValue::Object(fields) => {
+            let out: Str = lit("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, lit(",")); };
+                out = str_cat(out, esc(fields[i].key));
+                out = str_cat(out, lit("="));
+                out = str_cat(out, canon(fields[i].value));
+                i = i + 1;
+            }
+            str_cat(out, lit("}"))
+        }
+    };
+}
+
+fn obj_dup() -> JsonValue {
+    let fields: Vec<JsonValueField> = Vec::new();
+    fields.push(json_value_field(lit("idempotent"), JsonValue::Bool(false)));
+    fields.push(json_value_field(lit("idempotent"), JsonValue::Bool(true)));
+    fields.push(json_value_field(lit("name"), JsonValue::Text(lit("x"))));
+    return JsonValue::Object(fields);
+}
+
+fn print_find(label: string, key: string, value: JsonValue) {
+    let line: Str = str_cat(lit(label), lit(" "));
+    line = str_cat(line, canon(value));
+    line = str_cat(line, lit(" find="));
+    match json_value_find(lit(key), value) {
+        Some(v) => { line = str_cat(line, canon(v)); },
+        None => { line = str_cat(line, lit("-")); }
+    }
+    str_println(line);
+}
+
+fn main() -> i32 {
+    print_find("J0", "idempotent", obj_dup());
+    print_find("J1", "missing", obj_dup());
+    print_find("J2", "x", JsonValue::Bool(true));
+    print_find("J3", "x", JsonValue::Array(Vec::new()));
+    print_find("J4", "n", JsonValue::Number(lit("1.50e3")));
+    return 0;
+}
