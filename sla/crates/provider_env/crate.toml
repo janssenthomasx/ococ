@@ -1,0 +1,4 @@
+name = "provider_env"
+deps = ["str_util", "env_util", "model_ref"]
+entry = "src/provider_env.sla"
+oracle = "lib/provider_env.ml"

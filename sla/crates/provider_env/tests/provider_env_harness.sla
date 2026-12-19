@@ -1,0 +1,250 @@
+// Differential harness for provider_env. Runner sets
+// OCOC_PE1=val, OCOC_PE2= (empty), OCOC_PE3 unset.
+@import "../src/provider_env.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn names_canon(names: Vec<Str>) -> Str {
+    let out: Str = lit("[");
+    let i: i64 = 0;
+    while i < len(names) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        out = str_cat(out, esc(names[i]));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn opt_names_canon(v: Option<Vec<Str>>) -> Str {
+    return match v {
+        Some(names) => { names_canon(names) },
+        None => { lit("-") }
+    };
+}
+
+fn hit_canon(v: Option<EnvHit>) -> Str {
+    return match v {
+        Some(h) => {
+            let out: Str = lit("(");
+            out = str_cat(out, esc(h.name));
+            out = str_cat(out, lit(","));
+            out = str_cat(out, esc(h.value));
+            str_cat(out, lit(")"))
+        },
+        None => { lit("-") }
+    };
+}
+
+fn known_case(id: string) {
+    let ids: Str = lit(id);
+    let out: Str = lit("known(");
+    out = str_cat(out, esc(ids));
+    out = str_cat(out, lit(")="));
+    out = str_cat(out, opt_names_canon(provider_env_known_env_names(ids)));
+    str_println(out);
+}
+
+fn env_names_case(configured: Option<Vec<Str>>, id: string, tag: string) {
+    let ids: Str = lit(id);
+    let out: Str = lit("env_names[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]("));
+    out = str_cat(out, esc(ids));
+    out = str_cat(out, lit(")="));
+    out = str_cat(out, names_canon(provider_env_env_names(configured, ids)));
+    str_println(out);
+}
+
+fn cred_case(id: string, catalog: Vec<Str>, tag: string) {
+    let ids: Str = lit(id);
+    let out: Str = lit("cred[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]("));
+    out = str_cat(out, esc(ids));
+    out = str_cat(out, lit(")="));
+    out = str_cat(out, names_canon(provider_env_credential_env_names(ids, catalog)));
+    str_println(out);
+}
+
+fn lookup_case(env: Vec<EnvPair>, names: Vec<Str>, tag: string) {
+    let out: Str = lit("lookup[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, hit_canon(provider_env_lookup(env, names)));
+    str_println(out);
+}
+
+fn present_case(env: Vec<EnvPair>, names: Vec<Str>, tag: string) {
+    let out: Str = lit("present[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, names_canon(provider_env_present_names(env, names)));
+    str_println(out);
+}
+
+fn lookup_sys_case(names: Vec<Str>, tag: string) {
+    let out: Str = lit("lookup_sys[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, hit_canon(provider_env_lookup_sys(names)));
+    str_println(out);
+}
+
+fn present_sys_case(names: Vec<Str>, tag: string) {
+    let out: Str = lit("present_sys[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, names_canon(provider_env_present_names_sys(names)));
+    str_println(out);
+}
+
+fn ref_canon(r: ModelRef) -> Str {
+    let out: Str = lit("(");
+    out = str_cat(out, esc(r.provider_id));
+    out = str_cat(out, lit(","));
+    out = str_cat(out, esc(r.model_id));
+    out = str_cat(out, lit(","));
+    out = str_cat(out, match r.variant {
+        Some(v) => { esc(v) },
+        None => { lit("-") }
+    });
+    return str_cat(out, lit(")"));
+}
+
+fn configured_model_case(text: Option<Str>, tag: string) {
+    let out: Str = lit("configured_model[");
+    out = str_cat(out, lit(tag));
+    out = str_cat(out, lit("]="));
+    out = str_cat(out, match provider_env_configured_model(text) {
+        Ok(v) => {
+            match v {
+                Some(r) => { str_cat(lit("Ok"), ref_canon(r)) },
+                None => { lit("Ok-") }
+            }
+        },
+        Err(message) => { str_cat(str_cat(lit("Err<"), esc(message)), lit(">")) }
+    });
+    str_println(out);
+}
+
+fn str_vec2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(lit(a));
+    v.push(lit(b));
+    return v;
+}
+
+fn str_vec3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(lit(a));
+    v.push(lit(b));
+    v.push(lit(c));
+    return v;
+}
+
+fn str_vec4(a: string, b: string, c: string, d: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(lit(a));
+    v.push(lit(b));
+    v.push(lit(c));
+    v.push(lit(d));
+    return v;
+}
+
+fn str_vec0() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    return v;
+}
+
+fn str_vec1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(lit(a));
+    return v;
+}
+
+fn main() {
+    str_println(str_cat(lit("field_model="), esc(provider_env_config_model_field())));
+    str_println(str_cat(lit("field_providers="), esc(provider_env_config_providers_field())));
+    str_println(str_cat(lit("field_env="), esc(provider_env_provider_env_field())));
+    str_println(str_cat(lit("field_apikey="), esc(provider_env_provider_settings_api_key_field())));
+    known_case("opencode");
+    known_case("anthropic");
+    known_case("openai");
+    known_case("google");
+    known_case("google-vertex");
+    known_case("github-copilot");
+    known_case("azure");
+    known_case("amazon-bedrock");
+    known_case("cloudflare-ai-gateway");
+    known_case("alibaba");
+    known_case("openrouter");
+    known_case("groq");
+    known_case("mistral");
+    known_case("xai");
+    known_case("meta");
+    known_case("deepseek");
+    known_case("bifrost");
+    known_case("kong");
+    known_case("litellm");
+    known_case("portkey");
+    known_case("databricks");
+    known_case("neon");
+    known_case("cloudflare-workers-ai");
+    known_case("snowflake-cortex");
+    known_case("OpenAI");
+    known_case("");
+    known_case("unknown-provider");
+    env_names_case(Some(str_vec2("X_KEY", "Y_KEY")), "openai", "cfg2");
+    env_names_case(Some(str_vec0()), "openai", "cfg0");
+    env_names_case(None, "openai", "none-known");
+    env_names_case(None, "unknown-provider", "none-unknown");
+    cred_case("openai", str_vec2("CAT_A", "CAT_B"), "known");
+    cred_case("unknown-provider", str_vec2("CAT_A", "CAT_B"), "unknown");
+    cred_case("unknown-provider", str_vec0(), "unknown-empty");
+    let env: Vec<EnvPair> = Vec::new();
+    env.push(env_pair("A", ""));
+    env.push(env_pair("B", "bee"));
+    env.push(env_pair("C", "cee"));
+    lookup_case(env, str_vec2("A", "B"), "skip-empty");
+    lookup_case(env, str_vec1("A"), "only-empty");
+    lookup_case(env, str_vec2("C", "B"), "first-wins");
+    lookup_case(env, str_vec0(), "no-names");
+    lookup_case(env, str_vec1("MISSING"), "missing");
+    present_case(env, str_vec4("A", "B", "C", "MISSING"), "mixed");
+    present_case(env, str_vec0(), "none");
+    lookup_sys_case(str_vec2("OCOC_PE2", "OCOC_PE1"), "skip-empty");
+    lookup_sys_case(str_vec1("OCOC_PE2"), "only-empty");
+    lookup_sys_case(str_vec1("OCOC_PE3"), "unset");
+    present_sys_case(str_vec3("OCOC_PE1", "OCOC_PE2", "OCOC_PE3"), "mixed");
+    configured_model_case(None, "absent");
+    configured_model_case(Some(lit("openai/gpt-5")), "plain");
+    configured_model_case(Some(lit("openai/gpt-5#fast")), "variant");
+    configured_model_case(Some(lit("noslash")), "invalid-noslash");
+    configured_model_case(Some(lit("/x")), "invalid-empty-provider");
+    configured_model_case(Some(lit("a/")), "invalid-empty-model");
+    configured_model_case(Some(lit("a/b#")), "invalid-empty-variant");
+    configured_model_case(Some(lit("a#b/c")), "invalid-hash-provider");
+}

@@ -1,0 +1,179 @@
+// Provider_env -- SLA port of lib/provider_env.ml.
+// Behavior-equivalent for the pure surface; the OCaml
+// `~getenv` callback becomes an explicit Vec<EnvPair> assoc
+// environment (GAPS.md G10: no first-class functions), and
+// `getenv` (Sys.getenv_opt) maps to sys_getenv_opt over the
+// real sa_std env surface. OCaml `(string * string)` lookup
+// results map to EnvHit (G2: no tuples).
+@import "../../str_util/src/str_util.sla"
+@import "../../env_util/src/env_util.sla"
+@import "../../model_ref/src/model_ref.sla"
+
+struct EnvHit {
+    name: Str,
+    value: Str,
+}
+
+fn provider_env_config_model_field() -> Str { return str_from_string("model"); }
+fn provider_env_config_providers_field() -> Str { return str_from_string("providers"); }
+fn provider_env_provider_env_field() -> Str { return str_from_string("env"); }
+fn provider_env_provider_settings_api_key_field() -> Str { return str_from_string("settings.apiKey"); }
+
+fn names1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(str_from_string(a));
+    return v;
+}
+
+fn names2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(str_from_string(a));
+    v.push(str_from_string(b));
+    return v;
+}
+
+fn names3(a: string, b: string, c: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(str_from_string(a));
+    v.push(str_from_string(b));
+    v.push(str_from_string(c));
+    return v;
+}
+
+fn provider_env_known_env_names(provider_id: Str) -> Option<Vec<Str>> {
+    if str_equal(provider_id, str_from_string("opencode")) { return Some(names1("OPENCODE_API_KEY")); };
+    if str_equal(provider_id, str_from_string("anthropic")) { return Some(names1("ANTHROPIC_API_KEY")); };
+    if str_equal(provider_id, str_from_string("openai")) { return Some(names1("OPENAI_API_KEY")); };
+    if str_equal(provider_id, str_from_string("google")) { return Some(names3("GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY")); };
+    if str_equal(provider_id, str_from_string("google-vertex")) { return Some(names1("GOOGLE_VERTEX_API_KEY")); };
+    if str_equal(provider_id, str_from_string("github-copilot")) { return Some(names1("COPILOT_GITHUB_TOKEN")); };
+    if str_equal(provider_id, str_from_string("azure")) { return Some(names3("AZURE_API_KEY", "AZURE_COGNITIVE_SERVICES_API_KEY", "AZURE_OPENAI_API_KEY")); };
+    if str_equal(provider_id, str_from_string("amazon-bedrock")) { return Some(names1("AWS_BEARER_TOKEN_BEDROCK")); };
+    if str_equal(provider_id, str_from_string("cloudflare-ai-gateway")) { return Some(names2("CLOUDFLARE_API_TOKEN", "CF_AIG_TOKEN")); };
+    if str_equal(provider_id, str_from_string("alibaba")) { return Some(names2("DASHSCOPE_API_KEY", "ALIBABA_API_KEY")); };
+    if str_equal(provider_id, str_from_string("openrouter")) { return Some(names1("OPENROUTER_API_KEY")); };
+    if str_equal(provider_id, str_from_string("groq")) { return Some(names1("GROQ_API_KEY")); };
+    if str_equal(provider_id, str_from_string("mistral")) { return Some(names1("MISTRAL_API_KEY")); };
+    if str_equal(provider_id, str_from_string("xai")) { return Some(names1("XAI_API_KEY")); };
+    if str_equal(provider_id, str_from_string("meta")) { return Some(names1("META_API_KEY")); };
+    if str_equal(provider_id, str_from_string("deepseek")) { return Some(names1("DEEPSEEK_API_KEY")); };
+    if str_equal(provider_id, str_from_string("bifrost")) { return Some(names1("BIFROST_API_KEY")); };
+    if str_equal(provider_id, str_from_string("kong")) { return Some(names1("KONG_API_KEY")); };
+    if str_equal(provider_id, str_from_string("litellm")) { return Some(names2("LITELLM_API_KEY", "LITELLM_PROXY_API_KEY")); };
+    if str_equal(provider_id, str_from_string("portkey")) { return Some(names1("PORTKEY_API_KEY")); };
+    if str_equal(provider_id, str_from_string("databricks")) { return Some(names1("DATABRICKS_TOKEN")); };
+    if str_equal(provider_id, str_from_string("neon")) { return Some(names1("NEON_AI_GATEWAY_TOKEN")); };
+    if str_equal(provider_id, str_from_string("cloudflare-workers-ai")) { return Some(names3("CLOUDFLARE_API_KEY", "CLOUDFLARE_WORKERS_AI_TOKEN", "CLOUDFLARE_API_TOKEN")); };
+    if str_equal(provider_id, str_from_string("snowflake-cortex")) { return Some(names2("SNOWFLAKE_CORTEX_TOKEN", "SNOWFLAKE_CORTEX_PAT")); };
+    return None;
+}
+
+// Configured providers.<id>.env replaces the built-in list.
+fn provider_env_env_names(configured: Option<Vec<Str>>, provider_id: Str) -> Vec<Str> {
+    return match configured {
+        Some(names) => { names },
+        None => {
+            match provider_env_known_env_names(provider_id) {
+                Some(names) => { names },
+                None => {
+                    let empty: Vec<Str> = Vec::new();
+                    empty
+                }
+            }
+        }
+    };
+}
+
+fn provider_env_credential_env_names(provider_id: Str, catalog_names: Vec<Str>) -> Vec<Str> {
+    return match provider_env_known_env_names(provider_id) {
+        Some(names) => { names },
+        None => { catalog_names }
+    };
+}
+
+// Empty value counts as unset; first truthy value wins.
+fn provider_env_lookup(env: Vec<EnvPair>, names: Vec<Str>) -> Option<EnvHit> {
+    let i: i64 = 0;
+    while i < len(names) {
+        let hit: Option<EnvHit> = match env_assoc_opt(env, names[i]) {
+            Some(value) => {
+                if value.len > 0 { Some(EnvHit { name: names[i], value: value }) } else { None }
+            },
+            None => { None }
+        };
+        match hit {
+            Some(h) => { return Some(h); },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return None;
+}
+
+// lookup over the process environment (OCaml ~getenv:Sys.getenv_opt
+// call sites).
+fn provider_env_lookup_sys(names: Vec<Str>) -> Option<EnvHit> {
+    let i: i64 = 0;
+    while i < len(names) {
+        let hit: Option<EnvHit> = match sys_getenv_opt(names[i]) {
+            Some(value) => {
+                if value.len > 0 { Some(EnvHit { name: names[i], value: value }) } else { None }
+            },
+            None => { None }
+        };
+        match hit {
+            Some(h) => { return Some(h); },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return None;
+}
+
+fn provider_env_present_names(env: Vec<EnvPair>, names: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        match env_assoc_opt(env, names[i]) {
+            Some(value) => {
+                if value.len > 0 { out.push(names[i]); };
+            },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn provider_env_present_names_sys(names: Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        match sys_getenv_opt(names[i]) {
+            Some(value) => {
+                if value.len > 0 { out.push(names[i]); };
+            },
+            None => {}
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Provider_env.getenv in OCaml is Sys.getenv_opt itself.
+fn provider_env_getenv(name: Str) -> Option<Str> {
+    return sys_getenv_opt(name);
+}
+
+// Absent config model stays absent; parse errors pass through.
+fn provider_env_configured_model(text: Option<Str>) -> Result<Option<ModelRef>, Str> {
+    return match text {
+        None => { Ok(None) },
+        Some(t) => {
+            match model_ref_parse(t) {
+                Ok(r) => { Ok(Some(r)) },
+                Err(message) => { Err(message) }
+            }
+        }
+    };
+}
