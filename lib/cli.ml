@@ -2982,21 +2982,30 @@ let agent_documents entries =
     entries
 
 (* Background model discovery state (plugin/provider/local.ts +
-   discovery.ts): local (ollama/lmstudio/vllm) and gateway model
-   discovery runs in the background, first attempt immediately,
-   then every 30 seconds; startup and the models command do not
-   wait for it, and discovered models land in live contexts through
+   discovery.ts + ProviderRefresh.start in refresh.ts): local
+   (ollama/lmstudio/vllm), gateway, and subscription
+   (github-copilot/digitalocean/litellm/console) discovery runs
+   in the background, first attempt immediately, then every 30
+   seconds; startup, the models command, and serve do not wait
+   for it, and discovered models land in live contexts through
    the registered callbacks when a poll changes the overlay. One
    poller per home+directory; a changed discovery signature
    (provider config / credentials) resets the overlay and retries
-   at once, as the original's config.updated reload does. The last
-   successful overlay is kept through a failed poll. *)
+   at once, as the original's config.updated reload and
+   credential-switch refresh do. A fetch returns the discovered
+   catalog, the provider ids whose discovery failed (their
+   previous overlay is kept; a successful empty list clears it —
+   see Models_catalog.merge_discovery_overlay), and a notify key
+   for side-effect state a poll can move without changing the
+   overlay (the Console config entry). *)
 type discovery_state = {
   mutable signature : string;
   mutable overlay : Models_catalog.snapshot list;
   mutable base : Models_catalog.snapshot list;
   mutable fetch :
-    Models_catalog.snapshot list -> Models_catalog.snapshot list;
+    Models_catalog.snapshot list ->
+    Models_catalog.snapshot list * string list * string;
+  mutable notify_key : string;
   mutable callbacks : (Models_catalog.snapshot list -> unit) list;
   mutable started : bool;
 }
@@ -3019,7 +3028,8 @@ let discovery_state_of key =
               signature = "";
               overlay = [];
               base = [];
-              fetch = (fun catalog -> catalog);
+              fetch = (fun catalog -> (catalog, [], ""));
+              notify_key = "";
               callbacks = [];
               started = false;
             }
@@ -3029,27 +3039,33 @@ let discovery_state_of key =
 
 let discovery_poll state =
   let base = state.base in
-  let result = try state.fetch base with _ -> base in
-  let overlay = Models_catalog.discovery_overlay ~base result in
-  (* A failed or empty poll keeps the last successful inventory
-     instead of flickering model availability (local.ts). *)
-  if overlay <> [] then begin
-    let changed =
-      List.map
-        (fun snap ->
-          Json.to_string (Models_catalog.snapshot_to_json snap))
-        overlay
-      <> List.map
-           (fun snap ->
-             Json.to_string (Models_catalog.snapshot_to_json snap))
-           state.overlay
-    in
-    state.overlay <- overlay;
-    if changed then
-      List.iter
-        (fun apply -> try apply overlay with _ -> ())
-        state.callbacks
-  end
+  (* A fetch that raises outright keeps the whole previous
+     overlay; per-provider failures ride in the failed list. *)
+  match (try Some (state.fetch base) with _ -> None) with
+  | None -> ()
+  | Some (result, failed, notify_key) ->
+      let overlay =
+        Models_catalog.merge_discovery_overlay ~previous:state.overlay
+          ~failed
+          (Models_catalog.discovery_overlay ~base result)
+      in
+      let changed =
+        List.map
+          (fun snap ->
+            Json.to_string (Models_catalog.snapshot_to_json snap))
+          overlay
+        <> List.map
+             (fun snap ->
+               Json.to_string (Models_catalog.snapshot_to_json snap))
+             state.overlay
+        || notify_key <> state.notify_key
+      in
+      state.overlay <- overlay;
+      state.notify_key <- notify_key;
+      if changed then
+        List.iter
+          (fun apply -> try apply overlay with _ -> ())
+          state.callbacks
 
 let load_context ?(defer_plugins = false) ?(defer_catalog = false)
     ?(tolerate_config_defect = false) () =
@@ -3239,7 +3255,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
       ]
     in
     List.fold_left
-      (fun catalog (provider_id, name, origin, suffixes) ->
+      (fun (catalog, failed) (provider_id, name, origin, suffixes) ->
         (* Local plugins register their provider even when the
            catalog has no entry for it (ollama/lmstudio/vllm are
            absent from the models.dev chat catalog). *)
@@ -3260,7 +3276,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
               }
         in
             if snapshot.provider.activation = Models_catalog.Disabled then
-              catalog
+              (catalog, failed)
             else
               let configured_base =
                 Option.bind snapshot.provider.settings
@@ -3284,12 +3300,17 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                 discovery_http ~method_:"GET" ~url:(root ^ path) ~headers
                   ~body:None
               in
+              (* None is a failed poll (previous overlay kept);
+                 Some [] is a successful empty list (overlay
+                 cleared), as in local.ts. *)
               let models =
                 match provider_id with
                 | "ollama" -> (
                     match get "/api/tags" with
-                    | None -> []
+                    | None -> None
                     | Some tags ->
+                        Some
+                          (
                         Provider_plugins.Ollama.decode ~tags
                           ~show:(fun model ->
                             discovery_http ~method_:"POST"
@@ -3301,18 +3322,21 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                                 (Some
                                    (Json.to_string
                                       (Json.Object
-                                         [ ("model", Json.String model) ])))))
+                                         [ ("model", Json.String model) ]))))))
                 | "lmstudio" -> (
                     match get "/api/v1/models" with
-                    | None -> []
-                    | Some json -> Provider_plugins.Lmstudio.decode json)
+                    | None -> None
+                    | Some json ->
+                        Some (Provider_plugins.Lmstudio.decode json))
                 | _ -> (
                     match get "/v1/models" with
-                    | None -> []
-                    | Some json -> Provider_plugins.Vllm.decode json)
+                    | None -> None
+                    | Some json -> Some (Provider_plugins.Vllm.decode json))
               in
-              if models = [] then catalog
-              else
+              match models with
+              | None -> (catalog, provider_id :: failed)
+              | Some [] -> (catalog, failed)
+              | Some models ->
                 let settings =
                   Json.Object
                     ([ ("baseURL", Json.String base_url);
@@ -3335,18 +3359,20 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                     models = List.map (discovery_model provider_id) models;
                   }
                 in
-                if
-                  List.exists
-                    (fun (snap : Models_catalog.snapshot) ->
-                      snap.provider.id = provider_id)
-                    catalog
-                then
-                  List.map
-                    (fun (snap : Models_catalog.snapshot) ->
-                      if snap.provider.id = provider_id then updated else snap)
-                    catalog
-                else catalog @ [ updated ])
-      catalog locals
+                ( (if
+                     List.exists
+                       (fun (snap : Models_catalog.snapshot) ->
+                         snap.provider.id = provider_id)
+                       catalog
+                   then
+                     List.map
+                       (fun (snap : Models_catalog.snapshot) ->
+                         if snap.provider.id = provider_id then updated
+                         else snap)
+                       catalog
+                   else catalog @ [ updated ]),
+                  failed ))
+      (catalog, []) locals
   in
   let discover_gateway catalog =
     let enabled =
@@ -3355,13 +3381,13 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
       |> Option.map (fun (state : Server_seed.flag_state) -> state.enabled)
       |> Option.value ~default:false
     in
-    if not enabled then catalog
+    if not enabled then (catalog, [])
     else
       let configured = Option.value config.providers ~default:[] in
       List.fold_left
-        (fun catalog (provider_id, (item : Config.provider)) ->
+        (fun (catalog, failed) (provider_id, (item : Config.provider)) ->
           match item.discovery with
-          | None -> catalog
+          | None -> (catalog, failed)
           | Some discovery -> (
               let format =
                 Option.bind (Json.find "format" discovery) Json.as_string
@@ -3383,7 +3409,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                       (Models_catalog.field_string "baseURL")
                   in
                   match base_url with
-                  | None -> catalog
+                  | None -> (catalog, failed)
                   | Some base_url ->
                       let base_url =
                         Provider_plugins.strip_trailing_slashes
@@ -3434,7 +3460,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                         @ Option.value snapshot.provider.headers ~default:[]
                       in
                       let rec pages url cursor acc count =
-                        if count >= 50 then acc
+                        if count >= 50 then Some acc
                         else
                           let url =
                             match cursor with
@@ -3452,7 +3478,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                             discovery_http ~method_:"GET" ~url ~headers
                               ~body:None
                           with
-                          | None -> acc
+                          | None -> None
                           | Some json ->
                               let items =
                                 match Json.find "data" json with
@@ -3497,12 +3523,16 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                                   | _ -> None
                               in
                               (match next with
-                               | None -> acc
+                               | None -> Some acc
                                | Some next -> pages url (Some next) acc (count + 1))
                       in
-                      let ids = pages (origin ^ list_path) None [] 0 in
-                      if ids = [] then catalog
-                      else
+                      (* None: a page failed, keep the previous
+                         overlay. Some []: the gateway listed no
+                         models, clear it. *)
+                      match pages (origin ^ list_path) None [] 0 with
+                      | None -> (catalog, provider_id :: failed)
+                      | Some [] -> (catalog, failed)
+                      | Some ids ->
                         let known id =
                           List.find_opt
                             (fun (model : Models_catalog.model_info) ->
@@ -3538,13 +3568,14 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                             models;
                           }
                         in
-                        List.map
-                          (fun (snap : Models_catalog.snapshot) ->
-                            if snap.provider.id = provider_id then updated
-                            else snap)
-                          catalog)
-              | _ -> catalog))
-        catalog configured
+                        ( List.map
+                            (fun (snap : Models_catalog.snapshot) ->
+                              if snap.provider.id = provider_id then updated
+                              else snap)
+                            catalog,
+                          failed ))
+              | _ -> (catalog, failed)))
+        (catalog, []) configured
   in
   (* Subscription discovery (github-copilot/digitalocean/litellm/
      google-ai-plan/gitlab/console): live model lists replace or
@@ -3577,7 +3608,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
   in
   let discover_copilot catalog =
     match find_snapshot catalog "github-copilot" with
-    | None -> catalog
+    | None -> (catalog, [])
     | Some snapshot ->
         let token, metadata =
           match credential_for "github-copilot" with
@@ -3590,7 +3621,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                 None )
         in
         (match token with
-         | None | Some "" -> catalog
+         | None | Some "" -> (catalog, [])
          | Some token ->
              let enterprise = metadata_string metadata "enterpriseUrl" in
              let user_url =
@@ -3652,25 +3683,36 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                | Some json -> Subscription_models.Copilot.decode_tiers json
                | None -> Subscription_models.Copilot.standard_tiers
              in
-             let models =
-               match models_json with
-               | Some json ->
-                   let remotes =
-                     Subscription_models.Copilot.decode_models json
-                   in
-                   if remotes = [] then
-                     List.map
-                       (Subscription_models.Copilot.route_catalog ~root)
-                       snapshot.models
-                   else
-                     Subscription_models.Copilot.derive ~root remotes
-                       snapshot.models tiers
-               | None ->
-                   List.map
-                     (Subscription_models.Copilot.route_catalog ~root)
-                     snapshot.models
-             in
-             replace_snapshot catalog { snapshot with models })
+             (* A failed list keeps the previous overlay (the
+                routed catalog below is only the no-previous
+                fallback, github-copilot.ts transform); a
+                successful empty list clears it. *)
+             match models_json with
+             | Some json -> (
+                 let remotes =
+                   Subscription_models.Copilot.decode_models json
+                 in
+                 if remotes = [] then (catalog, [])
+                 else
+                   ( replace_snapshot catalog
+                       {
+                         snapshot with
+                         models =
+                           Subscription_models.Copilot.derive ~root
+                             remotes snapshot.models tiers;
+                       },
+                     [] ))
+             | None ->
+                 ( replace_snapshot catalog
+                     {
+                       snapshot with
+                       models =
+                         List.map
+                           (Subscription_models.Copilot.route_catalog
+                              ~root)
+                           snapshot.models;
+                     },
+                   [ "github-copilot" ] ))
   in
   let discover_digitalocean catalog =
     match (find_snapshot catalog "digitalocean", credential_for "digitalocean") with
@@ -3687,7 +3729,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                ]
              ~body:None
          with
-         | None -> catalog
+         | None -> (catalog, [ "digitalocean" ])
          | Some json ->
              let routers = Subscription_models.digitalocean_models json in
              let existing =
@@ -3699,13 +3741,14 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                         routers))
                  snapshot.models
              in
-             replace_snapshot catalog
-               { snapshot with models = existing @ routers })
-    | _ -> catalog
+             ( replace_snapshot catalog
+                 { snapshot with models = existing @ routers },
+               [] ))
+    | _ -> (catalog, [])
   in
   let discover_litellm catalog =
     match find_snapshot catalog "litellm" with
-    | None -> catalog
+    | None -> (catalog, [])
     | Some snapshot ->
         let credential = credential_for "litellm" in
         let metadata =
@@ -3733,7 +3776,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                      else Some url))
         in
         (match root with
-         | None -> catalog
+         | None -> (catalog, [])
          | Some root ->
              let api_key =
                match credential with
@@ -3754,6 +3797,9 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                    | None -> [])
                @ Option.value snapshot.provider.headers ~default:[]
              in
+             (* None: both endpoints failed, keep the previous
+                overlay. Some []: the proxy listed nothing,
+                clear it (litellm.ts transform). *)
              let discovered =
                match
                  discovery_http ~method_:"GET" ~url:(root ^ "/v1/model/info")
@@ -3767,33 +3813,38 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                          ~url:(root ^ "/v1/models") ~headers ~body:None
                      with
                      | Some listed ->
-                         Subscription_models.Litellm.decode_listed listed
-                     | None -> []
-                   else items
+                         Some
+                           (Subscription_models.Litellm.decode_listed
+                              listed)
+                     | None -> Some []
+                   else Some items
                | None -> (
                    match
                      discovery_http ~method_:"GET" ~url:(root ^ "/v1/models")
                        ~headers ~body:None
                    with
                    | Some listed ->
-                       Subscription_models.Litellm.decode_listed listed
-                   | None -> [])
+                       Some
+                         (Subscription_models.Litellm.decode_listed listed)
+                   | None -> None)
              in
-             if discovered = [] then catalog
-             else
+             match discovered with
+             | None -> (catalog, [ "litellm" ])
+             | Some [] -> (catalog, [])
+             | Some discovered ->
                let configured =
                  Option.value config.providers ~default:[]
                  |> List.assoc_opt "litellm"
                  |> Option.fold ~none:[] ~some:(fun (p : Config.provider) ->
                         Option.value p.models ~default:[] |> List.map fst)
                in
-               replace_snapshot catalog
-                 {
-                   snapshot with
-                   provider =
-                     {
-                       snapshot.provider with
-                       name = "LiteLLM";
+               ( replace_snapshot catalog
+                   {
+                     snapshot with
+                     provider =
+                       {
+                         snapshot.provider with
+                         name = "LiteLLM";
                        activation = Models_catalog.Enabled;
                        package = "@opencode/ai/providers/openai-compatible";
                        settings =
@@ -3808,7 +3859,8 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
                    models =
                      Subscription_models.Litellm.apply ~configured
                        snapshot.models discovered;
-                 })
+                 },
+                 [] ))
   in
   let discover_google_plan catalog =
     match find_snapshot catalog "google" with
@@ -4004,16 +4056,51 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
       wellknown_entries := !documents;
       catalog
   in
-  let discover_subscription catalog =
-    catalog |> discover_google_plan |> discover_copilot
-    |> discover_digitalocean |> discover_litellm |> discover_console
-    |> discover_wellknown
+  (* One background discovery pass over [base]: local, gateway,
+     then subscription (copilot/digitalocean/litellm/console).
+     Each stage reports the provider ids that failed so the poll
+     merge keeps their previous overlay; the Console stage also
+     reports its config entry as the notify key, since a Console
+     document can move policies without moving provider
+     snapshots. google-ai-plan is a pure catalog transform and
+     well-known documents have their own reload/poll, so both
+     stay inline in [discover_models]. *)
+  let discover_pass base =
+    let catalog, failed = discover_local base in
+    let catalog, failed' = discover_gateway catalog in
+    let catalog, failed'' = discover_copilot catalog in
+    let catalog, failed''' = discover_digitalocean catalog in
+    let catalog, failed'''' = discover_litellm catalog in
+    let catalog = discover_console catalog in
+    let notify_key =
+      match !console_entry with
+      | None -> ""
+      | Some entry ->
+          Json.to_string
+            (Json.Object
+               [
+                 ( "organization",
+                   match entry with
+                   | Config_load.Integration { organization; _ } ->
+                       Option.fold ~none:Json.Null
+                         ~some:(fun name -> Json.String name)
+                         organization
+                   | _ -> Json.Null );
+                 ( "info",
+                   match Config_load.entry_info entry with
+                   | Some info -> Config.info_to_json info
+                   | None -> Json.Null );
+               ])
+    in
+    ( catalog,
+      failed @ failed' @ failed'' @ failed''' @ failed'''',
+      notify_key )
   in
-  (* Local/gateway discovery is background-polled (see
-     discovery_state above); subscription discovery stays inline
-     for now. [apply_discovery] folds the last polled overlay over
-     the catalog and makes sure the poller is running against the
-     newest base. *)
+  (* [apply_discovery] only makes sure the poller is running
+     against the newest base; the overlay itself folds over the
+     catalog in [finalize_catalog], so clearing it restores the
+     catalog snapshots instead of leaving discovered ones baked
+     into the merged base. *)
   let discovery =
     discovery_state_of (paths.home ^ "\000" ^ start)
   in
@@ -4035,8 +4122,25 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
     providers ^ "|"
     ^ String.concat ","
         (List.map
-           (fun (entry : Credential.entry) -> entry.integration_id)
+           (fun (entry : Credential.entry) ->
+             entry.integration_id ^ ":" ^ entry.id)
            (Credential.all credentials))
+    ^ "|"
+    ^ String.concat ","
+        (List.map
+           (fun name ->
+             name ^ "="
+             ^ (match Sys.getenv_opt name with
+                | Some value when value <> "" ->
+                    Digest.to_hex (Digest.string value)
+                | _ -> ""))
+           [
+             "COPILOT_GITHUB_TOKEN";
+             "LITELLM_BASE_URL";
+             "LITELLM_PROXY_URL";
+             "LITELLM_API_KEY";
+             "LITELLM_PROXY_API_KEY";
+           ])
   in
   let apply_discovery catalog =
     let kick =
@@ -4045,8 +4149,7 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
         ~finally:(fun () -> Mutex.unlock discovery_mutex)
         (fun () ->
           discovery.base <- catalog;
-          discovery.fetch <-
-            (fun base -> discover_gateway (discover_local base));
+          discovery.fetch <- discover_pass;
           let changed = discovery.signature <> discovery_signature in
           if changed then begin
             discovery.signature <- discovery_signature;
@@ -4079,10 +4182,10 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
               (fun () -> try discovery_poll discovery with _ -> ())
               ())
      | `None -> ());
-    Models_catalog.apply_discovery_overlay catalog discovery.overlay
+    catalog
   in
   let discover_models catalog =
-    discover_subscription (apply_discovery catalog)
+    apply_discovery catalog |> discover_google_plan |> discover_wellknown
   in
   let connected_ids = ref (connected_ids_of ()) in
   let connected = ref (List.mem Free_models.provider_id !connected_ids) in
@@ -4177,6 +4280,12 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
      only for configured+active integrations. Then the free-model
      transforms over the merged catalog. *)
   let finalize_catalog catalog =
+    (* Background discovery overlay (local/gateway/subscription)
+       folds over the merged base here, non-destructively, so a
+       cleared overlay restores the catalog snapshots. *)
+    let catalog =
+      Models_catalog.apply_discovery_overlay catalog discovery.overlay
+    in
     (* config/plugin/policy.ts: provider.use / integration.use deny
        removes the provider from the catalog. *)
     let statements = Managed_policy.statements_of_entries config_entries in
@@ -4273,12 +4382,32 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
       merged_base := base;
       ctx.config_entries <- insert_console_entry ctx.config_entries;
       ctx.catalog <- finalize_catalog base);
-  (* A background discovery poll that changes the overlay folds it
-     over the live catalog, like the original's provider reload. *)
-  let apply_overlay overlay =
-    merged_base :=
-      Models_catalog.apply_discovery_overlay !merged_base overlay;
-    ctx.catalog <- finalize_catalog !merged_base
+  let refresh_agents () =
+    ctx.agents <-
+      Agent.apply_documents ~home:paths.home
+        (Agent.registry_of
+           (Agent.builtins ~home:paths.home
+              ~full_codemode:
+                (Server_seed.resolve_flags ~channel:app_channel
+                   ctx.config_entries
+                |> List.assoc_opt "full_codemode"
+                |> Option.map (fun (state : Server_seed.flag_state) ->
+                       state.enabled)
+                |> Option.value ~default:false)
+              ()))
+        (agent_documents ctx.config_entries)
+  in
+  (* A background discovery poll that changes the overlay (or the
+     Console entry behind it) reloads the live catalog, entries,
+     and agents, like the original's provider reload. *)
+  let applied_notify_key = ref discovery.notify_key in
+  let apply_overlay _overlay =
+    ctx.config_entries <- insert_remote_entries ctx.config_entries;
+    ctx.catalog <- finalize_catalog !merged_base;
+    if discovery.notify_key <> !applied_notify_key then begin
+      applied_notify_key := discovery.notify_key;
+      refresh_agents ()
+    end
   in
   Mutex.lock discovery_mutex;
   (* Contexts are not unregistered on close; keep only the newest
@@ -4294,35 +4423,24 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
         take 15 discovery.callbacks);
   let landed = discovery.overlay in
   Mutex.unlock discovery_mutex;
-  (* The first poll may have landed before this context registered;
-     fold it in now instead of waiting for the next change. *)
-  if landed <> [] then apply_overlay landed;
+  (* The first poll may have landed before this context
+     registered; its overlay already folded in through
+     [finalize_catalog], but the Console entry still needs
+     inserting. *)
+  if landed <> [] || !console_entry <> None then apply_overlay landed;
   ctx_ref := Some ctx;
   shell_notice_ctx := Some ctx;
-  (* Remote documents reload (config.ts): WellKnown.Event.Updated,
-     a credential switch for a well-known origin (or the Console
-     connection), and the 10-minute well-known manifest poll all
-     re-resolve the documents into entries/catalog/agents. A failed
-     refresh keeps the last resolved config (discover_wellknown /
-     discover_console). *)
+  (* Remote documents reload (config.ts): WellKnown.Event.Updated
+     and the 10-minute well-known manifest poll re-resolve the
+     well-known documents into entries/catalog/agents; a failed
+     refresh keeps the last resolved config (discover_wellknown).
+     The Console document rides the background discovery poll. *)
   let reload_remote () =
-    let base = discover_wellknown (discover_console !merged_base) in
+    let base = discover_wellknown !merged_base in
     merged_base := base;
     ctx.config_entries <- insert_remote_entries ctx.config_entries;
     ctx.catalog <- finalize_catalog base;
-    ctx.agents <-
-      Agent.apply_documents ~home:paths.home
-        (Agent.registry_of
-           (Agent.builtins ~home:paths.home
-              ~full_codemode:
-                (Server_seed.resolve_flags ~channel:app_channel
-                   ctx.config_entries
-                |> List.assoc_opt "full_codemode"
-                |> Option.map (fun (state : Server_seed.flag_state) ->
-                       state.enabled)
-                |> Option.value ~default:false)
-              ()))
-        (agent_documents ctx.config_entries)
+    refresh_agents ()
   in
   wellknown_reload_hook := Some reload_remote;
   Credential.subscribe_switched credentials
@@ -4330,10 +4448,28 @@ let load_context ?(defer_plugins = false) ?(defer_catalog = false)
       let service =
         wellknown_service_of_db (Option.map Store_wiring.db wired)
       in
+      if List.mem integration_id (Wellknown.origins service) then
+        (try reload_remote () with _ -> ());
+      (* ProviderRefresh.onSwitch: a subscription account switch
+         drops the previous account's overlay at once and retries
+         discovery immediately instead of waiting out the poll. *)
       if
-        integration_id = "opencode"
-        || List.mem integration_id (Wellknown.origins service)
-      then try reload_remote () with _ -> ());
+        List.mem integration_id
+          [ "opencode"; "github-copilot"; "digitalocean"; "litellm" ]
+      then begin
+        Mutex.lock discovery_mutex;
+        discovery.overlay <- [];
+        discovery.notify_key <- "";
+        let callbacks = discovery.callbacks in
+        Mutex.unlock discovery_mutex;
+        List.iter
+          (fun apply -> try apply [] with _ -> ())
+          callbacks;
+        ignore
+          (Thread.create
+             (fun () -> try discovery_poll discovery with _ -> ())
+             ())
+      end);
   (let service =
      wellknown_service_of_db (Option.map Store_wiring.db wired)
    in

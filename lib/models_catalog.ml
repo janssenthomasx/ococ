@@ -2867,6 +2867,45 @@ let discovery_overlay ~(base : snapshot list) (result : snapshot list) :
           <> Json.to_string (snapshot_to_json snap))
     result
 
+(* One poll's overlay merge (local.ts refresh/attempt +
+   ProviderRefresh.start): a provider whose discovery failed
+   ([failed] ids) keeps its previous overlay snapshot instead of
+   flickering to the catalog fallback the failed pass produced;
+   with no previous snapshot the fallback stands. A provider
+   absent from the new overlay for any other reason — a
+   successful empty list, sign-out, a removed configuration —
+   clears its overlay entry, so the catalog snapshot shows
+   again. *)
+let merge_discovery_overlay ~(previous : snapshot list)
+    ~(failed : string list) (overlay : snapshot list) : snapshot list =
+  let previous_of id =
+    List.find_opt
+      (fun (snap : snapshot) -> snap.provider.id = id)
+      previous
+  in
+  let kept =
+    List.filter_map
+      (fun (snap : snapshot) ->
+        if List.mem snap.provider.id failed then
+          match previous_of snap.provider.id with
+          | Some _ as previous -> previous
+          | None -> Some snap
+        else Some snap)
+      overlay
+  in
+  let retained =
+    List.filter
+      (fun (snap : snapshot) ->
+        List.mem snap.provider.id failed
+        && not
+             (List.exists
+                (fun (other : snapshot) ->
+                  other.provider.id = snap.provider.id)
+                overlay))
+      previous
+  in
+  kept @ retained
+
 let apply_discovery_overlay (catalog : snapshot list)
     (overlay : snapshot list) : snapshot list =
   List.fold_left
