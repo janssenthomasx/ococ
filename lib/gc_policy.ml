@@ -24,6 +24,7 @@
 
 external malloc_tune : int -> int -> bool = "ocaml_opencode_malloc_tune"
 external malloc_trim : unit -> bool = "ocaml_opencode_malloc_trim"
+external trim_file_text : unit -> int = "ocaml_opencode_trim_file_text"
 
 let mem_total_kb () =
   try
@@ -148,7 +149,7 @@ let configure () =
       (Gc.get ()) with
       (* 40 (upstream 7e2dc3b, both modes): collect sooner than
          the 120 default *)
-      Gc.space_overhead = 40;
+      Gc.space_overhead = by_tier ~full:40 ~t128:40 ~t64:30 ~t32:20 ();
       (* emergency brake only; idle compaction does the real work *)
       Gc.max_overhead = 1000;
       (* minor heap: 256k words (2 MB) by default; 1 MB at 64,
@@ -171,12 +172,19 @@ let request_compact () = Atomic.set requested true
 let compact_now () =
   Gc.compact ();
   ignore (malloc_trim ());
+  (* --mem tiers: also let go of the clean file pages (binary text,
+     PIE relocation table) that were touched once and are not part
+     of the working set; see mem_stubs.c *)
+  if low_mem () then ignore (trim_file_text ());
   baseline_heap_words := (Gc.quick_stat ()).Gc.heap_words;
   last_compact_at := Unix.gettimeofday ();
   incr compactions;
   Atomic.set requested false
 
-let idle_after () = if low_mem () then 1.5 else 3.0
+let idle_after () = by_tier ~full:3.0 ~t128:1.5 ~t64:1.0 ~t32:1.0 ()
+
+(* minimum seconds between two idle compactions *)
+let compact_every () = by_tier ~full:10. ~t128:10. ~t64:5. ~t32:4. ()
 
 (* idle-compaction growth trigger: heap over baseline by
    1/[growth_div] + [slack_mb] *)
@@ -203,7 +211,7 @@ let idle_tick ~idle_for =
   Atomic.set idle_reported_at reported;
   if idle_for >= idle_after () then begin
     let now = Unix.gettimeofday () in
-    if now -. !last_compact_at >= 10. then begin
+    if now -. !last_compact_at >= compact_every () then begin
       let heap = (Gc.quick_stat ()).Gc.heap_words in
       let base = !baseline_heap_words in
       let slack = (slack_mb () * 1024 * 1024) / word_bytes in

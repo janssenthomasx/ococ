@@ -2163,6 +2163,12 @@ type host_entry = {
   close_fn : (unit -> unit) option ref;
 }
 
+external sq_malloc_tune : unit -> unit = "sq_malloc_tune"
+external sq_malloc_trim : unit -> unit = "sq_malloc_trim"
+external sq_trim_file_text : unit -> int = "sq_trim_file_text"
+
+let tight_mem = ref false
+
 (* --mem tier (OPENCODE_MEM, inherited from occ): smaller minor heap
    and a tighter major GC under a small session budget *)
 let tune_gc () =
@@ -2175,13 +2181,16 @@ let tune_gc () =
         | Some "2" -> 64
         | _ -> 0)
   in
-  if mb > 0 && mb < 1024 then
+  if mb > 0 && mb < 1024 then begin
+    tight_mem := true;
+    sq_malloc_tune ();
     Gc.set
       {
         (Gc.get ()) with
         Gc.space_overhead = 40;
         minor_heap_size = (if mb < 96 then 32 * 1024 else 64 * 1024);
       }
+  end
 
 let run_host () =
   tune_gc ();
@@ -2239,7 +2248,11 @@ let run_host () =
          process; with nothing in flight, give it back (a few ms,
          off the TUI's process) *)
       if idle && (Gc.quick_stat ()).Gc.heap_words > 512 * 1024 then
-        Gc.compact ()
+        Gc.compact ();
+      if idle && !tight_mem then begin
+        sq_malloc_trim ();
+        ignore (sq_trim_file_text ())
+      end
     in
     (try
        let url_s =

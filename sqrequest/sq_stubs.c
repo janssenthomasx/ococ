@@ -386,3 +386,65 @@ CAMLprim value sq_decode_dl(value kind, value read_fn, value write_fn) {
     caml_failwith("sqrequest: unknown dl decoder kind");
   CAMLreturn(Val_unit);
 }
+
+
+/* --mem tiers (sqrequest.ml tune_gc): heap chunks in their own
+   mmap (a compaction that frees one unmaps it) and one malloc
+   arena instead of one per worker thread; malloc_trim after a
+   compaction; executable file pages dropped (see below). */
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+CAMLprim value sq_malloc_tune(value unit) {
+  (void)unit;
+#if defined(__GLIBC__)
+  mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+  mallopt(M_ARENA_MAX, 1);
+#endif
+  return Val_unit;
+}
+
+CAMLprim value sq_malloc_trim(value unit) {
+  (void)unit;
+#if defined(__GLIBC__)
+  malloc_trim(0);
+#endif
+  return Val_unit;
+}
+
+/* executable file mappings only (same as lib/mem_stubs.c) */
+#if defined(__linux__)
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#endif
+
+CAMLprim value sq_trim_file_text(value unit) {
+  (void)unit;
+#if defined(__linux__)
+  FILE *f = fopen("/proc/self/maps", "r");
+  if (f == NULL) return Val_long(0);
+  char line[4096];
+  long total = 0;
+  while (fgets(line, sizeof line, f) != NULL) {
+    unsigned long lo, hi, off;
+    char perms[8];
+    unsigned int major, minor;
+    unsigned long inode;
+    int path_at = 0;
+    if (sscanf(line, "%lx-%lx %7s %lx %x:%x %lu %n", &lo, &hi, perms, &off,
+               &major, &minor, &inode, &path_at) < 7)
+      continue;
+    /* r-xp only: a read-only non-executable mapping can be a RELRO
+       region whose pages were relocated (private, dirty) before
+       mprotect; executable mappings are never written */
+    if (inode == 0 || strcmp(perms, "r-xp") != 0) continue;
+    if (line[path_at] != '/') continue;
+    if (madvise((void *)lo, hi - lo, MADV_DONTNEED) == 0) total += (long)(hi - lo);
+  }
+  fclose(f);
+  return Val_long(total);
+#else
+  return Val_long(0);
+#endif
+}
