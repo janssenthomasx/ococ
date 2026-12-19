@@ -30,6 +30,26 @@
 @import "../../str_util/src/str_util.sla"
 
 enum JsonT {
+// Json -- minimal equivalent surface of lib/json.ml's Json.t,
+// covering what provider_options_v1 and model_preference use:
+//
+//   type t =
+//     | Null | Bool of bool | Number of string
+//     | String of string | Array of t list
+//     | Object of (string * t) list
+//
+// Number keeps its source text (Str), exactly like the OCaml
+// type. This is NOT Message.json (message crate): lib/json.ml
+// is the config JSONC value type. Named JVal/JField because the
+// message crate already defines Json/JsonField in the same
+// program namespace.
+//
+// Ported here: find (first match wins), as_string. Json.parse /
+// Json.to_string_pretty are NOT ported yet (GAPS.md G12);
+// model_preference load/save stay stubbed on them.
+@import "../../str_util/src/str_util.sla"
+
+enum JVal {
     JNull,
     JBool(bool),
     JNumber(Str),
@@ -61,7 +81,7 @@ fn json_find_in_fields(key: Str, fields: &Vec<JsonTField>) -> Option<JsonT> {
     return found;
 }
 
-fn json_find(key: Str, value: &JsonT) -> Option<JsonT> {
+fn jval_find(key: Str, value: &JsonT) -> Option<JsonT> {
     return match value {
         JsonT::JObject(fields) => {
             let fs: Vec<JsonTField> = fields;
@@ -71,7 +91,7 @@ fn json_find(key: Str, value: &JsonT) -> Option<JsonT> {
     };
 }
 
-fn json_as_string(value: &JsonT) -> Option<Str> {
+fn jval_as_string(value: &JsonT) -> Option<Str> {
     return match value {
         JsonT::JString(s) => { Some(s) },
         _ => { None }
@@ -120,6 +140,28 @@ fn json_value_find_fields(key: Str, fields: Vec<JsonValueField>) -> Option<JsonV
 fn json_value_find(key: Str, value: JsonValue) -> Option<JsonValue> {
     return match value {
         JsonValue::Object(fields) => { json_value_find_fields(key, fields) },
+    JArray(Vec<JVal>),
+    JObject(Vec<JField>),
+}
+
+struct JField {
+    key: Str,
+    value: JVal,
+}
+
+// Json.find: first field with the key, None for non-objects.
+fn jval_find_in(fields: Vec<JField>, key: Str) -> Option<JVal> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return Some(fields[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn jval_find(key: Str, j: JVal) -> Option<JVal> {
+    return match j {
+        JVal::JObject(fields) => { jval_find_in(fields, key) },
         _ => { None }
     };
 }
@@ -129,4 +171,38 @@ fn json_value_is_bool_true(value: JsonValue) -> bool {
         JsonValue::Bool(b) => { b },
         _ => { false }
     };
+}
+fn jval_as_string(j: JVal) -> Option<Str> {
+    return match j {
+        JVal::JString(s) => { Some(s) },
+        _ => { None }
+    };
+}
+
+fn jval_is_object(j: JVal) -> bool {
+    return match j {
+        JVal::JObject(fields) => { true },
+        _ => { false }
+    };
+}
+
+// Field list of an object value; empty for non-objects
+// (the `match options with Json.Object entries -> entries | _ -> []`
+// idiom in the ported modules).
+fn jval_object_fields(j: JVal) -> Vec<JField> {
+    return match j {
+        JVal::JObject(fields) => { fields },
+        _ => {
+            let empty: Vec<JField> = Vec::new();
+            empty
+        }
+    };
+}
+
+fn jfield(key: string, value: JVal) -> JField {
+    return JField { key: str_from_string(key), value: value };
+}
+
+fn jstr(s: string) -> JVal {
+    return JVal::JString(str_from_string(s));
 }

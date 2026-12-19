@@ -1,0 +1,178 @@
+// Differential harness for the json crate (lib/json.ml Json.t
+// surface). Canonical dump format shared with json_oracle.ml.
+@import "../src/json.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn dump(j: JVal) -> Str {
+    return match j {
+        JVal::JNull => { lit("null") },
+        JVal::JBool(b) => {
+            if b { lit("true") } else { lit("false") }
+        },
+        JVal::JNumber(raw) => { str_cat(str_cat(lit("num<"), esc(raw)), lit(">")) },
+        JVal::JString(s) => { str_cat(str_cat(lit("str<"), esc(s)), lit(">")) },
+        JVal::JArray(items) => { dump_array(items) },
+        JVal::JObject(fields) => { dump_object(fields) }
+    };
+}
+
+fn dump_array(items: Vec<JVal>) -> Str {
+    let out: Str = lit("arr[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, dump(items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn dump_object(fields: Vec<JField>) -> Str {
+    let out: Str = lit("obj{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, esc(fields[i].key));
+        out = str_cat(out, lit("="));
+        out = str_cat(out, dump(fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, lit("}"));
+}
+
+fn opt_dump(v: Option<JVal>) -> Str {
+    return match v {
+        Some(j) => { dump(j) },
+        None => { lit("-") }
+    };
+}
+
+fn opt_esc(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { esc(s) },
+        None => { lit("-") }
+    };
+}
+
+fn find_case(j: JVal, key: string) {
+    let ks: Str = lit(key);
+    let out: Str = lit("find(");
+    out = str_cat(out, esc(ks));
+    out = str_cat(out, lit(")="));
+    out = str_cat(out, opt_dump(jval_find(ks, j)));
+    str_println(out);
+}
+
+fn as_string_case(j: JVal) {
+    let out: Str = lit("as_string=");
+    out = str_cat(out, opt_esc(jval_as_string(j)));
+    str_println(out);
+}
+
+fn is_object_case(j: JVal) {
+    let out: Str = lit("is_object=");
+    out = str_cat(out, if jval_is_object(j) { lit("true") } else { lit("false") });
+    str_println(out);
+}
+
+fn jfield_empty() -> Vec<JField> {
+    let fields: Vec<JField> = Vec::new();
+    return fields;
+}
+
+fn obj_push_a1(fields: Vec<JField>) -> Vec<JField> {
+    fields.push(jfield("a", JVal::JNumber(lit("1.50"))));
+    return fields;
+}
+
+fn obj_push_b(fields: Vec<JField>) -> Vec<JField> {
+    fields.push(jfield("b", jstr("x")));
+    return fields;
+}
+
+fn obj_push_a2(fields: Vec<JField>) -> Vec<JField> {
+    fields.push(jfield("a", JVal::JBool(true)));
+    return fields;
+}
+
+fn obj_push_c(fields: Vec<JField>) -> Vec<JField> {
+    fields.push(jfield("c", JVal::JNull));
+    return fields;
+}
+
+fn sample_obj() -> JVal {
+    let fields: Vec<JField> = jfield_empty();
+    let f1: Vec<JField> = obj_push_a1(fields);
+    let f2: Vec<JField> = obj_push_b(f1);
+    let f3: Vec<JField> = obj_push_a2(f2);
+    let f4: Vec<JField> = obj_push_c(f3);
+    return JVal::JObject(f4);
+}
+
+fn nested_items() -> Vec<JVal> {
+    let inner: Vec<JField> = jfield_empty();
+    inner.push(jfield("k", jstr("v")));
+    let items: Vec<JVal> = Vec::new();
+    items.push(JVal::JObject(inner));
+    items.push(JVal::JNumber(lit("-0.25e2")));
+    items.push(JVal::JBool(false));
+    return items;
+}
+
+fn sample_nested() -> JVal {
+    let fields: Vec<JField> = jfield_empty();
+    fields.push(jfield("arr", JVal::JArray(nested_items())));
+    fields.push(jfield("empty_obj", JVal::JObject(jfield_empty())));
+    return JVal::JObject(fields);
+}
+
+fn main() {
+    let obj: JVal = sample_obj();
+    str_println(str_cat(lit("dump="), dump(obj)));
+    find_case(obj, "a");
+    find_case(obj, "b");
+    find_case(obj, "c");
+    find_case(obj, "missing");
+    find_case(obj, "");
+    let nested: JVal = sample_nested();
+    str_println(str_cat(lit("dump="), dump(nested)));
+    find_case(nested, "arr");
+    find_case(nested, "empty_obj");
+    find_case(JVal::JNull, "a");
+    find_case(jstr("s"), "a");
+    find_case(JVal::JNumber(lit("3")), "a");
+    as_string_case(jstr("hello"));
+    as_string_case(jstr(""));
+    as_string_case(JVal::JNumber(lit("3")));
+    as_string_case(JVal::JBool(true));
+    as_string_case(JVal::JNull);
+    as_string_case(obj);
+    is_object_case(obj);
+    is_object_case(JVal::JNull);
+    is_object_case(jstr("s"));
+    is_object_case(JVal::JObject(jfield_empty()));
+}
