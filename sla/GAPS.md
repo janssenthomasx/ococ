@@ -5342,3 +5342,56 @@ raised message field on the SLA result instead of an actual
 raise; cleanup order and captured output are identical.
 Notty.I.string's invalid-UTF-8 raise is unreachable behind
 sanitize_segment on both sides and is not modeled.
+## AE6-tui_wiring-1 build limits (tui_wiring)
+
+TwWorld/TwState/TwData by-value copies inline >5000
+instructions of deep-copy glue per site, so the runner
+raises the native fn-size guard for this crate only
+(build-asm --fn-size-error 200000) and likewise
+SA_MAX_SOURCE_BYTES (256 MiB) and SA_HEAP_BYTES (256 MiB
+in the emitted asm). The guard's loud refusal at the
+default threshold is a representation cost, not a
+behavior difference; a future by-reference state/data
+representation would remove all three raises.
+
+## AE6-tui_wiring-2 host injection and dependency faces (tui_wiring)
+
+Every dependency module is a scripted face over the
+injected TwWorld (log + named script queues + filesystem
+table + env + clock + stdin/stdout), mirroring the oracle
+stubs in tests/oracle_src/; the oracle compiles the real
+lib/tui_wiring.ml and lib/json.ml verbatim against those
+stubs. Real terminal/pty/drive-websocket/plugin-JS
+behavior, thread scheduling (async refresh, ticker,
+reader threads) and wall-clock timing are not modeled:
+the differential compares wiring decisions (which calls,
+in which order -- including OCaml right-to-left argument
+and record-field evaluation -- with which arguments, and
+the resulting state) over the scripted faces. Json is a
+local face with lib/json.ml semantics (JSONC comments,
+trailing commas, duplicate-key last-wins at first
+position, number raw text preserved); sla/crates/json is
+untouched. empty_data's settings_stored (fun _ -> None)
+is TwData.settings_silent; data_of's default
+settings_stored is likewise silent in OCaml but the SLA
+params always carry the logging fixture table, so that
+default is not differentially covered.
+
+## AE6-tui_wiring-3 representation and coverage (tui_wiring)
+
+OCaml strings are Str, floats in aggregates are u64 f64
+bits, sessions/store/hooks/run context sit in one-element
+Vec holders, exceptions are raised flags on result
+structs. Session identity is by-value copy except where
+the holder is threaded through: external mutation of a
+session already handed to create_state (as the oracle's
+refresh case does via the shared record) is modeled by
+mutating the state's session holder, not the caller's.
+Coverage is the 25 harness cases (964 lines): snapshot
+builders, data_of/create_state/refresh, default and env
+hooks (incl. fork/revert/diff), and the tty/non-tty run
+loops over scripted reader/submit queues. Drive-ui
+websocket serving, form presenter, permission ask,
+pending-action dispatch and async refresh paths beyond
+the scripted queues are ported but not differentially
+covered.

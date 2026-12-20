@@ -249,6 +249,7 @@ members = [
   "tui",
   "tui_data",
   "tui_util",
+  "tui_wiring",
   "provider_media",
   "tool_web",
   "mcp_wiring",
