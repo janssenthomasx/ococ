@@ -1,0 +1,4 @@
+name = "provider_google_inter"
+deps = ["str_util", "float_bits_util", "message", "json", "turn", "ai_executor", "provider_gemini", "provider3_wire", "mime"]
+entry = "src/provider_google_inter.sla"
+oracle = "lib/provider_google_inter.ml (Google Interactions + xAI Responses adapters: request lowering incl. system_input tool updates/placement, media rules, stream parser, finish/usage mapping, failure classification, continuation transport state machine; xAI hosted items, video media lowering, stored-only continuation; Provider_responses/Provider_openai faces mirrored, Ai_core Media/Content_part faces mirrored)"
