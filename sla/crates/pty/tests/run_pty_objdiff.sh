@@ -98,7 +98,15 @@ step "native run"
 step "sla lines: $(wc -l < "$EVIDENCE/sla.txt")"
 
 for f in oracle sla; do
-  sed -i -e 's|PATH=[^'$'\x1f'']*|PATH=$PATHN|g' -e 's|CAML_LD_LIBRARY_PATH=[^'$'\x1f'']*|CAML_LD_LIBRARY_PATH=$CLDN|g' -e 's|OCAMLLIB=[^'$'\x1f'']*|OCAMLLIB=$OLN|g' "$EVIDENCE/$f.txt"
+  python3 - "$EVIDENCE/$f.txt" <<'PYEOF'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8", errors="replace").read()
+s = re.sub(r"PATH=[^\x1f]*", "PATH=N", s)
+s = re.sub(r"CAML_LD_LIBRARY_PATH=[^\x1f]*", "CAML_LD_LIBRARY_PATH=N", s)
+s = re.sub(r"OCAMLLIB=[^\x1f]*", "OCAMLLIB=N", s)
+open(p, "w", encoding="utf-8").write(s)
+PYEOF
 done
 if diff -u "$EVIDENCE/oracle.txt" "$EVIDENCE/sla.txt" > "$EVIDENCE/diff.txt"; then
   echo "PASS pty whole-mode differential: $(wc -l < "$EVIDENCE/oracle.txt") lines, 0 diff" | tee "$EVIDENCE/verdict.txt"
