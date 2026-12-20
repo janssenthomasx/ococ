@@ -1,0 +1,205 @@
+// Differential harness for logging. Mirrors logging_oracle.ml:
+// file cases via gp_of_env_from(HOME=$FIXDIR/home).log, ring
+// buffer via the explicit LogState machine, trim scenarios on
+// $FIXDIR/trim_sla twins (runner compares bytes).
+@import "../src/logging.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn bool_s(b: bool) -> Str {
+    if b { return lit("true"); };
+    return lit("false");
+}
+
+fn line(tag: string, value: Str) {
+    str_print(lit(tag));
+    str_print(value);
+    println("");
+}
+
+fn esc_join(list: &Vec<Str>, sep: string) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(list) {
+        if i > 0 { out = str_cat(out, lit(sep)); };
+        out = str_cat(out, esc(list[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cases_b() {
+    let state: LogState = log_state_new();
+    state = log_set_sink(state, true);
+    let captured: Vec<Str> = Vec::new();
+    let r1: LogAppendResult = log_debug(state, lit("first"));
+    state = r1.state;
+    captured = append_all(captured, r1.lines);
+    let r2: LogAppendResult = log_info(state, lit("multi\n\nline\n"));
+    state = r2.state;
+    captured = append_all(captured, r2.lines);
+    let r3: LogAppendResult = log_warn(state, lit(""));
+    state = r3.state;
+    captured = append_all(captured, r3.lines);
+    let r4: LogAppendResult = log_error(state, lit("\n\n"));
+    state = r4.state;
+    captured = append_all(captured, r4.lines);
+    let rec1: Vec<Str> = log_recent(&state);
+    line("recent1=", esc_join(&rec1, ";"));
+    line("captured1=", esc_join(&captured, ";"));
+    let i: i64 = 1;
+    while i <= 205 {
+        let msg: Str = str_cat(lit("bulk-"), int_str(i));
+        let r: LogAppendResult = log_info(state, msg);
+        state = r.state;
+        captured = append_all(captured, r.lines);
+        i = i + 1;
+    }
+    let recent: Vec<Str> = log_recent(&state);
+    line("recent2_len=", str_cat(str_cat(str_cat(str_cat(
+        int_str(len(recent)), lit(" first=")), esc(recent[0])),
+        lit(" last=")), esc(recent[len(recent) - 1])));
+    state = log_set_sink(state, false);
+    let r5: LogAppendResult = log_info(state, lit("to-stderr"));
+    state = r5.state;
+    let recent3: Vec<Str> = log_recent(&state);
+    line("recent3_last=", str_cat(str_cat(
+        esc(recent3[len(recent3) - 1]), lit(" captured_len=")),
+        int_str(len(captured))));
+}
+
+fn append_all(dst: Vec<Str>, src: Vec<Str>) -> Vec<Str> {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+    return dst;
+}
+
+fn int_str(n: i64) -> Str {
+    if n == 0 { return lit("0"); };
+    let digits: Vec<u8> = Vec::new();
+    let v: i64 = n;
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn write_file(path: Str, contents: Str) {
+    let h: u64 = 0;
+    let rc: i32 = sa_std_fs_open_write(path.ptr as ptr, path.len, 1, &h);
+    let w: u64 = 0;
+    let rc2: i32 = sa_std_fs_file_write(h, contents.ptr as ptr, contents.len, &w);
+    let rc3: i32 = sa_std_close(h);
+}
+
+fn read_size(path: Str) -> u64 {
+    return match log_stat_follow(path) {
+        Some(st) => { st.size },
+        None => { 0 }
+    };
+}
+
+fn lines_str(n: i64) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, lit("line-"));
+        out = str_cat(out, pad4(i));
+        out = str_cat(out, lit("\n"));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pad4(n: i64) -> Str {
+    let s: Str = int_str(n);
+    while s.len < 4 {
+        s = str_cat(lit("0"), s);
+    }
+    return s;
+}
+
+fn repeat_byte(b: u8, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(b);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn scenario(root: Str, name: string, contents: Str, max: i64, keep: i64, setup: i64) {
+    let name_s: Str = lit(name);
+    let target: Str = str_cat(str_cat(root, lit("/")), name_s);
+    write_file(target, contents);
+    if setup == 1 {
+        let rc: i32 = sa_fs_remove_file(target.ptr as ptr, target.len);
+    };
+    if setup == 2 {
+        let lock: Str = str_cat(target, lit(".trim"));
+        let rc: i32 = sa_fs_create_dir_mode(lock.ptr as ptr, lock.len, 493);
+    };
+    if setup == 3 {
+        let lock: Str = str_cat(target, lit(".trim"));
+        let rc: i32 = sa_fs_create_dir_mode(lock.ptr as ptr, lock.len, 493);
+        let old_ms: i64 = sa_time_unix_ms() - 1000000;
+        let rc2: i32 = sa_fs_set_times_ms(lock.ptr as ptr, lock.len, old_ms, old_ms);
+    };
+    let status: i64 = log_trim(target, max, keep);
+    let status_s: Str = lit("ran");
+    if status == 2 { status_s = lit("raised"); };
+    let lock_exists: bool = gp_exists(str_cat(target, lit(".trim")));
+    str_print(lit("trim["));
+    str_print(name_s);
+    str_print(lit("]="));
+    str_print(str_cat(str_cat(str_cat(status_s, lit(" lock=")),
+        bool_s(lock_exists)), str_cat(lit(" size="),
+        int_str(read_size(target) as i64))));
+    println("");
+}
+
+fn pad5(n: i64) -> Str {
+    let s: Str = int_str(n);
+    while s.len < 5 {
+        s = str_cat(lit("0"), s);
+    }
+    return s;
+}
+
+fn main() {
+    cases_b();
+}

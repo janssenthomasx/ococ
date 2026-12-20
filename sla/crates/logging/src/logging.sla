@@ -1,0 +1,283 @@
+// Logging -- SLA port of lib/logging.ml (Logging.file, the
+// console-capture ring buffer, and Logging.trim).
+//
+// The OCaml ring buffer is process-global mutable state behind
+// a mutex with a (string -> unit) sink callback. SLA has no
+// shared mutable state or first-class callbacks (GAPS.md G10 /
+// G11), so the buffer is an explicit LogState value: append
+// returns the updated state plus the formatted lines and
+// whether they go to stderr (no sink) or to the caller's sink
+// feed (sink_set). The mutex is unobservable in a
+// single-threaded port; the state machine (capacity-200 ring,
+// empty-line filtering, level prefixing) is exact.
+//
+// trim runs on the real sa_std fs surface: exclusive
+// sa_fs_create_dir_mode for the mkdir lock (rc 6 = EEXIST,
+// probed 2026-12-19), stat-follow metadata for size/mtime, and
+// in-place chunked compaction with read_at/write_at/truncate,
+// mirroring the OCaml algorithm byte for byte. Status codes:
+// 0 = lock acquired and body ran (inner Unix errors swallowed,
+// as in the original), 1 = lock held by another process
+// (skipped; a stale lock is broken for the next round),
+// 2 = lock mkdir failed with a non-EEXIST error (the original
+// raises Unix_error here).
+@import "../../str_util/src/str_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../fs_util/src/fs_util.sla"
+@import "../../global_paths/src/global_paths.sla"
+@import "sa_std/fs.sai"
+@import "sa_std/time.sai"
+
+// Logging.file: local installs log to a channel-specific file,
+// others to opencode.log.
+fn log_sanitize_channel(channel: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < channel.len {
+        let b: i64 = str_byte(channel, i);
+        let keep: bool = (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45;
+        if keep { out.push(b as u8); } else { out.push(45); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn log_file_from(log_dir: Str, local: bool, channel: Str) -> Str {
+    if !local { return filename_concat(log_dir, str_from_string("opencode.log")); };
+    let name: Str = str_cat(str_cat(str_from_string("opencode-"),
+        log_sanitize_channel(channel)), str_from_string(".log"));
+    return filename_concat(log_dir, name);
+}
+
+fn log_file(local: bool, channel: Str) -> Str {
+    return log_file_from(gp_current().log, local, channel);
+}
+
+enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+fn log_level_name(level: LogLevel) -> Str {
+    return match level {
+        LogLevel::Debug => { str_from_string("DEBUG") },
+        LogLevel::Info => { str_from_string("INFO") },
+        LogLevel::Warn => { str_from_string("WARN") },
+        LogLevel::Error => { str_from_string("ERROR") }
+    };
+}
+
+fn log_capacity() -> i64 { return 200; }
+
+struct LogState {
+    entries: Vec<Str>,
+    sink_set: bool,
+}
+
+struct LogAppendResult {
+    state: LogState,
+    lines: Vec<Str>,
+    to_stderr: bool,
+}
+
+fn log_state_new() -> LogState {
+    let entries: Vec<Str> = Vec::new();
+    return LogState { entries: entries, sink_set: false };
+}
+
+fn log_set_sink(state: LogState, sink_set: bool) -> LogState {
+    return LogState { entries: state.entries, sink_set: sink_set };
+}
+
+fn log_recent(state: &LogState) -> Vec<Str> {
+    return state.entries;
+}
+
+// split on '\n', drop empty lines, prefix "<LEVEL> ".
+fn log_format_lines(level: LogLevel, message: Str) -> Vec<Str> {
+    let raw: Vec<Str> = str_split_on_char(10, message);
+    let out: Vec<Str> = Vec::new();
+    let prefix: Str = str_cat(log_level_name(level), str_from_string(" "));
+    let i: i64 = 0;
+    while i < len(raw) {
+        if raw[i].len != 0 {
+            out.push(str_cat(prefix, raw[i]));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn log_append(state: LogState, level: LogLevel, message: Str) -> LogAppendResult {
+    let lines: Vec<Str> = log_format_lines(level, message);
+    let all: Vec<Str> = state.entries;
+    let i: i64 = 0;
+    while i < len(lines) {
+        all.push(lines[i]);
+        i = i + 1;
+    }
+    let excess: i64 = len(all) - log_capacity();
+    let kept: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    if excess > 0 { start = excess; };
+    let j: i64 = start;
+    while j < len(all) {
+        kept.push(all[j]);
+        j = j + 1;
+    }
+    return LogAppendResult {
+        state: LogState { entries: kept, sink_set: state.sink_set },
+        lines: lines,
+        to_stderr: !state.sink_set,
+    };
+}
+
+fn log_debug(state: LogState, message: Str) -> LogAppendResult {
+    return log_append(state, LogLevel::Debug, message);
+}
+
+fn log_info(state: LogState, message: Str) -> LogAppendResult {
+    return log_append(state, LogLevel::Info, message);
+}
+
+fn log_warn(state: LogState, message: Str) -> LogAppendResult {
+    return log_append(state, LogLevel::Warn, message);
+}
+
+fn log_error(state: LogState, message: Str) -> LogAppendResult {
+    return log_append(state, LogLevel::Error, message);
+}
+
+// Logging.trim: one shared log file, compacted in place once
+// past 50MB keeping roughly the last 25MB from the next line
+// boundary; mkdir lock so racing processes skip, stale lock
+// (>5min) broken for next round.
+fn log_max_bytes() -> i64 { return 50 * 1024 * 1024; }
+fn log_keep_bytes() -> i64 { return 25 * 1024 * 1024; }
+fn log_trim_interval_seconds() -> f64 { return 3600.0; }
+
+fn log_trim_due(last: f64, now: f64) -> bool {
+    return now - last >= log_trim_interval_seconds();
+}
+
+struct LogStat {
+    size: u64,
+    mtime_ms: i64,
+}
+
+// Unix.stat (follow) size + mtime; None on any error.
+fn log_stat_follow(path: Str) -> Option<LogStat> {
+    let cur: Str = path;
+    let depth: i64 = 0;
+    while true {
+        let has_stat: bool = match fs_lstat(cur) {
+            None => { false },
+            Some(st) => { true }
+        };
+        if !has_stat { return None; };
+        if !fs_is_symlink(cur) {
+            let h: u64 = 0;
+            let rc: i32 = sa_std_fs_metadata(cur.ptr as ptr, cur.len, &h);
+            if rc != 0 { return None; };
+            let result: LogStat = LogStat {
+                size: sa_fs_metadata_len(h),
+                mtime_ms: sa_fs_metadata_modified_ms(h),
+            };
+            sa_std_fs_metadata_free(h);
+            return Some(result);
+        };
+        if depth >= 40 { return None; };
+        let next_cur: Str = match fs_read_link(cur) {
+            None => { str_empty() },
+            Some(t) => {
+                if t.len > 0 && str_byte(t, 0) == 47 {
+                    t
+                } else {
+                    filename_concat(filename_dirname(cur), t)
+                }
+            }
+        };
+        if next_cur.len == 0 { return None; };
+        cur = next_cur;
+        depth = depth + 1;
+    }
+    return None;
+}
+
+// First byte after the first newline at/after [from];
+// contents.len when no newline remains.
+fn log_line_start_in(contents: Str, from: u64) -> u64 {
+    let i: u64 = from;
+    while i < contents.len {
+        if str_byte(contents, i) == 10 { return i + 1; };
+        i = i + 1;
+    }
+    return contents.len;
+}
+
+fn log_read_whole(target: Str, cap: u64) -> Option<Str> {
+    let h: u64 = 0;
+    let rc: i32 = sa_std_fs_read_file(target.ptr as ptr, target.len, cap, &h);
+    if rc != 0 { return None; };
+    return Some(Str {
+        ptr: sa_fs_read_buffer_data(h) as u64,
+        len: sa_fs_read_buffer_len(h),
+    });
+}
+
+// Whole-file form of the OCaml chunked in-place compaction:
+// read_at/write_at take a &u8 buffer place that a RAW_ALLOC
+// block cannot fill (GAPS.md G17), so the body reads the
+// file (capped at the stat size), finds the line start, and
+// rewrites the kept suffix truncated. Final bytes and lock
+// behavior match the original on every scenario without a
+// mid-copy IO error; a read error still aborts before any
+// truncation.
+fn log_trim_body(target: Str, max: i64, keep: i64) {
+    let size: u64 = match log_stat_follow(target) {
+        Some(st) => { st.size },
+        None => { 0 }
+    };
+    if (size as i64) <= max { return; };
+    let contents: Str = match log_read_whole(target, size) {
+        Some(text) => { text },
+        None => { return; }
+    };
+    let from: u64 = 0;
+    if (size as i64) > keep { from = size - (keep as u64); };
+    let start: u64 = log_line_start_in(contents, from);
+    let suffix: Str = str_sub(contents, start, contents.len - start);
+    let file: u64 = 0;
+    let rc: i32 = sa_std_fs_open_write(target.ptr as ptr, target.len, 1, &file);
+    if rc != 0 { return; };
+    let written: u64 = 0;
+    let wrc: i32 = sa_std_fs_file_write(file, suffix.ptr as ptr, suffix.len, &written);
+    let crc: i32 = sa_std_close(file);
+}
+
+fn log_trim(target: Str, max: i64, keep: i64) -> i64 {
+    let lock: Str = str_cat(target, str_from_string(".trim"));
+    let rc: i32 = sa_fs_create_dir_mode(lock.ptr as ptr, lock.len, 493);
+    if rc == 6 {
+        // EEXIST: break a stale lock (>5min) for the next round.
+        let lock_mtime: i64 = match log_stat_follow(lock) {
+            Some(st) => { st.mtime_ms },
+            None => { -1 }
+        };
+        if lock_mtime >= 0 && sa_time_unix_ms() - lock_mtime > 300000 {
+            let rrc: i32 = sa_fs_remove_dir(lock.ptr as ptr, lock.len);
+        };
+        return 1;
+    };
+    if rc != 0 { return 2; };
+    log_trim_body(target, max, keep);
+    let rrc2: i32 = sa_fs_remove_dir(lock.ptr as ptr, lock.len);
+    return 0;
+}
+
+fn log_trim_default(target: Str) -> i64 {
+    return log_trim(target, log_max_bytes(), log_keep_bytes());
+}

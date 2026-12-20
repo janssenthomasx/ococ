@@ -1,0 +1,4 @@
+name = "logging"
+deps = ["str_util", "filename_util", "fs_util", "global_paths"]
+entry = "src/logging.sla"
+oracle = "lib/logging.ml"

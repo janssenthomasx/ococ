@@ -83,4 +83,5 @@ members = [
     "push_crypto",
     "config_discovery",
     "config_watch",
+    "logging",
 ]
