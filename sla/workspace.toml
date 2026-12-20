@@ -220,4 +220,7 @@ members = [
     "tool_hooks",
     "compaction",
     "server_events",
+    "tui_util",
+    "migrations",
+    "provider_responses",
 ]

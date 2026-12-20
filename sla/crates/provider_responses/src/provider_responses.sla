@@ -1,0 +1,5675 @@
+// Provider_responses -- SLA port of lib/provider_responses.ml
+// (OpenAI Responses protocol adapter: request lowering to the
+// /responses body, usage mapping, and the stream parser state
+// machine over response.* events, incl. hosted items, custom
+// (freeform) tool calls, compaction and provider-failure
+// classification).
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - OCaml string -> Str (str_util); string list -> Vec<Str>;
+//     Message.json -> Json (message crate); Json.t -> JsonT
+//     (json crate, Number keeps source text).
+//   - Provider_openai.tool/tool_call/message/tool_choice/error
+//     -> PrTool/PrToolCall/PrMessage (kind-tagged)/PrToolChoice/
+//     PrError face mirrors (provider_openai is not ported yet;
+//     its used helpers obj/str/opt_field/field/string_field/
+//     float_field/int_field/json_to_string/native_header/
+//     sum_tokens/classify/framing_error are mirrored locally,
+//     classify on top of the provider_error crate exactly as
+//     the original layers on Provider_error).
+//   - Ai_core.Media.asset -> PrAsset { kind, data, provider,
+//     media_type } (kind 0=Bytes 1=Base64 2=Url 3=Ref; data is
+//     the bytes/base64/url/id payload, media_type is
+//     asset.media_type; the source-declared media_type and
+//     url expires_at are never read by this module).
+//     Ai_core.Content_part.t -> PrPart. Media.inl and
+//     Media.is_base64 are mirrored locally; Mime.essence is
+//     the mime crate's mime_essence.
+//   - Ai_freeform.custom/tool -> AfCustom/AfTool (ai_freeform
+//     crate: af_resolve/af_description/af_grammar/af_to_raw/
+//     af_parse/af_stream_start/af_stream_delta/af_stream_end,
+//     af_format_g for Printf "%g", af_float_of_string).
+//   - Turn.event/usage/native/finish -> PrEvent (kind-tagged,
+//     native as PrNative { has, fields }) / PrUsage (f64
+//     fields as Option<u64> bit patterns) / finish reason kind
+//     + raw. Turn.reported_billing and Turn.with_raw are
+//     mirrored locally. Stream.Json.parse_opt /
+//     Stream.parse_all -> the turn crate's tn_parse_opt /
+//     tn_parse_all mirrors of lib/stream.ml (the stream crate
+//     itself cannot be imported beside ai_freeform: both
+//     define u64_bitlen).
+//   - OCaml failwith in lowering (invalid media/detail,
+//     native-tool rejection, compaction replay, hosted-tool
+//     validation, unknown tool choice) and Ai_freeform.to_raw
+//     header raises -> PrRaise { raised, error } /
+//     PrJsonRes { raised, error, value } results carrying the
+//     exact Failure message instead of raising.
+//   - Parser Hashtbls -> assoc Vecs (insertion order). The
+//     original's fold order over text_open/reasoning_open is
+//     hash order (unspecified); the port closes in insertion
+//     order where the original folds, and sorts where the
+//     original sorts (response finish). The global
+//     mint_counter ref is an injected seed: PrParser.mint is
+//     seeded by the caller with the counter's current value
+//     and pr_parse_sse reports the advanced value in
+//     PrEventsResult.mint, so a host threading the seed
+//     observes the identical id sequence.
+//   - List-building entry points append into a caller-owned
+//     Vec (out parameter) so built aggregates are written at
+//     their destination index rather than push-copied through
+//     returns; removals shift in place and pop.
+//   - Tool schema/native, hosted tools/items, tool-call
+//     input and native metadata entries ride as JSON text
+//     and are re-parsed at use (fn-size guard, GAPS
+//     AE3-provider_responses-3); PrTool freeform is flattened
+//     into kind/text/has_field/field scalars.
+@import "../../str_util/src/str_util.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../message/src/message.sla";
+@import "../../json/src/json.sla";
+@import "../../mime/src/mime.sla";
+@import "../../ai_freeform/src/ai_freeform.sla";
+@import "../../provider_error/src/provider_error.sla";
+@import "../../turn/src/turn.sla";
+
+fn pr_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn pr_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn pr_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn pr_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn pr_eq(a: Str, b: string) -> bool {
+    return str_equal(a, pr_s(b));
+}
+
+fn pr_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn pr_int_str(v: i64) -> Str {
+    if v == 0 { return pr_s("0"); };
+    let neg: bool = v < 0;
+    let mag: u64 = 0;
+    if neg {
+        mag = (0 - (v + 1)) as u64 + 1;
+    } else {
+        mag = v as u64;
+    };
+    let digits: Str = pr_s("0123456789");
+    let out: Str = pr_s("");
+    while mag > 0 {
+        out = str_cat(pr_sub(digits, (mag % 10) as i64, 1), out);
+        mag = mag / 10;
+    }
+    if neg { return str_cat(pr_s("-"), out); };
+    return out;
+}
+
+// Printf %S quoting (with surrounding double quotes).
+fn pr_quote_s(s: Str) -> Str {
+    let out: Str = pr_s("\"");
+    let i: i64 = 0;
+    while i < pr_len(s) {
+        let c: i64 = pr_byte(s, i);
+        if c == 34 { out = str_cat(out, pr_s("\\\"")); }
+        else if c == 92 { out = str_cat(out, pr_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, pr_s("\\n")); }
+        else if c == 13 { out = str_cat(out, pr_s("\\r")); }
+        else if c == 9 { out = str_cat(out, pr_s("\\t")); }
+        else if c >= 32 && c <= 126 { out = str_cat(out, pr_sub(s, i, 1)); }
+        else {
+            let d: Str = pr_int_str(c);
+            if c < 10 { d = str_cat(pr_s("00"), d); }
+            else if c < 100 { d = str_cat(pr_s("0"), d); };
+            out = str_cat(out, str_cat(pr_s("\\"), d));
+        };
+        i = i + 1;
+    }
+    return str_cat(out, pr_s("\""));
+}
+
+fn pr_starts(s: Str, prefix: string) -> bool {
+    let p: Str = pr_s(prefix);
+    if s.len < p.len { return false; };
+    return str_equal(pr_sub(s, 0, pr_len(p)), p);
+}
+
+fn pr_index_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = 0;
+    while i < pr_len(s) {
+        if pr_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pr_trim(s: Str) -> Str {
+    let start: i64 = 0;
+    let stop: i64 = pr_len(s);
+    while start < stop {
+        let c: i64 = pr_byte(s, start);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 {
+            start = start + 1;
+        } else {
+            break;
+        };
+    }
+    while stop > start {
+        let c: i64 = pr_byte(s, stop - 1);
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 {
+            stop = stop - 1;
+        } else {
+            break;
+        };
+    }
+    return pr_sub(s, start, stop - start);
+}
+
+// OCaml String.compare: byte lexicographic, shorter first.
+fn pr_str_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = pr_len(a);
+    if pr_len(b) < n { n = pr_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        let d: i64 = pr_byte(a, i) - pr_byte(b, i);
+        if d != 0 { return d; };
+        i = i + 1;
+    }
+    return pr_len(a) - pr_len(b);
+}
+
+fn pr_sort_strs(ids: &Vec<Str>) {
+    let i: i64 = 1;
+    while i < len(ids) {
+        let v: Str = ids[i];
+        let j: i64 = i - 1;
+        while j >= 0 && pr_str_compare(ids[j], v) > 0 {
+            ids[j + 1] = ids[j];
+            j = j - 1;
+        }
+        ids[j + 1] = v;
+        i = i + 1;
+    }
+}
+
+fn pr_mem_str(name: Str, names: &Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(names) {
+        if str_equal(names[i], name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pr_id_in(ids: &Vec<Str>, id: Str) -> bool {
+    return pr_mem_str(id, ids);
+}
+
+fn pr_ids_remove(ids: &Vec<Str>, id: Str) {
+    let i: i64 = 0;
+    while i < len(ids) {
+        if str_equal(ids[i], id) {
+            let j: i64 = i;
+            while j + 1 < len(ids) {
+                ids[j] = ids[j + 1];
+                j = j + 1;
+            }
+            let _popped: Str = ids.pop().unwrap();
+        } else {
+            i = i + 1;
+        };
+    }
+}
+
+// int_of_string_opt (OCaml grammar: sign, 0x/0o/0b, underscores
+// after the first digit; 63-bit range).
+struct PrIntRes {
+    ok: bool,
+    value: i64,
+}
+
+fn pr_digit_val(b: i64, radix: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if radix == 16 && b >= 97 && b <= 102 { return b - 87; };
+    if radix == 16 && b >= 65 && b <= 70 { return b - 55; };
+    return -1;
+}
+
+fn pr_int_of_string_opt(s: Str) -> PrIntRes {
+    let n: i64 = pr_len(s);
+    if n == 0 { return PrIntRes { ok: false, value: 0 }; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if pr_byte(s, 0) == 45 { neg = true; i = 1; }
+    else if pr_byte(s, 0) == 43 { i = 1; };
+    if i >= n { return PrIntRes { ok: false, value: 0 }; };
+    let radix: i64 = 10;
+    if i + 1 < n && pr_byte(s, i) == 48 {
+        let c: i64 = pr_byte(s, i + 1);
+        if c == 120 || c == 88 { radix = 16; i = i + 2; }
+        else if c == 111 || c == 79 { radix = 8; i = i + 2; }
+        else if c == 98 || c == 66 { radix = 2; i = i + 2; };
+    };
+    if i >= n { return PrIntRes { ok: false, value: 0 }; };
+    if pr_digit_val(pr_byte(s, i), radix) < 0 {
+        return PrIntRes { ok: false, value: 0 };
+    };
+    let acc: u64 = 0;
+    let overflow: bool = false;
+    while i < n {
+        let c: i64 = pr_byte(s, i);
+        if c == 95 {
+            i = i + 1;
+            continue;
+        };
+        let d: i64 = pr_digit_val(c, radix);
+        if d < 0 || d >= radix {
+            return PrIntRes { ok: false, value: 0 };
+        };
+        if acc > (18446744073709551615 - (d as u64)) / (radix as u64) {
+            overflow = true;
+        } else if !overflow {
+            acc = acc * (radix as u64) + (d as u64);
+        };
+        i = i + 1;
+    }
+    let limit: u64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    if overflow || acc > limit {
+        return PrIntRes { ok: false, value: 0 };
+    };
+    if neg {
+        if acc == 4611686018427387904 {
+            return PrIntRes { ok: true, value: 0 - 4611686018427387904 };
+        };
+        return PrIntRes { ok: true, value: 0 - (acc as i64) };
+    };
+    return PrIntRes { ok: true, value: acc as i64 };
+}
+
+// ---------- constants ----------
+
+fn pr_adapter() -> Str { return pr_s("openai-responses"); }
+fn pr_name() -> Str { return pr_s("OpenAI Responses"); }
+fn pr_default_base_url() -> Str { return pr_s("https://api.openai.com/v1"); }
+fn pr_path() -> Str { return pr_s("/responses"); }
+
+// ---------- raise / json result ----------
+
+struct PrRaise {
+    raised: bool,
+    error: Str,
+}
+
+fn pr_ok() -> PrRaise {
+    return PrRaise { raised: false, error: pr_s("") };
+}
+
+fn pr_fail(message: Str) -> PrRaise {
+    return PrRaise { raised: true, error: message };
+}
+
+struct PrJsonRes {
+    raised: bool,
+    error: Str,
+    value: Json,
+}
+
+fn pr_json_ok(value: Json) -> PrJsonRes {
+    return PrJsonRes { raised: false, error: pr_s(""), value: value };
+}
+
+fn pr_json_fail(message: Str) -> PrJsonRes {
+    return PrJsonRes { raised: true, error: message, value: Json::Null };
+}
+
+// ---------- Json helpers (Provider_openai face) ----------
+
+fn pr_json_tag(j: &Json) -> i64 {
+    return match j {
+        Json::Null => { 0 },
+        Json::Bool(_) => { 1 },
+        Json::Int(_) => { 2 },
+        Json::Float(_) => { 3 },
+        Json::Text(_) => { 4 },
+        Json::Arr(_) => { 5 },
+        Json::Obj(_) => { 6 }
+    };
+}
+
+fn pr_json_clone_items(items: &Vec<Json>, out: &Vec<Json>) {
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(pr_json_clone(&items[i]));
+        i = i + 1;
+    }
+}
+
+fn pr_json_clone_fields(fields: &Vec<JsonField>, out: &Vec<JsonField>) {
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField {
+            key: fields[i].key,
+            value: pr_json_clone(&fields[i].value),
+        });
+        i = i + 1;
+    }
+}
+
+fn pr_json_clone(j: &Json) -> Json {
+    return match j {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(v) => { Json::Int(v) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(s) => { Json::Text(s) },
+        Json::Arr(items) => {
+            let out: Vec<Json> = Vec::new();
+            pr_json_clone_items(&items, &out);
+            Json::Arr(out)
+        },
+        Json::Obj(fields) => {
+            let out: Vec<JsonField> = Vec::new();
+            pr_json_clone_fields(&fields, &out);
+            Json::Obj(out)
+        }
+    };
+}
+
+fn pr_fields_clone(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    pr_json_clone_fields(fields, &out);
+    return out;
+}
+
+fn pr_obj(fields: Vec<JsonField>) -> Json {
+    return Json::Obj(fields);
+}
+
+fn pr_str(s: Str) -> Json {
+    return Json::Text(s);
+}
+
+fn pr_jf(fields: &Vec<JsonField>, key: string, value: Json) {
+    fields.push(JsonField { key: pr_s(key), value: value });
+}
+
+fn pr_jf_str(fields: &Vec<JsonField>, key: string, value: string) {
+    pr_jf(fields, key, Json::Text(pr_s(value)));
+}
+
+fn pr_jf_key(fields: &Vec<JsonField>, key: Str, value: Json) {
+    fields.push(JsonField { key: key, value: value });
+}
+
+// opt_field: appends (name, value) at the end when present.
+fn pr_opt_field(fields: &Vec<JsonField>, name: string, value: Option<Json>) {
+    match value {
+        Some(v) => { pr_jf(fields, name, v); },
+        None => { }
+    }
+}
+
+fn pr_field_idx(fields: &Vec<JsonField>, name: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+struct PrOptJson {
+    has: bool,
+    value: Json,
+}
+
+fn pr_no_json() -> PrOptJson {
+    return PrOptJson { has: false, value: Json::Null };
+}
+
+fn pr_field(name: string, json: &Json) -> PrOptJson {
+    return pr_field_str(pr_s(name), json);
+}
+
+fn pr_field_str(name: Str, json: &Json) -> PrOptJson {
+    return match json {
+        Json::Obj(fields) => {
+            let idx: i64 = pr_field_idx(&fields, name);
+            if idx < 0 {
+                pr_no_json()
+            } else {
+                PrOptJson {
+                    has: true,
+                    value: pr_json_clone(&fields[idx].value),
+                }
+            }
+        },
+        _ => { pr_no_json() }
+    };
+}
+
+fn pr_assoc(name: Str, fields: &Vec<JsonField>) -> PrOptJson {
+    let idx: i64 = pr_field_idx(fields, name);
+    if idx < 0 { return pr_no_json(); };
+    return PrOptJson {
+        has: true,
+        value: pr_json_clone(&fields[idx].value),
+    };
+}
+
+fn pr_string_field(name: string, json: &Json) -> Option<Str> {
+    let found: PrOptJson = pr_field(name, json);
+    if !found.has { return None; };
+    return match found.value {
+        Json::Text(s) => { Some(s) },
+        _ => { None }
+    };
+}
+
+fn pr_float_field(name: string, json: &Json) -> Option<u64> {
+    let found: PrOptJson = pr_field(name, json);
+    if !found.has { return None; };
+    return match found.value {
+        Json::Int(v) => { Some(f64_to_bits(v as f64)) },
+        Json::Float(bits) => { Some(bits) },
+        _ => { None }
+    };
+}
+
+fn pr_int_field(name: string, json: &Json) -> Option<i64> {
+    let found: PrOptJson = pr_field(name, json);
+    if !found.has { return None; };
+    return match found.value {
+        Json::Int(v) => { Some(v) },
+        Json::Float(bits) => { Some(af_int_of_float(f64_from_bits(bits))) },
+        _ => { None }
+    };
+}
+
+fn pr_json_is_null(j: &Json) -> bool {
+    return pr_json_tag(j) == 0;
+}
+
+fn pr_json_eq(a: &Json, b: &Json) -> bool {
+    let tag: i64 = pr_json_tag(a);
+    if tag != pr_json_tag(b) { return false; };
+    if tag == 0 { return true; };
+    if tag == 1 {
+        let av: bool = false;
+        let bv: bool = false;
+        match a { Json::Bool(v) => { av = v; }, _ => { } };
+        match b { Json::Bool(v) => { bv = v; }, _ => { } };
+        return av == bv;
+    };
+    if tag == 2 {
+        let av: i64 = 0;
+        let bv: i64 = 0;
+        match a { Json::Int(v) => { av = v; }, _ => { } };
+        match b { Json::Int(v) => { bv = v; }, _ => { } };
+        return av == bv;
+    };
+    if tag == 3 {
+        let av: u64 = 0;
+        let bv: u64 = 0;
+        match a { Json::Float(v) => { av = v; }, _ => { } };
+        match b { Json::Float(v) => { bv = v; }, _ => { } };
+        // OCaml float equality: NaN != NaN, +0. = -0.
+        return f64_from_bits(av) == f64_from_bits(bv);
+    };
+    if tag == 4 {
+        let av: Str = pr_s("");
+        let bv: Str = pr_s("");
+        match a { Json::Text(v) => { av = v; }, _ => { } };
+        match b { Json::Text(v) => { bv = v; }, _ => { } };
+        return str_equal(av, bv);
+    };
+    if tag == 5 {
+        let ai: Vec<Json> = Vec::new();
+        let bi: Vec<Json> = Vec::new();
+        match a { Json::Arr(v) => { ai = v; }, _ => { } };
+        match b { Json::Arr(v) => { bi = v; }, _ => { } };
+        if len(ai) != len(bi) { return false; };
+        let i: i64 = 0;
+        while i < len(ai) {
+            if !pr_json_eq(&ai[i], &bi[i]) { return false; };
+            i = i + 1;
+        }
+        return true;
+    };
+    let af: Vec<JsonField> = Vec::new();
+    let bf: Vec<JsonField> = Vec::new();
+    match a { Json::Obj(v) => { af = v; }, _ => { } };
+    match b { Json::Obj(v) => { bf = v; }, _ => { } };
+    if len(af) != len(bf) { return false; };
+    let i: i64 = 0;
+    while i < len(af) {
+        if !str_equal(af[i].key, bf[i].key) { return false; };
+        if !pr_json_eq(&af[i].value, &bf[i].value) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Printf "%.1f" for integer-valued floats (the only floats
+// json_to_string routes here): exact decimal digits of the
+// integer value plus ".0"; inf/nan spell as C printf does.
+fn pr_digits_double(digits: &Vec<i64>) {
+    let carry: i64 = 0;
+    let i: i64 = 0;
+    while i < len(digits) {
+        let v: i64 = digits[i] * 2 + carry;
+        digits[i] = v % 10;
+        carry = v / 10;
+        i = i + 1;
+    }
+    if carry > 0 { digits.push(carry); };
+}
+
+fn pr_digits_halve(digits: &Vec<i64>) {
+    let carry: i64 = 0;
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        let v: i64 = carry * 10 + digits[i];
+        digits[i] = v / 2;
+        carry = v % 2;
+        i = i - 1;
+    }
+    while len(digits) > 1 && digits[len(digits) - 1] == 0 {
+        let _p: i64 = digits.pop().unwrap();
+    }
+}
+
+fn pr_format_f1(bits: u64) -> Str {
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac != 0 {
+            if neg { return pr_s("-nan"); };
+            return pr_s("nan");
+        };
+        if neg { return pr_s("-inf"); };
+        return pr_s("inf");
+    };
+    let parts: AfParts = af_f64_parts(f64_from_bits(bits));
+    let digits: Vec<i64> = Vec::new();
+    let m: u64 = parts.m;
+    if m == 0 { digits.push(0); };
+    while m > 0 {
+        digits.push((m % 10) as i64);
+        m = m / 10;
+    }
+    let i: i64 = 0;
+    while i < parts.e {
+        pr_digits_double(&digits);
+        i = i + 1;
+    }
+    let k: i64 = 0;
+    while k < 0 - parts.e {
+        pr_digits_halve(&digits);
+        k = k + 1;
+    }
+    let out: Str = pr_s("");
+    if neg { out = str_cat(out, pr_s("-")); };
+    let j: i64 = len(digits) - 1;
+    while j >= 0 {
+        let b: Vec<u8> = Vec::new();
+        b.push((48 + digits[j]) as u8);
+        out = str_cat(out, str_from_vec(b));
+        j = j - 1;
+    }
+    return str_cat(out, pr_s(".0"));
+}
+
+// Json.to_string string quoting (lib/json.ml escape_into).
+fn pr_json_quote(s: Str) -> Str {
+    let out: Str = pr_s("\"");
+    let i: i64 = 0;
+    while i < pr_len(s) {
+        let c: i64 = pr_byte(s, i);
+        if c == 34 { out = str_cat(out, pr_s("\\\"")); }
+        else if c == 92 { out = str_cat(out, pr_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, pr_s("\\n")); }
+        else if c == 13 { out = str_cat(out, pr_s("\\r")); }
+        else if c == 9 { out = str_cat(out, pr_s("\\t")); }
+        else if c == 8 { out = str_cat(out, pr_s("\\b")); }
+        else if c == 12 { out = str_cat(out, pr_s("\\f")); }
+        else if c < 32 {
+            let hex: Str = pr_s("0123456789abcdef");
+            out = str_cat(out, pr_s("\\u00"));
+            out = str_cat(out, pr_sub(hex, c / 16, 1));
+            out = str_cat(out, pr_sub(hex, c % 16, 1));
+        } else {
+            out = str_cat(out, pr_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return str_cat(out, pr_s("\""));
+}
+
+fn pr_json_to_string_item(j: &Json) -> Str {
+    return pr_json_to_string(j);
+}
+
+fn pr_json_to_string_field(f: &JsonField) -> Str {
+    let out: Str = pr_json_quote(f.key);
+    out = str_cat(out, pr_s(":"));
+    return str_cat(out, pr_json_to_string(&f.value));
+}
+
+// Provider_openai.json_to_string.
+fn pr_json_to_string(j: &Json) -> Str {
+    return match j {
+        Json::Null => { pr_s("null") },
+        Json::Bool(b) => { if b { pr_s("true") } else { pr_s("false") } },
+        Json::Int(v) => { pr_int_str(v) },
+        Json::Float(bits) => {
+            let f: f64 = f64_from_bits(bits);
+            if af_is_integer(f) {
+                pr_format_f1(bits)
+            } else {
+                af_format_g(f)
+            }
+        },
+        Json::Text(s) => { pr_json_quote(s) },
+        Json::Arr(items) => {
+            let out: Str = pr_s("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, pr_s(",")); };
+                out = str_cat(out, pr_json_to_string_item(&items[i]));
+                i = i + 1;
+            }
+            str_cat(out, pr_s("]"))
+        },
+        Json::Obj(fields) => {
+            let out: Str = pr_s("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, pr_s(",")); };
+                out = str_cat(out, pr_json_to_string_field(&fields[i]));
+                i = i + 1;
+            }
+            str_cat(out, pr_s("}"))
+        }
+    };
+}
+
+// Message.json <-> Json.t (JsonT).
+fn pr_json_of_message_items(items: &Vec<Json>, out: &Vec<JsonT>) {
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(pr_json_of_message(&items[i]));
+        i = i + 1;
+    }
+}
+
+fn pr_json_of_message_fields(fields: &Vec<JsonField>, out: &Vec<JsonTField>) {
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField {
+            key: fields[i].key,
+            value: pr_json_of_message(&fields[i].value),
+        });
+        i = i + 1;
+    }
+}
+
+fn pr_json_of_message(j: &Json) -> JsonT {
+    return match j {
+        Json::Null => { JsonT::JNull },
+        Json::Bool(b) => { JsonT::JBool(b) },
+        Json::Int(v) => { JsonT::JNumber(pr_int_str(v)) },
+        Json::Float(bits) => {
+            JsonT::JNumber(af_format_g(f64_from_bits(bits)))
+        },
+        Json::Text(s) => { JsonT::JString(s) },
+        Json::Arr(items) => {
+            let out: Vec<JsonT> = Vec::new();
+            pr_json_of_message_items(&items, &out);
+            JsonT::JArray(out)
+        },
+        Json::Obj(fields) => {
+            let out: Vec<JsonTField> = Vec::new();
+            pr_json_of_message_fields(&fields, &out);
+            JsonT::JObject(out)
+        }
+    };
+}
+
+fn pr_message_of_json_items(items: &Vec<JsonT>, out: &Vec<Json>) {
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(pr_message_of_json(&items[i]));
+        i = i + 1;
+    }
+}
+
+fn pr_message_of_json_fields(fields: &Vec<JsonTField>, out: &Vec<JsonField>) {
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField {
+            key: fields[i].key,
+            value: pr_message_of_json(&fields[i].value),
+        });
+        i = i + 1;
+    }
+}
+
+fn pr_message_of_json(j: &JsonT) -> Json {
+    return match j {
+        JsonT::JNull => { Json::Null },
+        JsonT::JBool(b) => { Json::Bool(b) },
+        JsonT::JNumber(n) => {
+            let parsed: PrIntRes = pr_int_of_string_opt(n);
+            if parsed.ok {
+                Json::Int(parsed.value)
+            } else {
+                let f: AfParse = af_float_of_string(n);
+                if f.ok {
+                    Json::Float(f.bits)
+                } else {
+                    Json::Float(f64_to_bits(0.0))
+                }
+            }
+        },
+        JsonT::JString(s) => { Json::Text(s) },
+        JsonT::JArray(items) => {
+            let out: Vec<Json> = Vec::new();
+            pr_message_of_json_items(&items, &out);
+            Json::Arr(out)
+        },
+        JsonT::JObject(fields) => {
+            let out: Vec<JsonField> = Vec::new();
+            pr_message_of_json_fields(&fields, &out);
+            Json::Obj(out)
+        }
+    };
+}
+
+// Provider_openai.native_header: first entry whose value has a
+// string "header" field, as Json.t.
+struct PrOptJsonT {
+    has: bool,
+    value: JsonT,
+}
+
+// Native metadata entries ride as JSON object text in
+// PrToolCall/PrReasoningPart/PrPart (fn-size guard: carrying
+// Vec<JsonField>/Json inside these aggregates inlines a deep
+// copy at every construction site). pr_native_entries parses
+// the text back to the entry list; the print/parse round trip
+// is exact for the string/object shapes read here.
+fn pr_native_entries(native_text: Str) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    match tn_parse_opt(native_text) {
+        Some(value) => {
+            match value {
+                Json::Obj(fields) => {
+                    let i: i64 = 0;
+                    while i < len(fields) {
+                        out.push(JsonField {
+                            key: fields[i].key,
+                            value: pr_json_clone(&fields[i].value),
+                        });
+                        i = i + 1;
+                    }
+                },
+                _ => { }
+            };
+        },
+        None => { }
+    };
+    return out;
+}
+
+fn pr_native_text_of(entries: &Vec<JsonField>) -> Str {
+    let fields: Vec<JsonField> = Vec::new();
+    pr_json_clone_fields(entries, &fields);
+    let obj: Json = Json::Obj(fields);
+    return pr_json_to_string(&obj);
+}
+
+fn pr_native_header(has_native: bool, native_text: Str) -> PrOptJsonT {
+    if !has_native {
+        return PrOptJsonT { has: false, value: JsonT::JNull };
+    };
+    let native: Vec<JsonField> = pr_native_entries(native_text);
+    let i: i64 = 0;
+    while i < len(native) {
+        let header: PrOptJson = pr_field("header", &native[i].value);
+        if header.has {
+            match header.value {
+                Json::Text(_) => {
+                    return PrOptJsonT {
+                        has: true,
+                        value: pr_json_of_message(&header.value),
+                    };
+                },
+                _ => { }
+            };
+        };
+        i = i + 1;
+    }
+    return PrOptJsonT { has: false, value: JsonT::JNull };
+}
+
+// ---------- core types ----------
+
+// input_schema / native ride as JSON text (fn-size guard,
+// same pattern as native metadata above); pr_tool_schema_*
+// and pr_tool_native_json parse them back at use.
+struct PrTool {
+    name: Str,
+    description: Str,
+    schema_text: Str,
+    has_async: bool,
+    async_: bool,
+    has_native: bool,
+    native_text: Str,
+    has_freeform: bool,
+    freeform_kind: i64,
+    freeform_text: Str,
+    freeform_has_field: bool,
+    freeform_field: Str,
+}
+
+fn pr_tool_format(tool: &PrTool) -> AfFormat {
+    return AfFormat {
+        kind: tool.freeform_kind,
+        text: tool.freeform_text,
+        has_field: tool.freeform_has_field,
+        field: tool.freeform_field,
+    };
+}
+
+fn pr_tool_blank() -> PrTool {
+    return PrTool {
+        name: pr_s(""),
+        description: pr_s(""),
+        schema_text: pr_s("null"),
+        has_async: false,
+        async_: false,
+        has_native: false,
+        native_text: pr_s(""),
+        has_freeform: false,
+        freeform_kind: 0,
+        freeform_text: pr_s(""),
+        freeform_has_field: false,
+        freeform_field: pr_s(""),
+    };
+}
+
+fn pr_tool_copy(t: &PrTool) -> PrTool {
+    let out: PrTool = pr_tool_blank();
+    out.name = t.name;
+    out.description = t.description;
+    out.schema_text = t.schema_text;
+    out.has_async = t.has_async;
+    out.async_ = t.async_;
+    out.has_native = t.has_native;
+    out.native_text = t.native_text;
+    out.has_freeform = t.has_freeform;
+    out.freeform_kind = t.freeform_kind;
+    out.freeform_text = t.freeform_text;
+    out.freeform_has_field = t.freeform_has_field;
+    out.freeform_field = t.freeform_field;
+    return out;
+}
+
+fn pr_tool_schema_json(tool: &PrTool) -> Json {
+    match tn_parse_opt(tool.schema_text) {
+        Some(value) => { return value; },
+        None => { return Json::Null; }
+    };
+    return Json::Null;
+}
+
+fn pr_tool_schema_jsont(tool: &PrTool) -> JsonT {
+    match jsonm_parse(tool.schema_text) {
+        Some(value) => { return value; },
+        None => { return JsonT::JNull; }
+    };
+    return JsonT::JNull;
+}
+
+fn pr_tool_native_json(tool: &PrTool) -> Json {
+    match tn_parse_opt(tool.native_text) {
+        Some(value) => { return value; },
+        None => { return Json::Null; }
+    };
+    return Json::Null;
+}
+
+struct PrToolCall {
+    id: Str,
+    name: Str,
+    input_text: Str,
+    has_native: bool,
+    native_text: Str,
+}
+
+fn pr_tool_call_blank() -> PrToolCall {
+    return PrToolCall {
+        id: pr_s(""),
+        name: pr_s(""),
+        input_text: pr_s("null"),
+        has_native: false,
+        native_text: pr_s(""),
+    };
+}
+
+
+// Ai_core.Media.asset mirror. kind: 0 Bytes, 1 Base64, 2 Url,
+// 3 Ref. data: bytes / base64 / url / id. provider: Ref only.
+struct PrAsset {
+    kind: i64,
+    data: Str,
+    provider: Str,
+    media_type: Str,
+}
+
+fn pr_asset_blank() -> PrAsset {
+    return PrAsset {
+        kind: 1,
+        data: pr_s(""),
+        provider: pr_s(""),
+        media_type: pr_s(""),
+    };
+}
+
+fn pr_asset_copy(a: &PrAsset) -> PrAsset {
+    return PrAsset {
+        kind: a.kind,
+        data: a.data,
+        provider: a.provider,
+        media_type: a.media_type,
+    };
+}
+
+// Ai_core.Content_part.t mirror.
+struct PrPart {
+    is_media: bool,
+    text: Str,
+    asset: PrAsset,
+    has_filename: bool,
+    filename: Str,
+    has_native: bool,
+    native_text: Str,
+}
+
+fn pr_part_text(text: Str) -> PrPart {
+    return PrPart {
+        is_media: false,
+        text: text,
+        asset: pr_asset_blank(),
+        has_filename: false,
+        filename: pr_s(""),
+        has_native: false,
+        native_text: pr_s(""),
+    };
+}
+
+
+
+struct PrReasoningPart {
+    text: Str,
+    has_native: bool,
+    native_text: Str,
+}
+
+
+// Provider_openai.message mirror. kind: 0 System,
+// 1 System_update, 2 User, 3 User_content, 4 Assistant,
+// 5 Tool_result, 6 Tool_result_content, 7 Assistant_content,
+// 8 Assistant_compaction, 9 Effort_update.
+struct PrMessage {
+    kind: i64,
+    text: Str,
+    parts: Vec<PrPart>,
+    has_reasoning: bool,
+    reasoning: Str,
+    reasoning_parts: Vec<PrReasoningPart>,
+    tool_calls: Vec<PrToolCall>,
+    id: Str,
+    has_id: bool,
+    provider: Str,
+    has_encrypted: bool,
+    encrypted: Str,
+    has_effort: bool,
+    effort: Str,
+}
+
+fn pr_message_blank(kind: i64) -> PrMessage {
+    return PrMessage {
+        kind: kind,
+        text: pr_s(""),
+        parts: Vec::new(),
+        has_reasoning: false,
+        reasoning: pr_s(""),
+        reasoning_parts: Vec::new(),
+        tool_calls: Vec::new(),
+        id: pr_s(""),
+        has_id: false,
+        provider: pr_s(""),
+        has_encrypted: false,
+        encrypted: pr_s(""),
+        has_effort: false,
+        effort: pr_s(""),
+    };
+}
+
+
+
+
+
+
+
+// Provider_openai.tool_choice mirror. kind: 0 Auto,
+// 1 None_choice, 2 Required, 3 Function.
+struct PrToolChoice {
+    kind: i64,
+    name: Str,
+}
+
+struct PrPair {
+    key: Str,
+    value: Str,
+}
+
+// OpenResponsesOptions mirror. Floats ride as f64 bits.
+struct PrOptions {
+    has_store: bool,
+    store: bool,
+    has_metadata: bool,
+    metadata: Vec<PrPair>,
+    safety_identifier: Option<Str>,
+    has_include_obfuscation: bool,
+    include_obfuscation: bool,
+    top_logprobs: Option<i64>,
+    reasoning_effort: Option<Str>,
+    reasoning_summary: Option<Str>,
+    has_include: bool,
+    include_: Vec<Str>,
+    text_verbosity: Option<Str>,
+    service_tier: Option<Str>,
+    truncation: Option<Str>,
+    has_allowed_tools: bool,
+    allowed_mode: Str,
+    allowed_names: Vec<Str>,
+    max_tool_calls: Option<i64>,
+    has_parallel_tool_calls: bool,
+    parallel_tool_calls: bool,
+}
+
+fn pr_default_options() -> PrOptions {
+    return PrOptions {
+        has_store: false,
+        store: false,
+        has_metadata: false,
+        metadata: Vec::new(),
+        safety_identifier: None,
+        has_include_obfuscation: false,
+        include_obfuscation: false,
+        top_logprobs: None,
+        reasoning_effort: None,
+        reasoning_summary: None,
+        has_include: false,
+        include_: Vec::new(),
+        text_verbosity: None,
+        service_tier: None,
+        truncation: None,
+        has_allowed_tools: false,
+        allowed_mode: pr_s(""),
+        allowed_names: Vec::new(),
+        max_tool_calls: None,
+        has_parallel_tool_calls: false,
+        parallel_tool_calls: false,
+    };
+}
+
+fn pr_options_copy(o: &PrOptions) -> PrOptions {
+    let out: PrOptions = pr_default_options();
+    out.has_store = o.has_store;
+    out.store = o.store;
+    out.has_metadata = o.has_metadata;
+    let mi: i64 = 0;
+    while mi < len(o.metadata) {
+        out.metadata.push(PrPair {
+            key: o.metadata[mi].key,
+            value: o.metadata[mi].value,
+        });
+        mi = mi + 1;
+    }
+    out.safety_identifier = o.safety_identifier;
+    out.has_include_obfuscation = o.has_include_obfuscation;
+    out.include_obfuscation = o.include_obfuscation;
+    out.top_logprobs = o.top_logprobs;
+    out.reasoning_effort = o.reasoning_effort;
+    out.reasoning_summary = o.reasoning_summary;
+    out.has_include = o.has_include;
+    let i: i64 = 0;
+    while i < len(o.include_) {
+        out.include_.push(o.include_[i]);
+        i = i + 1;
+    }
+    out.text_verbosity = o.text_verbosity;
+    out.service_tier = o.service_tier;
+    out.truncation = o.truncation;
+    out.has_allowed_tools = o.has_allowed_tools;
+    out.allowed_mode = o.allowed_mode;
+    let j: i64 = 0;
+    while j < len(o.allowed_names) {
+        out.allowed_names.push(o.allowed_names[j]);
+        j = j + 1;
+    }
+    out.max_tool_calls = o.max_tool_calls;
+    out.has_parallel_tool_calls = o.has_parallel_tool_calls;
+    out.parallel_tool_calls = o.parallel_tool_calls;
+    return out;
+}
+
+struct PrRequest {
+    provider: Str,
+    model: Str,
+    system: Vec<Str>,
+    messages: Vec<PrMessage>,
+    tools: Vec<PrTool>,
+    has_tool_choice: bool,
+    choice_kind: i64,
+    choice_name: Str,
+    max_output_tokens: Option<i64>,
+    temperature: Option<u64>,
+    top_p: Option<u64>,
+    presence_penalty: Option<u64>,
+    frequency_penalty: Option<u64>,
+    prompt_cache_key: Option<Str>,
+    reasoning_mode: Option<Str>,
+    reasoning_context: Option<Str>,
+    persistent_deadline: Option<Str>,
+    context_management: Vec<Option<i64>>,
+    hosted_tools: Vec<Str>,
+    hosted_items: Vec<Str>,
+    native_tool_key: Option<Str>,
+    freeform_formats: Vec<Str>,
+    tool_updates: Vec<Str>,
+    tool_update_extension: bool,
+    options: PrOptions,
+}
+
+fn pr_request_blank(
+    provider: Str,
+    model: Str,
+    messages: Vec<PrMessage>,
+    key: Str,
+) -> PrRequest {
+    return PrRequest {
+        provider: provider,
+        model: model,
+        system: Vec::new(),
+        messages: messages,
+        tools: Vec::new(),
+        has_tool_choice: false,
+        choice_kind: 0,
+        choice_name: pr_s(""),
+        max_output_tokens: None,
+        temperature: None,
+        top_p: None,
+        presence_penalty: None,
+        frequency_penalty: None,
+        prompt_cache_key: None,
+        reasoning_mode: None,
+        reasoning_context: None,
+        persistent_deadline: None,
+        context_management: Vec::new(),
+        hosted_tools: Vec::new(),
+        hosted_items: Vec::new(),
+        native_tool_key: Some(key),
+        freeform_formats: Vec::new(),
+        tool_updates: Vec::new(),
+        tool_update_extension: false,
+        options: pr_default_options(),
+    };
+}
+
+fn pr_default_request(
+    provider: Str,
+    model: Str,
+    messages: Vec<PrMessage>,
+) -> PrRequest {
+    let key: Str = pr_s("openai");
+    if str_equal(provider, pr_s("alibaba")) { key = pr_s("alibaba"); };
+    if str_equal(provider, pr_s("meta")) { key = pr_s("meta"); };
+    return pr_request_blank(provider, model, messages, key);
+}
+
+
+// OpenAIFreeform.tools(request): custom tools by flattened name.
+fn pr_custom_tools(
+    tools: &Vec<PrTool>,
+    formats: &Vec<Str>,
+    out: &Vec<AfCustomEntry>,
+) {
+    let i: i64 = 0;
+    while i < len(tools) {
+        let tool: PrTool = pr_tool_copy(&tools[i]);
+        let af_tool: AfTool = AfTool {
+            name: tool.name,
+            description: tool.description,
+            input_schema: pr_tool_schema_jsont(&tool),
+            has_freeform: tool.has_freeform,
+            freeform: pr_tool_format(&tool),
+            native: tool.has_native,
+        };
+        let resolved: Option<AfCustom> = af_resolve(&af_tool, formats);
+        match resolved {
+            Some(custom) => {
+                out.push(AfCustomEntry {
+                    name: tool.name,
+                    custom: af_custom_copy(&custom),
+                });
+            },
+            None => { }
+        };
+        i = i + 1;
+    }
+}
+
+fn pr_custom_find(customs: &Vec<AfCustomEntry>, name: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(customs) {
+        if str_equal(customs[i].name, name) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pr_opt_string_field(
+    fields: &Vec<JsonField>,
+    name: string,
+    value: Option<Str>,
+) {
+    match value {
+        Some(v) => { pr_jf(fields, name, Json::Text(v)); },
+        None => { }
+    }
+}
+
+fn pr_opt_int_field(
+    fields: &Vec<JsonField>,
+    name: string,
+    value: Option<i64>,
+) {
+    match value {
+        Some(v) => { pr_jf(fields, name, Json::Int(v)); },
+        None => { }
+    }
+}
+
+fn pr_opt_float_field(
+    fields: &Vec<JsonField>,
+    name: string,
+    value: Option<u64>,
+) {
+    match value {
+        Some(bits) => { pr_jf(fields, name, Json::Float(bits)); },
+        None => { }
+    }
+}
+
+fn pr_opt_bool_field(
+    fields: &Vec<JsonField>,
+    name: string,
+    has: bool,
+    value: bool,
+) {
+    if has { pr_jf(fields, name, Json::Bool(value)); };
+}
+
+// ---------- request lowering ----------
+
+fn pr_lower_system(system: &Vec<Str>, out: &Vec<Json>) {
+    let text: Str = pr_s("");
+    let i: i64 = 0;
+    while i < len(system) {
+        if i > 0 { text = str_cat(text, pr_s("\n")); };
+        text = str_cat(text, system[i]);
+        i = i + 1;
+    }
+    if pr_len(text) == 0 { return; };
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf_str(&fields, "type", "message");
+    pr_jf_str(&fields, "role", "developer");
+    pr_jf(&fields, "content", Json::Text(text));
+    out.push(Json::Obj(fields));
+}
+
+// Ai_core.Media.base64_encode.
+fn pr_base64_encode(data: Str) -> Str {
+    let alphabet: Str =
+        pr_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let n: i64 = pr_len(data);
+    let out: Str = pr_s("");
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = pr_byte(data, i);
+        let b: i64 = 0;
+        if i + 1 < n { b = pr_byte(data, i + 1); };
+        let c: i64 = 0;
+        if i + 2 < n { c = pr_byte(data, i + 2); };
+        out = str_cat(out, pr_sub(alphabet, a >> 2, 1));
+        out = str_cat(out, pr_sub(alphabet, ((a & 3) << 4) | (b >> 4), 1));
+        if i + 1 < n {
+            out = str_cat(
+                out, pr_sub(alphabet, ((b & 15) << 2) | (c >> 6), 1));
+        } else {
+            out = str_cat(out, pr_s("="));
+        };
+        if i + 2 < n {
+            out = str_cat(out, pr_sub(alphabet, c & 63, 1));
+        } else {
+            out = str_cat(out, pr_s("="));
+        };
+        i = i + 3;
+    }
+    return out;
+}
+
+// Ai_core.Media.is_base64.
+fn pr_is_base64(value: Str) -> bool {
+    let n: i64 = pr_len(value);
+    let i: i64 = 0;
+    let padding: i64 = 0;
+    while i < n {
+        let c: i64 = pr_byte(value, i);
+        if c == 61 {
+            if padding >= 2 { return false; };
+            padding = padding + 1;
+        } else if padding > 0 {
+            if !(c == 32 || c == 9 || c == 10 || c == 13) {
+                return false;
+            };
+        } else if !((c >= 65 && c <= 90)
+            || (c >= 97 && c <= 122)
+            || (c >= 48 && c <= 57)
+            || c == 43 || c == 47 || c == 45 || c == 95
+            || c == 32 || c == 9 || c == 10 || c == 13)
+        {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+struct PrInline {
+    has: bool,
+    media_type: Str,
+    encoded: Str,
+    data_url: Str,
+}
+
+// Ai_core.Media.inl.
+fn pr_media_inline(asset: &PrAsset) -> PrInline {
+    if asset.kind == 0 {
+        let media_type: Str = mime_lowercase_ascii(asset.media_type);
+        let encoded: Str = pr_base64_encode(asset.data);
+        let url: Str = str_cat(pr_s("data:"), media_type);
+        url = str_cat(url, pr_s(";base64,"));
+        url = str_cat(url, encoded);
+        return PrInline {
+            has: true,
+            media_type: media_type,
+            encoded: encoded,
+            data_url: url,
+        };
+    };
+    if asset.kind == 1 {
+        let media_type: Str = mime_lowercase_ascii(asset.media_type);
+        let url: Str = str_cat(pr_s("data:"), media_type);
+        url = str_cat(url, pr_s(";base64,"));
+        url = str_cat(url, asset.data);
+        return PrInline {
+            has: true,
+            media_type: media_type,
+            encoded: asset.data,
+            data_url: url,
+        };
+    };
+    return PrInline {
+        has: false,
+        media_type: pr_s(""),
+        encoded: pr_s(""),
+        data_url: pr_s(""),
+    };
+}
+
+fn pr_inline_required_error() -> Str {
+    return pr_s("OpenAI Responses requires inline media (bytes or base64);                ref sources must be materialized first");
+}
+
+struct PrUrlOrData {
+    raised: bool,
+    error: Str,
+    value: Str,
+}
+
+fn pr_url_or_data(asset: &PrAsset) -> PrUrlOrData {
+    if asset.kind == 2 {
+        return PrUrlOrData {
+            raised: false,
+            error: pr_s(""),
+            value: asset.data,
+        };
+    };
+    let inl: PrInline = pr_media_inline(asset);
+    if inl.has {
+        return PrUrlOrData {
+            raised: false,
+            error: pr_s(""),
+            value: inl.data_url,
+        };
+    };
+    return PrUrlOrData {
+        raised: true,
+        error: pr_inline_required_error(),
+        value: pr_s(""),
+    };
+}
+
+struct PrDetail {
+    raised: bool,
+    error: Str,
+    has: bool,
+    detail: Str,
+}
+
+fn pr_media_detail(
+    provider: Str,
+    has_native: bool,
+    native: &Json,
+) -> PrDetail {
+    let none: PrDetail = PrDetail {
+        raised: false,
+        error: pr_s(""),
+        has: false,
+        detail: pr_s(""),
+    };
+    if !has_native { return none; };
+    match native {
+        Json::Obj(records) => {
+            let rec: PrOptJson = pr_assoc(provider, &records);
+            if !rec.has { return none; };
+            match rec.value {
+                Json::Obj(fields) => {
+                    let found: PrOptJson =
+                        pr_assoc(pr_s("detail"), &fields);
+                    if !found.has { return none; };
+                    match found.value {
+                        Json::Text(detail) => {
+                            return PrDetail {
+                                raised: false,
+                                error: pr_s(""),
+                                has: true,
+                                detail: detail,
+                            };
+                        },
+                        _ => {
+                            return PrDetail {
+                                raised: true,
+                                error: pr_s(
+                                    "InvalidRequest: image detail must be a string"),
+                                has: false,
+                                detail: pr_s(""),
+                            };
+                        }
+                    };
+                },
+                _ => { return none; }
+            };
+        },
+        _ => { return none; }
+    }
+    return none;
+}
+
+fn pr_media_image(asset: &PrAsset, detail: &PrDetail) -> PrJsonRes {
+    let url: PrUrlOrData = pr_url_or_data(asset);
+    if url.raised { return pr_json_fail(url.error); };
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf_str(&fields, "type", "input_image");
+    pr_jf(&fields, "image_url", Json::Text(url.value));
+    let d: Str = pr_s("auto");
+    if detail.has { d = detail.detail; };
+    pr_jf(&fields, "detail", Json::Text(d));
+    return pr_json_ok(Json::Obj(fields));
+}
+
+fn pr_media_video(provider: Str, asset: &PrAsset) -> PrJsonRes {
+    if asset.kind == 3 && str_equal(asset.provider, provider) {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_jf_str(&fields, "type", "input_video_reference");
+        pr_jf_str(&fields, "execution", "server");
+        pr_jf(&fields, "file_id", Json::Text(asset.data));
+        return pr_json_ok(Json::Obj(fields));
+    };
+    let url: PrUrlOrData = pr_url_or_data(asset);
+    if url.raised { return pr_json_fail(url.error); };
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf_str(&fields, "type", "input_video");
+    pr_jf(&fields, "video_url", Json::Text(url.value));
+    return pr_json_ok(Json::Obj(fields));
+}
+
+fn pr_media_audio(asset: &PrAsset) -> PrJsonRes {
+    let url: PrUrlOrData = pr_url_or_data(asset);
+    if url.raised { return pr_json_fail(url.error); };
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf_str(&fields, "type", "input_audio");
+    pr_jf(&fields, "audio_url", Json::Text(url.value));
+    return pr_json_ok(Json::Obj(fields));
+}
+
+fn pr_media_file_url(asset: &PrAsset, detail: &PrDetail) -> PrJsonRes {
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf_str(&fields, "type", "input_file");
+    pr_jf(&fields, "file_url", Json::Text(asset.data));
+    if detail.has {
+        pr_jf(&fields, "detail", Json::Text(detail.detail));
+    };
+    return pr_json_ok(Json::Obj(fields));
+}
+
+fn pr_media_file_data(
+    media_type: Str,
+    asset: &PrAsset,
+    detail: &PrDetail,
+    has_filename: bool,
+    filename: Str,
+) -> PrJsonRes {
+    let inl: PrInline = pr_media_inline(asset);
+    if !inl.has {
+        return pr_json_fail(pr_inline_required_error());
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf_str(&fields, "type", "input_file");
+    let name: Str = pr_s("file");
+    if pr_eq(media_type, "application/pdf") {
+        name = pr_s("document.pdf");
+    };
+    if has_filename { name = filename; };
+    pr_jf(&fields, "filename", Json::Text(name));
+    if detail.has {
+        pr_jf(&fields, "detail", Json::Text(detail.detail));
+    };
+    pr_jf(&fields, "file_data", Json::Text(inl.data_url));
+    return pr_json_ok(Json::Obj(fields));
+}
+
+fn pr_lower_media_part(
+    provider: Str,
+    has_native: bool,
+    native: &Json,
+    asset: &PrAsset,
+    has_filename: bool,
+    filename: Str,
+) -> PrJsonRes {
+    let detail: PrDetail = pr_media_detail(provider, has_native, native);
+    if detail.raised { return pr_json_fail(detail.error); };
+    let media_type: Str = mime_essence(asset.media_type);
+    if pr_starts(media_type, "image/") {
+        return pr_media_image(asset, &detail);
+    };
+    if pr_starts(media_type, "video/") {
+        return pr_media_video(provider, asset);
+    };
+    if pr_starts(media_type, "audio/") {
+        return pr_media_audio(asset);
+    };
+    if asset.kind == 2 {
+        return pr_media_file_url(asset, &detail);
+    };
+    return pr_media_file_data(
+        media_type, asset, &detail, has_filename, filename);
+}
+
+fn pr_lower_content_part(provider: Str, part: &PrPart) -> PrJsonRes {
+    if !part.is_media {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_jf_str(&fields, "type", "input_text");
+        pr_jf(&fields, "text", Json::Text(part.text));
+        return pr_json_ok(Json::Obj(fields));
+    };
+    let native: Json = Json::Null;
+    if part.has_native {
+        match tn_parse_opt(part.native_text) {
+            Some(value) => { native = value; },
+            None => { }
+        };
+    };
+    return pr_lower_media_part(
+        provider,
+        part.has_native,
+        &native,
+        &part.asset,
+        part.has_filename,
+        part.filename);
+}
+
+struct PrMergedReasoning {
+    has_id: bool,
+    id: Str,
+    texts: Vec<Str>,
+    has_encrypted: bool,
+    encrypted: Json,
+}
+
+fn pr_valid_item_id(id: Str) -> bool {
+    let sep: i64 = pr_index_byte(id, 95);
+    return sep > 0 && sep < pr_len(id) - 1;
+}
+
+fn pr_lower_reasoning_parts(
+    provider: Str,
+    parts: &Vec<PrReasoningPart>,
+    out: &Vec<Json>,
+) {
+    let merged: Vec<PrMergedReasoning> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        let text: Str = parts[i].text;
+        let keep: bool = false;
+        let has_id: bool = false;
+        let id: Str = pr_s("");
+        let has_encrypted: bool = false;
+        let encrypted: Json = Json::Null;
+        if parts[i].has_native {
+            let entries: Vec<JsonField> =
+                pr_native_entries(parts[i].native_text);
+            let meta: PrOptJson = pr_assoc(provider, &entries);
+            if meta.has && pr_json_tag(&meta.value) == 6 {
+                let id_opt: Option<Str> =
+                    pr_string_field("itemId", &meta.value);
+                match id_opt {
+                    Some(v) => {
+                        if pr_valid_item_id(v) {
+                            has_id = true;
+                            id = v;
+                        };
+                    },
+                    None => { }
+                };
+                let enc: PrOptJson =
+                    pr_field("reasoningEncryptedContent", &meta.value);
+                if enc.has {
+                    match enc.value {
+                        Json::Text(_) => {
+                            has_encrypted = true;
+                            encrypted = pr_json_clone(&enc.value);
+                        },
+                        Json::Null => {
+                            has_encrypted = true;
+                            encrypted = Json::Null;
+                        },
+                        _ => { }
+                    };
+                };
+                if pr_len(text) == 0 && !has_encrypted {
+                    keep = false;
+                } else if pr_len(text) == 0
+                    && pr_json_tag(&encrypted) == 0
+                {
+                    keep = false;
+                } else {
+                    keep = true;
+                };
+            };
+        };
+        if keep {
+            let at: i64 = -1;
+            if has_id {
+                let j: i64 = 0;
+                while j < len(merged) && at < 0 {
+                    if merged[j].has_id
+                        && str_equal(merged[j].id, id)
+                    {
+                        at = j;
+                    };
+                    j = j + 1;
+                }
+            };
+            if at >= 0 {
+                merged[at].texts.push(text);
+                if has_encrypted
+                    && pr_json_tag(&encrypted) == 4
+                {
+                    merged[at].has_encrypted = true;
+                    merged[at].encrypted = pr_json_clone(&encrypted);
+                };
+            } else {
+                let entry: PrMergedReasoning = PrMergedReasoning {
+                    has_id: has_id,
+                    id: id,
+                    texts: Vec::new(),
+                    has_encrypted: has_encrypted,
+                    encrypted: pr_json_clone(&encrypted),
+                };
+                entry.texts.push(text);
+                merged.push(entry);
+            };
+        };
+        i = i + 1;
+    }
+    pr_reasoning_emit(&merged, out);
+}
+
+fn pr_reasoning_emit(merged: &Vec<PrMergedReasoning>, out: &Vec<Json>) {
+    let k: i64 = 0;
+    while k < len(merged) {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_jf_str(&fields, "type", "reasoning");
+        if merged[k].has_id {
+            pr_jf(&fields, "id", Json::Text(merged[k].id));
+        };
+        let summary: Vec<Json> = Vec::new();
+        let t: i64 = 0;
+        while t < len(merged[k].texts) {
+            if pr_len(merged[k].texts[t]) > 0 {
+                let sf: Vec<JsonField> = Vec::new();
+                pr_jf_str(&sf, "type", "summary_text");
+                pr_jf(&sf, "text", Json::Text(merged[k].texts[t]));
+                summary.push(Json::Obj(sf));
+            };
+            t = t + 1;
+        }
+        pr_jf(&fields, "summary", Json::Arr(summary));
+        if merged[k].has_encrypted {
+            pr_jf(
+                &fields,
+                "encrypted_content",
+                pr_json_clone(&merged[k].encrypted));
+        };
+        out.push(Json::Obj(fields));
+        k = k + 1;
+    }
+}
+
+fn pr_call_native_meta(call: &PrToolCall) -> PrOptJson {
+    if !call.has_native { return pr_no_json(); };
+    let entries: Vec<JsonField> = pr_native_entries(call.native_text);
+    let i: i64 = 0;
+    while i < len(entries) {
+        if pr_json_tag(&entries[i].value) == 6 {
+            return PrOptJson {
+                has: true,
+                value: pr_json_clone(&entries[i].value),
+            };
+        };
+        i = i + 1;
+    }
+    return pr_no_json();
+}
+
+fn pr_lower_tool_call(
+    customs: &Vec<AfCustomEntry>,
+    call: &PrToolCall,
+) -> PrJsonRes {
+    let custom_at: i64 = pr_custom_find(customs, call.name);
+    let meta: PrOptJson = pr_call_native_meta(call);
+    let arrived_custom: bool = false;
+    if meta.has {
+        let flag: PrOptJson = pr_field("custom", &meta.value);
+        if flag.has {
+            match flag.value {
+                Json::Bool(b) => { arrived_custom = b; },
+                _ => { }
+            };
+        };
+    };
+    let has_id: bool = false;
+    let item_id: Str = pr_s("");
+    if arrived_custom == (custom_at >= 0) && meta.has {
+        let id_opt: Option<Str> = pr_string_field("itemId", &meta.value);
+        match id_opt {
+            Some(v) => {
+                if pr_valid_item_id(v) {
+                    has_id = true;
+                    item_id = v;
+                };
+            },
+            None => { }
+        };
+    };
+    if custom_at >= 0 {
+        let custom: AfCustom = af_custom_copy(&customs[custom_at].custom);
+        let header: PrOptJsonT =
+            pr_native_header(call.has_native, call.native_text);
+        let input_t: JsonT = JsonT::JNull;
+        match jsonm_parse(call.input_text) {
+            Some(parsed) => { input_t = parsed; },
+            None => { }
+        };
+        let raw: AfText = af_to_raw(
+            &custom, &input_t, header.has, &header.value);
+        if raw.raised {
+            // Ai_freeform.to_raw raises Failure from String.sub in
+            // decode_line on a short saved header line.
+            return pr_json_fail(pr_s("Invalid argument"));
+        };
+        let fields: Vec<JsonField> = Vec::new();
+        pr_jf_str(&fields, "type", "custom_tool_call");
+        if has_id { pr_jf(&fields, "id", Json::Text(item_id)); };
+        pr_jf(&fields, "call_id", Json::Text(call.id));
+        pr_jf(&fields, "name", Json::Text(call.name));
+        pr_jf(&fields, "input", Json::Text(raw.text));
+        pr_jf_str(&fields, "status", "completed");
+        return pr_json_ok(Json::Obj(fields));
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf_str(&fields, "type", "function_call");
+    if has_id { pr_jf(&fields, "id", Json::Text(item_id)); };
+    pr_jf(&fields, "call_id", Json::Text(call.id));
+    pr_jf(&fields, "name", Json::Text(call.name));
+    pr_jf(
+        &fields,
+        "arguments",
+        Json::Text(call.input_text));
+    pr_jf_str(&fields, "status", "completed");
+    return pr_json_ok(Json::Obj(fields));
+}
+
+struct PrCallName {
+    id: Str,
+    name: Str,
+}
+
+fn pr_call_name_of(
+    call_names: &Vec<PrCallName>,
+    id: Str,
+) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(call_names) {
+        if str_equal(call_names[i].id, id) {
+            return Some(call_names[i].name);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn pr_tool_output_type(
+    customs: &Vec<AfCustomEntry>,
+    call_names: &Vec<PrCallName>,
+    id: Str,
+) -> Str {
+    let name: Option<Str> = pr_call_name_of(call_names, id);
+    match name {
+        Some(n) => {
+            if pr_custom_find(customs, n) >= 0 {
+                return pr_s("custom_tool_call_output");
+            };
+        },
+        None => { }
+    }
+    return pr_s("function_call_output");
+}
+
+fn pr_assistant_text_item(text: Str) -> Json {
+    let inner: Vec<JsonField> = Vec::new();
+    pr_jf_str(&inner, "type", "output_text");
+    pr_jf(&inner, "text", Json::Text(text));
+    let content: Vec<Json> = Vec::new();
+    content.push(Json::Obj(inner));
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf_str(&fields, "type", "message");
+    pr_jf_str(&fields, "role", "assistant");
+    pr_jf_str(&fields, "status", "completed");
+    pr_jf(&fields, "content", Json::Arr(content));
+    return Json::Obj(fields);
+}
+
+fn pr_lower_assistant_content(
+    provider: Str,
+    parts: &Vec<PrPart>,
+    out: &Vec<Json>,
+) -> PrRaise {
+    let text_acc: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if !parts[i].is_media {
+            text_acc.push(parts[i].text);
+        } else {
+            if len(text_acc) > 0 {
+                let joined: Str = pr_s("");
+                let j: i64 = 0;
+                while j < len(text_acc) {
+                    joined = str_cat(joined, text_acc[j]);
+                    j = j + 1;
+                }
+                out.push(pr_assistant_text_item(joined));
+                while len(text_acc) > 0 {
+                    let _p: Str = text_acc.pop().unwrap();
+                }
+            };
+            let lowered: PrJsonRes =
+                pr_lower_content_part(provider, &parts[i]);
+            if lowered.raised { return pr_fail(lowered.error); };
+            let content: Vec<Json> = Vec::new();
+            content.push(lowered.value);
+            let fields: Vec<JsonField> = Vec::new();
+            pr_jf_str(&fields, "type", "message");
+            pr_jf_str(&fields, "role", "user");
+            pr_jf(&fields, "content", Json::Arr(content));
+            out.push(Json::Obj(fields));
+        };
+        i = i + 1;
+    }
+    if len(text_acc) > 0 {
+        let joined: Str = pr_s("");
+        let j: i64 = 0;
+        while j < len(text_acc) {
+            joined = str_cat(joined, text_acc[j]);
+            j = j + 1;
+        }
+        out.push(pr_assistant_text_item(joined));
+    };
+    return pr_ok();
+}
+
+fn pr_lower_message_system(message: &PrMessage, out: &Vec<Json>) -> PrRaise {
+    if message.kind == 0 || message.kind == 1 {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_jf_str(&fields, "type", "message");
+        pr_jf_str(&fields, "role", "developer");
+        pr_jf(&fields, "content", Json::Text(message.text));
+        out.push(Json::Obj(fields));
+        return pr_ok();
+    };
+    if message.kind == 2 {
+        if pr_len(message.text) == 0 { return pr_ok(); };
+        let inner: Vec<JsonField> = Vec::new();
+        pr_jf_str(&inner, "type", "input_text");
+        pr_jf(&inner, "text", Json::Text(message.text));
+        let content: Vec<Json> = Vec::new();
+        content.push(Json::Obj(inner));
+        let fields: Vec<JsonField> = Vec::new();
+        pr_jf_str(&fields, "type", "message");
+        pr_jf_str(&fields, "role", "user");
+        pr_jf(&fields, "content", Json::Arr(content));
+        out.push(Json::Obj(fields));
+        return pr_ok();
+    };
+    return pr_ok();
+}
+
+fn pr_lower_message_assistant(
+    provider: Str,
+    customs: &Vec<AfCustomEntry>,
+    message: &PrMessage,
+    out: &Vec<Json>,
+) -> PrRaise {
+    if message.kind == 4 {
+        if len(message.reasoning_parts) == 0 {
+            if message.has_reasoning && pr_len(message.reasoning) > 0 {
+                let sf: Vec<JsonField> = Vec::new();
+                pr_jf_str(&sf, "type", "summary_text");
+                pr_jf(&sf, "text", Json::Text(message.reasoning));
+                let summary: Vec<Json> = Vec::new();
+                summary.push(Json::Obj(sf));
+                let fields: Vec<JsonField> = Vec::new();
+                pr_jf_str(&fields, "type", "reasoning");
+                pr_jf(&fields, "summary", Json::Arr(summary));
+                pr_jf(&fields, "encrypted_content", Json::Null);
+                out.push(Json::Obj(fields));
+            };
+        } else {
+            pr_lower_reasoning_parts(
+                provider, &message.reasoning_parts, out);
+        };
+        if pr_len(message.text) > 0 {
+            out.push(pr_assistant_text_item(message.text));
+        };
+        let i: i64 = 0;
+        while i < len(message.tool_calls) {
+            let lowered: PrJsonRes =
+                pr_lower_tool_call(customs, &message.tool_calls[i]);
+            if lowered.raised { return pr_fail(lowered.error); };
+            out.push(lowered.value);
+            i = i + 1;
+        }
+        return pr_ok();
+    };
+    return pr_ok();
+}
+
+fn pr_lower_message_misc(
+    provider: Str,
+    message: &PrMessage,
+    out: &Vec<Json>,
+) -> PrRaise {
+    if message.kind == 8 {
+        if message.has_encrypted
+            && str_equal(message.provider, provider)
+        {
+            let fields: Vec<JsonField> = Vec::new();
+            pr_jf_str(&fields, "type", "compaction");
+            if message.has_id {
+                pr_jf(&fields, "id", Json::Text(message.id));
+            };
+            pr_jf(
+                &fields,
+                "encrypted_content",
+                Json::Text(message.encrypted));
+            out.push(Json::Obj(fields));
+            return pr_ok();
+        };
+        return pr_fail(pr_s(
+            "Compaction state must be replayed to its originating provider and API"));
+    };
+    if message.kind == 7 {
+        return pr_lower_assistant_content(provider, &message.parts, out);
+    };
+    return pr_ok();
+}
+
+fn pr_lower_message_user_content(
+    provider: Str,
+    message: &PrMessage,
+    out: &Vec<Json>,
+) -> PrRaise {
+    if message.kind == 3 {
+        if len(message.parts) == 0 { return pr_ok(); };
+        let content: Vec<Json> = Vec::new();
+        let i: i64 = 0;
+        while i < len(message.parts) {
+            let lowered: PrJsonRes =
+                pr_lower_content_part(provider, &message.parts[i]);
+            if lowered.raised { return pr_fail(lowered.error); };
+            content.push(lowered.value);
+            i = i + 1;
+        }
+        let fields: Vec<JsonField> = Vec::new();
+        pr_jf_str(&fields, "type", "message");
+        pr_jf_str(&fields, "role", "user");
+        pr_jf(&fields, "content", Json::Arr(content));
+        out.push(Json::Obj(fields));
+        return pr_ok();
+    };
+    return pr_ok();
+}
+
+fn pr_lower_message_effort(message: &PrMessage, out: &Vec<Json>) -> PrRaise {
+    if message.kind == 9 {
+        let effort: Str = pr_s("medium");
+        if message.has_effort { effort = message.effort; };
+        let reasoning: Vec<JsonField> = Vec::new();
+        pr_jf(&reasoning, "effort", Json::Text(effort));
+        let fields: Vec<JsonField> = Vec::new();
+        pr_jf_str(&fields, "type", "configuration_update");
+        pr_jf(&fields, "reasoning", Json::Obj(reasoning));
+        out.push(Json::Obj(fields));
+        return pr_ok();
+    };
+    return pr_ok();
+}
+
+fn pr_lower_message_tool_result(
+    provider: Str,
+    customs: &Vec<AfCustomEntry>,
+    call_names: &Vec<PrCallName>,
+    message: &PrMessage,
+    out: &Vec<Json>,
+) -> PrRaise {
+    if message.kind == 5 {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_jf(
+            &fields,
+            "type",
+            Json::Text(pr_tool_output_type(customs, call_names, message.id)));
+        pr_jf(&fields, "call_id", Json::Text(message.id));
+        pr_jf(&fields, "output", Json::Text(message.text));
+        out.push(Json::Obj(fields));
+        return pr_ok();
+    };
+    // kind 6: Tool_result_content
+    let content: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(message.parts) {
+        let lowered: PrJsonRes =
+            pr_lower_content_part(provider, &message.parts[i]);
+        if lowered.raised { return pr_fail(lowered.error); };
+        content.push(lowered.value);
+        i = i + 1;
+    }
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf(
+        &fields,
+        "type",
+        Json::Text(pr_tool_output_type(customs, call_names, message.id)));
+    pr_jf(&fields, "call_id", Json::Text(message.id));
+    pr_jf(&fields, "output", Json::Arr(content));
+    out.push(Json::Obj(fields));
+    return pr_ok();
+}
+
+
+fn pr_lower_message(
+    provider: Str,
+    customs: &Vec<AfCustomEntry>,
+    call_names: &Vec<PrCallName>,
+    message: &PrMessage,
+    out: &Vec<Json>,
+) -> PrRaise {
+    if message.kind == 0 || message.kind == 1 || message.kind == 2 {
+        return pr_lower_message_system(message, out);
+    };
+    if message.kind == 4 {
+        return pr_lower_message_assistant(provider, customs, message, out);
+    };
+    if message.kind == 8 || message.kind == 7 {
+        return pr_lower_message_misc(provider, message, out);
+    };
+    if message.kind == 3 {
+        return pr_lower_message_user_content(provider, message, out);
+    };
+    if message.kind == 9 {
+        return pr_lower_message_effort(message, out);
+    };
+    return pr_lower_message_tool_result(
+        provider, customs, call_names, message, out);
+}
+
+fn pr_af_tool_of(tool: &PrTool) -> AfTool {
+    return AfTool {
+        name: tool.name,
+        description: tool.description,
+        input_schema: pr_tool_schema_jsont(&tool),
+        has_freeform: tool.has_freeform,
+        freeform: pr_tool_format(&tool),
+        native: tool.has_native,
+    };
+}
+
+fn pr_lower_custom_tool(tool: &PrTool, custom: &AfCustom) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf_str(&fields, "type", "custom");
+    pr_jf(&fields, "name", Json::Text(tool.name));
+    let af_tool: AfTool = pr_af_tool_of(tool);
+    pr_jf(
+        &fields,
+        "description",
+        Json::Text(af_description(&af_tool, custom)));
+    let grammar: AfGrammar = af_grammar(custom);
+    if grammar.has {
+        let format: Vec<JsonField> = Vec::new();
+        pr_jf_str(&format, "type", "grammar");
+        pr_jf(&format, "syntax", Json::Text(grammar.kind));
+        pr_jf(&format, "definition", Json::Text(grammar.definition));
+        pr_jf(&fields, "format", Json::Obj(format));
+    } else {
+        let format: Vec<JsonField> = Vec::new();
+        pr_jf_str(&format, "type", "text");
+        pr_jf(&fields, "format", Json::Obj(format));
+    };
+    if tool.has_async && tool.async_ {
+        pr_jf(&fields, "async", Json::Bool(true));
+    };
+    return Json::Obj(fields);
+}
+
+// key_kind: 0 = absent (derive from provider), 1 = Some None
+// (generic Open Responses), 2 = Some (Some key).
+fn pr_lower_native_tool(
+    eff_kind: i64,
+    eff_key: Str,
+    protocol_name: Str,
+    tool: &PrTool,
+) -> PrJsonRes {
+        let reject: Str = str_cat(protocol_name, pr_s(
+            " does not support provider-native tool "));
+        reject = str_cat(reject, tool.name);
+        let native_json: Json = pr_tool_native_json(tool);
+        if pr_json_tag(&native_json) != 6 {
+            return pr_json_fail(reject);
+        };
+        if eff_kind != 2 {
+            return pr_json_fail(reject);
+        };
+        let fields: Vec<JsonField> = Vec::new();
+        match native_json {
+            Json::Obj(fs) => { fields = fs; },
+            _ => { }
+        };
+        let found: PrOptJson = pr_assoc(eff_key, &fields);
+        if !found.has || pr_json_tag(&found.value) != 6 {
+            return pr_json_fail(reject);
+        };
+        if pr_eq(eff_key, "alibaba") {
+            let ty: Option<Str> = pr_string_field("type", &found.value);
+            let ok: bool = false;
+            match ty {
+                Some(t) => {
+                    if pr_eq(t, "web_search")
+                        || pr_eq(t, "web_extractor")
+                        || pr_eq(t, "code_interpreter")
+                    {
+                        ok = true;
+                    };
+                },
+                None => { }
+            };
+            if !ok {
+                return pr_json_fail(pr_s(
+                    "Alibaba Responses native tool type must be web_search, web_extractor, or code_interpreter"));
+            };
+        } else if pr_eq(eff_key, "meta") {
+            let ty: Option<Str> = pr_string_field("type", &found.value);
+            let ok: bool = false;
+            match ty {
+                Some(t) => {
+                    if pr_eq(t, "web_search")
+                        || pr_eq(t, "image_generation")
+                    {
+                        ok = true;
+                    };
+                },
+                None => { }
+            };
+            if !ok {
+                return pr_json_fail(pr_s(
+                    "Meta Responses native tool type must be web_search or image_generation"));
+            };
+        };
+        return pr_json_ok(found.value);
+    
+}
+
+fn pr_lower_tool(
+    provider: Str,
+    key_kind: i64,
+    key: Str,
+    has_custom: bool,
+    custom: &AfCustom,
+    tool: &PrTool,
+) -> PrJsonRes {
+    let eff_kind: i64 = key_kind;
+    let eff_key: Str = key;
+    if key_kind == 0 {
+        eff_kind = 2;
+        eff_key = pr_s("openai");
+        if str_equal(provider, pr_s("alibaba")) {
+            eff_key = pr_s("alibaba");
+        };
+        if str_equal(provider, pr_s("meta")) {
+            eff_key = pr_s("meta");
+        };
+    };
+    let protocol_name: Str = pr_s("Open Responses");
+    if eff_kind == 2 {
+        if pr_eq(eff_key, "alibaba") {
+            protocol_name = pr_s("Alibaba Responses");
+        } else if pr_eq(eff_key, "meta") {
+            protocol_name = pr_s("Meta Responses");
+        } else {
+            protocol_name = pr_s("OpenAI Responses");
+        };
+    };
+    if has_custom {
+        return pr_json_ok(pr_lower_custom_tool(tool, custom));
+    };
+    if tool.has_native {
+        return pr_lower_native_tool(eff_kind, eff_key, protocol_name, tool);
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf_str(&fields, "type", "function");
+    pr_jf(&fields, "name", Json::Text(tool.name));
+    pr_jf(&fields, "description", Json::Text(tool.description));
+    pr_jf(&fields, "parameters", pr_tool_schema_json(tool));
+    pr_jf(&fields, "strict", Json::Bool(false));
+    if tool.has_async && tool.async_ {
+        pr_jf(&fields, "async", Json::Bool(true));
+    };
+    return pr_json_ok(Json::Obj(fields));
+}
+
+fn pr_lower_tool_choice(
+    customs: &Vec<AfCustomEntry>,
+    choice: &PrToolChoice,
+) -> Json {
+    if choice.kind == 0 { return Json::Text(pr_s("auto")); };
+    if choice.kind == 1 { return Json::Text(pr_s("none")); };
+    if choice.kind == 2 { return Json::Text(pr_s("required")); };
+    let fields: Vec<JsonField> = Vec::new();
+    if pr_custom_find(customs, choice.name) >= 0 {
+        pr_jf_str(&fields, "type", "custom");
+    } else {
+        pr_jf_str(&fields, "type", "function");
+    };
+    pr_jf(&fields, "name", Json::Text(choice.name));
+    return Json::Obj(fields);
+}
+
+fn pr_check_enum_field(
+    tool: &Json,
+    name: string,
+    values: &Vec<Str>,
+) -> bool {
+    let found: PrOptJson = pr_field(name, tool);
+    if !found.has { return false; };
+    match found.value {
+        Json::Text(v) => { return !pr_mem_str(v, values); },
+        _ => { return true; }
+    }
+}
+
+fn pr_str_vec2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pr_s(a));
+    out.push(pr_s(b));
+    return out;
+}
+
+fn pr_str_vec3(a: string, b: string, c: string) -> Vec<Str> {
+    let out: Vec<Str> = pr_str_vec2(a, b);
+    out.push(pr_s(c));
+    return out;
+}
+
+fn pr_str_vec4(a: string, b: string, c: string, d: string) -> Vec<Str> {
+    let out: Vec<Str> = pr_str_vec3(a, b, c);
+    out.push(pr_s(d));
+    return out;
+}
+
+fn pr_validate_hosted_tool(tool: &Json) -> PrRaise {
+    let ty: Option<Str> = pr_string_field("type", tool);
+    let kind: Str = pr_s("");
+    match ty {
+        Some(t) => { kind = t; },
+        None => { return pr_ok(); }
+    };
+    if pr_eq(kind, "image_generation") {
+        let invalid: bool = false;
+        let action_values: Vec<Str> =
+            pr_str_vec3("auto", "generate", "edit");
+        if pr_check_enum_field(tool, "action", &action_values) {
+            invalid = true;
+        };
+        let background_values: Vec<Str> =
+            pr_str_vec3("auto", "opaque", "transparent");
+        if pr_check_enum_field(tool, "background", &background_values) {
+            invalid = true;
+        };
+        let fidelity_values: Vec<Str> = pr_str_vec2("low", "high");
+        if pr_check_enum_field(
+            tool, "input_fidelity", &fidelity_values)
+        {
+            invalid = true;
+        };
+        let format_values: Vec<Str> =
+            pr_str_vec3("png", "jpeg", "webp");
+        if pr_check_enum_field(tool, "output_format", &format_values) {
+            invalid = true;
+        };
+        let quality_values: Vec<Str> =
+            pr_str_vec4("auto", "low", "medium", "high");
+        if pr_check_enum_field(tool, "quality", &quality_values) {
+            invalid = true;
+        };
+        let compression: PrOptJson = pr_field("output_compression", tool);
+        if compression.has {
+            match compression.value {
+                Json::Int(v) => {
+                    if v < 0 || v > 100 { invalid = true; };
+                },
+                _ => { invalid = true; }
+            };
+        };
+        let partial: PrOptJson = pr_field("partial_images", tool);
+        if partial.has {
+            match partial.value {
+                Json::Int(v) => {
+                    if v < 0 { invalid = true; };
+                },
+                _ => { invalid = true; }
+            };
+        };
+        let size: PrOptJson = pr_field("size", tool);
+        if size.has {
+            match size.value {
+                Json::Text(v) => {
+                    if !pr_eq(v, "auto") {
+                        let x: i64 = pr_index_byte(v, 120);
+                        let parts_ok: bool = false;
+                        if x >= 0 {
+                            let rest: Str =
+                                pr_sub(v, x + 1, pr_len(v) - x - 1);
+                            if pr_index_byte(rest, 120) < 0 {
+                                let w: PrIntRes = pr_int_of_string_opt(
+                                    pr_sub(v, 0, x));
+                                let h: PrIntRes =
+                                    pr_int_of_string_opt(rest);
+                                if w.ok && h.ok {
+                                    parts_ok = true;
+                                    if w.value <= 0 || h.value <= 0 {
+                                        invalid = true;
+                                    };
+                                };
+                            };
+                        };
+                        if !parts_ok { invalid = true; };
+                    };
+                },
+                _ => { invalid = true; }
+            };
+        };
+        if invalid {
+            return pr_fail(pr_s(
+                "OpenAI Responses image generation tool options are invalid"));
+        };
+        return pr_ok();
+    };
+    if pr_eq(kind, "video_read") {
+        let execution: PrOptJson = pr_field("execution", tool);
+        if !execution.has { return pr_ok(); };
+        match execution.value {
+            Json::Text(v) => {
+                if pr_eq(v, "server") { return pr_ok(); };
+            },
+            _ => { }
+        };
+        return pr_fail(pr_s(
+            "OpenAI Responses video_read tool supports only server execution"));
+    };
+    return pr_ok();
+}
+
+fn pr_is_configuration_update(item: &Json) -> bool {
+    let ty: Option<Str> = pr_string_field("type", item);
+    match ty {
+        Some(t) => { return pr_eq(t, "configuration_update"); },
+        None => { return false; }
+    }
+}
+
+fn pr_is_timing_item(item: &Json) -> bool {
+    let ty: Option<Str> = pr_string_field("type", item);
+    match ty {
+        Some(t) => {
+            return pr_eq(t, "reasoning_deadline")
+                || pr_eq(t, "current_time_reminder")
+                || pr_eq(t, "clock_call")
+                || pr_eq(t, "clock_call_output");
+        },
+        None => { return false; }
+    }
+}
+
+fn pr_parse_json_text(text: Str) -> Json {
+    match tn_parse_opt(text) {
+        Some(value) => { return value; },
+        None => { return Json::Null; }
+    };
+    return Json::Null;
+}
+
+struct PrBodyCtx {
+    customs: Vec<AfCustomEntry>,
+    call_names: Vec<PrCallName>,
+    declared: Vec<i64>,
+    top: Vec<i64>,
+    key_kind: i64,
+    key: Str,
+}
+
+fn pr_body_prepare(request: &PrRequest, ctx: &Vec<PrBodyCtx>) -> PrRaise {
+    let i: i64 = 0;
+    while i < len(request.hosted_tools) {
+        let hosted_json: Json =
+            pr_parse_json_text(request.hosted_tools[i]);
+        let verdict: PrRaise =
+            pr_validate_hosted_tool(&hosted_json);
+        if verdict.raised { return pr_fail(verdict.error); };
+        i = i + 1;
+    }
+    let customs: Vec<AfCustomEntry> = Vec::new();
+    pr_custom_tools(&request.tools, &request.freeform_formats, &customs);
+    let call_names: Vec<PrCallName> = Vec::new();
+    let m: i64 = 0;
+    while m < len(request.messages) {
+        if request.messages[m].kind == 4 {
+            let c: i64 = 0;
+            while c < len(request.messages[m].tool_calls) {
+                call_names.push(PrCallName {
+                    id: request.messages[m].tool_calls[c].id,
+                    name: request.messages[m].tool_calls[c].name,
+                });
+                c = c + 1;
+            }
+        };
+        m = m + 1;
+    }
+    let declares_in_place: bool = request.tool_update_extension
+        && len(request.context_management) == 0
+        && pr_mem_str(pr_s("add"), &request.tool_updates);
+    let declared: Vec<i64> = Vec::new();
+    if declares_in_place {
+        let t: i64 = 0;
+        while t < len(request.tools) {
+            if !request.tools[t].has_native {
+                declared.push(t);
+            };
+            t = t + 1;
+        }
+    };
+    let top: Vec<i64> = Vec::new();
+    if len(declared) == 0 {
+        let t: i64 = 0;
+        while t < len(request.tools) {
+            top.push(t);
+            t = t + 1;
+        }
+    } else {
+        let t: i64 = 0;
+        while t < len(request.tools) {
+            if request.tools[t].has_native {
+                top.push(t);
+            };
+            t = t + 1;
+        }
+    };
+    let key_kind: i64 = 1;
+    let key: Str = pr_s("");
+    match request.native_tool_key {
+        Some(k) => {
+            key_kind = 2;
+            key = k;
+        },
+        None => { }
+    };
+    ctx.push(PrBodyCtx {
+        customs: customs,
+        call_names: call_names,
+        declared: declared,
+        top: top,
+        key_kind: key_kind,
+        key: key,
+    });
+    return pr_ok();
+}
+
+fn pr_body_additional_tools(
+    request: &PrRequest,
+    ctx: &PrBodyCtx,
+    input: &Vec<Json>,
+) -> PrRaise {
+    if len(ctx.declared) > 0 {
+        let tools: Vec<Json> = Vec::new();
+        let t: i64 = 0;
+        while t < len(ctx.declared) {
+            let tool: PrTool = pr_tool_copy(&request.tools[ctx.declared[t]]);
+            let at: i64 = pr_custom_find(&ctx.customs, tool.name);
+            let custom: AfCustom = AfCustom {
+                field: pr_s("input"),
+                format: af_format_empty(),
+                has_options: false,
+                options: af_options_empty(),
+            };
+            if at >= 0 {
+                custom = af_custom_copy(&ctx.customs[at].custom);
+            };
+            let lowered: PrJsonRes = pr_lower_tool(
+                request.provider, ctx.key_kind, ctx.key, at >= 0, &custom, &tool);
+            if lowered.raised { return pr_fail(lowered.error); };
+            tools.push(lowered.value);
+            t = t + 1;
+        }
+        let fields: Vec<JsonField> = Vec::new();
+        pr_jf_str(&fields, "type", "additional_tools");
+        pr_jf_str(&fields, "role", "developer");
+        pr_jf(&fields, "tools", Json::Arr(tools));
+        input.push(Json::Obj(fields));
+    };
+    return pr_ok();
+}
+
+fn pr_body_messages(
+    request: &PrRequest,
+    ctx: &PrBodyCtx,
+    input: &Vec<Json>,
+) -> PrRaise {
+    pr_lower_system(&request.system, &input);
+    let msg_i: i64 = 0;
+    while msg_i < len(request.messages) {
+        let verdict: PrRaise = pr_lower_message(
+            request.provider,
+            &ctx.customs,
+            &ctx.call_names,
+            &request.messages[msg_i],
+            &input);
+        if verdict.raised { return pr_fail(verdict.error); };
+        msg_i = msg_i + 1;
+    }
+    let h: i64 = 0;
+    while h < len(request.hosted_items) {
+        input.push(pr_parse_json_text(request.hosted_items[h]));
+        h = h + 1;
+    }
+    return pr_ok();
+}
+
+fn pr_body_finish_input(
+    request: &PrRequest,
+    input: &Vec<Json>,
+    coalesced: &Vec<Json>,
+) {
+    match request.persistent_deadline {
+        Some(_) => { },
+        None => {
+            let kept: Vec<Json> = Vec::new();
+            let k: i64 = 0;
+            while k < len(input) {
+                if !pr_is_timing_item(&input[k]) {
+                    kept.push(pr_json_clone(&input[k]));
+                };
+                k = k + 1;
+            }
+            while len(input) > 0 {
+                let _p: Json = input.pop().unwrap();
+            }
+            let k2: i64 = 0;
+            while k2 < len(kept) {
+                input.push(pr_json_clone(&kept[k2]));
+                k2 = k2 + 1;
+            }
+        }
+    };
+    // Consecutive configuration_updates coalesce, newest wins.
+    let ci: i64 = 0;
+    while ci < len(input) {
+        if pr_is_configuration_update(&input[ci])
+            && len(coalesced) > 0
+            && pr_is_configuration_update(&coalesced[len(coalesced) - 1])
+        {
+            coalesced[len(coalesced) - 1] =
+                pr_json_clone(&input[ci]);
+        } else {
+            coalesced.push(pr_json_clone(&input[ci]));
+        };
+        ci = ci + 1;
+    }
+}
+
+fn pr_body_input(
+    request: &PrRequest,
+    ctx: &PrBodyCtx,
+    coalesced: &Vec<Json>,
+) -> PrRaise {
+    let input: Vec<Json> = Vec::new();
+    let add: PrRaise = pr_body_additional_tools(request, ctx, &input);
+    if add.raised { return add; };
+    let msgs: PrRaise = pr_body_messages(request, ctx, &input);
+    if msgs.raised { return msgs; };
+    pr_body_finish_input(request, &input, coalesced);
+    return pr_ok();
+}
+
+fn pr_body_fields_head(
+    request: &PrRequest,
+    options: &PrOptions,
+    coalesced: Vec<Json>,
+    fields: &Vec<JsonField>,
+) {
+    pr_jf(fields, "model", Json::Text(request.model));
+    pr_jf(fields, "input", Json::Arr(coalesced));
+    pr_jf(fields, "stream", Json::Bool(true));
+    pr_opt_int_field(fields, "max_output_tokens", request.max_output_tokens);
+    pr_opt_float_field(fields, "temperature", request.temperature);
+    pr_opt_float_field(fields, "top_p", request.top_p);
+    pr_opt_float_field(fields, "presence_penalty", request.presence_penalty);
+    pr_opt_float_field(
+        fields, "frequency_penalty", request.frequency_penalty);
+    pr_opt_bool_field(fields, "store", options.has_store, options.store);
+    if options.has_metadata {
+        let meta: Vec<JsonField> = Vec::new();
+        let mi: i64 = 0;
+        while mi < len(options.metadata) {
+            meta.push(JsonField {
+                key: options.metadata[mi].key,
+                value: Json::Text(options.metadata[mi].value),
+            });
+            mi = mi + 1;
+        }
+        pr_jf(fields, "metadata", Json::Obj(meta));
+    };
+    pr_opt_string_field(
+        fields, "safety_identifier", options.safety_identifier);
+    if options.has_include_obfuscation {
+        let so: Vec<JsonField> = Vec::new();
+        pr_jf(
+            &so,
+            "include_obfuscation",
+            Json::Bool(options.include_obfuscation));
+        pr_jf(fields, "stream_options", Json::Obj(so));
+    };
+    pr_opt_int_field(fields, "top_logprobs", options.top_logprobs);
+    pr_opt_string_field(fields, "prompt_cache_key", request.prompt_cache_key);
+    if options.has_include && len(options.include_) > 0 {
+        let items: Vec<Json> = Vec::new();
+        let ii: i64 = 0;
+        while ii < len(options.include_) {
+            items.push(Json::Text(options.include_[ii]));
+            ii = ii + 1;
+        }
+        pr_jf(fields, "include", Json::Arr(items));
+    };
+}
+
+fn pr_body_reasoning(
+    request: &PrRequest,
+    options: &PrOptions,
+    fields: &Vec<JsonField>,
+) {
+    let has_reasoning: bool = false;
+    match options.reasoning_effort {
+        Some(_) => { has_reasoning = true; },
+        None => { }
+    };
+    match options.reasoning_summary {
+        Some(_) => { has_reasoning = true; },
+        None => { }
+    };
+    match request.reasoning_mode {
+        Some(_) => { has_reasoning = true; },
+        None => { }
+    };
+    match request.reasoning_context {
+        Some(_) => { has_reasoning = true; },
+        None => { }
+    };
+    match request.persistent_deadline {
+        Some(_) => { has_reasoning = true; },
+        None => { }
+    };
+    if has_reasoning {
+        let reasoning: Vec<JsonField> = Vec::new();
+        match request.persistent_deadline {
+            Some(_) => { },
+            None => {
+                pr_opt_string_field(
+                    &reasoning, "effort", options.reasoning_effort);
+            }
+        };
+        pr_opt_string_field(
+            &reasoning, "summary", options.reasoning_summary);
+        pr_opt_string_field(&reasoning, "mode", request.reasoning_mode);
+        pr_opt_string_field(
+            &reasoning, "context", request.reasoning_context);
+        match request.persistent_deadline {
+            Some(deadline) => {
+                let persistent: Vec<JsonField> = Vec::new();
+                pr_jf(&persistent, "deadline", Json::Text(deadline));
+                let experimental: Vec<JsonField> = Vec::new();
+                pr_jf(
+                    &experimental,
+                    "persistent",
+                    Json::Obj(persistent));
+                pr_jf(
+                    &reasoning,
+                    "experimental",
+                    Json::Obj(experimental));
+            },
+            None => { }
+        };
+        pr_jf(fields, "reasoning", Json::Obj(reasoning));
+    };
+}
+
+fn pr_body_text_context(
+    request: &PrRequest,
+    options: &PrOptions,
+    fields: &Vec<JsonField>,
+) {
+    match options.text_verbosity {
+        Some(verbosity) => {
+            let text: Vec<JsonField> = Vec::new();
+            pr_jf(&text, "verbosity", Json::Text(verbosity));
+            pr_jf(fields, "text", Json::Obj(text));
+        },
+        None => { }
+    };
+    pr_opt_string_field(fields, "service_tier", options.service_tier);
+    pr_opt_int_field(fields, "max_tool_calls", options.max_tool_calls);
+    pr_opt_bool_field(
+        fields,
+        "parallel_tool_calls",
+        options.has_parallel_tool_calls,
+        options.parallel_tool_calls);
+    pr_opt_string_field(fields, "truncation", options.truncation);
+    if len(request.context_management) > 0 {
+        let items: Vec<Json> = Vec::new();
+        let cm: i64 = 0;
+        while cm < len(request.context_management) {
+            let entry: Vec<JsonField> = Vec::new();
+            pr_jf_str(&entry, "type", "compaction");
+            pr_opt_int_field(
+                &entry,
+                "compact_threshold",
+                request.context_management[cm]);
+            items.push(Json::Obj(entry));
+            cm = cm + 1;
+        }
+        pr_jf(fields, "context_management", Json::Arr(items));
+    };
+}
+
+fn pr_body_tools_tail(
+    request: &PrRequest,
+    has_persistent: bool,
+    tools: &Vec<Json>,
+) {
+    let ht: i64 = 0;
+    while ht < len(request.hosted_tools) {
+        tools.push(pr_parse_json_text(request.hosted_tools[ht]));
+        ht = ht + 1;
+    }
+    if has_persistent {
+        let clock: Vec<JsonField> = Vec::new();
+        pr_jf_str(&clock, "type", "clock");
+        tools.push(Json::Obj(clock));
+    };
+}
+
+fn pr_body_tools(
+    request: &PrRequest,
+    ctx: &PrBodyCtx,
+    fields: &Vec<JsonField>,
+) -> PrRaise {
+    let has_persistent: bool = false;
+    match request.persistent_deadline {
+        Some(_) => { has_persistent = true; },
+        None => { }
+    };
+    if len(ctx.top) > 0 || len(request.hosted_tools) > 0 || has_persistent {
+        let tools: Vec<Json> = Vec::new();
+        let t: i64 = 0;
+        while t < len(ctx.top) {
+            let tool: PrTool = pr_tool_copy(&request.tools[ctx.top[t]]);
+            let at: i64 = pr_custom_find(&ctx.customs, tool.name);
+            let custom: AfCustom = AfCustom {
+                field: pr_s("input"),
+                format: af_format_empty(),
+                has_options: false,
+                options: af_options_empty(),
+            };
+            if at >= 0 {
+                custom = af_custom_copy(&ctx.customs[at].custom);
+            };
+            let lowered: PrJsonRes = pr_lower_tool(
+                request.provider, ctx.key_kind, ctx.key, at >= 0, &custom, &tool);
+            if lowered.raised { return pr_fail(lowered.error); };
+            tools.push(lowered.value);
+            t = t + 1;
+        }
+        pr_body_tools_tail(request, has_persistent, &tools);
+        pr_jf(fields, "tools", Json::Arr(tools));
+    };
+    return pr_ok();
+}
+
+fn pr_body_choice(
+    request: &PrRequest,
+    options: &PrOptions,
+    ctx: &PrBodyCtx,
+    fields: &Vec<JsonField>,
+) -> PrRaise {
+    if request.has_tool_choice && request.choice_kind == 3 {
+        let name: Str = request.choice_name;
+        let known: bool = false;
+        let t: i64 = 0;
+        while t < len(request.tools) {
+            if str_equal(request.tools[t].name, name) {
+                known = true;
+            };
+            t = t + 1;
+        }
+        let ht: i64 = 0;
+        while ht < len(request.hosted_tools) {
+            let hosted_json: Json =
+                pr_parse_json_text(request.hosted_tools[ht]);
+            let ty: Option<Str> =
+                pr_string_field("type", &hosted_json);
+            match ty {
+                Some(v) => {
+                    if str_equal(v, name) { known = true; };
+                },
+                None => { }
+            };
+            ht = ht + 1;
+        }
+        if !known {
+            let message: Str = str_cat(
+                pr_s("Tool choice names "), pr_quote_s(name));
+            message = str_cat(message, pr_s(
+                ", which is not one of the request's tools"));
+            return pr_fail(message);
+        };
+    };
+    if len(request.tools) > 0 || len(request.hosted_tools) > 0 {
+        if options.has_allowed_tools && len(options.allowed_names) > 0 {
+            let names: Vec<Json> = Vec::new();
+            let ni: i64 = 0;
+            while ni < len(options.allowed_names) {
+                let entry: Vec<JsonField> = Vec::new();
+                if pr_custom_find(&ctx.customs, options.allowed_names[ni]) >= 0 {
+                    pr_jf_str(&entry, "type", "custom");
+                } else {
+                    pr_jf_str(&entry, "type", "function");
+                };
+                pr_jf(
+                    &entry,
+                    "name",
+                    Json::Text(options.allowed_names[ni]));
+                names.push(Json::Obj(entry));
+                ni = ni + 1;
+            }
+            let choice: Vec<JsonField> = Vec::new();
+            pr_jf_str(&choice, "type", "allowed_tools");
+            pr_jf(&choice, "mode", Json::Text(options.allowed_mode));
+            pr_jf(&choice, "tools", Json::Arr(names));
+            pr_jf(fields, "tool_choice", Json::Obj(choice));
+        } else if request.has_tool_choice {
+            let hosted_choice: bool = false;
+            if request.choice_kind == 3 {
+                let ht: i64 = 0;
+                while ht < len(request.hosted_tools) {
+                    let hosted_json: Json =
+                        pr_parse_json_text(request.hosted_tools[ht]);
+                    let ty: Option<Str> = pr_string_field(
+                        "type", &hosted_json);
+                    match ty {
+                        Some(v) => {
+                            if str_equal(v, request.choice_name) {
+                                hosted_choice = true;
+                            };
+                        },
+                        None => { }
+                    };
+                    ht = ht + 1;
+                }
+            };
+            if hosted_choice {
+                let choice: Vec<JsonField> = Vec::new();
+                pr_jf(
+                    &choice,
+                    "type",
+                    Json::Text(request.choice_name));
+                pr_jf(fields, "tool_choice", Json::Obj(choice));
+            } else {
+                let choice_value: PrToolChoice = PrToolChoice {
+                    kind: request.choice_kind,
+                    name: request.choice_name,
+                };
+                pr_jf(
+                    fields,
+                    "tool_choice",
+                    pr_lower_tool_choice(&ctx.customs, &choice_value));
+            };
+        };
+    };
+    return pr_ok();
+}
+
+fn pr_body(request: &PrRequest) -> PrJsonRes {
+    let options: PrOptions = pr_options_copy(&request.options);
+    let ctx_holder: Vec<PrBodyCtx> = Vec::new();
+    let prep: PrRaise = pr_body_prepare(request, &ctx_holder);
+    if prep.raised { return pr_json_fail(prep.error); };
+    let coalesced: Vec<Json> = Vec::new();
+    let inp: PrRaise = pr_body_input(request, &ctx_holder[0], &coalesced);
+    if inp.raised { return pr_json_fail(inp.error); };
+    let fields: Vec<JsonField> = Vec::new();
+    pr_body_fields_head(request, &options, coalesced, &fields);
+    pr_body_reasoning(request, &options, &fields);
+    pr_body_text_context(request, &options, &fields);
+    let tools_verdict: PrRaise =
+        pr_body_tools(request, &ctx_holder[0], &fields);
+    if tools_verdict.raised {
+        return pr_json_fail(tools_verdict.error);
+    };
+    let choice_verdict: PrRaise =
+        pr_body_choice(request, &options, &ctx_holder[0], &fields);
+    if choice_verdict.raised {
+        return pr_json_fail(choice_verdict.error);
+    };
+    return pr_json_ok(Json::Obj(fields));
+}
+
+fn pr_lower_conversation(request: &PrRequest) -> PrJsonRes {
+    let stripped: PrRequest = pr_default_request(
+        request.provider, request.model, Vec::new());
+    stripped.messages = request.messages;
+    let i: i64 = 0;
+    while i < len(request.system) {
+        stripped.system.push(request.system[i]);
+        i = i + 1;
+    }
+    let body: PrJsonRes = pr_body(&stripped);
+    if body.raised { return body; };
+    match body.value {
+        Json::Obj(fields) => {
+            let kept: Vec<JsonField> = Vec::new();
+            let j: i64 = 0;
+            while j < len(fields) {
+                if pr_eq(fields[j].key, "model")
+                    || pr_eq(fields[j].key, "input")
+                {
+                    kept.push(JsonField {
+                        key: fields[j].key,
+                        value: pr_json_clone(&fields[j].value),
+                    });
+                };
+                j = j + 1;
+            }
+            return pr_json_ok(Json::Obj(kept));
+        },
+        _ => { return body; }
+    };
+    return body;
+}
+
+// ---------- usage mapping ----------
+
+struct PrUsage {
+    context_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    non_cached_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_write_input_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    cost_usd: Option<u64>,
+    cost_source: Option<Str>,
+}
+
+fn pr_empty_usage() -> PrUsage {
+    return PrUsage {
+        context_tokens: None,
+        input_tokens: None,
+        output_tokens: None,
+        non_cached_input_tokens: None,
+        cache_read_input_tokens: None,
+        cache_write_input_tokens: None,
+        reasoning_tokens: None,
+        total_tokens: None,
+        cost_usd: None,
+        cost_source: None,
+    };
+}
+
+fn pr_usage_copy(u: &PrUsage) -> PrUsage {
+    return PrUsage {
+        context_tokens: u.context_tokens,
+        input_tokens: u.input_tokens,
+        output_tokens: u.output_tokens,
+        non_cached_input_tokens: u.non_cached_input_tokens,
+        cache_read_input_tokens: u.cache_read_input_tokens,
+        cache_write_input_tokens: u.cache_write_input_tokens,
+        reasoning_tokens: u.reasoning_tokens,
+        total_tokens: u.total_tokens,
+        cost_usd: u.cost_usd,
+        cost_source: u.cost_source,
+    };
+}
+
+// Provider_openai.sum_tokens over two optionals.
+fn pr_sum_tokens2(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let total: f64 = 0.0;
+    let any: bool = false;
+    match a {
+        Some(bits) => {
+            total = total + f64_from_bits(bits);
+            any = true;
+        },
+        None => { }
+    };
+    match b {
+        Some(bits) => {
+            total = total + f64_from_bits(bits);
+            any = true;
+        },
+        None => { }
+    };
+    if any { return Some(f64_to_bits(total)); };
+    return None;
+}
+
+fn pr_is_finite(f: f64) -> bool {
+    if f != f { return false; };
+    if f > 1.7976931348623157e308 { return false; };
+    if f < -1.7976931348623157e308 { return false; };
+    return true;
+}
+
+struct PrBilling {
+    amount: Option<u64>,
+    source: Option<Str>,
+}
+
+// Turn.reported_billing.
+fn pr_reported_billing(
+    cost: Option<u64>,
+    copilot_nano_aiu: Option<u64>,
+) -> PrBilling {
+    match cost {
+        Some(bits) => {
+            let c: f64 = f64_from_bits(bits);
+            if pr_is_finite(c) && c >= 0.0 {
+                return PrBilling {
+                    amount: Some(bits),
+                    source: Some(pr_s("provider")),
+                };
+            };
+        },
+        None => { }
+    };
+    match copilot_nano_aiu {
+        Some(bits) => {
+            let nano: f64 = f64_from_bits(bits);
+            if pr_is_finite(nano) && nano >= 0.0 {
+                return PrBilling {
+                    amount: Some(f64_to_bits(nano / 100000000000.0)),
+                    source: Some(pr_s("provider")),
+                };
+            };
+        },
+        None => { }
+    };
+    return PrBilling { amount: None, source: None };
+}
+
+fn pr_bind_float_field(
+    parent: &PrOptJson,
+    name: string,
+) -> Option<u64> {
+    if !parent.has { return None; };
+    return pr_float_field(name, &parent.value);
+}
+
+struct PrOptUsage {
+    has: bool,
+    usage: PrUsage,
+}
+
+fn pr_map_usage(has: bool, usage_json: &Json) -> PrOptUsage {
+    if !has || pr_json_is_null(usage_json) {
+        return PrOptUsage { has: false, usage: pr_empty_usage() };
+    };
+    let input: Option<u64> = pr_float_field("input_tokens", usage_json);
+    let output: Option<u64> = pr_float_field("output_tokens", usage_json);
+    let input_details: PrOptJson =
+        pr_field("input_tokens_details", usage_json);
+    let cached: Option<u64> =
+        pr_bind_float_field(&input_details, "cached_tokens");
+    let cache_write: Option<u64> =
+        pr_bind_float_field(&input_details, "cache_write_tokens");
+    let output_details: PrOptJson =
+        pr_field("output_tokens_details", usage_json);
+    let reasoning: Option<u64> =
+        pr_bind_float_field(&output_details, "reasoning_tokens");
+    let non_cached: Option<u64> = None;
+    match input {
+        Some(bits) => {
+            let deducted: f64 = 0.0;
+            match pr_sum_tokens2(cached, cache_write) {
+                Some(sum) => { deducted = f64_from_bits(sum); },
+                None => { }
+            };
+            // OCaml max on floats: NaN is greatest.
+            non_cached = Some(f64_to_bits(
+                af_fmax(0.0, f64_from_bits(bits) - deducted)));
+        },
+        None => { }
+    };
+    let copilot: PrOptJson = pr_field("copilot_usage", usage_json);
+    let billing: PrBilling = pr_reported_billing(
+        pr_float_field("cost", usage_json),
+        pr_bind_float_field(&copilot, "total_nano_aiu"));
+    let total: Option<u64> = pr_float_field("total_tokens", usage_json);
+    match total {
+        Some(_) => { },
+        None => { total = pr_sum_tokens2(input, output); }
+    };
+    let usage: PrUsage = pr_empty_usage();
+    usage.input_tokens = input;
+    usage.output_tokens = output;
+    usage.non_cached_input_tokens = non_cached;
+    usage.cache_read_input_tokens = cached;
+    usage.cache_write_input_tokens = cache_write;
+    usage.reasoning_tokens = reasoning;
+    usage.total_tokens = total;
+    usage.cost_usd = billing.amount;
+    usage.cost_source = billing.source;
+    return PrOptUsage { has: true, usage: usage };
+}
+
+// ---------- error / classification ----------
+
+struct PrError {
+    message: Str,
+    problem: Str,
+    status: Option<i64>,
+    code: Option<Str>,
+    retry_after_ms: Option<i64>,
+    body: Option<Str>,
+    has_http: bool,
+    http: PeHttp,
+    cause: Option<Str>,
+}
+
+fn pr_error_blank() -> PrError {
+    return PrError {
+        message: pr_s(""),
+        problem: pr_s(""),
+        status: None,
+        code: None,
+        retry_after_ms: None,
+        body: None,
+        has_http: false,
+        http: PeHttp {
+            url: pr_s(""),
+            status: 0,
+            headers: Vec::new(),
+        },
+        cause: None,
+    };
+}
+
+fn pr_error_copy(e: &PrError) -> PrError {
+    let out: PrError = pr_error_blank();
+    out.message = e.message;
+    out.problem = e.problem;
+    out.status = e.status;
+    out.code = e.code;
+    out.retry_after_ms = e.retry_after_ms;
+    out.body = e.body;
+    out.has_http = e.has_http;
+    out.http = PeHttp {
+        url: e.http.url,
+        status: e.http.status,
+        headers: Vec::new(),
+    };
+    let i: i64 = 0;
+    while i < len(e.http.headers) {
+        out.http.headers.push(PePair {
+            key: e.http.headers[i].key,
+            value: e.http.headers[i].value,
+        });
+        i = i + 1;
+    }
+    out.cause = e.cause;
+    return out;
+}
+
+fn pr_event_error(message: Str) -> PrError {
+    let out: PrError = pr_error_blank();
+    out.message = message;
+    out.problem = pr_s("invalid-output");
+    return out;
+}
+
+fn pr_framing_error(message: Str) -> PrError {
+    return pr_event_error(message);
+}
+
+// Provider_openai.classify with the arguments this module
+// passes (message, optional status/code, raw_body; no url,
+// headers, retry_after_ms or cause, so http is None).
+fn pr_classify(
+    message: Str,
+    status: Option<i64>,
+    code: Option<Str>,
+    raw_body: Str,
+) -> PrError {
+    let reason: PeReason = pe_classify_provider_failure(
+        message, status, Some(raw_body), None, None, None, None);
+    let out: PrError = pr_error_blank();
+    out.message = message;
+    out.problem = pe_problem_of_reason(reason);
+    out.status = status;
+    out.code = code;
+    match reason.code {
+        Some(c) => { out.code = Some(c); },
+        None => { }
+    };
+    out.retry_after_ms = reason.retry_after_ms;
+    out.body = Some(raw_body);
+    return out;
+}
+
+// ---------- events ----------
+
+struct PrNative {
+    has: bool,
+    fields: Vec<JsonField>,
+}
+
+fn pr_native_none() -> PrNative {
+    return PrNative { has: false, fields: Vec::new() };
+}
+
+fn pr_native_copy(n: &PrNative) -> PrNative {
+    return PrNative {
+        has: n.has,
+        fields: pr_fields_clone(&n.fields),
+    };
+}
+
+// Turn.event mirror (only the variants this module emits).
+// kind: 0 Text_start, 1 Text_delta, 2 Text_end,
+// 3 Reasoning_start, 4 Reasoning_delta, 5 Reasoning_end,
+// 6 Tool_input_start, 7 Tool_input_delta, 8 Tool_input_end,
+// 9 Tool_input_error, 10 Tool_call, 11 Tool_result,
+// 12 Finish, 13 Compaction, 14 Raw.
+// finish_reason: 0 Stop, 1 Length, 2 Tool_calls,
+// 3 Content_filter, 4 Error, 5 Unknown.
+struct PrEvent {
+    kind: i64,
+    id: Str,
+    text: Str,
+    has_text: bool,
+    name: Str,
+    namespace: Option<Str>,
+    provider_executed: Option<bool>,
+    input: Json,
+    raw: Str,
+    native: PrNative,
+    finish_reason: i64,
+    finish_raw: Option<Str>,
+    has_usage: bool,
+    usage: PrUsage,
+    provider: Str,
+    comp_id: Option<Str>,
+    comp_encrypted: Str,
+}
+
+fn pr_event_blank(kind: i64) -> PrEvent {
+    return PrEvent {
+        kind: kind,
+        id: pr_s(""),
+        text: pr_s(""),
+        has_text: false,
+        name: pr_s(""),
+        namespace: None,
+        provider_executed: None,
+        input: Json::Null,
+        raw: pr_s(""),
+        native: pr_native_none(),
+        finish_reason: 5,
+        finish_raw: None,
+        has_usage: false,
+        usage: pr_empty_usage(),
+        provider: pr_s(""),
+        comp_id: None,
+        comp_encrypted: pr_s(""),
+    };
+}
+
+fn pr_event_copy(ev: &PrEvent) -> PrEvent {
+    let out: PrEvent = pr_event_blank(ev.kind);
+    out.id = ev.id;
+    out.text = ev.text;
+    out.has_text = ev.has_text;
+    out.name = ev.name;
+    out.namespace = ev.namespace;
+    out.provider_executed = ev.provider_executed;
+    out.input = pr_json_clone(&ev.input);
+    out.raw = ev.raw;
+    out.native = pr_native_copy(&ev.native);
+    out.finish_reason = ev.finish_reason;
+    out.finish_raw = ev.finish_raw;
+    out.has_usage = ev.has_usage;
+    out.usage = pr_usage_copy(&ev.usage);
+    out.provider = ev.provider;
+    out.comp_id = ev.comp_id;
+    out.comp_encrypted = ev.comp_encrypted;
+    return out;
+}
+
+fn pr_push_event(events: &Vec<PrEvent>, ev: PrEvent) {
+    events.push(ev);
+}
+
+struct PrEventsResult {
+    ok: bool,
+    events: Vec<PrEvent>,
+    error: PrError,
+    mint: i64,
+}
+
+fn pr_events_ok(events: Vec<PrEvent>, mint: i64) -> PrEventsResult {
+    return PrEventsResult {
+        ok: true,
+        events: events,
+        error: pr_error_blank(),
+        mint: mint,
+    };
+}
+
+fn pr_events_err(error: PrError, mint: i64) -> PrEventsResult {
+    return PrEventsResult {
+        ok: false,
+        events: Vec::new(),
+        error: error,
+        mint: mint,
+    };
+}
+
+// ---------- stream parser ----------
+
+struct PrToolState {
+    item_id: Str,
+    call_id: Str,
+    name: Str,
+    namespace: Option<Str>,
+    custom: bool,
+    input: Str,
+    native: PrNative,
+}
+
+fn pr_tool_state_copy(t: &PrToolState) -> PrToolState {
+    return PrToolState {
+        item_id: t.item_id,
+        call_id: t.call_id,
+        name: t.name,
+        namespace: t.namespace,
+        custom: t.custom,
+        input: t.input,
+        native: pr_native_copy(&t.native),
+    };
+}
+
+struct PrOutputItem {
+    index: i64,
+    id: Str,
+}
+
+struct PrParser {
+    metadata_key: Str,
+    customs: Vec<AfCustomEntry>,
+    include_raw: bool,
+    hosted: Vec<Str>,
+    has_message_id: bool,
+    message_id: Str,
+    has_message_phase: bool,
+    message_phase: Json,
+    text_open: Vec<Str>,
+    reasoning_open: Vec<Str>,
+    reasoning_items: Vec<Str>,
+    tools: Vec<PrToolState>,
+    tool_order: Vec<Str>,
+    output_items: Vec<PrOutputItem>,
+    completed_compactions: Vec<Str>,
+    has_function_call: bool,
+    refused: bool,
+    finished: bool,
+    mint: i64,
+}
+
+fn pr_common_hosted(out: &Vec<Str>) {
+    out.push(pr_s("web_search_call"));
+    out.push(pr_s("file_search_call"));
+    out.push(pr_s("code_interpreter_call"));
+    out.push(pr_s("mcp_call"));
+}
+
+fn pr_openai_hosted(out: &Vec<Str>) {
+    pr_common_hosted(out);
+    out.push(pr_s("web_search_preview_call"));
+    out.push(pr_s("computer_call"));
+    out.push(pr_s("image_generation_call"));
+    out.push(pr_s("video_metadata_call"));
+    out.push(pr_s("video_metadata_call_output"));
+    out.push(pr_s("video_read_call"));
+    out.push(pr_s("video_read_call_output"));
+    out.push(pr_s("reasoning_deadline"));
+    out.push(pr_s("current_time_reminder"));
+    out.push(pr_s("clock_call"));
+    out.push(pr_s("clock_call_output"));
+}
+
+// create_parser: metadata_key defaults to "openresponses" and
+// include_raw to false at the call site; has_hosted carries
+// the ?hosted argument; mint seeds the global mint counter.
+fn pr_create_parser(
+    metadata_key: Str,
+    include_raw: bool,
+    has_hosted: bool,
+    hosted: Vec<Str>,
+    customs: Vec<AfCustomEntry>,
+    mint: i64,
+) -> PrParser {
+    let hosted_list: Vec<Str> = Vec::new();
+    if has_hosted {
+        let i: i64 = 0;
+        while i < len(hosted) {
+            hosted_list.push(hosted[i]);
+            i = i + 1;
+        }
+    } else if pr_eq(metadata_key, "openai") {
+        pr_openai_hosted(&hosted_list);
+    } else {
+        pr_common_hosted(&hosted_list);
+    };
+    return PrParser {
+        metadata_key: metadata_key,
+        customs: customs,
+        include_raw: include_raw,
+        hosted: hosted_list,
+        has_message_id: false,
+        message_id: pr_s(""),
+        has_message_phase: false,
+        message_phase: Json::Null,
+        text_open: Vec::new(),
+        reasoning_open: Vec::new(),
+        reasoning_items: Vec::new(),
+        tools: Vec::new(),
+        tool_order: Vec::new(),
+        output_items: Vec::new(),
+        completed_compactions: Vec::new(),
+        has_function_call: false,
+        refused: false,
+        finished: false,
+        mint: mint,
+    };
+}
+
+fn pr_native(parser: &PrParser, fields: Vec<JsonField>) -> PrNative {
+    let entries: Vec<JsonField> = Vec::new();
+    entries.push(JsonField {
+        key: parser.metadata_key,
+        value: Json::Obj(fields),
+    });
+    return PrNative { has: true, fields: entries };
+}
+
+fn pr_message_native(
+    parser: &PrParser,
+    id: Str,
+    has_phase: bool,
+    phase: &Json,
+) -> PrNative {
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf(&fields, "itemId", Json::Text(id));
+    if has_phase {
+        pr_jf(&fields, "phase", pr_json_clone(phase));
+    };
+    return pr_native(parser, fields);
+}
+
+fn pr_reasoning_native(parser: &PrParser, item: &Json) -> PrNative {
+    let encrypted: Json = Json::Null;
+    let found: PrOptJson = pr_field("encrypted_content", item);
+    if found.has && pr_json_tag(&found.value) == 4 {
+        encrypted = pr_json_clone(&found.value);
+    };
+    let id: Str = pr_s("");
+    match pr_string_field("id", item) {
+        Some(v) => { id = v; },
+        None => { }
+    };
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf(&fields, "itemId", Json::Text(id));
+    pr_jf(&fields, "reasoningEncryptedContent", encrypted);
+    return pr_native(parser, fields);
+}
+
+struct PrPhase {
+    has: bool,
+    phase: Json,
+}
+
+fn pr_message_phase(item: &Json) -> PrPhase {
+    let found: PrOptJson = pr_field("phase", item);
+    if found.has {
+        match found.value {
+            Json::Null => {
+                return PrPhase { has: true, phase: Json::Null };
+            },
+            Json::Text(v) => {
+                if pr_eq(v, "commentary") || pr_eq(v, "final_answer") {
+                    return PrPhase {
+                        has: true,
+                        phase: Json::Text(v),
+                    };
+                };
+            },
+            _ => { }
+        };
+    };
+    return PrPhase { has: false, phase: Json::Null };
+}
+
+fn pr_item_id_prefix(kind: Str) -> Str {
+    if pr_eq(kind, "message") { return pr_s("msg"); };
+    if pr_eq(kind, "reasoning") { return pr_s("rs"); };
+    if pr_eq(kind, "function_call") { return pr_s("fc"); };
+    if pr_eq(kind, "custom_tool_call") { return pr_s("ctc"); };
+    if pr_eq(kind, "compaction") { return pr_s("cmp"); };
+    return pr_s("item");
+}
+
+fn pr_resolve_item_id(
+    parser: &PrParser,
+    item: &Json,
+    has_index: bool,
+    output_index: i64,
+) -> Str {
+    if has_index {
+        let i: i64 = 0;
+        while i < len(parser.output_items) {
+            if parser.output_items[i].index == output_index {
+                return parser.output_items[i].id;
+            };
+            i = i + 1;
+        }
+    };
+    match pr_string_field("id", item) {
+        Some(id) => { return id; },
+        None => { }
+    };
+    parser.mint = parser.mint + 1;
+    let kind: Str = pr_s("");
+    match pr_string_field("type", item) {
+        Some(t) => { kind = t; },
+        None => { }
+    };
+    let out: Str = str_cat(pr_item_id_prefix(kind), pr_s("_local"));
+    return str_cat(out, pr_int_str(parser.mint));
+}
+
+fn pr_text_start(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    id: Str,
+    native: PrNative,
+) {
+    if !pr_id_in(&parser.text_open, id) {
+        parser.text_open.push(id);
+        let ev: PrEvent = pr_event_blank(0);
+        ev.id = id;
+        ev.native = native;
+        pr_push_event(events, ev);
+    };
+}
+
+fn pr_text_end(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    id: Str,
+    native: PrNative,
+    has_text: bool,
+    text: Str,
+) {
+    if pr_id_in(&parser.text_open, id) {
+        pr_ids_remove(&parser.text_open, id);
+        let ev: PrEvent = pr_event_blank(2);
+        ev.id = id;
+        ev.has_text = has_text;
+        ev.text = text;
+        ev.native = native;
+        pr_push_event(events, ev);
+    };
+}
+
+fn pr_reasoning_start(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    id: Str,
+    native: PrNative,
+) {
+    if !pr_id_in(&parser.reasoning_open, id) {
+        parser.reasoning_open.push(id);
+        let ev: PrEvent = pr_event_blank(3);
+        ev.id = id;
+        ev.native = native;
+        pr_push_event(events, ev);
+    };
+}
+
+fn pr_reasoning_end(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    id: Str,
+    native: PrNative,
+    has_text: bool,
+    text: Str,
+) {
+    if pr_id_in(&parser.reasoning_open, id) {
+        pr_ids_remove(&parser.reasoning_open, id);
+        let ev: PrEvent = pr_event_blank(5);
+        ev.id = id;
+        ev.has_text = has_text;
+        ev.text = text;
+        ev.native = native;
+        pr_push_event(events, ev);
+    };
+}
+
+fn pr_tool_find(parser: &PrParser, item_id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(parser.tools) {
+        if str_equal(parser.tools[i].item_id, item_id) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pr_tool_remove(parser: &PrParser, item_id: Str) {
+    let at: i64 = pr_tool_find(parser, item_id);
+    if at >= 0 {
+        let j: i64 = at;
+        while j + 1 < len(parser.tools) {
+            parser.tools[j] = pr_tool_state_copy(&parser.tools[j + 1]);
+            j = j + 1;
+        }
+        let _popped: PrToolState = parser.tools.pop().unwrap();
+    };
+    pr_ids_remove(&parser.tool_order, item_id);
+}
+
+fn pr_native_set_header(
+    native: &PrNative,
+    metadata_key: Str,
+    header: Str,
+) {
+if native.has {
+        let i: i64 = 0;
+        while i < len(native.fields) {
+            if str_equal(
+                native.fields[i].key, metadata_key)
+            {
+                match native.fields[i].value {
+                    Json::Obj(fields) => {
+                        let kept: Vec<JsonField> = Vec::new();
+                        let j: i64 = 0;
+                        while j < len(fields) {
+                            if !pr_eq(fields[j].key, "header") {
+                                kept.push(JsonField {
+                                    key: fields[j].key,
+                                    value: pr_json_clone(
+                                        &fields[j].value),
+                                });
+                            };
+                            j = j + 1;
+                        }
+                        pr_jf(
+                            &kept,
+                            "header",
+                            Json::Text(header));
+                        native.fields[i] = JsonField {
+                            key: native.fields[i].key,
+                            value: Json::Obj(kept),
+                        };
+                    },
+                    _ => { }
+                };
+            };
+            i = i + 1;
+        }
+    };
+}
+
+fn pr_finish_custom_tool(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    tool_copy: &PrToolState,
+    has_override: bool,
+    override: Str,
+) -> PrEvent {
+    let call: PrEvent = pr_event_blank(10);
+        let custom_at: i64 = pr_custom_find(&parser.customs, tool_copy.name);
+        let field: Str = pr_s("input");
+        if custom_at >= 0 {
+            field = parser.customs[custom_at].custom.field;
+        };
+        let streamed: Option<Str> = None;
+        let parsed: Option<JsonT> = jsonm_parse(
+            str_cat(tool_copy.input, af_stream_end()));
+        match parsed {
+            Some(value) => {
+                let found: Option<JsonT> = json_find(field, &value);
+                match found {
+                    Some(v) => {
+                        match v {
+                            JsonT::JString(text) => {
+                                streamed = Some(text);
+                            },
+                            _ => { }
+                        };
+                    },
+                    None => { }
+                };
+            },
+            None => { }
+        };
+        let final_raw: Str = pr_s("");
+        let close_fragment: bool = false;
+        let differing: bool = false;
+        if has_override {
+            match streamed {
+                Some(text) => {
+                    if !str_equal(text, override) {
+                        differing = true;
+                    };
+                },
+                None => { differing = true; }
+            };
+        };
+        if differing {
+            final_raw = override;
+            close_fragment = false;
+        } else {
+            match streamed {
+                Some(text) => { final_raw = text; },
+                None => { final_raw = pr_s(""); }
+            };
+            close_fragment = pr_len(tool_copy.input) > 0;
+        };
+        if close_fragment {
+            let delta: PrEvent = pr_event_blank(7);
+            delta.id = tool_copy.call_id;
+            delta.name = tool_copy.name;
+            delta.namespace = tool_copy.namespace;
+            delta.text = af_stream_end();
+            pr_push_event(events, delta);
+        };
+        let custom: AfCustom = AfCustom {
+            field: pr_s("input"),
+            format: af_format_empty(),
+            has_options: false,
+            options: af_options_empty(),
+        };
+        if custom_at >= 0 {
+            custom = af_custom_copy(&parser.customs[custom_at].custom);
+        };
+        let parsed_raw: AfParsed =
+            af_parse(custom_at >= 0, &custom, final_raw);
+        let native: PrNative = pr_native_copy(&tool_copy.native);
+        if parsed_raw.has_header {
+            pr_native_set_header(
+                &native, parser.metadata_key, parsed_raw.header);
+        };
+        let input_parsed: Option<JsonT> = jsonm_parse(parsed_raw.input);
+        match input_parsed {
+            Some(input) => {
+                call.kind = 10;
+                call.id = tool_copy.call_id;
+                call.name = tool_copy.name;
+                call.namespace = tool_copy.namespace;
+                call.input = pr_message_of_json(&input);
+                call.provider_executed = None;
+                call.native = native;
+            },
+            None => {
+                call.kind = 9;
+                call.id = tool_copy.call_id;
+                call.name = tool_copy.name;
+                call.namespace = tool_copy.namespace;
+                call.raw = parsed_raw.input;
+            }
+        };
+    return call;
+}
+
+fn pr_finish_tool(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    item_id: Str,
+    tool: &PrToolState,
+    has_override: bool,
+    override: Str,
+) {
+    let tool_copy: PrToolState = pr_tool_state_copy(tool);
+    pr_tool_remove(parser, item_id);
+    let raw: Str = tool_copy.input;
+    if has_override { raw = override; };
+    // Events are appended in final (post-reversal) order:
+    // [close delta], Tool_input_end, Tool_call / Tool_input_error.
+    let call: PrEvent = pr_event_blank(10);
+    if tool_copy.custom {
+        call = pr_finish_custom_tool(
+            parser, events, &tool_copy, has_override, override);
+    } else {
+        let parsed: PrOptJson = pr_no_json();
+        if pr_len(pr_trim(raw)) == 0 {
+            parsed = PrOptJson {
+                has: true,
+                value: Json::Obj(Vec::new()),
+            };
+        } else {
+            match tn_parse_opt(raw) {
+                Some(value) => {
+                    parsed = PrOptJson { has: true, value: value };
+                },
+                None => { }
+            };
+        };
+        if parsed.has {
+            call.kind = 10;
+            call.id = tool_copy.call_id;
+            call.name = tool_copy.name;
+            call.namespace = tool_copy.namespace;
+            call.input = parsed.value;
+            call.provider_executed = None;
+            call.native = pr_native_copy(&tool_copy.native);
+        } else {
+            call.kind = 9;
+            call.id = tool_copy.call_id;
+            call.name = tool_copy.name;
+            call.namespace = tool_copy.namespace;
+            call.raw = raw;
+        };
+    };
+    parser.has_function_call = true;
+    let end: PrEvent = pr_event_blank(8);
+    end.id = tool_copy.call_id;
+    end.name = tool_copy.name;
+    end.namespace = tool_copy.namespace;
+    end.native = pr_native_copy(&tool_copy.native);
+    pr_push_event(events, end);
+    pr_push_event(events, call);
+}
+
+struct PrStepRes {
+    ok: bool,
+    handled: bool,
+    error: PrError,
+}
+
+fn pr_step_unhandled() -> PrStepRes {
+    return PrStepRes {
+        ok: true,
+        handled: false,
+        error: pr_error_blank(),
+    };
+}
+
+fn pr_step_ok() -> PrStepRes {
+    return PrStepRes { ok: true, handled: true, error: pr_error_blank() };
+}
+
+fn pr_step_err(error: PrError) -> PrStepRes {
+    return PrStepRes { ok: false, handled: true, error: error };
+}
+
+fn pr_tool_native(
+    parser: &PrParser,
+    id: Str,
+    custom: bool,
+) -> PrNative {
+    let fields: Vec<JsonField> = Vec::new();
+    pr_jf(&fields, "itemId", Json::Text(id));
+    if custom {
+        pr_jf(&fields, "custom", Json::Bool(true));
+    };
+    return pr_native(parser, fields);
+}
+
+fn pr_register_tool(
+    parser: &PrParser,
+    item_id: Str,
+    call_id: Str,
+    name: Str,
+    namespace: Option<Str>,
+    custom: bool,
+) -> i64 {
+    let tool: PrToolState = PrToolState {
+        item_id: item_id,
+        call_id: call_id,
+        name: name,
+        namespace: namespace,
+        custom: custom,
+        input: pr_s(""),
+        native: pr_tool_native(parser, item_id, custom),
+    };
+    parser.tools.push(tool);
+    parser.tool_order.push(item_id);
+    return len(parser.tools) - 1;
+}
+
+fn pr_on_output_item_added(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    item: &Json,
+    has_index: bool,
+    output_index: i64,
+) -> PrStepRes {
+    let id: Str = pr_resolve_item_id(parser, item, has_index, output_index);
+    if has_index {
+        let at: i64 = -1;
+        let i: i64 = 0;
+        while i < len(parser.output_items) {
+            if parser.output_items[i].index == output_index {
+                at = i;
+            };
+            i = i + 1;
+        }
+        if at >= 0 {
+            parser.output_items[at] = PrOutputItem {
+                index: output_index,
+                id: id,
+            };
+        } else {
+            parser.output_items.push(PrOutputItem {
+                index: output_index,
+                id: id,
+            });
+        };
+    };
+    let kind: Str = pr_s("");
+    match pr_string_field("type", item) {
+        Some(t) => { kind = t; },
+        None => { return pr_step_ok(); }
+    };
+    if pr_eq(kind, "message") {
+        let open_ids: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(parser.text_open) {
+            open_ids.push(parser.text_open[i]);
+            i = i + 1;
+        }
+        let j: i64 = 0;
+        while j < len(open_ids) {
+            if !str_equal(open_ids[j], id) {
+                let has_phase: bool = parser.has_message_id
+                    && str_equal(parser.message_id, open_ids[j])
+                    && parser.has_message_phase;
+                pr_text_end(
+                    parser,
+                    events,
+                    open_ids[j],
+                    pr_message_native(
+                        parser,
+                        open_ids[j],
+                        has_phase,
+                        &parser.message_phase),
+                    false,
+                    pr_s(""));
+            };
+            j = j + 1;
+        }
+        let phase: PrPhase = pr_message_phase(item);
+        if phase.has {
+            parser.has_message_phase = true;
+            parser.message_phase = phase.phase;
+        } else if !(parser.has_message_id
+            && str_equal(parser.message_id, id))
+        {
+            parser.has_message_phase = false;
+            parser.message_phase = Json::Null;
+        };
+        parser.has_message_id = true;
+        parser.message_id = id;
+        return pr_step_ok();
+    };
+    if pr_eq(kind, "reasoning") {
+        if pr_id_in(&parser.reasoning_items, id) {
+            return pr_step_ok();
+        };
+        if len(parser.reasoning_open) > 0 {
+            return pr_step_err(pr_event_error(pr_s(
+                "response.output_item.added started reasoning before the previous item ended")));
+        };
+        parser.reasoning_items.push(id);
+        pr_reasoning_start(
+            parser,
+            events,
+            str_cat(id, pr_s(":0")),
+            pr_reasoning_native(parser, item));
+        return pr_step_ok();
+    };
+    if pr_eq(kind, "function_call") || pr_eq(kind, "custom_tool_call") {
+        let call_id_opt: Option<Str> = pr_string_field("call_id", item);
+        let call_id: Str = pr_s("");
+        match call_id_opt {
+            Some(v) => { call_id = v; },
+            None => { return pr_step_ok(); }
+        };
+        if pr_tool_find(parser, id) >= 0 {
+            return pr_step_ok();
+        };
+        let custom: bool = pr_eq(kind, "custom_tool_call");
+        let name: Str = pr_s("");
+        match pr_string_field("name", item) {
+            Some(v) => { name = v; },
+            None => { }
+        };
+        let namespace: Option<Str> = pr_string_field("namespace", item);
+        let at: i64 = pr_register_tool(
+            parser, id, call_id, name, namespace, custom);
+        let has_opened: bool = false;
+        let opened: Str = pr_s("");
+        if custom {
+            let raw_input: Str = pr_s("");
+            match pr_string_field("input", item) {
+                Some(v) => { raw_input = v; },
+                None => { }
+            };
+            let custom_at: i64 = pr_custom_find(&parser.customs, name);
+            let custom_value: AfCustom = AfCustom {
+                field: pr_s("input"),
+                format: af_format_empty(),
+                has_options: false,
+                options: af_options_empty(),
+            };
+            if custom_at >= 0 {
+                custom_value =
+                    af_custom_copy(&parser.customs[custom_at].custom);
+            };
+            opened = af_stream_start(
+                custom_at >= 0, &custom_value, raw_input);
+            parser.tools[at].input =
+                str_cat(parser.tools[at].input, opened);
+            has_opened = true;
+        } else {
+            let arguments: Str = pr_s("");
+            match pr_string_field("arguments", item) {
+                Some(v) => { arguments = v; },
+                None => { }
+            };
+            parser.tools[at].input =
+                str_cat(parser.tools[at].input, arguments);
+        };
+        let start: PrEvent = pr_event_blank(6);
+        start.id = call_id;
+        start.name = name;
+        start.namespace = namespace;
+        start.provider_executed = None;
+        start.native = pr_native_copy(&parser.tools[at].native);
+        pr_push_event(events, start);
+        if has_opened {
+            let delta: PrEvent = pr_event_blank(7);
+            delta.id = call_id;
+            delta.name = name;
+            delta.namespace = namespace;
+            delta.text = opened;
+            pr_push_event(events, delta);
+        };
+        return pr_step_ok();
+    };
+    return pr_step_ok();
+}
+
+struct PrJoinRes {
+    has: bool,
+    text: Str,
+}
+
+fn pr_join_parts(
+    texts: &Vec<Str>,
+    present: &Vec<bool>,
+) -> PrJoinRes {
+    let any_nonempty: bool = false;
+    let i: i64 = 0;
+    while i < len(texts) {
+        if present[i] && pr_len(texts[i]) > 0 {
+            any_nonempty = true;
+        };
+        i = i + 1;
+    }
+    if !any_nonempty {
+        return PrJoinRes { has: false, text: pr_s("") };
+    };
+    let out: Str = pr_s("");
+    let first: bool = true;
+    let j: i64 = 0;
+    while j < len(texts) {
+        if present[j] {
+            if !first { out = str_cat(out, pr_s("\n\n")); };
+            out = str_cat(out, texts[j]);
+            first = false;
+        };
+        j = j + 1;
+    }
+    return PrJoinRes { has: true, text: out };
+}
+
+fn pr_array_items(item: &Json, name: string) -> Vec<Json> {
+    let found: PrOptJson = pr_field(name, item);
+    let out: Vec<Json> = Vec::new();
+    if found.has {
+        match found.value {
+            Json::Arr(items) => {
+                let i: i64 = 0;
+                while i < len(items) {
+                    out.push(pr_json_clone(&items[i]));
+                    i = i + 1;
+                }
+            },
+            _ => { }
+        };
+    };
+    return out;
+}
+
+fn pr_on_message_done(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    item: &Json,
+    id: Str,
+) -> PrStepRes {
+    let active: bool = parser.has_message_id
+        && str_equal(parser.message_id, id);
+    let phase: PrPhase = pr_message_phase(item);
+    let has_phase: bool = phase.has;
+    let phase_value: Json = phase.phase;
+    if !phase.has && active {
+        has_phase = parser.has_message_phase;
+        phase_value = pr_json_clone(&parser.message_phase);
+    };
+    let parts: Vec<Json> = pr_array_items(item, "content");
+    let texts: Vec<Str> = Vec::new();
+    let refused: bool = false;
+    let i: i64 = 0;
+    while i < len(parts) {
+        let part_type: Option<Str> = pr_string_field("type", &parts[i]);
+        let kind: Str = pr_s("");
+        match part_type {
+            Some(t) => { kind = t; },
+            None => { }
+        };
+        if pr_eq(kind, "output_text") {
+            match pr_string_field("text", &parts[i]) {
+                Some(t) => { texts.push(t); },
+                None => { }
+            };
+        } else if pr_eq(kind, "refusal") {
+            match pr_string_field("refusal", &parts[i]) {
+                Some(t) => {
+                    texts.push(t);
+                    if pr_len(t) > 0 { refused = true; };
+                },
+                None => { }
+            };
+        };
+        i = i + 1;
+    }
+    if refused { parser.refused = true; };
+    let has_text: bool = len(texts) > 0;
+    let text: Str = pr_s("");
+    let j: i64 = 0;
+    while j < len(texts) {
+        text = str_cat(text, texts[j]);
+        j = j + 1;
+    }
+    let native: PrNative =
+        pr_message_native(parser, id, has_phase, &phase_value);
+    if has_text && pr_len(text) > 0 {
+        pr_text_start(parser, events, id, pr_native_copy(&native));
+    };
+    pr_text_end(parser, events, id, native, has_text, text);
+    if active {
+        parser.has_message_id = false;
+        parser.message_id = pr_s("");
+        parser.has_message_phase = false;
+        parser.message_phase = Json::Null;
+    };
+    return pr_step_ok();
+}
+
+fn pr_on_tool_done(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    item: &Json,
+    id: Str,
+    kind: Str,
+) -> PrStepRes {
+    let call_id_opt: Option<Str> = pr_string_field("call_id", item);
+    let name_opt: Option<Str> = pr_string_field("name", item);
+    let call_id: Str = pr_s("");
+    let tool_name: Str = pr_s("");
+    match call_id_opt {
+        Some(v) => { call_id = v; },
+        None => { return pr_step_ok(); }
+    };
+    match name_opt {
+        Some(v) => { tool_name = v; },
+        None => { return pr_step_ok(); }
+    };
+    let custom: bool = pr_eq(kind, "custom_tool_call");
+    let at: i64 = pr_tool_find(parser, id);
+    let registered: bool = at >= 0;
+    if !registered {
+        at = pr_register_tool(
+            parser,
+            id,
+            call_id,
+            tool_name,
+            pr_string_field("namespace", item),
+            custom);
+    };
+    if !registered {
+        let start: PrEvent = pr_event_blank(6);
+        start.id = call_id;
+        start.name = tool_name;
+        start.namespace = parser.tools[at].namespace;
+        start.provider_executed = None;
+        start.native = pr_native_copy(&parser.tools[at].native);
+        pr_push_event(events, start);
+    };
+    let tool: PrToolState = pr_tool_state_copy(&parser.tools[at]);
+    let override_opt: Option<Str> = None;
+    if custom {
+        override_opt = pr_string_field("input", item);
+    } else {
+        override_opt = pr_string_field("arguments", item);
+    };
+    let has_override: bool = false;
+    let override: Str = pr_s("");
+    match override_opt {
+        Some(v) => {
+            has_override = true;
+            override = v;
+        },
+        None => { }
+    };
+    pr_finish_tool(parser, events, id, &tool, has_override, override);
+    return pr_step_ok();
+}
+
+fn pr_on_reasoning_done(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    item: &Json,
+    id: Str,
+) -> PrStepRes {
+    let native: PrNative = pr_reasoning_native(parser, item);
+    let summary_parts: Vec<Json> = pr_array_items(item, "summary");
+    let summary_texts: Vec<Str> = Vec::new();
+    let summary_present: Vec<bool> = Vec::new();
+    let i: i64 = 0;
+    while i < len(summary_parts) {
+        let part_type: Option<Str> =
+            pr_string_field("type", &summary_parts[i]);
+        let is_summary: bool = false;
+        match part_type {
+            Some(t) => {
+                if pr_eq(t, "summary_text") { is_summary = true; };
+            },
+            None => { }
+        };
+        if is_summary {
+            match pr_string_field("text", &summary_parts[i]) {
+                Some(t) => {
+                    summary_texts.push(t);
+                    summary_present.push(true);
+                },
+                None => {
+                    summary_texts.push(pr_s(""));
+                    summary_present.push(false);
+                }
+            };
+        } else {
+            summary_texts.push(pr_s(""));
+            summary_present.push(false);
+        };
+        i = i + 1;
+    }
+    let joined: PrJoinRes = pr_join_parts(&summary_texts, &summary_present);
+    if !joined.has {
+        let content_parts: Vec<Json> = pr_array_items(item, "content");
+        let content_texts: Vec<Str> = Vec::new();
+        let content_present: Vec<bool> = Vec::new();
+        let j: i64 = 0;
+        while j < len(content_parts) {
+            let part_type: Option<Str> =
+                pr_string_field("type", &content_parts[j]);
+            let is_reasoning: bool = false;
+            match part_type {
+                Some(t) => {
+                    if pr_eq(t, "reasoning_text") {
+                        is_reasoning = true;
+                    };
+                },
+                None => { }
+            };
+            if is_reasoning {
+                match pr_string_field("text", &content_parts[j]) {
+                    Some(t) => {
+                        content_texts.push(t);
+                        content_present.push(true);
+                    },
+                    None => { }
+                };
+            };
+            j = j + 1;
+        }
+        joined = pr_join_parts(&content_texts, &content_present);
+    };
+    if pr_id_in(&parser.reasoning_items, id) {
+        pr_ids_remove(&parser.reasoning_items, id);
+        pr_reasoning_end(
+            parser,
+            events,
+            str_cat(id, pr_s(":0")),
+            native,
+            joined.has,
+            joined.text);
+    } else {
+        let start: PrEvent = pr_event_blank(3);
+        start.id = id;
+        start.native = pr_native_copy(&native);
+        pr_push_event(events, start);
+        let end: PrEvent = pr_event_blank(5);
+        end.id = id;
+        end.has_text = joined.has;
+        end.text = joined.text;
+        end.native = native;
+        pr_push_event(events, end);
+    };
+    return pr_step_ok();
+}
+
+fn pr_field_or(item: &Json, name: string, fallback: Json) -> Json {
+    let found: PrOptJson = pr_field(name, item);
+    if found.has { return found.value; };
+    return fallback;
+}
+
+fn pr_opt_field_from(
+    fields: &Vec<JsonField>,
+    item: &Json,
+    name: string,
+) {
+    let key: Str = pr_s(name);
+    let found: PrOptJson = pr_field_str(key, item);
+    if found.has {
+        pr_jf_key(fields, key, found.value);
+    };
+}
+
+struct PrHostedCall {
+    has: bool,
+    name: Str,
+    input: Json,
+}
+
+fn pr_hosted_call_a(kind: Str, item: &Json) -> PrHostedCall {
+    if pr_eq(kind, "web_search_call")
+        || pr_eq(kind, "web_search_preview_call")
+    {
+        let name: Str = pr_s("web_search_preview");
+        if pr_eq(kind, "web_search_call") {
+            name = pr_s("web_search");
+        };
+        return PrHostedCall {
+            has: true,
+            name: name,
+            input: pr_field_or(item, "action", Json::Obj(Vec::new())),
+        };
+    };
+    if pr_eq(kind, "file_search_call") {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_jf(
+            &fields,
+            "queries",
+            pr_field_or(item, "queries", Json::Arr(Vec::new())));
+        return PrHostedCall {
+            has: true,
+            name: pr_s("file_search"),
+            input: Json::Obj(fields),
+        };
+    };
+    if pr_eq(kind, "code_interpreter_call") {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_opt_field_from(&fields, item, "code");
+        pr_opt_field_from(&fields, item, "container_id");
+        return PrHostedCall {
+            has: true,
+            name: pr_s("code_interpreter"),
+            input: Json::Obj(fields),
+        };
+    };
+    return PrHostedCall {
+        has: false,
+        name: kind,
+        input: Json::Obj(Vec::new()),
+    };
+}
+
+fn pr_hosted_call_a2(kind: Str, item: &Json) -> PrHostedCall {
+    if pr_eq(kind, "mcp_call") {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_opt_field_from(&fields, item, "server_label");
+        pr_opt_field_from(&fields, item, "name");
+        pr_opt_field_from(&fields, item, "arguments");
+        return PrHostedCall {
+            has: true,
+            name: pr_s("mcp"),
+            input: Json::Obj(fields),
+        };
+    };
+    if pr_eq(kind, "computer_call") {
+        return PrHostedCall {
+            has: true,
+            name: pr_s("computer_use"),
+            input: pr_field_or(item, "action", Json::Obj(Vec::new())),
+        };
+    };
+    if pr_eq(kind, "image_generation_call") {
+        return PrHostedCall {
+            has: true,
+            name: pr_s("image_generation"),
+            input: Json::Obj(Vec::new()),
+        };
+    };
+    return PrHostedCall {
+        has: false,
+        name: kind,
+        input: Json::Obj(Vec::new()),
+    };
+}
+
+fn pr_hosted_call_b(kind: Str, item: &Json) -> PrHostedCall {
+    if pr_eq(kind, "video_metadata_call")
+        || pr_eq(kind, "video_read_call")
+    {
+        let fields: Vec<JsonField> = Vec::new();
+        match item {
+            Json::Obj(all) => {
+                let i: i64 = 0;
+                while i < len(all) {
+                    if !pr_eq(all[i].key, "id")
+                        && !pr_eq(all[i].key, "type")
+                    {
+                        fields.push(JsonField {
+                            key: all[i].key,
+                            value: pr_json_clone(&all[i].value),
+                        });
+                    };
+                    i = i + 1;
+                }
+            },
+            _ => { }
+        };
+        return PrHostedCall {
+            has: true,
+            name: pr_s("video_read"),
+            input: Json::Obj(fields),
+        };
+    };
+    if pr_eq(kind, "video_metadata_call_output")
+        || pr_eq(kind, "video_read_call_output")
+    {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_opt_field_from(&fields, item, "call_id");
+        return PrHostedCall {
+            has: true,
+            name: pr_s("video_read"),
+            input: Json::Obj(fields),
+        };
+    };
+    return PrHostedCall {
+        has: false,
+        name: kind,
+        input: Json::Obj(Vec::new()),
+    };
+}
+
+fn pr_hosted_call_c(kind: Str, item: &Json) -> PrHostedCall {
+    if pr_eq(kind, "reasoning_deadline") {
+        let fields: Vec<JsonField> = Vec::new();
+        let reason: PrOptJson = pr_field("reason", item);
+        if reason.has && !pr_json_is_null(&reason.value) {
+            pr_jf(&fields, "reason", reason.value);
+        };
+        pr_opt_field_from(&fields, item, "deadline");
+        return PrHostedCall {
+            has: true,
+            name: pr_s("reasoning_deadline"),
+            input: Json::Obj(fields),
+        };
+    };
+    if pr_eq(kind, "current_time_reminder") {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_opt_field_from(&fields, item, "current_time");
+        return PrHostedCall {
+            has: true,
+            name: pr_s("current_time_reminder"),
+            input: Json::Obj(fields),
+        };
+    };
+    return PrHostedCall {
+        has: false,
+        name: kind,
+        input: Json::Obj(Vec::new()),
+    };
+}
+
+fn pr_hosted_call_c2(kind: Str, item: &Json) -> PrHostedCall {
+    if pr_eq(kind, "clock_call") || pr_eq(kind, "clock_call_output") {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_opt_field_from(&fields, item, "call_id");
+        return PrHostedCall {
+            has: true,
+            name: pr_s("clock"),
+            input: Json::Obj(fields),
+        };
+    };
+    if pr_eq(kind, "x_search_call") {
+        return PrHostedCall {
+            has: true,
+            name: pr_s("x_search"),
+            input: pr_field_or(item, "action", Json::Obj(Vec::new())),
+        };
+    };
+    if pr_eq(kind, "web_extractor_call") {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_opt_field_from(&fields, item, "urls");
+        pr_opt_field_from(&fields, item, "goal");
+        return PrHostedCall {
+            has: true,
+            name: pr_s("web_extractor"),
+            input: Json::Obj(fields),
+        };
+    };
+    return PrHostedCall {
+        has: false,
+        name: kind,
+        input: Json::Obj(Vec::new()),
+    };
+}
+
+fn pr_hosted_call(kind: Str, item: &Json) -> PrHostedCall {
+    let a: PrHostedCall = pr_hosted_call_a(kind, item);
+    if a.has { return a; };
+    let a2: PrHostedCall = pr_hosted_call_a2(kind, item);
+    if a2.has { return a2; };
+    let b: PrHostedCall = pr_hosted_call_b(kind, item);
+    if b.has { return b; };
+    let c: PrHostedCall = pr_hosted_call_c(kind, item);
+    if c.has { return c; };
+    return pr_hosted_call_c2(kind, item);
+}
+
+fn pr_hosted_result(
+    kind: Str,
+    item: &Json,
+    out: &PrJsonRes,
+) -> PrStepRes {
+    if pr_eq(kind, "image_generation_call") {
+        let result: PrOptJson = pr_field("result", item);
+        if result.has {
+            match result.value {
+                Json::Text(text) => {
+                    let format: Str = pr_s("png");
+                    match pr_string_field("output_format", item) {
+                        Some(v) => { format = v; },
+                        None => { }
+                    };
+                    if !pr_is_base64(text) {
+                        return pr_step_err(pr_event_error(pr_s(
+                            "OpenAI Responses returned invalid image base64")));
+                    };
+                    let uri: Str = str_cat(pr_s("data:image/"), format);
+                    uri = str_cat(uri, pr_s(";base64,"));
+                    uri = str_cat(uri, text);
+                    let file: Vec<JsonField> = Vec::new();
+                    pr_jf_str(&file, "type", "file");
+                    pr_jf(&file, "uri", Json::Text(uri));
+                    pr_jf(
+                        &file,
+                        "mime",
+                        Json::Text(str_cat(pr_s("image/"), format)));
+                    let value: Vec<Json> = Vec::new();
+                    value.push(Json::Obj(file));
+                    let fields: Vec<JsonField> = Vec::new();
+                    pr_jf_str(&fields, "type", "content");
+                    pr_jf(&fields, "value", Json::Arr(value));
+                    out.raised = false;
+                    out.value = Json::Obj(fields);
+                    return pr_step_ok();
+                },
+                _ => {
+                    return pr_step_err(pr_event_error(pr_s(
+                        "OpenAI Responses returned a malformed image_generation_call item")));
+                }
+            };
+        };
+    };
+    let error: PrOptJson = pr_field("error", item);
+    let fields: Vec<JsonField> = Vec::new();
+    if !error.has || pr_json_is_null(&error.value) {
+        pr_jf_str(&fields, "type", "json");
+        pr_jf(&fields, "value", pr_json_clone(item));
+    } else {
+        pr_jf_str(&fields, "type", "error");
+        pr_jf(&fields, "value", error.value);
+    };
+    out.raised = false;
+    out.value = Json::Obj(fields);
+    return pr_step_ok();
+}
+
+fn pr_on_hosted_done(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    item: &Json,
+    id: Str,
+    kind: Str,
+) -> PrStepRes {
+    let call: PrHostedCall = pr_hosted_call(kind, item);
+    let native_fields: Vec<JsonField> = Vec::new();
+    pr_jf(&native_fields, "itemId", Json::Text(id));
+    let native: PrNative = pr_native(parser, native_fields);
+    let result: PrJsonRes = pr_json_ok(Json::Null);
+    let verdict: PrStepRes = pr_hosted_result(kind, item, &result);
+    if !verdict.ok { return verdict; };
+    let call_ev: PrEvent = pr_event_blank(10);
+    call_ev.id = id;
+    call_ev.name = call.name;
+    call_ev.namespace = None;
+    call_ev.input = call.input;
+    call_ev.provider_executed = Some(true);
+    call_ev.native = pr_native_copy(&native);
+    pr_push_event(events, call_ev);
+    let result_ev: PrEvent = pr_event_blank(11);
+    result_ev.id = id;
+    result_ev.name = call.name;
+    result_ev.namespace = None;
+    result_ev.input = result.value;
+    result_ev.provider_executed = Some(true);
+    result_ev.native = native;
+    pr_push_event(events, result_ev);
+    return pr_step_ok();
+}
+
+fn pr_on_output_item_done(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    item: &Json,
+    has_index: bool,
+    output_index: i64,
+) -> PrStepRes {
+    let id: Str = pr_resolve_item_id(parser, item, has_index, output_index);
+    let kind: Str = pr_s("");
+    match pr_string_field("type", item) {
+        Some(t) => { kind = t; },
+        None => { return pr_step_ok(); }
+    };
+    if pr_eq(kind, "message") {
+        return pr_on_message_done(parser, events, item, id);
+    };
+    if pr_eq(kind, "function_call") || pr_eq(kind, "custom_tool_call") {
+        return pr_on_tool_done(parser, events, item, id, kind);
+    };
+    if pr_eq(kind, "reasoning") {
+        return pr_on_reasoning_done(parser, events, item, id);
+    };
+    if pr_mem_str(kind, &parser.hosted) {
+        return pr_on_hosted_done(parser, events, item, id, kind);
+    };
+    if pr_eq(kind, "compaction") {
+        match pr_string_field("encrypted_content", item) {
+            Some(encrypted) => {
+                if pr_id_in(&parser.completed_compactions, id) {
+                    return pr_step_ok();
+                };
+                parser.completed_compactions.push(id);
+                let ev: PrEvent = pr_event_blank(13);
+                ev.provider = parser.metadata_key;
+                ev.comp_id = Some(id);
+                ev.comp_encrypted = encrypted;
+                pr_push_event(events, ev);
+                return pr_step_ok();
+            },
+            None => {
+                return pr_step_err(pr_event_error(pr_s(
+                    "Compaction output is missing its encrypted content")));
+            }
+        };
+    };
+    return pr_step_ok();
+}
+
+fn pr_on_text_delta(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    id: Str,
+    delta: Str,
+) {
+    if pr_len(delta) > 0
+        && parser.has_message_id
+        && str_equal(parser.message_id, id)
+    {
+        let native: PrNative = pr_message_native(
+            parser,
+            id,
+            parser.has_message_phase,
+            &parser.message_phase);
+        pr_text_start(parser, events, id, native);
+        let ev: PrEvent = pr_event_blank(1);
+        ev.id = id;
+        ev.text = delta;
+        ev.has_text = true;
+        ev.native = pr_native_none();
+        pr_push_event(events, ev);
+    };
+}
+
+fn pr_on_text_done(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    id: Str,
+    has_text: bool,
+    text: Str,
+) {
+    if parser.has_message_id && str_equal(parser.message_id, id) {
+        if !pr_id_in(&parser.text_open, id) && has_text {
+            pr_on_text_delta(parser, events, id, text);
+        };
+    } else {
+        pr_text_end(
+            parser, events, id, pr_native_none(), false, pr_s(""));
+    };
+}
+
+fn pr_on_reasoning_delta(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    id: Str,
+    delta: Str,
+) {
+    if pr_len(delta) > 0 && pr_id_in(&parser.reasoning_items, id) {
+        let fields: Vec<JsonField> = Vec::new();
+        pr_jf(&fields, "itemId", Json::Text(id));
+        pr_reasoning_start(
+            parser,
+            events,
+            str_cat(id, pr_s(":0")),
+            pr_native(parser, fields));
+        let ev: PrEvent = pr_event_blank(4);
+        ev.id = str_cat(id, pr_s(":0"));
+        ev.text = delta;
+        ev.has_text = true;
+        ev.native = pr_native_none();
+        pr_push_event(events, ev);
+    };
+}
+
+fn pr_on_arguments(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    item_id: Str,
+    delta_in: Str,
+    has_final: bool,
+    final: Str,
+) -> PrStepRes {
+    let at: i64 = pr_tool_find(parser, item_id);
+    if at < 0 { return pr_step_ok(); };
+    let delta: Str = delta_in;
+    if has_final {
+        let current: Str = parser.tools[at].input;
+        if pr_len(final) >= pr_len(current)
+            && str_equal(pr_sub(final, 0, pr_len(current)), current)
+        {
+            delta = pr_sub(
+                final,
+                pr_len(current),
+                pr_len(final) - pr_len(current));
+        } else {
+            parser.tools[at].input = final;
+            delta = pr_s("");
+        };
+    };
+    if pr_len(delta) > 0 {
+        let text: Str = delta;
+        if parser.tools[at].custom {
+            text = af_stream_delta(delta);
+        };
+        parser.tools[at].input =
+            str_cat(parser.tools[at].input, text);
+        let ev: PrEvent = pr_event_blank(7);
+        ev.id = parser.tools[at].call_id;
+        ev.name = parser.tools[at].name;
+        ev.namespace = parser.tools[at].namespace;
+        ev.text = text;
+        pr_push_event(events, ev);
+    };
+    return pr_step_ok();
+}
+
+struct PrFinishReason {
+    reason: i64,
+    raw: Option<Str>,
+}
+
+fn pr_map_finish_reason(
+    parser: &PrParser,
+    event_type: Str,
+    has_response: bool,
+    response: &Json,
+) -> PrFinishReason {
+    let reason: Option<Str> = None;
+    if has_response {
+        let details: PrOptJson = pr_field("incomplete_details", response);
+        if details.has {
+            reason = pr_string_field("reason", &details.value);
+        };
+    };
+    match reason {
+        None => {
+            if parser.has_function_call {
+                return PrFinishReason { reason: 2, raw: None };
+            };
+            if pr_eq(event_type, "response.incomplete") {
+                return PrFinishReason { reason: 5, raw: None };
+            };
+            return PrFinishReason { reason: 0, raw: None };
+        },
+        Some(r) => {
+            if pr_eq(r, "max_output_tokens") {
+                return PrFinishReason { reason: 1, raw: Some(r) };
+            };
+            if pr_eq(r, "content_filter") {
+                return PrFinishReason { reason: 3, raw: Some(r) };
+            };
+            if pr_eq(r, "reasoning_deadline_exceeded") {
+                if parser.has_function_call {
+                    return PrFinishReason { reason: 2, raw: Some(r) };
+                };
+                return PrFinishReason { reason: 0, raw: Some(r) };
+            };
+            if parser.has_function_call {
+                return PrFinishReason { reason: 2, raw: Some(r) };
+            };
+            return PrFinishReason { reason: 5, raw: Some(r) };
+        }
+    };
+    return PrFinishReason { reason: 5, raw: None };
+}
+
+fn pr_on_response_finish(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    event_type: Str,
+    json: &Json,
+) -> PrStepRes {
+    let response: PrOptJson = pr_field("response", json);
+    if pr_eq(event_type, "response.completed") {
+        let output: Vec<Json> = Vec::new();
+        if response.has {
+            let found: PrOptJson = pr_field("output", &response.value);
+            if found.has {
+                match found.value {
+                    Json::Arr(items) => {
+                        let i: i64 = 0;
+                        while i < len(items) {
+                            output.push(pr_json_clone(&items[i]));
+                            i = i + 1;
+                        }
+                    },
+                    _ => { }
+                };
+            };
+        };
+        let i: i64 = 0;
+        while i < len(output) {
+            let kind: Option<Str> =
+                pr_string_field("type", &output[i]);
+            let is_call: bool = false;
+            match kind {
+                Some(t) => {
+                    if pr_eq(t, "function_call")
+                        || pr_eq(t, "custom_tool_call")
+                    {
+                        is_call = true;
+                    };
+                },
+                None => { }
+            };
+            if is_call {
+                let id: Str =
+                    pr_resolve_item_id(parser, &output[i], true, i);
+                if pr_tool_find(parser, id) >= 0 {
+                    let _ignored: PrStepRes = pr_on_output_item_done(
+                        parser, events, &output[i], true, i);
+                };
+            };
+            i = i + 1;
+        }
+        let order: Vec<Str> = Vec::new();
+        let j: i64 = 0;
+        while j < len(parser.tool_order) {
+            order.push(parser.tool_order[j]);
+            j = j + 1;
+        }
+        let k: i64 = 0;
+        while k < len(order) {
+            let at: i64 = pr_tool_find(parser, order[k]);
+            if at >= 0 {
+                let tool: PrToolState =
+                    pr_tool_state_copy(&parser.tools[at]);
+                pr_finish_tool(
+                    parser, events, order[k], &tool, false, pr_s(""));
+            };
+            k = k + 1;
+        }
+    };
+    let finish: PrFinishReason = pr_map_finish_reason(
+        parser, event_type, response.has, &response.value);
+    let reasoning_ids: Vec<Str> = Vec::new();
+    let ri: i64 = 0;
+    while ri < len(parser.reasoning_open) {
+        reasoning_ids.push(parser.reasoning_open[ri]);
+        ri = ri + 1;
+    }
+    pr_sort_strs(&reasoning_ids);
+    let rj: i64 = 0;
+    while rj < len(reasoning_ids) {
+        pr_reasoning_end(
+            parser,
+            events,
+            reasoning_ids[rj],
+            pr_native_none(),
+            false,
+            pr_s(""));
+        rj = rj + 1;
+    }
+    let text_ids: Vec<Str> = Vec::new();
+    let ti: i64 = 0;
+    while ti < len(parser.text_open) {
+        text_ids.push(parser.text_open[ti]);
+        ti = ti + 1;
+    }
+    pr_sort_strs(&text_ids);
+    let tj: i64 = 0;
+    while tj < len(text_ids) {
+        pr_text_end(
+            parser,
+            events,
+            text_ids[tj],
+            pr_native_none(),
+            false,
+            pr_s(""));
+        tj = tj + 1;
+    }
+    let ev: PrEvent = pr_event_blank(12);
+    if parser.refused && finish.reason == 0 {
+        ev.finish_reason = 3;
+        ev.finish_raw = Some(pr_s("refusal"));
+    } else {
+        ev.finish_reason = finish.reason;
+        ev.finish_raw = finish.raw;
+    };
+    let usage_json: PrOptJson = pr_no_json();
+    if response.has {
+        usage_json = pr_field("usage", &response.value);
+    };
+    let usage: PrOptUsage = pr_map_usage(usage_json.has, &usage_json.value);
+    ev.has_usage = usage.has;
+    ev.usage = usage.usage;
+    ev.native = pr_native_none();
+    if response.has {
+        let id_opt: Option<Str> = pr_string_field("id", &response.value);
+        let tier_opt: Option<Str> =
+            pr_string_field("service_tier", &response.value);
+        let any: bool = false;
+        match id_opt {
+            Some(_) => { any = true; },
+            None => { }
+        };
+        match tier_opt {
+            Some(_) => { any = true; },
+            None => { }
+        };
+        if any {
+            let fields: Vec<JsonField> = Vec::new();
+            pr_opt_string_field(&fields, "responseId", id_opt);
+            pr_opt_string_field(&fields, "serviceTier", tier_opt);
+            ev.native = pr_native(parser, fields);
+        };
+    };
+    pr_push_event(events, ev);
+    parser.finished = true;
+    return pr_step_ok();
+}
+
+// ---------- provider failure / step ----------
+
+fn pr_as_text(found: &PrOptJson) -> Option<Str> {
+    if !found.has { return None; };
+    return match found.value {
+        Json::Text(text) => {
+            if pr_len(text) > 0 { Some(text) } else { None }
+        },
+        Json::Int(v) => { Some(pr_int_str(v)) },
+        Json::Float(bits) => {
+            Some(af_format_g(f64_from_bits(bits)))
+        },
+        _ => { None }
+    };
+}
+
+fn pr_provider_failure(
+    has_raw_payload: bool,
+    raw_payload: Str,
+    json: &Json,
+    fallback: Str,
+) -> PrError {
+    let raw: PrOptJson = pr_field("error", json);
+    if !raw.has {
+        let response: PrOptJson = pr_field("response", json);
+        if response.has {
+            raw = pr_field("error", &response.value);
+        };
+    };
+    let nested_message: Option<Str> = None;
+    let nested_code: Option<Str> = None;
+    if raw.has {
+        match raw.value {
+            Json::Text(message) => {
+                nested_message = Some(message);
+            },
+            _ => {
+                let nested_msg_field: PrOptJson =
+                    pr_field("message", &raw.value);
+                nested_message = pr_as_text(&nested_msg_field);
+                let nested_code_field: PrOptJson =
+                    pr_field("code", &raw.value);
+                nested_code = pr_as_text(&nested_code_field);
+            }
+        };
+    };
+    let message_field: PrOptJson = pr_field("message", json);
+    let message_opt: Option<Str> = pr_as_text(&message_field);
+    match message_opt {
+        Some(_) => { },
+        None => { message_opt = nested_message; }
+    };
+    let code_field: PrOptJson = pr_field("code", json);
+    let code_opt: Option<Str> = pr_as_text(&code_field);
+    match code_opt {
+        Some(_) => { },
+        None => { code_opt = nested_code; }
+    };
+    let summary: Option<Str> = None;
+    match message_opt {
+        Some(message) => {
+            match code_opt {
+                Some(code) => {
+                    summary = Some(str_cat(
+                        str_cat(code, pr_s(": ")), message));
+                },
+                None => { summary = Some(message); }
+            };
+        },
+        None => {
+            match code_opt {
+                Some(code) => { summary = Some(code); },
+                None => { }
+            };
+        }
+    };
+    let body: Str = raw_payload;
+    if !has_raw_payload {
+        body = pr_json_to_string(json);
+    };
+    let message: Str = pr_s("");
+    match summary {
+        Some(text) => { message = text; },
+        None => {
+            if pr_eq(body, "{}") {
+                message = fallback;
+            } else {
+                message = body;
+            };
+        }
+    };
+    let status: Option<i64> = pr_int_field("status", json);
+    match status {
+        Some(_) => { },
+        None => { status = pr_int_field("status_code", json); }
+    };
+    let is_error_type: bool = false;
+    match pr_string_field("type", json) {
+        Some(t) => {
+            if pr_eq(t, "error") { is_error_type = true; };
+        },
+        None => { }
+    };
+    let has_summary: bool = false;
+    match summary {
+        Some(_) => { has_summary = true; },
+        None => { }
+    };
+    let has_status: bool = false;
+    match status {
+        Some(_) => { has_status = true; },
+        None => { }
+    };
+    if is_error_type
+        && !pr_field("error", json).has
+        && !pr_field("response", json).has
+        && !has_summary
+        && !has_status
+    {
+        let out: PrError = pr_error_blank();
+        out.message = message;
+        out.problem = pr_s("internal");
+        out.code = pe_reported_code(Some(body), None);
+        out.body = Some(body);
+        return out;
+    };
+    return pr_classify(message, status, code_opt, body);
+}
+
+fn pr_missing_item_id(event_type: Str) -> PrStepRes {
+    return pr_step_err(pr_event_error(
+        str_cat(event_type, pr_s(" is missing item_id"))));
+}
+
+fn pr_item_id_of(
+    json: &Json,
+    event_type: string,
+    out: &PrStepRes,
+) -> Option<Str> {
+    let id: Option<Str> = pr_string_field("item_id", json);
+    match id {
+        Some(_) => { return id; },
+        None => {
+            let missing: PrStepRes =
+                pr_missing_item_id(pr_s(event_type));
+            out.ok = missing.ok;
+            out.error = missing.error;
+            return None;
+        }
+    };
+    return None;
+}
+
+fn pr_delta_of(json: &Json) -> Str {
+    match pr_string_field("delta", json) {
+        Some(v) => { return v; },
+        None => { return pr_s(""); }
+    };
+    return pr_s("");
+}
+
+fn pr_step_dispatch(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    json: &Json,
+    payload: Str,
+) -> PrStepRes {
+    let kind_opt: Option<Str> = pr_string_field("type", json);
+    let kind: Str = pr_s("");
+    match kind_opt {
+        Some(t) => { kind = t; },
+        None => {
+            let error: PrOptJson = pr_field("error", json);
+            if !error.has || pr_json_is_null(&error.value) {
+                return pr_step_ok();
+            };
+            return pr_step_err(pr_provider_failure(
+                true,
+                payload,
+                json,
+                str_cat(pr_name(), pr_s(" stream error"))));
+        }
+    };
+    let r1: PrStepRes =
+        pr_step_text(parser, events, json, payload, kind);
+    if r1.handled { return r1; };
+    let r2: PrStepRes =
+        pr_step_reasoning(parser, events, json, payload, kind);
+    if r2.handled { return r2; };
+    let r3: PrStepRes =
+        pr_step_item(parser, events, json, payload, kind);
+    if r3.handled { return r3; };
+    let r4: PrStepRes =
+        pr_step_terminal(parser, events, json, payload, kind);
+    if r4.handled { return r4; };
+    return pr_step_ok();
+}
+
+fn pr_step_text(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    json: &Json,
+    payload: Str,
+    kind: Str,
+) -> PrStepRes {
+    if pr_eq(kind, "response.output_text.delta") {
+        let out: PrStepRes = pr_step_ok();
+        let id: Option<Str> =
+            pr_item_id_of(json, "response.output_text.delta", &out);
+        match id {
+            Some(v) => {
+                pr_on_text_delta(parser, events, v, pr_delta_of(json));
+                return pr_step_ok();
+            },
+            None => { return out; }
+        };
+    };
+    if pr_eq(kind, "response.output_text.done") {
+        let out: PrStepRes = pr_step_ok();
+        let id: Option<Str> =
+            pr_item_id_of(json, "response.output_text.done", &out);
+        match id {
+            Some(v) => {
+                let text: Option<Str> = pr_string_field("text", json);
+                let has_text: bool = false;
+                let value: Str = pr_s("");
+                match text {
+                    Some(t) => {
+                        has_text = true;
+                        value = t;
+                    },
+                    None => { }
+                };
+                pr_on_text_done(parser, events, v, has_text, value);
+                return pr_step_ok();
+            },
+            None => { return out; }
+        };
+    };
+    if pr_eq(kind, "response.refusal.delta")
+        || pr_eq(kind, "response.refusal.done")
+    {
+        let value_opt: Option<Str> = None;
+        if pr_eq(kind, "response.refusal.delta") {
+            value_opt = pr_string_field("delta", json);
+        } else {
+            value_opt = pr_string_field("refusal", json);
+        };
+        let id_opt: Option<Str> = pr_string_field("item_id", json);
+        let id: Str = pr_s("");
+        let value: Str = pr_s("");
+        let malformed: bool = false;
+        match id_opt {
+            Some(v) => { id = v; },
+            None => { malformed = true; }
+        };
+        match value_opt {
+            Some(v) => { value = v; },
+            None => { malformed = true; }
+        };
+        if malformed {
+            return pr_step_err(pr_event_error(
+                str_cat(kind, pr_s(" is malformed"))));
+        };
+        if parser.has_message_id
+            && str_equal(parser.message_id, id)
+            && pr_len(value) > 0
+        {
+            parser.refused = true;
+        };
+        if pr_eq(kind, "response.refusal.delta") {
+            pr_on_text_delta(parser, events, id, value);
+        } else {
+            pr_on_text_done(parser, events, id, true, value);
+        };
+        return pr_step_ok();
+    };
+    return pr_step_unhandled();
+}
+
+fn pr_step_reasoning(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    json: &Json,
+    payload: Str,
+    kind: Str,
+) -> PrStepRes {
+    if pr_eq(kind, "response.reasoning.delta")
+        || pr_eq(kind, "response.reasoning_summary_text.delta")
+        || pr_eq(kind, "response.reasoning_text.delta")
+    {
+        let out: PrStepRes = pr_step_ok();
+        let id: Option<Str> = pr_item_id_of(
+            json, "response.reasoning.delta", &out);
+        // missing_item_id names the actual event kind.
+        match id {
+            Some(v) => {
+                pr_on_reasoning_delta(
+                    parser, events, v, pr_delta_of(json));
+                return pr_step_ok();
+            },
+            None => { return pr_missing_item_id(kind); }
+        };
+    };
+    if pr_eq(kind, "response.reasoning.done")
+        || pr_eq(kind, "response.reasoning_summary_text.done")
+        || pr_eq(kind, "response.reasoning_text.done")
+        || pr_eq(kind, "response.reasoning_summary_part.added")
+        || pr_eq(kind, "response.reasoning_summary_part.done")
+    {
+        match pr_string_field("item_id", json) {
+            Some(_) => { return pr_step_ok(); },
+            None => { return pr_missing_item_id(kind); }
+        };
+    };
+    return pr_step_unhandled();
+}
+
+fn pr_step_item(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    json: &Json,
+    payload: Str,
+    kind: Str,
+) -> PrStepRes {
+    if pr_eq(kind, "response.output_item.added") {
+        let item: PrOptJson = pr_field("item", json);
+        if !item.has { return pr_step_ok(); };
+        let index: Option<i64> = pr_int_field("output_index", json);
+        let has_index: bool = false;
+        let value: i64 = 0;
+        match index {
+            Some(v) => {
+                has_index = true;
+                value = v;
+            },
+            None => { }
+        };
+        return pr_on_output_item_added(
+            parser, events, &item.value, has_index, value);
+    };
+    if pr_eq(kind, "response.output_item.done") {
+        let item: PrOptJson = pr_field("item", json);
+        if !item.has { return pr_step_ok(); };
+        let index: Option<i64> = pr_int_field("output_index", json);
+        let has_index: bool = false;
+        let value: i64 = 0;
+        match index {
+            Some(v) => {
+                has_index = true;
+                value = v;
+            },
+            None => { }
+        };
+        return pr_on_output_item_done(
+            parser, events, &item.value, has_index, value);
+    };
+    if pr_eq(kind, "response.function_call_arguments.delta")
+        || pr_eq(kind, "response.custom_tool_call_input.delta")
+    {
+        match pr_string_field("item_id", json) {
+            Some(id) => {
+                return pr_on_arguments(
+                    parser, events, id, pr_delta_of(json),
+                    false, pr_s(""));
+            },
+            None => { return pr_missing_item_id(kind); }
+        };
+    };
+    if pr_eq(kind, "response.function_call_arguments.done") {
+        match pr_string_field("item_id", json) {
+            Some(id) => {
+                match pr_string_field("arguments", json) {
+                    Some(arguments) => {
+                        return pr_on_arguments(
+                            parser, events, id, pr_s(""),
+                            true, arguments);
+                    },
+                    None => { return pr_step_ok(); }
+                };
+            },
+            None => { return pr_missing_item_id(kind); }
+        };
+    };
+    return pr_step_unhandled();
+}
+
+fn pr_step_terminal(
+    parser: &PrParser,
+    events: &Vec<PrEvent>,
+    json: &Json,
+    payload: Str,
+    kind: Str,
+) -> PrStepRes {
+    if pr_eq(kind, "response.completed")
+        || pr_eq(kind, "response.incomplete")
+    {
+        return pr_on_response_finish(parser, events, kind, json);
+    };
+    if pr_eq(kind, "response.failed") {
+        return pr_step_err(pr_provider_failure(
+            true,
+            payload,
+            json,
+            str_cat(pr_name(), pr_s(" response failed"))));
+    };
+    if pr_eq(kind, "error") {
+        return pr_step_err(pr_provider_failure(
+            true,
+            payload,
+            json,
+            str_cat(pr_name(), pr_s(" stream error"))));
+    };
+
+    return pr_step_unhandled();
+}
+
+fn pr_step_inner(parser: &PrParser, payload: Str) -> PrEventsResult {
+    let parsed: Option<Json> = tn_parse_opt(payload);
+    let json: Json = Json::Null;
+    match parsed {
+        Some(value) => { json = value; },
+        None => {
+            return pr_events_err(
+                pr_event_error(
+                    pr_s("Invalid openai-responses stream event")),
+                parser.mint);
+        }
+    };
+    let events: Vec<PrEvent> = Vec::new();
+    let verdict: PrStepRes =
+        pr_step_dispatch(parser, &events, &json, payload);
+    if verdict.ok {
+        return pr_events_ok(events, parser.mint);
+    };
+    return pr_events_err(verdict.error, parser.mint);
+}
+
+fn pr_raw_event(payload: Str) -> PrEvent {
+    let ev: PrEvent = pr_event_blank(14);
+    match tn_parse_opt(payload) {
+        Some(value) => { ev.input = value; },
+        None => { ev.input = Json::Text(payload); }
+    };
+    return ev;
+}
+
+fn pr_events_append(dst: &Vec<PrEvent>, src: &Vec<PrEvent>) {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(pr_event_copy(&src[i]));
+        i = i + 1;
+    }
+}
+
+fn pr_events_shift_right(events: &Vec<PrEvent>) {
+    events.push(pr_event_blank(14));
+    let i: i64 = len(events) - 1;
+    while i > 0 {
+        events[i] = pr_event_copy(&events[i - 1]);
+        i = i - 1;
+    }
+}
+
+fn pr_events_prepend_raw(events: &Vec<PrEvent>, payload: Str) {
+    pr_events_shift_right(events);
+    events[0] = pr_raw_event(payload);
+}
+
+// step: Turn.with_raw over step_inner.
+fn pr_step(parser: &PrParser, payload: Str) -> PrEventsResult {
+    let result: PrEventsResult = pr_step_inner(parser, payload);
+    if result.ok && parser.include_raw {
+        pr_events_prepend_raw(&result.events, payload);
+    };
+    return result;
+}
+
+fn pr_terminal_types(out: &Vec<Str>) {
+    out.push(pr_s("error"));
+    out.push(pr_s("response.completed"));
+    out.push(pr_s("response.incomplete"));
+    out.push(pr_s("response.failed"));
+}
+
+// parse_sse: metadata_key/include_raw default at the call
+// site; mint seeds the global mint counter and the result
+// carries its advanced value. Stream.parse_all defaults:
+// include_done false, no events filter, default terminal
+// predicate (tn_parse_all's framing).
+fn pr_parse_sse(
+    metadata_key: Str,
+    include_raw: bool,
+    mint: i64,
+    body: Str,
+) -> PrEventsResult {
+    let parser: PrParser = pr_create_parser(
+        metadata_key,
+        include_raw,
+        false,
+        Vec::new(),
+        Vec::new(),
+        mint);
+    let framed: TnSseOutcome = tn_parse_all(false, body);
+    match framed.framing_error {
+        Some(message) => {
+            return pr_events_err(
+                pr_framing_error(message), parser.mint);
+        },
+        None => { }
+    };
+    let acc: Vec<PrEvent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(framed.payloads) {
+        let result: PrEventsResult = pr_step(&parser, framed.payloads[i]);
+        if !result.ok {
+            return pr_events_err(result.error, parser.mint);
+        };
+        pr_events_append(&acc, &result.events);
+        i = i + 1;
+    }
+    return pr_events_ok(acc, parser.mint);
+}
