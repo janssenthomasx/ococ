@@ -140,4 +140,5 @@ members = [
     "tool_media",
     "http_engine",
     "ai_executor",
+    "provider3_wire",
 ]

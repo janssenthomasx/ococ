@@ -1,0 +1,2224 @@
+@import "../../str_util/src/str_util.sla";
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../message/src/message.sla";
+@import "../../generation/src/generation.sla";
+
+// SLA port of ococ lib/provider3_wire.ml (complete behavior
+// equivalence): tool schema projection + dedupe, hosted-tool
+// declarations and validation, effort-update markers and plans.
+//
+// Mirrored dependency surfaces (TODO G80): Provider_openai.tool
+// (PwTool, incl. the Ai_freeform.format descriptor), Message.t's
+// ModelSelected slice (PwMessage), Models_catalog's
+// capabilities.reasoning_updates slice (PwModelInfo),
+// Tool_schema_projection.model_compatibility (object root +
+// Gemini/Moonshot sanitizers), and Effort_updates' make_request /
+// supports predicates (claude_version + GPT scan).
+// failwith sites become raised results carrying the exact message
+// text (TODO G81).
+
+fn pw_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn pw_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn pw_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64) as i64;
+}
+
+fn pw_int_to_str(v: i64) -> Str {
+    if v == 0 { return pw_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + n % 10) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pw_digit_value(b: i64, base: i64) -> i64 {
+    let d: i64 = -1;
+    if b >= 48 && b <= 57 { d = b - 48; };
+    if b >= 97 && b <= 102 { d = b - 87; };
+    if b >= 65 && b <= 70 { d = b - 55; };
+    if d < 0 || d >= base { return -1; };
+    return d;
+}
+
+// OCaml int_of_string_opt: optional sign, 0x/0o/0b prefixes,
+// underscores only after a digit; decimal overflow -> None,
+// prefixed magnitudes wrap into the 63-bit signed range.
+fn pw_int_of_string_opt(s: Str) -> Option<i64> {
+    let n: i64 = s.len as i64;
+    if n == 0 { return None; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if pw_byte(s, 0) == 45 {
+        neg = true;
+        i = 1;
+    } else {
+        if pw_byte(s, 0) == 43 { i = 1; };
+    };
+    if i >= n { return None; };
+    let base: i64 = 10;
+    let start: i64 = i;
+    if i + 1 < n && pw_byte(s, i) == 48 {
+        let c: i64 = pw_byte(s, i + 1);
+        if c == 120 || c == 88 { base = 16; start = i + 2; };
+        if c == 111 || c == 79 { base = 8; start = i + 2; };
+        if c == 98 || c == 66 { base = 2; start = i + 2; };
+    };
+    if start >= n { return None; };
+    let acc: i64 = 0;
+    let digits: i64 = 0;
+    let prev_digit: bool = false;
+    let j: i64 = start;
+    while j < n {
+        let b: i64 = pw_byte(s, j);
+        if b == 95 {
+            if !prev_digit { return None; };
+            prev_digit = false;
+        } else {
+            let d: i64 = pw_digit_value(b, base);
+            if d < 0 { return None; };
+            if base == 10 {
+                if acc > 461168601842738790 { return None; };
+                acc = acc * 10 + d;
+                if neg {
+                    if acc > 4611686018427387904 { return None; };
+                } else {
+                    if acc > 4611686018427387903 { return None; };
+                };
+            } else {
+                acc = acc * base + d;
+                if acc < 0 { return None; };
+            };
+            digits = digits + 1;
+            prev_digit = true;
+        };
+        j = j + 1;
+    }
+    if digits == 0 { return None; };
+    if base != 10 {
+        let mag: i64 = acc;
+        if mag > 4611686018427387903 {
+            mag = mag - 9223372036854775807 - 1;
+        };
+        if neg { return Some(0 - mag); };
+        return Some(mag);
+    };
+    if neg { return Some(0 - acc); };
+    return Some(acc);
+}
+
+fn pw_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = pw_byte(s, i);
+        if b >= 65 && b <= 90 { b = b + 32; };
+        out.push(b as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pw_contains_ci(haystack: Str, needle: Str) -> bool {
+    let h: Str = pw_lower(haystack);
+    let nd: Str = pw_lower(needle);
+    let lh: i64 = h.len as i64;
+    let ln: i64 = nd.len as i64;
+    if ln == 0 { return true; };
+    let i: i64 = 0;
+    while i + ln <= lh {
+        if str_equal(pw_sub(h, i, ln), nd) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pw_mem_str(list: Vec<Str>, v: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], v) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- types ----------
+
+struct PwFreeform {
+    kind: i64,
+    grammar: Str,
+    pattern: Str,
+    field: Option<Str>,
+}
+
+struct PwTool {
+    name: Str,
+    description: Str,
+    input_schema: Json,
+    async_: Option<bool>,
+    native: Option<Json>,
+    freeform: Option<PwFreeform>,
+}
+
+struct PwModelRef {
+    id: Str,
+    provider_id: Str,
+    variant: Option<Str>,
+}
+
+struct PwMessage {
+    kind: i64,
+    model: PwModelRef,
+    previous: Option<PwModelRef>,
+}
+
+struct PwEffortMarker {
+    effort: Option<Str>,
+    previous: Option<Str>,
+}
+
+struct PwEffortPlan {
+    keep: bool,
+    frozen: Option<Str>,
+}
+
+struct PwResponsesNative {
+    context_management: Vec<Option<i64>>,
+    reasoning_mode: Option<Str>,
+    reasoning_context: Option<Str>,
+    persistent_deadline: Option<Str>,
+    persistent_requested: bool,
+}
+
+struct PwModelInfo {
+    reasoning_updates: Option<bool>,
+}
+
+struct PwToolsOut {
+    ok: bool,
+    tools: Vec<Json>,
+    raised: Str,
+}
+
+struct PwJsonOut {
+    ok: bool,
+    value: Json,
+    raised: Str,
+}
+
+fn pw_model_ref(id: Str, provider_id: Str, variant: Option<Str>) -> PwModelRef {
+    return PwModelRef { id: id, provider_id: provider_id, variant: variant };
+}
+
+fn pw_msg_other() -> PwMessage {
+    return PwMessage { kind: 0, model: pw_model_ref(pw_s(""), pw_s(""), None), previous: None };
+}
+
+fn pw_msg_selected(model: PwModelRef, previous: Option<PwModelRef>) -> PwMessage {
+    return PwMessage { kind: 1, model: model, previous: previous };
+}
+
+// ---------- Message.json <-> Json.t ----------
+
+fn pw_json_of_message_arr(items: Vec<Json>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(pw_json_of_message(items[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn pw_json_of_message_obj(fields: Vec<JsonField>) -> JsonT {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField { key: fields[i].key, value: pw_json_of_message(fields[i].value) });
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn pw_json_of_message(j: Json) -> JsonT {
+    let result: JsonT = JsonT::JNull;
+    match j {
+        Json::Null => { result = JsonT::JNull; },
+        Json::Bool(b) => { result = JsonT::JBool(b); },
+        Json::Int(i) => { result = JsonT::JNumber(pw_int_to_str(i)); },
+        Json::Float(bits) => { result = JsonT::JNumber(gn_format_g(f64_from_bits(bits))); },
+        Json::Text(s) => { result = JsonT::JString(s); },
+        Json::Arr(items) => { result = pw_json_of_message_arr(items); },
+        Json::Obj(fields) => { result = pw_json_of_message_obj(fields); },
+    }
+    return result;
+}
+
+fn pw_message_of_json_num(n: Str) -> Json {
+    let iv: Option<i64> = pw_int_of_string_opt(n);
+    match iv {
+        Some(i) => { return Json::Int(i); },
+        None => {
+            let parsed: GnParse = gn_float_bits_of_string(n);
+            if parsed.ok { return Json::Float(parsed.bits); };
+            return Json::Float(0);
+        },
+    }
+    return Json::Null;
+}
+
+fn pw_message_of_json_arr(items: Vec<JsonT>) -> Json {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(pw_message_of_json(items[i]));
+        i = i + 1;
+    }
+    return Json::Arr(out);
+}
+
+fn pw_message_of_json_obj(fields: Vec<JsonTField>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: pw_message_of_json(fields[i].value) });
+        i = i + 1;
+    }
+    return Json::Obj(out);
+}
+
+fn pw_message_of_json(j: JsonT) -> Json {
+    let result: Json = Json::Null;
+    match j {
+        JsonT::JNull => { result = Json::Null; },
+        JsonT::JBool(b) => { result = Json::Bool(b); },
+        JsonT::JNumber(n) => { result = pw_message_of_json_num(n); },
+        JsonT::JString(s) => { result = Json::Text(s); },
+        JsonT::JArray(items) => { result = pw_message_of_json_arr(items); },
+        JsonT::JObject(fields) => { result = pw_message_of_json_obj(fields); },
+    }
+    return result;
+}
+
+// ---------- Message.json field helpers ----------
+
+fn pw_msg_fields(j: Json) -> Vec<JsonField> {
+    match j {
+        Json::Obj(fields) => { return fields; },
+        _ => { return Vec::new(); },
+    }
+    return Vec::new();
+}
+
+fn pw_msg_assoc(fields: Vec<JsonField>, key: Str) -> Option<Json> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) { return Some(fields[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn pw_msg_assoc_str(fields: Vec<JsonField>, key: Str) -> Option<Str> {
+    let v: Option<Json> = pw_msg_assoc(fields, key);
+    match v {
+        Some(inner) => {
+            match inner {
+                Json::Text(s) => { return Some(s); },
+                _ => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pw_msg_filter_out(fields: Vec<JsonField>, keys: Vec<Str>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !pw_mem_str(keys, fields[i].key) { out.push(fields[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pw_strs1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn pw_strs2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn pw_strs3(a: Str, b: Str, c: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+// ---------- Json.t helpers ----------
+
+fn pw_jt_fields(j: JsonT) -> Vec<JsonTField> {
+    match j {
+        JsonT::JObject(fields) => { return fields; },
+        _ => { return Vec::new(); },
+    }
+    return Vec::new();
+}
+
+fn pw_jt_is_object(j: JsonT) -> bool {
+    match j {
+        JsonT::JObject(fields) => { return true; },
+        _ => { return false; },
+    }
+    return false;
+}
+
+fn pw_jt_find(j: JsonT, key: Str) -> Option<JsonT> {
+    return json_find(key, &j);
+}
+
+fn pw_jt_opt_field(v: Option<JsonT>, key: Str) -> Option<JsonT> {
+    match v {
+        Some(j) => { return pw_jt_find(j, key); },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pw_jt_opt_string(v: Option<JsonT>) -> Option<Str> {
+    match v {
+        Some(j) => { return json_as_string(&j); },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pw_jt_as_float_bits(j: JsonT) -> u64 {
+    match j {
+        JsonT::JNumber(n) => {
+            let parsed: GnParse = gn_float_bits_of_string(n);
+            if parsed.ok { return parsed.bits; };
+            return 0;
+        },
+        _ => { return 0; },
+    }
+    return 0;
+}
+
+fn pw_bits_positive(bits: u64) -> bool {
+    if bits == 0 { return false; };
+    let sign: u64 = bits / 9223372036854775808;
+    return sign == 0;
+}
+
+// ---------- Tool_schema_projection mirror ----------
+
+fn pw_schema_maps() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pw_s("properties"));
+    v.push(pw_s("patternProperties"));
+    v.push(pw_s("$defs"));
+    v.push(pw_s("definitions"));
+    v.push(pw_s("dependentSchemas"));
+    v.push(pw_s("dependencies"));
+    return v;
+}
+
+fn pw_schema_values() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pw_s("const"));
+    v.push(pw_s("default"));
+    v.push(pw_s("enum"));
+    v.push(pw_s("examples"));
+    v.push(pw_s("dependentRequired"));
+    return v;
+}
+
+fn pw_jt_map_values(record: JsonT, mode: i64, target: Str, safe: bool) -> JsonT {
+    let fields: Vec<JsonTField> = pw_jt_fields(record);
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let v: JsonT = fields[i].value;
+        if mode == 0 { v = pw_gemini_node(v); };
+        if mode == 1 { v = pw_moonshot_node(v); };
+        if mode == 2 { v = pw_cut_loops(v, target, safe); };
+        out.push(JsonTField { key: fields[i].key, value: v });
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn pw_jt_push_field(out: Vec<JsonTField>, key: Str, value: JsonT) -> Vec<JsonTField> {
+    out.push(JsonTField { key: key, value: value });
+    return out;
+}
+
+fn pw_gemini_required(schema: JsonT, value: JsonT) -> JsonT {
+    let props: Option<JsonT> = pw_jt_find(schema, pw_s("properties"));
+    match value {
+        JsonT::JArray(names) => {
+            let kept: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(names) {
+                match names[i] {
+                    JsonT::JString(name) => {
+                        match props {
+                            Some(p) => {
+                                match pw_jt_find(p, name) {
+                                    Some(x) => { kept.push(names[i]); },
+                                    None => { },
+                                }
+                            },
+                            None => { },
+                        }
+                    },
+                    _ => { },
+                }
+                i = i + 1;
+            }
+            return JsonT::JArray(kept);
+        },
+        _ => { return pw_gemini_node(value); },
+    }
+    return JsonT::JNull;
+}
+
+fn pw_gemini_exclusive(schema: JsonT, key: Str, bound_key: Str, value: JsonT, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    match value {
+        JsonT::JBool(b) => {
+            if b {
+                let m: Option<JsonT> = pw_jt_find(schema, bound_key);
+                match m {
+                    Some(mv) => {
+                        match mv {
+                            JsonT::JNumber(n) => { return pw_jt_push_field(out, key, mv); },
+                            _ => { return out; },
+                        }
+                    },
+                    None => { return out; },
+                }
+            };
+            return out;
+        },
+        _ => { return pw_jt_push_field(out, key, pw_gemini_node(value)); },
+    }
+    return Vec::new();
+}
+
+fn pw_gemini_items(schema: JsonT, key: Str, value: JsonT, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    match value {
+        JsonT::JArray(items) => {
+            let mapped: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                mapped.push(pw_gemini_node(items[i]));
+                i = i + 1;
+            }
+            return pw_jt_push_field(out, pw_s("prefixItems"), JsonT::JArray(mapped));
+        },
+        _ => { return pw_jt_push_field(out, key, pw_gemini_node(value)); },
+    }
+    return Vec::new();
+}
+
+fn pw_gemini_additional_items(schema: JsonT, key: Str, value: JsonT, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    let items: Option<JsonT> = pw_jt_find(schema, pw_s("items"));
+    match items {
+        Some(iv) => {
+            match iv {
+                JsonT::JArray(arr) => { return pw_jt_push_field(out, pw_s("items"), pw_gemini_node(value)); },
+                _ => { return pw_jt_push_field(out, key, pw_gemini_node(value)); },
+            }
+        },
+        None => { return pw_jt_push_field(out, key, pw_gemini_node(value)); },
+    }
+    return Vec::new();
+}
+
+fn pw_gemini_step(schema: JsonT, key: Str, value: JsonT, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    if pw_mem_str(pw_schema_values(), key) {
+        return pw_jt_push_field(out, key, value);
+    };
+    if pw_mem_str(pw_schema_maps(), key) && pw_jt_is_object(value) {
+        return pw_jt_push_field(out, key, pw_jt_map_values(value, 0, pw_s(""), false));
+    };
+    if str_equal(key, pw_s("required")) {
+        let props: Option<JsonT> = pw_jt_find(schema, pw_s("properties"));
+        let has_props: bool = false;
+        match props {
+            Some(p) => {
+                if pw_jt_is_object(p) { has_props = true; };
+            },
+            None => { },
+        }
+        if has_props {
+            return pw_jt_push_field(out, key, pw_gemini_required(schema, value));
+        };
+        return pw_jt_push_field(out, key, pw_gemini_node(value));
+    };
+    if str_equal(key, pw_s("exclusiveMinimum")) {
+        return pw_gemini_exclusive(schema, key, pw_s("minimum"), value, out);
+    };
+    if str_equal(key, pw_s("exclusiveMaximum")) {
+        return pw_gemini_exclusive(schema, key, pw_s("maximum"), value, out);
+    };
+    return pw_gemini_step_tail(schema, key, value, out);
+}
+
+fn pw_gemini_step_tail(schema: JsonT, key: Str, value: JsonT, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    if str_equal(key, pw_s("minimum")) {
+        let ex: Option<JsonT> = pw_jt_find(schema, pw_s("exclusiveMinimum"));
+        match ex {
+            Some(ev) => {
+                match ev {
+                    JsonT::JBool(b) => { if b { return out; }; },
+                    _ => { },
+                }
+            },
+            None => { },
+        }
+        return pw_jt_push_field(out, key, pw_gemini_node(value));
+    };
+    if str_equal(key, pw_s("maximum")) {
+        let ex: Option<JsonT> = pw_jt_find(schema, pw_s("exclusiveMaximum"));
+        match ex {
+            Some(ev) => {
+                match ev {
+                    JsonT::JBool(b) => { if b { return out; }; },
+                    _ => { },
+                }
+            },
+            None => { },
+        }
+        return pw_jt_push_field(out, key, pw_gemini_node(value));
+    };
+    if str_equal(key, pw_s("items")) {
+        return pw_gemini_items(schema, key, value, out);
+    };
+    if str_equal(key, pw_s("additionalItems")) {
+        return pw_gemini_additional_items(schema, key, value, out);
+    };
+    return pw_jt_push_field(out, key, pw_gemini_node(value));
+}
+
+fn pw_gemini_node(schema: JsonT) -> JsonT {
+    match schema {
+        JsonT::JArray(items) => {
+            let out: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                out.push(pw_gemini_node(items[i]));
+                i = i + 1;
+            }
+            return JsonT::JArray(out);
+        },
+        JsonT::JObject(fields) => {
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                out = pw_gemini_step(schema, fields[i].key, fields[i].value, out);
+                i = i + 1;
+            }
+            return JsonT::JObject(out);
+        },
+        _ => { return schema; },
+    }
+    return JsonT::JNull;
+}
+
+fn pw_cut_required_names(schema: JsonT) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let req: Option<JsonT> = pw_jt_find(schema, pw_s("required"));
+    match req {
+        Some(rv) => {
+            match rv {
+                JsonT::JArray(names) => {
+                    let i: i64 = 0;
+                    while i < len(names) {
+                        match names[i] {
+                            JsonT::JString(s) => { out.push(s); },
+                            _ => { },
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn pw_cut_loops_field(schema: JsonT, key: Str, value: JsonT, target: Str, safe: bool, required: Vec<Str>) -> JsonT {
+    if pw_mem_str(pw_schema_values(), key) { return value; };
+    if str_equal(key, pw_s("items")) {
+        let min_bits: u64 = 0;
+        let mv: Option<JsonT> = pw_jt_find(schema, pw_s("minItems"));
+        match mv {
+            Some(v) => { min_bits = pw_jt_as_float_bits(v); },
+            None => { },
+        }
+        return pw_cut_loops(value, target, safe || !pw_bits_positive(min_bits));
+    };
+    if str_equal(key, pw_s("properties")) && pw_jt_is_object(value) {
+        let fields: Vec<JsonTField> = pw_jt_fields(value);
+        let out: Vec<JsonTField> = Vec::new();
+        let i: i64 = 0;
+        while i < len(fields) {
+            out.push(JsonTField { key: fields[i].key, value: pw_cut_loops(fields[i].value, target, safe || !pw_mem_str(required, fields[i].key)) });
+            i = i + 1;
+        }
+        return JsonT::JObject(out);
+    };
+    if pw_mem_str(pw_schema_maps(), key) && pw_jt_is_object(value) {
+        return pw_jt_map_values(value, 2, target, safe);
+    };
+    return pw_cut_loops(value, target, safe);
+}
+
+fn pw_cut_loops_obj(schema: JsonT, fields: Vec<JsonTField>, target: Str, safe: bool) -> JsonT {
+    let refv: Option<JsonT> = pw_jt_find(schema, pw_s("$ref"));
+    let is_target: bool = false;
+    match refv {
+        Some(rv) => {
+            match rv {
+                JsonT::JString(s) => { if str_equal(s, target) { is_target = true; }; },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    if is_target && !safe { return JsonT::JObject(Vec::new()); };
+    let required: Vec<Str> = pw_cut_required_names(schema);
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField { key: fields[i].key, value: pw_cut_loops_field(schema, fields[i].key, fields[i].value, target, safe, required) });
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn pw_cut_loops_arr(items: Vec<JsonT>, target: Str, safe: bool) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(pw_cut_loops(items[i], target, safe));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn pw_cut_loops(schema: JsonT, target: Str, safe: bool) -> JsonT {
+    match schema {
+        JsonT::JArray(items) => { return pw_cut_loops_arr(items, target, safe); },
+        JsonT::JObject(fields) => { return pw_cut_loops_obj(schema, fields, target, safe); },
+        _ => { return schema; },
+    }
+    return JsonT::JNull;
+}
+
+fn pw_gemini_defs(key: Str, value: JsonT) -> JsonT {
+    let defs: Vec<JsonTField> = pw_jt_fields(value);
+    let dout: Vec<JsonTField> = Vec::new();
+    let j: i64 = 0;
+    while j < len(defs) {
+        let tgt: Str = str_cat(pw_s("#/"), str_cat(key, str_cat(pw_s("/"), defs[j].key)));
+        dout.push(JsonTField { key: defs[j].key, value: pw_cut_loops(defs[j].value, tgt, false) });
+        j = j + 1;
+    }
+    return JsonT::JObject(dout);
+}
+
+fn pw_gemini(schema: JsonT) -> JsonT {
+    let normalized: JsonT = pw_gemini_node(schema);
+    if !pw_jt_is_object(normalized) { return JsonT::JObject(Vec::new()); };
+    let fields: Vec<JsonTField> = pw_jt_fields(normalized);
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let key: Str = fields[i].key;
+        let value: JsonT = fields[i].value;
+        if (str_equal(key, pw_s("$defs")) || str_equal(key, pw_s("definitions"))) && pw_jt_is_object(value) {
+            out.push(JsonTField { key: key, value: pw_gemini_defs(key, value) });
+        } else {
+            out.push(fields[i]);
+        };
+        i = i + 1;
+    }
+    let cut: JsonT = pw_cut_loops(JsonT::JObject(out), pw_s("#"), false);
+    if pw_jt_is_object(cut) { return cut; };
+    return JsonT::JObject(Vec::new());
+}
+
+fn pw_tuple_items(items: Vec<JsonT>) -> JsonT {
+    let projected: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        projected.push(pw_moonshot_node(items[i]));
+        i = i + 1;
+    }
+    if len(projected) == 0 { return JsonT::JObject(Vec::new()); };
+    if len(projected) == 1 { return projected[0]; };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: pw_s("anyOf"), value: JsonT::JArray(projected) });
+    return JsonT::JObject(fields);
+}
+
+fn pw_enum_type_name(v: JsonT) -> Str {
+    match v {
+        JsonT::JNull => { return pw_s("null"); },
+        JsonT::JArray(items) => { return pw_s("array"); },
+        JsonT::JObject(fields) => { return pw_s("object"); },
+        JsonT::JBool(b) => { return pw_s("boolean"); },
+        JsonT::JNumber(n) => { return pw_s("number"); },
+        JsonT::JString(s) => { return pw_s("string"); },
+    }
+    return pw_s("null");
+}
+
+fn pw_enum_type_pair(types: Vec<Str>) -> Option<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let j: i64 = 0;
+    while j < len(types) {
+        if !str_equal(types[j], pw_s("null")) { out.push(JsonT::JString(types[j])); };
+        j = j + 1;
+    }
+    out.push(JsonT::JString(pw_s("null")));
+    return Some(JsonT::JArray(out));
+}
+
+fn pw_enum_type(values: Vec<JsonT>) -> Option<JsonT> {
+    let types: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        let t: Str = pw_enum_type_name(values[i]);
+        if !pw_mem_str(types, t) { types.push(t); };
+        i = i + 1;
+    }
+    if len(types) == 1 { return Some(JsonT::JString(types[0])); };
+    if len(types) == 2 && pw_mem_str(types, pw_s("null")) {
+        return pw_enum_type_pair(types);
+    };
+    return None;
+}
+
+fn pw_moonshot_items(schema: JsonT, key: Str, value: JsonT, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    let prefix: Option<JsonT> = pw_jt_find(schema, pw_s("prefixItems"));
+    match prefix {
+        Some(pv) => {
+            match pv {
+                JsonT::JArray(arr) => { return out; },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    match value {
+        JsonT::JArray(items) => { return pw_jt_push_field(out, key, pw_tuple_items(items)); },
+        _ => { return pw_jt_push_field(out, key, pw_moonshot_node(value)); },
+    }
+    return Vec::new();
+}
+
+fn pw_moonshot_prefix_rest(schema: JsonT) -> Vec<JsonT> {
+    let rest: Vec<JsonT> = Vec::new();
+    let items: Option<JsonT> = pw_jt_find(schema, pw_s("items"));
+    match items {
+        Some(iv) => {
+            match iv {
+                JsonT::JObject(fields) => { rest.push(iv); },
+                JsonT::JArray(arr) => {
+                    let i: i64 = 0;
+                    while i < len(arr) { rest.push(arr[i]); i = i + 1; }
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return rest;
+}
+
+fn pw_moonshot_prefix_arr(schema: JsonT, prefix: Vec<JsonT>, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    let rest: Vec<JsonT> = pw_moonshot_prefix_rest(schema);
+    let all: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(prefix) { all.push(prefix[i]); i = i + 1; }
+    i = 0;
+    while i < len(rest) { all.push(rest[i]); i = i + 1; }
+    return pw_jt_push_field(out, pw_s("items"), pw_tuple_items(all));
+}
+
+fn pw_moonshot_prefix_other(schema: JsonT, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    let items: Option<JsonT> = pw_jt_find(schema, pw_s("items"));
+    match items {
+        Some(iv) => { return out; },
+        None => { return pw_jt_push_field(out, pw_s("items"), JsonT::JObject(Vec::new())); },
+    }
+    return Vec::new();
+}
+
+fn pw_moonshot_prefix(schema: JsonT, key: Str, value: JsonT, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    match value {
+        JsonT::JArray(prefix) => { return pw_moonshot_prefix_arr(schema, prefix, out); },
+        _ => { return pw_moonshot_prefix_other(schema, out); },
+    }
+    return Vec::new();
+}
+
+fn pw_moonshot_step(schema: JsonT, key: Str, value: JsonT, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    if pw_mem_str(pw_schema_values(), key) {
+        return pw_jt_push_field(out, key, value);
+    };
+    if pw_mem_str(pw_schema_maps(), key) && pw_jt_is_object(value) {
+        return pw_jt_push_field(out, key, pw_jt_map_values(value, 1, pw_s(""), false));
+    };
+    if str_equal(key, pw_s("items")) {
+        return pw_moonshot_items(schema, key, value, out);
+    };
+    if str_equal(key, pw_s("prefixItems")) {
+        return pw_moonshot_prefix(schema, key, value, out);
+    };
+    if str_equal(key, pw_s("unevaluatedItems")) {
+        return out;
+    };
+    return pw_jt_push_field(out, key, pw_moonshot_node(value));
+}
+
+fn pw_moonshot_ref_collapse(schema: JsonT) -> Option<JsonT> {
+    let refv: Option<JsonT> = pw_jt_find(schema, pw_s("$ref"));
+    match refv {
+        Some(rv) => {
+            match rv {
+                JsonT::JString(r) => {
+                    let out: Vec<JsonTField> = Vec::new();
+                    out.push(JsonTField { key: pw_s("$ref"), value: JsonT::JString(r) });
+                    return Some(JsonT::JObject(out));
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return None;
+}
+
+fn pw_moonshot_derived_type(schema: JsonT) -> Option<JsonT> {
+    let derived: Option<JsonT> = None;
+    let typev: Option<JsonT> = pw_jt_find(schema, pw_s("type"));
+    let enumv: Option<JsonT> = pw_jt_find(schema, pw_s("enum"));
+    match typev {
+        Some(tv) => { },
+        None => {
+            match enumv {
+                Some(ev) => {
+                    match ev {
+                        JsonT::JArray(values) => { derived = pw_enum_type(values); },
+                        _ => { },
+                    }
+                },
+                None => { },
+            }
+        },
+    }
+    return derived;
+}
+
+fn pw_moonshot_node_obj(schema: JsonT, fields: Vec<JsonTField>) -> JsonT {
+    let collapsed: Option<JsonT> = pw_moonshot_ref_collapse(schema);
+    match collapsed {
+        Some(c) => { return c; },
+        None => { },
+    }
+    let derived: Option<JsonT> = pw_moonshot_derived_type(schema);
+    let out: Vec<JsonTField> = Vec::new();
+    match derived {
+        Some(t) => { out.push(JsonTField { key: pw_s("type"), value: t }); },
+        None => { },
+    }
+    let i: i64 = 0;
+    while i < len(fields) {
+        out = pw_moonshot_step(schema, fields[i].key, fields[i].value, out);
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn pw_moonshot_node_arr(items: Vec<JsonT>) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(pw_moonshot_node(items[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn pw_moonshot_node(schema: JsonT) -> JsonT {
+    match schema {
+        JsonT::JArray(items) => { return pw_moonshot_node_arr(items); },
+        JsonT::JObject(fields) => { return pw_moonshot_node_obj(schema, fields); },
+        _ => { return schema; },
+    }
+    return JsonT::JNull;
+}
+
+fn pw_moonshot(schema: JsonT) -> JsonT {
+    let projected: JsonT = pw_moonshot_node(schema);
+    if pw_jt_is_object(projected) { return projected; };
+    return JsonT::JObject(Vec::new());
+}
+
+fn pw_jt_is_string_value(v: Option<JsonT>, expected: Str) -> bool {
+    match v {
+        Some(j) => {
+            match j {
+                JsonT::JString(s) => { return str_equal(s, expected); },
+                _ => { return false; },
+            }
+        },
+        None => { return false; },
+    }
+    return false;
+}
+
+fn pw_is_null_not(schema: JsonT) -> bool {
+    let notv: Option<JsonT> = pw_jt_find(schema, pw_s("not"));
+    match notv {
+        Some(nv) => {
+            match nv {
+                JsonT::JObject(nf) => {
+                    if len(nf) == 1 && pw_jt_is_string_value(pw_jt_find(nv, pw_s("type")), pw_s("null")) {
+                        return true;
+                    };
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return false;
+}
+
+fn pw_object_root_not_null(schema: JsonT, fs: Vec<JsonTField>) -> Option<JsonT> {
+    let typev: Option<JsonT> = pw_jt_find(schema, pw_s("type"));
+    let type_missing_or_object: bool = false;
+    match typev {
+        Some(tv) => { if pw_jt_is_string_value(typev, pw_s("object")) { type_missing_or_object = true; }; },
+        None => { type_missing_or_object = true; },
+    }
+    if type_missing_or_object && pw_is_null_not(schema) {
+        let out: Vec<JsonTField> = Vec::new();
+        out.push(JsonTField { key: pw_s("type"), value: JsonT::JString(pw_s("object")) });
+        let i: i64 = 0;
+        while i < len(fs) {
+            if !str_equal(fs[i].key, pw_s("not")) && !str_equal(fs[i].key, pw_s("type")) {
+                out.push(fs[i]);
+            };
+            i = i + 1;
+        }
+        return Some(JsonT::JObject(out));
+    };
+    return None;
+}
+
+fn pw_any_of_object(schema: JsonT) -> bool {
+    let anyv: Option<JsonT> = pw_jt_find(schema, pw_s("anyOf"));
+    match anyv {
+        Some(av) => {
+            match av {
+                JsonT::JArray(branches) => {
+                    let i: i64 = 0;
+                    while i < len(branches) {
+                        match branches[i] {
+                            JsonT::JObject(bf) => {
+                                if len(bf) == 1 && pw_jt_is_string_value(pw_jt_find(branches[i], pw_s("type")), pw_s("object")) {
+                                    return true;
+                                };
+                            },
+                            _ => { },
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return false;
+}
+
+fn pw_object_root(schema: JsonT) -> JsonT {
+    let fs: Vec<JsonTField> = pw_jt_fields(schema);
+    let not_null: Option<JsonT> = pw_object_root_not_null(schema, fs);
+    match not_null {
+        Some(v) => { return v; },
+        None => { },
+    }
+    let typev: Option<JsonT> = pw_jt_find(schema, pw_s("type"));
+    match typev {
+        Some(tv) => { return schema; },
+        None => { },
+    }
+    let any_of_object: bool = pw_any_of_object(schema);
+    let out: Vec<JsonTField> = Vec::new();
+    out.push(JsonTField { key: pw_s("type"), value: JsonT::JString(pw_s("object")) });
+    let i: i64 = 0;
+    while i < len(fs) {
+        if any_of_object && str_equal(fs[i].key, pw_s("anyOf")) {
+            i = i + 1;
+        } else {
+            out.push(fs[i]);
+            i = i + 1;
+        };
+    }
+    return JsonT::JObject(out);
+}
+
+fn pw_sanitizer_of_name(name: Str) -> i64 {
+    if str_equal(name, pw_s("gemini")) { return 1; };
+    if str_equal(name, pw_s("moonshot")) { return 2; };
+    if str_equal(name, pw_s("none")) { return 3; };
+    return 0;
+}
+
+fn pw_model_compatibility(sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str, schema: JsonT) -> JsonT {
+    let root: JsonT = pw_object_root(schema);
+    let selected: Option<Str> = sanitizer;
+    match selected {
+        Some(s) => { },
+        None => {
+            selected = protocol_sanitizer;
+            match selected {
+                Some(s) => { },
+                None => {
+                    if pw_contains_ci(model_id, pw_s("gemini")) {
+                        selected = Some(pw_s("gemini"));
+                    } else {
+                        if pw_contains_ci(model_id, pw_s("kimi")) {
+                            selected = Some(pw_s("moonshot"));
+                        };
+                    };
+                },
+            }
+        },
+    }
+    let kind: i64 = 0;
+    match selected {
+        Some(name) => { kind = pw_sanitizer_of_name(name); },
+        None => { },
+    }
+    if kind == 1 { return pw_gemini(root); };
+    if kind == 2 { return pw_moonshot(root); };
+    return root;
+}
+
+// ---------- dedupe / project_tools ----------
+
+fn pw_tool_clone(t: PwTool) -> PwTool {
+    return PwTool { name: t.name, description: t.description, input_schema: t.input_schema, async_: t.async_, native: t.native, freeform: t.freeform };
+}
+
+fn pw_dedupe_last_index(tools: &Vec<PwTool>, name: Str) -> i64 {
+    let last: i64 = 0;
+    let j: i64 = 0;
+    while j < len(tools) {
+        if str_equal(tools[j].name, name) { last = j; };
+        j = j + 1;
+    }
+    return last;
+}
+
+fn pw_dedupe_order(tools: &Vec<PwTool>) -> Vec<Str> {
+    let order: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tools) {
+        if !pw_mem_str(order, tools[i].name) { order.push(tools[i].name); };
+        i = i + 1;
+    }
+    return order;
+}
+
+fn pw_dedupe_push(out: &Vec<PwTool>, tools: &Vec<PwTool>, name: Str) -> void {
+    out.push(tools[pw_dedupe_last_index(tools, name)]);
+}
+
+fn pw_dedupe_tools(tools: Vec<PwTool>) -> Vec<PwTool> {
+    let order: Vec<Str> = pw_dedupe_order(&tools);
+    let out: Vec<PwTool> = Vec::new();
+    let i: i64 = 0;
+    while i < len(order) {
+        pw_dedupe_push(&out, &tools, order[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pw_sanitizer_of_settings(settings: Option<JsonT>) -> Option<Str> {
+    let compat: Option<JsonT> = pw_jt_opt_field(settings, pw_s("compatibility"));
+    let from_compat: Option<Str> = pw_jt_opt_string(pw_jt_opt_field(compat, pw_s("sanitizer")));
+    match from_compat {
+        Some(s) => { return from_compat; },
+        None => { return pw_jt_opt_string(pw_jt_opt_field(settings, pw_s("sanitizer"))); },
+    }
+    return None;
+}
+
+fn pw_project_one(sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str, t: PwTool) -> PwTool {
+    let schema: Json = pw_message_of_json(pw_model_compatibility(sanitizer, protocol_sanitizer, model_id, pw_json_of_message(t.input_schema)));
+    return PwTool { name: t.name, description: t.description, input_schema: schema, async_: t.async_, native: t.native, freeform: t.freeform };
+}
+
+fn pw_project_push(out: &Vec<PwTool>, sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str, t: PwTool) -> void {
+    out.push(pw_project_one(sanitizer, protocol_sanitizer, model_id, t));
+}
+
+fn pw_project_build(sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str, deduped: &Vec<PwTool>) -> Vec<PwTool> {
+    let out: Vec<PwTool> = Vec::new();
+    let i: i64 = 0;
+    while i < len(deduped) {
+        pw_project_push(&out, sanitizer, protocol_sanitizer, model_id, deduped[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pw_project_tools(sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str, tools: Vec<PwTool>) -> Vec<PwTool> {
+    let deduped: Vec<PwTool> = pw_dedupe_tools(tools);
+    return pw_project_build(sanitizer, protocol_sanitizer, model_id, &deduped);
+}
+
+// ---------- append_hosted ----------
+
+fn pw_msg_array_items(v: Option<Json>) -> Vec<Json> {
+    match v {
+        Some(inner) => {
+            match inner {
+                Json::Arr(items) => { return items; },
+                _ => { return Vec::new(); },
+            }
+        },
+        None => { return Vec::new(); },
+    }
+    return Vec::new();
+}
+
+fn pw_msg_has_array(v: Option<Json>) -> bool {
+    match v {
+        Some(inner) => {
+            match inner {
+                Json::Arr(items) => { return true; },
+                _ => { return false; },
+            }
+        },
+        None => { return false; },
+    }
+    return false;
+}
+
+fn pw_msg_concat(a: Vec<Json>, b: Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(a) { out.push(a[i]); i = i + 1; }
+    i = 0;
+    while i < len(b) { out.push(b[i]); i = i + 1; }
+    return out;
+}
+
+fn pw_append_tools_pick(existing: Option<Json>, hosted: Vec<Json>) -> Vec<Json> {
+    if pw_msg_has_array(existing) {
+        return pw_msg_concat(pw_msg_array_items(existing), hosted);
+    };
+    return hosted;
+}
+
+fn pw_append_tools_field(fields: Vec<JsonField>, hosted: Vec<Json>) -> Vec<JsonField> {
+    let existing: Option<Json> = pw_msg_assoc(fields, pw_s("tools"));
+    let tools: Vec<Json> = pw_append_tools_pick(existing, hosted);
+    let out: Vec<JsonField> = pw_msg_filter_out(fields, pw_strs1(pw_s("tools")));
+    out.push(JsonField { key: pw_s("tools"), value: Json::Arr(tools) });
+    return out;
+}
+
+fn pw_append_hosted(route: i64, body: Json, hosted: Vec<Json>) -> Json {
+    if len(hosted) == 0 { return body; };
+    match body {
+        Json::Obj(fields) => {
+            if route == 0 || route == 1 {
+                return Json::Obj(pw_append_tools_field(fields, hosted));
+            };
+            let config_v: Option<Json> = pw_msg_assoc(fields, pw_s("toolConfig"));
+            let config: Vec<JsonField> = Vec::new();
+            match config_v {
+                Some(cv) => {
+                    match cv {
+                        Json::Obj(cf) => { config = cf; },
+                        _ => { },
+                    }
+                },
+                None => { },
+            }
+            let new_config: Vec<JsonField> = pw_append_tools_field(config, hosted);
+            let out: Vec<JsonField> = pw_msg_filter_out(fields, pw_strs1(pw_s("toolConfig")));
+            out.push(JsonField { key: pw_s("toolConfig"), value: Json::Obj(new_config) });
+            return Json::Obj(out);
+        },
+        _ => { return body; },
+    }
+    return Json::Null;
+}
+
+// ---------- effort markers ----------
+
+fn pw_reasoning_efforts() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pw_s("none"));
+    v.push(pw_s("minimal"));
+    v.push(pw_s("low"));
+    v.push(pw_s("medium"));
+    v.push(pw_s("high"));
+    v.push(pw_s("xhigh"));
+    v.push(pw_s("max"));
+    return v;
+}
+
+struct PwVariantEffort {
+    has_marker: bool,
+    effort: Option<Str>,
+}
+
+fn pw_variant_effort(variant: Option<Str>, provider_id: Str) -> PwVariantEffort {
+    match variant {
+        Some(v) => {
+            if str_equal(v, pw_s("default")) {
+                return PwVariantEffort { has_marker: true, effort: None };
+            };
+            if str_equal(v, pw_s("persistent")) && str_equal(provider_id, pw_s("openai")) {
+                return PwVariantEffort { has_marker: true, effort: Some(pw_s("disabled")) };
+            };
+            if pw_mem_str(pw_reasoning_efforts(), v) {
+                return PwVariantEffort { has_marker: true, effort: Some(v) };
+            };
+            return PwVariantEffort { has_marker: false, effort: None };
+        },
+        None => { return PwVariantEffort { has_marker: true, effort: None }; },
+    }
+    return PwVariantEffort { has_marker: false, effort: None };
+}
+
+fn pw_same_model_ref(a: PwModelRef, b: PwModelRef) -> bool {
+    return str_equal(a.provider_id, b.provider_id) && str_equal(a.id, b.id);
+}
+
+fn pw_effort_marker(message: PwMessage, model: PwModelRef) -> Option<PwEffortMarker> {
+    if message.kind != 1 { return None; };
+    match message.previous {
+        Some(previous) => {
+            if !pw_same_model_ref(message.model, model) { return None; };
+            if !pw_same_model_ref(previous, model) { return None; };
+            let e1: PwVariantEffort = pw_variant_effort(message.model.variant, model.provider_id);
+            let e2: PwVariantEffort = pw_variant_effort(previous.variant, model.provider_id);
+            if e1.has_marker && e2.has_marker {
+                return Some(PwEffortMarker { effort: e1.effort, previous: e2.effort });
+            };
+            return None;
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn pw_effort_markers(history: Vec<PwMessage>, model: PwModelRef) -> Vec<PwEffortMarker> {
+    let out: Vec<PwEffortMarker> = Vec::new();
+    let i: i64 = 0;
+    while i < len(history) {
+        let m: Option<PwEffortMarker> = pw_effort_marker(history[i], model);
+        match m {
+            Some(marker) => { out.push(marker); },
+            None => { },
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- Effort_updates supports mirror ----------
+
+struct PwClaudeVersion {
+    ok: bool,
+    family: Str,
+    major: i64,
+    minor: i64,
+}
+
+fn pw_is_digit_byte(b: i64) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn pw_is_alpha_byte(b: i64) -> bool {
+    return b >= 97 && b <= 122;
+}
+
+fn pw_starts_at(s: Str, i: i64, prefix: Str) -> bool {
+    let m: i64 = prefix.len as i64;
+    if i + m > s.len as i64 { return false; };
+    return str_equal(pw_sub(s, i, m), prefix);
+}
+
+fn pw_parse_uint(s: Str, start: i64, stop: i64) -> i64 {
+    let acc: i64 = 0;
+    let i: i64 = start;
+    while i < stop {
+        acc = acc * 10 + (pw_byte(s, i) - 48);
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn pw_claude_at(id: Str, i: i64) -> PwClaudeVersion {
+    let n: i64 = id.len as i64;
+    let fail: PwClaudeVersion = PwClaudeVersion { ok: false, family: pw_s(""), major: 0, minor: 0 };
+    let j: i64 = i + 7;
+    while j < n && pw_is_alpha_byte(pw_byte(id, j)) { j = j + 1; }
+    if j == i + 7 || j >= n || pw_byte(id, j) != 45 { return fail; };
+    let family: Str = pw_sub(id, i + 7, j - i - 7);
+    let k: i64 = j + 1;
+    while k < n && pw_is_digit_byte(pw_byte(id, k)) { k = k + 1; }
+    if k == j + 1 { return fail; };
+    let major: i64 = pw_parse_uint(id, j + 1, k);
+    let minor: i64 = 0;
+    let after: i64 = k;
+    if k < n && (pw_byte(id, k) == 46 || pw_byte(id, k) == 45) {
+        let m: i64 = k + 1;
+        while m < n && pw_is_digit_byte(pw_byte(id, m)) && m - k <= 2 { m = m + 1; }
+        if m > k + 1 && (m >= n || pw_byte(id, m) == 45 || pw_byte(id, m) == 58 || pw_byte(id, m) == 64) {
+            minor = pw_parse_uint(id, k + 1, m);
+            after = m;
+        };
+    };
+    if after >= n || pw_byte(id, after) == 45 || pw_byte(id, after) == 58 || pw_byte(id, after) == 64 {
+        return PwClaudeVersion { ok: true, family: family, major: major, minor: minor };
+    };
+    return fail;
+}
+
+fn pw_claude_version(raw_id: Str) -> PwClaudeVersion {
+    let id: Str = pw_lower(raw_id);
+    let n: i64 = id.len as i64;
+    let i: i64 = 0;
+    while i < n {
+        let boundary: bool = i == 0 || pw_byte(id, i - 1) == 46 || pw_byte(id, i - 1) == 47;
+        if boundary && pw_starts_at(id, i, pw_s("claude-")) {
+            let v: PwClaudeVersion = pw_claude_at(id, i);
+            if v.ok { return v; };
+        };
+        i = i + 1;
+    }
+    return PwClaudeVersion { ok: false, family: pw_s(""), major: 0, minor: 0 };
+}
+
+fn pw_is_thinking_off(thinking: Option<Str>) -> bool {
+    match thinking {
+        Some(t) => { return str_equal(t, pw_s("disabled")) || str_equal(t, pw_s("between_tools")); },
+        None => { return false; },
+    }
+    return false;
+}
+
+struct PwEffortRequest {
+    model_id: Str,
+    protocol: i64,
+    updates_override: Option<bool>,
+    thinking: Option<Str>,
+    has_context_management: bool,
+    reasoning_mode: Option<Str>,
+    body_reasoning_mode: Option<Str>,
+    persistent_reasoning: bool,
+}
+
+fn pw_supports_anthropic(req: PwEffortRequest) -> bool {
+    if pw_is_thinking_off(req.thinking) { return false; };
+    match req.updates_override {
+        Some(ov) => { return ov; },
+        None => { },
+    }
+    let v: PwClaudeVersion = pw_claude_version(req.model_id);
+    if !v.ok { return false; };
+    if str_equal(v.family, pw_s("opus")) && v.major >= 5 { return true; };
+    return v.major > 5 || (v.major == 5 && v.minor >= 1);
+}
+
+fn pw_supports_mantle(req: PwEffortRequest) -> bool {
+    if !pw_supports_anthropic(req) { return false; };
+    match req.updates_override {
+        Some(ov) => { return true; },
+        None => { },
+    }
+    let v: PwClaudeVersion = pw_claude_version(req.model_id);
+    if !v.ok { return false; };
+    return v.major > 5 || (v.major == 5 && v.minor >= 1);
+}
+
+fn pw_gpt_at(id: Str, i: i64) -> i64 {
+    let n: i64 = id.len as i64;
+    let k: i64 = i + 4;
+    while k < n && pw_is_digit_byte(pw_byte(id, k)) { k = k + 1; }
+    if k == i + 4 { return -1; };
+    let major: i64 = pw_parse_uint(id, i + 4, k);
+    let after: i64 = k;
+    if k < n && pw_byte(id, k) == 46 {
+        let m: i64 = k + 1;
+        while m < n && pw_is_digit_byte(pw_byte(id, m)) { m = m + 1; }
+        if m > k + 1 { after = m; };
+    };
+    if after >= n || pw_byte(id, after) == 45 {
+        if major >= 6 { return 1; };
+        return 0;
+    };
+    return -1;
+}
+
+fn pw_supports_openai_responses(req: PwEffortRequest) -> bool {
+    if req.has_context_management { return false; };
+    if req.persistent_reasoning { return false; };
+    match req.reasoning_mode {
+        Some(m) => { if str_equal(m, pw_s("pro")) { return false; }; },
+        None => { },
+    }
+    match req.body_reasoning_mode {
+        Some(m) => { if str_equal(m, pw_s("pro")) { return false; }; },
+        None => { },
+    }
+    match req.updates_override {
+        Some(ov) => { return ov; },
+        None => { },
+    }
+    let id: Str = pw_lower(req.model_id);
+    let n: i64 = id.len as i64;
+    let i: i64 = 0;
+    while i + 4 <= n {
+        let boundary: bool = i == 0 || pw_byte(id, i - 1) == 47;
+        if boundary && str_equal(pw_sub(id, i, 4), pw_s("gpt-")) {
+            let r: i64 = pw_gpt_at(id, i);
+            if r == 1 { return true; };
+            if r == 0 { return false; };
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pw_supports(req: PwEffortRequest) -> bool {
+    if req.protocol == 0 { return pw_supports_anthropic(req); };
+    if req.protocol == 1 { return pw_supports_mantle(req); };
+    if req.protocol == 2 || req.protocol == 4 {
+        match req.updates_override {
+            Some(ov) => { return ov; },
+            None => { return false; },
+        }
+    };
+    if req.protocol == 3 { return pw_supports_openai_responses(req); };
+    return false;
+}
+
+fn pw_opt_str_equal(a: Option<Str>, b: Option<Str>) -> bool {
+    match a {
+        Some(x) => {
+            match b {
+                Some(y) => { return str_equal(x, y); },
+                None => { return false; },
+            }
+        },
+        None => {
+            match b {
+                Some(y) => { return false; },
+                None => { return true; },
+            }
+        },
+    }
+    return false;
+}
+
+fn pw_effort_plan(protocol: i64, model_id: Str, updates_override: Option<bool>, thinking: Option<Str>, context_management: Option<Json>, reasoning_mode: Option<Str>, body_reasoning_mode: Option<Str>, persistent_reasoning: bool, current: Option<Str>, history: Vec<PwMessage>, model: PwModelRef) -> PwEffortPlan {
+    let markers: Vec<PwEffortMarker> = pw_effort_markers(history, model);
+    if len(markers) == 0 {
+        return PwEffortPlan { keep: false, frozen: current };
+    };
+    let has_cm: bool = false;
+    match context_management {
+        Some(cm) => { has_cm = true; },
+        None => { },
+    }
+    let req: PwEffortRequest = PwEffortRequest { model_id: model_id, protocol: protocol, updates_override: updates_override, thinking: thinking, has_context_management: has_cm, reasoning_mode: reasoning_mode, body_reasoning_mode: body_reasoning_mode, persistent_reasoning: persistent_reasoning };
+    if !pw_supports(req) {
+        return PwEffortPlan { keep: false, frozen: current };
+    };
+    let last: PwEffortMarker = markers[len(markers) - 1];
+    if !pw_opt_str_equal(last.effort, current) {
+        return PwEffortPlan { keep: false, frozen: current };
+    };
+    return PwEffortPlan { keep: true, frozen: markers[0].previous };
+}
+
+// ---------- responses_native / hosted declarations ----------
+
+fn pw_pick_field(settings: Option<JsonT>, overlay: Option<JsonT>, name: Str) -> Option<JsonT> {
+    let from_overlay: Option<JsonT> = pw_jt_opt_field(overlay, name);
+    match from_overlay {
+        Some(v) => { return from_overlay; },
+        None => { return pw_jt_opt_field(settings, name); },
+    }
+    return None;
+}
+
+fn pw_context_management(settings: Option<JsonT>, overlay: Option<JsonT>) -> Vec<Option<i64>> {
+    let out: Vec<Option<i64>> = Vec::new();
+    let picked: Option<JsonT> = pw_pick_field(settings, overlay, pw_s("contextManagement"));
+    match picked {
+        Some(pv) => {
+            match pv {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        let threshold: Option<JsonT> = pw_jt_find(items[i], pw_s("compactThreshold"));
+                        let entry: Option<i64> = None;
+                        match threshold {
+                            Some(tv) => {
+                                match tv {
+                                    JsonT::JNumber(n) => { entry = pw_int_of_string_opt(n); },
+                                    _ => { },
+                                }
+                            },
+                            None => { },
+                        }
+                        out.push(entry);
+                        i = i + 1;
+                    }
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn pw_responses_native(settings: Option<JsonT>, overlay: Option<JsonT>) -> PwResponsesNative {
+    let experimental: Option<JsonT> = pw_pick_field(settings, overlay, pw_s("experimental"));
+    let persistent: Option<JsonT> = pw_jt_opt_field(experimental, pw_s("persistentReasoning"));
+    let requested: bool = false;
+    match persistent {
+        Some(pv) => { requested = true; },
+        None => { },
+    }
+    return PwResponsesNative {
+        context_management: pw_context_management(settings, overlay),
+        reasoning_mode: pw_jt_opt_string(pw_pick_field(settings, overlay, pw_s("reasoningMode"))),
+        reasoning_context: pw_jt_opt_string(pw_pick_field(settings, overlay, pw_s("reasoningContext"))),
+        persistent_deadline: pw_jt_opt_string(pw_jt_opt_field(persistent, pw_s("deadline"))),
+        persistent_requested: requested,
+    };
+}
+
+fn pw_body_reasoning_mode(overlay: Option<JsonT>) -> Option<Str> {
+    let reasoning: Option<JsonT> = pw_jt_opt_field(overlay, pw_s("reasoning"));
+    return pw_jt_opt_string(pw_jt_opt_field(reasoning, pw_s("mode")));
+}
+
+fn pw_jt_type_of(item: JsonT) -> Option<Str> {
+    match item {
+        JsonT::JObject(fields) => { return pw_jt_opt_string(pw_jt_find(item, pw_s("type"))); },
+        _ => { return None; },
+    }
+    return None;
+}
+
+fn pw_hosted_from(json: Option<JsonT>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let hosted_tools: Option<JsonT> = pw_jt_opt_field(json, pw_s("hostedTools"));
+    match hosted_tools {
+        Some(hv) => {
+            match hv {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        out.push(pw_message_of_json(items[i]));
+                        i = i + 1;
+                    }
+                    return out;
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    let tools: Option<JsonT> = pw_jt_opt_field(json, pw_s("tools"));
+    match tools {
+        Some(tv) => {
+            match tv {
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        let t: Option<Str> = pw_jt_type_of(items[i]);
+                        let is_function: bool = false;
+                        match t {
+                            Some(tv2) => { if str_equal(tv2, pw_s("function")) { is_function = true; }; },
+                            None => { },
+                        }
+                        if !is_function { out.push(pw_message_of_json(items[i])); };
+                        i = i + 1;
+                    }
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return out;
+}
+
+fn pw_hosted_declarations(settings: Option<JsonT>, overlay: Option<JsonT>) -> Vec<Json> {
+    let from_overlay: Vec<Json> = pw_hosted_from(overlay);
+    if len(from_overlay) == 0 { return pw_hosted_from(settings); };
+    return from_overlay;
+}
+
+fn pw_strip_tools_value(value: JsonT) -> JsonT {
+    match value {
+        JsonT::JArray(items) => {
+            let kept: Vec<JsonT> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                match items[i] {
+                    JsonT::JObject(fields) => {
+                        if pw_jt_is_string_value(pw_jt_find(items[i], pw_s("type")), pw_s("function")) {
+                            kept.push(items[i]);
+                        };
+                    },
+                    _ => { },
+                }
+                i = i + 1;
+            }
+            return JsonT::JArray(kept);
+        },
+        _ => { return value; },
+    }
+    return JsonT::JNull;
+}
+
+fn pw_strip_overlay_obj(fields: Vec<JsonTField>) -> JsonT {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, pw_s("hostedTools")) {
+            i = i + 1;
+        } else {
+            if str_equal(fields[i].key, pw_s("tools")) {
+                out.push(JsonTField { key: fields[i].key, value: pw_strip_tools_value(fields[i].value) });
+            } else {
+                out.push(fields[i]);
+            };
+            i = i + 1;
+        };
+    }
+    return JsonT::JObject(out);
+}
+
+fn pw_strip_hosted_overlay(overlay: Option<JsonT>) -> Option<JsonT> {
+    match overlay {
+        Some(ov) => {
+            match ov {
+                JsonT::JObject(fields) => { return Some(pw_strip_overlay_obj(fields)); },
+                _ => { return overlay; },
+            }
+        },
+        None => { return overlay; },
+    }
+    return None;
+}
+
+struct PwHostedOne {
+    state: i64,
+    value: Json,
+    raised: Str,
+}
+
+fn pw_hosted_one_raised(protocol_name: Str, name: Str) -> PwHostedOne {
+    return PwHostedOne { state: 2, value: Json::Null, raised: str_cat(protocol_name, str_cat(pw_s(" does not support provider-native tool "), name)) };
+}
+
+fn pw_hosted_of_native(key: Str, protocol_name: Str, name: Str, native: Json) -> PwHostedOne {
+    match native {
+        Json::Obj(fields) => {
+            let found: Option<Json> = pw_msg_assoc(fields, key);
+            match found {
+                Some(nv) => {
+                    match nv {
+                        Json::Obj(nf) => { return PwHostedOne { state: 1, value: nv, raised: pw_s("") }; },
+                        _ => { return pw_hosted_one_raised(protocol_name, name); },
+                    }
+                },
+                None => { return pw_hosted_one_raised(protocol_name, name); },
+            }
+        },
+        _ => { return pw_hosted_one_raised(protocol_name, name); },
+    }
+    return PwHostedOne { state: 0, value: Json::Null, raised: pw_s("") };
+}
+
+fn pw_hosted_of_one(key: Str, protocol_name: Str, t: PwTool) -> PwHostedOne {
+    match t.native {
+        Some(native) => { return pw_hosted_of_native(key, protocol_name, t.name, native); },
+        None => { return PwHostedOne { state: 0, value: Json::Null, raised: pw_s("") }; },
+    }
+    return PwHostedOne { state: 0, value: Json::Null, raised: pw_s("") };
+}
+
+fn pw_hosted_of_tools(key: Str, protocol_name: Str, tools: Vec<PwTool>) -> PwToolsOut {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tools) {
+        let one: PwHostedOne = pw_hosted_of_one(key, protocol_name, tools[i]);
+        if one.state == 2 {
+            return PwToolsOut { ok: false, tools: Vec::new(), raised: one.raised };
+        };
+        if one.state == 1 { out.push(one.value); };
+        i = i + 1;
+    }
+    return PwToolsOut { ok: true, tools: out, raised: pw_s("") };
+}
+
+// ---------- hosted validation + namespace ----------
+
+fn pw_hosted_type(tool: Json) -> Option<Str> {
+    match tool {
+        Json::Obj(fields) => { return pw_msg_assoc_str(fields, pw_s("type")); },
+        _ => { return None; },
+    }
+    return None;
+}
+
+fn pw_hosted_name(tool: Json) -> Option<Str> {
+    match tool {
+        Json::Obj(fields) => { return pw_msg_assoc_str(fields, pw_s("name")); },
+        _ => { return None; },
+    }
+    return None;
+}
+
+fn pw_ns_leaves_into(entries: &Vec<Json>, out: &Vec<Json>) -> void {
+    let i: i64 = 0;
+    while i < len(entries) {
+        let entry: Json = entries[i];
+        let t: Option<Str> = pw_hosted_type(entry);
+        let is_ns: bool = false;
+        match t {
+            Some(tv) => { if str_equal(tv, pw_s("namespace")) { is_ns = true; }; },
+            None => { },
+        }
+        if is_ns {
+            pw_ns_leaves_nested(entry, out);
+        } else {
+            out.push(entry);
+        };
+        i = i + 1;
+    }
+}
+
+fn pw_ns_leaves_nested(entry: Json, out: &Vec<Json>) -> void {
+    match entry {
+        Json::Obj(nested) => {
+            let inner_v: Option<Json> = pw_msg_assoc(nested, pw_s("tools"));
+            match inner_v {
+                Some(iv) => {
+                    match iv {
+                        Json::Arr(inner) => { pw_ns_leaves_into(&inner, out); },
+                        _ => { },
+                    }
+                },
+                None => { },
+            }
+        },
+        _ => { },
+    }
+}
+
+fn pw_ns_leaves(entries: Vec<Json>, out: Vec<Json>) -> Vec<Json> {
+    pw_ns_leaves_into(&entries, &out);
+    return out;
+}
+
+fn pw_ns_entry_schema(entry_fields: Vec<JsonField>, sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str) -> Json {
+    let keys: Vec<Str> = Vec::new();
+    keys.push(pw_s("parameters"));
+    keys.push(pw_s("input_schema"));
+    keys.push(pw_s("inputSchema"));
+    let found: Option<Json> = None;
+    let i: i64 = 0;
+    while i < len(keys) {
+        match found {
+            Some(fv) => { },
+            None => { found = pw_msg_assoc(entry_fields, keys[i]); },
+        }
+        i = i + 1;
+    }
+    match found {
+        Some(schema) => {
+            return pw_message_of_json(pw_model_compatibility(sanitizer, protocol_sanitizer, model_id, pw_json_of_message(schema)));
+        },
+        None => {
+            return pw_message_of_json(pw_model_compatibility(sanitizer, protocol_sanitizer, model_id, JsonT::JObject(Vec::new())));
+        },
+    }
+    return Json::Null;
+}
+
+fn pw_ns_project_entry(entry: Json, sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str) -> Json {
+    match entry {
+        Json::Obj(entry_fields) => {
+            let schema: Json = pw_ns_entry_schema(entry_fields, sanitizer, protocol_sanitizer, model_id);
+            let keys: Vec<Str> = Vec::new();
+            keys.push(pw_s("parameters"));
+            keys.push(pw_s("input_schema"));
+            keys.push(pw_s("inputSchema"));
+            let out: Vec<JsonField> = pw_msg_filter_out(entry_fields, keys);
+            out.push(JsonField { key: pw_s("parameters"), value: schema });
+            return Json::Obj(out);
+        },
+        _ => { return entry; },
+    }
+    return Json::Null;
+}
+
+fn pw_ns_name(tool: Json) -> Str {
+    let name_opt: Option<Str> = pw_hosted_name(tool);
+    match name_opt {
+        Some(nv) => { return nv; },
+        None => { return pw_s(""); },
+    }
+    return pw_s("");
+}
+
+fn pw_ns_description(fields: Vec<JsonField>, name: Str) -> Str {
+    let description: Str = str_cat(pw_s("Tools in the "), str_cat(name, pw_s(" namespace.")));
+    let desc_v: Option<Json> = pw_msg_assoc(fields, pw_s("description"));
+    match desc_v {
+        Some(dv) => {
+            match dv {
+                Json::Text(text) => {
+                    if text.len as i64 > 0 { description = text; };
+                },
+                _ => { },
+            }
+        },
+        None => { },
+    }
+    return description;
+}
+
+fn pw_ns_project_entries(entries: Vec<Json>, sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str) -> Vec<Json> {
+    let leaves: Vec<Json> = pw_ns_leaves(entries, Vec::new());
+    let projected: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(leaves) {
+        projected.push(pw_ns_project_entry(leaves[i], sanitizer, protocol_sanitizer, model_id));
+        i = i + 1;
+    }
+    return projected;
+}
+
+fn pw_ns_build(fields: Vec<JsonField>, name: Str, projected: Vec<Json>) -> Json {
+    let description: Str = pw_ns_description(fields, name);
+    let out: Vec<JsonField> = pw_msg_filter_out(fields, pw_strs2(pw_s("tools"), pw_s("description")));
+    out.push(JsonField { key: pw_s("description"), value: Json::Text(description) });
+    out.push(JsonField { key: pw_s("tools"), value: Json::Arr(projected) });
+    return Json::Obj(out);
+}
+
+fn pw_ns_raised(name: Str) -> PwJsonOut {
+    return PwJsonOut { ok: false, value: Json::Null, raised: str_cat(pw_s("OpenAI Responses namespace tool "), str_cat(name, pw_s(" requires a tools array"))) };
+}
+
+fn pw_project_namespace_obj(model_id: Str, sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, tool: Json, fields: Vec<JsonField>) -> PwJsonOut {
+    let name: Str = pw_ns_name(tool);
+    let tools_v: Option<Json> = pw_msg_assoc(fields, pw_s("tools"));
+    match tools_v {
+        Some(tv) => {
+            match tv {
+                Json::Arr(entries) => {
+                    let projected: Vec<Json> = pw_ns_project_entries(entries, sanitizer, protocol_sanitizer, model_id);
+                    return PwJsonOut { ok: true, value: pw_ns_build(fields, name, projected), raised: pw_s("") };
+                },
+                _ => { return pw_ns_raised(name); },
+            }
+        },
+        None => { return pw_ns_raised(name); },
+    }
+    return pw_ns_raised(name);
+}
+
+fn pw_project_namespace(model_id: Str, sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, tool: Json) -> PwJsonOut {
+    match tool {
+        Json::Obj(fields) => { return pw_project_namespace_obj(model_id, sanitizer, protocol_sanitizer, tool, fields); },
+        _ => { return PwJsonOut { ok: true, value: tool, raised: pw_s("") }; },
+    }
+    return PwJsonOut { ok: false, value: Json::Null, raised: pw_s("") };
+}
+
+fn pw_anthropic_server_tool(type_: Str) -> bool {
+    let n: i64 = type_.len as i64;
+    if n <= 9 { return false; };
+    if pw_byte(type_, n - 9) != 95 { return false; };
+    let i: i64 = n - 8;
+    while i < n {
+        if !pw_is_digit_byte(pw_byte(type_, i)) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pw_v_ok(tool: Json) -> PwJsonOut {
+    return PwJsonOut { ok: true, value: tool, raised: pw_s("") };
+}
+
+fn pw_v_raised(msg: Str) -> PwJsonOut {
+    return PwJsonOut { ok: false, value: Json::Null, raised: msg };
+}
+
+fn pw_v_unsupported(protocol: Str, tv: Str) -> PwJsonOut {
+    return pw_v_raised(str_cat(protocol, str_cat(pw_s(" does not support provider-native tool "), tv)));
+}
+
+fn pw_v_requires_type(protocol: Str) -> PwJsonOut {
+    return pw_v_raised(str_cat(protocol, pw_s(" hosted tool requires a type")));
+}
+
+fn pw_v_chat(kind: i64, tool: Json) -> PwJsonOut {
+    let protocol: Str = pw_s("OpenAI Chat");
+    if kind == 9 { protocol = pw_s("Mistral Chat"); };
+    let label: Str = pw_s("");
+    let name_opt: Option<Str> = pw_hosted_name(tool);
+    match name_opt {
+        Some(nv) => { label = nv; },
+        None => {
+            let type_opt: Option<Str> = pw_hosted_type(tool);
+            match type_opt {
+                Some(tv) => { label = tv; },
+                None => { },
+            }
+        },
+    }
+    return pw_v_unsupported(protocol, label);
+}
+
+fn pw_v_responses(model_id: Str, sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, tool: Json) -> PwJsonOut {
+    let type_opt: Option<Str> = pw_hosted_type(tool);
+    match type_opt {
+        Some(tv) => {
+            if str_equal(tv, pw_s("namespace")) {
+                return pw_project_namespace(model_id, sanitizer, protocol_sanitizer, tool);
+            };
+            return pw_v_ok(tool);
+        },
+        None => { return pw_v_requires_type(pw_s("OpenAI Responses")); },
+    }
+    return pw_v_requires_type(pw_s("OpenAI Responses"));
+}
+
+fn pw_v_typed(protocol: Str, allowed: Vec<Str>, tool: Json) -> PwJsonOut {
+    let type_opt: Option<Str> = pw_hosted_type(tool);
+    match type_opt {
+        Some(tv) => {
+            if pw_mem_str(allowed, tv) { return pw_v_ok(tool); };
+            return pw_v_unsupported(protocol, tv);
+        },
+        None => { return pw_v_requires_type(protocol); },
+    }
+    return pw_v_requires_type(protocol);
+}
+
+fn pw_v_anthropic(tool: Json) -> PwJsonOut {
+    let type_opt: Option<Str> = pw_hosted_type(tool);
+    match type_opt {
+        Some(tv) => {
+            let name_opt: Option<Str> = pw_hosted_name(tool);
+            let has_name: bool = false;
+            match name_opt {
+                Some(nv) => { has_name = true; },
+                None => { },
+            }
+            if has_name && pw_anthropic_server_tool(tv) {
+                return pw_v_ok(tool);
+            };
+            return pw_v_unsupported(pw_s("Anthropic Messages"), tv);
+        },
+        None => { return pw_v_requires_type(pw_s("Anthropic Messages")); },
+    }
+    return pw_v_requires_type(pw_s("Anthropic Messages"));
+}
+
+fn pw_v_gemini_keys() -> Vec<Str> {
+    let keys: Vec<Str> = Vec::new();
+    keys.push(pw_s("googleSearch"));
+    keys.push(pw_s("codeExecution"));
+    keys.push(pw_s("urlContext"));
+    keys.push(pw_s("googleMaps"));
+    keys.push(pw_s("computerUse"));
+    keys.push(pw_s("googleSearchRetrieval"));
+    return keys;
+}
+
+fn pw_v_gemini(tool: Json) -> PwJsonOut {
+    match tool {
+        Json::Obj(fields) => {
+            let keys: Vec<Str> = pw_v_gemini_keys();
+            let found: bool = false;
+            let i: i64 = 0;
+            while i < len(fields) {
+                if pw_mem_str(keys, fields[i].key) { found = true; };
+                i = i + 1;
+            }
+            if found { return pw_v_ok(tool); };
+            return pw_v_raised(pw_s("Gemini does not support provider-native tool declarations without a hosted tool key"));
+        },
+        _ => {
+            return pw_v_raised(pw_s("Gemini does not support provider-native tool declarations without a hosted tool key"));
+        },
+    }
+    return pw_v_raised(pw_s("Gemini does not support provider-native tool declarations without a hosted tool key"));
+}
+
+fn pw_v_bedrock(tool: Json) -> PwJsonOut {
+    match tool {
+        Json::Obj(fields) => {
+            let has_spec: bool = false;
+            let has_system: bool = false;
+            match pw_msg_assoc(fields, pw_s("toolSpec")) {
+                Some(v) => { has_spec = true; },
+                None => { },
+            }
+            match pw_msg_assoc(fields, pw_s("systemTool")) {
+                Some(v) => { has_system = true; },
+                None => { },
+            }
+            if has_spec || has_system {
+                return pw_v_ok(tool);
+            };
+            return pw_v_raised(pw_s("Bedrock Converse hosted tools must be toolSpec or systemTool entries"));
+        },
+        _ => {
+            return pw_v_raised(pw_s("Bedrock Converse hosted tools must be toolSpec or systemTool entries"));
+        },
+    }
+    return pw_v_raised(pw_s("Bedrock Converse hosted tools must be toolSpec or systemTool entries"));
+}
+
+fn pw_validate_one_a(kind: i64, model_id: Str, sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, tool: Json) -> PwJsonOut {
+    if kind == 10 {
+        return pw_v_raised(pw_s("Cohere Chat does not support provider-defined tools"));
+    };
+    if kind == 8 || kind == 9 {
+        return pw_v_chat(kind, tool);
+    };
+    if kind == 0 || kind == 1 {
+        return pw_v_responses(model_id, sanitizer, protocol_sanitizer, tool);
+    };
+    return pw_v_typed(pw_s("Alibaba Responses"), pw_strs3(pw_s("web_search"), pw_s("web_extractor"), pw_s("code_interpreter")), tool);
+}
+
+fn pw_validate_one_b(kind: i64, tool: Json) -> PwJsonOut {
+    if kind == 3 {
+        return pw_v_typed(pw_s("Meta Responses"), pw_strs2(pw_s("web_search"), pw_s("image_generation")), tool);
+    };
+    if kind == 4 {
+        return pw_v_typed(pw_s("Meta Messages"), pw_strs1(pw_s("web_search")), tool);
+    };
+    if kind == 5 {
+        return pw_v_anthropic(tool);
+    };
+    if kind == 6 {
+        return pw_v_gemini(tool);
+    };
+    return pw_v_bedrock(tool);
+}
+
+fn pw_validate_one(kind: i64, model_id: Str, sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, tool: Json) -> PwJsonOut {
+    if kind == 10 || kind == 8 || kind == 9 || kind == 0 || kind == 1 || kind == 2 {
+        return pw_validate_one_a(kind, model_id, sanitizer, protocol_sanitizer, tool);
+    };
+    return pw_validate_one_b(kind, tool);
+}
+
+fn pw_validate_hosted(kind: i64, model_id: Str, sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, hosted: Vec<Json>) -> PwToolsOut {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(hosted) {
+        let r: PwJsonOut = pw_validate_one(kind, model_id, sanitizer, protocol_sanitizer, hosted[i]);
+        if !r.ok {
+            return PwToolsOut { ok: false, tools: Vec::new(), raised: r.raised };
+        };
+        out.push(r.value);
+        i = i + 1;
+    }
+    return PwToolsOut { ok: true, tools: out, raised: pw_s("") };
+}
+
+fn pw_effort_override(model: PwModelInfo, settings: Option<JsonT>) -> Option<bool> {
+    match model.reasoning_updates {
+        Some(v) => { return model.reasoning_updates; },
+        None => { },
+    }
+    let compat: Option<JsonT> = pw_jt_opt_field(settings, pw_s("compatibility"));
+    match compat {
+        Some(cv) => {
+            match cv {
+                JsonT::JObject(fields) => {
+                    let flag: Option<JsonT> = pw_jt_find(cv, pw_s("supportsEffortUpdates"));
+                    match flag {
+                        Some(fv) => {
+                            match fv {
+                                JsonT::JBool(b) => { return Some(b); },
+                                _ => { return None; },
+                            }
+                        },
+                        None => { return None; },
+                    }
+                },
+                _ => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}

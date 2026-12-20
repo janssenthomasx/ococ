@@ -1,0 +1,662 @@
+// Differential harness for provider3_wire: mirrors
+// oracle_provider3_wire.ml case for case. Message.json values are
+// built through pw_message_of_json(jsonm_parse(text)) on this side
+// and Provider3_wire.message_of_json (Json.parse_exn text) on the
+// oracle side; scalar constructors are used directly in j01-j08.
+// failwith sites print as RAISED <message> on both sides.
+@import "../src/provider3_wire.sla";
+
+fn h_case(label: Str) -> void {
+    str_println(str_cat(pw_s("== "), label));
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = pw_s("\"");
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = pw_byte(s, i);
+        if b == 34 {
+            out = str_cat(out, pw_s("\\\""));
+        } else {
+            if b == 92 {
+                out = str_cat(out, pw_s("\\\\"));
+            } else {
+                if b == 10 {
+                    out = str_cat(out, pw_s("\\n"));
+                } else {
+                    if b == 13 {
+                        out = str_cat(out, pw_s("\\r"));
+                    } else {
+                        if b == 9 {
+                            out = str_cat(out, pw_s("\\t"));
+                        } else {
+                            if b < 32 || b >= 127 {
+                                let d: Str = pw_int_to_str(b);
+                                if b < 10 { d = str_cat(pw_s("00"), d); };
+                                if b >= 10 && b < 100 { d = str_cat(pw_s("0"), d); };
+                                out = str_cat(out, str_cat(pw_s("\\"), d));
+                            } else {
+                                out = str_cat(out, pw_sub(s, i, 1));
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return str_cat(out, pw_s("\""));
+}
+
+fn h_show_msg(j: Json) -> Str {
+    let result: Str = pw_s("null");
+    match j {
+        Json::Null => { result = pw_s("null"); },
+        Json::Bool(b) => {
+            if b { result = pw_s("true"); } else { result = pw_s("false"); };
+        },
+        Json::Int(i) => { result = pw_int_to_str(i); },
+        Json::Float(bits) => { result = gn_format_g(f64_from_bits(bits)); },
+        Json::Text(s) => { result = h_esc(s); },
+        Json::Arr(items) => {
+            let out: Str = pw_s("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, pw_s(",")); };
+                out = str_cat(out, h_show_msg(items[i]));
+                i = i + 1;
+            }
+            result = str_cat(out, pw_s("]"));
+        },
+        Json::Obj(fields) => {
+            let out: Str = pw_s("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, pw_s(",")); };
+                out = str_cat(out, str_cat(h_esc(fields[i].key), str_cat(pw_s(":"), h_show_msg(fields[i].value))));
+                i = i + 1;
+            }
+            result = str_cat(out, pw_s("}"));
+        },
+    }
+    return result;
+}
+
+fn h_show_opt_str(v: Option<Str>) -> Str {
+    let result: Str = pw_s("none");
+    match v {
+        Some(s) => { result = str_cat(pw_s("some:"), s); },
+        None => { result = pw_s("none"); },
+    }
+    return result;
+}
+
+fn h_show_opt_bool(v: Option<bool>) -> Str {
+    let result: Str = pw_s("none");
+    match v {
+        Some(b) => {
+            if b { result = pw_s("some:true"); } else { result = pw_s("some:false"); };
+        },
+        None => { result = pw_s("none"); },
+    }
+    return result;
+}
+
+fn h_show_freeform(v: Option<PwFreeform>) -> Str {
+    let result: Str = pw_s("-");
+    match v {
+        Some(f) => {
+            if f.kind == 0 { result = str_cat(pw_s("text:"), h_show_opt_str(f.field)); };
+            if f.kind == 1 { result = str_cat(pw_s("lark:"), str_cat(f.grammar, str_cat(pw_s(":"), h_show_opt_str(f.field)))); };
+            if f.kind == 2 { result = str_cat(pw_s("regex:"), str_cat(f.pattern, str_cat(pw_s(":"), h_show_opt_str(f.field)))); };
+        },
+        None => { result = pw_s("-"); },
+    }
+    return result;
+}
+
+fn h_show_tool(t: &PwTool) -> Str {
+    let native: Str = pw_s("-");
+    match t.native {
+        Some(n) => { native = h_show_msg(n); },
+        None => { },
+    }
+    return str_cat(t.name, str_cat(pw_s("|"), str_cat(t.description, str_cat(pw_s("|"), str_cat(h_show_msg(t.input_schema), str_cat(pw_s("|"), str_cat(h_show_opt_bool(t.async_), str_cat(pw_s("|"), str_cat(native, str_cat(pw_s("|"), h_show_freeform(t.freeform)))))))))));
+}
+
+fn h_show_tools(tools: &Vec<PwTool>) -> Str {
+    let out: Str = pw_s("[");
+    let i: i64 = 0;
+    while i < len(tools) {
+        if i > 0 { out = str_cat(out, pw_s(";")); };
+        out = str_cat(out, h_show_tool(&tools[i]));
+        i = i + 1;
+    }
+    return str_cat(out, pw_s("]"));
+}
+
+fn h_print_tools(tools: Vec<PwTool>) -> void {
+    str_println(h_show_tools(&tools));
+}
+
+fn h_push_tool(tools: &Vec<PwTool>, t: PwTool) -> void {
+    tools.push(t);
+}
+
+fn h_show_msg_list(items: Vec<Json>) -> Str {
+    let out: Str = pw_s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, pw_s(";")); };
+        out = str_cat(out, h_show_msg(items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, pw_s("]"));
+}
+
+fn h_show_tools_out(r: PwToolsOut) -> void {
+    if r.ok {
+        str_println(h_show_msg_list(r.tools));
+    } else {
+        str_println(str_cat(pw_s("RAISED "), r.raised));
+    };
+}
+
+fn h_show_jt(j: JsonT) -> Str {
+    return jsonm_to_string(&j);
+}
+
+fn h_parse(text: Str) -> JsonT {
+    let v: Option<JsonT> = jsonm_parse(text);
+    match v {
+        Some(j) => { return j; },
+        None => { return JsonT::JNull; },
+    }
+    return JsonT::JNull;
+}
+
+fn h_msg(text: Str) -> Json {
+    return pw_message_of_json(h_parse(text));
+}
+
+fn h_tool(name: Str, schema: Str) -> PwTool {
+    return PwTool { name: name, description: str_cat(pw_s("desc-"), name), input_schema: h_msg(schema), async_: None, native: None, freeform: None };
+}
+
+fn h_tools1(t: PwTool) -> Vec<PwTool> {
+    let v: Vec<PwTool> = Vec::new();
+    h_push_tool(&v, t);
+    return v;
+}
+
+fn h_cases_j1() {
+    h_case(pw_s("j01"));
+    str_println(h_show_jt(pw_json_of_message(Json::Null)));
+    h_case(pw_s("j02"));
+    str_println(h_show_jt(pw_json_of_message(Json::Bool(true))));
+    h_case(pw_s("j03"));
+    str_println(h_show_jt(pw_json_of_message(Json::Int(-42))));
+    h_case(pw_s("j04"));
+    str_println(h_show_jt(pw_json_of_message(json_float(1.5))));
+    h_case(pw_s("j05"));
+    str_println(h_show_jt(pw_json_of_message(json_float(100000000000000000000.0))));
+    h_case(pw_s("j06"));
+    str_println(h_show_jt(pw_json_of_message(Json::Float(9223372036854775808))));
+    h_case(pw_s("j07"));
+    str_println(h_show_jt(pw_json_of_message(Json::Text(pw_s("a\"b\\c\nd")))));
+}
+
+fn h_j08_inner() -> Vec<Json> {
+    let inner: Vec<Json> = Vec::new();
+    inner.push(Json::Int(1));
+    inner.push(json_float(2.5));
+    inner.push(Json::Null);
+    return inner;
+}
+
+fn h_j08_b() -> Json {
+    let bfields: Vec<JsonField> = Vec::new();
+    bfields.push(JsonField { key: pw_s("c"), value: Json::Bool(false) });
+    return Json::Obj(bfields);
+}
+
+fn h_j08_value() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: pw_s("a"), value: Json::Arr(h_j08_inner()) });
+    fields.push(JsonField { key: pw_s("b"), value: h_j08_b() });
+    return Json::Obj(fields);
+}
+
+fn h_num(label: Str, s: Str) -> void {
+    h_case(label);
+    str_println(h_show_msg(pw_message_of_json(JsonT::JNumber(s))));
+}
+
+fn h_cases_j2() {
+    h_case(pw_s("j08"));
+    str_println(h_show_jt(pw_json_of_message(h_j08_value())));
+    h_num(pw_s("j09"), pw_s("42"));
+    h_num(pw_s("j10"), pw_s("-7"));
+    h_num(pw_s("j11"), pw_s("0x10"));
+    h_num(pw_s("j12"), pw_s("1e3"));
+    h_num(pw_s("j13"), pw_s("1.5"));
+    h_num(pw_s("j14"), pw_s("abc"));
+    h_num(pw_s("j15"), pw_s("1_000"));
+    h_num(pw_s("j16"), pw_s("9223372036854775807"));
+    h_num(pw_s("j17"), pw_s("0b101"));
+    h_num(pw_s("j18"), pw_s("3.141592653589793"));
+    h_num(pw_s("j19"), pw_s("-0"));
+    h_num(pw_s("j20"), pw_s("1e999"));
+    h_case(pw_s("j21"));
+    str_println(h_show_msg(h_msg(pw_s("{\"a\":[1,2.5,\"x\",null,true],\"b\":{}}"))));
+    h_case(pw_s("j22"));
+    str_println(h_show_jt(pw_json_of_message(h_msg(pw_s("{\"a\":[1,2.5]}")))));
+}
+
+fn h_cases_d() {
+    h_case(pw_s("d01"));
+    h_print_tools(pw_dedupe_tools(Vec::new()));
+    h_case(pw_s("d02"));
+    let tools: Vec<PwTool> = Vec::new();
+    h_push_tool(&tools, h_tool(pw_s("a"), pw_s("{}")));
+    h_push_tool(&tools, h_tool(pw_s("b"), pw_s("{}")));
+    h_push_tool(&tools, h_tool(pw_s("a"), pw_s("{\"x\":1}")));
+    h_print_tools(pw_dedupe_tools(tools));
+    h_case(pw_s("d03"));
+    let tools3: Vec<PwTool> = Vec::new();
+    h_push_tool(&tools3, h_tool(pw_s("a"), pw_s("{\"n\":1}")));
+    h_push_tool(&tools3, h_tool(pw_s("a"), pw_s("{\"n\":2}")));
+    h_push_tool(&tools3, h_tool(pw_s("a"), pw_s("{\"n\":3}")));
+    h_print_tools(pw_dedupe_tools(tools3));
+    h_case(pw_s("d04"));
+    let t: PwTool = PwTool { name: pw_s("t"), description: pw_s("d"), input_schema: Json::Null, async_: Some(true), native: Some(h_msg(pw_s("{\"openai\":{\"type\":\"web_search\"}}"))), freeform: Some(PwFreeform { kind: 1, grammar: pw_s("g"), pattern: pw_s(""), field: Some(pw_s("f")) }) };
+    h_print_tools(pw_dedupe_tools(h_tools1(t)));
+}
+
+fn h_san(label: Str, settings: Option<JsonT>) -> void {
+    h_case(label);
+    str_println(h_show_opt_str(pw_sanitizer_of_settings(settings)));
+}
+
+fn h_cases_s() {
+    h_san(pw_s("s01"), None);
+    h_san(pw_s("s02"), Some(h_parse(pw_s("{\"sanitizer\":\"gemini\"}"))));
+    h_san(pw_s("s03"), Some(h_parse(pw_s("{\"sanitizer\":\"moonshot\",\"compatibility\":{\"sanitizer\":\"gemini\"}}"))));
+    h_san(pw_s("s04"), Some(h_parse(pw_s("{\"compatibility\":{\"sanitizer\":5},\"sanitizer\":\"none\"}"))));
+    h_san(pw_s("s05"), Some(h_parse(pw_s("{\"compatibility\":\"x\"}"))));
+    h_san(pw_s("s06"), Some(h_parse(pw_s("[]"))));
+    h_san(pw_s("s07"), Some(h_parse(pw_s("{\"compatibility\":{}}"))));
+}
+
+fn h_proj(label: Str, sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str, schema: Str) -> void {
+    h_case(label);
+    h_print_tools(pw_project_tools(sanitizer, protocol_sanitizer, model_id, h_tools1(h_tool(pw_s("t"), schema))));
+}
+
+fn h_cases_p1() {
+    h_proj(pw_s("p01"), None, None, pw_s("gpt-5"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}"));
+    h_proj(pw_s("p02"), None, None, pw_s("gpt-5"), pw_s("{\"properties\":{\"a\":{}}}"));
+    h_proj(pw_s("p03"), None, None, pw_s("gpt-5"), pw_s("{\"type\":\"string\"}"));
+    h_proj(pw_s("p04"), None, None, pw_s("gpt-5"), pw_s("{\"not\":{\"type\":\"null\"},\"properties\":{}}"));
+    h_proj(pw_s("p05"), None, None, pw_s("gpt-5"), pw_s("{\"anyOf\":[{\"type\":\"object\"},{\"type\":\"null\"}]}"));
+    h_proj(pw_s("p06"), None, None, pw_s("gpt-5"), pw_s("{\"anyOf\":[{\"type\":\"object\",\"x\":1}]}"));
+    h_proj(pw_s("p07"), None, None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"number\"}},\"required\":[\"a\",\"c\",5]}"));
+    h_proj(pw_s("p08"), None, None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\",\"minimum\":5,\"exclusiveMinimum\":true}}}"));
+    h_proj(pw_s("p09"), None, None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\",\"maximum\":9,\"exclusiveMaximum\":false}}}"));
+    h_proj(pw_s("p10"), None, None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"},{\"type\":\"number\"}],\"additionalItems\":{\"type\":\"boolean\"}}}}"));
+    h_proj(pw_s("p11"), None, None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"additionalItems\":{\"type\":\"boolean\"}}}}"));
+}
+
+fn h_cases_p2() {
+    h_proj(pw_s("p12"), None, None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"$defs\":{\"node\":{\"type\":\"object\",\"properties\":{\"next\":{\"$ref\":\"#/$defs/node\"},\"val\":{\"type\":\"string\"}},\"required\":[\"val\"]}},\"properties\":{\"root\":{\"$ref\":\"#/$defs/node\"}}}"));
+    h_proj(pw_s("p13"), None, None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"$defs\":{\"node\":{\"type\":\"object\",\"properties\":{\"next\":{\"$ref\":\"#/$defs/node\"}},\"required\":[\"next\"]}},\"properties\":{\"root\":{\"$ref\":\"#/$defs/node\"}}}"));
+    h_proj(pw_s("p14"), None, None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"b\":{\"$ref\":\"#\"}},\"required\":[\"b\"]}}}"));
+    h_proj(pw_s("p15"), None, None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"$ref\":\"#\"},\"minItems\":1}}}"));
+    h_proj(pw_s("p16"), None, None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"$ref\":\"#\"},\"minItems\":0}}}"));
+    h_proj(pw_s("p17"), None, None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"const\":{\"$ref\":\"#\"},\"default\":[1,{\"x\":2}]}}}"));
+    h_proj(pw_s("p18"), None, None, pw_s("kimi-k2"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"enum\":[\"x\",\"y\"]}}}"));
+    h_proj(pw_s("p19"), None, None, pw_s("kimi-k2"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"enum\":[1,null]}}}"));
+    h_proj(pw_s("p20"), None, None, pw_s("kimi-k2"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"enum\":[1,\"x\",true]}}}"));
+    h_proj(pw_s("p21"), None, None, pw_s("kimi-k2"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"enum\":[\"x\"]}}}"));
+    h_proj(pw_s("p22"), None, None, pw_s("kimi-k2"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"#/$defs/x\",\"type\":\"object\"}}}"));
+}
+
+fn h_cases_p3() {
+    h_proj(pw_s("p23"), None, None, pw_s("kimi-k2"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"}]}}}"));
+    h_proj(pw_s("p24"), None, None, pw_s("kimi-k2"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"},{\"type\":\"number\"}]}}}"));
+    h_proj(pw_s("p25"), None, None, pw_s("kimi-k2"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"}],\"items\":{\"type\":\"number\"},\"unevaluatedItems\":false}}}"));
+    h_proj(pw_s("p26"), None, None, pw_s("kimi-k2"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"prefixItems\":5}}}"));
+    h_proj(pw_s("p27"), None, None, pw_s("kimi-k2"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"prefixItems\":5,\"items\":{\"type\":\"string\"}}}}"));
+    h_proj(pw_s("p28"), Some(pw_s("none")), None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"}]}}}"));
+    h_proj(pw_s("p29"), Some(pw_s("gemini")), None, pw_s("gpt-5"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"}]}}}"));
+    h_proj(pw_s("p30"), Some(pw_s("bogus")), None, pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"}]}}}"));
+    h_proj(pw_s("p31"), None, Some(pw_s("moonshot")), pw_s("gemini-2.5-pro"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"enum\":[\"x\"]}}}"));
+    h_proj(pw_s("p32"), Some(pw_s("gemini")), Some(pw_s("moonshot")), pw_s("gpt-5"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"}]}}}"));
+    h_proj(pw_s("p33"), None, None, pw_s("GEMINI-x"), pw_s("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"}]}}}"));
+    h_proj(pw_s("p34"), None, None, pw_s("gpt-5"), pw_s("\"notanobject\""));
+    h_proj(pw_s("p35"), None, None, pw_s("gemini-2.5-pro"), pw_s("5"));
+}
+
+fn h_app(label: Str, route: i64, body: Str, hosted: Vec<Str>) -> void {
+    h_case(label);
+    let hosted_json: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(hosted) {
+        hosted_json.push(h_msg(hosted[i]));
+        i = i + 1;
+    }
+    str_println(h_show_msg(pw_append_hosted(route, h_msg(body), hosted_json)));
+}
+
+fn h_strs1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_cases_a() {
+    h_app(pw_s("a01"), 0, pw_s("{\"tools\":[{\"type\":\"function\"}],\"x\":1}"), h_strs1(pw_s("{\"type\":\"web_search\"}")));
+    h_app(pw_s("a02"), 0, pw_s("{\"x\":1}"), h_strs1(pw_s("{\"type\":\"web_search\"}")));
+    h_app(pw_s("a03"), 0, pw_s("{\"tools\":\"nope\"}"), h_strs1(pw_s("{\"type\":\"web_search\"}")));
+    h_app(pw_s("a04"), 0, pw_s("{\"tools\":[1]}"), Vec::new());
+    h_app(pw_s("a05"), 0, pw_s("[1,2]"), h_strs1(pw_s("{\"type\":\"web_search\"}")));
+    h_app(pw_s("a06"), 1, pw_s("{\"tools\":[{\"functionDeclarations\":[]}]}"), h_strs1(pw_s("{\"googleSearch\":{}}")));
+    h_app(pw_s("a07"), 2, pw_s("{\"toolConfig\":{\"tools\":[{\"toolSpec\":{}}],\"toolChoice\":{}},\"x\":1}"), h_strs1(pw_s("{\"systemTool\":{}}")));
+    h_app(pw_s("a08"), 2, pw_s("{\"x\":1}"), h_strs1(pw_s("{\"systemTool\":{}}")));
+    h_app(pw_s("a09"), 2, pw_s("{\"toolConfig\":{\"tools\":5}}"), h_strs1(pw_s("{\"systemTool\":{}}")));
+    h_app(pw_s("a10"), 2, pw_s("{\"toolConfig\":5}"), h_strs1(pw_s("{\"systemTool\":{}}")));
+}
+
+fn h_ref(id: Str, provider: Str, variant: Option<Str>) -> PwModelRef {
+    return pw_model_ref(id, provider, variant);
+}
+
+fn h_show_marker(m: PwEffortMarker) -> Str {
+    return str_cat(h_show_opt_str(m.effort), str_cat(pw_s("/"), h_show_opt_str(m.previous)));
+}
+
+fn h_marker(label: Str, message: PwMessage, model: PwModelRef) -> void {
+    h_case(label);
+    let m: Option<PwEffortMarker> = pw_effort_marker(message, model);
+    match m {
+        Some(marker) => { str_println(h_show_marker(marker)); },
+        None => { str_println(pw_s("none")); },
+    }
+}
+
+fn h_cases_e1() {
+    let cur: PwModelRef = h_ref(pw_s("gpt-6"), pw_s("openai"), None);
+    h_marker(pw_s("e01"), pw_msg_other(), cur);
+    h_marker(pw_s("e02"), pw_msg_selected(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("high"))), None), cur);
+    h_marker(pw_s("e03"), pw_msg_selected(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("high"))), Some(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("low"))))), cur);
+    h_marker(pw_s("e04"), pw_msg_selected(h_ref(pw_s("gpt-5"), pw_s("openai"), Some(pw_s("high"))), Some(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("low"))))), cur);
+    h_marker(pw_s("e05"), pw_msg_selected(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("high"))), Some(h_ref(pw_s("gpt-6"), pw_s("azure"), Some(pw_s("low"))))), cur);
+    h_marker(pw_s("e06"), pw_msg_selected(h_ref(pw_s("gpt-6"), pw_s("openai"), None), Some(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("default"))))), cur);
+    h_marker(pw_s("e07"), pw_msg_selected(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("persistent"))), Some(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("max"))))), cur);
+    h_marker(pw_s("e08"), pw_msg_selected(h_ref(pw_s("claude-x"), pw_s("anthropic"), Some(pw_s("persistent"))), Some(h_ref(pw_s("claude-x"), pw_s("anthropic"), Some(pw_s("low"))))), h_ref(pw_s("claude-x"), pw_s("anthropic"), None));
+    h_marker(pw_s("e09"), pw_msg_selected(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("turbo"))), Some(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("low"))))), cur);
+    h_marker(pw_s("e10"), pw_msg_selected(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("low"))), Some(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("turbo"))))), cur);
+    h_case(pw_s("e11"));
+    let history: Vec<PwMessage> = Vec::new();
+    history.push(pw_msg_other());
+    history.push(pw_msg_selected(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("low"))), Some(h_ref(pw_s("gpt-6"), pw_s("openai"), None))));
+    history.push(pw_msg_selected(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("high"))), Some(h_ref(pw_s("gpt-6"), pw_s("openai"), Some(pw_s("low"))))));
+    let markers: Vec<PwEffortMarker> = pw_effort_markers(history, cur);
+    let out: Str = pw_s("[");
+    let i: i64 = 0;
+    while i < len(markers) {
+        if i > 0 { out = str_cat(out, pw_s(";")); };
+        out = str_cat(out, h_show_marker(markers[i]));
+        i = i + 1;
+    }
+    str_println(str_cat(out, pw_s("]")));
+}
+
+fn h_hist2() -> Vec<PwMessage> {
+    let history: Vec<PwMessage> = Vec::new();
+    history.push(pw_msg_selected(h_ref(pw_s("m"), pw_s("p"), Some(pw_s("low"))), Some(h_ref(pw_s("m"), pw_s("p"), None))));
+    history.push(pw_msg_selected(h_ref(pw_s("m"), pw_s("p"), Some(pw_s("high"))), Some(h_ref(pw_s("m"), pw_s("p"), Some(pw_s("low"))))));
+    return history;
+}
+
+fn h_plan(label: Str, protocol: i64, model_id: Str, updates_override: Option<bool>, thinking: Option<Str>, context_management: Option<Json>, reasoning_mode: Option<Str>, body_reasoning_mode: Option<Str>, persistent_reasoning: bool, current: Option<Str>, history: Vec<PwMessage>, model: PwModelRef) -> void {
+    h_case(label);
+    let plan: PwEffortPlan = pw_effort_plan(protocol, model_id, updates_override, thinking, context_management, reasoning_mode, body_reasoning_mode, persistent_reasoning, current, history, model);
+    let keep: Str = pw_s("strip");
+    if plan.keep { keep = pw_s("keep"); };
+    str_println(str_cat(keep, str_cat(pw_s(" "), h_show_opt_str(plan.frozen))));
+}
+
+fn h_cases_e2() {
+    let mref: PwModelRef = h_ref(pw_s("m"), pw_s("p"), None);
+    h_plan(pw_s("e12"), 0, pw_s("claude-opus-5"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e13"), 0, pw_s("claude-opus-5"), None, None, None, None, None, false, Some(pw_s("low")), h_hist2(), mref);
+    h_plan(pw_s("e14"), 0, pw_s("claude-opus-4-5"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e15"), 0, pw_s("claude-sonnet-5-1"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e16"), 0, pw_s("claude-sonnet-5-0"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e17"), 0, pw_s("claude-opus-5"), None, Some(pw_s("disabled")), None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e18"), 0, pw_s("claude-opus-4"), Some(true), None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e19"), 0, pw_s("claude-opus-5"), Some(false), None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e20"), 1, pw_s("claude-opus-5"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e21"), 1, pw_s("claude-opus-5-1"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e22"), 1, pw_s("claude-opus-5"), Some(true), None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+}
+
+fn h_cases_e3() {
+    let mref: PwModelRef = h_ref(pw_s("m"), pw_s("p"), None);
+    h_plan(pw_s("e23"), 3, pw_s("gpt-6"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e24"), 3, pw_s("gpt-5.2"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e25"), 3, pw_s("openai/gpt-7-mini"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e26"), 3, pw_s("gpt-6"), None, None, None, Some(pw_s("pro")), None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e27"), 3, pw_s("gpt-6"), None, None, None, None, Some(pw_s("pro")), false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e28"), 3, pw_s("gpt-6"), None, None, Some(h_msg(pw_s("{}"))), None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e29"), 3, pw_s("gpt-6"), None, None, None, None, None, true, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e30"), 2, pw_s("claude-opus-5"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e31"), 2, pw_s("claude-opus-5"), Some(true), None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e32"), 4, pw_s("gpt-6"), Some(false), None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e33"), 5, pw_s("gpt-6"), Some(true), None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e34"), 0, pw_s("claude-opus-5"), None, None, None, None, None, false, None, Vec::new(), mref);
+    h_plan(pw_s("e35"), 0, pw_s("anthropic.claude-opus-5-20260101"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e36"), 0, pw_s("claude-haiku-6"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e37"), 3, pw_s("gpt-6x"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+    h_plan(pw_s("e38"), 3, pw_s("gpt-6.5"), None, None, None, None, None, false, Some(pw_s("high")), h_hist2(), mref);
+}
+
+fn h_nat(label: Str, settings: Option<JsonT>, overlay: Option<JsonT>) -> void {
+    h_case(label);
+    let r: PwResponsesNative = pw_responses_native(settings, overlay);
+    let cm: Str = pw_s("cm=[");
+    let i: i64 = 0;
+    while i < len(r.context_management) {
+        if i > 0 { cm = str_cat(cm, pw_s(",")); };
+        match r.context_management[i] {
+            Some(v) => { cm = str_cat(cm, pw_int_to_str(v)); },
+            None => { cm = str_cat(cm, pw_s("none")); },
+        }
+        i = i + 1;
+    }
+    let requested: Str = pw_s("false");
+    if r.persistent_requested { requested = pw_s("true"); };
+    str_println(str_cat(cm, str_cat(pw_s("] mode="), str_cat(h_show_opt_str(r.reasoning_mode), str_cat(pw_s(" ctx="), str_cat(h_show_opt_str(r.reasoning_context), str_cat(pw_s(" deadline="), str_cat(h_show_opt_str(r.persistent_deadline), str_cat(pw_s(" requested="), requested)))))))));
+}
+
+fn h_cases_n() {
+    h_nat(pw_s("n01"), None, None);
+    h_nat(pw_s("n02"), Some(h_parse(pw_s("{\"reasoningMode\":\"pro\",\"reasoningContext\":\"all\",\"contextManagement\":[{\"compactThreshold\":100},{\"compactThreshold\":2.5},{}]}"))), None);
+    h_nat(pw_s("n03"), Some(h_parse(pw_s("{\"reasoningMode\":\"pro\"}"))), Some(h_parse(pw_s("{\"reasoningMode\":\"standard\"}"))));
+    h_nat(pw_s("n04"), None, Some(h_parse(pw_s("{\"experimental\":{\"persistentReasoning\":{\"deadline\":\"2026-01-01\"}}}"))));
+    h_nat(pw_s("n05"), Some(h_parse(pw_s("{\"experimental\":{\"persistentReasoning\":{\"deadline\":\"s\"}}}"))), Some(h_parse(pw_s("{\"experimental\":{}}"))));
+    h_nat(pw_s("n06"), None, Some(h_parse(pw_s("{\"contextManagement\":\"x\"}"))));
+    h_nat(pw_s("n07"), None, Some(h_parse(pw_s("{\"contextManagement\":[{\"compactThreshold\":\"9\"},5,null]}"))));
+    h_nat(pw_s("n08"), None, Some(h_parse(pw_s("{\"experimental\":{\"persistentReasoning\":5}}"))));
+    h_case(pw_s("n09"));
+    str_println(h_show_opt_str(pw_body_reasoning_mode(None)));
+    h_case(pw_s("n10"));
+    str_println(h_show_opt_str(pw_body_reasoning_mode(Some(h_parse(pw_s("{\"reasoning\":{\"mode\":\"pro\"}}"))))));
+    h_case(pw_s("n11"));
+    str_println(h_show_opt_str(pw_body_reasoning_mode(Some(h_parse(pw_s("{\"reasoning\":{\"mode\":5}}"))))));
+    h_case(pw_s("n12"));
+    str_println(h_show_opt_str(pw_body_reasoning_mode(Some(h_parse(pw_s("{\"reasoning\":\"x\"}"))))));
+}
+
+fn h_decl(label: Str, settings: Option<JsonT>, overlay: Option<JsonT>) -> void {
+    h_case(label);
+    str_println(h_show_msg_list(pw_hosted_declarations(settings, overlay)));
+}
+
+fn h_strip(label: Str, overlay: Option<JsonT>) -> void {
+    h_case(label);
+    let r: Option<JsonT> = pw_strip_hosted_overlay(overlay);
+    match r {
+        Some(j) => { str_println(h_show_jt(j)); },
+        None => { str_println(pw_s("none")); },
+    }
+}
+
+fn h_cases_h() {
+    h_decl(pw_s("h01"), None, None);
+    h_decl(pw_s("h02"), Some(h_parse(pw_s("{\"hostedTools\":[{\"type\":\"web_search\"},5]}"))), None);
+    h_decl(pw_s("h03"), Some(h_parse(pw_s("{\"tools\":[{\"type\":\"function\",\"name\":\"f\"},{\"type\":\"web_search\"},{\"name\":\"x\"},7]}"))), None);
+    h_decl(pw_s("h04"), Some(h_parse(pw_s("{\"hostedTools\":[{\"type\":\"from_settings\"}]}"))), Some(h_parse(pw_s("{\"hostedTools\":[{\"type\":\"from_overlay\"}]}"))));
+    h_decl(pw_s("h05"), Some(h_parse(pw_s("{\"tools\":[{\"type\":\"web_search\"}]}"))), Some(h_parse(pw_s("{\"tools\":[{\"type\":\"function\"}]}"))));
+    h_decl(pw_s("h06"), None, Some(h_parse(pw_s("{\"hostedTools\":\"x\",\"tools\":[{\"type\":\"web_search\"}]}"))));
+    h_strip(pw_s("h07"), None);
+    h_strip(pw_s("h08"), Some(h_parse(pw_s("{\"hostedTools\":[1],\"tools\":[{\"type\":\"function\",\"name\":\"f\"},{\"type\":\"web_search\"},9,{\"name\":\"x\"}],\"keep\":1}"))));
+    h_strip(pw_s("h09"), Some(h_parse(pw_s("{\"tools\":\"x\",\"hostedTools\":[]}"))));
+    h_strip(pw_s("h10"), Some(h_parse(pw_s("[1]"))));
+    h_strip(pw_s("h11"), Some(h_parse(pw_s("{\"tools\":[{\"type\":\"function\"},{\"type\":\"function\"}]}"))));
+}
+
+fn h_native_tool(name: Str, native: Json) -> PwTool {
+    return PwTool { name: name, description: pw_s("d"), input_schema: Json::Null, async_: None, native: Some(native), freeform: None };
+}
+
+fn h_cases_o() {
+    h_case(pw_s("o01"));
+    h_show_tools_out(pw_hosted_of_tools(pw_s("openai"), pw_s("OpenAI Responses"), h_tools1(h_tool(pw_s("plain"), pw_s("{}")))));
+    h_case(pw_s("o02"));
+    h_show_tools_out(pw_hosted_of_tools(pw_s("openai"), pw_s("OpenAI Responses"), h_tools1(h_native_tool(pw_s("ws"), h_msg(pw_s("{\"openai\":{\"type\":\"web_search\"}}"))))));
+    h_case(pw_s("o03"));
+    h_show_tools_out(pw_hosted_of_tools(pw_s("openai"), pw_s("OpenAI Responses"), h_tools1(h_native_tool(pw_s("ws"), h_msg(pw_s("{\"alibaba\":{\"type\":\"web_search\"}}"))))));
+    h_case(pw_s("o04"));
+    h_show_tools_out(pw_hosted_of_tools(pw_s("openai"), pw_s("OpenAI Responses"), h_tools1(h_native_tool(pw_s("ws"), Json::Text(pw_s("x"))))));
+    h_case(pw_s("o05"));
+    h_show_tools_out(pw_hosted_of_tools(pw_s("openai"), pw_s("OpenAI Responses"), h_tools1(h_native_tool(pw_s("ws"), h_msg(pw_s("{\"openai\":\"x\"}"))))));
+    h_case(pw_s("o06"));
+    let tools: Vec<PwTool> = Vec::new();
+    h_push_tool(&tools, h_tool(pw_s("plain"), pw_s("{}")));
+    h_push_tool(&tools, h_native_tool(pw_s("ci"), h_msg(pw_s("{\"alibaba\":{\"type\":\"code_interpreter\"},\"openai\":{\"type\":\"code_interpreter\"}}"))));
+    h_show_tools_out(pw_hosted_of_tools(pw_s("alibaba"), pw_s("Alibaba Responses"), tools));
+}
+
+fn h_validate(label: Str, kind: i64, hosted: Vec<Str>) -> void {
+    h_case(label);
+    let hosted_json: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(hosted) {
+        hosted_json.push(h_msg(hosted[i]));
+        i = i + 1;
+    }
+    h_show_tools_out(pw_validate_hosted(kind, pw_s("gpt-6"), None, None, hosted_json));
+}
+
+fn h_cases_v1() {
+    h_validate(pw_s("v01"), 10, h_strs1(pw_s("{\"type\":\"web_search\"}")));
+    h_validate(pw_s("v02"), 8, h_strs1(pw_s("{\"name\":\"ws\",\"type\":\"web_search\"}")));
+    h_validate(pw_s("v03"), 8, h_strs1(pw_s("{\"type\":\"web_search\"}")));
+    h_validate(pw_s("v04"), 8, h_strs1(pw_s("{}")));
+    h_validate(pw_s("v05"), 9, h_strs1(pw_s("{\"name\":\"ws\"}")));
+    h_validate(pw_s("v06"), 0, h_strs1(pw_s("{\"type\":\"web_search\"}")));
+    h_validate(pw_s("v07"), 0, h_strs1(pw_s("{\"name\":\"ws\"}")));
+    h_validate(pw_s("v08"), 1, h_strs1(pw_s("{\"type\":\"image_generation\"}")));
+    h_validate(pw_s("v09"), 2, h_strs1(pw_s("{\"type\":\"web_extractor\"}")));
+    h_validate(pw_s("v10"), 2, h_strs1(pw_s("{\"type\":\"image_generation\"}")));
+    h_validate(pw_s("v11"), 2, h_strs1(pw_s("{}")));
+    h_validate(pw_s("v12"), 3, h_strs1(pw_s("{\"type\":\"image_generation\"}")));
+    h_validate(pw_s("v13"), 3, h_strs1(pw_s("{\"type\":\"code_interpreter\"}")));
+    h_validate(pw_s("v14"), 4, h_strs1(pw_s("{\"type\":\"web_search\"}")));
+    h_validate(pw_s("v15"), 4, h_strs1(pw_s("{\"type\":\"image_generation\"}")));
+    h_validate(pw_s("v16"), 4, h_strs1(pw_s("{}")));
+    h_validate(pw_s("v17"), 5, h_strs1(pw_s("{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}")));
+    h_validate(pw_s("v18"), 5, h_strs1(pw_s("{\"type\":\"web_search_20250305\"}")));
+    h_validate(pw_s("v19"), 5, h_strs1(pw_s("{\"type\":\"web_search\",\"name\":\"web_search\"}")));
+    h_validate(pw_s("v20"), 5, h_strs1(pw_s("{\"name\":\"web_search\"}")));
+}
+
+fn h_cases_v2() {
+    h_validate(pw_s("v21"), 6, h_strs1(pw_s("{\"googleSearch\":{}}")));
+    h_validate(pw_s("v22"), 6, h_strs1(pw_s("{\"functionDeclarations\":[]}")));
+    h_validate(pw_s("v23"), 6, h_strs1(pw_s("5")));
+    h_validate(pw_s("v24"), 7, h_strs1(pw_s("{\"toolSpec\":{\"name\":\"t\"}}")));
+    h_validate(pw_s("v25"), 7, h_strs1(pw_s("{\"systemTool\":{\"name\":\"nova_grounding\"}}")));
+    h_validate(pw_s("v26"), 7, h_strs1(pw_s("{\"type\":\"web_search\"}")));
+    h_validate(pw_s("v27"), 0, h_strs1(pw_s("{\"type\":\"namespace\",\"name\":\"ns\",\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}}]}")));
+    h_validate(pw_s("v28"), 0, h_strs1(pw_s("{\"type\":\"namespace\",\"name\":\"ns\",\"description\":\"Custom.\",\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"input_schema\":{\"properties\":{}}}]}")));
+    h_validate(pw_s("v29"), 0, h_strs1(pw_s("{\"type\":\"namespace\",\"name\":\"outer\",\"tools\":[{\"type\":\"namespace\",\"name\":\"inner\",\"tools\":[{\"type\":\"function\",\"name\":\"deep\",\"inputSchema\":{\"type\":\"object\"}}]},{\"type\":\"function\",\"name\":\"top\"}]}")));
+    h_validate(pw_s("v30"), 0, h_strs1(pw_s("{\"type\":\"namespace\",\"name\":\"ns\"}")));
+    h_validate(pw_s("v31"), 0, h_strs1(pw_s("{\"type\":\"namespace\",\"name\":\"ns\",\"tools\":[7,\"x\"]}")));
+    h_validate(pw_s("v32"), 0, h_strs1(pw_s("{\"type\":\"namespace\",\"name\":\"ns\",\"description\":\"\",\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{\"type\":\"object\"},\"input_schema\":{\"type\":\"string\"}}]}")));
+    h_case(pw_s("v33"));
+    let r33: PwJsonOut = pw_project_namespace(pw_s("gpt-6"), None, None, h_msg(pw_s("5")));
+    if r33.ok {
+        str_println(h_show_msg(r33.value));
+    } else {
+        str_println(str_cat(pw_s("RAISED "), r33.raised));
+    };
+    h_case(pw_s("v34"));
+    let r34: PwJsonOut = pw_project_namespace(pw_s("gemini-2.5-pro"), None, None, h_msg(pw_s("{\"type\":\"namespace\",\"name\":\"ns\",\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"}]}}}}]}")));
+    if r34.ok {
+        str_println(h_show_msg(r34.value));
+    } else {
+        str_println(str_cat(pw_s("RAISED "), r34.raised));
+    };
+}
+
+fn h_ov(label: Str, reasoning_updates: Option<bool>, settings: Option<JsonT>) -> void {
+    h_case(label);
+    str_println(h_show_opt_bool(pw_effort_override(PwModelInfo { reasoning_updates: reasoning_updates }, settings)));
+}
+
+fn h_server_tool(label: Str, type_: Str) -> void {
+    h_case(label);
+    if pw_anthropic_server_tool(type_) {
+        str_println(pw_s("true"));
+    } else {
+        str_println(pw_s("false"));
+    };
+}
+
+fn h_cases_x() {
+    h_ov(pw_s("x01"), Some(true), None);
+    h_ov(pw_s("x02"), Some(false), Some(h_parse(pw_s("{\"compatibility\":{\"supportsEffortUpdates\":true}}"))));
+    h_ov(pw_s("x03"), None, Some(h_parse(pw_s("{\"compatibility\":{\"supportsEffortUpdates\":true}}"))));
+    h_ov(pw_s("x04"), None, Some(h_parse(pw_s("{\"compatibility\":{\"supportsEffortUpdates\":false}}"))));
+    h_ov(pw_s("x05"), None, Some(h_parse(pw_s("{\"compatibility\":{\"supportsEffortUpdates\":\"yes\"}}"))));
+    h_ov(pw_s("x06"), None, Some(h_parse(pw_s("{\"compatibility\":[]}"))));
+    h_ov(pw_s("x07"), None, None);
+    h_server_tool(pw_s("x08"), pw_s("web_search_20250305"));
+    h_server_tool(pw_s("x09"), pw_s("a_12345678"));
+    h_server_tool(pw_s("x10"), pw_s("_12345678"));
+    h_server_tool(pw_s("x11"), pw_s("web_search_2025030x"));
+    h_server_tool(pw_s("x12"), pw_s("web_search20250305"));
+}
+
+fn main() {
+    h_cases_j1();
+    h_cases_j2();
+    h_cases_d();
+    h_cases_s();
+    h_cases_p1();
+    h_cases_p2();
+    h_cases_p3();
+    h_cases_a();
+    h_cases_e1();
+    h_cases_e2();
+    h_cases_e3();
+    h_cases_n();
+    h_cases_h();
+    h_cases_o();
+    h_cases_v1();
+    h_cases_v2();
+    h_cases_x();
+}
