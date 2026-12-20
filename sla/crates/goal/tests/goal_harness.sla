@@ -1,0 +1,503 @@
+// goal differential harness: drives the SLA port through the
+// same case list as goal_oracle.ml, printing canonical escaped
+// lines.
+@import "../src/goal.sla"
+
+fn h_lit(s: string) -> Str { return str_from_string(s); }
+
+fn h_hex2(b: i64) -> Str {
+    let digits: Str = h_lit("0123456789abcdef");
+    let hi: Str = str_sub(digits, (b / 16) as u64, 1);
+    let lo: Str = str_sub(digits, (b % 16) as u64, 1);
+    return str_cat(hi, lo);
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < goal_len(s) {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 92 { out = str_cat(out, h_lit("\\\\")); }
+        else if b == 10 { out = str_cat(out, h_lit("\\n")); }
+        else if b == 13 { out = str_cat(out, h_lit("\\r")); }
+        else if b == 9 { out = str_cat(out, h_lit("\\t")); }
+        else if b < 32 || b > 126 { out = str_cat(str_cat(out, h_lit("\\x")), h_hex2(b)); }
+        else { out = str_cat(out, str_sub(s, i as u64, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_p(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, h_lit("=")), h_esc(value)));
+}
+
+fn h_pi(label: Str, value: i64) {
+    str_println(str_cat(str_cat(label, h_lit("=")), fe_i64_s(value)));
+}
+
+fn h_pb(label: Str, value: bool) {
+    if value { h_p(label, h_lit("true")); } else { h_p(label, h_lit("false")); };
+}
+
+fn h_st(id: Str, objective: Str, status: i64, has_reason: bool, reason: Str, rounds: i64, max_rounds: i64, has_stalls: bool, stalls: i64, boot: Str, updated: f64) -> GoalState {
+    return GoalState {
+        id: id, objective: objective, status: status,
+        has_reason: has_reason, reason: reason, rounds: rounds,
+        max_rounds: max_rounds, has_stalls: has_stalls, stalls: stalls,
+        boot: boot, updated_at_bits: f64_to_bits(updated),
+    };
+}
+
+fn h_state_json(s: &GoalState) -> Str { return json_t_to_string(goal_state_to_json(s)); }
+
+fn h_pstate(label: Str, s: &GoalState) { h_p(label, h_state_json(s)); }
+
+fn h_popt_state(label: Str, o: GoalOptState) {
+    if o.found { h_p(label, h_state_json(&o.state)); } else { h_p(label, h_lit("none")); };
+}
+
+fn h_some(s: GoalState) -> GoalOptState { return GoalOptState { found: true, state: s }; }
+fn h_none_state() -> GoalOptState { return GoalOptState { found: false, state: goal_empty_state() }; }
+
+fn h_pcmd(label: Str, action: GoalCommand) {
+    if action.kind == 0 { h_p(label, str_cat(h_lit("error:"), action.message)); }
+    else if action.kind == 1 { h_p(label, h_lit("write:none")); }
+    else if action.kind == 2 { h_p(label, str_cat(h_lit("write:"), h_state_json(&action.state))); }
+    else if action.kind == 3 { h_p(label, str_cat(h_lit("resume:"), h_state_json(&action.state))); }
+    else { h_p(label, str_cat(h_lit("create:"), h_state_json(&action.state))); };
+}
+
+fn h_kind_name(kind: i64) -> Str {
+    if kind == 0 { return h_lit("done"); };
+    if kind == 1 { return h_lit("continue"); };
+    if kind == 2 { return h_lit("blocked"); };
+    if kind == 3 { return h_lit("paused"); };
+    return h_lit("wait");
+}
+
+fn h_pverdict(label: Str, o: GoalOptVerdict) {
+    if !o.found { h_p(label, h_lit("none")); return; };
+    let next: Str = h_lit("-");
+    if o.verdict.has_next { next = o.verdict.next_step; };
+    h_p(label, str_cat(str_cat(str_cat(h_kind_name(o.verdict.kind), h_lit("|")), str_cat(o.verdict.reason, h_lit("|"))), next));
+}
+
+fn h_pidle(label: Str, action: GoalIdleAction) {
+    if action.kind == 0 { h_p(label, h_lit("none")); }
+    else if action.kind == 1 {
+        h_p(label, str_cat(str_cat(str_cat(h_lit("settle:"), goal_status_s(action.status)), h_lit(":")), action.reason));
+    }
+    else if action.kind == 2 { h_p(label, h_lit("wait")); }
+    else if action.kind == 3 { h_p(label, h_lit("compact")); }
+    else { h_p(label, str_cat(h_lit("continue:"), h_state_json(&action.state))); };
+}
+
+fn h_vec1(a: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); return v; }
+fn h_vec2(a: Str, b: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); return v; }
+fn h_vec3(a: Str, b: Str, c: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); v.push(c); return v; }
+
+fn h_join(v: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_repeat(byte: i64, n: i64) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, str_sub(h_lit("xay"), (byte % 3) as u64, 1));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_long_x(n: i64) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < n { out = str_cat(out, h_lit("x")); i = i + 1; }
+    return out;
+}
+
+fn h_obj(fields: Vec<JsonTField>) -> JsonT { return JsonT::JObject(fields); }
+fn h_f(key: Str, value: JsonT) -> JsonTField { return JsonTField { key: key, value: value }; }
+
+
+fn h_bytes(codes: Vec<i64>) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(codes) { v.push(codes[i] as u8); i = i + 1; }
+    return str_from_vec(v);
+}
+
+fn h_codes3(a: i64, b: i64, c: i64) -> Vec<i64> { let v: Vec<i64> = Vec::new(); v.push(a); v.push(b); v.push(c); return v; }
+fn h_codes4(a: i64, b: i64, c: i64, d: i64) -> Vec<i64> { let v: Vec<i64> = Vec::new(); v.push(a); v.push(b); v.push(c); v.push(d); return v; }
+fn h_codes5(a: i64, b: i64, c: i64, d: i64, e: i64) -> Vec<i64> { let v: Vec<i64> = Vec::new(); v.push(a); v.push(b); v.push(c); v.push(d); v.push(e); return v; }
+fn h_codes6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> Vec<i64> { let v: Vec<i64> = Vec::new(); v.push(a); v.push(b); v.push(c); v.push(d); v.push(e); v.push(f); return v; }
+
+fn h_cafe() -> Str { let v: Vec<i64> = Vec::new(); v.push(195); v.push(169); return str_cat(h_lit("caf"), h_bytes(v)); }
+fn h_emoji_str() -> Str { return h_bytes(h_codes4(240, 159, 152, 128)); }
+
+
+fn h_invalid_str() -> Str { let v: Vec<i64> = Vec::new(); v.push(97); v.push(255); v.push(98); return h_bytes(v); }
+fn h_trunc_str() -> Str { let v: Vec<i64> = Vec::new(); v.push(97); v.push(226); v.push(130); return h_bytes(v); }
+fn h_emojis4() -> Str { return str_cat(str_cat(h_emoji_str(), h_emoji_str()), str_cat(h_emoji_str(), h_emoji_str())); }
+fn h_curly_ship() -> Str { return str_cat(str_cat(h_bytes(h_codes3(226, 128, 156)), h_lit("Ship")), h_bytes(h_codes3(226, 128, 157))); }
+
+
+fn h_s1() -> GoalState { return h_st(h_lit("g1"), h_lit("Ship it"), 0, false, h_lit(""), 0, 50, false, 0, h_lit("boot1"), 1700000000.5); }
+fn h_s2() -> GoalState { return h_st(h_lit("g2"), h_lit("Fix <bug> & test"), 1, true, h_lit("Paused by the user"), 3, 50, true, 2, h_lit("boot1"), 2.5); }
+fn h_s3() -> GoalState { return h_st(h_lit("g3"), h_lit("Done"), 2, true, h_lit("evidence"), 50, 50, true, 0, h_lit("b2"), 0.4); }
+
+fn h_main1() {
+    h_pi(h_lit("max_objective"), goal_max_objective());
+    h_pi(h_lit("max_rounds"), goal_max_rounds());
+    h_pi(h_lit("max_stalls"), goal_max_stalls());
+    h_pi(h_lit("wait_limit_ms"), goal_wait_limit_ms());
+    h_p(h_lit("plugin_id"), h_lit("opencode.goal"));
+    h_p(h_lit("command_name"), goal_command_name());
+    h_p(h_lit("command_description"), goal_command_description());
+    h_p(h_lit("usage"), goal_usage());
+    h_p(h_lit("storage_key"), goal_storage_key(h_lit("sess-1")));
+    h_p(h_lit("status_active"), goal_status_s(0));
+    h_p(h_lit("status_paused"), goal_status_s(1));
+    h_p(h_lit("status_complete"), goal_status_s(2));
+    if goal_status_of(h_lit("weird")) < 0 { h_p(h_lit("status_of_bad"), h_lit("none")); } else { h_p(h_lit("status_of_bad"), h_lit("some")); };
+
+}
+
+fn h_main1a() {
+    let s1: GoalState = h_s1();
+    h_pstate(h_lit("state1"), &s1);
+    let s2: GoalState = h_s2();
+    h_pstate(h_lit("state2"), &s2);
+    let s3: GoalState = h_s3();
+    h_pstate(h_lit("state3"), &s3);
+}
+
+fn h_ofj0() {
+    let s2: GoalState = h_s2();
+    let rt: JsonT = goal_state_to_json(&s2);
+    h_popt_state(h_lit("of_json1"), goal_state_of_json(&rt));
+}
+
+fn h_ofj1() {
+    let f1: Vec<JsonTField> = Vec::new(); f1.push(h_f(h_lit("id"), JsonT::JString(h_lit("x"))));
+    let j1: JsonT = h_obj(f1);
+    h_popt_state(h_lit("of_json_missing"), goal_state_of_json(&j1));
+}
+
+fn h_ofj2() {
+    let parsed: Option<JsonT> = jsonm_parse(h_lit("{\"id\":\"x\",\"objective\":\"y\",\"status\":\"weird\",\"rounds\":1,\"maxRounds\":50,\"boot\":\"b\",\"updatedAt\":5}"));
+    match parsed {
+        Some(j) => { h_popt_state(h_lit("of_json_badstatus"), goal_state_of_json(&j)); },
+        None => { h_p(h_lit("of_json_badstatus"), h_lit("parse-fail")); }
+    };
+}
+
+fn h_ofj3() {
+    let parsed: Option<JsonT> = jsonm_parse(h_lit("{\"id\":\"x\",\"objective\":\"y\",\"status\":\"active\",\"rounds\":1.5,\"maxRounds\":50,\"boot\":\"b\",\"updatedAt\":5}"));
+    match parsed {
+        Some(j) => { h_popt_state(h_lit("of_json_fracrounds"), goal_state_of_json(&j)); },
+        None => { h_p(h_lit("of_json_fracrounds"), h_lit("parse-fail")); }
+    };
+}
+
+fn h_ofj4() {
+    let arr: JsonT = JsonT::JArray(Vec::new());
+    h_popt_state(h_lit("of_json_nonobj"), goal_state_of_json(&arr));
+}
+
+fn h_ofj5() {
+
+    let rv1: Vec<JsonTField> = Vec::new(); rv1.push(h_f(h_lit("x"), JsonT::JString(h_lit("1"))));
+    // render values are (key, string) pairs carried in JsonTField values
+}
+
+fn h_main1a2() { h_ofj0(); h_ofj1(); h_ofj2(); h_ofj3(); h_ofj4(); h_ofj5(); }
+
+fn h_main1b() {
+    let s1: GoalState = h_s1();
+    let rp1: Vec<JsonTField> = h_pairs1(h_lit("x"), h_lit("1"));
+    h_p(h_lit("render1"), goal_render(h_lit("a ${x} b ${y} c"), &rp1));
+    let rp2: Vec<JsonTField> = h_pairs1(h_lit("x"), h_lit("${y}"));
+    h_p(h_lit("render2"), goal_render(h_lit("${x}${x}"), &rp2));
+    h_p(h_lit("render3"), goal_render(h_lit("$ ${} ${ x} $x ${x"), &rp1));
+    let rv0: Vec<JsonTField> = Vec::new();
+    h_p(h_lit("render4"), goal_render(h_lit("no placeholders"), &rv0));
+    h_p(h_lit("escape1"), goal_escape(h_lit("a<b>&\"c\"")));
+    h_p(h_lit("block1"), goal_objective_block(h_lit("do <x> & y")));
+
+}
+
+fn h_main1c() {
+    let s1: GoalState = h_s1();
+    let empty_fb: Vec<Str> = Vec::new();
+    h_p(h_lit("kickoff1"), goal_kickoff(h_lit("Ship the release")));
+    h_p(h_lit("kickoff_esc"), goal_kickoff(h_lit("a <b> & c")));
+    h_p(h_lit("reminder1"), goal_reminder(h_lit("Keep going")));
+    let fb1: Vec<Str> = h_vec2(h_lit("missing tests"), h_lit("Next step: run CI"));
+    h_p(h_lit("continuation1"), goal_continuation(&s1, &fb1));
+    h_p(h_lit("continuation_none"), goal_continuation(&s1, &empty_fb));
+    h_p(h_lit("judge_noshell_nouser"), goal_judge_prompt(&s1, &empty_fb, false, &empty_fb));
+    let sh1: Vec<Str> = h_vec2(h_lit("make test"), h_lit("sleep 5"));
+    h_p(h_lit("judge_shells"), goal_judge_prompt(&s1, &sh1, false, &empty_fb));
+    let us1: Vec<Str> = h_vec2(h_lit("stop please"), h_lit("why?"));
+    h_p(h_lit("judge_users"), goal_judge_prompt(&s1, &empty_fb, true, &us1));
+    let sh2: Vec<Str> = h_vec1(h_lit("make"));
+    h_p(h_lit("judge_both"), goal_judge_prompt(&s1, &sh2, true, &empty_fb));
+
+}
+
+fn h_main1d() {
+    let empty_fb: Vec<Str> = Vec::new();
+    let sh2: Vec<Str> = h_vec1(h_lit("make"));
+    h_pverdict(h_lit("verdict_done"), goal_parse_verdict(h_lit("{\"verdict\":\"done\",\"reason\":\"tests pass\"}")));
+    h_pverdict(h_lit("verdict_cont"), goal_parse_verdict(h_lit("```json\n{\"verdict\":\"continue\",\"reason\":\"no tests\",\"next_step\":\"write tests\"}\n```")));
+    h_pverdict(h_lit("verdict_prose"), goal_parse_verdict(h_lit("Here is my verdict: {\"verdict\":\"blocked\",\"reason\":\"need creds\"} thanks")));
+    h_pverdict(h_lit("verdict_badkind"), goal_parse_verdict(h_lit("{\"verdict\":\"meh\",\"reason\":\"x\"}")));
+    h_pverdict(h_lit("verdict_noreason"), goal_parse_verdict(h_lit("{\"verdict\":\"done\"}")));
+    h_pverdict(h_lit("verdict_braces"), goal_parse_verdict(h_lit("{\"verdict\":\"continue\",\"reason\":\"a {nested} brace\",\"next_step\":\"go\"}")));
+    h_pverdict(h_lit("verdict_none"), goal_parse_verdict(h_lit("no json here")));
+    h_pverdict(h_lit("verdict_badjson"), goal_parse_verdict(h_lit("{not json}")));
+    h_pverdict(h_lit("verdict_wait"), goal_parse_verdict(h_lit("{\"verdict\":\"wait\",\"reason\":\"make running\"}")));
+    h_pverdict(h_lit("usable_paused_nouser"), goal_usable_verdict(&empty_fb, false, goal_parse_verdict(h_lit("{\"verdict\":\"paused\",\"reason\":\"user said stop\"}"))));
+    h_pverdict(h_lit("usable_paused_user"), goal_usable_verdict(&empty_fb, true, goal_parse_verdict(h_lit("{\"verdict\":\"paused\",\"reason\":\"user said stop\"}"))));
+    h_pverdict(h_lit("usable_wait_noshell"), goal_usable_verdict(&empty_fb, false, goal_parse_verdict(h_lit("{\"verdict\":\"wait\",\"reason\":\"x\"}"))));
+    h_pverdict(h_lit("usable_wait_shell"), goal_usable_verdict(&sh2, false, goal_parse_verdict(h_lit("{\"verdict\":\"wait\",\"reason\":\"x\"}"))));
+
+}
+
+fn h_main2() {
+    let s1: GoalState = h_s1();
+    let s2: GoalState = h_s2();
+    let s3: GoalState = h_s3();
+    let empty_fb: Vec<Str> = Vec::new();
+    h_p(h_lit("collapse1"), goal_collapse_ws(h_lit("  a \t b\n\n c  ")));
+    h_p(h_lit("collapse2"), goal_collapse_ws(h_lit("")));
+    h_pi(h_lit("utf16_ascii"), goal_utf16_length(h_lit("hello")));
+    h_pi(h_lit("utf16_accent"), goal_utf16_length(h_cafe()));
+    h_pi(h_lit("utf16_emoji"), goal_utf16_length(str_cat(str_cat(h_lit("a"), h_emoji_str()), h_lit("b"))));
+    h_pi(h_lit("utf16_invalid"), goal_utf16_length(h_invalid_str()));
+    h_pi(h_lit("utf16_trunc"), goal_utf16_length(h_trunc_str()));
+    h_p(h_lit("take1"), goal_take_units(str_cat(str_cat(h_lit("a"), h_emoji_str()), h_lit("bc")), 3));
+    h_p(h_lit("take2"), goal_take_units(h_lit("abc"), 10));
+    h_p(h_lit("take3"), goal_take_units(str_cat(str_cat(h_lit("a"), h_emoji_str()), h_lit("b")), 2));
+    h_p(h_lit("drop1"), goal_drop_units(str_cat(str_cat(h_lit("a"), h_emoji_str()), h_lit("bc")), 2));
+    h_p(h_lit("drop2"), goal_drop_units(h_lit("abc"), 10));
+    h_p(h_lit("truncate1"), goal_truncate(h_lit("a  long   objective here"), 10));
+    h_p(h_lit("truncate2"), goal_truncate(h_lit("short"), 60));
+    h_p(h_lit("truncate3"), goal_truncate(h_emojis4(), 5));
+    h_p(h_lit("unquote1"), goal_unquote(h_lit("\"Ship it\"")));
+    h_p(h_lit("unquote2"), goal_unquote(h_lit("'Ship it'")));
+    h_p(h_lit("unquote3"), goal_unquote(h_curly_ship()));
+    h_p(h_lit("unquote_mismatch"), goal_unquote(h_lit("\"Ship'")));
+    h_p(h_lit("unquote_plain"), goal_unquote(h_lit("Ship it")));
+    h_p(h_lit("unquote_empty"), goal_unquote(h_lit("\"\"")));
+    h_p(h_lit("describe1"), goal_describe(&s1));
+    h_p(h_lit("describe2"), goal_describe(&s2));
+    h_p(h_lit("describe3"), goal_describe(&s3));
+    h_pb(h_lit("same_reason1"), goal_same_reason(true, h_lit("  No  Tests "), h_lit("no tests")));
+    h_pb(h_lit("same_reason2"), goal_same_reason(true, h_lit("a"), h_lit("b")));
+    h_pb(h_lit("same_reason3"), goal_same_reason(false, h_lit(""), h_lit("b")));
+    let ex0: GoalOptTexts = goal_excerpts(&empty_fb);
+    if ex0.found { h_p(h_lit("excerpts_none"), h_lit("some")); } else { h_p(h_lit("excerpts_none"), h_lit("none")); };
+    let long: Str = h_long_x(3000);
+    let lv1: Vec<Str> = h_vec1(long);
+    let ex1: GoalOptTexts = goal_excerpts(&lv1);
+    if ex1.found {
+        let lens: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(ex1.texts) { lens.push(fe_i64_s(goal_len(ex1.texts[i]))); i = i + 1; }
+        h_p(h_lit("excerpts_long"), h_join(&lens, h_lit(",")));
+    } else { h_p(h_lit("excerpts_long"), h_lit("none")); };
+    let lv3: Vec<Str> = h_vec3(h_lit("short"), long, h_lit("also short"));
+    let ex2: GoalOptTexts = goal_excerpts(&lv3);
+    if ex2.found { h_p(h_lit("excerpts_mix"), h_join(&ex2.texts, h_lit("|"))); } else { h_p(h_lit("excerpts_mix"), h_lit("none")); };
+
+    let os1: GoalOptState = h_some(s1);
+    let os2: GoalOptState = h_some(s2);
+    let osn: GoalOptState = h_none_state();
+    h_pcmd(h_lit("cmd_empty_none"), goal_command(&osn, h_lit(""), h_lit("n1"), h_lit("b1"), f64_to_bits(100.0)));
+    h_pcmd(h_lit("cmd_empty_goal"), goal_command(&os1, h_lit("  "), h_lit("n1"), h_lit("b1"), f64_to_bits(100.0)));
+    h_pcmd(h_lit("cmd_pause"), goal_command(&os1, h_lit("pause"), h_lit("n1"), h_lit("b1"), f64_to_bits(100.0)));
+    h_pcmd(h_lit("cmd_pause_paused"), goal_command(&os2, h_lit("PAUSE"), h_lit("n1"), h_lit("b1"), f64_to_bits(100.0)));
+    h_pcmd(h_lit("cmd_pause_none"), goal_command(&osn, h_lit("pause"), h_lit("n1"), h_lit("b1"), f64_to_bits(100.0)));
+    h_pcmd(h_lit("cmd_resume"), goal_command(&os2, h_lit("resume"), h_lit("n1"), h_lit("b9"), f64_to_bits(200.0)));
+    h_pcmd(h_lit("cmd_resume_active"), goal_command(&os1, h_lit("resume"), h_lit("n1"), h_lit("b9"), f64_to_bits(200.0)));
+    h_pcmd(h_lit("cmd_clear"), goal_command(&os1, h_lit("clear"), h_lit("n1"), h_lit("b1"), f64_to_bits(100.0)));
+    h_pcmd(h_lit("cmd_clear_none"), goal_command(&osn, h_lit("clear"), h_lit("n1"), h_lit("b1"), f64_to_bits(100.0)));
+    h_pcmd(h_lit("cmd_create"), goal_command(&osn, h_lit("\"Ship the release\""), h_lit("n7"), h_lit("b1"), f64_to_bits(300.0)));
+    h_pcmd(h_lit("cmd_create_replace"), goal_command(&os1, h_lit("New objective"), h_lit("n8"), h_lit("b1"), f64_to_bits(300.0)));
+    h_pcmd(h_lit("cmd_toolong"), goal_command(&osn, h_repeat(1, 4001), h_lit("n1"), h_lit("b1"), f64_to_bits(100.0)));
+    h_p(h_lit("resume_text"), goal_resume_text(&s2));
+    h_p(h_lit("kickoff_desc"), goal_kickoff_description(h_lit("  Ship   the  release now please  ")));
+    h_p(h_lit("kickoff_title"), goal_kickoff_title(h_repeat(2, 100)));
+
+}
+
+fn h_main3() {
+    let s1: GoalState = h_s1();
+    let s2: GoalState = h_s2();
+    let os1: GoalOptState = h_some(s1);
+    let osn: GoalOptState = h_none_state();
+    let bg: Vec<GoalBackground> = Vec::new();
+    bg.push(GoalBackground { kind: 4, session_id: h_lit("s1"), command: h_lit("make") });
+    bg.push(GoalBackground { kind: 0, session_id: h_lit("s1"), command: h_lit("") });
+    bg.push(GoalBackground { kind: 4, session_id: h_lit("s2"), command: h_lit("sleep") });
+    bg.push(GoalBackground { kind: 1, session_id: h_lit("s2"), command: h_lit("") });
+    h_pb(h_lit("waits_own"), goal_waits_on_own_work(h_lit("s1"), &bg));
+    h_pb(h_lit("waits_other"), goal_waits_on_own_work(h_lit("s3"), &bg));
+    let ownsh: Vec<Str> = goal_own_shells(h_lit("s1"), &bg);
+    h_p(h_lit("own_shells"), h_join(&ownsh, h_lit(",")));
+    let bg0: Vec<GoalBackground> = Vec::new();
+    h_gate(h_lit("gate_boot"), h_some(s1), h_lit("other"), &bg0);
+    h_gate(h_lit("gate_ownwork"), h_some(s1), h_lit("boot1"), &bg);
+    let s50: GoalState = h_st(h_lit("g1"), h_lit("x"), 0, false, h_lit(""), 50, 50, false, 0, h_lit("boot1"), 1.0);
+    h_gate(h_lit("gate_rounds"), h_some(s50), h_lit("boot1"), &bg0);
+    h_gate(h_lit("gate_ok"), h_some(s1), h_lit("boot1"), &bg0);
+    h_gate(h_lit("gate_paused"), h_some(s2), h_lit("boot1"), &bg0);
+    h_gate(h_lit("gate_none"), h_none_state(), h_lit("boot1"), &bg0);
+
+    let vdone: GoalVerdict = GoalVerdict { kind: 0, reason: h_lit("tests pass"), has_next: false, next_step: h_lit("") };
+    let vcont: GoalVerdict = GoalVerdict { kind: 1, reason: h_lit("no tests"), has_next: true, next_step: h_lit("write tests") };
+    let vwait: GoalVerdict = GoalVerdict { kind: 4, reason: h_lit("make"), has_next: false, next_step: h_lit("") };
+    let vblocked: GoalVerdict = GoalVerdict { kind: 2, reason: h_lit("need creds"), has_next: false, next_step: h_lit("") };
+    h_decide(h_lit("decide_overflow"), &s1, h_some(s1), true, false, h_lit(""), 0, h_no_verdict());
+    h_decide(h_lit("decide_overflow_again"), &s1, h_some(s1), true, true, h_lit("g1:0"), 0, h_no_verdict());
+    h_decide(h_lit("decide_noverdict"), &s1, h_some(s1), true, false, h_lit(""), 1, h_no_verdict());
+    h_decide(h_lit("decide_wait"), &s1, h_some(s1), true, false, h_lit(""), 1, h_yes_verdict(vwait));
+    h_decide(h_lit("decide_done"), &s1, h_some(s1), true, false, h_lit(""), 1, h_yes_verdict(vdone));
+    h_decide(h_lit("decide_blocked"), &s1, h_some(s1), true, false, h_lit(""), 1, h_yes_verdict(vblocked));
+    h_decide(h_lit("decide_cont_progress"), &s1, h_some(s1), true, false, h_lit(""), 1, h_yes_verdict(vcont));
+    h_decide(h_lit("decide_cont_noprogress"), &s1, h_some(s1), false, false, h_lit(""), 1, h_yes_verdict(vcont));
+    let sstall1: GoalState = h_st(h_lit("g1"), h_lit("Ship it"), 0, true, h_lit("No tests"), 1, 50, true, 1, h_lit("boot1"), 5.0);
+    h_decide(h_lit("decide_cont_samereason"), &s1, h_some(sstall1), true, false, h_lit(""), 1, h_yes_verdict(vcont));
+    let sstall2: GoalState = h_st(h_lit("g1"), h_lit("Ship it"), 0, true, h_lit("no tests"), 2, 50, true, 2, h_lit("boot1"), 5.0);
+    h_decide(h_lit("decide_cont_stallmax"), &s1, h_some(sstall2), true, false, h_lit(""), 1, h_yes_verdict(vcont));
+    h_decide(h_lit("decide_latest_changed"), &s1, h_some(s2), true, false, h_lit(""), 1, h_yes_verdict(vdone));
+    h_decide(h_lit("decide_latest_none"), &s1, h_none_state(), true, false, h_lit(""), 1, h_yes_verdict(vdone));
+    let cfb1: Vec<Str> = goal_continuation_feedback(&vcont);
+    h_p(h_lit("cont_feedback"), h_join(&cfb1, h_lit("|")));
+    let cfb2: Vec<Str> = goal_continuation_feedback(&vdone);
+    h_p(h_lit("cont_feedback_none"), h_join(&cfb2, h_lit("|")));
+    h_pb(h_lit("replace_applies"), goal_replace_applies(&s1, &os1));
+    let sstale: GoalState = h_st(h_lit("g1"), h_lit("Ship it"), 0, false, h_lit(""), 1, 50, false, 0, h_lit("boot1"), 6.0);
+    let osstale: GoalOptState = h_some(sstale);
+    h_pb(h_lit("replace_stale"), goal_replace_applies(&s1, &osstale));
+    h_pb(h_lit("replace_none"), goal_replace_applies(&s1, &osn));
+    let sset: GoalState = goal_settle_state(s1, 2, h_lit("done"), f64_to_bits(42.0));
+    h_pstate(h_lit("settle1"), &sset);
+
+}
+
+fn h_main4() {
+    let s1: GoalState = h_s1();
+    let s2: GoalState = h_s2();
+    let empty_fb: Vec<Str> = Vec::new();
+    let m1: Vec<GoalRoundMsg> = h_msgs2(h_user(h_lit("hello")), h_marker(h_lit("g1")));
+    h_page(h_lit("page_found"), false, &empty_fb, &m1);
+    let m2: Vec<GoalRoundMsg> = h_msgs3(h_msg(2, h_lit(""), h_lit("")), h_user(h_lit("  hi  ")), h_marker(h_lit("g1")));
+    h_page(h_lit("page_tool"), false, &empty_fb, &m2);
+    let m3: Vec<GoalRoundMsg> = h_msgs2(h_user(h_lit("hi")), h_msg(3, h_lit(""), h_lit("")));
+    h_page(h_lit("page_more"), false, &empty_fb, &m3);
+    let m4: Vec<GoalRoundMsg> = h_msgs3(h_marker(h_lit("other")), h_msg(4, h_lit(""), h_lit("")), h_user(h_lit("")));
+    h_page(h_lit("page_wrongmarker"), false, &empty_fb, &m4);
+    let tx1: Vec<Str> = h_vec1(h_lit("earlier"));
+    let m5: Vec<GoalRoundMsg> = h_msgs1(h_marker(h_lit("g1")));
+    h_page(h_lit("page_texts_in"), true, &tx1, &m5);
+
+    let rt1: Vec<Str> = h_vec1(h_lit("hello"));
+    h_ridx(h_lit("ridx_plain"), h_some(s1), &rt1, 5);
+    let rt2: Vec<Str> = h_vec1(h_lit("prefix <untrusted_objective>\nShip it\n</untrusted_objective> suffix"));
+    h_ridx(h_lit("ridx_present"), h_some(s1), &rt2, 5);
+    h_ridx(h_lit("ridx_zero"), h_some(s1), &empty_fb, 0);
+    h_ridx(h_lit("ridx_paused"), h_some(s2), &empty_fb, 5);
+    h_ridx(h_lit("ridx_none"), h_none_state(), &empty_fb, 5);
+
+    h_ev(h_lit("ev_deleted"), goal_event_action(0, h_lit("")));
+    h_ev(h_lit("ev_step_started"), goal_event_action(1, h_lit("")));
+    h_ev(h_lit("ev_step_ended"), goal_event_action(2, h_lit("")));
+    h_ev(h_lit("ev_exec_started"), goal_event_action(3, h_lit("")));
+    h_ev(h_lit("ev_exec_succeeded"), goal_event_action(4, h_lit("")));
+    h_ev(h_lit("ev_interrupted_user"), goal_event_action(5, h_lit("user")));
+    h_ev(h_lit("ev_interrupted_shutdown"), goal_event_action(5, h_lit("shutdown")));
+    h_ev(h_lit("ev_failed"), goal_event_action(6, h_lit("boom")));
+    h_p(h_lit("wait_pause_reason"), goal_wait_pause_reason());
+    h_p(h_lit("error_pause_reason"), goal_error_pause_reason());
+    h_p(h_lit("restart_pause_reason"), goal_restart_pause_reason());
+    h_sweep(h_lit("sweep_gone"), false, h_some(s1), h_lit("boot1"));
+    h_sweep(h_lit("sweep_oldboot"), true, h_some(s1), h_lit("other"));
+    h_sweep(h_lit("sweep_sameboot"), true, h_some(s1), h_lit("boot1"));
+    h_sweep(h_lit("sweep_paused_oldboot"), true, h_some(s2), h_lit("other"));
+    h_sweep(h_lit("sweep_nogoal"), true, h_none_state(), h_lit("boot1"));
+}
+
+fn h_pairs1(k: Str, v: Str) -> Vec<JsonTField> {
+    let f: Vec<JsonTField> = Vec::new();
+    f.push(JsonTField { key: k, value: JsonT::JString(v) });
+    return f;
+}
+
+fn empty_fb_bg() -> Vec<GoalBackground> { return Vec::new(); }
+
+fn h_gate(label: Str, goal: GoalOptState, boot: Str, bg: &Vec<GoalBackground>) {
+    let g: GoalOptIdle = goal_idle_gate(&goal, boot, h_lit("s1"), bg);
+    if g.gated { h_pidle(label, g.action); } else { h_p(label, h_lit("judge")); };
+}
+
+fn h_no_verdict() -> GoalOptVerdict { return GoalOptVerdict { found: false, verdict: goal_empty_verdict() }; }
+fn h_yes_verdict(v: GoalVerdict) -> GoalOptVerdict { return GoalOptVerdict { found: true, verdict: v }; }
+
+fn h_decide(label: Str, goal: &GoalState, latest: GoalOptState, progress: bool, has_compacted: bool, compacted: Str, vkind: i64, verdict: GoalOptVerdict) {
+    h_pidle(label, goal_idle_decide(goal, &latest, progress, has_compacted, compacted, f64_to_bits(999.0), vkind, &verdict));
+}
+
+fn h_msg(kind: i64, id: Str, text: Str) -> GoalRoundMsg { return GoalRoundMsg { kind: kind, id: id, text: text }; }
+fn h_user(text: Str) -> GoalRoundMsg { return h_msg(1, h_lit(""), text); }
+fn h_marker(id: Str) -> GoalRoundMsg { return h_msg(0, id, h_lit("")); }
+fn h_msgs1(a: GoalRoundMsg) -> Vec<GoalRoundMsg> { let v: Vec<GoalRoundMsg> = Vec::new(); v.push(a); return v; }
+fn h_msgs2(a: GoalRoundMsg, b: GoalRoundMsg) -> Vec<GoalRoundMsg> { let v: Vec<GoalRoundMsg> = Vec::new(); v.push(a); v.push(b); return v; }
+fn h_msgs3(a: GoalRoundMsg, b: GoalRoundMsg, c: GoalRoundMsg) -> Vec<GoalRoundMsg> { let v: Vec<GoalRoundMsg> = Vec::new(); v.push(a); v.push(b); v.push(c); return v; }
+
+fn h_page(label: Str, progress: bool, texts: &Vec<Str>, msgs: &Vec<GoalRoundMsg>) {
+    let page: GoalRoundPage = goal_round_page(h_lit("g1"), progress, texts, msgs);
+    let pbit: Str = h_lit("0");
+    if page.progress { pbit = h_lit("1"); };
+    if page.found {
+        let users: Str = h_lit("none");
+        if page.has_users { users = h_join(&page.users, h_lit("|")); };
+        h_p(label, str_cat(str_cat(str_cat(h_lit("found:"), pbit), h_lit(":")), users));
+    } else {
+        h_p(label, str_cat(str_cat(str_cat(h_lit("more:"), pbit), h_lit(":")), h_join(&page.texts, h_lit("|"))));
+    };
+}
+
+fn h_ridx(label: Str, goal: GoalOptState, texts: &Vec<Str>, count: i64) {
+    let r: GoalOptIndex = goal_reminder_index(&goal, texts, count);
+    if r.found { h_pi(label, r.index); } else { h_p(label, h_lit("none")); };
+}
+
+fn h_ev(label: Str, action: GoalEventAction) {
+    if action.kind == 0 { h_p(label, h_lit("none")); }
+    else if action.kind == 1 { h_p(label, h_lit("watch")); }
+    else if action.kind == 2 { h_p(label, h_lit("unwatch")); }
+    else if action.kind == 3 { h_p(label, h_lit("touch")); }
+    else if action.kind == 4 { h_p(label, str_cat(h_lit("pause:"), action.reason)); }
+    else { h_p(label, h_lit("deleted")); };
+}
+
+fn h_sweep(label: Str, exists: bool, goal: GoalOptState, boot: Str) {
+    let a: i64 = goal_sweep(exists, &goal, boot);
+    if a == 0 { h_p(label, h_lit("keep")); }
+    else if a == 1 { h_p(label, h_lit("drop")); }
+    else { h_p(label, h_lit("pause")); };
+}
+
+fn main() { h_main1(); h_main1a(); h_main1a2(); h_main1b(); h_main1c(); h_main1d(); h_main2(); h_main3(); h_main4(); }

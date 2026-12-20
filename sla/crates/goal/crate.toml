@@ -1,0 +1,4 @@
+name = "goal"
+deps = ["str_util", "json", "float_bits_util", "form_elicitation", "session"]
+entry = "src/goal.sla"
+oracle = "lib/goal.ml"
