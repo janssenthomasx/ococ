@@ -1278,3 +1278,5 @@ jsonm_object_fields. Differential: jsonm 71/71 lines, 0 diff
   (G18). The EACCES-as-absent arm is modeled but not
   differentially reachable when tests run as root.
 - G66: no subprocess spawn/wait surface. deps.run_install (Unix.create_process + waitpid) returns 1, matching the empty-argv and spawn-failure arms; the differential covers those arms, the existing-program arm is unmodeled.
+- G67: identifier randomness/clock and limits-editor closures are injected. tool_output's ToIdState carries scripted Random.int bytes and now_ms; limits editors are descriptors (configure, add-lines delta) instead of limits -> unit closures (G16). Tui_util.graphemes is reproduced locally in tool_output (UAX #29 rules + range tables extracted from lib/tui_util.ml) until tui_util itself is ported.
+- G68: FS error message surface is derived from path state. tool_output maps ensure_dir/write failures to the OCaml texts (bare strerror for Unix_error, "<path>: <strerror>" first line for Sys_error), deriving the errno class from path prefixes (file-blocked -> "Not a directory"); cleanup mtime uses sa_fs_metadata_modified_ms (ms resolution vs Unix.stat float seconds).

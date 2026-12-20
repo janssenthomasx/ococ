@@ -1,0 +1,477 @@
+// Differential harness for the tool_output crate. Mirrors
+// tool_output_oracle.ml line for line. FIXDIR (env) prefixes
+// this side's fixture tree; TO_RNG (env) carries the same
+// Random.int 256 sequence the oracle gets from Random.init
+// 42. Saved-file names embed wall-clock time on the oracle
+// side and are normalized by the runner.
+@import "../src/tool_output.sla"
+@import "../../env_util/src/env_util.sla"
+
+fn esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 92 { out = str_cat(out, to_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, to_s("\\n")); }
+        else if c == 13 { out = str_cat(out, to_s("\\r")); }
+        else if c == 9 { out = str_cat(out, to_s("\\t")); }
+        else if c < 32 || c >= 127 {
+            out = str_cat(out, to_s("\\x"));
+            out = str_cat(out, to_hex_byte(c));
+        }
+        else {
+            let b: Vec<u8> = Vec::new();
+            b.push(c as u8);
+            out = str_cat(out, str_from_vec(b));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn line(name: string, value: Str) {
+    str_println(str_cat(str_cat(to_s(name), to_s("=")), value));
+}
+
+fn bstr(b: bool) -> Str {
+    if b { return to_s("true"); };
+    return to_s("false");
+}
+
+fn parse_rng(s: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let cur: i64 = 0;
+    let have: bool = false;
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 44 {
+            if have { out.push(cur); };
+            cur = 0;
+            have = false;
+        } else if c >= 48 && c <= 57 {
+            cur = cur * 10 + (c - 48);
+            have = true;
+        };
+        i = i + 1;
+    }
+    if have { out.push(cur); };
+    return out;
+}
+
+fn show_content(content: &Vec<ToContent>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(content) {
+        if i > 0 { out = str_cat(out, to_s("|")); };
+        if content[i].is_file {
+            out = str_cat(out, to_s("F:"));
+            out = str_cat(out, json_t_to_string(content[i].file));
+        } else {
+            out = str_cat(out, to_s("T:"));
+            out = str_cat(out, esc(content[i].text));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn show_result(name: string, r: &ToResult) {
+    let fields: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.metadata) {
+        fields.push(JsonTField { key: r.metadata[i].key, value: r.metadata[i].value });
+        i = i + 1;
+    }
+    line2(str_cat(str_from_string(format("{}", name)), to_s(".content")), show_content(&r.content));
+    line2(str_cat(str_from_string(format("{}", name)), to_s(".meta")), json_t_to_string(JsonT::JObject(fields)));
+}
+
+fn line2(name: Str, value: Str) {
+    str_println(str_cat(str_cat(name, to_s("=")), value));
+}
+
+fn text_item(s: string) -> ToContent {
+    return ToContent { is_file: false, text: to_s(s), file: JsonT::JNull };
+}
+
+fn text_item_str(s: Str) -> ToContent {
+    return ToContent { is_file: false, text: s, file: JsonT::JNull };
+}
+
+fn file_item(j: JsonT) -> ToContent {
+    return ToContent { is_file: true, text: str_empty(), file: j };
+}
+
+fn meta1(key: string, value: JsonT) -> Vec<ToMeta> {
+    let m: Vec<ToMeta> = Vec::new();
+    m.push(ToMeta { key: to_s(key), value: value });
+    return m;
+}
+
+fn no_meta() -> Vec<ToMeta> {
+    return Vec::new();
+}
+
+fn run_trunc(name: string, st: &ToState, result: &ToResult) {
+    let before: i64 = st.wake_count;
+    let r: ToResult = to_truncate(st, result);
+    show_result(format("{}", name), &r);
+    line2(str_cat(str_from_string(format("{}", name)), to_s(".wake")), to_i64_str(st.wake_count - before));
+}
+
+fn show_limits(name: string, st: &ToState) {
+    let v: Str = str_cat(to_i64_str(st.limits.max_lines), to_s(","));
+    v = str_cat(v, to_i64_str(st.limits.max_bytes));
+    line(name, v);
+}
+
+fn cfg(lines: i64, bytes: i64) -> ToEditor {
+    return to_editor_configure(true, lines, true, bytes);
+}
+
+fn c_text1(s: string) -> Vec<ToContent> {
+    let c: Vec<ToContent> = Vec::new();
+    c.push(text_item(s));
+    return c;
+}
+
+fn c_push(c: &Vec<ToContent>, s: string) {
+    c.push(text_item(s));
+}
+
+fn c_push_file(c: &Vec<ToContent>, j: JsonT) {
+    c.push(file_item(j));
+}
+
+fn m_push(m: &Vec<ToMeta>, key: string, value: JsonT) {
+    m.push(ToMeta { key: to_s(key), value: value });
+}
+
+fn c_text2(a: string, b: string) -> Vec<ToContent> {
+    let c: Vec<ToContent> = Vec::new();
+    c_push(&c, a);
+    c_push(&c, b);
+    return c;
+}
+
+fn tresult(content: Vec<ToContent>, meta: Vec<ToMeta>) -> ToResult {
+    return ToResult { content: content, metadata: meta };
+}
+
+fn run_case(name: string, fix: Str, sub: string, use_editor: bool, editor: ToEditor, result: &ToResult) {
+    run_case_ms(name, fix, sub, use_editor, editor, result, 1700000000000);
+}
+
+fn run_case_ms(name: string, fix: Str, sub: string, use_editor: bool, editor: ToEditor, result: &ToResult, ms: i64) {
+    let st: ToState = to_create(str_cat(fix, to_s(sub)), fresh_ids_ms(ms));
+    if use_editor { to_transform(&st, editor); };
+    run_trunc(name, &st, result);
+}
+
+fn mk_ids(rng: Vec<i64>) -> ToIdState {
+    return ToIdState { last_ts: 0, counter: 0, rng: rng, rng_idx: 0, now_ms: 1700000000000 };
+}
+
+fn fresh_ids() -> ToIdState {
+    return fresh_ids_ms(1700000000000);
+}
+
+fn fresh_ids_ms(ms: i64) -> ToIdState {
+    let rng: Vec<i64> = Vec::new();
+    match sys_getenv_opt(to_s("TO_RNG")) {
+        Some(v) => { rng = parse_rng(v); },
+        None => {}
+    }
+    let st: ToIdState = mk_ids(rng);
+    st.now_ms = ms;
+    return st;
+}
+
+fn main() {
+    let fix: Str = str_empty();
+    match sys_getenv_opt(to_s("FIXDIR")) {
+        Some(v) => { fix = v; },
+        None => {}
+    }
+    case_0(fix);
+    case_1(fix);
+    case_2(fix);
+    case_3(fix);
+    case_4(fix);
+    case_5(fix);
+    case_6(fix);
+    case_7(fix);
+    case_8(fix);
+    case_9(fix);
+    case_10(fix);
+    case_11(fix);
+    case_12(fix);
+    case_13(fix);
+    case_14(fix);
+    case_15(fix);
+    case_16(fix);
+    case_17(fix);
+    case_18(fix);
+    case_19(fix);
+    case_20(fix);
+    case_21(fix);
+}
+
+fn case_0(fix: Str) {
+    let ids: ToIdState = fresh_ids();
+    line("id1", to_identifier_create(&ids, true, 1700000000000));
+    line("id2", to_identifier_create(&ids, true, 1700000000000));
+    line("id3", to_identifier_create(&ids, true, 1700000000001));
+    line("id4", to_identifier_create(&ids, true, 0));
+    line("id5", to_identifier_create(&ids, true, 1099511627775));
+    line("fn1", str_cat(to_s("tool_"), to_identifier_create(&ids, true, 1700000000000)));
+    line("cl1", to_i64_str(to_count_lines(str_empty())));
+    line("cl2", to_i64_str(to_count_lines(to_s("a"))));
+    line("cl3", to_i64_str(to_count_lines(to_s("a\n"))));
+    line("cl4", to_i64_str(to_count_lines(to_s("a\nb"))));
+    line("cl5", to_i64_str(to_count_lines(to_s("\n"))));
+    line("cl6", to_i64_str(to_count_lines(to_s("a\n\n"))));
+    line("cl7", to_i64_str(to_count_lines(to_s("a\r\nb"))));
+    line("al1", to_i64_str(to_after_lines(to_s("a\nb\nc"), 0)));
+    line("al2", to_i64_str(to_after_lines(to_s("a\nb\nc"), 1)));
+    line("al3", to_i64_str(to_after_lines(to_s("a\nb\nc"), 2)));
+    line("al4", to_i64_str(to_after_lines(to_s("a\nb\nc"), 3)));
+    line("al5", to_i64_str(to_after_lines(to_s("a\nb\nc"), 5)));
+    line("al6", to_i64_str(to_after_lines(str_empty(), 1)));
+    line("al7", to_i64_str(to_after_lines(to_s("abc"), 1)));
+    line("bb1", to_i64_str(to_byte_boundary(to_s("hello"), 3)));
+    line("bb2", to_i64_str(to_byte_boundary(to_s("hello"), 0)));
+    line("bb3", to_i64_str(to_byte_boundary(to_s("hello"), 10)));
+    line("bb4", to_i64_str(to_byte_boundary(to_s("hello"), -1)));
+    line("bb5", to_i64_str(to_byte_boundary(to_s("a\r\nb"), 2)));
+    line("bb6", to_i64_str(to_byte_boundary(to_s("a\r\nb"), 3)));
+    line("bb7", to_i64_str(to_byte_boundary(to_s("héllo"), 2)));
+    line("bb8", to_i64_str(to_byte_boundary(to_s("héllo"), 3)));
+    line("bb9", to_i64_str(to_byte_boundary(to_s("éx"), 2)));
+    line("bb10", to_i64_str(to_byte_boundary(to_s("éx"), 3)));
+    line("bb11", to_i64_str(to_byte_boundary(to_s("👨‍👩‍👧x"), 6)));
+    line("bb12", to_i64_str(to_byte_boundary(to_s("👨‍👩‍👧x"), 13)));
+    line("bb13", to_i64_str(to_byte_boundary(to_s("🇦🇧🇨x"), 5)));
+    line("bb14", to_i64_str(to_byte_boundary(to_s("🇦🇧🇨x"), 9)));
+    let bb15s: Vec<u8> = Vec::new();
+    bb15s.push(97 as u8); bb15s.push(255 as u8); bb15s.push(98 as u8);
+    line("bb15", to_i64_str(to_byte_boundary(str_from_vec(bb15s), 2)));
+    line("bb16", to_i64_str(to_byte_boundary(to_s("1️⃣x"), 3)));
+    line("bb17", to_i64_str(to_byte_boundary(to_s("가x"), 3)));
+    line("bb18", to_i64_str(to_byte_boundary(to_s("؀ax"), 2)));
+    line("bb19", to_i64_str(to_byte_boundary(to_s("क्षx"), 6)));
+    line("bb20", to_i64_str(to_byte_boundary(to_s("काx"), 3)));
+    let bb21s: Vec<u8> = Vec::new();
+    bb21s.push(97 as u8); bb21s.push(1 as u8); bb21s.push(98 as u8);
+    line("bb21", to_i64_str(to_byte_boundary(str_from_vec(bb21s), 2)));
+    line("bb22", to_i64_str(to_byte_boundary(to_s("ab
+é́x"), 6)));
+    line("bb23", to_i64_str(to_byte_boundary(to_s("﻿x"), 2)));
+    line("bb24", to_i64_str(to_byte_boundary(to_s("‍x"), 2)));
+    line("bb25", to_i64_str(to_byte_boundary(to_s("a­b"), 2)));
+    let data: Str = str_cat(fix, to_s("/data"));
+    let st0: ToState = to_create(data, fresh_ids());
+    show_limits("lim0", &st0);
+    to_transform(&st0, to_editor_configure(true, 3, false, 0));
+    show_limits("lim1", &st0);
+    to_transform(&st0, to_editor_configure(false, 0, true, 10));
+    show_limits("lim2", &st0);
+    to_transform(&st0, ToEditor { kind: 1, has_lines: false, max_lines: 0, has_bytes: false, max_bytes: 0, delta: 5 });
+    show_limits("lim3", &st0);
+    to_reload(&st0);
+    show_limits("lim4", &st0);
+    to_transform(&st0, to_editor_configure(false, 0, false, 0));
+    show_limits("lim5", &st0);
+}
+
+fn case_1(fix: Str) {
+    let r1: ToResult = tresult(c_text1("hello"), meta1("k", JsonT::JNumber(to_s("1"))));
+    run_case("t1", fix, "/data", false, cfg(0, 0), &r1);
+}
+
+fn case_2(fix: Str) {
+    let big: Vec<u8> = Vec::new();
+    let bi: i64 = 0;
+    while bi < 100 { big.push(120 as u8); bi = bi + 1; }
+    let c: Vec<ToContent> = Vec::new();
+    c.push(text_item_str(str_from_vec(big)));
+    let r2: ToResult = tresult(c, meta1("truncated", JsonT::JBool(false)));
+    run_case("t2", fix, "/data", false, cfg(0, 0), &r2);
+}
+
+fn case_3(fix: Str) {
+    let m3: Vec<ToMeta> = Vec::new();
+    m_push(&m3, "truncated", JsonT::JBool(true));
+    m_push(&m3, "a", JsonT::JString(to_s("b")));
+    let r3: ToResult = tresult(c_text1("hi"), m3);
+    run_case("t3", fix, "/data", false, cfg(0, 0), &r3);
+}
+
+fn case_4(fix: Str) {
+    let r: ToResult = tresult(c_text1("a\nb\nc\nd"), no_meta());
+    run_case_ms("t4", fix, "/data", true, cfg(2, 1000), &r, 1700000001000);
+}
+
+fn case_5(fix: Str) {
+    let r: ToResult = tresult(c_text1("abcdefghij"), no_meta());
+    run_case_ms("t5", fix, "/data", true, cfg(100, 5), &r, 1700000002000);
+}
+
+fn case_6(fix: Str) {
+    let c: Vec<ToContent> = Vec::new();
+    c_push(&c, "ab");
+    c_push(&c, "cd\nef");
+    let jf: Vec<JsonTField> = Vec::new();
+    jf.push(JsonTField { key: to_s("a"), value: JsonT::JNumber(to_s("1")) });
+    c_push_file(&c, JsonT::JObject(jf));
+    c_push(&c, "gh");
+    let r: ToResult = tresult(c, meta1("m", JsonT::JString(to_s("v"))));
+    run_case_ms("t6", fix, "/data", true, cfg(100, 7), &r, 1700000003000);
+}
+
+fn case_7(fix: Str) {
+    let r: ToResult = tresult(c_text2("", "abc"), no_meta());
+    run_case_ms("t7", fix, "/data", true, cfg(100, 2), &r, 1700000004000);
+}
+
+fn case_8(fix: Str) {
+    let r: ToResult = tresult(c_text1("a\nb"), no_meta());
+    run_case_ms("t8", fix, "/data", true, cfg(2, 3), &r, 1700000005000);
+}
+
+fn case_9(fix: Str) {
+    let r: ToResult = tresult(c_text1("a\r\nb\r\nc"), no_meta());
+    run_case_ms("t9", fix, "/data", true, cfg(1, 1000), &r, 1700000006000);
+}
+
+fn case_10(fix: Str) {
+    let r: ToResult = tresult(c_text1("a\nb"), no_meta());
+    run_case_ms("t10", fix, "/data2", true, cfg(1, 1000), &r, 1700000007000);
+}
+
+fn case_11(fix: Str) {
+    let r: ToResult = tresult(c_text1("a\nb"), no_meta());
+    run_case_ms("t11", fix, "/blocker/data", true, cfg(1, 1000), &r, 1700000008000);
+}
+
+fn case_12(fix: Str) {
+    let r: ToResult = tresult(c_text1("abc"), no_meta());
+    run_case_ms("t12", fix, "/data", true, cfg(100, 0), &r, 1700000009000);
+}
+
+fn case_13(fix: Str) {
+    let r: ToResult = tresult(c_text1("a\nb\n"), no_meta());
+    run_case_ms("t13", fix, "/data", true, cfg(2, 3), &r, 1700000010000);
+}
+
+fn case_14(fix: Str) {
+    let c: Vec<ToContent> = Vec::new();
+    let arr: Vec<JsonT> = Vec::new();
+    arr.push(JsonT::JBool(true));
+    c_push_file(&c, JsonT::JArray(arr));
+    let r: ToResult = tresult(c, no_meta());
+    run_case_ms("t14", fix, "/data", true, cfg(100, -5), &r, 1700000011000);
+}
+
+fn case_15(fix: Str) {
+    let r: ToResult = tresult(c_text2("ab", "cd"), no_meta());
+    run_case_ms("t15", fix, "/data", true, cfg(100, 4), &r, 1700000012000);
+}
+
+fn case_16(fix: Str) {
+    let r: ToResult = tresult(c_text2("ab\n", "cd"), no_meta());
+    run_case_ms("t16", fix, "/data", true, cfg(100, 4), &r, 1700000013000);
+}
+
+fn case_17(fix: Str) {
+    let c: Vec<ToContent> = Vec::new();
+    c_push(&c, "a\nb");
+    c_push_file(&c, JsonT::JNull);
+    let r: ToResult = tresult(c, no_meta());
+    run_case_ms("t17", fix, "/data", true, cfg(1, 100), &r, 1700000014000);
+}
+
+fn case_18(fix: Str) {
+    let r: ToResult = tresult(c_text1("ééé"), no_meta());
+    run_case_ms("t18", fix, "/data", true, cfg(100, 4), &r, 1700000015000);
+}
+
+fn case_19(fix: Str) {
+    let c: Vec<ToContent> = Vec::new();
+    c_push(&c, "x\n");
+    c_push(&c, "y");
+    c_push(&c, "");
+    let r: ToResult = tresult(c, meta1("truncatedx", JsonT::JBool(false)));
+    run_case_ms("t19", fix, "/data", true, cfg(100, 100), &r, 1700000016000);
+}
+
+fn case_20(fix: Str) {
+    let sts1: ToState = to_create(str_cat(fix, to_s("/data")), fresh_ids_ms(1700000099000));
+    let sv1: ToSave = to_save(&sts1, to_s("hello"), to_s(".txt"));
+    line("s1", sv1.file);
+    line("s1.wake", to_i64_str(sts1.wake_count));
+}
+
+fn case_21(fix: Str) {
+    let sts2: ToState = to_create(str_cat(fix, to_s("/data2")), fresh_ids());
+    let sv2: ToSave = to_save(&sts2, to_s("x"), to_s(".bin"));
+    line("s2", str_cat(to_s("Sys_error:"), sv2.error));
+    let sts3: ToState = to_create(str_cat(fix, to_s("/blocker/data")), fresh_ids());
+    let sv3: ToSave = to_save(&sts3, to_s("x"), to_s(".bin"));
+    line("s3", str_cat(to_s("Unix:"), sv3.error));
+    line("ito1", bstr(to_is_tool_output(to_s("tool_0123456789abXYZ"))));
+    line("ito2", bstr(to_is_tool_output(to_s("tool_0123456789ab"))));
+    line("ito3", bstr(to_is_tool_output(to_s("tool_0123456789ag"))));
+    line("ito4", bstr(to_is_tool_output(to_s("tool_0123456789AB"))));
+    line("ito5", bstr(to_is_tool_output(to_s("xool_0123456789ab"))));
+    line("ito6", bstr(to_is_tool_output(to_s("tool_"))));
+    line("ito7", bstr(to_is_tool_output(to_s("tool_0123456789abc"))));
+    let stc: ToState = to_create(str_cat(fix, to_s("/data4")), fresh_ids());
+    let remaining: i64 = to_cleanup(&stc, 1700000000.0);
+    line("cu1", to_i64_str(remaining));
+    let entries: Vec<Str> = to_readdir(str_cat(fix, to_s("/data4/tool-output")));
+    sort_strs(&entries);
+    line("cu1.entries", join_strs(&entries));
+}
+
+fn sort_strs(v: &Vec<Str>) {
+    let i: i64 = 1;
+    while i < len(v) {
+        let j: i64 = i;
+        while j > 0 && str_cmp(v[j - 1], v[j]) > 0 {
+            let tmp: Str = v[j - 1];
+            v[j - 1] = v[j];
+            v[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn str_cmp(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let ca: i64 = str_byte(a, i);
+        let cb: i64 = str_byte(b, i);
+        if ca != cb { return ca - cb; };
+        i = i + 1;
+    }
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn join_strs(v: &Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, to_s(",")); };
+        out = str_cat(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}

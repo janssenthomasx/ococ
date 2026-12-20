@@ -1,0 +1,4 @@
+[crate]
+name = "tool_output"
+version = "0.1.0"
+entry = "src/tool_output.sla"

@@ -1,0 +1,1485 @@
+// Tool_output -- SLA port of lib/tool_output.ml (bounded
+// tool results: text join, line/byte truncation with the
+// full text retained under <data>/tool-output/tool_<id>
+// for 7 days, identifier generation, retention cleanup).
+//
+// Representation mappings (behavior identical):
+//   - Identifier state (last_timestamp/counter refs, mutex,
+//     Random.int, gettimeofday) -> ToIdState injected by
+//     the caller: scripted random bytes and clock (GAPS.md
+//     G10/G15/G67). The mutex is a no-op single-threaded.
+//   - limits editors (limits -> unit closures) -> ToEditor
+//     descriptors: kind 0 is the module's own configure
+//     (optional max_lines/max_bytes), kind 1 adds a delta
+//     to max_lines (GAPS.md G16/G67).
+//   - wake callback -> wake_count on ToState.
+//   - content File of Json.t / metadata Json.t values ->
+//     JsonT (json crate).
+//   - Tui_util.graphemes -> local grapheme segmentation
+//     (UAX #29 rules and range tables extracted from
+//     lib/tui_util.ml; only the graphemes surface is
+//     reproduced here, tui_util itself is a later slice).
+//   - ensure_dir/write_file failures -> ToFsErr with the
+//     OCaml message surface: Unix_error maps to the bare
+//     strerror text, Sys_error to "<path>: <strerror>"
+//     first line; the errno class is derived from the path
+//     state (GAPS.md G68).
+//   - cleanup mtime -> sa_fs_metadata_modified_ms (ms
+//     resolution; Unix.stat is followed through symlinks).
+@import "../../str_util/src/str_util.sla"
+@import "../../filename_util/src/filename_util.sla"
+@import "../../fs_util/src/fs_util.sla"
+@import "../../json/src/json.sla"
+@import "sa_std/fs.sai"
+
+fn to_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn to_i64_str(v: i64) -> Str {
+    if v == 0 { return to_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+// ---- grapheme segmentation (Tui_util.graphemes surface) ----
+
+struct ToDec {
+    cp: i64,
+    step: i64,
+}
+
+fn to_byte_at(s: Str, j: u64) -> i64 {
+    return str_byte(s, j);
+}
+
+fn to_cont(s: Str, j: u64) -> bool {
+    if j >= s.len { return false; };
+    let b: i64 = to_byte_at(s, j);
+    return b >= 128 && b < 192;
+}
+
+fn to_decode(s: Str, i: u64) -> ToDec {
+    let c: i64 = to_byte_at(s, i);
+    if c < 128 { return ToDec { cp: c, step: 1 }; };
+    if c >= 194 && c < 224 && to_cont(s, i + 1) {
+        let cp: i64 = ((c & 31) << 6) | (to_byte_at(s, i + 1) & 63);
+        return ToDec { cp: cp, step: 2 };
+    };
+    if c >= 224 && c < 240 && i + 2 < s.len && to_cont(s, i + 1) && to_cont(s, i + 2) {
+        let ok: bool = true;
+        if c == 224 && to_byte_at(s, i + 1) < 160 { ok = false; };
+        if c == 237 && to_byte_at(s, i + 1) >= 160 { ok = false; };
+        if ok {
+            let cp: i64 = ((c & 15) << 12) | ((to_byte_at(s, i + 1) & 63) << 6) | (to_byte_at(s, i + 2) & 63);
+            return ToDec { cp: cp, step: 3 };
+        };
+    };
+    if c >= 240 && c <= 244 && i + 3 < s.len && to_cont(s, i + 1) && to_cont(s, i + 2) && to_cont(s, i + 3) {
+        let ok: bool = true;
+        if c == 240 && to_byte_at(s, i + 1) < 144 { ok = false; };
+        if c == 244 && to_byte_at(s, i + 1) >= 144 { ok = false; };
+        if ok {
+            let cp: i64 = ((c & 7) << 18) | ((to_byte_at(s, i + 1) & 63) << 12) | ((to_byte_at(s, i + 2) & 63) << 6) | (to_byte_at(s, i + 3) & 63);
+            return ToDec { cp: cp, step: 4 };
+        };
+    };
+    return ToDec { cp: 65533, step: 1 };
+}
+
+struct ToCp {
+    cp: i64,
+    text: Str,
+}
+
+fn to_codepoints(s: Str) -> Vec<ToCp> {
+    let out: Vec<ToCp> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let d: ToDec = to_decode(s, i);
+        let text: Str = str_sub(s, i, d.step as u64);
+        if d.cp == 65533 && d.step == 1 && to_byte_at(s, i) >= 128 {
+            let rep: Vec<u8> = Vec::new();
+            rep.push(239 as u8);
+            rep.push(191 as u8);
+            rep.push(189 as u8);
+            text = str_from_vec(rep);
+        };
+        out.push(ToCp { cp: d.cp, text: text });
+        i = i + (d.step as u64);
+    }
+    return out;
+}
+
+fn to_in_ranges(cp: i64, t: &Vec<i64>) -> bool {
+    let lo: i64 = 0;
+    let hi: i64 = len(t) - 1;
+    let found: bool = false;
+    while !found && lo <= hi {
+        let mid: i64 = (lo + hi) / 2;
+        let packed: i64 = t[mid];
+        let a: i64 = packed / 2097152;
+        let b: i64 = packed % 2097152;
+        if cp < a { hi = mid - 1; }
+        else if cp > b { lo = mid + 1; }
+        else { found = true; };
+    }
+    return found;
+}
+
+fn to_is_control(cp: i64) -> bool {
+    if cp < 32 && cp != 13 && cp != 10 { return true; };
+    if cp >= 127 && cp <= 159 { return true; };
+    if cp == 173 || cp == 1564 || cp == 6158 { return true; };
+    if cp == 8203 { return true; };
+    if cp >= 8206 && cp <= 8207 { return true; };
+    if cp >= 8234 && cp <= 8238 { return true; };
+    if cp >= 8288 && cp <= 8292 { return true; };
+    if cp >= 8294 && cp <= 8303 { return true; };
+    if cp == 65279 { return true; };
+    if cp >= 65520 && cp <= 65531 { return true; };
+    return false;
+}
+
+fn to_is_virama(cp: i64) -> bool {
+    let list: Vec<i64> = Vec::new();
+    list.push(2381); list.push(2509); list.push(2637); list.push(2765);
+    list.push(2881); list.push(3021); list.push(3149); list.push(3277);
+    list.push(3405); list.push(3530); list.push(4153); list.push(6097);
+    list.push(6099); list.push(6981); list.push(43403); list.push(43456);
+    list.push(43766); list.push(3777); list.push(3778); list.push(69849);
+    list.push(70067); list.push(70272); list.push(70465); list.push(71458);
+    list.push(68199); list.push(72191); list.push(92789);
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(list) {
+        if list[i] == cp { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+// jamo classes: 0 Other, 1 L, 2 V, 3 T, 4 LV, 5 LVT.
+fn to_jamo(cp: i64) -> i64 {
+    if (cp >= 4352 && cp <= 4447) || (cp >= 43360 && cp <= 43404) { return 1; };
+    if (cp >= 4448 && cp <= 4607) || (cp >= 55216 && cp <= 55238) { return 2; };
+    if (cp >= 4520 && cp <= 4607) || (cp >= 55291 && cp <= 55295) { return 3; };
+    if cp >= 44032 && cp <= 55203 {
+        if (cp - 44032) % 28 == 0 { return 4; };
+        return 5;
+    };
+    return 0;
+}
+
+struct ToGraphemeTables {
+    extend: Vec<i64>,
+    spacing: Vec<i64>,
+    prepend: Vec<i64>,
+    pict: Vec<i64>,
+}
+
+fn to_ri_run_before(cps: &Vec<ToCp>, i: i64) -> i64 {
+    let j: i64 = i - 1;
+    let count: i64 = 0;
+    let going: bool = true;
+    while going && j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if cp >= 127462 && cp <= 127487 {
+            count = count + 1;
+            j = j - 1;
+        } else {
+            going = false;
+        };
+    }
+    return count;
+}
+
+fn to_emoji_zwj_before(cps: &Vec<ToCp>, tabs: &ToGraphemeTables, i: i64) -> bool {
+    if i < 2 { return false; };
+    if cps[i - 1].cp != 8205 { return false; };
+    let j: i64 = i - 2;
+    let result: bool = false;
+    let going: bool = true;
+    while going && j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if to_in_ranges(cp, &tabs.extend) {
+            j = j - 1;
+        } else {
+            result = to_in_ranges(cp, &tabs.pict);
+            going = false;
+        };
+    }
+    return result;
+}
+
+fn to_break_before(cps: &Vec<ToCp>, tabs: &ToGraphemeTables, i: i64) -> bool {
+    if i == 0 { return true; };
+    let prev: i64 = cps[i - 1].cp;
+    let cp: i64 = cps[i].cp;
+    if prev == 13 && cp == 10 { return false; };
+    if prev == 13 || prev == 10 || to_is_control(prev) { return true; };
+    if cp == 13 || cp == 10 || to_is_control(cp) { return true; };
+    let jp: i64 = to_jamo(prev);
+    let jc: i64 = to_jamo(cp);
+    if jp == 1 && (jc == 1 || jc == 2 || jc == 4 || jc == 5) { return false; };
+    if (jp == 4 || jp == 2) && (jc == 2 || jc == 3) { return false; };
+    if (jp == 5 || jp == 3) && jc == 3 { return false; };
+    if to_in_ranges(cp, &tabs.extend) || cp == 8205 { return false; };
+    if to_in_ranges(cp, &tabs.spacing) { return false; };
+    if to_in_ranges(prev, &tabs.prepend) { return false; };
+    if to_is_virama(prev) { return false; };
+    if to_in_ranges(prev, &tabs.extend) && i >= 2 && to_is_virama(cps[i - 2].cp) { return false; };
+    if to_emoji_zwj_before(cps, tabs, i) && to_in_ranges(cp, &tabs.pict) { return false; };
+    if cp >= 127462 && cp <= 127487 && prev >= 127462 && prev <= 127487 && to_ri_run_before(cps, i) % 2 == 1 { return false; };
+    return true;
+}
+
+fn to_graphemes(s: Str) -> Vec<Str> {
+    let tabs: ToGraphemeTables = ToGraphemeTables {
+        extend: to_extend_table(),
+        spacing: to_spacing_mark_table(),
+        prepend: to_prepend_table(),
+        pict: to_extended_pictographic_table(),
+    };
+    let cps: Vec<ToCp> = to_codepoints(s);
+    let clusters: Vec<Str> = Vec::new();
+    let current: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(cps) {
+        if to_break_before(&cps, &tabs, i) && current.len > 0 {
+            clusters.push(current);
+            current = str_empty();
+        };
+        current = str_cat(current, cps[i].text);
+        i = i + 1;
+    }
+    if current.len > 0 { clusters.push(current); };
+    return clusters;
+}
+fn to_extend_table_0(t: &Vec<i64>) {
+    t.push(1610613615);
+    t.push(2422211721);
+    t.push(2988443069);
+    t.push(3084912063);
+    t.push(3089106370);
+    t.push(3095397831);
+    t.push(3254781466);
+    t.push(3378513503);
+    t.push(3456108144);
+    t.push(3670017756);
+    t.push(3688892132);
+    t.push(3705669352);
+    t.push(3711960813);
+    t.push(3793749777);
+    t.push(3858761546);
+    t.push(4106225584);
+    t.push(4250929139);
+    t.push(4341106713);
+    t.push(4351592483);
+    t.push(4372564007);
+    t.push(4380952621);
+    t.push(4481615963);
+    t.push(4737468674);
+    t.push(4953475386);
+    t.push(4957669692);
+    t.push(4968155464);
+    t.push(4993321293);
+    t.push(5001709911);
+    t.push(5037361507);
+    t.push(5102373249);
+    t.push(5226105276);
+    t.push(5236591044);
+    t.push(5261756877);
+    t.push(5305797091);
+    t.push(5370808834);
+    t.push(5494540860);
+    t.push(5505026626);
+    t.push(5517609544);
+    t.push(5525998157);
+    t.push(5538581073);
+}
+
+fn to_extend_table_1(t: &Vec<i64>) {
+    t.push(5603592817);
+    t.push(5614078581);
+    t.push(5639244418);
+    t.push(5762976444);
+    t.push(5773462213);
+    t.push(5786045128);
+    t.push(5798628045);
+    t.push(5842668259);
+    t.push(5907680001);
+    t.push(6031412028);
+    t.push(6037703487);
+    t.push(6041897796);
+    t.push(6067063629);
+    t.push(6085938006);
+    t.push(6111103843);
+    t.push(6178212738);
+    t.push(6308236224);
+    t.push(6335499213);
+    t.push(6442454016);
+    t.push(6572477504);
+    t.push(6589254728);
+    t.push(6597643341);
+    t.push(6620712022);
+    t.push(6647975011);
+    t.push(6712986753);
+    t.push(6836718780);
+    t.push(6843010239);
+    t.push(6857690310);
+    t.push(6870273229);
+    t.push(6916410595);
+    t.push(6981422337);
+    t.push(7115640132);
+    t.push(7140805965);
+    t.push(7184846179);
+    t.push(7402950090);
+    t.push(7419727316);
+    t.push(7428115926);
+    t.push(7618956849);
+    t.push(7625248314);
+    t.push(7665094222);
+}
+
+fn to_extend_table_2(t: &Vec<i64>) {
+    t.push(7887392433);
+    t.push(7893683897);
+    t.push(7908363964);
+    t.push(7935626957);
+    t.push(8103399193);
+    t.push(8164216629);
+    t.push(8168410935);
+    t.push(8172605241);
+    t.push(8290045822);
+    t.push(8321503108);
+    t.push(8334086023);
+    t.push(8348766103);
+    t.push(8373931964);
+    t.push(8468303814);
+    t.push(8684310576);
+    t.push(8694796343);
+    t.push(8709476410);
+    t.push(8717865022);
+    t.push(8774488153);
+    t.push(8787071072);
+    t.push(8826916980);
+    t.push(8862568578);
+    t.push(8868860038);
+    t.push(8885637261);
+    t.push(8919191709);
+    t.push(9328136703);
+    t.push(10395587423);
+    t.push(12385785620);
+    t.push(12452894516);
+    t.push(12520003411);
+    t.push(12587112307);
+    t.push(12725524405);
+    t.push(12731815869);
+    t.push(12763273158);
+    t.push(12769564627);
+    t.push(12811507677);
+    t.push(12907976718);
+    t.push(13239326889);
+    t.push(13488888098);
+    t.push(13503568168);
+}
+
+fn to_extend_table_3(t: &Vec<i64>) {
+    t.push(13526636850);
+    t.push(13541316923);
+    t.push(14006884888);
+    t.push(14015273499);
+    t.push(14139005526);
+    t.push(14143199838);
+    t.push(14159977056);
+    t.push(14164171362);
+    t.push(14170462828);
+    t.push(14199822972);
+    t.push(14224988799);
+    t.push(14327749310);
+    t.push(14495521539);
+    t.push(14604573492);
+    t.push(14608767802);
+    t.push(14621350716);
+    t.push(14633933634);
+    t.push(14719916915);
+    t.push(14763957121);
+    t.push(14835260325);
+    t.push(14847843241);
+    t.push(14854134701);
+    t.push(14977866726);
+    t.push(14982061033);
+    t.push(14992546797);
+    t.push(14996741105);
+    t.push(15124667443);
+    t.push(15145638967);
+    t.push(15468600530);
+    t.push(15476989152);
+    t.push(15506349288);
+    t.push(15529417965);
+    t.push(15544098036);
+    t.push(15552486649);
+    t.push(15971917301);
+    t.push(16097746431);
+    t.push(17205043212);
+    t.push(17616085232);
+    t.push(24123550961);
+    t.push(24425540991);
+}
+
+fn to_extend_table_4(t: &Vec<i64>) {
+    t.push(24628964863);
+    t.push(25857896495);
+    t.push(26090680474);
+    t.push(89353397874);
+    t.push(89363883645);
+    t.push(89451964063);
+    t.push(89623930609);
+    t.push(90198550530);
+    t.push(90206939142);
+    t.push(90217424907);
+    t.push(90271950886);
+    t.push(90605398212);
+    t.push(90664118513);
+    t.push(90810919213);
+    t.push(90880125265);
+    t.push(90999662978);
+    t.push(91106617779);
+    t.push(91112909241);
+    t.push(91125492156);
+    t.push(91211475429);
+    t.push(91354081838);
+    t.push(91370859058);
+    t.push(91379247670);
+    t.push(91408607811);
+    t.push(91427482188);
+    t.push(91528145532);
+    t.push(91637197488);
+    t.push(91641391796);
+    t.push(91651877560);
+    t.push(91666557631);
+    t.push(91672849089);
+    t.push(91763026669);
+    t.push(91783998198);
+    t.push(92285217765);
+    t.push(92291509224);
+    t.push(92301994989);
+    t.push(134817577758);
+    t.push(136365276687);
+    t.push(136432385583);
+    t.push(138506469885);
+}
+
+fn to_extend_table_5(t: &Vec<i64>) {
+    t.push(138982523616);
+    t.push(139297096570);
+    t.push(142809827843);
+    t.push(142818216454);
+    t.push(142832896527);
+    t.push(142925171258);
+    t.push(142939851327);
+    t.push(143287978726);
+    t.push(146031054849);
+    t.push(146146398278);
+    t.push(146263838832);
+    t.push(146270130292);
+    t.push(146295296129);
+    t.push(146404348086);
+    t.push(146416931002);
+    t.push(146565828866);
+    t.push(146647617835);
+    t.push(146660200756);
+    t.push(146807001459);
+    t.push(146834264449);
+    t.push(146947510718);
+    t.push(146989453772);
+    t.push(147201266225);
+    t.push(147211751988);
+    t.push(147215946295);
+    t.push(147570365151);
+    t.push(147578753770);
+    t.push(147639571201);
+    t.push(147765400380);
+    t.push(147773788992);
+    t.push(147853480812);
+    t.push(147874452340);
+    t.push(148293882943);
+    t.push(148314854468);
+    t.push(148323243078);
+    t.push(148551832760);
+    t.push(148566512826);
+    t.push(148576998592);
+    t.push(148583290051);
+    t.push(149086606773);
+}
+
+fn to_extend_table_6(t: &Vec<i64>) {
+    t.push(149107578301);
+    t.push(149113869760);
+    t.push(149174687197);
+    t.push(149357139514);
+    t.push(149378111037);
+    t.push(149382305344);
+    t.push(149608797867);
+    t.push(149612992173);
+    t.push(149619283637);
+    t.push(149633963703);
+    t.push(149847873311);
+    t.push(149858359077);
+    t.push(149868844843);
+    t.push(151399766538);
+    t.push(151504624184);
+    t.push(151521401406);
+    t.push(151546567239);
+    t.push(151567538774);
+    t.push(151584315995);
+    t.push(151687076502);
+    t.push(151716436633);
+    t.push(152572075062);
+    t.push(152588852285);
+    t.push(152603532351);
+    t.push(152777596071);
+    t.push(152827927728);
+    t.push(152844704947);
+    t.push(152850996406);
+    t.push(194850679540);
+    t.push(194984897334);
+    t.push(197197393743);
+    t.push(197331611538);
+    t.push(197509869540);
+    t.push(238700051614);
+    t.push(249861099881);
+    t.push(249903042946);
+    t.push(249924014475);
+    t.push(250001609133);
+    t.push(250320376388);
+    t.push(254476933686);
+}
+
+fn to_extend_table_7(t: &Vec<i64>) {
+    t.push(254600665708);
+    t.push(254722300533);
+    t.push(254753757828);
+    t.push(254801992351);
+    t.push(254814575279);
+    t.push(262429337814);
+    t.push(1924683137519);
+}
+
+fn to_extend_table() -> Vec<i64> {
+    let t: Vec<i64> = Vec::new();
+    to_extend_table_0(&t);
+    to_extend_table_1(&t);
+    to_extend_table_2(&t);
+    to_extend_table_3(&t);
+    to_extend_table_4(&t);
+    to_extend_table_5(&t);
+    to_extend_table_6(&t);
+    to_extend_table_7(&t);
+    return t;
+}
+
+fn to_spacing_mark_table_0(t: &Vec<i64>) {
+    t.push(4838131971);
+    t.push(4955572539);
+    t.push(4961864000);
+    t.push(4984932684);
+    t.push(4995418447);
+    t.push(5104470403);
+    t.push(5230299584);
+    t.push(5249173960);
+    t.push(5257562572);
+    t.push(5282728407);
+    t.push(5375003139);
+    t.push(5498735168);
+    t.push(5643438723);
+    t.push(5767170752);
+    t.push(5790239433);
+    t.push(5794433740);
+    t.push(5909777155);
+    t.push(6035606334);
+    t.push(6039800640);
+    t.push(6054480712);
+    t.push(6062869324);
+    t.push(6088035159);
+    t.push(6304041919);
+    t.push(6310333378);
+    t.push(6320819144);
+    t.push(6329207756);
+    t.push(6356470743);
+    t.push(6444551171);
+    t.push(6578768964);
+    t.push(6715083907);
+    t.push(6840913086);
+    t.push(6845107396);
+    t.push(6859787464);
+    t.push(6866078923);
+    t.push(6889147606);
+    t.push(6983519491);
+    t.push(7109348672);
+    t.push(7126125896);
+    t.push(7134514508);
+    t.push(7161777495);
+}
+
+fn to_spacing_mark_table_1(t: &Vec<i64>) {
+    t.push(7251955074);
+    t.push(7402950090);
+    t.push(7413435857);
+    t.push(7432310239);
+    t.push(7486836211);
+    t.push(7621054003);
+    t.push(7660899910);
+    t.push(7889489587);
+    t.push(7929335494);
+    t.push(8183091006);
+    t.push(8185188159);
+    t.push(8319405951);
+    t.push(8680116268);
+    t.push(8692699185);
+    t.push(8707379256);
+    t.push(8713670716);
+    t.push(8770293847);
+    t.push(8795459684);
+    t.push(8805945453);
+    t.push(8864665732);
+    t.push(8873054348);
+    t.push(8889831567);
+    t.push(8912900252);
+    t.push(12729718710);
+    t.push(12746495941);
+    t.push(12765370312);
+    t.push(13495179558);
+    t.push(13507762475);
+    t.push(13522442545);
+    t.push(13528734008);
+    t.push(13790878144);
+    t.push(13841209801);
+    t.push(14011079194);
+    t.push(14136908373);
+    t.push(14141102679);
+    t.push(14162074209);
+    t.push(14166268516);
+    t.push(14187240050);
+    t.push(14503910148);
+    t.push(14606670645);
+}
+
+fn to_spacing_mark_table_2(t: &Vec<i64>) {
+    t.push(14619253563);
+    t.push(14623447873);
+    t.push(14636030788);
+    t.push(14768151426);
+    t.push(14833163169);
+    t.push(14843648935);
+    t.push(14852037546);
+    t.push(14979963879);
+    t.push(14986255340);
+    t.push(14994643950);
+    t.push(15003032563);
+    t.push(15107890219);
+    t.push(15141444661);
+    t.push(15504252129);
+    t.push(15550389495);
+    t.push(25866285103);
+    t.push(89942697864);
+    t.push(90267756580);
+    t.push(90276145191);
+    t.push(90462791809);
+    t.push(90571843779);
+    t.push(90903193939);
+    t.push(91005954435);
+    t.push(91108714933);
+    t.push(91121297851);
+    t.push(91129686464);
+    t.push(91213572582);
+    t.push(91366664752);
+    t.push(91375053364);
+    t.push(91402316354);
+    t.push(91526048379);
+    t.push(91639294641);
+    t.push(91647683254);
+    t.push(91656071869);
+    t.push(91670751936);
+    t.push(91674946242);
+    t.push(91727375069);
+    t.push(92281023460);
+    t.push(92287314919);
+    t.push(92293606378);
+}
+
+fn to_spacing_mark_table_3(t: &Vec<i64>) {
+    t.push(92299897836);
+    t.push(146035249155);
+    t.push(146301587586);
+    t.push(146398056626);
+    t.push(146412736696);
+    t.push(146572120323);
+    t.push(146838458754);
+    t.push(146941219253);
+    t.push(146966385088);
+    t.push(146972676547);
+    t.push(146987356617);
+    t.push(146997842383);
+    t.push(147194974766);
+    t.push(147207557683);
+    t.push(147213849141);
+    t.push(147572462306);
+    t.push(147643765507);
+    t.push(147767497534);
+    t.push(147771691839);
+    t.push(147775886152);
+    t.push(147796857676);
+    t.push(147822023511);
+    t.push(147834606433);
+    t.push(148287591479);
+    t.push(148310660161);
+    t.push(148321145925);
+    t.push(148547638450);
+    t.push(148564415673);
+    t.push(148568609982);
+    t.push(148581192897);
+    t.push(149080315313);
+    t.push(149099189691);
+    t.push(149111772606);
+    t.push(149118064091);
+    t.push(149350848050);
+    t.push(149373916732);
+    t.push(149380208190);
+    t.push(149390693955);
+    t.push(149411665485);
+    t.push(149631866550);
+}
+
+fn to_spacing_mark_table_4(t: &Vec<i64>) {
+    t.push(149787055873);
+    t.push(149795444484);
+    t.push(149854164769);
+    t.push(149866747686);
+    t.push(151420738098);
+    t.push(151517207098);
+    t.push(151529790022);
+    t.push(151548664394);
+    t.push(151580121688);
+    t.push(151590607491);
+    t.push(151678687881);
+    t.push(151714339479);
+    t.push(152563686447);
+    t.push(152601435198);
+    t.push(152605629509);
+    t.push(152639183980);
+    t.push(152777596050);
+    t.push(194995383093);
+    t.push(197201588094);
+    t.push(197340000159);
+    t.push(197507772387);
+    t.push(238704245919);
+    t.push(249856905574);
+    t.push(249873682802);
+}
+
+fn to_spacing_mark_table() -> Vec<i64> {
+    let t: Vec<i64> = Vec::new();
+    to_spacing_mark_table_0(&t);
+    to_spacing_mark_table_1(&t);
+    to_spacing_mark_table_2(&t);
+    to_spacing_mark_table_3(&t);
+    to_spacing_mark_table_4(&t);
+    return t;
+}
+
+fn to_prepend_table_0(t: &Vec<i64>) {
+    t.push(3221227013);
+    t.push(3684697821);
+    t.push(3789555471);
+    t.push(4596959377);
+    t.push(4768925922);
+    t.push(7142903118);
+    t.push(142820313611);
+    t.push(142851770901);
+    t.push(142925171258);
+    t.push(142939851327);
+    t.push(143287978726);
+    t.push(146425319613);
+    t.push(146458874061);
+    t.push(146968482240);
+    t.push(146972676549);
+    t.push(146987356617);
+    t.push(147002036688);
+    t.push(238706343075);
+    t.push(249886265722);
+}
+
+fn to_prepend_table() -> Vec<i64> {
+    let t: Vec<i64> = Vec::new();
+    to_prepend_table_0(&t);
+    return t;
+}
+
+fn to_extended_pictographic_table_0(t: &Vec<i64>) {
+    t.push(354418857);
+    t.push(364904622);
+    t.push(17305706556);
+    t.push(17332969545);
+    t.push(17788051746);
+    t.push(17836286265);
+    t.push(18027127193);
+    t.push(18071167402);
+    t.push(18845016859);
+    t.push(18874377000);
+    t.push(19075703688);
+    t.push(19224601551);
+    t.push(19279127539);
+    t.push(19310584826);
+    t.push(19734209730);
+    t.push(20220749227);
+    t.push(20245915062);
+    t.push(20266886592);
+    t.push(20390618622);
+    t.push(20401104831);
+    t.push(22120769845);
+    t.push(23095945991);
+    t.push(23142083356);
+    t.push(23253232464);
+    t.push(23263718229);
+    t.push(25870479408);
+    t.push(25897742397);
+    t.push(27160228503);
+    t.push(27164422809);
+    t.push(266288102143);
+}
+
+fn to_extended_pictographic_table() -> Vec<i64> {
+    let t: Vec<i64> = Vec::new();
+    to_extended_pictographic_table_0(&t);
+    return t;
+}
+
+// ---- tool_output proper ----
+
+fn to_max_lines_default() -> i64 { return 2000; }
+fn to_max_bytes_default() -> i64 { return 51200; }
+fn to_retention_days() -> i64 { return 7; }
+
+struct ToIdState {
+    last_ts: i64,
+    counter: i64,
+    rng: Vec<i64>,
+    rng_idx: i64,
+    now_ms: i64,
+}
+
+fn to_hex_byte(b: i64) -> Str {
+    let digits: Str = to_s("0123456789abcdef");
+    let hi: i64 = b / 16;
+    let lo: i64 = b % 16;
+    let out: Vec<u8> = Vec::new();
+    out.push(str_byte(digits, hi as u64) as u8);
+    out.push(str_byte(digits, lo as u64) as u8);
+    return str_from_vec(out);
+}
+
+fn to_identifier_create(st: &ToIdState, has_ts: bool, ts: i64) -> Str {
+    let timestamp: i64 = st.now_ms;
+    if has_ts { timestamp = ts; };
+    if timestamp != st.last_ts {
+        st.last_ts = timestamp;
+        st.counter = 0;
+    };
+    st.counter = st.counter + 1;
+    let current: i64 = timestamp * 4096 + st.counter;
+    let time: Str = str_empty();
+    let idx: i64 = 0;
+    while idx < 6 {
+        let shift: i64 = 40 - 8 * idx;
+        let byte: i64 = (current >> shift) & 255;
+        time = str_cat(time, to_hex_byte(byte));
+        idx = idx + 1;
+    }
+    let chars: Str = to_s("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+    let random: Str = str_empty();
+    let k: i64 = 0;
+    while k < 14 {
+        let r: i64 = 0;
+        if st.rng_idx < len(st.rng) { r = st.rng[st.rng_idx]; };
+        st.rng_idx = st.rng_idx + 1;
+        let pick: i64 = r % 62;
+        let b: Vec<u8> = Vec::new();
+        b.push(str_byte(chars, pick as u64) as u8);
+        random = str_cat(random, str_from_vec(b));
+        k = k + 1;
+    }
+    return str_cat(time, random);
+}
+
+fn to_file_name(st: &ToIdState) -> Str {
+    return str_cat(to_s("tool_"), to_identifier_create(st, false, 0));
+}
+
+struct ToContent {
+    is_file: bool,
+    text: Str,
+    file: JsonT,
+}
+
+struct ToMeta {
+    key: Str,
+    value: JsonT,
+}
+
+struct ToResult {
+    content: Vec<ToContent>,
+    metadata: Vec<ToMeta>,
+}
+
+struct ToLimits {
+    max_lines: i64,
+    max_bytes: i64,
+}
+
+struct ToEditor {
+    kind: i64,
+    has_lines: bool,
+    max_lines: i64,
+    has_bytes: bool,
+    max_bytes: i64,
+    delta: i64,
+}
+
+fn to_editor_configure(has_lines: bool, max_lines: i64, has_bytes: bool, max_bytes: i64) -> ToEditor {
+    return ToEditor { kind: 0, has_lines: has_lines, max_lines: max_lines, has_bytes: has_bytes, max_bytes: max_bytes, delta: 0 };
+}
+
+struct ToState {
+    directory: Str,
+    limits: ToLimits,
+    transforms: Vec<ToEditor>,
+    wake_count: i64,
+    ids: ToIdState,
+}
+
+fn to_create(data: Str, ids: ToIdState) -> ToState {
+    return ToState {
+        directory: filename_concat(data, to_s("tool-output")),
+        limits: ToLimits { max_lines: to_max_lines_default(), max_bytes: to_max_bytes_default() },
+        transforms: Vec::new(),
+        wake_count: 0,
+        ids: ids,
+    };
+}
+
+fn to_apply_editor(limits: &ToLimits, editor: &ToEditor) {
+    if editor.kind == 0 {
+        if editor.has_lines { limits.max_lines = editor.max_lines; };
+        if editor.has_bytes { limits.max_bytes = editor.max_bytes; };
+    } else if editor.kind == 1 {
+        limits.max_lines = limits.max_lines + editor.delta;
+    };
+}
+
+fn to_reload(st: &ToState) {
+    st.limits.max_lines = to_max_lines_default();
+    st.limits.max_bytes = to_max_bytes_default();
+    let i: i64 = 0;
+    while i < len(st.transforms) {
+        to_apply_editor(&st.limits, &st.transforms[i]);
+        i = i + 1;
+    }
+}
+
+fn to_transform(st: &ToState, editor: ToEditor) {
+    st.transforms.push(editor);
+    to_reload(st);
+}
+
+fn to_count_lines(text: Str) -> i64 {
+    if text.len == 0 { return 0; };
+    let count: i64 = 1;
+    let i: u64 = 0;
+    while i + 1 < text.len {
+        if str_byte(text, i) == 10 { count = count + 1; };
+        i = i + 1;
+    }
+    return count;
+}
+
+fn to_after_lines(text: Str, count: i64) -> i64 {
+    let index: u64 = 0;
+    let line: i64 = 0;
+    let result: i64 = text.len as i64;
+    let going: bool = true;
+    while going {
+        if line >= count {
+            result = index as i64;
+            going = false;
+        } else {
+            let found: i64 = -1;
+            let j: u64 = index;
+            while j < text.len && found < 0 {
+                if str_byte(text, j) == 10 { found = j as i64; };
+                j = j + 1;
+            }
+            if found < 0 {
+                result = text.len as i64;
+                going = false;
+            } else {
+                index = (found + 1) as u64;
+                line = line + 1;
+            };
+        };
+    }
+    return result;
+}
+
+fn to_is_cont_byte(text: Str, i: u64) -> bool {
+    return (str_byte(text, i) & 192) == 128;
+}
+
+fn to_byte_boundary(text: Str, budget: i64) -> i64 {
+    let budget: i64 = budget;
+    if budget < 0 { budget = 0; };
+    let n: i64 = text.len as i64;
+    if budget >= n { return n; };
+    let index: i64 = budget;
+    let going: bool = true;
+    while going {
+        if index <= 0 {
+            index = 0;
+            going = false;
+        } else if to_is_cont_byte(text, index as u64) {
+            index = index - 1;
+        } else {
+            going = false;
+        };
+    }
+    if index == 0 { return 0; };
+    let before: i64 = str_byte(text, (index - 1) as u64);
+    let after: i64 = str_byte(text, index as u64);
+    if before < 128 && after < 128 {
+        if before == 13 && after == 10 { return index - 1; };
+        return index;
+    };
+    let line_start: i64 = 0;
+    let j: i64 = index - 1;
+    let found: bool = false;
+    while j >= 0 && !found {
+        if str_byte(text, j as u64) == 10 {
+            line_start = j + 1;
+            found = true;
+        };
+        j = j - 1;
+    }
+    let slice_end: i64 = index + 2;
+    if slice_end > n { slice_end = n; };
+    while slice_end < n && to_is_cont_byte(text, slice_end as u64) {
+        slice_end = slice_end + 1;
+    }
+    let slice: Str = str_sub(text, line_start as u64, (slice_end - line_start) as u64);
+    let offset: i64 = index - line_start;
+    let graphemes: Vec<Str> = to_graphemes(slice);
+    let pos: i64 = 0;
+    let result: i64 = offset;
+    let done: bool = false;
+    let gi: i64 = 0;
+    while gi < len(graphemes) && !done {
+        let glen: i64 = graphemes[gi].len as i64;
+        if offset < pos + glen {
+            result = pos;
+            done = true;
+        } else {
+            pos = pos + glen;
+        };
+        gi = gi + 1;
+    }
+    return line_start + result;
+}
+
+struct ToFsErr {
+    ok: bool,
+    message: Str,
+}
+
+fn to_fs_exists(path: Str) -> bool {
+    match fs_stat_follow(path) {
+        Some(_) => { return true; },
+        None => { return false; }
+    }
+}
+
+fn to_is_dir(path: Str) -> bool {
+    match fs_lstat(path) {
+        Some(s) => { return s.is_dir; },
+        None => { return false; }
+    }
+}
+
+// The errno class behind a failed mkdir/write under [path]:
+// "Not a directory" when a path prefix exists and is not a
+// directory (the reachable failure in the differential),
+// else "Permission denied".
+fn to_errno_text(path: Str) -> Str {
+    let i: u64 = 1;
+    let blocked: bool = false;
+    while i < path.len && !blocked {
+        if str_byte(path, i) == 47 {
+            let prefix: Str = str_sub(path, 0, i);
+            if to_fs_exists(prefix) && !to_is_dir(prefix) { blocked = true; };
+        };
+        i = i + 1;
+    }
+    if blocked { return to_s("Not a directory"); };
+    if to_fs_exists(path) && !to_is_dir(path) { return to_s("Not a directory"); };
+    return to_s("Permission denied");
+}
+
+fn to_ensure_dir(path: Str) -> ToFsErr {
+    if path.len == 0 || str_equal(path, to_s(".")) || to_fs_exists(path) {
+        return ToFsErr { ok: true, message: str_empty() };
+    };
+    let parent: Str = filename_dirname(path);
+    let up: ToFsErr = to_ensure_dir(parent);
+    if !up.ok { return up; };
+    let rc: i32 = sa_fs_mkdir_p(path.ptr as ptr, path.len);
+    if rc == 0 { return ToFsErr { ok: true, message: str_empty() }; };
+    if to_fs_exists(path) { return ToFsErr { ok: true, message: str_empty() }; };
+    return ToFsErr { ok: false, message: to_errno_text(path) };
+}
+
+fn to_write_file(path: Str, text: Str) -> ToFsErr {
+    let rc: i32 = sa_fs_write_file(path.ptr as ptr, path.len, text.ptr as ptr, text.len);
+    if rc == 0 { return ToFsErr { ok: true, message: str_empty() }; };
+    let msg: Str = str_cat(path, to_s(": "));
+    msg = str_cat(msg, to_errno_text(path));
+    return ToFsErr { ok: false, message: msg };
+}
+
+fn to_meta_has(metadata: &Vec<ToMeta>, key: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(metadata) {
+        if str_equal(metadata[i].key, key) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn to_copy_result(result: &ToResult) -> ToResult {
+    return ToResult { content: result.content, metadata: result.metadata };
+}
+
+fn to_filter_meta(result: &ToResult) -> Vec<ToMeta> {
+    let meta: Vec<ToMeta> = Vec::new();
+    let mi: i64 = 0;
+    while mi < len(result.metadata) {
+        if !str_equal(result.metadata[mi].key, to_s("truncated")) {
+            meta.push(result.metadata[mi]);
+        };
+        mi = mi + 1;
+    }
+    return meta;
+}
+
+fn to_join_text(result: &ToResult) -> Str {
+    let text: Str = str_empty();
+    let ci: i64 = 0;
+    while ci < len(result.content) {
+        let item: ToContent = result.content[ci];
+        if !item.is_file {
+            if text.len == 0 || str_byte(text, text.len - 1) == 10 {
+                text = str_cat(text, item.text);
+            } else {
+                text = str_cat(str_cat(text, to_s("\n")), item.text);
+            };
+        };
+        ci = ci + 1;
+    }
+    return text;
+}
+
+struct ToShown {
+    end_: i64,
+    shown: Str,
+    shown_lines: i64,
+    last_line_cut: bool,
+    total_lines: i64,
+}
+
+fn to_compute_shown(text: Str, limits: &ToLimits) -> ToShown {
+    let total_lines: i64 = to_count_lines(text);
+    let by_lines: i64 = to_after_lines(text, limits.max_lines);
+    let by_bytes: i64 = to_byte_boundary(text, limits.max_bytes);
+    let end_: i64 = by_lines;
+    if by_bytes < end_ { end_ = by_bytes; };
+    let stop: i64 = end_;
+    if end_ >= 2 && str_equal(str_sub(text, (end_ - 2) as u64, 2), to_s("\r\n")) {
+        stop = end_ - 2;
+    } else if end_ >= 1 && str_byte(text, (end_ - 1) as u64) == 10 {
+        stop = end_ - 1;
+    };
+    let shown: Str = str_sub(text, 0, stop as u64);
+    let shown_lines: i64 = to_count_lines(str_sub(text, 0, end_ as u64));
+    let last_line_cut: bool = false;
+    if shown_lines > 0 && shown.len < text.len && str_byte(text, shown.len) != 10 {
+        let crlf: bool = false;
+        if (text.len - shown.len) >= 2 && str_equal(str_sub(text, shown.len, 2), to_s("\r\n")) {
+            crlf = true;
+        };
+        if !crlf { last_line_cut = true; };
+    };
+    return ToShown { end_: end_, shown: shown, shown_lines: shown_lines, last_line_cut: last_line_cut, total_lines: total_lines };
+}
+
+fn to_build_marker(sh: &ToShown, failed: bool, failure: Str, file: Str) -> Str {
+    let range: Str = to_s("0 lines");
+    if sh.shown_lines > 0 {
+        range = str_cat(to_s("lines 1-"), to_i64_str(sh.shown_lines));
+    };
+    let marker: Str = str_cat(to_s("[showing "), range);
+    marker = str_cat(marker, to_s(" of "));
+    marker = str_cat(marker, to_i64_str(sh.total_lines));
+    if sh.last_line_cut { marker = str_cat(marker, to_s(" (last line cut)")); };
+    marker = str_cat(marker, to_s("; "));
+    if failed {
+        marker = str_cat(marker, to_s("full output could not be saved: "));
+        marker = str_cat(marker, failure);
+    } else {
+        marker = str_cat(marker, to_s("full output saved to "));
+        marker = str_cat(marker, file);
+    };
+    marker = str_cat(marker, to_s("]"));
+    return marker;
+}
+
+fn to_push_text(bounded: &Vec<ToContent>, text: Str) {
+    bounded.push(ToContent { is_file: false, text: text, file: JsonT::JNull });
+}
+
+fn to_push_item(bounded: &Vec<ToContent>, item: &ToContent) {
+    bounded.push(ToContent { is_file: item.is_file, text: item.text, file: item.file });
+}
+
+struct ToBoundState {
+    remaining: i64,
+    separator: bool,
+    marked: bool,
+}
+
+fn to_bound_step(bounded: &Vec<ToContent>, bs: &ToBoundState, item: &ToContent, marker: Str) {
+    if item.is_file {
+        to_push_item(bounded, item);
+        return;
+    };
+    if bs.separator && bs.remaining > 0 { bs.remaining = bs.remaining - 1; };
+    bs.separator = item.text.len > 0 && str_byte(item.text, item.text.len - 1) != 10;
+    if !bs.marked && bs.remaining >= (item.text.len as i64) {
+        to_push_item(bounded, item);
+        bs.remaining = bs.remaining - (item.text.len as i64);
+    } else {
+        if bs.remaining > 0 {
+            to_push_text(bounded, str_sub(item.text, 0, bs.remaining as u64));
+        };
+        if !bs.marked {
+            to_push_text(bounded, marker);
+        };
+        bs.remaining = 0;
+        bs.marked = true;
+    };
+}
+
+fn to_bounded_content(result: &ToResult, shown_len: i64, marker: Str) -> Vec<ToContent> {
+    let bounded: Vec<ToContent> = Vec::new();
+    let bs: ToBoundState = ToBoundState { remaining: shown_len, separator: false, marked: false };
+    let bi: i64 = 0;
+    while bi < len(result.content) {
+        to_bound_step(&bounded, &bs, &result.content[bi], marker);
+        bi = bi + 1;
+    }
+    if !bs.marked {
+        to_push_text(&bounded, marker);
+    };
+    return bounded;
+}
+
+fn to_meta_push(meta: &Vec<ToMeta>, key: Str, value: JsonT) {
+    meta.push(ToMeta { key: key, value: value });
+}
+
+fn to_truncate(st: &ToState, result: &ToResult) -> ToResult {
+    if to_meta_has(&result.metadata, to_s("truncated")) {
+        return to_copy_result(result);
+    };
+    let meta: Vec<ToMeta> = to_filter_meta(result);
+    let text: Str = to_join_text(result);
+    let total_lines: i64 = to_count_lines(text);
+    if total_lines <= st.limits.max_lines && (text.len as i64) <= st.limits.max_bytes {
+        return to_finish_plain(result, meta);
+    };
+    let sh: ToShown = to_compute_shown(text, &st.limits);
+    let file: Str = filename_concat(st.directory, to_file_name(&st.ids));
+    let failure: Str = str_empty();
+    let failed: bool = false;
+    let ed: ToFsErr = to_ensure_dir(st.directory);
+    if !ed.ok {
+        failed = true;
+        failure = ed.message;
+    } else {
+        let wf: ToFsErr = to_write_file(file, text);
+        if !wf.ok {
+            failed = true;
+            failure = wf.message;
+        } else {
+            st.wake_count = st.wake_count + 1;
+        };
+    }
+    let marker: Str = to_build_marker(&sh, failed, failure, file);
+    let bounded: Vec<ToContent> = to_bounded_content(result, sh.shown.len as i64, marker);
+    return to_finish_truncated(meta, bounded, failed, file);
+}
+
+fn to_finish_plain(result: &ToResult, meta: Vec<ToMeta>) -> ToResult {
+    to_meta_push(&meta, to_s("truncated"), JsonT::JBool(false));
+    return ToResult { content: result.content, metadata: meta };
+}
+
+fn to_finish_truncated(meta: Vec<ToMeta>, bounded: Vec<ToContent>, failed: bool, file: Str) -> ToResult {
+    to_meta_push(&meta, to_s("truncated"), JsonT::JBool(true));
+    if !failed {
+        to_meta_push(&meta, to_s("outputPath"), JsonT::JString(file));
+    };
+    return ToResult { content: bounded, metadata: meta };
+}
+
+struct ToSave {
+    ok: bool,
+    file: Str,
+    error: Str,
+}
+
+fn to_save(st: &ToState, bytes: Str, extension: Str) -> ToSave {
+    let file: Str = filename_concat(st.directory, str_cat(to_file_name(&st.ids), extension));
+    let ed: ToFsErr = to_ensure_dir(st.directory);
+    if !ed.ok { return ToSave { ok: false, file: file, error: ed.message }; };
+    let wf: ToFsErr = to_write_file(file, bytes);
+    if !wf.ok { return ToSave { ok: false, file: file, error: wf.message }; };
+    st.wake_count = st.wake_count + 1;
+    return ToSave { ok: true, file: file, error: str_empty() };
+}
+
+fn to_is_tool_output(name: Str) -> bool {
+    if name.len < 17 { return false; };
+    if !str_equal(str_sub(name, 0, 5), to_s("tool_")) { return false; };
+    let i: u64 = 5;
+    let ok: bool = true;
+    while i < 17 && ok {
+        let c: i64 = str_byte(name, i);
+        let hex: bool = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+        if !hex { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn to_readdir(path: Str) -> Vec<Str> {
+    let names: Vec<Str> = Vec::new();
+    let handle: u64 = 0;
+    let rc: i32 = sa_std_fs_read_dir_entries(path.ptr as ptr, path.len, 100000, &handle);
+    if rc != 0 { return names; };
+    let count: u64 = sa_fs_dir_entries_len(handle);
+    let i: u64 = 0;
+    while i < count {
+        let entry: u64 = 0;
+        let rc2: i32 = sa_std_fs_dir_entries_get(handle, i, &entry);
+        if rc2 == 0 {
+            let np: u64 = sa_fs_dir_entry_name_ptr(entry) as u64;
+            let nl: u64 = sa_fs_dir_entry_name_len(entry);
+            names.push(Str { ptr: np, len: nl });
+            sa_fs_dir_entry_free(entry);
+        };
+        i = i + 1;
+    }
+    sa_fs_dir_entries_free(handle);
+    return names;
+}
+
+// Unix.stat mtime in ms, following symlinks; None when the
+// stat fails (the original swallows the error per entry).
+fn to_stat_mtime_ms(path: Str) -> Option<i64> {
+    let cur: Str = path;
+    let depth: i64 = 0;
+    let result: Option<i64> = None;
+    let going: bool = true;
+    while going {
+        match fs_lstat(cur) {
+            None => { going = false; },
+            Some(_) => {
+                if !fs_is_symlink(cur) {
+                    let handle: u64 = 0;
+                    let rc: i32 = sa_std_fs_metadata(cur.ptr as ptr, cur.len, &handle);
+                    if rc == 0 {
+                        result = Some(sa_fs_metadata_modified_ms(handle));
+                        sa_std_fs_metadata_free(handle);
+                    };
+                    going = false;
+                } else if depth >= 40 {
+                    going = false;
+                } else {
+                    match fs_read_link(cur) {
+                        Some(target) => {
+                            if target.len > 0 && str_byte(target, 0) == 47 {
+                                cur = target;
+                            } else {
+                                cur = filename_concat(filename_dirname(cur), target);
+                            };
+                            depth = depth + 1;
+                        },
+                        None => { going = false; }
+                    }
+                };
+            }
+        }
+    }
+    return result;
+}
+
+fn to_cleanup(st: &ToState, now: f64) -> i64 {
+    let entries: Vec<Str> = to_readdir(st.directory);
+    let i: i64 = 0;
+    while i < len(entries) {
+        if to_is_tool_output(entries[i]) {
+            let path: Str = filename_concat(st.directory, entries[i]);
+            match to_stat_mtime_ms(path) {
+                Some(ms) => {
+                    let mtime: f64 = (ms as f64) / 1000.0;
+                    if now - mtime > 604800.0 {
+                        sa_std_fs_remove(path.ptr as ptr, path.len);
+                    };
+                },
+                None => {}
+            }
+        };
+        i = i + 1;
+    }
+    let after: Vec<Str> = to_readdir(st.directory);
+    let count: i64 = 0;
+    let j: i64 = 0;
+    while j < len(after) {
+        if to_is_tool_output(after[j]) { count = count + 1; };
+        j = j + 1;
+    }
+    return count;
+}
