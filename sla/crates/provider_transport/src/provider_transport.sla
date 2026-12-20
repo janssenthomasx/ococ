@@ -1,0 +1,3321 @@
+// Provider_transport -- SLA port of lib/provider_transport.ml
+// (provider HTTP transport: timeouts/auth/retry policy, error
+// classification glue, curl/sqrequest spawn engines, resident
+// sqrequest pool, SSE framing glue, provider stream conveniences).
+//
+// Behavior-equivalent: same timeout/auth/retry arithmetic, same
+// header handling, same error text and classification (through
+// the provider_error crate's classify, exactly as the OCaml
+// delegates to Provider_error.classify_provider_failure), same
+// run_source response state machine (interim blocks, phases,
+// deadline scopes, transport/exit settlement), same pool
+// lifecycle (submit/cancel/pop/host-death/backpressure/retry-
+// spawn), same SSE/provider-stream settlement (through the
+// stream crate's framing, exactly as the OCaml delegates to
+// Stream), same debug-log lines.
+//
+// Host faces are injected through PtWorld (TODO(G300); the
+// differential oracle scripts the same facts against the
+// real OCaml):
+//   - clock: now_s (f64 seconds) advanced by poll delays, so
+//     deadline arithmetic matches Unix.gettimeofday outcomes;
+//     parse_http_date is computed arithmetically as UTC epoch
+//     (the OCaml mktime/gmtime correction cancels the local
+//     offset; DST-gap normalization is TODO(G301)).
+//   - poll sources: spawn engines consume PtPollStep scripts
+//     (delay + Data/Eof/Again/Failed), the pooled engine
+//     consumes host frame bytes (PtHostStep) through the same
+//     pool_reader demultiplexing the OCaml runs on its reader
+//     thread; steps exhausted reads as EOF (spawn) / host EOF
+//     (pool). Exit status + stderr text are scripted facts.
+//   - environment: OPENCODE_SQREQUEST_HOST / OPENCODE_SIMULATE
+//     / OPENCODE_DRIVE values, Sqrequest mode+find result,
+//     Debug_log enabled flag + recorded lines, Random state
+//     (OCaml Random ported exactly: lagged-Fibonacci state with
+//     MD5 seed expansion, so trace_headers match bit for bit).
+//   - subprocess facts: spawn failure (errno text), config fd
+//     number, body-write outcomes; compression outcome
+//     (Request_encoding.compress success/failure is scripted,
+//     TODO(G302)); Simulated_provider outcome scripted.
+//   - provider parsers (Provider_openai / Provider_anthropic
+//     step/finish) are scripted by payload prefix, the same
+//     script the oracle stubs implement (TODO(G303)).
+//
+// Exceptions become result kinds: Interrupted_stream and
+// Stop_stream unwind run_source exactly as the OCaml exception
+// path (abort + finish, then propagate); the caller-visible
+// outcome is PtStreamOut.kind (0 result, 1 interrupted,
+// 2 stop-stream, 3 provider-error payload).
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../provider_error/src/provider_error.sla";
+@import "../../stream/src/stream.sla";
+@import "../../sqrequest/src/sqrequest.sla";
+@import "../../debug_log/src/debug_log.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+
+// ---------- small helpers ----------
+
+fn pt_s(s: string) -> Str { return str_from_string(s); }
+
+fn pt_len(s: Str) -> i64 { return s.len as i64; }
+
+fn pt_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+
+fn pt_sub(s: Str, start: i64, n: i64) -> Str { return str_sub(s, start as u64, n as u64); }
+
+fn pt_byte_str(c: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(c as u8);
+    return str_from_vec(out);
+}
+
+fn pt_int_str(v: i64) -> Str {
+    if v == 0 { return pt_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Str = pt_s("");
+    while n > 0 {
+        out = str_cat(pt_byte_str(48 + (n % 10)), out);
+        n = n / 10;
+    }
+    if neg { return str_cat(pt_s("-"), out); };
+    return out;
+}
+
+fn pt_cat3(a: Str, b: Str, c: Str) -> Str { return str_cat(str_cat(a, b), c); }
+
+fn pt_cat4(a: Str, b: Str, c: Str, d: Str) -> Str { return str_cat(pt_cat3(a, b, c), d); }
+
+fn pt_cat5(a: Str, b: Str, c: Str, d: Str, e: Str) -> Str { return str_cat(pt_cat4(a, b, c, d), e); }
+
+fn pt_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+fn pt_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < pt_len(s) {
+        out.push(pt_lower_byte(pt_byte(s, i)) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// OCaml String.trim space set: ' ' \012 \n \r \t (not \011).
+fn pt_is_trim_space(b: i64) -> bool {
+    return b == 32 || b == 12 || b == 10 || b == 13 || b == 9;
+}
+
+fn pt_trim(s: Str) -> Str {
+    let lo: i64 = 0;
+    while lo < pt_len(s) && pt_is_trim_space(pt_byte(s, lo)) { lo = lo + 1; }
+    let hi: i64 = pt_len(s);
+    while hi > lo && pt_is_trim_space(pt_byte(s, hi - 1)) { hi = hi - 1; }
+    return pt_sub(s, lo, hi - lo);
+}
+
+fn pt_contains_sub(haystack: Str, needle: Str) -> bool {
+    let ln: i64 = pt_len(needle);
+    let lh: i64 = pt_len(haystack);
+    if ln == 0 { return true; };
+    let i: i64 = 0;
+    while i + ln <= lh {
+        if str_equal(pt_sub(haystack, i, ln), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Provider_openai.contains_ci.
+fn pt_contains_ci(haystack: Str, needle: Str) -> bool {
+    return pt_contains_sub(pt_lower(haystack), pt_lower(needle));
+}
+
+fn pt_index_opt(s: Str, byte: i64) -> i64 {
+    let i: i64 = 0;
+    while i < pt_len(s) {
+        if pt_byte(s, i) == byte { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pt_rindex_opt(s: Str, byte: i64) -> i64 {
+    let i: i64 = pt_len(s) - 1;
+    while i >= 0 {
+        if pt_byte(s, i) == byte { return i; };
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+fn pt_split_char(s: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < pt_len(s) {
+        if pt_byte(s, i) == byte {
+            out.push(pt_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(pt_sub(s, start, pt_len(s) - start));
+    return out;
+}
+
+fn pt_join(sep: Str, parts: &Vec<Str>) -> Str {
+    let out: Str = pt_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- float helpers ----------
+
+fn pt_f64_is_finite(x: f64) -> bool {
+    let bits: u64 = f64_to_bits(x);
+    return ((bits >> 52) & 2047) != 2047;
+}
+
+fn pt_f64_is_nan(x: f64) -> bool {
+    let bits: u64 = f64_to_bits(x);
+    return ((bits >> 52) & 2047) == 2047 && (bits & 4503599627370495) != 0;
+}
+
+// ceil for the ranges this module uses (retry-after clamp and
+// retry delay): exact for |x| < 2^53.
+fn pt_f64_ceil(x: f64) -> f64 {
+    if !pt_f64_is_finite(x) { return x; };
+    let bits: u64 = f64_to_bits(x);
+    let exp_field: i64 = ((bits >> 52) & 2047) as i64;
+    if exp_field >= 1075 { return x; };
+    let neg: bool = (bits >> 63) == 1;
+    let t: i64 = pt_int_of_float_trunc(x);
+    let tf: f64 = t as f64;
+    if tf == x { return x; };
+    if neg { return tf; };
+    return tf + 1.0;
+}
+
+// int_of_float truncation, exact for |x| < 2^63 (callers clamp
+// or keep magnitudes small first).
+fn pt_int_of_float_trunc(x: f64) -> i64 {
+    let bits: u64 = f64_to_bits(x);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    if exp_field == 2047 { return 0; };
+    let neg: bool = (bits >> 63) == 1;
+    let mant: u64 = bits & 4503599627370495;
+    let e: i64 = exp_field as i64 - 1075;
+    let m: u64 = mant;
+    if exp_field != 0 { m = mant + 4503599627370496; };
+    let mag: u64 = 0;
+    if e >= 0 {
+        mag = m << (e as u64);
+    } else {
+        let shift: i64 = 0 - e;
+        if shift < 64 { mag = m >> (shift as u64); };
+    };
+    if neg { return 0 - (mag as i64); };
+    return mag as i64;
+}
+
+// OCaml polymorphic min/max on floats: min a b = if a <= b
+// then a else b; max a b = if a >= b then a else b (NaN
+// propagates through the else branch).
+fn pt_f64_min(a: f64, b: f64) -> f64 {
+    if a <= b { return a; };
+    return b;
+}
+
+fn pt_f64_max(a: f64, b: f64) -> f64 {
+    if a >= b { return a; };
+    return b;
+}
+
+// OCaml float_of_string_opt (stream crate port, exact bits).
+fn pt_float_of_string_opt(s: Str) -> StParseF {
+    return st_float_of_string(s);
+}
+
+// ---------- OCaml Random (exact port) ----------
+
+struct PtRandom {
+    st: Vec<i64>,
+    idx: i64,
+}
+
+fn pt_md5_k_lo(i: i64) -> u64 {
+    let t: Vec<u64> = Vec::new();
+    t.push(3614090360 as u64);
+    t.push(3905402710 as u64);
+    t.push(606105819 as u64);
+    t.push(3250441966 as u64);
+    t.push(4118548399 as u64);
+    t.push(1200080426 as u64);
+    t.push(2821735955 as u64);
+    t.push(4249261313 as u64);
+    t.push(1770035416 as u64);
+    t.push(2336552879 as u64);
+    t.push(4294925233 as u64);
+    t.push(2304563134 as u64);
+    t.push(1804603682 as u64);
+    t.push(4254626195 as u64);
+    t.push(2792965006 as u64);
+    t.push(1236535329 as u64);
+    t.push(4129170786 as u64);
+    t.push(3225465664 as u64);
+    t.push(643717713 as u64);
+    t.push(3921069994 as u64);
+    t.push(3593408605 as u64);
+    t.push(38016083 as u64);
+    t.push(3634488961 as u64);
+    t.push(3889429448 as u64);
+    t.push(568446438 as u64);
+    t.push(3275163606 as u64);
+    t.push(4107603335 as u64);
+    t.push(1163531501 as u64);
+    t.push(2850285829 as u64);
+    t.push(4243563512 as u64);
+    t.push(1735328473 as u64);
+    t.push(2368359562 as u64);
+    return t[i - 0];
+}
+
+fn pt_md5_k_hi(i: i64) -> u64 {
+    let t: Vec<u64> = Vec::new();
+    t.push(4294588738 as u64);
+    t.push(2272392833 as u64);
+    t.push(1839030562 as u64);
+    t.push(4259657740 as u64);
+    t.push(2763975236 as u64);
+    t.push(1272893353 as u64);
+    t.push(4139469664 as u64);
+    t.push(3200236656 as u64);
+    t.push(681279174 as u64);
+    t.push(3936430074 as u64);
+    t.push(3572445317 as u64);
+    t.push(76029189 as u64);
+    t.push(3654602809 as u64);
+    t.push(3873151461 as u64);
+    t.push(530742520 as u64);
+    t.push(3299628645 as u64);
+    t.push(4096336452 as u64);
+    t.push(1126891415 as u64);
+    t.push(2878612391 as u64);
+    t.push(4237533241 as u64);
+    t.push(1700485571 as u64);
+    t.push(2399980690 as u64);
+    t.push(4293915773 as u64);
+    t.push(2240044497 as u64);
+    t.push(1873313359 as u64);
+    t.push(4264355552 as u64);
+    t.push(2734768916 as u64);
+    t.push(1309151649 as u64);
+    t.push(4149444226 as u64);
+    t.push(3174756917 as u64);
+    t.push(718787259 as u64);
+    t.push(3951481745 as u64);
+    return t[i - 32];
+}
+
+fn pt_md5_k(i: i64) -> u64 {
+    if i >= 32 { return pt_md5_k_hi(i); };
+    return pt_md5_k_lo(i);
+}
+
+fn pt_md5_s_lo(i: i64) -> i64 {
+    let t: Vec<i64> = Vec::new();
+    t.push(7);
+    t.push(12);
+    t.push(17);
+    t.push(22);
+    t.push(7);
+    t.push(12);
+    t.push(17);
+    t.push(22);
+    t.push(7);
+    t.push(12);
+    t.push(17);
+    t.push(22);
+    t.push(7);
+    t.push(12);
+    t.push(17);
+    t.push(22);
+    t.push(5);
+    t.push(9);
+    t.push(14);
+    t.push(20);
+    t.push(5);
+    t.push(9);
+    t.push(14);
+    t.push(20);
+    t.push(5);
+    t.push(9);
+    t.push(14);
+    t.push(20);
+    t.push(5);
+    t.push(9);
+    t.push(14);
+    t.push(20);
+    return t[i - 0];
+}
+
+fn pt_md5_s_hi(i: i64) -> i64 {
+    let t: Vec<i64> = Vec::new();
+    t.push(4);
+    t.push(11);
+    t.push(16);
+    t.push(23);
+    t.push(4);
+    t.push(11);
+    t.push(16);
+    t.push(23);
+    t.push(4);
+    t.push(11);
+    t.push(16);
+    t.push(23);
+    t.push(4);
+    t.push(11);
+    t.push(16);
+    t.push(23);
+    t.push(6);
+    t.push(10);
+    t.push(15);
+    t.push(21);
+    t.push(6);
+    t.push(10);
+    t.push(15);
+    t.push(21);
+    t.push(6);
+    t.push(10);
+    t.push(15);
+    t.push(21);
+    t.push(6);
+    t.push(10);
+    t.push(15);
+    t.push(21);
+    return t[i - 32];
+}
+
+fn pt_md5_s(i: i64) -> i64 {
+    if i >= 32 { return pt_md5_s_hi(i); };
+    return pt_md5_s_lo(i);
+}
+
+fn pt_rotl32(x: u64, s: i64) -> u64 {
+    return ((x << (s as u64)) | (x >> ((32 - s) as u64))) & 4294967295;
+}
+
+// MD5 digest first-4-bytes little-endian extract (Digest.string
+// then Char.code d[0] + d[1]<<8 + d[2]<<16 + d[3]<<24).
+fn pt_md5_extract(input: Str) -> i64 {
+    let n: i64 = pt_len(input);
+    let total: i64 = ((n + 8) / 64 + 1) * 64;
+    let msg: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n { msg.push(pt_byte(input, i) as u8); i = i + 1; }
+    msg.push(128 as u8);
+    i = n + 1;
+    while i < total - 8 { msg.push(0 as u8); i = i + 1; }
+    let bitlen: u64 = (n as u64) * 8;
+    let j: i64 = 0;
+    while j < 8 { msg.push(((bitlen >> ((j * 8) as u64)) & 255) as u8); j = j + 1; }
+    let a0: u64 = 1732584193;
+    let b0: u64 = 4023233417;
+    let c0: u64 = 2562383102;
+    let d0: u64 = 271733878;
+    let block: i64 = 0;
+    while block < total / 64 {
+        let a: u64 = a0;
+        let b: u64 = b0;
+        let c: u64 = c0;
+        let d: u64 = d0;
+        let k: i64 = 0;
+        while k < 64 {
+            let f: u64 = 0;
+            let g: i64 = 0;
+            if k < 16 {
+                f = (b & c) | ((b ^ 4294967295) & d);
+                g = k;
+            } else if k < 32 {
+                f = (d & b) | ((d ^ 4294967295) & c);
+                g = (5 * k + 1) % 16;
+            } else if k < 48 {
+                f = b ^ c ^ d;
+                g = (3 * k + 5) % 16;
+            } else {
+                f = c ^ (b | (d ^ 4294967295));
+                g = (7 * k) % 16;
+            };
+            f = f & 4294967295;
+            let base: i64 = block * 64 + g * 4;
+            let word: u64 = (msg[base] as u64) | ((msg[base + 1] as u64) << 8) | ((msg[base + 2] as u64) << 16) | ((msg[base + 3] as u64) << 24);
+            let sum: u64 = (a + f + pt_md5_k(k) + word) & 4294967295;
+            let nb: u64 = (b + pt_rotl32(sum, pt_md5_s(k))) & 4294967295;
+            a = d;
+            d = c;
+            c = b;
+            b = nb;
+            k = k + 1;
+        }
+        a0 = (a0 + a) & 4294967295;
+        b0 = (b0 + b) & 4294967295;
+        c0 = (c0 + c) & 4294967295;
+        d0 = (d0 + d) & 4294967295;
+        block = block + 1;
+    }
+    return (a0 & 4294967295) as i64;
+}
+
+fn pt_random_init(seed: i64) -> PtRandom {
+    let st: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < 55 { st.push(i); i = i + 1; }
+    let accu: Str = pt_s("x");
+    i = 0;
+    while i <= 54 + 55 {
+        let j: i64 = i % 55;
+        accu = pt_md5_digest_str(str_cat(accu, pt_int_str(seed)));
+        let ext: i64 = pt_md5_extract_of_digest(&accu);
+        st[j] = (st[j] ^ ext) & 1073741823;
+        i = i + 1;
+    }
+    return PtRandom { st: st, idx: 0 };
+}
+
+// Full MD5 digest as a 16-byte Str (Digest.string).
+fn pt_md5_digest_str(input: Str) -> Str {
+    let n: i64 = pt_len(input);
+    let total: i64 = ((n + 8) / 64 + 1) * 64;
+    let msg: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n { msg.push(pt_byte(input, i) as u8); i = i + 1; }
+    msg.push(128 as u8);
+    i = n + 1;
+    while i < total - 8 { msg.push(0 as u8); i = i + 1; }
+    let bitlen: u64 = (n as u64) * 8;
+    let j: i64 = 0;
+    while j < 8 { msg.push(((bitlen >> ((j * 8) as u64)) & 255) as u8); j = j + 1; }
+    let a0: u64 = 1732584193;
+    let b0: u64 = 4023233417;
+    let c0: u64 = 2562383102;
+    let d0: u64 = 271733878;
+    let block: i64 = 0;
+    while block < total / 64 {
+        let a: u64 = a0;
+        let b: u64 = b0;
+        let c: u64 = c0;
+        let d: u64 = d0;
+        let k: i64 = 0;
+        while k < 64 {
+            let f: u64 = 0;
+            let g: i64 = 0;
+            if k < 16 {
+                f = (b & c) | ((b ^ 4294967295) & d);
+                g = k;
+            } else if k < 32 {
+                f = (d & b) | ((d ^ 4294967295) & c);
+                g = (5 * k + 1) % 16;
+            } else if k < 48 {
+                f = b ^ c ^ d;
+                g = (3 * k + 5) % 16;
+            } else {
+                f = c ^ (b | (d ^ 4294967295));
+                g = (7 * k) % 16;
+            };
+            f = f & 4294967295;
+            let base: i64 = block * 64 + g * 4;
+            let word: u64 = (msg[base] as u64) | ((msg[base + 1] as u64) << 8) | ((msg[base + 2] as u64) << 16) | ((msg[base + 3] as u64) << 24);
+            let sum: u64 = (a + f + pt_md5_k(k) + word) & 4294967295;
+            let nb: u64 = (b + pt_rotl32(sum, pt_md5_s(k))) & 4294967295;
+            a = d;
+            d = c;
+            c = b;
+            b = nb;
+            k = k + 1;
+        }
+        a0 = (a0 + a) & 4294967295;
+        b0 = (b0 + b) & 4294967295;
+        c0 = (c0 + c) & 4294967295;
+        d0 = (d0 + d) & 4294967295;
+        block = block + 1;
+    }
+    let out: Vec<u8> = Vec::new();
+    let words: Vec<u64> = Vec::new();
+    words.push(a0); words.push(b0); words.push(c0); words.push(d0);
+    let w: i64 = 0;
+    while w < 4 {
+        let jj: i64 = 0;
+        while jj < 4 { out.push(((words[w] >> ((jj * 8) as u64)) & 255) as u8); jj = jj + 1; }
+        w = w + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pt_md5_extract_of_digest(d: &Str) -> i64 {
+    return pt_byte(d, 0) + (pt_byte(d, 1) << 8) + (pt_byte(d, 2) << 16) + (pt_byte(d, 3) << 24);
+}
+
+fn pt_random_bits(r: &PtRandom) -> i64 {
+    r.idx = (r.idx + 1) % 55;
+    let curval: i64 = r.st[r.idx];
+    let newval: i64 = r.st[(r.idx + 24) % 55] + (curval ^ ((curval >> 25) & 31));
+    let newval30: i64 = newval & 1073741823;
+    r.st[r.idx] = newval30;
+    return newval30;
+}
+
+fn pt_random_int(r: &PtRandom, bound: i64) -> i64 {
+    let done: bool = false;
+    let out: i64 = 0;
+    while !done {
+        let b: i64 = pt_random_bits(r);
+        let v: i64 = b % bound;
+        if b - v > 1073741823 - bound + 1 {
+            done = false;
+        } else {
+            out = v;
+            done = true;
+        };
+    }
+    return out;
+}
+
+// ---------- types ----------
+
+struct PtHeader {
+    name: Str,
+    value: Str,
+}
+
+struct PtTimeouts {
+    total_ms: Option<i64>,
+    headers_ms: Option<i64>,
+    chunk_ms: Option<i64>,
+}
+
+// kind: 0 No_auth, 1 Bearer(key), 2 Header(header,key),
+// 3 Api_key{header,prefix,key}
+struct PtAuth {
+    kind: i64,
+    header: Str,
+    prefix: Str,
+    key: Str,
+}
+
+struct PtRequest {
+    url: Str,
+    body: Str,
+    headers: Vec<PtHeader>,
+    auth: PtAuth,
+    timeouts: PtTimeouts,
+    curl_path: Str,
+    method_: Str,
+    content_type: Str,
+    encoding: Option<i64>,
+}
+
+struct PtHttp {
+    url: Str,
+    status: i64,
+    headers: Vec<PtHeader>,
+}
+
+struct PtError {
+    message: Str,
+    problem: Str,
+    status: Option<i64>,
+    code: Option<Str>,
+    retry_after_ms: Option<i64>,
+    retryable: bool,
+    scope: Option<Str>,
+    timeout_ms: Option<i64>,
+    headers: Vec<PtHeader>,
+    body: Option<Str>,
+    http: Option<PtHttp>,
+    cause: Option<Str>,
+    delivery: Option<Str>,
+    operation: Option<Str>,
+}
+
+struct PtInfo {
+    status: i64,
+    headers: Vec<PtHeader>,
+}
+
+struct PtResult {
+    ok: bool,
+    info: PtInfo,
+    error: PtError,
+}
+
+struct PtHeadersResult {
+    ok: bool,
+    headers: Vec<PtHeader>,
+    error: PtError,
+}
+
+fn pt_default_headers_timeout_ms() -> i64 { return 300000; }
+fn pt_default_chunk_timeout_ms() -> i64 { return 900000; }
+fn pt_max_retries() -> i64 { return 10; }
+fn pt_max_timeout_retries() -> i64 { return 3; }
+fn pt_retry_after_max_ms() -> i64 { return 900000; }
+fn pt_max_body_chars() -> i64 { return 2000; }
+fn pt_pool_max_active() -> i64 { return 8; }
+fn pt_pool_queue_cap() -> i64 { return 4194304; }
+
+fn pt_default_timeouts() -> PtTimeouts {
+    return PtTimeouts { total_ms: None, headers_ms: Some(pt_default_headers_timeout_ms()), chunk_ms: Some(pt_default_chunk_timeout_ms()) };
+}
+
+fn pt_timeouts_of_total(total_ms: i64) -> PtTimeouts {
+    let t: PtTimeouts = pt_default_timeouts();
+    if total_ms == 0 { t.total_ms = None; } else { t.total_ms = Some(total_ms); };
+    return t;
+}
+
+fn pt_no_auth() -> PtAuth { return PtAuth { kind: 0, header: pt_s(""), prefix: pt_s(""), key: pt_s("") }; }
+
+fn pt_api_key(has_header: bool, header: Str, has_prefix: bool, prefix: Str, key: Str) -> PtAuth {
+    let h: Str = pt_s("authorization");
+    if has_header { h = header; };
+    let p: Str = pt_s("");
+    if has_prefix {
+        p = prefix;
+    } else if str_equal(pt_lower(h), pt_s("authorization")) {
+        p = pt_s("Bearer ");
+    };
+    return PtAuth { kind: 3, header: h, prefix: p, key: key };
+}
+
+fn pt_openai_auth(key: Str) -> PtAuth { return pt_api_key(false, pt_s(""), false, pt_s(""), key); }
+
+fn pt_anthropic_auth(key: Str) -> PtAuth { return pt_api_key(true, pt_s("x-api-key"), false, pt_s(""), key); }
+
+fn pt_bearer(key: Str) -> PtAuth { return PtAuth { kind: 1, header: pt_s(""), prefix: pt_s(""), key: key }; }
+
+fn pt_header_auth(name: Str, key: Str) -> PtAuth { return PtAuth { kind: 2, header: name, prefix: pt_s(""), key: key }; }
+
+// Ai_core.sanitize_surrogates (exact port).
+fn pt_add_utf8(out: &Vec<u8>, cp: i64) {
+    if cp < 128 {
+        out.push(cp as u8);
+    } else if cp < 2048 {
+        out.push((192 | (cp >> 6)) as u8);
+        out.push((128 | (cp & 63)) as u8);
+    } else if cp < 65536 {
+        out.push((224 | (cp >> 12)) as u8);
+        out.push((128 | ((cp >> 6) & 63)) as u8);
+        out.push((128 | (cp & 63)) as u8);
+    } else {
+        out.push((240 | (cp >> 18)) as u8);
+        out.push((128 | ((cp >> 12) & 63)) as u8);
+        out.push((128 | ((cp >> 6) & 63)) as u8);
+        out.push((128 | (cp & 63)) as u8);
+    };
+}
+
+struct PtDecode {
+    ok: bool,
+    cp: i64,
+    width: i64,
+}
+
+fn pt_sanitize_decode(s: Str, i: i64) -> PtDecode {
+    let len: i64 = pt_len(s);
+    let b0: i64 = pt_byte(s, i);
+    if b0 < 128 { return PtDecode { ok: true, cp: b0, width: 1 }; };
+    if (b0 & 224) == 192 && i + 1 < len {
+        return PtDecode { ok: true, cp: ((b0 & 31) << 6) | (pt_byte(s, i + 1) & 63), width: 2 };
+    };
+    if (b0 & 240) == 224 && i + 2 < len {
+        return PtDecode { ok: true, cp: ((b0 & 15) << 12) | ((pt_byte(s, i + 1) & 63) << 6) | (pt_byte(s, i + 2) & 63), width: 3 };
+    };
+    if (b0 & 248) == 240 && i + 3 < len {
+        return PtDecode { ok: true, cp: ((b0 & 7) << 18) | ((pt_byte(s, i + 1) & 63) << 12) | ((pt_byte(s, i + 2) & 63) << 6) | (pt_byte(s, i + 3) & 63), width: 4 };
+    };
+    return PtDecode { ok: false, cp: 0, width: 0 };
+}
+
+fn pt_sanitize_surrogates(s: Str) -> Str {
+    let len: i64 = pt_len(s);
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len {
+        let d: PtDecode = pt_sanitize_decode(s, i);
+        if !d.ok {
+            out.push(pt_byte(s, i) as u8);
+            i = i + 1;
+        } else if d.cp >= 55296 && d.cp <= 56319 {
+            let handled: bool = false;
+            if i + d.width < len {
+                let d2: PtDecode = pt_sanitize_decode(s, i + d.width);
+                if d2.ok && d2.cp >= 56320 && d2.cp <= 57343 {
+                    pt_add_utf8(&out, 65536 + ((d.cp - 55296) << 10) + (d2.cp - 56320));
+                    i = i + d.width + d2.width;
+                    handled = true;
+                };
+            };
+            if !handled {
+                pt_add_utf8(&out, 65533);
+                i = i + d.width;
+            };
+        } else if d.cp >= 56320 && d.cp <= 57343 {
+            pt_add_utf8(&out, 65533);
+            i = i + d.width;
+        } else {
+            let j: i64 = 0;
+            while j < d.width { out.push(pt_byte(s, i + j) as u8); j = j + 1; }
+            i = i + d.width;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn pt_make_request(url: Str, body: Str, headers: Vec<PtHeader>, auth: PtAuth, timeouts: PtTimeouts, curl_path: Str, method_: Str, content_type: Str, encoding: Option<i64>) -> PtRequest {
+    let b: Str = body;
+    if str_equal(content_type, pt_s("application/json")) {
+        let sanitized: Str = pt_sanitize_surrogates(body);
+        if !str_equal(sanitized, body) { b = sanitized; };
+    };
+    return PtRequest { url: url, body: b, headers: headers, auth: auth, timeouts: timeouts, curl_path: curl_path, method_: method_, content_type: content_type, encoding: encoding };
+}
+
+fn pt_default_request(url: Str, body: Str) -> PtRequest {
+    return pt_make_request(url, body, Vec::new(), pt_no_auth(), pt_default_timeouts(), pt_s("curl"), pt_s("POST"), pt_s("application/json"), None);
+}
+
+fn pt_empty_error() -> PtError {
+    return PtError { message: pt_s(""), problem: pt_s(""), status: None, code: None, retry_after_ms: None, retryable: false, scope: None, timeout_ms: None, headers: Vec::new(), body: None, http: None, cause: None, delivery: None, operation: None };
+}
+
+fn pt_make_error(message: Str, problem: Str) -> PtError {
+    let e: PtError = pt_empty_error();
+    e.message = message;
+    e.problem = problem;
+    return e;
+}
+
+fn pt_ok_result(status: i64, headers: Vec<PtHeader>) -> PtResult {
+    return PtResult { ok: true, info: PtInfo { status: status, headers: headers }, error: pt_empty_error() };
+}
+
+fn pt_err_result(e: PtError) -> PtResult {
+    return PtResult { ok: false, info: PtInfo { status: 0, headers: Vec::new() }, error: e };
+}
+
+fn pt_clone_headers(headers: &Vec<PtHeader>) -> Vec<PtHeader> {
+    let out: Vec<PtHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        out.push(PtHeader { name: headers[i].name, value: headers[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_clone_request(r: &PtRequest) -> PtRequest {
+    return PtRequest { url: r.url, body: r.body, headers: pt_clone_headers(&r.headers), auth: PtAuth { kind: r.auth.kind, header: r.auth.header, prefix: r.auth.prefix, key: r.auth.key }, timeouts: PtTimeouts { total_ms: r.timeouts.total_ms, headers_ms: r.timeouts.headers_ms, chunk_ms: r.timeouts.chunk_ms }, curl_path: r.curl_path, method_: r.method_, content_type: r.content_type, encoding: r.encoding };
+}
+
+// ---------- header helpers ----------
+
+fn pt_header_value(name: Str, headers: &Vec<PtHeader>) -> Option<Str> {
+    let lname: Str = pt_lower(name);
+    let i: i64 = 0;
+    while i < len(headers) {
+        if str_equal(pt_lower(headers[i].name), lname) {
+            return Some(pt_trim(headers[i].value));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn pt_set_header(headers: &Vec<PtHeader>, name: Str, value: Str) -> Vec<PtHeader> {
+    let lower: Str = pt_lower(name);
+    let out: Vec<PtHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        if !str_equal(pt_lower(headers[i].name), lower) {
+            out.push(PtHeader { name: headers[i].name, value: headers[i].value });
+        };
+        i = i + 1;
+    }
+    out.push(PtHeader { name: name, value: value });
+    return out;
+}
+
+fn pt_secret_error(key: Str) -> Option<PtError> {
+    if pt_len(key) == 0 {
+        let e: PtError = pt_make_error(pt_s("Missing auth credential: apiKey"), pt_s("auth"));
+        e.delivery = Some(pt_s("not-sent"));
+        e.operation = Some(pt_s("request"));
+        return Some(e);
+    };
+    if str_equal(key, pt_s("<redacted>")) {
+        let e2: PtError = pt_make_error(pt_s("The API key is the \"<redacted>\" placeholder a printed key leaves"), pt_s("auth"));
+        e2.delivery = Some(pt_s("not-sent"));
+        e2.operation = Some(pt_s("request"));
+        return Some(e2);
+    };
+    return None;
+}
+
+fn pt_auth_apply(request: &PtRequest, name: Str, value: Str, key: Str) -> PtHeadersResult {
+    let se: Option<PtError> = pt_secret_error(key);
+    match se {
+        Some(e) => { return PtHeadersResult { ok: false, headers: Vec::new(), error: e }; },
+        None => { },
+    }
+    return PtHeadersResult { ok: true, headers: pt_set_header(&request.headers, name, value), error: pt_empty_error() };
+}
+
+fn pt_auth_headers(request: &PtRequest) -> PtHeadersResult {
+    if request.auth.kind == 0 {
+        return PtHeadersResult { ok: true, headers: pt_clone_headers(&request.headers), error: pt_empty_error() };
+    };
+    if request.auth.kind == 1 {
+        return pt_auth_apply(request, pt_s("authorization"), str_cat(pt_s("Bearer "), request.auth.key), request.auth.key);
+    };
+    if request.auth.kind == 2 {
+        return pt_auth_apply(request, request.auth.header, request.auth.key, request.auth.key);
+    };
+    return pt_auth_apply(request, request.auth.header, str_cat(request.auth.prefix, request.auth.key), request.auth.key);
+}
+
+// ---------- retry-after ----------
+
+fn pt_clamp_retry_after(ms: f64) -> i64 {
+    let v: f64 = pt_f64_min(9007199254740991.0, pt_f64_max(0.0, pt_f64_ceil(ms)));
+    return pt_int_of_float_trunc(v);
+}
+
+fn pt_month_of_name(name: Str) -> i64 {
+    if str_equal(name, pt_s("Jan")) { return 0; };
+    if str_equal(name, pt_s("Feb")) { return 1; };
+    if str_equal(name, pt_s("Mar")) { return 2; };
+    if str_equal(name, pt_s("Apr")) { return 3; };
+    if str_equal(name, pt_s("May")) { return 4; };
+    if str_equal(name, pt_s("Jun")) { return 5; };
+    if str_equal(name, pt_s("Jul")) { return 6; };
+    if str_equal(name, pt_s("Aug")) { return 7; };
+    if str_equal(name, pt_s("Sep")) { return 8; };
+    if str_equal(name, pt_s("Oct")) { return 9; };
+    if str_equal(name, pt_s("Nov")) { return 10; };
+    if str_equal(name, pt_s("Dec")) { return 11; };
+    return 0 - 1;
+}
+
+// days from civil (Howard Hinnant), proleptic Gregorian.
+fn pt_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = y_in;
+    if m <= 2 { y = y - 1; };
+    let era: i64 = 0;
+    if y >= 0 { era = y / 400; } else { era = (y - 399) / 400; };
+    let yoe: i64 = y - era * 400;
+    let mp: i64 = 0;
+    if m > 2 { mp = m - 3; } else { mp = m + 9; };
+    let doy: i64 = (153 * mp + 2) / 5 + d - 1;
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+struct PtOptF64 {
+    has: bool,
+    bits: u64,
+}
+
+// IMF-fixdate -> epoch seconds (UTC arithmetic; the OCaml
+// mktime/gmtime correction cancels the local offset).
+// TODO(G301): DST-gap mktime normalization not modeled.
+fn pt_parse_http_date(value: Str) -> PtOptF64 {
+    let parts_all: Vec<Str> = pt_split_char(value, 32);
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(parts_all) {
+        if pt_len(parts_all[i]) > 0 { parts.push(parts_all[i]); };
+        i = i + 1;
+    }
+    if len(parts) != 6 { return PtOptF64 { has: false, bits: 0 }; };
+    let time_parts: Vec<Str> = pt_split_char(parts[4], 58);
+    if len(time_parts) != 3 { return PtOptF64 { has: false, bits: 0 }; };
+    let s_sec: SqOptI64 = sq_int_of_string_opt(time_parts[2]);
+    let s_min: SqOptI64 = sq_int_of_string_opt(time_parts[1]);
+    let s_hour: SqOptI64 = sq_int_of_string_opt(time_parts[0]);
+    let s_day: SqOptI64 = sq_int_of_string_opt(parts[1]);
+    let s_year: SqOptI64 = sq_int_of_string_opt(parts[3]);
+    if !s_sec.has || !s_min.has || !s_hour.has || !s_day.has || !s_year.has {
+        return PtOptF64 { has: false, bits: 0 };
+    };
+    let mon: i64 = pt_month_of_name(parts[2]);
+    if mon < 0 { return PtOptF64 { has: false, bits: 0 }; };
+    let days: i64 = pt_days_from_civil(s_year.value, mon + 1, 1) + (s_day.value - 1);
+    let secs: i64 = days * 86400 + s_hour.value * 3600 + s_min.value * 60 + s_sec.value;
+    return PtOptF64 { has: true, bits: f64_to_bits(secs as f64) };
+}
+
+fn pt_retry_after_of_millis(raw: Str) -> Option<i64> {
+    let p: StParseF = pt_float_of_string_opt(raw);
+    if p.ok {
+        let ms: f64 = f64_from_bits(p.bits);
+        if pt_f64_is_finite(ms) { return Some(pt_clamp_retry_after(ms)); };
+    };
+    return None;
+}
+
+fn pt_retry_after_of_value(value: Str, now: f64) -> Option<i64> {
+    let p: StParseF = pt_float_of_string_opt(value);
+    if p.ok {
+        let seconds: f64 = f64_from_bits(p.bits);
+        if pt_f64_is_finite(seconds) { return Some(pt_clamp_retry_after(seconds * 1000.0)); };
+    };
+    let date: PtOptF64 = pt_parse_http_date(value);
+    if date.has { return Some(pt_clamp_retry_after((f64_from_bits(date.bits) - now) * 1000.0)); };
+    return None;
+}
+
+fn pt_retry_after_ms(now: f64, headers: &Vec<PtHeader>) -> Option<i64> {
+    let ms_raw: Option<Str> = pt_header_value(pt_s("retry-after-ms"), headers);
+    match ms_raw {
+        Some(raw) => {
+            let v: Option<i64> = pt_retry_after_of_millis(raw);
+            match v {
+                Some(x) => { return Some(x); },
+                None => { },
+            }
+        },
+        None => { },
+    }
+    let ra: Option<Str> = pt_header_value(pt_s("retry-after"), headers);
+    match ra {
+        Some(value) => { return pt_retry_after_of_value(value, now); },
+        None => { return None; },
+    }
+    return None;
+}
+
+// ---------- retry policy ----------
+
+fn pt_certificate_failure(message: Str, code: Option<Str>) -> bool {
+    let code_str: Str = pt_s("");
+    match code {
+        Some(c) => { code_str = c; },
+        None => { },
+    }
+    let text: Str = pt_lower(pt_cat3(code_str, pt_s(" "), message));
+    let needles: Vec<Str> = Vec::new();
+    needles.push(pt_s("err_cert_"));
+    needles.push(pt_s("err_tls_cert_"));
+    needles.push(pt_s("self_signed"));
+    needles.push(pt_s("self-signed"));
+    needles.push(pt_s("self signed"));
+    needles.push(pt_s("unable_to_verify_leaf_signature"));
+    needles.push(pt_s("unable_to_get_issuer_cert"));
+    needles.push(pt_s("cert_has_expired"));
+    needles.push(pt_s("cert_not_yet_valid"));
+    needles.push(pt_s("certificate verify failed"));
+    needles.push(pt_s("certificate chain verification failed"));
+    needles.push(pt_s("certificate does not match host"));
+    needles.push(pt_s("cert_signature_failure"));
+    needles.push(pt_s("cert_revoked"));
+    needles.push(pt_s("hostname_mismatch"));
+    needles.push(pt_s("unknown_ca"));
+    let i: i64 = 0;
+    while i < len(needles) {
+        if pt_contains_ci(text, needles[i]) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pt_retryable_of(problem: Str, status: Option<i64>, headers: &Vec<PtHeader>, message: Str, code: Option<Str>) -> bool {
+    if pt_certificate_failure(message, code) { return false; };
+    if str_equal(problem, pt_s("quota")) {
+        let free: bool = pt_contains_ci(message, pt_s("FreeLimitGoActiveError"));
+        match code {
+            Some(c) => { if pt_contains_ci(c, pt_s("FreeLimitGoActiveError")) { free = true; }; },
+            None => { },
+        }
+        if free { return false; };
+    };
+    let hint: Option<Str> = None;
+    match status {
+        Some(s) => {
+            if s >= 400 { hint = pt_header_value(pt_s("x-should-retry"), headers); };
+        },
+        None => { },
+    }
+    match hint {
+        Some(h) => {
+            if str_equal(h, pt_s("true")) { return true; };
+            if str_equal(h, pt_s("false")) { return false; };
+        },
+        None => { },
+    }
+    if str_equal(problem, pt_s("rate-limit")) || str_equal(problem, pt_s("internal")) || str_equal(problem, pt_s("incomplete-stream")) || str_equal(problem, pt_s("unknown")) || str_equal(problem, pt_s("network")) || str_equal(problem, pt_s("timeout")) {
+        return true;
+    };
+    return false;
+}
+
+fn pt_retry_delay_ms(jitter: f64, attempt: i64, error: &PtError) -> Option<i64> {
+    if attempt < 1 || attempt > pt_max_retries() { return None; };
+    let shift: i64 = attempt - 1;
+    if shift > 3 { shift = 3; };
+    let base: i64 = 2000 << shift;
+    if base > 10000 { base = 10000; };
+    base = pt_int_of_float_trunc(pt_f64_ceil((base as f64) * jitter));
+    let minimum: Option<i64> = None;
+    if str_equal(error.problem, pt_s("rate-limit")) || str_equal(error.problem, pt_s("internal")) {
+        match error.retry_after_ms {
+            Some(ms) => {
+                let capped: i64 = ms;
+                if capped > pt_retry_after_max_ms() { capped = pt_retry_after_max_ms(); };
+                minimum = Some(capped);
+            },
+            None => { },
+        }
+    };
+    match minimum {
+        Some(ms2) => {
+            if ms2 > base { return Some(ms2); };
+            return Some(base);
+        },
+        None => { return Some(base); },
+    }
+    return Some(base);
+}
+
+// ---------- error body message ----------
+
+fn pt_strip_query(u: Str) -> Str {
+    let stop: i64 = pt_len(u);
+    let qi: i64 = pt_index_opt(u, 63);
+    if qi >= 0 && qi < stop { stop = qi; };
+    let hi: i64 = pt_index_opt(u, 35);
+    if hi >= 0 && hi < stop { stop = hi; };
+    return pt_sub(u, 0, stop);
+}
+
+fn pt_request_target(url: Str) -> Str {
+    let scheme_end: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i + 3 <= pt_len(url) && scheme_end < 0 {
+        if str_equal(pt_sub(url, i, 3), pt_s("://")) { scheme_end = i; };
+        i = i + 1;
+    }
+    if scheme_end < 0 { return pt_strip_query(url); };
+    let scheme: Str = pt_lower(pt_sub(url, 0, scheme_end));
+    let rest: Str = pt_sub(url, scheme_end + 3, pt_len(url) - scheme_end - 3);
+    let authority_end: i64 = pt_len(rest);
+    let si: i64 = pt_index_opt(rest, 47);
+    if si >= 0 && si < authority_end { authority_end = si; };
+    let qi: i64 = pt_index_opt(rest, 63);
+    if qi >= 0 && qi < authority_end { authority_end = qi; };
+    let hi: i64 = pt_index_opt(rest, 35);
+    if hi >= 0 && hi < authority_end { authority_end = hi; };
+    let authority: Str = pt_sub(rest, 0, authority_end);
+    let at: i64 = pt_rindex_opt(authority, 64);
+    if at >= 0 { authority = pt_sub(authority, at + 1, pt_len(authority) - at - 1); };
+    if pt_len(authority) == 0 { return pt_strip_query(url); };
+    let path: Str = pt_s("/");
+    if authority_end < pt_len(rest) && pt_byte(rest, authority_end) == 47 {
+        path = pt_strip_query(pt_sub(rest, authority_end, pt_len(rest) - authority_end));
+    };
+    return pt_cat4(scheme, pt_s("://"), authority, path);
+}
+
+fn pt_utf16_length(text: Str) -> i64 {
+    let length: i64 = pt_len(text);
+    let i: i64 = 0;
+    let units: i64 = 0;
+    while i < length {
+        let byte: i64 = pt_byte(text, i);
+        if byte < 128 {
+            i = i + 1;
+            units = units + 1;
+        } else if byte < 224 {
+            i = i + 2;
+            units = units + 1;
+        } else if byte < 240 {
+            i = i + 3;
+            units = units + 1;
+        } else {
+            i = i + 4;
+            units = units + 2;
+        };
+    }
+    return units;
+}
+
+fn pt_utf16_slice(text: Str, max_units: i64) -> Str {
+    let length: i64 = pt_len(text);
+    let i: i64 = 0;
+    let units: i64 = 0;
+    while i < length {
+        let byte: i64 = pt_byte(text, i);
+        let width: i64 = 1;
+        let cost: i64 = 1;
+        if byte < 128 {
+            width = 1; cost = 1;
+        } else if byte < 224 {
+            width = 2; cost = 1;
+        } else if byte < 240 {
+            width = 3; cost = 1;
+        } else {
+            width = 4; cost = 2;
+        };
+        if units + cost > max_units { return pt_sub(text, 0, i); };
+        i = i + width;
+        units = units + cost;
+    }
+    return text;
+}
+
+fn pt_provider_message(method_: Str, url: Str, status: i64, body: Str) -> Str {
+    let fallback: Str = pt_cat3(pt_s("Provider request failed with HTTP "), pt_int_str(status), pt_s(""));
+    let text: Str = pt_trim(body);
+    let pem: Option<Str> = pe_provider_error_message(text);
+    match pem {
+        Some(m) => { return m; },
+        None => { },
+    }
+    let lower: Str = pt_lower(text);
+    let htmlish: bool = pt_len(text) == 0 || pt_starts_with(lower, pt_s("<!doctype")) || pt_starts_with(lower, pt_s("<html"));
+    if htmlish {
+        if pt_len(url) == 0 { return fallback; };
+        return pt_cat5(fallback, pt_s(" ("), method_, pt_s(" "), pt_cat3(pt_request_target(url), pt_s(")"), pt_s("")));
+    };
+    if pt_utf16_length(text) > pt_max_body_chars() {
+        return pt_cat4(fallback, pt_s(": "), pt_utf16_slice(text, pt_max_body_chars()), pt_s("…"));
+    };
+    return pt_cat3(fallback, pt_s(": "), text);
+}
+
+fn pt_starts_with(s: Str, prefix: Str) -> bool {
+    if pt_len(prefix) > pt_len(s) { return false; };
+    return str_equal(pt_sub(s, 0, pt_len(prefix)), prefix);
+}
+
+fn pt_to_pe_headers(headers: &Vec<PtHeader>) -> Vec<PePair> {
+    let out: Vec<PePair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        out.push(pe_pair(headers[i].name, headers[i].value));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_lower_headers(headers: &Vec<PtHeader>) -> Vec<PtHeader> {
+    let out: Vec<PtHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        out.push(PtHeader { name: pt_lower(headers[i].name), value: headers[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+// Stream.Json.parse_opt over Message.json (stream crate), then
+// Provider_openai.field / string_field.
+fn pt_json_field(name: Str, json: &Json) -> Option<Json> {
+    match json {
+        Json::Obj(fields) => {
+            let i: i64 = 0;
+            while i < len(fields) {
+                if str_equal(fields[i].key, name) { return Some(pt_clone_msg_json(&fields[i].value)); };
+                i = i + 1;
+            }
+            return None;
+        },
+        _ => { return None; },
+    }
+    return None;
+}
+
+fn pt_clone_msg_arr(items: &Vec<Json>) -> Json {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(pt_clone_msg_json(&items[i])); i = i + 1; }
+    return Json::Arr(out);
+}
+
+fn pt_clone_msg_obj(fields: &Vec<JsonField>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) { out.push(JsonField { key: fields[i].key, value: pt_clone_msg_json(&fields[i].value) }); i = i + 1; }
+    return Json::Obj(out);
+}
+
+fn pt_clone_msg_json(j: &Json) -> Json {
+    match j {
+        Json::Null => { return Json::Null; },
+        Json::Bool(b) => { return Json::Bool(b); },
+        Json::Int(v) => { return Json::Int(v); },
+        Json::Float(f) => { return Json::Float(f); },
+        Json::Text(s) => { return Json::Text(s); },
+        Json::Arr(items) => { return pt_clone_msg_arr(&items); },
+        Json::Obj(fields) => { return pt_clone_msg_obj(&fields); },
+    }
+    return Json::Null;
+}
+
+fn pt_json_string_field(name: Str, json: &Json) -> Option<Str> {
+    let f: Option<Json> = pt_json_field(name, json);
+    match f {
+        Some(v) => {
+            match v {
+                Json::Text(s) => { return Some(s); },
+                _ => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+struct PtClassified {
+    message: Str,
+    problem: Str,
+    status: Option<i64>,
+    code: Option<Str>,
+    retry_after_ms: Option<i64>,
+    body: Option<Str>,
+    http: Option<PtHttp>,
+    cause: Option<Str>,
+}
+
+// Provider_openai.classify (delegates to Provider_error).
+fn pt_classify(message: Str, status: Option<i64>, code: Option<Str>, raw_body: Option<Str>, url: Option<Str>, headers: Option<Vec<PtHeader>>, retry_after_ms: Option<i64>, cause: Option<Str>) -> PtClassified {
+    let http: Option<PtHttp> = None;
+    let pe_http: Option<PeHttp> = None;
+    match status {
+        Some(sv) => {
+            match headers {
+                Some(hs) => {
+                    let u: Str = pt_s("");
+                    match url {
+                        Some(uu) => { u = uu; },
+                        None => { },
+                    }
+                    http = Some(PtHttp { url: u, status: sv, headers: pt_lower_headers(&hs) });
+                    pe_http = Some(PeHttp { url: u, status: sv, headers: pe_headers_lower(pt_to_pe_headers(&hs)) });
+                },
+                None => { },
+            }
+        },
+        None => { },
+    }
+    let reason: PeReason = pe_classify_provider_failure(message, status, raw_body, pe_http, None, None, retry_after_ms);
+    let final_code: Option<Str> = code;
+    match reason.code {
+        Some(rc) => { final_code = Some(rc); },
+        None => { },
+    }
+    return PtClassified { message: message, problem: pe_problem_of_reason(reason), status: status, code: final_code, retry_after_ms: reason.retry_after_ms, body: raw_body, http: http, cause: cause };
+}
+
+fn pt_with_http(e: PtClassified, url: Str, status: i64, headers: &Vec<PtHeader>) -> PtClassified {
+    let out: PtClassified = e;
+    out.http = Some(PtHttp { url: url, status: status, headers: pt_lower_headers(headers) });
+    match out.status {
+        Some(sv) => { },
+        None => { out.status = Some(status); },
+    }
+    return out;
+}
+
+fn pt_error_of_response(now: f64, method_: Str, url: Str, status: i64, headers: &Vec<PtHeader>, body: Str) -> PtError {
+    let message: Str = pt_provider_message(method_, url, status, body);
+    let code: Option<Str> = None;
+    let parsed: StJsonOpt = st_json_parse_opt(pt_trim(body));
+    if parsed.has {
+        let errf: Option<Json> = pt_json_field(pt_s("error"), &parsed.value);
+        match errf {
+            Some(ev) => {
+                let cf: Option<Json> = pt_json_field(pt_s("code"), &ev);
+                let got: bool = false;
+                match cf {
+                    Some(cv) => {
+                        match cv {
+                            Json::Text(cs) => { code = Some(cs); got = true; },
+                            _ => { },
+                        }
+                    },
+                    None => { },
+                }
+                if !got { code = pt_json_string_field(pt_s("type"), &ev); };
+            },
+            None => { },
+        }
+    };
+    let retry_after: Option<i64> = None;
+    if status >= 400 { retry_after = pt_retry_after_ms(now, headers); };
+    let classified: PtClassified = pt_classify(message, Some(status), code, Some(body), Some(url), Some(pt_clone_headers(headers)), retry_after, None);
+    let e: PtError = pt_make_error(message, classified.problem);
+    e.status = Some(status);
+    match classified.code {
+        Some(cc) => { e.code = Some(cc); },
+        None => { e.code = code; },
+    }
+    e.retry_after_ms = classified.retry_after_ms;
+    e.retryable = pt_retryable_of(classified.problem, Some(status), headers, message, code);
+    e.headers = pt_clone_headers(headers);
+    e.body = Some(body);
+    e.http = Some(PtHttp { url: url, status: status, headers: pt_lower_headers(headers) });
+    e.cause = classified.cause;
+    if str_equal(method_, pt_s("GET")) { e.operation = Some(pt_s("read")); } else { e.operation = Some(pt_s("request")); };
+    return e;
+}
+
+// ---------- world (host face) ----------
+
+// Poll step kinds: 0 Data, 1 Eof, 2 Again, 3 Failed.
+struct PtPollStep {
+    delay_bits: u64,
+    kind: i64,
+    chunk: Str,
+    fail_message: Str,
+    fail_code: Option<Str>,
+}
+
+struct PtSpawnScript {
+    steps: Vec<PtPollStep>,
+    pos: i64,
+    exit_kind: i64,
+    exit_code: i64,
+    stderr_text: Str,
+    spawn_fail: bool,
+    spawn_fail_errno: Str,
+    config_fd: i64,
+    body_write_fail: bool,
+}
+
+// Host byte step for the pooled reader: raw bytes arriving
+// after delay_s; exhausted = host stdout EOF.
+struct PtHostStep {
+    delay_bits: u64,
+    eof: bool,
+    bytes: Str,
+}
+
+struct PtPoolEntry {
+    id: i64,
+    queue: Vec<PtPoolItem>,
+    queue_bytes: i64,
+    cancelled: bool,
+    closed: bool,
+    removed: bool,
+    head_seen: bool,
+    fetch_error: bool,
+    host_died: bool,
+}
+
+// kind: 0 Chunk, 1 End, 2 Failed(message, code)
+struct PtPoolItem {
+    kind: i64,
+    text: Str,
+    code: Option<Str>,
+}
+
+struct PtPoolHost {
+    path: Str,
+    pid: i64,
+    dead: bool,
+    next_id: i64,
+    entries: Vec<PtPoolEntry>,
+    err_tail: Str,
+    write_fail: bool,
+    reader_buf: Str,
+    reader_pos: i64,
+    reader_steps: Vec<PtHostStep>,
+    reader_step_pos: i64,
+    reader_arrived: i64,
+    reader_eof: bool,
+    reader_pending_chunk_len: i64,
+    reader_pending_chunk_id: i64,
+    reader_has_pending_chunk: bool,
+    reader_dead: bool,
+    log: Vec<Str>,
+}
+
+struct PtWorld {
+    now_bits: u64,
+    random: PtRandom,
+    free_fallback_warned: bool,
+    stderr_log: Vec<Str>,
+    debug_enabled: bool,
+    debug_lines: Vec<Str>,
+    debug_ensure_calls: i64,
+    env_host_has: bool,
+    env_host: Str,
+    env_simulate_has: bool,
+    env_simulate: Str,
+    env_drive_has: bool,
+    sq_mode: i64,
+    sq_find_has: bool,
+    sq_find_path: Str,
+    sq_last_engine_has: bool,
+    sq_last_is_sq: bool,
+    sq_last_path: Str,
+    sq_missing_message: Str,
+    compress_mode: i64,
+    sim_kind: i64,
+    sim_chunks: Vec<Str>,
+    sim_error: Str,
+    spawn: PtSpawnScript,
+    spawn_log: Vec<Str>,
+    spawn_calls: i64,
+    pool_has: bool,
+    pool: PtPoolHost,
+    pool_host_steps: Vec<PtHostStep>,
+    pool_err_tail: Str,
+    pool_pid: i64,
+    pool_write_fail: bool,
+    pool_start_fail: bool,
+    pool_id_base: i64,
+    interrupt_registered: bool,
+    interrupt_after_polls: i64,
+    poll_count: i64,
+    abort_count: i64,
+    finish_count: i64,
+    chunks_out: Vec<Str>,
+    infos_out: Vec<PtInfo>,
+    events_out: Vec<Str>,
+    payloads_out: Vec<Str>,
+    parser_log: Vec<Str>,
+}
+
+fn pt_empty_spawn() -> PtSpawnScript {
+    return PtSpawnScript { steps: Vec::new(), pos: 0, exit_kind: 0, exit_code: 0, stderr_text: pt_s(""), spawn_fail: false, spawn_fail_errno: pt_s(""), config_fd: 3, body_write_fail: false };
+}
+
+fn pt_empty_pool_host() -> PtPoolHost {
+    return PtPoolHost { path: pt_s(""), pid: 0, dead: false, next_id: 1, entries: Vec::new(), err_tail: pt_s(""), write_fail: false, reader_buf: pt_s(""), reader_pos: 0, reader_steps: Vec::new(), reader_step_pos: 0, reader_arrived: 0, reader_eof: false, reader_pending_chunk_len: 0, reader_pending_chunk_id: 0, reader_has_pending_chunk: false, reader_dead: false, log: Vec::new() };
+}
+
+fn pt_world_new() -> PtWorld {
+    return PtWorld {
+        now_bits: f64_to_bits(1700000000.0),
+        random: pt_random_init(42),
+        free_fallback_warned: false,
+        stderr_log: Vec::new(),
+        debug_enabled: false,
+        debug_lines: Vec::new(),
+        debug_ensure_calls: 0,
+        env_host_has: false,
+        env_host: pt_s(""),
+        env_simulate_has: false,
+        env_simulate: pt_s(""),
+        env_drive_has: false,
+        sq_mode: 0,
+        sq_find_has: false,
+        sq_find_path: pt_s(""),
+        sq_last_engine_has: false,
+        sq_last_is_sq: false,
+        sq_last_path: pt_s(""),
+        sq_missing_message: pt_s("sqrequest not found"),
+        compress_mode: 0,
+        sim_kind: 0,
+        sim_chunks: Vec::new(),
+        sim_error: pt_s(""),
+        spawn: pt_empty_spawn(),
+        spawn_log: Vec::new(),
+        spawn_calls: 0,
+        pool_has: false,
+        pool: pt_empty_pool_host(),
+        pool_host_steps: Vec::new(),
+        pool_err_tail: pt_s(""),
+        pool_pid: 4242,
+        pool_write_fail: false,
+        pool_start_fail: false,
+        pool_id_base: 1,
+        interrupt_registered: false,
+        interrupt_after_polls: 0 - 1,
+        poll_count: 0,
+        abort_count: 0,
+        finish_count: 0,
+        chunks_out: Vec::new(),
+        infos_out: Vec::new(),
+        events_out: Vec::new(),
+        payloads_out: Vec::new(),
+        parser_log: Vec::new(),
+    };
+}
+
+fn pt_now(w: &PtWorld) -> f64 { return f64_from_bits(w.now_bits); }
+
+fn pt_debug_log(w: &PtWorld, line: Str) {
+    if w.debug_enabled { w.debug_lines.push(line); };
+}
+
+fn pt_debug_ensure(w: &PtWorld) {
+    w.debug_ensure_calls = w.debug_ensure_calls + 1;
+}
+
+// ---------- free-model / debug helpers ----------
+
+fn pt_is_free_request(request: &PtRequest) -> bool {
+    if pt_contains_sub(request.body, pt_s("-free\"")) { return true; };
+    if pt_contains_sub(request.body, pt_s("\"big-pickle\"")) { return true; };
+    return pt_contains_sub(request.url, pt_s("opencode.ai/inference"));
+}
+
+fn pt_warn_free_fallback(w: &PtWorld, request: &PtRequest) {
+    if !w.free_fallback_warned && pt_is_free_request(request) {
+        w.free_fallback_warned = true;
+        w.stderr_log.push(pt_s("opencode: using curl for a free model; free models need sqrequest (bundled next to the executable) and may hang or hit the free usage limit over curl.\n"));
+    };
+}
+
+fn pt_debug_host_path(url: Str) -> Str {
+    let u: Str = url;
+    let qi: i64 = pt_index_opt(u, 63);
+    if qi >= 0 { u = pt_sub(u, 0, qi); };
+    let at: i64 = pt_index_opt(u, 64);
+    if at < 0 { return u; };
+    let slash: i64 = pt_index_opt(u, 47);
+    if slash >= 0 && slash < at { return u; };
+    let scheme_end: i64 = 0;
+    let i: i64 = 0;
+    let found: bool = false;
+    while !found {
+        if i + 2 < pt_len(u) && str_equal(pt_sub(u, i, 3), pt_s("://")) {
+            scheme_end = i + 3;
+            found = true;
+        } else if i < pt_len(u) {
+            i = i + 1;
+        } else {
+            found = true;
+        };
+    }
+    return str_cat(pt_sub(u, 0, scheme_end), pt_sub(u, at + 1, pt_len(u) - at - 1));
+}
+
+fn pt_debug_model(request: &PtRequest) -> Str {
+    let body: Str = request.body;
+    let needle: Str = pt_s("\"model\"");
+    let n: i64 = pt_len(needle);
+    let h: i64 = pt_len(body);
+    let start: i64 = 0 - 1;
+    let i: i64 = 0;
+    while i + n <= h && start < 0 {
+        if str_equal(pt_sub(body, i, n), needle) { start = i + n; };
+        i = i + 1;
+    }
+    if start < 0 { return pt_s("(none)"); };
+    i = start;
+    while i < h && (pt_byte(body, i) == 32 || pt_byte(body, i) == 9 || pt_byte(body, i) == 58) { i = i + 1; }
+    if i < h && pt_byte(body, i) == 34 {
+        i = i + 1;
+        let out: Vec<u8> = Vec::new();
+        while i < h && pt_byte(body, i) != 34 {
+            if pt_byte(body, i) == 92 && i + 1 < h { i = i + 1; };
+            out.push(pt_byte(body, i) as u8);
+            i = i + 1;
+        }
+        return str_from_vec(out);
+    };
+    return pt_s("(non-string)");
+}
+
+fn pt_engine_name(is_sq: bool) -> Str {
+    if is_sq { return pt_s("sqrequest"); };
+    return pt_s("curl");
+}
+
+fn pt_debug_log_request(w: &PtWorld, request: &PtRequest, is_sq: bool) {
+    if w.debug_enabled {
+        let free_s: Str = pt_s("false");
+        if pt_is_free_request(request) { free_s = pt_s("true"); };
+        let line: Str = pt_s("provider request method=");
+        line = str_cat(line, request.method_);
+        line = str_cat(line, pt_s(" url="));
+        line = str_cat(line, pt_debug_host_path(request.url));
+        line = str_cat(line, pt_s(" model="));
+        line = str_cat(line, pt_debug_model(request));
+        line = str_cat(line, pt_s(" free="));
+        line = str_cat(line, free_s);
+        line = str_cat(line, pt_s(" engine="));
+        line = str_cat(line, pt_engine_name(is_sq));
+        line = str_cat(line, pt_s(" body_bytes="));
+        line = str_cat(line, pt_int_str(pt_len(request.body)));
+        w.debug_lines.push(line);
+    };
+}
+
+fn pt_debug_log_result(w: &PtWorld, result: &PtResult) {
+    if w.debug_enabled {
+        if result.ok {
+            w.debug_lines.push(pt_cat3(pt_s("provider response status="), pt_int_str(result.info.status), pt_s("")));
+        } else {
+            let status_s: Str = pt_s("(none)");
+            match result.error.status {
+                Some(sv) => { status_s = pt_int_str(sv); },
+                None => { },
+            }
+            let code_s: Str = pt_s("(none)");
+            match result.error.code {
+                Some(cv) => { code_s = cv; },
+                None => { },
+            }
+            let tail: Str = pt_s("");
+            match result.error.body {
+                Some(b) => {
+                    if pt_len(b) > 0 { tail = str_cat(pt_s(" body="), dl_truncate(b, 500)); };
+                },
+                None => { },
+            }
+            let line: Str = pt_s("provider error status=");
+            line = str_cat(line, status_s);
+            line = str_cat(line, pt_s(" problem="));
+            line = str_cat(line, result.error.problem);
+            line = str_cat(line, pt_s(" code="));
+            line = str_cat(line, code_s);
+            line = str_cat(line, pt_s(" message="));
+            line = str_cat(line, dl_truncate(result.error.message, 500));
+            line = str_cat(line, tail);
+            w.debug_lines.push(line);
+        };
+    };
+}
+
+fn pt_hex_digit(v: i64) -> Str {
+    return pt_byte_str(48 + v + (if v >= 10 { 39 } else { 0 }));
+}
+
+fn pt_trace_hex(w: &PtWorld, n: i64) -> Str {
+    let out: Str = pt_s("");
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, pt_hex_digit(pt_random_int(&w.random, 16)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_trace_headers(w: &PtWorld) -> Vec<PtHeader> {
+    let trace_id: Str = pt_trace_hex(w, 32);
+    let span_id: Str = pt_trace_hex(w, 16);
+    let parent_id: Str = pt_trace_hex(w, 16);
+    let out: Vec<PtHeader> = Vec::new();
+    out.push(PtHeader { name: pt_s("b3"), value: pt_cat5(trace_id, pt_s("-"), span_id, pt_s("-1-"), parent_id) });
+    out.push(PtHeader { name: pt_s("traceparent"), value: pt_cat4(pt_s("00-"), trace_id, pt_s("-"), pt_cat3(span_id, pt_s("-01"), pt_s(""))) });
+    return out;
+}
+
+// ---------- json escape / fetch meta ----------
+
+fn pt_json_escape(value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < pt_len(value) {
+        let c: i64 = pt_byte(value, i);
+        if c == 34 {
+            out.push(92 as u8); out.push(34 as u8);
+        } else if c == 92 {
+            out.push(92 as u8); out.push(92 as u8);
+        } else if c == 10 {
+            out.push(92 as u8); out.push(110 as u8);
+        } else if c == 13 {
+            out.push(92 as u8); out.push(114 as u8);
+        } else if c == 9 {
+            out.push(92 as u8); out.push(116 as u8);
+        } else if c < 32 {
+            out.push(92 as u8); out.push(117 as u8); out.push(48 as u8); out.push(48 as u8);
+            out.push(pt_byte(pt_hex_digit((c >> 4) & 15), 0) as u8);
+            out.push(pt_byte(pt_hex_digit(c & 15), 0) as u8);
+        } else {
+            out.push(c as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pt_fetch_headers_fields(headers: &Vec<PtHeader>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        let name: Str = headers[i].name;
+        let value: Str = headers[i].value;
+        let lname: Str = pt_lower(name);
+        if pt_len(value) > 0 && !str_equal(lname, pt_s("content-length")) && !str_equal(lname, pt_s("expect")) && !str_equal(lname, pt_s("host")) {
+            parts.push(pt_cat5(pt_s("\""), pt_json_escape(name), pt_s("\":\""), pt_json_escape(value), pt_s("\"")));
+        };
+        i = i + 1;
+    }
+    return pt_join(pt_s(","), &parts);
+}
+
+fn pt_fetch_meta(request: &PtRequest, headers: &Vec<PtHeader>) -> Str {
+    let out: Str = pt_s("{\"url\":\"");
+    out = str_cat(out, pt_json_escape(request.url));
+    out = str_cat(out, pt_s("\",\"method\":\""));
+    out = str_cat(out, pt_json_escape(request.method_));
+    out = str_cat(out, pt_s("\",\"headers\":{"));
+    out = str_cat(out, pt_fetch_headers_fields(headers));
+    out = str_cat(out, pt_s("}}\n"));
+    return out;
+}
+
+// ---------- curl config / headers ----------
+
+fn pt_validate_timeouts(timeouts: &PtTimeouts) -> PtHeadersResult {
+    let bad: bool = false;
+    match timeouts.total_ms { Some(ms) => { if ms < 0 { bad = true; }; }, None => { }, }
+    match timeouts.headers_ms { Some(ms) => { if ms < 0 { bad = true; }; }, None => { }, }
+    match timeouts.chunk_ms { Some(ms) => { if ms < 0 { bad = true; }; }, None => { }, }
+    if bad {
+        let e: PtError = pt_make_error(pt_s("http.timeout is not a valid timeout"), pt_s("invalid-request"));
+        e.delivery = Some(pt_s("not-sent"));
+        e.operation = Some(pt_s("request"));
+        return PtHeadersResult { ok: false, headers: Vec::new(), error: e };
+    };
+    return PtHeadersResult { ok: true, headers: Vec::new(), error: pt_empty_error() };
+}
+
+fn pt_curl_config_escape(value: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < pt_len(value) {
+        let c: i64 = pt_byte(value, i);
+        if c == 34 {
+            out.push(92 as u8); out.push(34 as u8);
+        } else if c == 92 {
+            out.push(92 as u8); out.push(92 as u8);
+        } else if c == 10 || c == 13 {
+        } else {
+            out.push(c as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn pt_request_headers(w: &PtWorld, request: &PtRequest) -> PtHeadersResult {
+    let auth: PtHeadersResult = pt_auth_headers(request);
+    if !auth.ok { return auth; };
+    let headers: Vec<PtHeader> = auth.headers;
+    let traces: Vec<PtHeader> = pt_trace_headers(w);
+    let i: i64 = 0;
+    while i < len(traces) {
+        let existing: Option<Str> = pt_header_value(traces[i].name, &headers);
+        match existing {
+            Some(v) => { },
+            None => { headers.push(PtHeader { name: traces[i].name, value: traces[i].value }); },
+        }
+        i = i + 1;
+    }
+    headers = pt_set_header(&headers, pt_s("content-type"), request.content_type);
+    headers = pt_set_header(&headers, pt_s("content-length"), pt_int_str(pt_len(request.body)));
+    headers = pt_set_header(&headers, pt_s("expect"), pt_s(""));
+    return PtHeadersResult { ok: true, headers: headers, error: pt_empty_error() };
+}
+
+fn pt_curl_config(headers: &Vec<PtHeader>) -> Str {
+    let out: Str = pt_s("");
+    let i: i64 = 0;
+    while i < len(headers) {
+        if pt_len(headers[i].value) == 0 {
+            out = str_cat(out, pt_cat3(pt_s("header = \""), headers[i].name, pt_s(":\"\n")));
+        } else {
+            out = str_cat(out, pt_cat4(pt_s("header = \""), headers[i].name, pt_s(": "), pt_cat3(pt_curl_config_escape(headers[i].value), pt_s("\"\n"), pt_s(""))));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_network_code_of_curl_exit(code: i64) -> Option<Str> {
+    if code == 6 { return Some(pt_s("ENOTFOUND")); };
+    if code == 7 { return Some(pt_s("ECONNREFUSED")); };
+    if code == 28 { return Some(pt_s("ETIMEDOUT")); };
+    if code == 35 || code == 51 || code == 58 || code == 59 || code == 60 || code == 64 || code == 66 || code == 77 || code == 80 || code == 82 || code == 83 || code == 90 || code == 91 {
+        return Some(pt_s("ERR_TLS_CERT_VERIFICATION_FAILED"));
+    };
+    if code == 52 { return Some(pt_s("ConnectionClosed")); };
+    if code == 56 { return Some(pt_s("ECONNRESET")); };
+    return None;
+}
+
+fn pt_simulation_enabled(w: &PtWorld) -> bool {
+    if !w.env_simulate_has { return false; };
+    return str_equal(w.env_simulate, pt_s("1")) || str_equal(pt_lower(w.env_simulate), pt_s("true"));
+}
+
+fn pt_pool_enabled(w: &PtWorld) -> bool {
+    if w.env_host_has && (str_equal(w.env_host, pt_s("0")) || str_equal(w.env_host, pt_s("false"))) { return false; };
+    return true;
+}
+
+// ---------- provider parser scripts (TODO(G303)) ----------
+
+struct PtOaParser {
+    metadata_key: Str,
+    require_finish_reason: bool,
+    include_raw: bool,
+    custom_tools: bool,
+    finished: bool,
+    saw_event: bool,
+    payloads_seen: i64,
+}
+
+struct PtAnParser {
+    metadata_key: Str,
+    include_raw: bool,
+    payloads_seen: i64,
+}
+
+struct PtStepOut {
+    ok: bool,
+    events: Vec<Str>,
+    error: PtClassified,
+}
+
+fn pt_empty_classified() -> PtClassified {
+    return PtClassified { message: pt_s(""), problem: pt_s(""), status: None, code: None, retry_after_ms: None, body: None, http: None, cause: None };
+}
+
+fn pt_oa_create(metadata_key: Str, require_finish_reason: bool, include_raw: bool, custom_tools: bool) -> PtOaParser {
+    return PtOaParser { metadata_key: metadata_key, require_finish_reason: require_finish_reason, include_raw: include_raw, custom_tools: custom_tools, finished: false, saw_event: false, payloads_seen: 0 };
+}
+
+fn pt_an_create(metadata_key: Str, include_raw: bool) -> PtAnParser {
+    return PtAnParser { metadata_key: metadata_key, include_raw: include_raw, payloads_seen: 0 };
+}
+
+fn pt_script_error(payload: Str) -> PtClassified {
+    let e: PtClassified = pt_empty_classified();
+    e.message = pt_sub(payload, 4, pt_len(payload) - 4);
+    e.problem = pt_s("internal");
+    e.status = Some(500);
+    e.code = Some(pt_s("scripted"));
+    return e;
+}
+
+fn pt_oa_step(w: &PtWorld, parser: &PtOaParser, payload: Str) -> PtStepOut {
+    parser.payloads_seen = parser.payloads_seen + 1;
+    w.parser_log.push(pt_cat3(pt_s("oa-step:"), payload, pt_s("")));
+    if pt_starts_with(payload, pt_s("ERR:")) {
+        return PtStepOut { ok: false, events: Vec::new(), error: pt_script_error(payload) };
+    };
+    if str_equal(payload, pt_s("[DONE]")) {
+        parser.finished = true;
+        let ev: Vec<Str> = Vec::new();
+        ev.push(pt_s("done"));
+        return PtStepOut { ok: true, events: ev, error: pt_empty_classified() };
+    };
+    parser.saw_event = true;
+    let ev2: Vec<Str> = Vec::new();
+    ev2.push(pt_cat3(pt_s("ev:"), payload, pt_s("")));
+    return PtStepOut { ok: true, events: ev2, error: pt_empty_classified() };
+}
+
+fn pt_oa_finish_events(w: &PtWorld, parser: &PtOaParser) -> PtStepOut {
+    w.parser_log.push(pt_s("oa-finish"));
+    if parser.saw_event {
+        let ev: Vec<Str> = Vec::new();
+        ev.push(pt_s("fin"));
+        return PtStepOut { ok: true, events: ev, error: pt_empty_classified() };
+    };
+    let e: PtClassified = pt_empty_classified();
+    e.message = pt_s("stream ended without a finish event");
+    e.problem = pt_s("incomplete-stream");
+    return PtStepOut { ok: false, events: Vec::new(), error: e };
+}
+
+fn pt_an_step(w: &PtWorld, parser: &PtAnParser, payload: Str) -> PtStepOut {
+    parser.payloads_seen = parser.payloads_seen + 1;
+    w.parser_log.push(pt_cat3(pt_s("an-step:"), payload, pt_s("")));
+    if pt_starts_with(payload, pt_s("ERR:")) {
+        return PtStepOut { ok: false, events: Vec::new(), error: pt_script_error(payload) };
+    };
+    let ev: Vec<Str> = Vec::new();
+    ev.push(pt_cat3(pt_s("ev:"), payload, pt_s("")));
+    return PtStepOut { ok: true, events: ev, error: pt_empty_classified() };
+}
+
+fn pt_an_sse_events() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(pt_s("message"));
+    out.push(pt_s("message_start"));
+    out.push(pt_s("message_delta"));
+    out.push(pt_s("message_stop"));
+    out.push(pt_s("content_block_start"));
+    out.push(pt_s("content_block_delta"));
+    out.push(pt_s("content_block_stop"));
+    out.push(pt_s("ping"));
+    out.push(pt_s("error"));
+    return out;
+}
+
+// ---------- run_source ----------
+
+struct PtRunCtx {
+    chunk_mode: i64,
+    sse: StParser,
+    payload_mode: i64,
+    stop_kind: i64,
+    framing_message: Str,
+    provider_error: PtClassified,
+    info_seen: bool,
+    info: PtInfo,
+    on_info: bool,
+    oa: PtOaParser,
+    an: PtAnParser,
+    raise_on_chunk: bool,
+}
+
+fn pt_run_ctx_new() -> PtRunCtx {
+    return PtRunCtx { chunk_mode: 0, sse: st_create(false, false, Vec::new(), 0), payload_mode: 0, stop_kind: 0, framing_message: pt_s(""), provider_error: pt_empty_classified(), info_seen: false, info: PtInfo { status: 0, headers: Vec::new() }, on_info: false, oa: pt_oa_create(pt_s("openai"), true, false, false), an: pt_an_create(pt_s("anthropic"), false), raise_on_chunk: false };
+}
+
+struct PtStreamOut {
+    kind: i64,
+    result: PtResult,
+    provider_error: PtClassified,
+    framing_message: Str,
+}
+
+fn pt_stream_out_result(r: PtResult) -> PtStreamOut {
+    return PtStreamOut { kind: 0, result: r, provider_error: pt_empty_classified(), framing_message: pt_s("") };
+}
+
+fn pt_deliver_payload(w: &PtWorld, ctx: &PtRunCtx, payload: Str) {
+    if ctx.payload_mode == 0 {
+        w.payloads_out.push(payload);
+        return;
+    };
+    if ctx.payload_mode == 1 {
+        let step: PtStepOut = pt_oa_step(w, &ctx.oa, payload);
+        if step.ok {
+            let i: i64 = 0;
+            while i < len(step.events) { w.events_out.push(step.events[i]); i = i + 1; }
+        } else {
+            let e: PtClassified = step.error;
+            match e.body {
+                Some(b) => { },
+                None => { e.body = Some(payload); },
+            }
+            ctx.provider_error = e;
+            ctx.stop_kind = 3;
+        };
+        return;
+    };
+    let step2: PtStepOut = pt_an_step(w, &ctx.an, payload);
+    if step2.ok {
+        let j: i64 = 0;
+        while j < len(step2.events) { w.events_out.push(step2.events[j]); j = j + 1; }
+    } else {
+        let e2: PtClassified = step2.error;
+        match e2.body {
+            Some(b2) => { },
+            None => { e2.body = Some(payload); },
+        }
+        ctx.provider_error = e2;
+        ctx.stop_kind = 3;
+    };
+}
+
+fn pt_deliver_chunk(w: &PtWorld, ctx: &PtRunCtx, chunk: Str) {
+    if ctx.chunk_mode == 0 {
+        w.chunks_out.push(chunk);
+        if ctx.raise_on_chunk { ctx.stop_kind = 6; };
+        return;
+    };
+    let feed: StFeedRes = st_feed(&ctx.sse, chunk);
+    if pt_len(feed.error) > 0 {
+        ctx.framing_message = feed.error;
+        ctx.stop_kind = 4;
+        return;
+    };
+    let i: i64 = 0;
+    while i < len(feed.payloads) && ctx.stop_kind == 0 {
+        pt_deliver_payload(w, ctx, feed.payloads[i]);
+        i = i + 1;
+    }
+    if ctx.stop_kind == 0 && ctx.sse.stopped {
+        ctx.stop_kind = 2;
+    };
+}
+
+// poll kinds: 0 Data, 1 Eof, 2 Again, 3 Failed
+struct PtPollOut {
+    kind: i64,
+    chunk: Str,
+    fail_message: Str,
+    fail_code: Option<Str>,
+}
+
+fn pt_poll_again() -> PtPollOut { return PtPollOut { kind: 2, chunk: pt_s(""), fail_message: pt_s(""), fail_code: None }; }
+
+fn pt_spawn_poll(w: &PtWorld, wait: f64) -> PtPollOut {
+    w.poll_count = w.poll_count + 1;
+    if w.spawn.pos >= len(w.spawn.steps) {
+        return PtPollOut { kind: 1, chunk: pt_s(""), fail_message: pt_s(""), fail_code: None };
+    };
+    let step: PtPollStep = w.spawn.steps[w.spawn.pos];
+    if f64_from_bits(step.delay_bits) > wait {
+        w.now_bits = f64_to_bits(pt_now(w) + wait);
+        return pt_poll_again();
+    };
+    w.now_bits = f64_to_bits(pt_now(w) + f64_from_bits(step.delay_bits));
+    w.spawn.pos = w.spawn.pos + 1;
+    return PtPollOut { kind: step.kind, chunk: step.chunk, fail_message: step.fail_message, fail_code: step.fail_code };
+}
+
+fn pt_spawn_abort(w: &PtWorld) {
+    w.abort_count = w.abort_count + 1;
+    w.spawn_log.push(pt_s("abort:kill"));
+}
+
+struct PtFinishOut {
+    exit_kind: i64,
+    exit_code: i64,
+    stderr_text: Str,
+}
+
+fn pt_spawn_finish(w: &PtWorld) -> PtFinishOut {
+    w.finish_count = w.finish_count + 1;
+    w.spawn_log.push(pt_s("finish"));
+    return PtFinishOut { exit_kind: w.spawn.exit_kind, exit_code: w.spawn.exit_code, stderr_text: w.spawn.stderr_text };
+}
+
+struct PtRunState {
+    phase: i64,
+    header_buf: Str,
+    status: i64,
+    resp_headers: Vec<PtHeader>,
+    error_body: Str,
+    has_failure: bool,
+    failure: PtError,
+    has_transport: bool,
+    transport_message: Str,
+    transport_code: Option<Str>,
+    eof: bool,
+    last_chunk_bits: u64,
+}
+
+fn pt_parse_header_block(st: &PtRunState, block: Str) -> Str {
+    let lines: Vec<Str> = pt_split_char(block, 10);
+    if len(lines) == 0 { return pt_s(""); };
+    let status_line: Str = pt_trim(lines[0]);
+    let parts: Vec<Str> = pt_split_char(status_line, 32);
+    let reason: Str = pt_s("");
+    if len(parts) >= 2 {
+        let code: SqOptI64 = sq_int_of_string_opt(parts[1]);
+        if code.has { st.status = code.value; } else { st.status = 0; };
+        let rest: Vec<Str> = Vec::new();
+        let i: i64 = 2;
+        while i < len(parts) { rest.push(parts[i]); i = i + 1; }
+        reason = pt_join(pt_s(" "), &rest);
+    } else {
+        st.status = 0;
+    };
+    let headers: Vec<PtHeader> = Vec::new();
+    let j: i64 = 1;
+    while j < len(lines) {
+        let line: Str = pt_trim(lines[j]);
+        let ci: i64 = pt_index_opt(line, 58);
+        if ci > 0 {
+            headers.push(PtHeader { name: pt_lower(pt_trim(pt_sub(line, 0, ci))), value: pt_trim(pt_sub(line, ci + 1, pt_len(line) - ci - 1)) });
+        };
+        j = j + 1;
+    }
+    st.resp_headers = headers;
+    return reason;
+}
+
+fn pt_feed_body(w: &PtWorld, ctx: &PtRunCtx, st: &PtRunState, chunk: Str) {
+    if st.phase == 1 {
+        pt_deliver_chunk(w, ctx, chunk);
+    } else if st.phase == 2 || st.phase == 3 {
+        st.error_body = str_cat(st.error_body, chunk);
+    };
+}
+
+fn pt_find_header_sep(text: Str) -> i64 {
+    let i: i64 = 0;
+    while i < pt_len(text) {
+        if i + 4 <= pt_len(text) && str_equal(pt_sub(text, i, 4), pt_s("\r\n\r\n")) {
+            return i * 10 + 4;
+        };
+        if i + 2 <= pt_len(text) && str_equal(pt_sub(text, i, 2), pt_s("\n\n")) {
+            return i * 10 + 2;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pt_feed(w: &PtWorld, ctx: &PtRunCtx, st: &PtRunState, chunk: Str) {
+    if st.phase == 1 || st.phase == 2 || st.phase == 3 {
+        pt_feed_body(w, ctx, st, chunk);
+        return;
+    };
+    st.header_buf = str_cat(st.header_buf, chunk);
+    let draining: bool = true;
+    while draining {
+        let text: Str = st.header_buf;
+        let sep: i64 = pt_find_header_sep(text);
+        if sep < 0 {
+            draining = false;
+        } else {
+            let i: i64 = sep / 10;
+            let slen: i64 = sep % 10;
+            let block: Str = pt_sub(text, 0, i);
+            let rest: Str = pt_sub(text, i + slen, pt_len(text) - i - slen);
+            st.header_buf = pt_s("");
+            let reason: Str = pt_parse_header_block(st, block);
+            let interim: bool = false;
+            if st.status >= 100 && st.status < 200 && st.status != 101 { interim = true; };
+            if st.status == 200 && pt_contains_ci(reason, pt_s("connection established")) { interim = true; };
+            if st.status == 301 || st.status == 302 || st.status == 303 || st.status == 307 || st.status == 308 {
+                let loc: Option<Str> = pt_header_value(pt_s("location"), &st.resp_headers);
+                match loc {
+                    Some(lv) => { interim = true; },
+                    None => { },
+                }
+            };
+            if interim {
+                st.status = 0;
+                st.resp_headers = Vec::new();
+                st.header_buf = rest;
+            } else {
+                let ct: Str = pt_s("");
+                let ctv: Option<Str> = pt_header_value(pt_s("content-type"), &st.resp_headers);
+                match ctv {
+                    Some(cv) => { ct = cv; },
+                    None => { },
+                }
+                if st.status >= 400 {
+                    st.phase = 2;
+                } else if pt_contains_ci(ct, pt_s("application/json")) || pt_contains_ci(ct, pt_s("+json")) {
+                    st.phase = 3;
+                } else {
+                    st.phase = 1;
+                };
+                st.last_chunk_bits = w.now_bits;
+                ctx.info_seen = true;
+                ctx.info = PtInfo { status: st.status, headers: pt_clone_headers(&st.resp_headers) };
+                if ctx.on_info {
+                    w.infos_out.push(PtInfo { status: st.status, headers: pt_clone_headers(&st.resp_headers) });
+                };
+                if pt_len(rest) > 0 { pt_feed_body(w, ctx, st, rest); };
+                draining = false;
+            };
+        };
+    }
+}
+
+fn pt_timeout_failure(st: &PtRunState, scope: Str, ms: Option<i64>, message: Str) {
+    let e: PtError = pt_make_error(message, pt_s("timeout"));
+    e.retryable = true;
+    e.scope = Some(scope);
+    e.timeout_ms = ms;
+    e.headers = pt_clone_headers(&st.resp_headers);
+    if st.phase == 0 { e.operation = Some(pt_s("request")); } else { e.operation = Some(pt_s("read")); };
+    st.failure = e;
+    st.has_failure = true;
+}
+
+struct PtDeadlineOut {
+    wait_bits: u64,
+    expired: Str,
+    has_expired: bool,
+}
+
+fn pt_run_deadline(w: &PtWorld, st: &PtRunState, request: &PtRequest, total_deadline: &PtOptF64, headers_deadline: &PtOptF64, now: f64) -> PtDeadlineOut {
+    let wait: f64 = 1.0;
+    if w.interrupt_registered { wait = 0.05; };
+    let expired: Str = pt_s("");
+    let has_expired: bool = false;
+    if total_deadline.has {
+        if f64_from_bits(total_deadline.bits) <= now {
+            expired = pt_s("total");
+            has_expired = true;
+        } else if f64_from_bits(total_deadline.bits) - now < wait {
+            wait = f64_from_bits(total_deadline.bits) - now;
+        };
+    };
+    if st.phase == 0 && headers_deadline.has {
+        if f64_from_bits(headers_deadline.bits) <= now {
+            expired = pt_s("headers");
+            has_expired = true;
+        } else if f64_from_bits(headers_deadline.bits) - now < wait {
+            wait = f64_from_bits(headers_deadline.bits) - now;
+        };
+    };
+    if st.phase != 0 {
+        match request.timeouts.chunk_ms {
+            Some(cms) => {
+                let dl: f64 = f64_from_bits(st.last_chunk_bits) + (cms as f64) / 1000.0;
+                if dl <= now {
+                    expired = pt_s("chunk");
+                    has_expired = true;
+                } else if dl - now < wait {
+                    wait = dl - now;
+                };
+            },
+            None => { },
+        }
+    };
+    return PtDeadlineOut { wait_bits: f64_to_bits(wait), expired: expired, has_expired: has_expired };
+}
+
+fn pt_settle_transport(w: &PtWorld, st: &PtRunState, request: &PtRequest) -> PtStreamOut {
+    if st.status >= 400 {
+        return pt_stream_out_result(pt_err_result(pt_error_of_response(pt_now(w), request.method_, request.url, st.status, &st.resp_headers, st.error_body)));
+    };
+    let e: PtError = pt_make_error(st.transport_message, pt_s("network"));
+    e.code = st.transport_code;
+    let no_headers: Vec<PtHeader> = Vec::new();
+    e.retryable = pt_retryable_of(pt_s("network"), None, &no_headers, st.transport_message, st.transport_code);
+    e.http = Some(PtHttp { url: request.url, status: st.status, headers: pt_clone_headers(&st.resp_headers) });
+    let delivery: Str = pt_s("ambiguous");
+    match st.transport_code {
+        Some(c) => {
+            if str_equal(c, pt_s("ECONNREFUSED")) || str_equal(c, pt_s("ENOTFOUND")) || str_equal(c, pt_s("EAI_AGAIN")) {
+                delivery = pt_s("not-sent");
+            } else if st.status > 0 {
+                delivery = pt_s("accepted");
+            };
+        },
+        None => {
+            if st.status > 0 { delivery = pt_s("accepted"); };
+        },
+    }
+    e.delivery = Some(delivery);
+    if st.status > 0 { e.operation = Some(pt_s("read")); } else { e.operation = Some(pt_s("request")); };
+    return pt_stream_out_result(pt_err_result(e));
+}
+
+fn pt_settle_exit0(w: &PtWorld, ctx: &PtRunCtx, st: &PtRunState, request: &PtRequest) -> PtStreamOut {
+    if st.status >= 400 {
+        return pt_stream_out_result(pt_err_result(pt_error_of_response(pt_now(w), request.method_, request.url, st.status, &st.resp_headers, st.error_body)));
+    };
+    if st.phase == 3 {
+        let body: Str = st.error_body;
+        let has_error: bool = false;
+        let parsed: StJsonOpt = st_json_parse_opt(pt_trim(body));
+        if parsed.has {
+            let ef: Option<Json> = pt_json_field(pt_s("error"), &parsed.value);
+            match ef {
+                Some(ev) => { has_error = true; },
+                None => { },
+            }
+        };
+        if has_error {
+            return pt_stream_out_result(pt_err_result(pt_error_of_response(pt_now(w), request.method_, request.url, st.status, &st.resp_headers, body)));
+        };
+        if pt_len(body) > 0 { pt_deliver_chunk(w, ctx, body); };
+        if ctx.stop_kind != 0 {
+            return PtStreamOut { kind: ctx.stop_kind, result: pt_err_result(pt_empty_error()), provider_error: ctx.provider_error, framing_message: ctx.framing_message };
+        };
+        return pt_stream_out_result(pt_ok_result(st.status, pt_clone_headers(&st.resp_headers)));
+    };
+    if st.status == 0 {
+        let e2: PtError = pt_make_error(pt_s("Connection lost while reading the response"), pt_s("network"));
+        e2.retryable = true;
+        e2.delivery = Some(pt_s("ambiguous"));
+        e2.operation = Some(pt_s("read"));
+        return pt_stream_out_result(pt_err_result(e2));
+    };
+    return pt_stream_out_result(pt_ok_result(st.status, pt_clone_headers(&st.resp_headers)));
+}
+
+fn pt_settle_exit_code(w: &PtWorld, st: &PtRunState, request: &PtRequest, fin: &PtFinishOut) -> PtStreamOut {
+    let detail: Str = pt_trim(fin.stderr_text);
+    if pt_len(detail) == 0 {
+        detail = pt_cat3(pt_s("curl exited with code "), pt_int_str(fin.exit_code), pt_s(""));
+    };
+    let net_code: Option<Str> = pt_network_code_of_curl_exit(fin.exit_code);
+    let problem: Str = pt_s("network");
+    if fin.exit_code == 28 { problem = pt_s("timeout"); };
+    let e3: PtError = pt_make_error(detail, problem);
+    e3.code = net_code;
+    let no_headers3: Vec<PtHeader> = Vec::new();
+    e3.retryable = pt_retryable_of(problem, None, &no_headers3, detail, net_code);
+    let delivery2: Str = pt_s("ambiguous");
+    match net_code {
+        Some(c2) => {
+            if str_equal(c2, pt_s("ECONNREFUSED")) || str_equal(c2, pt_s("ENOTFOUND")) || str_equal(c2, pt_s("EAI_AGAIN")) {
+                delivery2 = pt_s("not-sent");
+            } else if st.status > 0 {
+                delivery2 = pt_s("accepted");
+            };
+        },
+        None => {
+            if st.status > 0 { delivery2 = pt_s("accepted"); };
+        },
+    }
+    e3.delivery = Some(delivery2);
+    if st.status > 0 { e3.operation = Some(pt_s("read")); } else { e3.operation = Some(pt_s("request")); };
+    return pt_stream_out_result(pt_err_result(e3));
+}
+
+fn pt_run_expire(st: &PtRunState, request: &PtRequest, expired: Str) {
+    if str_equal(expired, pt_s("headers")) {
+        pt_timeout_failure(st, pt_s("headers"), request.timeouts.headers_ms, pt_s("Timed out waiting for response headers"));
+    } else if str_equal(expired, pt_s("chunk")) {
+        pt_timeout_failure(st, pt_s("chunk"), request.timeouts.chunk_ms, pt_s("Timed out waiting for response data"));
+    } else {
+        pt_timeout_failure(st, pt_s("total"), request.timeouts.total_ms, pt_s("Timed out waiting for the response to complete"));
+    };
+}
+
+fn pt_run_poll_once(w: &PtWorld, ctx: &PtRunCtx, st: &PtRunState, source_kind: i64, pool_entry_id: i64, wait: f64) -> i64 {
+    let poll: PtPollOut = pt_poll_again();
+    if source_kind == 0 {
+        poll = pt_spawn_poll(w, wait);
+    } else {
+        poll = pt_pool_poll(w, pool_entry_id, wait);
+    };
+    if poll.kind == 0 {
+        st.last_chunk_bits = w.now_bits;
+        pt_feed(w, ctx, st, poll.chunk);
+        if ctx.stop_kind != 0 { return ctx.stop_kind; };
+    } else if poll.kind == 1 {
+        st.eof = true;
+    } else if poll.kind == 3 {
+        st.transport_message = poll.fail_message;
+        st.transport_code = poll.fail_code;
+        st.has_transport = true;
+        st.eof = true;
+    };
+    return 0;
+}
+
+fn pt_run_source(w: &PtWorld, ctx: &PtRunCtx, request: &PtRequest, source_kind: i64, pool_entry_id: i64) -> PtStreamOut {
+    let started: f64 = pt_now(w);
+    let total_deadline: PtOptF64 = PtOptF64 { has: false, bits: 0 };
+    match request.timeouts.total_ms {
+        Some(ms) => {
+            if ms != 0 {
+                total_deadline.has = true;
+                total_deadline.bits = f64_to_bits(started + (ms as f64) / 1000.0);
+            };
+        },
+        None => { },
+    }
+    let headers_deadline: PtOptF64 = PtOptF64 { has: false, bits: 0 };
+    match request.timeouts.headers_ms {
+        Some(ms2) => {
+            headers_deadline.has = true;
+            headers_deadline.bits = f64_to_bits(started + (ms2 as f64) / 1000.0);
+        },
+        None => { },
+    }
+    let st: PtRunState = PtRunState { phase: 0, header_buf: pt_s(""), status: 0, resp_headers: Vec::new(), error_body: pt_s(""), has_failure: false, failure: pt_empty_error(), has_transport: false, transport_message: pt_s(""), transport_code: None, eof: false, last_chunk_bits: w.now_bits };
+    let raised: i64 = 0;
+    while !st.eof && !st.has_failure && raised == 0 {
+        let now: f64 = pt_now(w);
+        let dl_out: PtDeadlineOut = pt_run_deadline(w, &st, request, &total_deadline, &headers_deadline, now);
+        let wait: f64 = f64_from_bits(dl_out.wait_bits);
+        let expired: Str = dl_out.expired;
+        let has_expired: bool = dl_out.has_expired;
+        if w.interrupt_registered && w.interrupt_after_polls >= 0 && w.poll_count >= w.interrupt_after_polls {
+            raised = 1;
+        } else if has_expired {
+            pt_run_expire(&st, request, expired);
+        } else {
+            raised = pt_run_poll_once(w, ctx, &st, source_kind, pool_entry_id, wait);
+        };
+    }
+    if raised != 0 {
+        pt_source_abort(w, source_kind, pool_entry_id);
+        pt_source_finish(w, source_kind, pool_entry_id);
+        return PtStreamOut { kind: raised, result: pt_err_result(pt_empty_error()), provider_error: ctx.provider_error, framing_message: ctx.framing_message };
+    };
+    if st.has_failure { pt_source_abort(w, source_kind, pool_entry_id); };
+    let fin: PtFinishOut = pt_source_finish(w, source_kind, pool_entry_id);
+    if st.has_failure {
+        return pt_stream_out_result(pt_err_result(st.failure));
+    };
+    if st.has_transport {
+        return pt_settle_transport(w, &st, request);
+    };
+    if fin.exit_kind == 0 && fin.exit_code == 0 {
+        return pt_settle_exit0(w, ctx, &st, request);
+    };
+    if fin.exit_kind == 0 {
+        return pt_settle_exit_code(w, &st, request, &fin);
+    };
+    let e4: PtError = pt_make_error(pt_s("Connection lost while reading the response"), pt_s("network"));
+    e4.retryable = true;
+    e4.delivery = Some(pt_s("ambiguous"));
+    e4.operation = Some(pt_s("read"));
+    return pt_stream_out_result(pt_err_result(e4));
+}
+
+fn pt_source_abort(w: &PtWorld, source_kind: i64, pool_entry_id: i64) {
+    if source_kind == 0 {
+        pt_spawn_abort(w);
+    } else {
+        pt_pool_cancel(w, pool_entry_id);
+    };
+}
+
+fn pt_source_finish(w: &PtWorld, source_kind: i64, pool_entry_id: i64) -> PtFinishOut {
+    if source_kind == 0 {
+        return pt_spawn_finish(w);
+    };
+    pt_pool_finish_entry(w, pool_entry_id);
+    w.finish_count = w.finish_count + 1;
+    return PtFinishOut { exit_kind: 0, exit_code: 0, stderr_text: pt_s("") };
+}
+
+// ---------- pool ----------
+
+fn pt_pool_entry_index(w: &PtWorld, id: i64) -> i64 {
+    let i: i64 = 0;
+    while i < len(w.pool.entries) {
+        if w.pool.entries[i].id == id { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pt_pool_enqueue(w: &PtWorld, entry_id: i64, item: PtPoolItem) -> bool {
+    let idx: i64 = pt_pool_entry_index(w, entry_id);
+    if idx < 0 { return false; };
+    if item.kind == 0 {
+        if w.pool.entries[idx].queue_bytes > pt_pool_queue_cap() && !w.pool.entries[idx].cancelled && !w.pool.entries[idx].closed && !w.pool.dead {
+            return false;
+        };
+        w.pool.entries[idx].queue_bytes = w.pool.entries[idx].queue_bytes + pt_len(item.text);
+    };
+    if !w.pool.entries[idx].cancelled && !w.pool.entries[idx].closed {
+        w.pool.entries[idx].queue.push(item);
+        w.pool.log.push(pt_cat3(pt_s("wake:"), pt_int_str(entry_id), pt_s("")));
+    };
+    return true;
+}
+
+fn pt_pool_remove(w: &PtWorld, entry_id: i64) {
+    let idx: i64 = pt_pool_entry_index(w, entry_id);
+    if idx >= 0 { w.pool.entries[idx].removed = true; };
+}
+
+fn pt_pool_active_count(w: &PtWorld) -> i64 {
+    let n: i64 = 0;
+    let i: i64 = 0;
+    while i < len(w.pool.entries) {
+        if !w.pool.entries[i].removed { n = n + 1; };
+        i = i + 1;
+    }
+    return n;
+}
+
+fn pt_pool_host_died(w: &PtWorld) {
+    if w.pool_has && str_equal(w.pool.path, w.pool.path) {
+        w.pool_has = false;
+    };
+    let already: bool = w.pool.dead;
+    w.pool.dead = true;
+    let pending_ids: Vec<i64> = Vec::new();
+    let pi: i64 = 0;
+    while pi < len(w.pool.entries) {
+        if !w.pool.entries[pi].removed { pending_ids.push(w.pool.entries[pi].id); };
+        pi = pi + 1;
+    }
+    let pj: i64 = 0;
+    while pj < len(w.pool.entries) { w.pool.entries[pj].removed = true; pj = pj + 1; }
+    if !already {
+        w.pool.log.push(pt_s("host-died:close-stdin"));
+        w.pool.log.push(pt_s("host-died:close-stdout"));
+        w.pool.log.push(pt_s("host-died:waitpid"));
+        let message: Str = pt_s("sqrequest host exited");
+        if pt_len(w.pool.err_tail) > 0 {
+            message = pt_cat3(pt_s("sqrequest host exited: "), w.pool.err_tail, pt_s(""));
+        };
+        let i: i64 = 0;
+        while i < len(pending_ids) {
+            let idx: i64 = pt_pool_entry_index(w, pending_ids[i]);
+            if idx >= 0 {
+                w.pool.entries[idx].host_died = true;
+                if !w.pool.entries[idx].cancelled && !w.pool.entries[idx].closed {
+                    w.pool.entries[idx].queue.push(PtPoolItem { kind: 2, text: message, code: None });
+                    w.pool.log.push(pt_cat3(pt_s("wake:"), pt_int_str(pending_ids[i]), pt_s("")));
+                };
+            };
+            i = i + 1;
+        }
+    };
+}
+
+// Host steps arrive in order; a step with delay_s < 0 is the
+// host stdout EOF marker. Steps exhausted without the marker
+// means the host is alive but silent.
+fn pt_pool_reader_refill(w: &PtWorld) -> bool {
+    if w.pool.reader_step_pos >= w.pool.reader_arrived {
+        return false;
+    };
+    let step: PtHostStep = w.pool.reader_steps[w.pool.reader_step_pos];
+    if step.eof {
+        w.pool.reader_step_pos = w.pool.reader_step_pos + 1;
+        w.pool.reader_eof = true;
+        return false;
+    };
+    w.pool.reader_step_pos = w.pool.reader_step_pos + 1;
+    let rest: Str = pt_sub(w.pool.reader_buf, w.pool.reader_pos, pt_len(w.pool.reader_buf) - w.pool.reader_pos);
+    w.pool.reader_buf = str_cat(rest, step.bytes);
+    w.pool.reader_pos = 0;
+    return true;
+}
+
+fn pt_pool_reader_arrive(w: &PtWorld) {
+    if w.pool.reader_arrived < len(w.pool.reader_steps) {
+        let step: PtHostStep = w.pool.reader_steps[w.pool.reader_arrived];
+        if !step.eof {
+            w.now_bits = f64_to_bits(pt_now(w) + f64_from_bits(step.delay_bits));
+        };
+        w.pool.reader_arrived = w.pool.reader_arrived + 1;
+    };
+    pt_pool_reader_process(w);
+}
+
+struct PtLineOut {
+    ok: bool,
+    line: Str,
+}
+
+fn pt_pool_read_line(w: &PtWorld) -> PtLineOut {
+    let done: bool = false;
+    while !done {
+        let i: i64 = w.pool.reader_pos;
+        let found: i64 = 0 - 1;
+        while i < pt_len(w.pool.reader_buf) && found < 0 {
+            if pt_byte(w.pool.reader_buf, i) == 10 { found = i; };
+            i = i + 1;
+        }
+        if found >= 0 {
+            let line: Str = pt_sub(w.pool.reader_buf, w.pool.reader_pos, found - w.pool.reader_pos);
+            w.pool.reader_pos = found + 1;
+            return PtLineOut { ok: true, line: line };
+        };
+        if !pt_pool_reader_refill(w) {
+            return PtLineOut { ok: false, line: pt_s("") };
+        };
+    }
+    return PtLineOut { ok: false, line: pt_s("") };
+}
+
+struct PtExactOut {
+    ok: bool,
+    text: Str,
+    blocked: bool,
+}
+
+fn pt_pool_read_exact(w: &PtWorld, n: i64) -> PtExactOut {
+    if n < 0 { return PtExactOut { ok: false, text: pt_s(""), blocked: false }; };
+    let out: Str = pt_s("");
+    while pt_len(out) < n {
+        let available: i64 = pt_len(w.pool.reader_buf) - w.pool.reader_pos;
+        if available > 0 {
+            let take: i64 = available;
+            if take > n - pt_len(out) { take = n - pt_len(out); };
+            out = str_cat(out, pt_sub(w.pool.reader_buf, w.pool.reader_pos, take));
+            w.pool.reader_pos = w.pool.reader_pos + take;
+        } else if !pt_pool_reader_refill(w) {
+            return PtExactOut { ok: false, text: pt_s(""), blocked: false };
+        };
+    }
+    return PtExactOut { ok: true, text: out, blocked: false };
+}
+
+fn pt_pool_reader_process(w: &PtWorld) {
+    if w.pool.reader_dead { return; };
+    if w.pool.reader_has_pending_chunk {
+        let idx: i64 = pt_pool_entry_index(w, w.pool.reader_pending_chunk_id);
+        let deliver: bool = true;
+        if idx >= 0 {
+            let entry: PtPoolEntry = w.pool.entries[idx];
+            if entry.queue_bytes > pt_pool_queue_cap() && !entry.cancelled && !entry.closed && !w.pool.dead {
+                deliver = false;
+            };
+        };
+        if !deliver { return; };
+        let exact: PtExactOut = pt_pool_read_exact(w, w.pool.reader_pending_chunk_len);
+        if !exact.ok {
+            w.pool.reader_dead = true;
+            pt_pool_host_died(w);
+            return;
+        };
+        w.pool.reader_has_pending_chunk = false;
+        if idx >= 0 {
+            pt_pool_enqueue(w, w.pool.reader_pending_chunk_id, PtPoolItem { kind: 0, text: exact.text, code: None });
+        };
+    };
+    let looping: bool = true;
+    while looping {
+        let save_pos: i64 = w.pool.reader_pos;
+        let save_step: i64 = w.pool.reader_step_pos;
+        let save_buf: Str = w.pool.reader_buf;
+        let line_out: PtLineOut = pt_pool_read_line(w);
+        if !line_out.ok {
+            if w.pool.reader_eof {
+                w.pool.reader_dead = true;
+                pt_pool_host_died(w);
+            } else {
+                w.pool.reader_pos = save_pos;
+                w.pool.reader_step_pos = save_step;
+                w.pool.reader_buf = save_buf;
+            };
+            looping = false;
+        } else {
+            let frame: SqFrame = sq_parse_response_frame(line_out.line);
+            if frame.kind == 1 {
+                let head: Str = pt_cat3(pt_s("HTTP/1.1 "), pt_int_str(frame.status), pt_s(" \r\n"));
+                let i: i64 = 0;
+                while i < len(frame.headers) {
+                    head = str_cat(head, pt_cat4(frame.headers[i].name, pt_s(": "), frame.headers[i].value, pt_s("\r\n")));
+                    i = i + 1;
+                }
+                head = str_cat(head, pt_s("\r\n"));
+                let idx2: i64 = pt_pool_entry_index(w, frame.id);
+                if idx2 >= 0 && !w.pool.entries[idx2].removed {
+                    w.pool.entries[idx2].head_seen = true;
+                    pt_pool_enqueue(w, frame.id, PtPoolItem { kind: 0, text: head, code: None });
+                };
+            } else if frame.kind == 2 {
+                let idx3: i64 = pt_pool_entry_index(w, frame.id);
+                let blocked: bool = false;
+                if idx3 >= 0 {
+                    let entry3: PtPoolEntry = w.pool.entries[idx3];
+                    if entry3.queue_bytes > pt_pool_queue_cap() && !entry3.cancelled && !entry3.closed && !w.pool.dead {
+                        blocked = true;
+                    };
+                };
+                if blocked {
+                    w.pool.reader_has_pending_chunk = true;
+                    w.pool.reader_pending_chunk_len = frame.len;
+                    w.pool.reader_pending_chunk_id = frame.id;
+                    looping = false;
+                } else {
+                    let exact2: PtExactOut = pt_pool_read_exact(w, frame.len);
+                    if !exact2.ok {
+                        w.pool.reader_dead = true;
+                        pt_pool_host_died(w);
+                        looping = false;
+                    } else if idx3 >= 0 && !w.pool.entries[idx3].removed {
+                        pt_pool_enqueue(w, frame.id, PtPoolItem { kind: 0, text: exact2.text, code: None });
+                    };
+                };
+            } else if frame.kind == 3 {
+                let idx4: i64 = pt_pool_entry_index(w, frame.id);
+                if idx4 >= 0 && !w.pool.entries[idx4].removed {
+                    pt_pool_remove(w, frame.id);
+                    pt_pool_enqueue(w, frame.id, PtPoolItem { kind: 1, text: pt_s(""), code: None });
+                };
+            } else if frame.kind == 4 {
+                let idx5: i64 = pt_pool_entry_index(w, frame.id);
+                if idx5 >= 0 && !w.pool.entries[idx5].removed {
+                    w.pool.entries[idx5].fetch_error = true;
+                    pt_pool_remove(w, frame.id);
+                    let code: Option<Str> = None;
+                    if frame.has_code && pt_len(frame.code) > 0 { code = Some(frame.code); };
+                    pt_pool_enqueue(w, frame.id, PtPoolItem { kind: 2, text: frame.message, code: code });
+                };
+            } else {
+                w.pool.reader_dead = true;
+                pt_pool_host_died(w);
+                looping = false;
+            };
+        };
+    }
+}
+
+fn pt_pool_pop(w: &PtWorld, entry_id: i64) -> PtPollOut {
+    let idx: i64 = pt_pool_entry_index(w, entry_id);
+    if idx < 0 { return pt_poll_again(); };
+    if len(w.pool.entries[idx].queue) == 0 { return pt_poll_again(); };
+    let item: PtPoolItem = w.pool.entries[idx].queue[0];
+    let rest: Vec<PtPoolItem> = Vec::new();
+    let i: i64 = 1;
+    while i < len(w.pool.entries[idx].queue) { rest.push(w.pool.entries[idx].queue[i]); i = i + 1; }
+    w.pool.entries[idx].queue = rest;
+    if item.kind == 0 {
+        w.pool.entries[idx].queue_bytes = w.pool.entries[idx].queue_bytes - pt_len(item.text);
+        return PtPollOut { kind: 0, chunk: item.text, fail_message: pt_s(""), fail_code: None };
+    };
+    if item.kind == 1 {
+        return PtPollOut { kind: 1, chunk: pt_s(""), fail_message: pt_s(""), fail_code: None };
+    };
+    return PtPollOut { kind: 3, chunk: pt_s(""), fail_message: item.text, fail_code: item.code };
+}
+
+fn pt_pool_poll(w: &PtWorld, entry_id: i64, wait: f64) -> PtPollOut {
+    w.poll_count = w.poll_count + 1;
+    pt_pool_reader_process(w);
+    let first: PtPollOut = pt_pool_pop(w, entry_id);
+    if first.kind != 2 { return first; };
+    if w.pool.reader_arrived < len(w.pool.reader_steps) {
+        let step: PtHostStep = w.pool.reader_steps[w.pool.reader_arrived];
+        if f64_from_bits(step.delay_bits) > wait {
+            w.now_bits = f64_to_bits(pt_now(w) + wait);
+            return pt_poll_again();
+        };
+        pt_pool_reader_arrive(w);
+        return pt_pool_pop(w, entry_id);
+    };
+    w.now_bits = f64_to_bits(pt_now(w) + wait);
+    return pt_poll_again();
+}
+
+fn pt_pool_start(w: &PtWorld, path: Str) -> bool {
+    if w.pool_start_fail { return false; };
+    w.pool = pt_empty_pool_host();
+    w.pool.path = path;
+    w.pool.pid = w.pool_pid;
+    w.pool.err_tail = w.pool_err_tail;
+    w.pool.reader_steps = w.pool_host_steps;
+    w.pool.write_fail = w.pool_write_fail;
+    w.pool.next_id = w.pool_id_base;
+    w.pool_has = true;
+    w.pool.log.push(pt_cat3(pt_s("host-start:"), path, pt_s("")));
+    return true;
+}
+
+fn pt_pool_acquire(w: &PtWorld, path: Str) -> bool {
+    if w.pool_has && !w.pool.dead && str_equal(w.pool.path, path) {
+        return true;
+    };
+    if w.pool_has {
+        w.pool_has = false;
+        if !w.pool.dead {
+            w.pool.log.push(pt_s("host-kill:path-change"));
+            w.pool.reader_dead = true;
+            pt_pool_host_died(w);
+        };
+        return pt_pool_start(w, path);
+    };
+    return pt_pool_start(w, path);
+}
+
+fn pt_to_sq_headers(headers: &Vec<PtHeader>) -> Vec<SqHeader> {
+    let out: Vec<SqHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        out.push(SqHeader { name: headers[i].name, value: headers[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+struct PtSubmitOut {
+    has: bool,
+    entry_id: i64,
+}
+
+fn pt_pool_submit(w: &PtWorld, request: &PtRequest, headers: &Vec<PtHeader>) -> PtSubmitOut {
+    if w.pool.dead || pt_pool_active_count(w) >= pt_pool_max_active() {
+        return PtSubmitOut { has: false, entry_id: 0 };
+    };
+    let id: i64 = w.pool.next_id;
+    w.pool.next_id = id + 1;
+    let entry: PtPoolEntry = PtPoolEntry { id: id, queue: Vec::new(), queue_bytes: 0, cancelled: false, closed: false, removed: false, head_seen: false, fetch_error: false, host_died: false };
+    w.pool.entries.push(entry);
+    let filtered: Vec<PtHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        let lname: Str = pt_lower(headers[i].name);
+        if pt_len(headers[i].value) > 0 && !str_equal(lname, pt_s("content-length")) && !str_equal(lname, pt_s("expect")) && !str_equal(lname, pt_s("host")) {
+            filtered.push(PtHeader { name: headers[i].name, value: headers[i].value });
+        };
+        i = i + 1;
+    }
+    let sq_headers: Vec<SqHeader> = pt_to_sq_headers(&filtered);
+    let frame: Str = sq_request_frame(id, request.url, request.method_, &sq_headers, request.body);
+    let written: bool = !w.pool.dead && !w.pool.write_fail;
+    if written {
+        w.pool.log.push(pt_cat3(pt_s("frame:"), frame, pt_s("")));
+    } else {
+        w.pool.log.push(pt_s("host-kill:write-fail"));
+        w.pool.reader_dead = true;
+        pt_pool_host_died(w);
+    };
+    if written {
+        return PtSubmitOut { has: true, entry_id: id };
+    };
+    pt_pool_remove(w, id);
+    let idx: i64 = pt_pool_entry_index(w, id);
+    if idx >= 0 { w.pool.entries[idx].closed = true; };
+    return PtSubmitOut { has: false, entry_id: 0 };
+}
+
+fn pt_pool_cancel(w: &PtWorld, entry_id: i64) {
+    w.abort_count = w.abort_count + 1;
+    let idx: i64 = pt_pool_entry_index(w, entry_id);
+    if idx >= 0 {
+        w.pool.entries[idx].cancelled = true;
+    };
+    pt_pool_remove(w, entry_id);
+    if w.pool.dead {
+        w.pool.log.push(pt_s("cancel:host-dead"));
+    } else if w.pool.write_fail {
+        w.pool.log.push(pt_s("host-kill:cancel-write-fail"));
+        w.pool.reader_dead = true;
+        pt_pool_host_died(w);
+    } else {
+        w.pool.log.push(pt_cat3(pt_s("frame:"), sq_cancel_frame(entry_id), pt_s("")));
+    };
+}
+
+fn pt_pool_finish_entry(w: &PtWorld, entry_id: i64) {
+    pt_pool_remove(w, entry_id);
+    let idx: i64 = pt_pool_entry_index(w, entry_id);
+    if idx >= 0 { w.pool.entries[idx].closed = true; };
+}
+
+fn pt_pool_pid_for_test(w: &PtWorld) -> Option<i64> {
+    if w.pool_has && !w.pool.dead { return Some(w.pool.pid); };
+    return None;
+}
+
+fn pt_pool_kill_for_test(w: &PtWorld) {
+    if w.pool_has {
+        w.pool.log.push(pt_s("host-kill:test"));
+        w.pool.reader_dead = true;
+        pt_pool_host_died(w);
+    };
+}
+
+struct PtPooledOut {
+    kind: i64,
+    out: PtStreamOut,
+}
+
+fn pt_send_stream_pooled(w: &PtWorld, ctx: &PtRunCtx, path: Str, request: &PtRequest, headers: &Vec<PtHeader>) -> PtPooledOut {
+    if !pt_pool_acquire(w, path) {
+        return PtPooledOut { kind: 1, out: pt_stream_out_result(pt_err_result(pt_empty_error())) };
+    };
+    let submit: PtSubmitOut = pt_pool_submit(w, request, headers);
+    if !submit.has {
+        return PtPooledOut { kind: 1, out: pt_stream_out_result(pt_err_result(pt_empty_error())) };
+    };
+    let out: PtStreamOut = pt_run_source(w, ctx, request, 1, submit.entry_id);
+    let idx: i64 = pt_pool_entry_index(w, submit.entry_id);
+    let host_died: bool = false;
+    let head_seen: bool = false;
+    let fetch_error: bool = false;
+    if idx >= 0 {
+        host_died = w.pool.entries[idx].host_died;
+        head_seen = w.pool.entries[idx].head_seen;
+        fetch_error = w.pool.entries[idx].fetch_error;
+    };
+    if out.kind == 0 && host_died && !head_seen && !fetch_error {
+        return PtPooledOut { kind: 1, out: out };
+    };
+    return PtPooledOut { kind: 0, out: out };
+}
+
+// ---------- spawn engine ----------
+
+struct PtSpawnOut {
+    raised: bool,
+    errno: Str,
+    program: Str,
+    out: PtStreamOut,
+}
+
+fn pt_send_stream_spawn(w: &PtWorld, ctx: &PtRunCtx, is_sq: bool, sq_path: Str, request_in: &PtRequest, headers: &Vec<PtHeader>) -> PtSpawnOut {
+    w.spawn_calls = w.spawn_calls + 1;
+    let request: PtRequest = pt_clone_request(request_in);
+    if is_sq {
+        request.body = str_cat(pt_fetch_meta(&request, headers), request.body);
+    };
+    let program: Str = request.curl_path;
+    let args: Vec<Str> = Vec::new();
+    if is_sq {
+        program = sq_path;
+        args.push(sq_path);
+        args.push(pt_s("--curl-compat"));
+    } else {
+        args.push(request.curl_path);
+        args.push(pt_s("-q"));
+        args.push(pt_s("-sS"));
+        args.push(pt_s("-N"));
+        args.push(pt_s("--no-buffer"));
+        args.push(pt_s("-i"));
+        args.push(pt_s("--location"));
+        args.push(pt_s("--max-redirs"));
+        args.push(pt_s("20"));
+        args.push(pt_s("-K"));
+        args.push(pt_s("/dev/fd/N"));
+        args.push(pt_s("-X"));
+        args.push(request.method_);
+        args.push(pt_s("--data-binary"));
+        args.push(pt_s("@-"));
+        args.push(request.url);
+    };
+    w.spawn_log.push(pt_cat3(pt_s("program:"), program, pt_s("")));
+    let argv_line: Str = pt_s("argv:");
+    let ai: i64 = 1;
+    while ai < len(args) {
+        argv_line = str_cat(argv_line, pt_cat3(pt_s(" "), args[ai], pt_s("")));
+        ai = ai + 1;
+    }
+    if w.spawn.spawn_fail {
+        w.spawn_log.push(pt_s(""));
+        return PtSpawnOut { raised: true, errno: w.spawn.spawn_fail_errno, program: program, out: pt_stream_out_result(pt_err_result(pt_empty_error())) };
+    };
+    w.spawn_log.push(argv_line);
+    if !is_sq {
+        let config: Str = pt_curl_config(headers);
+        w.spawn_log.push(pt_cat3(pt_s("config:"), config, pt_s("")));
+    };
+    if w.spawn.body_write_fail {
+        w.spawn_log.push(pt_s("body-write-fail"));
+    } else {
+        w.spawn_log.push(pt_cat3(pt_s("body:"), request.body, pt_s("")));
+    };
+    w.spawn.pos = 0;
+    let out: PtStreamOut = pt_run_source(w, ctx, &request, 0, 0);
+    return PtSpawnOut { raised: false, errno: pt_s(""), program: program, out: out };
+}
+
+// ---------- prepare / send_stream ----------
+
+fn pt_encoding_name(enc: i64) -> Str {
+    if enc == 0 { return pt_s("zstd"); };
+    if enc == 1 { return pt_s("gzip"); };
+    return pt_s("none");
+}
+
+struct PtPrepareOut {
+    ok: bool,
+    request: PtRequest,
+    headers: Vec<PtHeader>,
+    error: PtError,
+}
+
+fn pt_prepare_request(w: &PtWorld, request_in: &PtRequest) -> PtPrepareOut {
+    let request: PtRequest = pt_clone_request(request_in);
+    if str_equal(request.content_type, pt_s("application/json")) {
+        match request.encoding {
+            Some(enc) => {
+                if enc == 0 || enc == 1 {
+                    if w.compress_mode == 1 {
+                        let enc_name: Str = pt_encoding_name(enc);
+                        request.body = pt_cat4(pt_s("ENC<"), enc_name, pt_s(">:"), request.body);
+                        request.headers = pt_set_header(&request.headers, pt_s("content-encoding"), enc_name);
+                    };
+                };
+            },
+            None => { },
+        }
+    };
+    let valid: PtHeadersResult = pt_validate_timeouts(&request.timeouts);
+    if !valid.ok {
+        return PtPrepareOut { ok: false, request: request, headers: Vec::new(), error: valid.error };
+    };
+    let headers: PtHeadersResult = pt_request_headers(w, &request);
+    if !headers.ok {
+        return PtPrepareOut { ok: false, request: request, headers: Vec::new(), error: headers.error };
+    };
+    return PtPrepareOut { ok: true, request: request, headers: headers.headers, error: pt_empty_error() };
+}
+
+struct PtEngine {
+    is_sq: bool,
+    path: Str,
+}
+
+fn pt_sq_resolve(w: &PtWorld, curl_path: Str) -> PtEngine {
+    let engine: PtEngine = PtEngine { is_sq: false, path: pt_s("") };
+    if !str_equal(curl_path, pt_s("curl")) {
+        engine.is_sq = false;
+    } else if w.sq_mode == 2 {
+        engine.is_sq = false;
+    } else if w.sq_mode == 1 {
+        engine.is_sq = true;
+        if w.sq_find_has { engine.path = w.sq_find_path; } else { engine.path = pt_s("sqrequest"); };
+    } else {
+        if w.sq_find_has {
+            engine.is_sq = true;
+            engine.path = w.sq_find_path;
+        } else {
+            engine.is_sq = false;
+        };
+    };
+    w.sq_last_engine_has = true;
+    w.sq_last_is_sq = engine.is_sq;
+    w.sq_last_path = engine.path;
+    if w.debug_enabled {
+        let mode_name: Str = pt_s("auto");
+        if w.sq_mode == 1 { mode_name = pt_s("sqrequest"); };
+        if w.sq_mode == 2 { mode_name = pt_s("curl"); };
+        let line: Str = pt_cat5(pt_s("transport selected="), pt_engine_name(engine.is_sq), pt_s(" mode="), mode_name, pt_s(" curl_path="));
+        line = str_cat(line, curl_path);
+        if engine.is_sq {
+            line = str_cat(line, pt_cat3(pt_s(" sqrequest="), engine.path, pt_s("")));
+        } else if !str_equal(curl_path, pt_s("curl")) {
+            line = str_cat(line, pt_s(" reason=custom curl_path pins curl"));
+        } else if w.sq_mode == 2 {
+            line = str_cat(line, pt_s(" reason=OPENCODE_TRANSPORT=curl"));
+        } else {
+            line = str_cat(line, pt_s(" reason=sqrequest not found, curl fallback"));
+        };
+        w.debug_lines.push(line);
+    };
+    return engine;
+}
+
+struct PtOnceOut {
+    raised: bool,
+    errno: Str,
+    program: Str,
+    out: PtStreamOut,
+}
+
+fn pt_once_simulation_run(w: &PtWorld, ctx: &PtRunCtx) -> PtOnceOut {
+    if w.sim_kind == 1 {
+        let e: PtError = pt_make_error(w.sim_error, pt_s("network"));
+        e.retryable = true;
+        e.operation = Some(pt_s("request"));
+        return PtOnceOut { raised: false, errno: pt_s(""), program: pt_s(""), out: pt_stream_out_result(pt_err_result(e)) };
+    };
+    let i: i64 = 0;
+    while i < len(w.sim_chunks) && ctx.stop_kind == 0 {
+        pt_deliver_chunk(w, ctx, w.sim_chunks[i]);
+        i = i + 1;
+    }
+    if ctx.stop_kind != 0 {
+        return PtOnceOut { raised: false, errno: pt_s(""), program: pt_s(""), out: PtStreamOut { kind: ctx.stop_kind, result: pt_err_result(pt_empty_error()), provider_error: ctx.provider_error, framing_message: ctx.framing_message } };
+    };
+    let hs: Vec<PtHeader> = Vec::new();
+    hs.push(PtHeader { name: pt_s("content-type"), value: pt_s("text/event-stream") });
+    return PtOnceOut { raised: false, errno: pt_s(""), program: pt_s(""), out: pt_stream_out_result(pt_ok_result(200, hs)) };
+}
+
+fn pt_once_simulation(w: &PtWorld, ctx: &PtRunCtx, request: &PtRequest) -> PtOnceOut {
+    let origin_path: Str = request.url;
+    let qi: i64 = pt_index_opt(request.url, 63);
+    if qi >= 0 { origin_path = pt_sub(request.url, 0, qi); };
+    if str_equal(request.method_, pt_s("POST")) && str_equal(origin_path, pt_s("https://api.openai.com/v1/chat/completions")) && w.env_drive_has {
+        return pt_once_simulation_run(w, ctx);
+    };
+    let e2: PtError = pt_make_error(pt_cat4(pt_s("Simulation denied unregistered network destination: "), request.method_, pt_s(" "), request.url), pt_s("network"));
+    e2.retryable = true;
+    e2.delivery = Some(pt_s("rejected"));
+    e2.operation = Some(pt_s("request"));
+    return PtOnceOut { raised: false, errno: pt_s(""), program: pt_s(""), out: pt_stream_out_result(pt_err_result(e2)) };
+}
+
+fn pt_once_dispatch(w: &PtWorld, ctx: &PtRunCtx, req: &PtRequest, headers: &Vec<PtHeader>, engine: &PtEngine) -> PtOnceOut {
+    let out: PtStreamOut = pt_stream_out_result(pt_err_result(pt_empty_error()));
+    let raised: bool = false;
+    let errno: Str = pt_s("");
+    let program: Str = pt_s("");
+    if engine.is_sq && pt_pool_enabled(w) {
+        let pooled: PtPooledOut = pt_send_stream_pooled(w, ctx, engine.path, req, headers);
+        if pooled.kind == 0 {
+            out = pooled.out;
+        } else {
+            pt_debug_log(w, pt_s("fallback: resident sqrequest host died pre-head, retrying one-shot spawn"));
+            let spawn: PtSpawnOut = pt_send_stream_spawn(w, ctx, engine.is_sq, engine.path, req, headers);
+            raised = spawn.raised;
+            errno = spawn.errno;
+            program = spawn.program;
+            out = spawn.out;
+        };
+    } else {
+        let spawn2: PtSpawnOut = pt_send_stream_spawn(w, ctx, engine.is_sq, engine.path, req, headers);
+        raised = spawn2.raised;
+        errno = spawn2.errno;
+        program = spawn2.program;
+        out = spawn2.out;
+    };
+    if out.kind == 0 && !raised {
+        pt_debug_log_result(w, &out.result);
+    };
+    return PtOnceOut { raised: raised, errno: errno, program: program, out: out };
+}
+
+fn pt_send_stream_once(w: &PtWorld, ctx: &PtRunCtx, request: &PtRequest) -> PtOnceOut {
+    pt_debug_ensure(w);
+    if pt_simulation_enabled(w) {
+        return pt_once_simulation(w, ctx, request);
+    };
+    let prep: PtPrepareOut = pt_prepare_request(w, request);
+    if !prep.ok {
+        return PtOnceOut { raised: false, errno: pt_s(""), program: pt_s(""), out: pt_stream_out_result(pt_err_result(prep.error)) };
+    };
+    let req: PtRequest = prep.request;
+    let headers: Vec<PtHeader> = prep.headers;
+    let engine: PtEngine = pt_sq_resolve(w, req.curl_path);
+    if !engine.is_sq && pt_is_free_request(&req) && str_equal(req.curl_path, pt_s("curl")) && w.sq_mode == 0 && !w.sq_find_has {
+        pt_debug_log_request(w, &req, engine.is_sq);
+        let e3: PtError = pt_make_error(w.sq_missing_message, pt_s("network"));
+        e3.retryable = false;
+        e3.delivery = Some(pt_s("rejected"));
+        e3.operation = Some(pt_s("request"));
+        let result: PtResult = pt_err_result(e3);
+        pt_debug_log(w, pt_s("fallback: free model, sqrequest missing, refusing curl fallback"));
+        pt_debug_log_result(w, &result);
+        return PtOnceOut { raised: false, errno: pt_s(""), program: pt_s(""), out: pt_stream_out_result(result) };
+    };
+    pt_debug_log_request(w, &req, engine.is_sq);
+    if !engine.is_sq {
+        if pt_is_free_request(&req) {
+            pt_debug_log(w, pt_s("fallback: free model over curl (explicit curl or custom curl_path)"));
+        };
+        pt_warn_free_fallback(w, &req);
+    };
+    return pt_once_dispatch(w, ctx, &req, &headers, &engine);
+}
+
+fn pt_send_stream(w: &PtWorld, ctx: &PtRunCtx, request: &PtRequest) -> PtStreamOut {
+    let once: PtOnceOut = pt_send_stream_once(w, ctx, request);
+    if once.raised {
+        if w.sq_last_engine_has && w.sq_last_is_sq {
+            let e: PtError = pt_make_error(pt_cat3(once.program, pt_s(": "), once.errno), pt_s("network"));
+            e.retryable = true;
+            e.operation = Some(pt_s("request"));
+            return pt_stream_out_result(pt_err_result(e));
+        };
+        return PtStreamOut { kind: 5, result: pt_err_result(pt_empty_error()), provider_error: pt_empty_classified(), framing_message: once.errno };
+    };
+    return once.out;
+}
+
+// ---------- SSE / provider streams ----------
+
+fn pt_send_sse(w: &PtWorld, ctx: &PtRunCtx, request: &PtRequest) -> PtStreamOut {
+    let out: PtStreamOut = pt_send_stream(w, ctx, request);
+    if out.kind == 2 {
+        if ctx.info_seen {
+            return pt_stream_out_result(pt_ok_result(ctx.info.status, pt_clone_headers(&ctx.info.headers)));
+        };
+        let hs: Vec<PtHeader> = Vec::new();
+        hs.push(PtHeader { name: pt_s("content-type"), value: pt_s("text/event-stream") });
+        return pt_stream_out_result(pt_ok_result(200, hs));
+    };
+    if out.kind == 4 {
+        let e: PtError = pt_make_error(out.framing_message, pt_s("invalid-output"));
+        e.retryable = false;
+        if ctx.info_seen {
+            e.http = Some(PtHttp { url: request.url, status: ctx.info.status, headers: pt_clone_headers(&ctx.info.headers) });
+        };
+        return pt_stream_out_result(pt_err_result(e));
+    };
+    if out.kind == 0 && out.result.ok {
+        st_finish(&ctx.sse);
+    };
+    return out;
+}
+
+struct PtCollectOut {
+    out: PtStreamOut,
+    payloads: Vec<Str>,
+}
+
+fn pt_collect_sse(w: &PtWorld, ctx: &PtRunCtx, request: &PtRequest) -> PtCollectOut {
+    let before: i64 = len(w.payloads_out);
+    let out: PtStreamOut = pt_send_sse(w, ctx, request);
+    let payloads: Vec<Str> = Vec::new();
+    if out.kind == 0 && out.result.ok {
+        let i: i64 = before;
+        while i < len(w.payloads_out) { payloads.push(w.payloads_out[i]); i = i + 1; }
+    };
+    return PtCollectOut { out: out, payloads: payloads };
+}
+
+fn pt_of_provider_error(e: PtClassified, has_http: bool, url: Str, status: i64, headers: &Vec<PtHeader>) -> PtError {
+    let c: PtClassified = e;
+    let has_existing: bool = false;
+    match c.http {
+        Some(h) => { has_existing = true; },
+        None => { },
+    }
+    if !has_existing && has_http {
+        c = pt_with_http(c, url, status, headers);
+    };
+    let hdrs: Vec<PtHeader> = Vec::new();
+    match c.http {
+        Some(h2) => { hdrs = pt_clone_headers(&h2.headers); },
+        None => { },
+    }
+    let err: PtError = pt_make_error(c.message, c.problem);
+    err.status = c.status;
+    err.code = c.code;
+    err.retry_after_ms = c.retry_after_ms;
+    err.retryable = pt_retryable_of(c.problem, c.status, &hdrs, c.message, c.code);
+    err.headers = hdrs;
+    err.body = c.body;
+    err.http = c.http;
+    err.cause = c.cause;
+    return err;
+}
+
+fn pt_stream_openai(w: &PtWorld, ctx: &PtRunCtx, request: &PtRequest) -> PtStreamOut {
+    ctx.sse = st_create(true, false, Vec::new(), 2);
+    ctx.chunk_mode = 1;
+    ctx.payload_mode = 1;
+    ctx.on_info = true;
+    let out: PtStreamOut = pt_send_sse(w, ctx, request);
+    if out.kind == 3 {
+        return pt_stream_out_result(pt_err_result(pt_of_provider_error(out.provider_error, ctx.info_seen, request.url, ctx.info.status, &ctx.info.headers)));
+    };
+    if out.kind != 0 {
+        return out;
+    };
+    if !out.result.ok {
+        return out;
+    };
+    if ctx.oa.finished {
+        return out;
+    };
+    let fin: PtStepOut = pt_oa_finish_events(w, &ctx.oa);
+    if fin.ok {
+        let i: i64 = 0;
+        while i < len(fin.events) { w.events_out.push(fin.events[i]); i = i + 1; }
+        return out;
+    };
+    return pt_stream_out_result(pt_err_result(pt_of_provider_error(fin.error, ctx.info_seen, request.url, ctx.info.status, &ctx.info.headers)));
+}
+
+fn pt_stream_anthropic(w: &PtWorld, ctx: &PtRunCtx, request: &PtRequest) -> PtStreamOut {
+    ctx.chunk_mode = 1;
+    ctx.payload_mode = 2;
+    ctx.on_info = true;
+    if ctx.an.include_raw {
+        ctx.sse = st_create(false, false, Vec::new(), 1);
+    } else {
+        ctx.sse = st_create(false, true, pt_an_sse_events(), 1);
+    };
+    let out: PtStreamOut = pt_send_sse(w, ctx, request);
+    if out.kind == 3 {
+        return pt_stream_out_result(pt_err_result(pt_of_provider_error(out.provider_error, ctx.info_seen, request.url, ctx.info.status, &ctx.info.headers)));
+    };
+    return out;
+}
+
+struct PtSendCollectOut {
+    out: PtStreamOut,
+    body: Str,
+}
+
+fn pt_send_collect(w: &PtWorld, ctx: &PtRunCtx, request: &PtRequest) -> PtSendCollectOut {
+    let before: i64 = len(w.chunks_out);
+    let out: PtStreamOut = pt_send_stream(w, ctx, request);
+    let body: Str = pt_s("");
+    if out.kind == 0 && out.result.ok {
+        let i: i64 = before;
+        while i < len(w.chunks_out) { body = str_cat(body, w.chunks_out[i]); i = i + 1; }
+    };
+    return PtSendCollectOut { out: out, body: body };
+}

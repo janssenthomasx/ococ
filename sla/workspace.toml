@@ -226,4 +226,5 @@ members = [
     "fuzzy",
     "shell_analysis",
     "http_server",
+    "provider_transport",
 ]

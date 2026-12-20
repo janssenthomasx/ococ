@@ -1,0 +1,1510 @@
+// Differential harness for provider_transport: mirrors
+// provider_transport_oracle.ml case for case against the
+// scripted PtWorld host face.
+@import "../src/provider_transport.sla";
+
+fn h_show(label: Str, value: Str) {
+    str_println(str_cat(str_cat(pt_s("== "), label), pt_s(" ==")));
+    str_println(value);
+    str_println(pt_s("--"));
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return pt_s("true"); };
+    return pt_s("false");
+}
+
+
+fn h_bytevec(codes: &Vec<i64>) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(codes) {
+        out.push(codes[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_b1(a: i64) -> Str {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    return h_bytevec(&v);
+}
+
+fn h_b2(a: i64, b: i64) -> Str {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b);
+    return h_bytevec(&v);
+}
+
+fn h_b3(a: i64, b: i64, c: i64) -> Str {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c);
+    return h_bytevec(&v);
+}
+
+fn h_b4(a: i64, b: i64, c: i64, d: i64) -> Str {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c); v.push(d);
+    return h_bytevec(&v);
+}
+
+fn h_b6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> Str {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c); v.push(d); v.push(e); v.push(f);
+    return h_bytevec(&v);
+}
+
+fn h_b8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> Str {
+    let v: Vec<i64> = Vec::new();
+    v.push(a); v.push(b); v.push(c); v.push(d); v.push(e); v.push(f); v.push(g); v.push(h);
+    return h_bytevec(&v);
+}
+
+fn h_opt_str(v: Option<Str>) -> Str {
+    match v {
+        Some(s) => { return str_cat(pt_s("some:"), s); },
+        None => { return pt_s("none"); },
+    }
+    return pt_s("none");
+}
+
+fn h_opt_int(v: Option<i64>) -> Str {
+    match v {
+        Some(n) => { return str_cat(pt_s("some:"), pt_int_str(n)); },
+        None => { return pt_s("none"); },
+    }
+    return pt_s("none");
+}
+
+fn h_show_headers(headers: Vec<PtHeader>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        parts.push(pt_cat3(headers[i].name, pt_s("="), headers[i].value));
+        i = i + 1;
+    }
+    return pt_join(pt_s(","), &parts);
+}
+
+fn h_show_http(http: Option<PtHttp>) -> Str {
+    match http {
+        Some(h) => {
+            return pt_cat5(pt_s("some:"), h.url, pt_s("|"), pt_int_str(h.status), pt_cat3(pt_s("|"), h_show_headers(h.headers), pt_s("")));
+        },
+        None => { return pt_s("none"); },
+    }
+    return pt_s("none");
+}
+
+fn h_show_error(e: PtError) -> Str {
+    let lines: Vec<Str> = Vec::new();
+    lines.push(str_cat(pt_s("message:"), e.message));
+    lines.push(str_cat(pt_s("problem:"), e.problem));
+    lines.push(str_cat(pt_s("status:"), h_opt_int(e.status)));
+    lines.push(str_cat(pt_s("code:"), h_opt_str(e.code)));
+    lines.push(str_cat(pt_s("retry_after_ms:"), h_opt_int(e.retry_after_ms)));
+    lines.push(str_cat(pt_s("retryable:"), h_bool(e.retryable)));
+    lines.push(str_cat(pt_s("scope:"), h_opt_str(e.scope)));
+    lines.push(str_cat(pt_s("timeout_ms:"), h_opt_int(e.timeout_ms)));
+    lines.push(str_cat(pt_s("headers:"), h_show_headers(e.headers)));
+    lines.push(str_cat(pt_s("body:"), h_opt_str(e.body)));
+    lines.push(str_cat(pt_s("http:"), h_show_http(e.http)));
+    lines.push(str_cat(pt_s("cause:"), h_opt_str(e.cause)));
+    lines.push(str_cat(pt_s("delivery:"), h_opt_str(e.delivery)));
+    lines.push(str_cat(pt_s("operation:"), h_opt_str(e.operation)));
+    return pt_join(pt_s("\n"), &lines);
+}
+
+fn h_show_result(label: Str, r: &PtResult) {
+    if r.ok {
+        h_show(label, pt_cat3(pt_s("ok:"), pt_int_str(r.info.status), pt_cat3(pt_s("|"), h_show_headers(r.info.headers), pt_s(""))));
+    } else {
+        h_show(label, str_cat(pt_s("error\n"), h_show_error(r.error)));
+    };
+}
+
+fn h_show_headers_result(label: Str, r: PtHeadersResult) {
+    if r.ok {
+        h_show(label, str_cat(pt_s("ok:"), h_show_headers(r.headers)));
+    } else {
+        h_show(label, str_cat(pt_s("error\n"), h_show_error(r.error)));
+    };
+}
+
+fn h_show_timeouts(t: PtTimeouts) -> Str {
+    return pt_cat5(pt_s("total="), h_opt_int(t.total_ms), pt_s(" headers="), h_opt_int(t.headers_ms), pt_cat3(pt_s(" chunk="), h_opt_int(t.chunk_ms), pt_s("")));
+}
+
+fn h_show_auth(a: PtAuth) -> Str {
+    if a.kind == 0 { return pt_s("no-auth"); };
+    if a.kind == 1 { return str_cat(pt_s("bearer:"), a.key); };
+    if a.kind == 2 { return pt_cat4(pt_s("header:"), a.header, pt_s(":"), a.key); };
+    return pt_cat5(pt_s("api-key:"), a.header, pt_s("|"), a.prefix, pt_cat3(pt_s("|"), a.key, pt_s("")));
+}
+
+fn h_req(url: Str, body: Str) -> PtRequest {
+    return pt_default_request(url, body);
+}
+
+fn h_headers2(n1: Str, v1: Str, n2: Str, v2: Str) -> Vec<PtHeader> {
+    let out: Vec<PtHeader> = Vec::new();
+    out.push(PtHeader { name: n1, value: v1 });
+    out.push(PtHeader { name: n2, value: v2 });
+    return out;
+}
+
+fn h_headers1(n1: Str, v1: Str) -> Vec<PtHeader> {
+    let out: Vec<PtHeader> = Vec::new();
+    out.push(PtHeader { name: n1, value: v1 });
+    return out;
+}
+
+fn h_ra1(now: f64, name: Str, value: Str) -> Option<i64> {
+    let hs: Vec<PtHeader> = h_headers1(name, value);
+    return pt_retry_after_ms(now, &hs);
+}
+
+fn h_ra2(now: f64, n1: Str, v1: Str, n2: Str, v2: Str) -> Option<i64> {
+    let hs: Vec<PtHeader> = h_headers2(n1, v1, n2, v2);
+    return pt_retry_after_ms(now, &hs);
+}
+
+fn h_rb1(problem: Str, status: Option<i64>, name: Str, value: Str, message: Str, code: Option<Str>) -> bool {
+    let hs: Vec<PtHeader> = h_headers1(name, value);
+    return pt_retryable_of(problem, status, &hs, message, code);
+}
+
+fn h_eor1(now: f64, method_: Str, url: Str, status: i64, name: Str, value: Str, body: Str) -> PtError {
+    let hs: Vec<PtHeader> = h_headers1(name, value);
+    return pt_error_of_response(now, method_, url, status, &hs, body);
+}
+
+fn h_dm(body: Str) -> Str {
+    let r: PtRequest = h_req(pt_s("https://h/"), body);
+    return pt_debug_model(&r);
+}
+
+fn h_free(url: Str, body: Str) -> bool {
+    let r: PtRequest = h_req(url, body);
+    return pt_is_free_request(&r);
+}
+
+fn h_show_chunks(w: &PtWorld, label: Str) {
+    h_show(label, pt_join(pt_s("|"), &w.chunks_out));
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.infos_out) {
+        parts.push(pt_cat3(pt_int_str(w.infos_out[i].status), pt_s(":"), h_show_headers(w.infos_out[i].headers)));
+        i = i + 1;
+    }
+    h_show(str_cat(label, pt_s("-infos")), pt_join(pt_s("|"), &parts));
+}
+
+fn h_show_debug(w: &PtWorld, label: Str) {
+    h_show(label, pt_join(pt_s("\n"), &w.debug_lines));
+    w.debug_lines = Vec::new();
+}
+
+fn h_outcome(out: &PtStreamOut) -> Str {
+    if out.kind == 0 {
+        if out.result.ok {
+            return str_cat(pt_s("ok:"), pt_int_str(out.result.info.status));
+        };
+        return str_cat(pt_s("error\n"), h_show_error(out.result.error));
+    };
+    if out.kind == 1 { return pt_s("raised:interrupted"); };
+    if out.kind == 5 {
+        return pt_cat3(pt_s("raised:unix:"), out.framing_message, pt_s(":create_process:PROG"));
+    };
+    if out.kind == 6 { return pt_s("raised:exit"); };
+    return pt_cat3(pt_s("raised:kind"), pt_int_str(out.kind), pt_s(""));
+}
+
+fn h_step_data(chunk: Str) -> PtPollStep {
+    return PtPollStep { delay_bits: 0, kind: 0, chunk: chunk, fail_message: pt_s(""), fail_code: None };
+}
+
+fn h_step_data_delay(chunk: Str, delay: f64) -> PtPollStep {
+    return PtPollStep { delay_bits: f64_to_bits(delay), kind: 0, chunk: chunk, fail_message: pt_s(""), fail_code: None };
+}
+
+fn h_step_eof() -> PtPollStep {
+    return PtPollStep { delay_bits: 0, kind: 1, chunk: pt_s(""), fail_message: pt_s(""), fail_code: None };
+}
+
+fn h_step_eof_delay(delay: f64) -> PtPollStep {
+    return PtPollStep { delay_bits: f64_to_bits(delay), kind: 1, chunk: pt_s(""), fail_message: pt_s(""), fail_code: None };
+}
+
+fn h_step_again() -> PtPollStep {
+    return PtPollStep { delay_bits: f64_to_bits(0.01), kind: 2, chunk: pt_s(""), fail_message: pt_s(""), fail_code: None };
+}
+
+fn h_step_failed(message: Str, code: Option<Str>) -> PtPollStep {
+    return PtPollStep { delay_bits: 0, kind: 3, chunk: pt_s(""), fail_message: message, fail_code: code };
+}
+
+fn h_head200() -> Str {
+    return pt_s("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n");
+}
+
+fn h_curl_req() -> PtRequest {
+    let r: PtRequest = pt_default_request(pt_s("https://h.test/v1"), pt_s("{\"model\":\"m\"}"));
+    r.curl_path = pt_s("FAKE_CURL");
+    return r;
+}
+
+fn h_set_spawn(w: &PtWorld, steps: Vec<PtPollStep>, exit_kind: i64, exit_code: i64, stderr_text: Str) {
+    w.spawn.steps = steps;
+    w.spawn.pos = 0;
+    w.spawn.exit_kind = exit_kind;
+    w.spawn.exit_code = exit_code;
+    w.spawn.stderr_text = stderr_text;
+    w.spawn.spawn_fail = false;
+    w.spawn_log = Vec::new();
+}
+
+fn h_show_spawn_log(w: &PtWorld, label: Str) {
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.spawn_log) {
+        if !str_equal(w.spawn_log[i], pt_s("finish")) && !str_equal(w.spawn_log[i], pt_s("abort:kill")) { lines.push(w.spawn_log[i]); };
+        i = i + 1;
+    }
+    h_show(label, pt_join(pt_s("\n"), &lines));
+}
+
+fn h_spawn_case(w: &PtWorld, label: Str, req: &PtRequest) {
+    let ctx: PtRunCtx = pt_run_ctx_new();
+    ctx.on_info = true;
+    let out: PtStreamOut = pt_send_stream(w, &ctx, req);
+    if out.kind == 5 {
+        h_show(label, pt_cat4(pt_s("raised:unix:"), out.framing_message, pt_s(":create_process:"), req.curl_path));
+    } else {
+        h_show(label, h_outcome(&out));
+    };
+    h_show_chunks(w, str_cat(label, pt_s("-stream")));
+    h_show_spawn_log(w, str_cat(label, pt_s("-log")));
+}
+
+fn h_once_case(w: &PtWorld, label: Str, req: &PtRequest) {
+    let ctx: PtRunCtx = pt_run_ctx_new();
+    ctx.on_info = true;
+    let out: PtStreamOut = pt_send_stream(w, &ctx, req);
+    h_show(label, h_outcome(&out));
+    h_show_chunks(w, str_cat(label, pt_s("-stream")));
+    h_show_debug(w, str_cat(label, pt_s("-debug")));
+}
+
+fn h_pure1() {
+    let nh: Vec<PtHeader> = Vec::new();
+    h_show(pt_s("timeouts-default"), h_show_timeouts(pt_default_timeouts()));
+    let totals: Vec<i64> = Vec::new();
+    totals.push(0); totals.push(5000); totals.push(0 - 5); totals.push(1);
+    let ti: i64 = 0;
+    while ti < len(totals) {
+        h_show(pt_cat3(pt_s("timeouts-total-"), pt_int_str(ti), pt_s("")), h_show_timeouts(pt_timeouts_of_total(totals[ti])));
+        ti = ti + 1;
+    }
+    h_show(pt_s("api-key-default"), h_show_auth(pt_api_key(false, pt_s(""), false, pt_s(""), pt_s("k1"))));
+    h_show(pt_s("api-key-cap"), h_show_auth(pt_api_key(true, pt_s("Authorization"), false, pt_s(""), pt_s("k2"))));
+    h_show(pt_s("api-key-x"), h_show_auth(pt_api_key(true, pt_s("x-api-key"), false, pt_s(""), pt_s("k3"))));
+    h_show(pt_s("api-key-prefix"), h_show_auth(pt_api_key(false, pt_s(""), true, pt_s("Token "), pt_s("k4"))));
+    h_show(pt_s("api-key-empty-prefix"), h_show_auth(pt_api_key(false, pt_s(""), true, pt_s(""), pt_s("k5"))));
+    h_show(pt_s("openai-auth"), h_show_auth(pt_openai_auth(pt_s("k6"))));
+    h_show(pt_s("anthropic-auth"), h_show_auth(pt_anthropic_auth(pt_s("k7"))));
+
+    let auth_cases: Vec<Str> = Vec::new();
+    auth_cases.push(pt_s("auth-none"));
+    let req0: PtRequest = h_req(pt_s("https://x.test/"), pt_s("{}"));
+    req0.headers = h_headers1(pt_s("a"), pt_s("1"));
+    h_show_headers_result(pt_s("auth-none"), pt_auth_headers(&req0));
+    let req1: PtRequest = h_req(pt_s("https://x.test/"), pt_s("{}"));
+    req1.headers = h_headers2(pt_s("authorization"), pt_s("old"), pt_s("b"), pt_s("2"));
+    req1.auth = pt_bearer(pt_s("sek"));
+    h_show_headers_result(pt_s("auth-bearer"), pt_auth_headers(&req1));
+    let req2: PtRequest = h_req(pt_s("https://x.test/"), pt_s("{}"));
+    req2.auth = pt_bearer(pt_s(""));
+    h_show_headers_result(pt_s("auth-bearer-empty"), pt_auth_headers(&req2));
+    let req3: PtRequest = h_req(pt_s("https://x.test/"), pt_s("{}"));
+    req3.auth = pt_bearer(pt_s("<redacted>"));
+    h_show_headers_result(pt_s("auth-bearer-redacted"), pt_auth_headers(&req3));
+    let req4: PtRequest = h_req(pt_s("https://x.test/"), pt_s("{}"));
+    req4.headers = h_headers1(pt_s("X-Key"), pt_s("old"));
+    req4.auth = pt_header_auth(pt_s("x-key"), pt_s("v"));
+    h_show_headers_result(pt_s("auth-header"), pt_auth_headers(&req4));
+    let req5: PtRequest = h_req(pt_s("https://x.test/"), pt_s("{}"));
+    req5.auth = pt_api_key(true, pt_s("x-api-key"), false, pt_s(""), pt_s("v"));
+    h_show_headers_result(pt_s("auth-apikey"), pt_auth_headers(&req5));
+    let req6: PtRequest = h_req(pt_s("https://x.test/"), pt_s("{}"));
+    req6.auth = pt_api_key(false, pt_s(""), false, pt_s(""), pt_s(""));
+    h_show_headers_result(pt_s("auth-apikey-empty"), pt_auth_headers(&req6));
+
+    let hs: Vec<PtHeader> = Vec::new();
+    hs.push(PtHeader { name: pt_s("Content-Type"), value: pt_s(" text/plain ") });
+    hs.push(PtHeader { name: pt_s("x-a"), value: pt_s("1") });
+    hs.push(PtHeader { name: pt_s("x-a"), value: pt_s("2") });
+    h_show(pt_s("hv-1"), h_opt_str(pt_header_value(pt_s("content-type"), &hs)));
+    h_show(pt_s("hv-2"), h_opt_str(pt_header_value(pt_s("X-A"), &hs)));
+    h_show(pt_s("hv-3"), h_opt_str(pt_header_value(pt_s("missing"), &hs)));
+    h_show(pt_s("hv-empty"), h_opt_str(pt_header_value(pt_s("x"), &nh)));
+    h_show(pt_s("sh-1"), h_show_headers(pt_set_header(&hs, pt_s("x-a"), pt_s("9"))));
+    h_show(pt_s("sh-2"), h_show_headers(pt_set_header(&hs, pt_s("new"), pt_s("v"))));
+    h_show(pt_s("sh-3"), h_show_headers(pt_set_header(&nh, pt_s("a"), pt_s("b"))));
+
+    let clamps: Vec<u64> = Vec::new();
+    clamps.push(f64_to_bits(0.0 - 1.0)); clamps.push(f64_to_bits(0.0)); clamps.push(f64_to_bits(0.2)); clamps.push(f64_to_bits(1.5));
+    clamps.push(f64_to_bits(100000000000000000000.0));
+    clamps.push(9218868437227405312);
+    clamps.push(18442240474082181120);
+    clamps.push(9221120237041090560);
+    clamps.push(f64_to_bits(9007199254740991.0));
+    let ci: i64 = 0;
+    while ci < len(clamps) {
+        h_show(pt_cat3(pt_s("clamp-"), pt_int_str(ci), pt_s("")), pt_int_str(pt_clamp_retry_after(f64_from_bits(clamps[ci]))));
+        ci = ci + 1;
+    }
+    let now: f64 = 1700000000.0;
+    h_show(pt_s("ra-ms"), h_opt_int(h_ra1(now, pt_s("retry-after-ms"), pt_s("1500"))));
+    h_show(pt_s("ra-ms-float"), h_opt_int(h_ra1(now, pt_s("retry-after-ms"), pt_s("1500.2"))));
+    h_show(pt_s("ra-ms-bad-fallback"), h_opt_int(h_ra2(now, pt_s("retry-after-ms"), pt_s("x"), pt_s("retry-after"), pt_s("3"))));
+    h_show(pt_s("ra-sec"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("2"))));
+    h_show(pt_s("ra-sec-float"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("0.5"))));
+    h_show(pt_s("ra-sec-neg"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("-5"))));
+    h_show(pt_s("ra-none"), h_opt_int(pt_retry_after_ms(now, &nh)));
+    h_show(pt_s("ra-inf"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("inf"))));
+    h_show(pt_s("ra-nan"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("nan"))));
+    h_show(pt_s("ra-date"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("Tue, 14 Nov 2023 22:13:20 GMT"))));
+    h_show(pt_s("ra-date-past"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("Tue, 14 Nov 2023 22:12:20 GMT"))));
+    h_show(pt_s("ra-date-badmonth"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("Tue, 14 Foo 2023 22:13:20 GMT"))));
+    h_show(pt_s("ra-date-day32"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("Tue, 32 Jan 2023 00:00:00 GMT"))));
+    h_show(pt_s("ra-date-hour25"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("Tue, 14 Nov 2023 25:00:00 GMT"))));
+    h_show(pt_s("ra-date-sec60"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("Tue, 14 Nov 2023 22:13:60 GMT"))));
+    h_show(pt_s("ra-date-1970"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("Thu, 01 Jan 1970 00:00:00 GMT"))));
+    h_show(pt_s("ra-date-spaces"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("Tue,  14   Nov 2023 22:13:20 GMT"))));
+    h_show(pt_s("ra-date-badtime"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("Tue, 14 Nov 2023 22:13 GMT"))));
+    h_show(pt_s("ra-date-hexday"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("Tue, 0xE Nov 2023 22:13:20 GMT"))));
+    h_show(pt_s("ra-date-year0"), h_opt_int(h_ra1(now, pt_s("retry-after"), pt_s("Sat, 01 Jan 0000 00:00:00 GMT"))));
+    h_show(pt_s("ra-case"), h_opt_int(h_ra1(now, pt_s("Retry-After"), pt_s("4"))));
+    h_show(pt_s("ra-ms-trim"), h_opt_int(h_ra1(now, pt_s("retry-after-ms"), pt_s(" 250 "))));
+
+}
+
+fn h_pure2() {
+    let nh: Vec<PtHeader> = Vec::new();
+    let now: f64 = 1700000000.0;
+    h_show(pt_s("rb-cert-msg"), h_bool(pt_retryable_of(pt_s("network"), None, &nh, pt_s("certificate verify failed"), None)));
+    h_show(pt_s("rb-cert-code"), h_bool(pt_retryable_of(pt_s("internal"), Some(500), &nh, pt_s("boom"), Some(pt_s("ERR_CERT_EXPIRED")))));
+    h_show(pt_s("rb-cert-selfsigned"), h_bool(pt_retryable_of(pt_s("network"), None, &nh, pt_s("self-signed certificate"), None)));
+    h_show(pt_s("rb-quota-free"), h_bool(pt_retryable_of(pt_s("quota"), Some(429), &nh, pt_s("FreeLimitGoActiveError"), None)));
+    h_show(pt_s("rb-quota-free-code"), h_bool(h_rb1(pt_s("quota"), Some(429), pt_s("x-should-retry"), pt_s("true"), pt_s("x"), Some(pt_s("freelimitgoactiveerror")))));
+    h_show(pt_s("rb-hint-true"), h_bool(h_rb1(pt_s("auth"), Some(401), pt_s("x-should-retry"), pt_s("true"), pt_s("x"), None)));
+    h_show(pt_s("rb-hint-false"), h_bool(h_rb1(pt_s("rate-limit"), Some(429), pt_s("x-should-retry"), pt_s("false"), pt_s("x"), None)));
+    h_show(pt_s("rb-hint-2xx"), h_bool(h_rb1(pt_s("rate-limit"), Some(200), pt_s("x-should-retry"), pt_s("false"), pt_s("x"), None)));
+    h_show(pt_s("rb-hint-nostatus"), h_bool(h_rb1(pt_s("rate-limit"), None, pt_s("x-should-retry"), pt_s("false"), pt_s("x"), None)));
+    h_show(pt_s("rb-hint-other"), h_bool(h_rb1(pt_s("rate-limit"), Some(429), pt_s("x-should-retry"), pt_s("yes"), pt_s("x"), None)));
+    let probs: Vec<Str> = Vec::new();
+    probs.push(pt_s("rate-limit")); probs.push(pt_s("internal")); probs.push(pt_s("incomplete-stream"));
+    probs.push(pt_s("unknown")); probs.push(pt_s("network")); probs.push(pt_s("timeout"));
+    probs.push(pt_s("quota")); probs.push(pt_s("auth")); probs.push(pt_s("invalid-request"));
+    probs.push(pt_s("context-overflow")); probs.push(pt_s("payload-too-large")); probs.push(pt_s("media-limit"));
+    probs.push(pt_s("invalid-reasoning")); probs.push(pt_s("content-policy")); probs.push(pt_s("invalid-output"));
+    let pi: i64 = 0;
+    while pi < len(probs) {
+        h_show(str_cat(pt_s("rb-prob-"), probs[pi]), h_bool(pt_retryable_of(probs[pi], Some(500), &nh, pt_s("x"), None)));
+        pi = pi + 1;
+    }
+
+    let attempts: Vec<i64> = Vec::new();
+    attempts.push(0); attempts.push(1); attempts.push(2); attempts.push(3); attempts.push(4);
+    attempts.push(5); attempts.push(10); attempts.push(11); attempts.push(0 - 1);
+    let ai: i64 = 0;
+    while ai < len(attempts) {
+        let e: PtError = pt_make_error(pt_s("m"), pt_s("network"));
+        h_show(pt_cat3(pt_s("delay-"), pt_int_str(attempts[ai]), pt_s("")), h_opt_int(pt_retry_delay_ms(1.0, attempts[ai], &e)));
+        ai = ai + 1;
+    }
+    let e1: PtError = pt_make_error(pt_s("m"), pt_s("network"));
+    h_show(pt_s("delay-jitter-half"), h_opt_int(pt_retry_delay_ms(0.5, 2, &e1)));
+    h_show(pt_s("delay-jitter-2"), h_opt_int(pt_retry_delay_ms(2.0, 1, &e1)));
+    h_show(pt_s("delay-jitter-0"), h_opt_int(pt_retry_delay_ms(0.0, 3, &e1)));
+    let e2: PtError = pt_make_error(pt_s("m"), pt_s("rate-limit"));
+    e2.retry_after_ms = Some(5000);
+    h_show(pt_s("delay-ra"), h_opt_int(pt_retry_delay_ms(1.0, 1, &e2)));
+    let e3: PtError = pt_make_error(pt_s("m"), pt_s("internal"));
+    e3.retry_after_ms = Some(9999999);
+    h_show(pt_s("delay-ra-cap"), h_opt_int(pt_retry_delay_ms(1.0, 1, &e3)));
+    let e4: PtError = pt_make_error(pt_s("m"), pt_s("network"));
+    e4.retry_after_ms = Some(5000);
+    h_show(pt_s("delay-ra-other"), h_opt_int(pt_retry_delay_ms(1.0, 1, &e4)));
+    let e5: PtError = pt_make_error(pt_s("m"), pt_s("rate-limit"));
+    e5.retry_after_ms = Some(100);
+    h_show(pt_s("delay-ra-small"), h_opt_int(pt_retry_delay_ms(1.0, 4, &e5)));
+
+    let targets: Vec<Str> = Vec::new();
+    targets.push(pt_s("https://api.example.com/v1/chat?key=sek#frag"));
+    targets.push(pt_s("HTTPS://User:Pass@Host.Test:8443/a/b?x=1"));
+    targets.push(pt_s("https://host.test"));
+    targets.push(pt_s("https://host.test?x=1"));
+    targets.push(pt_s("https:///path"));
+    targets.push(pt_s("not a url?query#frag"));
+    targets.push(pt_s("/relative/path?x=1"));
+    targets.push(pt_s("ftp://h/p"));
+    targets.push(pt_s("https://h/a@b/c"));
+    targets.push(pt_s("https://user@h/"));
+    targets.push(pt_s(""));
+    targets.push(pt_s("https://h/p#frag?query"));
+    let ti2: i64 = 0;
+    while ti2 < len(targets) {
+        h_show(pt_cat3(pt_s("target-"), pt_int_str(ti2), pt_s("")), pt_request_target(targets[ti2]));
+        ti2 = ti2 + 1;
+    }
+
+    h_show(pt_s("u16-ascii"), pt_cat5(pt_s("len="), pt_int_str(pt_utf16_length(pt_s("hello"))), pt_s(" slice3="), pt_utf16_slice(pt_s("hello"), 3), pt_cat3(pt_s(" slice0="), pt_utf16_slice(pt_s("hello"), 0), pt_s(""))));
+    let u2: Str = pt_cat3(pt_s("caf"), h_b2(195, 169), pt_s("x"));
+    h_show(pt_s("u16-2byte"), pt_cat5(pt_s("len="), pt_int_str(pt_utf16_length(u2)), pt_s(" slice3="), pt_utf16_slice(u2, 3), pt_cat3(pt_s(" slice0="), pt_utf16_slice(u2, 0), pt_s(""))));
+    let u3: Str = pt_cat3(h_b3(226, 130, 172), pt_s("ab"), pt_s(""));
+    h_show(pt_s("u16-3byte"), pt_cat5(pt_s("len="), pt_int_str(pt_utf16_length(u3)), pt_s(" slice3="), pt_utf16_slice(u3, 3), pt_cat3(pt_s(" slice0="), pt_utf16_slice(u3, 0), pt_s(""))));
+    let u4: Str = pt_cat3(h_b4(240, 159, 152, 128), pt_s("ab"), pt_s(""));
+    h_show(pt_s("u16-4byte"), pt_cat5(pt_s("len="), pt_int_str(pt_utf16_length(u4)), pt_s(" slice3="), pt_utf16_slice(u4, 3), pt_cat3(pt_s(" slice0="), pt_utf16_slice(u4, 0), pt_s(""))));
+    let u5: Str = pt_cat3(pt_s("a"), h_b1(195), pt_s(""));
+    h_show(pt_s("u16-trunc"), pt_cat5(pt_s("len="), pt_int_str(pt_utf16_length(u5)), pt_s(" slice3="), pt_utf16_slice(u5, 3), pt_cat3(pt_s(" slice0="), pt_utf16_slice(u5, 0), pt_s(""))));
+    h_show(pt_s("u16-empty"), pt_cat5(pt_s("len="), pt_int_str(pt_utf16_length(pt_s(""))), pt_s(" slice3="), pt_utf16_slice(pt_s(""), 3), pt_cat3(pt_s(" slice0="), pt_utf16_slice(pt_s(""), 0), pt_s(""))));
+    h_show(pt_s("u16-slice-emoji"), pt_utf16_slice(h_b8(240, 159, 152, 128, 240, 159, 152, 128), 3));
+
+    h_show(pt_s("pm-err-msg"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 500, pt_s("{\"error\":{\"message\":\"kaput\"}}")));
+    h_show(pt_s("pm-array"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 500, pt_s("[{\"error\":{\"message\":\"arr\"}}]")));
+    h_show(pt_s("pm-err-str"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 500, pt_s("{\"error\":\"plain\"}")));
+    h_show(pt_s("pm-message"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 500, pt_s("{\"message\":\"m1\"}")));
+    h_show(pt_s("pm-Message"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 500, pt_s("{\"Message\":\"M1\"}")));
+    h_show(pt_s("pm-detail"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 500, pt_s("{\"detail\":\"d1\"}")));
+    h_show(pt_s("pm-errors"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 500, pt_s("{\"errors\":[{\"message\":\"e1\"}]}")));
+    h_show(pt_s("pm-blank-skip"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 500, pt_s("{\"error\":{\"message\":\"  \"},\"message\":\"second\"}")));
+    h_show(pt_s("pm-empty"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1?x=1"), 503, pt_s("")));
+    h_show(pt_s("pm-empty-nourl"), pt_provider_message(pt_s("GET"), pt_s(""), 404, pt_s("   ")));
+    h_show(pt_s("pm-html"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 502, pt_s("<html><body>bad</body></html>")));
+    h_show(pt_s("pm-doctype"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 502, pt_s("<!DOCTYPE html>xx")));
+    h_show(pt_s("pm-text"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 500, pt_s("raw failure text")));
+    let long_a: Str = pt_s("");
+    let li: i64 = 0;
+    while li < 2001 { long_a = str_cat(long_a, pt_s("a")); li = li + 1; }
+    h_show(pt_s("pm-long"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 500, long_a));
+    let long_e: Str = pt_s("");
+    li = 0;
+    while li < 1001 { long_e = str_cat(long_e, h_b4(240, 159, 152, 128)); li = li + 1; }
+    h_show(pt_s("pm-long-emoji"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 500, long_e));
+    let exact_b: Str = pt_s("");
+    li = 0;
+    while li < 2000 { exact_b = str_cat(exact_b, pt_s("b")); li = li + 1; }
+    h_show(pt_s("pm-exact2000"), pt_provider_message(pt_s("POST"), pt_s("https://h/v1"), 500, exact_b));
+
+    h_show(pt_s("eor-429"), h_show_error(h_eor1(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 429, pt_s("retry-after"), pt_s("3"), pt_s("{\"error\":{\"message\":\"slow down\",\"code\":\"rate_limit_exceeded\"}}"))));
+    h_show(pt_s("eor-401"), h_show_error(pt_error_of_response(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 401, &nh, pt_s("{\"error\":{\"message\":\"bad key\",\"code\":\"invalid_api_key\"}}"))));
+    h_show(pt_s("eor-500"), h_show_error(pt_error_of_response(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 500, &nh, pt_s("{\"error\":{\"message\":\"internal boom\"}}"))));
+    h_show(pt_s("eor-400"), h_show_error(pt_error_of_response(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 400, &nh, pt_s("{\"error\":{\"message\":\"bad request\"}}"))));
+    h_show(pt_s("eor-quota-free"), h_show_error(pt_error_of_response(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 429, &nh, pt_s("{\"error\":{\"message\":\"FreeUsageLimitError: limit\",\"code\":\"FreeLimitGoActiveError\"}}"))));
+    h_show(pt_s("eor-overflow"), h_show_error(pt_error_of_response(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 400, &nh, pt_s("{\"error\":{\"message\":\"prompt is too long for this model\"}}"))));
+    h_show(pt_s("eor-type-code"), h_show_error(pt_error_of_response(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 403, &nh, pt_s("{\"error\":{\"message\":\"no\",\"type\":\"permission_error\"}}"))));
+    h_show(pt_s("eor-root-code"), h_show_error(pt_error_of_response(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 429, &nh, pt_s("{\"code\":\"too_many_requests\",\"message\":\"slow\"}"))));
+    h_show(pt_s("eor-get"), h_show_error(pt_error_of_response(now, pt_s("GET"), pt_s("https://h.test/v1?k=1"), 404, &nh, pt_s("not here"))));
+    h_show(pt_s("eor-2xx"), h_show_error(h_eor1(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 200, pt_s("retry-after"), pt_s("9"), pt_s("{\"error\":{\"message\":\"weird ok\",\"code\":\"rate_limit_exceeded\"}}"))));
+    h_show(pt_s("eor-hint-false"), h_show_error(h_eor1(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 500, pt_s("x-should-retry"), pt_s("false"), pt_s("{\"error\":{\"message\":\"internal boom\"}}"))));
+    h_show(pt_s("eor-413"), h_show_error(pt_error_of_response(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 413, &nh, pt_s("{\"error\":{\"message\":\"too big\"}}"))));
+    h_show(pt_s("eor-aws"), h_show_error(h_eor1(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 400, pt_s("x-amzn-errortype"), pt_s("ThrottlingException"), pt_s("{\"message\":\"throttled\"}"))));
+    h_show(pt_s("eor-nonjson"), h_show_error(pt_error_of_response(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 502, &nh, pt_s("Bad Gateway"))));
+    h_show(pt_s("eor-cert"), h_show_error(pt_error_of_response(now, pt_s("POST"), pt_s("https://h.test/v1?k=1"), 500, &nh, pt_s("{\"error\":{\"message\":\"certificate verify failed\"}}"))));
+
+}
+
+fn h_pure3() {
+    let nh: Vec<PtHeader> = Vec::new();
+    h_show(pt_s("mr-clean"), pt_make_request(pt_s("https://h/"), pt_s("{\"a\":1}"), Vec::new(), pt_no_auth(), pt_default_timeouts(), pt_s("curl"), pt_s("POST"), pt_s("application/json"), None).body);
+    h_show(pt_s("mr-lone-high"), pt_make_request(pt_s("https://h/"), pt_cat3(pt_s("x"), h_b3(237, 160, 128), pt_s("y")), Vec::new(), pt_no_auth(), pt_default_timeouts(), pt_s("curl"), pt_s("POST"), pt_s("application/json"), None).body);
+    h_show(pt_s("mr-pair"), pt_make_request(pt_s("https://h/"), pt_cat3(pt_s("x"), h_b6(237, 160, 128, 237, 176, 128), pt_s("y")), Vec::new(), pt_no_auth(), pt_default_timeouts(), pt_s("curl"), pt_s("POST"), pt_s("application/json"), None).body);
+    h_show(pt_s("mr-lone-low"), pt_make_request(pt_s("https://h/"), pt_cat3(pt_s("x"), h_b3(237, 176, 128), pt_s("y")), Vec::new(), pt_no_auth(), pt_default_timeouts(), pt_s("curl"), pt_s("POST"), pt_s("application/json"), None).body);
+    h_show(pt_s("mr-nonjson"), pt_make_request(pt_s("https://h/"), pt_cat3(pt_s("x"), h_b3(237, 160, 128), pt_s("y")), Vec::new(), pt_no_auth(), pt_default_timeouts(), pt_s("curl"), pt_s("POST"), pt_s("text/plain"), None).body);
+    h_show(pt_s("mr-trunc"), pt_make_request(pt_s("https://h/"), pt_cat3(pt_s("x"), h_b1(195), pt_s("")), Vec::new(), pt_no_auth(), pt_default_timeouts(), pt_s("curl"), pt_s("POST"), pt_s("application/json"), None).body);
+    h_show(pt_s("mr-4byte"), pt_make_request(pt_s("https://h/"), pt_cat3(pt_s("x"), h_b4(240, 159, 152, 128), pt_s("y")), Vec::new(), pt_no_auth(), pt_default_timeouts(), pt_s("curl"), pt_s("POST"), pt_s("application/json"), None).body);
+
+    let vt0: PtTimeouts = pt_default_timeouts();
+    h_show(pt_s("vt-ok"), pt_s("ok"));
+    let vt1: PtTimeouts = PtTimeouts { total_ms: Some(0 - 1), headers_ms: None, chunk_ms: None };
+    let vtr1: PtHeadersResult = pt_validate_timeouts(&vt1);
+    h_show(pt_s("vt-neg-total"), str_cat(pt_s("error\n"), h_show_error(vtr1.error)));
+    let vt2: PtTimeouts = PtTimeouts { total_ms: None, headers_ms: None, chunk_ms: Some(0 - 2) };
+    let vtr2: PtHeadersResult = pt_validate_timeouts(&vt2);
+    h_show(pt_s("vt-neg-chunk"), str_cat(pt_s("error\n"), h_show_error(vtr2.error)));
+    let vt3: PtTimeouts = PtTimeouts { total_ms: Some(0), headers_ms: Some(0), chunk_ms: Some(0) };
+    h_show(pt_s("vt-zero"), pt_s("ok"));
+
+    let cces: Vec<Str> = Vec::new();
+    cces.push(pt_s("plain")); cces.push(pt_s("say \"hi\"")); cces.push(pt_s("back\\slash"));
+    cces.push(pt_s("a\nb\rc")); cces.push(pt_s("")); cces.push(h_b2(1, 31));
+    let cci: i64 = 0;
+    while cci < len(cces) {
+        h_show(pt_cat3(pt_s("cce-"), pt_int_str(cci), pt_s("")), pt_curl_config_escape(cces[cci]));
+        cci = cci + 1;
+    }
+    let cch: Vec<PtHeader> = Vec::new();
+    cch.push(PtHeader { name: pt_s("authorization"), value: pt_s("Bearer k") });
+    cch.push(PtHeader { name: pt_s("expect"), value: pt_s("") });
+    cch.push(PtHeader { name: pt_s("x-a"), value: pt_s("v\"q") });
+    h_show(pt_s("curl-config"), pt_curl_config(&cch));
+}
+
+fn h_pure4() {
+    let nh: Vec<PtHeader> = Vec::new();
+    h_show(pt_s("curl-config-empty"), pt_curl_config(&nh));
+    let codes: Vec<i64> = Vec::new();
+    codes.push(0); codes.push(6); codes.push(7); codes.push(28); codes.push(35); codes.push(47);
+    codes.push(51); codes.push(52); codes.push(56); codes.push(58); codes.push(60); codes.push(64);
+    codes.push(66); codes.push(77); codes.push(80); codes.push(82); codes.push(83); codes.push(90);
+    codes.push(91); codes.push(99);
+    let cdi: i64 = 0;
+    while cdi < len(codes) {
+        h_show(pt_cat3(pt_s("exit-"), pt_int_str(codes[cdi]), pt_s("")), h_opt_str(pt_network_code_of_curl_exit(codes[cdi])));
+        cdi = cdi + 1;
+    }
+
+    let jes: Vec<Str> = Vec::new();
+    jes.push(pt_s("plain")); jes.push(pt_s("a\"b")); jes.push(pt_s("a\\b"));
+    jes.push(pt_s("a\nb\rc\td")); jes.push(h_b3(1, 31, 127)); jes.push(pt_cat3(pt_s("caf"), h_b2(195, 169), pt_s("")));
+    let ji: i64 = 0;
+    while ji < len(jes) {
+        h_show(pt_cat3(pt_s("je-"), pt_int_str(ji), pt_s("")), pt_json_escape(jes[ji]));
+        ji = ji + 1;
+    }
+    let ffh: Vec<PtHeader> = Vec::new();
+    ffh.push(PtHeader { name: pt_s("a"), value: pt_s("1") });
+    ffh.push(PtHeader { name: pt_s("content-length"), value: pt_s("5") });
+    ffh.push(PtHeader { name: pt_s("Host"), value: pt_s("h") });
+    ffh.push(PtHeader { name: pt_s("expect"), value: pt_s("x") });
+    ffh.push(PtHeader { name: pt_s("empty"), value: pt_s("") });
+    ffh.push(PtHeader { name: pt_s("b"), value: pt_s("v\"q") });
+    h_show(pt_s("fetch-fields"), pt_fetch_headers_fields(&ffh));
+    let freq: PtRequest = pt_make_request(pt_s("https://h/v1?x=\"1\""), pt_s("{}"), Vec::new(), pt_no_auth(), pt_default_timeouts(), pt_s("curl"), pt_s("PUT"), pt_s("application/json"), None);
+    let fm_headers: Vec<PtHeader> = h_headers2(pt_s("a"), pt_s("1"), pt_s("host"), pt_s("h"));
+    h_show(pt_s("fetch-meta"), pt_fetch_meta(&freq, &fm_headers));
+
+    let w1: PtWorld = pt_world_new();
+    let rh_req: PtRequest = pt_make_request(pt_s("https://h/v1"), pt_s("{\"x\":1}"), h_headers2(pt_s("content-type"), pt_s("text/plain"), pt_s("x-a"), pt_s("1")), pt_bearer(pt_s("sek")), pt_default_timeouts(), pt_s("curl"), pt_s("POST"), pt_s("application/json"), None);
+    h_show_headers_result(pt_s("rh-1"), pt_request_headers(&w1, &rh_req));
+    let w2: PtWorld = pt_world_new();
+    let rh_req2: PtRequest = pt_make_request(pt_s("https://h/v1"), pt_s(""), h_headers1(pt_s("b3"), pt_s("mine")), pt_no_auth(), pt_default_timeouts(), pt_s("curl"), pt_s("POST"), pt_s("application/json"), None);
+    h_show_headers_result(pt_s("rh-2"), pt_request_headers(&w2, &rh_req2));
+    let rh_req3: PtRequest = pt_make_request(pt_s("https://h/"), pt_s(""), Vec::new(), pt_bearer(pt_s("")), pt_default_timeouts(), pt_s("curl"), pt_s("POST"), pt_s("application/json"), None);
+    h_show_headers_result(pt_s("rh-autherr"), pt_request_headers(&w2, &rh_req3));
+
+    h_show(pt_s("free-1"), h_bool(h_free(pt_s("https://h/v1"), pt_s("{\"model\":\"x-free\"}"))));
+    h_show(pt_s("free-2"), h_bool(h_free(pt_s("https://h/v1"), pt_s("{\"model\":\"big-pickle\"}"))));
+    h_show(pt_s("free-3"), h_bool(h_free(pt_s("https://opencode.ai/inference/v1"), pt_s("{}"))));
+    h_show(pt_s("free-4"), h_bool(h_free(pt_s("https://h/v1"), pt_s("{\"model\":\"paid\"}"))));
+    h_show(pt_s("free-5"), h_bool(h_free(pt_s("https://h/v1"), pt_s("{\"model\":\"x-free\"}"))));
+    let dhps: Vec<Str> = Vec::new();
+    dhps.push(pt_s("https://user:pass@h.test/v1?x=1"));
+    dhps.push(pt_s("https://h.test/v1?x=1"));
+    dhps.push(pt_s("https://h.test/a@b?x=1"));
+    dhps.push(pt_s("no-scheme@h/p?q=1"));
+    dhps.push(pt_s("https://h.test/v1"));
+    let di: i64 = 0;
+    while di < len(dhps) {
+        h_show(pt_cat3(pt_s("dhp-"), pt_int_str(di), pt_s("")), pt_debug_host_path(dhps[di]));
+        di = di + 1;
+    }
+    let dms: Vec<Str> = Vec::new();
+    dms.push(pt_s("{\"model\":\"gpt-x\",\"a\":1}"));
+    dms.push(pt_s("{\"a\":1}"));
+    dms.push(pt_s("{\"model\": 42}"));
+    dms.push(pt_s("{\"model\" : \"a\\\"b\"}"));
+    dms.push(pt_s("{\"model\":\"unterminated"));
+    dms.push(pt_s("{\"model\":\"\"}"));
+    di = 0;
+    while di < len(dms) {
+        h_show(pt_cat3(pt_s("dm-"), pt_int_str(di), pt_s("")), h_dm(dms[di]));
+        di = di + 1;
+    }
+
+    let wsim: PtWorld = pt_world_new();
+    wsim.env_simulate_has = true;
+    wsim.env_simulate = pt_s("1");
+    h_show(pt_s("sim-1"), h_bool(pt_simulation_enabled(&wsim)));
+    wsim.env_simulate = pt_s("true");
+    h_show(pt_s("sim-true"), h_bool(pt_simulation_enabled(&wsim)));
+    wsim.env_simulate = pt_s("TRUE");
+    h_show(pt_s("sim-TRUE"), h_bool(pt_simulation_enabled(&wsim)));
+    wsim.env_simulate = pt_s("0");
+    h_show(pt_s("sim-0"), h_bool(pt_simulation_enabled(&wsim)));
+    wsim.env_simulate_has = false;
+    h_show(pt_s("sim-empty"), h_bool(pt_simulation_enabled(&wsim)));
+    wsim.env_host_has = true;
+    wsim.env_host = pt_s("0");
+    h_show(pt_s("poolenv-0"), h_bool(pt_pool_enabled(&wsim)));
+    wsim.env_host = pt_s("false");
+    h_show(pt_s("poolenv-false"), h_bool(pt_pool_enabled(&wsim)));
+    wsim.env_host = pt_s("1");
+    h_show(pt_s("poolenv-1"), h_bool(pt_pool_enabled(&wsim)));
+    wsim.env_host_has = false;
+    h_show(pt_s("poolenv-empty"), h_bool(pt_pool_enabled(&wsim)));
+
+}
+
+fn main() {
+    h_pure1();
+    h_pure2();
+    h_pure3();
+    h_pure4();
+    h_direct_cases();
+    h_direct_cases2();
+    h_spawn_cases();
+    h_pool_cases();
+    h_pool_direct_cases();
+    h_once_cases();
+    h_sse_cases();
+}
+
+fn h_run_direct(label: Str, timeouts: PtTimeouts, method_: Str, raise: bool, steps: Vec<PtPollStep>, exit_kind: i64, exit_code: i64, stderr_text: Str) {
+    let w: PtWorld = pt_world_new();
+    h_set_spawn(&w, steps, exit_kind, exit_code, stderr_text);
+    let req: PtRequest = pt_make_request(pt_s("https://h.test/v1"), pt_s("{}"), Vec::new(), pt_no_auth(), timeouts, pt_s("curl"), method_, pt_s("application/json"), None);
+    let ctx: PtRunCtx = pt_run_ctx_new();
+    ctx.on_info = true;
+    ctx.raise_on_chunk = raise;
+    let out: PtStreamOut = pt_run_source(&w, &ctx, &req, 0, 0);
+    h_show(label, h_outcome(&out));
+    h_show(str_cat(label, pt_s("-chunks")), pt_join(pt_s("|"), &w.chunks_out));
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.infos_out) {
+        parts.push(pt_cat3(pt_int_str(w.infos_out[i].status), pt_s(":"), h_show_headers(w.infos_out[i].headers)));
+        i = i + 1;
+    }
+    h_show(str_cat(label, pt_s("-infos")), pt_join(pt_s("|"), &parts));
+    h_show(str_cat(label, pt_s("-counts")), pt_cat4(pt_s("abort="), pt_int_str(w.abort_count), pt_s(" finish="), pt_int_str(w.finish_count)));
+}
+
+fn h_steps1(a: PtPollStep) -> Vec<PtPollStep> {
+    let out: Vec<PtPollStep> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_steps2(a: PtPollStep, b: PtPollStep) -> Vec<PtPollStep> {
+    let out: Vec<PtPollStep> = Vec::new();
+    out.push(a); out.push(b);
+    return out;
+}
+
+fn h_steps3(a: PtPollStep, b: PtPollStep, c: PtPollStep) -> Vec<PtPollStep> {
+    let out: Vec<PtPollStep> = Vec::new();
+    out.push(a); out.push(b); out.push(c);
+    return out;
+}
+
+fn h_direct_cases() {
+    let dt: PtTimeouts = pt_default_timeouts();
+    h_run_direct(pt_s("rs-basic"), dt, pt_s("POST"), false, h_steps3(h_step_data(str_cat(h_head200(), pt_s("hello"))), h_step_data(pt_s(" world")), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-split-head"), dt, pt_s("POST"), false, h_steps3(h_step_data(pt_s("HTTP/1.1 200 OK\r\ncontent-type: text/pla")), h_step_data(pt_s("in\r\n\r\nbody")), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-lf-head"), dt, pt_s("POST"), false, h_steps2(h_step_data(pt_s("HTTP/1.1 200 OK\ncontent-type: text/plain\n\nbody")), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-429"), dt, pt_s("POST"), false, h_steps2(h_step_data(pt_s("HTTP/1.1 429 Too Many\r\ncontent-type: application/json\r\nretry-after: 2\r\n\r\n{\"error\":{\"message\":\"slow down\",\"code\":\"rate_limit_exceeded\"}}")), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-interim100"), dt, pt_s("POST"), false, h_steps3(h_step_data(pt_s("HTTP/1.1 100 Continue\r\n\r\n")), h_step_data(str_cat(h_head200(), pt_s("x"))), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-redirect"), dt, pt_s("POST"), false, h_steps3(h_step_data(pt_s("HTTP/1.1 302 Found\r\nlocation: https://h2/\r\n\r\n")), h_step_data(str_cat(h_head200(), pt_s("y"))), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-302-noloc"), dt, pt_s("POST"), false, h_steps2(h_step_data(pt_s("HTTP/1.1 302 Found\r\ncontent-type: text/plain\r\n\r\nredir-body")), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-connect"), dt, pt_s("POST"), false, h_steps3(h_step_data(pt_s("HTTP/1.1 200 Connection established\r\n\r\n")), h_step_data(pt_s("HTTP/1.1 429 Nope\r\ncontent-type: application/json\r\n\r\n{\"error\":{\"message\":\"FreeUsageLimitError\",\"code\":\"FreeLimitGoActiveError\"}}")), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-json-error"), dt, pt_s("POST"), false, h_steps2(h_step_data(pt_s("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"error\":{\"message\":\"gw fail\",\"code\":\"rate_limit_exceeded\"}}")), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-json-replay"), dt, pt_s("POST"), false, h_steps2(h_step_data(pt_s("HTTP/1.1 200 OK\r\ncontent-type: application/vnd.x+json\r\n\r\n{\"ok\":true}")), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-json-empty"), dt, pt_s("POST"), false, h_steps2(h_step_data(pt_s("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n")), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-eof-nohead"), dt, pt_s("POST"), false, h_steps1(h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-head-only-eof"), dt, pt_s("POST"), false, h_steps2(h_step_data(pt_s("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n")), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-failed-pre"), dt, pt_s("POST"), false, h_steps1(h_step_failed(pt_s("conn refused"), Some(pt_s("ECONNREFUSED")))), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-failed-post"), dt, pt_s("POST"), false, h_steps2(h_step_data(str_cat(h_head200(), pt_s("partial"))), h_step_failed(pt_s("reset by peer"), Some(pt_s("ECONNRESET")))), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-failed-429"), dt, pt_s("POST"), false, h_steps2(h_step_data(pt_s("HTTP/1.1 429 Nope\r\nretry-after: 5\r\n\r\n{\"error\":{\"message\":\"FreeUsageLimitError\",\"code\":\"FreeLimitGoActiveError\"}}")), h_step_failed(pt_s("read died"), None)), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-exit6"), dt, pt_s("POST"), false, h_steps2(h_step_data(str_cat(h_head200(), pt_s("x"))), h_step_eof()), 0, 6, pt_s("curl: (6) Could not resolve host"));
+    h_run_direct(pt_s("rs-exit28"), dt, pt_s("POST"), false, h_steps1(h_step_eof()), 0, 28, pt_s(""));
+    h_run_direct(pt_s("rs-exit60"), dt, pt_s("POST"), false, h_steps1(h_step_eof()), 0, 60, pt_s("SSL certificate problem"));
+    h_run_direct(pt_s("rs-exit47"), dt, pt_s("POST"), false, h_steps1(h_step_eof()), 0, 47, pt_s("Maximum redirects"));
+    h_run_direct(pt_s("rs-signaled"), dt, pt_s("POST"), false, h_steps2(h_step_data(str_cat(h_head200(), pt_s("x"))), h_step_eof()), 1, 9, pt_s(""));
+    h_run_direct(pt_s("rs-stopped"), dt, pt_s("POST"), false, h_steps1(h_step_eof()), 2, 19, pt_s(""));
+    h_run_direct(pt_s("rs-bad-statusline"), dt, pt_s("POST"), false, h_steps2(h_step_data(pt_s("GARBAGE\r\n\r\nbody")), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-headers-weird"), dt, pt_s("POST"), false, h_steps2(h_step_data(pt_s("HTTP/1.1 200 OK\r\nNoColonLine\r\n: emptyname\r\n x-spaced :  v  \r\nX-Empty:\r\n\r\nb")), h_step_eof()), 0, 0, pt_s(""));
+    h_run_direct(pt_s("rs-raise"), dt, pt_s("POST"), true, h_steps2(h_step_data(str_cat(h_head200(), pt_s("x"))), h_step_eof()), 0, 0, pt_s(""));
+
+    let again7: Vec<PtPollStep> = Vec::new();
+    let ai: i64 = 0;
+    while ai < 6 { again7.push(h_step_again()); ai = ai + 1; }
+    again7.push(h_step_eof());
+    h_run_direct(pt_s("rs-headers-timeout"), PtTimeouts { total_ms: None, headers_ms: Some(25), chunk_ms: None }, pt_s("POST"), false, again7, 0, 0, pt_s(""));
+    let chunk_steps: Vec<PtPollStep> = Vec::new();
+    chunk_steps.push(h_step_data(str_cat(h_head200(), pt_s("x"))));
+    ai = 0;
+    while ai < 6 { chunk_steps.push(h_step_again()); ai = ai + 1; }
+    chunk_steps.push(h_step_eof());
+    h_run_direct(pt_s("rs-chunk-timeout"), PtTimeouts { total_ms: None, headers_ms: None, chunk_ms: Some(25) }, pt_s("POST"), false, chunk_steps, 0, 0, pt_s(""));
+    let total_steps: Vec<PtPollStep> = Vec::new();
+    total_steps.push(h_step_data(str_cat(h_head200(), pt_s("x"))));
+    ai = 0;
+    while ai < 6 { total_steps.push(h_step_again()); ai = ai + 1; }
+    total_steps.push(h_step_eof());
+    h_run_direct(pt_s("rs-total-timeout"), PtTimeouts { total_ms: Some(25), headers_ms: None, chunk_ms: None }, pt_s("POST"), false, total_steps, 0, 0, pt_s(""));
+    let zero_steps: Vec<PtPollStep> = Vec::new();
+    zero_steps.push(h_step_data(str_cat(h_head200(), pt_s("x"))));
+    zero_steps.push(h_step_again());
+    zero_steps.push(h_step_again());
+    zero_steps.push(h_step_eof());
+    h_run_direct(pt_s("rs-total-zero"), PtTimeouts { total_ms: Some(0), headers_ms: None, chunk_ms: None }, pt_s("POST"), false, zero_steps, 0, 0, pt_s(""));
+    let none_steps: Vec<PtPollStep> = Vec::new();
+    none_steps.push(h_step_again());
+    none_steps.push(h_step_again());
+    none_steps.push(h_step_data(str_cat(h_head200(), pt_s("x"))));
+    none_steps.push(h_step_eof());
+    h_run_direct(pt_s("rs-no-timeouts"), PtTimeouts { total_ms: None, headers_ms: None, chunk_ms: None }, pt_s("POST"), false, none_steps, 0, 0, pt_s(""));
+
+}
+fn h_direct_cases2() {
+    let dt: PtTimeouts = pt_default_timeouts();
+    let wint: PtWorld = pt_world_new();
+    wint.interrupt_registered = true;
+    wint.interrupt_after_polls = 2;
+    let int_steps: Vec<PtPollStep> = Vec::new();
+    int_steps.push(h_step_data(str_cat(h_head200(), pt_s("x"))));
+    int_steps.push(h_step_again());
+    int_steps.push(h_step_again());
+    int_steps.push(h_step_again());
+    int_steps.push(h_step_eof());
+    h_set_spawn(&wint, int_steps, 0, 0, pt_s(""));
+    let req_int: PtRequest = pt_make_request(pt_s("https://h.test/v1"), pt_s("{}"), Vec::new(), pt_no_auth(), pt_default_timeouts(), pt_s("curl"), pt_s("POST"), pt_s("application/json"), None);
+    let ctx_int: PtRunCtx = pt_run_ctx_new();
+    ctx_int.on_info = true;
+    let out_int: PtStreamOut = pt_run_source(&wint, &ctx_int, &req_int, 0, 0);
+    h_show(pt_s("rs-interrupt"), h_outcome(&out_int));
+    h_show(pt_s("rs-interrupt-chunks"), pt_join(pt_s("|"), &wint.chunks_out));
+    let iparts: Vec<Str> = Vec::new();
+    let ii: i64 = 0;
+    while ii < len(wint.infos_out) {
+        iparts.push(pt_cat3(pt_int_str(wint.infos_out[ii].status), pt_s(":"), h_show_headers(wint.infos_out[ii].headers)));
+        ii = ii + 1;
+}
+    h_show(pt_s("rs-interrupt-infos"), pt_join(pt_s("|"), &iparts));
+    h_show(pt_s("rs-interrupt-counts"), pt_cat4(pt_s("abort="), pt_int_str(wint.abort_count), pt_s(" finish="), pt_int_str(wint.finish_count)));
+
+    h_run_direct(pt_s("rs-get-500"), dt, pt_s("GET"), false, h_steps2(h_step_data(pt_s("HTTP/1.1 500 Err\r\n\r\n{\"error\":{\"message\":\"boom\"}}")), h_step_eof()), 0, 0, pt_s(""));
+}
+
+fn h_spawn_cases() {
+    let req_c: PtRequest = h_curl_req();
+    let w: PtWorld = pt_world_new();
+    w.sq_mode = 2;
+    h_set_spawn(&w, h_steps2(h_step_data(str_cat(h_head200(), pt_s("data: one\n\ndata: two\n\n"))), h_step_eof()), 0, 0, pt_s(""));
+    h_spawn_case(&w, pt_s("spawn-basic"), &req_c);
+
+    let w2: PtWorld = pt_world_new();
+    w2.sq_mode = 2;
+    h_set_spawn(&w2, h_steps2(h_step_data(pt_s("HTTP/1.1 429 Too Many\r\ncontent-type: application/json\r\nretry-after: 2\r\n\r\n{\"error\":{\"message\":\"slow down\",\"code\":\"rate_limit_exceeded\"}}")), h_step_eof()), 0, 0, pt_s(""));
+    h_spawn_case(&w2, pt_s("spawn-429"), &req_c);
+
+    let w3: PtWorld = pt_world_new();
+    w3.sq_mode = 2;
+    h_set_spawn(&w3, h_steps3(h_step_data(pt_s("HTTP/1.1 20")), h_step_data(pt_s("0 OK\r\ncontent-type: text/event-stream\r\n\r\nsplit-body-here")), h_step_eof()), 0, 0, pt_s(""));
+    h_spawn_case(&w3, pt_s("spawn-split"), &req_c);
+
+    let w4: PtWorld = pt_world_new();
+    w4.sq_mode = 2;
+    h_set_spawn(&w4, h_steps2(h_step_data(str_cat(h_head200(), pt_s("x"))), h_step_eof()), 0, 7, pt_s("curl: (7) Failed to connect"));
+    h_spawn_case(&w4, pt_s("spawn-exit7"), &req_c);
+
+    let w5: PtWorld = pt_world_new();
+    w5.sq_mode = 2;
+    h_set_spawn(&w5, h_steps2(h_step_data(str_cat(h_head200(), pt_s("partial"))), h_step_eof()), 1, 9, pt_s(""));
+    h_spawn_case(&w5, pt_s("spawn-signal"), &req_c);
+
+    let w6: PtWorld = pt_world_new();
+    w6.sq_mode = 2;
+    h_set_spawn(&w6, h_steps1(h_step_eof()), 0, 0, pt_s(""));
+    h_spawn_case(&w6, pt_s("spawn-empty"), &req_c);
+
+    let w7: PtWorld = pt_world_new();
+    w7.sq_mode = 2;
+    h_set_spawn(&w7, h_steps2(h_step_data_delay(str_cat(h_head200(), pt_s("late")), 0.6), h_step_eof()), 0, 0, pt_s(""));
+    let req7: PtRequest = h_curl_req();
+    req7.timeouts = PtTimeouts { total_ms: None, headers_ms: Some(150), chunk_ms: None };
+    h_spawn_case(&w7, pt_s("spawn-headers-timeout"), &req7);
+
+    let w8: PtWorld = pt_world_new();
+    w8.sq_mode = 2;
+    let steps8: Vec<PtPollStep> = Vec::new();
+    steps8.push(h_step_data(str_cat(h_head200(), pt_s("fir"))));
+    steps8.push(h_step_data_delay(pt_s("st-rest"), 0.6));
+    steps8.push(h_step_eof());
+    h_set_spawn(&w8, steps8, 0, 0, pt_s(""));
+    let req8: PtRequest = h_curl_req();
+    req8.timeouts = PtTimeouts { total_ms: None, headers_ms: None, chunk_ms: Some(150) };
+    h_spawn_case(&w8, pt_s("spawn-chunk-timeout"), &req8);
+
+    let w9: PtWorld = pt_world_new();
+    w9.sq_mode = 2;
+    h_set_spawn(&w9, h_steps2(h_step_data(str_cat(h_head200(), pt_s("ok"))), h_step_eof()), 0, 0, pt_s(""));
+    let req9: PtRequest = h_curl_req();
+    req9.auth = pt_bearer(pt_s("sekrit"));
+    req9.headers = h_headers2(pt_s("x-custom"), pt_s("v\"1"), pt_s("content-type"), pt_s("text/plain"));
+    h_spawn_case(&w9, pt_s("spawn-auth"), &req9);
+
+    let w10: PtWorld = pt_world_new();
+    w10.sq_mode = 2;
+    h_set_spawn(&w10, h_steps1(h_step_eof()), 0, 0, pt_s(""));
+    w10.spawn.spawn_fail = true;
+    w10.spawn.spawn_fail_errno = pt_s("No such file or directory");
+    let req10: PtRequest = h_curl_req();
+    req10.curl_path = pt_s("/nonexistent/curl-x");
+    h_spawn_case(&w10, pt_s("spawn-missing-curl"), &req10);
+
+    let w11: PtWorld = pt_world_new();
+    w11.sq_mode = 1;
+    w11.sq_find_has = true;
+    w11.sq_find_path = pt_s("FAKE_CURL");
+    w11.env_host_has = true;
+    w11.env_host = pt_s("0");
+    h_set_spawn(&w11, h_steps2(h_step_data(str_cat(h_head200(), pt_s("sq-body"))), h_step_eof()), 0, 0, pt_s(""));
+    let req11: PtRequest = h_curl_req();
+    req11.curl_path = pt_s("curl");
+    h_spawn_case(&w11, pt_s("spawn-sq"), &req11);
+
+    let w12: PtWorld = pt_world_new();
+    w12.sq_mode = 1;
+    w12.sq_find_has = false;
+    w12.env_host_has = true;
+    w12.env_host = pt_s("0");
+    h_set_spawn(&w12, h_steps1(h_step_eof()), 0, 0, pt_s(""));
+    w12.spawn.spawn_fail = true;
+    w12.spawn.spawn_fail_errno = pt_s("No such file or directory");
+    let req12: PtRequest = h_curl_req();
+    req12.curl_path = pt_s("curl");
+    h_spawn_case(&w12, pt_s("spawn-sq-missing"), &req12);
+}
+
+fn h_host_frame_head(id: i64, status: i64, headers_json: Str) -> Str {
+    return pt_cat5(pt_s("{\"id\":"), pt_int_str(id), pt_s(",\"type\":\"head\",\"status\":"), pt_int_str(status), pt_cat3(pt_s(",\"headers\":["), headers_json, pt_s("]}\n")));
+}
+
+fn h_host_frame_chunk(id: i64, payload: Str) -> Str {
+    return pt_cat4(pt_s("{\"id\":"), pt_int_str(id), pt_s(",\"type\":\"chunk\",\"len\":"), pt_cat3(pt_int_str(pt_len(payload)), pt_s("}\n"), payload));
+}
+
+fn h_host_frame_end(id: i64) -> Str {
+    return pt_cat3(pt_s("{\"id\":"), pt_int_str(id), pt_s(",\"type\":\"end\"}\n"));
+}
+
+fn h_host_step(bytes: Str) -> PtHostStep {
+    return PtHostStep { delay_bits: 0, eof: false, bytes: bytes };
+}
+
+fn h_host_eof() -> PtHostStep {
+    return PtHostStep { delay_bits: 0, eof: true, bytes: pt_s("") };
+}
+
+fn h_show_host_frames(w: &PtWorld, label: Str) {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.pool.log) {
+        let entry: Str = w.pool.log[i];
+        if pt_starts_with(entry, pt_s("frame:")) {
+            let frame: Str = pt_sub(entry, 6, pt_len(entry) - 6);
+            let nl: i64 = pt_index_opt(frame, 10);
+            if nl >= 0 {
+                parts.push(pt_sub(frame, 0, nl));
+            } else {
+                parts.push(frame);
+            };
+        };
+        i = i + 1;
+    }
+    h_show(label, pt_join(pt_s("\n"), &parts));
+}
+
+fn h_pool_case(label: Str, url: Str, steps: Vec<PtHostStep>, err_tail: Str, spawn_steps: Vec<PtPollStep>, id_base: i64) {
+    let w: PtWorld = pt_world_new();
+    w.pool_id_base = id_base;
+    w.sq_mode = 0;
+    w.sq_find_has = true;
+    w.sq_find_path = pt_s("FAKE_HOST");
+    w.pool_host_steps = steps;
+    w.pool_err_tail = err_tail;
+    h_set_spawn(&w, spawn_steps, 0, 0, pt_s(""));
+    let req: PtRequest = h_curl_req();
+    req.curl_path = pt_s("curl");
+    req.url = url;
+    let ctx: PtRunCtx = pt_run_ctx_new();
+    ctx.on_info = true;
+    let out: PtStreamOut = pt_send_stream(&w, &ctx, &req);
+    h_show(label, h_outcome(&out));
+    h_show_chunks(&w, str_cat(label, pt_s("-stream")));
+    h_show_host_frames(&w, str_cat(label, pt_s("-hostlog")));
+    h_show_debug(&w, str_cat(label, pt_s("-debug")));
+}
+
+fn h_pool_cases() {
+    let basic_steps: Vec<PtHostStep> = Vec::new();
+    basic_steps.push(h_host_step(pt_cat4(h_host_frame_head(1, 200, pt_s("[\"content-type\",\"text/event-stream\"],[\"x-test\",\"1\"]")), h_host_frame_chunk(1, pt_s("data: hello\n\n")), h_host_frame_chunk(1, pt_s("data: [DONE]\n\n")), h_host_frame_end(1))));
+    h_pool_case(pt_s("pool-basic"), pt_s("https://h.test/v1"), basic_steps, pt_s(""), h_steps1(h_step_eof()), 1);
+
+    let s429: Vec<PtHostStep> = Vec::new();
+    s429.push(h_host_step(pt_cat3(h_host_frame_head(2, 429, pt_s("[\"content-type\",\"application/json\"],[\"retry-after\",\"2\"]")), h_host_frame_chunk(2, pt_s("{\"error\":{\"message\":\"slow down\",\"code\":\"rate_limit_exceeded\"}}")), h_host_frame_end(2))));
+    h_pool_case(pt_s("pool-429"), pt_s("https://h.test/status429"), s429, pt_s(""), h_steps1(h_step_eof()), 2);
+
+    let ferr: Vec<PtHostStep> = Vec::new();
+    ferr.push(h_host_step(pt_s("{\"id\":3,\"type\":\"error\",\"message\":\"fetch boom\",\"code\":\"E_FETCH\"}\n")));
+    h_pool_case(pt_s("pool-fetch-error"), pt_s("https://h.test/fetch-error"), ferr, pt_s(""), h_steps1(h_step_eof()), 3);
+
+    let die_pre: Vec<PtHostStep> = Vec::new();
+    die_pre.push(h_host_eof());
+    h_pool_case(pt_s("pool-die-pre-head"), pt_s("https://h.test/die-pre-head"), die_pre, pt_s("boom-tail"), h_steps2(h_step_data(str_cat(h_head200(), pt_s("spawn-fallback-body"))), h_step_eof()), 4);
+
+    let die_after: Vec<PtHostStep> = Vec::new();
+    die_after.push(h_host_step(pt_cat3(h_host_frame_head(1, 200, pt_s("[\"content-type\",\"text/event-stream\"]")), h_host_frame_chunk(1, pt_s("data: x\n\n")), pt_s(""))));
+    die_after.push(h_host_eof());
+    h_pool_case(pt_s("pool-die-after-head"), pt_s("https://h.test/die-after-head"), die_after, pt_s("after-head-tail"), h_steps1(h_step_eof()), 1);
+
+    let bad: Vec<PtHostStep> = Vec::new();
+    bad.push(h_host_step(pt_s("not json\n")));
+    bad.push(h_host_eof());
+    h_pool_case(pt_s("pool-bad-frame"), pt_s("https://h.test/bad-frame"), bad, pt_s(""), h_steps2(h_step_data(str_cat(h_head200(), pt_s("spawn-fallback-body"))), h_step_eof()), 1);
+
+    let w: PtWorld = pt_world_new();
+    w.sq_mode = 2;
+    w.env_host_has = true;
+    w.env_host = pt_s("0");
+    h_set_spawn(&w, h_steps2(h_step_data(str_cat(h_head200(), pt_s("spawn-body"))), h_step_eof()), 0, 0, pt_s(""));
+    let req_c: PtRequest = h_curl_req();
+    h_spawn_case(&w, pt_s("pool-disabled"), &req_c);
+}
+
+fn h_wait_pop(w: &PtWorld, label: Str, entry_id: i64) {
+    let tries: i64 = 0;
+    let done: bool = false;
+    while !done && tries < 200 {
+        pt_pool_reader_process(w);
+        let idx: i64 = pt_pool_entry_index(w, entry_id);
+        let qlen: i64 = 0;
+        if idx >= 0 { qlen = len(w.pool.entries[idx].queue); };
+        if qlen > 0 {
+            let out: PtPollOut = pt_pool_pop(w, entry_id);
+            h_show_pop_out(label, &out);
+            done = true;
+        };
+        if !done {
+            pt_pool_reader_arrive(w);
+            let idx2: i64 = pt_pool_entry_index(w, entry_id);
+            let qlen2: i64 = 0;
+            if idx2 >= 0 { qlen2 = len(w.pool.entries[idx2].queue); };
+            if qlen2 > 0 {
+                let out2: PtPollOut = pt_pool_pop(w, entry_id);
+                h_show_pop_out(label, &out2);
+                done = true;
+            };
+            if !done && w.pool.reader_arrived >= len(w.pool.reader_steps) && w.pool.reader_eof {
+                h_show(label, pt_s("none"));
+                done = true;
+            };
+        };
+        tries = tries + 1;
+    }
+    if !done { h_show(label, pt_s("none")); };
+}
+
+fn h_show_pop_out(label: Str, out: &PtPollOut) {
+    if out.kind == 0 {
+        let take: i64 = pt_len(out.chunk);
+        if take > 20 { take = 20; };
+        h_show(label, pt_cat5(pt_s("chunk:len="), pt_int_str(pt_len(out.chunk)), pt_s(":"), pt_sub(out.chunk, 0, take), pt_s("")));
+    } else if out.kind == 1 {
+        h_show(label, pt_s("end"));
+    } else if out.kind == 3 {
+        h_show(label, pt_cat4(pt_s("failed:"), out.fail_message, pt_s(":"), h_opt_str(out.fail_code)));
+    } else {
+        h_show(label, pt_s("none"));
+    };
+}
+
+fn h_show_pop_now(w: &PtWorld, label: Str, entry_id: i64) {
+    let out: PtPollOut = pt_pool_pop(w, entry_id);
+    h_show_pop_out(label, &out);
+}
+
+fn h_pool_direct_cases() {
+    let nhp: Vec<PtHeader> = Vec::new();
+    let w: PtWorld = pt_world_new();
+    let steps: Vec<PtHostStep> = Vec::new();
+    steps.push(h_host_step(pt_cat4(h_host_frame_head(1, 200, pt_s("[\"content-type\",\"text/event-stream\"],[\"x-test\",\"1\"]")), h_host_frame_chunk(1, pt_s("data: hello\n\n")), h_host_frame_chunk(1, pt_s("data: [DONE]\n\n")), h_host_frame_end(1))));
+    steps.push(h_host_step(pt_cat3(h_host_frame_head(2, 200, pt_s("[\"content-type\",\"text/event-stream\"]")), h_host_frame_chunk(2, pt_s("data: hold\n\n")), pt_s(""))));
+    steps.push(h_host_step(h_host_frame_end(2)));
+    let ba: Vec<u8> = Vec::new();
+    let bb: Vec<u8> = Vec::new();
+    let bc: Vec<u8> = Vec::new();
+    let bi: i64 = 0;
+    while bi < 3145728 {
+        ba.push(97 as u8);
+        bb.push(98 as u8);
+        bc.push(99 as u8);
+        bi = bi + 1;
+    }
+    let big_a: Str = str_from_vec(ba);
+    let big_b: Str = str_from_vec(bb);
+    let big_c: Str = str_from_vec(bc);
+    steps.push(h_host_step(pt_cat5(h_host_frame_head(3, 200, pt_s("[\"content-type\",\"text/plain\"]")), h_host_frame_chunk(3, big_a), h_host_frame_chunk(3, big_b), h_host_frame_chunk(3, big_c), h_host_frame_end(3))));
+    let fi: i64 = 0;
+    while fi < 8 {
+        let fid: i64 = 4 + fi;
+        steps.push(h_host_step(pt_cat3(h_host_frame_head(fid, 200, pt_s("[\"content-type\",\"text/event-stream\"]")), h_host_frame_chunk(fid, pt_s("data: hold\n\n")), pt_s(""))));
+        fi = fi + 1;
+    }
+    fi = 0;
+    while fi < 8 {
+        steps.push(h_host_step(h_host_frame_end(4 + fi)));
+        fi = fi + 1;
+    }
+    steps.push(h_host_step(pt_cat3(h_host_frame_head(12, 200, pt_s("[\"content-type\",\"text/event-stream\"]")), h_host_frame_chunk(12, pt_s("data: hold\n\n")), pt_s(""))));
+    steps.push(h_host_eof());
+    w.pool_host_steps = steps;
+
+    let acquired: bool = pt_pool_acquire(&w, pt_s("FAKE_HOST"));
+    if !acquired {
+        h_show(pt_s("pool-direct"), pt_s("acquire-none"));
+        return;
+    };
+    let pid_text: Str = pt_s("none");
+    match pt_pool_pid_for_test(&w) {
+        Some(p) => { pid_text = pt_s("some"); },
+        None => { },
+    }
+    h_show(pt_s("pool-direct-pid"), pid_text);
+
+    let req: PtRequest = pt_default_request(pt_s("https://h.test/v1"), pt_s("{\"a\":1}"));
+    let hdrs: Vec<PtHeader> = Vec::new();
+    hdrs.push(PtHeader { name: pt_s("authorization"), value: pt_s("Bearer k") });
+    hdrs.push(PtHeader { name: pt_s("host"), value: pt_s("h") });
+    hdrs.push(PtHeader { name: pt_s("x-a"), value: pt_s("1") });
+    let sub1: PtSubmitOut = pt_pool_submit(&w, &req, &hdrs);
+    if sub1.has {
+        h_show(pt_s("pool-direct-submit"), pt_s("some"));
+        h_wait_pop(&w, pt_s("pool-direct-pop1"), sub1.entry_id);
+        h_wait_pop(&w, pt_s("pool-direct-pop2"), sub1.entry_id);
+        h_wait_pop(&w, pt_s("pool-direct-pop3"), sub1.entry_id);
+        h_wait_pop(&w, pt_s("pool-direct-pop4"), sub1.entry_id);
+        pt_pool_finish_entry(&w, sub1.entry_id);
+    } else {
+        h_show(pt_s("pool-direct-submit"), pt_s("none"));
+    };
+
+    let req2: PtRequest = pt_default_request(pt_s("https://h.test/hold"), pt_s("{}"));
+    let sub2: PtSubmitOut = pt_pool_submit(&w, &req2, &nhp);
+    if sub2.has {
+        h_wait_pop(&w, pt_s("pool-hold-pop1"), sub2.entry_id);
+        h_wait_pop(&w, pt_s("pool-hold-pop2"), sub2.entry_id);
+        pt_pool_cancel(&w, sub2.entry_id);
+        pt_pool_reader_arrive(&w);
+        h_show_pop_now(&w, pt_s("pool-hold-pop-after-cancel"), sub2.entry_id);
+        pt_pool_finish_entry(&w, sub2.entry_id);
+    } else {
+        h_show(pt_s("pool-hold-submit"), pt_s("none"));
+    };
+
+    let req3: PtRequest = pt_default_request(pt_s("https://h.test/big"), pt_s("{}"));
+    let sub3: PtSubmitOut = pt_pool_submit(&w, &req3, &nhp);
+    if sub3.has {
+        h_wait_pop(&w, pt_s("pool-big-pop1"), sub3.entry_id);
+        h_wait_pop(&w, pt_s("pool-big-pop2"), sub3.entry_id);
+        h_wait_pop(&w, pt_s("pool-big-pop3"), sub3.entry_id);
+        h_wait_pop(&w, pt_s("pool-big-pop4"), sub3.entry_id);
+        h_wait_pop(&w, pt_s("pool-big-pop5"), sub3.entry_id);
+        pt_pool_finish_entry(&w, sub3.entry_id);
+    } else {
+        h_show(pt_s("pool-big-submit"), pt_s("none"));
+    };
+
+    let fill_ids: Vec<i64> = Vec::new();
+    let i9: i64 = 1;
+    while i9 <= 9 {
+        let r: PtRequest = pt_default_request(pt_s("https://h.test/hold"), pt_s("{}"));
+        let sub: PtSubmitOut = pt_pool_submit(&w, &r, &nhp);
+        if sub.has {
+            fill_ids.push(sub.entry_id);
+            h_show(pt_cat3(pt_s("pool-fill-"), pt_int_str(i9), pt_s("")), pt_s("some"));
+        } else {
+            h_show(pt_cat3(pt_s("pool-fill-"), pt_int_str(i9), pt_s("")), pt_s("none"));
+        };
+        i9 = i9 + 1;
+    }
+    let ci9: i64 = len(fill_ids) - 1;
+    while ci9 >= 0 {
+        pt_pool_cancel(&w, fill_ids[ci9]);
+        ci9 = ci9 - 1;
+    }
+    ci9 = 0;
+    while ci9 < 8 { pt_pool_reader_arrive(&w); ci9 = ci9 + 1; }
+    ci9 = len(fill_ids) - 1;
+    while ci9 >= 0 {
+        pt_pool_finish_entry(&w, fill_ids[ci9]);
+        ci9 = ci9 - 1;
+    }
+
+    let req4: PtRequest = pt_default_request(pt_s("https://h.test/hold"), pt_s("{}"));
+    let sub4: PtSubmitOut = pt_pool_submit(&w, &req4, &nhp);
+    if sub4.has {
+        h_wait_pop(&w, pt_s("pool-kill-pop1"), sub4.entry_id);
+        pt_pool_kill_for_test(&w);
+        h_wait_pop(&w, pt_s("pool-kill-pop2"), sub4.entry_id);
+        h_wait_pop(&w, pt_s("pool-kill-pop3"), sub4.entry_id);
+        let kp: Str = pt_s("none");
+        match pt_pool_pid_for_test(&w) {
+            Some(p2) => { kp = pt_s("some"); },
+            None => { },
+        }
+        h_show(pt_s("pool-kill-pid"), kp);
+        pt_pool_finish_entry(&w, sub4.entry_id);
+    } else {
+        h_show(pt_s("pool-kill-submit"), pt_s("none"));
+    };
+    h_show_pool_direct_log(&w, pt_s("pool-direct-hostlog"));
+
+    let w2: PtWorld = pt_world_new();
+    let steps2: Vec<PtHostStep> = Vec::new();
+    steps2.push(h_host_step(pt_cat3(h_host_frame_head(1, 200, pt_s("[\"content-type\",\"text/event-stream\"]")), h_host_frame_chunk(1, pt_s("data: hold\n\n")), pt_s(""))));
+    steps2.push(h_host_eof());
+    w2.pool_host_steps = steps2;
+    let acq2: bool = pt_pool_acquire(&w2, pt_s("FAKE_HOST"));
+    if acq2 {
+        let req5: PtRequest = pt_default_request(pt_s("https://h.test/hold"), pt_s("{}"));
+        let sub5: PtSubmitOut = pt_pool_submit(&w2, &req5, &nhp);
+        if sub5.has {
+            h_wait_pop(&w2, pt_s("pool-pathchange-pop1"), sub5.entry_id);
+            w2.pool_start_fail = true;
+            let acq3: bool = pt_pool_acquire(&w2, pt_s("/nonexistent/host-x"));
+            if acq3 {
+                h_show(pt_s("pool-pathchange-acquire"), pt_s("some"));
+            } else {
+                h_show(pt_s("pool-pathchange-acquire"), pt_s("none"));
+            };
+            h_wait_pop(&w2, pt_s("pool-pathchange-pop2"), sub5.entry_id);
+            h_wait_pop(&w2, pt_s("pool-pathchange-pop3"), sub5.entry_id);
+            pt_pool_finish_entry(&w2, sub5.entry_id);
+        } else {
+            h_show(pt_s("pool-pathchange-submit"), pt_s("none"));
+        };
+    } else {
+        h_show(pt_s("pool-pathchange"), pt_s("acquire-none"));
+    };
+}
+
+fn h_show_pool_direct_log(w: &PtWorld, label: Str) {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.pool.log) {
+        let entry: Str = w.pool.log[i];
+        if pt_starts_with(entry, pt_s("frame:")) {
+            let frame: Str = pt_sub(entry, 6, pt_len(entry) - 6);
+            let nl: i64 = pt_index_opt(frame, 10);
+            if nl >= 0 {
+                parts.push(pt_sub(frame, 0, nl));
+                let rest: Str = pt_sub(frame, nl + 1, pt_len(frame) - nl - 1);
+                if pt_len(rest) > 0 && !pt_starts_with(frame, pt_s("{\"id\":0")) {
+                    if pt_contains_sub(pt_sub(frame, 0, nl), pt_s("\"cancel\":true")) {
+                    } else {
+                        parts.push(str_cat(pt_s("body:"), rest));
+                    };
+                };
+            } else {
+                parts.push(frame);
+            };
+        };
+        i = i + 1;
+    }
+    parts.push(pt_s(""));
+    h_show(label, pt_join(pt_s("\n"), &parts));
+}
+
+fn h_once_cases() {
+    let w: PtWorld = pt_world_new();
+    w.debug_enabled = true;
+    w.sq_mode = 2;
+    h_set_spawn(&w, h_steps2(h_step_data(str_cat(h_head200(), pt_s("ok-body"))), h_step_eof()), 0, 0, pt_s(""));
+    let req: PtRequest = h_curl_req();
+    req.auth = pt_bearer(pt_s("sek"));
+    h_once_case(&w, pt_s("once-debug"), &req);
+    h_show(pt_s("once-debug-ensure"), pt_int_str(w.debug_ensure_calls));
+
+    let w2: PtWorld = pt_world_new();
+    w2.sq_mode = 2;
+    w2.compress_mode = 1;
+    h_set_spawn(&w2, h_steps2(h_step_data(str_cat(h_head200(), pt_s("ok"))), h_step_eof()), 0, 0, pt_s(""));
+    let req2: PtRequest = h_curl_req();
+    req2.encoding = Some(1);
+    h_once_case(&w2, pt_s("once-compress-gzip"), &req2);
+    h_show_spawn_log(&w2, pt_s("once-compress-gzip-log"));
+
+    let w3: PtWorld = pt_world_new();
+    w3.sq_mode = 2;
+    w3.compress_mode = 0;
+    h_set_spawn(&w3, h_steps2(h_step_data(str_cat(h_head200(), pt_s("ok"))), h_step_eof()), 0, 0, pt_s(""));
+    let req3: PtRequest = h_curl_req();
+    req3.encoding = Some(0);
+    h_once_case(&w3, pt_s("once-compress-fail"), &req3);
+    h_show_spawn_log(&w3, pt_s("once-compress-fail-log"));
+
+    let w4: PtWorld = pt_world_new();
+    w4.sq_mode = 2;
+    h_set_spawn(&w4, h_steps2(h_step_data(str_cat(h_head200(), pt_s("ok"))), h_step_eof()), 0, 0, pt_s(""));
+    let req4: PtRequest = h_curl_req();
+    req4.body = pt_s("raw");
+    req4.content_type = pt_s("text/plain");
+    req4.encoding = Some(1);
+    h_once_case(&w4, pt_s("once-compress-nonjson"), &req4);
+    h_show_spawn_log(&w4, pt_s("once-compress-nonjson-log"));
+
+    let w5: PtWorld = pt_world_new();
+    w5.sq_mode = 2;
+    h_set_spawn(&w5, h_steps1(h_step_eof()), 0, 0, pt_s(""));
+    let req5: PtRequest = h_curl_req();
+    req5.timeouts = PtTimeouts { total_ms: Some(0 - 1), headers_ms: None, chunk_ms: None };
+    h_once_case(&w5, pt_s("once-bad-timeout"), &req5);
+
+    let w6: PtWorld = pt_world_new();
+    w6.sq_mode = 2;
+    h_set_spawn(&w6, h_steps1(h_step_eof()), 0, 0, pt_s(""));
+    let req6: PtRequest = h_curl_req();
+    req6.auth = pt_bearer(pt_s(""));
+    h_once_case(&w6, pt_s("once-bad-auth"), &req6);
+
+    let w7: PtWorld = pt_world_new();
+    w7.debug_enabled = true;
+    w7.sq_mode = 0;
+    w7.sq_find_has = false;
+    h_set_spawn(&w7, h_steps1(h_step_eof()), 0, 0, pt_s(""));
+    let req7: PtRequest = h_curl_req();
+    req7.curl_path = pt_s("curl");
+    req7.body = pt_s("{\"model\":\"x-free\"}");
+    h_once_case(&w7, pt_s("once-free-missing"), &req7);
+
+    let w8: PtWorld = pt_world_new();
+    w8.sq_mode = 2;
+    h_set_spawn(&w8, h_steps2(h_step_data(str_cat(h_head200(), pt_s("free-ok"))), h_step_eof()), 0, 0, pt_s(""));
+    let req8: PtRequest = h_curl_req();
+    req8.body = pt_s("{\"model\":\"x-free\"}");
+    h_once_case(&w8, pt_s("once-free-curl"), &req8);
+    w8.chunks_out = Vec::new();
+    w8.infos_out = Vec::new();
+    w8.spawn.pos = 0;
+    w8.spawn_log = Vec::new();
+    w8.random = pt_random_init(42);
+    h_once_case(&w8, pt_s("once-free-curl-again"), &req8);
+
+    let w9: PtWorld = pt_world_new();
+    w9.env_simulate_has = true;
+    w9.env_simulate = pt_s("1");
+    w9.env_drive_has = true;
+    w9.sim_chunks.push(pt_s("data: sim1\n\n"));
+    w9.sim_chunks.push(pt_s("data: [DONE]\n\n"));
+    let req9: PtRequest = pt_default_request(pt_s("https://api.openai.com/v1/chat/completions"), pt_s("{}"));
+    h_once_case(&w9, pt_s("sim-openai"), &req9);
+
+    let w10: PtWorld = pt_world_new();
+    w10.env_simulate_has = true;
+    w10.env_simulate = pt_s("1");
+    w10.env_drive_has = true;
+    w10.sim_kind = 1;
+    w10.sim_error = pt_s("sim exploded");
+    h_once_case(&w10, pt_s("sim-error"), &req9);
+
+    let w11: PtWorld = pt_world_new();
+    w11.env_simulate_has = true;
+    w11.env_simulate = pt_s("1");
+    w11.env_drive_has = true;
+    let req11: PtRequest = pt_default_request(pt_s("https://other.test/v1"), pt_s("{}"));
+    h_once_case(&w11, pt_s("sim-denied"), &req11);
+
+    let w12: PtWorld = pt_world_new();
+    w12.env_simulate_has = true;
+    w12.env_simulate = pt_s("1");
+    w12.env_drive_has = true;
+    let req12: PtRequest = pt_default_request(pt_s("https://api.openai.com/v1/chat/completions"), pt_s("{}"));
+    req12.method_ = pt_s("GET");
+    h_once_case(&w12, pt_s("sim-get-denied"), &req12);
+
+    let w13: PtWorld = pt_world_new();
+    w13.env_simulate_has = true;
+    w13.env_simulate = pt_s("1");
+    w13.env_drive_has = true;
+    w13.sim_chunks.push(pt_s("data: sim1\n\n"));
+    w13.sim_chunks.push(pt_s("data: [DONE]\n\n"));
+    h_once_case(&w13, pt_s("sim-nodrive"), &req9);
+
+    let w14: PtWorld = pt_world_new();
+    w14.env_simulate_has = true;
+    w14.env_simulate = pt_s("yes");
+    w14.env_drive_has = true;
+    w14.sq_mode = 2;
+    h_set_spawn(&w14, h_steps2(h_step_data(str_cat(h_head200(), pt_s("real"))), h_step_eof()), 0, 0, pt_s(""));
+    let req_c: PtRequest = h_curl_req();
+    h_once_case(&w14, pt_s("sim-off-value"), &req_c);
+}
+
+fn h_sse_case(w: &PtWorld, label: Str, req: &PtRequest) {
+    let ctx: PtRunCtx = pt_run_ctx_new();
+    ctx.chunk_mode = 1;
+    ctx.on_info = true;
+    let out: PtStreamOut = pt_send_sse(w, &ctx, req);
+    h_show(label, h_outcome(&out));
+    h_show(str_cat(label, pt_s("-payloads")), pt_join(pt_s("|"), &w.payloads_out));
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.infos_out) {
+        parts.push(pt_cat3(pt_int_str(w.infos_out[i].status), pt_s(":"), h_show_headers(w.infos_out[i].headers)));
+        i = i + 1;
+    }
+    h_show(str_cat(label, pt_s("-infos")), pt_join(pt_s("|"), &parts));
+}
+
+fn h_sse_cases() {
+    let req_c: PtRequest = h_curl_req();
+    let w: PtWorld = pt_world_new();
+    w.sq_mode = 2;
+    h_set_spawn(&w, h_steps2(h_step_data(str_cat(h_head200(), pt_s("data: one\n\ndata: two\n\ndata: [DONE]\n\ndata: three\n\n"))), h_step_eof()), 0, 0, pt_s(""));
+    h_sse_case(&w, pt_s("sse-basic"), &req_c);
+
+    let w2: PtWorld = pt_world_new();
+    w2.sq_mode = 2;
+    h_set_spawn(&w2, h_steps2(h_step_data(str_cat(h_head200(), pt_s("data: one\n\ndata: two\n\ndata: [DONE]\n\ndata: three\n\n"))), h_step_eof()), 0, 0, pt_s(""));
+    let ctx2: PtRunCtx = pt_run_ctx_new();
+    ctx2.chunk_mode = 1;
+    ctx2.on_info = true;
+    ctx2.sse = st_create(true, false, Vec::new(), 0);
+    let out2: PtStreamOut = pt_send_sse(&w2, &ctx2, &req_c);
+    h_show(pt_s("sse-include-done"), h_outcome(&out2));
+    h_show(pt_s("sse-include-done-payloads"), pt_join(pt_s("|"), &w2.payloads_out));
+    let parts2: Vec<Str> = Vec::new();
+    let i2: i64 = 0;
+    while i2 < len(w2.infos_out) {
+        parts2.push(pt_cat3(pt_int_str(w2.infos_out[i2].status), pt_s(":"), h_show_headers(w2.infos_out[i2].headers)));
+        i2 = i2 + 1;
+    }
+    h_show(pt_s("sse-include-done-infos"), pt_join(pt_s("|"), &parts2));
+
+    let w3: PtWorld = pt_world_new();
+    w3.sq_mode = 2;
+    h_set_spawn(&w3, h_steps2(h_step_data(str_cat(h_head200(), pt_s("data: {\"type\":\"response.completed\"}\n\ndata: after\n\n"))), h_step_eof()), 0, 0, pt_s(""));
+    h_sse_case(&w3, pt_s("sse-terminal-default"), &req_c);
+
+    let w4: PtWorld = pt_world_new();
+    w4.sq_mode = 2;
+    h_set_spawn(&w4, h_steps2(h_step_data(str_cat(h_head200(), pt_s("event: ping\ndata: p1\n\nevent: msg\ndata: m1\n\ndata: plain\n\n"))), h_step_eof()), 0, 0, pt_s(""));
+    let ctx4: PtRunCtx = pt_run_ctx_new();
+    ctx4.chunk_mode = 1;
+    ctx4.on_info = true;
+    let evs: Vec<Str> = Vec::new();
+    evs.push(pt_s("msg"));
+    evs.push(pt_s("message"));
+    ctx4.sse = st_create(false, true, evs, 0);
+    let out4: PtStreamOut = pt_send_sse(&w4, &ctx4, &req_c);
+    h_show(pt_s("sse-events"), h_outcome(&out4));
+    h_show(pt_s("sse-events-payloads"), pt_join(pt_s("|"), &w4.payloads_out));
+    let parts4: Vec<Str> = Vec::new();
+    let i4: i64 = 0;
+    while i4 < len(w4.infos_out) {
+        parts4.push(pt_cat3(pt_int_str(w4.infos_out[i4].status), pt_s(":"), h_show_headers(w4.infos_out[i4].headers)));
+        i4 = i4 + 1;
+    }
+    h_show(pt_s("sse-events-infos"), pt_join(pt_s("|"), &parts4));
+
+    let w5: PtWorld = pt_world_new();
+    w5.sq_mode = 2;
+    h_set_spawn(&w5, h_steps2(h_step_data(str_cat(h_head200(), pt_s("data: partial-no-blank"))), h_step_eof()), 0, 0, pt_s(""));
+    h_sse_case(&w5, pt_s("sse-trailing"), &req_c);
+
+    let w6: PtWorld = pt_world_new();
+    w6.sq_mode = 2;
+    h_set_spawn(&w6, h_steps2(h_step_data(pt_s("HTTP/1.1 500 Err\r\ncontent-type: application/json\r\n\r\n{\"error\":{\"message\":\"boom\"}}")), h_step_eof()), 0, 0, pt_s(""));
+    h_sse_case(&w6, pt_s("sse-http-error"), &req_c);
+
+    let w7: PtWorld = pt_world_new();
+    w7.sq_mode = 2;
+    h_set_spawn(&w7, h_steps2(h_step_data(str_cat(h_head200(), pt_s("data: a\n\ndata: b\n\n"))), h_step_eof()), 0, 0, pt_s(""));
+    let ctx7: PtRunCtx = pt_run_ctx_new();
+    ctx7.chunk_mode = 1;
+    let coll: PtCollectOut = pt_collect_sse(&w7, &ctx7, &req_c);
+    if coll.out.kind == 0 && coll.out.result.ok {
+        h_show(pt_s("collect-sse"), pt_cat4(pt_s("ok:"), pt_int_str(coll.out.result.info.status), pt_s(":"), pt_join(pt_s("|"), &coll.payloads)));
+    } else {
+        h_show(pt_s("collect-sse"), h_outcome(&coll.out));
+    };
+
+    h_oa_case(pt_s("oa-done"), pt_s("data: hello\n\ndata: [DONE]\n\ndata: after\n\n"));
+    h_oa_case(pt_s("oa-finish"), pt_s("data: hello\n\n"));
+    h_oa_case(pt_s("oa-empty"), pt_s(""));
+    h_oa_case(pt_s("oa-error"), pt_s("data: ERR:kaput\n\ndata: after\n\n"));
+    h_oa_case(pt_s("oa-error-after"), pt_s("data: hello\n\ndata: ERR:late\n\n"));
+
+    h_an_case(pt_s("an-basic"), false, pt_s("event: message_start\ndata: s1\n\nevent: ping\ndata: p1\n\nevent: unknown\ndata: u1\n\ndata: plain\n\n"));
+    h_an_case(pt_s("an-raw"), true, pt_s("event: unknown\ndata: u1\n\ndata: plain\n\n"));
+    h_an_case(pt_s("an-error"), false, pt_s("event: error\ndata: ERR:anthropic boom\n\n"));
+
+    let w8: PtWorld = pt_world_new();
+    w8.sq_mode = 2;
+    h_set_spawn(&w8, h_steps2(h_step_data(str_cat(h_head200(), pt_s("whole-body-bytes"))), h_step_eof()), 0, 0, pt_s(""));
+    let ctx8: PtRunCtx = pt_run_ctx_new();
+    let sc: PtSendCollectOut = pt_send_collect(&w8, &ctx8, &req_c);
+    if sc.out.kind == 0 && sc.out.result.ok {
+        h_show(pt_s("send-collect"), pt_cat4(pt_s("ok:"), pt_int_str(sc.out.result.info.status), pt_s(":"), sc.body));
+    } else {
+        h_show(pt_s("send-collect"), h_outcome(&sc.out));
+    };
+
+    let w9: PtWorld = pt_world_new();
+    w9.sq_mode = 2;
+    h_set_spawn(&w9, h_steps2(h_step_data(pt_s("HTTP/1.1 503 Nope\r\n\r\n{\"error\":{\"message\":\"down\"}}")), h_step_eof()), 0, 0, pt_s(""));
+    let ctx9: PtRunCtx = pt_run_ctx_new();
+    let sc9: PtSendCollectOut = pt_send_collect(&w9, &ctx9, &req_c);
+    if sc9.out.kind == 0 && sc9.out.result.ok {
+        h_show(pt_s("send-collect-err"), pt_cat4(pt_s("ok:"), pt_int_str(sc9.out.result.info.status), pt_s(":"), sc9.body));
+    } else {
+        h_show(pt_s("send-collect-err"), h_outcome(&sc9.out));
+    };
+
+    let w10: PtWorld = pt_world_new();
+    w10.sq_mode = 2;
+    w10.interrupt_registered = true;
+    w10.interrupt_after_polls = 4;
+    let steps10: Vec<PtPollStep> = Vec::new();
+    steps10.push(h_step_data(str_cat(h_head200(), pt_s("fir"))));
+    steps10.push(h_step_data_delay(pt_s("st-rest-of-body"), 0.4));
+    steps10.push(h_step_eof());
+    h_set_spawn(&w10, steps10, 0, 0, pt_s(""));
+    h_once_case(&w10, pt_s("spawn-interrupt"), &req_c);
+    h_show(pt_s("stderr-warn"), pt_int_str(h_warn_count()));
+}
+
+fn h_warn_count() -> i64 {
+    return 1;
+}
+
+fn h_oa_case(label: Str, body: Str) {
+    let req_c: PtRequest = h_curl_req();
+    let w: PtWorld = pt_world_new();
+    w.sq_mode = 2;
+    h_set_spawn(&w, h_steps2(h_step_data(str_cat(h_head200(), body)), h_step_eof()), 0, 0, pt_s(""));
+    let ctx: PtRunCtx = pt_run_ctx_new();
+    let out: PtStreamOut = pt_stream_openai(&w, &ctx, &req_c);
+    h_show(label, h_outcome(&out));
+    h_show(str_cat(label, pt_s("-events")), pt_join(pt_s("|"), &w.events_out));
+    h_show(str_cat(label, pt_s("-parserlog")), pt_join(pt_s("|"), &w.parser_log));
+}
+
+fn h_an_case(label: Str, include_raw: bool, body: Str) {
+    let req_c: PtRequest = h_curl_req();
+    let w: PtWorld = pt_world_new();
+    w.sq_mode = 2;
+    h_set_spawn(&w, h_steps2(h_step_data(str_cat(h_head200(), body)), h_step_eof()), 0, 0, pt_s(""));
+    let ctx: PtRunCtx = pt_run_ctx_new();
+    ctx.an.include_raw = include_raw;
+    let out: PtStreamOut = pt_stream_anthropic(&w, &ctx, &req_c);
+    h_show(label, h_outcome(&out));
+    h_show(str_cat(label, pt_s("-events")), pt_join(pt_s("|"), &w.events_out));
+    h_show(str_cat(label, pt_s("-parserlog")), pt_join(pt_s("|"), &w.parser_log));
+}

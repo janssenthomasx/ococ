@@ -1,0 +1,3 @@
+name = "provider_transport"
+deps = ["str_util", "json", "provider_error", "stream", "sqrequest", "debug_log", "float_bits_util"]
+entry = "src/provider_transport.sla"
