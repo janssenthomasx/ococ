@@ -1,0 +1,4 @@
+name = "provider_openai"
+deps = ["str_util", "float_bits_util", "message", "json", "ai_freeform", "ai_tool_stream", "mime"]
+entry = "src/provider_openai.sla"
+oracle = "tests/provider_openai_oracle.ml (real lib/provider_openai.ml + real lib/json.ml/lib/mime.ml/lib/stream.ml/lib/ai_tool_stream.ml/lib/ai_freeform.ml over message/turn/ai_core verbatim-extraction stubs + provider_error scripted face)"

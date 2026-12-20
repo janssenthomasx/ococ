@@ -1,0 +1,1525 @@
+// Differential harness for sla/crates/provider_openai: drives
+// the SLA port and prints the same lines as
+// provider_openai_oracle.ml (real lib/provider_openai.ml over
+// verbatim-extraction stubs + scripted provider_error face,
+// mirrored here by PoPeScript).
+@import "../src/provider_openai.sla"
+
+fn h_out(s: Str) { str_println(s); }
+fn h_c(a: Str, b: Str) -> Str { return str_cat(a, b); }
+fn h_b01(b: bool) -> Str { if b { return po_s("1"); }; return po_s("0"); }
+
+fn h_opt_s(v: Option<Str>) -> Str {
+    return match v { Some(s) => { s }, None => { po_s("-") } };
+}
+
+fn h_opt_b(v: Option<bool>) -> Str {
+    return match v { Some(b) => { h_b01(b) }, None => { po_s("-") } };
+}
+
+fn h_opt_i(v: Option<i64>) -> Str {
+    return match v { Some(i) => { po_i64_str(i) }, None => { po_s("-") } };
+}
+
+fn h_json(j: Json) -> Str { return po_json_to_string(&j); }
+
+fn h_opt_json(v: Option<Json>) -> Str {
+    return match v { Some(j) => { h_json(j) }, None => { po_s("-") } };
+}
+
+fn h_opt_f(v: Option<u64>) -> Str {
+    return match v {
+        Some(bits) => { h_json(Json::Float(bits)) },
+        None => { po_s("-") }
+    };
+}
+
+fn h_err(e: &PoError) -> Str {
+    let out: Str = h_c(po_s("err msg="), e.message);
+    out = h_c(out, h_c(po_s(" problem="), e.problem));
+    out = h_c(out, h_c(po_s(" status="), h_opt_i(e.status)));
+    out = h_c(out, h_c(po_s(" code="), h_opt_s(e.code)));
+    out = h_c(out, h_c(po_s(" retry="), h_opt_i(e.retry_after_ms)));
+    out = h_c(out, h_c(po_s(" body="), h_opt_s(e.body)));
+    out = h_c(out, po_s(" http="));
+    match e.http {
+        Some(http) => {
+            out = h_c(out, http.url);
+            out = h_c(out, h_c(po_s("|"), po_i64_str(http.status)));
+            out = h_c(out, po_s("|"));
+            let i: i64 = 0;
+            while i < len(http.headers) {
+                if i > 0 { out = h_c(out, po_s(",")); };
+                out = h_c(out, h_c(http.headers[i].name, h_c(po_s("="), http.headers[i].value)));
+                i = i + 1;
+            }
+        },
+        None => { out = h_c(out, po_s("-")); }
+    }
+    out = h_c(out, h_c(po_s(" cause="), h_opt_s(e.cause)));
+    return out;
+}
+
+fn h_native(native: &Option<Vec<JsonField>>) -> Str {
+    return match native {
+        Some(fields) => { let fs: Vec<JsonField> = fields; h_json(Json::Obj(fs)) },
+        None => { po_s("-") }
+    };
+}
+
+fn h_usage(u: &PoUsage) -> Str {
+    let out: Str = h_c(po_s("usage ctx="), h_opt_f(u.context_tokens));
+    out = h_c(out, h_c(po_s(" in="), h_opt_f(u.input_tokens)));
+    out = h_c(out, h_c(po_s(" out="), h_opt_f(u.output_tokens)));
+    out = h_c(out, h_c(po_s(" noncached="), h_opt_f(u.non_cached_input_tokens)));
+    out = h_c(out, h_c(po_s(" cacheread="), h_opt_f(u.cache_read_input_tokens)));
+    out = h_c(out, h_c(po_s(" cachewrite="), h_opt_f(u.cache_write_input_tokens)));
+    out = h_c(out, h_c(po_s(" reasoning="), h_opt_f(u.reasoning_tokens)));
+    out = h_c(out, h_c(po_s(" total="), h_opt_f(u.total_tokens)));
+    out = h_c(out, h_c(po_s(" cost="), h_opt_f(u.cost_usd)));
+    out = h_c(out, h_c(po_s(" source="), h_opt_s(u.cost_source)));
+    return out;
+}
+
+fn h_reason_name(reason: i64) -> Str {
+    if reason == 0 { return po_s("stop"); };
+    if reason == 1 { return po_s("length"); };
+    if reason == 2 { return po_s("tool-calls"); };
+    if reason == 3 { return po_s("content-filter"); };
+    if reason == 4 { return po_s("error"); };
+    return po_s("unknown");
+}
+
+fn h_finish(f: &PoFinish) -> Str {
+    let out: Str = h_c(po_s("finish reason="), h_reason_name(f.reason));
+    out = h_c(out, h_c(po_s(" detail="), h_opt_s(f.detail)));
+    out = h_c(out, h_c(po_s(" raw="), h_opt_s(f.raw)));
+    return out;
+}
+
+fn h_event(e: &PoEvent) -> Str {
+    if e.kind == 0 {
+        return h_c(h_c(po_s("text-start id="), e.id), h_c(po_s(" native="), h_native(&e.native)));
+    };
+    if e.kind == 1 {
+        let out: Str = h_c(h_c(po_s("text-delta id="), e.id), po_s(" text="));
+        out = h_c(out, h_json(Json::Text(h_opt_s(e.text))));
+        return h_c(out, h_c(po_s(" native="), h_native(&e.native)));
+    };
+    if e.kind == 2 {
+        let out: Str = h_c(h_c(po_s("text-end id="), e.id), po_s(" text="));
+        match e.text {
+            Some(t) => { out = h_c(out, h_json(Json::Text(t))); },
+            None => { out = h_c(out, po_s("-")); }
+        }
+        return h_c(out, h_c(po_s(" native="), h_native(&e.native)));
+    };
+    if e.kind == 3 {
+        return h_c(h_c(po_s("reasoning-start id="), e.id), h_c(po_s(" native="), h_native(&e.native)));
+    };
+    if e.kind == 4 {
+        let out: Str = h_c(h_c(po_s("reasoning-delta id="), e.id), po_s(" text="));
+        out = h_c(out, h_json(Json::Text(h_opt_s(e.text))));
+        return h_c(out, h_c(po_s(" native="), h_native(&e.native)));
+    };
+    if e.kind == 5 {
+        let out: Str = h_c(h_c(po_s("reasoning-end id="), e.id), po_s(" text="));
+        match e.text {
+            Some(t) => { out = h_c(out, h_json(Json::Text(t))); },
+            None => { out = h_c(out, po_s("-")); }
+        }
+        return h_c(out, h_c(po_s(" native="), h_native(&e.native)));
+    };
+    if e.kind == 6 {
+        let out: Str = h_c(h_c(po_s("tool-input-start id="), e.id), h_c(po_s(" name="), e.name));
+        out = h_c(out, h_c(po_s(" ns="), h_opt_s(e.namespace)));
+        out = h_c(out, h_c(po_s(" pe="), h_opt_b(e.provider_executed)));
+        return h_c(out, h_c(po_s(" native="), h_native(&e.native)));
+    };
+    if e.kind == 7 {
+        let out: Str = h_c(h_c(po_s("tool-input-delta id="), e.id), h_c(po_s(" name="), e.name));
+        out = h_c(out, h_c(po_s(" ns="), h_opt_s(e.namespace)));
+        out = h_c(out, h_c(po_s(" text="), h_json(Json::Text(h_opt_s(e.text)))));
+        return out;
+    };
+    if e.kind == 8 {
+        let out: Str = h_c(h_c(po_s("tool-input-end id="), e.id), h_c(po_s(" name="), e.name));
+        out = h_c(out, h_c(po_s(" ns="), h_opt_s(e.namespace)));
+        return h_c(out, h_c(po_s(" native="), h_native(&e.native)));
+    };
+    if e.kind == 9 {
+        let out: Str = h_c(h_c(po_s("tool-input-error id="), e.id), h_c(po_s(" name="), e.name));
+        out = h_c(out, h_c(po_s(" ns="), h_opt_s(e.namespace)));
+        out = h_c(out, h_c(po_s(" raw="), h_json(Json::Text(e.raw))));
+        return out;
+    };
+    if e.kind == 10 {
+        let out: Str = h_c(h_c(po_s("tool-call id="), e.id), h_c(po_s(" name="), e.name));
+        out = h_c(out, h_c(po_s(" ns="), h_opt_s(e.namespace)));
+        out = h_c(out, h_c(po_s(" input="), h_json(po_clone(&e.input))));
+        out = h_c(out, h_c(po_s(" pe="), h_opt_b(e.provider_executed)));
+        return h_c(out, h_c(po_s(" native="), h_native(&e.native)));
+    };
+    if e.kind == 11 {
+        let out: Str = h_c(po_s("finish-event "), h_finish(&e.finish));
+        out = h_c(out, po_s(" usage="));
+        match e.usage {
+            Some(u) => { out = h_c(out, h_usage(&u)); },
+            None => { out = h_c(out, po_s("-")); }
+        }
+        return h_c(out, h_c(po_s(" native="), h_native(&e.native)));
+    };
+    if e.kind == 12 {
+        return h_c(po_s("raw "), h_json(po_clone(&e.input)));
+    };
+    return po_s("other-event");
+}
+
+fn h_events_result(label: Str, result: PoEventsResult) {
+    if result.ok {
+        h_out(h_c(h_c(label, po_s(" ok ")), po_i64_str(len(result.events))));
+        let i: i64 = 0;
+        while i < len(result.events) {
+            h_out(h_c(h_c(label, po_s(" ev ")), h_event(&result.events[i])));
+            i = i + 1;
+        }
+    } else {
+        h_out(h_c(h_c(label, po_s(" ")), h_err(&result.error)));
+    };
+}
+
+fn h_raised(label: Str, result: PoJsonResult) {
+    if result.raised {
+        h_out(h_c(h_c(label, po_s(" raised ")), h_json(Json::Text(result.message))));
+    } else {
+        h_out(h_c(h_c(label, po_s(" ok ")), h_json(result.value)));
+    };
+}
+
+fn h_obj(fields: Vec<JsonField>) -> Json { return Json::Obj(fields); }
+fn h_str(s: string) -> Json { return Json::Text(po_s(s)); }
+fn h_f(key: string, value: Json) -> JsonField { return po_field1(po_s(key), value); }
+fn h_int(i: i64) -> Json { return Json::Int(i); }
+
+fn h_schema() -> Json {
+    let props: Vec<JsonField> = Vec::new();
+    let input_schema: Vec<JsonField> = Vec::new();
+    input_schema.push(h_f("type", h_str("string")));
+    props.push(h_f("input", h_obj(input_schema)));
+    let timeout_schema: Vec<JsonField> = Vec::new();
+    timeout_schema.push(h_f("type", h_str("integer")));
+    props.push(h_f("timeout", h_obj(timeout_schema)));
+    let required: Vec<Json> = Vec::new();
+    required.push(h_str("input"));
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(h_f("type", h_str("object")));
+    fields.push(h_f("properties", h_obj(props)));
+    fields.push(h_f("required", Json::Arr(required)));
+    return h_obj(fields);
+}
+
+fn h_plain_tool() -> PoTool {
+    let no_async: Option<bool> = None;
+    let no_native: Option<Json> = None;
+    return PoTool {
+        name: po_s("search"), description: po_s("Search things"),
+        input_schema: h_schema(), async_: no_async, native: no_native,
+        has_freeform: false, freeform: af_format_empty(),
+    };
+}
+
+fn h_freeform_tool() -> PoTool {
+    let no_async: Option<bool> = None;
+    let no_native: Option<Json> = None;
+    return PoTool {
+        name: po_s("patch"), description: po_s("Apply patch"),
+        input_schema: h_schema(), async_: no_async, native: no_native,
+        has_freeform: true,
+        freeform: AfFormat { kind: 0, text: str_empty(), has_field: false, field: str_empty() },
+    };
+}
+
+fn h_lark_tool() -> PoTool {
+    let no_async: Option<bool> = None;
+    let no_native: Option<Json> = None;
+    return PoTool {
+        name: po_s("grammar"), description: po_s("Grammar tool"),
+        input_schema: h_schema(), async_: no_async, native: no_native,
+        has_freeform: true,
+        freeform: AfFormat { kind: 1, text: po_s("start: /.+/"), has_field: false, field: str_empty() },
+    };
+}
+
+fn h_source(kind: i64, data: Str, media_type: Option<Str>, url: Str, provider: Str, id: Str) -> PoSource {
+    let no_expires: Option<u64> = None;
+    return PoSource {
+        kind: kind, data: data, media_type: media_type, url: url,
+        expires_bits: no_expires, provider: provider, id: id,
+    };
+}
+
+fn h_bytes_asset(data: string, media_type: string) -> PoAsset {
+    let mt: Str = po_s(media_type);
+    return PoAsset {
+        source: h_source(0, po_s(data), Some(mt), str_empty(), str_empty(), str_empty()),
+        media_type: mt,
+    };
+}
+
+fn h_b64_asset(data: string, media_type: string) -> PoAsset {
+    let mt: Str = po_s(media_type);
+    return PoAsset {
+        source: h_source(1, po_s(data), Some(mt), str_empty(), str_empty(), str_empty()),
+        media_type: mt,
+    };
+}
+
+fn h_url_asset(url: string, media_type: string) -> PoAsset {
+    let mt: Str = po_s(media_type);
+    return PoAsset {
+        source: h_source(2, str_empty(), Some(mt), po_s(url), str_empty(), str_empty()),
+        media_type: mt,
+    };
+}
+
+fn h_ref_asset(provider: string, id: string, media_type: string) -> PoAsset {
+    let mt: Str = po_s(media_type);
+    return PoAsset {
+        source: h_source(3, str_empty(), Some(mt), str_empty(), po_s(provider), po_s(id)),
+        media_type: mt,
+    };
+}
+
+fn h_media_part(asset: PoAsset, filename: Option<Str>) -> PoPart {
+    let no_native: Option<Json> = None;
+    return PoPart {
+        kind: 1, text: str_empty(), asset: asset, filename: filename,
+        native: no_native,
+    };
+}
+
+fn h_text_part(text: string) -> PoPart {
+    let no_filename: Option<Str> = None;
+    let no_native: Option<Json> = None;
+    return PoPart {
+        kind: 0, text: po_s(text),
+        asset: h_bytes_asset("", "application/octet-stream"),
+        filename: no_filename, native: no_native,
+    };
+}
+
+fn h_msg(kind: i64, text: string) -> PoMessage {
+    let message: PoMessage = po_message_empty(kind);
+    message.text = po_s(text);
+    return message;
+}
+
+fn h_assistant(text: string, reasoning: Option<Str>, tool_calls: Vec<PoToolCall>) -> PoMessage {
+    let message: PoMessage = po_message_empty(4);
+    message.text = po_s(text);
+    message.reasoning = reasoning;
+    message.tool_calls = tool_calls;
+    return message;
+}
+
+fn h_call(id: string, name: string, input: Json) -> PoToolCall {
+    let no_native: Option<Vec<JsonField>> = None;
+    return PoToolCall { id: po_s(id), name: po_s(name), input: input, native: no_native };
+}
+
+fn h_req(messages: Vec<PoMessage>) -> PoRequest {
+    return po_default_request(po_s("openai"), po_s("gpt-test"), messages);
+}
+
+fn h_msgs1(a: PoMessage) -> Vec<PoMessage> {
+    let out: Vec<PoMessage> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_msgs2(a: PoMessage, b: PoMessage) -> Vec<PoMessage> {
+    let out: Vec<PoMessage> = Vec::new();
+    out.push(a); out.push(b);
+    return out;
+}
+
+fn h_msgs3(a: PoMessage, b: PoMessage, c: PoMessage) -> Vec<PoMessage> {
+    let out: Vec<PoMessage> = Vec::new();
+    out.push(a); out.push(b); out.push(c);
+    return out;
+}
+
+fn h_body(label: string, request: PoRequest) {
+    h_raised(po_s(label), po_body(&request));
+}
+
+fn h_script() -> PoPeScript {
+    let no_code: Option<Str> = None;
+    let no_retry: Option<i64> = None;
+    return PoPeScript { problem: po_s("unknown"), code: no_code, retry_after_ms: no_retry };
+}
+
+fn h_no_str() -> Option<Str> {
+    let none: Option<Str> = None;
+    return none;
+}
+
+fn h_no_custom() -> Vec<AfCustomEntry> { return Vec::new(); }
+
+fn h_parts1(a: PoPart) -> Vec<PoPart> {
+    let out: Vec<PoPart> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_parts2(a: PoPart, b: PoPart) -> Vec<PoPart> {
+    let out: Vec<PoPart> = Vec::new();
+    out.push(a); out.push(b);
+    return out;
+}
+
+fn h_parts3(a: PoPart, b: PoPart, c: PoPart) -> Vec<PoPart> {
+    let out: Vec<PoPart> = Vec::new();
+    out.push(a); out.push(b); out.push(c);
+    return out;
+}
+
+fn h_tools1(a: PoTool) -> Vec<PoTool> {
+    let out: Vec<PoTool> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_tools2(a: PoTool, b: PoTool) -> Vec<PoTool> {
+    let out: Vec<PoTool> = Vec::new();
+    out.push(a); out.push(b);
+    return out;
+}
+
+fn h_tools3(a: PoTool, b: PoTool, c: PoTool) -> Vec<PoTool> {
+    let out: Vec<PoTool> = Vec::new();
+    out.push(a); out.push(b); out.push(c);
+    return out;
+}
+
+fn h_calls1(a: PoToolCall) -> Vec<PoToolCall> {
+    let out: Vec<PoToolCall> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_calls2(a: PoToolCall, b: PoToolCall) -> Vec<PoToolCall> {
+    let out: Vec<PoToolCall> = Vec::new();
+    out.push(a); out.push(b);
+    return out;
+}
+
+fn h_strs1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(po_s(a));
+    return out;
+}
+
+fn h_strs2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(po_s(a)); out.push(po_s(b));
+    return out;
+}
+
+fn h_fields1(a: JsonField) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    out.push(a);
+    return out;
+}
+
+fn h_fields2(a: JsonField, b: JsonField) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    out.push(a); out.push(b);
+    return out;
+}
+
+fn h_no_calls() -> Vec<PoToolCall> { return Vec::new(); }
+
+fn h_section1() {
+    h_out(po_s("== consts"));
+    h_out(h_c(po_s("adapter="), po_adapter()));
+    h_out(h_c(po_s("default_base_url="), po_default_base_url()));
+    h_out(h_c(po_s("path="), po_path()));
+    h_out(po_s("== json_to_string"));
+    h_out(h_c(po_s("null "), h_json(Json::Null)));
+    h_out(h_c(po_s("true "), h_json(Json::Bool(true))));
+    h_out(h_c(po_s("false "), h_json(Json::Bool(false))));
+    h_out(h_c(po_s("int "), h_json(h_int(-42))));
+    h_out(h_c(po_s("float-int "), h_json(Json::Float(f64_to_bits(3.0)))));
+    h_out(h_c(po_s("float-negzero "), h_json(Json::Float(f64_to_bits(-0.0)))));
+    h_out(h_c(po_s("float-frac "), h_json(Json::Float(f64_to_bits(0.1)))));
+    h_out(h_c(po_s("float-big "), h_json(Json::Float(f64_to_bits(1000000000000000000000.0)))));
+    h_out(h_c(po_s("float-small "), h_json(Json::Float(f64_to_bits(0.00000015)))));
+    h_out(h_c(po_s("float-g "), h_json(Json::Float(f64_to_bits(123456.789)))));
+    h_out(h_c(po_s("string-esc "), h_json(Json::Text(h_esc_string()))));
+    let arr: Vec<Json> = Vec::new();
+    arr.push(h_int(1)); arr.push(h_str("x")); arr.push(Json::Null);
+    h_out(h_c(po_s("array "), h_json(Json::Arr(arr))));
+    h_out(h_c(po_s("object "), h_json(h_obj(h_fields2(h_f("a", h_int(1)), h_f("b", Json::Arr(Vec::new())))))));
+    let nested_inner: Json = h_obj(h_fields1(h_f("y", Json::Float(f64_to_bits(2.5)))));
+    h_out(h_c(po_s("nested "), h_json(h_obj(h_fields1(h_f("x", nested_inner))))));
+    h_out(po_s("== fields"));
+    let sample_fields: Vec<JsonField> = Vec::new();
+    sample_fields.push(h_f("s", h_str("v")));
+    sample_fields.push(h_f("i", h_int(7)));
+    sample_fields.push(h_f("f", Json::Float(f64_to_bits(2.9))));
+    sample_fields.push(h_f("n", Json::Null));
+    sample_fields.push(h_f("s", h_str("second")));
+    let sample: Json = h_obj(sample_fields);
+    h_out(h_c(po_s("field-s "), h_opt_json(po_field(po_s("s"), &sample))));
+    h_out(h_c(po_s("field-missing "), h_opt_json(po_field(po_s("zz"), &sample))));
+    let empty_arr: Json = Json::Arr(Vec::new());
+    h_out(h_c(po_s("field-nonobj "), h_opt_json(po_field(po_s("s"), &empty_arr))));
+    h_out(h_c(po_s("string_field "), h_opt_s(po_string_field(po_s("s"), &sample))));
+    h_out(h_c(po_s("string_field-int "), h_opt_s(po_string_field(po_s("i"), &sample))));
+    h_out(h_c(po_s("float_field-i "), h_opt_f(po_float_field(po_s("i"), &sample))));
+    h_out(h_c(po_s("float_field-f "), h_opt_f(po_float_field(po_s("f"), &sample))));
+    h_out(h_c(po_s("float_field-s "), h_opt_f(po_float_field(po_s("s"), &sample))));
+    h_out(h_c(po_s("int_field-i "), h_opt_i(po_int_field(po_s("i"), &sample))));
+    h_out(h_c(po_s("int_field-f "), h_opt_i(po_int_field(po_s("f"), &sample))));
+    let neg: Json = h_obj(h_fields1(h_f("f", Json::Float(f64_to_bits(-2.9)))));
+    h_out(h_c(po_s("int_field-negfloat "), h_opt_i(po_int_field(po_s("f"), &neg))));
+    h_out(po_s("== json convert"));
+    h_convert(po_s("null"), Json::Null);
+    h_convert(po_s("bool"), Json::Bool(true));
+    h_convert(po_s("int"), h_int(12));
+    h_convert(po_s("float"), Json::Float(f64_to_bits(2.5)));
+    h_convert(po_s("float-int"), Json::Float(f64_to_bits(4.0)));
+    h_convert(po_s("string"), h_str("hi"));
+    let carr: Vec<Json> = Vec::new();
+    carr.push(h_int(1)); carr.push(h_str("a"));
+    h_convert(po_s("array"), Json::Arr(carr));
+    h_convert(po_s("object"), h_obj(h_fields1(h_f("k", Json::Float(f64_to_bits(0.25))))));
+    h_message_of(po_s("num-int"), po_s("42"));
+    h_message_of(po_s("num-float"), po_s("4.25"));
+    h_message_of(po_s("num-exp"), po_s("1e3"));
+    h_message_of(po_s("num-neg"), po_s("-7"));
+    h_message_of(po_s("num-bad"), po_s("\"x\""));
+    h_out(po_s("== native_header"));
+    let no_native: Option<Vec<JsonField>> = None;
+    h_out(h_c(po_s("none "), h_header(po_native_header(no_native))));
+    h_out(h_c(po_s("empty "), h_header(po_native_header(Some(Vec::new())))));
+    let entries: Vec<JsonField> = Vec::new();
+    entries.push(h_f("openai", h_obj(h_fields1(h_f("itemId", h_str("i1"))))));
+    entries.push(h_f("other", h_obj(h_fields1(h_f("header", h_str("// @options: {}"))))));
+    h_out(h_c(po_s("found "), h_header(po_native_header(Some(entries)))));
+    let entries2: Vec<JsonField> = Vec::new();
+    entries2.push(h_f("openai", h_obj(h_fields1(h_f("header", h_int(3))))));
+    h_out(h_c(po_s("nonstring "), h_header(po_native_header(Some(entries2)))));
+    h_out(po_s("== custom_tools"));
+    h_customs(po_s("plain"), h_tools1(h_plain_tool()), h_strs1("text"));
+    h_customs(po_s("freeform-text"), h_tools1(h_freeform_tool()), h_strs1("text"));
+    h_customs(po_s("freeform-nofmt"), h_tools1(h_freeform_tool()), Vec::new());
+    h_customs(po_s("lark"), h_tools1(h_lark_tool()), h_strs1("lark"));
+    h_customs(po_s("lark-text-only"), h_tools1(h_lark_tool()), h_strs1("text"));
+    h_customs(po_s("both"), h_tools3(h_plain_tool(), h_freeform_tool(), h_lark_tool()), h_strs2("text", "lark"));
+}
+
+fn h_convert(label: Str, j: Json) {
+    let converted: JsonT = po_json_of_message(&j);
+    h_out(h_c(h_c(label, po_s(" of-message ")), jsonm_to_string(&converted)));
+    h_out(h_c(h_c(label, po_s(" roundtrip ")), h_json(po_message_of_json(&converted))));
+}
+
+fn h_message_of(label: Str, text: Str) {
+    match jsonm_parse(text) {
+        Some(j) => {
+            h_out(h_c(h_c(label, po_s(" message-of ")), h_json(po_message_of_json(&j))));
+        },
+        None => { h_out(h_c(label, po_s(" parse-error"))); }
+    }
+}
+
+fn h_header(header: PoHeaderOpt) -> Str {
+    if header.has { return jsonm_to_string(&header.value); };
+    return po_s("-");
+}
+
+fn h_customs(label: Str, tools: Vec<PoTool>, formats: Vec<Str>) {
+    let customs: Vec<AfCustomEntry> = po_custom_tools(&tools, &formats);
+    h_out(h_c(h_c(label, po_s(" count ")), po_i64_str(len(customs))));
+    let i: i64 = 0;
+    while i < len(customs) {
+        h_out(h_c(h_c(h_c(label, po_s(" custom ")), customs[i].name), h_c(po_s(" field="), customs[i].custom.field)));
+        i = i + 1;
+    }
+}
+
+fn h_section2() {
+    h_out(po_s("== audio_format"));
+    h_audio("audio/mpeg"); h_audio("audio/wave"); h_audio("audio/vnd.wave");
+    h_audio("audio/x-wav"); h_audio("audio/mp3"); h_audio("audio/ogg");
+    h_audio("mpeg"); h_audio("a/b/c"); h_audio("audio/x-mpeg");
+    h_out(po_s("== lower_media"));
+    h_media(po_s("media-audio-bytes"), h_bytes_asset("hello", "audio/mpeg"), h_no_str());
+    h_media(po_s("media-audio-b64"), h_b64_asset("aGVsbG8=", "audio/wav; codecs=1"), h_no_str());
+    h_media(po_s("media-audio-url"), h_url_asset("https://x/a.mp3", "audio/mpeg"), h_no_str());
+    h_media(po_s("media-pdf-bytes"), h_bytes_asset("%PDF", "application/pdf"), Some(po_s("doc.pdf")));
+    h_media(po_s("media-pdf-default-name"), h_b64_asset("JVBERg==", "application/pdf"), h_no_str());
+    h_media(po_s("media-pdf-ref"), h_ref_asset("p", "id1", "application/pdf"), h_no_str());
+    h_media(po_s("media-video-url"), h_url_asset("https://x/v.mp4", "video/mp4"), h_no_str());
+    h_media(po_s("media-video-bytes"), h_bytes_asset("vid", "video/mp4"), h_no_str());
+    h_media(po_s("media-video-ref"), h_ref_asset("p", "id2", "video/mp4"), h_no_str());
+    h_media(po_s("media-image-url"), h_url_asset("https://x/i.png", "image/png"), h_no_str());
+    h_media(po_s("media-image-b64"), h_b64_asset("aVBORw==", "image/png"), h_no_str());
+    h_media(po_s("media-image-ref"), h_ref_asset("p", "id3", "image/png"), h_no_str());
+    h_media(po_s("media-unsupported"), h_bytes_asset("x", "text/plain"), h_no_str());
+    h_media(po_s("media-case"), h_bytes_asset("hello", "Audio/MPEG"), h_no_str());
+    h_out(po_s("== lower_user_content"));
+    let no_marker: Option<Json> = None;
+    h_user_content(po_s("user-text-only"), no_marker, h_parts2(h_text_part("a"), h_text_part("b")));
+    h_user_content(po_s("user-empty"), no_marker, Vec::new());
+    let marker: Json = h_obj(h_fields1(h_f("type", h_str("ephemeral"))));
+    h_user_content(po_s("user-marker"), Some(marker), h_parts2(h_text_part("a"), h_text_part("b")));
+    h_user_content(po_s("user-media"), no_marker, h_parts3(
+        h_text_part("look"),
+        h_media_part(h_url_asset("https://x/i.png", "image/png"), h_no_str()),
+        h_text_part("end")));
+    let marker2: Json = h_obj(h_fields2(h_f("type", h_str("ephemeral")), h_f("ttl", h_str("1h"))));
+    h_user_content(po_s("user-media-marker"), Some(marker2), h_parts2(
+        h_media_part(h_url_asset("https://x/i.png", "image/png"), h_no_str()),
+        h_text_part("after")));
+    h_out(po_s("== wrap_system_update"));
+    h_out(h_c(po_s("wrap "), h_json(Json::Text(po_wrap_system_update(po_s("a<b>&c\"d"))))));
+    h_out(h_c(po_s("wrap-empty "), h_json(Json::Text(po_wrap_system_update(po_s(""))))));
+}
+
+fn h_audio(media_type: string) {
+    let mt: Str = po_s(media_type);
+    h_out(h_c(h_c(h_c(po_s("audio "), mt), po_s(" -> ")), po_audio_format(mt)));
+}
+
+fn h_esc_string() -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    bytes.push(97); bytes.push(34); bytes.push(98); bytes.push(92);
+    bytes.push(99); bytes.push(10); bytes.push(100); bytes.push(13);
+    bytes.push(101); bytes.push(9); bytes.push(102); bytes.push(8);
+    bytes.push(103); bytes.push(12); bytes.push(104); bytes.push(1);
+    bytes.push(105);
+    return str_from_vec(bytes);
+}
+
+fn h_media(label: Str, asset: PoAsset, filename: Option<Str>) {
+    h_raised(label, po_lower_media_part(&asset, filename));
+}
+
+fn h_user_content(label: Str, marker: Option<Json>, parts: Vec<PoPart>) {
+    h_raised(label, po_lower_user_content(marker, &parts));
+}
+
+fn h_lower(label: string, message: PoMessage) {
+    let custom: Vec<AfCustomEntry> = h_no_custom();
+    h_raised(po_s(label), po_lower_message(&message, &custom, false));
+}
+
+fn h_lower_groq(label: string, message: PoMessage) {
+    let custom: Vec<AfCustomEntry> = h_no_custom();
+    h_raised(po_s(label), po_lower_message(&message, &custom, true));
+}
+
+fn h_lower_custom(label: string, message: PoMessage, custom: Vec<AfCustomEntry>) {
+    h_raised(po_s(label), po_lower_message(&message, &custom, false));
+}
+
+fn h_section3() {
+    h_out(po_s("== lower_message"));
+    h_lower("lm-system", h_msg(0, "sys"));
+    h_lower("lm-system-update", h_msg(1, "upd <x>"));
+    h_lower("lm-user", h_msg(2, "hi"));
+    h_lower("lm-assistant", h_assistant("answer", h_no_str(), h_no_calls()));
+    h_lower("lm-assistant-reasoning", h_assistant("a", Some(po_s("think")), h_no_calls()));
+    h_lower_groq("lm-assistant-reasoning-groq", h_assistant("a", Some(po_s("think")), h_no_calls()));
+    let input1: Json = h_obj(h_fields1(h_f("input", h_str("q"))));
+    h_lower("lm-assistant-tools", h_assistant("", h_no_str(), h_calls1(h_call("c1", "search", input1))));
+    let input2: Json = h_obj(h_fields2(h_f("input", h_str("q")), h_f("timeout", h_int(5))));
+    h_lower("lm-assistant-text-tools", h_assistant("calling", h_no_str(), h_calls2(
+        h_call("c1", "search", input2),
+        h_call("c2", "search", h_obj(Vec::new())))));
+    let customs: Vec<AfCustomEntry> = h_customs_of(h_tools1(h_freeform_tool()), h_strs1("text"));
+    let input3: Json = h_obj(h_fields2(h_f("input", h_str("raw text")), h_f("timeout", h_int(3))));
+    h_lower_custom("lm-assistant-custom",
+        h_assistant("", h_no_str(), h_calls1(h_call("c9", "patch", input3))), customs);
+    let native_call: PoToolCall = h_call("c9", "patch", h_obj(h_fields1(h_f("input", h_str("raw")))));
+    let native_entries: Vec<JsonField> = Vec::new();
+    native_entries.push(h_f("openai", h_obj(h_fields1(h_f("header", h_str("// @options: {\"timeout\":9}"))))));
+    native_call.native = Some(native_entries);
+    let customs2: Vec<AfCustomEntry> = h_customs_of(h_tools1(h_freeform_tool()), h_strs1("text"));
+    h_lower_custom("lm-assistant-custom-native",
+        h_assistant("", h_no_str(), h_calls1(native_call)), customs2);
+    let user_content: PoMessage = po_message_empty(3);
+    user_content.parts = h_parts2(h_text_part("a"), h_text_part("b"));
+    h_lower("lm-user-content", user_content);
+    let assistant_content: PoMessage = po_message_empty(7);
+    assistant_content.parts = h_parts2(h_text_part("a"), h_text_part("b"));
+    h_lower("lm-assistant-content", assistant_content);
+    let assistant_media: PoMessage = po_message_empty(7);
+    assistant_media.parts = h_parts1(h_media_part(h_url_asset("https://x/i.png", "image/png"), h_no_str()));
+    h_lower("lm-assistant-content-media", assistant_media);
+    let compaction: PoMessage = po_message_empty(8);
+    compaction.provider = po_s("openai");
+    compaction.comp_id = Some(po_s("i"));
+    compaction.encrypted = Some(po_s("e"));
+    h_lower("lm-compaction", compaction);
+    let effort: PoMessage = po_message_empty(9);
+    effort.effort = Some(po_s("high"));
+    h_lower("lm-effort", effort);
+    let tool_result: PoMessage = po_message_empty(5);
+    tool_result.id = po_s("c1");
+    tool_result.text = po_s("done");
+    h_lower("lm-tool-result", tool_result);
+    let tool_content: PoMessage = po_message_empty(6);
+    tool_content.id = po_s("c1");
+    tool_content.parts = h_parts3(
+        h_text_part("line1"),
+        h_media_part(h_url_asset("https://x/i.png", "image/png"), h_no_str()),
+        h_text_part("line2"));
+    h_lower("lm-tool-result-content", tool_content);
+    h_out(po_s("== lower_message_cached"));
+    h_cached("lmc-system", true, h_msg(0, "sys"));
+    h_cached("lmc-system-none", false, h_msg(0, "sys"));
+    h_cached("lmc-update", true, h_msg(1, "u"));
+    h_cached("lmc-user", true, h_msg(2, "hi"));
+    h_cached("lmc-assistant-empty-tools", true,
+        h_assistant("", h_no_str(), h_calls1(h_call("c1", "search", h_obj(Vec::new())))));
+    h_cached("lmc-assistant-empty-tools-none", false,
+        h_assistant("", h_no_str(), h_calls1(h_call("c1", "search", h_obj(Vec::new())))));
+    h_cached("lmc-assistant-text", true, h_assistant("a", Some(po_s("r")), h_no_calls()));
+    let user_content2: PoMessage = po_message_empty(3);
+    user_content2.parts = h_parts2(h_text_part("a"), h_text_part("b"));
+    h_cached("lmc-user-content", true, user_content2);
+    let assistant_content2: PoMessage = po_message_empty(7);
+    assistant_content2.parts = h_parts1(h_text_part("a"));
+    h_cached("lmc-assistant-content", true, assistant_content2);
+    let tool_result2: PoMessage = po_message_empty(5);
+    tool_result2.id = po_s("c1");
+    tool_result2.text = po_s("done");
+    h_cached("lmc-tool-result", true, tool_result2);
+    let tool_content2: PoMessage = po_message_empty(6);
+    tool_content2.id = po_s("c1");
+    tool_content2.parts = h_parts2(h_text_part("t1"), h_text_part("t2"));
+    h_cached("lmc-tool-result-content", true, tool_content2);
+    let tool_content3: PoMessage = po_message_empty(6);
+    tool_content3.id = po_s("c1");
+    tool_content3.parts = h_parts1(h_text_part("t1"));
+    h_cached("lmc-tool-result-content-none", false, tool_content3);
+    h_out(po_s("== lower_messages_cached"));
+    h_messages("lms-user", false, h_msg(2, "hi"));
+    let tool_media: PoMessage = po_message_empty(6);
+    tool_media.id = po_s("c1");
+    tool_media.parts = h_parts2(
+        h_text_part("see"),
+        h_media_part(h_url_asset("https://x/i.png", "image/png"), h_no_str()));
+    h_messages("lms-tool-media", false, tool_media);
+    let tool_text: PoMessage = po_message_empty(6);
+    tool_text.id = po_s("c1");
+    tool_text.parts = h_parts1(h_text_part("see"));
+    h_messages("lms-tool-text-only", true, tool_text);
+    h_out(po_s("== has_tool_history"));
+    h_history("hist-none", h_msgs1(h_msg(2, "hi")));
+    let hist_result: PoMessage = po_message_empty(5);
+    hist_result.id = po_s("c");
+    hist_result.text = po_s("x");
+    h_history("hist-result", h_msgs1(hist_result));
+    h_history("hist-calls", h_msgs1(h_assistant("", h_no_str(),
+        h_calls1(h_call("c", "search", h_obj(Vec::new()))))));
+    h_history("hist-assistant", h_msgs1(h_assistant("a", h_no_str(), h_no_calls())));
+}
+
+fn h_cached(label: string, with_marker: bool, message: PoMessage) {
+    let marker: Option<Json> = None;
+    if with_marker {
+        marker = Some(h_obj(h_fields1(h_f("type", h_str("ephemeral")))));
+    };
+    let custom: Vec<AfCustomEntry> = h_no_custom();
+    h_raised(po_s(label), po_lower_message_cached(&message, marker, &custom, false));
+}
+
+fn h_messages(label: string, with_marker: bool, message: PoMessage) {
+    let marker: Option<Json> = None;
+    if with_marker {
+        marker = Some(h_obj(h_fields1(h_f("type", h_str("ephemeral")))));
+    };
+    let custom: Vec<AfCustomEntry> = h_no_custom();
+    let label_str: Str = po_s(label);
+    let result: PoJsonListResult = po_lower_messages_cached(&message, marker, &custom, false);
+    if result.raised {
+        h_out(h_c(h_c(label_str, po_s(" raised ")), h_json(Json::Text(result.message))));
+    } else {
+        h_out(h_c(h_c(label_str, po_s(" ok ")), po_i64_str(len(result.values))));
+        let i: i64 = 0;
+        while i < len(result.values) {
+            h_out(h_c(h_c(label_str, po_s(" item ")), h_json(po_clone(&result.values[i]))));
+            i = i + 1;
+        }
+    };
+}
+
+fn h_history(label: string, messages: Vec<PoMessage>) {
+    h_out(h_c(h_c(po_s(label), po_s(" ")), h_b01(po_has_tool_history(&messages))));
+}
+
+fn h_detect(provider: string, base_url: string) {
+    let request: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    request.provider = po_s(provider);
+    let url: Str = po_s(base_url);
+    request.base_url = url;
+    let out: Str = h_c(h_c(h_c(po_s("detect "), request.provider), po_s("|")), url);
+    out = h_c(out, h_c(po_s(" max="), po_max_tokens_field(&request)));
+    out = h_c(out, h_c(po_s(" store="), h_b01(po_supports_store(&request))));
+    out = h_c(out, h_c(po_s(" strict="), h_b01(po_supports_strict_mode(&request))));
+    h_out(out);
+}
+
+fn h_explicit_s(explicit: &PoExplicit) -> Str {
+    if explicit.kind == 0 { return po_s("none"); };
+    if explicit.kind == 1 { return po_s("all"); };
+    let out: Str = po_s("targets:");
+    let i: i64 = 0;
+    while i < len(explicit.targets) {
+        if i > 0 { out = h_c(out, po_s(",")); };
+        out = h_c(out, explicit.targets[i]);
+        i = i + 1;
+    }
+    out = h_c(out, h_c(po_s(":"), h_opt_i(explicit.max_breakpoints)));
+    return out;
+}
+
+fn h_explicit(label: string, request: PoRequest) {
+    let explicit: PoExplicit = po_explicit_of_request(&request);
+    h_out(h_c(h_c(po_s(label), po_s(" ")), h_explicit_s(&explicit)));
+}
+
+fn h_hint(ttl: Option<Str>) -> PoHint { return PoHint { ttl: ttl }; }
+
+fn h_manual_s(manual: &PoManual) -> Str {
+    let out: Str = h_c(po_s("manual tools=["), h_int_hints(&manual.tool_hints));
+    out = h_c(out, h_c(po_s("] system=["), h_int_hints(&manual.system_hints)));
+    out = h_c(out, po_s("] messages=["));
+    let i: i64 = 0;
+    while i < len(manual.message_hints) {
+        if i > 0 { out = h_c(out, po_s(",")); };
+        out = h_c(out, po_i64_str(manual.message_hints[i].index));
+        out = h_c(out, h_c(po_s("."), po_i64_str(manual.message_hints[i].part)));
+        out = h_c(out, h_c(po_s(":"), h_opt_s(manual.message_hints[i].hint.ttl)));
+        i = i + 1;
+    }
+    return h_c(out, po_s("]"));
+}
+
+fn h_int_hints(hints: &Vec<PoIntHint>) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(hints) {
+        if i > 0 { out = h_c(out, po_s(",")); };
+        out = h_c(out, po_i64_str(hints[i].index));
+        out = h_c(out, h_c(po_s(":"), h_opt_s(hints[i].hint.ttl)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_markers(label: string, request: PoRequest) {
+    let label_str: Str = po_s(label);
+    let placement: PoManual = po_cache_placement(&request);
+    h_out(h_c(h_c(label_str, po_s(" placement ")), h_manual_s(&placement)));
+    let markers: PoMarkers = po_cache_markers(&request);
+    let out: Str = h_c(label_str, po_s(" message-markers "));
+    let i: i64 = 0;
+    while i < len(markers.message_markers) {
+        if i > 0 { out = h_c(out, po_s(",")); };
+        out = h_c(out, po_i64_str(i));
+        out = h_c(out, h_c(po_s("="), h_opt_json(markers.message_markers[i])));
+        i = i + 1;
+    }
+    h_out(out);
+    let out2: Str = h_c(label_str, po_s(" tool-markers "));
+    i = 0;
+    while i < len(markers.tool_markers) {
+        if i > 0 { out2 = h_c(out2, po_s(",")); };
+        out2 = h_c(out2, h_opt_json(markers.tool_markers[i]));
+        i = i + 1;
+    }
+    h_out(out2);
+}
+
+fn h_policy_object(tools: Option<bool>, system: Option<bool>, messages_state: i64, strategy: PoStrategy, ttl: Option<Str>) -> PoPolicy {
+    return PoPolicy {
+        kind: 2, tools: tools, system: system,
+        messages_state: messages_state, strategy: strategy, ttl: ttl,
+    };
+}
+
+fn h_no_bool() -> Option<bool> {
+    let none: Option<bool> = None;
+    return none;
+}
+
+fn h_section4() {
+    h_out(po_s("== detect"));
+    h_detect("openai", "");
+    h_detect("openai", "https://api.openai.com/v1");
+    h_detect("azure", "");
+    h_detect("custom", "https://x.openai.azure.com/v1");
+    h_detect("custom", "https://x.cognitiveservices.azure.com/");
+    h_detect("deepseek", "");
+    h_detect("custom", "https://api.deepseek.com/v1");
+    h_detect("moonshotai", "");
+    h_detect("moonshotai-cn", "");
+    h_detect("togetherai", "");
+    h_detect("together", "");
+    h_detect("zai", "");
+    h_detect("zhipuai-coding-plan", "");
+    h_detect("nvidia", "");
+    h_detect("cerebras", "");
+    h_detect("chutes", "");
+    h_detect("cloudflare-ai-gateway", "");
+    h_detect("cloudflare-workers-ai", "");
+    h_detect("cohere", "");
+    h_detect("alibaba", "");
+    h_detect("custom", "https://dashscope.aliyuncs.com/v1");
+    h_detect("custom", "https://maas.aliyuncs.com/v1");
+    h_detect("custom", "https://api.moonshot.cn/v1");
+    h_detect("custom", "https://api.together.xyz/v1");
+    h_detect("custom", "https://gateway.ai.cloudflare.com/v1");
+    h_detect("custom", "https://integrate.api.nvidia.com/v1");
+    h_detect("custom", "https://api.z.ai/v1");
+    h_detect("custom", "https://api.cohere.ai/v1");
+    h_detect("custom", "https://open.bigmodel.cn/v1");
+    h_detect("custom", "https://api.cloudflare.com/v1");
+    h_detect("DEEPSEEK", "HTTPS://API.DEEPSEEK.COM/V1");
+    h_detect("unknown", "https://example.com/v1");
+    h_out(po_s("== explicit_of_request"));
+    h_explicit("exp-openai", h_req(h_msgs1(h_msg(2, "hi"))));
+    let r1: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r1.provider = po_s("digitalocean");
+    h_explicit("exp-digitalocean", r1);
+    let r2: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r2.provider = po_s("custom");
+    r2.base_url = po_s("https://inference.do-ai.run/v1");
+    h_explicit("exp-do-url", r2);
+    let r3: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r3.provider = po_s("openrouter");
+    r3.model = po_s("anthropic/claude");
+    h_explicit("exp-openrouter-anthropic", r3);
+    let r4: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r4.provider = po_s("openrouter");
+    r4.model = po_s("qwen/qwen3");
+    h_explicit("exp-openrouter-qwen", r4);
+    let r5: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r5.provider = po_s("custom");
+    r5.base_url = po_s("https://openrouter.ai/api");
+    r5.model = po_s("alibaba/qwen3");
+    h_explicit("exp-openrouter-alibaba-qwen", r5);
+    let r6: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r6.provider = po_s("openrouter");
+    r6.model = po_s("~anthropic/claude");
+    h_explicit("exp-openrouter-tilde", r6);
+    let r7: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r7.provider = po_s("openrouter");
+    r7.model = po_s("openai/gpt");
+    h_explicit("exp-openrouter-other", r7);
+    let r8: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r8.provider = po_s("alibaba");
+    r8.model = po_s("Qwen3-Max");
+    h_explicit("exp-alibaba-qwen", r8);
+    let r9: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r9.provider = po_s("alibaba");
+    r9.model = po_s("deepseek");
+    h_explicit("exp-alibaba-other", r9);
+    let r10: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r10.cache_explicit = Some(po_explicit_all());
+    h_explicit("exp-explicit-override", r10);
+    h_out(po_s("== cache placement/markers"));
+    h_markers("cache-none", h_req(h_msgs2(h_msg(0, "sys"), h_msg(2, "hi"))));
+    let messages: Vec<PoMessage> = Vec::new();
+    messages.push(h_msg(0, "sys"));
+    messages.push(h_msg(2, "hi"));
+    messages.push(h_assistant("a", h_no_str(), h_no_calls()));
+    messages.push(h_msg(2, "again"));
+    let c1: PoRequest = h_req(messages);
+    c1.tools = h_tools1(h_plain_tool());
+    c1.cache_explicit = Some(po_explicit_all());
+    h_markers("cache-all", c1);
+    let c2: PoRequest = h_req(h_msgs2(h_msg(0, "sys"), h_msg(2, "hi")));
+    c2.tools = h_tools2(h_plain_tool(), h_freeform_tool());
+    c2.cache_explicit = Some(po_explicit_all());
+    let tool_hints: Vec<PoIntHint> = Vec::new();
+    tool_hints.push(PoIntHint { index: 0, hint: h_hint(Some(po_s("1h"))) });
+    let system_hints: Vec<PoIntHint> = Vec::new();
+    system_hints.push(PoIntHint { index: 0, hint: h_hint(h_no_str()) });
+    let message_hints: Vec<PoMsgHint> = Vec::new();
+    message_hints.push(PoMsgHint { index: 1, part: 0, hint: h_hint(Some(po_s("5m"))) });
+    c2.cache_manual = PoManual {
+        tool_hints: tool_hints, system_hints: system_hints,
+        message_hints: message_hints,
+    };
+    h_markers("cache-manual", c2);
+    let c3: PoRequest = h_req(h_msgs2(h_msg(0, "sys"), h_msg(2, "hi")));
+    c3.tools = h_tools1(h_plain_tool());
+    c3.cache = Some(PoPolicy {
+        kind: 1, tools: h_no_bool(), system: h_no_bool(),
+        messages_state: 0, strategy: PoStrategy { kind: 0, tail: 0 },
+        ttl: h_no_str(),
+    });
+    c3.cache_explicit = Some(po_explicit_all());
+    h_markers("cache-policy-none", c3);
+    let c4: PoRequest = h_req(h_msgs3(h_msg(0, "sys"), h_msg(2, "hi"), h_msg(2, "again")));
+    c4.tools = h_tools1(h_plain_tool());
+    c4.cache = Some(h_policy_object(
+        Some(false), h_no_bool(), 2, PoStrategy { kind: 0, tail: 0 },
+        Some(po_s("1h"))));
+    c4.cache_explicit = Some(po_explicit_all());
+    h_markers("cache-policy-object", c4);
+    let c5: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    c5.cache_explicit = Some(po_explicit_all());
+    c5.cache_marker_writer = Some(false);
+    h_markers("cache-writer-off", c5);
+    let c6: PoRequest = h_req(h_msgs2(h_msg(0, "sys"), h_msg(2, "hi")));
+    c6.cache_marker_writer = Some(true);
+    h_markers("cache-writer-on-none", c6);
+    let c7: PoRequest = h_req(h_msgs2(h_msg(0, "sys"), h_msg(2, "hi")));
+    c7.provider = po_s("alibaba");
+    c7.model = po_s("qwen3");
+    c7.tools = h_tools1(h_plain_tool());
+    h_markers("cache-qwen", c7);
+    let budget_messages: Vec<PoMessage> = Vec::new();
+    budget_messages.push(h_msg(0, "s1"));
+    budget_messages.push(h_msg(0, "s2"));
+    budget_messages.push(h_msg(2, "u1"));
+    budget_messages.push(h_assistant("a1", h_no_str(), h_no_calls()));
+    budget_messages.push(h_msg(2, "u2"));
+    budget_messages.push(h_assistant("a2", h_no_str(), h_no_calls()));
+    budget_messages.push(h_msg(2, "u3"));
+    let c8: PoRequest = h_req(budget_messages);
+    c8.tools = h_tools3(h_plain_tool(), h_freeform_tool(), h_lark_tool());
+    c8.cache = Some(h_policy_object(
+        h_no_bool(), h_no_bool(), 2, PoStrategy { kind: 2, tail: 5 },
+        h_no_str()));
+    c8.cache_explicit = Some(po_explicit_all());
+    h_markers("cache-budget", c8);
+}
+
+fn h_section5() {
+    h_out(po_s("== body"));
+    h_body("body-basic", h_req(h_msgs2(h_msg(0, "sys"), h_msg(2, "hi"))));
+    let r1: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r1.stream_usage = false;
+    h_body("body-no-stream-usage", r1);
+    let r2: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r2.tools = h_tools1(h_plain_tool());
+    h_body("body-tools", r2);
+    let r3: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r3.provider = po_s("moonshotai");
+    r3.tools = h_tools1(h_plain_tool());
+    h_body("body-tools-nostrict", r3);
+    let tool_result: PoMessage = po_message_empty(5);
+    tool_result.id = po_s("c1");
+    tool_result.text = po_s("done");
+    h_body("body-tools-empty-history", h_req(h_msgs1(tool_result)));
+    let r4: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r4.tools = h_tools2(h_freeform_tool(), h_lark_tool());
+    r4.freeform_formats = h_strs2("text", "lark");
+    h_body("body-freeform", r4);
+    let r5: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r5.tools = h_tools1(h_freeform_tool());
+    h_body("body-freeform-nofmt", r5);
+    h_choice("body-choice-auto", 0, "");
+    h_choice("body-choice-none", 1, "");
+    h_choice("body-choice-required", 2, "");
+    h_choice("body-choice-function", 3, "search");
+    h_choice("body-choice-custom", 3, "patch");
+    h_choice("body-choice-missing", 3, "nope");
+    h_choice("body-choice-quote", 3, "no\"pe\n");
+    let r6: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r6.tool_choice = Some(PoToolChoice { kind: 0, name: str_empty() });
+    h_body("body-choice-no-tools", r6);
+    let r7: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r7.max_tokens = Some(100);
+    r7.temperature = Some(f64_to_bits(0.7));
+    r7.top_p = Some(f64_to_bits(0.9));
+    r7.frequency_penalty = Some(f64_to_bits(0.1));
+    r7.presence_penalty = Some(f64_to_bits(-0.2));
+    r7.seed = Some(42);
+    r7.stop = Some(h_strs2("END", "STOP"));
+    r7.reasoning_effort = Some(po_s("high"));
+    r7.store = Some(true);
+    r7.prompt_cache_key = Some(po_s("key1"));
+    r7.service_tier = Some(po_s("flex"));
+    r7.verbosity = Some(po_s("low"));
+    let metadata: Vec<JsonField> = Vec::new();
+    metadata.push(h_f("a", h_str("1")));
+    metadata.push(h_f("b", h_str("2")));
+    r7.metadata = Some(metadata);
+    r7.safety_identifier = Some(po_s("user-1"));
+    r7.tools = h_tools1(h_plain_tool());
+    r7.parallel_tool_calls = Some(false);
+    h_body("body-options", r7);
+    let r8: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r8.provider = po_s("custom");
+    r8.base_url = po_s("https://example.com");
+    r8.store = Some(true);
+    h_body("body-store-unsupported", r8);
+    let r9: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r9.provider = po_s("deepseek");
+    r9.max_tokens = Some(10);
+    h_body("body-max-tokens-deepseek", r9);
+    let r10: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r10.parallel_tool_calls = Some(true);
+    h_body("body-parallel-no-tools", r10);
+    let r11: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r11.provider = po_s("groq");
+    r11.model = po_s("llama-3");
+    r11.groq = true;
+    r11.tools = h_tools1(h_plain_tool());
+    r11.user = Some(po_s("u1"));
+    h_body("body-groq", r11);
+    let r12: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r12.provider = po_s("groq");
+    r12.model = po_s("openai/gpt-oss-120b");
+    r12.groq = true;
+    h_body("body-groq-oss", r12);
+    let r13: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r13.provider = po_s("groq");
+    r13.model = po_s("llama-3");
+    r13.groq = true;
+    r13.reasoning_format = Some(po_s("raw"));
+    r13.include_reasoning = Some(true);
+    h_body("body-groq-format", r13);
+    let r14: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r14.provider = po_s("groq");
+    r14.model = po_s("llama-3");
+    r14.groq = true;
+    r14.include_reasoning = Some(false);
+    h_body("body-groq-include", r14);
+    let r15: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r15.cache = Some(h_policy_object(
+        h_no_bool(), h_no_bool(), 0, PoStrategy { kind: 0, tail: 0 },
+        Some(po_s("24h"))));
+    h_body("body-cache-ttl-24h", r15);
+    let r16: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    r16.cache = Some(h_policy_object(
+        h_no_bool(), h_no_bool(), 0, PoStrategy { kind: 0, tail: 0 },
+        Some(po_s("1h"))));
+    h_body("body-cache-ttl-other", r16);
+    let r17: PoRequest = h_req(h_msgs2(h_msg(0, "sys"), h_msg(2, "hi")));
+    r17.tools = h_tools1(h_plain_tool());
+    r17.cache_explicit = Some(po_explicit_all());
+    h_body("body-cache-explicit", r17);
+    h_body("body-update-merge", h_req(h_msgs3(h_msg(2, "first"), h_msg(1, "note"), h_msg(2, "second"))));
+    h_body("body-update-standalone", h_req(h_msgs2(h_msg(1, "note"), h_msg(2, "hi"))));
+    h_body("body-update-after-assistant", h_req(h_msgs2(
+        h_assistant("a", h_no_str(), h_no_calls()), h_msg(1, "note"))));
+    let user_content: PoMessage = po_message_empty(3);
+    user_content.parts = h_parts2(
+        h_text_part("look"),
+        h_media_part(h_url_asset("https://x/i.png", "image/png"), h_no_str()));
+    h_body("body-update-merge-array", h_req(h_msgs2(user_content, h_msg(1, "note"))));
+    let r18: PoRequest = h_req(h_msgs2(h_msg(2, "first"), h_msg(1, "note")));
+    r18.cache_explicit = Some(po_explicit_all());
+    r18.cache = Some(h_policy_object(
+        Some(false), Some(false), 2, PoStrategy { kind: 2, tail: 2 },
+        h_no_str()));
+    h_body("body-update-merge-marker", r18);
+    let tool_media: PoMessage = po_message_empty(6);
+    tool_media.id = po_s("c1");
+    tool_media.parts = h_parts2(
+        h_text_part("see"),
+        h_media_part(h_url_asset("https://x/i.png", "image/png"), h_no_str()));
+    h_body("body-tool-media-hoist", h_req(h_msgs1(tool_media)));
+    let user_media: PoMessage = po_message_empty(3);
+    user_media.parts = h_parts1(
+        h_media_part(h_ref_asset("p", "id", "image/png"), h_no_str()));
+    h_body("body-raised-media", h_req(h_msgs1(user_media)));
+    let compaction: PoMessage = po_message_empty(8);
+    compaction.provider = po_s("openai");
+    compaction.comp_text = Some(po_s("s"));
+    h_body("body-raised-compaction", h_req(h_msgs1(compaction)));
+}
+
+fn h_choice(label: string, kind: i64, name: string) {
+    let request: PoRequest = h_req(h_msgs1(h_msg(2, "hi")));
+    request.tools = h_tools2(h_plain_tool(), h_freeform_tool());
+    request.freeform_formats = h_strs1("text");
+    request.tool_choice = Some(PoToolChoice { kind: kind, name: po_s(name) });
+    h_body(label, request);
+}
+
+fn h_pe_call(args: &PoClassifyArgs) -> Str {
+    let out: Str = h_c(po_s("classify-call pe-call msg="), args.message);
+    out = h_c(out, h_c(po_s(" status="), h_opt_i(args.status)));
+    out = h_c(out, h_c(po_s(" raw="), h_opt_s(args.raw_body)));
+    out = h_c(out, po_s(" http="));
+    let has_http: bool = false;
+    match args.status {
+        Some(status) => {
+            match args.headers {
+                Some(headers) => {
+                    has_http = true;
+                    let url: Str = h_opt_s(args.url);
+                    match args.url {
+                        Some(u) => { url = u; },
+                        None => { url = str_empty(); }
+                    }
+                    out = h_c(out, url);
+                    out = h_c(out, h_c(po_s("|"), po_i64_str(status)));
+                    out = h_c(out, po_s("|"));
+                    let lowered: Vec<PoHeader> = po_lower_headers(&headers);
+                    let i: i64 = 0;
+                    while i < len(lowered) {
+                        if i > 0 { out = h_c(out, po_s(",")); };
+                        out = h_c(out, h_c(lowered[i].name, h_c(po_s("="), lowered[i].value)));
+                        i = i + 1;
+                    }
+                },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    if !has_http { out = h_c(out, po_s("-")); };
+    out = h_c(out, h_c(po_s(" retry="), h_opt_i(args.retry_after_ms)));
+    out = h_c(out, h_c(po_s(" cause="), h_opt_s(args.cause)));
+    return out;
+}
+
+fn h_classify(label: string, script: PoPeScript, args: PoClassifyArgs) {
+    let error: PoError = po_classify(&script, &args);
+    h_out(h_c(h_c(po_s(label), po_s(" ")), h_err(&error)));
+    h_out(h_pe_call(&args));
+}
+
+fn h_section6() {
+    h_out(po_s("== classify"));
+    let headers: Vec<PoHeader> = Vec::new();
+    headers.push(PoHeader { name: po_s("X-Request-Id"), value: po_s("r1") });
+    headers.push(PoHeader { name: po_s("Retry-After"), value: po_s("2") });
+    h_classify("classify-full",
+        PoPeScript { problem: po_s("rate-limit"), code: Some(po_s("rate_limit")), retry_after_ms: Some(1500) },
+        PoClassifyArgs {
+            message: po_s("slow down"), status: Some(429),
+            code: Some(po_s("fallback")), raw_body: Some(po_s("{\"error\":{}}")),
+            url: Some(po_s("https://api.openai.com/v1")), headers: Some(headers),
+            retry_after_ms: Some(2000), cause: Some(po_s("http")),
+        });
+    let no_status: Option<i64> = None;
+    let no_headers: Option<Vec<PoHeader>> = None;
+    h_classify("classify-minimal", h_script(),
+        PoClassifyArgs {
+            message: po_s("boom"), status: h_no_i64(),
+            code: Some(po_s("display")), raw_body: h_no_str(),
+            url: h_no_str(), headers: h_no_headers(),
+            retry_after_ms: h_no_i64(), cause: h_no_str(),
+        });
+    h_classify("classify-status-no-headers", h_script(),
+        PoClassifyArgs {
+            message: po_s("boom"), status: Some(500),
+            code: h_no_str(), raw_body: h_no_str(),
+            url: Some(po_s("https://x")), headers: h_no_headers(),
+            retry_after_ms: h_no_i64(), cause: h_no_str(),
+        });
+    let framing: PoError = po_framing_error(po_s("SSE line exceeds 67108864 bytes"));
+    h_out(h_c(po_s("framing-error "), h_err(&framing)));
+    let headers2: Vec<PoHeader> = Vec::new();
+    headers2.push(PoHeader { name: po_s("Content-Type"), value: po_s("text/event-stream") });
+    let with_http: PoError = po_with_http(
+        po_framing_error(po_s("bad frame")),
+        po_s("https://api.openai.com/v1"), 502, &headers2);
+    h_out(h_c(po_s("with-http "), h_err(&with_http)));
+    let bad: PoError = po_framing_error(po_s("bad"));
+    bad.status = Some(429);
+    let empty_headers: Vec<PoHeader> = Vec::new();
+    let with_http2: PoError = po_with_http(bad, po_s("https://x"), 502, &empty_headers);
+    h_out(h_c(po_s("with-http-keeps-status "), h_err(&with_http2)));
+    h_out(po_s("== map_finish_reason"));
+    h_finish_reason("stop"); h_finish_reason("end"); h_finish_reason("length");
+    h_finish_reason("model_context_window_exceeded");
+    h_finish_reason("content_filter"); h_finish_reason("sensitive");
+    h_finish_reason("function_call"); h_finish_reason("tool_calls");
+    h_finish_reason("error"); h_finish_reason("network_error");
+    h_finish_reason("weird"); h_finish_reason("");
+    h_out(po_s("== map_usage"));
+    let no_usage: Option<Json> = None;
+    h_usage_case("usage-none", no_usage);
+    h_usage_case("usage-null", Some(Json::Null));
+    h_usage_case("usage-basic", Some(h_obj(h_fields3_usage())));
+    let details_fields: Vec<JsonField> = Vec::new();
+    details_fields.push(h_f("prompt_tokens", h_int(100)));
+    details_fields.push(h_f("completion_tokens", h_int(20)));
+    details_fields.push(h_f("prompt_tokens_details", h_obj(h_fields2(
+        h_f("cached_tokens", h_int(30)), h_f("cache_write_tokens", h_int(10))))));
+    details_fields.push(h_f("completion_tokens_details", h_obj(h_fields1(
+        h_f("reasoning_tokens", h_int(5))))));
+    h_usage_case("usage-details", Some(h_obj(details_fields)));
+    let reasoning_fields: Vec<JsonField> = Vec::new();
+    reasoning_fields.push(h_f("prompt_tokens", h_int(100)));
+    reasoning_fields.push(h_f("completion_tokens", h_int(20)));
+    reasoning_fields.push(h_f("reasoning_tokens", h_int(5)));
+    reasoning_fields.push(h_f("total_tokens", h_int(125)));
+    h_usage_case("usage-reasoning-in-total", Some(h_obj(reasoning_fields)));
+    let fallback_fields: Vec<JsonField> = Vec::new();
+    fallback_fields.push(h_f("prompt_tokens", Json::Float(f64_to_bits(50.5))));
+    fallback_fields.push(h_f("prompt_cache_hit_tokens", h_int(10)));
+    fallback_fields.push(h_f("cache_created_input_tokens", h_int(4)));
+    h_usage_case("usage-fallbacks", Some(h_obj(fallback_fields)));
+    h_usage_case("usage-cached-top", Some(h_obj(h_fields2(
+        h_f("prompt_tokens", h_int(10)), h_f("cached_tokens", h_int(3))))));
+    h_usage_case("usage-cache-read", Some(h_obj(h_fields2(
+        h_f("prompt_tokens", h_int(10)), h_f("cache_read_input_tokens", h_int(3))))));
+    h_usage_case("usage-overcached", Some(h_obj(h_fields2(
+        h_f("prompt_tokens", h_int(10)), h_f("cached_tokens", h_int(30))))));
+    h_usage_case("usage-cost", Some(h_obj(h_fields2(
+        h_f("prompt_tokens", h_int(10)),
+        h_f("cost", Json::Float(f64_to_bits(0.25)))))));
+    h_usage_case("usage-cost-negative", Some(h_obj(h_fields1(
+        h_f("cost", Json::Float(f64_to_bits(-1.0)))))));
+    h_usage_case("usage-copilot", Some(h_obj(h_fields1(
+        h_f("copilot_usage", h_obj(h_fields1(
+            h_f("total_nano_aiu", Json::Float(f64_to_bits(25000000000.0))))))))));
+    h_usage_case("usage-empty", Some(h_obj(Vec::new())));
+    h_out(po_s("== reasoning"));
+    h_reasoning("reasoning-content", h_obj(h_fields1(h_f("reasoning_content", h_str("think")))));
+    h_reasoning("reasoning-plain", h_obj(h_fields1(h_f("reasoning", h_str("think2")))));
+    h_reasoning("reasoning-text", h_obj(h_fields1(h_f("reasoning_text", h_str("think3")))));
+    h_reasoning("reasoning-empty-first", h_obj(h_fields2(
+        h_f("reasoning_content", h_str("")), h_f("reasoning", h_str("fallback")))));
+    h_reasoning("reasoning-none", h_obj(h_fields1(h_f("content", h_str("hi")))));
+    let detail_items: Vec<Json> = Vec::new();
+    detail_items.push(h_obj(h_fields2(h_f("type", h_str("reasoning.text")), h_f("text", h_str("d1")))));
+    detail_items.push(h_obj(h_fields2(h_f("type", h_str("reasoning.summary")), h_f("summary", h_str("d2")))));
+    detail_items.push(h_obj(h_fields2(h_f("type", h_str("summary")), h_f("summary", h_str("d3")))));
+    detail_items.push(h_obj(h_fields2(h_f("type", h_str("other")), h_f("text", h_str("dx")))));
+    detail_items.push(h_obj(h_fields2(h_f("type", h_str("reasoning.text")), h_f("text", h_str("")))));
+    h_reasoning("reasoning-details", h_obj(h_fields2(
+        h_f("reasoning_content", h_str("scalar")),
+        h_f("reasoning_details", Json::Arr(detail_items)))));
+    h_reasoning("reasoning-details-empty", h_obj(h_fields1(
+        h_f("reasoning_details", Json::Arr(Vec::new())))));
+    h_reasoning("reasoning-details-nonarray", h_obj(h_fields1(
+        h_f("reasoning_details", h_str("nope")))));
+}
+
+fn h_fields3_usage() -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(h_f("prompt_tokens", h_int(100)));
+    fields.push(h_f("completion_tokens", h_int(20)));
+    fields.push(h_f("total_tokens", h_int(120)));
+    return fields;
+}
+
+fn h_finish_reason(raw: string) {
+    let raw_str: Str = po_s(raw);
+    let result: PoFinishReasonResult = po_map_finish_reason(raw_str);
+    if result.ok {
+        h_out(h_c(h_c(h_c(po_s("finish-reason "), raw_str), po_s(" ok ")), h_reason_name(result.reason)));
+    } else {
+        h_out(h_c(h_c(h_c(po_s("finish-reason "), raw_str), po_s(" ")), h_err(&result.error)));
+    };
+}
+
+fn h_usage_case(label: string, json: Option<Json>) {
+    let label_str: Str = po_s(label);
+    match po_map_usage(json) {
+        Some(u) => { h_out(h_c(h_c(label_str, po_s(" ")), h_usage(&u))); },
+        None => { h_out(h_c(label_str, po_s(" none"))); }
+    }
+}
+
+fn h_reasoning(label: string, delta: Json) {
+    let label_str: Str = po_s(label);
+    let scalar: PoReasoningDelta = po_reasoning_delta(&delta);
+    let out: Str = h_c(label_str, po_s(" scalar "));
+    if scalar.has {
+        out = h_c(out, h_c(h_c(scalar.name, po_s("=")), h_json(Json::Text(scalar.text))));
+    } else {
+        out = h_c(out, po_s("-"));
+    };
+    h_out(out);
+    h_out(h_c(h_c(label_str, po_s(" detail ")), h_opt_s(po_reasoning_detail_text(&delta, false))));
+    h_out(h_c(h_c(label_str, po_s(" detail-hidden ")), h_opt_s(po_reasoning_detail_text(&delta, true))));
+}
+
+fn h_run_steps(label: string, require_finish_reason: bool, include_raw: bool, custom_tools: Vec<AfCustomEntry>, payloads: Vec<Str>) {
+    let label_str: Str = po_s(label);
+    let parser: PoParser = po_create_parser(
+        po_s("openai"), require_finish_reason, include_raw, custom_tools, h_script());
+    let i: i64 = 0;
+    while i < len(payloads) {
+        let step_label: Str = h_c(h_c(label_str, po_s("-")), po_i64_str(i));
+        h_events_result(step_label, po_step(&parser, payloads[i]));
+        i = i + 1;
+    }
+    h_out(h_c(h_c(label_str, po_s(" finished ")), h_b01(parser.finished)));
+}
+
+fn h_payloads1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(po_s(a));
+    return out;
+}
+
+fn h_payloads2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(po_s(a)); out.push(po_s(b));
+    return out;
+}
+
+fn h_payloads3(a: string, b: string, c: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(po_s(a)); out.push(po_s(b)); out.push(po_s(c));
+    return out;
+}
+
+fn h_payloads4(a: string, b: string, c: string, d: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(po_s(a)); out.push(po_s(b)); out.push(po_s(c)); out.push(po_s(d));
+    return out;
+}
+
+fn h_steps(label: string, payloads: Vec<Str>) {
+    h_run_steps(label, true, false, h_no_custom(), payloads);
+}
+
+fn h_section7() {
+    h_out(po_s("== stream step"));
+    h_steps("stream-text", h_payloads3(
+        "{\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}",
+        "{\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}",
+        "[DONE]"));
+    h_steps("stream-reasoning", h_payloads4(
+        "{\"choices\":[{\"delta\":{\"reasoning_content\":\"th\"}}]}",
+        "{\"choices\":[{\"delta\":{\"reasoning\":\"ink\",\"content\":\"hi\"}}]}",
+        "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+        "[DONE]"));
+    h_steps("stream-refusal", h_payloads2(
+        "{\"choices\":[{\"delta\":{\"refusal\":\"no\"},\"finish_reason\":\"stop\"}]}",
+        "[DONE]"));
+    h_steps("stream-tool", h_payloads3(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"input\\\":\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"q\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "[DONE]"));
+    h_steps("stream-tool-bad-json", h_payloads2(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"search\",\"arguments\":\"{bad\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "[DONE]"));
+    h_steps("stream-tool-noidx", h_payloads3(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"search\",\"arguments\":\"{}\"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "[DONE]"));
+    h_steps("stream-tool-two", h_payloads2(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"search\",\"arguments\":\"{}\"}},{\"id\":\"c2\",\"function\":{\"name\":\"search\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "[DONE]"));
+    h_steps("stream-tool-missing", h_payloads2(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "[DONE]"));
+    h_steps("stream-length-tools", h_payloads2(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}}]},\"finish_reason\":\"length\"}]}",
+        "[DONE]"));
+    h_steps("stream-usage", h_payloads3(
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}",
+        "{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}",
+        "[DONE]"));
+    h_steps("stream-usage-choice", h_payloads2(
+        "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"usage\":{\"prompt_tokens\":3}}]}",
+        "[DONE]"));
+    h_steps("stream-error-frame", h_payloads1(
+        "{\"error\":{\"message\":\"bad key\",\"code\":\"invalid_api_key\"}}"));
+    h_steps("stream-error-int-code", h_payloads1(
+        "{\"error\":{\"message\":\"oops\",\"code\":500}}"));
+    h_steps("stream-error-float-code", h_payloads1(
+        "{\"error\":{\"message\":\"oops\",\"code\":429.9}}"));
+    h_steps("stream-error-null", h_payloads2(
+        "{\"error\":null,\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}",
+        "[DONE]"));
+    h_steps("stream-error-nonobject", h_payloads1("{\"error\":\"nope\"}"));
+    h_steps("stream-invalid", h_payloads1("not json"));
+    h_steps("stream-empty-object", h_payloads2("{}", "[DONE]"));
+    h_steps("stream-no-finish", h_payloads2(
+        "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}", "[DONE]"));
+    h_run_steps("stream-no-finish-allowed", false, false, h_no_custom(), h_payloads2(
+        "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}", "[DONE]"));
+    h_steps("stream-finish-error", h_payloads1(
+        "{\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}"));
+    h_steps("stream-finish-network", h_payloads1(
+        "{\"choices\":[{\"delta\":{},\"finish_reason\":\"network_error\"}]}"));
+    h_steps("stream-finish-native", h_payloads2(
+        "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"native_finish_reason\":\"eos\"}]}",
+        "[DONE]"));
+    h_steps("stream-after-finish", h_payloads2(
+        "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\"}]}}]}"));
+    h_steps("stream-after-finish-empty", h_payloads3(
+        "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}",
+        "[DONE]"));
+    h_run_steps("stream-include-raw", true, true, h_no_custom(), h_payloads2(
+        "{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}",
+        "[DONE]"));
+    let customs: Vec<AfCustomEntry> = h_customs_of(h_tools1(h_freeform_tool()), h_strs1("text"));
+    h_run_steps("stream-custom", true, false, customs, h_payloads3(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"custom\":{\"name\":\"patch\",\"input\":\"raw \"}}]}}]}",
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"custom\":{\"input\":\"text\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "[DONE]"));
+    let customs2: Vec<AfCustomEntry> = h_customs_of(h_tools1(h_freeform_tool()), h_strs1("text"));
+    h_run_steps("stream-custom-options", true, false, customs2, h_payloads2(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"custom\":{\"name\":\"patch\",\"input\":\"// @options: {\\\"timeout\\\":5}\\nraw\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        "[DONE]"));
+}
+
+fn h_sse(label: string, body: Str) {
+    h_events_result(po_s(label),
+        po_parse_sse(po_s("openai"), true, false, h_no_custom(), h_script(), body));
+}
+
+fn h_section8() {
+    h_out(po_s("== parse_sse"));
+    h_sse("sse-basic", po_s("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+    h_sse("sse-no-done", po_s("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n"));
+    h_sse("sse-crlf", po_s("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n"));
+    h_sse("sse-cr", po_s("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\r\rdata: [DONE]\r\r"));
+    h_sse("sse-comments", po_s(": keepalive\n\ndata: null\n\ndata:\n\ndata: : keepalive\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+    h_sse("sse-multiline", po_s("data: {\"choices\":[{\"delta\":\ndata: {\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+    h_sse("sse-event-field", po_s("event: message\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\nid: 1\nretry: 100\ndata: [DONE]\n\n"));
+    let bom_bytes: Vec<u8> = Vec::new();
+    bom_bytes.push(239); bom_bytes.push(187); bom_bytes.push(191);
+    h_sse("sse-bom", str_cat(str_from_vec(bom_bytes),
+        po_s("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")));
+    h_sse("sse-incomplete-tail", po_s("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]"));
+    h_sse("sse-after-done", po_s("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n"));
+    h_sse("sse-terminal-error", po_s("data: {\"error\":{\"message\":\"boom\"}}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n"));
+    h_sse("sse-empty", po_s(""));
+    h_sse("sse-only-done", po_s("data: [DONE]\n\n"));
+    h_events_result(po_s("sse-include-raw"),
+        po_parse_sse(po_s("openai"), true, true, h_no_custom(), h_script(),
+            po_s("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")));
+    h_sse("sse-no-space", po_s("data:{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata:[DONE]\n\n"));
+    h_sse("sse-field-only", po_s("data\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+}
+
+fn main() {
+    h_section1();
+    h_section2();
+    h_section3();
+    h_section4();
+    h_section5();
+    h_section6();
+    h_section7();
+    h_section8();
+}
+
+fn h_customs_of(tools: Vec<PoTool>, formats: Vec<Str>) -> Vec<AfCustomEntry> {
+    return po_custom_tools(&tools, &formats);
+}
+
+fn h_no_headers() -> Option<Vec<PoHeader>> {
+    let none: Option<Vec<PoHeader>> = None;
+    return none;
+}
+
+fn h_no_i64() -> Option<i64> {
+    let none: Option<i64> = None;
+    return none;
+}

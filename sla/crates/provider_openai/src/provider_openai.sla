@@ -1,0 +1,4020 @@
+// Provider_openai -- SLA port of lib/provider_openai.ml (OpenAI
+// Chat protocol adapter: request lowering, stream parser state
+// machine, finish/usage mapping, error face). Whole-module port;
+// dependency faces:
+//   - Message.json -> message crate Json (Float = u64 bits, G6).
+//   - Json.t -> json crate JsonT (jsonm_parse/jsonm_to_string/
+//     json_find; json.sla unchanged).
+//   - Ai_freeform -> ai_freeform crate (AfTool/AfCustom/af_*);
+//     Ai_tool_stream -> ai_tool_stream crate (at_start/at_finish).
+//   - Mime.essence -> mime crate mime_essence.
+//   - Ai_core.Media/Content_part/Cache_policy and Turn and
+//     Stream framing: mirrored locally below (po_media_*,
+//     PoPart, po_cache_*, PoUsage/PoFinish/PoEvent, po_parse_all
+//     + po_parse_json_opt); oracle stubs are verbatim extractions
+//     / the real lib/stream.ml (GAPS ADnext-provider_openai-2/3).
+//   - Provider_error.classify_provider_failure/problem_of_reason:
+//     host-injected script (PoPeScript), mirrored by the oracle
+//     stub (GAPS ADnext-provider_openai-1).
+//   - failwith -> raised flags on result structs (GAPS
+//     ADnext-provider_openai-4).
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../message/src/message.sla"
+@import "../../json/src/json.sla"
+@import "../../ai_freeform/src/ai_freeform.sla"
+@import "../../mime/src/mime.sla"
+
+fn po_s(s: string) -> Str { return str_from_string(s); }
+
+fn po_adapter() -> Str { return po_s("openai-chat"); }
+fn po_default_base_url() -> Str { return po_s("https://api.openai.com/v1"); }
+fn po_path() -> Str { return po_s("/chat/completions"); }
+
+fn po_i64_str(x: i64) -> Str {
+    if x == 0 { return po_s("0"); };
+    let neg: bool = x < 0;
+    let v: u64 = if neg { (0 - (x + 1)) as u64 + 1 } else { x as u64 };
+    let out: Vec<u8> = Vec::new();
+    while v > 0 {
+        out.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    if neg { out.push(45); };
+    let rev: Vec<u8> = Vec::new();
+    let i: i64 = len(out) - 1;
+    while i >= 0 { rev.push(out[i]); i = i - 1; }
+    return str_from_vec(rev);
+}
+
+fn po_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c >= 65 && c <= 90 { out.push((c + 32) as u8); } else { out.push(c as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn po_starts_with(s: Str, prefix: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+fn po_contains_sub(haystack: Str, needle: Str) -> bool {
+    let lh: u64 = haystack.len;
+    let ln: u64 = needle.len;
+    if ln == 0 { return true; };
+    let i: u64 = 0;
+    while i + ln <= lh {
+        if str_equal(str_sub(haystack, i, ln), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn po_clone_items(items: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(po_clone(&items[i])); i = i + 1; }
+    return out;
+}
+
+fn po_clone_fields(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: po_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn po_clone(j: &Json) -> Json {
+    return match j {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(i) => { Json::Int(i) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(s) => { Json::Text(s) },
+        Json::Arr(items) => { let its: Vec<Json> = items; Json::Arr(po_clone_items(&its)) },
+        Json::Obj(fields) => { let fs: Vec<JsonField> = fields; Json::Obj(po_clone_fields(&fs)) }
+    };
+}
+
+fn po_field1(key: Str, value: Json) -> JsonField {
+    return JsonField { key: key, value: value };
+}
+
+fn po_obj(fields: Vec<JsonField>) -> Json { return Json::Obj(fields); }
+fn po_str_json(s: Str) -> Json { return Json::Text(s); }
+
+// opt_field: append at the end.
+fn po_opt_field(name: Str, value: Option<Json>, fields: Vec<JsonField>) -> Vec<JsonField> {
+    return match value {
+        Some(v) => { fields.push(po_field1(name, v)); fields },
+        None => { fields }
+    };
+}
+
+fn po_opt_str_json(v: Option<Str>) -> Option<Json> {
+    return match v {
+        Some(s) => { Some(Json::Text(s)) },
+        None => { None }
+    };
+}
+
+fn po_opt_bool_json(v: Option<bool>) -> Option<Json> {
+    return match v {
+        Some(b) => { Some(Json::Bool(b)) },
+        None => { None }
+    };
+}
+
+fn po_opt_int_json(v: Option<i64>) -> Option<Json> {
+    return match v {
+        Some(i) => { Some(Json::Int(i)) },
+        None => { None }
+    };
+}
+
+fn po_opt_float_json(v: Option<u64>) -> Option<Json> {
+    return match v {
+        Some(bits) => { Some(Json::Float(bits)) },
+        None => { None }
+    };
+}
+
+// field: List.assoc_opt (first match wins).
+fn po_field(name: Str, j: &Json) -> Option<Json> {
+    return match j {
+        Json::Obj(fields) => {
+            let fs: Vec<JsonField> = fields;
+            let found: Option<Json> = None;
+            let done: bool = false;
+            let i: i64 = 0;
+            while i < len(fs) && !done {
+                if str_equal(fs[i].key, name) {
+                    found = Some(po_clone(&fs[i].value));
+                    done = true;
+                };
+                i = i + 1;
+            }
+            found
+        },
+        _ => { None }
+    };
+}
+
+fn po_string_field(name: Str, j: &Json) -> Option<Str> {
+    return match po_field(name, j) {
+        Some(v) => {
+            match v {
+                Json::Text(s) => { Some(s) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+// float option as u64 bits (Option<u64> is outside the subset).
+fn po_float_field(name: Str, j: &Json) -> Option<u64> {
+    return match po_field(name, j) {
+        Some(v) => {
+            match v {
+                Json::Int(i) => { Some(f64_to_bits(i as f64)) },
+                Json::Float(bits) => { Some(bits) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn po_int_field(name: Str, j: &Json) -> Option<i64> {
+    return match po_field(name, j) {
+        Some(v) => {
+            match v {
+                Json::Int(i) => { Some(i) },
+                Json::Float(bits) => { Some(af_int_of_float(f64_from_bits(bits))) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+// ---- json_to_string (Float: %.1f if integer else %g) ----
+
+fn po_hex_digit(n: u64) -> u8 {
+    if n < 10 { return (48 + n) as u8; };
+    return (87 + n) as u8;
+}
+
+fn po_jw_lit(out: &Vec<u8>, lit: string) {
+    let s: Str = po_s(lit);
+    let i: u64 = 0;
+    while i < s.len { out.push(str_byte(s, i) as u8); i = i + 1; };
+}
+
+fn po_jw_str(out: &Vec<u8>, s: Str) {
+    let i: u64 = 0;
+    while i < s.len { out.push(str_byte(s, i) as u8); i = i + 1; };
+}
+
+// lib/json.ml escape_into.
+fn po_jw_escape_byte(out: &Vec<u8>, c: i64) {
+    if c == 34 { out.push(92); out.push(34); return; };
+    if c == 92 { out.push(92); out.push(92); return; };
+    if c == 10 { out.push(92); out.push(110); return; };
+    if c == 13 { out.push(92); out.push(114); return; };
+    if c == 9 { out.push(92); out.push(116); return; };
+    if c == 8 { out.push(92); out.push(98); return; };
+    if c == 12 { out.push(92); out.push(102); return; };
+    if c < 32 {
+        out.push(92);
+        out.push(117);
+        out.push(48);
+        out.push(48);
+        out.push(po_hex_digit((c >> 4) as u64));
+        out.push(po_hex_digit((c & 15) as u64));
+        return;
+    };
+    out.push(c as u8);
+}
+
+fn po_jw_escape(out: &Vec<u8>, s: Str) {
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len { po_jw_escape_byte(out, str_byte(s, i)); i = i + 1; };
+    out.push(34);
+}
+
+fn pobn_divmod_small(b: &Vec<u32>, d: u32) -> u32 {
+    let rem: u64 = 0;
+    let i: i64 = len(b) - 1;
+    while i >= 0 {
+        let cur: u64 = (rem << 32) | (b[i] as u64);
+        b[i] = (cur / (d as u64)) as u32;
+        rem = cur % (d as u64);
+        i = i - 1;
+    }
+    return rem as u32;
+}
+
+// Printf "%.1f" for integer-valued floats: exact digits + ".0".
+fn po_format_1f(bits: u64) -> Str {
+    let f: f64 = f64_from_bits(bits);
+    let neg: bool = (bits >> 63) == 1;
+    if f == 0.0 {
+        if neg { return po_s("-0.0"); };
+        return po_s("0.0");
+    };
+    let a: f64 = if neg { 0.0 - f } else { f };
+    let parts: AfParts = af_f64_parts(a);
+    let bn: Vec<u32> = afbn_from_u64(parts.m);
+    let shifted: Vec<u32> = bn;
+    if parts.e > 0 { shifted = afbn_shl(&bn, parts.e); };
+    if parts.e < 0 {
+        let sh: i64 = 0 - parts.e;
+        let mag: u64 = parts.m >> (sh as u64);
+        shifted = afbn_from_u64(mag);
+    };
+    let groups: Vec<u32> = Vec::new();
+    while !afbn_is_zero(&shifted) {
+        groups.push(pobn_divmod_small(&shifted, 1000000000));
+    }
+    let out: Str = str_empty();
+    if neg { out = po_s("-"); };
+    let gi: i64 = len(groups) - 1;
+    while gi >= 0 {
+        let g: Str = po_i64_str(groups[gi] as i64);
+        if gi == len(groups) - 1 {
+            out = str_cat(out, g);
+        } else {
+            let pad: i64 = 9 - (g.len as i64);
+            while pad > 0 { out = str_cat(out, po_s("0")); pad = pad - 1; }
+            out = str_cat(out, g);
+        };
+        gi = gi - 1;
+    }
+    return str_cat(out, po_s(".0"));
+}
+
+fn po_float_to_string(bits: u64) -> Str {
+    let f: f64 = f64_from_bits(bits);
+    if af_is_integer(f) { return po_format_1f(bits); };
+    return af_format_g(f);
+}
+
+fn po_jw_array(items: &Vec<Json>, out: &Vec<u8>) {
+    out.push(91);
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out.push(44); };
+        po_jw(&items[i], out);
+        i = i + 1;
+    }
+    out.push(93);
+}
+
+fn po_jw_object(fields: &Vec<JsonField>, out: &Vec<u8>) {
+    out.push(123);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out.push(44); };
+        po_jw_escape(out, fields[i].key);
+        out.push(58);
+        po_jw(&fields[i].value, out);
+        i = i + 1;
+    }
+    out.push(125);
+}
+
+fn po_jw(v: &Json, out: &Vec<u8>) {
+    match v {
+        Json::Null => { po_jw_lit(out, "null"); },
+        Json::Bool(b) => { if b { po_jw_lit(out, "true"); } else { po_jw_lit(out, "false"); }; },
+        Json::Int(i) => { po_jw_str(out, po_i64_str(i)); },
+        Json::Float(bits) => { po_jw_str(out, po_float_to_string(bits)); },
+        Json::Text(s) => { po_jw_escape(out, s); },
+        Json::Arr(items) => { let its: Vec<Json> = items; po_jw_array(&its, out); },
+        Json::Obj(fields) => { let fs: Vec<JsonField> = fields; po_jw_object(&fs, out); }
+    }
+}
+
+fn po_json_to_string(v: &Json) -> Str {
+    let out: Vec<u8> = Vec::new();
+    po_jw(v, &out);
+    return str_from_vec(out);
+}
+
+// ---- Message.json <-> Json.t ----
+
+fn po_json_of_message_items(items: &Vec<Json>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(po_json_of_message(&items[i])); i = i + 1; }
+    return out;
+}
+
+fn po_json_of_message_fields(fields: &Vec<JsonField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField { key: fields[i].key, value: po_json_of_message(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn po_json_of_message(j: &Json) -> JsonT {
+    return match j {
+        Json::Null => { JsonT::JNull },
+        Json::Bool(b) => { JsonT::JBool(b) },
+        Json::Int(i) => { JsonT::JNumber(po_i64_str(i)) },
+        Json::Float(bits) => { JsonT::JNumber(af_format_g(f64_from_bits(bits))) },
+        Json::Text(s) => { JsonT::JString(s) },
+        Json::Arr(items) => { let its: Vec<Json> = items; JsonT::JArray(po_json_of_message_items(&its)) },
+        Json::Obj(fields) => { let fs: Vec<JsonField> = fields; JsonT::JObject(po_json_of_message_fields(&fs)) }
+    };
+}
+
+// int_of_string_opt / float_of_string_opt over a Json Number text.
+fn po_int_of_string_opt(s: Str) -> Option<i64> {
+    return po_int_of_token(s);
+}
+
+fn po_float_of_string_opt(s: Str) -> Option<u64> {
+    let r: AfParse = af_float_of_string(s);
+    if r.ok { return Some(r.bits); };
+    return None;
+}
+
+fn po_message_of_json_items(items: &Vec<JsonT>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(po_message_of_json(&items[i])); i = i + 1; }
+    return out;
+}
+
+fn po_message_of_json_fields(fields: &Vec<JsonTField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: po_message_of_json(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn po_message_of_json(j: &JsonT) -> Json {
+    return match j {
+        JsonT::JNull => { Json::Null },
+        JsonT::JBool(b) => { Json::Bool(b) },
+        JsonT::JNumber(n) => {
+            match po_int_of_string_opt(n) {
+                Some(i) => { Json::Int(i) },
+                None => {
+                    match po_float_of_string_opt(n) {
+                        Some(bits) => { Json::Float(bits) },
+                        None => { Json::Float(0) }
+                    }
+                }
+            }
+        },
+        JsonT::JString(s) => { Json::Text(s) },
+        JsonT::JArray(items) => { let its: Vec<JsonT> = items; Json::Arr(po_message_of_json_items(&its)) },
+        JsonT::JObject(fields) => { let fs: Vec<JsonTField> = fields; Json::Obj(po_message_of_json_fields(&fs)) }
+    };
+}
+
+// ---- Stream.Json.parse_opt (lib/stream.ml), via provider_zai_venice mirror ----
+// ---- Stream.Json.parse_opt (lib/stream.ml 38-250) ----
+// Numbers: int_of_string_opt first (63-bit range), else
+// float_of_string_opt via the json crate's number parser.
+
+struct PoJsonParser {
+    input: Str,
+    pos: u64,
+    failed: bool,
+}
+
+struct PoParseValue {
+    p: PoJsonParser,
+    value: Json,
+}
+
+struct PoParseStr {
+    p: PoJsonParser,
+    value: Str,
+}
+
+fn po_parse_fail(p: PoJsonParser) -> PoJsonParser {
+    return PoJsonParser { input: p.input, pos: p.pos, failed: true };
+}
+
+fn po_peek(p: PoJsonParser) -> i64 {
+    if p.pos >= p.input.len { return 0 - 1; };
+    return str_byte(p.input, p.pos);
+}
+
+fn po_skip_ws(p: PoJsonParser) -> PoJsonParser {
+    while p.pos < p.input.len {
+        let c: i64 = str_byte(p.input, p.pos);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p.pos = p.pos + 1;
+        } else {
+            return p;
+        };
+    }
+    return p;
+}
+
+fn po_expect(p: PoJsonParser, c: i64) -> PoJsonParser {
+    let q: PoJsonParser = po_skip_ws(p);
+    if po_peek(q) == c {
+        q.pos = q.pos + 1;
+        return q;
+    };
+    return po_parse_fail(q);
+}
+
+fn po_utf8_push(out: &Vec<u8>, code: i64) {
+    if code < 128 {
+        out.push(code as u8);
+    } else if code < 2048 {
+        out.push((192 | (code >> 6)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else if code < 65536 {
+        out.push((224 | (code >> 12)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    } else {
+        out.push((240 | (code >> 18)) as u8);
+        out.push((128 | ((code >> 12) & 63)) as u8);
+        out.push((128 | ((code >> 6) & 63)) as u8);
+        out.push((128 | (code & 63)) as u8);
+    };
+}
+
+// int_of_string ("0x" ^ hex): Failure on non-hex / overflow.
+// Returns -1 on failure (code points are >= 0 here).
+fn po_hex4_value(input: Str, at: u64) -> i64 {
+    let v: i64 = 0;
+    let i: u64 = 0;
+    while i < 4 {
+        let c: i64 = str_byte(input, at + i);
+        let d: i64 = 0 - 1;
+        if c >= 48 && c <= 57 { d = c - 48; };
+        if c >= 97 && c <= 102 { d = c - 87; };
+        if c >= 65 && c <= 70 { d = c - 55; };
+        if d < 0 { return 0 - 1; };
+        v = v * 16 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn po_parse_string_escape(p: PoJsonParser, out: &Vec<u8>) -> PoJsonParser {
+    // p.pos is at the escape character (after the backslash).
+    let c: i64 = po_peek(p);
+    if c == 34 { out.push(34); p.pos = p.pos + 1; return p; };
+    if c == 92 { out.push(92); p.pos = p.pos + 1; return p; };
+    if c == 47 { out.push(47); p.pos = p.pos + 1; return p; };
+    if c == 98 { out.push(8); p.pos = p.pos + 1; return p; };
+    if c == 102 { out.push(12); p.pos = p.pos + 1; return p; };
+    if c == 110 { out.push(10); p.pos = p.pos + 1; return p; };
+    if c == 114 { out.push(13); p.pos = p.pos + 1; return p; };
+    if c == 116 { out.push(9); p.pos = p.pos + 1; return p; };
+    if c == 117 {
+        // \uXXXX: needs pos + 4 < len in the original.
+        if p.pos + 4 < p.input.len {
+            let code0: i64 = po_hex4_value(p.input, p.pos + 1);
+            if code0 < 0 { return po_parse_fail(p); };
+            p.pos = p.pos + 4;
+            let code: i64 = code0;
+            if code >= 55296 && code <= 56319 {
+                if p.pos + 6 < p.input.len
+                    && str_byte(p.input, p.pos + 1) == 92
+                    && str_byte(p.input, p.pos + 2) == 117 {
+                    let low: i64 = po_hex4_value(p.input, p.pos + 3);
+                    if low < 0 { return po_parse_fail(p); };
+                    if low >= 56320 && low <= 57343 {
+                        p.pos = p.pos + 6;
+                        code = 65536 + ((code - 55296) << 10) + (low - 56320);
+                    } else {
+                        code = 65533;
+                    };
+                } else {
+                    code = 65533;
+                };
+            } else if code >= 56320 && code <= 57343 {
+                code = 65533;
+            };
+            po_utf8_push(out, code);
+            p.pos = p.pos + 1;
+            return p;
+        };
+        return po_parse_fail(p);
+    };
+    return po_parse_fail(p);
+}
+
+fn po_parse_string(p0: PoJsonParser) -> PoParseStr {
+    let p: PoJsonParser = p0;
+    p.pos = p.pos + 1;
+    let out: Vec<u8> = Vec::new();
+    while true {
+        let c: i64 = po_peek(p);
+        if c < 0 {
+            return PoParseStr { p: po_parse_fail(p), value: str_empty() };
+        };
+        if c == 34 {
+            p.pos = p.pos + 1;
+            return PoParseStr { p: p, value: str_from_vec(out) };
+        };
+        if c == 92 {
+            p.pos = p.pos + 1;
+            p = po_parse_string_escape(p, &out);
+            if p.failed {
+                return PoParseStr { p: p, value: str_empty() };
+            };
+        } else {
+            out.push(c as u8);
+            p.pos = p.pos + 1;
+        };
+    }
+    return PoParseStr { p: po_parse_fail(p), value: str_empty() };
+}
+
+// int_of_string_opt over a number token: optional '-', digits,
+// 63-bit OCaml int range.
+fn po_int_of_token(text: Str) -> Option<i64> {
+    let n: u64 = text.len;
+    let i: u64 = 0;
+    let neg: bool = false;
+    if n > 0 && str_byte(text, 0) == 45 { neg = true; i = 1; };
+    if i >= n { return None; };
+    let limit: u64 = if neg { 4611686018427387904 } else { 4611686018427387903 };
+    let mag: u64 = 0;
+    while i < n {
+        let c: i64 = str_byte(text, i);
+        if c < 48 || c > 57 { return None; };
+        let d: u64 = (c - 48) as u64;
+        if mag > (limit - d) / 10 { return None; };
+        mag = mag * 10 + d;
+        i = i + 1;
+    }
+    if neg {
+        if mag == 4611686018427387904 { return Some(0 - 4611686018427387904); };
+        return Some(0 - (mag as i64));
+    };
+    return Some(mag as i64);
+}
+
+fn po_parse_number(p0: PoJsonParser) -> PoParseValue {
+    let p: PoJsonParser = p0;
+    let start: u64 = p.pos;
+    while p.pos < p.input.len {
+        let c: i64 = str_byte(p.input, p.pos);
+        if (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46 || c == 101 || c == 69 {
+            p.pos = p.pos + 1;
+        } else {
+            break;
+        };
+    }
+    let text: Str = str_sub(p.input, start, p.pos - start);
+    return match po_int_of_token(text) {
+        Some(i) => { PoParseValue { p: p, value: Json::Int(i) } },
+        None => {
+            match jsone_parse_number_bits(text) {
+                Some(bits) => { PoParseValue { p: p, value: Json::Float(bits) } },
+                None => { PoParseValue { p: po_parse_fail(p), value: Json::Null } }
+            }
+        }
+    };
+}
+
+fn po_parse_literal(p0: PoJsonParser, word: string, value: Json) -> PoParseValue {
+    let p: PoJsonParser = p0;
+    let w: Str = po_s(word);
+    if p.pos + w.len <= p.input.len
+        && str_equal(str_sub(p.input, p.pos, w.len), w) {
+        p.pos = p.pos + w.len;
+        return PoParseValue { p: p, value: value };
+    };
+    return PoParseValue { p: po_parse_fail(p), value: Json::Null };
+}
+
+struct PoParseField {
+    p: PoJsonParser,
+    field: JsonField,
+    ok: bool,
+}
+
+fn po_parse_object_field(p0: PoJsonParser, depth: i64) -> PoParseField {
+    let kr: PoParseValue = po_parse_value(p0, depth + 1);
+    if kr.p.failed {
+        return PoParseField {
+            p: kr.p, field: po_field1(str_empty(), Json::Null), ok: false,
+        };
+    };
+    let key: Str = match kr.value {
+        Json::Text(s) => { s },
+        _ => {
+            return PoParseField {
+                p: po_parse_fail(kr.p),
+                field: po_field1(str_empty(), Json::Null), ok: false,
+            };
+        }
+    };
+    let after_colon: PoJsonParser = po_expect(kr.p, 58);
+    if after_colon.failed {
+        return PoParseField {
+            p: after_colon, field: po_field1(str_empty(), Json::Null),
+            ok: false,
+        };
+    };
+    let vr: PoParseValue = po_parse_value(after_colon, depth + 1);
+    if vr.p.failed {
+        return PoParseField {
+            p: vr.p, field: po_field1(str_empty(), Json::Null), ok: false,
+        };
+    };
+    return PoParseField {
+        p: vr.p, field: po_field1(key, vr.value), ok: true,
+    };
+}
+
+fn po_parse_object_rest(
+    fields: Vec<JsonField>, cur: PoJsonParser, depth: i64) -> PoParseValue {
+    let fr: PoParseField = po_parse_object_field(cur, depth);
+    if !fr.ok {
+        return PoParseValue { p: fr.p, value: Json::Null };
+    };
+    fields.push(fr.field);
+    let sep: PoJsonParser = po_skip_ws(fr.p);
+    let sc: i64 = po_peek(sep);
+    if sc == 44 {
+        sep.pos = sep.pos + 1;
+        return po_parse_object_rest(fields, sep, depth);
+    };
+    if sc == 125 {
+        sep.pos = sep.pos + 1;
+        return PoParseValue { p: sep, value: Json::Obj(fields) };
+    };
+    return PoParseValue { p: po_parse_fail(sep), value: Json::Null };
+}
+
+fn po_parse_object(p0: PoJsonParser, depth: i64) -> PoParseValue {
+    let p: PoJsonParser = p0;
+    p.pos = p.pos + 1;
+    let q: PoJsonParser = po_skip_ws(p);
+    if po_peek(q) == 125 {
+        q.pos = q.pos + 1;
+        return PoParseValue { p: q, value: Json::Obj(Vec::new()) };
+    };
+    return po_parse_object_rest(Vec::new(), q, depth);
+}
+
+fn po_parse_array_rest(
+    items: Vec<Json>, cur: PoJsonParser, depth: i64) -> PoParseValue {
+    let vr: PoParseValue = po_parse_value(cur, depth + 1);
+    if vr.p.failed { return vr; };
+    items.push(vr.value);
+    let sep: PoJsonParser = po_skip_ws(vr.p);
+    let sc: i64 = po_peek(sep);
+    if sc == 44 {
+        sep.pos = sep.pos + 1;
+        return po_parse_array_rest(items, sep, depth);
+    };
+    if sc == 93 {
+        sep.pos = sep.pos + 1;
+        return PoParseValue { p: sep, value: Json::Arr(items) };
+    };
+    return PoParseValue { p: po_parse_fail(sep), value: Json::Null };
+}
+
+fn po_parse_array(p0: PoJsonParser, depth: i64) -> PoParseValue {
+    let p: PoJsonParser = p0;
+    p.pos = p.pos + 1;
+    let q: PoJsonParser = po_skip_ws(p);
+    if po_peek(q) == 93 {
+        q.pos = q.pos + 1;
+        return PoParseValue { p: q, value: Json::Arr(Vec::new()) };
+    };
+    return po_parse_array_rest(Vec::new(), q, depth);
+}
+
+fn po_parse_scalar(p: PoJsonParser, c: i64) -> PoParseValue {
+    if c == 34 {
+        let sr: PoParseStr = po_parse_string(p);
+        return PoParseValue { p: sr.p, value: Json::Text(sr.value) };
+    };
+    if c == 116 { return po_parse_literal(p, "true", Json::Bool(true)); };
+    if c == 102 { return po_parse_literal(p, "false", Json::Bool(false)); };
+    if c == 110 { return po_parse_literal(p, "null", Json::Null); };
+    if c == 45 || (c >= 48 && c <= 57) { return po_parse_number(p); };
+    return PoParseValue { p: po_parse_fail(p), value: Json::Null };
+}
+
+fn po_parse_value(p0: PoJsonParser, depth: i64) -> PoParseValue {
+    if depth > 10000 {
+        return PoParseValue { p: po_parse_fail(p0), value: Json::Null };
+    };
+    let p: PoJsonParser = po_skip_ws(p0);
+    let c: i64 = po_peek(p);
+    if c == 123 { return po_parse_object(p, depth); };
+    if c == 91 { return po_parse_array(p, depth); };
+    return po_parse_scalar(p, c);
+}
+
+fn po_parse_json_opt(input: Str) -> Option<Json> {
+    let r: PoParseValue = po_parse_value(
+        PoJsonParser { input: input, pos: 0, failed: false }, 0);
+    if r.p.failed { return None; };
+    let tail: PoJsonParser = po_skip_ws(r.p);
+    if tail.pos != input.len { return None; };
+    return Some(r.value);
+}
+
+// ---- Provider_openai.error face ----
+
+
+// ---- Ai_core.Cache_policy mirror (lib/ai_core.ml 1958-2350) ----
+// policy kind: 0 Auto, 1 None_policy, 2 Object.
+// strategy kind: 0 Latest_user_message, 1 Latest_assistant, 2 Tail.
+// messages_state: 0 absent (None), 1 Some None, 2 Some (Some strategy).
+// explicit kind: 0 No_explicit, 1 Explicit_all, 2 Explicit_targets.
+
+struct PoHint {
+    ttl: Option<Str>,
+}
+
+struct PoStrategy {
+    kind: i64,
+    tail: i64,
+}
+
+struct PoPolicy {
+    kind: i64,
+    tools: Option<bool>,
+    system: Option<bool>,
+    messages_state: i64,
+    strategy: PoStrategy,
+    ttl: Option<Str>,
+}
+
+struct PoExplicit {
+    kind: i64,
+    targets: Vec<Str>,
+    max_breakpoints: Option<i64>,
+}
+
+struct PoCachePart {
+    kind: Str,
+    cache: Option<PoHint>,
+}
+
+struct PoCacheMessage {
+    role: Str,
+    content: Vec<PoCachePart>,
+    marker: bool,
+}
+
+struct PoCacheTool {
+    name: Str,
+    cache: Option<PoHint>,
+}
+
+struct PoCacheRequest {
+    tools: Vec<PoCacheTool>,
+    system: Vec<PoCachePart>,
+    messages: Vec<PoCacheMessage>,
+    cache: Option<PoPolicy>,
+    explicit: PoExplicit,
+}
+
+struct PoIntHint {
+    index: i64,
+    hint: PoHint,
+}
+
+struct PoMsgHint {
+    index: i64,
+    part: i64,
+    hint: PoHint,
+}
+
+struct PoManual {
+    tool_hints: Vec<PoIntHint>,
+    system_hints: Vec<PoIntHint>,
+    message_hints: Vec<PoMsgHint>,
+}
+
+fn po_empty_manual() -> PoManual {
+    return PoManual { tool_hints: Vec::new(), system_hints: Vec::new(), message_hints: Vec::new() };
+}
+
+fn po_explicit_none() -> PoExplicit {
+    return PoExplicit { kind: 0, targets: Vec::new(), max_breakpoints: None };
+}
+
+fn po_explicit_all() -> PoExplicit {
+    return PoExplicit { kind: 1, targets: Vec::new(), max_breakpoints: None };
+}
+
+fn po_clone_policy(policy: Option<PoPolicy>) -> Option<PoPolicy> {
+    return match policy {
+        Some(p) => {
+            Some(PoPolicy {
+                kind: p.kind, tools: p.tools, system: p.system,
+                messages_state: p.messages_state, strategy: p.strategy, ttl: p.ttl,
+            })
+        },
+        None => { None }
+    };
+}
+
+fn po_clone_explicit(explicit: &PoExplicit) -> PoExplicit {
+    let targets: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(explicit.targets) { targets.push(explicit.targets[i]); i = i + 1; }
+    return PoExplicit { kind: explicit.kind, targets: targets, max_breakpoints: explicit.max_breakpoints };
+}
+
+fn po_clone_int_hints(hints: &Vec<PoIntHint>) -> Vec<PoIntHint> {
+    let out: Vec<PoIntHint> = Vec::new();
+    let i: i64 = 0;
+    while i < len(hints) { out.push(hints[i]); i = i + 1; }
+    return out;
+}
+
+fn po_cache_qwen() -> PoExplicit {
+    let targets: Vec<Str> = Vec::new();
+    targets.push(po_s("system"));
+    targets.push(po_s("messages"));
+    return PoExplicit { kind: 2, targets: targets, max_breakpoints: None };
+}
+
+fn po_cache_gateway_cache(model_id: Str) -> PoExplicit {
+    let id: Str = model_id;
+    if id.len > 0 && str_byte(id, 0) == 126 {
+        id = str_sub(id, 1, id.len - 1);
+    };
+    if po_starts_with(id, po_s("anthropic/")) { return po_explicit_all(); };
+    if po_starts_with(id, po_s("qwen/")) || po_starts_with(id, po_s("alibaba/qwen")) {
+        return po_cache_qwen();
+    };
+    return po_explicit_none();
+}
+
+fn po_cache_request_ttl(request: &PoCacheRequest) -> Option<Str> {
+    return match request.cache {
+        Some(p) => {
+            if p.kind == 2 { p.ttl } else { None }
+        },
+        None => { None }
+    };
+}
+
+struct PoResolved {
+    r_tools: bool,
+    r_system: bool,
+    r_messages_state: i64,
+    r_strategy: PoStrategy,
+}
+
+fn po_cache_auto() -> PoResolved {
+    return PoResolved {
+        r_tools: true, r_system: true, r_messages_state: 2,
+        r_strategy: PoStrategy { kind: 2, tail: 1 },
+    };
+}
+
+fn po_cache_none_resolved() -> PoResolved {
+    return PoResolved {
+        r_tools: false, r_system: false, r_messages_state: 0,
+        r_strategy: PoStrategy { kind: 0, tail: 0 },
+    };
+}
+
+fn po_cache_resolve(policy: Option<PoPolicy>) -> PoResolved {
+    return match policy {
+        Some(p) => {
+            if p.kind == 1 {
+                po_cache_none_resolved()
+            } else if p.kind == 2 {
+                let auto: PoResolved = po_cache_auto();
+                PoResolved {
+                    r_tools: match p.tools { Some(b) => { b }, None => { auto.r_tools } },
+                    r_system: match p.system { Some(b) => { b }, None => { auto.r_system } },
+                    r_messages_state: if p.messages_state == 0 { auto.r_messages_state } else if p.messages_state == 1 { 0 } else { 2 },
+                    r_strategy: if p.messages_state == 2 { p.strategy } else { auto.r_strategy },
+                }
+            } else {
+                po_cache_auto()
+            }
+        },
+        None => { po_cache_auto() }
+    };
+}
+
+fn po_mem_str(name: Str, names: &Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(names) {
+        if str_equal(names[i], name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn po_cache_select_policy(explicit: &PoExplicit, policy: Option<PoPolicy>) -> PoResolved {
+    if explicit.kind == 0 { return po_cache_none_resolved(); };
+    if explicit.kind == 1 { return po_cache_resolve(policy); };
+    let placed: PoResolved = po_cache_resolve(policy);
+    let in_messages: bool = po_mem_str(po_s("messages"), &explicit.targets);
+    return PoResolved {
+        r_tools: po_mem_str(po_s("tools"), &explicit.targets) && placed.r_tools,
+        r_system: po_mem_str(po_s("system"), &explicit.targets) && placed.r_system,
+        r_messages_state: if in_messages { placed.r_messages_state } else { 0 },
+        r_strategy: placed.r_strategy,
+    };
+}
+
+fn po_cache_is_cacheable(part: &PoCachePart) -> bool {
+    return !str_equal(part.kind, po_s("compaction")) && !str_equal(part.kind, po_s("effort"));
+}
+
+fn po_cache_count_hints(request: &PoCacheRequest) -> i64 {
+    let count: i64 = 0;
+    let i: i64 = 0;
+    while i < len(request.tools) {
+        match request.tools[i].cache { Some(h) => { count = count + 1; }, None => { } }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(request.system) {
+        match request.system[i].cache { Some(h) => { count = count + 1; }, None => { } }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(request.messages) {
+        let j: i64 = 0;
+        while j < len(request.messages[i].content) {
+            if po_cache_is_cacheable(&request.messages[i].content[j]) {
+                match request.messages[i].content[j].cache {
+                    Some(h) => { count = count + 1; }, None => { }
+                }
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+struct PoBudget {
+    remaining: i64,
+}
+
+fn po_cache_mark_last_tool(tools: Vec<PoCacheTool>, hint: PoHint, budget: &PoBudget) -> Vec<PoCacheTool> {
+    if len(tools) == 0 { return tools; };
+    let last: i64 = len(tools) - 1;
+    match tools[last].cache {
+        Some(h) => { return tools; },
+        None => { }
+    }
+    if budget.remaining == 0 { return tools; };
+    budget.remaining = budget.remaining - 1;
+    tools[last] = PoCacheTool { name: tools[last].name, cache: Some(hint) };
+    return tools;
+}
+
+fn po_cache_mark_system(system: Vec<PoCachePart>, hint: PoHint, budget: &PoBudget) -> Vec<PoCachePart> {
+    let n: i64 = len(system);
+    let i: i64 = 0;
+    while i < n {
+        let skip: bool = (i != 0 && i != n - 1) || budget.remaining == 0;
+        match system[i].cache { Some(h) => { skip = true; }, None => { } }
+        if !skip {
+            budget.remaining = budget.remaining - 1;
+            system[i] = PoCachePart { kind: system[i].kind, cache: Some(hint) };
+        };
+        i = i + 1;
+    }
+    return system;
+}
+
+fn po_cache_last_index_where(content: &Vec<PoCachePart>, mode: i64) -> i64 {
+    let acc: i64 = -1;
+    let i: i64 = 0;
+    while i < len(content) {
+        let hit: bool = false;
+        if mode == 0 {
+            hit = str_equal(content[i].kind, po_s("text"));
+        } else {
+            hit = po_cache_is_cacheable(&content[i]);
+        };
+        if hit { acc = i; };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn po_cache_mark_message_at(messages: Vec<PoCacheMessage>, index: i64, hint: PoHint, budget: &PoBudget) -> Vec<PoCacheMessage> {
+    if index < 0 || index >= len(messages) { return messages; };
+    if len(messages[index].content) == 0 { return messages; };
+    let last_text: i64 = po_cache_last_index_where(&messages[index].content, 0);
+    let mark_at: i64 = if last_text >= 0 { last_text } else { po_cache_last_index_where(&messages[index].content, 1) };
+    if mark_at < 0 { return messages; };
+    if !po_cache_is_cacheable(&messages[index].content[mark_at]) { return messages; };
+    match messages[index].content[mark_at].cache {
+        Some(h) => { return messages; },
+        None => { }
+    }
+    if budget.remaining == 0 { return messages; };
+    budget.remaining = budget.remaining - 1;
+    let content: Vec<PoCachePart> = messages[index].content;
+    content[mark_at] = PoCachePart { kind: content[mark_at].kind, cache: Some(hint) };
+    messages[index] = PoCacheMessage {
+        role: messages[index].role, content: content, marker: messages[index].marker,
+    };
+    return messages;
+}
+
+fn po_cache_last_index_of_role(messages: &Vec<PoCacheMessage>, role: Str) -> i64 {
+    let acc: i64 = -1;
+    let i: i64 = 0;
+    while i < len(messages) {
+        if str_equal(messages[i].role, role) { acc = i; };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn po_cache_mark_messages(messages: Vec<PoCacheMessage>, strategy: PoStrategy, hint: PoHint, budget: &PoBudget) -> Vec<PoCacheMessage> {
+    if len(messages) == 0 { return messages; };
+    if strategy.kind == 0 {
+        return po_cache_mark_message_at(messages, po_cache_last_index_of_role(&messages, po_s("user")), hint, budget);
+    };
+    if strategy.kind == 1 {
+        return po_cache_mark_message_at(messages, po_cache_last_index_of_role(&messages, po_s("assistant")), hint, budget);
+    };
+    let n: i64 = len(messages);
+    let start: i64 = n;
+    let remaining: i64 = strategy.tail;
+    while remaining > 0 && start > 0 {
+        start = start - 1;
+        if !messages[start].marker { remaining = remaining - 1; };
+    }
+    let i: i64 = 0;
+    while i < n {
+        if i >= start && !messages[i].marker {
+            messages = po_cache_mark_message_at(messages, i, hint, budget);
+        };
+        i = i + 1;
+    }
+    return messages;
+}
+
+fn po_cache_apply(request: PoCacheRequest) -> PoCacheRequest {
+    let policy: PoResolved = po_cache_select_policy(&request.explicit, request.cache);
+    if !policy.r_tools && !policy.r_system && policy.r_messages_state == 0 {
+        return request;
+    };
+    let hint: PoHint = PoHint { ttl: po_cache_request_ttl(&request) };
+    let cap: i64 = 4;
+    if request.explicit.kind == 2 {
+        match request.explicit.max_breakpoints {
+            Some(c) => { cap = c; },
+            None => { }
+        }
+    };
+    let budget: PoBudget = PoBudget { remaining: cap - po_cache_count_hints(&request) };
+    if budget.remaining < 0 { budget.remaining = 0; };
+    if policy.r_tools {
+        request.tools = po_cache_mark_last_tool(request.tools, hint, &budget);
+    };
+    if policy.r_system {
+        request.system = po_cache_mark_system(request.system, hint, &budget);
+    };
+    if policy.r_messages_state == 2 {
+        request.messages = po_cache_mark_messages(request.messages, policy.r_strategy, hint, &budget);
+    };
+    return request;
+}
+
+fn po_hint_at(index: i64, hints: &Vec<PoIntHint>) -> Option<PoHint> {
+    let i: i64 = 0;
+    while i < len(hints) {
+        if hints[i].index == index { return Some(hints[i].hint); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn po_cache_with_manual(request: PoCacheRequest, manual: &PoManual) -> PoCacheRequest {
+    let i: i64 = 0;
+    while i < len(request.tools) {
+        match po_hint_at(i, &manual.tool_hints) {
+            Some(h) => {
+                request.tools[i] = PoCacheTool { name: request.tools[i].name, cache: Some(h) };
+            },
+            None => { }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(request.system) {
+        match po_hint_at(i, &manual.system_hints) {
+            Some(h) => {
+                request.system[i] = PoCachePart { kind: request.system[i].kind, cache: Some(h) };
+            },
+            None => { }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(request.messages) {
+        let j: i64 = 0;
+        while j < len(request.messages[i].content) {
+            let k: i64 = 0;
+            let done: bool = false;
+            while k < len(manual.message_hints) && !done {
+                if manual.message_hints[k].index == i && manual.message_hints[k].part == j {
+                    done = true;
+                    let content: Vec<PoCachePart> = request.messages[i].content;
+                    content[j] = PoCachePart { kind: content[j].kind, cache: Some(manual.message_hints[k].hint) };
+                    request.messages[i] = PoCacheMessage {
+                        role: request.messages[i].role, content: content,
+                        marker: request.messages[i].marker,
+                    };
+                };
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return request;
+}
+
+fn po_cache_manual_of_applied(request: &PoCacheRequest) -> PoManual {
+    let tool_hints: Vec<PoIntHint> = Vec::new();
+    let i: i64 = 0;
+    while i < len(request.tools) {
+        match request.tools[i].cache {
+            Some(h) => { tool_hints.push(PoIntHint { index: i, hint: h }); },
+            None => { }
+        }
+        i = i + 1;
+    }
+    let system_hints: Vec<PoIntHint> = Vec::new();
+    i = 0;
+    while i < len(request.system) {
+        match request.system[i].cache {
+            Some(h) => { system_hints.push(PoIntHint { index: i, hint: h }); },
+            None => { }
+        }
+        i = i + 1;
+    }
+    let message_hints: Vec<PoMsgHint> = Vec::new();
+    i = 0;
+    while i < len(request.messages) {
+        let j: i64 = 0;
+        while j < len(request.messages[i].content) {
+            match request.messages[i].content[j].cache {
+                Some(h) => {
+                    message_hints.push(PoMsgHint { index: i, part: j, hint: h });
+                },
+                None => { }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return PoManual { tool_hints: tool_hints, system_hints: system_hints, message_hints: message_hints };
+}
+
+struct PoBreakpoints {
+    remaining: i64,
+    dropped: i64,
+}
+
+fn po_cache_new_breakpoints() -> PoBreakpoints {
+    return PoBreakpoints { remaining: 4, dropped: 0 };
+}
+
+fn po_cache_take(bp: &PoBreakpoints) -> bool {
+    if bp.remaining <= 0 {
+        bp.dropped = bp.dropped + 1;
+        return false;
+    };
+    bp.remaining = bp.remaining - 1;
+    return true;
+}
+
+fn po_cache_control(bp: &PoBreakpoints, hint: Option<PoHint>) -> Option<Json> {
+    return match hint {
+        None => { None },
+        Some(h) => {
+            if !po_cache_take(bp) {
+                None
+            } else {
+                let fields: Vec<JsonField> = Vec::new();
+                fields.push(po_field1(po_s("type"), Json::Text(po_s("ephemeral"))));
+                match h.ttl {
+                    Some(ttl) => { fields.push(po_field1(po_s("ttl"), Json::Text(ttl))); },
+                    None => { }
+                }
+                Some(Json::Obj(fields))
+            }
+        }
+    };
+}
+
+fn po_cache_places_markers_for(explicit: &PoExplicit, policy: Option<PoPolicy>) -> bool {
+    let placed: PoResolved = po_cache_select_policy(explicit, policy);
+    return placed.r_tools || placed.r_system || placed.r_messages_state != 0;
+}
+
+fn po_cache_openai_ttl_fields(explicit: &PoExplicit, policy: Option<PoPolicy>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    if po_cache_places_markers_for(explicit, policy) { return out; };
+    match policy {
+        Some(p) => {
+            if p.kind == 2 {
+                match p.ttl {
+                    Some(ttl) => {
+                        if str_equal(ttl, po_s("24h")) {
+                            out.push(po_field1(po_s("prompt_cache_retention"), Json::Text(po_s("24h"))));
+                        } else {
+                            let inner: Vec<JsonField> = Vec::new();
+                            inner.push(po_field1(po_s("ttl"), Json::Text(ttl)));
+                            out.push(po_field1(po_s("prompt_cache_options"), Json::Obj(inner)));
+                        };
+                    },
+                    None => { }
+                }
+            };
+        },
+        None => { }
+    }
+    return out;
+}
+
+// ---- Ai_core.Media mirror (reached face: source/asset/inline) ----
+// source kind: 0 Bytes, 1 Base64, 2 Url, 3 Ref.
+
+struct PoSource {
+    kind: i64,
+    data: Str,
+    media_type: Option<Str>,
+    url: Str,
+    expires_bits: Option<u64>,
+    provider: Str,
+    id: Str,
+}
+
+struct PoAsset {
+    source: PoSource,
+    media_type: Str,
+}
+
+fn po_base64_encode(data: Str) -> Str {
+    let alphabet: Str = po_s("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    let n: u64 = data.len;
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < n {
+        let a: i64 = str_byte(data, i);
+        let b: i64 = if i + 1 < n { str_byte(data, i + 1) } else { 0 };
+        let c: i64 = if i + 2 < n { str_byte(data, i + 2) } else { 0 };
+        out.push(str_byte(alphabet, (a >> 2) as u64) as u8);
+        out.push(str_byte(alphabet, (((a & 3) << 4) | (b >> 4)) as u64) as u8);
+        if i + 1 < n {
+            out.push(str_byte(alphabet, (((b & 15) << 2) | (c >> 6)) as u64) as u8);
+        } else {
+            out.push(61);
+        };
+        if i + 2 < n {
+            out.push(str_byte(alphabet, (c & 63) as u64) as u8);
+        } else {
+            out.push(61);
+        };
+        i = i + 3;
+    }
+    return str_from_vec(out);
+}
+
+struct PoInline {
+    has: bool,
+    media_type: Str,
+    data: Str,
+    data_url: Str,
+}
+
+fn po_media_inline(asset: &PoAsset) -> PoInline {
+    if asset.source.kind == 0 {
+        let media_type: Str = po_lowercase(asset.media_type);
+        let encoded: Str = po_base64_encode(asset.source.data);
+        return PoInline {
+            has: true, media_type: media_type, data: encoded,
+            data_url: str_cat(str_cat(po_s("data:"), media_type), str_cat(po_s(";base64,"), encoded)),
+        };
+    };
+    if asset.source.kind == 1 {
+        let media_type: Str = po_lowercase(asset.media_type);
+        return PoInline {
+            has: true, media_type: media_type, data: asset.source.data,
+            data_url: str_cat(str_cat(po_s("data:"), media_type), str_cat(po_s(";base64,"), asset.source.data)),
+        };
+    };
+    return PoInline { has: false, media_type: str_empty(), data: str_empty(), data_url: str_empty() };
+}
+
+// ---- provider_openai types ----
+// part kind: 0 Text, 1 Media.
+// message kind: 0 System, 1 System_update, 2 User, 3 User_content,
+//   4 Assistant, 5 Tool_result, 6 Tool_result_content,
+//   7 Assistant_content, 8 Assistant_compaction, 9 Effort_update.
+// tool_choice kind: 0 Auto, 1 None_choice, 2 Required, 3 Function.
+
+struct PoTool {
+    name: Str,
+    description: Str,
+    input_schema: Json,
+    async_: Option<bool>,
+    native: Option<Json>,
+    has_freeform: bool,
+    freeform: AfFormat,
+}
+
+struct PoToolCall {
+    id: Str,
+    name: Str,
+    input: Json,
+    native: Option<Vec<JsonField>>,
+}
+
+struct PoPart {
+    kind: i64,
+    text: Str,
+    asset: PoAsset,
+    filename: Option<Str>,
+    native: Option<Json>,
+}
+
+struct PoReasoningPart {
+    text: Str,
+    native: Option<Vec<JsonField>>,
+}
+
+struct PoMessage {
+    kind: i64,
+    text: Str,
+    parts: Vec<PoPart>,
+    reasoning: Option<Str>,
+    reasoning_parts: Vec<PoReasoningPart>,
+    tool_calls: Vec<PoToolCall>,
+    id: Str,
+    provider: Str,
+    comp_id: Option<Str>,
+    encrypted: Option<Str>,
+    comp_text: Option<Str>,
+    effort: Option<Str>,
+}
+
+fn po_message_empty(kind: i64) -> PoMessage {
+    return PoMessage {
+        kind: kind, text: str_empty(), parts: Vec::new(), reasoning: None,
+        reasoning_parts: Vec::new(), tool_calls: Vec::new(), id: str_empty(),
+        provider: str_empty(), comp_id: None, encrypted: None, comp_text: None,
+        effort: None,
+    };
+}
+
+struct PoToolChoice {
+    kind: i64,
+    name: Str,
+}
+
+struct PoRequest {
+    provider: Str,
+    base_url: Str,
+    model: Str,
+    messages: Vec<PoMessage>,
+    tools: Vec<PoTool>,
+    tool_choice: Option<PoToolChoice>,
+    max_tokens: Option<i64>,
+    temperature: Option<u64>,
+    top_p: Option<u64>,
+    frequency_penalty: Option<u64>,
+    presence_penalty: Option<u64>,
+    seed: Option<i64>,
+    stop: Option<Vec<Str>>,
+    reasoning_effort: Option<Str>,
+    stream_usage: bool,
+    store: Option<bool>,
+    prompt_cache_key: Option<Str>,
+    service_tier: Option<Str>,
+    parallel_tool_calls: Option<bool>,
+    metadata: Option<Vec<JsonField>>,
+    safety_identifier: Option<Str>,
+    verbosity: Option<Str>,
+    cache: Option<PoPolicy>,
+    cache_explicit: Option<PoExplicit>,
+    cache_manual: PoManual,
+    cache_marker_writer: Option<bool>,
+    freeform_formats: Vec<Str>,
+    groq: bool,
+    reasoning_format: Option<Str>,
+    include_reasoning: Option<bool>,
+    user: Option<Str>,
+}
+
+fn po_default_request(provider: Str, model: Str, messages: Vec<PoMessage>) -> PoRequest {
+    return PoRequest {
+        provider: provider, base_url: str_empty(), model: model, messages: messages,
+        tools: Vec::new(), tool_choice: None, max_tokens: None, temperature: None,
+        top_p: None, frequency_penalty: None, presence_penalty: None, seed: None,
+        stop: None, reasoning_effort: None, stream_usage: true, store: None,
+        prompt_cache_key: None, service_tier: None, parallel_tool_calls: None,
+        metadata: None, safety_identifier: None, verbosity: None, cache: None,
+        cache_explicit: None, cache_manual: po_empty_manual(),
+        cache_marker_writer: None, freeform_formats: Vec::new(), groq: false,
+        reasoning_format: None, include_reasoning: None, user: None,
+    };
+}
+
+struct PoHeader {
+    name: Str,
+    value: Str,
+}
+
+struct PoHttp {
+    url: Str,
+    status: i64,
+    headers: Vec<PoHeader>,
+}
+
+struct PoError {
+    message: Str,
+    problem: Str,
+    status: Option<i64>,
+    code: Option<Str>,
+    retry_after_ms: Option<i64>,
+    body: Option<Str>,
+    http: Option<PoHttp>,
+    cause: Option<Str>,
+}
+
+fn po_error_simple(message: Str, problem: Str) -> PoError {
+    return PoError {
+        message: message, problem: problem, status: None, code: None,
+        retry_after_ms: None, body: None, http: None, cause: None,
+    };
+}
+
+fn po_framing_error(message: Str) -> PoError {
+    return po_error_simple(message, po_s("invalid-output"));
+}
+
+// Turn.usage mirror: float options as u64 bit patterns.
+struct PoUsage {
+    context_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    non_cached_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_write_input_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    cost_usd: Option<u64>,
+    cost_source: Option<Str>,
+}
+
+fn po_empty_usage() -> PoUsage {
+    return PoUsage {
+        context_tokens: None, input_tokens: None, output_tokens: None,
+        non_cached_input_tokens: None, cache_read_input_tokens: None,
+        cache_write_input_tokens: None, reasoning_tokens: None,
+        total_tokens: None, cost_usd: None, cost_source: None,
+    };
+}
+
+// finish reason: 0 Stop, 1 Length, 2 Tool_calls, 3 Content_filter,
+// 4 Error, 5 Unknown (Turn.finish_reason order).
+struct PoFinish {
+    reason: i64,
+    detail: Option<Str>,
+    raw: Option<Str>,
+}
+
+// Turn.event mirror (reached variants).
+// kind: 0 Text_start, 1 Text_delta, 2 Text_end, 3 Reasoning_start,
+// 4 Reasoning_delta, 5 Reasoning_end, 6 Tool_input_start,
+// 7 Tool_input_delta, 8 Tool_input_end, 9 Tool_input_error,
+// 10 Tool_call, 11 Finish, 12 Raw.
+struct PoEvent {
+    kind: i64,
+    id: Str,
+    name: Str,
+    text: Option<Str>,
+    namespace: Option<Str>,
+    provider_executed: Option<bool>,
+    native: Option<Vec<JsonField>>,
+    input: Json,
+    raw: Str,
+    finish: PoFinish,
+    usage: Option<PoUsage>,
+}
+
+fn po_event_empty(kind: i64) -> PoEvent {
+    return PoEvent {
+        kind: kind, id: str_empty(), name: str_empty(), text: None,
+        namespace: None, provider_executed: None, native: None,
+        input: Json::Null, raw: str_empty(),
+        finish: PoFinish { reason: 0, detail: None, raw: None }, usage: None,
+    };
+}
+
+struct PoEventsResult {
+    ok: bool,
+    events: Vec<PoEvent>,
+    error: PoError,
+}
+
+fn po_events_ok(events: Vec<PoEvent>) -> PoEventsResult {
+    return PoEventsResult { ok: true, events: events, error: po_error_simple(str_empty(), str_empty()) };
+}
+
+fn po_events_err(error: PoError) -> PoEventsResult {
+    return PoEventsResult { ok: false, events: Vec::new(), error: error };
+}
+
+struct PoJsonResult {
+    raised: bool,
+    message: Str,
+    value: Json,
+}
+
+fn po_json_ok(value: Json) -> PoJsonResult {
+    return PoJsonResult { raised: false, message: str_empty(), value: value };
+}
+
+fn po_json_raised(message: Str) -> PoJsonResult {
+    return PoJsonResult { raised: true, message: message, value: Json::Null };
+}
+
+// ---- Stream framing mirror (lib/stream.ml parse_all) ----
+// Whole-body form of feed+finish with include_done as given and
+// the default terminal sniffing; dispatch drops data=""/"null"/
+// ": keepalive" exactly like Stream.dispatch.
+
+struct PoFraming {
+    raised: bool,
+    message: Str,
+    payloads: Vec<Str>,
+}
+
+fn po_mentions_quoted(payload: Str, literals: &Vec<Str>) -> bool {
+    let i: u64 = 0;
+    while i < payload.len {
+        if str_byte(payload, i) == 34 {
+            let j: i64 = 0;
+            while j < len(literals) {
+                let lit: Str = literals[j];
+                if i + lit.len <= payload.len
+                    && str_equal(str_sub(payload, i, lit.len), lit) {
+                    return true;
+                };
+                j = j + 1;
+            }
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn po_json_string_field(name: Str, json: &Json) -> Option<Str> {
+    return po_string_field(name, json);
+}
+
+fn po_default_terminal(payload: Str) -> bool {
+    if str_equal(payload, po_s("[DONE]")) { return true; };
+    let literals: Vec<Str> = Vec::new();
+    literals.push(po_s("\"error\""));
+    literals.push(po_s("\"response.completed\""));
+    literals.push(po_s("\"response.incomplete\""));
+    literals.push(po_s("\"response.failed\""));
+    literals.push(po_s("\"message-end\""));
+    literals.push(po_s("\"interaction.completed\""));
+    if !po_mentions_quoted(payload, &literals) { return false; };
+    return match po_parse_json_opt(payload) {
+        Some(json) => {
+            let type_hit: bool = false;
+            match po_json_string_field(po_s("type"), &json) {
+                Some(t) => {
+                    if str_equal(t, po_s("error"))
+                        || str_equal(t, po_s("response.completed"))
+                        || str_equal(t, po_s("response.incomplete"))
+                        || str_equal(t, po_s("response.failed"))
+                        || str_equal(t, po_s("message-end")) {
+                        type_hit = true;
+                    };
+                },
+                None => { }
+            }
+            if type_hit {
+                true
+            } else {
+                let event_hit: bool = false;
+                match po_json_string_field(po_s("event_type"), &json) {
+                    Some(t) => {
+                        if str_equal(t, po_s("interaction.completed")) {
+                            let status: Option<Str> = None;
+                            match po_field(po_s("interaction"), &json) {
+                                Some(interaction) => {
+                                    status = po_json_string_field(po_s("status"), &interaction);
+                                },
+                                None => { }
+                            }
+                            match status {
+                                Some(s) => {
+                                    if !str_equal(s, po_s("requires_continuation")) {
+                                        event_hit = true;
+                                    };
+                                },
+                                None => { event_hit = true; }
+                            }
+                        };
+                    },
+                    None => { }
+                }
+                event_hit
+            }
+        },
+        None => { false }
+    };
+}
+
+struct PoSseState {
+    include_done: bool,
+    data_lines: Vec<Str>,
+    data_bytes: i64,
+    event_name: Str,
+    stopped: bool,
+    raised: bool,
+    message: Str,
+    out: Vec<Str>,
+}
+
+fn po_sse_dispatch(st: &PoSseState) {
+    let lines: Vec<Str> = st.data_lines;
+    st.data_lines = Vec::new();
+    st.data_bytes = 0;
+    st.event_name = po_s("message");
+    if len(lines) > 0 {
+        let data: Str = str_empty();
+        let i: i64 = 0;
+        while i < len(lines) {
+            if i > 0 { data = str_cat(data, po_s("\n")); };
+            data = str_cat(data, lines[i]);
+            i = i + 1;
+        }
+        if data.len > 0 && !str_equal(data, po_s("null"))
+            && !str_equal(data, po_s(": keepalive"))
+            && (!str_equal(data, po_s("[DONE]")) || st.include_done) {
+            st.out.push(data);
+            if po_default_terminal(data) { st.stopped = true; };
+        };
+    };
+}
+
+fn po_sse_add_data(st: &PoSseState, value: Str) {
+    st.data_bytes = st.data_bytes + (value.len as i64) + 1;
+    if st.data_bytes > 67108864 {
+        st.raised = true;
+        st.message = po_s("SSE event exceeds 67108864 bytes");
+        return;
+    };
+    st.data_lines.push(value);
+}
+
+fn po_sse_handle_line(st: &PoSseState, line: Str) {
+    if line.len == 0 {
+        po_sse_dispatch(st);
+        return;
+    };
+    if str_byte(line, 0) == 58 { return; };
+    let colon: i64 = str_find_byte(line, 0, 58);
+    if colon < 0 {
+        if str_equal(line, po_s("data")) { po_sse_add_data(st, str_empty()); };
+        if str_equal(line, po_s("event")) { st.event_name = str_empty(); };
+        return;
+    };
+    let field: Str = str_sub(line, 0, colon as u64);
+    let rest: Str = str_sub(line, (colon + 1) as u64, line.len - (colon + 1) as u64);
+    let value: Str = rest;
+    if rest.len > 0 && str_byte(rest, 0) == 32 {
+        value = str_sub(rest, 1, rest.len - 1);
+    };
+    if str_equal(field, po_s("data")) { po_sse_add_data(st, value); };
+    if str_equal(field, po_s("event")) { st.event_name = value; };
+}
+
+fn po_parse_all(include_done: bool, body: Str) -> PoFraming {
+    let st: PoSseState = PoSseState {
+        include_done: include_done, data_lines: Vec::new(), data_bytes: 0,
+        event_name: po_s("message"), stopped: false, raised: false,
+        message: str_empty(), out: Vec::new(),
+    };
+    let text: Str = body;
+    if text.len >= 3 && str_byte(text, 0) == 239 && str_byte(text, 1) == 187
+        && str_byte(text, 2) == 191 {
+        text = str_sub(text, 3, text.len - 3);
+    };
+    let n: u64 = text.len;
+    let pos: u64 = 0;
+    while pos < n && !st.stopped && !st.raised {
+        // find line terminator CR / LF / CRLF; a trailing CR is held
+        // (incomplete line at EOF is discarded, like feed+finish).
+        let i: u64 = pos;
+        let term: i64 = -1;
+        while i < n && term < 0 {
+            let c: i64 = str_byte(text, i);
+            if c == 10 || c == 13 { term = i as i64; } else { i = i + 1; };
+        }
+        if term < 0 {
+            pos = n;
+        } else if str_byte(text, term as u64) == 13 && (term as u64) + 1 == n {
+            pos = n;
+        } else {
+            let line_len: i64 = term - (pos as i64);
+            if line_len > 67108864 {
+                st.raised = true;
+                st.message = po_s("SSE line exceeds 67108864 bytes");
+            } else {
+                let line: Str = str_sub(text, pos, line_len as u64);
+                let adv: u64 = 1;
+                if str_byte(text, term as u64) == 13
+                    && str_byte(text, (term as u64) + 1) == 10 {
+                    adv = 2;
+                };
+                pos = (term as u64) + adv;
+                po_sse_handle_line(&st, line);
+            };
+        };
+    }
+    return PoFraming { raised: st.raised, message: st.message, payloads: st.out };
+}
+
+// Turn.with_raw / raw_of_payload.
+fn po_with_raw(include_raw: bool, payload: Str, result: PoEventsResult) -> PoEventsResult {
+    if result.ok && include_raw {
+        let raw_event: PoEvent = po_event_empty(12);
+        match po_parse_json_opt(payload) {
+            Some(json) => { raw_event.input = json; },
+            None => { raw_event.input = Json::Text(payload); }
+        }
+        let events: Vec<PoEvent> = Vec::new();
+        events.push(raw_event);
+        let i: i64 = 0;
+        while i < len(result.events) { events.push(result.events[i]); i = i + 1; }
+        return po_events_ok(events);
+    };
+    return result;
+}
+
+// ---- request lowering ----
+
+fn po_native_header(native: Option<Vec<JsonField>>) -> PoHeaderOpt {
+    return match native {
+        None => { PoHeaderOpt { has: false, value: JsonT::JNull } },
+        Some(entries) => {
+            let found: PoHeaderOpt = PoHeaderOpt { has: false, value: JsonT::JNull };
+            let i: i64 = 0;
+            while i < len(entries) && !found.has {
+                match po_field(po_s("header"), &entries[i].value) {
+                    Some(h) => {
+                        match h {
+                            Json::Text(s) => {
+                                let header_json: Json = Json::Text(s);
+                                found = PoHeaderOpt { has: true, value: po_json_of_message(&header_json) };
+                            },
+                            _ => { }
+                        }
+                    },
+                    None => { }
+                }
+                i = i + 1;
+            }
+            found
+        }
+    };
+}
+
+struct PoHeaderOpt {
+    has: bool,
+    value: JsonT,
+}
+
+fn po_af_tool(tool: &PoTool) -> AfTool {
+    return AfTool {
+        name: tool.name, description: tool.description,
+        input_schema: po_json_of_message(&tool.input_schema),
+        has_freeform: tool.has_freeform, freeform: tool.freeform,
+        native: match tool.native { Some(v) => { true }, None => { false } },
+    };
+}
+
+fn po_custom_tools(tools: &Vec<PoTool>, formats: &Vec<Str>) -> Vec<AfCustomEntry> {
+    let out: Vec<AfCustomEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tools) {
+        let af_tool: AfTool = po_af_tool(&tools[i]);
+        match af_resolve(&af_tool, formats) {
+            Some(custom) => {
+                out.push(AfCustomEntry { name: tools[i].name, custom: custom });
+            },
+            None => { }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn po_find_custom(custom: &Vec<AfCustomEntry>, name: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(custom) {
+        if str_equal(custom[i].name, name) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn po_split_on_char(s: Str, c: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == c {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
+
+fn po_audio_format(media_type: Str) -> Str {
+    let parts: Vec<Str> = po_split_on_char(media_type, 47);
+    let subtype: Str = if len(parts) == 2 { parts[1] } else { media_type };
+    if subtype.len >= 2 && str_equal(str_sub(subtype, 0, 2), po_s("x-")) {
+        subtype = str_sub(subtype, 2, subtype.len - 2);
+    };
+    if str_equal(subtype, po_s("mpeg")) { return po_s("mp3"); };
+    if str_equal(subtype, po_s("wave")) || str_equal(subtype, po_s("vnd.wave")) {
+        return po_s("wav");
+    };
+    return subtype;
+}
+
+fn po_media_fail_url() -> PoJsonResult {
+    return po_json_raised(po_s("OpenAI Chat requires inline media (bytes or base64); url sources            must be materialized first"));
+}
+
+fn po_media_fail_ref() -> PoJsonResult {
+    return po_json_raised(po_s("OpenAI Chat requires inline media (bytes or base64); ref                  sources must be materialized first"));
+}
+
+fn po_lower_media_part(asset: &PoAsset, filename: Option<Str>) -> PoJsonResult {
+    let media_type: Str = mime_essence(asset.media_type);
+    if po_starts_with(media_type, po_s("audio/")) {
+        let inl: PoInline = po_media_inline(asset);
+        if !inl.has { return po_media_fail_url(); };
+        let inner: Vec<JsonField> = Vec::new();
+        inner.push(po_field1(po_s("data"), Json::Text(inl.data)));
+        inner.push(po_field1(po_s("format"), Json::Text(po_audio_format(media_type))));
+        let fields: Vec<JsonField> = Vec::new();
+        fields.push(po_field1(po_s("type"), Json::Text(po_s("input_audio"))));
+        fields.push(po_field1(po_s("input_audio"), Json::Obj(inner)));
+        return po_json_ok(Json::Obj(fields));
+    };
+    if str_equal(media_type, po_s("application/pdf")) {
+        let inl: PoInline = po_media_inline(asset);
+        if !inl.has { return po_media_fail_url(); };
+        let name: Str = match filename { Some(f) => { f }, None => { po_s("document.pdf") } };
+        let inner: Vec<JsonField> = Vec::new();
+        inner.push(po_field1(po_s("filename"), Json::Text(name)));
+        inner.push(po_field1(po_s("file_data"), Json::Text(inl.data_url)));
+        let fields: Vec<JsonField> = Vec::new();
+        fields.push(po_field1(po_s("type"), Json::Text(po_s("file"))));
+        fields.push(po_field1(po_s("file"), Json::Obj(inner)));
+        return po_json_ok(Json::Obj(fields));
+    };
+    if po_starts_with(media_type, po_s("video/")) || po_starts_with(media_type, po_s("image/")) {
+        let is_video: bool = po_starts_with(media_type, po_s("video/"));
+        let url: Str = str_empty();
+        if asset.source.kind == 2 {
+            url = asset.source.url;
+        } else {
+            let inl: PoInline = po_media_inline(asset);
+            if !inl.has { return po_media_fail_ref(); };
+            url = inl.data_url;
+        };
+        let ty: Str = if is_video { po_s("video_url") } else { po_s("image_url") };
+        let inner: Vec<JsonField> = Vec::new();
+        inner.push(po_field1(po_s("url"), Json::Text(url)));
+        let fields: Vec<JsonField> = Vec::new();
+        fields.push(po_field1(po_s("type"), Json::Text(ty)));
+        fields.push(po_field1(ty, Json::Obj(inner)));
+        return po_json_ok(Json::Obj(fields));
+    };
+    return po_json_raised(str_cat(po_s("OpenAI Chat does not support media type "), media_type));
+}
+
+fn po_lower_user_content(marker: Option<Json>, parts: &Vec<PoPart>) -> PoJsonResult {
+    let text_only: bool = true;
+    let i: i64 = 0;
+    while i < len(parts) {
+        if parts[i].kind != 0 { text_only = false; };
+        i = i + 1;
+    }
+    let has_marker: bool = match marker { Some(m) => { true }, None => { false } };
+    if text_only && !has_marker {
+        let text: Str = str_empty();
+        i = 0;
+        while i < len(parts) {
+            if parts[i].kind == 0 { text = str_cat(text, parts[i].text); };
+            i = i + 1;
+        }
+        return po_json_ok(Json::Text(text));
+    };
+    let marked: bool = false;
+    let items: Vec<Json> = Vec::new();
+    i = 0;
+    while i < len(parts) {
+        if parts[i].kind == 0 {
+            let fields: Vec<JsonField> = Vec::new();
+            fields.push(po_field1(po_s("type"), Json::Text(po_s("text"))));
+            fields.push(po_field1(po_s("text"), Json::Text(parts[i].text)));
+            match marker {
+                Some(cache_control) => {
+                    if !marked {
+                        marked = true;
+                        fields.push(po_field1(po_s("cache_control"), cache_control));
+                    };
+                },
+                None => { }
+            }
+            items.push(Json::Obj(fields));
+        } else {
+            let lowered: PoJsonResult = po_lower_media_part(&parts[i].asset, parts[i].filename);
+            if lowered.raised { return lowered; };
+            items.push(lowered.value);
+        };
+        i = i + 1;
+    }
+    return po_json_ok(Json::Arr(items));
+}
+
+fn po_wrap_system_update(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        let c: i64 = str_byte(text, i);
+        if c == 38 { po_jw_lit(&out, "&amp;"); }
+        else if c == 60 { po_jw_lit(&out, "&lt;"); }
+        else if c == 62 { po_jw_lit(&out, "&gt;"); }
+        else { out.push(c as u8); };
+        i = i + 1;
+    }
+    return str_cat(str_cat(po_s("<system-update>\n"), str_from_vec(out)), po_s("\n</system-update>"));
+}
+
+fn po_lower_tool_call(call: &PoToolCall, custom: &Vec<AfCustomEntry>) -> PoJsonResult {
+    let idx: i64 = po_find_custom(custom, call.name);
+    if idx >= 0 {
+        let header: PoHeaderOpt = po_native_header(call.native);
+        let input_t: JsonT = po_json_of_message(&call.input);
+        let raw: AfText = af_to_raw(&custom[idx].custom, &input_t, header.has, &header.value);
+        if raw.raised { return po_json_raised(raw.text); };
+        let inner: Vec<JsonField> = Vec::new();
+        inner.push(po_field1(po_s("name"), Json::Text(call.name)));
+        inner.push(po_field1(po_s("input"), Json::Text(raw.text)));
+        let fields: Vec<JsonField> = Vec::new();
+        fields.push(po_field1(po_s("id"), Json::Text(call.id)));
+        fields.push(po_field1(po_s("type"), Json::Text(po_s("custom"))));
+        fields.push(po_field1(po_s("custom"), Json::Obj(inner)));
+        return po_json_ok(Json::Obj(fields));
+    };
+    let inner: Vec<JsonField> = Vec::new();
+    inner.push(po_field1(po_s("name"), Json::Text(call.name)));
+    inner.push(po_field1(po_s("arguments"), Json::Text(po_json_to_string(&call.input))));
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(po_field1(po_s("id"), Json::Text(call.id)));
+    fields.push(po_field1(po_s("type"), Json::Text(po_s("function"))));
+    fields.push(po_field1(po_s("function"), Json::Obj(inner)));
+    return po_json_ok(Json::Obj(fields));
+}
+
+fn po_assistant_fields(message: &PoMessage, content: Json, groq: bool, custom: &Vec<AfCustomEntry>) -> PoJsonResult {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(po_field1(po_s("role"), Json::Text(po_s("assistant"))));
+    fields.push(po_field1(po_s("content"), content));
+    let reasoning_name: Str = if groq { po_s("reasoning") } else { po_s("reasoning_content") };
+    fields = po_opt_field(reasoning_name, po_opt_str_json(message.reasoning), fields);
+    if len(message.tool_calls) > 0 {
+        let items: Vec<Json> = Vec::new();
+        let i: i64 = 0;
+        while i < len(message.tool_calls) {
+            let lowered: PoJsonResult = po_lower_tool_call(&message.tool_calls[i], custom);
+            if lowered.raised { return lowered; };
+            items.push(lowered.value);
+            i = i + 1;
+        }
+        fields.push(po_field1(po_s("tool_calls"), Json::Arr(items)));
+    };
+    return po_json_ok(Json::Obj(fields));
+}
+
+fn po_role_content(role: Str, content: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(po_field1(po_s("role"), Json::Text(role)));
+    fields.push(po_field1(po_s("content"), content));
+    return Json::Obj(fields);
+}
+
+fn po_lower_message(message: &PoMessage, custom: &Vec<AfCustomEntry>, groq: bool) -> PoJsonResult {
+    if message.kind == 0 {
+        return po_json_ok(po_role_content(po_s("system"), Json::Text(message.text)));
+    };
+    if message.kind == 1 {
+        return po_json_ok(po_role_content(po_s("user"), Json::Text(po_wrap_system_update(message.text))));
+    };
+    if message.kind == 2 {
+        return po_json_ok(po_role_content(po_s("user"), Json::Text(message.text)));
+    };
+    if message.kind == 4 {
+        let content: Json = Json::Text(message.text);
+        if message.text.len == 0 && len(message.tool_calls) > 0 {
+            content = Json::Null;
+        };
+        return po_assistant_fields(message, content, groq, custom);
+    };
+    if message.kind == 3 {
+        let content: PoJsonResult = po_lower_user_content(None, &message.parts);
+        if content.raised { return content; };
+        return po_json_ok(po_role_content(po_s("user"), content.value));
+    };
+    if message.kind == 7 {
+        let i: i64 = 0;
+        let has_media: bool = false;
+        while i < len(message.parts) {
+            if message.parts[i].kind == 1 { has_media = true; };
+            i = i + 1;
+        }
+        if has_media {
+            return po_json_raised(po_s("OpenAI Chat assistant messages only support text, reasoning, and tool-call content for now"));
+        };
+        let text: Str = str_empty();
+        i = 0;
+        while i < len(message.parts) {
+            if message.parts[i].kind == 0 { text = str_cat(text, message.parts[i].text); };
+            i = i + 1;
+        }
+        return po_json_ok(po_role_content(po_s("assistant"), Json::Text(text)));
+    };
+    if message.kind == 8 {
+        return po_json_raised(po_s("OpenAI Chat assistant messages only support text, reasoning, and tool-call content for now"));
+    };
+    if message.kind == 9 {
+        return po_json_raised(po_s("OpenAI Chat does not support effort updates"));
+    };
+    if message.kind == 5 {
+        let fields: Vec<JsonField> = Vec::new();
+        fields.push(po_field1(po_s("role"), Json::Text(po_s("tool"))));
+        fields.push(po_field1(po_s("tool_call_id"), Json::Text(message.id)));
+        fields.push(po_field1(po_s("content"), Json::Text(message.text)));
+        return po_json_ok(Json::Obj(fields));
+    };
+    // Tool_result_content
+    let text: Str = str_empty();
+    let first: bool = true;
+    let i: i64 = 0;
+    while i < len(message.parts) {
+        if message.parts[i].kind == 0 {
+            if !first { text = str_cat(text, po_s("\n")); };
+            first = false;
+            text = str_cat(text, message.parts[i].text);
+        };
+        i = i + 1;
+    }
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(po_field1(po_s("role"), Json::Text(po_s("tool"))));
+    fields.push(po_field1(po_s("tool_call_id"), Json::Text(message.id)));
+    fields.push(po_field1(po_s("content"), Json::Text(text)));
+    return po_json_ok(Json::Obj(fields));
+}
+
+fn po_text_content(text: Str, marker: Option<Json>) -> Json {
+    return match marker {
+        None => { Json::Text(text) },
+        Some(cache_control) => {
+            let fields: Vec<JsonField> = Vec::new();
+            fields.push(po_field1(po_s("type"), Json::Text(po_s("text"))));
+            fields.push(po_field1(po_s("text"), Json::Text(text)));
+            fields.push(po_field1(po_s("cache_control"), cache_control));
+            let items: Vec<Json> = Vec::new();
+            items.push(Json::Obj(fields));
+            Json::Arr(items)
+        }
+    };
+}
+
+fn po_lower_message_cached(message: &PoMessage, marker: Option<Json>, custom: &Vec<AfCustomEntry>, groq: bool) -> PoJsonResult {
+    if message.kind == 0 {
+        return po_json_ok(po_role_content(po_s("system"), po_text_content(message.text, marker)));
+    };
+    if message.kind == 1 {
+        return po_json_ok(po_role_content(po_s("user"), po_text_content(po_wrap_system_update(message.text), marker)));
+    };
+    if message.kind == 2 {
+        return po_json_ok(po_role_content(po_s("user"), po_text_content(message.text, marker)));
+    };
+    if message.kind == 4 {
+        let has_marker: bool = match marker { Some(m) => { true }, None => { false } };
+        let content: Json = Json::Null;
+        if message.text.len == 0 && len(message.tool_calls) > 0 && !has_marker {
+            content = Json::Null;
+        } else {
+            content = po_text_content(message.text, marker);
+        };
+        return po_assistant_fields(message, content, groq, custom);
+    };
+    if message.kind == 3 {
+        let content: PoJsonResult = po_lower_user_content(marker, &message.parts);
+        if content.raised { return content; };
+        return po_json_ok(po_role_content(po_s("user"), content.value));
+    };
+    if message.kind == 5 {
+        let fields: Vec<JsonField> = Vec::new();
+        fields.push(po_field1(po_s("role"), Json::Text(po_s("tool"))));
+        fields.push(po_field1(po_s("tool_call_id"), Json::Text(message.id)));
+        fields.push(po_field1(po_s("content"), po_text_content(message.text, marker)));
+        return po_json_ok(Json::Obj(fields));
+    };
+    if message.kind == 6 {
+        let base: PoJsonResult = po_lower_message(message, custom, groq);
+        if base.raised { return base; };
+        match marker {
+            Some(m) => {
+                return match base.value {
+                    Json::Obj(fields) => {
+                        let out: Vec<JsonField> = Vec::new();
+                        let i: i64 = 0;
+                        while i < len(fields) {
+                            if str_equal(fields[i].key, po_s("content")) {
+                                match fields[i].value {
+                                    Json::Text(content) => {
+                                        out.push(po_field1(fields[i].key, po_text_content(content, marker)));
+                                    },
+                                    _ => {
+                                        out.push(po_field1(fields[i].key, po_clone(&fields[i].value)));
+                                    }
+                                }
+                            } else {
+                                out.push(po_field1(fields[i].key, po_clone(&fields[i].value)));
+                            };
+                            i = i + 1;
+                        }
+                        po_json_ok(Json::Obj(out))
+                    },
+                    _ => { base }
+                };
+            },
+            None => { return base; }
+        }
+    };
+    return po_lower_message(message, custom, groq);
+}
+
+struct PoJsonListResult {
+    raised: bool,
+    message: Str,
+    values: Vec<Json>,
+}
+
+fn po_lower_messages_cached(message: &PoMessage, marker: Option<Json>, custom: &Vec<AfCustomEntry>, groq: bool) -> PoJsonListResult {
+    let first: PoJsonResult = po_lower_message_cached(message, marker, custom, groq);
+    if first.raised {
+        return PoJsonListResult { raised: true, message: first.message, values: Vec::new() };
+    };
+    let values: Vec<Json> = Vec::new();
+    values.push(first.value);
+    if message.kind == 6 {
+        let media: Vec<PoPart> = Vec::new();
+        let i: i64 = 0;
+        while i < len(message.parts) {
+            if message.parts[i].kind == 1 { media.push(message.parts[i]); };
+            i = i + 1;
+        }
+        if len(media) > 0 {
+            let content: PoJsonResult = po_lower_user_content(None, &media);
+            if content.raised {
+                return PoJsonListResult { raised: true, message: content.message, values: Vec::new() };
+            };
+            values.push(po_role_content(po_s("user"), content.value));
+        };
+    };
+    return PoJsonListResult { raised: false, message: str_empty(), values: values };
+}
+
+fn po_has_tool_history(messages: &Vec<PoMessage>) -> bool {
+    let i: i64 = 0;
+    while i < len(messages) {
+        if messages[i].kind == 5 || messages[i].kind == 6 { return true; };
+        if messages[i].kind == 4 && len(messages[i].tool_calls) > 0 { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn po_str_vec(items: Vec<Str>) -> Vec<Str> { return items; }
+
+fn po_hit(provider: Str, url: Str, providers: &Vec<Str>, urls: &Vec<Str>) -> bool {
+    if po_mem_str(provider, providers) { return true; };
+    let i: i64 = 0;
+    while i < len(urls) {
+        if po_contains_sub(url, urls[i]) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn po_max_tokens_field(request: &PoRequest) -> Str {
+    let p: Str = po_lowercase(request.provider);
+    let url: Str = po_lowercase(request.base_url);
+    let providers: Vec<Str> = Vec::new();
+    providers.push(po_s("deepseek")); providers.push(po_s("moonshotai"));
+    providers.push(po_s("togetherai")); providers.push(po_s("zai"));
+    providers.push(po_s("zai-coding-plan")); providers.push(po_s("zhipuai"));
+    providers.push(po_s("zhipuai-coding-plan")); providers.push(po_s("nvidia"));
+    providers.push(po_s("cerebras")); providers.push(po_s("chutes"));
+    providers.push(po_s("cloudflare-ai-gateway"));
+    providers.push(po_s("cloudflare-workers-ai")); providers.push(po_s("cohere"));
+    let urls: Vec<Str> = Vec::new();
+    urls.push(po_s("deepseek.com")); urls.push(po_s("api.moonshot.ai"));
+    urls.push(po_s("api.together.")); urls.push(po_s("api.z.ai"));
+    urls.push(po_s("api.cohere.ai")); urls.push(po_s("open.bigmodel.cn"));
+    urls.push(po_s("integrate.api.nvidia.com")); urls.push(po_s("cerebras.ai"));
+    urls.push(po_s("llm.chutes.ai")); urls.push(po_s("gateway.ai.cloudflare.com"));
+    urls.push(po_s("api.cloudflare.com"));
+    if po_hit(p, url, &providers, &urls) { return po_s("max_tokens"); };
+    return po_s("max_completion_tokens");
+}
+
+fn po_supports_store(request: &PoRequest) -> bool {
+    let p: Str = po_lowercase(request.provider);
+    let url: Str = po_lowercase(request.base_url);
+    if str_equal(p, po_s("openai")) || str_equal(p, po_s("azure")) { return true; };
+    let urls: Vec<Str> = Vec::new();
+    urls.push(po_s("api.openai.com")); urls.push(po_s(".openai.azure.com"));
+    urls.push(po_s(".cognitiveservices.azure.com"));
+    urls.push(po_s(".services.ai.azure.com"));
+    let i: i64 = 0;
+    while i < len(urls) {
+        if po_contains_sub(url, urls[i]) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn po_supports_strict_mode(request: &PoRequest) -> bool {
+    let p: Str = po_lowercase(request.provider);
+    let url: Str = po_lowercase(request.base_url);
+    let providers: Vec<Str> = Vec::new();
+    providers.push(po_s("moonshotai")); providers.push(po_s("moonshotai-cn"));
+    providers.push(po_s("togetherai")); providers.push(po_s("together"));
+    providers.push(po_s("cloudflare-ai-gateway")); providers.push(po_s("nvidia"));
+    providers.push(po_s("zai")); providers.push(po_s("zai-coding-plan"));
+    providers.push(po_s("alibaba")); providers.push(po_s("cohere"));
+    let urls: Vec<Str> = Vec::new();
+    urls.push(po_s("api.moonshot.")); urls.push(po_s("api.together."));
+    urls.push(po_s("gateway.ai.cloudflare.com"));
+    urls.push(po_s("integrate.api.nvidia.com")); urls.push(po_s("api.z.ai"));
+    urls.push(po_s("maas.aliyuncs.com")); urls.push(po_s("dashscope.aliyuncs.com"));
+    urls.push(po_s("api.cohere.ai"));
+    return !po_hit(p, url, &providers, &urls);
+}
+
+fn po_explicit_of_request(request: &PoRequest) -> PoExplicit {
+    return match request.cache_explicit {
+        Some(explicit) => { explicit },
+        None => {
+            let provider: Str = po_lowercase(request.provider);
+            let url: Str = po_lowercase(request.base_url);
+            if str_equal(provider, po_s("digitalocean"))
+                || po_contains_sub(url, po_s("inference.do-ai.run")) {
+                po_explicit_all()
+            } else if str_equal(provider, po_s("openrouter"))
+                || po_contains_sub(url, po_s("openrouter.ai")) {
+                po_cache_gateway_cache(request.model)
+            } else if str_equal(provider, po_s("alibaba"))
+                && request.model.len >= 4
+                && str_equal(po_lowercase(str_sub(request.model, 0, 4)), po_s("qwen")) {
+                po_cache_qwen()
+            } else {
+                po_explicit_none()
+            }
+        }
+    };
+}
+
+struct PoSplit {
+    system_count: i64,
+    offset: i64,
+}
+
+fn po_split_system(messages: &Vec<PoMessage>) -> PoSplit {
+    let index: i64 = 0;
+    while index < len(messages) && messages[index].kind == 0 {
+        index = index + 1;
+    }
+    return PoSplit { system_count: index, offset: index };
+}
+
+fn po_abstract_part(kind: Str) -> PoCachePart {
+    return PoCachePart { kind: kind, cache: None };
+}
+
+fn po_abstract_message(message: &PoMessage) -> PoCacheMessage {
+    if message.kind == 0 {
+        let content: Vec<PoCachePart> = Vec::new();
+        content.push(po_abstract_part(po_s("text")));
+        return PoCacheMessage { role: po_s("system"), content: content, marker: false };
+    };
+    if message.kind == 1 || message.kind == 2 {
+        let content: Vec<PoCachePart> = Vec::new();
+        content.push(po_abstract_part(po_s("text")));
+        return PoCacheMessage { role: po_s("user"), content: content, marker: false };
+    };
+    if message.kind == 3 {
+        let content: Vec<PoCachePart> = Vec::new();
+        let i: i64 = 0;
+        while i < len(message.parts) {
+            if message.parts[i].kind == 0 {
+                content.push(po_abstract_part(po_s("text")));
+            } else {
+                content.push(po_abstract_part(po_s("media")));
+            };
+            i = i + 1;
+        }
+        return PoCacheMessage { role: po_s("user"), content: content, marker: false };
+    };
+    if message.kind == 4 {
+        let content: Vec<PoCachePart> = Vec::new();
+        match message.reasoning {
+            Some(r) => { content.push(po_abstract_part(po_s("reasoning"))); },
+            None => { }
+        }
+        if message.text.len > 0 { content.push(po_abstract_part(po_s("text"))); };
+        let i: i64 = 0;
+        while i < len(message.tool_calls) {
+            content.push(po_abstract_part(po_s("tool-call")));
+            i = i + 1;
+        }
+        return PoCacheMessage { role: po_s("assistant"), content: content, marker: false };
+    };
+    if message.kind == 7 {
+        let content: Vec<PoCachePart> = Vec::new();
+        let i: i64 = 0;
+        while i < len(message.parts) {
+            if message.parts[i].kind == 0 {
+                content.push(po_abstract_part(po_s("text")));
+            } else {
+                content.push(po_abstract_part(po_s("media")));
+            };
+            i = i + 1;
+        }
+        return PoCacheMessage { role: po_s("assistant"), content: content, marker: false };
+    };
+    if message.kind == 8 {
+        let content: Vec<PoCachePart> = Vec::new();
+        content.push(po_abstract_part(po_s("compaction")));
+        return PoCacheMessage { role: po_s("assistant"), content: content, marker: false };
+    };
+    if message.kind == 9 {
+        let content: Vec<PoCachePart> = Vec::new();
+        content.push(po_abstract_part(po_s("effort")));
+        return PoCacheMessage { role: po_s("system"), content: content, marker: false };
+    };
+    let content: Vec<PoCachePart> = Vec::new();
+    content.push(po_abstract_part(po_s("tool-result")));
+    return PoCacheMessage { role: po_s("tool"), content: content, marker: false };
+}
+
+fn po_cache_placement(request: &PoRequest) -> PoManual {
+    let split: PoSplit = po_split_system(&request.messages);
+    let offset: i64 = split.offset;
+    let shifted: Vec<PoMsgHint> = Vec::new();
+    let i: i64 = 0;
+    while i < len(request.cache_manual.message_hints) {
+        let h: PoMsgHint = request.cache_manual.message_hints[i];
+        if h.index >= offset {
+            shifted.push(PoMsgHint { index: h.index - offset, part: h.part, hint: h.hint });
+        };
+        i = i + 1;
+    }
+    let manual: PoManual = PoManual {
+        tool_hints: po_clone_int_hints(&request.cache_manual.tool_hints),
+        system_hints: po_clone_int_hints(&request.cache_manual.system_hints),
+        message_hints: shifted,
+    };
+    let tools: Vec<PoCacheTool> = Vec::new();
+    i = 0;
+    while i < len(request.tools) {
+        tools.push(PoCacheTool { name: request.tools[i].name, cache: None });
+        i = i + 1;
+    }
+    let system: Vec<PoCachePart> = Vec::new();
+    i = 0;
+    while i < split.system_count {
+        system.push(po_abstract_part(po_s("text")));
+        i = i + 1;
+    }
+    let messages: Vec<PoCacheMessage> = Vec::new();
+    i = offset;
+    while i < len(request.messages) {
+        messages.push(po_abstract_message(&request.messages[i]));
+        i = i + 1;
+    }
+    let cache_request: PoCacheRequest = PoCacheRequest {
+        tools: tools, system: system, messages: messages,
+        cache: po_clone_policy(request.cache), explicit: po_explicit_of_request(request),
+    };
+    let applied: PoCacheRequest = po_cache_apply(po_cache_with_manual(cache_request, &manual));
+    let placed: PoManual = po_cache_manual_of_applied(&applied);
+    let restored: Vec<PoMsgHint> = Vec::new();
+    i = 0;
+    while i < len(placed.message_hints) {
+        let h: PoMsgHint = placed.message_hints[i];
+        restored.push(PoMsgHint { index: h.index + offset, part: h.part, hint: h.hint });
+        i = i + 1;
+    }
+    return PoManual {
+        tool_hints: placed.tool_hints, system_hints: placed.system_hints,
+        message_hints: restored,
+    };
+}
+
+struct PoMarkers {
+    message_markers: Vec<Option<Json>>,
+    tool_markers: Vec<Option<Json>>,
+}
+
+fn po_msg_hint_at(index: i64, part: i64, hints: &Vec<PoMsgHint>) -> Option<PoHint> {
+    let i: i64 = 0;
+    while i < len(hints) {
+        if hints[i].index == index && hints[i].part == part {
+            return Some(hints[i].hint);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn po_cache_markers(request: &PoRequest) -> PoMarkers {
+    let explicit: PoExplicit = po_explicit_of_request(request);
+    let writer: bool = match request.cache_marker_writer {
+        Some(w) => { w },
+        None => { explicit.kind != 0 }
+    };
+    let message_markers: Vec<Option<Json>> = Vec::new();
+    let tool_markers: Vec<Option<Json>> = Vec::new();
+    if !writer {
+        let i: i64 = 0;
+        while i < len(request.messages) {
+            let none_json: Option<Json> = None;
+            message_markers.push(none_json); i = i + 1;
+        }
+        i = 0;
+        while i < len(request.tools) {
+            let none_json: Option<Json> = None;
+            tool_markers.push(none_json); i = i + 1;
+        }
+        return PoMarkers { message_markers: message_markers, tool_markers: tool_markers };
+    };
+    let placed: PoManual = po_cache_placement(request);
+    let breakpoints: PoBreakpoints = po_cache_new_breakpoints();
+    let split: PoSplit = po_split_system(&request.messages);
+    let offset: i64 = split.offset;
+    let index: i64 = 0;
+    while index < len(request.messages) {
+        let hint: Option<PoHint> = None;
+        if index < offset {
+            hint = po_hint_at(index, &placed.system_hints);
+        } else {
+            let message: PoMessage = request.messages[index];
+            let part_index: i64 = -1;
+            if message.kind == 4 {
+                if message.text.len > 0 {
+                    part_index = match message.reasoning {
+                        Some(r) => { 1 },
+                        None => { 0 }
+                    };
+                };
+            } else if message.kind == 0 || message.kind == 1 || message.kind == 2
+                || message.kind == 5 || message.kind == 6 {
+                part_index = 0;
+            } else if message.kind == 7 || message.kind == 3 {
+                let j: i64 = 0;
+                while j < len(message.parts) && part_index < 0 {
+                    if message.parts[j].kind == 0 { part_index = j; };
+                    j = j + 1;
+                }
+            };
+            if part_index >= 0 {
+                hint = po_msg_hint_at(index, part_index, &placed.message_hints);
+            };
+        };
+        message_markers.push(po_cache_control(&breakpoints, hint));
+        index = index + 1;
+    }
+    let i: i64 = 0;
+    while i < len(request.tools) {
+        tool_markers.push(po_cache_control(&breakpoints, po_hint_at(i, &placed.tool_hints)));
+        i = i + 1;
+    }
+    return PoMarkers { message_markers: message_markers, tool_markers: tool_markers };
+}
+
+// body: lowered messages with system-update merge.
+fn po_body_messages(request: &PoRequest, custom: &Vec<AfCustomEntry>, markers: &PoMarkers) -> PoJsonResult {
+    let acc: Vec<Json> = Vec::new();
+    let index: i64 = 0;
+    while index < len(request.messages) {
+        let message: PoMessage = request.messages[index];
+        let marker: Option<Json> = None;
+        if index < len(markers.message_markers) {
+            marker = markers.message_markers[index];
+        };
+        let lowered: PoJsonListResult = po_lower_messages_cached(&message, marker, custom, request.groq);
+        if lowered.raised { return po_json_raised(lowered.message); };
+        let merged: bool = false;
+        if message.kind == 1 && len(lowered.values) == 1 && len(acc) > 0 {
+            let previous: Json = acc[len(acc) - 1];
+            match po_string_field(po_s("role"), &previous) {
+                Some(role) => {
+                    if str_equal(role, po_s("user")) {
+                        merged = po_merge_system_update(&acc, &lowered.values[0]);
+                    };
+                },
+                None => { }
+            }
+        };
+        if !merged {
+            let i: i64 = 0;
+            while i < len(lowered.values) { acc.push(lowered.values[i]); i = i + 1; }
+        };
+        index = index + 1;
+    }
+    return po_json_ok(Json::Arr(acc));
+}
+
+// Returns true when the update merged into acc's last user turn.
+fn po_merge_system_update(acc: &Vec<Json>, item: &Json) -> bool {
+    let update_text: Option<Str> = None;
+    match po_field(po_s("content"), item) {
+        Some(content) => {
+            match content {
+                Json::Text(text) => { update_text = Some(text); },
+                Json::Arr(parts) => {
+                    if len(parts) == 1 {
+                        update_text = po_string_field(po_s("text"), &parts[0]);
+                    };
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    let text: Str = match update_text {
+        Some(t) => { t },
+        None => { return false; }
+    };
+    let previous: Json = acc[len(acc) - 1];
+    return match po_field(po_s("content"), &previous) {
+        Some(content) => {
+            match content {
+                Json::Text(prev_text) => {
+                    let has_marker: bool = false;
+                    match po_field(po_s("content"), item) {
+                        Some(c) => {
+                            match c {
+                                Json::Arr(parts) => { has_marker = true; },
+                                _ => { }
+                            }
+                        },
+                        None => { }
+                    }
+                    if has_marker {
+                        let part: Json = Json::Null;
+                        match po_field(po_s("content"), item) {
+                            Some(c) => {
+                                match c {
+                                    Json::Arr(parts) => {
+                                        if len(parts) == 1 { part = po_clone(&parts[0]); };
+                                    },
+                                    _ => { }
+                                }
+                            },
+                            None => { }
+                        }
+                        match part {
+                            Json::Null => {
+                                let f: Vec<JsonField> = Vec::new();
+                                f.push(po_field1(po_s("type"), Json::Text(po_s("text"))));
+                                f.push(po_field1(po_s("text"), Json::Text(text)));
+                                part = Json::Obj(f);
+                            },
+                            _ => { }
+                        }
+                        let first: Vec<JsonField> = Vec::new();
+                        first.push(po_field1(po_s("type"), Json::Text(po_s("text"))));
+                        first.push(po_field1(po_s("text"), Json::Text(prev_text)));
+                        let items: Vec<Json> = Vec::new();
+                        items.push(Json::Obj(first));
+                        items.push(part);
+                        acc[len(acc) - 1] = po_role_content(po_s("user"), Json::Arr(items));
+                    } else {
+                        acc[len(acc) - 1] = po_role_content(
+                            po_s("user"),
+                            Json::Text(str_cat(str_cat(prev_text, po_s("\n")), text)));
+                    };
+                    true
+                },
+                Json::Arr(parts) => {
+                    let part: Json = Json::Null;
+                    match po_field(po_s("content"), item) {
+                        Some(c) => {
+                            match c {
+                                Json::Arr(item_parts) => {
+                                    if len(item_parts) == 1 { part = po_clone(&item_parts[0]); };
+                                },
+                                _ => { }
+                            }
+                        },
+                        None => { }
+                    }
+                    match part {
+                        Json::Null => {
+                            let f: Vec<JsonField> = Vec::new();
+                            f.push(po_field1(po_s("type"), Json::Text(po_s("text"))));
+                            f.push(po_field1(po_s("text"), Json::Text(text)));
+                            part = Json::Obj(f);
+                        },
+                        _ => { }
+                    }
+                    let items: Vec<Json> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(parts) { items.push(po_clone(&parts[i])); i = i + 1; }
+                    items.push(part);
+                    acc[len(acc) - 1] = po_role_content(po_s("user"), Json::Arr(items));
+                    true
+                },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn po_body_tool(request: &PoRequest, tool: &PoTool, custom: &Vec<AfCustomEntry>, marker: Option<Json>) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    let idx: i64 = po_find_custom(custom, tool.name);
+    if idx >= 0 {
+        let af_tool: AfTool = po_af_tool(tool);
+        let inner: Vec<JsonField> = Vec::new();
+        inner.push(po_field1(po_s("name"), Json::Text(tool.name)));
+        inner.push(po_field1(po_s("description"), Json::Text(af_description(&af_tool, &custom[idx].custom))));
+        let grammar: AfGrammar = af_grammar(&custom[idx].custom);
+        if grammar.has {
+            let g: Vec<JsonField> = Vec::new();
+            g.push(po_field1(po_s("syntax"), Json::Text(grammar.kind)));
+            g.push(po_field1(po_s("definition"), Json::Text(grammar.definition)));
+            let format: Vec<JsonField> = Vec::new();
+            format.push(po_field1(po_s("type"), Json::Text(po_s("grammar"))));
+            format.push(po_field1(po_s("grammar"), Json::Obj(g)));
+            inner.push(po_field1(po_s("format"), Json::Obj(format)));
+        } else {
+            let format: Vec<JsonField> = Vec::new();
+            format.push(po_field1(po_s("type"), Json::Text(po_s("text"))));
+            inner.push(po_field1(po_s("format"), Json::Obj(format)));
+        };
+        fields.push(po_field1(po_s("type"), Json::Text(po_s("custom"))));
+        fields.push(po_field1(po_s("custom"), Json::Obj(inner)));
+    } else {
+        let inner: Vec<JsonField> = Vec::new();
+        inner.push(po_field1(po_s("name"), Json::Text(tool.name)));
+        inner.push(po_field1(po_s("description"), Json::Text(tool.description)));
+        inner.push(po_field1(po_s("parameters"), po_clone(&tool.input_schema)));
+        if po_supports_strict_mode(request) && !request.groq {
+            inner.push(po_field1(po_s("strict"), Json::Bool(false)));
+        };
+        fields.push(po_field1(po_s("type"), Json::Text(po_s("function"))));
+        fields.push(po_field1(po_s("function"), Json::Obj(inner)));
+    };
+    match marker {
+        Some(m) => { fields.push(po_field1(po_s("cache_control"), m)); },
+        None => { }
+    }
+    return Json::Obj(fields);
+}
+
+fn po_body_tools(request: &PoRequest, custom: &Vec<AfCustomEntry>, markers: &PoMarkers, fields: Vec<JsonField>) -> Vec<JsonField> {
+    if len(request.tools) == 0 {
+        if po_has_tool_history(&request.messages) {
+            fields.push(po_field1(po_s("tools"), Json::Arr(Vec::new())));
+        };
+        return fields;
+    };
+    let items: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(request.tools) {
+        let marker: Option<Json> = None;
+        if i < len(markers.tool_markers) { marker = markers.tool_markers[i]; };
+        items.push(po_body_tool(request, &request.tools[i], custom, marker));
+        i = i + 1;
+    }
+    fields.push(po_field1(po_s("tools"), Json::Arr(items)));
+    return fields;
+}
+
+fn po_quote_s(s: Str) -> Str {
+    // Printf %S: quoted OCaml string literal.
+    let out: Vec<u8> = Vec::new();
+    out.push(34);
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 34 { out.push(92); out.push(34); }
+        else if c == 92 { out.push(92); out.push(92); }
+        else if c == 10 { out.push(92); out.push(110); }
+        else if c == 13 { out.push(92); out.push(114); }
+        else if c == 9 { out.push(92); out.push(116); }
+        else if c == 8 { out.push(92); out.push(98); }
+        else if c >= 32 && c < 127 { out.push(c as u8); }
+        else {
+            out.push(92);
+            out.push((48 + (c / 100)) as u8);
+            out.push((48 + ((c / 10) % 10)) as u8);
+            out.push((48 + (c % 10)) as u8);
+        };
+        i = i + 1;
+    }
+    out.push(34);
+    return str_from_vec(out);
+}
+
+fn po_body(request: &PoRequest) -> PoJsonResult {
+    let custom: Vec<AfCustomEntry> = po_custom_tools(&request.tools, &request.freeform_formats);
+    let markers: PoMarkers = po_cache_markers(request);
+    let messages: PoJsonResult = po_body_messages(request, &custom, &markers);
+    if messages.raised { return messages; };
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(po_field1(po_s("model"), Json::Text(request.model)));
+    fields.push(po_field1(po_s("messages"), messages.value));
+    fields = po_body_tools(request, &custom, &markers, fields);
+    // forced tool_choice validation
+    match request.tool_choice {
+        Some(choice) => {
+            if choice.kind == 3 {
+                let found: bool = false;
+                let i: i64 = 0;
+                while i < len(request.tools) {
+                    if str_equal(request.tools[i].name, choice.name) { found = true; };
+                    i = i + 1;
+                }
+                if !found {
+                    return po_json_raised(str_cat(
+                        str_cat(po_s("Tool choice names "), po_quote_s(choice.name)),
+                        po_s(", which is not one of the request's tools")));
+                };
+            };
+        },
+        None => { }
+    }
+    if len(request.tools) > 0 {
+        match request.tool_choice {
+            Some(choice) => {
+                let value: Json = Json::Null;
+                if choice.kind == 0 { value = Json::Text(po_s("auto")); };
+                if choice.kind == 1 { value = Json::Text(po_s("none")); };
+                if choice.kind == 2 { value = Json::Text(po_s("required")); };
+                if choice.kind == 3 {
+                    let ty: Str = if po_find_custom(&custom, choice.name) >= 0 {
+                        po_s("custom")
+                    } else {
+                        po_s("function")
+                    };
+                    let inner: Vec<JsonField> = Vec::new();
+                    inner.push(po_field1(po_s("name"), Json::Text(choice.name)));
+                    let outer: Vec<JsonField> = Vec::new();
+                    outer.push(po_field1(po_s("type"), Json::Text(ty)));
+                    outer.push(po_field1(ty, Json::Obj(inner)));
+                    value = Json::Obj(outer);
+                };
+                fields.push(po_field1(po_s("tool_choice"), value));
+            },
+            None => { }
+        }
+    };
+    fields.push(po_field1(po_s("stream"), Json::Bool(true)));
+    if request.stream_usage {
+        let inner: Vec<JsonField> = Vec::new();
+        inner.push(po_field1(po_s("include_usage"), Json::Bool(true)));
+        fields.push(po_field1(po_s("stream_options"), Json::Obj(inner)));
+    };
+    fields = po_opt_field(po_max_tokens_field(request), po_opt_int_json(request.max_tokens), fields);
+    fields = po_opt_field(po_s("temperature"), po_opt_float_json(request.temperature), fields);
+    fields = po_opt_field(po_s("top_p"), po_opt_float_json(request.top_p), fields);
+    fields = po_opt_field(po_s("frequency_penalty"), po_opt_float_json(request.frequency_penalty), fields);
+    fields = po_opt_field(po_s("presence_penalty"), po_opt_float_json(request.presence_penalty), fields);
+    fields = po_opt_field(po_s("seed"), po_opt_int_json(request.seed), fields);
+    match request.stop {
+        Some(stops) => {
+            let items: Vec<Json> = Vec::new();
+            let i: i64 = 0;
+            while i < len(stops) { items.push(Json::Text(stops[i])); i = i + 1; }
+            fields.push(po_field1(po_s("stop"), Json::Arr(items)));
+        },
+        None => { }
+    }
+    fields = po_opt_field(po_s("reasoning_effort"), po_opt_str_json(request.reasoning_effort), fields);
+    if po_supports_store(request) {
+        let store: bool = match request.store { Some(b) => { b }, None => { false } };
+        fields.push(po_field1(po_s("store"), Json::Bool(store)));
+    };
+    fields = po_opt_field(po_s("prompt_cache_key"), po_opt_str_json(request.prompt_cache_key), fields);
+    let explicit_now: PoExplicit = po_explicit_of_request(request);
+    let ttl_fields: Vec<JsonField> = po_cache_openai_ttl_fields(&explicit_now, request.cache);
+    let i: i64 = 0;
+    while i < len(ttl_fields) { fields.push(ttl_fields[i]); i = i + 1; }
+    fields = po_opt_field(po_s("verbosity"), po_opt_str_json(request.verbosity), fields);
+    fields = po_opt_field(po_s("service_tier"), po_opt_str_json(request.service_tier), fields);
+    if len(request.tools) > 0 {
+        fields = po_opt_field(po_s("parallel_tool_calls"), po_opt_bool_json(request.parallel_tool_calls), fields);
+    };
+    if request.groq {
+        let gpt_oss: bool = po_contains_sub(po_lowercase(request.model), po_s("gpt-oss"));
+        let format: Option<Str> = request.reasoning_format;
+        match format {
+            Some(f) => { },
+            None => {
+                let has_include: bool = match request.include_reasoning {
+                    Some(b) => { true }, None => { false }
+                };
+                if !has_include && !gpt_oss { format = Some(po_s("parsed")); };
+            }
+        }
+        fields = po_opt_field(po_s("reasoning_format"), po_opt_str_json(format), fields);
+        fields = po_opt_field(po_s("include_reasoning"), po_opt_bool_json(request.include_reasoning), fields);
+        fields = po_opt_field(po_s("user"), po_opt_str_json(request.user), fields);
+    };
+    match request.metadata {
+        Some(pairs) => {
+            let inner: Vec<JsonField> = Vec::new();
+            let j: i64 = 0;
+            while j < len(pairs) {
+                match pairs[j].value {
+                    Json::Text(v) => { inner.push(po_field1(pairs[j].key, Json::Text(v))); },
+                    _ => { inner.push(po_field1(pairs[j].key, po_clone(&pairs[j].value))); }
+                }
+                j = j + 1;
+            }
+            fields.push(po_field1(po_s("metadata"), Json::Obj(inner)));
+        },
+        None => { }
+    }
+    fields = po_opt_field(po_s("safety_identifier"), po_opt_str_json(request.safety_identifier), fields);
+    return po_json_ok(Json::Obj(fields));
+}
+
+// ---- error classification face (Provider_error injected) ----
+
+struct PoPeScript {
+    problem: Str,
+    code: Option<Str>,
+    retry_after_ms: Option<i64>,
+}
+
+fn po_lower_headers(headers: &Vec<PoHeader>) -> Vec<PoHeader> {
+    let out: Vec<PoHeader> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        out.push(PoHeader { name: po_lowercase(headers[i].name), value: headers[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+struct PoClassifyArgs {
+    message: Str,
+    status: Option<i64>,
+    code: Option<Str>,
+    raw_body: Option<Str>,
+    url: Option<Str>,
+    headers: Option<Vec<PoHeader>>,
+    retry_after_ms: Option<i64>,
+    cause: Option<Str>,
+}
+
+// script stands in for classify_provider_failure's reason +
+// problem_of_reason (oracle stub mirrors); the wiring (http
+// context build, code fallback, body retention) is ported.
+fn po_classify(script: &PoPeScript, args: &PoClassifyArgs) -> PoError {
+    let http: Option<PoHttp> = None;
+    match args.status {
+        Some(status) => {
+            match args.headers {
+                Some(headers) => {
+                    let url: Str = match args.url { Some(u) => { u }, None => { str_empty() } };
+                    http = Some(PoHttp {
+                        url: url, status: status, headers: po_lower_headers(&headers),
+                    });
+                },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    let code: Option<Str> = match script.code {
+        Some(c) => { Some(c) },
+        None => { args.code }
+    };
+    return PoError {
+        message: args.message, problem: script.problem, status: args.status,
+        code: code, retry_after_ms: script.retry_after_ms, body: args.raw_body,
+        http: http, cause: args.cause,
+    };
+}
+
+fn po_with_http(error: PoError, url: Str, status: i64, headers: &Vec<PoHeader>) -> PoError {
+    let kept_status: Option<i64> = match error.status {
+        Some(s) => { Some(s) },
+        None => { Some(status) }
+    };
+    return PoError {
+        message: error.message, problem: error.problem, status: kept_status,
+        code: error.code, retry_after_ms: error.retry_after_ms, body: error.body,
+        http: Some(PoHttp { url: url, status: status, headers: po_lower_headers(headers) }),
+        cause: error.cause,
+    };
+}
+
+// ---- stream parser ----
+
+struct PoToolState {
+    id: Option<Str>,
+    name: Option<Str>,
+    input: Str,
+    started: bool,
+    custom: bool,
+}
+
+struct PoToolEntry {
+    index: i64,
+    state: PoToolState,
+}
+
+struct PoParser {
+    metadata_key: Str,
+    custom_tools: Vec<AfCustomEntry>,
+    require_finish_reason: bool,
+    include_raw: bool,
+    text_open: bool,
+    reasoning_open: bool,
+    reasoning_text_observed: bool,
+    refused: bool,
+    tools: Vec<PoToolEntry>,
+    latest_tool_index: Option<i64>,
+    next_tool_index: i64,
+    usage: Option<PoUsage>,
+    finish: Option<PoFinish>,
+    finished: bool,
+    pe_script: PoPeScript,
+}
+
+fn po_create_parser(metadata_key: Str, require_finish_reason: bool, include_raw: bool, custom_tools: Vec<AfCustomEntry>, pe_script: PoPeScript) -> PoParser {
+    return PoParser {
+        metadata_key: metadata_key, custom_tools: custom_tools,
+        require_finish_reason: require_finish_reason, include_raw: include_raw,
+        text_open: false, reasoning_open: false, reasoning_text_observed: false,
+        refused: false, tools: Vec::new(), latest_tool_index: None,
+        next_tool_index: 0, usage: None, finish: None, finished: false,
+        pe_script: pe_script,
+    };
+}
+
+struct PoFinishReasonResult {
+    ok: bool,
+    reason: i64,
+    error: PoError,
+}
+
+fn po_map_finish_reason(raw: Str) -> PoFinishReasonResult {
+    if str_equal(raw, po_s("stop")) || str_equal(raw, po_s("end")) {
+        return PoFinishReasonResult { ok: true, reason: 0, error: po_error_simple(str_empty(), str_empty()) };
+    };
+    if str_equal(raw, po_s("length")) || str_equal(raw, po_s("model_context_window_exceeded")) {
+        return PoFinishReasonResult { ok: true, reason: 1, error: po_error_simple(str_empty(), str_empty()) };
+    };
+    if str_equal(raw, po_s("content_filter")) || str_equal(raw, po_s("sensitive")) {
+        return PoFinishReasonResult { ok: true, reason: 3, error: po_error_simple(str_empty(), str_empty()) };
+    };
+    if str_equal(raw, po_s("function_call")) || str_equal(raw, po_s("tool_calls")) {
+        return PoFinishReasonResult { ok: true, reason: 2, error: po_error_simple(str_empty(), str_empty()) };
+    };
+    if str_equal(raw, po_s("error")) {
+        return PoFinishReasonResult {
+            ok: false, reason: 0,
+            error: po_error_simple(po_s("Provider reported an error (finish_reason: error)"), po_s("unknown")),
+        };
+    };
+    if str_equal(raw, po_s("network_error")) {
+        return PoFinishReasonResult {
+            ok: false, reason: 0,
+            error: po_error_simple(po_s("Provider reported a network error (finish_reason: network_error)"), po_s("internal")),
+        };
+    };
+    return PoFinishReasonResult { ok: true, reason: 5, error: po_error_simple(str_empty(), str_empty()) };
+}
+
+fn po_sum_tokens(a: Option<u64>, b: Option<u64>, c: Option<u64>) -> Option<u64> {
+    let present: bool = false;
+    let sum: f64 = 0.0;
+    match a { Some(v) => { present = true; sum = sum + f64_from_bits(v); }, None => { } }
+    match b { Some(v) => { present = true; sum = sum + f64_from_bits(v); }, None => { } }
+    match c { Some(v) => { present = true; sum = sum + f64_from_bits(v); }, None => { } }
+    if present { return Some(f64_to_bits(sum)); };
+    return None;
+}
+
+struct PoBilling {
+    cost_usd: Option<u64>,
+    cost_source: Option<Str>,
+}
+
+fn po_is_finite(f: f64) -> bool {
+    let bits: u64 = f64_to_bits(f);
+    return ((bits >> 52) & 2047) != 2047;
+}
+
+fn po_reported_billing(cost: Option<u64>, copilot_nano_aiu: Option<u64>) -> PoBilling {
+    match cost {
+        Some(bits) => {
+            let c: f64 = f64_from_bits(bits);
+            if po_is_finite(c) && c >= 0.0 {
+                return PoBilling { cost_usd: Some(bits), cost_source: Some(po_s("provider")) };
+            };
+        },
+        None => { }
+    }
+    match copilot_nano_aiu {
+        Some(bits) => {
+            let nano: f64 = f64_from_bits(bits);
+            if po_is_finite(nano) && nano >= 0.0 {
+                return PoBilling {
+                    cost_usd: Some(f64_to_bits(nano / 100000000000.0)),
+                    cost_source: Some(po_s("provider")),
+                };
+            };
+        },
+        None => { }
+    }
+    let no_cost: Option<u64> = None;
+    let no_source: Option<Str> = None;
+    return PoBilling { cost_usd: no_cost, cost_source: no_source };
+}
+
+fn po_detail_float(usage: &Json, details_name: Str, field_name: Str, fallback_name: Str) -> Option<u64> {
+    let result: Option<u64> = None;
+    let found: bool = false;
+    match po_field(details_name, usage) {
+        Some(d) => {
+            match po_float_field(field_name, &d) {
+                Some(v) => { result = Some(v); found = true; },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    if found { return result; };
+    return po_float_field(fallback_name, usage);
+}
+
+fn po_map_usage(usage_json: Option<Json>) -> Option<PoUsage> {
+    let usage: Json = match usage_json {
+        Some(u) => { u },
+        None => { return None; }
+    };
+    match usage {
+        Json::Null => { return None; },
+        _ => { }
+    }
+    let input: Option<u64> = po_float_field(po_s("prompt_tokens"), &usage);
+    let completion: Option<u64> = po_float_field(po_s("completion_tokens"), &usage);
+    let cached: Option<u64> = po_detail_float(&usage, po_s("prompt_tokens_details"), po_s("cached_tokens"), po_s("prompt_cache_hit_tokens"));
+    match cached {
+        Some(v) => { },
+        None => {
+            match po_float_field(po_s("cached_tokens"), &usage) {
+                Some(v) => { cached = Some(v); },
+                None => { cached = po_float_field(po_s("cache_read_input_tokens"), &usage); }
+            }
+        }
+    }
+    let cache_write: Option<u64> = po_detail_float(&usage, po_s("prompt_tokens_details"), po_s("cache_write_tokens"), po_s("cache_created_input_tokens"));
+    let reasoning: Option<u64> = po_detail_float(&usage, po_s("completion_tokens_details"), po_s("reasoning_tokens"), po_s("reasoning_tokens"));
+    let total: Option<u64> = po_float_field(po_s("total_tokens"), &usage);
+    let output: Option<u64> = completion;
+    match completion {
+        Some(c) => {
+            match reasoning {
+                Some(r) => {
+                    match total {
+                        Some(t) => {
+                            match po_sum_tokens(input, completion, reasoning) {
+                                Some(s) => {
+                                    if f64_from_bits(t) == f64_from_bits(s) {
+                                        output = Some(f64_to_bits(f64_from_bits(c) + f64_from_bits(r)));
+                                    };
+                                },
+                                None => { }
+                            }
+                        },
+                        None => { }
+                    }
+                },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    let non_cached: Option<u64> = None;
+    match input {
+        Some(i) => {
+            let sub: f64 = match po_sum_tokens(cached, cache_write, None) {
+                Some(s) => { f64_from_bits(s) },
+                None => { 0.0 }
+            };
+            non_cached = Some(f64_to_bits(af_fmax(0.0, f64_from_bits(i) - sub)));
+        },
+        None => { }
+    }
+    let copilot: Option<u64> = None;
+    match po_field(po_s("copilot_usage"), &usage) {
+        Some(cu) => { copilot = po_float_field(po_s("total_nano_aiu"), &cu); },
+        None => { }
+    }
+    let billing: PoBilling = po_reported_billing(po_float_field(po_s("cost"), &usage), copilot);
+    let total_tokens: Option<u64> = total;
+    match total {
+        Some(t) => { },
+        None => { total_tokens = po_sum_tokens(input, output, None); }
+    }
+    let result: PoUsage = po_empty_usage();
+    result.input_tokens = input;
+    result.output_tokens = output;
+    result.non_cached_input_tokens = non_cached;
+    result.cache_read_input_tokens = cached;
+    result.cache_write_input_tokens = cache_write;
+    result.reasoning_tokens = reasoning;
+    result.total_tokens = total_tokens;
+    result.cost_usd = billing.cost_usd;
+    result.cost_source = billing.cost_source;
+    return Some(result);
+}
+
+struct PoReasoningDelta {
+    has: bool,
+    name: Str,
+    text: Str,
+}
+
+fn po_reasoning_delta(delta: &Json) -> PoReasoningDelta {
+    let names: Vec<Str> = Vec::new();
+    names.push(po_s("reasoning_content"));
+    names.push(po_s("reasoning"));
+    names.push(po_s("reasoning_text"));
+    let i: i64 = 0;
+    while i < len(names) {
+        match po_string_field(names[i], delta) {
+            Some(text) => {
+                if text.len > 0 {
+                    return PoReasoningDelta { has: true, name: names[i], text: text };
+                };
+            },
+            None => { }
+        }
+        i = i + 1;
+    }
+    return PoReasoningDelta { has: false, name: str_empty(), text: str_empty() };
+}
+
+fn po_reasoning_detail_text(delta: &Json, hide_summary: bool) -> Option<Str> {
+    let result: Option<Str> = None;
+    match po_field(po_s("reasoning_details"), delta) {
+        Some(value) => {
+            match value {
+                Json::Arr(items) => {
+                    let text: Str = str_empty();
+                    let any: bool = false;
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        let piece: Option<Str> = None;
+                        match po_string_field(po_s("type"), &items[i]) {
+                            Some(t) => {
+                                if str_equal(t, po_s("reasoning.text")) {
+                                    piece = po_string_field(po_s("text"), &items[i]);
+                                } else if str_equal(t, po_s("reasoning.summary")) {
+                                    piece = po_string_field(po_s("summary"), &items[i]);
+                                } else if str_equal(t, po_s("summary")) && !hide_summary {
+                                    piece = po_string_field(po_s("summary"), &items[i]);
+                                };
+                            },
+                            None => { }
+                        }
+                        match piece {
+                            Some(p) => {
+                                if p.len > 0 { text = str_cat(text, p); any = true; };
+                            },
+                            None => { }
+                        }
+                        i = i + 1;
+                    }
+                    if any { result = Some(text); };
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    return result;
+}
+
+fn po_convert_json_t_items(items: &Vec<JsonT>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) { out.push(po_convert_json_t(&items[i])); i = i + 1; }
+    return out;
+}
+
+fn po_convert_json_t_fields(fields: &Vec<JsonTField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: po_convert_json_t(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+// finish_tool_events' local convert (Number fallback keeps text).
+fn po_convert_json_t(j: &JsonT) -> Json {
+    return match j {
+        JsonT::JNull => { Json::Null },
+        JsonT::JBool(b) => { Json::Bool(b) },
+        JsonT::JNumber(text) => {
+            match po_int_of_string_opt(text) {
+                Some(i) => { Json::Int(i) },
+                None => {
+                    match po_float_of_string_opt(text) {
+                        Some(bits) => { Json::Float(bits) },
+                        None => { Json::Text(text) }
+                    }
+                }
+            }
+        },
+        JsonT::JString(s) => { Json::Text(s) },
+        JsonT::JArray(items) => { let its: Vec<JsonT> = items; Json::Arr(po_convert_json_t_items(&its)) },
+        JsonT::JObject(fields) => { let fs: Vec<JsonTField> = fields; Json::Obj(po_convert_json_t_fields(&fs)) }
+    };
+}
+
+struct PoCloseInfo {
+    events: Vec<PoEvent>,
+    raw: Str,
+    native: Option<Vec<JsonField>>,
+}
+
+fn po_finish_custom_close(parser: &PoParser, tool: &PoToolState, id: Str, name: Str) -> PoCloseInfo {
+    let idx: i64 = po_find_custom(&parser.custom_tools, name);
+    let field: Str = po_s("input");
+    if idx >= 0 { field = parser.custom_tools[idx].custom.field; };
+    let streamed: Option<Str> = None;
+    match jsonm_parse(str_cat(tool.input, af_stream_end())) {
+        Some(value) => {
+            match json_find(field, &value) {
+                Some(found) => {
+                    match found {
+                        JsonT::JString(text) => { streamed = Some(text); },
+                        _ => { }
+                    }
+                },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    let dummy: AfCustom = AfCustom {
+        field: po_s("input"), format: af_format_empty(), has_options: false,
+        options: af_options_empty(),
+    };
+    let custom_ref: AfCustom = dummy;
+    if idx >= 0 { custom_ref = parser.custom_tools[idx].custom; };
+    let raw_text: Str = match streamed { Some(t) => { t }, None => { str_empty() } };
+    let parsed: AfParsed = af_parse(idx >= 0, &custom_ref, raw_text);
+    let native: Option<Vec<JsonField>> = None;
+    if parsed.has_header {
+        let inner: Vec<JsonField> = Vec::new();
+        inner.push(po_field1(po_s("header"), Json::Text(parsed.header)));
+        let outer: Vec<JsonField> = Vec::new();
+        outer.push(po_field1(parser.metadata_key, Json::Obj(inner)));
+        native = Some(outer);
+    };
+    let events: Vec<PoEvent> = Vec::new();
+    let delta: PoEvent = po_event_empty(7);
+    delta.id = id;
+    delta.name = name;
+    delta.text = Some(af_stream_end());
+    events.push(delta);
+    return PoCloseInfo { events: events, raw: parsed.input, native: native };
+}
+
+fn po_clone_native(native: &Option<Vec<JsonField>>) -> Option<Vec<JsonField>> {
+    return match native {
+        Some(fields) => { let fs: Vec<JsonField> = fields; Some(po_clone_fields(&fs)) },
+        None => { None }
+    };
+}
+
+fn po_finish_tool_events(parser: &PoParser, tool: &PoToolState) -> Vec<PoEvent> {
+    let id: Str = match tool.id { Some(v) => { v }, None => { str_empty() } };
+    let name: Str = match tool.name { Some(v) => { v }, None => { str_empty() } };
+    let close_events: Vec<PoEvent> = Vec::new();
+    let raw: Str = tool.input;
+    let native: Option<Vec<JsonField>> = None;
+    if tool.custom {
+        let close: PoCloseInfo = po_finish_custom_close(parser, tool, id, name);
+        close_events = close.events;
+        raw = close.raw;
+        native = close.native;
+    };
+    let state: Vec<AtEntry> = at_start(Vec::new(), po_s("0"), id, name, raw, false);
+    let finished: AtStepResult = at_finish(state, po_s("0"), None);
+    let events: Vec<PoEvent> = close_events;
+    if !finished.ok {
+        let end_event: PoEvent = po_event_empty(8);
+        end_event.id = id; end_event.name = name; end_event.native = native;
+        events.push(end_event);
+        let error_event: PoEvent = po_event_empty(9);
+        error_event.id = id; error_event.name = name; error_event.raw = raw;
+        events.push(error_event);
+        return events;
+    };
+    let i: i64 = 0;
+    while i < len(finished.events) {
+        let ev: AtEvent = finished.events[i];
+        if ev.kind == 2 {
+            let e: PoEvent = po_event_empty(8);
+            e.id = ev.id; e.name = ev.name; e.native = po_clone_native(&native);
+            events.push(e);
+        } else if ev.kind == 3 {
+            let e: PoEvent = po_event_empty(9);
+            e.id = ev.id; e.name = ev.name; e.raw = ev.raw;
+            events.push(e);
+        } else if ev.kind == 4 {
+            let e: PoEvent = po_event_empty(10);
+            e.id = ev.id; e.name = ev.name;
+            e.input = po_convert_json_t(&ev.input);
+            if ev.provider_executed { e.provider_executed = Some(true); };
+            e.native = po_clone_native(&native);
+            events.push(e);
+        } else if ev.kind == 0 {
+            let e: PoEvent = po_event_empty(6);
+            e.id = ev.id; e.name = ev.name;
+            events.push(e);
+        } else if ev.kind == 1 {
+            let e: PoEvent = po_event_empty(7);
+            e.id = ev.id; e.name = ev.name; e.text = Some(ev.text);
+            events.push(e);
+        };
+        i = i + 1;
+    }
+    return events;
+}
+
+fn po_sorted_tools(parser: &PoParser) -> Vec<PoToolState> {
+    let entries: Vec<PoToolEntry> = parser.tools;
+    let i: i64 = 1;
+    while i < len(entries) {
+        let key: PoToolEntry = entries[i];
+        let j: i64 = i - 1;
+        while j >= 0 && entries[j].index > key.index {
+            entries[j + 1] = entries[j];
+            j = j - 1;
+        }
+        entries[j + 1] = key;
+        i = i + 1;
+    }
+    let out: Vec<PoToolState> = Vec::new();
+    i = 0;
+    while i < len(entries) { out.push(entries[i].state); i = i + 1; }
+    return out;
+}
+
+fn po_finish_events(parser: &PoParser) -> PoEventsResult {
+    let has_finish: bool = match parser.finish { Some(f) => { true }, None => { false } };
+    if !has_finish && parser.require_finish_reason {
+        return po_events_err(po_error_simple(
+            po_s("OpenAI Chat stream ended without finish_reason"),
+            po_s("incomplete-stream")));
+    };
+    let incomplete_tools: bool = false;
+    match parser.finish {
+        Some(f) => {
+            if f.reason == 1 || f.reason == 3 { incomplete_tools = true; };
+        },
+        None => { }
+    }
+    let sorted: Vec<PoToolState> = po_sorted_tools(parser);
+    if !incomplete_tools {
+        let i: i64 = 0;
+        while i < len(sorted) {
+            let missing_id: bool = match sorted[i].id { Some(v) => { false }, None => { true } };
+            let missing_name: bool = match sorted[i].name { Some(v) => { false }, None => { true } };
+            if missing_id || missing_name {
+                return po_events_err(po_error_simple(
+                    po_s("OpenAI Chat tool call delta is missing id or name"),
+                    po_s("invalid-output")));
+            };
+            i = i + 1;
+        }
+    };
+    let events: Vec<PoEvent> = Vec::new();
+    let tools: Vec<PoToolState> = if incomplete_tools { Vec::new() } else { sorted };
+    let has_tool_calls: bool = len(tools) > 0;
+    if parser.reasoning_open {
+        let e: PoEvent = po_event_empty(5);
+        e.id = po_s("reasoning-0");
+        events.push(e);
+        parser.reasoning_open = false;
+    };
+    let i: i64 = 0;
+    while i < len(tools) {
+        let tool_events: Vec<PoEvent> = po_finish_tool_events(parser, &tools[i]);
+        let j: i64 = 0;
+        while j < len(tool_events) { events.push(tool_events[j]); j = j + 1; }
+        i = i + 1;
+    }
+    parser.tools = Vec::new();
+    if parser.text_open {
+        let e: PoEvent = po_event_empty(2);
+        e.id = po_s("text-0");
+        events.push(e);
+        parser.text_open = false;
+    };
+    let finish: PoFinish = PoFinish { reason: 0, detail: None, raw: None };
+    match parser.finish {
+        Some(f) => {
+            finish = f;
+            if f.reason == 0 && has_tool_calls { finish.reason = 2; };
+        },
+        None => {
+            finish.reason = if has_tool_calls { 2 } else { 0 };
+        }
+    }
+    if parser.refused && finish.reason == 0 {
+        finish.reason = 3;
+        finish.raw = Some(po_s("refusal"));
+    };
+    let finish_event: PoEvent = po_event_empty(11);
+    finish_event.finish = finish;
+    finish_event.usage = parser.usage;
+    events.push(finish_event);
+    parser.finished = true;
+    return po_events_ok(events);
+}
+
+fn po_find_tool_entry(parser: &PoParser, index: i64) -> i64 {
+    let i: i64 = 0;
+    while i < len(parser.tools) {
+        if parser.tools[i].index == index { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn po_tool_delta_index(parser: &PoParser, tool_json: &Json, position: i64, delta_count: i64) -> i64 {
+    match po_int_field(po_s("index"), tool_json) {
+        Some(i) => { return i; },
+        None => { }
+    }
+    let incoming_id: Option<Str> = None;
+    match po_string_field(po_s("id"), tool_json) {
+        Some(id) => {
+            if id.len > 0 { incoming_id = Some(id); };
+        },
+        None => { }
+    }
+    match incoming_id {
+        Some(id) => {
+            let i: i64 = 0;
+            while i < len(parser.tools) {
+                match parser.tools[i].state.id {
+                    Some(existing) => {
+                        if str_equal(existing, id) { return parser.tools[i].index; };
+                    },
+                    None => { }
+                }
+                i = i + 1;
+            }
+        },
+        None => { }
+    }
+    let fallback: i64 = position;
+    if delta_count <= 1 {
+        match parser.latest_tool_index {
+            Some(latest) => { fallback = latest; },
+            None => { }
+        }
+    };
+    match incoming_id {
+        Some(id) => {
+            let entry_pos: i64 = po_find_tool_entry(parser, fallback);
+            if entry_pos >= 0 {
+                match parser.tools[entry_pos].state.id {
+                    Some(existing) => {
+                        if !str_equal(existing, id) {
+                            return parser.next_tool_index;
+                        };
+                    },
+                    None => { }
+                }
+            };
+        },
+        None => { }
+    }
+    return fallback;
+}
+
+fn po_step_tool_delta(parser: &PoParser, tool_json: &Json, position: i64, delta_count: i64, events: &Vec<PoEvent>) {
+    let index: i64 = po_tool_delta_index(parser, tool_json, position, delta_count);
+    parser.latest_tool_index = Some(index);
+    if index + 1 > parser.next_tool_index {
+        parser.next_tool_index = index + 1;
+    };
+    let entry_pos: i64 = po_find_tool_entry(parser, index);
+    if entry_pos < 0 {
+        parser.tools.push(PoToolEntry {
+            index: index,
+            state: PoToolState {
+                id: None, name: None, input: str_empty(),
+                started: false, custom: false,
+            },
+        });
+        entry_pos = len(parser.tools) - 1;
+    };
+    let tool: PoToolState = parser.tools[entry_pos].state;
+    match po_string_field(po_s("id"), tool_json) {
+        Some(id) => {
+            if id.len > 0 {
+                match tool.id {
+                    Some(existing) => { },
+                    None => { tool.id = Some(id); }
+                }
+            };
+        },
+        None => { }
+    }
+    let function_json: Json = match po_field(po_s("function"), tool_json) {
+        Some(v) => { v },
+        None => { Json::Obj(Vec::new()) }
+    };
+    let custom_json: Option<Json> = po_field(po_s("custom"), tool_json);
+    let name_value: Option<Str> = po_string_field(po_s("name"), &function_json);
+    match name_value {
+        Some(n) => { },
+        None => {
+            match custom_json {
+                Some(cj) => { name_value = po_string_field(po_s("name"), &cj); },
+                None => { }
+            }
+        }
+    }
+    match name_value {
+        Some(name) => {
+            if name.len > 0 {
+                match tool.name {
+                    Some(existing) => { },
+                    None => { tool.name = Some(name); }
+                }
+            };
+        },
+        None => { }
+    }
+    let fragment: Str = str_empty();
+    match custom_json {
+        Some(cj) => {
+            let raw: Str = match po_string_field(po_s("input"), &cj) {
+                Some(v) => { v },
+                None => { str_empty() }
+            };
+            if tool.custom {
+                fragment = af_stream_delta(raw);
+            } else {
+                tool.custom = true;
+                let dummy: AfCustom = AfCustom {
+                    field: po_s("input"), format: af_format_empty(),
+                    has_options: false, options: af_options_empty(),
+                };
+                let custom_ref: AfCustom = dummy;
+                let has_custom: bool = false;
+                match tool.name {
+                    Some(name) => {
+                        let idx: i64 = po_find_custom(&parser.custom_tools, name);
+                        if idx >= 0 {
+                            has_custom = true;
+                            custom_ref = parser.custom_tools[idx].custom;
+                        };
+                    },
+                    None => { }
+                }
+                fragment = af_stream_start(has_custom, &custom_ref, raw);
+            };
+        },
+        None => {
+            fragment = match po_string_field(po_s("arguments"), &function_json) {
+                Some(v) => { v },
+                None => { str_empty() }
+            };
+        }
+    }
+    let has_id_name: bool = false;
+    let id: Str = str_empty();
+    let name: Str = str_empty();
+    match tool.id {
+        Some(v) => {
+            match tool.name {
+                Some(n) => { has_id_name = true; id = v; name = n; },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    if has_id_name {
+        if !tool.started {
+            tool.started = true;
+            let e: PoEvent = po_event_empty(6);
+            e.id = id; e.name = name;
+            events.push(e);
+        };
+        if fragment.len > 0 {
+            tool.input = str_cat(tool.input, fragment);
+            let e: PoEvent = po_event_empty(7);
+            e.id = id; e.name = name; e.text = Some(fragment);
+            events.push(e);
+        };
+    } else {
+        tool.input = str_cat(tool.input, fragment);
+    };
+    parser.tools[entry_pos] = PoToolEntry { index: index, state: tool };
+}
+
+fn po_tool_delta_has_content(tool_json: &Json) -> bool {
+    match po_string_field(po_s("id"), tool_json) {
+        Some(id) => { if id.len > 0 { return true; }; },
+        None => { }
+    }
+    let function_json: Option<Json> = po_field(po_s("function"), tool_json);
+    match function_json {
+        Some(fj) => {
+            match po_string_field(po_s("name"), &fj) {
+                Some(name) => { if name.len > 0 { return true; }; },
+                None => { }
+            }
+            match po_string_field(po_s("arguments"), &fj) {
+                Some(args) => { if args.len > 0 { return true; }; },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    match po_field(po_s("custom"), tool_json) {
+        Some(cj) => {
+            match po_string_field(po_s("input"), &cj) {
+                Some(input) => { if input.len > 0 { return true; }; },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    return false;
+}
+
+fn po_step_error_event(parser: &PoParser, error_json: &Json, payload: Str) -> PoEventsResult {
+    let message: Str = match po_string_field(po_s("message"), error_json) {
+        Some(m) => { m },
+        None => { str_empty() }
+    };
+    let code: Option<Str> = None;
+    let status: Option<i64> = None;
+    match po_field(po_s("code"), error_json) {
+        Some(c) => {
+            match c {
+                Json::Text(s) => { code = Some(s); },
+                Json::Int(i) => { status = Some(i); },
+                Json::Float(bits) => { status = Some(af_int_of_float(f64_from_bits(bits))); },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    let args: PoClassifyArgs = PoClassifyArgs {
+        message: message, status: status, code: code,
+        raw_body: Some(payload), url: None, headers: None,
+        retry_after_ms: None, cause: None,
+    };
+    return po_events_err(po_classify(&parser.pe_script, &args));
+}
+
+fn po_step_delta_text(parser: &PoParser, delta: &Json, events: &Vec<PoEvent>) {
+    let scalar: PoReasoningDelta = po_reasoning_delta(delta);
+    let observed: bool = parser.reasoning_text_observed || scalar.has;
+    parser.reasoning_text_observed = observed;
+    let reasoning_text: Option<Str> = po_reasoning_detail_text(delta, observed);
+    match reasoning_text {
+        Some(t) => { },
+        None => {
+            if scalar.has { reasoning_text = Some(scalar.text); };
+        }
+    }
+    match reasoning_text {
+        Some(text) => {
+            if !parser.reasoning_open {
+                let e: PoEvent = po_event_empty(3);
+                e.id = po_s("reasoning-0");
+                events.push(e);
+                parser.reasoning_open = true;
+            };
+            let e: PoEvent = po_event_empty(4);
+            e.id = po_s("reasoning-0");
+            e.text = Some(text);
+            events.push(e);
+        },
+        None => { }
+    }
+    match po_string_field(po_s("content"), delta) {
+        Some(text) => {
+            if text.len > 0 {
+                if !parser.text_open {
+                    let e: PoEvent = po_event_empty(0);
+                    e.id = po_s("text-0");
+                    events.push(e);
+                    parser.text_open = true;
+                };
+                let e: PoEvent = po_event_empty(1);
+                e.id = po_s("text-0");
+                e.text = Some(text);
+                events.push(e);
+            };
+        },
+        None => { }
+    }
+    match po_string_field(po_s("refusal"), delta) {
+        Some(text) => {
+            if text.len > 0 {
+                if !parser.text_open {
+                    let e: PoEvent = po_event_empty(0);
+                    e.id = po_s("text-0");
+                    events.push(e);
+                    parser.text_open = true;
+                };
+                let e: PoEvent = po_event_empty(1);
+                e.id = po_s("text-0");
+                e.text = Some(text);
+                events.push(e);
+                parser.refused = true;
+            };
+        },
+        None => { }
+    }
+}
+
+fn po_step_inner(parser: &PoParser, payload: Str) -> PoEventsResult {
+    if str_equal(payload, po_s("[DONE]")) {
+        return po_finish_events(parser);
+    };
+    let json: Json = match po_parse_json_opt(payload) {
+        Some(j) => { j },
+        None => {
+            return po_events_err(po_error_simple(
+                po_s("Invalid openai-chat stream event"), po_s("unknown")));
+        }
+    };
+    return match po_field(po_s("error"), &json) {
+        Some(error_value) => {
+            match error_value {
+                Json::Obj(fields) => {
+                    let error_json: Json = Json::Obj(fields);
+                    po_step_error_event(parser, &error_json, payload)
+                },
+                Json::Null => { po_step_choice(parser, &json, payload) },
+                _ => {
+                    let error: PoError = po_error_simple(
+                        po_s("Invalid openai-chat stream event"),
+                        po_s("invalid-output"));
+                    error.body = Some(payload);
+                    po_events_err(error)
+                }
+            }
+        },
+        None => { po_step_choice(parser, &json, payload) }
+    };
+}
+
+fn po_step_choice(parser: &PoParser, json: &Json, payload: Str) -> PoEventsResult {
+    let choice: Option<Json> = None;
+    match po_field(po_s("choices"), json) {
+        Some(choices) => {
+            match choices {
+                Json::Arr(items) => {
+                    if len(items) > 0 { choice = Some(po_clone(&items[0])); };
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    let usage: Option<PoUsage> = po_map_usage(po_field(po_s("usage"), json));
+    match usage {
+        Some(u) => { },
+        None => {
+            match choice {
+                Some(c) => { usage = po_map_usage(po_field(po_s("usage"), &c)); },
+                None => { }
+            }
+        }
+    }
+    match usage {
+        Some(u) => { parser.usage = Some(u); },
+        None => { }
+    }
+    let had_finish: bool = match parser.finish { Some(f) => { true }, None => { false } };
+    let raw_finish: Option<Str> = None;
+    match choice {
+        Some(c) => { raw_finish = po_string_field(po_s("finish_reason"), &c); },
+        None => { }
+    }
+    match raw_finish {
+        Some(raw) => {
+            let mapped: PoFinishReasonResult = po_map_finish_reason(raw);
+            if !mapped.ok { return po_events_err(mapped.error); };
+            if !had_finish {
+                let native_raw: Str = raw;
+                match choice {
+                    Some(c) => {
+                        match po_string_field(po_s("native_finish_reason"), &c) {
+                            Some(n) => { native_raw = n; },
+                            None => { }
+                        }
+                    },
+                    None => { }
+                }
+                parser.finish = Some(PoFinish {
+                    reason: mapped.reason, detail: None, raw: Some(native_raw),
+                });
+            };
+        },
+        None => { }
+    }
+    let events: Vec<PoEvent> = Vec::new();
+    let delta: Json = Json::Obj(Vec::new());
+    match choice {
+        Some(c) => {
+            match po_field(po_s("delta"), &c) {
+                Some(d) => { delta = d; },
+                None => { }
+            }
+        },
+        None => { }
+    }
+    po_step_delta_text(parser, &delta, &events);
+    let tool_deltas: Vec<Json> = Vec::new();
+    match po_field(po_s("tool_calls"), &delta) {
+        Some(value) => {
+            match value {
+                Json::Arr(items) => { tool_deltas = items; },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    if had_finish {
+        let i: i64 = 0;
+        while i < len(tool_deltas) {
+            if po_tool_delta_has_content(&tool_deltas[i]) {
+                let error: PoError = po_error_simple(
+                    po_s("OpenAI Chat received content after the finish reason"),
+                    po_s("invalid-output"));
+                error.body = Some(payload);
+                return po_events_err(error);
+            };
+            i = i + 1;
+        }
+    };
+    let i: i64 = 0;
+    while i < len(tool_deltas) {
+        po_step_tool_delta(parser, &tool_deltas[i], i, len(tool_deltas), &events);
+        i = i + 1;
+    }
+    return po_events_ok(events);
+}
+
+fn po_step(parser: &PoParser, payload: Str) -> PoEventsResult {
+    return po_with_raw(parser.include_raw, payload, po_step_inner(parser, payload));
+}
+
+fn po_parse_sse(metadata_key: Str, require_finish_reason: bool, include_raw: bool, custom_tools: Vec<AfCustomEntry>, pe_script: PoPeScript, body: Str) -> PoEventsResult {
+    let parser: PoParser = po_create_parser(
+        metadata_key, require_finish_reason, include_raw, custom_tools, pe_script);
+    let framing: PoFraming = po_parse_all(true, body);
+    if framing.raised {
+        return po_events_err(po_framing_error(framing.message));
+    };
+    let acc: Vec<PoEvent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(framing.payloads) {
+        let result: PoEventsResult = po_step(&parser, framing.payloads[i]);
+        if !result.ok { return result; };
+        let j: i64 = 0;
+        while j < len(result.events) { acc.push(result.events[j]); j = j + 1; }
+        i = i + 1;
+    }
+    if parser.finished { return po_events_ok(acc); };
+    let finished: PoEventsResult = po_finish_events(&parser);
+    if !finished.ok { return finished; };
+    let j: i64 = 0;
+    while j < len(finished.events) { acc.push(finished.events[j]); j = j + 1; }
+    return po_events_ok(acc);
+}
