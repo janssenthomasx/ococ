@@ -1,0 +1,926 @@
+// Differential harness for ai_async_tools. Mirrors
+// ai_async_tools_oracle.ml line for line. Builders use &Vec
+// push helpers to stay under the fn-size guard.
+
+@import "../src/ai_async_tools.sla"
+
+fn bool_str(b: bool) -> Str {
+    if b { return str_from_string("true"); };
+    return str_from_string("false");
+}
+
+fn line(s: Str) {
+    str_println(s);
+}
+
+fn render_part(part: &AtPart) -> Str {
+    let kind: i64 = at_part_kind_ref(part);
+    if kind == 0 {
+        return str_cat(str_cat(str_from_string("text["), at_part_text_ref(part)), str_from_string("]"));
+    };
+    if kind == 1 {
+        return render_call(part);
+    };
+    return render_result(part);
+}
+
+fn render_call(part: &AtPart) -> Str {
+    let c: AtToolCall = at_part_call_ref(part);
+    let out: Str = str_cat(str_from_string("call("), c.id);
+    out = str_cat(str_cat(out, str_from_string(",")), c.name);
+    out = str_cat(str_cat(out, str_from_string(",")), json_t_to_string(c.input));
+    out = str_cat(str_cat(out, str_from_string(",")), opt_str(c.native_item_id));
+    out = str_cat(str_cat(out, str_from_string(",")), bool_str(c.native_async));
+    return str_cat(out, str_from_string(")"));
+}
+
+fn render_result(part: &AtPart) -> Str {
+    let r: AtToolResult = at_part_result_ref(part);
+    let out: Str = str_cat(str_from_string("result("), r.id);
+    out = str_cat(str_cat(out, str_from_string(",")), r.name);
+    out = str_cat(str_cat(out, str_from_string(",")), json_t_to_string(r.result));
+    out = str_cat(str_cat(out, str_from_string(",")), r.result_type);
+    out = str_cat(str_cat(out, str_from_string(",")), bool_str(r.running));
+    return str_cat(out, str_from_string(")"));
+}
+
+fn opt_str(v: Option<Str>) -> Str {
+    match v {
+        Some(s) => { return s; },
+        None => { return str_from_string("-"); }
+    };
+}
+
+fn render_message(m: &AtMessage) -> Str {
+    let out: Str = str_cat(m.role, str_from_string(":["));
+    let i: u64 = 0;
+    while i < m.content.len() {
+        if i > 0 { out = str_cat(out, str_from_string("|")); };
+        out = str_cat(out, render_part(&m.content[i]));
+        i = i + 1;
+    };
+    return str_cat(out, str_from_string("]"));
+}
+
+fn render_messages(ms: &Vec<AtMessage>) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < ms.len() {
+        if i > 0 { out = str_cat(out, str_from_string(";")); };
+        out = str_cat(out, render_message(&ms[i]));
+        i = i + 1;
+    };
+    return out;
+}
+
+fn render_tool(entry: &AtToolEntry) -> Str {
+    if at_entry_is_ns_ref(entry) {
+        return render_ns(entry);
+    };
+    return render_plain_tool(entry);
+}
+
+fn render_plain_tool(entry: &AtToolEntry) -> Str {
+    let t: AtTool = at_entry_tool_ref(entry);
+    let out: Str = str_cat(str_from_string("tool("), t.name);
+    out = str_cat(str_cat(out, str_from_string(",")), t.description);
+    out = str_cat(str_cat(out, str_from_string(",")), json_t_to_string(t.input_schema));
+    out = str_cat(str_cat(out, str_from_string(",")), async_str(t.async_flag));
+    return str_cat(out, str_from_string(")"));
+}
+
+fn render_ns(entry: &AtToolEntry) -> Str {
+    let ns: AtNamespace = at_entry_ns_ref(entry);
+    let out: Str = str_cat(str_cat(str_from_string("ns("), ns.name), str_from_string(",["));
+    let i: u64 = 0;
+    while i < ns.tools.len() {
+        if i > 0 { out = str_cat(out, str_from_string("|")); };
+        out = str_cat(out, render_tool(&ns.tools[i]));
+        i = i + 1;
+    };
+    return str_cat(out, str_from_string("])"));
+}
+
+fn async_str(v: Option<bool>) -> Str {
+    match v {
+        Some(b) => {
+            if b { return str_from_string("some-true"); };
+            return str_from_string("some-false");
+        },
+        None => { return str_from_string("none"); }
+    };
+}
+
+fn render_tools(ts: &Vec<AtToolEntry>) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < ts.len() {
+        if i > 0 { out = str_cat(out, str_from_string(";")); };
+        out = str_cat(out, render_tool(&ts[i]));
+        i = i + 1;
+    };
+    return out;
+}
+
+// --- builders ---
+
+fn add_text(v: &Vec<AtPart>, s: Str) {
+    v.push(AtPart::AtText(s));
+}
+
+fn add_call(v: &Vec<AtPart>, id: Str, name: Str, input: JsonT) {
+    v.push(AtPart::AtToolCall(AtToolCall {
+        id: id,
+        name: name,
+        input: input,
+        native_item_id: None,
+        native_async: false,
+    }));
+}
+
+fn add_call_native(v: &Vec<AtPart>, id: Str, name: Str, input: JsonT, item_id: Str) {
+    v.push(AtPart::AtToolCall(AtToolCall {
+        id: id,
+        name: name,
+        input: input,
+        native_item_id: Some(item_id),
+        native_async: true,
+    }));
+}
+
+fn add_call_async(v: &Vec<AtPart>, id: Str, name: Str, input: JsonT) {
+    v.push(AtPart::AtToolCall(AtToolCall {
+        id: id,
+        name: name,
+        input: input,
+        native_item_id: None,
+        native_async: true,
+    }));
+}
+
+fn add_result(v: &Vec<AtPart>, id: Str, name: Str, res: JsonT) {
+    v.push(AtPart::AtToolResult(AtToolResult {
+        id: id,
+        name: name,
+        result: res,
+        result_type: str_from_string("text"),
+        running: false,
+    }));
+}
+
+fn add_result_running(v: &Vec<AtPart>, id: Str, name: Str, res: JsonT) {
+    v.push(AtPart::AtToolResult(AtToolResult {
+        id: id,
+        name: name,
+        result: res,
+        result_type: str_from_string("text"),
+        running: true,
+    }));
+}
+
+fn add_result_typed(v: &Vec<AtPart>, id: Str, name: Str, res: JsonT, result_type: Str) {
+    v.push(AtPart::AtToolResult(AtToolResult {
+        id: id,
+        name: name,
+        result: res,
+        result_type: result_type,
+        running: false,
+    }));
+}
+
+fn add_msg(v: &Vec<AtMessage>, role: Str, content: &Vec<AtPart>) {
+    v.push(at_make_message(role, content));
+}
+
+fn add_tool(v: &Vec<AtToolEntry>, name: Str) {
+    v.push(AtToolEntry::AtToolEntryTool(AtTool {
+        name: name,
+        description: str_cat(str_from_string("d-"), name),
+        input_schema: schema_obj(),
+        async_flag: None,
+    }));
+}
+
+fn add_tool_async(v: &Vec<AtToolEntry>, name: Str, flag: bool) {
+    v.push(AtToolEntry::AtToolEntryTool(AtTool {
+        name: name,
+        description: str_cat(str_from_string("d-"), name),
+        input_schema: schema_obj(),
+        async_flag: Some(flag),
+    }));
+}
+
+fn add_ns(v: &Vec<AtToolEntry>, name: Str, tools: &Vec<AtToolEntry>) {
+    v.push(AtToolEntry::AtToolEntryNamespace(AtNamespace {
+        name: name,
+        tools: at_clone_tools(tools),
+    }));
+}
+
+fn schema_obj() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: str_from_string("type"), value: JsonT::JString(str_from_string("object")) });
+    return JsonT::JObject(fields);
+}
+
+fn jstr(s: Str) -> JsonT {
+    return JsonT::JString(s);
+}
+
+fn jnum(n: i64) -> JsonT {
+    return JsonT::JNumber(at_int_to_string(n));
+}
+
+fn jobj1(k: Str, v: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: k, value: v });
+    return JsonT::JObject(fields);
+}
+
+fn jobj2(k1: Str, v1: JsonT, k2: Str, v2: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: k1, value: v1 });
+    fields.push(JsonTField { key: k2, value: v2 });
+    return JsonT::JObject(fields);
+}
+
+fn jarr1(a: JsonT) -> JsonT {
+    let v: Vec<JsonT> = Vec::new();
+    v.push(a);
+    return JsonT::JArray(v);
+}
+
+fn jarr3(a: JsonT, b: JsonT, c: JsonT) -> JsonT {
+    let v: Vec<JsonT> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return JsonT::JArray(v);
+}
+
+fn fold_case(name: Str, messages: &Vec<AtMessage>) {
+    let folded: Vec<AtMessage> = at_fold_results_ref(messages);
+    line(str_cat(str_cat(name, str_from_string(" ")), render_messages(&folded)));
+}
+
+fn norm_case(name: Str, messages: &Vec<AtMessage>) {
+    let normalized: Vec<AtMessage> = at_normalize_ref(messages);
+    line(str_cat(str_cat(name, str_from_string(" ")), render_messages(&normalized)));
+}
+
+fn apply_case(name: Str, enabled: bool, tools: &Vec<AtToolEntry>, declared: &Vec<AtToolEntry>, messages: &Vec<AtMessage>) {
+    let r: AtApplyResult = at_apply_async_tools(enabled, tools, declared, messages);
+    let out: Str = str_cat(str_cat(name, str_from_string(" tools=")), render_tools(&r.tools));
+    out = str_cat(str_cat(out, str_from_string(" messages=")), render_messages(&r.messages));
+    line(out);
+}
+
+fn resp_case(name: Str, enabled: bool, messages: &Vec<AtMessage>) {
+    line(str_cat(str_cat(name, str_from_string(" ")), json_t_to_string(JsonT::JArray(at_responses_input_ref(enabled, messages)))));
+}
+
+fn anth_case(name: Str, messages: &Vec<AtMessage>) {
+    line(str_cat(str_cat(name, str_from_string(" ")), json_t_to_string(JsonT::JArray(at_anthropic_messages_ref(messages)))));
+}
+
+fn native_case(name: Str, item: JsonT) {
+    let n: AtNative = at_native_of_responses_item(item);
+    let out: Str = str_cat(str_cat(name, str_from_string(" id=")), opt_str(n.item_id));
+    out = str_cat(str_cat(out, str_from_string(" async=")), bool_str(n.async_flag));
+    line(out);
+}
+
+fn settings_flag(flag: bool) -> Option<JsonT> {
+    return Some(jobj1(str_from_string("compatibility"), jobj1(str_from_string("supportsAsyncTools"), JsonT::JBool(flag))));
+}
+
+fn strs1(a: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn join_names(names: Vec<Str>) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < names.len() {
+        if i > 0 { out = str_cat(out, str_from_string("|")); };
+        out = str_cat(out, names[i]);
+        i = i + 1;
+    };
+    return out;
+}
+
+fn mark_case(name: Str, async_names: Vec<Str>, running_ids: Vec<Str>, body: JsonT) {
+    line(str_cat(str_cat(name, str_from_string(" ")), json_t_to_string(at_mark_responses_body(async_names, running_ids, body))));
+}
+
+fn main() {
+    main_a();
+    main_b();
+    main_c();
+    main_d();
+}
+
+fn main_a() {
+    let out: Str = str_from_string("enabled ");
+    out = str_cat(str_cat(out, bool_str(at_async_tools_enabled(true, true))), str_from_string(" "));
+    out = str_cat(str_cat(out, bool_str(at_async_tools_enabled(true, false))), str_from_string(" "));
+    out = str_cat(str_cat(out, bool_str(at_async_tools_enabled(false, true))), str_from_string(" "));
+    out = str_cat(out, bool_str(at_async_tools_enabled(false, false)));
+    line(out);
+    has_async_line();
+    ordinary_line();
+    fold_none();
+    fold_basic();
+    fold_still_running();
+    fold_dup_final();
+    fold_dup_running();
+    fold_final_first();
+}
+
+fn has_async_line() {
+    let empty: Vec<AtToolEntry> = Vec::new();
+    let plain: Vec<AtToolEntry> = Vec::new();
+    add_tool(&plain, str_from_string("a"));
+    let somefalse: Vec<AtToolEntry> = Vec::new();
+    add_tool_async(&somefalse, str_from_string("a"), false);
+    let inner: Vec<AtToolEntry> = Vec::new();
+    add_tool_async(&inner, str_from_string("x"), true);
+    let mid: Vec<AtToolEntry> = Vec::new();
+    add_ns(&mid, str_from_string("m"), &inner);
+    let nested: Vec<AtToolEntry> = Vec::new();
+    add_ns(&nested, str_from_string("n"), &mid);
+    let nsempty: Vec<AtToolEntry> = Vec::new();
+    add_ns(&nsempty, str_from_string("n"), &empty);
+    let out: Str = str_from_string("has_async empty=");
+    out = str_cat(str_cat(out, bool_str(at_has_async_ref(&empty))), str_from_string(" plain="));
+    out = str_cat(str_cat(out, bool_str(at_has_async_ref(&plain))), str_from_string(" somefalse="));
+    out = str_cat(str_cat(out, bool_str(at_has_async_ref(&somefalse))), str_from_string(" nested="));
+    out = str_cat(str_cat(out, bool_str(at_has_async_ref(&nested))), str_from_string(" nsempty="));
+    out = str_cat(out, bool_str(at_has_async_ref(&nsempty)));
+    line(out);
+}
+
+fn ordinary_line() {
+    let inner: Vec<AtToolEntry> = Vec::new();
+    add_tool_async(&inner, str_from_string("c"), false);
+    add_tool(&inner, str_from_string("d"));
+    let tools: Vec<AtToolEntry> = Vec::new();
+    add_tool_async(&tools, str_from_string("a"), true);
+    add_tool(&tools, str_from_string("b"));
+    add_ns(&tools, str_from_string("n"), &inner);
+    let ordinary: Vec<AtToolEntry> = at_ordinary_ref(&tools);
+    line(str_cat(str_from_string("ordinary "), render_tools(&ordinary)));
+}
+
+fn fold_none() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_call(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result(&c2, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("out")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    fold_case(str_from_string("fold_none"), &ms);
+}
+
+fn fold_basic() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_call(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result_running(&c2, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("running")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_text(&c3, str_from_string("thinking"));
+    add_msg(&ms, str_from_string("assistant"), &c3);
+    let c4: Vec<AtPart> = Vec::new();
+    add_result(&c4, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("final")));
+    add_msg(&ms, str_from_string("tool"), &c4);
+    fold_case(str_from_string("fold_basic"), &ms);
+}
+
+fn fold_still_running() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_call(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result_running(&c2, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("running")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    fold_case(str_from_string("fold_still_running"), &ms);
+}
+
+fn fold_dup_final() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_result_running(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("running")));
+    add_msg(&ms, str_from_string("tool"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result(&c2, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("final1")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_result(&c3, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("final2")));
+    add_msg(&ms, str_from_string("tool"), &c3);
+    fold_case(str_from_string("fold_dup_final"), &ms);
+}
+
+fn fold_dup_running() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_result_running(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("run1")));
+    add_msg(&ms, str_from_string("tool"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result_running(&c2, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("run2")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    fold_case(str_from_string("fold_dup_running"), &ms);
+}
+
+fn fold_final_first() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_result(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("early")));
+    add_msg(&ms, str_from_string("tool"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result_running(&c2, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("running")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_result(&c3, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("late")));
+    add_msg(&ms, str_from_string("tool"), &c3);
+    fold_case(str_from_string("fold_final_first"), &ms);
+}
+
+fn main_b() {
+    fold_merge_assistants();
+    fold_no_merge_user();
+    fold_tool_text_kept();
+    fold_multi();
+    fold_system_between();
+    apply_cases();
+}
+
+fn fold_merge_assistants() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_text(&c1, str_from_string("a1"));
+    add_call(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result_running(&c2, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("running")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_result(&c3, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("final")));
+    add_msg(&ms, str_from_string("tool"), &c3);
+    let c4: Vec<AtPart> = Vec::new();
+    add_result(&c4, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("dup")));
+    add_msg(&ms, str_from_string("tool"), &c4);
+    let c5: Vec<AtPart> = Vec::new();
+    add_text(&c5, str_from_string("a2"));
+    add_msg(&ms, str_from_string("assistant"), &c5);
+    fold_case(str_from_string("fold_merge_assistants"), &ms);
+}
+
+fn fold_no_merge_user() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_text(&c1, str_from_string("a1"));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result_running(&c2, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("running")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_result(&c3, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("dup")));
+    add_msg(&ms, str_from_string("tool"), &c3);
+    let c4: Vec<AtPart> = Vec::new();
+    add_text(&c4, str_from_string("u1"));
+    add_msg(&ms, str_from_string("user"), &c4);
+    let c5: Vec<AtPart> = Vec::new();
+    add_text(&c5, str_from_string("a2"));
+    add_msg(&ms, str_from_string("assistant"), &c5);
+    fold_case(str_from_string("fold_no_merge_user"), &ms);
+}
+
+fn fold_tool_text_kept() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_result_running(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("running")));
+    add_msg(&ms, str_from_string("tool"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_text(&c2, str_from_string("note"));
+    add_result(&c2, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("final")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    fold_case(str_from_string("fold_tool_text_kept"), &ms);
+}
+
+fn fold_multi() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_result_running(&c1, str_from_string("c1"), str_from_string("t1"), jstr(str_from_string("r1")));
+    add_result_running(&c1, str_from_string("c2"), str_from_string("t2"), jstr(str_from_string("r2")));
+    add_result(&c1, str_from_string("c3"), str_from_string("t3"), jstr(str_from_string("plain")));
+    add_msg(&ms, str_from_string("tool"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result(&c2, str_from_string("c2"), str_from_string("t2"), jstr(str_from_string("f2")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_text(&c3, str_from_string("sys"));
+    add_msg(&ms, str_from_string("system"), &c3);
+    let c4: Vec<AtPart> = Vec::new();
+    add_result(&c4, str_from_string("c1"), str_from_string("t1"), jstr(str_from_string("f1")));
+    add_msg(&ms, str_from_string("tool"), &c4);
+    fold_case(str_from_string("fold_multi"), &ms);
+}
+
+fn fold_system_between() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_text(&c1, str_from_string("a1"));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result_running(&c2, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("running")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_result(&c3, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("dup")));
+    add_msg(&ms, str_from_string("tool"), &c3);
+    let c4: Vec<AtPart> = Vec::new();
+    add_text(&c4, str_from_string("sys"));
+    add_msg(&ms, str_from_string("system"), &c4);
+    let c5: Vec<AtPart> = Vec::new();
+    add_text(&c5, str_from_string("a2"));
+    add_msg(&ms, str_from_string("assistant"), &c5);
+    fold_case(str_from_string("fold_system_between"), &ms);
+}
+
+fn apply_cases() {
+    apply_one(str_from_string("apply_enabled"), true, true, true, true);
+    apply_one(str_from_string("apply_disabled_clean"), false, false, false, false);
+    apply_one(str_from_string("apply_disabled_declared"), false, true, true, false);
+    apply_one(str_from_string("apply_disabled_running"), false, true, false, true);
+}
+
+fn apply_one(name: Str, enabled: bool, tools_async: bool, declared_async: bool, running: bool) {
+    let tools: Vec<AtToolEntry> = Vec::new();
+    if tools_async {
+        add_tool_async(&tools, str_from_string("a"), true);
+    } else {
+        add_tool(&tools, str_from_string("a"));
+    };
+    let declared: Vec<AtToolEntry> = Vec::new();
+    if declared_async {
+        add_tool_async(&declared, str_from_string("a"), true);
+    } else {
+        add_tool(&declared, str_from_string("a"));
+    };
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    if running {
+        add_result_running(&c1, str_from_string("c1"), str_from_string("a"), jstr(str_from_string("r")));
+    } else {
+        add_result(&c1, str_from_string("c1"), str_from_string("a"), jstr(str_from_string("r")));
+    };
+    add_msg(&ms, str_from_string("tool"), &c1);
+    apply_case(name, enabled, &tools, &declared, &ms);
+}
+
+fn main_c() {
+    norm_empty();
+    norm_missing_end();
+    norm_missing_before_user();
+    norm_running_answers();
+    norm_dup_call();
+    norm_two_calls();
+    norm_unknown_result();
+    norm_tool_then_assistant();
+    result_output_line();
+    responses_tools_lines();
+}
+
+fn norm_empty() {
+    let ms: Vec<AtMessage> = Vec::new();
+    norm_case(str_from_string("norm_empty"), &ms);
+}
+
+fn norm_missing_end() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_call(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    norm_case(str_from_string("norm_missing_end"), &ms);
+}
+
+fn norm_missing_before_user() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_call(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_text(&c2, str_from_string("hi"));
+    add_msg(&ms, str_from_string("user"), &c2);
+    norm_case(str_from_string("norm_missing_before_user"), &ms);
+}
+
+fn norm_running_answers() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_call(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result_running(&c2, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("running")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_result(&c3, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("final")));
+    add_msg(&ms, str_from_string("tool"), &c3);
+    let c4: Vec<AtPart> = Vec::new();
+    add_text(&c4, str_from_string("hi"));
+    add_msg(&ms, str_from_string("user"), &c4);
+    norm_case(str_from_string("norm_running_answers"), &ms);
+}
+
+fn norm_dup_call() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_call(&c1, str_from_string("c1"), str_from_string("t1"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_call(&c2, str_from_string("c1"), str_from_string("t2"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c2);
+    norm_case(str_from_string("norm_dup_call"), &ms);
+}
+
+fn norm_two_calls() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_call(&c1, str_from_string("c1"), str_from_string("t1"), jstr(str_from_string("in")));
+    add_call(&c1, str_from_string("c2"), str_from_string("t2"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result(&c2, str_from_string("c2"), str_from_string("t2"), jstr(str_from_string("out")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_text(&c3, str_from_string("next"));
+    add_msg(&ms, str_from_string("assistant"), &c3);
+    norm_case(str_from_string("norm_two_calls_one_result"), &ms);
+}
+
+fn norm_unknown_result() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_call(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result(&c2, str_from_string("c9"), str_from_string("x"), jstr(str_from_string("out")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_text(&c3, str_from_string("hi"));
+    add_msg(&ms, str_from_string("user"), &c3);
+    norm_case(str_from_string("norm_unknown_result"), &ms);
+}
+
+fn norm_tool_then_assistant() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_call(&c1, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result(&c2, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("out")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_call(&c3, str_from_string("c2"), str_from_string("t"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c3);
+    let c4: Vec<AtPart> = Vec::new();
+    add_result(&c4, str_from_string("c2"), str_from_string("t"), jstr(str_from_string("out")));
+    add_msg(&ms, str_from_string("tool"), &c4);
+    norm_case(str_from_string("norm_tool_then_assistant"), &ms);
+}
+
+fn mk_result(res: JsonT, result_type: Str) -> AtToolResult {
+    return AtToolResult {
+        id: str_from_string("c"),
+        name: str_from_string("t"),
+        result: res,
+        result_type: result_type,
+        running: false,
+    };
+}
+
+fn result_output_line() {
+    let out: Str = str_from_string("result_output ");
+    out = str_cat(str_cat(out, at_result_output(mk_result(jstr(str_from_string("plain")), str_from_string("text")))), str_from_string("|"));
+    out = str_cat(str_cat(out, at_result_output(mk_result(jobj1(str_from_string("k"), jnum(1)), str_from_string("text")))), str_from_string("|"));
+    out = str_cat(str_cat(out, at_result_output(mk_result(jnum(7), str_from_string("error")))), str_from_string("|"));
+    out = str_cat(str_cat(out, at_result_output(mk_result(jstr(str_from_string("quoted")), str_from_string("json")))), str_from_string("|"));
+    out = str_cat(out, at_result_output(mk_result(jarr1(jstr(str_from_string("a"))), str_from_string("content"))));
+    line(out);
+}
+
+fn responses_tools_lines() {
+    let inner: Vec<AtToolEntry> = Vec::new();
+    add_tool(&inner, str_from_string("d"));
+    let tools: Vec<AtToolEntry> = Vec::new();
+    add_tool_async(&tools, str_from_string("a"), true);
+    add_tool_async(&tools, str_from_string("b"), false);
+    add_tool(&tools, str_from_string("c"));
+    add_ns(&tools, str_from_string("n"), &inner);
+    line(str_cat(str_from_string("responses_tools_enabled "), json_t_to_string(JsonT::JArray(at_responses_tools_ref(true, &tools)))));
+    let tools2: Vec<AtToolEntry> = Vec::new();
+    add_tool_async(&tools2, str_from_string("a"), true);
+    line(str_cat(str_from_string("responses_tools_disabled "), json_t_to_string(JsonT::JArray(at_responses_tools_ref(false, &tools2)))));
+}
+
+fn main_d() {
+    resp_enabled();
+    resp_disabled();
+    resp_empty();
+    anth_basic();
+    anth_empty_last();
+    anth_empty();
+    anth_single_tool();
+    main_e();
+}
+
+fn resp_enabled() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_text(&c1, str_from_string("sys"));
+    add_msg(&ms, str_from_string("system"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_text(&c2, str_from_string("hi"));
+    add_call(&c2, str_from_string("cx"), str_from_string("t"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("user"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_text(&c3, str_from_string("let me check"));
+    add_call_native(&c3, str_from_string("c1"), str_from_string("t1"), jobj1(str_from_string("q"), jstr(str_from_string("x"))), str_from_string("item1"));
+    add_call(&c3, str_from_string("c2"), str_from_string("t2"), jstr(str_from_string("in2")));
+    add_result(&c3, str_from_string("c9"), str_from_string("t9"), jstr(str_from_string("stray")));
+    add_msg(&ms, str_from_string("assistant"), &c3);
+    let c4: Vec<AtPart> = Vec::new();
+    add_result_running(&c4, str_from_string("c1"), str_from_string("t1"), jstr(str_from_string("running")));
+    add_result(&c4, str_from_string("c2"), str_from_string("t2"), jstr(str_from_string("done")));
+    add_msg(&ms, str_from_string("tool"), &c4);
+    let c5: Vec<AtPart> = Vec::new();
+    add_call(&c5, str_from_string("c3"), str_from_string("t3"), jstr(str_from_string("in3")));
+    add_msg(&ms, str_from_string("assistant"), &c5);
+    let c6: Vec<AtPart> = Vec::new();
+    add_result_running(&c6, str_from_string("c3"), str_from_string("t3"), jstr(str_from_string("running3")));
+    add_msg(&ms, str_from_string("tool"), &c6);
+    resp_case(str_from_string("resp_enabled"), true, &ms);
+}
+
+fn resp_disabled() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_call_async(&c1, str_from_string("c1"), str_from_string("t1"), jstr(str_from_string("in")));
+    add_msg(&ms, str_from_string("assistant"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_result_running(&c2, str_from_string("c1"), str_from_string("t1"), jstr(str_from_string("running")));
+    add_msg(&ms, str_from_string("tool"), &c2);
+    resp_case(str_from_string("resp_disabled"), false, &ms);
+}
+
+fn resp_empty() {
+    let ms: Vec<AtMessage> = Vec::new();
+    resp_case(str_from_string("resp_empty"), true, &ms);
+}
+
+fn anth_basic() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_text(&c1, str_from_string("hi"));
+    add_msg(&ms, str_from_string("user"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_text(&c2, str_from_string("checking"));
+    add_call(&c2, str_from_string("c1"), str_from_string("t"), jobj1(str_from_string("q"), jnum(1)));
+    add_msg(&ms, str_from_string("assistant"), &c2);
+    let c3: Vec<AtPart> = Vec::new();
+    add_result(&c3, str_from_string("c1"), str_from_string("t"), jstr(str_from_string("out")));
+    add_msg(&ms, str_from_string("tool"), &c3);
+    anth_case(str_from_string("anth_basic"), &ms);
+}
+
+fn anth_empty_last() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_text(&c1, str_from_string("hi"));
+    add_msg(&ms, str_from_string("user"), &c1);
+    let c2: Vec<AtPart> = Vec::new();
+    add_msg(&ms, str_from_string("assistant"), &c2);
+    anth_case(str_from_string("anth_empty_last"), &ms);
+}
+
+fn anth_empty() {
+    let ms: Vec<AtMessage> = Vec::new();
+    anth_case(str_from_string("anth_empty"), &ms);
+}
+
+fn anth_single_tool() {
+    let ms: Vec<AtMessage> = Vec::new();
+    let c1: Vec<AtPart> = Vec::new();
+    add_result_typed(&c1, str_from_string("c1"), str_from_string("t"), jarr1(jnum(1)), str_from_string("json"));
+    add_msg(&ms, str_from_string("tool"), &c1);
+    anth_case(str_from_string("anth_single_tool"), &ms);
+}
+
+fn main_e() {
+    native_case(str_from_string("native_full"), jobj2(str_from_string("id"), jstr(str_from_string("item9")), str_from_string("async"), JsonT::JBool(true)));
+    native_case(str_from_string("native_false"), jobj2(str_from_string("id"), jstr(str_from_string("item9")), str_from_string("async"), JsonT::JBool(false)));
+    native_case(str_from_string("native_str_async"), jobj1(str_from_string("async"), jstr(str_from_string("yes"))));
+    native_case(str_from_string("native_num_id"), jobj1(str_from_string("id"), jnum(3)));
+    native_case(str_from_string("native_empty"), JsonT::JObject(Vec::new()));
+    native_case(str_from_string("native_nonobject"), jstr(str_from_string("x")));
+    catalog_line();
+    enabled_for_line();
+    names_lines();
+    main_f();
+}
+
+fn catalog_line() {
+    let out: Str = str_from_string("catalog ");
+    out = str_cat(str_cat(out, async_str(at_catalog_model_async(str_from_string("openai"), str_from_string("gpt-6")))), str_from_string(" "));
+    out = str_cat(str_cat(out, async_str(at_catalog_model_async(str_from_string("openai"), str_from_string("gpt-6-mini")))), str_from_string(" "));
+    out = str_cat(str_cat(out, async_str(at_catalog_model_async(str_from_string("openai"), str_from_string("gpt-5")))), str_from_string(" "));
+    out = str_cat(str_cat(out, async_str(at_catalog_model_async(str_from_string("azure"), str_from_string("gpt-6")))), str_from_string(" "));
+    out = str_cat(out, async_str(at_catalog_model_async(str_from_string("openai"), str_from_string("gpt-"))));
+    line(out);
+}
+
+fn enabled_for_line() {
+    let out: Str = str_from_string("enabled_for ");
+    out = str_cat(str_cat(out, bool_str(at_async_enabled_for_catalog(Some(false), true, str_from_string("openai"), str_from_string("gpt-5"), settings_flag(true)))), str_from_string(" "));
+    out = str_cat(str_cat(out, bool_str(at_async_enabled_for_catalog(Some(true), true, str_from_string("openai"), str_from_string("gpt-6"), settings_flag(false)))), str_from_string(" "));
+    out = str_cat(str_cat(out, bool_str(at_async_enabled_for_catalog(Some(true), true, str_from_string("openai"), str_from_string("gpt-5"), None))), str_from_string(" "));
+    out = str_cat(str_cat(out, bool_str(at_async_enabled_for_catalog(None, true, str_from_string("openai"), str_from_string("gpt-6"), None))), str_from_string(" "));
+    out = str_cat(str_cat(out, bool_str(at_async_enabled_for_catalog(None, false, str_from_string("openai"), str_from_string("gpt-6"), settings_flag(true)))), str_from_string(" "));
+    out = str_cat(out, bool_str(at_async_enabled_for(true, str_from_string("openai"), str_from_string("gpt-6"), Some(jobj1(str_from_string("compatibility"), jobj1(str_from_string("supportsAsyncTools"), jstr(str_from_string("yes"))))))));
+    line(out);
+}
+
+fn names_lines() {
+    line(str_cat(str_from_string("names_array ["), str_cat(join_names(at_async_tool_names_of_settings(Some(jobj1(str_from_string("asyncTools"), jarr3(jstr(str_from_string("a")), jnum(1), jstr(str_from_string("b"))))))), str_from_string("]"))));
+    line(str_cat(str_from_string("names_object ["), str_cat(join_names(at_async_tool_names_of_settings(Some(jobj1(str_from_string("asyncTools"), names_obj())))), str_from_string("]"))));
+    let out: Str = str_from_string("names_other [");
+    out = str_cat(str_cat(out, join_names(at_async_tool_names_of_settings(None))), str_from_string("] ["));
+    out = str_cat(str_cat(out, join_names(at_async_tool_names_of_settings(Some(jobj1(str_from_string("asyncTools"), jstr(str_from_string("a"))))))), str_from_string("] ["));
+    out = str_cat(str_cat(out, join_names(at_async_tool_names_of_settings(Some(jstr(str_from_string("x")))))), str_from_string("]"));
+    line(out);
+}
+
+fn names_obj() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: str_from_string("a"), value: JsonT::JBool(true) });
+    fields.push(JsonTField { key: str_from_string("b"), value: JsonT::JBool(false) });
+    fields.push(JsonTField { key: str_from_string("c"), value: JsonT::JString(str_from_string("yes")) });
+    return JsonT::JObject(fields);
+}
+
+fn main_f() {
+    mark_case(str_from_string("mark_basic"), strs1(str_from_string("a")), strs1(str_from_string("c2")), mark_body());
+    mark_case(str_from_string("mark_nonarray"), strs1(str_from_string("a")), Vec::new(),
+        jobj2(str_from_string("tools"), jstr(str_from_string("x")), str_from_string("input"), JsonT::JObject(Vec::new())));
+    mark_case(str_from_string("mark_nonobject"), strs1(str_from_string("a")), Vec::new(), jstr(str_from_string("body")));
+}
+
+fn mark_body() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: str_from_string("tools"), value: JsonT::JArray(mark_tools()) });
+    fields.push(JsonTField { key: str_from_string("input"), value: JsonT::JArray(mark_items()) });
+    fields.push(JsonTField { key: str_from_string("model"), value: jstr(str_from_string("gpt-6")) });
+    return JsonT::JObject(fields);
+}
+
+fn mark_tools() -> Vec<JsonT> {
+    let tools: Vec<JsonT> = Vec::new();
+    tools.push(jobj2(str_from_string("name"), jstr(str_from_string("a")), str_from_string("type"), jstr(str_from_string("function"))));
+    tools.push(jobj1(str_from_string("name"), jstr(str_from_string("b"))));
+    tools.push(jobj2(str_from_string("name"), jstr(str_from_string("a")), str_from_string("async"), JsonT::JBool(false)));
+    tools.push(jstr(str_from_string("notool")));
+    return tools;
+}
+
+fn mark_items() -> Vec<JsonT> {
+    let items: Vec<JsonT> = Vec::new();
+    mark_items_calls(&items);
+    mark_items_rest(&items);
+    return items;
+}
+
+fn mark_items_calls(items: &Vec<JsonT>) {
+    items.push(mark_item(str_from_string("a"), str_from_string("c1")));
+    items.push(mark_item(str_from_string("b"), str_from_string("c2")));
+    items.push(mark_item(str_from_string("b"), str_from_string("c3")));
+}
+
+fn mark_items_rest(items: &Vec<JsonT>) {
+    items.push(jobj2(str_from_string("type"), jstr(str_from_string("message")), str_from_string("name"), jstr(str_from_string("a"))));
+    items.push(jobj1(str_from_string("type"), jstr(str_from_string("function_call"))));
+    items.push(jnum(5));
+}
+
+fn mark_item(name: Str, call_id: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField { key: str_from_string("type"), value: jstr(str_from_string("function_call")) });
+    fields.push(JsonTField { key: str_from_string("name"), value: jstr(name) });
+    fields.push(JsonTField { key: str_from_string("call_id"), value: jstr(call_id) });
+    return JsonT::JObject(fields);
+}

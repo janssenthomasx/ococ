@@ -1,0 +1,1644 @@
+// Async tools: running-result folding, tool-history
+// normalization, OpenAI Responses and Anthropic Messages
+// lowering of async calls, settings/catalog enablement.
+// Port of lib/ai_async_tools.ml (502 lines). Pure module:
+// Json values use the json crate's JsonT face.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+struct AtToolCall {
+    id: Str,
+    name: Str,
+    input: JsonT,
+    native_item_id: Option<Str>,
+    native_async: bool,
+}
+
+struct AtToolResult {
+    id: Str,
+    name: Str,
+    result: JsonT,
+    result_type: Str,
+    running: bool,
+}
+
+enum AtPart {
+    AtText(Str),
+    AtToolCall(AtToolCall),
+    AtToolResult(AtToolResult),
+}
+
+struct AtMessage {
+    role: Str,
+    content: Vec<AtPart>,
+}
+
+struct AtTool {
+    name: Str,
+    description: Str,
+    input_schema: JsonT,
+    async_flag: Option<bool>,
+}
+
+struct AtNamespace {
+    name: Str,
+    tools: Vec<AtToolEntry>,
+}
+
+enum AtToolEntry {
+    AtToolEntryTool(AtTool),
+    AtToolEntryNamespace(AtNamespace),
+}
+
+struct AtApplyResult {
+    tools: Vec<AtToolEntry>,
+    messages: Vec<AtMessage>,
+}
+
+struct AtNative {
+    item_id: Option<Str>,
+    async_flag: bool,
+}
+
+fn at_int_to_string(n: i64) -> Str {
+    if n == 0 { return str_from_string("0"); };
+    let neg: bool = n < 0;
+    let v: i64 = n;
+    if neg { v = 0 - n; };
+    let digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    };
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: u64 = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    };
+    return str_from_vec(out);
+}
+
+fn at_async_tools_enabled(protocol_async_tools: bool, model_async: bool) -> bool {
+    return protocol_async_tools && model_async;
+}
+
+fn at_has_async(tools: Vec<AtToolEntry>) -> bool {
+    let i: u64 = 0;
+    while i < tools.len() {
+        let entry: AtToolEntry = tools[i];
+        match entry {
+            AtToolEntry::AtToolEntryNamespace(ns) => {
+                if at_has_async(ns.tools) { return true; };
+            },
+            AtToolEntry::AtToolEntryTool(t) => {
+                match t.async_flag {
+                    Some(v) => { return true; },
+                    None => {}
+                };
+            }
+        };
+        i = i + 1;
+    };
+    return false;
+}
+
+fn at_ordinary(tools: Vec<AtToolEntry>) -> Vec<AtToolEntry> {
+    let out: Vec<AtToolEntry> = Vec::new();
+    let i: u64 = 0;
+    while i < tools.len() {
+        out.push(at_ordinary_entry(tools[i]));
+        i = i + 1;
+    };
+    return out;
+}
+
+fn at_entry_is_ns(entry: AtToolEntry) -> bool {
+    match entry {
+        AtToolEntry::AtToolEntryNamespace(ns) => { return true; },
+        AtToolEntry::AtToolEntryTool(t) => { return false; }
+    };
+}
+
+fn at_entry_ns(entry: AtToolEntry) -> AtNamespace {
+    match entry {
+        AtToolEntry::AtToolEntryNamespace(ns) => { return ns; },
+        AtToolEntry::AtToolEntryTool(t) => {
+            return AtNamespace { name: str_empty(), tools: Vec::new() };
+        }
+    };
+}
+
+fn at_entry_tool(entry: AtToolEntry) -> AtTool {
+    match entry {
+        AtToolEntry::AtToolEntryTool(t) => { return t; },
+        AtToolEntry::AtToolEntryNamespace(ns) => {
+            return AtTool {
+                name: str_empty(),
+                description: str_empty(),
+                input_schema: JsonT::JNull,
+                async_flag: None,
+            };
+        }
+    };
+}
+
+fn at_ordinary_entry(entry: AtToolEntry) -> AtToolEntry {
+    if at_entry_is_ns(entry) {
+        let ns: AtNamespace = at_entry_ns(entry);
+        return AtToolEntry::AtToolEntryNamespace(AtNamespace {
+            name: ns.name,
+            tools: at_ordinary(ns.tools),
+        });
+    };
+    return AtToolEntry::AtToolEntryTool(at_ordinary_tool(at_entry_tool(entry)));
+}
+
+fn at_ordinary_tool(t: AtTool) -> AtTool {
+    match t.async_flag {
+        Some(v) => {
+            return AtTool {
+                name: t.name,
+                description: t.description,
+                input_schema: t.input_schema,
+                async_flag: None,
+            };
+        },
+        None => { return t; }
+    };
+}
+
+fn at_str_mem(ids: &Vec<Str>, id: Str) -> bool {
+    let i: u64 = 0;
+    while i < ids.len() {
+        if str_equal(ids[i], id) { return true; };
+        i = i + 1;
+    };
+    return false;
+}
+
+fn at_part_kind(part: AtPart) -> i64 {
+    match part {
+        AtPart::AtText(s) => { return 0; },
+        AtPart::AtToolCall(c) => { return 1; },
+        AtPart::AtToolResult(r) => { return 2; }
+    };
+}
+
+fn at_part_result(part: AtPart) -> AtToolResult {
+    match part {
+        AtPart::AtToolResult(r) => { return r; },
+        _ => {
+            return AtToolResult {
+                id: str_empty(),
+                name: str_empty(),
+                result: JsonT::JNull,
+                result_type: str_empty(),
+                running: false,
+            };
+        }
+    };
+}
+
+fn at_part_call(part: AtPart) -> AtToolCall {
+    match part {
+        AtPart::AtToolCall(c) => { return c; },
+        _ => {
+            return AtToolCall {
+                id: str_empty(),
+                name: str_empty(),
+                input: JsonT::JNull,
+                native_item_id: None,
+                native_async: false,
+            };
+        }
+    };
+}
+
+fn at_part_text(part: AtPart) -> Str {
+    match part {
+        AtPart::AtText(s) => { return s; },
+        _ => { return str_empty(); }
+    };
+}
+
+struct AtFoldScan {
+    running: Vec<Str>,
+    finals: Vec<AtToolResult>,
+}
+
+fn at_fold_scan(messages: &Vec<AtMessage>) -> AtFoldScan {
+    let scan: AtFoldScan = AtFoldScan { running: Vec::new(), finals: Vec::new() };
+    let i: u64 = 0;
+    while i < messages.len() {
+        if str_equal(messages[i].role, str_from_string("tool")) {
+            at_fold_scan_content(&scan, &messages[i].content);
+        };
+        i = i + 1;
+    };
+    return scan;
+}
+
+fn at_fold_scan_content(scan: &AtFoldScan, content: &Vec<AtPart>) {
+    let j: u64 = 0;
+    while j < content.len() {
+        at_fold_scan_part(scan, &content[j]);
+        j = j + 1;
+    };
+}
+
+fn at_fold_scan_part(scan: &AtFoldScan, part: &AtPart) {
+    if at_part_kind_ref(part) == 2 {
+        at_fold_scan_result(scan, part);
+    };
+}
+
+fn at_part_kind_ref(part: &AtPart) -> i64 {
+    match part {
+        AtPart::AtText(s) => { return 0; },
+        AtPart::AtToolCall(c) => { return 1; },
+        AtPart::AtToolResult(r) => { return 2; }
+    };
+}
+
+fn at_part_result_ref(part: &AtPart) -> AtToolResult {
+    match part {
+        AtPart::AtToolResult(r) => { return r; },
+        _ => {
+            return AtToolResult {
+                id: str_empty(),
+                name: str_empty(),
+                result: JsonT::JNull,
+                result_type: str_empty(),
+                running: false,
+            };
+        }
+    };
+}
+
+fn at_fold_scan_result(scan: &AtFoldScan, part: &AtPart) {
+    let r: AtToolResult = at_part_result_ref(part);
+    if r.running {
+        at_fold_scan_running(scan, r.id);
+    } else {
+        at_fold_scan_final(scan, r);
+    };
+}
+
+fn at_fold_scan_running(scan: &AtFoldScan, id: Str) {
+    if !at_str_mem(&scan.running, id) {
+        scan.running.push(id);
+    };
+}
+
+fn at_fold_scan_final(scan: &AtFoldScan, r: AtToolResult) {
+    if at_str_mem(&scan.running, r.id) && !at_finals_has(&scan.finals, r.id) {
+        scan.finals.push(r);
+    };
+}
+
+fn at_finals_has(finals: &Vec<AtToolResult>, id: Str) -> bool {
+    let i: u64 = 0;
+    while i < finals.len() {
+        if str_equal(finals[i].id, id) { return true; };
+        i = i + 1;
+    };
+    return false;
+}
+
+fn at_finals_get(finals: &Vec<AtToolResult>, id: Str) -> Option<AtToolResult> {
+    let i: u64 = 0;
+    while i < finals.len() {
+        if str_equal(finals[i].id, id) {
+            return Some(finals[i]);
+        };
+        i = i + 1;
+    };
+    return None;
+}
+
+fn at_fold_results(messages: Vec<AtMessage>) -> Vec<AtMessage> {
+    let scan: AtFoldScan = at_fold_scan(&messages);
+    if scan.running.len() == 0 {
+        return messages;
+    };
+    return at_fold_run(&messages, &scan);
+}
+
+fn at_fold_run(messages: &Vec<AtMessage>, scan: &AtFoldScan) -> Vec<AtMessage> {
+    let folded: Vec<AtMessage> = Vec::new();
+    let placed: Vec<Str> = Vec::new();
+    let dropped: bool = false;
+    let i: u64 = 0;
+    while i < messages.len() {
+        dropped = at_fold_step(&folded, &placed, dropped, &messages[i], scan);
+        i = i + 1;
+    };
+    return folded;
+}
+
+fn at_fold_step(folded: &Vec<AtMessage>, placed: &Vec<Str>, dropped: bool, message: &AtMessage, scan: &AtFoldScan) -> bool {
+    at_fold_head(folded, dropped, message);
+    if at_is_tool(message) {
+        return at_fold_tool(folded, placed, message, scan);
+    };
+    return false;
+}
+
+fn at_is_tool(message: &AtMessage) -> bool {
+    return str_equal(message.role, str_from_string("tool"));
+}
+
+fn at_fold_head(folded: &Vec<AtMessage>, dropped: bool, message: &AtMessage) {
+    if at_fold_can_merge(folded, dropped, message) {
+        at_fold_merge(folded, message);
+    } else if !at_is_tool(message) {
+        folded.push(at_clone_message(message));
+    };
+}
+
+fn at_clone_message(message: &AtMessage) -> AtMessage {
+    return AtMessage { role: message.role, content: at_clone_content(&message.content) };
+}
+
+fn at_clone_content(content_ref: &Vec<AtPart>) -> Vec<AtPart> {
+    let content: Vec<AtPart> = Vec::new();
+    let j: u64 = 0;
+    while j < content_ref.len() {
+        at_content_push(&content, &content_ref[j]);
+        j = j + 1;
+    };
+    return content;
+}
+
+fn at_content_push(content: &Vec<AtPart>, part: &AtPart) {
+    content.push(at_clone_part(part));
+}
+
+fn at_fold_can_merge(folded: &Vec<AtMessage>, dropped: bool, message: &AtMessage) -> bool {
+    if !str_equal(message.role, str_from_string("assistant")) { return false; };
+    if !dropped { return false; };
+    if folded.len() == 0 { return false; };
+    return str_equal(folded[folded.len() - 1].role, str_from_string("assistant"));
+}
+
+fn at_fold_merge(folded: &Vec<AtMessage>, message: &AtMessage) {
+    let last: u64 = folded.len() - 1;
+    let content: Vec<AtPart> = folded[last].content;
+    let j: u64 = 0;
+    while j < message.content.len() {
+        at_content_push(&content, &message.content[j]);
+        j = j + 1;
+    };
+    folded[last] = AtMessage { role: folded[last].role, content: content };
+}
+
+fn at_fold_tool(folded: &Vec<AtMessage>, placed: &Vec<Str>, message: &AtMessage, scan: &AtFoldScan) -> bool {
+    let content: Vec<AtPart> = at_fold_tool_content(placed, message, scan);
+    if content.len() == 0 {
+        return true;
+    };
+    at_folded_push(folded, message, &content);
+    return false;
+}
+
+fn at_make_message(role: Str, content: &Vec<AtPart>) -> AtMessage {
+    return AtMessage { role: role, content: at_clone_content(content) };
+}
+
+fn at_folded_push(folded: &Vec<AtMessage>, message: &AtMessage, content: &Vec<AtPart>) {
+    folded.push(at_make_message(message.role, content));
+}
+
+fn at_fold_tool_content(placed: &Vec<Str>, message: &AtMessage, scan: &AtFoldScan) -> Vec<AtPart> {
+    let content: Vec<AtPart> = Vec::new();
+    let j: u64 = 0;
+    while j < message.content.len() {
+        at_fold_tool_part(&content, placed, &message.content[j], scan);
+        j = j + 1;
+    };
+    return content;
+}
+
+fn at_fold_tool_part(content: &Vec<AtPart>, placed: &Vec<Str>, part: &AtPart, scan: &AtFoldScan) {
+    if at_part_kind_ref(part) == 2 {
+        at_fold_tool_result(content, placed, part, scan);
+    } else {
+        content.push(at_clone_part(part));
+    };
+}
+
+fn at_clone_part(part: &AtPart) -> AtPart {
+    let kind: i64 = at_part_kind_ref(part);
+    if kind == 0 {
+        return AtPart::AtText(at_part_text_ref(part));
+    };
+    if kind == 1 {
+        return at_clone_call_part(part);
+    };
+    return at_clone_result_part(part);
+}
+
+fn at_clone_call_part(part: &AtPart) -> AtPart {
+    return AtPart::AtToolCall(at_part_call_ref(part));
+}
+
+fn at_clone_result_part(part: &AtPart) -> AtPart {
+    return AtPart::AtToolResult(at_part_result_ref(part));
+}
+
+fn at_part_text_ref(part: &AtPart) -> Str {
+    match part {
+        AtPart::AtText(s) => { return s; },
+        _ => { return str_empty(); }
+    };
+}
+
+fn at_part_call_ref(part: &AtPart) -> AtToolCall {
+    match part {
+        AtPart::AtToolCall(c) => { return c; },
+        _ => {
+            return AtToolCall {
+                id: str_empty(),
+                name: str_empty(),
+                input: JsonT::JNull,
+                native_item_id: None,
+                native_async: false,
+            };
+        }
+    };
+}
+
+fn at_fold_tool_result(content: &Vec<AtPart>, placed: &Vec<Str>, part: &AtPart, scan: &AtFoldScan) {
+    let r: AtToolResult = at_part_result_ref(part);
+    if !at_str_mem(&scan.running, r.id) {
+        at_content_push_result(content, r);
+        return;
+    };
+    at_fold_tool_running(content, placed, scan, r);
+}
+
+fn at_result_part(r: AtToolResult) -> AtPart {
+    return AtPart::AtToolResult(r);
+}
+
+fn at_content_push_result(content: &Vec<AtPart>, r: AtToolResult) {
+    content.push(at_result_part(r));
+}
+
+fn at_fold_tool_running(content: &Vec<AtPart>, placed: &Vec<Str>, scan: &AtFoldScan, r: AtToolResult) {
+    if at_str_mem(placed, r.id) {
+        return;
+    };
+    placed.push(r.id);
+    at_content_push_result(content, at_fold_final(scan, r));
+}
+
+fn at_fold_final(scan: &AtFoldScan, r: AtToolResult) -> AtToolResult {
+    let final: AtToolResult = r;
+    let found: Option<AtToolResult> = at_finals_get(&scan.finals, r.id);
+    match found {
+        Some(f) => { final = f; },
+        None => {}
+    };
+    final.running = false;
+    return final;
+}
+
+fn at_json_kind(j: JsonT) -> i64 {
+    match j {
+        JsonT::JNull => { return 0; },
+        JsonT::JBool(x) => { return 1; },
+        JsonT::JNumber(x) => { return 2; },
+        JsonT::JString(x) => { return 3; },
+        JsonT::JArray(xs) => { return 4; },
+        JsonT::JObject(xs) => { return 5; }
+    };
+}
+
+fn at_json_bool(j: JsonT) -> bool {
+    match j {
+        JsonT::JBool(x) => { return x; },
+        _ => { return false; }
+    };
+}
+
+fn at_json_str(j: JsonT) -> Str {
+    match j {
+        JsonT::JNumber(x) => { return x; },
+        JsonT::JString(x) => { return x; },
+        _ => { return str_empty(); }
+    };
+}
+
+fn at_json_array(j: JsonT) -> Vec<JsonT> {
+    match j {
+        JsonT::JArray(xs) => { return xs; },
+        _ => { return Vec::new(); }
+    };
+}
+
+fn at_json_fields(j: JsonT) -> Vec<JsonTField> {
+    match j {
+        JsonT::JObject(xs) => { return xs; },
+        _ => { return Vec::new(); }
+    };
+}
+
+fn at_json_equal(a: JsonT, b: JsonT) -> bool {
+    let kind: i64 = at_json_kind(a);
+    if kind != at_json_kind(b) { return false; };
+    if kind == 0 { return true; };
+    if kind == 1 { return at_json_bool(a) == at_json_bool(b); };
+    if kind == 2 || kind == 3 { return str_equal(at_json_str(a), at_json_str(b)); };
+    if kind == 4 { return at_json_array_equal(at_json_array(a), at_json_array(b)); };
+    return at_json_fields_equal(at_json_fields(a), at_json_fields(b));
+}
+
+fn at_json_array_equal(xs: Vec<JsonT>, ys: Vec<JsonT>) -> bool {
+    if xs.len() != ys.len() { return false; };
+    let i: u64 = 0;
+    while i < xs.len() {
+        if !at_json_equal(xs[i], ys[i]) { return false; };
+        i = i + 1;
+    };
+    return true;
+}
+
+fn at_json_fields_equal(xs: Vec<JsonTField>, ys: Vec<JsonTField>) -> bool {
+    if xs.len() != ys.len() { return false; };
+    let i: u64 = 0;
+    while i < xs.len() {
+        if !str_equal(xs[i].key, ys[i].key) { return false; };
+        if !at_json_equal(xs[i].value, ys[i].value) { return false; };
+        i = i + 1;
+    };
+    return true;
+}
+
+fn at_part_equal(a: AtPart, b: AtPart) -> bool {
+    if at_part_kind(a) != at_part_kind(b) { return false; };
+    let kind: i64 = at_part_kind(a);
+    if kind == 0 {
+        return str_equal(at_part_text(a), at_part_text(b));
+    };
+    if kind == 1 {
+        let ca: AtToolCall = at_part_call(a);
+        let cb: AtToolCall = at_part_call(b);
+        if !str_equal(ca.id, cb.id) { return false; };
+        if !str_equal(ca.name, cb.name) { return false; };
+        if ca.native_async != cb.native_async { return false; };
+        if !at_opt_str_equal(ca.native_item_id, cb.native_item_id) { return false; };
+        return at_json_equal(ca.input, cb.input);
+    };
+    let ra: AtToolResult = at_part_result(a);
+    let rb: AtToolResult = at_part_result(b);
+    if !str_equal(ra.id, rb.id) { return false; };
+    if !str_equal(ra.name, rb.name) { return false; };
+    if !str_equal(ra.result_type, rb.result_type) { return false; };
+    if ra.running != rb.running { return false; };
+    return at_json_equal(ra.result, rb.result);
+}
+
+fn at_opt_str_equal(a: Option<Str>, b: Option<Str>) -> bool {
+    let a_some: bool = false;
+    let a_val: Str = str_empty();
+    match a {
+        Some(x) => { a_some = true; a_val = x; },
+        None => {}
+    };
+    let b_some: bool = false;
+    let b_val: Str = str_empty();
+    match b {
+        Some(y) => { b_some = true; b_val = y; },
+        None => {}
+    };
+    if a_some != b_some { return false; };
+    if !a_some { return true; };
+    return str_equal(a_val, b_val);
+}
+
+fn at_messages_equal_ref(a: &Vec<AtMessage>, b: &Vec<AtMessage>) -> bool {
+    if a.len() != b.len() { return false; };
+    let i: u64 = 0;
+    while i < a.len() {
+        if !at_message_equal_ref(&a[i], &b[i]) { return false; };
+        i = i + 1;
+    };
+    return true;
+}
+
+fn at_message_equal_ref(a: &AtMessage, b: &AtMessage) -> bool {
+    if !str_equal(a.role, b.role) { return false; };
+    if a.content.len() != b.content.len() { return false; };
+    let j: u64 = 0;
+    while j < a.content.len() {
+        if !at_part_equal_ref(&a.content[j], &b.content[j]) { return false; };
+        j = j + 1;
+    };
+    return true;
+}
+
+fn at_part_equal_ref(a: &AtPart, b: &AtPart) -> bool {
+    if at_part_kind_ref(a) != at_part_kind_ref(b) { return false; };
+    let kind: i64 = at_part_kind_ref(a);
+    if kind == 0 {
+        return str_equal(at_part_text_ref(a), at_part_text_ref(b));
+    };
+    if kind == 1 {
+        return at_call_equal_ref(a, b);
+    };
+    return at_result_equal_ref(a, b);
+}
+
+fn at_call_equal_ref(a: &AtPart, b: &AtPart) -> bool {
+    let ca: AtToolCall = at_part_call_ref(a);
+    let cb: AtToolCall = at_part_call_ref(b);
+    if !str_equal(ca.id, cb.id) { return false; };
+    if !str_equal(ca.name, cb.name) { return false; };
+    if ca.native_async != cb.native_async { return false; };
+    if !at_opt_str_equal(ca.native_item_id, cb.native_item_id) { return false; };
+    return at_json_equal(ca.input, cb.input);
+}
+
+fn at_result_equal_ref(a: &AtPart, b: &AtPart) -> bool {
+    let ra: AtToolResult = at_part_result_ref(a);
+    let rb: AtToolResult = at_part_result_ref(b);
+    if !str_equal(ra.id, rb.id) { return false; };
+    if !str_equal(ra.name, rb.name) { return false; };
+    if !str_equal(ra.result_type, rb.result_type) { return false; };
+    if ra.running != rb.running { return false; };
+    return at_json_equal(ra.result, rb.result);
+}
+
+fn at_has_async_ref(tools: &Vec<AtToolEntry>) -> bool {
+    let i: u64 = 0;
+    while i < tools.len() {
+        if at_entry_has_async(&tools[i]) { return true; };
+        i = i + 1;
+    };
+    return false;
+}
+
+fn at_entry_has_async(entry: &AtToolEntry) -> bool {
+    if at_entry_is_ns_ref(entry) {
+        let ns: AtNamespace = at_entry_ns_ref(entry);
+        return at_has_async_ref(&ns.tools);
+    };
+    let t: AtTool = at_entry_tool_ref(entry);
+    return at_tool_has_async(&t);
+}
+
+fn at_entry_is_ns_ref(entry: &AtToolEntry) -> bool {
+    match entry {
+        AtToolEntry::AtToolEntryNamespace(ns) => { return true; },
+        AtToolEntry::AtToolEntryTool(t) => { return false; }
+    };
+}
+
+fn at_entry_ns_ref(entry: &AtToolEntry) -> AtNamespace {
+    match entry {
+        AtToolEntry::AtToolEntryNamespace(ns) => { return ns; },
+        AtToolEntry::AtToolEntryTool(t) => {
+            return AtNamespace { name: str_empty(), tools: Vec::new() };
+        }
+    };
+}
+
+fn at_entry_tool_ref(entry: &AtToolEntry) -> AtTool {
+    match entry {
+        AtToolEntry::AtToolEntryTool(t) => { return t; },
+        AtToolEntry::AtToolEntryNamespace(ns) => {
+            return AtTool {
+                name: str_empty(),
+                description: str_empty(),
+                input_schema: JsonT::JNull,
+                async_flag: None,
+            };
+        }
+    };
+}
+
+fn at_tool_has_async(t: &AtTool) -> bool {
+    match t.async_flag {
+        Some(v) => { return true; },
+        None => { return false; }
+    };
+}
+
+fn at_messages_equal(a: Vec<AtMessage>, b: Vec<AtMessage>) -> bool {
+    if a.len() != b.len() { return false; };
+    let i: u64 = 0;
+    while i < a.len() {
+        if !str_equal(a[i].role, b[i].role) { return false; };
+        if a[i].content.len() != b[i].content.len() { return false; };
+        let j: u64 = 0;
+        while j < a[i].content.len() {
+            if !at_part_equal(a[i].content[j], b[i].content[j]) { return false; };
+            j = j + 1;
+        };
+        i = i + 1;
+    };
+    return true;
+}
+
+fn at_apply_async_tools(
+    enabled: bool,
+    tools: &Vec<AtToolEntry>,
+    declared: &Vec<AtToolEntry>,
+    messages: &Vec<AtMessage>
+) -> AtApplyResult {
+    if enabled {
+        return at_apply_result(tools, messages);
+    };
+    return at_apply_disabled(tools, declared, messages);
+}
+
+fn at_apply_result(tools: &Vec<AtToolEntry>, messages: &Vec<AtMessage>) -> AtApplyResult {
+    return AtApplyResult {
+        tools: at_clone_tools(tools),
+        messages: at_clone_messages(messages),
+    };
+}
+
+fn at_clone_messages(messages: &Vec<AtMessage>) -> Vec<AtMessage> {
+    let out: Vec<AtMessage> = Vec::new();
+    let i: u64 = 0;
+    while i < messages.len() {
+        at_messages_push_clone(&out, &messages[i]);
+        i = i + 1;
+    };
+    return out;
+}
+
+fn at_messages_push_clone(out: &Vec<AtMessage>, message: &AtMessage) {
+    out.push(at_clone_message(message));
+}
+
+fn at_clone_tools(tools: &Vec<AtToolEntry>) -> Vec<AtToolEntry> {
+    let out: Vec<AtToolEntry> = Vec::new();
+    let i: u64 = 0;
+    while i < tools.len() {
+        at_tools_push_clone(&out, &tools[i]);
+        i = i + 1;
+    };
+    return out;
+}
+
+fn at_tools_push_clone(out: &Vec<AtToolEntry>, entry: &AtToolEntry) {
+    out.push(at_clone_entry(entry));
+}
+
+fn at_clone_entry(entry: &AtToolEntry) -> AtToolEntry {
+    if at_entry_is_ns_ref(entry) {
+        return at_clone_ns_entry(entry);
+    };
+    return at_clone_tool_entry(entry);
+}
+
+fn at_clone_ns_entry(entry: &AtToolEntry) -> AtToolEntry {
+    let ns: AtNamespace = at_entry_ns_ref(entry);
+    return AtToolEntry::AtToolEntryNamespace(AtNamespace {
+        name: ns.name,
+        tools: at_clone_tools(&ns.tools),
+    });
+}
+
+fn at_clone_tool_entry(entry: &AtToolEntry) -> AtToolEntry {
+    return AtToolEntry::AtToolEntryTool(at_entry_tool_ref(entry));
+}
+
+fn at_apply_disabled(
+    tools: &Vec<AtToolEntry>,
+    declared: &Vec<AtToolEntry>,
+    messages: &Vec<AtMessage>
+) -> AtApplyResult {
+    let folded: Vec<AtMessage> = at_fold_results_ref(messages);
+    if at_apply_unchanged(&folded, messages, declared) {
+        return at_apply_result(tools, messages);
+    };
+    return at_apply_folded(tools, folded);
+}
+
+fn at_apply_folded(tools: &Vec<AtToolEntry>, folded: Vec<AtMessage>) -> AtApplyResult {
+    return at_apply_result_ordinary(tools, &folded);
+}
+
+fn at_apply_result_ordinary(tools: &Vec<AtToolEntry>, messages: &Vec<AtMessage>) -> AtApplyResult {
+    return AtApplyResult {
+        tools: at_ordinary_ref(tools),
+        messages: at_clone_messages(messages),
+    };
+}
+
+fn at_ordinary_ref(tools: &Vec<AtToolEntry>) -> Vec<AtToolEntry> {
+    let out: Vec<AtToolEntry> = Vec::new();
+    let i: u64 = 0;
+    while i < tools.len() {
+        at_tools_push_ordinary(&out, &tools[i]);
+        i = i + 1;
+    };
+    return out;
+}
+
+fn at_tools_push_ordinary(out: &Vec<AtToolEntry>, entry: &AtToolEntry) {
+    out.push(at_ordinary_entry_ref(entry));
+}
+
+fn at_ordinary_entry_ref(entry: &AtToolEntry) -> AtToolEntry {
+    if at_entry_is_ns_ref(entry) {
+        return at_ordinary_ns_ref(entry);
+    };
+    return AtToolEntry::AtToolEntryTool(at_ordinary_tool(at_entry_tool_ref(entry)));
+}
+
+fn at_ordinary_ns_ref(entry: &AtToolEntry) -> AtToolEntry {
+    let ns: AtNamespace = at_entry_ns_ref(entry);
+    return AtToolEntry::AtToolEntryNamespace(AtNamespace {
+        name: ns.name,
+        tools: at_ordinary_ref(&ns.tools),
+    });
+}
+
+fn at_fold_results_ref(messages: &Vec<AtMessage>) -> Vec<AtMessage> {
+    let scan: AtFoldScan = at_fold_scan(messages);
+    if scan.running.len() == 0 {
+        return at_clone_messages(messages);
+    };
+    return at_fold_run(messages, &scan);
+}
+
+fn at_apply_unchanged(folded: &Vec<AtMessage>, messages: &Vec<AtMessage>, declared: &Vec<AtToolEntry>) -> bool {
+    if !at_messages_equal_ref(folded, messages) { return false; };
+    return !at_has_async_ref(declared);
+}
+
+struct AtPending {
+    id: Str,
+    name: Str,
+}
+
+fn at_append_missing(pending: Vec<AtPending>, out: &Vec<AtMessage>) -> Vec<AtPending> {
+    if pending.len() > 0 {
+        at_out_push_missing(out, &pending);
+        return Vec::new();
+    };
+    return pending;
+}
+
+fn at_out_push_missing(out: &Vec<AtMessage>, pending: &Vec<AtPending>) {
+    out.push(at_missing_message(pending));
+}
+
+fn at_missing_message(pending: &Vec<AtPending>) -> AtMessage {
+    return AtMessage { role: str_from_string("tool"), content: at_missing_content(pending) };
+}
+
+fn at_missing_content(pending: &Vec<AtPending>) -> Vec<AtPart> {
+    let content: Vec<AtPart> = Vec::new();
+    let i: u64 = 0;
+    while i < pending.len() {
+        at_content_push_missing(&content, &pending[i]);
+        i = i + 1;
+    };
+    return content;
+}
+
+fn at_content_push_missing(content: &Vec<AtPart>, p: &AtPending) {
+    content.push(at_missing_part(p));
+}
+
+fn at_missing_part(p: &AtPending) -> AtPart {
+    return AtPart::AtToolResult(AtToolResult {
+        id: p.id,
+        name: p.name,
+        result: JsonT::JString(str_from_string("Tool result missing")),
+        result_type: str_from_string("error"),
+        running: false,
+    });
+}
+
+fn at_pending_without(pending: Vec<AtPending>, id: Str) -> Vec<AtPending> {
+    let out: Vec<AtPending> = Vec::new();
+    let i: u64 = 0;
+    while i < pending.len() {
+        if !str_equal(pending[i].id, id) {
+            out.push(pending[i]);
+        };
+        i = i + 1;
+    };
+    return out;
+}
+
+fn at_normalize_tool_history(messages: Vec<AtMessage>) -> Vec<AtMessage> {
+    return at_normalize_ref(&messages);
+}
+
+fn at_normalize_ref(messages: &Vec<AtMessage>) -> Vec<AtMessage> {
+    let out: Vec<AtMessage> = Vec::new();
+    let changed: bool = at_normalize_run(messages, &out);
+    if changed {
+        return out;
+    };
+    return at_clone_messages(messages);
+}
+
+fn at_normalize_run(messages: &Vec<AtMessage>, out: &Vec<AtMessage>) -> bool {
+    let pending: Vec<AtPending> = Vec::new();
+    let changed: bool = false;
+    let i: u64 = 0;
+    while i < messages.len() {
+        pending = at_normalize_step(pending, out, &messages[i]);
+        if out.len() > i + 1 { changed = true; };
+        i = i + 1;
+    };
+    let before: u64 = out.len();
+    pending = at_append_missing(pending, out);
+    if out.len() > before { changed = true; };
+    return changed;
+}
+
+fn at_normalize_step(pending: Vec<AtPending>, out: &Vec<AtMessage>, message: &AtMessage) -> Vec<AtPending> {
+    if str_equal(message.role, str_from_string("user"))
+        || str_equal(message.role, str_from_string("assistant")) {
+        pending = at_append_missing(pending, out);
+    };
+    out.push(at_clone_message(message));
+    if str_equal(message.role, str_from_string("assistant")) {
+        return at_norm_calls(pending, &message.content);
+    };
+    if at_is_tool(message) {
+        return at_norm_results(pending, &message.content);
+    };
+    return pending;
+}
+
+fn at_norm_calls(pending: Vec<AtPending>, content: &Vec<AtPart>) -> Vec<AtPending> {
+    let j: u64 = 0;
+    while j < content.len() {
+        pending = at_norm_call(pending, &content[j]);
+        j = j + 1;
+    };
+    return pending;
+}
+
+fn at_norm_call(pending: Vec<AtPending>, part: &AtPart) -> Vec<AtPending> {
+    if at_part_kind_ref(part) == 1 {
+        let c: AtToolCall = at_part_call_ref(part);
+        pending = at_pending_without(pending, c.id);
+        pending.push(AtPending { id: c.id, name: c.name });
+    };
+    return pending;
+}
+
+fn at_norm_results(pending: Vec<AtPending>, content: &Vec<AtPart>) -> Vec<AtPending> {
+    let j: u64 = 0;
+    while j < content.len() {
+        pending = at_norm_result(pending, &content[j]);
+        j = j + 1;
+    };
+    return pending;
+}
+
+fn at_norm_result(pending: Vec<AtPending>, part: &AtPart) -> Vec<AtPending> {
+    if at_part_kind_ref(part) == 2 {
+        let r: AtToolResult = at_part_result_ref(part);
+        return at_pending_without(pending, r.id);
+    };
+    return pending;
+}
+
+fn at_result_output(r: AtToolResult) -> Str {
+    if str_equal(r.result_type, str_from_string("text"))
+        || str_equal(r.result_type, str_from_string("error")) {
+        match r.result {
+            JsonT::JString(s) => { return s; },
+            _ => { return json_t_to_string(r.result); }
+        };
+    };
+    return json_t_to_string(r.result);
+}
+
+fn at_push_str_field(fields: Vec<JsonTField>, key: Str, value: Str) -> Vec<JsonTField> {
+    fields.push(JsonTField { key: key, value: JsonT::JString(value) });
+    return fields;
+}
+
+fn at_responses_tools(enabled: bool, tools: Vec<AtToolEntry>) -> Vec<JsonT> {
+    return at_responses_tools_ref(enabled, &tools);
+}
+
+fn at_responses_tools_ref(enabled: bool, tools: &Vec<AtToolEntry>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: u64 = 0;
+    while i < tools.len() {
+        at_responses_tool_entry(&out, enabled, &tools[i]);
+        i = i + 1;
+    };
+    return out;
+}
+
+fn at_responses_tool_entry(out: &Vec<JsonT>, enabled: bool, entry: &AtToolEntry) {
+    if !at_entry_is_ns_ref(entry) {
+        out.push(at_responses_tool(enabled, at_entry_tool_ref(entry)));
+    };
+}
+
+fn at_responses_tool(enabled: bool, t: AtTool) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = at_push_str_field(fields, str_from_string("type"), str_from_string("function"));
+    fields = at_push_str_field(fields, str_from_string("name"), t.name);
+    fields = at_push_str_field(fields, str_from_string("description"), t.description);
+    fields.push(JsonTField { key: str_from_string("parameters"), value: t.input_schema });
+    if enabled {
+        match t.async_flag {
+            Some(v) => {
+                if v {
+                    fields.push(JsonTField { key: str_from_string("async"), value: JsonT::JBool(true) });
+                };
+            },
+            None => {}
+        };
+    };
+    return JsonT::JObject(fields);
+}
+
+fn at_running_ids(messages: &Vec<AtMessage>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < messages.len() {
+        if at_is_tool(&messages[i]) {
+            at_running_ids_content(&out, &messages[i].content);
+        };
+        i = i + 1;
+    };
+    return out;
+}
+
+fn at_running_ids_content(out: &Vec<Str>, content: &Vec<AtPart>) {
+    let j: u64 = 0;
+    while j < content.len() {
+        at_running_ids_part(out, &content[j]);
+        j = j + 1;
+    };
+}
+
+fn at_running_ids_part(out: &Vec<Str>, part: &AtPart) {
+    if at_part_kind_ref(part) == 2 {
+        let r: AtToolResult = at_part_result_ref(part);
+        if r.running {
+            out.push(r.id);
+        };
+    };
+}
+
+fn at_responses_input(enabled: bool, messages: Vec<AtMessage>) -> Vec<JsonT> {
+    return at_responses_input_ref(enabled, &messages);
+}
+
+fn at_responses_input_ref(enabled: bool, messages: &Vec<AtMessage>) -> Vec<JsonT> {
+    let running_ids: Vec<Str> = at_running_ids(messages);
+    let out: Vec<JsonT> = Vec::new();
+    let i: u64 = 0;
+    while i < messages.len() {
+        at_responses_message(&out, enabled, &messages[i], &running_ids);
+        i = i + 1;
+    };
+    return out;
+}
+
+fn at_responses_message(out: &Vec<JsonT>, enabled: bool, message: &AtMessage, running_ids: &Vec<Str>) {
+    if at_is_tool(message) {
+        at_responses_tool_message(out, enabled, &message.content);
+    } else if str_equal(message.role, str_from_string("assistant")) {
+        at_responses_assistant(out, enabled, &message.content, running_ids);
+    } else {
+        at_responses_other(out, message.role, &message.content);
+    };
+}
+
+fn at_responses_tool_message(out: &Vec<JsonT>, enabled: bool, content: &Vec<AtPart>) {
+    let j: u64 = 0;
+    while j < content.len() {
+        at_responses_tool_part(out, enabled, &content[j]);
+        j = j + 1;
+    };
+}
+
+fn at_responses_tool_part(out: &Vec<JsonT>, enabled: bool, part: &AtPart) {
+    if at_part_kind_ref(part) == 2 {
+        let r: AtToolResult = at_part_result_ref(part);
+        if !(enabled && r.running) {
+            out.push(at_function_call_output(r));
+        };
+    };
+}
+
+fn at_function_call_output(r: AtToolResult) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = at_push_str_field(fields, str_from_string("type"), str_from_string("function_call_output"));
+    fields = at_push_str_field(fields, str_from_string("call_id"), r.id);
+    fields = at_push_str_field(fields, str_from_string("output"), at_result_output(r));
+    return JsonT::JObject(fields);
+}
+
+fn at_responses_assistant(out: &Vec<JsonT>, enabled: bool, content: &Vec<AtPart>, running_ids: &Vec<Str>) {
+    let j: u64 = 0;
+    while j < content.len() {
+        at_responses_assistant_part(out, enabled, &content[j], running_ids);
+        j = j + 1;
+    };
+}
+
+fn at_responses_assistant_part(out: &Vec<JsonT>, enabled: bool, part: &AtPart, running_ids: &Vec<Str>) {
+    let kind: i64 = at_part_kind_ref(part);
+    if kind == 1 {
+        out.push(at_function_call(enabled, at_part_call_ref(part), running_ids));
+    } else if kind == 0 {
+        out.push(at_role_text(str_from_string("assistant"), at_part_text_ref(part)));
+    };
+}
+
+fn at_function_call(enabled: bool, c: AtToolCall, running_ids: &Vec<Str>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = at_push_str_field(fields, str_from_string("type"), str_from_string("function_call"));
+    fields = at_function_call_id(fields, c.native_item_id);
+    fields = at_push_str_field(fields, str_from_string("call_id"), c.id);
+    fields = at_push_str_field(fields, str_from_string("name"), c.name);
+    fields = at_push_str_field(fields, str_from_string("arguments"), json_t_to_string(c.input));
+    fields = at_push_str_field(fields, str_from_string("status"), str_from_string("completed"));
+    if enabled && (c.native_async || at_str_mem(running_ids, c.id)) {
+        fields.push(JsonTField { key: str_from_string("async"), value: JsonT::JBool(true) });
+    };
+    return JsonT::JObject(fields);
+}
+
+fn at_function_call_id(fields: Vec<JsonTField>, native_item_id: Option<Str>) -> Vec<JsonTField> {
+    match native_item_id {
+        Some(item_id) => {
+            return at_push_str_field(fields, str_from_string("id"), item_id);
+        },
+        None => { return fields; }
+    };
+}
+
+fn at_role_text(role: Str, text: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = at_push_str_field(fields, str_from_string("role"), role);
+    fields = at_push_str_field(fields, str_from_string("content"), text);
+    return JsonT::JObject(fields);
+}
+
+fn at_responses_other(out: &Vec<JsonT>, role: Str, content: &Vec<AtPart>) {
+    let j: u64 = 0;
+    while j < content.len() {
+        at_responses_other_part(out, role, &content[j]);
+        j = j + 1;
+    };
+}
+
+fn at_responses_other_part(out: &Vec<JsonT>, role: Str, part: &AtPart) {
+    if at_part_kind_ref(part) == 0 {
+        out.push(at_role_text(role, at_part_text_ref(part)));
+    };
+}
+
+fn at_anthropic_messages(messages: Vec<AtMessage>) -> Vec<JsonT> {
+    return at_anthropic_messages_ref(&messages);
+}
+
+fn at_anthropic_messages_ref(messages: &Vec<AtMessage>) -> Vec<JsonT> {
+    let roles: Vec<Str> = Vec::new();
+    let contents: Vec<Vec<JsonT>> = Vec::new();
+    let i: u64 = 0;
+    while i < messages.len() {
+        at_lower_message(&roles, &contents, &messages[i]);
+        i = i + 1;
+    };
+    return at_anthropic_assemble(&roles, &contents);
+}
+
+fn at_lower_message(roles: &Vec<Str>, contents: &Vec<Vec<JsonT>>, message: &AtMessage) {
+    let role: Str = message.role;
+    if at_is_tool(message) {
+        role = str_from_string("user");
+    };
+    roles.push(role);
+    let content: Vec<JsonT> = Vec::new();
+    let j: u64 = 0;
+    while j < message.content.len() {
+        content.push(at_lower_part(&message.content[j]));
+        j = j + 1;
+    };
+    contents.push(content);
+}
+
+fn at_lower_part(part: &AtPart) -> JsonT {
+    let kind: i64 = at_part_kind_ref(part);
+    if kind == 0 {
+        return at_lower_text(at_part_text_ref(part));
+    };
+    if kind == 1 {
+        return at_lower_call(at_part_call_ref(part));
+    };
+    return at_lower_result(at_part_result_ref(part));
+}
+
+fn at_lower_text(text: Str) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = at_push_str_field(fields, str_from_string("type"), str_from_string("text"));
+    fields = at_push_str_field(fields, str_from_string("text"), text);
+    return JsonT::JObject(fields);
+}
+
+fn at_lower_call(c: AtToolCall) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = at_push_str_field(fields, str_from_string("type"), str_from_string("tool_use"));
+    fields = at_push_str_field(fields, str_from_string("id"), c.id);
+    fields = at_push_str_field(fields, str_from_string("name"), c.name);
+    fields.push(JsonTField { key: str_from_string("input"), value: c.input });
+    return JsonT::JObject(fields);
+}
+
+fn at_lower_result(r: AtToolResult) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = at_push_str_field(fields, str_from_string("type"), str_from_string("tool_result"));
+    fields = at_push_str_field(fields, str_from_string("tool_use_id"), r.id);
+    fields = at_push_str_field(fields, str_from_string("content"), at_result_output(r));
+    return JsonT::JObject(fields);
+}
+
+fn at_anthropic_assemble(roles: &Vec<Str>, contents: &Vec<Vec<JsonT>>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let total: u64 = roles.len();
+    let k: u64 = 0;
+    while k < total {
+        out.push(at_anthropic_message(roles[k], &contents[k], k == total - 1));
+        k = k + 1;
+    };
+    return out;
+}
+
+fn at_anthropic_message(role: Str, content_ref: &Vec<JsonT>, is_last: bool) -> JsonT {
+    let content: Vec<JsonT> = Vec::new();
+    let j: u64 = 0;
+    while j < content_ref.len() {
+        content.push(content_ref[j]);
+        j = j + 1;
+    };
+    if is_last {
+        at_add_cache_control(&content);
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = at_push_str_field(fields, str_from_string("role"), role);
+    fields.push(JsonTField { key: str_from_string("content"), value: JsonT::JArray(content) });
+    return JsonT::JObject(fields);
+}
+
+fn at_add_cache_control(content: &Vec<JsonT>) {
+    if content.len() == 0 {
+        return;
+    };
+    let last: u64 = content.len() - 1;
+    content[last] = at_with_cache_control(content[last]);
+}
+
+fn at_with_cache_control(block: JsonT) -> JsonT {
+    match block {
+        JsonT::JObject(fields) => {
+            let cc_fields: Vec<JsonTField> = Vec::new();
+            cc_fields.push(JsonTField { key: str_from_string("type"), value: JsonT::JString(str_from_string("ephemeral")) });
+            fields.push(JsonTField { key: str_from_string("cache_control"), value: JsonT::JObject(cc_fields) });
+            return JsonT::JObject(fields);
+        },
+        _ => { return block; }
+    };
+}
+
+fn at_native_of_responses_item(item: JsonT) -> AtNative {
+    match item {
+        JsonT::JObject(fields) => {
+            let item_id: Option<Str> = None;
+            let id_value: Option<JsonT> = at_fields_assoc(&fields, str_from_string("id"));
+            match id_value {
+                Some(v) => {
+                    match v {
+                        JsonT::JString(s) => { item_id = Some(s); },
+                        _ => {}
+                    };
+                },
+                None => {}
+            };
+            let async_flag: bool = false;
+            let async_value: Option<JsonT> = at_fields_assoc(&fields, str_from_string("async"));
+            match async_value {
+                Some(v) => {
+                    match v {
+                        JsonT::JBool(b) => { async_flag = b; },
+                        _ => {}
+                    };
+                },
+                None => {}
+            };
+            return AtNative { item_id: item_id, async_flag: async_flag };
+        },
+        _ => {
+            return AtNative { item_id: None, async_flag: false };
+        }
+    };
+}
+
+fn at_fields_assoc(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let i: u64 = 0;
+    while i < fields.len() {
+        if str_equal(fields[i].key, key) {
+            return Some(fields[i].value);
+        };
+        i = i + 1;
+    };
+    return None;
+}
+
+fn at_fields_has(fields: &Vec<JsonTField>, key: Str) -> bool {
+    let i: u64 = 0;
+    while i < fields.len() {
+        if str_equal(fields[i].key, key) { return true; };
+        i = i + 1;
+    };
+    return false;
+}
+
+fn at_catalog_model_async(provider: Str, model_id: Str) -> Option<bool> {
+    if str_equal(provider, str_from_string("openai"))
+        && model_id.len >= 5
+        && str_equal(str_sub(model_id, 0, 5), str_from_string("gpt-6")) {
+        return Some(true);
+    };
+    return None;
+}
+
+fn at_settings_override(settings: Option<JsonT>) -> Option<bool> {
+    match settings {
+        Some(v) => { return at_override_from_value(v); },
+        None => { return None; }
+    };
+}
+
+fn at_override_from_value(v: JsonT) -> Option<bool> {
+    match v {
+        JsonT::JObject(fields) => {
+            let compat: Option<JsonT> = at_fields_assoc(&fields, str_from_string("compatibility"));
+            return at_override_from_compat_opt(compat);
+        },
+        _ => { return None; }
+    };
+}
+
+fn at_override_from_compat_opt(compat: Option<JsonT>) -> Option<bool> {
+    match compat {
+        Some(cv) => { return at_override_from_compat(cv); },
+        None => { return None; }
+    };
+}
+
+fn at_override_from_compat(cv: JsonT) -> Option<bool> {
+    match cv {
+        JsonT::JObject(compat_fields) => {
+            let flag: Option<JsonT> = at_fields_assoc(&compat_fields, str_from_string("supportsAsyncTools"));
+            return at_override_from_flag_opt(flag);
+        },
+        _ => { return None; }
+    };
+}
+
+fn at_override_from_flag_opt(flag: Option<JsonT>) -> Option<bool> {
+    match flag {
+        Some(fv) => { return at_override_from_flag(fv); },
+        None => { return None; }
+    };
+}
+
+fn at_override_from_flag(fv: JsonT) -> Option<bool> {
+    match fv {
+        JsonT::JBool(b) => { return Some(b); },
+        _ => { return None; }
+    };
+}
+
+fn at_async_enabled_for_catalog(
+    catalog_async: Option<bool>,
+    protocol_async_tools: bool,
+    provider: Str,
+    model_id: Str,
+    settings: Option<JsonT>
+) -> bool {
+    let override_: Option<bool> = at_settings_override(settings);
+    let model_async: bool = false;
+    match override_ {
+        Some(v) => { model_async = v; },
+        None => {
+            match catalog_async {
+                Some(v) => { model_async = v; },
+                None => {
+                    let catalog: Option<bool> = at_catalog_model_async(provider, model_id);
+                    match catalog {
+                        Some(v) => { model_async = v; },
+                        None => {}
+                    };
+                }
+            };
+        }
+    };
+    return at_async_tools_enabled(protocol_async_tools, model_async);
+}
+
+fn at_async_enabled_for(
+    protocol_async_tools: bool,
+    provider: Str,
+    model_id: Str,
+    settings: Option<JsonT>
+) -> bool {
+    return at_async_enabled_for_catalog(None, protocol_async_tools, provider, model_id, settings);
+}
+
+fn at_async_tool_names_of_settings(settings: Option<JsonT>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match settings {
+        Some(v) => {
+            match v {
+                JsonT::JObject(fields) => {
+                    let names_value: Option<JsonT> = at_fields_assoc(&fields, str_from_string("asyncTools"));
+                    match names_value {
+                        Some(nv) => {
+                            match nv {
+                                JsonT::JArray(items) => {
+                                    let i: u64 = 0;
+                                    while i < items.len() {
+                                        match items[i] {
+                                            JsonT::JString(name) => { out.push(name); },
+                                            _ => {}
+                                        };
+                                        i = i + 1;
+                                    };
+                                },
+                                JsonT::JObject(entries) => {
+                                    let i: u64 = 0;
+                                    while i < entries.len() {
+                                        match entries[i].value {
+                                            JsonT::JBool(b) => {
+                                                if b { out.push(entries[i].key); };
+                                            },
+                                            _ => {}
+                                        };
+                                        i = i + 1;
+                                    };
+                                },
+                                _ => {}
+                            };
+                        },
+                        None => {}
+                    };
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    return out;
+}
+
+fn at_mark_fields(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    if at_fields_has(&fields, str_from_string("async")) {
+        return fields;
+    };
+    fields.push(JsonTField { key: str_from_string("async"), value: JsonT::JBool(true) });
+    return fields;
+}
+
+fn at_mark_item(item: JsonT, async_names: &Vec<Str>, running_ids: &Vec<Str>) -> JsonT {
+    match item {
+        JsonT::JObject(fields) => {
+            let type_value: Option<JsonT> = at_fields_assoc(&fields, str_from_string("type"));
+            let is_call: bool = false;
+            match type_value {
+                Some(v) => {
+                    match v {
+                        JsonT::JString(s) => {
+                            if str_equal(s, str_from_string("function_call")) {
+                                is_call = true;
+                            };
+                        },
+                        _ => {}
+                    };
+                },
+                None => {}
+            };
+            if !is_call {
+                return JsonT::JObject(fields);
+            };
+            let name: Str = at_field_string(&fields, str_from_string("name"));
+            let call_id: Str = at_field_string(&fields, str_from_string("call_id"));
+            if at_str_mem(async_names, name) || at_str_mem(running_ids, call_id) {
+                return JsonT::JObject(at_mark_fields(fields));
+            };
+            return JsonT::JObject(fields);
+        },
+        _ => { return item; }
+    };
+}
+
+fn at_field_string(fields: &Vec<JsonTField>, key: Str) -> Str {
+    let value: Option<JsonT> = at_fields_assoc(fields, key);
+    match value {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { return s; },
+                _ => { return str_empty(); }
+            };
+        },
+        None => { return str_empty(); }
+    };
+}
+
+fn at_mark_tool(tool: JsonT, async_names: &Vec<Str>) -> JsonT {
+    match tool {
+        JsonT::JObject(tool_fields) => {
+            return at_mark_tool_fields(tool_fields, async_names);
+        },
+        _ => { return tool; }
+    };
+}
+
+fn at_mark_tool_fields(tool_fields: Vec<JsonTField>, async_names: &Vec<Str>) -> JsonT {
+    let name_value: Option<JsonT> = at_fields_assoc(&tool_fields, str_from_string("name"));
+    match name_value {
+        Some(v) => { return at_mark_tool_named(tool_fields, v, async_names); },
+        None => { return JsonT::JObject(tool_fields); }
+    };
+}
+
+fn at_mark_tool_named(tool_fields: Vec<JsonTField>, v: JsonT, async_names: &Vec<Str>) -> JsonT {
+    match v {
+        JsonT::JString(name) => {
+            if at_str_mem(async_names, name) {
+                return JsonT::JObject(at_mark_fields(tool_fields));
+            };
+            return JsonT::JObject(tool_fields);
+        },
+        _ => { return JsonT::JObject(tool_fields); }
+    };
+}
+
+fn at_mark_responses_body(async_names: Vec<Str>, running_ids: Vec<Str>, body: JsonT) -> JsonT {
+    match body {
+        JsonT::JObject(fields) => {
+            let out: Vec<JsonTField> = Vec::new();
+            let i: u64 = 0;
+            while i < fields.len() {
+                let key: Str = fields[i].key;
+                let value: JsonT = fields[i].value;
+                out.push(JsonTField {
+                    key: key,
+                    value: at_mark_body_value(key, value, &async_names, &running_ids),
+                });
+                i = i + 1;
+            };
+            return JsonT::JObject(out);
+        },
+        _ => { return body; }
+    };
+}
+
+fn at_mark_body_value(key: Str, value: JsonT, async_names: &Vec<Str>, running_ids: &Vec<Str>) -> JsonT {
+    if str_equal(key, str_from_string("tools")) {
+        match value {
+            JsonT::JArray(tools) => {
+                let out: Vec<JsonT> = Vec::new();
+                let i: u64 = 0;
+                while i < tools.len() {
+                    out.push(at_mark_tool(tools[i], async_names));
+                    i = i + 1;
+                };
+                return JsonT::JArray(out);
+            },
+            _ => { return value; }
+        };
+    };
+    if str_equal(key, str_from_string("input")) {
+        match value {
+            JsonT::JArray(items) => {
+                let out: Vec<JsonT> = Vec::new();
+                let i: u64 = 0;
+                while i < items.len() {
+                    out.push(at_mark_item(items[i], async_names, running_ids));
+                    i = i + 1;
+                };
+                return JsonT::JArray(out);
+            },
+            _ => { return value; }
+        };
+    };
+    return value;
+}

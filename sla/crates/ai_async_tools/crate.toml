@@ -1,0 +1,4 @@
+name = "ai_async_tools"
+deps = ["str_util", "json"]
+entry = "src/ai_async_tools.sla"
+oracle = "lib/ai_async_tools.ml"

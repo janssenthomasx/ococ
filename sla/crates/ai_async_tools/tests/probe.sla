@@ -1,0 +1,17 @@
+@import "../src/ai_async_tools.sla"
+
+fn probe_read(m: &AtMessage) -> Str {
+    return m.role;
+}
+
+fn probe_write(folded: &Vec<AtMessage>, m: AtMessage) {
+    folded[0] = m;
+}
+
+fn main() {
+    let folded: Vec<AtMessage> = Vec::new();
+    folded.push(AtMessage { role: str_from_string("user"), content: Vec::new() });
+    let r: Str = probe_read(&folded[0]);
+    probe_write(&folded, AtMessage { role: str_from_string("tool"), content: Vec::new() });
+    str_println(r);
+}
