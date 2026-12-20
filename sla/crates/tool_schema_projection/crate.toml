@@ -1,0 +1,4 @@
+name = "tool_schema_projection"
+deps = ["str_util", "json", "float_bits_util"]
+entry = "src/tool_schema_projection.sla"
+oracle = "lib/tool_schema_projection.ml (+ lib/json.ml)"

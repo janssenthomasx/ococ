@@ -1,0 +1,1233 @@
+// Tool_schema_projection -- SLA port of
+// lib/tool_schema_projection.ml (tool schema projection for the
+// Gemini and Moonshot/Kimi protocol families, object-root
+// normalization, sanitizer selection, the empty-input struct
+// normalization, and the Standard Schema error wording).
+//
+// Ported surface, behavior-equivalent to the OCaml original:
+//   - gemini_node / cut_loops / gemini: draft-07 -> Gemini
+//     schema normalization (exclusive bounds folded into
+//     exclusiveMinimum/exclusiveMaximum numbers, tuple items ->
+//     prefixItems, required filtered to declared properties)
+//     plus recursive-$ref loop cutting (a self-reference
+//     survives only through an optional property or a
+//     potentially-empty array's items).
+//   - tuple_items / enum_type / moonshot_node / moonshot:
+//     Moonshot normalization ($ref siblings stripped, tuple
+//     items/prefixItems folded into one items schema, a type
+//     derived for untyped homogeneous enums, unevaluatedItems
+//     dropped).
+//   - object_root / sanitizer_of_name / contains_ci /
+//     model_compatibility / tools: every tool schema gets an
+//     object root; an explicit sanitizer wins, "none" opts
+//     out, otherwise the protocol default, then the model
+//     name (gemini / kimi, case-insensitive substring).
+//   - empty_input_json_schema: the Effect empty-struct marker
+//     { not: { type: "null" } } (annotations only) becomes an
+//     empty object schema.
+//   - issue_to_string / issues_to_string /
+//     validate_standard / invalid_tool_input /
+//     output_schema_mismatch / standard_json_schema_error /
+//     standard_convert_error / strip_schema_key: Standard
+//     Schema issue rendering (Printf %S path quoting) and the
+//     tool error wordings.
+//
+// Dependency surface: Json.t reuses JsonT from the json crate
+// (json_find first-match, json_t_clone, jsone_parse_number_bits
+// for Json.as_float in cut_loops' minItems test). The original
+// touches no Api or Schema module surface (the Api.make note in
+// its comment is prose only), so nothing is mirrored for them.
+//
+// Modeled surface (see GAPS.md batch Q entries G81-G84):
+//   - validate_standard's higher-order ~validate callback is
+//     modeled as its pre-evaluated Result outcome: the port
+//     maps Ok v -> Ok v and Error issues -> Error
+//     (issues_to_string issues), exactly the original's
+//     match; evaluating the validator itself is the caller's
+//     (harness) side on both arms of the differential (G81).
+//   - Json.as_float (float_of_string_opt) is approximated by
+//     jsone_parse_number_bits for the minItems > 0 test; the
+//     two agree on every JSON-number raw the Json parser can
+//     produce except extreme-exponent boundaries, and diverge
+//     on hand-built non-JSON raws ("inf", hex floats,
+//     underscores) (G82).
+//   - OCaml's optional-argument presence (sanitizer /
+//     protocol_sanitizer) is Option<Str>; Some "" is a
+//     present-but-unknown sanitizer exactly as in the
+//     original (G83).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+
+fn tsp_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+// ---- small JsonT helpers (Json surface the original reads) ----
+
+fn tsp_is_record(j: &JsonT) -> bool {
+    return match j {
+        JsonT::JObject(_) => { true },
+        _ => { false }
+    };
+}
+
+fn tsp_is_array(j: &JsonT) -> bool {
+    return match j {
+        JsonT::JArray(_) => { true },
+        _ => { false }
+    };
+}
+
+fn tsp_is_string(j: &JsonT, s: Str) -> bool {
+    return match j {
+        JsonT::JString(v) => { str_equal(v, s) },
+        _ => { false }
+    };
+}
+
+fn tsp_is_bool_true(j: &JsonT) -> bool {
+    return match j {
+        JsonT::JBool(b) => { b },
+        _ => { false }
+    };
+}
+
+fn tsp_is_number(j: &JsonT) -> bool {
+    return match j {
+        JsonT::JNumber(_) => { true },
+        _ => { false }
+    };
+}
+
+// fields: Object fields, [] otherwise (owned copy).
+fn tsp_fields(j: &JsonT) -> Vec<JsonTField> {
+    return match j {
+        JsonT::JObject(fields) => { json_t_clone_fields(&fields) },
+        _ => { Vec::new() }
+    };
+}
+
+fn tsp_field(key: Str, value: JsonT) -> JsonTField {
+    return JsonTField { key: key, value: value };
+}
+
+// Json.find key j = Some (String s) / Some (Bool true) tests.
+fn tsp_find_is_string(j: &JsonT, key: Str, s: Str) -> bool {
+    return match json_find(key, j) {
+        Some(v) => { tsp_is_string(&v, s) },
+        None => { false }
+    };
+}
+
+fn tsp_find_is_true(j: &JsonT, key: Str) -> bool {
+    return match json_find(key, j) {
+        Some(v) => { tsp_is_bool_true(&v) },
+        None => { false }
+    };
+}
+
+fn tsp_find_is_array(j: &JsonT, key: Str) -> bool {
+    return match json_find(key, j) {
+        Some(v) => { tsp_is_array(&v) },
+        None => { false }
+    };
+}
+
+fn tsp_find_present(j: &JsonT, key: Str) -> bool {
+    return match json_find(key, j) {
+        Some(_) => { true },
+        None => { false }
+    };
+}
+
+// schema_maps / values / annotation_keywords membership.
+fn tsp_in_schema_maps(key: Str) -> bool {
+    if str_equal(key, tsp_lit("properties")) { return true; };
+    if str_equal(key, tsp_lit("patternProperties")) { return true; };
+    if str_equal(key, tsp_lit("$defs")) { return true; };
+    if str_equal(key, tsp_lit("definitions")) { return true; };
+    if str_equal(key, tsp_lit("dependentSchemas")) { return true; };
+    if str_equal(key, tsp_lit("dependencies")) { return true; };
+    return false;
+}
+
+fn tsp_in_values(key: Str) -> bool {
+    if str_equal(key, tsp_lit("const")) { return true; };
+    if str_equal(key, tsp_lit("default")) { return true; };
+    if str_equal(key, tsp_lit("enum")) { return true; };
+    if str_equal(key, tsp_lit("examples")) { return true; };
+    if str_equal(key, tsp_lit("dependentRequired")) { return true; };
+    return false;
+}
+
+fn tsp_in_annotation_keywords(key: Str) -> bool {
+    if str_equal(key, tsp_lit("title")) { return true; };
+    if str_equal(key, tsp_lit("description")) { return true; };
+    if str_equal(key, tsp_lit("default")) { return true; };
+    if str_equal(key, tsp_lit("examples")) { return true; };
+    if str_equal(key, tsp_lit("readOnly")) { return true; };
+    if str_equal(key, tsp_lit("writeOnly")) { return true; };
+    return false;
+}
+
+// ---- Gemini (gemini-json-schema.ts) ----
+
+// Per-object facts gemini_node's step reads from the schema
+// itself (Json.find is pure, so computing them once is the
+// same observation).
+struct TspGeminiCtx {
+    has_props: bool,
+    props: Vec<JsonTField>,
+    minimum: Option<JsonT>,
+    maximum: Option<JsonT>,
+    excl_min_true: bool,
+    excl_max_true: bool,
+    items_is_array: bool,
+}
+
+struct TspProps {
+    has: bool,
+    fields: Vec<JsonTField>,
+}
+
+fn tsp_gemini_props(schema: &JsonT) -> TspProps {
+    let has: bool = false;
+    let fields: Vec<JsonTField> = Vec::new();
+    match json_find(tsp_lit("properties"), schema) {
+        Some(p) => {
+            if tsp_is_record(&p) {
+                has = true;
+                fields = tsp_fields(&p);
+            };
+        },
+        None => {}
+    };
+    return TspProps { has: has, fields: fields };
+}
+
+struct TspBounds {
+    minimum: Option<JsonT>,
+    maximum: Option<JsonT>,
+    excl_min_true: bool,
+    excl_max_true: bool,
+    items_is_array: bool,
+}
+
+fn tsp_gemini_bounds(schema: &JsonT) -> TspBounds {
+    return TspBounds {
+        minimum: json_find(tsp_lit("minimum"), schema),
+        maximum: json_find(tsp_lit("maximum"), schema),
+        excl_min_true: tsp_find_is_true(schema, tsp_lit("exclusiveMinimum")),
+        excl_max_true: tsp_find_is_true(schema, tsp_lit("exclusiveMaximum")),
+        items_is_array: tsp_find_is_array(schema, tsp_lit("items")),
+    };
+}
+
+fn tsp_gemini_ctx(schema: &JsonT) -> TspGeminiCtx {
+    let props: TspProps = tsp_gemini_props(schema);
+    let bounds: TspBounds = tsp_gemini_bounds(schema);
+    return TspGeminiCtx {
+        has_props: props.has,
+        props: props.fields,
+        minimum: bounds.minimum,
+        maximum: bounds.maximum,
+        excl_min_true: bounds.excl_min_true,
+        excl_max_true: bounds.excl_max_true,
+        items_is_array: bounds.items_is_array,
+    };
+}
+
+// required with properties present: keep string names declared
+// in properties; drop everything else.
+fn tsp_required_kept(name_j: &JsonT, props_obj: &JsonT) -> Option<Str> {
+    return match name_j {
+        JsonT::JString(name) => {
+            if tsp_find_present(props_obj, name) { Some(name) } else { None }
+        },
+        _ => { None }
+    };
+}
+
+fn tsp_gemini_required_filter(names: &Vec<JsonT>, props: &Vec<JsonTField>) -> Vec<JsonT> {
+    let props_obj: JsonT = JsonT::JObject(json_t_clone_fields(props));
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        match tsp_required_kept(&names[i], &props_obj) {
+            Some(name) => { out.push(JsonT::JString(name)); },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// exclusiveMinimum / exclusiveMaximum step: Bool true folds
+// the sibling bound in when it is a Number, Bool false drops
+// the key, anything else recurses.
+fn tsp_gemini_excl_bool(key: Str, b: bool, bound: &Option<JsonT>, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    if b {
+        match bound {
+            Some(m) => {
+                if tsp_is_number(&m) {
+                    out.push(tsp_field(key, json_t_clone(&m)));
+                };
+            },
+            None => {}
+        };
+    };
+    return out;
+}
+
+fn tsp_gemini_excl_step(key: Str, value: &JsonT, bound: &Option<JsonT>, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    return match value {
+        JsonT::JBool(b) => { tsp_gemini_excl_bool(key, b, bound, out) },
+        _ => {
+            out.push(tsp_field(key, tsp_gemini_node(value)));
+            out
+        }
+    };
+}
+
+// Step arms are split one heavy call per function (fn-size
+// guard: json_t_clone and the recursive node calls inline
+// large bodies at each call site). TspStepOut.handled says
+// whether the arm consumed the (key, value) pair.
+struct TspStepOut {
+    out: Vec<JsonTField>,
+    handled: bool,
+}
+
+fn tsp_gs_unhandled(out: Vec<JsonTField>) -> TspStepOut {
+    return TspStepOut { out: out, handled: false };
+}
+
+fn tsp_gs_handled(out: Vec<JsonTField>) -> TspStepOut {
+    return TspStepOut { out: out, handled: true };
+}
+
+fn tsp_gs_values(key: Str, value: &JsonT, out: Vec<JsonTField>) -> TspStepOut {
+    if tsp_in_values(key) {
+        out.push(tsp_field(key, json_t_clone(value)));
+        return tsp_gs_handled(out);
+    };
+    return tsp_gs_unhandled(out);
+}
+
+fn tsp_gs_maps(key: Str, value: &JsonT, out: Vec<JsonTField>) -> TspStepOut {
+    if tsp_in_schema_maps(key) && tsp_is_record(value) {
+        out.push(tsp_field(key, JsonT::JObject(tsp_gemini_map_record(value))));
+        return tsp_gs_handled(out);
+    };
+    return tsp_gs_unhandled(out);
+}
+
+fn tsp_gs_required(ctx: &TspGeminiCtx, key: Str, value: &JsonT, out: Vec<JsonTField>) -> TspStepOut {
+    if str_equal(key, tsp_lit("required")) && ctx.has_props {
+        return match value {
+            JsonT::JArray(names) => {
+                out.push(tsp_field(key, JsonT::JArray(tsp_gemini_required_filter(&names, &ctx.props))));
+                tsp_gs_handled(out)
+            },
+            _ => {
+                out.push(tsp_field(key, tsp_gemini_node(value)));
+                tsp_gs_handled(out)
+            }
+        };
+    };
+    return tsp_gs_unhandled(out);
+}
+
+fn tsp_gs_bounds(ctx: &TspGeminiCtx, key: Str, value: &JsonT, out: Vec<JsonTField>) -> TspStepOut {
+    if str_equal(key, tsp_lit("exclusiveMinimum")) {
+        return tsp_gs_handled(tsp_gemini_excl_step(key, value, &ctx.minimum, out));
+    };
+    if str_equal(key, tsp_lit("exclusiveMaximum")) {
+        return tsp_gs_handled(tsp_gemini_excl_step(key, value, &ctx.maximum, out));
+    };
+    if str_equal(key, tsp_lit("minimum")) && ctx.excl_min_true {
+        return tsp_gs_handled(out);
+    };
+    if str_equal(key, tsp_lit("maximum")) && ctx.excl_max_true {
+        return tsp_gs_handled(out);
+    };
+    return tsp_gs_unhandled(out);
+}
+
+fn tsp_gs_items(key: Str, value: &JsonT, out: Vec<JsonTField>) -> TspStepOut {
+    if str_equal(key, tsp_lit("items")) {
+        return match value {
+            JsonT::JArray(items) => {
+                out.push(tsp_field(tsp_lit("prefixItems"), JsonT::JArray(tsp_gemini_map_array(&items))));
+                tsp_gs_handled(out)
+            },
+            _ => {
+                out.push(tsp_field(key, tsp_gemini_node(value)));
+                tsp_gs_handled(out)
+            }
+        };
+    };
+    return tsp_gs_unhandled(out);
+}
+
+fn tsp_gs_additional(ctx: &TspGeminiCtx, key: Str, value: &JsonT, out: Vec<JsonTField>) -> TspStepOut {
+    if str_equal(key, tsp_lit("additionalItems")) {
+        if ctx.items_is_array {
+            out.push(tsp_field(tsp_lit("items"), tsp_gemini_node(value)));
+        } else {
+            out.push(tsp_field(key, tsp_gemini_node(value)));
+        };
+        return tsp_gs_handled(out);
+    };
+    return tsp_gs_unhandled(out);
+}
+
+// One (key, value) step of gemini_node: appends zero or one
+// field to out.
+fn tsp_gemini_step(ctx: &TspGeminiCtx, key: Str, value: &JsonT, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    let r: TspStepOut = tsp_gs_values(key, value, out);
+    if r.handled { return r.out; };
+    r = tsp_gs_maps(key, value, r.out);
+    if r.handled { return r.out; };
+    r = tsp_gs_required(ctx, key, value, r.out);
+    if r.handled { return r.out; };
+    r = tsp_gs_bounds(ctx, key, value, r.out);
+    if r.handled { return r.out; };
+    r = tsp_gs_items(key, value, r.out);
+    if r.handled { return r.out; };
+    r = tsp_gs_additional(ctx, key, value, r.out);
+    if r.handled { return r.out; };
+    r.out.push(tsp_field(key, tsp_gemini_node(value)));
+    return r.out;
+}
+
+// map_values record (fun v _ -> gemini_node v); the caller has
+// checked is_record, so fields() is the record's fields.
+fn tsp_gemini_map_record(record: &JsonT) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = tsp_fields(record);
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(tsp_field(fields[i].key, tsp_gemini_node(&fields[i].value)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tsp_gemini_map_array(items: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(tsp_gemini_node(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tsp_gemini_node(schema: &JsonT) -> JsonT {
+    return match schema {
+        JsonT::JArray(items) => { JsonT::JArray(tsp_gemini_map_array(&items)) },
+        JsonT::JObject(fields) => {
+            let ctx: TspGeminiCtx = tsp_gemini_ctx(schema);
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                out = tsp_gemini_step(&ctx, fields[i].key, &fields[i].value, out);
+                i = i + 1;
+            }
+            JsonT::JObject(out)
+        },
+        _ => { json_t_clone(schema) }
+    };
+}
+
+// ---- cut_loops / gemini ----
+
+// List.filter_map Json.as_string over the required array.
+fn tsp_required_names(schema: &JsonT) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match json_find(tsp_lit("required"), schema) {
+        Some(req) => {
+            match req {
+                JsonT::JArray(names) => {
+                    let i: i64 = 0;
+                    while i < len(names) {
+                        match json_as_string(&names[i]) {
+                            Some(name) => { out.push(name); },
+                            None => {}
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    return out;
+}
+
+fn tsp_name_in(names: &Vec<Str>, name: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(names) {
+        if str_equal(names[i], name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Option.value (Json.as_float v) ~default:0. > 0. for the
+// minItems value (absent -> 0). See G82 for the float
+// literal caliber.
+fn tsp_min_items_positive(schema: &JsonT) -> bool {
+    return match json_find(tsp_lit("minItems"), schema) {
+        Some(v) => {
+            match v {
+                JsonT::JNumber(raw) => {
+                    match jsone_parse_number_bits(raw) {
+                        Some(bits) => { f64_from_bits(bits) > 0.0 },
+                        None => { false }
+                    }
+                },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+// One map_values entry of cut_loops (arms split for the
+// fn-size guard, like the gemini step).
+fn tsp_cut_properties(value: &JsonT, target: Str, safe: bool, required: &Vec<Str>) -> JsonT {
+    let fields: Vec<JsonTField> = tsp_fields(value);
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let child_safe: bool = safe || !tsp_name_in(required, fields[i].key);
+        out.push(tsp_field(fields[i].key, tsp_cut_loops(&fields[i].value, target, child_safe)));
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn tsp_cut_map_record(value: &JsonT, target: Str, safe: bool) -> JsonT {
+    let fields: Vec<JsonTField> = tsp_fields(value);
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(tsp_field(fields[i].key, tsp_cut_loops(&fields[i].value, target, safe)));
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn tsp_cut_step(key: Str, value: &JsonT, target: Str, safe: bool, required: &Vec<Str>, min_positive: bool) -> JsonT {
+    if tsp_in_values(key) {
+        return json_t_clone(value);
+    };
+    if str_equal(key, tsp_lit("items")) {
+        return tsp_cut_loops(value, target, safe || !min_positive);
+    };
+    if str_equal(key, tsp_lit("properties")) && tsp_is_record(value) {
+        return tsp_cut_properties(value, target, safe, required);
+    };
+    if tsp_in_schema_maps(key) && tsp_is_record(value) {
+        return tsp_cut_map_record(value, target, safe);
+    };
+    return tsp_cut_loops(value, target, safe);
+}
+
+fn tsp_cut_array(items: &Vec<JsonT>, target: Str, safe: bool) -> JsonT {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(tsp_cut_loops(&items[i], target, safe));
+        i = i + 1;
+    }
+    return JsonT::JArray(out);
+}
+
+fn tsp_cut_object(schema: &JsonT, fields: &Vec<JsonTField>, target: Str, safe: bool) -> JsonT {
+    if !safe && tsp_find_is_string(schema, tsp_lit("$ref"), target) {
+        return JsonT::JObject(Vec::new());
+    };
+    let required: Vec<Str> = tsp_required_names(schema);
+    let min_positive: bool = tsp_min_items_positive(schema);
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(tsp_field(fields[i].key, tsp_cut_step(fields[i].key, &fields[i].value, target, safe, &required, min_positive)));
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn tsp_cut_loops(schema: &JsonT, target: Str, safe: bool) -> JsonT {
+    return match schema {
+        JsonT::JArray(items) => { tsp_cut_array(&items, target, safe) },
+        JsonT::JObject(fields) => { tsp_cut_object(schema, &fields, target, safe) },
+        _ => { json_t_clone(schema) }
+    };
+}
+
+// One defs_cut entry: $defs / definitions records get each
+// definition loop-cut against its own "#/<key>/<name>" ref.
+fn tsp_defs_cut_step(key: Str, value: &JsonT) -> JsonT {
+    let is_defs: bool = str_equal(key, tsp_lit("$defs")) || str_equal(key, tsp_lit("definitions"));
+    if is_defs && tsp_is_record(value) {
+        let fields: Vec<JsonTField> = tsp_fields(value);
+        let out: Vec<JsonTField> = Vec::new();
+        let i: i64 = 0;
+        while i < len(fields) {
+            let target: Str = str_cat(str_cat(str_cat(tsp_lit("#/"), key), tsp_lit("/")), fields[i].key);
+            out.push(tsp_field(fields[i].key, tsp_cut_loops(&fields[i].value, target, false)));
+            i = i + 1;
+        }
+        return JsonT::JObject(out);
+    };
+    return json_t_clone(value);
+}
+
+fn tsp_gemini(schema: &JsonT) -> JsonT {
+    let normalized: JsonT = tsp_gemini_node(schema);
+    return match normalized {
+        JsonT::JObject(fields) => {
+            let out: Vec<JsonTField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                out.push(tsp_field(fields[i].key, tsp_defs_cut_step(fields[i].key, &fields[i].value)));
+                i = i + 1;
+            }
+            let defs_cut: JsonT = JsonT::JObject(out);
+            let cut: JsonT = tsp_cut_loops(&defs_cut, tsp_lit("#"), false);
+            match cut {
+                JsonT::JObject(_) => { cut },
+                _ => { JsonT::JObject(Vec::new()) }
+            }
+        },
+        _ => { JsonT::JObject(Vec::new()) }
+    };
+}
+
+// ---- Moonshot (tool-schema.ts) ----
+
+fn tsp_moonshot_map_array(items: &Vec<JsonT>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(tsp_moonshot_node(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tsp_tuple_items(items: &Vec<JsonT>) -> JsonT {
+    let projected: Vec<JsonT> = tsp_moonshot_map_array(items);
+    if len(projected) == 0 {
+        return JsonT::JObject(Vec::new());
+    };
+    if len(projected) == 1 {
+        return projected[0];
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(tsp_field(tsp_lit("anyOf"), JsonT::JArray(projected)));
+    return JsonT::JObject(fields);
+}
+
+fn tsp_enum_type_of(v: &JsonT) -> Str {
+    return match v {
+        JsonT::JNull => { tsp_lit("null") },
+        JsonT::JArray(_) => { tsp_lit("array") },
+        JsonT::JObject(_) => { tsp_lit("object") },
+        JsonT::JBool(_) => { tsp_lit("boolean") },
+        JsonT::JNumber(_) => { tsp_lit("number") },
+        JsonT::JString(_) => { tsp_lit("string") }
+    };
+}
+
+fn tsp_enum_type(values: &Vec<JsonT>) -> Option<JsonT> {
+    let types: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        let t: Str = tsp_enum_type_of(&values[i]);
+        if !tsp_name_in(&types, t) {
+            types.push(t);
+        };
+        i = i + 1;
+    }
+    if len(types) == 1 {
+        return Some(JsonT::JString(types[0]));
+    };
+    if len(types) == 2 && tsp_name_in(&types, tsp_lit("null")) {
+        let out: Vec<JsonT> = Vec::new();
+        let j: i64 = 0;
+        while j < len(types) {
+            if !str_equal(types[j], tsp_lit("null")) {
+                out.push(JsonT::JString(types[j]));
+            };
+            j = j + 1;
+        }
+        out.push(JsonT::JString(tsp_lit("null")));
+        return Some(JsonT::JArray(out));
+    };
+    return None;
+}
+
+// The prefixItems step's rest: items Object -> [item], items
+// Array -> its items, anything else -> [].
+fn tsp_prefix_rest(schema: &JsonT) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    match json_find(tsp_lit("items"), schema) {
+        Some(item) => {
+            match item {
+                JsonT::JObject(_) => { out.push(item); },
+                JsonT::JArray(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        out.push(items[i]);
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    return out;
+}
+
+fn tsp_ms_maps(key: Str, value: &JsonT, out: Vec<JsonTField>) -> TspStepOut {
+    if tsp_in_schema_maps(key) && tsp_is_record(value) {
+        let fields: Vec<JsonTField> = tsp_fields(value);
+        let mapped: Vec<JsonTField> = Vec::new();
+        let i: i64 = 0;
+        while i < len(fields) {
+            mapped.push(tsp_field(fields[i].key, tsp_moonshot_node(&fields[i].value)));
+            i = i + 1;
+        }
+        out.push(tsp_field(key, JsonT::JObject(mapped)));
+        return tsp_gs_handled(out);
+    };
+    return tsp_gs_unhandled(out);
+}
+
+fn tsp_ms_items(schema: &JsonT, key: Str, value: &JsonT, out: Vec<JsonTField>) -> TspStepOut {
+    if str_equal(key, tsp_lit("items")) {
+        if tsp_find_is_array(schema, tsp_lit("prefixItems")) {
+            return tsp_gs_handled(out);
+        };
+        return match value {
+            JsonT::JArray(items) => {
+                out.push(tsp_field(key, tsp_tuple_items(&items)));
+                tsp_gs_handled(out)
+            },
+            _ => {
+                out.push(tsp_field(key, tsp_moonshot_node(value)));
+                tsp_gs_handled(out)
+            }
+        };
+    };
+    return tsp_gs_unhandled(out);
+}
+
+fn tsp_ms_prefix_array(schema: &JsonT, prefix: &Vec<JsonT>, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    let combined: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(prefix) {
+        combined.push(prefix[i]);
+        i = i + 1;
+    }
+    let rest: Vec<JsonT> = tsp_prefix_rest(schema);
+    let j: i64 = 0;
+    while j < len(rest) {
+        combined.push(rest[j]);
+        j = j + 1;
+    }
+    out.push(tsp_field(tsp_lit("items"), tsp_tuple_items(&combined)));
+    return out;
+}
+
+fn tsp_ms_prefix(schema: &JsonT, key: Str, value: &JsonT, out: Vec<JsonTField>) -> TspStepOut {
+    if str_equal(key, tsp_lit("prefixItems")) {
+        return match value {
+            JsonT::JArray(prefix) => {
+                tsp_gs_handled(tsp_ms_prefix_array(schema, &prefix, out))
+            },
+            _ => {
+                if tsp_find_present(schema, tsp_lit("items")) {
+                    tsp_gs_handled(out)
+                } else {
+                    out.push(tsp_field(tsp_lit("items"), JsonT::JObject(Vec::new())));
+                    tsp_gs_handled(out)
+                }
+            }
+        };
+    };
+    return tsp_gs_unhandled(out);
+}
+
+fn tsp_moonshot_step(schema: &JsonT, key: Str, value: &JsonT, out: Vec<JsonTField>) -> Vec<JsonTField> {
+    let r: TspStepOut = tsp_gs_values(key, value, out);
+    if r.handled { return r.out; };
+    r = tsp_ms_maps(key, value, r.out);
+    if r.handled { return r.out; };
+    r = tsp_ms_items(schema, key, value, r.out);
+    if r.handled { return r.out; };
+    r = tsp_ms_prefix(schema, key, value, r.out);
+    if r.handled { return r.out; };
+    if str_equal(key, tsp_lit("unevaluatedItems")) {
+        return r.out;
+    };
+    r.out.push(tsp_field(key, tsp_moonshot_node(value)));
+    return r.out;
+}
+
+// derived_type: no "type" key and an array "enum".
+fn tsp_derived_type(schema: &JsonT) -> Option<JsonT> {
+    if tsp_find_present(schema, tsp_lit("type")) {
+        return None;
+    };
+    return match json_find(tsp_lit("enum"), schema) {
+        Some(e) => {
+            match e {
+                JsonT::JArray(values) => { tsp_enum_type(&values) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+// Json.find "$ref" schema = Some (String ref_).
+fn tsp_ref_string(schema: &JsonT) -> Option<Str> {
+    return match json_find(tsp_lit("$ref"), schema) {
+        Some(r) => { json_as_string(&r) },
+        None => { None }
+    };
+}
+
+fn tsp_moonshot_object(schema: &JsonT, fields: &Vec<JsonTField>) -> JsonT {
+    match tsp_ref_string(schema) {
+        Some(ref_value) => {
+            let out: Vec<JsonTField> = Vec::new();
+            out.push(tsp_field(tsp_lit("$ref"), JsonT::JString(ref_value)));
+            return JsonT::JObject(out);
+        },
+        None => {}
+    };
+    let out: Vec<JsonTField> = Vec::new();
+    match tsp_derived_type(schema) {
+        Some(t) => { out.push(tsp_field(tsp_lit("type"), t)); },
+        None => {}
+    };
+    let i: i64 = 0;
+    while i < len(fields) {
+        out = tsp_moonshot_step(schema, fields[i].key, &fields[i].value, out);
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn tsp_moonshot_node(schema: &JsonT) -> JsonT {
+    return match schema {
+        JsonT::JArray(items) => { JsonT::JArray(tsp_moonshot_map_array(&items)) },
+        JsonT::JObject(fields) => { tsp_moonshot_object(schema, &fields) },
+        _ => { json_t_clone(schema) }
+    };
+}
+
+fn tsp_moonshot(schema: &JsonT) -> JsonT {
+    let projected: JsonT = tsp_moonshot_node(schema);
+    return match projected {
+        JsonT::JObject(_) => { projected },
+        _ => { JsonT::JObject(Vec::new()) }
+    };
+}
+
+// ---- object root + selection ----
+
+// { type: "null" } as the sole field of an object value
+// (List.assoc_opt "type" nf = Some (String "null") and
+// List.length nf = 1; assoc_opt is first-match, like
+// Json.find).
+fn tsp_is_null_not_value(v: &JsonT) -> bool {
+    return match v {
+        JsonT::JObject(fields) => {
+            len(fields) == 1 && tsp_find_is_string(v, tsp_lit("type"), tsp_lit("null"))
+        },
+        _ => { false }
+    };
+}
+
+fn tsp_is_null_not(schema: &JsonT) -> bool {
+    return match json_find(tsp_lit("not"), schema) {
+        Some(n) => { tsp_is_null_not_value(&n) },
+        None => { false }
+    };
+}
+
+// A bare { type: "object" } object (sole field).
+fn tsp_is_bare_object(b: &JsonT) -> bool {
+    return match b {
+        JsonT::JObject(bf) => {
+            len(bf) == 1 && tsp_find_is_string(b, tsp_lit("type"), tsp_lit("object"))
+        },
+        _ => { false }
+    };
+}
+
+// anyOf has a bare { type: "object" } branch.
+fn tsp_any_of_object_branch(schema: &JsonT) -> bool {
+    let hit: bool = false;
+    match json_find(tsp_lit("anyOf"), schema) {
+        Some(a) => {
+            match a {
+                JsonT::JArray(branches) => {
+                    let i: i64 = 0;
+                    while i < len(branches) && !hit {
+                        if tsp_is_bare_object(&branches[i]) {
+                            hit = true;
+                        };
+                        i = i + 1;
+                    }
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    return hit;
+}
+
+// ("type", "object") :: filter fs, dropping the named keys.
+fn tsp_object_root_filtered(fs: &Vec<JsonTField>, drop_not_type: bool, drop_any_of: bool) -> JsonT {
+    let out: Vec<JsonTField> = Vec::new();
+    out.push(tsp_field(tsp_lit("type"), JsonT::JString(tsp_lit("object"))));
+    let i: i64 = 0;
+    while i < len(fs) {
+        let k: Str = fs[i].key;
+        let keep: bool = true;
+        if drop_not_type && (str_equal(k, tsp_lit("not")) || str_equal(k, tsp_lit("type"))) {
+            keep = false;
+        };
+        if drop_any_of && str_equal(k, tsp_lit("anyOf")) {
+            keep = false;
+        };
+        if keep {
+            out.push(fs[i]);
+        };
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+fn tsp_object_root(schema: &JsonT) -> JsonT {
+    let fs: Vec<JsonTField> = tsp_fields(schema);
+    let has_type: bool = tsp_find_present(schema, tsp_lit("type"));
+    let type_is_object: bool = tsp_find_is_string(schema, tsp_lit("type"), tsp_lit("object"));
+    if (!has_type || type_is_object) && tsp_is_null_not(schema) {
+        return tsp_object_root_filtered(&fs, true, false);
+    };
+    if has_type {
+        return json_t_clone(schema);
+    };
+    return tsp_object_root_filtered(&fs, false, tsp_any_of_object_branch(schema));
+}
+
+enum TspSanitizer {
+    TspGemini,
+    TspMoonshot,
+    TspNoSanitizer,
+}
+
+fn tsp_sanitizer_of_name(name: Str) -> Option<TspSanitizer> {
+    if str_equal(name, tsp_lit("gemini")) { return Some(TspSanitizer::TspGemini); };
+    if str_equal(name, tsp_lit("moonshot")) { return Some(TspSanitizer::TspMoonshot); };
+    if str_equal(name, tsp_lit("none")) { return Some(TspSanitizer::TspNoSanitizer); };
+    return None;
+}
+
+fn tsp_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+// String.lowercase_ascii substring search; comparing lowered
+// bytes in place is the same predicate. ln = 0 -> true.
+fn tsp_contains_ci(haystack: Str, needle: Str) -> bool {
+    let lh: u64 = haystack.len;
+    let ln: u64 = needle.len;
+    if ln == 0 { return true; };
+    let i: u64 = 0;
+    while i + ln <= lh {
+        let ok: bool = true;
+        let j: u64 = 0;
+        while j < ln && ok {
+            if tsp_lower_byte(str_byte(haystack, i + j)) != tsp_lower_byte(str_byte(needle, j)) {
+                ok = false;
+            };
+            j = j + 1;
+        }
+        if ok { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// Explicit sanitizer wins; "none" opts out; otherwise the
+// protocol default, then the model name. protocol_sanitizer
+// None means the protocol declares no default (a custom
+// Api.make API passes Some "none" from the caller side).
+fn tsp_model_compatibility(sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str, schema: &JsonT) -> JsonT {
+    let root: JsonT = tsp_object_root(schema);
+    let selected: Option<Str> = None;
+    match sanitizer {
+        Some(s) => { selected = Some(s); },
+        None => {
+            match protocol_sanitizer {
+                Some(s) => { selected = Some(s); },
+                None => {
+                    if tsp_contains_ci(model_id, tsp_lit("gemini")) {
+                        selected = Some(tsp_lit("gemini"));
+                    } else if tsp_contains_ci(model_id, tsp_lit("kimi")) {
+                        selected = Some(tsp_lit("moonshot"));
+                    };
+                }
+            };
+        }
+    };
+    let choice: Option<TspSanitizer> = None;
+    match selected {
+        Some(name) => { choice = tsp_sanitizer_of_name(name); },
+        None => {}
+    };
+    return match choice {
+        Some(c) => {
+            match c {
+                TspSanitizer::TspGemini => { tsp_gemini(&root) },
+                TspSanitizer::TspMoonshot => { tsp_moonshot(&root) },
+                TspSanitizer::TspNoSanitizer => { root }
+            }
+        },
+        None => { root }
+    };
+}
+
+// Applied once to every request tool, including namespace
+// entries.
+struct TspToolEntry {
+    name: Str,
+    input_schema: JsonT,
+}
+
+struct TspNsEntry {
+    name: Str,
+    tools: Vec<TspEntry>,
+}
+
+enum TspEntry {
+    TspTool(TspToolEntry),
+    TspNamespace(TspNsEntry),
+}
+
+fn tsp_tool_entry_tool(sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str, t: &TspToolEntry) -> TspEntry {
+    return TspEntry::TspTool(TspToolEntry {
+        name: t.name,
+        input_schema: tsp_model_compatibility(sanitizer, protocol_sanitizer, model_id, &t.input_schema),
+    });
+}
+
+fn tsp_tool_entry_ns(sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str, ns: &TspNsEntry) -> TspEntry {
+    return TspEntry::TspNamespace(TspNsEntry {
+        name: ns.name,
+        tools: tsp_tools(sanitizer, protocol_sanitizer, model_id, &ns.tools),
+    });
+}
+
+fn tsp_tool_entry(sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str, entry: &TspEntry) -> TspEntry {
+    return match entry {
+        TspEntry::TspTool(t) => { tsp_tool_entry_tool(sanitizer, protocol_sanitizer, model_id, &t) },
+        TspEntry::TspNamespace(ns) => { tsp_tool_entry_ns(sanitizer, protocol_sanitizer, model_id, &ns) }
+    };
+}
+
+fn tsp_tools(sanitizer: Option<Str>, protocol_sanitizer: Option<Str>, model_id: Str, entries: &Vec<TspEntry>) -> Vec<TspEntry> {
+    let out: Vec<TspEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        out.push(tsp_tool_entry(sanitizer, protocol_sanitizer, model_id, &entries[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- tool.ts: empty input struct + Standard Schema ----
+
+// Effect emits { not: { type: "null" } } only for an encoded
+// struct with no properties; annotations are kept, any other
+// keyword (such as a check's minProperties) leaves the schema
+// as emitted.
+fn tsp_empty_rest(fs: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let rest: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fs) {
+        if !str_equal(fs[i].key, tsp_lit("not")) {
+            rest.push(fs[i]);
+        };
+        i = i + 1;
+    }
+    return rest;
+}
+
+fn tsp_all_annotations(rest: &Vec<JsonTField>) -> bool {
+    let i: i64 = 0;
+    while i < len(rest) {
+        if !tsp_in_annotation_keywords(rest[i].key) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tsp_empty_build(rest: Vec<JsonTField>) -> JsonT {
+    rest.push(tsp_field(tsp_lit("type"), JsonT::JString(tsp_lit("object"))));
+    rest.push(tsp_field(tsp_lit("properties"), JsonT::JObject(Vec::new())));
+    rest.push(tsp_field(tsp_lit("additionalProperties"), JsonT::JBool(false)));
+    return JsonT::JObject(rest);
+}
+
+fn tsp_empty_input_json_schema(schema: &JsonT) -> Option<JsonT> {
+    if !tsp_is_null_not(schema) {
+        return None;
+    };
+    let fs: Vec<JsonTField> = tsp_fields(schema);
+    let rest: Vec<JsonTField> = tsp_empty_rest(&fs);
+    if !tsp_all_annotations(&rest) {
+        return None;
+    };
+    return Some(tsp_empty_build(rest));
+}
+
+struct TspIssue {
+    message: Str,
+    path: Vec<Str>,
+}
+
+// OCaml Printf %S: the string in OCaml syntax, double quotes
+// included. Escapes: \" \\ \n \r \t \b named; every other byte
+// below 0x20 or at/above 0x7f as \ddd (three-digit decimal);
+// printable ASCII literal.
+fn tsp_quote_s(s: Str) -> Str {
+    let printable: Str = tsp_lit(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
+    let digits: Str = tsp_lit("0123456789");
+    let out: Str = tsp_lit("\"");
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 {
+            out = str_cat(out, tsp_lit("\\\""));
+        } else if b == 92 {
+            out = str_cat(out, tsp_lit("\\\\"));
+        } else if b == 10 {
+            out = str_cat(out, tsp_lit("\\n"));
+        } else if b == 13 {
+            out = str_cat(out, tsp_lit("\\r"));
+        } else if b == 9 {
+            out = str_cat(out, tsp_lit("\\t"));
+        } else if b == 8 {
+            out = str_cat(out, tsp_lit("\\b"));
+        } else if b < 32 || b >= 127 {
+            out = str_cat(out, tsp_lit("\\"));
+            out = str_cat(out, str_sub(digits, (b / 100) as u64, 1));
+            out = str_cat(out, str_sub(digits, ((b / 10) % 10) as u64, 1));
+            out = str_cat(out, str_sub(digits, (b % 10) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(printable, (b - 32) as u64, 1));
+        };
+        i = i + 1;
+    }
+    return str_cat(out, tsp_lit("\""));
+}
+
+// SchemaError rendering: message, then at ["a", "b"] when
+// pathed.
+fn tsp_issue_to_string(issue: &TspIssue) -> Str {
+    if len(issue.path) == 0 {
+        return issue.message;
+    };
+    let out: Str = str_cat(issue.message, tsp_lit("\n  at ["));
+    let i: i64 = 0;
+    while i < len(issue.path) {
+        if i > 0 { out = str_cat(out, tsp_lit(", ")); };
+        out = str_cat(out, tsp_quote_s(issue.path[i]));
+        i = i + 1;
+    }
+    return str_cat(out, tsp_lit("]"));
+}
+
+fn tsp_issues_to_string(issues: &Vec<TspIssue>) -> Str {
+    let out: Str = tsp_lit("");
+    let i: i64 = 0;
+    while i < len(issues) {
+        if i > 0 { out = str_cat(out, tsp_lit("\n")); };
+        out = str_cat(out, tsp_issue_to_string(&issues[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// validate(): issues fail like an Effect Schema decode. The
+// ~validate callback is modeled as its pre-evaluated outcome
+// (G81): Ok v -> Ok v, Error issues -> Error rendered.
+fn tsp_validate_standard(outcome: Result<JsonT, Vec<TspIssue>>) -> Result<JsonT, Str> {
+    return match outcome {
+        Ok(v) => { Ok(v) },
+        Err(issues) => { Err(tsp_issues_to_string(&issues)) }
+    };
+}
+
+fn tsp_invalid_tool_input(message: Str) -> Str {
+    return str_cat(tsp_lit("Invalid tool input: "), message);
+}
+
+fn tsp_output_schema_mismatch(name: Str, message: Str) -> Str {
+    let out: Str = str_cat(tsp_lit("Tool "), name);
+    out = str_cat(out, tsp_lit(" returned a value that doesn't match its output schema: "));
+    return str_cat(out, message);
+}
+
+fn tsp_standard_json_schema_error(name: Str, vendor: Str, direction: Str) -> Str {
+    let out: Str = str_cat(tsp_lit("Tool `"), name);
+    out = str_cat(out, tsp_lit("`'s "));
+    out = str_cat(out, vendor);
+    out = str_cat(out, tsp_lit(" "));
+    out = str_cat(out, direction);
+    out = str_cat(out, tsp_lit(" schema can't produce JSON Schema. Use a schema that implements Standard JSON Schema (https://standardschema.dev/json-schema), such as a Valibot schema wrapped with `toStandardJsonSchema` from @valibot/to-json-schema."));
+    return out;
+}
+
+fn tsp_standard_convert_error(name: Str, vendor: Str, direction: Str, message: Str) -> Str {
+    let out: Str = str_cat(tsp_lit("Tool `"), name);
+    out = str_cat(out, tsp_lit("`'s "));
+    out = str_cat(out, vendor);
+    out = str_cat(out, tsp_lit(" "));
+    out = str_cat(out, direction);
+    out = str_cat(out, tsp_lit(" schema can't be converted to JSON Schema: "));
+    return str_cat(out, message);
+}
+
+// standardJsonSchema strips the top-level $schema key.
+fn tsp_strip_schema_key(schema: &JsonT) -> JsonT {
+    let fs: Vec<JsonTField> = tsp_fields(schema);
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fs) {
+        if !str_equal(fs[i].key, tsp_lit("$schema")) {
+            out.push(fs[i]);
+        };
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}

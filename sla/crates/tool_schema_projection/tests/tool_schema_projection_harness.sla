@@ -1,0 +1,796 @@
+@import "../src/tool_schema_projection.sla"
+
+// Differential harness for tool_schema_projection: mirrors
+// tool_schema_projection_oracle.ml case for case (same
+// labels, same JSON input texts parsed with jsonm_parse,
+// same duplicate-key hand-built objects, same %S string
+// printing via tsp_quote_s).
+
+fn j(s: string) -> JsonT {
+    return match jsonm_parse(str_from_string(s)) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn js(v: JsonT) -> Str {
+    return jsonm_to_string(&v);
+}
+
+fn line(label: string, value: Str) {
+    str_println(str_cat(str_cat(str_from_string(label), str_from_string("=")), value));
+}
+
+fn b2s(b: bool) -> Str {
+    if b { return tsp_lit("true"); };
+    return tsp_lit("false");
+}
+
+fn opt_js(o: Option<JsonT>) -> Str {
+    return match o {
+        Some(v) => { js(v) },
+        None => { tsp_lit("none") }
+    };
+}
+
+fn gj(label: string, text: string) {
+    let v: JsonT = j(text);
+    line(label, js(tsp_gemini(&v)));
+}
+
+fn mj(label: string, text: string) {
+    let v: JsonT = j(text);
+    line(label, js(tsp_moonshot(&v)));
+}
+
+fn rj(label: string, text: string) {
+    let v: JsonT = j(text);
+    line(label, js(tsp_object_root(&v)));
+}
+
+fn ej(label: string, text: string) {
+    let v: JsonT = j(text);
+    line(label, opt_js(tsp_empty_input_json_schema(&v)));
+}
+
+fn xj(label: string, text: string) {
+    let v: JsonT = j(text);
+    line(label, js(tsp_strip_schema_key(&v)));
+}
+
+fn mcj(label: string, san: Option<Str>, proto: Option<Str>, model: string, text: string) {
+    let v: JsonT = j(text);
+    line(label, js(tsp_model_compatibility(san, proto, tsp_lit(model), &v)));
+}
+
+fn s_schema() -> string {
+    return "{\"properties\":{\"mode\":{\"enum\":[\"fast\"]}},\"required\":[\"mode\",\"missing\"]}";
+}
+
+fn bytes_str(bs: &Vec<i64>) -> Str {
+    let v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bs) {
+        v.push(bs[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(v);
+}
+
+fn tsp_h_i64_str(n: i64) -> Str {
+    if n == 0 { return tsp_lit("0"); };
+    let digits_alpha: Str = tsp_lit("0123456789");
+    let neg: bool = n < 0;
+    let v: u64 = n as u64;
+    if neg { v = (0 - n) as u64; };
+    let out: Str = tsp_lit("");
+    while v > 0 {
+        out = str_cat(str_sub(digits_alpha, v % 10, 1), out);
+        v = v / 10;
+    }
+    if neg { out = str_cat(tsp_lit("-"), out); };
+    return out;
+}
+
+fn sec_g1() {
+    gj("g01", "{\"type\":\"number\",\"minimum\":5,\"exclusiveMinimum\":true}");
+    gj("g02", "{\"exclusiveMinimum\":true,\"minimum\":5}");
+    gj("g03", "{\"type\":\"number\",\"minimum\":5,\"exclusiveMinimum\":false}");
+    gj("g04", "{\"exclusiveMinimum\":true}");
+    gj("g05", "{\"minimum\":\"5\",\"exclusiveMinimum\":true}");
+    gj("g06", "{\"exclusiveMinimum\":5,\"minimum\":3}");
+    gj("g07", "{\"maximum\":10,\"exclusiveMaximum\":true}");
+    gj("g08", "{\"maximum\":10,\"exclusiveMaximum\":false}");
+    gj("g09", "{\"exclusiveMaximum\":true,\"maximum\":\"x\"}");
+    gj("g10", "{\"type\":\"array\",\"items\":[{\"type\":\"string\"}],\"additionalItems\":{\"type\":\"number\"}}");
+    gj("g11", "{\"items\":{\"type\":\"string\"},\"additionalItems\":{\"type\":\"number\"}}");
+    gj("g12", "{\"additionalItems\":{\"type\":\"number\"}}");
+    gj("g13", "{\"properties\":{\"a\":{},\"b\":{}},\"required\":[\"a\",1,\"missing\",\"b\",true,null]}");
+    gj("g14", "{\"required\":[\"a\",\"missing\"]}");
+    gj("g15", "{\"properties\":{\"a\":{}},\"required\":\"a\"}");
+    gj("g16", "{\"properties\":[],\"required\":[\"a\"]}");
+}
+
+fn sec_g2() {
+    gj("g17", "{\"patternProperties\":{\"^x\":{\"exclusiveMinimum\":true,\"minimum\":1}},\"$defs\":{\"D\":{\"items\":[{\"type\":\"string\"}]}},\"dependentSchemas\":{\"a\":{\"minimum\":2,\"exclusiveMinimum\":true}},\"dependencies\":{\"b\":{\"type\":\"object\"}}}");
+    gj("g18", "{\"default\":{\"items\":[1,2],\"exclusiveMinimum\":true},\"const\":{\"required\":[\"x\"]},\"enum\":[{\"items\":[]}],\"examples\":[{\"minimum\":1}],\"dependentRequired\":{\"a\":[\"b\"]}}");
+    gj("g19", "{\"allOf\":[{\"exclusiveMinimum\":true,\"minimum\":1},[{\"items\":[{}]}]]}");
+    gj("g20", "{\"type\":\"object\",\"properties\":{\"child\":{\"$ref\":\"#\"}},\"required\":[\"child\"]}");
+    gj("g21", "{\"type\":\"object\",\"properties\":{\"child\":{\"$ref\":\"#\"}}}");
+    gj("g22", "{\"type\":\"array\",\"items\":{\"$ref\":\"#\"}}");
+    gj("g23", "{\"type\":\"array\",\"minItems\":1,\"items\":{\"$ref\":\"#\"}}");
+    gj("g24", "{\"type\":\"array\",\"minItems\":0.5,\"items\":{\"$ref\":\"#\"}}");
+    gj("g25", "{\"type\":\"array\",\"minItems\":\"x\",\"items\":{\"$ref\":\"#\"}}");
+    gj("g26", "{\"type\":\"array\",\"minItems\":-2,\"items\":{\"$ref\":\"#\"}}");
+    gj("g27", "{\"type\":\"array\",\"minItems\":0,\"items\":{\"$ref\":\"#\"}}");
+    gj("g28", "{\"type\":\"array\",\"minItems\":1e2,\"items\":{\"$ref\":\"#\"}}");
+    gj("g29", "{\"type\":\"object\",\"properties\":{\"child\":{\"type\":\"object\",\"properties\":{\"gc\":{\"$ref\":\"#\"}},\"required\":[\"gc\"]}},\"required\":[\"child\"]}");
+    gj("g30", "{\"type\":\"object\",\"properties\":{\"child\":{\"type\":\"object\",\"properties\":{\"gc\":{\"$ref\":\"#\"}}}},\"required\":[\"child\"]}");
+    gj("g31", "{\"$defs\":{\"Node\":{\"type\":\"object\",\"properties\":{\"next\":{\"$ref\":\"#/$defs/Node\"}},\"required\":[\"next\"]}},\"type\":\"object\"}");
+    gj("g32", "{\"$defs\":{\"Node\":{\"type\":\"object\",\"properties\":{\"next\":{\"$ref\":\"#/$defs/Node\"}}}}}");
+}
+
+fn sec_g3() {
+    gj("g33", "{\"definitions\":{\"A\":{\"type\":\"object\",\"properties\":{\"next\":{\"$ref\":\"#/definitions/A\"}},\"required\":[\"next\"]},\"B\":{\"$ref\":\"#/definitions/A\"}}}");
+    gj("g34", "{\"$ref\":\"#\"}");
+    gj("g35", "{\"$ref\":\"#/$defs/X\",\"description\":\"d\",\"$defs\":{\"X\":{\"type\":\"string\"}}}");
+    gj("g36", "\"x\"");
+    gj("g37", "[{\"exclusiveMinimum\":true,\"minimum\":1}]");
+    gj("g38", "5");
+    gj("g39", "null");
+    gj("g40", "true");
+    gj("g41", "{\"properties\":\"nope\",\"$defs\":[1]}");
+    gj("g42", "{\"properties\":{},\"required\":[\"a\"]}");
+    gj("g43", "{\"items\":{\"exclusiveMinimum\":true,\"minimum\":1}}");
+    gj("g44", "{\"dependencies\":{\"a\":{\"$ref\":\"#\"}},\"properties\":{\"a\":{}},\"required\":[\"a\"]}");
+    gj("g45", "{\"dependentRequired\":{\"a\":[\"b\"]},\"properties\":{\"a\":{\"$ref\":\"#\"}},\"required\":[\"a\"]}");
+    gj("g46", "{\"$defs\":{\"N\":{\"type\":\"array\",\"minItems\":2,\"items\":{\"$ref\":\"#/$defs/N\"}}}}");
+    gj("g47", "{\"$defs\":{\"N\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/N\"}}}}");
+    gj("g48", "{\"properties\":{\"child\":{\"type\":\"array\",\"items\":{\"$ref\":\"#\"}}},\"required\":[\"child\"]}");
+}
+
+// Hand-built field helpers (duplicate-key probes): each
+// absorbs its JsonT construction so case functions stay
+// under the fn-size guard.
+fn fld_num(key: string, raw: string) -> JsonTField {
+    return tsp_field(tsp_lit(key), JsonT::JNumber(tsp_lit(raw)));
+}
+
+fn fld_bool(key: string, b: bool) -> JsonTField {
+    return tsp_field(tsp_lit(key), JsonT::JBool(b));
+}
+
+fn fld_str(key: string, v: string) -> JsonTField {
+    return tsp_field(tsp_lit(key), JsonT::JString(tsp_lit(v)));
+}
+
+fn fld_strarr1(key: string, a: string) -> JsonTField {
+    let arr: Vec<JsonT> = Vec::new();
+    arr.push(JsonT::JString(tsp_lit(a)));
+    return tsp_field(tsp_lit(key), JsonT::JArray(arr));
+}
+
+fn fld_numarr1(key: string, raw: string) -> JsonTField {
+    let arr: Vec<JsonT> = Vec::new();
+    arr.push(JsonT::JNumber(tsp_lit(raw)));
+    return tsp_field(tsp_lit(key), JsonT::JArray(arr));
+}
+
+fn fld_strarr2(key: string, a: string, b: string) -> JsonTField {
+    let arr: Vec<JsonT> = Vec::new();
+    arr.push(JsonT::JString(tsp_lit(a)));
+    arr.push(JsonT::JString(tsp_lit(b)));
+    return tsp_field(tsp_lit(key), JsonT::JArray(arr));
+}
+
+fn fld_empty_obj(key: string, inner: string) -> JsonTField {
+    let inner_f: Vec<JsonTField> = Vec::new();
+    inner_f.push(tsp_field(tsp_lit(inner), JsonT::JObject(Vec::new())));
+    return tsp_field(tsp_lit(key), JsonT::JObject(inner_f));
+}
+
+fn fld_obj_str(key: string, inner_key: string, inner_val: string) -> JsonTField {
+    let inner_f: Vec<JsonTField> = Vec::new();
+    inner_f.push(fld_str(inner_key, inner_val));
+    return tsp_field(tsp_lit(key), JsonT::JObject(inner_f));
+}
+
+fn obj_of(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+fn case_g51() {
+    let f51: Vec<JsonTField> = Vec::new();
+    f51.push(fld_num("minimum", "5"));
+    f51.push(fld_num("minimum", "9"));
+    f51.push(fld_bool("exclusiveMinimum", true));
+    let v51: JsonT = obj_of(f51);
+    line("g51", js(tsp_gemini(&v51)));
+}
+
+fn case_g52() {
+    let f52: Vec<JsonTField> = Vec::new();
+    f52.push(fld_empty_obj("properties", "a"));
+    f52.push(fld_empty_obj("properties", "b"));
+    f52.push(fld_strarr2("required", "a", "b"));
+    let v52: JsonT = obj_of(f52);
+    line("g52", js(tsp_gemini(&v52)));
+}
+
+fn case_m37() {
+    let f37: Vec<JsonTField> = Vec::new();
+    f37.push(fld_strarr1("enum", "a"));
+    f37.push(fld_str("type", "number"));
+    let v37: JsonT = obj_of(f37);
+    line("m37", js(tsp_moonshot(&v37)));
+}
+
+fn case_m38() {
+    let f38: Vec<JsonTField> = Vec::new();
+    f38.push(fld_str("type", "number"));
+    f38.push(fld_str("type", "string"));
+    f38.push(fld_numarr1("enum", "1"));
+    let v38: JsonT = obj_of(f38);
+    line("m38", js(tsp_moonshot(&v38)));
+}
+
+fn case_r19() {
+    let f19: Vec<JsonTField> = Vec::new();
+    f19.push(fld_str("type", "string"));
+    f19.push(fld_str("type", "object"));
+    let v19: JsonT = obj_of(f19);
+    line("r19", js(tsp_object_root(&v19)));
+}
+
+fn case_r20() {
+    let f20: Vec<JsonTField> = Vec::new();
+    f20.push(fld_obj_str("not", "type", "null"));
+    f20.push(fld_obj_str("not", "type", "string"));
+    let v20: JsonT = obj_of(f20);
+    line("r20", js(tsp_object_root(&v20)));
+}
+
+fn case_e11() {
+    let f11: Vec<JsonTField> = Vec::new();
+    f11.push(fld_obj_str("not", "type", "null"));
+    f11.push(fld_obj_str("not", "type", "string"));
+    f11.push(fld_str("title", "t"));
+    let v11: JsonT = obj_of(f11);
+    line("e11", opt_js(tsp_empty_input_json_schema(&v11)));
+}
+
+fn case_x06() {
+    let f6: Vec<JsonTField> = Vec::new();
+    f6.push(fld_str("$schema", "a"));
+    f6.push(fld_str("type", "object"));
+    f6.push(fld_str("$schema", "b"));
+    let v6: JsonT = obj_of(f6);
+    line("x06", js(tsp_strip_schema_key(&v6)));
+}
+
+fn sec_g4a() {
+    gj("g49", "{\"properties\":{\"child\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"$ref\":\"#\"}}},\"required\":[\"child\"]}");
+    gj("g50", "{\"default\":{\"$ref\":\"#\"},\"properties\":{\"child\":{\"$ref\":\"#\"}},\"required\":[\"child\"]}");
+    case_g51();
+    case_g52();
+}
+
+fn sec_g4b() {
+    gj("g53", "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{\"b\":{\"type\":\"object\",\"properties\":{\"c\":{\"exclusiveMinimum\":true,\"minimum\":1}}}}}}}");
+    gj("g54", "{\"items\":[[[{\"exclusiveMinimum\":true,\"minimum\":1}]]]}");
+    gj("g55", "{\"exclusiveMinimum\":true,\"minimum\":5,\"exclusiveMaximum\":true,\"maximum\":9}");
+    gj("g56", "{\"minimum\":5,\"maximum\":9,\"exclusiveMinimum\":false,\"exclusiveMaximum\":false}");
+    gj("g57", "{\"required\":[[\"a\"],{\"x\":1}],\"properties\":{\"a\":{}}}");
+    gj("g58", "{\"$defs\":{\"A\":{\"$ref\":\"#/$defs/B\"},\"B\":{\"$ref\":\"#/$defs/A\"}}}");
+    gj("g59", "{\"properties\":{\"a\":{\"$ref\":\"#/$defs/A\"}},\"$defs\":{\"A\":{\"type\":\"object\",\"properties\":{\"self\":{\"$ref\":\"#/$defs/A\"}},\"required\":[\"self\"]}}}");
+    gj("g60", "{\"minItems\":2,\"items\":{\"type\":\"object\",\"properties\":{\"x\":{\"$ref\":\"#\"}},\"required\":[\"x\"]}}");
+    gj("g61", "{\"items\":{\"$ref\":\"#\"},\"minItems\":0.0}");
+    gj("g62", "{\"items\":{\"$ref\":\"#\"},\"minItems\":-0}");
+}
+
+fn sec_m1() {
+    mj("m01", "{\"$ref\":\"#/$defs/L\",\"description\":\"drop\",\"type\":\"object\"}");
+    mj("m02", "{\"$ref\":5,\"type\":\"string\"}");
+    mj("m03", "{\"items\":[{\"type\":\"string\"},{\"type\":\"number\"}]}");
+    mj("m04", "{\"items\":[{\"type\":\"string\"}]}");
+    mj("m05", "{\"items\":[]}");
+    mj("m06", "{\"prefixItems\":[{\"type\":\"boolean\"},{\"type\":\"string\"}]}");
+    mj("m07", "{\"prefixItems\":[{\"type\":\"string\"}],\"items\":{\"type\":\"number\"}}");
+    mj("m08", "{\"prefixItems\":[{\"type\":\"string\"}],\"items\":[{\"type\":\"number\"},{\"type\":\"boolean\"}]}");
+    mj("m09", "{\"prefixItems\":[{\"type\":\"string\"},{\"type\":\"number\"}],\"items\":false}");
+    mj("m10", "{\"prefixItems\":[]}");
+    mj("m11", "{\"prefixItems\":{\"type\":\"string\"},\"items\":{\"type\":\"number\"}}");
+    mj("m12", "{\"prefixItems\":{\"type\":\"string\"}}");
+    mj("m13", "{\"items\":[{\"type\":\"string\"}],\"prefixItems\":[{\"type\":\"boolean\"}]}");
+    mj("m14", "{\"unevaluatedItems\":{\"type\":\"boolean\"},\"items\":{\"type\":\"string\"}}");
+    mj("m15", "{\"enum\":[\"a\",\"b\"]}");
+    mj("m16", "{\"enum\":[1,2.5]}");
+}
+
+fn sec_m2() {
+    mj("m17", "{\"enum\":[null,\"a\"]}");
+    mj("m18", "{\"enum\":[\"a\",null]}");
+    mj("m19", "{\"enum\":[null]}");
+    mj("m20", "{\"enum\":[true,false]}");
+    mj("m21", "{\"enum\":[[1],{\"a\":1}]}");
+    mj("m22", "{\"enum\":[\"a\",1]}");
+    mj("m23", "{\"enum\":[]}");
+    mj("m24", "{\"enum\":[null,null]}");
+    mj("m25", "{\"enum\":[1,\"a\",null]}");
+    mj("m26", "{\"enum\":[null,true]}");
+    mj("m27", "{\"type\":\"string\",\"enum\":[\"a\",null]}");
+    mj("m28", "{\"enum\":\"x\"}");
+    mj("m29", "{\"type\":[\"string\",\"null\"],\"enum\":[\"a\"]}");
+    mj("m30", "{\"description\":\"d\",\"enum\":[\"a\"]}");
+    mj("m31", "{\"$defs\":{\"Mode\":{\"enum\":[\"fast\"]}},\"default\":{\"enum\":[1]},\"properties\":{\"x\":{\"$ref\":\"#/y\",\"description\":\"d\"}}}");
+    mj("m32", "\"x\"");
+}
+
+fn sec_m3() {
+    mj("m33", "[{\"enum\":[\"a\"]}]");
+    mj("m34", "{\"anyOf\":[{\"enum\":[true]}]}");
+    mj("m35", "{\"items\":{\"enum\":[\"x\"]}}");
+    mj("m36", "{\"additionalProperties\":{\"enum\":[\"y\"]}}");
+    case_m37();
+    case_m38();
+    mj("m39", "{\"items\":[{\"$ref\":\"#/a\",\"x\":1},{\"enum\":[\"e\"]}]}");
+    mj("m40", "{\"prefixItems\":[{\"enum\":[\"a\"]}],\"items\":[{\"enum\":[1]}]}");
+    mj("m41", "{\"properties\":{\"a\":{\"items\":[{\"enum\":[null]}]}}}");
+    mj("m42", "{\"type\":\"object\",\"properties\":{\"linked\":{\"$ref\":\"#/$defs/Linked\",\"description\":\"drop me\"},\"tuple\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"},{\"type\":\"number\"}]},\"prefixTuple\":{\"type\":\"array\",\"prefixItems\":[{\"type\":\"boolean\"},{\"type\":\"string\"}]},\"closedTuple\":{\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"},{\"type\":\"number\"}],\"items\":false},\"restTuple\":{\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"}],\"items\":{\"type\":\"number\"}},\"prefixItems\":{\"type\":\"string\"},\"unevaluatedItems\":{\"type\":\"boolean\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cart\":{\"type\":\"object\",\"default\":{\"items\":[\"a\",\"b\"],\"$ref\":\"#/literal\",\"count\":1},\"const\":{\"enum\":[\"literal\"]},\"examples\":[{\"items\":[\"x\",\"y\"]}]},\"dependentRequired\":{\"items\":[\"cart\"]},\"dependencies\":{\"items\":[\"cart\"],\"prefixItems\":{\"required\":[\"items\"]}}}}");
+    mj("m43", "{\"enum\":[{},[]]}");
+    mj("m44", "{\"enum\":[[],[]]}");
+    mj("m45", "{\"items\":{\"prefixItems\":[{\"type\":\"string\"}],\"items\":{\"type\":\"number\"}}}");
+    mj("m46", "{\"prefixItems\":[{\"type\":\"string\"}],\"items\":\"x\"}");
+    mj("m47", "{\"items\":5,\"prefixItems\":[{\"type\":\"string\"}]}");
+    mj("m48", "{\"enum\":[\"a\"],\"type\":null}");
+}
+
+fn sec_r1() {
+    rj("r01", "{}");
+    rj("r02", "{\"type\":\"object\",\"properties\":{}}");
+    rj("r03", "{\"type\":\"string\"}");
+    rj("r04", "{\"type\":5}");
+    rj("r05", "{\"not\":{\"type\":\"null\"},\"description\":\"d\"}");
+    rj("r06", "{\"type\":\"object\",\"not\":{\"type\":\"null\"},\"title\":\"t\"}");
+    rj("r07", "{\"type\":\"string\",\"not\":{\"type\":\"null\"}}");
+    rj("r08", "{\"not\":{\"type\":\"null\",\"extra\":1}}");
+    rj("r09", "{\"not\":{\"type\":\"string\"}}");
+    rj("r10", "{\"not\":\"null\"}");
+    rj("r11", "{\"anyOf\":[{\"type\":\"object\"}]}");
+    rj("r12", "{\"anyOf\":[{\"type\":\"object\",\"properties\":{}}]}");
+}
+
+fn sec_r2() {
+    rj("r13", "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"object\"}]}");
+    rj("r14", "{\"anyOf\":\"x\"}");
+    rj("r15", "{\"anyOf\":[{\"type\":\"object\"}],\"description\":\"d\"}");
+    rj("r16", "\"x\"");
+    rj("r17", "[1,2]");
+    rj("r18", "{\"type\":\"object\",\"anyOf\":[{\"type\":\"object\"}]}");
+    case_r19();
+    case_r20();
+    rj("r21", "{\"not\":{\"type\":\"null\"},\"type\":\"object\",\"description\":\"d\"}");
+    rj("r22", "{\"anyOf\":[{\"type\":\"object\"}],\"not\":{\"type\":\"null\"}}");
+    rj("r23", "{\"oneOf\":[{\"type\":\"object\"}]}");
+    rj("r24", "{\"type\":null,\"not\":{\"type\":\"null\"}}");
+}
+
+fn sec_c1() {
+    mcj("c01", None, None, "google/Gemini-3.8-Flash", s_schema());
+    mcj("c02", None, None, "moonshotai/Kimi-K3", s_schema());
+    mcj("c03", Some(tsp_lit("moonshot")), None, "google/gemini-3.8-flash", s_schema());
+    mcj("c04", Some(tsp_lit("none")), None, "google/gemini-3.8-flash", s_schema());
+    mcj("c05", None, Some(tsp_lit("gemini")), "kimi-k3", s_schema());
+    mcj("c06", None, Some(tsp_lit("none")), "google/gemini", s_schema());
+    mcj("c07", Some(tsp_lit("bogus")), None, "google/gemini", s_schema());
+    mcj("c08", None, Some(tsp_lit("bogus")), "google/gemini", s_schema());
+    mcj("c09", None, None, "GEMINI", s_schema());
+    mcj("c10", None, None, "gemini-kimi", s_schema());
+    mcj("c11", None, None, "kimi-gemini", s_schema());
+}
+
+fn sec_c2() {
+    mcj("c12", None, None, "", s_schema());
+    mcj("c13", Some(tsp_lit("")), None, "gemini", s_schema());
+    mcj("c14", None, None, "xgeminix", s_schema());
+    mcj("c15", None, None, "gemin", s_schema());
+    mcj("c16", None, None, "KIMI", s_schema());
+    mcj("c17", Some(tsp_lit("gemini")), Some(tsp_lit("moonshot")), "kimi", s_schema());
+    mcj("c18", None, None, "gpt-6-luna", "{\"not\":{\"type\":\"null\"},\"description\":\"No input.\"}");
+    mcj("c19", None, None, "gemini", "{\"not\":{\"type\":\"null\"},\"description\":\"No input.\"}");
+    mcj("c20", None, None, "kimi", "\"x\"");
+    mcj("c21", None, Some(tsp_lit("moonshot")), "gemini", "{\"items\":[{\"type\":\"string\"},{\"type\":\"number\"}]}");
+    mcj("c22", Some(tsp_lit("none")), None, "gemini", "{}");
+}
+
+fn san_s(o: Option<TspSanitizer>) -> Str {
+    return match o {
+        Some(s) => {
+            match s {
+                TspSanitizer::TspGemini => { tsp_lit("gemini") },
+                TspSanitizer::TspMoonshot => { tsp_lit("moonshot") },
+                TspSanitizer::TspNoSanitizer => { tsp_lit("no_sanitizer") }
+            }
+        },
+        None => { tsp_lit("none") }
+    };
+}
+
+fn sec_nk() {
+    line("n01", san_s(tsp_sanitizer_of_name(tsp_lit("gemini"))));
+    line("n02", san_s(tsp_sanitizer_of_name(tsp_lit("moonshot"))));
+    line("n03", san_s(tsp_sanitizer_of_name(tsp_lit("none"))));
+    line("n04", san_s(tsp_sanitizer_of_name(tsp_lit("Gemini"))));
+    line("n05", san_s(tsp_sanitizer_of_name(tsp_lit(""))));
+    line("n06", san_s(tsp_sanitizer_of_name(tsp_lit(" gemini"))));
+    line("n07", san_s(tsp_sanitizer_of_name(tsp_lit("gemini "))));
+    line("n08", san_s(tsp_sanitizer_of_name(tsp_lit("NONE"))));
+    line("k01", b2s(tsp_contains_ci(tsp_lit("Gemini"), tsp_lit("gemini"))));
+    line("k02", b2s(tsp_contains_ci(tsp_lit("abc"), tsp_lit(""))));
+    line("k03", b2s(tsp_contains_ci(tsp_lit(""), tsp_lit("x"))));
+    line("k04", b2s(tsp_contains_ci(tsp_lit(""), tsp_lit(""))));
+    line("k05", b2s(tsp_contains_ci(tsp_lit("aBc"), tsp_lit("Ab"))));
+    line("k06", b2s(tsp_contains_ci(tsp_lit("abc"), tsp_lit("abcd"))));
+    line("k07", b2s(tsp_contains_ci(tsp_lit("aaaa"), tsp_lit("aa"))));
+    line("k08", b2s(tsp_contains_ci(tsp_lit("xyz"), tsp_lit("y"))));
+    line("k09", b2s(tsp_contains_ci(tsp_lit("xyz"), tsp_lit("w"))));
+    line("k10", b2s(tsp_contains_ci(tsp_lit("Kimi"), tsp_lit("KIMI"))));
+    let hb: Vec<i64> = Vec::new();
+    hb.push(97);
+    hb.push(195);
+    hb.push(169);
+    hb.push(98);
+    let nb: Vec<i64> = Vec::new();
+    nb.push(195);
+    nb.push(169);
+    line("k11", b2s(tsp_contains_ci(bytes_str(&hb), bytes_str(&nb))));
+    line("k12", b2s(tsp_contains_ci(tsp_lit("gemini"), tsp_lit("GEMINI"))));
+    line("k13", b2s(tsp_contains_ci(tsp_lit("abc"), tsp_lit("ABC"))));
+    line("k14", b2s(tsp_contains_ci(tsp_lit("a"), tsp_lit("A"))));
+    line("k15", b2s(tsp_contains_ci(tsp_lit("Z"), tsp_lit("["))));
+    line("k16", b2s(tsp_contains_ci(tsp_lit("["), tsp_lit("{"))));
+}
+
+fn entry_s(e: &TspEntry) -> Str {
+    return match e {
+        TspEntry::TspTool(t) => {
+            let out: Str = str_cat(tsp_lit("tool:"), t.name);
+            out = str_cat(out, tsp_lit("="));
+            str_cat(out, jsonm_to_string(&t.input_schema))
+        },
+        TspEntry::TspNamespace(ns) => {
+            let out: Str = str_cat(tsp_lit("ns:"), ns.name);
+            out = str_cat(out, tsp_lit(":["));
+            out = str_cat(out, entries_s(&ns.tools));
+            str_cat(out, tsp_lit("]"))
+        }
+    };
+}
+
+fn entries_s(es: &Vec<TspEntry>) -> Str {
+    let out: Str = tsp_lit("");
+    let i: i64 = 0;
+    while i < len(es) {
+        if i > 0 { out = str_cat(out, tsp_lit(";")); };
+        out = str_cat(out, entry_s(&es[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tool(name: string, text: string) -> TspEntry {
+    return TspEntry::TspTool(TspToolEntry { name: tsp_lit(name), input_schema: j(text) });
+}
+
+fn ns_of(name: string, tools: Vec<TspEntry>) -> TspEntry {
+    return TspEntry::TspNamespace(TspNsEntry { name: tsp_lit(name), tools: tools });
+}
+
+fn ns_of_str(name: Str, tools: Vec<TspEntry>) -> TspEntry {
+    return TspEntry::TspNamespace(TspNsEntry { name: name, tools: tools });
+}
+
+fn one_entry(e: TspEntry) -> Vec<TspEntry> {
+    let v: Vec<TspEntry> = Vec::new();
+    v.push(e);
+    return v;
+}
+
+fn push_entry(v: Vec<TspEntry>, e: TspEntry) -> Vec<TspEntry> {
+    v.push(e);
+    return v;
+}
+
+fn case_t01() {
+    let e1: Vec<TspEntry> = one_entry(tool("lookup", s_schema()));
+    let r1: Vec<TspEntry> = tsp_tools(None, None, tsp_lit("kimi-k3"), &e1);
+    line("t01", entries_s(&r1));
+}
+
+fn case_t02() {
+    let e2: Vec<TspEntry> = one_entry(ns_of("ns", one_entry(tool("lookup", s_schema()))));
+    let r2: Vec<TspEntry> = tsp_tools(None, None, tsp_lit("kimi-k3"), &e2);
+    line("t02", entries_s(&r2));
+}
+
+fn case_t03() {
+    let empty: Vec<TspEntry> = Vec::new();
+    let r3: Vec<TspEntry> = tsp_tools(None, None, tsp_lit("kimi-k3"), &empty);
+    line("t03", entries_s(&r3));
+}
+
+fn case_t04() {
+    let e4: Vec<TspEntry> = one_entry(ns_of("empty", Vec::new()));
+    let r4: Vec<TspEntry> = tsp_tools(None, None, tsp_lit("gemini"), &e4);
+    line("t04", entries_s(&r4));
+}
+
+fn t05_inner() -> TspEntry {
+    return ns_of("inner", one_entry(tool("a", "{\"items\":[{\"type\":\"string\"},{\"type\":\"number\"}]}")));
+}
+
+fn t05_entries() -> Vec<TspEntry> {
+    let outer_tools: Vec<TspEntry> = Vec::new();
+    outer_tools = push_entry(outer_tools, t05_inner());
+    outer_tools = push_entry(outer_tools, tool("b", "{}"));
+    return one_entry(ns_of("outer", outer_tools));
+}
+
+fn case_t05() {
+    let e5: Vec<TspEntry> = t05_entries();
+    let r5: Vec<TspEntry> = tsp_tools(Some(tsp_lit("moonshot")), None, tsp_lit("x"), &e5);
+    line("t05", entries_s(&r5));
+}
+
+fn case_t06() {
+    let e6: Vec<TspEntry> = one_entry(tool("a", "\"x\""));
+    let r6: Vec<TspEntry> = tsp_tools(None, None, tsp_lit("kimi"), &e6);
+    line("t06", entries_s(&r6));
+}
+
+fn case_t07() {
+    let e7: Vec<TspEntry> = Vec::new();
+    e7 = push_entry(e7, tool("a", s_schema()));
+    e7 = push_entry(e7, tool("b", "{\"type\":\"string\"}"));
+    let r7: Vec<TspEntry> = tsp_tools(None, Some(tsp_lit("gemini")), tsp_lit("kimi"), &e7);
+    line("t07", entries_s(&r7));
+}
+
+fn case_t08() {
+    let e8: Vec<TspEntry> = Vec::new();
+    e8 = push_entry(e8, ns_of("ns", one_entry(tool("a", s_schema()))));
+    e8 = push_entry(e8, tool("b", s_schema()));
+    let r8: Vec<TspEntry> = tsp_tools(Some(tsp_lit("none")), None, tsp_lit("gemini"), &e8);
+    line("t08", entries_s(&r8));
+}
+
+fn sec_t() {
+    case_t01();
+    case_t02();
+    case_t03();
+    case_t04();
+    case_t05();
+    case_t06();
+    case_t07();
+    case_t08();
+}
+
+fn sec_e() {
+    ej("e01", "{\"not\":{\"type\":\"null\"}}");
+    ej("e02", "{\"not\":{\"type\":\"null\"},\"description\":\"No arguments\"}");
+    ej("e03", "{\"not\":{\"type\":\"null\"},\"title\":\"T\",\"description\":\"D\",\"default\":1,\"examples\":[1],\"readOnly\":true,\"writeOnly\":false}");
+    ej("e04", "{\"not\":{\"type\":\"null\"},\"minProperties\":1}");
+    ej("e05", "{\"not\":{\"type\":\"null\"},\"type\":\"object\"}");
+    ej("e06", "{\"not\":{\"type\":\"string\"}}");
+    ej("e07", "{}");
+    ej("e08", "\"x\"");
+    ej("e09", "{\"not\":{\"type\":\"null\",\"x\":1}}");
+    ej("e10", "{\"not\":{\"type\":\"null\"},\"properties\":{}}");
+    case_e11();
+    ej("e12", "{\"description\":\"d\",\"not\":{\"type\":\"null\"},\"readOnly\":true}");
+    ej("e13", "{\"not\":null}");
+    ej("e14", "{\"not\":{\"type\":\"null\"},\"additionalProperties\":false}");
+    ej("e15", "[1]");
+}
+
+fn issue(message: Str, path: Vec<Str>) -> TspIssue {
+    return TspIssue { message: message, path: path };
+}
+
+fn path0() -> Vec<Str> {
+    return Vec::new();
+}
+
+fn path1(a: string) -> Vec<Str> {
+    let p: Vec<Str> = Vec::new();
+    p.push(tsp_lit(a));
+    return p;
+}
+
+fn val_s(r: Result<JsonT, Str>) -> Str {
+    return match r {
+        Ok(v) => { str_cat(tsp_lit("ok:"), js(v)) },
+        Err(e) => { str_cat(tsp_lit("err:"), tsp_quote_s(e)) }
+    };
+}
+
+fn sec_s1() {
+    let i1: TspIssue = issue(tsp_lit("Expected string"), path0());
+    line("s01", tsp_quote_s(tsp_issue_to_string(&i1)));
+    let i2: TspIssue = issue(tsp_lit("Expected string"), path1("city"));
+    line("s02", tsp_quote_s(tsp_issue_to_string(&i2)));
+    let p3: Vec<Str> = Vec::new();
+    p3.push(tsp_lit("a"));
+    p3.push(tsp_lit("b"));
+    p3.push(tsp_lit("c"));
+    let i3: TspIssue = issue(tsp_lit("M"), p3);
+    line("s03", tsp_quote_s(tsp_issue_to_string(&i3)));
+    let hb: Vec<i64> = Vec::new();
+    hb.push(1);
+    hb.push(127);
+    hb.push(195);
+    hb.push(169);
+    let p4: Vec<Str> = Vec::new();
+    p4.push(tsp_lit("a\"b"));
+    p4.push(tsp_lit("c\\d"));
+    p4.push(tsp_lit("e\nf"));
+    p4.push(tsp_lit("g\th"));
+    p4.push(bytes_str(&hb));
+    let i4: TspIssue = issue(tsp_lit("M"), p4);
+    line("s04", tsp_quote_s(tsp_issue_to_string(&i4)));
+    let none_issues: Vec<TspIssue> = Vec::new();
+    line("s05", tsp_quote_s(tsp_issues_to_string(&none_issues)));
+    let two: Vec<TspIssue> = Vec::new();
+    two.push(issue(tsp_lit("m1"), path1("x")));
+    two.push(issue(tsp_lit("m2"), path0()));
+    line("s06", tsp_quote_s(tsp_issues_to_string(&two)));
+    let i7: TspIssue = issue(tsp_lit(""), path1("x"));
+    line("s07", tsp_quote_s(tsp_issue_to_string(&i7)));
+    let i8: TspIssue = issue(tsp_lit("line1\nline2"), path1("p"));
+    line("s08", tsp_quote_s(tsp_issue_to_string(&i8)));
+}
+
+fn sec_s2() {
+    let v9: JsonT = j("{\"city\":\"Paris\"}");
+    line("s09", val_s(tsp_validate_standard(Ok(v9))));
+    let v10: JsonT = j("{\"n\":1}");
+    line("s10", val_s(tsp_validate_standard(Ok(v10))));
+    let e11: Vec<TspIssue> = Vec::new();
+    e11.push(issue(tsp_lit("Unknown user"), path1("id")));
+    line("s11", val_s(tsp_validate_standard(Err(e11))));
+    let e12: Vec<TspIssue> = Vec::new();
+    line("s12", val_s(tsp_validate_standard(Err(e12))));
+    line("s13", tsp_quote_s(tsp_invalid_tool_input(tsp_lit("lookup unavailable"))));
+    let e14: Vec<TspIssue> = Vec::new();
+    e14.push(issue(tsp_lit("Invalid type: Expected number but received \"hot\""), path1("temperature")));
+    line("s14", tsp_quote_s(tsp_output_schema_mismatch(tsp_lit("broken"), tsp_issues_to_string(&e14))));
+    line("s15", tsp_quote_s(tsp_standard_json_schema_error(tsp_lit("weather"), tsp_lit("valibot"), tsp_lit("input"))));
+    line("s16", tsp_quote_s(tsp_standard_json_schema_error(tsp_lit("clock"), tsp_lit("zod"), tsp_lit("output"))));
+    line("s17", tsp_quote_s(tsp_standard_convert_error(tsp_lit("clock"), tsp_lit("zod"), tsp_lit("output"), tsp_lit("boom"))));
+    line("s18", tsp_quote_s(tsp_standard_convert_error(tsp_lit("a%b`c"), tsp_lit("v"), tsp_lit("input"), tsp_lit("x\ny"))));
+    let e19: Vec<TspIssue> = Vec::new();
+    e19.push(issue(tsp_lit("Invalid input: expected string, received number"), path1("city")));
+    line("s19", tsp_quote_s(tsp_invalid_tool_input(tsp_issues_to_string(&e19))));
+    let i20: TspIssue = issue(tsp_lit("M"), path1(""));
+    line("s20", tsp_quote_s(tsp_issue_to_string(&i20)));
+}
+
+fn sec_x() {
+    xj("x01", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\"}");
+    xj("x02", "{\"type\":\"object\",\"$schema\":\"x\",\"properties\":{}}");
+    xj("x03", "{\"type\":\"object\"}");
+    xj("x04", "\"x\"");
+    xj("x05", "[1]");
+    case_x06();
+}
+
+fn wrap_props(v: JsonT) -> JsonT {
+    let inner: Vec<JsonTField> = Vec::new();
+    inner.push(tsp_field(tsp_lit("a"), v));
+    let outer: Vec<JsonTField> = Vec::new();
+    outer.push(tsp_field(tsp_lit("properties"), JsonT::JObject(inner)));
+    return JsonT::JObject(outer);
+}
+
+fn push_field(v: Vec<JsonTField>, f: JsonTField) -> Vec<JsonTField> {
+    v.push(f);
+    return v;
+}
+
+fn push_json(v: Vec<JsonT>, jv: JsonT) -> Vec<JsonT> {
+    v.push(jv);
+    return v;
+}
+
+fn wide_name(i: i64) -> Str {
+    return str_cat(tsp_lit("p"), tsp_h_i64_str(i));
+}
+
+fn wide_field(i: i64) -> JsonTField {
+    return fld_strarr1("enum", "v");
+}
+
+fn wide_prop(i: i64) -> JsonTField {
+    let pf: Vec<JsonTField> = Vec::new();
+    pf.push(wide_field(i));
+    return tsp_field(wide_name(i), JsonT::JObject(pf));
+}
+
+fn wide_schema() -> JsonT {
+    let props: Vec<JsonTField> = Vec::new();
+    let req: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < 60 {
+        props = push_field(props, wide_prop(i));
+        req = push_json(req, JsonT::JString(wide_name(i)));
+        i = i + 1;
+    }
+    req = push_json(req, JsonT::JString(tsp_lit("missing")));
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = push_field(fields, tsp_field(tsp_lit("properties"), JsonT::JObject(props)));
+    fields = push_field(fields, tsp_field(tsp_lit("required"), JsonT::JArray(req)));
+    return JsonT::JObject(fields);
+}
+
+fn sec_d() {
+    let v1: JsonT = j("{\"exclusiveMinimum\":true,\"minimum\":1}");
+    let i1: i64 = 0;
+    while i1 < 40 {
+        v1 = wrap_props(v1);
+        i1 = i1 + 1;
+    }
+    line("d01", js(tsp_gemini(&v1)));
+    let v2: JsonT = j("{\"enum\":[\"x\"]}");
+    let i2: i64 = 0;
+    while i2 < 40 {
+        v2 = wrap_props(v2);
+        i2 = i2 + 1;
+    }
+    line("d02", js(tsp_moonshot(&v2)));
+    let w: JsonT = wide_schema();
+    line("d03", js(tsp_gemini(&w)));
+    line("d04", js(tsp_moonshot(&w)));
+    let v5: JsonT = j("{\"items\":[{\"type\":\"string\"}]}");
+    let i5: i64 = 0;
+    while i5 < 30 {
+        let items: Vec<JsonT> = Vec::new();
+        items.push(v5);
+        v5 = JsonT::JArray(items);
+        i5 = i5 + 1;
+    }
+    let f5: Vec<JsonTField> = Vec::new();
+    f5.push(tsp_field(tsp_lit("items"), v5));
+    let o5: JsonT = JsonT::JObject(f5);
+    line("d05", js(tsp_gemini(&o5)));
+    let e6: TspEntry = tool("leaf", s_schema());
+    let i6: i64 = 1;
+    while i6 <= 10 {
+        e6 = ns_of_str(str_cat(tsp_lit("n"), tsp_h_i64_str(i6)), one_entry(e6));
+        i6 = i6 + 1;
+    }
+    let e6v: Vec<TspEntry> = one_entry(e6);
+    let r6: Vec<TspEntry> = tsp_tools(None, None, tsp_lit("kimi"), &e6v);
+    line("d06", entries_s(&r6));
+}
+
+fn main() {
+    sec_g1();
+    sec_g2();
+    sec_g3();
+    sec_g4a();
+    sec_g4b();
+    sec_m1();
+    sec_m2();
+    sec_m3();
+    sec_r1();
+    sec_r2();
+    sec_c1();
+    sec_c2();
+    sec_nk();
+    sec_t();
+    sec_e();
+    sec_s1();
+    sec_s2();
+    sec_x();
+    sec_d();
+}
