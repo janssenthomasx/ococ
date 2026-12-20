@@ -4308,3 +4308,364 @@ caller; close-raise (which the original swallows) is
 modeled and covered. Host operations against an already
 shut-down host are likewise not exercised: the wiring
 never requests a host after shutdown in these scenarios.
+- G300: ai_media_jobs mirrors the Seedance expiry fallback
+  `(Unix.gettimeofday () +. 86400.) *. 1000.` through an
+  injected AmHost.now_bits clock; the differential masks that
+  one case's expires value to presence (the updated_at arm is
+  checked exactly). Re-verify against a real clock source once
+  the host layer lands.
+- G301: ai_media_jobs mirrors Provider_media.merge (identical
+  recursive merge to this module's merge_json, including the
+  List.map rewrite of every duplicate key) and the
+  Provider_media.route fields it reads (id/name/provider/
+  queued) as AmRoute. Re-verify against the real
+  provider_media crate once it lands.
+- G302: ai_media_jobs models the mutable promise_client as a
+  value: promise_dispose returns the updated client beside
+  the result. The OCaml default client is a shared singleton
+  whose dispose always errors, so no observable aliasing is
+  lost; a non-default client's disposal is visible only
+  through the returned value.
+- G303: ai_media_jobs bug-for-bug notes: the four Google
+  Interactions inline-media error strings contain literal
+  runs of 14-18 spaces (no line-continuation backslash in the
+  original) and are copied verbatim; xAI's failed-status code
+  table (invalid_argument/permission_denied/
+  imagine:content-moderated) is reachable only through the
+  google provider's errors-less fallback, while provider
+  "xai" failures always map to Provider; google part mime
+  defaults audio kinds to image/png; openrouter frame items
+  ignore file_id (url or ""); merge_json rewrites every
+  duplicate key via List.map. int_of_float in
+  parse_video_status clamps via the SLA float->int cast
+  (out-of-range inputs are avoided by the differential).
+- G304: tui_feature mirrors the Message/Plugin/Session/
+  Stats_debug/Tui_util surfaces it consumes (TfMessage,
+  TfPluginInfo, TfSessionIn, TfActivity/TfCalendar, and a
+  full Tui_util width port) because the message crate covers
+  only Message.json, the session crate's SeMessage is a
+  subset, and plugin/stats_debug/tui_util have no crates yet.
+  The oracle compiles the real tui_feature.ml against stub
+  surfaces extracted verbatim from the lib modules (Session
+  keeps parentID/time_created/history only). stats_of_sessions'
+  load_history callback is injected as TfSessionIn.has_loaded/
+  loaded. Re-verify against the real modules once they land
+  as crates.
+- G305: Unix.localtime is modeled as TfHost.tz_offset_min, a
+  fixed minute offset applied to epoch ms before the civil
+  conversion (stats_dates, activity_calendar ordinals,
+  stats_of_sessions day keys need only the local date). The
+  differential pins TZ=UTC0 on the oracle side and offset 0
+  on the SLA side; real timezone/DST rules are not modeled.
+- G306: Tui_theme.terminal_palette's theme derivation is not
+  modeled by the tui_feature oracle stub (its theme record
+  carries the 16-color palette + fg/bg directly, and
+  terminal_palette returns them). The SLA side takes a
+  TtPalette (from the tui_theme crate's tt_terminal_palette)
+  in tf_vt_apply_theme_palette; theme derivation itself is
+  pinned by the tui_theme crate's own differential.
+- G307: Notty.Unescape.event is modeled as TfKey (kind tag,
+  code, mods bitmask ctrl=1/meta=2/shift=4). Mouse/Paste/
+  Resize events collapse to kind 13, which key_to_bytes maps
+  to "" exactly as the original's catch-all does. Uchar
+  codepoints are assumed valid scalars (Uchar.t cannot hold
+  anything else).
+- G308: The JS TUI plugin setup/cleanup callbacks are
+  injected as outcome values (TfSetup, cleanup_ok bool).
+  tf_tui_plugin_deactivate returns true for both cleanup
+  outcomes, bug-for-bug with the original's
+  `match result with Ok () -> true | Error _ -> true`.
+- G309: vt_csi parses digit-filtered parameters with
+  int_of_string, which raises Failure on overflow past the
+  63-bit range in the original; tf_int_of_digits saturates
+  instead. Differential inputs stay in range, where both
+  agree. The same applies to vt_parse_color's hex parse
+  (overflow -> None, as the original's exception handler).
+- G310: diff_body_lines with a negative visible index raises
+  Invalid_argument in the original (List.nth_opt); the port
+  skips out-of-range indexes instead. stats_number's
+  int_of_float(floor (v +. 0.5)) is unspecified on overflow
+  in the original; the port's i64 floor conversion agrees
+  for all in-range inputs (the differential stays in range).
+- G311: int_of_string_opt (SGR parameter parsing, OSC color
+  indexes) mirrors the OCaml grammar (optional sign,
+  0x/0o/0b prefixes, underscores after the first digit,
+  63-bit overflow -> None). Trailing-underscore forms are
+  accepted by the port's scanner; the differential does not
+  exercise them.
+- G312: The Tui_util grapheme range tables (Extend,
+  SpacingMark, Prepend, Extended_Pictographic, Wide) are
+  generated verbatim from lib/tui_util.ml and searched
+  linearly; decode/codepoints/GB-rule segmentation,
+  cp_width, grapheme_width, strip_ansi, string_width and
+  take_width are ported in full, including the original's
+  common-ranges GB9c virama approximation.
+- G313: Bug-for-bug reproductions pinned by the
+  differential: stats_number's trim_decimal strips a ".0"
+  suffix after %.1f rounding, so 999950 renders "1000K"
+  (no promotion to M); jump_hunk with offset other than 1
+  and no matching selection falls into the
+  previous-hunk branch, and a selected jump past the last
+  hunk returns None with no fallback; flatten_file_tree
+  tests expansion on the collapsed chain's head id while
+  visiting the chain tail's children; vt_styled_lines
+  returns the untrimmed styled line unless the plain line
+  is all spaces.
+- G314: tool_read's filesystem is injected as a TrHost node
+  table (sorted by path, binary-search lookup): stat/lstat/
+  readdir/open+read are modeled by kernel-style component
+  resolution over the nodes with symlink substitution (depth
+  cap 40 -> ELOOP class). st_size is carried per node;
+  oversized media nodes store only the first 65536 bytes
+  (read_prefix_fd is the only prefix consumer and
+  read_bounded_fd short-circuits on size). Permission-class
+  errors (EACCES) and open-after-stat races are not modeled
+  (the differential oracle runs as root, so they are
+  unobservable there); trailing-slash ENOTDIR is not modeled
+  (no caller produces trailing-slash stat paths). Directory
+  entry order is node order; every consumer (directory_page
+  sort, similar sort, unique alternate match) is
+  order-insensitive, matching Sys.readdir's unspecified
+  order. Wire TrHost to the real filesystem face when the
+  host layer is ported.
+- G315: tool_read's callbacks are injected: authorize is a
+  deny-rule script over (action, resource), allows_read an
+  allow set, skill_lookup a skill table, and discover a
+  record/raise mode whose calls are returned in
+  TrExecResult alongside the permission-request trace the
+  original performs as effects. HOME is a host has_home/home
+  pair; the differential runs the oracle twice (HOME set to
+  the fixture home, and HOME unset) to cover both
+  expand_home and access_context defaults.
+- G316: tool_read derives File_access FaFsFacts from the
+  node table (tr_build_facts: every node path closed under
+  ancestors and symlink-substitution steps, plus .git/.hg
+  joins at directory levels) and caches them on the host;
+  realpath is modeled by component resolution over the
+  nodes. Queries on missing paths find no entry exactly as
+  kernel lstat fails, and symlink-prefix queries resolve
+  through the link entries as fa_real_prefix's walk does.
+- G317: tool_read's streaming reader (line_reader over
+  Unix.read 64KiB chunks) is modeled over in-memory
+  content: chunk boundaries are unobservable because the
+  first_nul/consumed/frontier outcomes depend only on line
+  boundaries, and read_prefix_fd / read_bounded_fd /
+  count_lines_fd reduce to size-based equivalents over the
+  stored bytes.
+- G318: size_text's Printf "%.1f" is exact rational
+  round-half-even: bytes/2^20 is exact in binary, so
+  tenths = round-half-even(bytes*5/524288) reproduces C
+  printf on the exact double (tie cases verified:
+  1310720 -> "1.2 MB", 1835008 -> "1.8 MB").
+- G319: tool_read's exceptions are modeled as tags:
+  Not_found_path / Unable_read become TrReadOutcome tag
+  2 / 3, read_whole's Sys_error becomes an ok flag, and
+  discover's swallowed exceptions become host
+  discover_mode 2 (record the call, then treat it as
+  raised-and-caught).
+- G320: utf8_lossy's codepoint seed mirrors the
+  original's (0x7f lsr len) formula bug-for-bug (the
+  length-1 seed is garbage but the validity outcome is
+  identical since min=0); excerpt's lead-byte step and
+  codepoints' unchecked continuation masking are likewise
+  mirrored exactly.
+- G321: tui_live clock/id host seams: Message.now_ms,
+  Unix.gettimeofday, msg/ses id generation and the Tui.create
+  placeholder Random draw are injected TlHost state
+  (now_ms, now_f bits, msg/ses counters producing
+  msg_gen<n>/ses_gen<n>, placeholder_index). Callers must set
+  the clock before every event feed, finish, fail, interrupt,
+  settle and drive step, mirroring the original's ambient
+  reads.
+- G322: tui_live Message/Session faces are mirrors carrying
+  only the fields tui_live observes (assistant
+  finish/cost/tokens/error/times, tool states, user text;
+  session id/parent/project/location/times/messages_rev).
+  Sessions, themes, JSON payloads and turn states live in
+  index-addressed stores; settled content indices are
+  materialized into a persistent store because the turn
+  store is replaced per turn.
+- G323: tui_live structured_errors is a single-slot
+  per-host model of the original mutex + Thread.id hash
+  table; concurrent drives on other threads are not modeled.
+  take semantics (slot removed, message must match) are
+  preserved.
+- G324: tui_live Tui_notty.step_app Key handling is a
+  scripted host face (TlAppScriptEntry queue: action,
+  set_input, set_mode, dialog set/clear, leader); the
+  original dialog/leader/Tui.step key logic is not modeled.
+  Non-Key branches (Resize/End/Mouse/Hover/Paste) are ported
+  verbatim.
+- G325: tui_live rendering delegates are a descriptor host
+  face: Tui shell/prompt/footer lines, Tui_message chunk
+  content (incl. cross-message grouping) and Tui_dialog
+  lines render as deterministic descriptor lines of the
+  exact arguments tui_live passes. The
+  render_messages_window contract (chunk_height, offset
+  clamp, slice, blank append) is implemented faithfully.
+- G326: tui_live terminal run loop runs over scripted
+  Term queues (size/pending/event, stdin lines, on_command
+  answers); script exhaustion returns 0 where the original
+  blocks, and the exception cleanup path (release_term +
+  re-raise) is not modeled. Poll-side state mutations
+  during drive are discarded, matching the original's
+  render-overwrite behavior (esc arming never survives a
+  stream event).
+- G327: tui_live drive transport/ask/poll are scripted
+  (TlDriveStep queue, ask replies, poll answers, draw log);
+  the original's mutex-serialized concurrent tool folds and
+  thread interleavings are not modeled. Render counting,
+  ask footer put/clear and poll-after-render order match.
+- G328: tui_live numeric edges: agent_color with
+  out-of-range/negative agent_index raises in the original
+  (List.nth / negative mod), the port falls back to a
+  scale instead; Scanf %d overflow/sign in diff hunk
+  parsing is modeled (63-bit overflow fails the parse),
+  and a hunk whose line numbers wrap past the 63-bit max
+  makes the original raise Invalid_argument in num's
+  String.make where the port renders. The differential
+  avoids the raising inputs.
+- G329: tui_live Tui_message.wrap is ported verbatim
+  including the original's non-termination when width=1
+  and the first grapheme is wide (split_long makes no
+  progress); the differential avoids that input. Grapheme
+  range tables are copied verbatim from lib/tui_util.ml
+  and must be re-verified when tui_util lands as a crate.
+- G330: tui_live Permission.request mirror carries only
+  the fields tui_live reads (id, session_id, action,
+  resources, save, metadata, metadata_json, tool_input,
+  files); source/message/required/tool_name/scope are
+  unobserved. Provider_transport build/stream in
+  transport_of_provider are scripted, with the built
+  request rendered as a descriptor string.
+- G331: session_deep mirrors Message.t/Session.t payloads it does not
+  observe as a normalized aux descriptor (assistant finish/credential/
+  content/cost/tokens/error/retry, agent/model previous, idle outcome,
+  compaction status, location switch, skill and shell payloads);
+  Session cost/tokens/outcome/busy/idle/viewed/archived/history_cache
+  fields are not modeled. All fields session_deep branches on are
+  modeled directly.
+- G332: Sqlite_store is a scripted host surface: exec SQL is logged
+  verbatim (sql_text hex quoting ported), query/query_one results are
+  scripted rows, message_seq is a scripted table, and
+  instruction_fork_seed is verified by call arguments only (its
+  internal SQL is not modeled).
+- G333: Snapshot is a scripted host surface: capture/diff results come
+  from queues and restore is verified by its argument log; the real
+  git-backed capture/diff/restore internals are not modeled. The
+  empty-paths diff shortcut (Ok []) is modeled.
+- G334: Filesystem probes (Sys.file_exists/is_directory/getcwd and
+  Project_id.resolve git reads) are scripted SdFs facts; project ids
+  resolve through the project_id crate's pi_resolve with the
+  root-commit line injected (the real git rev-list branch is not
+  exercised against a live repository).
+- G335: Clock and id generators (Message.now_ms, create_id,
+  create_session_id, Identifier.ascending) are counters; the
+  differential symbolizes generated ids by first-seen order and
+  now-derived times as NOW, so successive-touch timestamp equality
+  granularity is not verified.
+- G336: Host hooks are scripted logs: repl forget/cancel hooks, the
+  form event hook (including a scripted raise mode mirroring
+  emit_form_event's exception swallow), and the settle-asks
+  registration flag. Real bus publication is not modeled.
+- G337: pattern_test's grep -qE subprocess is a scripted
+  (pattern, value) outcome table; the oracle runs the real grep, so
+  table entries are verified against GNU grep -E semantics, but
+  unscripted pattern/value pairs default to Invalid.
+- G338: The inbox Mutex is a no-op in the single-threaded model;
+  concurrent admit/promote interleavings are not modeled.
+- G339: Session_store is modeled with no-backend table semantics
+  (get/put/find_message_owner/remove over stored rows); backend
+  hydration, eviction/LRU and persistence are not modeled, and
+  find_message_owner iteration order is only observed as a boolean.
+- G340: fork_title's int_of_string overflow is modeled as a raised
+  flag (tag 4) rather than a real exception; the max_int+1 wrap is
+  copied bug-for-bug. Other copied original quirks: external form
+  fields are not added to the earlier-field set, matches_when with a
+  missing key is false even for ne, validate_when accepts a Number
+  with raw "abc", is_email allows tabs, is_date_time does not
+  validate the time part, admit_compaction ignores a busy
+  commit_revert error, promote removes text-less items, multiselect
+  with no options rejects every item, and NaN passes number minimum
+  checks.
+- G341: Compaction_exec ports the Compaction planning
+  surface it drives locally (estimate/ceiling/output-
+  limit math, split_conversation, plan, build_prompt,
+  checkpoint text/lists, window_entries, window_history
+  non-native path, MD5 entries_fingerprint) pending the
+  compaction crate; the port mirrors lib/compaction.ml
+  branch-for-branch for the shapes compaction_exec
+  reaches. Original quirks copied bug-for-bug: execute
+  and admit_compaction mint a fresh id eagerly
+  (Option.value ~default:(Message.create_id ())) even
+  when an input id is supplied; settle-completed
+  concatenates old@added metadata when replacing a
+  running compaction message that already carries
+  metadata; precompute's cycle_start reads the FIRST
+  measured entry's prompt_tokens while start_summary
+  anchors on the LAST measured entry; a kept held
+  retains its old failures count (the recomputed count
+  only lands on a replacement held).
+- G342: Session_deep (inbox admission, staged reverts,
+  active marks) and Session_store (session table,
+  children ordering, message-owner lookup) are local
+  in-memory models with the real semantics; sqlite
+  persistence and cross-process visibility are not
+  modeled. consume_boundary's catch publishes
+  Compaction_failed before mark_active false, so a
+  publish raise there leaves the deep active mark set
+  (copied bug-for-bug); run_trigger takes the held
+  before execute and restores it only on a Skipped
+  outcome, so an exception loses the held (copied).
+- G343: Message.t is projected to the fields
+  compaction_exec and the Compaction surface read
+  (CeMessage); assistant content projects to its text
+  parts, and tool/media payloads ride per-id
+  message_to_text/estimate_entry script overrides over
+  defaults mirroring the real branches for this
+  crate's message shapes. User files/agents/skills
+  parts and assistant tool states are not represented
+  structurally.
+- G344: flatten_and_drop_oldest pops a script queue
+  (transcript text is injected, not computed), the
+  native window decode is a per-checkpoint script of
+  messages, and dedupe_tool_calls is the identity;
+  checkpoint lists rendering is ported faithfully.
+- G345: OCaml exceptions ride the CeWorld exn field
+  holding Printexc.to_string wording; only Failure
+  payloads are modeled (publish/persist/call raises),
+  and re-raise points return the path's Skipped/false
+  outcome with the exn recorded, mirroring the
+  oracle's catch-and-record wrappers.
+- G346: Background summary threads run synchronously
+  inside start_summary (join order and result/cancel
+  visibility preserved, no true concurrency); idle
+  timers fire through ce_fire_timers, which re-checks
+  archived/model/location/idle_anchor exactly like the
+  timer thread body. Timer delay timing itself is not
+  modeled.
+- G347: The clock (Message.now_ms) and id counter
+  (Message.create_id) are injected counters on the
+  world; session metadata uses the message Json shape
+  and session.revert is read through the deep revert
+  table mirror. still_stored physical identity is a
+  per-put generation counter.
+- G348: int_of_float conversions (prompt_tokens,
+  ceiling/cap, shrink targets) clamp/truncate in the
+  i64 range; OCaml's out-of-range and NaN results
+  (undefined/platform) are not modeled and are avoided
+  by the differential.
+- G349: utf16_length/utf8 prefix helpers and
+  clean/truncate text are local copies pending the
+  tui_util crate; invalid UTF-8 advances by lead-byte
+  width exactly like the original decoder.
+- G350: The ops record's host callbacks (summarize /
+  summarize_stream / native_compact / publish /
+  persist / clear_media / model_of / limit_of /
+  native_of / cache_ttl_of / credential_id_of /
+  running_background / system_of / tools_of /
+  classify_error / retry_sleep / retry_hook) are
+  script tables and queues on the world, including
+  re-entrant call effects (wake/auto/overflow, store
+  swap/remove, background-set replacement) and
+  publish/persist raise points.

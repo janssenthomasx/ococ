@@ -1,8 +1,8 @@
 (* Deterministic host seams for the tui_live oracle: clock, id
    generators, terminal size/events, stdin lines, the scripted
    Tui_notty.step_app key face and the draw log. The SLA port
-   models the same faces with injected structs (TODO(G260),
-   TODO(G263), TODO(G265)); both sides must observe identical
+   models the same faces with injected structs (TODO(G320),
+   TODO(G323), TODO(G325)); both sides must observe identical
    values for the differential to hold. *)
 
 exception Exhausted

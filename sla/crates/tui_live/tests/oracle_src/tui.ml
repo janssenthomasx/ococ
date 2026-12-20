@@ -1,6 +1,6 @@
 (* Stub for lib/tui.ml: verbatim state/create/pure helpers, with
    the shell rendering delegates replaced by the descriptor face
-   the SLA port implements (TODO(G264) in tui_live.sla). *)
+   the SLA port implements (TODO(G324) in tui_live.sla). *)
 
 type mode = Normal | Shell
 

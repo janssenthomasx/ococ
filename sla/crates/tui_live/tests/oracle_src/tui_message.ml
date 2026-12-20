@@ -1,7 +1,7 @@
 (* Stub for lib/tui_message.ml: verbatim wrap / knight-rider /
    interrupt-hint / agent_color, with the message rendering
    delegates replaced by the descriptor face the SLA port
-   implements (TODO(G264) in tui_live.sla). The window contract
+   implements (TODO(G324) in tui_live.sla). The window contract
    (chunk_height, slice, blank append) is the real one. *)
 
 type thinking_mode = Show | Hide

@@ -1,6 +1,6 @@
 // Differential harness for tool_read: mirrors
 // tests/oracle_tool_read.ml case-for-case over an injected
-// virtual filesystem (TODO(G250), TODO(G251)).
+// virtual filesystem (TODO(G310), TODO(G311)).
 @import "../src/tool_read.sla"
 
 fn h_fix() -> Str {

@@ -2,7 +2,7 @@
 // handlers: fork, move, compact + inbox admission/promotion,
 // revert stage/clear/commit, form create/reply/cancel with field
 // and answer validation, codemode repl persistence hooks).
-// Behavior-equivalent port; see sla/GAPS.md G240-G249 for the
+// Behavior-equivalent port; see sla/GAPS.md G300-G309 for the
 // mirrored host surfaces.
 //
 // Representation mappings (behavior identical):
@@ -11,27 +11,27 @@
 //     over stored rows; history kept in history order, the
 //     add_message replace-in-place rule preserved). Message.t
 //     payloads beyond what session_deep observes travel as the
-//     normalized `aux` descriptor (G240).
+//     normalized `aux` descriptor (G300).
 //   - Sqlite_store.t -> scripted SdDb: exec SQL text is logged
 //     verbatim (sql_text hex quoting ported), query/query_one
 //     results are scripted rows, message_seq a scripted table,
-//     instruction_fork_seed logged by call arguments (G241).
+//     instruction_fork_seed logged by call arguments (G301).
 //   - Snapshot.t -> scripted SdSnap capture/diff queues and a
-//     restore argument log (G242).
+//     restore argument log (G302).
 //   - Filesystem probes (Sys.file_exists/is_directory/getcwd,
 //     Project_id.resolve git reads) -> SdFs facts; project ids
-//     resolve through the project_id crate's pi_resolve (G243).
+//     resolve through the project_id crate's pi_resolve (G303).
 //   - Clock and id generators (Message.now_ms, create_id,
 //     create_session_id, Identifier.ascending) -> SdWorld
 //     counters; the differential symbolizes generated ids and
-//     now-derived times (G244).
+//     now-derived times (G304).
 //   - Hooks (repl forget/cancel, form events, settle-asks
 //     registration) -> SdWorld logs; the form hook can be
 //     scripted to raise, mirroring emit_form_event's swallow
-//     (G245). pattern_test's grep subprocess is a scripted
+//     (G305). pattern_test's grep subprocess is a scripted
 //     (pattern, value) table verified against real grep by
-//     the oracle (G246). The inbox Mutex is a no-op in the
-//     single-threaded model (G247).
+//     the oracle (G306). The inbox Mutex is a no-op in the
+//     single-threaded model (G307).
 
 @import "../../str_util/src/str_util.sla"
 @import "../../float_bits_util/src/float_bits_util.sla"
@@ -1151,7 +1151,7 @@ fn sd_host_b_new() -> SdHostB {
     };
 }
 
-// ---------- clock / id generators (host surface G244) ----------
+// ---------- clock / id generators (host surface G304) ----------
 
 fn sd_now_ms(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB) -> i64 {
     a.now_counter = a.now_counter + 1;
@@ -1299,7 +1299,7 @@ fn sd_session_msg_index(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, 
     return found;
 }
 
-// ---------- sqlite host surface (G241) ----------
+// ---------- sqlite host surface (G301) ----------
 
 fn sd_hex_encode(s: Str) -> Str {
     let out: Str = sd_s("");
@@ -1357,7 +1357,7 @@ fn sd_db_instruction_fork_seed(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &Sd
     ha.db.seed_log.push(line);
 }
 
-// ---------- snapshot host surface (G242) ----------
+// ---------- snapshot host surface (G302) ----------
 
 fn sd_snap_capture(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB) -> Option<Str> {
     if ha.script.capture_cursor < len(ha.script.capture_queue) {
@@ -3245,7 +3245,7 @@ fn sd_is_active_field(field: &JsonT, answer: &Vec<JsonTField>) -> bool {
     return true;
 }
 
-// pattern_test host surface (G246): scripted grep outcomes.
+// pattern_test host surface (G306): scripted grep outcomes.
 fn sd_pattern_test(a: &SdWorldA, b: &SdWorldB, c: &SdWorldC, ha: &SdHostA, hb: &SdHostB, pattern: Str, value: Str) -> i64 {
     let i: i64 = 0;
     let result: i64 = 2;

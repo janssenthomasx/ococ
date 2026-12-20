@@ -4,7 +4,7 @@
 // OpenRouter video request mapping, status and result decoding,
 // video cancel specs, image/media job route checks, and the
 // Promise client dispose/abort lifecycle. Behavior-equivalent
-// port; see sla/GAPS.md G290-G293 for the modeled host surfaces
+// port; see sla/GAPS.md G350-G293 for the modeled host surfaces
 // (wall clock, Provider_media route/merge mirror, mutable
 // promise client, float formatting substrate).
 //
@@ -15,7 +15,7 @@
 //   - (unit, ai_error) result -> AmUnitResult { ok, err };
 //     (Json.t, ai_error) result -> AmJsonResult.
 //   - Unix.gettimeofday -> AmHost.now_bits injected by caller
-//     (G290).
+//     (G350).
 //   - Provider_media.route -> AmRoute mirror { id, name,
 //     provider, queued }; Provider_media.merge is the same
 //     recursive merge as this module's merge_json (G291).

@@ -5,7 +5,7 @@
 // lifecycle, dialog-message copy / prompt restore).
 //
 // Representation mappings (behavior identical; see GAPS.md
-// G270-G279):
+// G330-G339):
 //   - Message.t -> TfMessage: kind tag (0 User, 1 Assistant,
 //     2 System, 3 Synthetic, 4 Skill, 5 other), text, assistant
 //     content as TfContent (only Text carries text), base
@@ -14,22 +14,22 @@
 //     failed state). Session.t -> TfSessionIn (has_parent,
 //     time_created, history, plus the load_history injection:
 //     has_loaded/loaded stand in for the load_history callback,
-//     G270). Stats_debug.activity/calendar are ported here
+//     G330). Stats_debug.activity/calendar are ported here
 //     (TfActivity/TfCalendar) since no stats_debug crate exists
 //     yet; days_from_civil/civil_from_days verbatim.
 //   - Unix.localtime -> TfHost.tz_offset_min: local date is
-//     computed from ms + fixed offset (G271; the differential
+//     computed from ms + fixed offset (G331; the differential
 //     pins TZ=UTC0 on the oracle side, offset 0 here).
 //   - Tui.text_width/truncate -> Tui_util.string_width /
 //     take_width ported in full (decode, grapheme tables
 //     generated verbatim from lib/tui_util.ml ranges, GB rules).
 //   - Tui_theme.color -> tui_theme crate TtColor; theme ->
 //     TtPalette via tt_terminal_palette (vt_apply_theme_palette
-//     takes the palette directly, G272).
+//     takes the palette directly, G332).
 //   - Notty.Unescape.event -> TfKey (kind tag + code + mods
-//     bitmask ctrl=1 meta=2 shift=4) (G273).
+//     bitmask ctrl=1 meta=2 shift=4) (G333).
 //   - tui plugin setup/cleanup callbacks -> TfSetup/TfCleanup
-//     outcome values (G274).
+//     outcome values (G334).
 //   - OCaml List.sort (stable) -> stable insertion sorts.
 //   - Printf "%.1f" -> tf_format_f1 (exact round-half-even,
 //     same construction as provider_cohere pc_format_f1).
@@ -271,7 +271,7 @@ fn tf_int_of_string_opt(s: Str) -> TfParseI {
 
 // int_of_string on a digit-filtered string (vt_csi): the OCaml
 // original raises Failure on overflow; the port saturates at
-// the 63-bit limit instead (G275; differential inputs stay in
+// the 63-bit limit instead (G335; differential inputs stay in
 // range, where both agree).
 fn tf_int_of_digits(s: Str) -> i64 {
     let acc: i64 = 0;
@@ -418,7 +418,7 @@ fn tf_civil_from_days(z0: i64) -> TfCivil {
 }
 
 // Local date of an epoch-ms instant under the host offset
-// (Unix.localtime date part; G271).
+// (Unix.localtime date part; G331).
 fn tf_local_civil(host: TfHost, ms: f64) -> TfCivil {
     let shifted: f64 = ms + (host.tz_offset_min as f64) * 60000.0;
     let days: i64 = tf_floor_i64(shifted / 86400000.0);

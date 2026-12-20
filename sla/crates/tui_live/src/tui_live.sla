@@ -3,7 +3,7 @@
 // spinner, two-stage esc interrupt and the permission footer).
 //
 // Behavior-equivalent port of the transport-independent core.
-// Representation / host-face mappings (see sla/GAPS.md G260-G269):
+// Representation / host-face mappings (see sla/GAPS.md G320-G329):
 //   - Turn state/events/content: the turn crate (TnState/TnEvent/
 //     TnContent), reduced with the host millisecond clock seam.
 //   - Theme: the tui_theme crate (TtTheme/tt_style/tt_decrease).
@@ -581,7 +581,7 @@ fn tl_wrap_rows_t(t: &TlTables, width_in: i64, text: Str) -> Vec<TlRow> {
 // extended_pictographic/wide), generated mechanically.
 struct TlRange { lo: i64, hi: i64 }
 // Grapheme range tables copied verbatim from lib/tui_util.ml;
-// re-verify when tui_util lands as a crate. TODO(G268)
+// re-verify when tui_util lands as a crate. TODO(G328)
 struct TlTables { extend: Vec<TlRange>, spacing: Vec<TlRange>, prepend: Vec<TlRange>, picto: Vec<TlRange>, wide: Vec<TlRange> }
 fn tl_tbl_extend_0(v: &Vec<TlRange>) {
     v.push(TlRange { lo: 768, hi: 879 });
@@ -1289,7 +1289,7 @@ struct TlStructuredEntry {
 }
 
 // Host seams: wall clock, id counters and placeholder index
-// are injected state, not ambient effects. TODO(G260)
+// are injected state, not ambient effects. TODO(G320)
 struct TlHost {
     now_ms: i64,
     now_f_bits: u64,
@@ -1326,7 +1326,7 @@ fn tl_gen_ses_id(host: &TlHost) -> Str {
     return str_cat(tl_s("ses_gen"), tl_i64_s(host.ses_counter));
 }
 // Single-thread model of the mutex + thread-id table.
-// TODO(G262)
+// TODO(G322)
 fn tl_set_structured_error(host: &TlHost, error: Option<TnError>) {
     let i: i64 = 0;
     let done: bool = false;
@@ -1469,7 +1469,7 @@ fn tl_fail_unsettled_tools(turn: &TnState, content: Vec<TnContent>, now_ms: i64)
 
 // Message/Session mirrors carry only the fields tui_live
 // observes; sessions and stores are index-addressed.
-// TODO(G261)
+// TODO(G321)
 struct TlAssistant {
     id: Str,
     time_created: i64,
@@ -1798,7 +1798,7 @@ fn tl_materialize(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we
 
 struct TlStrPair { key: Str, value: Str }
 // Permission request mirror: source/message/required/
-// tool_name/scope are unobserved by tui_live. TODO(G269)
+// tool_name/scope are unobserved by tui_live. TODO(G329)
 struct TlPermRequest {
     id: Str,
     session_id: Str,
@@ -2528,7 +2528,7 @@ fn tl_split_long(t: &TlTables, width: i64, word: Str) -> Vec<Str> {
     return out;
 }
 // Tui_message.wrap port: the width=1 wide-grapheme
-// non-termination of the original is preserved. TODO(G268)
+// non-termination of the original is preserved. TODO(G328)
 fn tl_msg_wrap_t(t: &TlTables, width_in: i64, text: Str) -> Vec<Str> {
     let width: i64 = tl_max(1, width_in);
     let out: Vec<Str> = Vec::new();
@@ -2666,7 +2666,7 @@ fn tl_interrupt_hint(color: bool, theme: &TlThemeFace, armed: bool) -> Str {
     return tl_cat3(tl_styled_fg(color, theme.text_base, tl_s("esc")), tl_s(" "), tl_styled_fg(color, theme.text_muted, tl_s("interrupt")));
 }
 // Out-of-range/negative agent_index: the original raises
-// (List.nth); the port falls back instead. TODO(G267)
+// (List.nth); the port falls back instead. TODO(G327)
 fn tl_agent_color(tui: &TlTui, theme: &TlThemeFace) -> TtColor {
     match tui.agent_color_override {
         Some(hex) => {
@@ -2750,7 +2750,7 @@ fn tl_pad_to(t: &TlTables, w: i64, text: Str) -> Str {
 // Scanf "@@ -%d,%d +%d,%d @@" / "@@ -%d +%d @@"
 // %d overflow/sign modeled after Scanf; a hunk whose line
 // numbers wrap past the 63-bit max makes the original raise
-// in String.make (num), the port renders instead. TODO(G267)
+// in String.make (num), the port renders instead. TODO(G327)
 struct TlScan {
     ok: bool,
     value: i64,
@@ -3654,7 +3654,7 @@ fn tl_step_permission(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD
 }
 
 // step_app host face: Resize/End/Mouse/Hover/Paste branches are
-// ported; Key handling consumes the host script (TODO(G263)).
+// ported; Key handling consumes the host script (TODO(G323)).
 struct TlAppScriptEntry {
     action_kind: i64,
     text: Str,
@@ -3785,7 +3785,7 @@ fn tl_tick(wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWo
     }
 }
 
-// ---------- rendering delegates (host face, TODO(G264)) ----------
+// ---------- rendering delegates (host face, TODO(G324)) ----------
 
 fn tl_quote(s: Str) -> Str {
     let out: Str = tl_s("\"");
@@ -4578,7 +4578,7 @@ fn tl_drive_poll(apphost: &TlAppHost, drivehost: &TlDriveHost, pollhost: &TlPoll
 }
 // Scripted transport/ask/poll drive; the original's
 // mutex-serialized concurrent folds are not modeled.
-// TODO(G266)
+// TODO(G326)
 fn tl_drive(host: &TlHost, apphost: &TlAppHost, drivehost: &TlDriveHost, pollhost: &TlPollHost, drawlog: &TlDrawLog, poll_kind: i64, draw: bool, steps: &Vec<TlDriveStep>, step_start: i64, step_count: i64, result_kind: i64, result_msg: Str, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, si: i64, prompt: Str) -> TlDriveOutcome {
     let now: f64 = tl_host_now_f(host);
     tl_begin_turn(wa, wb, wc, wd, we, wf, si, now, prompt);
@@ -4692,7 +4692,7 @@ struct TlProviderOutcome {
     built: Str,
 }
 // Provider build/stream are scripted; [built] is a
-// descriptor of the request. TODO(G269)
+// descriptor of the request. TODO(G329)
 fn tl_transport_of_provider(host: &TlHost, request: TlRequest, stream_ok: bool, perr: TlProviderError) -> TlProviderOutcome {
     let built: Str = str_cat(tl_s("BUILD sess="), request.session_id);
     built = str_cat(built, tl_s(" agent="));
@@ -4749,7 +4749,7 @@ fn tl_drive_with_script(host: &TlHost, apphost: &TlAppHost, drivehost: &TlDriveH
 }
 // Terminal run loop over scripted Term queues; script
 // exhaustion returns 0 and the exception cleanup path is
-// not modeled. TODO(G265)
+// not modeled. TODO(G325)
 fn tl_run(host: &TlHost, apphost: &TlAppHost, drivehost: &TlDriveHost, runhost: &TlRunHost, opts: TlRunOpts, wa: &TlWorldA, wb: &TlWorldB, wc: &TlWorldC, wd: &TlWorldD, we: &TlWorldE, wf: &TlWorldF, session_idx: i64) -> TlRunOutcome {
     let directory: Str = runhost.cwd;
     match opts.directory { Some(d) => { directory = d; }, None => { } }

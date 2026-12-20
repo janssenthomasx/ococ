@@ -11,8 +11,8 @@
 //     1 Directory, 2 Media) and per-kind fields.
 //   - (output, string) result -> TrOutResult { ok, err, output }.
 //   - Not_found_path / Unable_read exceptions -> TrReadOutcome
-//     tag (2 / 3) (TODO(G255)).
-//   - Host faces injected (TODO(G250), TODO(G251)): the
+//     tag (2 / 3) (TODO(G315)).
+//   - Host faces injected (TODO(G310), TODO(G311)): the
 //     filesystem is a TrHost node table (stat/lstat/readdir/
 //     open+read modeled by kernel-style component resolution
 //     over the nodes, symlink depth cap 40), HOME is a host
@@ -20,10 +20,10 @@
 //     allow set, skill_lookup a skill table, and discover a
 //     record/raise mode whose calls land in the result.
 //   - File_access runs on FaFsFacts derived from the node
-//     table by tr_build_facts (TODO(G252)).
+//     table by tr_build_facts (TODO(G312)).
 //   - The streaming reader runs over in-memory content
-//     (TODO(G253)); Printf "%.1f" in size_text is exact
-//     rational round-half-even (TODO(G254)).
+//     (TODO(G313)); Printf "%.1f" in size_text is exact
+//     rational round-half-even (TODO(G314)).
 @import "../../str_util/src/str_util.sla"
 @import "../../file_access/src/file_access.sla"
 @import "../../mime/src/mime.sla"
@@ -130,7 +130,7 @@ struct TrExecResult {
 // kind codes mirror Unix.file_kind classes: 1 S_REG, 2 S_DIR,
 // 3 S_LNK, 4 other. size is st_size; content holds the file
 // bytes (for an oversized media node it may hold only the
-// first 65536 bytes while size stays true, TODO(G250)).
+// first 65536 bytes while size stays true, TODO(G310)).
 struct TrNode {
     path: Str,
     kind: i64,
@@ -441,7 +441,7 @@ fn tr_basename(path: Str) -> Str {
 
 // TextDecoder semantics: strip BOM, replace invalid UTF-8.
 // The cp seed mirrors the original's (0x7f lsr len) formula
-// bug-for-bug (TODO(G256)); validity outcomes are identical.
+// bug-for-bug (TODO(G316)); validity outcomes are identical.
 fn tr_utf8_lossy(text_in: Str) -> Str {
     let text: Str = text_in;
     if tr_len(text) >= 3
@@ -488,10 +488,10 @@ fn tr_utf8_lossy(text_in: Str) -> Str {
     return str_from_vec(out);
 }
 
-// ---------- host filesystem model (TODO(G250)) ----------
+// ---------- host filesystem model (TODO(G310)) ----------
 
 // The node table is sorted by path (host contract,
-// TODO(G250)); lookup is a binary search.
+// TODO(G310)); lookup is a binary search.
 fn tr_node_index(host: &TrHost, path: Str) -> i64 {
     let lo: i64 = 0;
     let hi: i64 = len(host.nodes);
@@ -603,7 +603,7 @@ fn tr_allows_read(host: &TrHost, resource: Str) -> bool {
     return tr_strs_contains(&host.allow_read, resource);
 }
 
-// ---------- File_access facts (TODO(G252)) ----------
+// ---------- File_access facts (TODO(G312)) ----------
 
 struct TrFactOut {
     has: bool,
@@ -716,7 +716,7 @@ fn tr_facts_close(host: &TrHost, paths: &Vec<Str>) {
 // fa_resolve can succeed on is covered: queries on missing
 // paths correctly find no entry, and symlink-prefix queries
 // resolve through the link entries exactly as the kernel
-// walk in fa_real_prefix does (TODO(G252)).
+// walk in fa_real_prefix does (TODO(G312)).
 fn tr_build_facts(host: &TrHost) -> FaFsFacts {
     let paths: Vec<Str> = Vec::new();
     let i: i64 = 0;
@@ -818,7 +818,7 @@ struct TrReadWhole {
 }
 
 // read_whole over the node table; the original raises
-// Sys_error on a missing/unreadable path (TODO(G255)).
+// Sys_error on a missing/unreadable path (TODO(G315)).
 fn tr_read_whole(host: &TrHost, path: Str) -> TrReadWhole {
     let st: TrResolved = tr_stat(host, path);
     if st.err != 0 || st.kind != 1 {
@@ -1388,7 +1388,7 @@ fn tr_text_output(resource: Str, content: Str, input: TrInput) -> TrOutResult {
         ov_bytes, out_excerpt));
 }
 
-// ---------- streaming text paging (TODO(G253)) ----------
+// ---------- streaming text paging (TODO(G313)) ----------
 
 struct TrSLine {
     no: i64,
@@ -1941,7 +1941,7 @@ fn tr_parse_skill_address(value: Str) -> TrSkillAddress {
 }
 
 // Printf "%.1f MB": bytes / 2^20 is exact in binary, so the
-// decimal rounding is rational round-half-even (TODO(G254)).
+// decimal rounding is rational round-half-even (TODO(G314)).
 fn tr_size_text(bytes: i64) -> Str {
     if bytes >= 1048576 {
         let num: i64 = bytes * 5;

@@ -18,9 +18,9 @@
 // the Compaction planning surface compaction_exec drives
 // (estimate/ceiling/output-limit math, split_conversation,
 // plan, build_prompt, checkpoint text/lists, window_entries,
-// window_history's non-native path) -- see G280.
+// window_history's non-native path) -- see G340.
 //
-// Host surface modeled by injection (G280-G289): the ops
+// Host surface modeled by injection (G340-G349): the ops
 // record's callbacks (summarize / summarize_stream /
 // native_compact / publish / persist / clear_media /
 // model_of / limit_of / native_of / cache_ttl_of /
@@ -39,18 +39,18 @@
 // create_id); exceptions ride CeWorld.exn with
 // Printexc.to_string wording for Failure payloads.
 //
-// Gap map (sla/GAPS.md G280-G289): G280 Compaction
+// Gap map (sla/GAPS.md G340-G349): G340 Compaction
 // planning surface ported locally pending the compaction
-// crate; G281 Session_deep/Session_store local models
-// (no sqlite persistence); G282 Message.t projection
+// crate; G341 Session_deep/Session_store local models
+// (no sqlite persistence); G342 Message.t projection
 // (tool/media payloads via per-id script overrides);
-// G283 flatten queue + native window decode script +
-// dedupe_tool_calls identity; G284 exceptions via the
-// exn field (Failure payloads only); G285 synchronous
-// threads + ce_fire_timers timers; G286 injected clock
-// and id counter, session metadata/revert shapes; G287
-// int_of_float out-of-range/NaN not modeled; G288 local
-// utf8/utf16 helpers pending the tui_util crate; G289
+// G343 flatten queue + native window decode script +
+// dedupe_tool_calls identity; G344 exceptions via the
+// exn field (Failure payloads only); G345 synchronous
+// threads + ce_fire_timers timers; G346 injected clock
+// and id counter, session metadata/revert shapes; G347
+// int_of_float out-of-range/NaN not modeled; G348 local
+// utf8/utf16 helpers pending the tui_util crate; G349
 // ops callbacks as script tables/queues.
 @import "../../str_util/src/str_util.sla"
 @import "../../float_bits_util/src/float_bits_util.sla"
@@ -544,7 +544,7 @@ enum CeMsgKind {
 // Compaction surface it drives) reads. Assistant content
 // projects to its text parts joined for the default
 // message_to_text/estimate branches; tool/media payloads
-// ride the per-id script overrides (G282).
+// ride the per-id script overrides (G342).
 struct CeMessage {
     base: CeBase,
     kind: CeMsgKind,
@@ -2204,7 +2204,7 @@ fn ce_nudge_text() -> Str { return ce_s("The previous response did not fill in t
 fn ce_subagents_note() -> Str { return ce_s("<subagents> lists this session's direct subagent sessions, with their status when this checkpoint was written; a subagent whose own background work is still going counts as running."); }
 fn ce_background_note() -> Str { return ce_s("<background-work> lists this session's background jobs that were running when this checkpoint was written; each sends a <background-result> when it finishes."); }
 
-// ---- Compaction planning surface (G280) ----
+// ---- Compaction planning surface (G340) ----
 
 fn ce_utf16_length(text: Str) -> i64 {
     let length: i64 = text.len as i64;
@@ -2736,7 +2736,7 @@ fn ce_last_native_index(d8: &CeD8, d9: &CeD9, entries: &Vec<CeEntry>) -> i64 {
 }
 
 // message_to_text: per-id script override over the default
-// branches for this crate's message shapes (G282).
+// branches for this crate's message shapes (G342).
 fn ce_message_to_text(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &CeC3, d1: &CeD1, d2: &CeD2, d3: &CeD3, d4: &CeD4, d5: &CeD5, d6: &CeD6, d7: &CeD7, d8: &CeD8, d9: &CeD9, e: CeEntry) -> Str {
     let id: Str = ce_entry_id(e);
     let i: i64 = 0;
@@ -5485,7 +5485,7 @@ fn ce_start_summary(a1: &CeA1, a2: &CeA2, b: &CeB, c1: &CeC1, c2: &CeC2, c3: &Ce
     let first_id: Option<Str> = None;
     if len(entries) > 0 { first_id = Some(ce_entry_id(entries[0])); };
     let held_idx: i64 = ce_held_new_push(a1, a2, b, c1, c2, c3, d1, d2, d3, d4, d5, d6, d7, d8, d9, window, first_id, ce_entry_id(anchor), ce_entries_fingerprint(a1, a2, b, c1, c2, c3, d1, d2, d3, d4, d5, d6, d7, d8, d9, &background_entries), ce_tail_limit(cap), existing.failures);
-    // run() synchronously (thread model, G285)
+    // run() synchronously (thread model, G345)
     let bg: CeBgOutcome = ce_background_run(a1, a2, b, c1, c2, c3, d1, d2, d3, d4, d5, d6, d7, d8, d9, session, &background_entries, cap, limit, model, idle);
     ce_start_finish(a1, a2, b, c1, c2, c3, d1, d2, d3, d4, d5, d6, d7, d8, d9, session_id, held_idx, &bg);
 }
