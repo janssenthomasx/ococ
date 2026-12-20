@@ -30,17 +30,19 @@ fn h_line(label: Str, value: Str) {
 }
 
 fn h_opt_str(v: Option<Str>) -> Str {
-    match v {
-        Some(s) => { return str_cat(str_cat(mc_s("some("), h_esc(s)), mc_s(")")); },
-        None => { return mc_s("none"); },
-    }
+    return match v {
+        Some(s) => { str_cat(str_cat(mc_s("some("), h_esc(s)), mc_s(")")) },
+        None => { mc_s("none") },
+    };
+    return mc_s("none");
 }
 
 fn h_opt_int(v: Option<i64>) -> Str {
-    match v {
-        Some(n) => { return str_cat(str_cat(mc_s("some("), mc_int_to_str(n)), mc_s(")")); },
-        None => { return mc_s("none"); },
-    }
+    return match v {
+        Some(n) => { str_cat(str_cat(mc_s("some("), mc_int_to_str(n)), mc_s(")")) },
+        None => { mc_s("none") },
+    };
+    return mc_s("none");
 }
 
 fn h_u64_to_str(v: u64) -> Str {
@@ -61,12 +63,11 @@ fn h_u64_to_str(v: u64) -> Str {
 }
 
 fn h_refusal(r: &McRefusal) -> Str {
-    match r {
-        McRefusal::McProtocolMismatch(m) => {
-            return str_cat(str_cat(str_cat(mc_s("pm("), mc_int_to_str(m.worker)), mc_s(",")), str_cat(mc_int_to_str(m.server), mc_s(")")));
-        },
-        McRefusal::McProtocolError => { return mc_s("pe"); },
-    }
+    return match r {
+        McRefusal::McProtocolMismatch(m) => { str_cat(str_cat(str_cat(mc_s("pm("), mc_int_to_str(m.worker)), mc_s(",")), str_cat(mc_int_to_str(m.server), mc_s(")"))) },
+        McRefusal::McProtocolError => { mc_s("pe") },
+    };
+    return mc_s("");
 }
 
 fn h_connection(c: &McConnection) -> Str {
@@ -91,7 +92,7 @@ fn h_status(s: &McStatus) -> Str {
         McStatus::McOnlineS(o) => {
             let conn: Str = mc_s("none");
             match o.connection {
-                Some(c) => { conn = h_connection(&c); },
+                Some(c) => { let cc: McConnection = c; conn = h_connection(&cc); },
                 None => {},
             }
             let out: Str = str_cat(mc_s("online("), h_esc(o.os));
@@ -105,9 +106,11 @@ fn h_status(s: &McStatus) -> Str {
             return out;
         },
         McStatus::McIncompatible(r) => {
-            return str_cat(str_cat(mc_s("incompatible("), h_refusal(r)), mc_s(")"));
+            let rr: McRefusal = r;
+            return str_cat(str_cat(mc_s("incompatible("), h_refusal(&rr)), mc_s(")"));
         },
     }
+    return mc_s("");
 }
 
 fn h_info(info: &McInfo) -> Str {
@@ -115,10 +118,11 @@ fn h_info(info: &McInfo) -> Str {
 }
 
 fn h_reach(r: &McReach) -> Str {
-    match r {
-        McReach::McUrl(u) => { return str_cat(str_cat(mc_s("url("), h_esc(u)), mc_s(")")); },
-        McReach::McIroh => { return mc_s("iroh"); },
-    }
+    return match r {
+        McReach::McUrl(u) => { str_cat(str_cat(mc_s("url("), h_esc(u)), mc_s(")")) },
+        McReach::McIroh => { mc_s("iroh") },
+    };
+    return mc_s("");
 }
 
 fn h_reach_list(rs: &Vec<McReach>) -> Str {
@@ -131,6 +135,8 @@ fn h_reach_list(rs: &Vec<McReach>) -> Str {
     }
     return str_cat(out, mc_s("]"));
 }
+
+fn h_reach_list_v(v: Vec<McReach>) -> Str { return h_reach_list(&v); }
 
 fn h_invite(inv: &McInvite) -> Str {
     let reach: Str = mc_s("none");
@@ -176,6 +182,16 @@ fn h_err(e: &McApiError) -> Str {
     out = str_cat(out, mc_s(")"));
     return out;
 }
+
+fn h_err_v(e: McApiError) -> Str { return h_err(&e); }
+
+fn h_format_error_v(name: Option<Str>, error: McApiError) -> Str { return mc_format_error(name, &error); }
+
+fn h_format_update_error_v(name: Option<Str>, error: McApiError) -> Str { return mc_format_update_error(name, &error); }
+
+fn h_format_update_v(result: McUpdateResult) -> Str { return mc_format_update(&result); }
+
+fn h_http_map_v(transport_ok: bool, transport_error: Str, collected: McCollected) -> McHttpOut { return mc_http_map(transport_ok, transport_error, &collected); }
 
 fn h_parse(text: Str) -> Option<JsonT> {
     return jsonm_parse(text);
@@ -291,7 +307,8 @@ fn h_decode_update() {
 }
 
 fn h_de(label: Str, status: i64, body: Str) {
-    h_line(label, h_err(&mc_decode_error(status, body)));
+    let e: McApiError = mc_decode_error(status, body);
+    h_line(label, h_err_v(e));
 }
 
 fn h_decode_error() {
@@ -402,34 +419,59 @@ fn h_mkerr(tag: Str, message: Str, kind: Option<Str>, resource: Option<Str>, mac
 }
 
 fn h_format_error() {
-    h_line(mc_s("fer-forbidden"), h_esc(mc_format_error(None, &h_mkerr(mc_s("ForbiddenError"), mc_s("no"), None, None, None))));
-    h_line(mc_s("fer-invname"), h_esc(mc_format_error(Some(mc_s("Bad Name")), &h_mkerr(mc_s("InvalidRequestError"), mc_s("x"), Some(mc_s("invalid_name")), None, None))));
-    h_line(mc_s("fer-invname-noname"), h_esc(mc_format_error(None, &h_mkerr(mc_s("InvalidRequestError"), mc_s("x"), Some(mc_s("invalid_name")), None, None))));
-    h_line(mc_s("fer-invname-quote"), h_esc(mc_format_error(Some(mc_s("a\"b\\c")), &h_mkerr(mc_s("InvalidRequestError"), mc_s("x"), Some(mc_s("invalid_name")), None, None))));
-    h_line(mc_s("fer-invname-ctrl"), h_esc(mc_format_error(Some(mc_s("a\tb")), &h_mkerr(mc_s("InvalidRequestError"), mc_s("x"), Some(mc_s("invalid_name")), None, None))));
-    h_line(mc_s("fer-notfound-name"), h_esc(mc_format_error(Some(mc_s("alpha")), &h_mkerr(mc_s("MachineNotFoundError"), mc_s("x"), None, None, Some(mc_s("beta"))))));
-    h_line(mc_s("fer-notfound-mach"), h_esc(mc_format_error(None, &h_mkerr(mc_s("MachineNotFoundError"), mc_s("x"), None, None, Some(mc_s("beta"))))));
-    h_line(mc_s("fer-notfound-none"), h_esc(mc_format_error(None, &h_mkerr(mc_s("MachineNotFoundError"), mc_s("x"), None, None, None))));
-    h_line(mc_s("fer-conflict-name"), h_esc(mc_format_error(Some(mc_s("alpha")), &h_mkerr(mc_s("ConflictError"), mc_s("x"), None, Some(mc_s("res")), None))));
-    h_line(mc_s("fer-conflict-res"), h_esc(mc_format_error(None, &h_mkerr(mc_s("ConflictError"), mc_s("x"), None, Some(mc_s("res")), None))));
-    h_line(mc_s("fer-conflict-none"), h_esc(mc_format_error(None, &h_mkerr(mc_s("ConflictError"), mc_s("x"), None, None, None))));
-    h_line(mc_s("fer-other"), h_esc(mc_format_error(None, &h_mkerr(mc_s("WeirdError"), mc_s("weird msg"), None, None, None))));
-    h_line(mc_s("fer-invother"), h_esc(mc_format_error(None, &h_mkerr(mc_s("InvalidRequestError"), mc_s("other kind msg"), Some(mc_s("other")), None, None))));
+    let e_fer_forbidden: McApiError = h_mkerr(mc_s("ForbiddenError"), mc_s("no"), None, None, None);
+    h_line(mc_s("fer-forbidden"), h_esc(h_format_error_v(None, e_fer_forbidden)));
+    let e_fer_invname: McApiError = h_mkerr(mc_s("InvalidRequestError"), mc_s("x"), Some(mc_s("invalid_name")), None, None);
+    h_line(mc_s("fer-invname"), h_esc(h_format_error_v(Some(mc_s("Bad Name")), e_fer_invname)));
+    let e_fer_invname_noname: McApiError = h_mkerr(mc_s("InvalidRequestError"), mc_s("x"), Some(mc_s("invalid_name")), None, None);
+    h_line(mc_s("fer-invname-noname"), h_esc(h_format_error_v(None, e_fer_invname_noname)));
+    let e_fer_invname_quote: McApiError = h_mkerr(mc_s("InvalidRequestError"), mc_s("x"), Some(mc_s("invalid_name")), None, None);
+    h_line(mc_s("fer-invname-quote"), h_esc(h_format_error_v(Some(mc_s("a\"b\\c")), e_fer_invname_quote)));
+    let e_fer_invname_ctrl: McApiError = h_mkerr(mc_s("InvalidRequestError"), mc_s("x"), Some(mc_s("invalid_name")), None, None);
+    h_line(mc_s("fer-invname-ctrl"), h_esc(h_format_error_v(Some(mc_s("a\tb")), e_fer_invname_ctrl)));
+    let e_fer_notfound_name: McApiError = h_mkerr(mc_s("MachineNotFoundError"), mc_s("x"), None, None, Some(mc_s("beta")));
+    h_line(mc_s("fer-notfound-name"), h_esc(h_format_error_v(Some(mc_s("alpha")), e_fer_notfound_name)));
+    let e_fer_notfound_mach: McApiError = h_mkerr(mc_s("MachineNotFoundError"), mc_s("x"), None, None, Some(mc_s("beta")));
+    h_line(mc_s("fer-notfound-mach"), h_esc(h_format_error_v(None, e_fer_notfound_mach)));
+    let e_fer_notfound_none: McApiError = h_mkerr(mc_s("MachineNotFoundError"), mc_s("x"), None, None, None);
+    h_line(mc_s("fer-notfound-none"), h_esc(h_format_error_v(None, e_fer_notfound_none)));
+    let e_fer_conflict_name: McApiError = h_mkerr(mc_s("ConflictError"), mc_s("x"), None, Some(mc_s("res")), None);
+    h_line(mc_s("fer-conflict-name"), h_esc(h_format_error_v(Some(mc_s("alpha")), e_fer_conflict_name)));
+    let e_fer_conflict_res: McApiError = h_mkerr(mc_s("ConflictError"), mc_s("x"), None, Some(mc_s("res")), None);
+    h_line(mc_s("fer-conflict-res"), h_esc(h_format_error_v(None, e_fer_conflict_res)));
+    let e_fer_conflict_none: McApiError = h_mkerr(mc_s("ConflictError"), mc_s("x"), None, None, None);
+    h_line(mc_s("fer-conflict-none"), h_esc(h_format_error_v(None, e_fer_conflict_none)));
+    let e_fer_other: McApiError = h_mkerr(mc_s("WeirdError"), mc_s("weird msg"), None, None, None);
+    h_line(mc_s("fer-other"), h_esc(h_format_error_v(None, e_fer_other)));
+    let e_fer_invother: McApiError = h_mkerr(mc_s("InvalidRequestError"), mc_s("other kind msg"), Some(mc_s("other")), None, None);
+    h_line(mc_s("fer-invother"), h_esc(h_format_error_v(None, e_fer_invother)));
 }
 
 fn h_format_update() {
-    h_line(mc_s("fu-uptodate"), h_esc(mc_format_update(&McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("up-to-date"), running_processes: None, active_forwards: None })));
-    h_line(mc_s("fu-downloading"), h_esc(mc_format_update(&McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("downloading"), running_processes: None, active_forwards: None })));
-    h_line(mc_s("fu-draining-00"), h_esc(mc_format_update(&McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("draining"), running_processes: None, active_forwards: None })));
-    h_line(mc_s("fu-draining-11"), h_esc(mc_format_update(&McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("draining"), running_processes: Some(1), active_forwards: Some(1) })));
-    h_line(mc_s("fu-draining-23"), h_esc(mc_format_update(&McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("draining"), running_processes: Some(2), active_forwards: Some(3) })));
-    h_line(mc_s("fu-restarting"), h_esc(mc_format_update(&McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("restarting"), running_processes: None, active_forwards: None })));
-    h_line(mc_s("fu-unknown"), h_esc(mc_format_update(&McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("queued"), running_processes: None, active_forwards: None })));
-    h_line(mc_s("fue-conflict"), h_esc(mc_format_update_error(Some(mc_s("alpha")), &h_mkerr(mc_s("ConflictError"), mc_s("conflict msg"), None, None, None))));
-    h_line(mc_s("fue-unavail"), h_esc(mc_format_update_error(None, &h_mkerr(mc_s("ServiceUnavailableError"), mc_s("down msg"), None, None, None))));
-    h_line(mc_s("fue-invver"), h_esc(mc_format_update_error(None, &h_mkerr(mc_s("InvalidRequestError"), mc_s("bad version"), Some(mc_s("invalid_version")), None, None))));
-    h_line(mc_s("fue-invname"), h_esc(mc_format_update_error(Some(mc_s("Bad")), &h_mkerr(mc_s("InvalidRequestError"), mc_s("x"), Some(mc_s("invalid_name")), None, None))));
-    h_line(mc_s("fue-notfound"), h_esc(mc_format_update_error(Some(mc_s("alpha")), &h_mkerr(mc_s("MachineNotFoundError"), mc_s("x"), None, None, None))));
+    let u_fu_uptodate: McUpdateResult = McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("up-to-date"), running_processes: None, active_forwards: None };
+    h_line(mc_s("fu-uptodate"), h_esc(h_format_update_v(u_fu_uptodate)));
+    let u_fu_downloading: McUpdateResult = McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("downloading"), running_processes: None, active_forwards: None };
+    h_line(mc_s("fu-downloading"), h_esc(h_format_update_v(u_fu_downloading)));
+    let u_fu_draining_00: McUpdateResult = McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("draining"), running_processes: None, active_forwards: None };
+    h_line(mc_s("fu-draining-00"), h_esc(h_format_update_v(u_fu_draining_00)));
+    let u_fu_draining_11: McUpdateResult = McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("draining"), running_processes: Some(1), active_forwards: Some(1) };
+    h_line(mc_s("fu-draining-11"), h_esc(h_format_update_v(u_fu_draining_11)));
+    let u_fu_draining_23: McUpdateResult = McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("draining"), running_processes: Some(2), active_forwards: Some(3) };
+    h_line(mc_s("fu-draining-23"), h_esc(h_format_update_v(u_fu_draining_23)));
+    let u_fu_restarting: McUpdateResult = McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("restarting"), running_processes: None, active_forwards: None };
+    h_line(mc_s("fu-restarting"), h_esc(h_format_update_v(u_fu_restarting)));
+    let u_fu_unknown: McUpdateResult = McUpdateResult { machine: mc_s("alpha"), version: mc_s("2.0"), state: mc_s("queued"), running_processes: None, active_forwards: None };
+    h_line(mc_s("fu-unknown"), h_esc(h_format_update_v(u_fu_unknown)));
+    let e_fue_conflict: McApiError = h_mkerr(mc_s("ConflictError"), mc_s("conflict msg"), None, None, None);
+    h_line(mc_s("fue-conflict"), h_esc(h_format_update_error_v(Some(mc_s("alpha")), e_fue_conflict)));
+    let e_fue_unavail: McApiError = h_mkerr(mc_s("ServiceUnavailableError"), mc_s("down msg"), None, None, None);
+    h_line(mc_s("fue-unavail"), h_esc(h_format_update_error_v(None, e_fue_unavail)));
+    let e_fue_invver: McApiError = h_mkerr(mc_s("InvalidRequestError"), mc_s("bad version"), Some(mc_s("invalid_version")), None, None);
+    h_line(mc_s("fue-invver"), h_esc(h_format_update_error_v(None, e_fue_invver)));
+    let e_fue_invname: McApiError = h_mkerr(mc_s("InvalidRequestError"), mc_s("x"), Some(mc_s("invalid_name")), None, None);
+    h_line(mc_s("fue-invname"), h_esc(h_format_update_error_v(Some(mc_s("Bad")), e_fue_invname)));
+    let e_fue_notfound: McApiError = h_mkerr(mc_s("MachineNotFoundError"), mc_s("x"), None, None, None);
+    h_line(mc_s("fue-notfound"), h_esc(h_format_update_error_v(Some(mc_s("alpha")), e_fue_notfound)));
 }
 
 fn h_machine_reach() {
@@ -444,12 +486,12 @@ fn h_machine_reach() {
     urls.push(mc_s("http://user@host:8080/path"));
     urls.push(mc_s("http://"));
     urls.push(mc_s("http://sub.localhost:1"));
-    h_line(mc_s("mr-mixed"), h_reach_list(&mc_machine_reach(&urls)));
+    h_line(mc_s("mr-mixed"), h_reach_list_v(mc_machine_reach(&urls)));
     let empty: Vec<Str> = Vec::new();
-    h_line(mc_s("mr-empty"), h_reach_list(&mc_machine_reach(&empty)));
+    h_line(mc_s("mr-empty"), h_reach_list_v(mc_machine_reach(&empty)));
     let one: Vec<Str> = Vec::new();
     one.push(mc_s("http://127.0.0.2:1"));
-    h_line(mc_s("mr-127"), h_reach_list(&mc_machine_reach(&one)));
+    h_line(mc_s("mr-127"), h_reach_list_v(mc_machine_reach(&one)));
 }
 
 fn h_percent_encode() {
@@ -463,8 +505,16 @@ fn h_percent_encode() {
     h_line(mc_s("pe-ctrl"), h_esc(mc_percent_encode(mc_s("a\tb"))));
 }
 
+// mc_split_response is bug-compatible with upstream: crashed
+// marks the input class where upstream String.sub raises
+// (Invalid_argument / Stack_overflow). The oracle catches the
+// crash and emits "upstream-crash"; mirror that marker here.
 fn h_sr(label: Str, raw: Str) {
     let r: McSplitResp = mc_split_response(raw);
+    if r.crashed {
+        h_line(label, mc_s("upstream-crash"));
+        return;
+    };
     if r.ok {
         h_line(label, str_cat(str_cat(str_cat(mc_s("ok("), mc_int_to_str(r.code)), mc_s(",")), str_cat(h_esc(r.body), mc_s(")"))));
     } else {
@@ -678,6 +728,11 @@ fn h_pending1(name: Str, version: Str) -> Vec<McPending> {
 }
 
 fn h_reconnect() {
+    h_reconnect_a();
+    h_reconnect_b();
+}
+
+fn h_reconnect_a() {
     let s1: Vec<McOutcome> = Vec::new();
     s1.push(h_ok(200, h_list_body(mc_s("{\"id\":\"alpha\",\"status\":{\"type\":\"online\",\"version\":\"2.0\"}}"))));
     let r1: McReconnectOut = mc_reconnect(h_state(s1), h_pending1(mc_s("alpha"), mc_s("2.0")), 2000, 45);
@@ -707,6 +762,9 @@ fn h_reconnect() {
     h_line(mc_s("rc-timeout-failed"), h_bool(r4.failed));
     h_lines(&r4.lines);
     h_sleeps(&r4.sleeps);
+}
+
+fn h_reconnect_b() {
     let s5: Vec<McOutcome> = Vec::new();
     s5.push(h_ok(200, h_list_body(mc_s("{\"id\":\"beta\",\"status\":{\"type\":\"offline\"}}"))));
     s5.push(h_ok(200, h_list_body(mc_s("{\"id\":\"beta\",\"status\":{\"type\":\"offline\"}}"))));
@@ -733,6 +791,11 @@ fn h_reconnect() {
 }
 
 fn h_run_update() {
+    h_run_update_a();
+    h_run_update_b();
+}
+
+fn h_run_update_a() {
     let s0: Vec<McOutcome> = Vec::new();
     let r0: McRunUpdateOut = mc_run_update(h_state(s0), Some(mc_s("alpha")), true, None, false, false, 2000, 45);
     if r0.ok { h_line(mc_s("ru-both"), mc_s("ok")); } else { h_line(mc_s("ru-both"), h_err(&r0.error)); };
@@ -758,6 +821,9 @@ fn h_run_update() {
     h_lines(&r3.lines);
     h_sleeps(&r3.sleeps);
     h_requests(&r3.state);
+}
+
+fn h_run_update_b() {
     let s4: Vec<McOutcome> = Vec::new();
     s4.push(h_ok(200, mc_s("{\"data\":{\"machine\":\"alpha\",\"version\":\"2.0\",\"state\":\"restarting\"}}")));
     s4.push(h_ok(200, h_list_body(mc_s("{\"id\":\"alpha\",\"status\":{\"type\":\"offline\"}}"))));
@@ -814,19 +880,19 @@ fn h_http() {
     h_line(mc_s("b64-ab"), h_esc(mc_base64_encode(mc_s("opencode:ab"))));
     h_line(mc_s("b64-abc"), h_esc(mc_base64_encode(mc_s("opencode:abc"))));
     h_line(mc_s("b64-empty"), h_esc(mc_base64_encode(mc_s(""))));
-    let m1: McHttpOut = mc_http_map(false, mc_s("dns failed"), &McCollected { kind: 0, code: 0, raw: mc_s(""), stderr: mc_s("") });
+    let m1: McHttpOut = h_http_map_v(false, mc_s("dns failed"), McCollected { kind: 0, code: 0, raw: mc_s(""), stderr: mc_s("") });
     h_line(mc_s("hm-transport"), h_err(&m1.error));
-    let m2: McHttpOut = mc_http_map(true, mc_s(""), &McCollected { kind: 0, code: 0, raw: mc_s("HTTP/1.1 200 OK\r\n\r\n{\"data\":[]}"), stderr: mc_s("") });
+    let m2: McHttpOut = h_http_map_v(true, mc_s(""), McCollected { kind: 0, code: 0, raw: mc_s("HTTP/1.1 200 OK\r\n\r\n{\"data\":[]}"), stderr: mc_s("") });
     if m2.ok { h_line(mc_s("hm-ok"), str_cat(str_cat(mc_int_to_str(m2.code), mc_s(",")), h_esc(m2.body))); } else { h_line(mc_s("hm-ok"), h_err(&m2.error)); };
-    let m3: McHttpOut = mc_http_map(true, mc_s(""), &McCollected { kind: 0, code: 0, raw: mc_s("garbage"), stderr: mc_s("") });
+    let m3: McHttpOut = h_http_map_v(true, mc_s(""), McCollected { kind: 0, code: 0, raw: mc_s("garbage"), stderr: mc_s("") });
     h_line(mc_s("hm-garbage"), h_err(&m3.error));
-    let m4: McHttpOut = mc_http_map(true, mc_s(""), &McCollected { kind: 0, code: 7, raw: mc_s(""), stderr: mc_s("  curl: (7) Failed to connect\n") });
+    let m4: McHttpOut = h_http_map_v(true, mc_s(""), McCollected { kind: 0, code: 7, raw: mc_s(""), stderr: mc_s("  curl: (7) Failed to connect\n") });
     h_line(mc_s("hm-exit7"), h_err(&m4.error));
-    let m5: McHttpOut = mc_http_map(true, mc_s(""), &McCollected { kind: 0, code: 7, raw: mc_s(""), stderr: mc_s(" \n") });
+    let m5: McHttpOut = h_http_map_v(true, mc_s(""), McCollected { kind: 0, code: 7, raw: mc_s(""), stderr: mc_s(" \n") });
     h_line(mc_s("hm-exit7-blank"), h_err(&m5.error));
-    let m6: McHttpOut = mc_http_map(true, mc_s(""), &McCollected { kind: 1, code: 9, raw: mc_s(""), stderr: mc_s("") });
+    let m6: McHttpOut = h_http_map_v(true, mc_s(""), McCollected { kind: 1, code: 9, raw: mc_s(""), stderr: mc_s("") });
     h_line(mc_s("hm-signaled"), h_err(&m6.error));
-    let m7: McHttpOut = mc_http_map(true, mc_s(""), &McCollected { kind: 2, code: 19, raw: mc_s(""), stderr: mc_s("") });
+    let m7: McHttpOut = h_http_map_v(true, mc_s(""), McCollected { kind: 2, code: 19, raw: mc_s(""), stderr: mc_s("") });
     h_line(mc_s("hm-stopped"), h_err(&m7.error));
 }
 

@@ -419,9 +419,23 @@ let percent_encode () =
   line "pe-ctrl" (esc (Machine.percent_encode "a\tb"))
 
 let sr label raw =
-  match Machine.split_response raw with
-  | Some (code, body) -> line label (Printf.sprintf "ok(%d,%s)" code (esc body))
-  | None -> line label "none"
+  (* Upstream bug in lib/machine.ml split_response: the inner
+     find_header_end closes over the outer [raw], so [go body]
+     re-finds the same (index, sep) and applies it to the
+     shrinking body until String.sub raises Invalid_argument
+     (Stack_overflow on very large inputs) whenever the first
+     head is 1xx or a CONNECT 200. Catch it and emit a
+     canonical marker; the SLA harness emits the same marker
+     for the same input class. oracle_src/machine.ml is
+     verbatim and stays untouched. *)
+  match
+    (try Some (Machine.split_response raw)
+     with Stack_overflow | Invalid_argument _ -> None)
+  with
+  | Some (Some (code, body)) ->
+      line label (Printf.sprintf "ok(%d,%s)" code (esc body))
+  | Some None -> line label "none"
+  | None -> line label "upstream-crash"
 
 let split_response () =
   sr "sr-simple" "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"a\":1}";

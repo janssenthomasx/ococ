@@ -1,36 +1,44 @@
 #!/usr/bin/env bash
 # machine object-mode differential. Oracle: real lib/machine.ml
 # (oracle_src copy) + real lib/json.ml + Service/Http_engine
-# faces, compiled and run on 25027 (OCaml 4.14.1) with TZ=UTC0
-# so Unix.localtime matches the harness's injected parts.
+# faces, compiled and run locally with TZ=UTC0 so
+# Unix.localtime matches the harness's injected parts.
 # SLA side: dump-sa -> bear build-asm --object + runtime -> run.
-# Env: TEST_SLA, SA, SA_STD_PATH, EVIDENCE, SSH27_BIN.
+# Env: TEST_SLA, SA, SA_STD_PATH, EVIDENCE, OCAMLC, OCAMLRUN.
 set -u
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
 CRATE="$REPO_ROOT/sla/crates/machine"
-EVIDENCE="${EVIDENCE:-$HOME/workspace/ococ-sla/evidence/machine}"
-TEST_SLA="${TEST_SLA:-$HOME/workspace/ococ-sla/sla-frontend/_build/default/test/test_sla.exe}"
-SA="${SA:-$HOME/workspace/ococ-sla/bear-sa/_build/default/bin/main.exe}"
-export SA_STD_PATH="${SA_STD_PATH:-$HOME/workspace/ococ-sla/sci-std}"
-SSH27_BIN="${SSH27_BIN:-$HOME/workspace/kit-relay-watch/ssh27.sh}"
+EVIDENCE="${EVIDENCE:-$CRATE/tests/evidence}"
+# Toolchain resolution: explicit env wins (TEST_SLA/SA/OCAMLC/
+# OCAMLRUN/SA_STD_PATH), then sibling toolchain trees next to
+# this repo, then PATH. No machine-specific absolute defaults.
+SIBLING="$(dirname "$REPO_ROOT")"
+pick() { # pick ENVVAL CANDIDATE... FALLBACK
+  if [ -n "$1" ]; then echo "$1"; return; fi
+  shift
+  for c in "$@"; do if [ -e "$c" ]; then echo "$c"; return; fi; done
+}
+TEST_SLA="$(pick "${TEST_SLA:-}" "$SIBLING/sla-frontend/_build/default/test/test_sla.exe" "test_sla")"
+SA="$(pick "${SA:-}" "$SIBLING/bear-sa/_build/default/bin/main.exe" "sa")"
+OCAMLC="${OCAMLC:-ocamlc}"
+OCAMLRUN="${OCAMLRUN:-ocamlrun}"
+if [ -z "${SA_STD_PATH:-}" ] && [ -d "$SIBLING/sci-std" ]; then SA_STD_PATH="$SIBLING/sci-std"; fi
+export SA_STD_PATH="${SA_STD_PATH:-}"
 mkdir -p "$EVIDENCE"
 WORK="$(mktemp -d "$EVIDENCE/work.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 t0=$(date +%s)
 step() { echo "[$(date +%T)] $1 (elapsed $(( $(date +%s) - t0 ))s)"; }
 
-step "oracle on 25027"
-RDIR="/media/vdb/xiaohuoji-work/aa-machine-oracle"
-"$SSH27_BIN" "mkdir -p $RDIR" || { echo "SSH FAILED"; exit 1; }
+step "build oracle (local, self-contained)"
 for f in json.ml service.ml http_engine.ml machine.ml; do
-  base64 -w0 "$CRATE/tests/oracle_src/$f" | "$SSH27_BIN" "base64 -d > $RDIR/$f" || { echo "TRANSFER FAILED $f"; exit 1; }
+  cp "$CRATE/tests/oracle_src/$f" "$WORK/$f"
 done
-base64 -w0 "$CRATE/tests/oracle_machine.ml" | "$SSH27_BIN" "base64 -d > $RDIR/oracle_machine.ml" || { echo "TRANSFER FAILED oracle"; exit 1; }
-"$SSH27_BIN" "cd $RDIR && md5sum json.ml service.ml http_engine.ml machine.ml oracle_machine.ml" > "$EVIDENCE/machine_oracle_md5.txt"
-md5sum "$CRATE/tests/oracle_src/json.ml" "$CRATE/tests/oracle_src/service.ml" "$CRATE/tests/oracle_src/http_engine.ml" "$CRATE/tests/oracle_src/machine.ml" "$CRATE/tests/oracle_machine.ml" >> "$EVIDENCE/machine_oracle_md5.txt"
-"$SSH27_BIN" "cd $RDIR && timeout 120 ocamlc -thread -I . -o oracle unix.cma threads.cma json.ml service.ml http_engine.ml machine.ml oracle_machine.ml" > "$EVIDENCE/machine_oracle_build.log" 2>&1 \
+cp "$CRATE/tests/oracle_machine.ml" "$WORK/oracle_machine.ml"
+md5sum "$WORK/json.ml" "$WORK/service.ml" "$WORK/http_engine.ml" "$WORK/machine.ml" "$WORK/oracle_machine.ml" > "$EVIDENCE/machine_oracle_md5.txt"
+timeout 120 "$OCAMLC" -thread -I "$WORK" -o "$WORK/oracle" unix.cma threads.cma "$WORK/json.ml" "$WORK/service.ml" "$WORK/http_engine.ml" "$WORK/machine.ml" "$WORK/oracle_machine.ml" > "$EVIDENCE/machine_oracle_build.log" 2>&1 \
   || { echo "ORACLE BUILD FAILED"; tail -20 "$EVIDENCE/machine_oracle_build.log"; exit 1; }
-"$SSH27_BIN" "cd $RDIR && TZ=UTC0 timeout 120 ./oracle" > "$EVIDENCE/machine_ocaml.txt" 2> "$EVIDENCE/machine_oracle_err.log" \
+TZ=UTC0 timeout 120 "$OCAMLRUN" "$WORK/oracle" > "$EVIDENCE/machine_ocaml.txt" 2> "$EVIDENCE/machine_oracle_err.log" \
   || { echo "ORACLE RUN FAILED"; tail -5 "$EVIDENCE/machine_oracle_err.log"; exit 1; }
 step "oracle lines: $(wc -l < "$EVIDENCE/machine_ocaml.txt")"
 if [ ! -s "$EVIDENCE/machine_ocaml.txt" ]; then echo "ORACLE EMPTY"; exit 1; fi
