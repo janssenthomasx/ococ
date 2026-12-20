@@ -225,5 +225,4 @@ members = [
   "credential_chain",
   "fuzzy",
   "shell_analysis",
-  "tui_screens",
 ]
