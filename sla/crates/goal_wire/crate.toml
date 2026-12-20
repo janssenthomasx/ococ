@@ -1,0 +1,8 @@
+name = "goal_wire"
+entry = "src/goal_wire.sla"
+
+[deps]
+str_util = "../str_util"
+json = "../json"
+form_elicitation = "../form_elicitation"
+session = "../session"

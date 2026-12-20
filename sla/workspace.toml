@@ -117,4 +117,5 @@ members = [
     "tool_glob",
     "form_present",
     "session",
+    "goal_wire",
 ]

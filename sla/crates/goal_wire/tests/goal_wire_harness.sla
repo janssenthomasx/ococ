@@ -1,0 +1,1889 @@
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../form_elicitation/src/form_elicitation.sla"
+@import "../../session/src/session.sla"
+@import "../src/goal_wire.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+fn line3(tag: Str, v: Str) -> i64 {
+    str_println(str_cat(str_cat(str_cat(lit("wire|"), tag), lit("|")), v));
+    return 0;
+}
+fn drain(world: GwWorld) -> GwWorld {
+    let i: i64 = 0;
+    while i < len(world.trace) {
+        str_println(str_cat(lit("trace|"), world.trace[i]));
+        i = i + 1;
+    }
+    world.trace = Vec::new();
+    return world;
+}
+fn pj(s: Str) -> JsonT {
+    match jsonm_parse(s) {
+        Some(v) => { return v; },
+        None => { return JsonT::JNull; }
+    };
+}
+fn fbits(s: Str) -> u64 {
+    match fe_parse_f64_bits(s) {
+        Some(b) => { return b; },
+        None => { return 0; }
+    };
+}
+fn push_session(v: Vec<GwSessionInfo>, x: GwSessionInfo) -> Vec<GwSessionInfo> { v.push(x); return v; }
+fn push_gen(v: Vec<GwGenResult>, x: GwGenResult) -> Vec<GwGenResult> { v.push(x); return v; }
+fn push_msg(v: Vec<GwMsg>, x: GwMsg) -> Vec<GwMsg> { v.push(x); return v; }
+fn push_bg(v: Vec<GwBackground>, x: GwBackground) -> Vec<GwBackground> { v.push(x); return v; }
+fn hist_index(world: &GwWorld, sid: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(world.histories) {
+        if str_equal(world.histories[i].session_id, sid) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+fn set_history(world: GwWorld, sid: Str, messages: Vec<GwMsg>) -> GwWorld {
+    let idx: i64 = hist_index(&world, sid);
+    if idx >= 0 {
+        world.histories[idx].messages = messages;
+        return world;
+    };
+    world.histories.push(GwHist { session_id: sid, messages: messages });
+    return world;
+}
+fn input(text: Str) -> GwPromptInput {
+    return GwPromptInput { text: text, files: Vec::new(), agents: Vec::new(), skills: Vec::new(), delivery: 0 };
+}
+fn nulls(n: i64) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(JsonT::JNull);
+        i = i + 1;
+    }
+    return out;
+}
+fn att_input(text: Str, nf: i64, na: i64, ns: i64, delivery: i64) -> GwPromptInput {
+    return GwPromptInput { text: text, files: nulls(nf), agents: nulls(na), skills: nulls(ns), delivery: delivery };
+}
+fn exec_line(kind: i64, message: Str) -> Str {
+    if kind == 0 { return lit("ok-true"); };
+    if kind == 1 { return lit("ok-false"); };
+    return str_cat(lit("err:"), message);
+}
+fn print_exec(out: GwExecOut) -> GwWorld {
+    let kind: i64 = out.kind;
+    let message: Str = out.message;
+    let world: GwWorld = drain(out.world);
+    line3(lit("exec"), exec_line(kind, message));
+    return world;
+}
+fn server_line(found: bool, kind: i64, message: Str) -> Str {
+    if !found { return lit("none"); };
+    if kind == 0 { return lit("ok-true"); };
+    if kind == 1 { return lit("ok-false"); };
+    return str_cat(lit("err:"), message);
+}
+fn print_server(out: GwServerOut) -> GwWorld {
+    let found: bool = out.found;
+    let kind: i64 = out.kind;
+    let message: Str = out.message;
+    let world: GwWorld = drain(out.world);
+    line3(lit("server"), server_line(found, kind, message));
+    return world;
+}
+fn rpc_s(world: &GwWorld, sid: Str) -> Str {
+    let g: GwOptState = gw_rpc_get(world, sid);
+    if !g.found { return lit("-"); };
+    return json_t_to_string(gw_state_to_json(&g.state));
+}
+fn fallback_title(created: i64) -> Str {
+    let info: GwSessionInfo = GwSessionInfo { id: lit("x"), has_parent: false, parent_id: lit(""), has_title: true, title: lit(""), time_created: created };
+    let c: SeCivil = se_civil_from_ms(created);
+    let ms: i64 = created % 1000;
+    let out: Str = lit("New session - ");
+    out = str_cat(out, se_pad(c.year, 4));
+    out = str_cat(out, lit("-"));
+    out = str_cat(out, se_pad(c.month, 2));
+    out = str_cat(out, lit("-"));
+    out = str_cat(out, se_pad(c.day, 2));
+    out = str_cat(out, lit("T"));
+    out = str_cat(out, se_pad(c.hour, 2));
+    out = str_cat(out, lit(":"));
+    out = str_cat(out, se_pad(c.minute, 2));
+    out = str_cat(out, lit(":"));
+    out = str_cat(out, se_pad(c.second, 2));
+    out = str_cat(out, lit("."));
+    out = str_cat(out, se_pad(ms, 3));
+    out = str_cat(out, lit("Z"));
+    return out;
+}
+fn kind_name(kind: i64) -> Str {
+    if kind == 0 { return lit("user"); };
+    if kind == 1 { return lit("assistant"); };
+    if kind == 2 { return lit("system"); };
+    if kind == 3 { return lit("synthetic"); };
+    if kind == 4 { return lit("agent-switched"); };
+    if kind == 5 { return lit("model-switched"); };
+    if kind == 6 { return lit("idle"); };
+    if kind == 7 { return lit("compaction"); };
+    if kind == 8 { return lit("location-switched"); };
+    if kind == 9 { return lit("skill"); };
+    return lit("shell");
+}
+fn ctx_s(messages: &Vec<GwMsg>) -> Str {
+    let out: Str = lit("");
+    let i: i64 = 0;
+    while i < len(messages) {
+        if i > 0 { out = str_cat(out, lit(";")); };
+        out = str_cat(out, kind_name(messages[i].kind));
+        out = str_cat(out, lit(":"));
+        out = str_cat(out, lit("ID"));
+        out = str_cat(out, lit(":"));
+        if messages[i].kind == 0 || messages[i].kind == 3 {
+            out = str_cat(out, gw_esc(messages[i].text));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+fn dump_store(world: GwWorld) -> GwWorld {
+    let world: GwWorld = drain(world);
+    if len(world.storage) == 0 { line3(lit("store"), lit("-")); return world; };
+    let i: i64 = 0;
+    while i < len(world.storage) {
+        line3(lit("store"), str_cat(str_cat(world.storage[i].key, lit("|")), json_t_to_string(json_t_clone(&world.storage[i].value))));
+        i = i + 1;
+    }
+    return world;
+}
+fn dump_timers(world: GwWorld) -> GwWorld {
+    let world: GwWorld = drain(world);
+    if len(world.timers) == 0 { line3(lit("timers"), lit("-")); return world; };
+    let out: Str = lit("");
+    let i: i64 = 0;
+    while i < len(world.timers) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, str_cat(str_cat(world.timers[i].session_id, lit(":")), fe_i64_s(world.timers[i].delay_ms)));
+        i = i + 1;
+    }
+    line3(lit("timers"), out);
+    return world;
+}
+fn reset_world() -> GwWorld {
+    let world: GwWorld = gw_world_new(fbits(lit("1700000000000.0")), lit("boot1"));
+    return gw_create_wire(world);
+}
+
+fn hist_62_0(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 0, id: lit("m"), text: lit("please stop"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    return v;
+}
+fn hist_115_0(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit(""), has_tool: true, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    return v;
+}
+fn hist_124_0(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("working"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 0, id: lit("m"), text: lit("  keep going  "), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 3, id: lit("m"), text: lit("kickoff"), has_tool: false, compaction_completed: false, has_goal_id: true, goal_id: lit("gid1") });
+    v = push_msg(v, GwMsg { kind: 0, id: lit("m"), text: lit("old stuff"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    return v;
+}
+fn hist_129_0(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 0, id: lit("m"), text: lit("other kickoff"), has_tool: false, compaction_completed: false, has_goal_id: true, goal_id: lit("gidOTHER") });
+    v = push_msg(v, GwMsg { kind: 0, id: lit("m"), text: lit("mine"), has_tool: false, compaction_completed: false, has_goal_id: true, goal_id: lit("gid1") });
+    return v;
+}
+fn hist_134_0(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m0"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m1"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m2"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m3"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m4"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m5"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    return v;
+}
+fn hist_134_1(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m6"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m7"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m8"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m9"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m10"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m11"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    return v;
+}
+fn hist_134_2(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m12"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m13"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m14"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m15"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m16"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m17"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    return v;
+}
+fn hist_134_3(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m18"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m19"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m20"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m21"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m22"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m23"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    return v;
+}
+fn hist_134_4(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("m24"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 0, id: lit("m"), text: lit("deep user"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 3, id: lit("m"), text: lit("k"), has_tool: false, compaction_completed: false, has_goal_id: true, goal_id: lit("gid1") });
+    return v;
+}
+fn hist_139_0(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 0, id: lit("m"), text: lit("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 0, id: lit("m"), text: lit("short"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 3, id: lit("m"), text: lit("k"), has_tool: false, compaction_completed: false, has_goal_id: true, goal_id: lit("gid1") });
+    return v;
+}
+fn hist_144_0(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 7, id: lit("m"), text: lit(""), has_tool: false, compaction_completed: true, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 3, id: lit("m"), text: lit("k"), has_tool: false, compaction_completed: false, has_goal_id: true, goal_id: lit("gid1") });
+    return v;
+}
+fn hist_151_0(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 0, id: lit("m"), text: lit("hello"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    v = push_msg(v, GwMsg { kind: 1, id: lit("m"), text: lit("hi"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    return v;
+}
+fn hist_153_0(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 3, id: lit("m"), text: lit("kickoff with <untrusted_objective>\nCtx task\n</untrusted_objective>"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    return v;
+}
+fn hist_154_0(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 0, id: lit("m"), text: lit("x"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    return v;
+}
+fn hist_157_0(v: Vec<GwMsg>) -> Vec<GwMsg> {
+    v = push_msg(v, GwMsg { kind: 0, id: lit("m"), text: lit("x"), has_tool: false, compaction_completed: false, has_goal_id: false, goal_id: lit("") });
+    return v;
+}
+fn scen_g01_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("g01"));
+    world.sessions = push_session(world.sessions, GwSessionInfo { id: lit("s1"), has_parent: false, parent_id: lit(""), has_title: false, title: lit(""), time_created: 1700000000000 });
+    return world;
+}
+fn scen_g01_1(world: GwWorld) -> GwWorld {
+    let in2: GwPromptInput = input(lit("Ship the release"));
+    let eo2: GwExecOut = gw_execute_outcome(world, lit("s1"), &in2); world = print_exec(eo2);
+    return world;
+}
+fn scen_g01_2(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_g01_3(world: GwWorld) -> i64 {
+    world = dump_store(world);
+    world = drain(world);
+    return 0;
+}
+fn scen_g01() -> i64 {
+    let w0: GwWorld = scen_g01_0();
+    let w1: GwWorld = scen_g01_1(w0);
+    let w2: GwWorld = scen_g01_2(w1);
+    return scen_g01_3(w2);
+}
+fn scen_g02_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("g02"));
+    world.sessions = push_session(world.sessions, GwSessionInfo { id: lit("s1"), has_parent: false, parent_id: lit(""), has_title: true, title: lit("My Title"), time_created: 1700000000000 });
+    return world;
+}
+fn scen_g02_1(world: GwWorld) -> GwWorld {
+    let in6: GwPromptInput = input(lit("  \"Fix the <bug> & ship ${objective}\"  "));
+    let eo6: GwExecOut = gw_execute_outcome(world, lit("s1"), &in6); world = print_exec(eo6);
+    return world;
+}
+fn scen_g02_2(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_g02() -> i64 {
+    let w0: GwWorld = scen_g02_0();
+    let w1: GwWorld = scen_g02_1(w0);
+    return scen_g02_2(w1);
+}
+fn scen_g03_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("g03"));
+    let in8: GwPromptInput = input(lit(""));
+    let eo8: GwExecOut = gw_execute_outcome(world, lit("s1"), &in8); world = print_exec(eo8);
+    return world;
+}
+fn scen_g03_1(world: GwWorld) -> GwWorld {
+    let in9: GwPromptInput = input(lit("pause"));
+    let eo9: GwExecOut = gw_execute_outcome(world, lit("s1"), &in9); world = print_exec(eo9);
+    return world;
+}
+fn scen_g03_2(world: GwWorld) -> GwWorld {
+    let in10: GwPromptInput = input(lit("resume"));
+    let eo10: GwExecOut = gw_execute_outcome(world, lit("s1"), &in10); world = print_exec(eo10);
+    return world;
+}
+fn scen_g03_3(world: GwWorld) -> GwWorld {
+    let in11: GwPromptInput = input(lit("clear"));
+    let eo11: GwExecOut = gw_execute_outcome(world, lit("s1"), &in11); world = print_exec(eo11);
+    return world;
+}
+fn scen_g03_4(world: GwWorld) -> GwWorld {
+    let in12: GwPromptInput = input(lit("Do it"));
+    let eo12: GwExecOut = gw_execute_outcome(world, lit("s1"), &in12); world = print_exec(eo12);
+    return world;
+}
+fn scen_g03_5(world: GwWorld) -> GwWorld {
+    let in13: GwPromptInput = input(lit(""));
+    let eo13: GwExecOut = gw_execute_outcome(world, lit("s1"), &in13); world = print_exec(eo13);
+    return world;
+}
+fn scen_g03_6(world: GwWorld) -> GwWorld {
+    let in14: GwPromptInput = input(lit("PAUSE"));
+    let eo14: GwExecOut = gw_execute_outcome(world, lit("s1"), &in14); world = print_exec(eo14);
+    return world;
+}
+fn scen_g03_7(world: GwWorld) -> GwWorld {
+    let in15: GwPromptInput = input(lit("pause"));
+    let eo15: GwExecOut = gw_execute_outcome(world, lit("s1"), &in15); world = print_exec(eo15);
+    return world;
+}
+fn scen_g03_8(world: GwWorld) -> GwWorld {
+    let in16: GwPromptInput = input(lit("resume"));
+    let eo16: GwExecOut = gw_execute_outcome(world, lit("s1"), &in16); world = print_exec(eo16);
+    return world;
+}
+fn scen_g03_9(world: GwWorld) -> GwWorld {
+    let in17: GwPromptInput = input(lit("clear"));
+    let eo17: GwExecOut = gw_execute_outcome(world, lit("s1"), &in17); world = print_exec(eo17);
+    return world;
+}
+fn scen_g03_10(world: GwWorld) -> GwWorld {
+    let in18: GwPromptInput = input(lit("clear"));
+    let eo18: GwExecOut = gw_execute_outcome(world, lit("s1"), &in18); world = print_exec(eo18);
+    return world;
+}
+fn scen_g03_11(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_g03() -> i64 {
+    let w0: GwWorld = scen_g03_0();
+    let w1: GwWorld = scen_g03_1(w0);
+    let w2: GwWorld = scen_g03_2(w1);
+    let w3: GwWorld = scen_g03_3(w2);
+    let w4: GwWorld = scen_g03_4(w3);
+    let w5: GwWorld = scen_g03_5(w4);
+    let w6: GwWorld = scen_g03_6(w5);
+    let w7: GwWorld = scen_g03_7(w6);
+    let w8: GwWorld = scen_g03_8(w7);
+    let w9: GwWorld = scen_g03_9(w8);
+    let w10: GwWorld = scen_g03_10(w9);
+    return scen_g03_11(w10);
+}
+fn scen_g04_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("g04"));
+    world.sessions = push_session(world.sessions, GwSessionInfo { id: lit("s1"), has_parent: false, parent_id: lit(""), has_title: true, title: fallback_title(1700000000123), time_created: 1700000000123 });
+    return world;
+}
+fn scen_g04_1(world: GwWorld) -> GwWorld {
+    let in21: GwPromptInput = input(lit("Goal A"));
+    let eo21: GwExecOut = gw_execute_outcome(world, lit("s1"), &in21); world = print_exec(eo21);
+    return world;
+}
+fn scen_g04_2(world: GwWorld) -> GwWorld {
+    world.sessions = push_session(world.sessions, GwSessionInfo { id: lit("s2"), has_parent: false, parent_id: lit(""), has_title: false, title: lit(""), time_created: 1700000000123 });
+    return world;
+}
+fn scen_g04_3(world: GwWorld) -> GwWorld {
+    let in23: GwPromptInput = input(lit("Goal B"));
+    let eo23: GwExecOut = gw_execute_outcome(world, lit("s2"), &in23); world = print_exec(eo23);
+    return world;
+}
+fn scen_g04_4(world: GwWorld) -> GwWorld {
+    world.sessions = push_session(world.sessions, GwSessionInfo { id: lit("s3"), has_parent: false, parent_id: lit(""), has_title: true, title: lit("Real title"), time_created: 1700000000123 });
+    return world;
+}
+fn scen_g04_5(world: GwWorld) -> i64 {
+    let in25: GwPromptInput = input(lit("Goal C"));
+    let eo25: GwExecOut = gw_execute_outcome(world, lit("s3"), &in25); world = print_exec(eo25);
+    world = drain(world);
+    return 0;
+}
+fn scen_g04() -> i64 {
+    let w0: GwWorld = scen_g04_0();
+    let w1: GwWorld = scen_g04_1(w0);
+    let w2: GwWorld = scen_g04_2(w1);
+    let w3: GwWorld = scen_g04_3(w2);
+    let w4: GwWorld = scen_g04_4(w3);
+    return scen_g04_5(w4);
+}
+fn scen_g05_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("g05"));
+    let in26: GwPromptInput = att_input(lit("With files"), 2, 1, 0, 1);
+    let eo26: GwExecOut = gw_execute_outcome(world, lit("s1"), &in26); world = print_exec(eo26);
+    return world;
+}
+fn scen_g05_1(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_g05_2(world: GwWorld) -> i64 {
+    let in28: GwPromptInput = att_input(lit("Plain queued"), 0, 0, 0, 1);
+    let eo28: GwExecOut = gw_execute_outcome(world, lit("s2"), &in28); world = print_exec(eo28);
+    world = drain(world);
+    return 0;
+}
+fn scen_g05() -> i64 {
+    let w0: GwWorld = scen_g05_0();
+    let w1: GwWorld = scen_g05_1(w0);
+    return scen_g05_2(w1);
+}
+fn scen_g06_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("g06"));
+    let in29: GwPromptInput = input(lit("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+    let eo29: GwExecOut = gw_execute_outcome(world, lit("s1"), &in29); world = print_exec(eo29);
+    return world;
+}
+fn scen_g06_1(world: GwWorld) -> GwWorld {
+    let in30: GwPromptInput = input(lit("ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"));
+    let eo30: GwExecOut = gw_execute_outcome(world, lit("s1"), &in30); world = print_exec(eo30);
+    return world;
+}
+fn scen_g06_2(world: GwWorld) -> GwWorld {
+    let in31: GwPromptInput = input(lit("éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"));
+    let eo31: GwExecOut = gw_execute_outcome(world, lit("s1"), &in31); world = print_exec(eo31);
+    return world;
+}
+fn scen_g06_3(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_g06() -> i64 {
+    let w0: GwWorld = scen_g06_0();
+    let w1: GwWorld = scen_g06_1(w0);
+    let w2: GwWorld = scen_g06_2(w1);
+    return scen_g06_3(w2);
+}
+fn scen_g07_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("g07"));
+    let in33: GwPromptInput = input(lit("'single quoted'"));
+    let eo33: GwExecOut = gw_execute_outcome(world, lit("s1"), &in33); world = print_exec(eo33);
+    return world;
+}
+fn scen_g07_1(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_g07_2(world: GwWorld) -> GwWorld {
+    let in35: GwPromptInput = input(lit("“curly”"));
+    let eo35: GwExecOut = gw_execute_outcome(world, lit("s2"), &in35); world = print_exec(eo35);
+    return world;
+}
+fn scen_g07_3(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s2")));
+    return world;
+}
+fn scen_g07_4(world: GwWorld) -> GwWorld {
+    let in37: GwPromptInput = input(lit("\"mismatched'"));
+    let eo37: GwExecOut = gw_execute_outcome(world, lit("s3"), &in37); world = print_exec(eo37);
+    return world;
+}
+fn scen_g07_5(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s3")));
+    world = drain(world);
+    return 0;
+}
+fn scen_g07() -> i64 {
+    let w0: GwWorld = scen_g07_0();
+    let w1: GwWorld = scen_g07_1(w0);
+    let w2: GwWorld = scen_g07_2(w1);
+    let w3: GwWorld = scen_g07_3(w2);
+    let w4: GwWorld = scen_g07_4(w3);
+    return scen_g07_5(w4);
+}
+fn scen_i01_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i01"));
+    let bg39: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg39);
+    return world;
+}
+fn scen_i01_1(world: GwWorld) -> GwWorld {
+    let in40: GwPromptInput = input(lit("Task one"));
+    let eo40: GwExecOut = gw_execute_outcome(world, lit("s1"), &in40); world = print_exec(eo40);
+    return world;
+}
+fn scen_i01_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"done\",\"reason\":\"tests pass\"}") });
+    return world;
+}
+fn scen_i01_3(world: GwWorld) -> GwWorld {
+    let bg42: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg42);
+    return world;
+}
+fn scen_i01_4(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_i01_5(world: GwWorld) -> i64 {
+    world = dump_store(world);
+    world = drain(world);
+    return 0;
+}
+fn scen_i01() -> i64 {
+    let w0: GwWorld = scen_i01_0();
+    let w1: GwWorld = scen_i01_1(w0);
+    let w2: GwWorld = scen_i01_2(w1);
+    let w3: GwWorld = scen_i01_3(w2);
+    let w4: GwWorld = scen_i01_4(w3);
+    return scen_i01_5(w4);
+}
+fn scen_i02_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i02"));
+    let in45: GwPromptInput = input(lit("Task two"));
+    let eo45: GwExecOut = gw_execute_outcome(world, lit("s1"), &in45); world = print_exec(eo45);
+    return world;
+}
+fn scen_i02_1(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"missing tests\",\"next_step\":\"add tests\"}") });
+    return world;
+}
+fn scen_i02_2(world: GwWorld) -> GwWorld {
+    let bg47: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg47);
+    return world;
+}
+fn scen_i02_3(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_i02_4(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"still missing\",\"next_step\":\"more\"}") });
+    return world;
+}
+fn scen_i02_5(world: GwWorld) -> GwWorld {
+    let bg50: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg50);
+    return world;
+}
+fn scen_i02_6(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i02() -> i64 {
+    let w0: GwWorld = scen_i02_0();
+    let w1: GwWorld = scen_i02_1(w0);
+    let w2: GwWorld = scen_i02_2(w1);
+    let w3: GwWorld = scen_i02_3(w2);
+    let w4: GwWorld = scen_i02_4(w3);
+    let w5: GwWorld = scen_i02_5(w4);
+    return scen_i02_6(w5);
+}
+fn scen_i03_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i03"));
+    let in52: GwPromptInput = input(lit("Task three"));
+    let eo52: GwExecOut = gw_execute_outcome(world, lit("s1"), &in52); world = print_exec(eo52);
+    return world;
+}
+fn scen_i03_1(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("Here is my verdict: {\"verdict\":\"blocked\",\"reason\":\"need creds\"} hope that helps") });
+    return world;
+}
+fn scen_i03_2(world: GwWorld) -> GwWorld {
+    let bg54: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg54);
+    return world;
+}
+fn scen_i03_3(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i03() -> i64 {
+    let w0: GwWorld = scen_i03_0();
+    let w1: GwWorld = scen_i03_1(w0);
+    let w2: GwWorld = scen_i03_2(w1);
+    return scen_i03_3(w2);
+}
+fn scen_i04_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i04"));
+    let in56: GwPromptInput = input(lit("Task four"));
+    let eo56: GwExecOut = gw_execute_outcome(world, lit("s1"), &in56); world = print_exec(eo56);
+    return world;
+}
+fn scen_i04_1(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"paused\",\"reason\":\"user said stop\"}") });
+    return world;
+}
+fn scen_i04_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"done\",\"reason\":\"ok\"}") });
+    return world;
+}
+fn scen_i04_3(world: GwWorld) -> GwWorld {
+    let bg59: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg59);
+    return world;
+}
+fn scen_i04_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i04() -> i64 {
+    let w0: GwWorld = scen_i04_0();
+    let w1: GwWorld = scen_i04_1(w0);
+    let w2: GwWorld = scen_i04_2(w1);
+    let w3: GwWorld = scen_i04_3(w2);
+    return scen_i04_4(w3);
+}
+fn scen_i05_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i05"));
+    let in61: GwPromptInput = input(lit("Task five"));
+    let eo61: GwExecOut = gw_execute_outcome(world, lit("s1"), &in61); world = print_exec(eo61);
+    return world;
+}
+fn scen_i05_1(world: GwWorld) -> GwWorld {
+    let h62: Vec<GwMsg> = Vec::new();
+    h62 = hist_62_0(h62);
+    world = set_history(world, lit("s1"), h62);
+    return world;
+}
+fn scen_i05_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"paused\",\"reason\":\"user said stop\"}") });
+    return world;
+}
+fn scen_i05_3(world: GwWorld) -> GwWorld {
+    let bg64: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg64);
+    return world;
+}
+fn scen_i05_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i05() -> i64 {
+    let w0: GwWorld = scen_i05_0();
+    let w1: GwWorld = scen_i05_1(w0);
+    let w2: GwWorld = scen_i05_2(w1);
+    let w3: GwWorld = scen_i05_3(w2);
+    return scen_i05_4(w3);
+}
+fn scen_i06_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i06"));
+    let in66: GwPromptInput = input(lit("Task six"));
+    let eo66: GwExecOut = gw_execute_outcome(world, lit("s1"), &in66); world = print_exec(eo66);
+    return world;
+}
+fn scen_i06_1(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"wait\",\"reason\":\"shell running\"}") });
+    return world;
+}
+fn scen_i06_2(world: GwWorld) -> GwWorld {
+    let bg68: Vec<GwBackground> = Vec::new();
+    bg68 = push_bg(bg68, GwBackground { kind: 4, session_id: lit("s1"), command: lit("make test") });
+    world = gw_idle(world, lit("s1"), &bg68);
+    return world;
+}
+fn scen_i06_3(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i06() -> i64 {
+    let w0: GwWorld = scen_i06_0();
+    let w1: GwWorld = scen_i06_1(w0);
+    let w2: GwWorld = scen_i06_2(w1);
+    return scen_i06_3(w2);
+}
+fn scen_i07_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i07"));
+    let in70: GwPromptInput = input(lit("Task seven"));
+    let eo70: GwExecOut = gw_execute_outcome(world, lit("s1"), &in70); world = print_exec(eo70);
+    return world;
+}
+fn scen_i07_1(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"wait\",\"reason\":\"shell running\"}") });
+    return world;
+}
+fn scen_i07_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"done\",\"reason\":\"ok\"}") });
+    return world;
+}
+fn scen_i07_3(world: GwWorld) -> GwWorld {
+    let bg73: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg73);
+    return world;
+}
+fn scen_i07_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i07() -> i64 {
+    let w0: GwWorld = scen_i07_0();
+    let w1: GwWorld = scen_i07_1(w0);
+    let w2: GwWorld = scen_i07_2(w1);
+    let w3: GwWorld = scen_i07_3(w2);
+    return scen_i07_4(w3);
+}
+fn scen_i08_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i08"));
+    let in75: GwPromptInput = input(lit("Task eight"));
+    let eo75: GwExecOut = gw_execute_outcome(world, lit("s1"), &in75); world = print_exec(eo75);
+    return world;
+}
+fn scen_i08_1(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: true, text: lit("ContextOverflow") });
+    return world;
+}
+fn scen_i08_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"done\",\"reason\":\"after compact\"}") });
+    return world;
+}
+fn scen_i08_3(world: GwWorld) -> GwWorld {
+    let bg78: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg78);
+    return world;
+}
+fn scen_i08_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i08() -> i64 {
+    let w0: GwWorld = scen_i08_0();
+    let w1: GwWorld = scen_i08_1(w0);
+    let w2: GwWorld = scen_i08_2(w1);
+    let w3: GwWorld = scen_i08_3(w2);
+    return scen_i08_4(w3);
+}
+fn scen_i09_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i09"));
+    let in80: GwPromptInput = input(lit("Task nine"));
+    let eo80: GwExecOut = gw_execute_outcome(world, lit("s1"), &in80); world = print_exec(eo80);
+    return world;
+}
+fn scen_i09_1(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: true, text: lit("ContextOverflow") });
+    return world;
+}
+fn scen_i09_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: true, text: lit("ContextOverflow") });
+    return world;
+}
+fn scen_i09_3(world: GwWorld) -> GwWorld {
+    let bg83: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg83);
+    return world;
+}
+fn scen_i09_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i09() -> i64 {
+    let w0: GwWorld = scen_i09_0();
+    let w1: GwWorld = scen_i09_1(w0);
+    let w2: GwWorld = scen_i09_2(w1);
+    let w3: GwWorld = scen_i09_3(w2);
+    return scen_i09_4(w3);
+}
+fn scen_i10_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i10"));
+    let in85: GwPromptInput = input(lit("Task ten"));
+    let eo85: GwExecOut = gw_execute_outcome(world, lit("s1"), &in85); world = print_exec(eo85);
+    return world;
+}
+fn scen_i10_1(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: true, text: lit("provider exploded") });
+    return world;
+}
+fn scen_i10_2(world: GwWorld) -> GwWorld {
+    let bg87: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg87);
+    return world;
+}
+fn scen_i10_3(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i10() -> i64 {
+    let w0: GwWorld = scen_i10_0();
+    let w1: GwWorld = scen_i10_1(w0);
+    let w2: GwWorld = scen_i10_2(w1);
+    return scen_i10_3(w2);
+}
+fn scen_i11_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i11"));
+    let in89: GwPromptInput = input(lit("Task eleven"));
+    let eo89: GwExecOut = gw_execute_outcome(world, lit("s1"), &in89); world = print_exec(eo89);
+    return world;
+}
+fn scen_i11_1(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("not json at all") });
+    return world;
+}
+fn scen_i11_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"bogus\",\"reason\":\"x\"}") });
+    return world;
+}
+fn scen_i11_3(world: GwWorld) -> GwWorld {
+    let bg92: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg92);
+    return world;
+}
+fn scen_i11_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i11() -> i64 {
+    let w0: GwWorld = scen_i11_0();
+    let w1: GwWorld = scen_i11_1(w0);
+    let w2: GwWorld = scen_i11_2(w1);
+    let w3: GwWorld = scen_i11_3(w2);
+    return scen_i11_4(w3);
+}
+fn scen_i12_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i12"));
+    let in94: GwPromptInput = input(lit("Task twelve"));
+    let eo94: GwExecOut = gw_execute_outcome(world, lit("s1"), &in94); world = print_exec(eo94);
+    return world;
+}
+fn scen_i12_1(world: GwWorld) -> GwWorld {
+    let bg95: Vec<GwBackground> = Vec::new();
+    bg95 = push_bg(bg95, GwBackground { kind: 0, session_id: lit("s1"), command: lit("") });
+    world = gw_idle(world, lit("s1"), &bg95);
+    return world;
+}
+fn scen_i12_2(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_i12_3(world: GwWorld) -> GwWorld {
+    let bg97: Vec<GwBackground> = Vec::new();
+    bg97 = push_bg(bg97, GwBackground { kind: 0, session_id: lit("other"), command: lit("") });
+    world = gw_idle(world, lit("s1"), &bg97);
+    return world;
+}
+fn scen_i12_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i12() -> i64 {
+    let w0: GwWorld = scen_i12_0();
+    let w1: GwWorld = scen_i12_1(w0);
+    let w2: GwWorld = scen_i12_2(w1);
+    let w3: GwWorld = scen_i12_3(w2);
+    return scen_i12_4(w3);
+}
+fn scen_i13_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i13"));
+    let in99: GwPromptInput = input(lit("Task thirteen"));
+    let eo99: GwExecOut = gw_execute_outcome(world, lit("s1"), &in99); world = print_exec(eo99);
+    return world;
+}
+fn scen_i13_1(world: GwWorld) -> GwWorld {
+    world.boot = lit("boot2"); world = gw_create_wire(world);
+    return world;
+}
+fn scen_i13_2(world: GwWorld) -> GwWorld {
+    let bg101: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg101);
+    return world;
+}
+fn scen_i13_3(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i13() -> i64 {
+    let w0: GwWorld = scen_i13_0();
+    let w1: GwWorld = scen_i13_1(w0);
+    let w2: GwWorld = scen_i13_2(w1);
+    return scen_i13_3(w2);
+}
+fn scen_i14_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i14"));
+    world = gw_storage_set(world, gw_storage_key(lit("s1")), pj(lit("{\"id\":\"gid9\",\"objective\":\"Old\",\"status\":\"active\",\"rounds\":50,\"maxRounds\":50,\"boot\":\"boot1\",\"updatedAt\":1700000000000}")));
+    return world;
+}
+fn scen_i14_1(world: GwWorld) -> GwWorld {
+    let bg104: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg104);
+    return world;
+}
+fn scen_i14_2(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i14() -> i64 {
+    let w0: GwWorld = scen_i14_0();
+    let w1: GwWorld = scen_i14_1(w0);
+    return scen_i14_2(w1);
+}
+fn scen_i15_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i15"));
+    let in106: GwPromptInput = input(lit("Stall task"));
+    let eo106: GwExecOut = gw_execute_outcome(world, lit("s1"), &in106); world = print_exec(eo106);
+    return world;
+}
+fn scen_i15_1(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"same reason\",\"next_step\":\"x\"}") });
+    return world;
+}
+fn scen_i15_2(world: GwWorld) -> GwWorld {
+    let bg108: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg108);
+    return world;
+}
+fn scen_i15_3(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"Same  Reason\",\"next_step\":\"x\"}") });
+    return world;
+}
+fn scen_i15_4(world: GwWorld) -> GwWorld {
+    let bg110: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg110);
+    return world;
+}
+fn scen_i15_5(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"same reason\",\"next_step\":\"x\"}") });
+    return world;
+}
+fn scen_i15_6(world: GwWorld) -> GwWorld {
+    let bg112: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg112);
+    return world;
+}
+fn scen_i15_7(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i15() -> i64 {
+    let w0: GwWorld = scen_i15_0();
+    let w1: GwWorld = scen_i15_1(w0);
+    let w2: GwWorld = scen_i15_2(w1);
+    let w3: GwWorld = scen_i15_3(w2);
+    let w4: GwWorld = scen_i15_4(w3);
+    let w5: GwWorld = scen_i15_5(w4);
+    let w6: GwWorld = scen_i15_6(w5);
+    return scen_i15_7(w6);
+}
+fn scen_i16_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("i16"));
+    let in114: GwPromptInput = input(lit("Progress task"));
+    let eo114: GwExecOut = gw_execute_outcome(world, lit("s1"), &in114); world = print_exec(eo114);
+    return world;
+}
+fn scen_i16_1(world: GwWorld) -> GwWorld {
+    let h115: Vec<GwMsg> = Vec::new();
+    h115 = hist_115_0(h115);
+    world = set_history(world, lit("s1"), h115);
+    return world;
+}
+fn scen_i16_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"r1\",\"next_step\":\"x\"}") });
+    return world;
+}
+fn scen_i16_3(world: GwWorld) -> GwWorld {
+    let bg117: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg117);
+    return world;
+}
+fn scen_i16_4(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"r2\",\"next_step\":\"x\"}") });
+    return world;
+}
+fn scen_i16_5(world: GwWorld) -> GwWorld {
+    let bg119: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg119);
+    return world;
+}
+fn scen_i16_6(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"r3\",\"next_step\":\"x\"}") });
+    return world;
+}
+fn scen_i16_7(world: GwWorld) -> GwWorld {
+    let bg121: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg121);
+    return world;
+}
+fn scen_i16_8(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_i16() -> i64 {
+    let w0: GwWorld = scen_i16_0();
+    let w1: GwWorld = scen_i16_1(w0);
+    let w2: GwWorld = scen_i16_2(w1);
+    let w3: GwWorld = scen_i16_3(w2);
+    let w4: GwWorld = scen_i16_4(w3);
+    let w5: GwWorld = scen_i16_5(w4);
+    let w6: GwWorld = scen_i16_6(w5);
+    let w7: GwWorld = scen_i16_7(w6);
+    return scen_i16_8(w7);
+}
+fn scen_r01_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("r01"));
+    let in123: GwPromptInput = input(lit("Round task"));
+    let eo123: GwExecOut = gw_execute_outcome(world, lit("s1"), &in123); world = print_exec(eo123);
+    return world;
+}
+fn scen_r01_1(world: GwWorld) -> GwWorld {
+    let h124: Vec<GwMsg> = Vec::new();
+    h124 = hist_124_0(h124);
+    world = set_history(world, lit("s1"), h124);
+    return world;
+}
+fn scen_r01_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"go\",\"next_step\":\"n\"}") });
+    return world;
+}
+fn scen_r01_3(world: GwWorld) -> GwWorld {
+    let bg126: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg126);
+    return world;
+}
+fn scen_r01_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_r01() -> i64 {
+    let w0: GwWorld = scen_r01_0();
+    let w1: GwWorld = scen_r01_1(w0);
+    let w2: GwWorld = scen_r01_2(w1);
+    let w3: GwWorld = scen_r01_3(w2);
+    return scen_r01_4(w3);
+}
+fn scen_r02_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("r02"));
+    let in128: GwPromptInput = input(lit("Round two"));
+    let eo128: GwExecOut = gw_execute_outcome(world, lit("s1"), &in128); world = print_exec(eo128);
+    return world;
+}
+fn scen_r02_1(world: GwWorld) -> GwWorld {
+    let h129: Vec<GwMsg> = Vec::new();
+    h129 = hist_129_0(h129);
+    world = set_history(world, lit("s1"), h129);
+    return world;
+}
+fn scen_r02_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"done\",\"reason\":\"ok\"}") });
+    return world;
+}
+fn scen_r02_3(world: GwWorld) -> GwWorld {
+    let bg131: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg131);
+    return world;
+}
+fn scen_r02_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_r02() -> i64 {
+    let w0: GwWorld = scen_r02_0();
+    let w1: GwWorld = scen_r02_1(w0);
+    let w2: GwWorld = scen_r02_2(w1);
+    let w3: GwWorld = scen_r02_3(w2);
+    return scen_r02_4(w3);
+}
+fn scen_r03_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("r03"));
+    let in133: GwPromptInput = input(lit("Paged task"));
+    let eo133: GwExecOut = gw_execute_outcome(world, lit("s1"), &in133); world = print_exec(eo133);
+    return world;
+}
+fn scen_r03_1(world: GwWorld) -> GwWorld {
+    let h134: Vec<GwMsg> = Vec::new();
+    h134 = hist_134_0(h134);
+    h134 = hist_134_1(h134);
+    h134 = hist_134_2(h134);
+    h134 = hist_134_3(h134);
+    h134 = hist_134_4(h134);
+    world = set_history(world, lit("s1"), h134);
+    return world;
+}
+fn scen_r03_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"go\",\"next_step\":\"n\"}") });
+    return world;
+}
+fn scen_r03_3(world: GwWorld) -> GwWorld {
+    let bg136: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg136);
+    return world;
+}
+fn scen_r03_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_r03() -> i64 {
+    let w0: GwWorld = scen_r03_0();
+    let w1: GwWorld = scen_r03_1(w0);
+    let w2: GwWorld = scen_r03_2(w1);
+    let w3: GwWorld = scen_r03_3(w2);
+    return scen_r03_4(w3);
+}
+fn scen_r04_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("r04"));
+    let in138: GwPromptInput = input(lit("Excerpt task"));
+    let eo138: GwExecOut = gw_execute_outcome(world, lit("s1"), &in138); world = print_exec(eo138);
+    return world;
+}
+fn scen_r04_1(world: GwWorld) -> GwWorld {
+    let h139: Vec<GwMsg> = Vec::new();
+    h139 = hist_139_0(h139);
+    world = set_history(world, lit("s1"), h139);
+    return world;
+}
+fn scen_r04_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"go\",\"next_step\":\"n\"}") });
+    return world;
+}
+fn scen_r04_3(world: GwWorld) -> GwWorld {
+    let bg141: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg141);
+    return world;
+}
+fn scen_r04_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_r04() -> i64 {
+    let w0: GwWorld = scen_r04_0();
+    let w1: GwWorld = scen_r04_1(w0);
+    let w2: GwWorld = scen_r04_2(w1);
+    let w3: GwWorld = scen_r04_3(w2);
+    return scen_r04_4(w3);
+}
+fn scen_r05_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("r05"));
+    let in143: GwPromptInput = input(lit("Compact progress"));
+    let eo143: GwExecOut = gw_execute_outcome(world, lit("s1"), &in143); world = print_exec(eo143);
+    return world;
+}
+fn scen_r05_1(world: GwWorld) -> GwWorld {
+    let h144: Vec<GwMsg> = Vec::new();
+    h144 = hist_144_0(h144);
+    world = set_history(world, lit("s1"), h144);
+    return world;
+}
+fn scen_r05_2(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"r1\",\"next_step\":\"x\"}") });
+    return world;
+}
+fn scen_r05_3(world: GwWorld) -> GwWorld {
+    let bg146: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg146);
+    return world;
+}
+fn scen_r05_4(world: GwWorld) -> GwWorld {
+    world.gen_queue = push_gen(world.gen_queue, GwGenResult { is_error: false, text: lit("{\"verdict\":\"continue\",\"reason\":\"r2\",\"next_step\":\"x\"}") });
+    return world;
+}
+fn scen_r05_5(world: GwWorld) -> GwWorld {
+    let bg148: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg148);
+    return world;
+}
+fn scen_r05_6(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_r05() -> i64 {
+    let w0: GwWorld = scen_r05_0();
+    let w1: GwWorld = scen_r05_1(w0);
+    let w2: GwWorld = scen_r05_2(w1);
+    let w3: GwWorld = scen_r05_3(w2);
+    let w4: GwWorld = scen_r05_4(w3);
+    let w5: GwWorld = scen_r05_5(w4);
+    return scen_r05_6(w5);
+}
+fn scen_c01_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("c01"));
+    let in150: GwPromptInput = input(lit("Ctx task"));
+    let eo150: GwExecOut = gw_execute_outcome(world, lit("s1"), &in150); world = print_exec(eo150);
+    return world;
+}
+fn scen_c01_1(world: GwWorld) -> GwWorld {
+    let cm151: Vec<GwMsg> = Vec::new();
+    cm151 = hist_151_0(cm151);
+    world = drain(world);
+    let co151: Vec<GwMsg> = gw_context(&world, lit("s1"), &cm151);
+    line3(lit("context"), ctx_s(&co151));
+    return world;
+}
+fn scen_c01_2(world: GwWorld) -> GwWorld {
+    let cm152: Vec<GwMsg> = Vec::new();
+    world = drain(world);
+    let co152: Vec<GwMsg> = gw_context(&world, lit("s1"), &cm152);
+    line3(lit("context"), ctx_s(&co152));
+    return world;
+}
+fn scen_c01_3(world: GwWorld) -> i64 {
+    let cm153: Vec<GwMsg> = Vec::new();
+    cm153 = hist_153_0(cm153);
+    world = drain(world);
+    let co153: Vec<GwMsg> = gw_context(&world, lit("s1"), &cm153);
+    line3(lit("context"), ctx_s(&co153));
+    world = drain(world);
+    return 0;
+}
+fn scen_c01() -> i64 {
+    let w0: GwWorld = scen_c01_0();
+    let w1: GwWorld = scen_c01_1(w0);
+    let w2: GwWorld = scen_c01_2(w1);
+    return scen_c01_3(w2);
+}
+fn scen_c02_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("c02"));
+    let cm154: Vec<GwMsg> = Vec::new();
+    cm154 = hist_154_0(cm154);
+    world = drain(world);
+    let co154: Vec<GwMsg> = gw_context(&world, lit("s1"), &cm154);
+    line3(lit("context"), ctx_s(&co154));
+    return world;
+}
+fn scen_c02_1(world: GwWorld) -> GwWorld {
+    let in155: GwPromptInput = input(lit("Ctx two"));
+    let eo155: GwExecOut = gw_execute_outcome(world, lit("s1"), &in155); world = print_exec(eo155);
+    return world;
+}
+fn scen_c02_2(world: GwWorld) -> GwWorld {
+    let in156: GwPromptInput = input(lit("pause"));
+    let eo156: GwExecOut = gw_execute_outcome(world, lit("s1"), &in156); world = print_exec(eo156);
+    return world;
+}
+fn scen_c02_3(world: GwWorld) -> i64 {
+    let cm157: Vec<GwMsg> = Vec::new();
+    cm157 = hist_157_0(cm157);
+    world = drain(world);
+    let co157: Vec<GwMsg> = gw_context(&world, lit("s1"), &cm157);
+    line3(lit("context"), ctx_s(&co157));
+    world = drain(world);
+    return 0;
+}
+fn scen_c02() -> i64 {
+    let w0: GwWorld = scen_c02_0();
+    let w1: GwWorld = scen_c02_1(w0);
+    let w2: GwWorld = scen_c02_2(w1);
+    return scen_c02_3(w2);
+}
+fn scen_e01_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("e01"));
+    let in158: GwPromptInput = input(lit("Watch task"));
+    let eo158: GwExecOut = gw_execute_outcome(world, lit("s1"), &in158); world = print_exec(eo158);
+    return world;
+}
+fn scen_e01_1(world: GwWorld) -> GwWorld {
+    world = gw_on_event(world, lit("s1"), 4, lit(""));
+    return world;
+}
+fn scen_e01_2(world: GwWorld) -> GwWorld {
+    world = dump_timers(world);
+    return world;
+}
+fn scen_e01_3(world: GwWorld) -> GwWorld {
+    world = gw_on_event(world, lit("s1"), 3, lit(""));
+    return world;
+}
+fn scen_e01_4(world: GwWorld) -> GwWorld {
+    world = dump_timers(world);
+    return world;
+}
+fn scen_e01_5(world: GwWorld) -> GwWorld {
+    world = gw_on_event(world, lit("s1"), 4, lit(""));
+    return world;
+}
+fn scen_e01_6(world: GwWorld) -> GwWorld {
+    world = gw_fire_timer(world, lit("s1"));
+    return world;
+}
+fn scen_e01_7(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_e01_8(world: GwWorld) -> i64 {
+    world = dump_timers(world);
+    world = drain(world);
+    return 0;
+}
+fn scen_e01() -> i64 {
+    let w0: GwWorld = scen_e01_0();
+    let w1: GwWorld = scen_e01_1(w0);
+    let w2: GwWorld = scen_e01_2(w1);
+    let w3: GwWorld = scen_e01_3(w2);
+    let w4: GwWorld = scen_e01_4(w3);
+    let w5: GwWorld = scen_e01_5(w4);
+    let w6: GwWorld = scen_e01_6(w5);
+    let w7: GwWorld = scen_e01_7(w6);
+    return scen_e01_8(w7);
+}
+fn scen_e02_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("e02"));
+    let in167: GwPromptInput = input(lit("Interrupt task"));
+    let eo167: GwExecOut = gw_execute_outcome(world, lit("s1"), &in167); world = print_exec(eo167);
+    return world;
+}
+fn scen_e02_1(world: GwWorld) -> GwWorld {
+    world = gw_on_event(world, lit("s1"), 5, lit("shutdown"));
+    return world;
+}
+fn scen_e02_2(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_e02_3(world: GwWorld) -> GwWorld {
+    world = gw_on_event(world, lit("s1"), 5, lit("user"));
+    return world;
+}
+fn scen_e02_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_e02() -> i64 {
+    let w0: GwWorld = scen_e02_0();
+    let w1: GwWorld = scen_e02_1(w0);
+    let w2: GwWorld = scen_e02_2(w1);
+    let w3: GwWorld = scen_e02_3(w2);
+    return scen_e02_4(w3);
+}
+fn scen_e03_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("e03"));
+    let in172: GwPromptInput = input(lit("Fail task"));
+    let eo172: GwExecOut = gw_execute_outcome(world, lit("s1"), &in172); world = print_exec(eo172);
+    return world;
+}
+fn scen_e03_1(world: GwWorld) -> GwWorld {
+    world = gw_on_event(world, lit("s1"), 6, lit("boom 42"));
+    return world;
+}
+fn scen_e03_2(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_e03() -> i64 {
+    let w0: GwWorld = scen_e03_0();
+    let w1: GwWorld = scen_e03_1(w0);
+    return scen_e03_2(w1);
+}
+fn scen_e04_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("e04"));
+    world.sessions = push_session(world.sessions, GwSessionInfo { id: lit("parent"), has_parent: false, parent_id: lit(""), has_title: false, title: lit(""), time_created: 1700000000000 });
+    return world;
+}
+fn scen_e04_1(world: GwWorld) -> GwWorld {
+    world.sessions = push_session(world.sessions, GwSessionInfo { id: lit("child"), has_parent: true, parent_id: lit("parent"), has_title: false, title: lit(""), time_created: 1700000000000 });
+    return world;
+}
+fn scen_e04_2(world: GwWorld) -> GwWorld {
+    world.sessions = push_session(world.sessions, GwSessionInfo { id: lit("grandchild"), has_parent: true, parent_id: lit("child"), has_title: false, title: lit(""), time_created: 1700000000000 });
+    return world;
+}
+fn scen_e04_3(world: GwWorld) -> GwWorld {
+    let in178: GwPromptInput = input(lit("Parent task"));
+    let eo178: GwExecOut = gw_execute_outcome(world, lit("parent"), &in178); world = print_exec(eo178);
+    return world;
+}
+fn scen_e04_4(world: GwWorld) -> GwWorld {
+    world = gw_on_event(world, lit("parent"), 4, lit(""));
+    return world;
+}
+fn scen_e04_5(world: GwWorld) -> GwWorld {
+    world = dump_timers(world);
+    return world;
+}
+fn scen_e04_6(world: GwWorld) -> GwWorld {
+    world = gw_on_event(world, lit("grandchild"), 1, lit(""));
+    return world;
+}
+fn scen_e04_7(world: GwWorld) -> GwWorld {
+    world = dump_timers(world);
+    return world;
+}
+fn scen_e04_8(world: GwWorld) -> GwWorld {
+    world = gw_on_event(world, lit("child"), 2, lit(""));
+    return world;
+}
+fn scen_e04_9(world: GwWorld) -> i64 {
+    world = dump_timers(world);
+    world = drain(world);
+    return 0;
+}
+fn scen_e04() -> i64 {
+    let w0: GwWorld = scen_e04_0();
+    let w1: GwWorld = scen_e04_1(w0);
+    let w2: GwWorld = scen_e04_2(w1);
+    let w3: GwWorld = scen_e04_3(w2);
+    let w4: GwWorld = scen_e04_4(w3);
+    let w5: GwWorld = scen_e04_5(w4);
+    let w6: GwWorld = scen_e04_6(w5);
+    let w7: GwWorld = scen_e04_7(w6);
+    let w8: GwWorld = scen_e04_8(w7);
+    return scen_e04_9(w8);
+}
+fn scen_e05_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("e05"));
+    let in185: GwPromptInput = input(lit("Delete task"));
+    let eo185: GwExecOut = gw_execute_outcome(world, lit("s1"), &in185); world = print_exec(eo185);
+    return world;
+}
+fn scen_e05_1(world: GwWorld) -> GwWorld {
+    world = gw_on_event(world, lit("s1"), 4, lit(""));
+    return world;
+}
+fn scen_e05_2(world: GwWorld) -> GwWorld {
+    world = gw_on_event(world, lit("s1"), 0, lit(""));
+    return world;
+}
+fn scen_e05_3(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_e05_4(world: GwWorld) -> GwWorld {
+    world = dump_timers(world);
+    return world;
+}
+fn scen_e05_5(world: GwWorld) -> i64 {
+    world = dump_store(world);
+    world = drain(world);
+    return 0;
+}
+fn scen_e05() -> i64 {
+    let w0: GwWorld = scen_e05_0();
+    let w1: GwWorld = scen_e05_1(w0);
+    let w2: GwWorld = scen_e05_2(w1);
+    let w3: GwWorld = scen_e05_3(w2);
+    let w4: GwWorld = scen_e05_4(w3);
+    return scen_e05_5(w4);
+}
+fn scen_e06_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("e06"));
+    let in191: GwPromptInput = input(lit("Stale timer"));
+    let eo191: GwExecOut = gw_execute_outcome(world, lit("s1"), &in191); world = print_exec(eo191);
+    return world;
+}
+fn scen_e06_1(world: GwWorld) -> GwWorld {
+    world = gw_on_event(world, lit("s1"), 4, lit(""));
+    return world;
+}
+fn scen_e06_2(world: GwWorld) -> GwWorld {
+    let in193: GwPromptInput = input(lit("pause"));
+    let eo193: GwExecOut = gw_execute_outcome(world, lit("s1"), &in193); world = print_exec(eo193);
+    return world;
+}
+fn scen_e06_3(world: GwWorld) -> GwWorld {
+    world = gw_fire_timer(world, lit("s1"));
+    return world;
+}
+fn scen_e06_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_e06() -> i64 {
+    let w0: GwWorld = scen_e06_0();
+    let w1: GwWorld = scen_e06_1(w0);
+    let w2: GwWorld = scen_e06_2(w1);
+    let w3: GwWorld = scen_e06_3(w2);
+    return scen_e06_4(w3);
+}
+fn scen_w01_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("w01"));
+    world.sessions = push_session(world.sessions, GwSessionInfo { id: lit("s1"), has_parent: false, parent_id: lit(""), has_title: false, title: lit(""), time_created: 1700000000000 });
+    return world;
+}
+fn scen_w01_1(world: GwWorld) -> GwWorld {
+    let in197: GwPromptInput = input(lit("Sweep task"));
+    let eo197: GwExecOut = gw_execute_outcome(world, lit("s1"), &in197); world = print_exec(eo197);
+    return world;
+}
+fn scen_w01_2(world: GwWorld) -> GwWorld {
+    world = gw_storage_set(world, gw_storage_key(lit("gone")), pj(lit("{\"id\":\"gid7\",\"objective\":\"Gone\",\"status\":\"active\",\"rounds\":1,\"maxRounds\":50,\"boot\":\"boot1\",\"updatedAt\":1700000000000}")));
+    return world;
+}
+fn scen_w01_3(world: GwWorld) -> GwWorld {
+    world = gw_storage_set(world, gw_storage_key(lit("s2")), pj(lit("{\"id\":\"gid8\",\"objective\":\"Old boot\",\"status\":\"active\",\"rounds\":1,\"maxRounds\":50,\"boot\":\"boot0\",\"updatedAt\":1700000000000}")));
+    return world;
+}
+fn scen_w01_4(world: GwWorld) -> GwWorld {
+    world.sessions = push_session(world.sessions, GwSessionInfo { id: lit("s2"), has_parent: false, parent_id: lit(""), has_title: false, title: lit(""), time_created: 1700000000000 });
+    return world;
+}
+fn scen_w01_5(world: GwWorld) -> GwWorld {
+    world = gw_sweep_run(world);
+    return world;
+}
+fn scen_w01_6(world: GwWorld) -> i64 {
+    world = dump_store(world);
+    world = drain(world);
+    return 0;
+}
+fn scen_w01() -> i64 {
+    let w0: GwWorld = scen_w01_0();
+    let w1: GwWorld = scen_w01_1(w0);
+    let w2: GwWorld = scen_w01_2(w1);
+    let w3: GwWorld = scen_w01_3(w2);
+    let w4: GwWorld = scen_w01_4(w3);
+    let w5: GwWorld = scen_w01_5(w4);
+    return scen_w01_6(w5);
+}
+fn scen_v01_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("v01"));
+    let pl203: JsonT = pj(lit("{\"delivery\":\"queue\",\"files\":[1,2]}"));
+    let so203: GwServerOut = gw_execute_server_command(world, lit("s1"), lit("goal"), lit("Server goal"), &pl203); world = print_server(so203);
+    return world;
+}
+fn scen_v01_1(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_v01_2(world: GwWorld) -> GwWorld {
+    let pl205: JsonT = pj(lit("{}"));
+    let so205: GwServerOut = gw_execute_server_command(world, lit("s1"), lit("other"), lit("x"), &pl205); world = print_server(so205);
+    return world;
+}
+fn scen_v01_3(world: GwWorld) -> GwWorld {
+    let pl206: JsonT = pj(lit("{}"));
+    let so206: GwServerOut = gw_execute_server_command(world, lit("s1"), lit("goal"), lit("pause"), &pl206); world = print_server(so206);
+    return world;
+}
+fn scen_v01_4(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_v01() -> i64 {
+    let w0: GwWorld = scen_v01_0();
+    let w1: GwWorld = scen_v01_1(w0);
+    let w2: GwWorld = scen_v01_2(w1);
+    let w3: GwWorld = scen_v01_3(w2);
+    return scen_v01_4(w3);
+}
+fn scen_v02_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("v02"));
+    world = gw_create_wire(world);
+    return world;
+}
+fn scen_v02_1(world: GwWorld) -> GwWorld {
+    let pl209: JsonT = pj(lit("{}"));
+    let so209: GwServerOut = gw_execute_server_command(world, lit("s1"), lit("goal"), lit("First wire goal"), &pl209); world = print_server(so209);
+    return world;
+}
+fn scen_v02_2(world: GwWorld) -> GwWorld {
+    world = gw_clear_current(world, 1);
+    return world;
+}
+fn scen_v02_3(world: GwWorld) -> GwWorld {
+    let pl211: JsonT = pj(lit("{}"));
+    let so211: GwServerOut = gw_execute_server_command(world, lit("s1"), lit("goal"), lit("x"), &pl211); world = print_server(so211);
+    return world;
+}
+fn scen_v02_4(world: GwWorld) -> GwWorld {
+    world = gw_clear_current(world, 2);
+    return world;
+}
+fn scen_v02_5(world: GwWorld) -> GwWorld {
+    let pl213: JsonT = pj(lit("{}"));
+    let so213: GwServerOut = gw_execute_server_command(world, lit("s1"), lit("goal"), lit("x"), &pl213); world = print_server(so213);
+    return world;
+}
+fn scen_v02_6(world: GwWorld) -> GwWorld {
+    world = gw_set_current(world, 1);
+    return world;
+}
+fn scen_v02_7(world: GwWorld) -> GwWorld {
+    let pl215: JsonT = pj(lit("{}"));
+    let so215: GwServerOut = gw_execute_server_command(world, lit("s1"), lit("goal"), lit("Back again"), &pl215); world = print_server(so215);
+    return world;
+}
+fn scen_v02_8(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_v02() -> i64 {
+    let w0: GwWorld = scen_v02_0();
+    let w1: GwWorld = scen_v02_1(w0);
+    let w2: GwWorld = scen_v02_2(w1);
+    let w3: GwWorld = scen_v02_3(w2);
+    let w4: GwWorld = scen_v02_4(w3);
+    let w5: GwWorld = scen_v02_5(w4);
+    let w6: GwWorld = scen_v02_6(w5);
+    let w7: GwWorld = scen_v02_7(w6);
+    return scen_v02_8(w7);
+}
+fn scen_v03_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("v03"));
+    let in217: GwPromptInput = input(lit("Notify task"));
+    let eo217: GwExecOut = gw_execute_outcome(world, lit("s1"), &in217); world = print_exec(eo217);
+    return world;
+}
+fn scen_v03_1(world: GwWorld) -> GwWorld {
+    world = gw_notify_deleted(world, lit("s1"));
+    return world;
+}
+fn scen_v03_2(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_v03_3(world: GwWorld) -> GwWorld {
+    let in220: GwPromptInput = input(lit("Again"));
+    let eo220: GwExecOut = gw_execute_outcome(world, lit("s1"), &in220); world = print_exec(eo220);
+    return world;
+}
+fn scen_v03_4(world: GwWorld) -> GwWorld {
+    world = gw_clear_current(world, 1);
+    return world;
+}
+fn scen_v03_5(world: GwWorld) -> GwWorld {
+    world = gw_notify_deleted(world, lit("s1"));
+    return world;
+}
+fn scen_v03_6(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_v03() -> i64 {
+    let w0: GwWorld = scen_v03_0();
+    let w1: GwWorld = scen_v03_1(w0);
+    let w2: GwWorld = scen_v03_2(w1);
+    let w3: GwWorld = scen_v03_3(w2);
+    let w4: GwWorld = scen_v03_4(w3);
+    let w5: GwWorld = scen_v03_5(w4);
+    return scen_v03_6(w5);
+}
+fn scen_d01_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("d01"));
+    world = gw_storage_set(world, gw_storage_key(lit("s1")), pj(lit("{\"id\":\"gid1\",\"objective\":\"X\",\"status\":\"bogus\",\"rounds\":0,\"maxRounds\":50,\"boot\":\"boot1\",\"updatedAt\":1700000000000}")));
+    return world;
+}
+fn scen_d01_1(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_d01_2(world: GwWorld) -> GwWorld {
+    let bg226: Vec<GwBackground> = Vec::new();
+    world = gw_idle(world, lit("s1"), &bg226);
+    return world;
+}
+fn scen_d01_3(world: GwWorld) -> GwWorld {
+    world = gw_storage_set(world, gw_storage_key(lit("s1")), pj(lit("{\"id\":\"gid1\",\"objective\":\"X\",\"status\":\"active\",\"rounds\":1.5,\"maxRounds\":50,\"boot\":\"boot1\",\"updatedAt\":1700000000000}")));
+    return world;
+}
+fn scen_d01_4(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_d01_5(world: GwWorld) -> GwWorld {
+    world = gw_storage_set(world, gw_storage_key(lit("s1")), pj(lit("{\"id\":\"gid1\",\"objective\":\"X\",\"status\":\"active\",\"rounds\":1e20,\"maxRounds\":50,\"boot\":\"boot1\",\"updatedAt\":1700000000000}")));
+    return world;
+}
+fn scen_d01_6(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_d01_7(world: GwWorld) -> GwWorld {
+    world = gw_storage_set(world, gw_storage_key(lit("s1")), pj(lit("{\"id\":\"gid1\",\"objective\":\"X\",\"status\":\"paused\",\"reason\":\"r\",\"rounds\":3,\"maxRounds\":50,\"stalls\":2,\"boot\":\"boot1\",\"updatedAt\":1700000000000.5}")));
+    return world;
+}
+fn scen_d01_8(world: GwWorld) -> GwWorld {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    return world;
+}
+fn scen_d01_9(world: GwWorld) -> GwWorld {
+    let in233: GwPromptInput = input(lit("resume"));
+    let eo233: GwExecOut = gw_execute_outcome(world, lit("s1"), &in233); world = print_exec(eo233);
+    return world;
+}
+fn scen_d01_10(world: GwWorld) -> i64 {
+    world = drain(world);
+    line3(lit("rpc"), rpc_s(&world, lit("s1")));
+    world = drain(world);
+    return 0;
+}
+fn scen_d01() -> i64 {
+    let w0: GwWorld = scen_d01_0();
+    let w1: GwWorld = scen_d01_1(w0);
+    let w2: GwWorld = scen_d01_2(w1);
+    let w3: GwWorld = scen_d01_3(w2);
+    let w4: GwWorld = scen_d01_4(w3);
+    let w5: GwWorld = scen_d01_5(w4);
+    let w6: GwWorld = scen_d01_6(w5);
+    let w7: GwWorld = scen_d01_7(w6);
+    let w8: GwWorld = scen_d01_8(w7);
+    let w9: GwWorld = scen_d01_9(w8);
+    return scen_d01_10(w9);
+}
+fn scen_d02_0() -> GwWorld {
+    let world: GwWorld = reset_world();
+    line3(lit("create"), lit("d02"));
+    world = gw_storage_set(world, lit("other:key"), pj(lit("{\"x\":1}")));
+    return world;
+}
+fn scen_d02_1(world: GwWorld) -> GwWorld {
+    world = gw_sweep_run(world);
+    return world;
+}
+fn scen_d02_2(world: GwWorld) -> i64 {
+    world = dump_store(world);
+    world = drain(world);
+    return 0;
+}
+fn scen_d02() -> i64 {
+    let w0: GwWorld = scen_d02_0();
+    let w1: GwWorld = scen_d02_1(w0);
+    return scen_d02_2(w1);
+}
+fn main() -> i64 {
+    scen_g01();
+    scen_g02();
+    scen_g03();
+    scen_g04();
+    scen_g05();
+    scen_g06();
+    scen_g07();
+    scen_i01();
+    scen_i02();
+    scen_i03();
+    scen_i04();
+    scen_i05();
+    scen_i06();
+    scen_i07();
+    scen_i08();
+    scen_i09();
+    scen_i10();
+    scen_i11();
+    scen_i12();
+    scen_i13();
+    scen_i14();
+    scen_i15();
+    scen_i16();
+    scen_r01();
+    scen_r02();
+    scen_r03();
+    scen_r04();
+    scen_r05();
+    scen_c01();
+    scen_c02();
+    scen_e01();
+    scen_e02();
+    scen_e03();
+    scen_e04();
+    scen_e05();
+    scen_e06();
+    scen_w01();
+    scen_v01();
+    scen_v02();
+    scen_v03();
+    scen_d01();
+    scen_d02();
+    return 0;
+}
