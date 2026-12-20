@@ -1,0 +1,4 @@
+name = "codemode_schema"
+deps = ["str_util", "float_bits_util", "message"]
+entry = "src/codemode_schema.sla"
+oracle = "lib/codemode_schema.ml"

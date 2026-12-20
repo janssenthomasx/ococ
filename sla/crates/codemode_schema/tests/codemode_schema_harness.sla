@@ -1,0 +1,415 @@
+// Differential harness for the codemode_schema crate.
+// Mirrors codemode_schema_oracle.ml line for line over the
+// same vectors.
+@import "../src/codemode_schema.sla"
+
+fn show(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 92 { out = str_cat(out, cs_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, cs_s("\\n")); }
+        else if c == 9 { out = str_cat(out, cs_s("\\t")); }
+        else if c == 13 { out = str_cat(out, cs_s("\\r")); }
+        else { out = str_cat(out, str_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn line2(name: string, value: Str) {
+    let l: Str = str_cat(cs_s(format("{}", name)), cs_s(" ["));
+    l = str_cat(l, show(value));
+    l = str_cat(l, cs_s("]"));
+    str_println(l);
+}
+
+fn ts(name: string, schema: Json) {
+    line2(name, cs_to_typescript(&schema, false));
+}
+
+fn tsp(name: string, schema: Json) {
+    line2(name, cs_to_typescript(&schema, true));
+}
+
+fn props(name: string, schema: Json) {
+    let ps: Vec<CsInputProperty> = cs_input_properties(&schema);
+    let l: Str = str_cat(cs_s(format("{}", name)), cs_s(" n="));
+    l = str_cat(l, cs_i64_str(len(ps)));
+    str_println(l);
+    let i: i64 = 0;
+    while i < len(ps) {
+        let l2: Str = str_cat(cs_s(format("{}", name)), cs_s(" p ["));
+        l2 = str_cat(l2, show(ps[i].name));
+        l2 = str_cat(l2, cs_s("] req="));
+        if ps[i].required { l2 = str_cat(l2, cs_s("true")); }
+        else { l2 = str_cat(l2, cs_s("false")); };
+        l2 = str_cat(l2, cs_s(" desc=["));
+        match ps[i].description {
+            Some(d) => { l2 = str_cat(l2, show(d)); },
+            None => { l2 = str_cat(l2, cs_s("<none>")); }
+        }
+        l2 = str_cat(l2, cs_s("]"));
+        str_println(l2);
+        i = i + 1;
+    }
+}
+
+fn sp(name: string, freeform: bool, schema: Json) {
+    match cs_string_parameter(freeform, &schema) {
+        None => {
+            str_println(str_cat(cs_s(format("{}", name)), cs_s(" none")));
+        },
+        Some(p) => {
+            let l: Str = str_cat(cs_s(format("{}", name)), cs_s(" ["));
+            l = str_cat(l, show(p.name));
+            l = str_cat(l, cs_s("] ["));
+            l = str_cat(l, show(p.signature));
+            l = str_cat(l, cs_s("]"));
+            str_println(l);
+        }
+    }
+}
+
+fn sig(name: string, path: string, freeform: bool, input: Json, output: Option<Json>) {
+    line2(name, cs_signature(cs_s(path), freeform, &input, output));
+}
+
+fn empty(name: string, schema: Json) {
+    let l: Str = str_cat(cs_s(format("{}", name)), cs_s(" "));
+    if cs_is_empty_input(&schema) { l = str_cat(l, cs_s("true")); }
+    else { l = str_cat(l, cs_s("false")); };
+    str_println(l);
+}
+
+fn s(x: string) -> Json {
+    return Json::Text(str_from_string(x));
+}
+
+fn i(x: i64) -> Json {
+    return Json::Int(x);
+}
+
+fn fl(x: f64) -> Json {
+    return json_float(x);
+}
+
+fn bo(x: bool) -> Json {
+    return Json::Bool(x);
+}
+
+fn fld(k: string, v: Json) -> JsonField {
+    return JsonField { key: str_from_string(k), value: v };
+}
+
+fn apush(v: &Vec<Json>, x: Json) {
+    v.push(x);
+}
+
+fn fpush(v: &Vec<JsonField>, x: JsonField) {
+    v.push(x);
+}
+
+fn a0() -> Json {
+    return Json::Arr(Vec::new());
+}
+
+fn a1(x: Json) -> Json {
+    let v: Vec<Json> = Vec::new();
+    apush(&v, x);
+    return Json::Arr(v);
+}
+
+fn a2(x: Json, y: Json) -> Json {
+    let v: Vec<Json> = Vec::new();
+    apush(&v, x);
+    apush(&v, y);
+    return Json::Arr(v);
+}
+
+fn a3(x: Json, y: Json, z: Json) -> Json {
+    let v: Vec<Json> = Vec::new();
+    apush(&v, x);
+    apush(&v, y);
+    apush(&v, z);
+    return Json::Arr(v);
+}
+
+fn a4(x: Json, y: Json, z: Json, w: Json) -> Json {
+    let v: Vec<Json> = Vec::new();
+    apush(&v, x);
+    apush(&v, y);
+    apush(&v, z);
+    apush(&v, w);
+    return Json::Arr(v);
+}
+
+fn a6(x: Json, y: Json, z: Json, w: Json, u: Json, t: Json) -> Json {
+    let v: Vec<Json> = Vec::new();
+    apush(&v, x);
+    apush(&v, y);
+    apush(&v, z);
+    apush(&v, w);
+    apush(&v, u);
+    apush(&v, t);
+    return Json::Arr(v);
+}
+
+fn o0() -> Json {
+    return Json::Obj(Vec::new());
+}
+
+fn o1(x: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    fpush(&v, x);
+    return Json::Obj(v);
+}
+
+fn o2(x: JsonField, y: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    fpush(&v, x);
+    fpush(&v, y);
+    return Json::Obj(v);
+}
+
+fn o3(x: JsonField, y: JsonField, z: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    fpush(&v, x);
+    fpush(&v, y);
+    fpush(&v, z);
+    return Json::Obj(v);
+}
+
+fn o4(x: JsonField, y: JsonField, z: JsonField, w: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    fpush(&v, x);
+    fpush(&v, y);
+    fpush(&v, z);
+    fpush(&v, w);
+    return Json::Obj(v);
+}
+
+fn o5(x: JsonField, y: JsonField, z: JsonField, w: JsonField, u: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    fpush(&v, x);
+    fpush(&v, y);
+    fpush(&v, z);
+    fpush(&v, w);
+    fpush(&v, u);
+    return Json::Obj(v);
+}
+
+fn o6(x: JsonField, y: JsonField, z: JsonField, w: JsonField, u: JsonField, t: JsonField) -> Json {
+    let v: Vec<JsonField> = Vec::new();
+    fpush(&v, x);
+    fpush(&v, y);
+    fpush(&v, z);
+    fpush(&v, w);
+    fpush(&v, u);
+    fpush(&v, t);
+    return Json::Obj(v);
+}
+
+fn typ(t: string) -> Json {
+    return o1(fld("type", s(t)));
+}
+
+fn deep_array(n: i64) -> Json {
+    if n == 0 { return typ("string"); };
+    return o2(fld("type", s("array")), fld("items", deep_array(n - 1)));
+}
+
+fn rep(x: string, n: i64) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, cs_s(x));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn esc_bytes() -> Str {
+    // a " b \ c \n d \t e \001 f \233 g
+    let v: Vec<u8> = Vec::new();
+    v.push(97);
+    v.push(34);
+    v.push(98);
+    v.push(92);
+    v.push(99);
+    v.push(10);
+    v.push(100);
+    v.push(9);
+    v.push(101);
+    v.push(1);
+    v.push(102);
+    v.push(233);
+    v.push(103);
+    return str_from_vec(v);
+}
+
+fn main() -> i64 {
+    // primitive types
+    ts("t_string", typ("string"));
+    ts("t_number", typ("number"));
+    ts("t_integer", typ("integer"));
+    ts("t_bool", typ("boolean"));
+    ts("t_null", typ("null"));
+    ts("t_array_str", o2(fld("type", s("array")), fld("items", typ("string"))));
+    ts("t_array_noitems", typ("array"));
+    ts("t_array_arr", o2(fld("type", s("array")), fld("items", o2(fld("type", s("array")), fld("items", typ("number"))))));
+    ts("t_unknown_type", typ("funky"));
+    ts("t_notype", o0());
+    ts("t_notype_props", o1(fld("properties", o1(fld("a", typ("string"))))));
+    ts("t_empty_struct", o1(fld("not", o1(fld("type", s("null"))))));
+    ts("t_empty_struct_ann", o3(fld("not", o1(fld("type", s("null")))), fld("title", s("T")), fld("description", s("D"))));
+    ts("t_empty_struct_extra", o2(fld("not", o1(fld("type", s("null")))), fld("type", s("string"))));
+    ts("t_not_other", o1(fld("not", typ("string"))));
+    ts("t_not_two", o1(fld("not", o2(fld("type", s("null")), fld("x", i(1))))));
+    // const / enum
+    ts("c_str", o1(fld("const", s("hi"))));
+    ts("c_int", o1(fld("const", i(42))));
+    ts("c_neg", o1(fld("const", i(0 - 7))));
+    ts("c_bool", o1(fld("const", bo(true))));
+    ts("c_null", o1(fld("const", Json::Null)));
+    ts("c_float", o1(fld("const", fl(0.1))));
+    ts("c_float_int", o1(fld("const", fl(3.0))));
+    ts("c_float_big", o1(fld("const", fl(1000000000000000000000.0))));
+    ts("c_float_small", o1(fld("const", fl(0.00001))));
+    ts("c_float_tiny", o1(fld("const", fl(0.000123456))));
+    ts("c_float_round", o1(fld("const", fl(999999.5))));
+    ts("c_float_neg0", o1(fld("const", Json::Float(9223372036854775808))));
+    ts("c_float_sub", o1(fld("const", Json::Float(1))));
+    ts("c_float_inf", o1(fld("const", Json::Float(9218868437227405312))));
+    ts("c_float_nan", o1(fld("const", Json::Float(9221120237041090560))));
+    ts("c_arr", o1(fld("const", a3(i(1), s("x"), bo(false)))));
+    ts("c_obj", o1(fld("const", o2(fld("a", i(1)), fld("b", a0())))));
+    ts("c_esc", o1(fld("const", Json::Text(esc_bytes()))));
+    ts("e_strs", o1(fld("enum", a2(s("a"), s("b")))));
+    ts("e_mixed", o1(fld("enum", a4(i(1), s("x"), Json::Null, fl(2.5)))));
+    ts("e_empty", o1(fld("enum", a0())));
+    ts("e_notarr", o2(fld("enum", s("x")), fld("type", s("string"))));
+    ts("c_and_enum", o2(fld("const", i(1)), fld("enum", a1(i(2)))));
+    // objects
+    ts("o_simple", o3(fld("type", s("object")), fld("properties", o2(fld("a", typ("string")), fld("b", typ("number")))), fld("required", a1(s("a")))));
+    ts("o_noreq", o2(fld("type", s("object")), fld("properties", o1(fld("a", typ("string"))))));
+    ts("o_req_nonarr", o3(fld("type", s("object")), fld("properties", o1(fld("a", typ("string")))), fld("required", s("a"))));
+    ts("o_req_mixed", o3(fld("type", s("object")), fld("properties", o1(fld("a", typ("string")))), fld("required", a2(i(3), s("a")))));
+    ts("o_empty", typ("object"));
+    ts("o_addl", o2(fld("type", s("object")), fld("additionalProperties", typ("number"))));
+    ts("o_addl_bool", o2(fld("type", s("object")), fld("additionalProperties", bo(false))));
+    ts("o_props_addl", o3(fld("type", s("object")), fld("properties", o1(fld("a", typ("string")))), fld("additionalProperties", typ("boolean"))));
+    ts("o_key_quote", o2(fld("type", s("object")), fld("properties", o6(fld("a b", typ("string")), fld("9x", typ("number")), fld("$ok", typ("null")), fld("_u", typ("boolean")), fld("a-b", typ("string")), fld("", typ("string"))))));
+    ts("o_nested", o2(fld("type", s("object")), fld("properties", o1(fld("inner", o3(fld("type", s("object")), fld("properties", o1(fld("x", typ("string")))), fld("required", a1(s("x")))))))));
+    ts("o_props_notobj", o2(fld("type", s("object")), fld("properties", s("nope"))));
+    // type arrays
+    ts("ta_two", o1(fld("type", a2(s("string"), s("null")))));
+    ts("ta_mixed", o1(fld("type", a3(s("string"), i(3), s("number")))));
+    ts("ta_obj", o2(fld("type", a2(s("object"), s("null"))), fld("properties", o1(fld("a", typ("string"))))));
+    ts("ta_empty", o1(fld("type", a0())));
+    ts("ta_arr_items", o2(fld("type", a2(s("array"), s("string"))), fld("items", typ("boolean"))));
+    // anyOf / oneOf
+    ts("any_two", o1(fld("anyOf", a2(typ("string"), typ("number")))));
+    ts("any_one", o1(fld("anyOf", a1(typ("string")))));
+    ts("any_empty", o1(fld("anyOf", a0())));
+    ts("any_unknown", o1(fld("anyOf", a2(typ("string"), o0()))));
+    ts("any_numbers", o1(fld("anyOf", a2(typ("number"), typ("number")))));
+    ts("any_sentinel", o1(fld("anyOf", a2(typ("number"), o2(fld("type", s("string")), fld("enum", a2(s("NaN"), s("Infinity"))))))));
+    ts("any_sentinel_only", o1(fld("anyOf", a1(o2(fld("type", s("string")), fld("enum", a1(s("NaN"))))))));
+    ts("any_sentinel_bad", o1(fld("anyOf", a2(typ("number"), o2(fld("type", s("string")), fld("enum", a2(s("NaN"), s("x"))))))));
+    ts("any_obj_arr", o1(fld("anyOf", a2(typ("object"), typ("array")))));
+    ts("any_obj_props_arr", o1(fld("anyOf", a2(o2(fld("type", s("object")), fld("properties", o0())), typ("array")))));
+    ts("any_with_rest", o2(fld("anyOf", a2(typ("string"), typ("number"))), fld("type", s("boolean"))));
+    ts("one_two", o1(fld("oneOf", a2(typ("string"), typ("null")))));
+    ts("any_and_one", o2(fld("anyOf", a1(typ("string"))), fld("oneOf", a1(typ("number")))));
+    ts("any_notarr", o2(fld("anyOf", s("x")), fld("type", s("string"))));
+    ts("any_nested_union", o1(fld("anyOf", a2(o1(fld("anyOf", a2(typ("string"), typ("number")))), typ("boolean")))));
+    // allOf
+    ts("all_two", o1(fld("allOf", a2(o2(fld("type", s("object")), fld("properties", o1(fld("a", typ("string"))))), o2(fld("type", s("object")), fld("properties", o1(fld("b", typ("number")))))))));
+    ts("all_with_rest", o2(fld("allOf", a1(typ("string"))), fld("type", s("number"))));
+    ts("all_unresolved", o1(fld("allOf", a1(o1(fld("$ref", s("#/$defs/Nope")))))));
+    ts("all_union_member", o1(fld("allOf", a2(o1(fld("anyOf", a2(typ("string"), typ("number")))), typ("boolean")))));
+    ts("all_empty", o1(fld("allOf", a0())));
+    // $ref / definitions
+    ts("ref_defs", o2(fld("$defs", o1(fld("A", typ("string")))), fld("$ref", s("#/$defs/A"))));
+    ts("ref_definitions", o2(fld("definitions", o1(fld("A", typ("number")))), fld("$ref", s("#/definitions/A"))));
+    ts("ref_missing", o1(fld("$ref", s("#/$defs/Nope"))));
+    ts("ref_badform", o1(fld("$ref", s("http://x/y"))));
+    ts("ref_badform2", o1(fld("$ref", s("#/foo/A"))));
+    ts("ref_extra_seg", o2(fld("$defs", o1(fld("A", typ("string")))), fld("$ref", s("#/$defs/A/B"))));
+    ts("ref_unescape", o3(fld("$defs", o3(fld("a/b", typ("string")), fld("c~d", typ("number")), fld("e~x", typ("boolean")))), fld("type", s("object")), fld("properties", o3(fld("p", o1(fld("$ref", s("#/$defs/a~1b")))), fld("q", o1(fld("$ref", s("#/$defs/c~0d")))), fld("r", o1(fld("$ref", s("#/$defs/e~2x"))))))));
+    ts("ref_with_sibling", o4(fld("$defs", o1(fld("A", o2(fld("type", s("object")), fld("properties", o1(fld("x", typ("string")))))))), fld("$ref", s("#/$defs/A")), fld("type", s("object")), fld("properties", o1(fld("y", typ("number"))))));
+    ts("ref_cycle", o2(fld("$defs", o2(fld("A", o1(fld("$ref", s("#/$defs/B")))), fld("B", o1(fld("$ref", s("#/$defs/A")))))), fld("$ref", s("#/$defs/A"))));
+    ts("ref_self", o2(fld("$defs", o1(fld("A", o2(fld("type", s("object")), fld("properties", o2(fld("next", o1(fld("$ref", s("#/$defs/A")))), fld("v", typ("string")))))))), fld("$ref", s("#/$defs/A"))));
+    ts("ref_nested_defs", o2(fld("$defs", o1(fld("Outer", o3(fld("$defs", o1(fld("Inner", typ("boolean")))), fld("type", s("object")), fld("properties", o1(fld("i", o1(fld("$ref", s("#/$defs/Inner")))))))))), fld("$ref", s("#/$defs/Outer"))));
+    ts("ref_defs_shadow", o3(fld("definitions", o1(fld("A", typ("string")))), fld("$defs", o1(fld("A", typ("number")))), fld("$ref", s("#/$defs/A"))));
+    ts("ref_in_items", o3(fld("$defs", o1(fld("A", typ("string")))), fld("type", s("array")), fld("items", o1(fld("$ref", s("#/$defs/A"))))));
+    ts("all_ref_ok", o2(fld("$defs", o1(fld("A", typ("string")))), fld("allOf", a1(o1(fld("$ref", s("#/$defs/A")))))));
+    ts("all_ref_nested_unresolved", o1(fld("allOf", a1(o2(fld("type", s("object")), fld("properties", o1(fld("p", o1(fld("$ref", s("#/$defs/Nope")))))))))));
+    ts("all_ref_cycle_seen", o2(fld("$defs", o1(fld("A", o2(fld("type", s("object")), fld("properties", o1(fld("p", o1(fld("$ref", s("#/$defs/A")))))))))), fld("allOf", a1(o1(fld("$ref", s("#/$defs/A")))))));
+    // depth
+    ts("depth9", deep_array(9));
+    ts("depth12", deep_array(12));
+    // pretty + jsdoc
+    tsp("p_simple", o3(fld("type", s("object")), fld("properties", o1(fld("a", typ("string")))), fld("required", a1(s("a")))));
+    tsp("p_desc", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("string")), fld("description", s("the a field"))))))));
+    tsp("p_desc_period", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("string")), fld("description", s("already ends."))))))));
+    tsp("p_desc_tags", o2(fld("type", s("object")), fld("properties", o1(fld("a", o4(fld("type", s("string")), fld("description", s("with tags")), fld("format", s("email")), fld("deprecated", bo(true))))))));
+    tsp("p_tags_only", o2(fld("type", s("object")), fld("properties", o1(fld("a", o4(fld("type", s("integer")), fld("minimum", i(0)), fld("maximum", i(100)), fld("multipleOf", i(5))))))));
+    tsp("p_safe_skip", o2(fld("type", s("object")), fld("properties", o1(fld("a", o3(fld("type", s("integer")), fld("minimum", i(0 - 9007199254740991)), fld("maximum", i(9007199254740991))))))));
+    tsp("p_safe_float", o2(fld("type", s("object")), fld("properties", o1(fld("a", o3(fld("type", s("integer")), fld("minimum", fl(0.0 - 9007199254740991.0)), fld("maximum", fl(9007199254740991.0))))))));
+    tsp("p_safe_nonint", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("number")), fld("minimum", i(0 - 9007199254740991))))))));
+    tsp("p_num_tags", o2(fld("type", s("object")), fld("properties", o1(fld("a", o5(fld("type", s("number")), fld("minimum", fl(0.5)), fld("exclusiveMinimum", fl(0.0)), fld("exclusiveMaximum", i(10)), fld("multipleOf", fl(0.25))))))));
+    tsp("p_num_0f", o2(fld("type", s("object")), fld("properties", o1(fld("a", o4(fld("type", s("number")), fld("minimum", fl(100.0)), fld("maximum", fl(1000000000000000.0)), fld("multipleOf", Json::Float(9223372036854775808))))))));
+    tsp("p_str_tags", o2(fld("type", s("object")), fld("properties", o1(fld("a", o5(fld("type", s("string")), fld("minLength", i(1)), fld("maxLength", i(9)), fld("pattern", s("^a+$")), fld("default", s("x"))))))));
+    tsp("p_arr_tags", o2(fld("type", s("object")), fld("properties", o1(fld("a", o5(fld("type", s("array")), fld("items", typ("string")), fld("minItems", i(1)), fld("maxItems", i(3)), fld("uniqueItems", bo(true))))))));
+    tsp("p_default_obj", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("object")), fld("default", o1(fld("x", i(1))))))))));
+    tsp("p_desc_multiline", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("string")), fld("description", s("line one\nline two\n\nline four"))))))));
+    tsp("p_desc_blanks", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("string")), fld("description", s("\n\n  \nmid\n\n"))))))));
+    tsp("p_desc_trailing_ws", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("string")), fld("description", s("has trailing   \nnext\t"))))))));
+    tsp("p_desc_star", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("string")), fld("description", s("ends */ here"))))))));
+    tsp("p_desc_long", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("string")), fld("description", Json::Text(rep("x", 130)))))))));
+    tsp("p_desc_mid", o2(fld("type", s("object")), fld("properties", o1(fld("a", o3(fld("type", s("string")), fld("description", Json::Text(rep("y", 100))), fld("format", s("uuid"))))))));
+    tsp("p_each_item", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("array")), fld("items", o2(fld("type", s("string")), fld("description", s("each one"))))))))));
+    tsp("p_each_item_multi", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("array")), fld("items", o2(fld("type", s("string")), fld("description", s("first\nsecond"))))))))));
+    tsp("p_each_value", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("object")), fld("additionalProperties", o2(fld("type", s("number")), fld("description", s("vals"))))))))));
+    tsp("p_each_addl", o2(fld("type", s("object")), fld("properties", o1(fld("a", o3(fld("type", s("object")), fld("properties", o1(fld("x", typ("string")))), fld("additionalProperties", o2(fld("type", s("number")), fld("description", s("rest"))))))))));
+    tsp("p_nested_pretty", o2(fld("type", s("object")), fld("properties", o1(fld("inner", o2(fld("type", s("object")), fld("properties", o1(fld("x", o2(fld("type", s("string")), fld("description", s("deep"))))))))))));
+    tsp("p_empty_obj", typ("object"));
+    tsp("p_addl_only", o2(fld("type", s("object")), fld("additionalProperties", typ("string"))));
+    tsp("p_top_string", o2(fld("type", s("string")), fld("description", s("not printed at top"))));
+    tsp("p_type_array_doc", o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", a2(s("array"), s("null"))), fld("items", o2(fld("type", s("string")), fld("description", s("item doc"))))))))));
+    // input_properties
+    props("ip_simple", o3(fld("type", s("object")), fld("properties", o2(fld("a", o2(fld("type", s("string")), fld("description", s("da")))), fld("b", typ("number")))), fld("required", a1(s("b")))));
+    props("ip_ref", o2(fld("$defs", o1(fld("In", o3(fld("type", s("object")), fld("properties", o1(fld("x", typ("string")))), fld("required", a1(s("x"))))))), fld("$ref", s("#/$defs/In"))));
+    props("ip_ref_missing", o1(fld("$ref", s("#/$defs/Nope"))));
+    props("ip_ref_bad", o1(fld("$ref", s("nope"))));
+    props("ip_notobj", typ("string"));
+    props("ip_props_notobj", o1(fld("properties", i(3))));
+    // is_empty_input
+    empty("ei_empty_obj", typ("object"));
+    empty("ei_props", o2(fld("type", s("object")), fld("properties", o1(fld("a", typ("string"))))));
+    empty("ei_string", typ("string"));
+    empty("ei_any_obj_arr", o1(fld("anyOf", a2(typ("object"), typ("array")))));
+    // string_parameter
+    sp("sp_basic", true, o3(fld("type", s("object")), fld("properties", o1(fld("patchText", typ("string")))), fld("required", a1(s("patchText")))));
+    sp("sp_notfree", false, o3(fld("type", s("object")), fld("properties", o1(fld("patchText", typ("string")))), fld("required", a1(s("patchText")))));
+    sp("sp_notreq", true, o2(fld("type", s("object")), fld("properties", o1(fld("patchText", typ("string"))))));
+    sp("sp_nonstr", true, o3(fld("type", s("object")), fld("properties", o1(fld("n", typ("number")))), fld("required", a1(s("n")))));
+    sp("sp_two", true, o3(fld("type", s("object")), fld("properties", o2(fld("a", typ("string")), fld("b", typ("string")))), fld("required", a2(s("a"), s("b")))));
+    sp("sp_badname", true, o3(fld("type", s("object")), fld("properties", o1(fld("my text", typ("string")))), fld("required", a1(s("my text")))));
+    sp("sp_doc", true, o3(fld("type", s("object")), fld("properties", o1(fld("patchText", o2(fld("type", s("string")), fld("description", s("the patch")))))), fld("required", a1(s("patchText")))));
+    sp("sp_doc_multi", true, o3(fld("type", s("object")), fld("properties", o1(fld("patchText", o2(fld("type", s("string")), fld("description", s("one\ntwo")))))), fld("required", a1(s("patchText")))));
+    sp("sp_ref", true, o2(fld("$defs", o1(fld("In", o3(fld("type", s("object")), fld("properties", o1(fld("q", typ("string")))), fld("required", a1(s("q"))))))), fld("$ref", s("#/$defs/In"))));
+    sp("sp_enum_str", true, o3(fld("type", s("object")), fld("properties", o1(fld("mode", o2(fld("type", s("string")), fld("enum", a2(s("a"), s("b"))))))), fld("required", a1(s("mode")))));
+    // signature
+    sig("sig_empty", "ns.tool", false, typ("object"), None);
+    sig("sig_in_out", "ns.tool", false, o3(fld("type", s("object")), fld("properties", o1(fld("a", typ("string")))), fld("required", a1(s("a")))), Some(o2(fld("type", s("object")), fld("properties", o1(fld("ok", typ("boolean")))))));
+    sig("sig_freeform", "patch", true, o3(fld("type", s("object")), fld("properties", o1(fld("patchText", typ("string")))), fld("required", a1(s("patchText")))), Some(typ("string")));
+    sig("sig_path_weird", "my ns.weird-name.x", false, typ("object"), None);
+    sig("sig_path_empty_seg", "a..b", false, typ("object"), None);
+    sig("sig_out_arr", "t", false, typ("object"), Some(o2(fld("type", s("array")), fld("items", typ("number")))));
+    sig("sig_in_desc", "t", false, o2(fld("type", s("object")), fld("properties", o1(fld("a", o2(fld("type", s("string")), fld("description", s("field a"))))))), None);
+    return 0;
+}

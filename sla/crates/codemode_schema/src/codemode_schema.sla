@@ -1,0 +1,2000 @@
+// Codemode_schema -- SLA port of lib/codemode_schema.ml:
+// JSON Schema -> TypeScript rendering for Code Mode tool
+// signatures (renderSchema, jsonSchemaToTypeScript,
+// inputProperties, stringParameter, isEmptyInput).
+//
+// Representation mappings (behavior identical):
+//   - Message.json -> message crate Json enum.
+//   - context { definitions; pretty } -> CsCtx with
+//     Vec<JsonField> definitions (same order semantics).
+//   - Codemode.json_compact / Codemode.trim /
+//     Codemode.tool_expression are mirrored locally
+//     (cs_json_compact / cs_trim / cs_tool_expression)
+//     because lib/codemode.ml is not ported yet; the
+//     mirrors reproduce the originals exactly, including
+//     String.escaped and Printf "%g" (cs_format_g, exact
+//     bignum rounding after generation's gn_format_g).
+//   - has_unresolved_ref: the original memoizes on
+//     physical identity (==) of schema values. SLA values
+//     are copies, so identity is emulated by traversal
+//     path (see cs_visit); on tree-shaped inputs this
+//     coincides with ==, including the seen-insensitive
+//     clean memo. (Structural equality would NOT match:
+//     a {$ref} node inside a definition is structurally
+//     equal to the referencing node but physically
+//     distinct, and the original visits it.)
+//   - Float.round equality in number_text is integrality;
+//     "%.0f" is only reached for integral |f| < 1e15, where
+//     the i64 rendering is exact (sign of -0.0 preserved).
+@import "../../str_util/src/str_util.sla"
+@import "../../float_bits_util/src/float_bits_util.sla"
+@import "../../message/src/message.sla"
+
+fn cs_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn cs_i64_str(v: i64) -> Str {
+    if v == 0 { return cs_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn cs_contains(text: Str, needle: Str) -> bool {
+    if needle.len == 0 { return true; };
+    if needle.len > text.len { return false; };
+    let i: u64 = 0;
+    let found: bool = false;
+    while i + needle.len <= text.len && !found {
+        if str_equal(str_sub(text, i, needle.len), needle) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn cs_ends_with(text: Str, suffix: Str) -> bool {
+    if text.len < suffix.len { return false; };
+    return str_equal(str_sub(text, text.len - suffix.len, suffix.len), suffix);
+}
+
+fn cs_is_alpha_usd(c: i64) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36;
+}
+
+fn cs_identifier_segment(name: Str) -> bool {
+    if name.len == 0 { return false; };
+    if !cs_is_alpha_usd(str_byte(name, 0)) { return false; };
+    let i: u64 = 1;
+    let ok: bool = true;
+    while i < name.len && ok {
+        let c: i64 = str_byte(name, i);
+        if !(cs_is_alpha_usd(c) || (c >= 48 && c <= 57)) { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+// OCaml String.escaped: \" \\ \n \r \t \', printable ASCII
+// as-is, everything else as \ddd (3-digit decimal).
+fn cs_escaped(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 34 { out = str_cat(out, cs_s("\\\"")); }
+        else if c == 92 { out = str_cat(out, cs_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, cs_s("\\n")); }
+        else if c == 13 { out = str_cat(out, cs_s("\\r")); }
+        else if c == 9 { out = str_cat(out, cs_s("\\t")); }
+        else if c == 39 { out = str_cat(out, cs_s("\\'")); }
+        else if c >= 32 && c <= 126 { out = str_cat(out, str_sub(s, i, 1)); }
+        else {
+            let d: Str = cs_i64_str(c);
+            if d.len == 1 { d = str_cat(cs_s("00"), d); }
+            else if d.len == 2 { d = str_cat(cs_s("0"), d); };
+            out = str_cat(out, cs_s("\\"));
+            out = str_cat(out, d);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// Codemode.trim mirror.
+fn cs_is_space(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+fn cs_trim(s: Str) -> Str {
+    let n: u64 = s.len;
+    let i: u64 = 0;
+    while i < n && cs_is_space(str_byte(s, i)) { i = i + 1; }
+    if i >= n { return str_empty(); };
+    let j: u64 = n;
+    while j > i && cs_is_space(str_byte(s, j - 1)) { j = j - 1; }
+    return str_sub(s, i, j - i);
+}
+
+// Codemode.tool_expression mirror.
+fn cs_tool_expression(path: Str) -> Str {
+    let out: Str = cs_s("tools");
+    let seg_start: u64 = 0;
+    let i: u64 = 0;
+    let done: bool = false;
+    while !done {
+        if i >= path.len || str_byte(path, i) == 46 {
+            let seg: Str = str_sub(path, seg_start, i - seg_start);
+            if cs_identifier_segment(seg) {
+                out = str_cat(out, cs_s("."));
+                out = str_cat(out, seg);
+            } else {
+                out = str_cat(out, cs_s("[\""));
+                out = str_cat(out, cs_escaped(seg));
+                out = str_cat(out, cs_s("\"]"));
+            };
+            if i >= path.len { done = true; }
+            else { seg_start = i + 1; i = i + 1; };
+        } else {
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+// ---- Json helpers ----
+
+fn cs_json_clone_items(items: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(cs_json_clone(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cs_json_clone_fields(fields: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: cs_json_clone(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cs_json_clone(j: &Json) -> Json {
+    return match j {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(n) => { Json::Int(n) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(s) => { Json::Text(s) },
+        Json::Arr(items) => { Json::Arr(cs_json_clone_items(&items)) },
+        Json::Obj(fields) => { Json::Obj(cs_json_clone_fields(&fields)) }
+    };
+}
+
+fn cs_field(name: Str, schema: &Json) -> Option<Json> {
+    return match schema {
+        Json::Obj(fields) => { cs_field_in(&fields, name) },
+        _ => { None }
+    };
+}
+
+fn cs_field_in(fields: &Vec<JsonField>, name: Str) -> Option<Json> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, name) {
+            return Some(cs_json_clone(&fields[i].value));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn cs_string_field(name: Str, schema: &Json) -> Option<Str> {
+    return match cs_field(name, schema) {
+        Some(v) => {
+            match v {
+                Json::Text(s) => { Some(s) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn cs_json_equal_items(a: &Vec<Json>, b: &Vec<Json>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    let eq: bool = true;
+    while i < len(a) && eq {
+        if !cs_json_equal(&a[i], &b[i]) { eq = false; };
+        i = i + 1;
+    }
+    return eq;
+}
+
+fn cs_json_equal_fields(a: &Vec<JsonField>, b: &Vec<JsonField>) -> bool {
+    if len(a) != len(b) { return false; };
+    let i: i64 = 0;
+    let eq: bool = true;
+    while i < len(a) && eq {
+        if !str_equal(a[i].key, b[i].key) || !cs_json_equal(&a[i].value, &b[i].value) {
+            eq = false;
+        };
+        i = i + 1;
+    }
+    return eq;
+}
+
+fn cs_json_equal(a: &Json, b: &Json) -> bool {
+    return match a {
+        Json::Null => {
+            match b { Json::Null => { true }, _ => { false } }
+        },
+        Json::Bool(x) => {
+            match b { Json::Bool(y) => { x == y }, _ => { false } }
+        },
+        Json::Int(x) => {
+            match b { Json::Int(y) => { x == y }, _ => { false } }
+        },
+        Json::Float(x) => {
+            match b { Json::Float(y) => { x == y }, _ => { false } }
+        },
+        Json::Text(x) => {
+            match b { Json::Text(y) => { str_equal(x, y) }, _ => { false } }
+        },
+        Json::Arr(x) => {
+            match b { Json::Arr(y) => { cs_json_equal_items(&x, &y) }, _ => { false } }
+        },
+        Json::Obj(x) => {
+            match b { Json::Obj(y) => { cs_json_equal_fields(&x, &y) }, _ => { false } }
+        }
+    };
+}
+
+// ---- Codemode.json_compact mirror ----
+
+fn cs_json_compact_items(items: &Vec<Json>) -> Str {
+    let out: Str = cs_s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, cs_s(",")); };
+        out = str_cat(out, cs_json_compact(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, cs_s("]"));
+}
+
+fn cs_json_compact_fields(fields: &Vec<JsonField>) -> Str {
+    let out: Str = cs_s("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, cs_s(",")); };
+        out = str_cat(out, cs_s("\""));
+        out = str_cat(out, cs_escaped(fields[i].key));
+        out = str_cat(out, cs_s("\":"));
+        out = str_cat(out, cs_json_compact(&fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, cs_s("}"));
+}
+
+fn cs_json_compact(v: &Json) -> Str {
+    return match v {
+        Json::Null => { cs_s("null") },
+        Json::Bool(b) => { if b { cs_s("true") } else { cs_s("false") } },
+        Json::Int(n) => { cs_i64_str(n) },
+        Json::Float(bits) => { cs_format_g(f64_from_bits(bits)) },
+        Json::Text(s) => {
+            str_cat(str_cat(cs_s("\""), cs_escaped(s)), cs_s("\""))
+        },
+        Json::Arr(items) => { cs_json_compact_items(&items) },
+        Json::Obj(fields) => { cs_json_compact_fields(&fields) }
+    };
+}
+
+fn cs_render_key(name: Str) -> Str {
+    if cs_identifier_segment(name) { return name; };
+    let v: Json = Json::Text(name);
+    return cs_json_compact(&v);
+}
+
+fn cs_render_literal(value: &Json) -> Str {
+    return cs_json_compact(value);
+}
+
+// ---- $ref handling ----
+
+fn cs_unescape_token(token: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < token.len {
+        if str_byte(token, i) == 126 && i + 1 < token.len {
+            let c: i64 = str_byte(token, i + 1);
+            if c == 48 { out = str_cat(out, cs_s("~")); }
+            else if c == 49 { out = str_cat(out, cs_s("/")); }
+            else { out = str_cat(out, str_sub(token, i + 1, 1)); };
+            i = i + 2;
+        } else {
+            out = str_cat(out, str_sub(token, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn cs_definition_name(ref_: Str) -> Option<Str> {
+    // split_on_char '/' must yield exactly ["#", "$defs"|"definitions", name]
+    let parts: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i <= ref_.len {
+        if i == ref_.len || str_byte(ref_, i) == 47 {
+            parts.push(str_sub(ref_, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    if len(parts) != 3 { return None; };
+    if !str_equal(parts[0], cs_s("#")) { return None; };
+    if !str_equal(parts[1], cs_s("$defs")) && !str_equal(parts[1], cs_s("definitions")) {
+        return None;
+    };
+    return Some(cs_unescape_token(parts[2]));
+}
+
+fn cs_effect_number_sentinel(schema: &Json) -> bool {
+    return match cs_string_field(cs_s("type"), schema) {
+        Some(t) => {
+            if !str_equal(t, cs_s("string")) { false }
+            else {
+                match cs_field(cs_s("enum"), schema) {
+                    Some(v) => {
+                        match v {
+                            Json::Arr(values) => {
+                                if len(values) == 0 { false }
+                                else { cs_all_sentinel(&values) }
+                            },
+                            _ => { false }
+                        }
+                    },
+                    None => { false }
+                }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn cs_all_sentinel(values: &Vec<Json>) -> bool {
+    let i: i64 = 0;
+    let ok: bool = true;
+    while i < len(values) && ok {
+        let is_sent: bool = match values[i] {
+            Json::Text(s) => {
+                str_equal(s, cs_s("NaN")) || str_equal(s, cs_s("Infinity"))
+                    || str_equal(s, cs_s("-Infinity"))
+            },
+            _ => { false }
+        };
+        if !is_sent { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn cs_is_annotation_keyword(key: Str) -> bool {
+    return str_equal(key, cs_s("title")) || str_equal(key, cs_s("description"))
+        || str_equal(key, cs_s("default")) || str_equal(key, cs_s("examples"))
+        || str_equal(key, cs_s("readOnly")) || str_equal(key, cs_s("writeOnly"));
+}
+
+fn cs_is_effect_empty_struct(schema: &Json) -> bool {
+    let not_ok: bool = match cs_field(cs_s("not"), schema) {
+        Some(v) => {
+            match v {
+                Json::Obj(fields) => {
+                    len(fields) == 1 && str_equal(fields[0].key, cs_s("type"))
+                        && (match fields[0].value {
+                            Json::Text(s) => { str_equal(s, cs_s("null")) },
+                            _ => { false }
+                        })
+                },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+    if !not_ok { return false; };
+    return match schema {
+        Json::Obj(fields) => {
+            let i: i64 = 0;
+            let ok: bool = true;
+            while i < len(fields) && ok {
+                if !str_equal(fields[i].key, cs_s("not"))
+                    && !cs_is_annotation_keyword(fields[i].key) {
+                    ok = false;
+                };
+                i = i + 1;
+            }
+            ok
+        },
+        _ => { false }
+    };
+}
+
+fn cs_join_strs(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cs_intersection(members: Vec<Str>) -> Str {
+    let concrete: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(members) {
+        if !str_equal(members[i], cs_s("unknown")) {
+            concrete.push(members[i]);
+        };
+        i = i + 1;
+    }
+    if len(concrete) == 0 { return cs_s("unknown"); };
+    if len(concrete) == 1 { return concrete[0]; };
+    let wrapped: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(concrete) {
+        if cs_contains(concrete[j], cs_s(" | ")) {
+            wrapped.push(str_cat(str_cat(cs_s("("), concrete[j]), cs_s(")")));
+        } else {
+            wrapped.push(concrete[j]);
+        };
+        j = j + 1;
+    }
+    return cs_join_strs(&wrapped, cs_s(" & "));
+}
+
+struct CsCtx {
+    definitions: Vec<JsonField>,
+    pretty: bool,
+}
+
+fn cs_collect_defs(schema: &Json, name: Str, out: &Vec<JsonField>) {
+    match cs_field(name, schema) {
+        Some(v) => {
+            match v {
+                Json::Obj(fields) => {
+                    let i: i64 = 0;
+                    while i < len(fields) {
+                        out.push(JsonField { key: fields[i].key, value: cs_json_clone(&fields[i].value) });
+                        i = i + 1;
+                    }
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+}
+
+fn cs_definitions_of(schema: &Json) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    cs_collect_defs(schema, cs_s("definitions"), &out);
+    cs_collect_defs(schema, cs_s("$defs"), &out);
+    return out;
+}
+
+fn cs_defs_mem(defs: &Vec<JsonField>, name: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(defs) && !found {
+        if str_equal(defs[i].key, name) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn cs_defs_assoc(defs: &Vec<JsonField>, name: Str) -> Option<Json> {
+    return cs_field_in(defs, name);
+}
+
+fn cs_str_mem(list: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(list) && !found {
+        if str_equal(list[i], s) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn cs_json_mem(list: &Vec<Json>, j: &Json) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(list) && !found {
+        if cs_json_equal(&list[i], j) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn cs_cons_str(head: Str, tail: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(head);
+    let i: i64 = 0;
+    while i < len(tail) {
+        out.push(tail[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cs_visit_children(schema: &Json) -> Vec<Json> {
+    let children: Vec<Json> = Vec::new();
+    cs_push_list_field(schema, cs_s("anyOf"), &children);
+    cs_push_list_field(schema, cs_s("oneOf"), &children);
+    cs_push_list_field(schema, cs_s("allOf"), &children);
+    match cs_field(cs_s("properties"), schema) {
+        Some(v) => {
+            match v {
+                Json::Obj(fields) => {
+                    let i: i64 = 0;
+                    while i < len(fields) {
+                        children.push(cs_json_clone(&fields[i].value));
+                        i = i + 1;
+                    }
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    match cs_field(cs_s("items"), schema) {
+        Some(v) => { children.push(v); },
+        None => { }
+    }
+    match cs_field(cs_s("additionalProperties"), schema) {
+        Some(v) => {
+            match v {
+                Json::Obj(_) => { children.push(v); },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    return children;
+}
+
+fn cs_push_list_field(schema: &Json, name: Str, out: &Vec<Json>) {
+    match cs_field(name, schema) {
+        Some(v) => {
+            match v {
+                Json::Arr(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        out.push(cs_json_clone(&items[i]));
+                        i = i + 1;
+                    }
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+}
+
+// Node identity for the visited/clean memo: the original
+// compares schema values physically (==). SLA values are
+// copies, so identity is emulated by traversal path: the
+// root is "root", a child is "<parent>/<index>" (children
+// are built deterministically), and a definition reached
+// through $ref is "def:<name>" (first assoc wins, as in
+// the original). On tree-shaped inputs this coincides
+// with physical identity; structurally equal but distinct
+// nodes stay distinct, as they do under ==.
+// clean: &Vec<Str> memo; cycles: &Vec<i64> with cycles[0] counter.
+fn cs_child_id(id: Str, index: i64) -> Str {
+    return str_cat(str_cat(id, cs_s("/")), cs_i64_str(index));
+}
+
+fn cs_visit(schema: &Json, id: Str, seen: Vec<Str>, visited: Vec<Str>,
+            clean: &Vec<Str>, cycles: &Vec<i64>,
+            definitions: &Vec<JsonField>) -> bool {
+    if cs_str_mem(&visited, id) {
+        cycles[0] = cycles[0] + 1;
+        return false;
+    };
+    if cs_str_mem(clean, id) { return false; };
+    let before: i64 = cycles[0];
+    let visited2: Vec<Str> = cs_cons_str(id, &visited);
+    let ref_unresolved: bool = match cs_string_field(cs_s("$ref"), schema) {
+        Some(ref_) => {
+            match cs_definition_name(ref_) {
+                Some(name) => {
+                    if cs_defs_mem(definitions, name) && !cs_str_mem(&seen, name) {
+                        match cs_defs_assoc(definitions, name) {
+                            Some(def) => {
+                                cs_visit(&def, str_cat(cs_s("def:"), name),
+                                         cs_cons_str(name, &seen), visited2,
+                                         clean, cycles, definitions)
+                            },
+                            None => { true }
+                        }
+                    } else { true }
+                },
+                None => { true }
+            }
+        },
+        None => { false }
+    };
+    if ref_unresolved { return true; };
+    let children: Vec<Json> = cs_visit_children(schema);
+    let unresolved: bool = false;
+    let ci: i64 = 0;
+    while ci < len(children) && !unresolved {
+        if cs_visit(&children[ci], cs_child_id(id, ci), seen, visited2,
+                    clean, cycles, definitions) {
+            unresolved = true;
+        };
+        ci = ci + 1;
+    }
+    if !unresolved && cycles[0] == before {
+        clean.push(id);
+    };
+    return unresolved;
+}
+
+fn cs_has_unresolved_ref(schema: &Json, definitions: &Vec<JsonField>) -> bool {
+    let clean: Vec<Str> = Vec::new();
+    let cycles: Vec<i64> = Vec::new();
+    cycles.push(0);
+    let seen: Vec<Str> = Vec::new();
+    let visited: Vec<Str> = Vec::new();
+    return cs_visit(schema, cs_s("root"), seen, visited, &clean, &cycles, definitions);
+}
+
+// ---- number_text / doc tags ----
+
+fn cs_f64_is_integral(f: f64) -> bool {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    if exp_field == 2047 { return false; };
+    if f == 0.0 { return true; };
+    let a: f64 = f;
+    if a < 0.0 { a = 0.0 - f; };
+    if a >= 4503599627370496.0 { return true; };
+    let n: i64 = f as i64;
+    return (n as f64) == f;
+}
+
+fn cs_format_0f(f: f64) -> Str {
+    // only reached for integral |f| < 1e15 (exact in i64);
+    // %.0f of -0.0 is "-0".
+    if f == 0.0 {
+        if (f64_to_bits(f) >> 63) == 1 { return cs_s("-0"); };
+        return cs_s("0");
+    };
+    return cs_i64_str(f as i64);
+}
+
+fn cs_number_text(value: &Json) -> Option<Str> {
+    return match value {
+        Json::Int(n) => { Some(cs_i64_str(n)) },
+        Json::Float(bits) => {
+            let f: f64 = f64_from_bits(bits);
+            let a: f64 = f;
+            if a < 0.0 { a = 0.0 - f; };
+            if cs_f64_is_integral(f) && a < 1000000000000000.0 {
+                Some(cs_format_0f(f))
+            } else {
+                Some(cs_format_g(f))
+            }
+        },
+        _ => { None }
+    };
+}
+
+fn cs_is_min_safe(value: &Json, integer: bool) -> bool {
+    return match value {
+        Json::Int(n) => { integer && n == -9007199254740991 },
+        Json::Float(bits) => { integer && f64_from_bits(bits) == -9007199254740991.0 },
+        _ => { false }
+    };
+}
+
+fn cs_is_max_safe(value: &Json, integer: bool) -> bool {
+    return match value {
+        Json::Int(n) => { integer && n == 9007199254740991 },
+        Json::Float(bits) => { integer && f64_from_bits(bits) == 9007199254740991.0 },
+        _ => { false }
+    };
+}
+
+fn cs_number_tag(schema: &Json, name: Str, label: Str, skip_kind: i64,
+                 integer: bool, tags: &Vec<Str>) {
+    // skip_kind: 0 = never skip, 1 = is_min_safe, 2 = is_max_safe
+    match cs_field(name, schema) {
+        Some(value) => {
+            match cs_number_text(&value) {
+                Some(text) => {
+                    let skip: bool = false;
+                    if skip_kind == 1 { skip = cs_is_min_safe(&value, integer); }
+                    else if skip_kind == 2 { skip = cs_is_max_safe(&value, integer); };
+                    if !skip {
+                        tags.push(str_cat(str_cat(label, cs_s(" ")), text));
+                    };
+                },
+                None => { }
+            }
+        },
+        None => { }
+    }
+}
+
+fn cs_doc_tags(schema: &Json) -> Vec<Str> {
+    let tags: Vec<Str> = Vec::new();
+    match cs_field(cs_s("deprecated"), schema) {
+        Some(v) => {
+            match v {
+                Json::Bool(b) => { if b { tags.push(cs_s("@deprecated")); }; },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    match cs_field(cs_s("default"), schema) {
+        Some(value) => {
+            tags.push(str_cat(cs_s("@default "), cs_render_literal(&value)));
+        },
+        None => { }
+    }
+    match cs_string_field(cs_s("format"), schema) {
+        Some(fmt_name) => { tags.push(str_cat(cs_s("@format "), fmt_name)); },
+        None => { }
+    }
+    let integer: bool = match cs_string_field(cs_s("type"), schema) {
+        Some(t) => { str_equal(t, cs_s("integer")) },
+        None => { false }
+    };
+    if integer { tags.push(cs_s("@integer")); };
+    cs_number_tag(schema, cs_s("minimum"), cs_s("@minimum"), 1, integer, &tags);
+    cs_number_tag(schema, cs_s("maximum"), cs_s("@maximum"), 2, integer, &tags);
+    cs_number_tag(schema, cs_s("exclusiveMinimum"), cs_s("@exclusiveMinimum"), 0, integer, &tags);
+    cs_number_tag(schema, cs_s("exclusiveMaximum"), cs_s("@exclusiveMaximum"), 0, integer, &tags);
+    cs_number_tag(schema, cs_s("multipleOf"), cs_s("@multipleOf"), 0, integer, &tags);
+    cs_number_tag(schema, cs_s("minLength"), cs_s("@minLength"), 0, integer, &tags);
+    cs_number_tag(schema, cs_s("maxLength"), cs_s("@maxLength"), 0, integer, &tags);
+    match cs_string_field(cs_s("pattern"), schema) {
+        Some(pattern) => { tags.push(str_cat(cs_s("@pattern "), pattern)); },
+        None => { }
+    }
+    cs_number_tag(schema, cs_s("minItems"), cs_s("@minItems"), 0, integer, &tags);
+    cs_number_tag(schema, cs_s("maxItems"), cs_s("@maxItems"), 0, integer, &tags);
+    match cs_field(cs_s("uniqueItems"), schema) {
+        Some(v) => {
+            match v {
+                Json::Bool(b) => { if b { tags.push(cs_s("@uniqueItems true")); }; },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    return tags;
+}
+
+fn cs_trim_end(text: Str) -> Str {
+    let stop: u64 = text.len;
+    let trimming: bool = true;
+    while stop > 0 && trimming {
+        let c: i64 = str_byte(text, stop - 1);
+        if c == 32 || c == 9 || c == 13 { stop = stop - 1; }
+        else { trimming = false; };
+    }
+    return str_sub(text, 0, stop);
+}
+
+fn cs_is_blank(text: Str) -> bool {
+    return cs_trim(text).len == 0;
+}
+
+fn cs_split_lines(text: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i <= text.len {
+        if i == text.len || str_byte(text, i) == 10 {
+            out.push(str_sub(text, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cs_doc_lines(schema: &Json, width: u64) -> Vec<Str> {
+    let tags: Vec<Str> = cs_doc_tags(schema);
+    let summary: Str = cs_join_strs(&tags, cs_s(" "));
+    let raw: Vec<Str> = match cs_string_field(cs_s("description"), schema) {
+        Some(d) => { cs_split_lines(d) },
+        None => { Vec::new() }
+    };
+    let trimmed: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(raw) {
+        trimmed.push(cs_trim_end(raw[i]));
+        i = i + 1;
+    }
+    // drop leading blanks, then trailing blanks (rev/drop/rev)
+    let lo: i64 = 0;
+    while lo < len(trimmed) && cs_is_blank(trimmed[lo]) { lo = lo + 1; }
+    let hi: i64 = len(trimmed);
+    while hi > lo && cs_is_blank(trimmed[hi - 1]) { hi = hi - 1; }
+    let lines: Vec<Str> = Vec::new();
+    let k: i64 = lo;
+    while k < hi {
+        lines.push(trimmed[k]);
+        k = k + 1;
+    }
+    let inline_text: Str = summary;
+    if len(lines) == 1 {
+        let line0: Str = lines[0];
+        inline_text = str_cat(line0, if cs_ends_with(line0, cs_s(".")) { cs_s("") } else { cs_s(".") });
+        inline_text = str_cat(str_cat(inline_text, cs_s(" ")), summary);
+    };
+    if summary.len > 0 && len(lines) == 1 && !cs_contains(summary, cs_s("\n"))
+        && width + inline_text.len + 7 <= 120 {
+        let one: Vec<Str> = Vec::new();
+        one.push(inline_text);
+        return one;
+    };
+    if summary.len == 0 { return lines; };
+    let slines: Vec<Str> = cs_split_lines(summary);
+    let si: i64 = 0;
+    while si < len(slines) {
+        lines.push(slines[si]);
+        si = si + 1;
+    }
+    return lines;
+}
+
+fn cs_replace_all(text: Str, from: Str, into: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < text.len {
+        if i + from.len <= text.len
+            && str_equal(str_sub(text, i, from.len), from) {
+            out = str_cat(out, into);
+            i = i + from.len;
+        } else {
+            out = str_cat(out, str_sub(text, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn cs_jsdoc_append(content: &Vec<Str>, label: Str, child: &Json, pad: Str) {
+    let lines: Vec<Str> = cs_doc_lines(child, pad.len + label.len + 2);
+    let i: i64 = 0;
+    while i < len(lines) {
+        if i == 0 {
+            content.push(str_cat(str_cat(label, cs_s(": ")), lines[i]));
+        } else if lines[i].len == 0 {
+            content.push(cs_s(""));
+        } else {
+            content.push(str_cat(cs_s("  "), lines[i]));
+        };
+        i = i + 1;
+    }
+}
+
+fn cs_jsdoc(schema: &Json, pad: Str) -> Str {
+    let content: Vec<Str> = cs_doc_lines(schema, pad.len);
+    let types: Vec<Str> = Vec::new();
+    match cs_field(cs_s("type"), schema) {
+        Some(v) => {
+            match v {
+                Json::Text(t) => { types.push(t); },
+                Json::Arr(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        match items[i] {
+                            Json::Text(t) => { types.push(t); },
+                            _ => { }
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    if cs_str_mem(&types, cs_s("array")) {
+        match cs_field(cs_s("items"), schema) {
+            Some(items) => { cs_jsdoc_append(&content, cs_s("Each item"), &items, pad); },
+            None => { }
+        }
+    };
+    let add_props: Option<Json> = cs_field(cs_s("additionalProperties"), schema);
+    let add_is_obj: bool = match add_props {
+        Some(v) => {
+            match v { Json::Obj(_) => { true }, _ => { false } }
+        },
+        None => { false }
+    };
+    let has_props_field: bool = match cs_field(cs_s("properties"), schema) {
+        Some(_) => { true },
+        None => { false }
+    };
+    if (cs_str_mem(&types, cs_s("object")) || has_props_field) && add_is_obj {
+        let label: Str = cs_s("Each value");
+        match cs_field(cs_s("properties"), schema) {
+            Some(v) => {
+                match v {
+                    Json::Obj(fields) => {
+                        if len(fields) > 0 { label = cs_s("Each additional value"); };
+                    },
+                    _ => { }
+                }
+            },
+            None => { }
+        }
+        match add_props {
+            Some(v) => { cs_jsdoc_append(&content, label, &v, pad); },
+            None => { }
+        }
+    };
+    if len(content) == 0 { return str_empty(); };
+    let escaped: Vec<Str> = Vec::new();
+    let ei: i64 = 0;
+    while ei < len(content) {
+        escaped.push(cs_replace_all(content[ei], cs_s("*/"), cs_s("* /")));
+        ei = ei + 1;
+    }
+    if len(escaped) == 1 && pad.len + escaped[0].len + 7 <= 120 {
+        let out: Str = str_cat(pad, cs_s("/** "));
+        out = str_cat(out, escaped[0]);
+        out = str_cat(out, cs_s(" */\n"));
+        return out;
+    };
+    let body_lines: Vec<Str> = Vec::new();
+    let bi: i64 = 0;
+    while bi < len(escaped) {
+        let line: Str = str_cat(pad, cs_s(" *"));
+        if escaped[bi].len > 0 {
+            line = str_cat(str_cat(line, cs_s(" ")), escaped[bi]);
+        };
+        body_lines.push(line);
+        bi = bi + 1;
+    }
+    let out2: Str = str_cat(pad, cs_s("/**\n"));
+    out2 = str_cat(out2, cs_join_strs(&body_lines, cs_s("\n")));
+    out2 = str_cat(out2, cs_s("\n"));
+    out2 = str_cat(str_cat(out2, pad), cs_s(" */\n"));
+    return out2;
+}
+
+// ---- render ----
+
+fn cs_without(schema: &Json, keys: &Vec<Str>) -> Json {
+    return match schema {
+        Json::Obj(fields) => {
+            let out: Vec<JsonField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                if !cs_str_mem(keys, fields[i].key) {
+                    out.push(JsonField { key: fields[i].key, value: cs_json_clone(&fields[i].value) });
+                };
+                i = i + 1;
+            }
+            Json::Obj(out)
+        },
+        _ => { cs_json_clone(schema) }
+    };
+}
+
+fn cs_ctx_extend(ctx: &CsCtx, extra: Vec<JsonField>) -> CsCtx {
+    let defs: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ctx.definitions) {
+        defs.push(JsonField { key: ctx.definitions[i].key, value: cs_json_clone(&ctx.definitions[i].value) });
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(extra) {
+        defs.push(extra[j]);
+        j = j + 1;
+    }
+    return CsCtx { definitions: defs, pretty: ctx.pretty };
+}
+
+fn cs_two_strs(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn cs_render(schema: &Json, ctx: &CsCtx, depth: i64, seen: Vec<Str>) -> Str {
+    if depth > 8 { return cs_s("unknown"); };
+    let local_defs: Vec<JsonField> = cs_definitions_of(schema);
+    let nested: CsCtx = if len(local_defs) == 0 {
+        CsCtx { definitions: cs_clone_defs(&ctx.definitions), pretty: ctx.pretty }
+    } else {
+        cs_ctx_extend(ctx, local_defs)
+    };
+    return match cs_string_field(cs_s("$ref"), schema) {
+        Some(ref_) => {
+            match cs_definition_name(ref_) {
+                Some(name) => {
+                    if cs_defs_mem(&nested.definitions, name)
+                        && !cs_str_mem(&seen, name) {
+                        match cs_defs_assoc(&nested.definitions, name) {
+                            Some(def) => {
+                                let keys: Vec<Str> = Vec::new();
+                                keys.push(cs_s("$ref"));
+                                let stripped: Json = cs_without(schema, &keys);
+                                cs_intersection(cs_two_strs(
+                                    cs_render(&def, &nested, depth, cs_cons_str(name, &seen)),
+                                    cs_render(&stripped, &nested, depth + 1, seen)))
+                            },
+                            None => { cs_s("unknown") }
+                        }
+                    } else { cs_s("unknown") }
+                },
+                None => { cs_s("unknown") }
+            }
+        },
+        None => {
+            match cs_field(cs_s("const"), schema) {
+                Some(value) => { cs_render_literal(&value) },
+                None => {
+                    match cs_field(cs_s("enum"), schema) {
+                        Some(v) => {
+                            match v {
+                                Json::Arr(values) => {
+                                    let parts: Vec<Str> = Vec::new();
+                                    let i: i64 = 0;
+                                    while i < len(values) {
+                                        parts.push(cs_render_literal(&values[i]));
+                                        i = i + 1;
+                                    }
+                                    cs_join_strs(&parts, cs_s(" | "))
+                                },
+                                _ => { cs_render_rest(schema, &nested, depth, seen) }
+                            }
+                        },
+                        None => { cs_render_rest(schema, &nested, depth, seen) }
+                    }
+                }
+            }
+        }
+    };
+}
+
+fn cs_clone_defs(defs: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(defs) {
+        out.push(JsonField { key: defs[i].key, value: cs_json_clone(&defs[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cs_listed_field(schema: &Json, name: Str) -> Option<Vec<Json>> {
+    return match cs_field(name, schema) {
+        Some(v) => {
+            match v {
+                Json::Arr(items) => { Some(cs_json_clone_items(&items)) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn cs_type_is(schema: &Json, t: Str) -> bool {
+    return match cs_string_field(cs_s("type"), schema) {
+        Some(x) => { str_equal(x, t) },
+        None => { false }
+    };
+}
+
+fn cs_render_rest(schema: &Json, ctx: &CsCtx, depth: i64, seen: Vec<Str>) -> Str {
+    let listed: Option<Vec<Json>> = match cs_listed_field(schema, cs_s("anyOf")) {
+        Some(items) => { Some(items) },
+        None => { cs_listed_field(schema, cs_s("oneOf")) }
+    };
+    return match listed {
+        Some(items) => {
+            cs_render_listed(schema, ctx, depth, seen, items)
+        },
+        None => {
+            match cs_listed_field(schema, cs_s("allOf")) {
+                Some(items) => {
+                    let any_unresolved: bool = false;
+                    let i: i64 = 0;
+                    while i < len(items) && !any_unresolved {
+                        if cs_has_unresolved_ref(&items[i], &ctx.definitions) {
+                            any_unresolved = true;
+                        };
+                        i = i + 1;
+                    }
+                    if any_unresolved { cs_s("unknown") }
+                    else {
+                        let keys: Vec<Str> = Vec::new();
+                        keys.push(cs_s("allOf"));
+                        let stripped: Json = cs_without(schema, &keys);
+                        let members: Vec<Str> = Vec::new();
+                        members.push(cs_render(&stripped, ctx, depth + 1, seen));
+                        let j: i64 = 0;
+                        while j < len(items) {
+                            members.push(cs_render(&items[j], ctx, depth + 1, seen));
+                            j = j + 1;
+                        }
+                        cs_intersection(members)
+                    }
+                },
+                None => { cs_render_typed(schema, ctx, depth, seen) }
+            }
+        }
+    };
+}
+
+fn cs_render_listed(schema: &Json, ctx: &CsCtx, depth: i64, seen: Vec<Str>,
+                    items: Vec<Json>) -> Str {
+    let has_number: bool = false;
+    let i: i64 = 0;
+    while i < len(items) && !has_number {
+        if cs_type_is(&items[i], cs_s("number")) { has_number = true; };
+        i = i + 1;
+    }
+    let alternatives: Vec<Json> = Vec::new();
+    let j: i64 = 0;
+    while j < len(items) {
+        if !(has_number && cs_effect_number_sentinel(&items[j])) {
+            alternatives.push(cs_json_clone(&items[j]));
+        };
+        j = j + 1;
+    }
+    let all_number: bool = len(alternatives) > 0;
+    let k: i64 = 0;
+    while k < len(alternatives) && all_number {
+        if !cs_type_is(&alternatives[k], cs_s("number")) { all_number = false; };
+        k = k + 1;
+    }
+    if all_number { return cs_s("number"); };
+    if len(alternatives) == 2
+        && cs_type_is(&alternatives[0], cs_s("object"))
+        && (match cs_field(cs_s("properties"), &alternatives[0]) {
+            Some(_) => { false }, None => { true } })
+        && cs_type_is(&alternatives[1], cs_s("array"))
+        && (match cs_field(cs_s("items"), &alternatives[1]) {
+            Some(_) => { false }, None => { true } }) {
+        return cs_s("{}");
+    };
+    let members: Vec<Str> = Vec::new();
+    let m: i64 = 0;
+    while m < len(alternatives) {
+        members.push(cs_render(&alternatives[m], ctx, depth + 1, seen));
+        m = m + 1;
+    }
+    if cs_str_mem(&members, cs_s("unknown")) { return cs_s("unknown"); };
+    let keys: Vec<Str> = Vec::new();
+    keys.push(cs_s("anyOf"));
+    keys.push(cs_s("oneOf"));
+    let stripped: Json = cs_without(schema, &keys);
+    return cs_intersection(cs_two_strs(
+        cs_join_strs(&members, cs_s(" | ")),
+        cs_render(&stripped, ctx, depth + 1, seen)));
+}
+
+fn cs_render_typed(schema: &Json, ctx: &CsCtx, depth: i64, seen: Vec<Str>) -> Str {
+    match cs_field(cs_s("type"), schema) {
+        Some(v) => {
+            match v {
+                Json::Arr(types) => {
+                    let parts: Vec<Str> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(types) {
+                        match types[i] {
+                            Json::Text(t) => {
+                                let rebuilt: Json = cs_with_type(schema, t);
+                                parts.push(cs_render(&rebuilt, ctx, depth + 1, seen));
+                            },
+                            _ => { }
+                        }
+                        i = i + 1;
+                    }
+                    return cs_join_strs(&parts, cs_s(" | "));
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    return match cs_string_field(cs_s("type"), schema) {
+        Some(t) => {
+            if str_equal(t, cs_s("string")) { cs_s("string") }
+            else if str_equal(t, cs_s("number")) || str_equal(t, cs_s("integer")) { cs_s("number") }
+            else if str_equal(t, cs_s("boolean")) { cs_s("boolean") }
+            else if str_equal(t, cs_s("null")) { cs_s("null") }
+            else if str_equal(t, cs_s("array")) {
+                let item_schema: Json = match cs_field(cs_s("items"), schema) {
+                    Some(v) => { v },
+                    None => { Json::Obj(Vec::new()) }
+                };
+                str_cat(str_cat(cs_s("Array<"),
+                                cs_render(&item_schema, ctx, depth + 1, seen)),
+                        cs_s(">"))
+            }
+            else if str_equal(t, cs_s("object")) {
+                cs_render_object(schema, ctx, depth, seen)
+            }
+            else { cs_render_untyped(schema, ctx, depth, seen) }
+        },
+        None => { cs_render_untyped(schema, ctx, depth, seen) }
+    };
+}
+
+fn cs_with_type(schema: &Json, t: Str) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: cs_s("type"), value: Json::Text(t) });
+    match schema {
+        Json::Obj(old) => {
+            let i: i64 = 0;
+            while i < len(old) {
+                if !str_equal(old[i].key, cs_s("type")) {
+                    fields.push(JsonField { key: old[i].key, value: cs_json_clone(&old[i].value) });
+                };
+                i = i + 1;
+            }
+        },
+        _ => { }
+    }
+    return Json::Obj(fields);
+}
+
+fn cs_render_untyped(schema: &Json, ctx: &CsCtx, depth: i64, seen: Vec<Str>) -> Str {
+    let has_props: bool = match cs_field(cs_s("properties"), schema) {
+        Some(_) => { true },
+        None => { false }
+    };
+    if has_props { return cs_render_object(schema, ctx, depth, seen); };
+    if cs_is_effect_empty_struct(schema) { return cs_s("{}"); };
+    return cs_s("unknown");
+}
+
+fn cs_required_names(schema: &Json) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    match cs_field(cs_s("required"), schema) {
+        Some(v) => {
+            match v {
+                Json::Arr(items) => {
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        match items[i] {
+                            Json::Text(s) => { out.push(s); },
+                            _ => { }
+                        }
+                        i = i + 1;
+                    }
+                },
+                _ => { }
+            }
+        },
+        None => { }
+    }
+    return out;
+}
+
+fn cs_properties_of(schema: &Json) -> Vec<JsonField> {
+    return match cs_field(cs_s("properties"), schema) {
+        Some(v) => {
+            match v {
+                Json::Obj(fields) => { cs_json_clone_fields(&fields) },
+                _ => { Vec::new() }
+            }
+        },
+        None => { Vec::new() }
+    };
+}
+
+fn cs_field_text(name: Str, value: &Json, required: &Vec<Str>,
+                 ctx: &CsCtx, depth: i64, seen: Vec<Str>) -> Str {
+    let out: Str = cs_render_key(name);
+    if !cs_str_mem(required, name) { out = str_cat(out, cs_s("?")); };
+    out = str_cat(out, cs_s(": "));
+    out = str_cat(out, cs_render(value, ctx, depth + 1, seen));
+    return out;
+}
+
+fn cs_pad_of(depth: i64) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < depth {
+        out = str_cat(out, cs_s("  "));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cs_render_object(schema: &Json, ctx: &CsCtx, depth: i64, seen: Vec<Str>) -> Str {
+    let required: Vec<Str> = cs_required_names(schema);
+    let properties: Vec<JsonField> = cs_properties_of(schema);
+    let index_type: Option<Str> = match cs_field(cs_s("additionalProperties"), schema) {
+        Some(v) => {
+            match v {
+                Json::Obj(_) => { Some(cs_render(&v, ctx, depth + 1, seen)) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+    if !ctx.pretty {
+        let fields: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(properties) {
+            fields.push(cs_field_text(properties[i].key, &properties[i].value,
+                                      &required, ctx, depth, seen));
+            i = i + 1;
+        }
+        match index_type {
+            Some(index) => {
+                fields.push(str_cat(cs_s("[key: string]: "), index));
+            },
+            None => { }
+        }
+        if len(fields) == 0 { return cs_s("{}"); };
+        return str_cat(str_cat(cs_s("{ "), cs_join_strs(&fields, cs_s("; "))), cs_s(" }"));
+    };
+    let has_index: bool = match index_type {
+        Some(_) => { true },
+        None => { false }
+    };
+    if len(properties) == 0 && !has_index { return cs_s("{}"); };
+    let pad: Str = cs_pad_of(depth + 1);
+    let lines: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(properties) {
+        let line: Str = cs_jsdoc(&properties[i].value, pad);
+        line = str_cat(line, pad);
+        line = str_cat(line, cs_field_text(properties[i].key, &properties[i].value,
+                                           &required, ctx, depth, seen));
+        line = str_cat(line, cs_s(","));
+        lines.push(line);
+        i = i + 1;
+    }
+    match index_type {
+        Some(index) => {
+            lines.push(str_cat(str_cat(pad, cs_s("[key: string]: ")),
+                               str_cat(index, cs_s(","))));
+        },
+        None => { }
+    }
+    let out: Str = cs_s("{\n");
+    out = str_cat(out, cs_join_strs(&lines, cs_s("\n")));
+    out = str_cat(out, cs_s("\n"));
+    out = str_cat(out, cs_pad_of(depth));
+    out = str_cat(out, cs_s("}"));
+    return out;
+}
+
+fn cs_to_typescript(schema: &Json, pretty: bool) -> Str {
+    let ctx: CsCtx = CsCtx { definitions: Vec::new(), pretty: pretty };
+    let seen: Vec<Str> = Vec::new();
+    return cs_render(schema, &ctx, 0, seen);
+}
+
+// ---- input properties / string parameter / signature ----
+
+struct CsInputProperty {
+    name: Str,
+    description: Option<Str>,
+    required: bool,
+}
+
+struct CsInputDocument {
+    has: bool,
+    schema: Json,
+    definitions: Vec<JsonField>,
+}
+
+fn cs_input_doc_make(has: bool, schema: Json, definitions: Vec<JsonField>) -> CsInputDocument {
+    return CsInputDocument { has: has, schema: schema, definitions: definitions };
+}
+
+fn cs_input_document(schema: &Json) -> CsInputDocument {
+    let definitions: Vec<JsonField> = cs_definitions_of(schema);
+    let has: bool = false;
+    let resolved: Json = Json::Null;
+    match cs_string_field(cs_s("$ref"), schema) {
+        None => {
+            has = true;
+            resolved = cs_json_clone(schema);
+        },
+        Some(ref_) => {
+            match cs_definition_name(ref_) {
+                Some(name) => {
+                    match cs_defs_assoc(&definitions, name) {
+                        Some(found) => {
+                            has = true;
+                            resolved = found;
+                        },
+                        None => { }
+                    }
+                },
+                None => { }
+            }
+        }
+    }
+    return cs_input_doc_make(has, resolved, definitions);
+}
+
+fn cs_input_properties(schema: &Json) -> Vec<CsInputProperty> {
+    let doc: CsInputDocument = cs_input_document(schema);
+    let out: Vec<CsInputProperty> = Vec::new();
+    if !doc.has { return out; };
+    let required: Vec<Str> = cs_required_names(&doc.schema);
+    let properties: Vec<JsonField> = cs_properties_of(&doc.schema);
+    let i: i64 = 0;
+    while i < len(properties) {
+        out.push(CsInputProperty {
+            name: properties[i].key,
+            description: cs_string_field(cs_s("description"), &properties[i].value),
+            required: cs_str_mem(&required, properties[i].key),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cs_is_empty_input(schema: &Json) -> bool {
+    return str_equal(cs_to_typescript(schema, false), cs_s("{}"));
+}
+
+struct CsStringParameter {
+    name: Str,
+    signature: Str,
+}
+
+fn cs_string_parameter(freeform: bool, schema: &Json) -> Option<CsStringParameter> {
+    if !freeform { return None; };
+    let doc: CsInputDocument = cs_input_document(schema);
+    if !doc.has { return None; };
+    let properties: Vec<JsonField> = cs_properties_of(&doc.schema);
+    if len(properties) != 1 { return None; };
+    let name: Str = properties[0].key;
+    let field_schema: Json = cs_json_clone(&properties[0].value);
+    let required: bool = match cs_field(cs_s("required"), &doc.schema) {
+        Some(v) => {
+            match v {
+                Json::Arr(items) => {
+                    let i: i64 = 0;
+                    let found: bool = false;
+                    while i < len(items) && !found {
+                        let name_json: Json = Json::Text(name);
+                        if cs_json_equal(&items[i], &name_json) { found = true; };
+                        i = i + 1;
+                    }
+                    found
+                },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+    if !cs_type_is(&field_schema, cs_s("string")) || !required {
+        return None;
+    };
+    let label: Str = if cs_identifier_segment(name) { name } else { cs_s("input") };
+    let ctx: CsCtx = CsCtx { definitions: doc.definitions, pretty: false };
+    let seen: Vec<Str> = Vec::new();
+    let type_: Str = cs_render(&field_schema, &ctx, 0, seen);
+    let doc_text: Str = cs_jsdoc(&field_schema, str_empty());
+    if cs_ends_with(doc_text, cs_s("\n")) {
+        doc_text = str_cat(str_sub(doc_text, 0, doc_text.len - 1), cs_s(" "));
+    };
+    let sig: Str = cs_s("(");
+    sig = str_cat(sig, doc_text);
+    sig = str_cat(sig, label);
+    sig = str_cat(sig, cs_s(": "));
+    sig = str_cat(sig, type_);
+    sig = str_cat(sig, cs_s(")"));
+    return Some(CsStringParameter { name: name, signature: sig });
+}
+
+fn cs_signature(path: Str, freeform: bool, input: &Json, output: Option<Json>) -> Str {
+    let parameter: Str = match cs_string_parameter(freeform, input) {
+        Some(sp) => { sp.signature },
+        None => {
+            if cs_is_empty_input(input) { cs_s("()") }
+            else {
+                str_cat(str_cat(cs_s("("), cs_to_typescript(input, true)), cs_s(")"))
+            }
+        }
+    };
+    let output_text: Str = match output {
+        None => { cs_s("void") },
+        Some(schema) => { cs_to_typescript(&schema, true) }
+    };
+    let out: Str = cs_tool_expression(path);
+    out = str_cat(out, parameter);
+    out = str_cat(out, cs_s(": Promise<"));
+    out = str_cat(out, output_text);
+    out = str_cat(out, cs_s(">"));
+    return out;
+}
+
+// ---- exact Printf %g (bignum rounding, after generation) ----
+
+fn csbn_zero() -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(0);
+    return b;
+}
+
+fn csbn_is_zero(b: &Vec<u32>) -> bool {
+    let i: i64 = 0;
+    let zero: bool = true;
+    while i < len(b) {
+        if b[i] != 0 { zero = false; };
+        i = i + 1;
+    }
+    return zero;
+}
+
+fn csbn_bitlen(b: &Vec<u32>) -> i64 {
+    let i: i64 = len(b) - 1;
+    while i > 0 && b[i] == 0 { i = i - 1; }
+    let top: u32 = b[i];
+    let bits: i64 = 0;
+    let t: u32 = top;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return i * 32 + bits;
+}
+
+fn csbn_mul_small(b: &Vec<u32>, m: u32) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) {
+        let cur: u64 = (b[i] as u64) * (m as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push((carry & 4294967295) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn csbn_add_small(b: &Vec<u32>, a: u32) {
+    let carry: u64 = a as u64;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(b) { b.push(0); };
+        let cur: u64 = (b[i] as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn csbn_copy(b: &Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn csbn_shl(b: &Vec<u32>, k: i64) -> Vec<u32> {
+    if k == 0 { return csbn_copy(b); };
+    let limb_shift: i64 = k / 32;
+    let bit_shift: u64 = (k % 32) as u64;
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u32 = 0;
+    let j: i64 = 0;
+    while j < len(b) {
+        let cur: u64 = ((b[j] as u64) << bit_shift) | (carry as u64);
+        out.push((cur & 4294967295) as u32);
+        carry = (cur >> 32) as u32;
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return out;
+}
+
+fn csbn_cmp(a: &Vec<u32>, b: &Vec<u32>) -> i64 {
+    let la: i64 = csbn_bitlen(a);
+    let lb: i64 = csbn_bitlen(b);
+    if la < lb { return -1; };
+    if la > lb { return 1; };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u32 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u32 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av < bv { return -1; };
+        if av > bv { return 1; };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn csbn_sub(a: &Vec<u32>, b: &Vec<u32>) {
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            a[i] = (cur & 4294967295) as u32;
+            borrow = 1;
+        } else {
+            a[i] = cur as u32;
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+}
+
+struct CsDiv {
+    q: u64,
+    sticky: bool,
+}
+
+// Quotient must fit in 62 bits (callers scale accordingly).
+fn csbn_div_q(num: &Vec<u32>, den: &Vec<u32>) -> CsDiv {
+    let rem: Vec<u32> = csbn_copy(num);
+    let q: u64 = 0;
+    let shift: i64 = csbn_bitlen(num) - csbn_bitlen(den);
+    let i: i64 = shift;
+    while i >= 0 {
+        let d: Vec<u32> = csbn_shl(den, i);
+        if csbn_cmp(&rem, &d) >= 0 {
+            csbn_sub(&rem, &d);
+            q = q | (1 << (i as u64));
+        };
+        i = i - 1;
+    }
+    return CsDiv { q: q, sticky: !csbn_is_zero(&rem) };
+}
+
+fn u64_bitlen(v: u64) -> i64 {
+    let bits: i64 = 0;
+    let t: u64 = v;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return bits;
+}
+
+// Round num/den * 2^exp2 to f64 bits (positive, round to
+// nearest even, subnormals and overflow included).
+fn cs_round_ratio(num: &Vec<u32>, den: &Vec<u32>, exp2: i64) -> u64 {
+    if csbn_is_zero(num) { return 0; };
+    let bl: i64 = csbn_bitlen(num) - csbn_bitlen(den);
+    let k: i64 = 60 - bl;
+    let n2: Vec<u32> = csbn_copy(num);
+    let d2: Vec<u32> = csbn_copy(den);
+    if k >= 0 {
+        n2 = csbn_shl(num, k);
+    } else {
+        d2 = csbn_shl(den, 0 - k);
+    };
+    let div: CsDiv = csbn_div_q(&n2, &d2);
+    let q: u64 = div.q;
+    let e2: i64 = exp2 - k;
+    let qbits: i64 = u64_bitlen(q);
+    let shift: i64 = qbits - 53;
+    let e: i64 = e2 + shift + 52;
+    if e < -1022 {
+        let s: i64 = 0 - (e2 + 1074);
+        let units: u64 = q >> (s as u64);
+        let dropped: u64 = q & ((1 << (s as u64)) - 1);
+        let halfway: u64 = 1 << ((s - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || units % 2 == 1)) {
+            units = units + 1;
+        };
+        return units;
+    };
+    let mant: u64 = q;
+    if shift > 0 {
+        mant = q >> (shift as u64);
+        let dropped: u64 = q & ((1 << (shift as u64)) - 1);
+        let halfway: u64 = 1 << ((shift - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || mant % 2 == 1)) {
+            mant = mant + 1;
+        };
+    } else if shift < 0 {
+        mant = q << ((0 - shift) as u64);
+    };
+    let ee: i64 = e;
+    if mant == 9007199254740992 {
+        mant = mant >> 1;
+        ee = ee + 1;
+    };
+    if ee > 1023 { return 9218868437227405312; };
+    return (((ee + 1023) as u64) << 52) | (mant - 4503599627370496);
+}
+
+struct CsParts {
+    m: u64,
+    e: i64,
+}
+
+// Decompose positive finite f64: value = m * 2^e.
+fn cs_f64_parts(f: f64) -> CsParts {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 0 {
+        return CsParts { m: frac, e: -1074 };
+    };
+    return CsParts { m: frac | 4503599627370496, e: (exp_field as i64) - 1075 };
+}
+
+fn csbn_from_u64(v: u64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push((v & 4294967295) as u32);
+    b.push((v >> 32) as u32);
+    return b;
+}
+
+// Exact round-half-even of m * 2^e * 10^k to an integer
+// (result assumed to fit i64 comfortably).
+fn cs_round_scaled_int(m: u64, e: i64, k: i64) -> i64 {
+    if m == 0 { return 0; };
+    let num: Vec<u32> = csbn_from_u64(m);
+    let den: Vec<u32> = Vec::new();
+    den.push(1);
+    let exp2: i64 = e + k;
+    if k >= 0 {
+        let p5: Vec<u32> = csbn_pow5(k);
+        csbn_mul_bn(&num, &p5);
+    } else {
+        den = csbn_pow5(0 - k);
+    };
+    let bl: i64 = csbn_bitlen(&num) - csbn_bitlen(&den);
+    let kk: i64 = 60 - bl;
+    let n2: Vec<u32> = csbn_copy(&num);
+    let d2: Vec<u32> = csbn_copy(&den);
+    if kk >= 0 {
+        n2 = csbn_shl(&num, kk);
+    } else {
+        d2 = csbn_shl(&den, 0 - kk);
+    };
+    let div: CsDiv = csbn_div_q(&n2, &d2);
+    let e2: i64 = exp2 - kk;
+    let sh: i64 = 0 - e2;
+    if sh <= 0 {
+        return (div.q << ((0 - sh) as u64)) as i64;
+    };
+    let intpart: u64 = div.q >> (sh as u64);
+    let dropped: u64 = div.q & ((1 << (sh as u64)) - 1);
+    let halfway: u64 = 1 << ((sh - 1) as u64);
+    if dropped > halfway || (dropped == halfway && (div.sticky || intpart % 2 == 1)) {
+        intpart = intpart + 1;
+    };
+    return intpart as i64;
+}
+
+fn csbn_pow5(e: i64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(1);
+    let i: i64 = 0;
+    while i < e {
+        csbn_mul_small(&b, 5);
+        i = i + 1;
+    }
+    return b;
+}
+
+
+fn cs_lower(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c + 32; };
+    return c;
+}
+
+fn cs_match_word(s: Str, start: u64, word: Str) -> bool {
+    if start + word.len != s.len { return false; };
+    let i: u64 = 0;
+    let ok: bool = true;
+    while i < word.len && ok {
+        if cs_lower(str_byte(s, start + i)) != str_byte(word, i) { ok = false; };
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn cs_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+
+// ---- Printf %g / %.3f mirrors ----
+
+fn cs_round_half_even_i64(x: f64) -> i64 {
+    let n: i64 = x as i64;
+    let frac: f64 = x - (n as f64);
+    if frac > 0.5 { return n + 1; };
+    if frac == 0.5 && n % 2 != 0 { return n + 1; };
+    return n;
+}
+
+fn cs_digits6(m: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let div: i64 = 100000;
+    let v: i64 = m;
+    while div >= 1 {
+        out.push((48 + v / div) as u8);
+        v = v % div;
+        div = div / 10;
+    }
+    return str_from_vec(out);
+}
+
+fn cs_trim_zeros(s: Str) -> Str {
+    let stop: u64 = s.len;
+    while stop > 0 && str_byte(s, stop - 1) == 48 { stop = stop - 1; }
+    return str_sub(s, 0, stop);
+}
+
+fn cs_format_g(f: f64) -> Str {
+    let bits: u64 = f64_to_bits(f);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac_field: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac_field != 0 {
+            if neg { return cs_s("-nan"); };
+            return cs_s("nan");
+        };
+        if neg { return cs_s("-inf"); };
+        return cs_s("inf");
+    };
+    if f == 0.0 {
+        if neg { return cs_s("-0"); };
+        return cs_s("0");
+    };
+    let a: f64 = f;
+    if neg { a = 0.0 - f; };
+    let x: f64 = a;
+    let e10: i64 = 0;
+    while x >= 10.0 {
+        x = x / 10.0;
+        e10 = e10 + 1;
+    }
+    while x < 1.0 {
+        x = x * 10.0;
+        e10 = e10 - 1;
+    }
+    let parts: CsParts = cs_f64_parts(a);
+    let m: i64 = cs_round_scaled_int(parts.m, parts.e, 5 - e10);
+    if m >= 1000000 {
+        m = 100000;
+        e10 = e10 + 1;
+    } else if m < 100000 {
+        e10 = e10 - 1;
+        m = cs_round_scaled_int(parts.m, parts.e, 5 - e10);
+        if m >= 1000000 {
+            m = 100000;
+            e10 = e10 + 1;
+        };
+    };
+    let digits: Str = cs_digits6(m);
+    let out: Str = str_empty();
+    if neg { out = cs_s("-"); };
+    if e10 >= -4 && e10 < 6 {
+        if e10 >= 0 {
+            out = str_cat(out, str_sub(digits, 0, (e10 + 1) as u64));
+            let frac: Str = cs_trim_zeros(str_sub(digits, (e10 + 1) as u64, (5 - e10) as u64));
+            if frac.len > 0 {
+                out = str_cat(out, cs_s("."));
+                out = str_cat(out, frac);
+            };
+        } else {
+            out = str_cat(out, cs_s("0."));
+            let zeros: i64 = 0 - e10 - 1;
+            let zi: i64 = 0;
+            while zi < zeros {
+                out = str_cat(out, cs_s("0"));
+                zi = zi + 1;
+            }
+            out = str_cat(out, cs_trim_zeros(digits));
+        };
+        return out;
+    };
+    out = str_cat(out, str_sub(digits, 0, 1));
+    let frac: Str = cs_trim_zeros(str_sub(digits, 1, 5));
+    if frac.len > 0 {
+        out = str_cat(out, cs_s("."));
+        out = str_cat(out, frac);
+    };
+    out = str_cat(out, cs_s("e"));
+    if e10 < 0 {
+        out = str_cat(out, cs_s("-"));
+        e10 = 0 - e10;
+    } else {
+        out = str_cat(out, cs_s("+"));
+    };
+    if e10 < 10 { out = str_cat(out, cs_s("0")); };
+    out = str_cat(out, cs_i64_str(e10));
+    return out;
+}
+fn csbn_mul_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let out: Vec<u32> = Vec::new();
+    let total: i64 = len(a) + len(b);
+    let z: i64 = 0;
+    while z < total {
+        out.push(0);
+        z = z + 1;
+    }
+    let i: i64 = 0;
+    while i < len(a) {
+        let carry: u64 = 0;
+        let j: i64 = 0;
+        while j < len(b) {
+            let cur: u64 = (out[i + j] as u64) + (a[i] as u64) * (b[j] as u64) + carry;
+            out[i + j] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        let k: i64 = i + len(b);
+        while carry > 0 {
+            let cur: u64 = (out[k] as u64) + carry;
+            out[k] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let n: i64 = 0;
+    while n < len(out) {
+        if n < len(a) { a[n] = out[n]; } else { a.push(out[n]); };
+        n = n + 1;
+    }
+}
+
+// float_of_string_opt equivalent: GnParse { ok, bits }
