@@ -1,0 +1,859 @@
+// Blob_store -- SLA port of lib/blob_store.ml (generic blob
+// store: files under <data>/blobs/<sha256>, one blob_v2 row
+// per blob, anchor-cursor listing, release/reclaim).
+//
+// Host face TODO(G124): the filesystem and the sqlite store
+// are modeled as BsWorld (files map with modes, rows, refs,
+// released set); the wall clock (now), id generation
+// (id_counter over the fixed Identifier timestamp face),
+// mkdir failure (dir_is_file) and sqlite exec failure
+// (fail_exec) are injected world facts. Semantics mirror the
+// original: stage/write publish by rename with the row insert
+// in one transaction, remove checks blob_ref_v2 first, list
+// paginates by (time_created, id) anchors carrying their
+// filter, reclaim only touches released hashes with no row.
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../mime/src/mime.sla"
+@import "../../push_crypto/src/push_crypto.sla"
+
+fn bs_lit(s: string) -> Str { return str_from_string(s); }
+fn bs_len(s: Str) -> i64 { return s.len as i64; }
+fn bs_byte(s: Str, i: i64) -> i64 { return str_byte(s, i as u64); }
+fn bs_i64_s(n: i64) -> Str { return str_from_string(format("{}", n)); }
+
+// error kind: 0 not_found, 1 in_use, 2 invalid_cursor, 3 unavailable
+struct BsError {
+    kind: i64,
+    arg: Str,
+}
+
+fn bs_error_message(e: &BsError) -> Str {
+    if e.kind == 0 { return str_cat(bs_lit("Blob not found: "), e.arg); };
+    if e.kind == 1 { return str_cat(str_cat(bs_lit("Blob "), e.arg), bs_lit(" is still referenced by a session")); };
+    if e.kind == 2 { return bs_lit("Invalid cursor"); };
+    return e.arg;
+}
+
+fn bs_is_hash(value: Str) -> bool {
+    if bs_len(value) != 64 { return false; };
+    let i: i64 = 0;
+    while i < 64 {
+        let b: i64 = bs_byte(value, i);
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn bs_is_id(value: Str) -> bool {
+    if bs_len(value) != 31 { return false; };
+    if !str_equal(str_sub(value, 0, 5), bs_lit("blob_")) { return false; };
+    let i: i64 = 5;
+    while i < 17 {
+        let b: i64 = bs_byte(value, i);
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false; };
+        i = i + 1;
+    }
+    while i < 31 {
+        let b: i64 = bs_byte(value, i);
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90)) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Identifier.descending face: fixed timestamp 1700000000000,
+// counter increments per call (mirrors the oracle stub; the
+// real face reads the wall clock and Random).
+fn bs_create_id(counter: i64) -> Str {
+    let ts: u64 = 1700000000000;
+    let current: u64 = (ts << 12) | (counter as u64);
+    let value: u64 = (0 as u64) - current - (1 as u64);
+    let hexd: Str = bs_lit("0123456789abcdef");
+    let time: Str = str_empty();
+    let i: i64 = 0;
+    while i < 12 {
+        let byte_index: i64 = i / 2;
+        let byte: i64 = ((value >> (40 - 8 * byte_index)) & 255) as i64;
+        let nibble: i64 = byte & 15;
+        if i % 2 == 0 { nibble = byte >> 4; };
+        time = str_cat(time, str_sub(hexd, nibble as u64, 1));
+        i = i + 1;
+    }
+    let chars: Str = bs_lit("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+    let random: Str = str_empty();
+    let j: i64 = 0;
+    while j < 14 {
+        let idx: i64 = (counter * 31 + j * 17 + 5) % 62;
+        random = str_cat(random, str_sub(chars, idx as u64, 1));
+        j = j + 1;
+    }
+    return str_cat(bs_lit("blob_"), str_cat(time, random));
+}
+
+fn bs_kind_of_mime(mime: Str) -> Str {
+    if bs_starts(mime, bs_lit("image/")) { return bs_lit("image"); };
+    if bs_starts(mime, bs_lit("video/")) { return bs_lit("video"); };
+    if bs_starts(mime, bs_lit("audio/")) { return bs_lit("audio"); };
+    return bs_lit("file");
+}
+
+fn bs_starts(s: Str, prefix: Str) -> bool {
+    if bs_len(s) < bs_len(prefix) { return false; };
+    return str_equal(str_sub(s, 0, prefix.len), prefix);
+}
+
+// ---- base64url ----
+
+fn bs_b64url_encode(s: Str) -> Str {
+    let alphabet: Str = bs_lit("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+    let out: Str = str_empty();
+    let n: i64 = bs_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let a: i64 = bs_byte(s, i);
+        let b: i64 = 0;
+        if i + 1 < n { b = bs_byte(s, i + 1); };
+        let c: i64 = 0;
+        if i + 2 < n { c = bs_byte(s, i + 2); };
+        out = str_cat(out, str_sub(alphabet, (a >> 2) as u64, 1));
+        out = str_cat(out, str_sub(alphabet, (((a & 3) << 4) | (b >> 4)) as u64, 1));
+        if i + 1 < n { out = str_cat(out, str_sub(alphabet, (((b & 15) << 2) | (c >> 6)) as u64, 1)); };
+        if i + 2 < n { out = str_cat(out, str_sub(alphabet, (c & 63) as u64, 1)); };
+        i = i + 3;
+    }
+    return out;
+}
+
+fn bs_b64_value(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b - 65; };
+    if b >= 97 && b <= 122 { return b - 97 + 26; };
+    if b >= 48 && b <= 57 { return b - 48 + 52; };
+    if b == 45 { return 62; };
+    if b == 95 { return 63; };
+    return -1;
+}
+
+struct BsOptStr {
+    found: bool,
+    value: Str,
+}
+
+fn bs_b64url_decode(s: Str) -> BsOptStr {
+    let n: i64 = bs_len(s);
+    if n == 0 || n % 4 == 1 { return BsOptStr { found: false, value: bs_lit("") }; };
+    let bytes: Vec<u8> = Vec::new();
+    let acc: i64 = 0;
+    let bits: i64 = 0;
+    let i: i64 = 0;
+    while i < n {
+        let v: i64 = bs_b64_value(bs_byte(s, i));
+        if v < 0 { return BsOptStr { found: false, value: bs_lit("") }; };
+        acc = (acc << 6) | v;
+        bits = bits + 6;
+        if bits >= 8 {
+            bytes.push(((acc >> (bits - 8)) & 255) as u8);
+            bits = bits - 8;
+        };
+        i = i + 1;
+    }
+    return BsOptStr { found: true, value: str_from_vec(bytes) };
+}
+
+// OCaml int_of_string_opt: optional sign, 0x/0o/0b prefixes,
+// underscores between digits.
+fn bs_int_of_string_opt(s: Str) -> bool {
+    let n: i64 = bs_len(s);
+    if n == 0 { return false; };
+    let i: i64 = 0;
+    if bs_byte(s, 0) == 43 || bs_byte(s, 0) == 45 { i = 1; };
+    if i >= n { return false; };
+    let base: i64 = 10;
+    if i + 1 < n && bs_byte(s, i) == 48 {
+        let p: i64 = bs_byte(s, i + 1);
+        if p == 120 || p == 88 { base = 16; i = i + 2; }
+        else if p == 111 || p == 79 { base = 8; i = i + 2; }
+        else if p == 98 || p == 66 { base = 2; i = i + 2; };
+    };
+    if i >= n { return false; };
+    let digits: i64 = 0;
+    let prev_digit: bool = false;
+    while i < n {
+        let b: i64 = bs_byte(s, i);
+        if b == 95 {
+            if !prev_digit { return false; };
+            prev_digit = false;
+            i = i + 1;
+        } else {
+            let d: i64 = -1;
+            if b >= 48 && b <= 57 { d = b - 48; }
+            else if b >= 97 && b <= 102 { d = b - 97 + 10; }
+            else if b >= 65 && b <= 70 { d = b - 65 + 10; };
+            if d < 0 || d >= base { return false; };
+            digits = digits + 1;
+            prev_digit = true;
+            i = i + 1;
+        };
+    }
+    return digits > 0;
+}
+
+// ---- rows / info ----
+
+struct BsRow {
+    id: Str,
+    has_session: bool,
+    session_id: Str,
+    hash: Str,
+    mime: Str,
+    bytes: Str,
+    has_name: bool,
+    name: Str,
+    has_width: bool,
+    width: Str,
+    has_height: bool,
+    height: Str,
+    has_duration: bool,
+    duration: Str,
+    has_metadata: bool,
+    metadata: Str,
+    created: Str,
+    updated: Str,
+}
+
+fn bs_f(key: Str, value: JsonT) -> JsonTField { return JsonTField { key: key, value: value }; }
+
+fn bs_info_base(row: &BsRow) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(bs_f(bs_lit("type"), JsonT::JString(bs_kind_of_mime(row.mime))));
+    fields.push(bs_f(bs_lit("id"), JsonT::JString(row.id)));
+    if row.has_session { fields.push(bs_f(bs_lit("sessionID"), JsonT::JString(row.session_id))); };
+    return fields;
+}
+
+fn bs_info_mid(fields: Vec<JsonTField>, row: &BsRow) -> Vec<JsonTField> {
+    fields.push(bs_f(bs_lit("mime"), JsonT::JString(row.mime)));
+    fields.push(bs_f(bs_lit("bytes"), JsonT::JNumber(row.bytes)));
+    if row.has_name { fields.push(bs_f(bs_lit("name"), JsonT::JString(row.name))); };
+    return fields;
+}
+
+fn bs_info_meta(fields: Vec<JsonTField>, row: &BsRow) -> Vec<JsonTField> {
+    if row.has_metadata {
+        let parsed: Option<JsonT> = jsonm_parse(row.metadata);
+        match parsed {
+            Some(v) => { fields.push(bs_f(bs_lit("metadata"), v)); },
+            None => {}
+        };
+    };
+    return fields;
+}
+
+fn bs_info_time(fields: Vec<JsonTField>, row: &BsRow) -> Vec<JsonTField> {
+    let time_fields: Vec<JsonTField> = Vec::new();
+    time_fields.push(bs_f(bs_lit("created"), JsonT::JNumber(row.created)));
+    time_fields.push(bs_f(bs_lit("updated"), JsonT::JNumber(row.updated)));
+    fields.push(bs_f(bs_lit("time"), JsonT::JObject(time_fields)));
+    return fields;
+}
+
+fn bs_info_size(fields: Vec<JsonTField>, row: &BsRow) -> Vec<JsonTField> {
+    let kind: Str = bs_kind_of_mime(row.mime);
+    if str_equal(kind, bs_lit("image")) || str_equal(kind, bs_lit("video")) {
+        if row.has_width && row.has_height {
+            let size_fields: Vec<JsonTField> = Vec::new();
+            size_fields.push(bs_f(bs_lit("width"), JsonT::JNumber(row.width)));
+            size_fields.push(bs_f(bs_lit("height"), JsonT::JNumber(row.height)));
+            fields.push(bs_f(bs_lit("size"), JsonT::JObject(size_fields)));
+        };
+    };
+    return fields;
+}
+
+fn bs_info_duration(fields: Vec<JsonTField>, row: &BsRow) -> Vec<JsonTField> {
+    let kind: Str = bs_kind_of_mime(row.mime);
+    if str_equal(kind, bs_lit("video")) || str_equal(kind, bs_lit("audio")) {
+        if row.has_duration { fields.push(bs_f(bs_lit("durationMs"), JsonT::JNumber(row.duration))); };
+    };
+    return fields;
+}
+
+fn bs_info_of_row(row: &BsRow) -> JsonT {
+    let fields: Vec<JsonTField> = bs_info_base(row);
+    fields = bs_info_mid(fields, row);
+    fields = bs_info_meta(fields, row);
+    fields = bs_info_time(fields, row);
+    fields = bs_info_size(fields, row);
+    fields = bs_info_duration(fields, row);
+    return JsonT::JObject(fields);
+}
+
+// ---- world ----
+
+struct BsFile {
+    hash: Str,
+    bytes: Str,
+    mode: i64,
+}
+
+struct BsWorld {
+    files: Vec<BsFile>,
+    rows: Vec<BsRow>,
+    refs: Vec<Str>,
+    released: Vec<Str>,
+    now: i64,
+    id_counter: i64,
+    dir_is_file: bool,
+    fail_exec: bool,
+}
+
+fn bs_world_new() -> BsWorld {
+    return BsWorld {
+        files: Vec::new(), rows: Vec::new(), refs: Vec::new(), released: Vec::new(),
+        now: 1700000000000, id_counter: 0, dir_is_file: false, fail_exec: false,
+    };
+}
+
+fn bs_file_index(world: &BsWorld, hash: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(world.files) {
+        if str_equal(world.files[i].hash, hash) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn bs_row_index(world: &BsWorld, id: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(world.rows) {
+        if str_equal(world.rows[i].id, id) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn bs_hash_row_exists(world: &BsWorld, hash: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(world.rows) {
+        if str_equal(world.rows[i].hash, hash) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn bs_unlink(world: BsWorld, hash: Str) -> BsWorld {
+    let i: i64 = bs_file_index(&world, hash);
+    if i >= 0 {
+        let kept: Vec<BsFile> = Vec::new();
+        let j: i64 = 0;
+        while j < len(world.files) {
+            if j != i { kept.push(world.files[j]); };
+            j = j + 1;
+        }
+        world.files = kept;
+    };
+    return world;
+}
+
+fn bs_next_id(world: BsWorld) -> BsWorld {
+    world.id_counter = world.id_counter + 1;
+    return world;
+}
+
+struct BsStageResult {
+    world: BsWorld,
+    ok: bool,
+    hash: Str,
+    error: BsError,
+}
+
+fn bs_unavailable_bytes(hash: Str, cause: Str) -> BsError {
+    return BsError { kind: 3, arg: str_cat(str_cat(bs_lit("Could not store blob bytes "), hash), str_cat(bs_lit(": "), cause)) };
+}
+
+fn bs_stage(world: BsWorld, bytes: Str) -> BsStageResult {
+    let hash: Str = pc_sha256_hex(bytes);
+    if world.dir_is_file {
+        // mkdir_p tolerates an existing path; the part name is
+        // still generated before write_part fails ENOTDIR.
+        world = bs_next_id(world);
+        return BsStageResult { world: world, ok: false, hash: hash, error: bs_unavailable_bytes(hash, bs_lit("Not a directory")) };
+    };
+    let fi: i64 = bs_file_index(&world, hash);
+    if fi >= 0 {
+        world.files[fi].mode = 256;
+        return BsStageResult { world: world, ok: true, hash: hash, error: BsError { kind: 3, arg: bs_lit("") } };
+    };
+    world = bs_next_id(world);
+    world.files.push(BsFile { hash: hash, bytes: bytes, mode: 256 });
+    return BsStageResult { world: world, ok: true, hash: hash, error: BsError { kind: 3, arg: bs_lit("") } };
+}
+
+struct BsInfoResult {
+    world: BsWorld,
+    ok: bool,
+    info: JsonT,
+    error: BsError,
+}
+
+fn bs_not_found(id: Str) -> BsError { return BsError { kind: 0, arg: id }; }
+
+fn bs_get(world: BsWorld, id: Str) -> BsInfoResult {
+    let i: i64 = bs_row_index(&world, id);
+    if i < 0 {
+        return BsInfoResult { world: world, ok: false, info: JsonT::JNull, error: bs_not_found(id) };
+    };
+    let info: JsonT = bs_info_of_row(&world.rows[i]);
+    return BsInfoResult { world: world, ok: true, info: info, error: BsError { kind: 3, arg: bs_lit("") } };
+}
+
+fn bs_unavailable_id(id: Str, cause: Str) -> BsError {
+    return BsError { kind: 3, arg: str_cat(str_cat(bs_lit("Could not store blob "), id), str_cat(bs_lit(": "), cause)) };
+}
+
+fn bs_write_row(world: &BsWorld, id: Str, has_session: bool, session_id: Str, has_name: bool, name: Str, has_mime: bool, mime_in: Str, bytes: Str) -> BsRow {
+    let hash: Str = pc_sha256_hex(bytes);
+    let head_len: i64 = bs_len(bytes);
+    if head_len > 64 { head_len = 64; };
+    let head: Str = str_sub(bytes, 0, head_len as u64);
+    let detected: Option<Str> = mime_detect_media_type(head);
+    let mime: Str = bs_lit("application/octet-stream");
+    if has_mime { mime = mime_in; };
+    match detected {
+        Some(d) => { mime = d; },
+        None => {}
+    };
+    return BsRow {
+        id: id, has_session: has_session, session_id: session_id, hash: hash,
+        mime: mime, bytes: bs_i64_s(bs_len(bytes)), has_name: has_name, name: name,
+        has_width: false, width: bs_lit(""), has_height: false, height: bs_lit(""),
+        has_duration: false, duration: bs_lit(""), has_metadata: false, metadata: bs_lit(""),
+        created: bs_i64_s(world.now), updated: bs_i64_s(world.now),
+    };
+}
+
+fn bs_write_store(world: BsWorld, row: BsRow, bytes: Str) -> BsWorld {
+    let file_exists: bool = bs_file_index(&world, row.hash) >= 0;
+    world.rows.push(row);
+    if !file_exists {
+        world.files.push(BsFile { hash: pc_sha256_hex(bytes), bytes: bytes, mode: 256 });
+    };
+    return world;
+}
+
+fn bs_write_finish(world: BsWorld, row: BsRow, bytes: Str, dir_fail: bool, failed: bool, id: Str) -> BsInfoResult {
+    let info: JsonT = bs_info_of_row(&row);
+    if !failed && !dir_fail {
+        world = bs_write_store(world, row, bytes);
+    };
+    let ok: bool = true;
+    let error: BsError = BsError { kind: 3, arg: bs_lit("") };
+    if dir_fail {
+        ok = false;
+        error = bs_unavailable_id(id, bs_lit("Not a directory"));
+        info = JsonT::JNull;
+    };
+    if failed {
+        ok = false;
+        error = bs_unavailable_id(id, bs_lit("injected exec failure"));
+        info = JsonT::JNull;
+    };
+    return BsInfoResult { world: world, ok: ok, info: info, error: error };
+}
+
+fn bs_write(world: BsWorld, has_session: bool, session_id: Str, has_name: bool, name: Str, has_mime: bool, mime_in: Str, bytes: Str) -> BsInfoResult {
+    world = bs_next_id(world);
+    let id: Str = bs_create_id(world.id_counter);
+    let dir_fail: bool = world.dir_is_file;
+    let row: BsRow = bs_write_row(&world, id, has_session, session_id, has_name, name, has_mime, mime_in, bytes);
+    let failed: bool = world.fail_exec;
+    if failed { world.fail_exec = false; };
+    return bs_write_finish(world, row, bytes, dir_fail, failed, id);
+}
+
+// ---- list / cursors ----
+
+struct BsAnchor {
+    has_session: bool,
+    session_id: Str,
+    has_mime: bool,
+    mime: Str,
+    time: Str,
+    id: Str,
+    previous: bool,
+}
+
+fn bs_cursor_fields_a(anchor: &BsAnchor) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = Vec::new();
+    if anchor.has_session { fields.push(bs_f(bs_lit("sessionID"), JsonT::JString(anchor.session_id))); };
+    if anchor.has_mime { fields.push(bs_f(bs_lit("mime"), JsonT::JString(anchor.mime))); };
+    fields.push(bs_f(bs_lit("time"), JsonT::JNumber(anchor.time)));
+    return fields;
+}
+
+fn bs_cursor_fields_b(fields: Vec<JsonTField>, anchor: &BsAnchor) -> Vec<JsonTField> {
+    fields.push(bs_f(bs_lit("id"), JsonT::JString(anchor.id)));
+    let dir: Str = bs_lit("next");
+    if anchor.previous { dir = bs_lit("previous"); };
+    fields.push(bs_f(bs_lit("direction"), JsonT::JString(dir)));
+    return fields;
+}
+
+fn bs_cursor_of_anchor(anchor: &BsAnchor) -> Str {
+    let fields: Vec<JsonTField> = bs_cursor_fields_a(anchor);
+    fields = bs_cursor_fields_b(fields, anchor);
+    return bs_b64url_encode(json_t_to_string(JsonT::JObject(fields)));
+}
+
+struct BsAnchorResult {
+    ok: bool,
+    anchor: BsAnchor,
+}
+
+fn bs_empty_anchor() -> BsAnchor {
+    return BsAnchor { has_session: false, session_id: bs_lit(""), has_mime: false, mime: bs_lit(""), time: bs_lit(""), id: bs_lit(""), previous: false };
+}
+
+fn bs_json_str_field(json: &JsonT, name: Str) -> BsOptStr {
+    let found: Option<JsonT> = json_find(name, json);
+    return match found {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { BsOptStr { found: true, value: s } },
+                _ => { BsOptStr { found: false, value: bs_lit("") } }
+            }
+        },
+        None => { BsOptStr { found: false, value: bs_lit("") } }
+    };
+}
+
+fn bs_anchor_of_cursor(cursor: Str) -> BsAnchorResult {
+    let decoded: BsOptStr = bs_b64url_decode(cursor);
+    if !decoded.found { return BsAnchorResult { ok: false, anchor: bs_empty_anchor() }; };
+    let parsed: Option<JsonT> = jsonm_parse(decoded.value);
+    return match parsed {
+        Some(json) => {
+            let time_found: Option<JsonT> = json_find(bs_lit("time"), &json);
+            let time: BsOptStr = match time_found {
+                Some(v) => {
+                    match v {
+                        JsonT::JNumber(raw) => { BsOptStr { found: true, value: raw } },
+                        _ => { BsOptStr { found: false, value: bs_lit("") } }
+                    }
+                },
+                None => { BsOptStr { found: false, value: bs_lit("") } }
+            };
+            let id: BsOptStr = bs_json_str_field(&json, bs_lit("id"));
+            let direction: BsOptStr = bs_json_str_field(&json, bs_lit("direction"));
+            if time.found && id.found && direction.found && bs_is_id(id.value)
+                && (str_equal(direction.value, bs_lit("previous")) || str_equal(direction.value, bs_lit("next")))
+                && bs_int_of_string_opt(time.value) {
+                let session: BsOptStr = bs_json_str_field(&json, bs_lit("sessionID"));
+                let mime: BsOptStr = bs_json_str_field(&json, bs_lit("mime"));
+                BsAnchorResult { ok: true, anchor: BsAnchor {
+                    has_session: session.found, session_id: session.value,
+                    has_mime: mime.found, mime: mime.value,
+                    time: time.value, id: id.value,
+                    previous: str_equal(direction.value, bs_lit("previous")),
+                } }
+            } else {
+                BsAnchorResult { ok: false, anchor: bs_empty_anchor() }
+            }
+        },
+        None => { BsAnchorResult { ok: false, anchor: bs_empty_anchor() } }
+    };
+}
+
+fn bs_parse_i64(s: Str) -> i64 {
+    let neg: bool = false;
+    let i: i64 = 0;
+    if bs_len(s) > 0 && bs_byte(s, 0) == 45 { neg = true; i = 1; }
+    else if bs_len(s) > 0 && bs_byte(s, 0) == 43 { i = 1; };
+    let v: i64 = 0;
+    while i < bs_len(s) {
+        let b: i64 = bs_byte(s, i);
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48); };
+        i = i + 1;
+    }
+    if neg { return 0 - v; };
+    return v;
+}
+
+fn bs_row_matches(row: &BsRow, has_session: bool, session_id: Str, has_mime: bool, mime: Str, has_anchor: bool, anchor: &BsAnchor) -> bool {
+    if has_session {
+        if !row.has_session || !str_equal(row.session_id, session_id) { return false; };
+    };
+    if has_mime {
+        if !bs_starts(row.mime, mime) { return false; };
+    };
+    if has_anchor {
+        let created: i64 = bs_parse_i64(row.created);
+        let t: i64 = bs_parse_i64(anchor.time);
+        if anchor.previous {
+            if !(created > t || (created == t && bs_str_less(row.id, anchor.id))) { return false; };
+        } else {
+            if !(created < t || (created == t && bs_str_less(anchor.id, row.id))) { return false; };
+        };
+    };
+    return true;
+}
+
+fn bs_str_less(a: Str, b: Str) -> bool {
+    let n: i64 = bs_len(a);
+    if bs_len(b) < n { n = bs_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        if bs_byte(a, i) != bs_byte(b, i) { return bs_byte(a, i) < bs_byte(b, i); };
+        i = i + 1;
+    }
+    return bs_len(a) < bs_len(b);
+}
+
+fn bs_row_before(a: &BsRow, b: &BsRow, previous: bool) -> bool {
+    let ca: i64 = bs_parse_i64(a.created);
+    let cb: i64 = bs_parse_i64(b.created);
+    if previous {
+        if ca != cb { return ca < cb; };
+        return bs_str_less(b.id, a.id);
+    };
+    if ca != cb { return ca > cb; };
+    return bs_str_less(a.id, b.id);
+}
+
+struct BsListResult {
+    world: BsWorld,
+    ok: bool,
+    items: Vec<JsonT>,
+    has_prev: bool,
+    prev_cursor: Str,
+    has_next: bool,
+    next_cursor: Str,
+    error: BsError,
+}
+
+struct BsListPrep {
+    ok: bool,
+    page: Vec<BsRow>,
+    has_session: bool,
+    session_id: Str,
+    has_mime: bool,
+    mime: Str,
+}
+
+fn bs_list_prepare(world: &BsWorld, has_session: bool, session_id: Str, has_mime: bool, mime: Str, has_limit: bool, limit_in: i64, has_cursor: bool, cursor: Str) -> BsListPrep {
+    let limit: i64 = 50;
+    if has_limit { limit = limit_in; };
+    let has_anchor: bool = false;
+    let anchor: BsAnchor = bs_empty_anchor();
+    if has_cursor {
+        let ar: BsAnchorResult = bs_anchor_of_cursor(cursor);
+        if !ar.ok {
+            return BsListPrep { ok: false, page: Vec::new(), has_session: has_session, session_id: session_id, has_mime: has_mime, mime: mime };
+        };
+        has_anchor = true;
+        anchor = ar.anchor;
+        has_session = anchor.has_session;
+        session_id = anchor.session_id;
+        has_mime = anchor.has_mime;
+        mime = anchor.mime;
+    };
+    let previous: bool = has_anchor && anchor.previous;
+    let matched: Vec<BsRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(world.rows) {
+        if bs_row_matches(&world.rows[i], has_session, session_id, has_mime, mime, has_anchor, &anchor) {
+            matched.push(world.rows[i]);
+        };
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(matched) {
+        let key: BsRow = matched[a];
+        let b: i64 = a - 1;
+        while b >= 0 && bs_row_before(&key, &matched[b], previous) {
+            matched[b + 1] = matched[b];
+            b = b - 1;
+        }
+        matched[b + 1] = key;
+        a = a + 1;
+    }
+    let page: Vec<BsRow> = Vec::new();
+    let p: i64 = 0;
+    while p < len(matched) && p < limit {
+        page.push(matched[p]);
+        p = p + 1;
+    }
+    if previous {
+        let rev: Vec<BsRow> = Vec::new();
+        let q: i64 = len(page) - 1;
+        while q >= 0 { rev.push(page[q]); q = q - 1; }
+        page = rev;
+    };
+    return BsListPrep { ok: true, page: page, has_session: has_session, session_id: session_id, has_mime: has_mime, mime: mime };
+}
+
+fn bs_list_items(page: &Vec<BsRow>) -> Vec<JsonT> {
+    let items: Vec<JsonT> = Vec::new();
+    let k: i64 = 0;
+    while k < len(page) { items.push(bs_info_of_row(&page[k])); k = k + 1; }
+    return items;
+}
+
+fn bs_list_cursors(prep: &BsListPrep) -> BsOptStr {
+    if len(prep.page) == 0 { return BsOptStr { found: false, value: bs_lit("") }; };
+    let prev_anchor: BsAnchor = BsAnchor { has_session: prep.has_session, session_id: prep.session_id, has_mime: prep.has_mime, mime: prep.mime, time: prep.page[0].created, id: prep.page[0].id, previous: true };
+    return BsOptStr { found: true, value: bs_cursor_of_anchor(&prev_anchor) };
+}
+
+fn bs_list_next_cursor(prep: &BsListPrep) -> BsOptStr {
+    if len(prep.page) == 0 { return BsOptStr { found: false, value: bs_lit("") }; };
+    let last: i64 = len(prep.page) - 1;
+    let next_anchor: BsAnchor = BsAnchor { has_session: prep.has_session, session_id: prep.session_id, has_mime: prep.has_mime, mime: prep.mime, time: prep.page[last].created, id: prep.page[last].id, previous: false };
+    return BsOptStr { found: true, value: bs_cursor_of_anchor(&next_anchor) };
+}
+
+fn bs_list(world: BsWorld, has_session: bool, session_id: Str, has_mime: bool, mime: Str, has_limit: bool, limit_in: i64, has_cursor: bool, cursor: Str) -> BsListResult {
+    let prep: BsListPrep = bs_list_prepare(&world, has_session, session_id, has_mime, mime, has_limit, limit_in, has_cursor, cursor);
+    if !prep.ok {
+        return BsListResult { world: world, ok: false, items: Vec::new(), has_prev: false, prev_cursor: bs_lit(""), has_next: false, next_cursor: bs_lit(""), error: BsError { kind: 2, arg: bs_lit("") } };
+    };
+    let items: Vec<JsonT> = bs_list_items(&prep.page);
+    let prev: BsOptStr = bs_list_cursors(&prep);
+    let next: BsOptStr = bs_list_next_cursor(&prep);
+    return BsListResult { world: world, ok: true, items: items, has_prev: prev.found, prev_cursor: prev.value, has_next: next.found, next_cursor: next.value, error: BsError { kind: 3, arg: bs_lit("") } };
+}
+
+// ---- content / update / remove ----
+
+struct BsContentResult {
+    world: BsWorld,
+    ok: bool,
+    row: BsRow,
+    bytes: Str,
+    error: BsError,
+}
+
+fn bs_empty_row() -> BsRow {
+    return BsRow { id: bs_lit(""), has_session: false, session_id: bs_lit(""), hash: bs_lit(""), mime: bs_lit(""), bytes: bs_lit(""), has_name: false, name: bs_lit(""), has_width: false, width: bs_lit(""), has_height: false, height: bs_lit(""), has_duration: false, duration: bs_lit(""), has_metadata: false, metadata: bs_lit(""), created: bs_lit(""), updated: bs_lit("") };
+}
+
+fn bs_content(world: BsWorld, id: Str, has_range: bool, offset: i64, length: i64) -> BsContentResult {
+    let i: i64 = bs_row_index(&world, id);
+    if i < 0 {
+        return BsContentResult { world: world, ok: false, row: bs_empty_row(), bytes: bs_lit(""), error: bs_not_found(id) };
+    };
+    let row: BsRow = world.rows[i];
+    if !bs_is_hash(row.hash) {
+        return BsContentResult { world: world, ok: false, row: row, bytes: bs_lit(""), error: bs_not_found(id) };
+    };
+    let fi: i64 = bs_file_index(&world, row.hash);
+    if fi < 0 {
+        return BsContentResult { world: world, ok: false, row: row, bytes: bs_lit(""), error: bs_not_found(id) };
+    };
+    let off: i64 = 0;
+    let len_want: i64 = bs_parse_i64(row.bytes);
+    if has_range { off = offset; len_want = length; };
+    let data: Str = world.files[fi].bytes;
+    let avail: i64 = bs_len(data) - off;
+    if avail < 0 { avail = 0; };
+    if len_want > avail { len_want = avail; };
+    if len_want < 0 { len_want = 0; };
+    return BsContentResult { world: world, ok: true, row: row, bytes: str_sub(data, off as u64, len_want as u64), error: BsError { kind: 3, arg: bs_lit("") } };
+}
+
+fn bs_update_apply(world: BsWorld, i: i64, has_name: bool, name: Str, has_metadata: bool, metadata: JsonT) -> BsWorld {
+    if has_name { world.rows[i].has_name = true; world.rows[i].name = name; };
+    if has_metadata { world.rows[i].has_metadata = true; world.rows[i].metadata = json_t_to_string(metadata); };
+    world.rows[i].updated = bs_i64_s(world.now);
+    return world;
+}
+
+fn bs_update(world: BsWorld, id: Str, has_name: bool, name: Str, has_metadata: bool, metadata: JsonT) -> BsInfoResult {
+    if !has_name && !has_metadata { return bs_get(world, id); };
+    let i: i64 = bs_row_index(&world, id);
+    let ok: bool = true;
+    let error: BsError = BsError { kind: 3, arg: bs_lit("") };
+    if i < 0 {
+        ok = false;
+        error = bs_not_found(id);
+    };
+    if ok && world.fail_exec {
+        world.fail_exec = false;
+        ok = false;
+        error = BsError { kind: 3, arg: bs_lit("injected exec failure") };
+    };
+    if ok {
+        world = bs_update_apply(world, i, has_name, name, has_metadata, metadata);
+        return bs_get(world, id);
+    };
+    return BsInfoResult { world: world, ok: false, info: JsonT::JNull, error: error };
+}
+
+struct BsUnitResult {
+    world: BsWorld,
+    ok: bool,
+    error: BsError,
+}
+
+fn bs_remove(world: BsWorld, id: Str) -> BsUnitResult {
+    let r: i64 = 0;
+    while r < len(world.refs) {
+        if str_equal(world.refs[r], id) {
+            return BsUnitResult { world: world, ok: false, error: BsError { kind: 1, arg: id } };
+        };
+        r = r + 1;
+    }
+    let i: i64 = bs_row_index(&world, id);
+    if i < 0 {
+        return BsUnitResult { world: world, ok: false, error: bs_not_found(id) };
+    };
+    let hash: Str = world.rows[i].hash;
+    let kept: Vec<BsRow> = Vec::new();
+    let j: i64 = 0;
+    while j < len(world.rows) {
+        if j != i { kept.push(world.rows[j]); };
+        j = j + 1;
+    }
+    world.rows = kept;
+    if !bs_hash_row_exists(&world, hash) && bs_is_hash(hash) {
+        world = bs_unlink(world, hash);
+    };
+    return BsUnitResult { world: world, ok: true, error: BsError { kind: 3, arg: bs_lit("") } };
+}
+
+// ---- release / reclaim ----
+
+fn bs_reclaim(world: BsWorld) -> BsWorld {
+    let hashes: Vec<Str> = world.released;
+    world.released = Vec::new();
+    let i: i64 = 0;
+    while i < len(hashes) {
+        let hash: Str = hashes[i];
+        if bs_is_hash(hash) {
+            if !bs_hash_row_exists(&world, hash) {
+                world = bs_unlink(world, hash);
+            };
+        };
+        i = i + 1;
+    }
+    return world;
+}
+
+fn bs_release(world: BsWorld, hashes: &Vec<Str>) -> BsWorld {
+    let i: i64 = 0;
+    while i < len(hashes) {
+        let seen: bool = false;
+        let j: i64 = 0;
+        while j < len(world.released) {
+            if str_equal(world.released[j], hashes[i]) { seen = true; };
+            j = j + 1;
+        }
+        if !seen { world.released.push(hashes[i]); };
+        i = i + 1;
+    }
+    return world;
+}
+
+fn bs_flush_released(world: BsWorld) -> BsWorld { return bs_reclaim(world); }

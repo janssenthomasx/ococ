@@ -1,0 +1,4 @@
+name = "blob_store"
+deps = ["str_util", "json", "mime", "push_crypto"]
+entry = "src/blob_store.sla"
+oracle = "lib/blob_store.ml"

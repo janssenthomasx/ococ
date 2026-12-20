@@ -80,6 +80,7 @@ members = [
     "drive_ui",
     "config_observers",
     "session_blob",
+    "blob_store",
     "unicode_norm",
     "tool_wire",
     "repository",

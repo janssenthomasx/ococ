@@ -1,0 +1,362 @@
+// Blob_store differential harness: mirrors blob_store_oracle.ml.
+
+@import "../src/blob_store.sla"
+
+fn h_lit(s: string) -> Str { return str_from_string(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 92 { out = str_cat(out, h_lit("\\\\")); }
+        else if b == 10 { out = str_cat(out, h_lit("\\n")); }
+        else if b == 13 { out = str_cat(out, h_lit("\\r")); }
+        else if b == 9 { out = str_cat(out, h_lit("\\t")); }
+        else if b < 32 || b > 126 {
+            let hexd: Str = h_lit("0123456789abcdef");
+            out = str_cat(out, h_lit("\\x"));
+            out = str_cat(out, str_sub(hexd, (b >> 4) as u64, 1));
+            out = str_cat(out, str_sub(hexd, (b & 15) as u64, 1));
+        } else {
+            out = str_cat(out, str_sub(s, i as u64, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_show_error(e: &BsError) -> Str {
+    if e.kind == 3 {
+        let msg: Str = e.arg;
+        let last: i64 = -1;
+        let i: i64 = 0;
+        while i < msg.len as i64 {
+            if str_byte(msg, i as u64) == 58 { last = i; };
+            i = i + 1;
+        }
+        let prefix: Str = msg;
+        if last >= 0 { prefix = str_sub(msg, 0, (last + 1) as u64); };
+        return str_cat(h_lit("unavailable:"), h_esc(prefix));
+    };
+    let tag: Str = h_lit("notfound:");
+    if e.kind == 1 { tag = h_lit("inuse:"); };
+    if e.kind == 2 { tag = h_lit("invalidcursor:"); };
+    return str_cat(tag, h_esc(bs_error_message(e)));
+}
+
+fn h_json_ref(v: &JsonT) -> Str {
+    return match v {
+        JsonT::JNull => { h_lit("null") },
+        JsonT::JBool(b) => { if b { h_lit("true") } else { h_lit("false") } },
+        JsonT::JNumber(raw) => { raw },
+        JsonT::JString(s) => { str_from_vec(json_t_escape_into(Vec::new(), s)) },
+        JsonT::JArray(items) => {
+            let out: Str = h_lit("[");
+            let i: i64 = 0;
+            while i < len(items) {
+                if i > 0 { out = str_cat(out, h_lit(",")); };
+                out = str_cat(out, h_json_ref(&items[i]));
+                i = i + 1;
+            }
+            str_cat(out, h_lit("]"))
+        },
+        JsonT::JObject(fields) => {
+            let out: Str = h_lit("{");
+            let i: i64 = 0;
+            while i < len(fields) {
+                if i > 0 { out = str_cat(out, h_lit(",")); };
+                out = str_cat(out, str_from_vec(json_t_escape_into(Vec::new(), fields[i].key)));
+                out = str_cat(out, h_lit(":"));
+                out = str_cat(out, h_json_ref(&fields[i].value));
+                i = i + 1;
+            }
+            str_cat(out, h_lit("}"))
+        }
+    };
+}
+
+fn h_info(json: &JsonT) -> Str { return h_esc(h_json_ref(json)); }
+
+fn h_bool(b: bool) -> Str { if b { return h_lit("true"); }; return h_lit("false"); }
+
+fn h_id_of(info: &JsonT) -> Str {
+    let found: Option<JsonT> = json_find(h_lit("id"), info);
+    return match found {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { s },
+                _ => { h_lit("?") }
+            }
+        },
+        None => { h_lit("?") }
+    };
+}
+
+fn h_stage(world: BsWorld, label: string, bytes: Str) -> BsWorld {
+    let r: BsStageResult = bs_stage(world, bytes);
+    if r.ok { let hash: Str = r.hash; str_println(str_cat(str_cat(h_lit(label), h_lit(" ok ")), hash)); }
+    else { str_println(str_cat(str_cat(h_lit(label), h_lit(" err ")), h_show_error(&r.error))); };
+    return r.world;
+}
+
+fn h_write(world: BsWorld, label: string, has_session: bool, session_id: Str, has_name: bool, name: Str, has_mime: bool, mime: Str, bytes: Str) -> BsInfoResult {
+    let r: BsInfoResult = bs_write(world, has_session, session_id, has_name, name, has_mime, mime, bytes);
+    if r.ok { str_println(str_cat(str_cat(h_lit(label), h_lit(" ok ")), h_info(&r.info))); }
+    else { str_println(str_cat(str_cat(h_lit(label), h_lit(" err ")), h_show_error(&r.error))); };
+    return r;
+}
+
+fn h_get(world: BsWorld, label: string, id: Str) -> BsWorld {
+    let r: BsInfoResult = bs_get(world, id);
+    if r.ok { str_println(str_cat(str_cat(h_lit(label), h_lit(" ok ")), h_info(&r.info))); }
+    else { str_println(str_cat(str_cat(h_lit(label), h_lit(" err ")), h_show_error(&r.error))); };
+    return r.world;
+}
+
+fn h_content(world: BsWorld, label: string, id: Str, has_range: bool, off: i64, len_want: i64) -> BsWorld {
+    let r: BsContentResult = bs_content(world, id, has_range, off, len_want);
+    if r.ok { str_println(str_cat(str_cat(h_lit(label), h_lit(" ok ")), h_esc(r.bytes))); }
+    else { str_println(str_cat(str_cat(h_lit(label), h_lit(" err ")), h_show_error(&r.error))); };
+    return r.world;
+}
+
+fn h_list(world: BsWorld, label: string, has_session: bool, session_id: Str, has_mime: bool, mime: Str, has_limit: bool, limit: i64, has_cursor: bool, cursor: Str) -> BsListResult {
+    let r: BsListResult = bs_list(world, has_session, session_id, has_mime, mime, has_limit, limit, has_cursor, cursor);
+    if r.ok {
+        let joined: Str = str_empty();
+        let i: i64 = 0;
+        while i < len(r.items) {
+            if i > 0 { joined = str_cat(joined, h_lit(";")); };
+            joined = str_cat(joined, h_info(&r.items[i]));
+            i = i + 1;
+        }
+        let prev: Str = h_lit("-");
+        if r.has_prev { prev = r.prev_cursor; };
+        let next: Str = h_lit("-");
+        if r.has_next { next = r.next_cursor; };
+        str_println(str_cat(str_cat(str_cat(str_cat(str_cat(h_lit(label), h_lit(" ok [")), joined), h_lit("] prev=")), prev), str_cat(h_lit(" next="), next)));
+    } else {
+        str_println(str_cat(str_cat(h_lit(label), h_lit(" err ")), h_show_error(&r.error)));
+    };
+    return r;
+}
+
+fn h_remove(world: BsWorld, label: string, id: Str) -> BsWorld {
+    let r: BsUnitResult = bs_remove(world, id);
+    if r.ok { str_println(str_cat(h_lit(label), h_lit(" ok"))); }
+    else { str_println(str_cat(str_cat(h_lit(label), h_lit(" err ")), h_show_error(&r.error))); };
+    return r.world;
+}
+
+fn h_b64url(s: Str) -> Str { return bs_b64url_encode(s); }
+
+fn h_inject(world: BsWorld, id: Str, mime: Str, has_w: bool, w: Str, has_h: bool, h: Str, has_d: bool, d: Str, has_m: bool, m: Str) -> BsWorld {
+    let hash: Str = str_empty();
+    let i: i64 = 0;
+    while i < 64 { hash = str_cat(hash, h_lit("b")); i = i + 1; }
+    let injected: BsRow = BsRow {
+        id: id, has_session: false, session_id: h_lit(""), hash: hash, mime: mime,
+        bytes: h_lit("5"), has_name: false, name: h_lit(""),
+        has_width: has_w, width: w, has_height: has_h, height: h,
+        has_duration: has_d, duration: d, has_metadata: has_m, metadata: m,
+        created: h_lit("3000"), updated: h_lit("3001"),
+    };
+    world.rows.push(injected);
+    if bs_file_index(&world, hash) < 0 {
+        world.files.push(BsFile { hash: hash, bytes: h_lit("12345"), mode: 420 });
+    };
+    return world;
+}
+
+fn part1(world: BsWorld) -> BsWorld {
+    let a64: Str = str_empty();
+    let i: i64 = 0;
+    while i < 64 { a64 = str_cat(a64, h_lit("a")); i = i + 1; }
+    let a63: Str = str_sub(a64, 0, 63);
+    let cap: Str = str_empty();
+    let j: i64 = 0;
+    while j < 64 { cap = str_cat(cap, h_lit("A")); j = j + 1; }
+    str_println(str_cat(str_cat(str_cat(str_cat(h_lit("is_hash "), h_bool(bs_is_hash(a64))), h_lit(" ")), h_bool(bs_is_hash(cap))), str_cat(h_lit(" "), h_bool(bs_is_hash(a63)))));
+    str_println(str_cat(str_cat(str_cat(str_cat(h_lit("is_id "), h_bool(bs_is_id(h_lit("blob_0123456789abABCDEFGHIJKLMN")))), h_lit(" ")), h_bool(bs_is_id(h_lit("blob_0123456789abABCDEFGHIJKLM")))), str_cat(h_lit(" "), h_bool(bs_is_id(h_lit("blob_0123456789abABCDEFGHIJKLM-"))))));
+    let e0: BsError = BsError { kind: 0, arg: h_lit("x") };
+    let e1: BsError = BsError { kind: 1, arg: h_lit("y") };
+    let e2: BsError = BsError { kind: 2, arg: h_lit("") };
+    let e3: BsError = BsError { kind: 3, arg: h_lit("z") };
+    let em: Str = str_cat(h_lit("errmsg "), h_esc(bs_error_message(&e0)));
+    em = str_cat(em, h_lit(" | "));
+    em = str_cat(em, h_esc(bs_error_message(&e1)));
+    em = str_cat(em, h_lit(" | "));
+    em = str_cat(em, h_esc(bs_error_message(&e2)));
+    em = str_cat(em, h_lit(" | "));
+    em = str_cat(em, h_esc(bs_error_message(&e3)));
+    str_println(em);
+    world = h_stage(world, "stage1", h_lit("hello"));
+    world = h_stage(world, "stage2", h_lit("hello"));
+    world = h_stage(world, "stage3", h_lit("world!"));
+    return world;
+}
+
+fn part2a(world: BsWorld) -> BsWorld {
+    world.now = 1000;
+    let w1: BsInfoResult = h_write(world, "write1", true, h_lit("ses1"), true, h_lit("a.txt"), true, h_lit("text/plain"), h_lit("hello blob"));
+    world = w1.world;
+    let id1: Str = h_id_of(&w1.info);
+    world.now = 1001;
+    let png: Vec<u8> = Vec::new();
+    png.push(137); png.push(80); png.push(78); png.push(71); png.push(13); png.push(10); png.push(26); png.push(10);
+    let png_s: Str = str_cat(str_from_vec(png), h_lit("rest-of-png"));
+    let w2: BsInfoResult = h_write(world, "write2", true, h_lit("ses1"), false, h_lit(""), true, h_lit("image/jpeg"), png_s);
+    world = w2.world;
+    world.now = 1002;
+    let bin: Vec<u8> = Vec::new();
+    bin.push(1); bin.push(2); bin.push(3);
+    let bin_s: Str = str_cat(str_from_vec(bin), h_lit("binary"));
+    let w3: BsInfoResult = h_write(world, "write3", false, h_lit(""), false, h_lit(""), false, h_lit(""), bin_s);
+    world = w3.world;
+    world.now = 1003;
+    let w4: BsInfoResult = h_write(world, "write4", true, h_lit("ses2"), false, h_lit(""), true, h_lit("audio/mpeg"), h_lit("audiobytes"));
+    world = w4.world;
+    return world;
+}
+
+fn part2a2(world: BsWorld) -> BsWorld {
+    let id1: Str = bs_create_id(3);
+    world = h_get(world, "get1", id1);
+    world = h_get(world, "getmissing", h_lit("blob_0000000000000000000000000"));
+    world = h_content(world, "content1", id1, false, 0, 0);
+    world = h_content(world, "content2", id1, true, 2, 3);
+    world = h_content(world, "content3", id1, true, 8, 99);
+    world = h_content(world, "content4", id1, true, 50, 3);
+    world = h_content(world, "content5", h_lit("blob_0000000000000000000000000"), false, 0, 0);
+    return world;
+}
+
+fn part2b(world: BsWorld) -> BsWorld {
+    let id1: Str = bs_create_id(3);
+    let l1: BsListResult = h_list(world, "listall", false, h_lit(""), false, h_lit(""), false, 0, false, h_lit(""));
+    world = l1.world;
+    let l2: BsListResult = h_list(world, "listlimit2", false, h_lit(""), false, h_lit(""), true, 2, false, h_lit(""));
+    world = l2.world;
+    let l3: BsListResult = h_list(world, "listpage2", false, h_lit(""), false, h_lit(""), false, 0, true, l2.next_cursor);
+    world = l3.world;
+    let l4: BsListResult = h_list(world, "listback", false, h_lit(""), false, h_lit(""), false, 0, true, l3.prev_cursor);
+    world = l4.world;
+    let l5: BsListResult = h_list(world, "listsession", true, h_lit("ses1"), false, h_lit(""), false, 0, false, h_lit(""));
+    world = l5.world;
+    let l6: BsListResult = h_list(world, "listmime", false, h_lit(""), true, h_lit("image/"), false, 0, false, h_lit(""));
+    world = l6.world;
+    let l7: BsListResult = h_list(world, "listbadcursor", false, h_lit(""), false, h_lit(""), false, 0, true, h_lit("!!!"));
+    world = l7.world;
+    let bad_id: Str = h_b64url(h_lit("{\"time\":1000,\"id\":\"nope\",\"direction\":\"next\"}"));
+    let l8: BsListResult = h_list(world, "listbadid", false, h_lit(""), false, h_lit(""), false, 0, true, bad_id);
+    world = l8.world;
+    let bad_time: Str = h_b64url(str_cat(str_cat(h_lit("{\"time\":\"x\",\"id\":\""), id1), h_lit("\",\"direction\":\"next\"}")));
+    let l9: BsListResult = h_list(world, "listbadtime", false, h_lit(""), false, h_lit(""), false, 0, true, bad_time);
+    world = l9.world;
+    return world;
+}
+
+fn part3(world: BsWorld) -> BsWorld {
+    let id1: Str = bs_create_id(3);
+    world.now = 2000;
+    let u1: BsInfoResult = bs_update(world, id1, true, h_lit("b.txt"), false, JsonT::JNull);
+    if u1.ok { str_println(str_cat(h_lit("update1 ok "), h_info(&u1.info))); } else { str_println(str_cat(h_lit("update1 err "), h_show_error(&u1.error))); };
+    world = u1.world;
+    world.now = 2001;
+    let meta_fields: Vec<JsonTField> = Vec::new();
+    meta_fields.push(JsonTField { key: h_lit("k"), value: JsonT::JNumber(h_lit("7")) });
+    let u2: BsInfoResult = bs_update(world, id1, false, h_lit(""), true, JsonT::JObject(meta_fields));
+    if u2.ok { str_println(str_cat(h_lit("update2 ok "), h_info(&u2.info))); } else { str_println(str_cat(h_lit("update2 err "), h_show_error(&u2.error))); };
+    world = u2.world;
+    let u3: BsInfoResult = bs_update(world, id1, false, h_lit(""), false, JsonT::JNull);
+    if u3.ok { str_println(str_cat(h_lit("update3 ok "), h_info(&u3.info))); } else { str_println(str_cat(h_lit("update3 err "), h_show_error(&u3.error))); };
+    world = u3.world;
+    let u4: BsInfoResult = bs_update(world, h_lit("blob_0000000000000000000000000"), true, h_lit("x"), false, JsonT::JNull);
+    if u4.ok { str_println(str_cat(h_lit("update4 ok "), h_info(&u4.info))); } else { str_println(str_cat(h_lit("update4 err "), h_show_error(&u4.error))); };
+    world = u4.world;
+    return world;
+}
+
+fn part3b(world: BsWorld) -> BsWorld {
+    world = h_inject(world, h_lit("blob_1111111111111111111111111"), h_lit("image/png"), true, h_lit("640"), true, h_lit("480"), false, h_lit(""), true, h_lit("{\"a\":[1,2]}"));
+    world = h_inject(world, h_lit("blob_2222222222222222222222222"), h_lit("video/mp4"), true, h_lit("320"), true, h_lit("240"), true, h_lit("9000"), true, h_lit("not json"));
+    world = h_inject(world, h_lit("blob_3333333333333333333333333"), h_lit("audio/ogg"), false, h_lit(""), false, h_lit(""), true, h_lit("1234"), false, h_lit(""));
+    world = h_inject(world, h_lit("blob_4444444444444444444444444"), h_lit("image/gif"), true, h_lit("10"), false, h_lit(""), false, h_lit(""), false, h_lit(""));
+    world = h_get(world, "getimg", h_lit("blob_1111111111111111111111111"));
+    world = h_get(world, "getvid", h_lit("blob_2222222222222222222222222"));
+    world = h_get(world, "getaud", h_lit("blob_3333333333333333333333333"));
+    world = h_get(world, "getgif", h_lit("blob_4444444444444444444444444"));
+    return world;
+}
+
+fn part4(world: BsWorld) -> BsWorld {
+    let id1: Str = bs_create_id(3);
+    world.refs.push(id1);
+    world = h_remove(world, "remove1", id1);
+    world.refs = Vec::new();
+    world.now = 4000;
+    let w5: BsInfoResult = h_write(world, "write5", false, h_lit(""), false, h_lit(""), false, h_lit(""), h_lit("hello blob"));
+    world = w5.world;
+    let id5: Str = h_id_of(&w5.info);
+    world = h_remove(world, "remove2", id1);
+    world = h_content(world, "content6", id5, false, 0, 0);
+    world = h_remove(world, "remove3", id5);
+    world = h_content(world, "content7", id5, false, 0, 0);
+    world = h_remove(world, "remove4", id5);
+    return world;
+}
+
+fn part4b(world: BsWorld) -> BsWorld {
+    let s1: BsStageResult = bs_stage(world, h_lit("orphan bytes"));
+    world = s1.world;
+    let staged_hash: Str = s1.hash;
+    str_println(str_cat(str_cat(str_cat(h_lit("staged "), staged_hash), h_lit(" exists=")), h_bool(bs_file_index(&world, s1.hash) >= 0)));
+    let rel1: Vec<Str> = Vec::new();
+    rel1.push(s1.hash);
+    world = bs_release(world, &rel1);
+    world = bs_flush_released(world);
+    str_println(str_cat(h_lit("reclaimed exists="), h_bool(bs_file_index(&world, s1.hash) >= 0)));
+    let s2: BsStageResult = bs_stage(world, h_lit("audiobytes"));
+    world = s2.world;
+    let rel2: Vec<Str> = Vec::new();
+    rel2.push(s2.hash);
+    world = bs_release(world, &rel2);
+    world = bs_flush_released(world);
+    str_println(str_cat(h_lit("kept exists="), h_bool(bs_file_index(&world, s2.hash) >= 0)));
+    world.fail_exec = true;
+    let wf: BsInfoResult = h_write(world, "writefail", false, h_lit(""), false, h_lit(""), false, h_lit(""), h_lit("doomed"));
+    world = wf.world;
+    println("parts 0");
+    world.dir_is_file = true;
+    world = h_stage(world, "stagebad", h_lit("zzz"));
+    let wb: BsInfoResult = h_write(world, "writebad", false, h_lit(""), false, h_lit(""), false, h_lit(""), h_lit("zzz"));
+    world = wb.world;
+    world.dir_is_file = false;
+    let chash: Str = str_empty();
+    let i: i64 = 0;
+    while i < 64 { chash = str_cat(chash, h_lit("c")); i = i + 1; }
+    let missing_row: BsRow = BsRow {
+        id: h_lit("blob_5555555555555555555555555"), has_session: false, session_id: h_lit(""),
+        hash: chash, mime: h_lit("text/plain"), bytes: h_lit("3"), has_name: false, name: h_lit(""),
+        has_width: false, width: h_lit(""), has_height: false, height: h_lit(""),
+        has_duration: false, duration: h_lit(""), has_metadata: false, metadata: h_lit(""),
+        created: h_lit("5000"), updated: h_lit("5000"),
+    };
+    world.rows.push(missing_row);
+    world = h_content(world, "content8", h_lit("blob_5555555555555555555555555"), false, 0, 0);
+    println("done");
+    return world;
+}
+
+fn main() {
+    let world: BsWorld = bs_world_new();
+    world = part1(world);
+    world = part2a(world);
+    world = part2a2(world);
+    world = part2b(world);
+    world = part3(world);
+    world = part3b(world);
+    world = part4(world);
+    world = part4b(world);
+}
