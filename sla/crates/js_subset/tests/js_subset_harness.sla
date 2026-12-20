@@ -1,0 +1,2238 @@
+// Differential harness for js_subset: mirrors
+// oracle_js_subset.ml case for case (both generated from one
+// case table). Each line is label=result where a value renders
+// as null / bool:b / int:n / float:<bits hex> / str:<esc> /
+// arr:[...] / obj:{k=v,...}; errors as err <esc>, uncaught
+// exceptions as exc <esc>.
+@import "../src/js_subset.sla";
+
+fn h_s(s: string) -> Str { return js_s(s); }
+fn h_cat(a: Str, b: Str) -> Str { return js_cat(a, b); }
+fn h_cat3(a: Str, b: Str, c: Str) -> Str { return js_cat3(a, b, c); }
+fn h_byte_str(c: i64) -> Str { return js_byte_str(c); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < js_len(s) {
+        let c: i64 = js_byte(s, i);
+        if c == 92 { out = h_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = h_cat(out, h_s("\\n")); }
+        else if c == 13 { out = h_cat(out, h_s("\\r")); }
+        else if c == 9 { out = h_cat(out, h_s("\\t")); }
+        else if c < 32 || c > 126 {
+            let hex: Str = h_s("0123456789abcdef");
+            out = h_cat(out, h_cat3(h_s("\\x"),
+                js_sub(hex, c / 16, 1), js_sub(hex, c % 16, 1)));
+        }
+        else { out = h_cat(out, js_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_hex64(v: u64) -> Str {
+    let hex: Str = h_s("0123456789abcdef");
+    let out: Str = h_s("");
+    let shift: i64 = 60;
+    while shift >= 0 {
+        let nibble: i64 = ((v >> (shift as u64)) & 15) as i64;
+        out = h_cat(out, js_sub(hex, nibble, 1));
+        shift = shift - 4;
+    }
+    return out;
+}
+
+fn h_line(label: string, value: Str) {
+    str_println(h_cat3(h_s(label), h_s("="), value));
+}
+
+fn h_render_arr(items: &Vec<Json>) -> Str {
+    let out: Str = h_s("arr:[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = h_cat(out, h_s(",")); };
+        out = h_cat(out, h_render(&items[i]));
+        i = i + 1;
+    }
+    return h_cat(out, h_s("]"));
+}
+fn h_render_obj(fields: &Vec<JsonField>) -> Str {
+    let out: Str = h_s("obj:{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = h_cat(out, h_s(",")); };
+        out = h_cat(out, h_cat3(h_esc(fields[i].key), h_s("="),
+                                h_render(&fields[i].value)));
+        i = i + 1;
+    }
+    return h_cat(out, h_s("}"));
+}
+fn h_render(v: &Json) -> Str {
+    let k: i64 = js_kind(v);
+    if k == 0 { return h_s("null"); };
+    if k == 1 {
+        if js_as_bool(v) { return h_s("bool:true"); };
+        return h_s("bool:false");
+    };
+    if k == 2 { return h_cat(h_s("int:"), js_int_str(js_as_int(v))); };
+    if k == 3 {
+        return h_cat(h_s("float:"), h_hex64(js_as_float_bits(v)));
+    };
+    if k == 4 { return h_cat(h_s("str:"), h_esc(js_as_text(v))); };
+    if k == 5 {
+        let items: Vec<Json> = js_as_arr(v);
+        return h_render_arr(&items);
+    };
+    let fields: Vec<JsonField> = js_as_obj(v);
+    return h_render_obj(&fields);
+}
+
+fn h_render_jarr(items: &Vec<JsonT>) -> Str {
+    let out: Str = h_s("jarr:[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = h_cat(out, h_s(",")); };
+        out = h_cat(out, h_render_jsont(&items[i]));
+        i = i + 1;
+    }
+    return h_cat(out, h_s("]"));
+}
+fn h_render_jobj(fields: &Vec<JsonTField>) -> Str {
+    let out: Str = h_s("jobj:{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = h_cat(out, h_s(",")); };
+        out = h_cat(out, h_cat3(h_esc(fields[i].key), h_s("="),
+                                h_render_jsont(&fields[i].value)));
+        i = i + 1;
+    }
+    return h_cat(out, h_s("}"));
+}
+fn h_render_jsont(j: &JsonT) -> Str {
+    return match j {
+        JsonT::JNull => { h_s("jnull") },
+        JsonT::JBool(b) => {
+            if b { h_s("jbool:true") } else { h_s("jbool:false") }
+        },
+        JsonT::JNumber(text) => { h_cat(h_s("jnum:"), h_esc(text)) },
+        JsonT::JString(s) => { h_cat(h_s("jstr:"), h_esc(s)) },
+        JsonT::JArray(items) => { h_render_jarr(&items) },
+        JsonT::JObject(fields) => { h_render_jobj(&fields) }
+    };
+}
+
+fn h_push_json(v: Vec<Json>, a: Json) -> Vec<Json> {
+    v.push(a);
+    return v;
+}
+fn h_push_field(v: Vec<JsonField>, k: Str, a: Json)
+    -> Vec<JsonField> {
+    v.push(JsonField { key: k, value: a });
+    return v;
+}
+fn h_arr0() -> Json { return Json::Arr(Vec::new()); }
+fn h_arr1(a: Json) -> Json {
+    return Json::Arr(h_push_json(Vec::new(), a));
+}
+fn h_arr2(a: Json, b: Json) -> Json {
+    return Json::Arr(h_push_json(h_push_json(Vec::new(), a), b));
+}
+fn h_arr3(a: Json, b: Json, c: Json) -> Json {
+    return Json::Arr(h_push_json(
+        h_push_json(h_push_json(Vec::new(), a), b), c));
+}
+fn h_arr7(a: Json, b: Json, c: Json, d: Json, e: Json,
+          f: Json, g: Json) -> Json {
+    let v: Vec<Json> = h_push_json(Vec::new(), a);
+    v = h_push_json(v, b);
+    v = h_push_json(v, c);
+    v = h_push_json(v, d);
+    v = h_push_json(v, e);
+    v = h_push_json(v, f);
+    v = h_push_json(v, g);
+    return Json::Arr(v);
+}
+fn h_obj1(k1: Str, v1: Json) -> Json {
+    return Json::Obj(h_push_field(Vec::new(), k1, v1));
+}
+fn h_obj2(k1: Str, v1: Json, k2: Str, v2: Json) -> Json {
+    return Json::Obj(h_push_field(
+        h_push_field(Vec::new(), k1, v1), k2, v2));
+}
+fn h_obj3(k1: Str, v1: Json, k2: Str, v2: Json,
+          k3: Str, v3: Json) -> Json {
+    return Json::Obj(h_push_field(h_push_field(
+        h_push_field(Vec::new(), k1, v1), k2, v2), k3, v3));
+}
+fn h_obj7(k1: Str, v1: Json, k2: Str, v2: Json, k3: Str,
+          v3: Json, k4: Str, v4: Json, k5: Str, v5: Json,
+          k6: Str, v6: Json, k7: Str, v7: Json) -> Json {
+    let v: Vec<JsonField> = h_push_field(Vec::new(), k1, v1);
+    v = h_push_field(v, k2, v2);
+    v = h_push_field(v, k3, v3);
+    v = h_push_field(v, k4, v4);
+    v = h_push_field(v, k5, v5);
+    v = h_push_field(v, k6, v6);
+    v = h_push_field(v, k7, v7);
+    return Json::Obj(v);
+}
+fn h_jarr1(a: JsonT) -> JsonT {
+    let v: Vec<JsonT> = Vec::new(); v.push(a);
+    return JsonT::JArray(v);
+}
+fn h_jarr2(a: JsonT, b: JsonT) -> JsonT {
+    let v: Vec<JsonT> = Vec::new(); v.push(a); v.push(b);
+    return JsonT::JArray(v);
+}
+fn h_jobj2(k1: Str, v1: JsonT, k2: Str, v2: JsonT) -> JsonT {
+    let v: Vec<JsonTField> = Vec::new();
+    v.push(JsonTField { key: k1, value: v1 });
+    v.push(JsonTField { key: k2, value: v2 });
+    return JsonT::JObject(v);
+}
+
+fn h_rep(unit: string, n: i64) -> Str {
+    let u: Str = h_s(unit);
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < n {
+        out = h_cat(out, u);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_case(label: string, input_id: i64, code: Str) {
+    let r: JsResult = js_eval_program(h_input(input_id), code);
+    if js_len(r.raised) > 0 {
+        h_line(label, h_cat(h_s("exc "), h_esc(r.raised)));
+    } else if r.ok {
+        h_line(label, h_cat(h_s("ok "), h_render(&r.value)));
+    } else {
+        h_line(label, h_cat(h_s("err "), h_esc(r.error)));
+    };
+}
+
+fn h_render_tok(toks: &Vec<JsTok>, i: i64) -> Str {
+    let kind: i64 = toks[i].kind;
+    if kind == 0 {
+        return h_cat(h_s("Num("),
+                     h_cat(h_hex64(toks[i].num_bits), h_s(")")));
+    };
+    if kind == 1 {
+        return h_cat3(h_s("Str("), h_esc(toks[i].text), h_s(")"));
+    };
+    if kind == 2 {
+        return h_cat3(h_s("Ident("), h_esc(toks[i].text), h_s(")"));
+    };
+    if kind == 3 {
+        return h_cat3(h_s("Punct("), h_esc(toks[i].text), h_s(")"));
+    };
+    if kind == 4 {
+        let out: Str = h_s("Template([");
+        let j: i64 = 0;
+        while j < len(toks[i].parts) {
+            if j > 0 { out = h_cat(out, h_s(",")); };
+            out = h_cat(out, h_cat3(
+                h_cat3(h_s("("), h_esc(toks[i].parts[j].lit),
+                       h_s(",")),
+                h_esc(toks[i].parts[j].src), h_s(")")));
+            j = j + 1;
+        }
+        return h_cat(out, h_s("])"));
+    };
+    return h_s("Eof");
+}
+
+fn h_lex_case(label: string, code: Str) {
+    let r: JsLexResult = js_lex(code);
+    if !r.ok {
+        if js_len(r.raised) > 0 {
+            h_line(label, h_cat(h_s("exc "), h_esc(r.raised)));
+        } else {
+            h_line(label, h_cat(h_s("err "), h_esc(r.error)));
+        };
+        return;
+    };
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(r.toks) {
+        if i > 0 { out = h_cat(out, h_s(" ")); };
+        out = h_cat(out, h_render_tok(&r.toks, i));
+        i = i + 1;
+    }
+    h_line(label, out);
+}
+
+fn h_render_kids(nodes: &Vec<JsNode>, kids: &Vec<i64>,
+                 from: i64, count: i64, sep: string) -> Str {
+    let sep_s: Str = h_s(sep);
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < count {
+        if i > 0 { out = h_cat(out, sep_s); };
+        out = h_cat(out, h_render_node(nodes, kids[from + i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_render_object_node(nodes: &Vec<JsNode>, idx: i64) -> Str {
+    let out: Str = h_s("Object({");
+    let i: i64 = 0;
+    while i < len(nodes[idx].kids) {
+        if i > 0 { out = h_cat(out, h_s(",")); };
+        out = h_cat(out, h_cat3(h_esc(nodes[idx].keys[i]), h_s("="),
+            h_render_node(nodes, nodes[idx].kids[i])));
+        i = i + 1;
+    }
+    return h_cat(out, h_s("})"));
+}
+
+fn h_render_template_node(nodes: &Vec<JsNode>, idx: i64) -> Str {
+    let out: Str = h_s("Template([");
+    let i: i64 = 0;
+    while i < len(nodes[idx].keys) {
+        if i > 0 { out = h_cat(out, h_s(",")); };
+        let part: Str = h_s("none");
+        if nodes[idx].kids[i] >= 0 {
+            part = h_render_node(nodes, nodes[idx].kids[i]);
+        };
+        out = h_cat(out, h_cat3(
+            h_cat3(h_s("("), h_esc(nodes[idx].keys[i]), h_s(",")),
+            part, h_s(")")));
+        i = i + 1;
+    }
+    return h_cat(out, h_s("])"));
+}
+
+fn h_flag(b: bool) -> Str {
+    if b { return h_s("1"); };
+    return h_s("0");
+}
+
+fn h_render_node_a(nodes: &Vec<JsNode>, idx: i64) -> Str {
+    let kind: i64 = nodes[idx].kind;
+    if kind == 0 {
+        let v: Json = js_lit_value(nodes, idx);
+        return h_cat3(h_s("Lit("), h_render(&v), h_s(")"));
+    };
+    if kind == 1 {
+        return h_cat3(h_s("Var("), h_esc(nodes[idx].name), h_s(")"));
+    };
+    if kind == 2 {
+        return h_cat3(h_cat3(h_s("Member("),
+            h_render_node(nodes, nodes[idx].kids[0]), h_s(",")),
+            h_cat3(h_esc(nodes[idx].name), h_s(","),
+                   h_cat(h_flag(nodes[idx].flag), h_s(")"))),
+            h_s(""));
+    };
+    if kind == 3 {
+        return h_cat(h_cat3(h_s("Index("),
+            h_render_node(nodes, nodes[idx].kids[0]), h_s(",")),
+            h_cat3(h_render_node(nodes, nodes[idx].kids[1]),
+                   h_s(","),
+                   h_cat(h_flag(nodes[idx].flag), h_s(")"))));
+    };
+    if kind == 4 {
+        return h_cat(h_cat3(h_s("Call("),
+            h_render_node(nodes, nodes[idx].kids[0]), h_s(",[")),
+            h_cat(h_render_kids(nodes, &nodes[idx].kids, 1,
+                                len(nodes[idx].kids) - 1, ","),
+                  h_s("])")));
+    };
+    if kind == 5 {
+        return h_cat(h_cat3(h_s("Unary("), h_esc(nodes[idx].op),
+                             h_s(",")),
+            h_cat(h_render_node(nodes, nodes[idx].kids[0]),
+                  h_s(")")));
+    };
+    if kind == 6 {
+        return h_cat(h_cat3(h_s("Binary("), h_esc(nodes[idx].op),
+                             h_s(",")),
+            h_cat3(h_render_node(nodes, nodes[idx].kids[0]),
+                   h_s(","),
+                   h_cat(h_render_node(nodes, nodes[idx].kids[1]),
+                         h_s(")"))));
+    };
+    if kind == 7 {
+        return h_cat3(h_s("Ternary("),
+            h_render_kids(nodes, &nodes[idx].kids, 0, 3, ","),
+            h_s(")"));
+    };
+    if kind == 8 { return h_render_object_node(nodes, idx); };
+    if kind == 9 {
+        return h_cat3(h_s("Array(["),
+            h_render_kids(nodes, &nodes[idx].kids, 0,
+                          len(nodes[idx].kids), ","),
+            h_s("])"));
+    };
+    return h_render_template_node(nodes, idx);
+}
+
+fn h_render_node_b(nodes: &Vec<JsNode>, idx: i64) -> Str {
+    let kind: i64 = nodes[idx].kind;
+    if kind == 20 {
+        return h_cat(h_cat3(h_s("Decl("), h_esc(nodes[idx].name),
+                             h_s(",")),
+            h_cat(h_render_node(nodes, nodes[idx].kids[0]),
+                  h_s(")")));
+    };
+    if kind == 21 {
+        return h_cat(h_cat3(h_s("Assign("), h_esc(nodes[idx].name),
+                             h_s(",")),
+            h_cat3(h_esc(nodes[idx].op), h_s(","),
+                   h_cat(h_render_node(nodes, nodes[idx].kids[0]),
+                         h_s(")"))));
+    };
+    if kind == 22 {
+        if len(nodes[idx].kids) == 0 { return h_s("Return(none)"); };
+        return h_cat3(h_s("Return("),
+            h_render_node(nodes, nodes[idx].kids[0]), h_s(")"));
+    };
+    if kind == 23 {
+        return h_cat(h_cat3(h_s("If("),
+            h_render_node(nodes, nodes[idx].kids[0]), h_s(",[")),
+            h_cat3(h_render_kids(nodes, &nodes[idx].kids, 1,
+                                 nodes[idx].aux, ";"),
+                   h_s("],["),
+                   h_cat(h_render_kids(
+                       nodes, &nodes[idx].kids, 1 + nodes[idx].aux,
+                       len(nodes[idx].kids) - 1 - nodes[idx].aux,
+                       ";"),
+                       h_s("])"))));
+    };
+    if kind == 24 {
+        return h_cat3(h_s("Expr("),
+            h_render_node(nodes, nodes[idx].kids[0]), h_s(")"));
+    };
+    return h_cat3(h_s("Block(["),
+        h_render_kids(nodes, &nodes[idx].kids, 0,
+                      len(nodes[idx].kids), ";"),
+        h_s("])"));
+}
+
+fn h_render_node(nodes: &Vec<JsNode>, idx: i64) -> Str {
+    if nodes[idx].kind <= 10 {
+        return h_render_node_a(nodes, idx);
+    };
+    return h_render_node_b(nodes, idx);
+}
+
+fn h_parse_case(label: string, code: Str) {
+    let st: Vec<JsParserState> = Vec::new();
+    st.push(JsParserState {
+        toks: Vec::new(), i: 0, nodes: Vec::new(),
+        stmts: Vec::new(), failed: false, error: h_s(""),
+        raised: h_s(""),
+    });
+    js_parse_program_into(&st, code);
+    if st[0].failed {
+        if js_len(st[0].raised) > 0 {
+            h_line(label, h_cat(h_s("exc "), h_esc(st[0].raised)));
+        } else {
+            h_line(label, h_cat(h_s("err "), h_esc(st[0].error)));
+        };
+        return;
+    };
+    h_line(label, h_cat3(h_s("["),
+        h_render_kids(&st[0].nodes, &st[0].stmts, 0,
+                      len(st[0].stmts), ";"),
+        h_s("]")));
+}
+
+fn h_helper_case(id: i64) {
+    let v: Json = h_input(id);
+    let truthy: Str = h_s("0");
+    if js_truthy(&v) { truthy = h_s("1"); };
+    let num: Json = js_num_result(js_to_number_bits(&v));
+    let json: JsonT = js_json_of_value(&v);
+    h_line(format("helper_{}", id), h_cat3(
+        h_cat3(truthy, h_s("|"),
+               h_hex64(js_to_number_bits(&v))),
+        h_s("|"),
+        h_cat3(h_esc(js_to_string(&v)), h_s("|"),
+               h_cat3(h_render(&num), h_s("|"),
+                      h_render_jsont(&json)))));
+}
+
+fn h_vj_case(label: string, j: JsonT) {
+    let v: Json = js_value_of_json(&j);
+    h_line(label, h_render(&v));
+}
+
+fn h_input_0(id: i64) -> Json {
+    if id == 0 { return Json::Null; };
+    if id == 1 { return Json::Bool(true); };
+    if id == 2 { return Json::Bool(false); };
+    if id == 3 { return Json::Int(0); };
+    if id == 4 { return Json::Int(-7); };
+    if id == 5 { return Json::Int(9007199254740991); };
+    if id == 6 { return Json::Int(4611686018427387903); };
+    if id == 7 { return Json::Int(-4611686018427387904); };
+    return Json::Null;
+}
+fn h_input_1(id: i64) -> Json {
+    if id == 8 { return Json::Float(4609434218613702656); };
+    if id == 9 { return Json::Float(9223372036854775808); };
+    if id == 10 { return Json::Float(9218868437227405312); };
+    if id == 11 { return Json::Float(18442240474082181120); };
+    if id == 12 { return Json::Float(9221120237041090560); };
+    if id == 13 { return Json::Float(9218868437227405313); };
+    if id == 14 { return Json::Float(18444492273895871028); };
+    if id == 15 { return Json::Float(4921056587992461136); };
+    return Json::Null;
+}
+fn h_input_2(id: i64) -> Json {
+    if id == 16 { return Json::Float(1); };
+    if id == 17 { return Json::Text(h_s("")); };
+    if id == 18 { return Json::Text(h_s("hello")); };
+    if id == 19 { return Json::Text(h_s(" 12.5 ")); };
+    if id == 20 { return Json::Text(h_s("0x10")); };
+    if id == 21 { return h_arr0(); };
+    if id == 22 { return h_arr7(Json::Int(1), Json::Text(h_s("two")), Json::Null, Json::Bool(true), Json::Float(4612811918334230528), h_arr1(Json::Int(3)), h_obj1(h_s("x"), Json::Int(1))); };
+    if id == 23 { return h_obj7(h_s("name"), Json::Text(h_s("Ada")), h_s("age"), Json::Int(36), h_s("tags"), h_arr2(Json::Text(h_s("a")), Json::Text(h_s("b"))), h_s("nested"), h_obj1(h_s("deep"), h_arr3(Json::Int(1), Json::Int(2), h_obj1(h_s("z"), Json::Null))), h_s("weird key"), Json::Bool(true), h_s(""), Json::Int(7), h_s("length"), Json::Int(99)); };
+    return Json::Null;
+}
+fn h_input_3(id: i64) -> Json {
+    if id == 24 { return h_obj3(h_s("a"), Json::Int(1), h_s("a"), Json::Int(2), h_s("b"), Json::Int(3)); };
+    if id == 25 { return Json::Text(h_cat(h_cat(h_cat(h_cat(h_cat(h_s("a\nb\t\"q\" \\ "), h_byte_str(195)), h_byte_str(169)), h_s(" ")), h_byte_str(1)), h_byte_str(127))); };
+    if id == 26 { return h_arr2(Json::Null, Json::Null); };
+    if id == 27 { return Json::Float(4591870180066957722); };
+    if id == 28 { return Json::Text(h_s("1_000")); };
+    if id == 29 { return h_obj2(h_s("state"), h_obj1(h_s("count"), Json::Int(3)), h_s("items"), h_arr2(h_obj1(h_s("id"), Json::Int(1)), h_obj1(h_s("id"), Json::Int(2)))); };
+    if id == 30 { return Json::Text(h_s("false")); };
+    if id == 31 { return Json::Int(42); };
+    return Json::Null;
+}
+fn h_input_4(id: i64) -> Json {
+    if id == 32 { return Json::Float(13836183955189006336); };
+    if id == 33 { return h_arr3(Json::Int(10), Json::Int(20), Json::Int(30)); };
+    return Json::Null;
+}
+fn h_input(id: i64) -> Json {
+    if id < 8 { return h_input_0(id); };
+    if id < 16 { return h_input_1(id); };
+    if id < 24 { return h_input_2(id); };
+    if id < 32 { return h_input_3(id); };
+    if id < 40 { return h_input_4(id); };
+    return Json::Null;
+}
+fn h_section_0() {
+    h_case("basic_000", 0, h_s(""));
+    h_case("basic_001", 0, h_s(" "));
+    h_case("basic_002", 0, h_s(";"));
+    h_case("basic_003", 0, h_s(";;"));
+    h_case("basic_004", 0, h_s("// comment"));
+    h_case("basic_005", 0, h_s("/* c */"));
+    h_case("basic_006", 0, h_s("/* unterminated"));
+    h_case("basic_007", 0, h_s("/*"));
+    h_case("basic_008", 0, h_s("/**/"));
+    h_case("basic_009", 0, h_s("return;"));
+    h_case("basic_010", 0, h_s("return"));
+    h_case("basic_011", 0, h_s("return }"));
+    h_case("basic_012", 0, h_s("}"));
+    h_case("basic_013", 0, h_s("return 1"));
+    h_case("basic_014", 0, h_s("return 1;"));
+    h_case("basic_015", 0, h_s("1"));
+    h_case("basic_016", 0, h_s("1;2;3"));
+    h_case("basic_017", 0, h_s("return true"));
+    h_case("basic_018", 0, h_s("return false"));
+    h_case("basic_019", 0, h_s("return null"));
+    h_case("basic_020", 0, h_s("return undefined"));
+    h_case("basic_021", 0, h_s("return TRUE"));
+    h_case("basic_022", 0, h_s("return True"));
+    h_case("basic_023", 0, h_s("return $"));
+    h_case("basic_024", 0, h_s("return _x"));
+    h_case("basic_025", 0, h_s("let _ = 3; return _"));
+    h_case("basic_026", 0, h_s("let $a = 4; return $a"));
+    h_case("basic_027", 0, h_s("return input"));
+    h_case("basic_028", 0, h_s("return 1 // trailing"));
+    h_case("basic_029", 0, h_s("//only\nreturn 2"));
+    h_case("basic_030", 0, h_s("/* multi\nline */ return 3"));
+    h_case("basic_031", 0, h_s("return/**/1"));
+    h_case("basic_032", 0, h_s("return//x\n1"));
+    h_case("numbers_000", 0, h_s("return 0"));
+    h_case("numbers_001", 0, h_s("return -0"));
+    h_case("numbers_002", 0, h_s("return 007"));
+    h_case("numbers_003", 0, h_s("return 0.5"));
+    h_case("numbers_004", 0, h_s("return .5"));
+    h_case("numbers_005", 0, h_s("return 5."));
+    h_case("numbers_006", 0, h_s("return 1.e5"));
+}
+fn h_section_1() {
+    h_case("numbers_007", 0, h_s("return 1e5"));
+    h_case("numbers_008", 0, h_s("return 1E5"));
+    h_case("numbers_009", 0, h_s("return 1e+5"));
+    h_case("numbers_010", 0, h_s("return 1e-5"));
+    h_case("numbers_011", 0, h_s("return 1e"));
+    h_case("numbers_012", 0, h_s("return 1e+"));
+    h_case("numbers_013", 0, h_s("return 1.2.3"));
+    h_case("numbers_014", 0, h_s("return 1..2"));
+    h_case("numbers_015", 0, h_s("return .e5"));
+    h_case("numbers_016", 0, h_s("return 0x10"));
+    h_case("numbers_017", 0, h_s("return 1_000"));
+    h_case("numbers_018", 0, h_s("return 9007199254740991"));
+    h_case("numbers_019", 0, h_s("return 9007199254740992"));
+    h_case("numbers_020", 0, h_s("return 9007199254740993"));
+    h_case("numbers_021", 0, h_s("return -9007199254740992"));
+    h_case("numbers_022", 0, h_s("return 1e21"));
+    h_case("numbers_023", 0, h_s("return 1e999"));
+    h_case("numbers_024", 0, h_s("return -1e999"));
+    h_case("numbers_025", 0, h_s("return 5e-324"));
+    h_case("numbers_026", 0, h_s("return 2.5e-324"));
+    h_case("numbers_027", 0, h_s("return 1e-999"));
+    h_case("numbers_028", 0, h_s("return 0.1"));
+    h_case("numbers_029", 0, h_s("return 0.30000000000000004"));
+    h_case("numbers_030", 0, h_s("return 123456789.123456789"));
+    h_case("numbers_031", 0, h_s("return 1000000"));
+    h_case("numbers_032", 0, h_s("return 1e15"));
+    h_case("numbers_033", 0, h_s("return 1e16"));
+    h_case("numbers_034", 0, h_s("return 123.456e15"));
+    h_case("numbers_035", 0, h_s("return 2.5"));
+    h_case("numbers_036", 0, h_s("return -2.5"));
+    h_case("numbers_037", 0, h_s("return 1.5e-7"));
+    h_case("numbers_038", 0, h_s("return 0.000001"));
+    h_case("numbers_039", 0, h_s("return 0.0000001"));
+    h_case("numbers_040", 0, h_s("return 12345678901234567890"));
+    h_case("numbers_041", 0, h_s("return 4611686018427387903"));
+    h_case("numbers_042", 0, h_s("return 4611686018427387904"));
+    h_case("numbers_043", 0, h_s("return 1 .x"));
+    h_case("numbers_044", 0, h_s("return 1.x"));
+    h_case("numbers_045", 0, h_s("return 1..x"));
+    h_case("numbers_046", 0, h_s("return .5.toString"));
+}
+fn h_section_2() {
+    h_case("numbers_047", 0, h_s("return 5 . length"));
+    h_case("numbers_048", 0, h_s("return 0.5e1"));
+    h_case("numbers_049", 0, h_s("return 5.e-2"));
+    h_case("numbers_050", 0, h_s("return 1e100"));
+    h_case("numbers_051", 0, h_s("return 2e-308"));
+    h_case("strings_000", 0, h_s("return 'abc'"));
+    h_case("strings_001", 0, h_s("return \"abc\""));
+    h_case("strings_002", 0, h_s("return ''"));
+    h_case("strings_003", 0, h_s("return \"\""));
+    h_case("strings_004", 0, h_s("return 'a\\nb\\tc\\rd\\be\\ff\\0g'"));
+    h_case("strings_005", 0, h_s("return '\\v\\x41\\/\\a\\$\\`'"));
+    h_case("strings_006", 0, h_s("return '\\\\'"));
+    h_case("strings_007", 0, h_s("return '\\''"));
+    h_case("strings_008", 0, h_s("return \"\\\"\""));
+    h_case("strings_009", 0, h_s("return '\\u0041'"));
+    h_case("strings_010", 0, h_s("return '\\u00e9'"));
+    h_case("strings_011", 0, h_s("return '\\u20ac'"));
+    h_case("strings_012", 0, h_s("return '\\u0000'"));
+    h_case("strings_013", 0, h_s("return '\\uffff'"));
+    h_case("strings_014", 0, h_s("return '\\ud800'"));
+    h_case("strings_015", 0, h_s("return '\\udfff'"));
+    h_case("strings_016", 0, h_s("return '\\uD83D'"));
+    h_case("strings_017", 0, h_s("return '\\u+123'"));
+    h_case("strings_018", 0, h_s("return '\\u1_23'"));
+    h_case("strings_019", 0, h_s("return '\\u_123'"));
+    h_case("strings_020", 0, h_s("return '\\u123'"));
+    h_case("strings_021", 0, h_s("return '\\u12'"));
+    h_case("strings_022", 0, h_s("return '\\u1'"));
+    h_case("strings_023", 0, h_s("return '\\u'"));
+    h_case("strings_024", 0, h_s("return '\\u1__2'"));
+    h_case("strings_025", 0, h_s("return '\\ud8_0'"));
+    h_case("strings_026", 0, h_s("return 'unterminated"));
+    h_case("strings_027", 0, h_s("return \"unterminated"));
+    h_case("strings_028", 0, h_s("return 'abc\\"));
+    h_case("strings_029", 0, h_s("return 'a\nb'"));
+    h_case("strings_030", 0, h_s("return 'a\tb'"));
+    h_case("strings_031", 0, h_cat(h_cat(h_cat(h_s("return '"), h_byte_str(195)), h_byte_str(169)), h_s("'")));
+    h_case("strings_032", 0, h_cat(h_cat(h_cat(h_cat(h_cat(h_s("return '"), h_byte_str(240)), h_byte_str(159)), h_byte_str(152)), h_byte_str(128)), h_s("'")));
+    h_case("strings_033", 0, h_cat(h_cat(h_cat(h_s("return '"), h_byte_str(195)), h_byte_str(169)), h_s("'.length")));
+    h_case("strings_034", 0, h_cat(h_cat(h_cat(h_cat(h_cat(h_s("return '"), h_byte_str(240)), h_byte_str(159)), h_byte_str(152)), h_byte_str(128)), h_s("'.length")));
+}
+fn h_section_3() {
+    h_case("strings_035", 0, h_cat(h_cat(h_cat(h_s("return '"), h_byte_str(195)), h_byte_str(169)), h_s("'[0]")));
+    h_case("strings_036", 0, h_cat(h_cat(h_cat(h_s("return '"), h_byte_str(195)), h_byte_str(169)), h_s("'[1]")));
+    h_case("strings_037", 0, h_s("return 'a\0b'"));
+    h_case("strings_038", 0, h_cat(h_cat(h_s("return 'a"), h_byte_str(255)), h_s("b'")));
+    h_case("strings_039", 0, h_cat(h_cat(h_s("return '"), h_byte_str(195)), h_s("('")));
+    h_case("strings_040", 0, h_s("return 'a' + 'b'"));
+    h_case("strings_041", 0, h_s("return 'a' + 1 + 'b'"));
+    h_case("templates_000", 0, h_s("return ``"));
+    h_case("templates_001", 0, h_s("return `abc`"));
+    h_case("templates_002", 0, h_s("return `a${1}b`"));
+    h_case("templates_003", 0, h_s("return `${1+2}`"));
+    h_case("templates_004", 0, h_s("return `${}`"));
+    h_case("templates_005", 0, h_s("return `${ }`"));
+    h_case("templates_006", 0, h_s("return `${1 2}`"));
+    h_case("templates_007", 0, h_s("return `${1;}`"));
+    h_case("templates_008", 0, h_s("return `${'x'}`"));
+    h_case("templates_009", 0, h_s("return `${null}`"));
+    h_case("templates_010", 0, h_s("return `${undefined}`"));
+    h_case("templates_011", 0, h_s("return `${[1,null,2]}`"));
+    h_case("templates_012", 0, h_s("return `${{a:1}}`"));
+    h_case("templates_013", 0, h_s("return `${true}`"));
+    h_case("templates_014", 0, h_s("return `a${`b${1}c`}d`"));
+    h_case("templates_015", 0, h_s("return `\\n`"));
+    h_case("templates_016", 0, h_s("return `\\${1}`"));
+    h_case("templates_017", 0, h_s("return \\`x\\`"));
+    h_case("templates_018", 0, h_s("return `\\\\`"));
+    h_case("templates_019", 0, h_s("return `${ {a:1}.a }`"));
+    h_case("templates_020", 0, h_s("return `unterminated"));
+    h_case("templates_021", 0, h_s("return `${1`"));
+    h_case("templates_022", 0, h_s("return `${1}`"));
+    h_case("templates_023", 0, h_s("return `${ {a:1} }`"));
+    h_case("templates_024", 0, h_s("return `${`}`"));
+    h_case("templates_025", 0, h_s("return `${\"}\"}`"));
+    h_case("templates_026", 0, h_s("return `${1} ${2}`"));
+    h_case("templates_027", 0, h_s("return `a\nb`"));
+    h_case("templates_028", 0, h_s("return `a$b`"));
+    h_case("templates_029", 0, h_s("return `$$`"));
+    h_case("templates_030", 0, h_s("return `${1}${2}${3}`"));
+    h_case("templates_031", 0, h_s("return `x${nope}y`"));
+    h_case("templates_032", 0, h_s("return `${'a'}${'b'}`"));
+}
+fn h_section_4() {
+    h_case("templates_033", 0, h_s("let x = 5; return `x=${x}`"));
+    h_case("templates_034", 0, h_s("return `${[1,[2,null]]}`"));
+    h_case("arith_000", 0, h_s("return 1+2"));
+    h_case("arith_001", 0, h_s("return 1-2"));
+    h_case("arith_002", 0, h_s("return 2*3"));
+    h_case("arith_003", 0, h_s("return 7/2"));
+    h_case("arith_004", 0, h_s("return 7%3"));
+    h_case("arith_005", 0, h_s("return -7%3"));
+    h_case("arith_006", 0, h_s("return 7%-3"));
+    h_case("arith_007", 0, h_s("return 5.5%2"));
+    h_case("arith_008", 0, h_s("return 5%0"));
+    h_case("arith_009", 0, h_s("return 0/0"));
+    h_case("arith_010", 0, h_s("return 1/0"));
+    h_case("arith_011", 0, h_s("return -1/0"));
+    h_case("arith_012", 0, h_s("return 0/-1"));
+    h_case("arith_013", 0, h_s("return 1+2*3"));
+    h_case("arith_014", 0, h_s("return (1+2)*3"));
+    h_case("arith_015", 0, h_s("return 10-4-3"));
+    h_case("arith_016", 0, h_s("return 100/10/2"));
+    h_case("arith_017", 0, h_s("return 2*3%4"));
+    h_case("arith_018", 0, h_s("return 1+2<4"));
+    h_case("arith_019", 0, h_s("return 'a'+1"));
+    h_case("arith_020", 0, h_s("return 1+'a'"));
+    h_case("arith_021", 0, h_s("return 'a'+'b'"));
+    h_case("arith_022", 0, h_s("return true+1"));
+    h_case("arith_023", 0, h_s("return null+1"));
+    h_case("arith_024", 0, h_s("return []+1"));
+    h_case("arith_025", 0, h_s("return [1,2]+3"));
+    h_case("arith_026", 0, h_s("return {}+1"));
+    h_case("arith_027", 0, h_s("return '5'-2"));
+    h_case("arith_028", 0, h_s("return '5'*2"));
+    h_case("arith_029", 0, h_s("return '5'/2"));
+    h_case("arith_030", 0, h_s("return ''*1"));
+    h_case("arith_031", 0, h_s("return ' '*1"));
+    h_case("arith_032", 0, h_s("return '0x10'*1"));
+    h_case("arith_033", 0, h_s("return '1_000'*1"));
+    h_case("arith_034", 0, h_s("return 'inf'*1"));
+    h_case("arith_035", 0, h_s("return '-inf'*1"));
+    h_case("arith_036", 0, h_s("return 'Infinity'*1"));
+    h_case("arith_037", 0, h_s("return 'nan'*1"));
+}
+fn h_section_5() {
+    h_case("arith_038", 0, h_s("return '-nan'*1"));
+    h_case("arith_039", 0, h_s("return ' 12 '*1"));
+    h_case("arith_040", 0, h_s("return '12a'*1"));
+    h_case("arith_041", 0, h_s("return 'a12'*1"));
+    h_case("arith_042", 0, h_s("return '.5'*1"));
+    h_case("arith_043", 0, h_s("return '5.'*1"));
+    h_case("arith_044", 0, h_s("return '+5'*1"));
+    h_case("arith_045", 0, h_s("return '0b101'*1"));
+    h_case("arith_046", 0, h_s("return '0o17'*1"));
+    h_case("arith_047", 0, h_s("return true*5"));
+    h_case("arith_048", 0, h_s("return false+false"));
+    h_case("arith_049", 0, h_s("return null*5"));
+    h_case("arith_050", 0, h_s("return [5]*2"));
+    h_case("arith_051", 0, h_s("return [[5]]*1"));
+    h_case("arith_052", 0, h_s("return '1e3'*1"));
+    h_case("arith_053", 0, h_s("return '1e999'*1"));
+    h_case("arith_054", 0, h_s("return 9007199254740991+1"));
+    h_case("arith_055", 0, h_s("return 9007199254740991+2"));
+    h_case("arith_056", 0, h_s("return 0.1+0.2"));
+    h_case("arith_057", 0, h_s("return 1e100*10"));
+    h_case("arith_058", 0, h_s("return 1e308*10"));
+    h_case("arith_059", 0, h_s("return 5e-324/2"));
+    h_case("arith_060", 0, h_s("return -5e-324"));
+    h_case("arith_061", 0, h_s("return 2**3"));
+    h_case("arith_062", 0, h_s("return 5//2"));
+    h_case("arith_063", 0, h_s("return 5/*c*/+2"));
+    h_case("arith_064", 0, h_s("return 1 + //c\n2"));
+    h_case("arith_065", 0, h_s("return '3' + 4 + 5"));
+    h_case("arith_066", 0, h_s("return 3 + 4 + '5'"));
+    h_case("arith_067", 0, h_s("return [1] + [2]"));
+    h_case("arith_068", 0, h_s("return {} + {}"));
+    h_case("arith_069", 0, h_s("return 'x' - 1"));
+    h_case("arith_070", 0, h_s("return 1 - 'x'"));
+    h_case("arith_071", 0, h_s("return 'x' * 'y'"));
+    h_case("arith_072", 0, h_s("return null + null"));
+    h_case("arith_073", 0, h_s("return undefined + 1"));
+    h_case("arith_074", 0, h_s("return true + 'x'"));
+    h_case("arith_075", 0, h_s("return 10 % 3 % 2"));
+    h_case("arith_076", 0, h_s("return 2 * 3 / 4"));
+    h_case("arith_077", 0, h_s("return 1 / 3"));
+}
+fn h_section_6() {
+    h_case("unary_000", 0, h_s("return !true"));
+    h_case("unary_001", 0, h_s("return !0"));
+    h_case("unary_002", 0, h_s("return !1"));
+    h_case("unary_003", 0, h_s("return !''"));
+    h_case("unary_004", 0, h_s("return !'a'"));
+    h_case("unary_005", 0, h_s("return !null"));
+    h_case("unary_006", 0, h_s("return ![]"));
+    h_case("unary_007", 0, h_s("return !{}"));
+    h_case("unary_008", 0, h_s("return !!5"));
+    h_case("unary_009", 0, h_s("return -5"));
+    h_case("unary_010", 0, h_s("return -'5'"));
+    h_case("unary_011", 0, h_s("return -true"));
+    h_case("unary_012", 0, h_s("return -null"));
+    h_case("unary_013", 0, h_s("return -[]"));
+    h_case("unary_014", 0, h_s("return -'x'"));
+    h_case("unary_015", 0, h_s("return +5"));
+    h_case("unary_016", 0, h_s("return +'5'"));
+    h_case("unary_017", 0, h_s("return +true"));
+    h_case("unary_018", 0, h_s("return +null"));
+    h_case("unary_019", 0, h_s("return +[]"));
+    h_case("unary_020", 0, h_s("return +''"));
+    h_case("unary_021", 0, h_s("return typeof 1"));
+    h_case("unary_022", 0, h_s("return typeof 1.5"));
+    h_case("unary_023", 0, h_s("return typeof 's'"));
+    h_case("unary_024", 0, h_s("return typeof true"));
+    h_case("unary_025", 0, h_s("return typeof null"));
+    h_case("unary_026", 0, h_s("return typeof undefined"));
+    h_case("unary_027", 0, h_s("return typeof []"));
+    h_case("unary_028", 0, h_s("return typeof {}"));
+    h_case("unary_029", 0, h_s("return typeof typeof 1"));
+    h_case("unary_030", 0, h_s("return typeof nope"));
+    h_case("unary_031", 0, h_s("return - -5"));
+    h_case("unary_032", 0, h_s("return !-1"));
+    h_case("unary_033", 0, h_s("return typeof -1"));
+    h_case("unary_034", 0, h_s("return -typeof 1"));
+    h_case("unary_035", 0, h_s("return + + '3'"));
+    h_case("unary_036", 0, h_s("return typeof input"));
+    h_case("unary_037", 0, h_s("return !input"));
+    h_case("unary_038", 0, h_s("return -input"));
+    h_case("compare_000", 0, h_s("return 1<2"));
+}
+fn h_section_7() {
+    h_case("compare_001", 0, h_s("return 2<1"));
+    h_case("compare_002", 0, h_s("return 1<=1"));
+    h_case("compare_003", 0, h_s("return 1>=2"));
+    h_case("compare_004", 0, h_s("return '10'<'9'"));
+    h_case("compare_005", 0, h_s("return 'a'<'b'"));
+    h_case("compare_006", 0, h_s("return null<1"));
+    h_case("compare_007", 0, h_s("return true>false"));
+    h_case("compare_008", 0, h_s("return []<1"));
+    h_case("compare_009", 0, h_s("return 1===1"));
+    h_case("compare_010", 0, h_s("return 1===1.0"));
+    h_case("compare_011", 0, h_s("return 1=='1'"));
+    h_case("compare_012", 0, h_s("return 1!=2"));
+    h_case("compare_013", 0, h_s("return 1!==1"));
+    h_case("compare_014", 0, h_s("return null===null"));
+    h_case("compare_015", 0, h_s("return undefined===null"));
+    h_case("compare_016", 0, h_s("return undefined===undefined"));
+    h_case("compare_017", 0, h_s("return [1,2]===[1,2]"));
+    h_case("compare_018", 0, h_s("return {a:1}==={a:1}"));
+    h_case("compare_019", 0, h_s("return {a:1,b:2}==={b:2,a:1}"));
+    h_case("compare_020", 0, h_s("return 0/0===0/0"));
+    h_case("compare_021", 0, h_s("return 0===-0"));
+    h_case("compare_022", 0, h_s("return JSON.parse('-0.0')===0"));
+    h_case("compare_023", 0, h_s("return JSON.parse('-0.0')===JSON.parse('0.0')"));
+    h_case("compare_024", 0, h_s("return JSON.parse('1.0')===1"));
+    h_case("compare_025", 0, h_s("return 'a'==='a'"));
+    h_case("compare_026", 0, h_s("return true===1"));
+    h_case("compare_027", 0, h_s("return null===false"));
+    h_case("compare_028", 0, h_s("return [null]===[null]"));
+    h_case("compare_029", 0, h_s("return [[1]]===[[1]]"));
+    h_case("compare_030", 0, h_s("return {a:[1]}==={a:[1]}"));
+    h_case("compare_031", 0, h_s("return 1<2<3"));
+    h_case("compare_032", 0, h_s("return 3>2>1"));
+    h_case("compare_033", 0, h_s("return 1===1===true"));
+    h_case("compare_034", 0, h_s("return 2>=2"));
+    h_case("compare_035", 0, h_s("return '2'>1"));
+    h_case("compare_036", 0, h_s("return null<=null"));
+    h_case("compare_037", 0, h_s("return [1]===[1,2]"));
+    h_case("compare_038", 0, h_s("return {a:1,a:2}==={a:1,a:2}"));
+    h_case("compare_039", 0, h_s("return {a:1,a:2}==={a:2,a:1}"));
+    h_case("compare_040", 0, h_s("return ''===false"));
+}
+fn h_section_8() {
+    h_case("logic_000", 0, h_s("return true&&1"));
+    h_case("logic_001", 0, h_s("return false&&nope"));
+    h_case("logic_002", 0, h_s("return true||nope"));
+    h_case("logic_003", 0, h_s("return false||2"));
+    h_case("logic_004", 0, h_s("return 0||'x'"));
+    h_case("logic_005", 0, h_s("return ''||'x'"));
+    h_case("logic_006", 0, h_s("return 'a'&&'b'"));
+    h_case("logic_007", 0, h_s("return null&&1"));
+    h_case("logic_008", 0, h_s("return null||1"));
+    h_case("logic_009", 0, h_s("return 1&&2&&3"));
+    h_case("logic_010", 0, h_s("return 0||0||3"));
+    h_case("logic_011", 0, h_s("return null??1"));
+    h_case("logic_012", 0, h_s("return false??1"));
+    h_case("logic_013", 0, h_s("return 0??1"));
+    h_case("logic_014", 0, h_s("return ''??1"));
+    h_case("logic_015", 0, h_s("return undefined??1"));
+    h_case("logic_016", 0, h_s("return null??null??3"));
+    h_case("logic_017", 0, h_s("return 1??nope"));
+    h_case("logic_018", 0, h_s("return null??nope"));
+    h_case("logic_019", 0, h_s("return null ?? 1 || 2"));
+    h_case("logic_020", 0, h_s("return 0 || null ?? 2"));
+    h_case("logic_021", 0, h_s("return false || 0 ?? 2"));
+    h_case("logic_022", 0, h_s("return 1 || 2 ?? 3"));
+    h_case("logic_023", 0, h_s("return 0 ?? 1 || 2"));
+    h_case("logic_024", 0, h_s("return null ?? false || 3"));
+    h_case("logic_025", 0, h_s("return true||false&&false"));
+    h_case("logic_026", 0, h_s("return false&&true||true"));
+    h_case("logic_027", 0, h_s("return 1+2===3&&4>3"));
+    h_case("logic_028", 0, h_s("return []&&1"));
+    h_case("logic_029", 0, h_s("return {}||1"));
+    h_case("logic_030", 0, h_s("return 0/0||1"));
+    h_case("logic_031", 0, h_s("return 0/0??1"));
+    h_case("logic_032", 0, h_s("return 0/0&&1"));
+    h_case("ternary_000", 0, h_s("return true?1:2"));
+    h_case("ternary_001", 0, h_s("return false?1:2"));
+    h_case("ternary_002", 0, h_s("return 0?1:2"));
+    h_case("ternary_003", 0, h_s("return 'x'?1:2"));
+    h_case("ternary_004", 0, h_s("return null?1:nope"));
+    h_case("ternary_005", 0, h_s("return true?nope:2"));
+    h_case("ternary_006", 0, h_s("return true?1:false?2:3"));
+}
+fn h_section_9() {
+    h_case("ternary_007", 0, h_s("return false?1:false?2:3"));
+    h_case("ternary_008", 0, h_s("return true?false?1:2:3"));
+    h_case("ternary_009", 0, h_s("return 1<2?'a':'b'"));
+    h_case("ternary_010", 0, h_s("return (true?1:2)+10"));
+    h_case("ternary_011", 0, h_s("return true?1:2+3"));
+    h_case("ternary_012", 0, h_s("return null??true?1:2"));
+    h_case("ternary_013", 0, h_s("return false?1:2?3:4"));
+    h_case("ternary_014", 0, h_s("return 1?2:3?4:5"));
+    h_case("access_000", 0, h_s("return {a:1}.a"));
+    h_case("access_001", 0, h_s("return {a:1}.b"));
+    h_case("access_002", 0, h_s("return {}.length"));
+    h_case("access_003", 0, h_s("return [1,2,3].length"));
+    h_case("access_004", 0, h_s("return [].length"));
+    h_case("access_005", 0, h_s("return 'hello'.length"));
+    h_case("access_006", 0, h_s("return ''.length"));
+    h_case("access_007", 0, h_s("return (5).length"));
+    h_case("access_008", 0, h_s("return true.length"));
+    h_case("access_009", 0, h_s("return null.length"));
+    h_case("access_010", 0, h_s("return null?.length"));
+    h_case("access_011", 0, h_s("return undefined?.x"));
+    h_case("access_012", 0, h_s("return {a:{b:2}}.a.b"));
+    h_case("access_013", 0, h_s("return {a:null}.a.b"));
+    h_case("access_014", 0, h_s("return {a:null}.a?.b"));
+    h_case("access_015", 0, h_s("return {a:null}?.a.b"));
+    h_case("access_016", 0, h_s("return {a:null}?.a?.b"));
+    h_case("access_017", 0, h_s("return [10,20][0]"));
+    h_case("access_018", 0, h_s("return [10,20][1]"));
+    h_case("access_019", 0, h_s("return [10,20][2]"));
+    h_case("access_020", 0, h_s("return [10,20][-1]"));
+    h_case("access_021", 0, h_s("return [10,20,30][1.9]"));
+    h_case("access_022", 0, h_s("return [10,20]['1']"));
+    h_case("access_023", 0, h_s("return [10,20][' 1 ']"));
+    h_case("access_024", 0, h_s("return [10,20][true]"));
+    h_case("access_025", 0, h_s("return [10,20][null]"));
+    h_case("access_026", 0, h_s("return [10,20][[]]"));
+    h_case("access_027", 0, h_s("return [10,20][{}]"));
+    h_case("access_028", 0, h_s("return [10,20]['x']"));
+    h_case("access_029", 0, h_s("return [10,20][1e30]"));
+    h_case("access_030", 0, h_s("return [10,20][-1e30]"));
+    h_case("access_031", 0, h_s("return 'abc'[0]"));
+}
+fn h_section_10() {
+    h_case("access_032", 0, h_s("return 'abc'[2]"));
+    h_case("access_033", 0, h_s("return 'abc'[3]"));
+    h_case("access_034", 0, h_s("return 'abc'[-1]"));
+    h_case("access_035", 0, h_s("return 'abc'['1']"));
+    h_case("access_036", 0, h_s("return 'abc'[[]]"));
+    h_case("access_037", 0, h_s("return {a:1}['a']"));
+    h_case("access_038", 0, h_s("return {a:1}[1]"));
+    h_case("access_039", 0, h_s("return {'1':9}[1]"));
+    h_case("access_040", 0, h_s("return {'1':9}['1']"));
+    h_case("access_041", 0, h_s("return (5)[0]"));
+    h_case("access_042", 0, h_s("return true[0]"));
+    h_case("access_043", 0, h_s("return null[0]"));
+    h_case("access_044", 0, h_s("return null?.[0]"));
+    h_case("access_045", 0, h_s("return null[nope]"));
+    h_case("access_046", 0, h_s("return null?.[nope]"));
+    h_case("access_047", 0, h_s("return [1][nope]"));
+    h_case("access_048", 0, h_s("return nope.x"));
+    h_case("access_049", 0, h_s("return nope[0]"));
+    h_case("access_050", 0, h_s("return {a:1}.a()"));
+    h_case("access_051", 0, h_s("return [1,2].length()"));
+    h_case("access_052", 0, h_s("return 'abc'.length()"));
+    h_case("access_053", 0, h_s("return {length:5}.length"));
+    h_case("access_054", 0, h_s("return [1,2].foo"));
+    h_case("access_055", 0, h_s("return 'abc'.foo"));
+    h_case("access_056", 0, h_s("return {a:1}?.a"));
+    h_case("access_057", 0, h_s("return [[1,2],[3]][0][1]"));
+    h_case("access_058", 0, h_s("return {a:[{b:7}]}.a[0].b"));
+    h_case("access_059", 0, h_s("return {a:1}['a'+'']"));
+    h_case("access_060", 0, h_s("return [1,2][0+1]"));
+    h_case("access_061", 0, h_s("return 'abc'?.length"));
+    h_case("access_062", 0, h_s("return null?.x.y"));
+    h_case("access_063", 0, h_s("return null?.x?.y"));
+    h_case("access_064", 0, h_s("return {a:undefined}.a"));
+    h_case("literals_000", 0, h_s("return []"));
+    h_case("literals_001", 0, h_s("return [1,2,3]"));
+    h_case("literals_002", 0, h_s("return [1,]"));
+    h_case("literals_003", 0, h_s("return [1,,2]"));
+    h_case("literals_004", 0, h_s("return [,]"));
+    h_case("literals_005", 0, h_s("return {}"));
+    h_case("literals_006", 0, h_s("return {a:1}"));
+}
+fn h_section_11() {
+    h_case("literals_007", 0, h_s("return {a:1,}"));
+    h_case("literals_008", 0, h_s("return {'a':1}"));
+    h_case("literals_009", 0, h_s("return {\"a\":1}"));
+    h_case("literals_010", 0, h_s("return {a:1,b:2}"));
+    h_case("literals_011", 0, h_s("return {a:1,a:2}"));
+    h_case("literals_012", 0, h_s("return {a:1,a:2}.a"));
+    h_case("literals_013", 0, h_s("let x = 5; return {x}"));
+    h_case("literals_014", 0, h_s("return {x}"));
+    h_case("literals_015", 0, h_s("return {true:1}"));
+    h_case("literals_016", 0, h_s("return {true}"));
+    h_case("literals_017", 0, h_s("return {null:1}.null"));
+    h_case("literals_018", 0, h_s("return {const:1}.const"));
+    h_case("literals_019", 0, h_s("return {1:'a'}"));
+    h_case("literals_020", 0, h_s("return {1.5:'a'}"));
+    h_case("literals_021", 0, h_s("return {1e21:'a'}"));
+    h_case("literals_022", 0, h_s("return {0:'z'}"));
+    h_case("literals_023", 0, h_s("return {'':1}['']"));
+    h_case("literals_024", 0, h_s("return {a:{b:{c:1}}}"));
+    h_case("literals_025", 0, h_s("return [1,[2,[3]]]"));
+    h_case("literals_026", 0, h_s("return {a:1 b:2}"));
+    h_case("literals_027", 0, h_s("let a = 9; return {a}"));
+    h_case("literals_028", 0, h_s("return {[1]:2}"));
+    h_case("literals_029", 0, h_s("return {...{a:1}}"));
+    h_case("literals_030", 0, h_s("return [...[1]]"));
+    h_case("literals_031", 0, h_s("return [1 2]"));
+    h_case("literals_032", 0, h_s("return {a:}"));
+    h_case("literals_033", 0, h_s("return {:1}"));
+    h_case("literals_034", 0, h_s("return {a:1,,b:2}"));
+    h_case("literals_035", 0, h_s("return {undefined:1}.undefined"));
+    h_case("literals_036", 0, h_s("return [true,false,null,undefined]"));
+    h_case("math_000", 0, h_s("return Math.max(1,2,3)"));
+    h_case("math_001", 0, h_s("return Math.max()"));
+    h_case("math_002", 0, h_s("return Math.max(5)"));
+    h_case("math_003", 0, h_s("return Math.max(1,0/0)"));
+    h_case("math_004", 0, h_s("return Math.max(0/0,1)"));
+    h_case("math_005", 0, h_s("return Math.min(1,0/0)"));
+    h_case("math_006", 0, h_s("return Math.min(0/0,1)"));
+    h_case("math_007", 0, h_s("return Math.min()"));
+    h_case("math_008", 0, h_s("return Math.min(3,1,2)"));
+    h_case("math_009", 0, h_s("return Math.floor(1.9)"));
+}
+fn h_section_12() {
+    h_case("math_010", 0, h_s("return Math.floor(-1.1)"));
+    h_case("math_011", 0, h_s("return Math.ceil(1.1)"));
+    h_case("math_012", 0, h_s("return Math.ceil(-1.9)"));
+    h_case("math_013", 0, h_s("return Math.round(2.5)"));
+    h_case("math_014", 0, h_s("return Math.round(-2.5)"));
+    h_case("math_015", 0, h_s("return Math.round(2.4)"));
+    h_case("math_016", 0, h_s("return Math.round(-0.5)"));
+    h_case("math_017", 0, h_s("return Math.round(0.5)"));
+    h_case("math_018", 0, h_s("return Math.round(-0.4)"));
+    h_case("math_019", 0, h_s("return Math.abs(-5)"));
+    h_case("math_020", 0, h_s("return Math.abs(5)"));
+    h_case("math_021", 0, h_s("return Math.abs(0/0)"));
+    h_case("math_022", 0, h_s("return Math.abs()"));
+    h_case("math_023", 0, h_s("return Math.floor()"));
+    h_case("math_024", 0, h_s("return Math.floor('2.7')"));
+    h_case("math_025", 0, h_s("return Math.max('3',2)"));
+    h_case("math_026", 0, h_s("return Math.max(null,1)"));
+    h_case("math_027", 0, h_s("return Math.max(true,false)"));
+    h_case("math_028", 0, h_s("return Math.floor(1e21)"));
+    h_case("math_029", 0, h_s("return Math.round(123.456)"));
+    h_case("math_030", 0, h_s("return Math.sqrt(4)"));
+    h_case("math_031", 0, h_s("return Math.PI"));
+    h_case("math_032", 0, h_s("return Math.max"));
+    h_case("math_033", 0, h_s("return Math?.max(1,2)"));
+    h_case("math_034", 0, h_s("return Math?.sqrt(4)"));
+    h_case("math_035", 0, h_s("let Math = {max:5}; return Math.max(1,2)"));
+    h_case("math_036", 0, h_s("let Math = {}; return Math.max"));
+    h_case("math_037", 0, h_s("return Math.max(1,nope)"));
+    h_case("math_038", 0, h_s("return Math.floor(1.5,2)"));
+    h_case("math_039", 0, h_s("return math.max(1)"));
+    h_case("math_040", 0, h_s("return MATH.max(1)"));
+    h_case("math_041", 0, h_s("return Math.ceil(-0.5)"));
+    h_case("math_042", 0, h_s("return Math.floor(-0.5)"));
+    h_case("math_043", 0, h_s("return Math.round(4503599627370496.5)"));
+    h_case("math_044", 0, h_s("return Math.abs(-0)"));
+    h_case("math_045", 0, h_s("return Math.max(-1,-2)"));
+    h_case("math_046", 0, h_s("return Math.min(1e999,1)"));
+    h_case("math_047", 0, h_s("return Math.max(1e999,1)"));
+    h_case("json_000", 0, h_s("return JSON.stringify(1)"));
+    h_case("json_001", 0, h_s("return JSON.stringify('a')"));
+}
+fn h_section_13() {
+    h_case("json_002", 0, h_s("return JSON.stringify(true)"));
+    h_case("json_003", 0, h_s("return JSON.stringify(null)"));
+    h_case("json_004", 0, h_s("return JSON.stringify(undefined)"));
+    h_case("json_005", 0, h_s("return JSON.stringify([1,'a',null])"));
+    h_case("json_006", 0, h_s("return JSON.stringify({a:1,b:[2]})"));
+    h_case("json_007", 0, h_s("return JSON.stringify({})"));
+    h_case("json_008", 0, h_s("return JSON.stringify([])"));
+    h_case("json_009", 0, h_s("return JSON.stringify(1.5)"));
+    h_case("json_010", 0, h_s("return JSON.stringify(1e21)"));
+    h_case("json_011", 0, h_s("return JSON.stringify(0/0)"));
+    h_case("json_012", 0, h_s("return JSON.stringify(1/0)"));
+    h_case("json_013", 0, h_s("return JSON.stringify(-1/0)"));
+    h_case("json_014", 0, h_s("return JSON.stringify()"));
+    h_case("json_015", 0, h_s("return JSON.stringify(1,2)"));
+    h_case("json_016", 0, h_s("return JSON.stringify('a\"b\\\\c\\nd')"));
+    h_case("json_017", 0, h_s("return JSON.stringify('\\u0001\\u001f\\u007f')"));
+    h_case("json_018", 0, h_s("return JSON.stringify({a:1,a:2})"));
+    h_case("json_019", 0, h_s("return JSON.stringify({a:{b:[1,{c:null}]}})"));
+    h_case("json_020", 0, h_s("return JSON.stringify(nope)"));
+    h_case("json_021", 0, h_s("return JSON?.stringify(1)"));
+    h_case("json_022", 0, h_s("return JSON.foo(1)"));
+    h_case("json_023", 0, h_s("return JSON.parse('1')"));
+    h_case("json_024", 0, h_s("return JSON.parse('\"a\"')"));
+    h_case("json_025", 0, h_s("return JSON.parse('true')"));
+    h_case("json_026", 0, h_s("return JSON.parse('null')"));
+    h_case("json_027", 0, h_s("return JSON.parse('[1,2]')"));
+    h_case("json_028", 0, h_s("return JSON.parse('{\"a\":1}')"));
+    h_case("json_029", 0, h_s("return JSON.parse(' 1 ')"));
+    h_case("json_030", 0, h_s("return JSON.parse('')"));
+    h_case("json_031", 0, h_s("return JSON.parse(' ')"));
+    h_case("json_032", 0, h_s("return JSON.parse('{')"));
+    h_case("json_033", 0, h_s("return JSON.parse('[1,]')"));
+    h_case("json_034", 0, h_s("return JSON.parse('{\"a\":1,}')"));
+    h_case("json_035", 0, h_s("return JSON.parse('//c\\n1')"));
+    h_case("json_036", 0, h_s("return JSON.parse('/*c*/1')"));
+    h_case("json_037", 0, h_s("return JSON.parse('/* unterminated')"));
+    h_case("json_038", 0, h_s("return JSON.parse(\"'a'\")"));
+    h_case("json_039", 0, h_s("return JSON.parse('{a:1}')"));
+    h_case("json_040", 0, h_s("return JSON.parse('01')"));
+    h_case("json_041", 0, h_s("return JSON.parse('1.')"));
+}
+fn h_section_14() {
+    h_case("json_042", 0, h_s("return JSON.parse('.5')"));
+    h_case("json_043", 0, h_s("return JSON.parse('+1')"));
+    h_case("json_044", 0, h_s("return JSON.parse('1e')"));
+    h_case("json_045", 0, h_s("return JSON.parse('1e+')"));
+    h_case("json_046", 0, h_s("return JSON.parse('-')"));
+    h_case("json_047", 0, h_s("return JSON.parse('tru')"));
+    h_case("json_048", 0, h_s("return JSON.parse('truex')"));
+    h_case("json_049", 0, h_s("return JSON.parse('null null')"));
+    h_case("json_050", 0, h_s("return JSON.parse('[1 2]')"));
+    h_case("json_051", 0, h_s("return JSON.parse('{\"a\" 1}')"));
+    h_case("json_052", 0, h_s("return JSON.parse('{\"a\":}')"));
+    h_case("json_053", 0, h_s("return JSON.parse('\"unterminated')"));
+    h_case("json_054", 0, h_s("return JSON.parse('\"bad\\x\"')"));
+    h_case("json_055", 0, h_s("return JSON.parse('\"\\u0041\"')"));
+    h_case("json_056", 0, h_s("return JSON.parse('\"\\ud83d\\ude00\"')"));
+    h_case("json_057", 0, h_s("return JSON.parse('\"\\ud800\"')"));
+    h_case("json_058", 0, h_s("return JSON.parse('\"\\udc00\"')"));
+    h_case("json_059", 0, h_s("return JSON.parse('\"\\ud800A\"')"));
+    h_case("json_060", 0, h_s("return JSON.parse('\"a\rb\"')"));
+    h_case("json_061", 0, h_cat(h_cat(h_cat(h_cat(h_s("return JSON.parse('"), h_byte_str(239)), h_byte_str(187)), h_byte_str(191)), h_s("1')")));
+    h_case("json_062", 0, h_s("return JSON.parse('{\"a\":1,\"a\":2}')"));
+    h_case("json_063", 0, h_s("return JSON.parse(1)"));
+    h_case("json_064", 0, h_s("return JSON.parse()"));
+    h_case("json_065", 0, h_s("return JSON.parse(null)"));
+    h_case("json_066", 0, h_s("return JSON.parse(true)"));
+    h_case("json_067", 0, h_s("return JSON.parse('1', nope)"));
+    h_case("json_068", 0, h_s("return JSON.parse('1.0')"));
+    h_case("json_069", 0, h_s("return JSON.parse('-0')"));
+    h_case("json_070", 0, h_s("return JSON.parse('-0.0')"));
+    h_case("json_071", 0, h_s("return JSON.parse('1e2')"));
+    h_case("json_072", 0, h_s("return JSON.parse('4611686018427387903')"));
+    h_case("json_073", 0, h_s("return JSON.parse('4611686018427387904')"));
+    h_case("json_074", 0, h_s("return JSON.parse('-4611686018427387904')"));
+    h_case("json_075", 0, h_s("return JSON.parse('99999999999999999999')"));
+    h_case("json_076", 0, h_s("return JSON.parse('5e-324')"));
+    h_case("json_077", 0, h_s("return JSON.parse('1e999')"));
+    h_case("json_078", 0, h_s("return JSON.parse('[}')"));
+    h_case("json_079", 0, h_s("return JSON.parse('{]')"));
+    h_case("json_080", 0, h_s("return JSON.parse('\"\\u12\"')"));
+    h_case("json_081", 0, h_s("return JSON.parse('\"\\uZZZZ\"')"));
+}
+fn h_section_15() {
+    h_case("json_082", 0, h_s("return JSON.parse('[1,')"));
+    h_case("json_083", 0, h_s("return JSON.parse('{\"a\":1')"));
+    h_case("json_084", 0, h_s("return JSON.parse('nul')"));
+    h_case("json_085", 0, h_s("return JSON.parse('fals')"));
+    h_case("json_086", 0, h_s("return JSON.parse('nan')"));
+    h_case("json_087", 0, h_s("return JSON.parse('Infinity')"));
+    h_case("json_088", 0, h_s("return JSON.parse('0x10')"));
+    h_case("json_089", 0, h_s("return JSON.parse('[1]]')"));
+    h_case("json_090", 0, h_s("return JSON.parse('}')"));
+    h_case("json_091", 0, h_s("return JSON.parse(']')"));
+    h_case("json_092", 0, h_s("return JSON.parse(':')"));
+    h_case("json_093", 0, h_s("return JSON.parse(',')"));
+    h_case("json_094", 0, h_s("return JSON.parse('[1,2,]')"));
+    h_case("json_095", 0, h_s("return JSON.parse('{\"a\":[1,{\"b\":2}],\"c\":null}')"));
+    h_case("json_096", 0, h_s("return JSON.parse('[[[[1]]]]')"));
+    h_case("json_097", 0, h_s("return JSON.stringify(JSON.parse('[1,2.0,\"x\"]'))"));
+    h_case("builtins_000", 0, h_s("return String(1)"));
+    h_case("builtins_001", 0, h_s("return String(1.5)"));
+    h_case("builtins_002", 0, h_s("return String(null)"));
+    h_case("builtins_003", 0, h_s("return String(undefined)"));
+    h_case("builtins_004", 0, h_s("return String(true)"));
+    h_case("builtins_005", 0, h_s("return String([1,null,2])"));
+    h_case("builtins_006", 0, h_s("return String({})"));
+    h_case("builtins_007", 0, h_s("return String()"));
+    h_case("builtins_008", 0, h_s("return String(1e21)"));
+    h_case("builtins_009", 0, h_s("return String(0/0)"));
+    h_case("builtins_010", 0, h_s("return String(1/0)"));
+    h_case("builtins_011", 0, h_s("return String(JSON.parse('-0.0'))"));
+    h_case("builtins_012", 0, h_s("return String(123456789.123456789)"));
+    h_case("builtins_013", 0, h_s("return Number('42')"));
+    h_case("builtins_014", 0, h_s("return Number(' 42 ')"));
+    h_case("builtins_015", 0, h_s("return Number('')"));
+    h_case("builtins_016", 0, h_s("return Number('x')"));
+    h_case("builtins_017", 0, h_s("return Number(true)"));
+    h_case("builtins_018", 0, h_s("return Number(null)"));
+    h_case("builtins_019", 0, h_s("return Number([])"));
+    h_case("builtins_020", 0, h_s("return Number([5])"));
+    h_case("builtins_021", 0, h_s("return Number()"));
+    h_case("builtins_022", 0, h_s("return Number('0x10')"));
+    h_case("builtins_023", 0, h_s("return Boolean(1)"));
+}
+fn h_section_16() {
+    h_case("builtins_024", 0, h_s("return Boolean(0)"));
+    h_case("builtins_025", 0, h_s("return Boolean('')"));
+    h_case("builtins_026", 0, h_s("return Boolean('false')"));
+    h_case("builtins_027", 0, h_s("return Boolean([])"));
+    h_case("builtins_028", 0, h_s("return Boolean(null)"));
+    h_case("builtins_029", 0, h_s("return Boolean()"));
+    h_case("builtins_030", 0, h_s("return String(1,2)"));
+    h_case("builtins_031", 0, h_s("let String = 5; return String(1)"));
+    h_case("builtins_032", 0, h_s("let String = 5; return String"));
+    h_case("builtins_033", 0, h_s("return String?.(1)"));
+    h_case("builtins_034", 0, h_s("return Number('1_000')"));
+    h_case("builtins_035", 0, h_s("return Number('inf')"));
+    h_case("builtins_036", 0, h_s("return String([null,null])"));
+    h_case("builtins_037", 0, h_s("return String([[null]])"));
+    h_case("builtins_038", 0, h_s("return String([1,[2,[3]]])"));
+    h_case("builtins_039", 0, h_s("return Number('0b101')"));
+    h_case("builtins_040", 0, h_s("return Boolean('0')"));
+    h_case("builtins_041", 0, h_s("return foo(1)"));
+    h_case("builtins_042", 0, h_s("return foo(nope)"));
+    h_case("builtins_043", 0, h_s("return (1)()"));
+    h_case("builtins_044", 0, h_s("return 'x'()"));
+    h_case("builtins_045", 0, h_s("let f = 1; return f()"));
+    h_case("stmts_000", 0, h_s("let a = 1; return a"));
+    h_case("stmts_001", 0, h_s("const a = 1; return a"));
+    h_case("stmts_002", 0, h_s("var a = 1; return a"));
+    h_case("stmts_003", 0, h_s("let a = 1; let a = 2; return a"));
+    h_case("stmts_004", 0, h_s("a = 5; return a"));
+    h_case("stmts_005", 0, h_s("let a = 1; a = 2; return a"));
+    h_case("stmts_006", 0, h_s("let a = 10; a += 5; a -= 3; a *= 2; a /= 4; return a"));
+    h_case("stmts_007", 0, h_s("let a = 'x'; a += 1; return a"));
+    h_case("stmts_008", 0, h_s("let a = 1; a += 'x'; return a"));
+    h_case("stmts_009", 0, h_s("x += 1; return x"));
+    h_case("stmts_010", 0, h_s("x -= 1; return x"));
+    h_case("stmts_011", 0, h_s("x *= 2; return x"));
+    h_case("stmts_012", 0, h_s("x /= 0; return x"));
+    h_case("stmts_013", 0, h_s("x += 'a'; return x"));
+    h_case("stmts_014", 0, h_s("let a = 1; a %= 2; return a"));
+    h_case("stmts_015", 0, h_s("let a = 1; a++; return a"));
+    h_case("stmts_016", 0, h_s("let a = 1; ++a; return a"));
+    h_case("stmts_017", 0, h_s("let a;"));
+}
+fn h_section_17() {
+    h_case("stmts_018", 0, h_s("let = 1"));
+    h_case("stmts_019", 0, h_s("let 1 = 2"));
+    h_case("stmts_020", 0, h_s("const a = 1, b = 2; return a"));
+    h_case("stmts_021", 0, h_s("let a = 1 let b = 2 return a + b"));
+    h_case("stmts_022", 0, h_s("return 1 2"));
+    h_case("stmts_023", 0, h_s("1; return 2"));
+    h_case("stmts_024", 0, h_s("nope; return 2"));
+    h_case("stmts_025", 0, h_s("return 1; nope"));
+    h_case("stmts_026", 0, h_s("return 1; }"));
+    h_case("stmts_027", 0, h_s("let a = 1; a = a + 1; return a"));
+    h_case("stmts_028", 0, h_s("let a = {x:1}; a.x = 2; return a"));
+    h_case("stmts_029", 0, h_s("let a = [1]; a[0] = 2; return a"));
+    h_case("stmts_030", 0, h_s("let input = 5; return input"));
+    h_case("stmts_031", 0, h_s("input = 5; return input"));
+    h_case("stmts_032", 0, h_s("let true = 5; return true"));
+    h_case("stmts_033", 0, h_s("let true = 5; return {true}"));
+    h_case("stmts_034", 0, h_s("true = 5; return {true}"));
+    h_case("stmts_035", 0, h_s("let null = 5; return {null}"));
+    h_case("stmts_036", 0, h_s("let const = 5; return {const}"));
+    h_case("stmts_037", 0, h_s("let if = 5; return {if}"));
+    h_case("stmts_038", 0, h_s("typeof = 5; return typeof 1"));
+    h_case("stmts_039", 0, h_s("typeof = 5; return {typeof}"));
+    h_case("stmts_040", 0, h_s("else = 5; return else"));
+    h_case("stmts_041", 0, h_s("return = 5"));
+    h_case("stmts_042", 0, h_s("let f = x => x; return f"));
+    h_case("stmts_043", 0, h_s("return function(){}"));
+    h_case("stmts_044", 0, h_s("class Foo {}"));
+    h_case("stmts_045", 0, h_s("for (let i = 0;;) {}"));
+    h_case("stmts_046", 0, h_s("while (true) {}"));
+    h_case("stmts_047", 0, h_s("return new Foo()"));
+    h_case("stmts_048", 0, h_s("let a = 1; { let a = 2; } return a"));
+    h_case("stmts_049", 0, h_s("{ let a = 5; } return a"));
+    h_case("stmts_050", 0, h_s("let a = 1; { a = 2; } return a"));
+    h_case("ifblock_000", 0, h_s("if (true) return 1; return 2"));
+    h_case("ifblock_001", 0, h_s("if (false) return 1; return 2"));
+    h_case("ifblock_002", 0, h_s("if (false) return 1; else return 2"));
+    h_case("ifblock_003", 0, h_s("if (0) return 1; else return 2"));
+    h_case("ifblock_004", 0, h_s("if ('x') return 1; else return 2"));
+    h_case("ifblock_005", 0, h_s("if (true) { let a = 5; } return a"));
+    h_case("ifblock_006", 0, h_s("{ let a = 5; return a; }"));
+}
+fn h_section_18() {
+    h_case("ifblock_007", 0, h_s("{ return 1; } return 2"));
+    h_case("ifblock_008", 0, h_s("if (true) if (false) return 1; else return 2"));
+    h_case("ifblock_009", 0, h_s("if (false) if (true) return 1; else return 2; return 3"));
+    h_case("ifblock_010", 0, h_s("else return 1"));
+    h_case("ifblock_011", 0, h_s("if true return 1"));
+    h_case("ifblock_012", 0, h_s("if (true) else return 1"));
+    h_case("ifblock_013", 0, h_s("if (true) {} return 3"));
+    h_case("ifblock_014", 0, h_s("if (true) { return 1; } else { return 2; }"));
+    h_case("ifblock_015", 0, h_s("{ { { return 7; } } }"));
+    h_case("ifblock_016", 0, h_s("{ return 1;"));
+    h_case("ifblock_017", 0, h_s("if (true) { return 1;"));
+    h_case("ifblock_018", 0, h_s("if (nope) return 1"));
+    h_case("ifblock_019", 0, h_s("if (true) return 1; else if (true) return 2; else return 3"));
+    h_case("ifblock_020", 0, h_s("if (false) return 1; else if (true) return 2; else return 3"));
+    h_case("ifblock_021", 0, h_s("let a = 0; if (true) a = 1; else a = 2; return a"));
+    h_case("ifblock_022", 0, h_s("if (true) { if (false) { return 1; } return 2; }"));
+    h_case("ifblock_023", 0, h_s(";;;if (true);;;return 1"));
+    h_case("ifblock_024", 0, h_s("if (true) ; return 1"));
+    h_case("ifblock_025", 0, h_s("if (false) ; else return 2"));
+    h_case("ifblock_026", 0, h_s("{;}"));
+    h_case("ifblock_027", 0, h_s("{{}} return 1"));
+    h_case("errors_000", 0, h_s("@"));
+    h_case("errors_001", 0, h_s("#"));
+    h_case("errors_002", 0, h_s("\\"));
+    h_case("errors_003", 0, h_s("return @"));
+    h_case("errors_004", 0, h_s("return 1 +"));
+    h_case("errors_005", 0, h_s("return (1"));
+    h_case("errors_006", 0, h_s("return 1)"));
+    h_case("errors_007", 0, h_s("return [1"));
+    h_case("errors_008", 0, h_s("return {a:1"));
+    h_case("errors_009", 0, h_s("return a."));
+    h_case("errors_010", 0, h_s("return a?."));
+    h_case("errors_011", 0, h_s("return a?.()"));
+    h_case("errors_012", 0, h_s("return a["));
+    h_case("errors_013", 0, h_s("return a[1"));
+    h_case("errors_014", 0, h_s("return f("));
+    h_case("errors_015", 0, h_s("return f(1,"));
+    h_case("errors_016", 0, h_s("return f(,)"));
+    h_case("errors_017", 0, h_s("return ? 1"));
+    h_case("errors_018", 0, h_s("return 1 ? 2"));
+}
+fn h_section_19() {
+    h_case("errors_019", 0, h_s("return 1 ? 2 :"));
+    h_case("errors_020", 0, h_s("return :"));
+    h_case("errors_021", 0, h_s("return ,"));
+    h_case("errors_022", 0, h_s("return ..."));
+    h_case("errors_023", 0, h_s("return =>"));
+    h_case("errors_024", 0, h_s("let a = ;"));
+    h_case("errors_025", 0, h_s("if () return 1"));
+    h_case("errors_026", 0, h_s("return 'unterminated"));
+    h_case("errors_027", 0, h_s("return `unterminated"));
+    h_case("errors_028", 0, h_s("return `${1`"));
+    h_case("errors_029", 0, h_s("return 1e+"));
+    h_case("errors_030", 0, h_s("return '\\ud800'"));
+    h_case("errors_031", 0, h_s("return '\\udc00'"));
+    h_case("errors_032", 0, h_s("return '\\uD83D\\uDE00'"));
+    h_case("errors_033", 0, h_s("return nope1 + nope2"));
+    h_case("errors_034", 0, h_s("return nope1 < nope2"));
+    h_case("errors_035", 0, h_s("return [nope1, nope2]"));
+    h_case("errors_036", 0, h_s("return {a: nope1, b: nope2}"));
+    h_case("errors_037", 0, h_s("return nope.x"));
+    h_case("errors_038", 0, h_s("let a = nope; return a"));
+    h_case("errors_039", 0, h_s("a = nope; return a"));
+    h_case("errors_040", 0, h_s("a += nope; return a"));
+    h_case("errors_041", 0, h_s("return Math.max(nope)"));
+    h_case("errors_042", 0, h_s("return JSON.stringify(nope)"));
+    h_case("errors_043", 0, h_s("return `${nope}`"));
+    h_case("errors_044", 0, h_s("if (nope) return 1; return 2"));
+    h_case("errors_045", 0, h_s("return 1; return nope"));
+    h_case("errors_046", 0, h_s("nope"));
+    h_case("errors_047", 0, h_s("return -nope"));
+    h_case("errors_048", 0, h_s("return !nope"));
+    h_case("errors_049", 0, h_s("return nope ? 1 : 2"));
+    h_case("errors_050", 0, h_s("return true ? nope : 2"));
+    h_case("errors_051", 0, h_s("return [1, nope, 3]"));
+    h_case("misc_000", 0, h_s("return '\\v5\\v' * 1"));
+    h_case("misc_001", 0, h_s("return '5\\v' * 1"));
+    h_case("misc_002", 0, h_s("return '\\f5\\f' * 1"));
+    h_case("misc_003", 0, h_s("return '5\\n' * 1"));
+    h_case("misc_004", 0, h_cat(h_cat(h_cat(h_s("return '"), h_byte_str(194)), h_byte_str(160)), h_s("5' * 1")));
+    h_case("misc_005", 0, h_s("return Number('  0x1p4 ')"));
+    h_case("misc_006", 0, h_s("return '0x1.8p1' * 1"));
+}
+fn h_section_20() {
+    h_case("misc_007", 0, h_s("return '1e5_0' * 1"));
+    h_case("misc_008", 0, h_s("return '_1' * 1"));
+    h_case("misc_009", 0, h_s("return '1_' * 1"));
+    h_case("misc_010", 0, h_s("return JSON.stringify({2:'b',1:'a'})"));
+    h_case("misc_011", 0, h_s("return `${ {a:{b:1}}.a.b }`"));
+    h_case("misc_012", 0, h_s("return true ? .5 : 2"));
+    h_case("misc_013", 0, h_s("return (1).toString"));
+    h_case("misc_014", 0, h_s("return 1 .toString"));
+    h_case("misc_015", 0, h_s("return 'abc'[1.5]"));
+    h_case("misc_016", 0, h_s("return {a:1}[true]"));
+    h_case("misc_017", 0, h_s("a += nope; return a"));
+    h_case("misc_018", 0, h_s("return JSON.parse('\\\"\\\\ud800\\\\ud800\\\"')"));
+    h_case("misc_019", 0, h_s("return JSON.parse('\\\"\\\\u0000\\\\u001f\\\"')"));
+    h_case("misc_020", 0, h_s("return [3,1,2].length + 'abc'.length"));
+    h_case("misc_021", 0, h_s("let o = {a:1}; return o.a + o['a']"));
+    h_case("misc_022", 0, h_s("return typeof Math"));
+    h_case("misc_023", 0, h_s("return typeof JSON"));
+    h_case("misc_024", 0, h_s("return Math"));
+    h_case("misc_025", 0, h_s("return JSON"));
+    h_case("misc_026", 0, h_s("return String"));
+    h_case("misc_027", 0, h_s("return Number"));
+    h_case("misc_028", 0, h_s("return Boolean"));
+    h_case("misc_029", 29, h_s("return input.state.count + input.items[1].id"));
+    h_case("inputs_000", 0, h_s("return input"));
+    h_case("inputs_001", 0, h_s("return typeof input"));
+    h_case("inputs_002", 0, h_s("return String(input)"));
+    h_case("inputs_003", 0, h_s("return JSON.stringify(input)"));
+    h_case("inputs_004", 0, h_s("return input + 1"));
+    h_case("inputs_005", 0, h_s("return input * 2"));
+    h_case("inputs_006", 0, h_s("return !input"));
+    h_case("inputs_007", 0, h_s("return input === input"));
+    h_case("inputs_008", 0, h_s("return input?.length"));
+    h_case("inputs_009", 0, h_s("return input[0]"));
+    h_case("inputs_010", 0, h_s("return input?.[0]"));
+    h_case("inputs_011", 0, h_s("return input ?? 'dflt'"));
+    h_case("inputs_012", 0, h_s("return Boolean(input)"));
+    h_case("inputs_013", 0, h_s("return Number(input)"));
+    h_case("inputs_014", 1, h_s("return input"));
+    h_case("inputs_015", 1, h_s("return typeof input"));
+    h_case("inputs_016", 1, h_s("return String(input)"));
+}
+fn h_section_21() {
+    h_case("inputs_017", 1, h_s("return JSON.stringify(input)"));
+    h_case("inputs_018", 1, h_s("return input + 1"));
+    h_case("inputs_019", 1, h_s("return input * 2"));
+    h_case("inputs_020", 1, h_s("return !input"));
+    h_case("inputs_021", 1, h_s("return input === input"));
+    h_case("inputs_022", 1, h_s("return input?.length"));
+    h_case("inputs_023", 1, h_s("return input[0]"));
+    h_case("inputs_024", 1, h_s("return input?.[0]"));
+    h_case("inputs_025", 1, h_s("return input ?? 'dflt'"));
+    h_case("inputs_026", 1, h_s("return Boolean(input)"));
+    h_case("inputs_027", 1, h_s("return Number(input)"));
+    h_case("inputs_028", 2, h_s("return input"));
+    h_case("inputs_029", 2, h_s("return typeof input"));
+    h_case("inputs_030", 2, h_s("return String(input)"));
+    h_case("inputs_031", 2, h_s("return JSON.stringify(input)"));
+    h_case("inputs_032", 2, h_s("return input + 1"));
+    h_case("inputs_033", 2, h_s("return input * 2"));
+    h_case("inputs_034", 2, h_s("return !input"));
+    h_case("inputs_035", 2, h_s("return input === input"));
+    h_case("inputs_036", 2, h_s("return input?.length"));
+    h_case("inputs_037", 2, h_s("return input[0]"));
+    h_case("inputs_038", 2, h_s("return input?.[0]"));
+    h_case("inputs_039", 2, h_s("return input ?? 'dflt'"));
+    h_case("inputs_040", 2, h_s("return Boolean(input)"));
+    h_case("inputs_041", 2, h_s("return Number(input)"));
+    h_case("inputs_042", 3, h_s("return input"));
+    h_case("inputs_043", 3, h_s("return typeof input"));
+    h_case("inputs_044", 3, h_s("return String(input)"));
+    h_case("inputs_045", 3, h_s("return JSON.stringify(input)"));
+    h_case("inputs_046", 3, h_s("return input + 1"));
+    h_case("inputs_047", 3, h_s("return input * 2"));
+    h_case("inputs_048", 3, h_s("return !input"));
+    h_case("inputs_049", 3, h_s("return input === input"));
+    h_case("inputs_050", 3, h_s("return input?.length"));
+    h_case("inputs_051", 3, h_s("return input[0]"));
+    h_case("inputs_052", 3, h_s("return input?.[0]"));
+    h_case("inputs_053", 3, h_s("return input ?? 'dflt'"));
+    h_case("inputs_054", 3, h_s("return Boolean(input)"));
+    h_case("inputs_055", 3, h_s("return Number(input)"));
+    h_case("inputs_056", 4, h_s("return input"));
+}
+fn h_section_22() {
+    h_case("inputs_057", 4, h_s("return typeof input"));
+    h_case("inputs_058", 4, h_s("return String(input)"));
+    h_case("inputs_059", 4, h_s("return JSON.stringify(input)"));
+    h_case("inputs_060", 4, h_s("return input + 1"));
+    h_case("inputs_061", 4, h_s("return input * 2"));
+    h_case("inputs_062", 4, h_s("return !input"));
+    h_case("inputs_063", 4, h_s("return input === input"));
+    h_case("inputs_064", 4, h_s("return input?.length"));
+    h_case("inputs_065", 4, h_s("return input[0]"));
+    h_case("inputs_066", 4, h_s("return input?.[0]"));
+    h_case("inputs_067", 4, h_s("return input ?? 'dflt'"));
+    h_case("inputs_068", 4, h_s("return Boolean(input)"));
+    h_case("inputs_069", 4, h_s("return Number(input)"));
+    h_case("inputs_070", 5, h_s("return input"));
+    h_case("inputs_071", 5, h_s("return typeof input"));
+    h_case("inputs_072", 5, h_s("return String(input)"));
+    h_case("inputs_073", 5, h_s("return JSON.stringify(input)"));
+    h_case("inputs_074", 5, h_s("return input + 1"));
+    h_case("inputs_075", 5, h_s("return input * 2"));
+    h_case("inputs_076", 5, h_s("return !input"));
+    h_case("inputs_077", 5, h_s("return input === input"));
+    h_case("inputs_078", 5, h_s("return input?.length"));
+    h_case("inputs_079", 5, h_s("return input[0]"));
+    h_case("inputs_080", 5, h_s("return input?.[0]"));
+    h_case("inputs_081", 5, h_s("return input ?? 'dflt'"));
+    h_case("inputs_082", 5, h_s("return Boolean(input)"));
+    h_case("inputs_083", 5, h_s("return Number(input)"));
+    h_case("inputs_084", 6, h_s("return input"));
+    h_case("inputs_085", 6, h_s("return typeof input"));
+    h_case("inputs_086", 6, h_s("return String(input)"));
+    h_case("inputs_087", 6, h_s("return JSON.stringify(input)"));
+    h_case("inputs_088", 6, h_s("return input + 1"));
+    h_case("inputs_089", 6, h_s("return input * 2"));
+    h_case("inputs_090", 6, h_s("return !input"));
+    h_case("inputs_091", 6, h_s("return input === input"));
+    h_case("inputs_092", 6, h_s("return input?.length"));
+    h_case("inputs_093", 6, h_s("return input[0]"));
+    h_case("inputs_094", 6, h_s("return input?.[0]"));
+    h_case("inputs_095", 6, h_s("return input ?? 'dflt'"));
+    h_case("inputs_096", 6, h_s("return Boolean(input)"));
+}
+fn h_section_23() {
+    h_case("inputs_097", 6, h_s("return Number(input)"));
+    h_case("inputs_098", 7, h_s("return input"));
+    h_case("inputs_099", 7, h_s("return typeof input"));
+    h_case("inputs_100", 7, h_s("return String(input)"));
+    h_case("inputs_101", 7, h_s("return JSON.stringify(input)"));
+    h_case("inputs_102", 7, h_s("return input + 1"));
+    h_case("inputs_103", 7, h_s("return input * 2"));
+    h_case("inputs_104", 7, h_s("return !input"));
+    h_case("inputs_105", 7, h_s("return input === input"));
+    h_case("inputs_106", 7, h_s("return input?.length"));
+    h_case("inputs_107", 7, h_s("return input[0]"));
+    h_case("inputs_108", 7, h_s("return input?.[0]"));
+    h_case("inputs_109", 7, h_s("return input ?? 'dflt'"));
+    h_case("inputs_110", 7, h_s("return Boolean(input)"));
+    h_case("inputs_111", 7, h_s("return Number(input)"));
+    h_case("inputs_112", 8, h_s("return input"));
+    h_case("inputs_113", 8, h_s("return typeof input"));
+    h_case("inputs_114", 8, h_s("return String(input)"));
+    h_case("inputs_115", 8, h_s("return JSON.stringify(input)"));
+    h_case("inputs_116", 8, h_s("return input + 1"));
+    h_case("inputs_117", 8, h_s("return input * 2"));
+    h_case("inputs_118", 8, h_s("return !input"));
+    h_case("inputs_119", 8, h_s("return input === input"));
+    h_case("inputs_120", 8, h_s("return input?.length"));
+    h_case("inputs_121", 8, h_s("return input[0]"));
+    h_case("inputs_122", 8, h_s("return input?.[0]"));
+    h_case("inputs_123", 8, h_s("return input ?? 'dflt'"));
+    h_case("inputs_124", 8, h_s("return Boolean(input)"));
+    h_case("inputs_125", 8, h_s("return Number(input)"));
+    h_case("inputs_126", 9, h_s("return input"));
+    h_case("inputs_127", 9, h_s("return typeof input"));
+    h_case("inputs_128", 9, h_s("return String(input)"));
+    h_case("inputs_129", 9, h_s("return JSON.stringify(input)"));
+    h_case("inputs_130", 9, h_s("return input + 1"));
+    h_case("inputs_131", 9, h_s("return input * 2"));
+    h_case("inputs_132", 9, h_s("return !input"));
+    h_case("inputs_133", 9, h_s("return input === input"));
+    h_case("inputs_134", 9, h_s("return input?.length"));
+    h_case("inputs_135", 9, h_s("return input[0]"));
+    h_case("inputs_136", 9, h_s("return input?.[0]"));
+}
+fn h_section_24() {
+    h_case("inputs_137", 9, h_s("return input ?? 'dflt'"));
+    h_case("inputs_138", 9, h_s("return Boolean(input)"));
+    h_case("inputs_139", 9, h_s("return Number(input)"));
+    h_case("inputs_140", 10, h_s("return input"));
+    h_case("inputs_141", 10, h_s("return typeof input"));
+    h_case("inputs_142", 10, h_s("return String(input)"));
+    h_case("inputs_143", 10, h_s("return JSON.stringify(input)"));
+    h_case("inputs_144", 10, h_s("return input + 1"));
+    h_case("inputs_145", 10, h_s("return input * 2"));
+    h_case("inputs_146", 10, h_s("return !input"));
+    h_case("inputs_147", 10, h_s("return input === input"));
+    h_case("inputs_148", 10, h_s("return input?.length"));
+    h_case("inputs_149", 10, h_s("return input[0]"));
+    h_case("inputs_150", 10, h_s("return input?.[0]"));
+    h_case("inputs_151", 10, h_s("return input ?? 'dflt'"));
+    h_case("inputs_152", 10, h_s("return Boolean(input)"));
+    h_case("inputs_153", 10, h_s("return Number(input)"));
+    h_case("inputs_154", 11, h_s("return input"));
+    h_case("inputs_155", 11, h_s("return typeof input"));
+    h_case("inputs_156", 11, h_s("return String(input)"));
+    h_case("inputs_157", 11, h_s("return JSON.stringify(input)"));
+    h_case("inputs_158", 11, h_s("return input + 1"));
+    h_case("inputs_159", 11, h_s("return input * 2"));
+    h_case("inputs_160", 11, h_s("return !input"));
+    h_case("inputs_161", 11, h_s("return input === input"));
+    h_case("inputs_162", 11, h_s("return input?.length"));
+    h_case("inputs_163", 11, h_s("return input[0]"));
+    h_case("inputs_164", 11, h_s("return input?.[0]"));
+    h_case("inputs_165", 11, h_s("return input ?? 'dflt'"));
+    h_case("inputs_166", 11, h_s("return Boolean(input)"));
+    h_case("inputs_167", 11, h_s("return Number(input)"));
+    h_case("inputs_168", 12, h_s("return input"));
+    h_case("inputs_169", 12, h_s("return typeof input"));
+    h_case("inputs_170", 12, h_s("return String(input)"));
+    h_case("inputs_171", 12, h_s("return JSON.stringify(input)"));
+    h_case("inputs_172", 12, h_s("return input + 1"));
+    h_case("inputs_173", 12, h_s("return input * 2"));
+    h_case("inputs_174", 12, h_s("return !input"));
+    h_case("inputs_175", 12, h_s("return input === input"));
+    h_case("inputs_176", 12, h_s("return input?.length"));
+}
+fn h_section_25() {
+    h_case("inputs_177", 12, h_s("return input[0]"));
+    h_case("inputs_178", 12, h_s("return input?.[0]"));
+    h_case("inputs_179", 12, h_s("return input ?? 'dflt'"));
+    h_case("inputs_180", 12, h_s("return Boolean(input)"));
+    h_case("inputs_181", 12, h_s("return Number(input)"));
+    h_case("inputs_182", 13, h_s("return input"));
+    h_case("inputs_183", 13, h_s("return typeof input"));
+    h_case("inputs_184", 13, h_s("return String(input)"));
+    h_case("inputs_185", 13, h_s("return JSON.stringify(input)"));
+    h_case("inputs_186", 13, h_s("return input + 1"));
+    h_case("inputs_187", 13, h_s("return input * 2"));
+    h_case("inputs_188", 13, h_s("return !input"));
+    h_case("inputs_189", 13, h_s("return input === input"));
+    h_case("inputs_190", 13, h_s("return input?.length"));
+    h_case("inputs_191", 13, h_s("return input[0]"));
+    h_case("inputs_192", 13, h_s("return input?.[0]"));
+    h_case("inputs_193", 13, h_s("return input ?? 'dflt'"));
+    h_case("inputs_194", 13, h_s("return Boolean(input)"));
+    h_case("inputs_195", 13, h_s("return Number(input)"));
+    h_case("inputs_196", 14, h_s("return input"));
+    h_case("inputs_197", 14, h_s("return typeof input"));
+    h_case("inputs_198", 14, h_s("return String(input)"));
+    h_case("inputs_199", 14, h_s("return JSON.stringify(input)"));
+    h_case("inputs_200", 14, h_s("return input + 1"));
+    h_case("inputs_201", 14, h_s("return input * 2"));
+    h_case("inputs_202", 14, h_s("return !input"));
+    h_case("inputs_203", 14, h_s("return input === input"));
+    h_case("inputs_204", 14, h_s("return input?.length"));
+    h_case("inputs_205", 14, h_s("return input[0]"));
+    h_case("inputs_206", 14, h_s("return input?.[0]"));
+    h_case("inputs_207", 14, h_s("return input ?? 'dflt'"));
+    h_case("inputs_208", 14, h_s("return Boolean(input)"));
+    h_case("inputs_209", 14, h_s("return Number(input)"));
+    h_case("inputs_210", 15, h_s("return input"));
+    h_case("inputs_211", 15, h_s("return typeof input"));
+    h_case("inputs_212", 15, h_s("return String(input)"));
+    h_case("inputs_213", 15, h_s("return JSON.stringify(input)"));
+    h_case("inputs_214", 15, h_s("return input + 1"));
+    h_case("inputs_215", 15, h_s("return input * 2"));
+    h_case("inputs_216", 15, h_s("return !input"));
+}
+fn h_section_26() {
+    h_case("inputs_217", 15, h_s("return input === input"));
+    h_case("inputs_218", 15, h_s("return input?.length"));
+    h_case("inputs_219", 15, h_s("return input[0]"));
+    h_case("inputs_220", 15, h_s("return input?.[0]"));
+    h_case("inputs_221", 15, h_s("return input ?? 'dflt'"));
+    h_case("inputs_222", 15, h_s("return Boolean(input)"));
+    h_case("inputs_223", 15, h_s("return Number(input)"));
+    h_case("inputs_224", 16, h_s("return input"));
+    h_case("inputs_225", 16, h_s("return typeof input"));
+    h_case("inputs_226", 16, h_s("return String(input)"));
+    h_case("inputs_227", 16, h_s("return JSON.stringify(input)"));
+    h_case("inputs_228", 16, h_s("return input + 1"));
+    h_case("inputs_229", 16, h_s("return input * 2"));
+    h_case("inputs_230", 16, h_s("return !input"));
+    h_case("inputs_231", 16, h_s("return input === input"));
+    h_case("inputs_232", 16, h_s("return input?.length"));
+    h_case("inputs_233", 16, h_s("return input[0]"));
+    h_case("inputs_234", 16, h_s("return input?.[0]"));
+    h_case("inputs_235", 16, h_s("return input ?? 'dflt'"));
+    h_case("inputs_236", 16, h_s("return Boolean(input)"));
+    h_case("inputs_237", 16, h_s("return Number(input)"));
+    h_case("inputs_238", 17, h_s("return input"));
+    h_case("inputs_239", 17, h_s("return typeof input"));
+    h_case("inputs_240", 17, h_s("return String(input)"));
+    h_case("inputs_241", 17, h_s("return JSON.stringify(input)"));
+    h_case("inputs_242", 17, h_s("return input + 1"));
+    h_case("inputs_243", 17, h_s("return input * 2"));
+    h_case("inputs_244", 17, h_s("return !input"));
+    h_case("inputs_245", 17, h_s("return input === input"));
+    h_case("inputs_246", 17, h_s("return input?.length"));
+    h_case("inputs_247", 17, h_s("return input[0]"));
+    h_case("inputs_248", 17, h_s("return input?.[0]"));
+    h_case("inputs_249", 17, h_s("return input ?? 'dflt'"));
+    h_case("inputs_250", 17, h_s("return Boolean(input)"));
+    h_case("inputs_251", 17, h_s("return Number(input)"));
+    h_case("inputs_252", 18, h_s("return input"));
+    h_case("inputs_253", 18, h_s("return typeof input"));
+    h_case("inputs_254", 18, h_s("return String(input)"));
+    h_case("inputs_255", 18, h_s("return JSON.stringify(input)"));
+    h_case("inputs_256", 18, h_s("return input + 1"));
+}
+fn h_section_27() {
+    h_case("inputs_257", 18, h_s("return input * 2"));
+    h_case("inputs_258", 18, h_s("return !input"));
+    h_case("inputs_259", 18, h_s("return input === input"));
+    h_case("inputs_260", 18, h_s("return input?.length"));
+    h_case("inputs_261", 18, h_s("return input[0]"));
+    h_case("inputs_262", 18, h_s("return input?.[0]"));
+    h_case("inputs_263", 18, h_s("return input ?? 'dflt'"));
+    h_case("inputs_264", 18, h_s("return Boolean(input)"));
+    h_case("inputs_265", 18, h_s("return Number(input)"));
+    h_case("inputs_266", 19, h_s("return input"));
+    h_case("inputs_267", 19, h_s("return typeof input"));
+    h_case("inputs_268", 19, h_s("return String(input)"));
+    h_case("inputs_269", 19, h_s("return JSON.stringify(input)"));
+    h_case("inputs_270", 19, h_s("return input + 1"));
+    h_case("inputs_271", 19, h_s("return input * 2"));
+    h_case("inputs_272", 19, h_s("return !input"));
+    h_case("inputs_273", 19, h_s("return input === input"));
+    h_case("inputs_274", 19, h_s("return input?.length"));
+    h_case("inputs_275", 19, h_s("return input[0]"));
+    h_case("inputs_276", 19, h_s("return input?.[0]"));
+    h_case("inputs_277", 19, h_s("return input ?? 'dflt'"));
+    h_case("inputs_278", 19, h_s("return Boolean(input)"));
+    h_case("inputs_279", 19, h_s("return Number(input)"));
+    h_case("inputs_280", 20, h_s("return input"));
+    h_case("inputs_281", 20, h_s("return typeof input"));
+    h_case("inputs_282", 20, h_s("return String(input)"));
+    h_case("inputs_283", 20, h_s("return JSON.stringify(input)"));
+    h_case("inputs_284", 20, h_s("return input + 1"));
+    h_case("inputs_285", 20, h_s("return input * 2"));
+    h_case("inputs_286", 20, h_s("return !input"));
+    h_case("inputs_287", 20, h_s("return input === input"));
+    h_case("inputs_288", 20, h_s("return input?.length"));
+    h_case("inputs_289", 20, h_s("return input[0]"));
+    h_case("inputs_290", 20, h_s("return input?.[0]"));
+    h_case("inputs_291", 20, h_s("return input ?? 'dflt'"));
+    h_case("inputs_292", 20, h_s("return Boolean(input)"));
+    h_case("inputs_293", 20, h_s("return Number(input)"));
+    h_case("inputs_294", 21, h_s("return input"));
+    h_case("inputs_295", 21, h_s("return typeof input"));
+    h_case("inputs_296", 21, h_s("return String(input)"));
+}
+fn h_section_28() {
+    h_case("inputs_297", 21, h_s("return JSON.stringify(input)"));
+    h_case("inputs_298", 21, h_s("return input + 1"));
+    h_case("inputs_299", 21, h_s("return input * 2"));
+    h_case("inputs_300", 21, h_s("return !input"));
+    h_case("inputs_301", 21, h_s("return input === input"));
+    h_case("inputs_302", 21, h_s("return input?.length"));
+    h_case("inputs_303", 21, h_s("return input[0]"));
+    h_case("inputs_304", 21, h_s("return input?.[0]"));
+    h_case("inputs_305", 21, h_s("return input ?? 'dflt'"));
+    h_case("inputs_306", 21, h_s("return Boolean(input)"));
+    h_case("inputs_307", 21, h_s("return Number(input)"));
+    h_case("inputs_308", 22, h_s("return input"));
+    h_case("inputs_309", 22, h_s("return typeof input"));
+    h_case("inputs_310", 22, h_s("return String(input)"));
+    h_case("inputs_311", 22, h_s("return JSON.stringify(input)"));
+    h_case("inputs_312", 22, h_s("return input + 1"));
+    h_case("inputs_313", 22, h_s("return input * 2"));
+    h_case("inputs_314", 22, h_s("return !input"));
+    h_case("inputs_315", 22, h_s("return input === input"));
+    h_case("inputs_316", 22, h_s("return input?.length"));
+    h_case("inputs_317", 22, h_s("return input[0]"));
+    h_case("inputs_318", 22, h_s("return input?.[0]"));
+    h_case("inputs_319", 22, h_s("return input ?? 'dflt'"));
+    h_case("inputs_320", 22, h_s("return Boolean(input)"));
+    h_case("inputs_321", 22, h_s("return Number(input)"));
+    h_case("inputs_322", 23, h_s("return input"));
+    h_case("inputs_323", 23, h_s("return typeof input"));
+    h_case("inputs_324", 23, h_s("return String(input)"));
+    h_case("inputs_325", 23, h_s("return JSON.stringify(input)"));
+    h_case("inputs_326", 23, h_s("return input + 1"));
+    h_case("inputs_327", 23, h_s("return input * 2"));
+    h_case("inputs_328", 23, h_s("return !input"));
+    h_case("inputs_329", 23, h_s("return input === input"));
+    h_case("inputs_330", 23, h_s("return input?.length"));
+    h_case("inputs_331", 23, h_s("return input[0]"));
+    h_case("inputs_332", 23, h_s("return input?.[0]"));
+    h_case("inputs_333", 23, h_s("return input ?? 'dflt'"));
+    h_case("inputs_334", 23, h_s("return Boolean(input)"));
+    h_case("inputs_335", 23, h_s("return Number(input)"));
+    h_case("inputs_336", 24, h_s("return input"));
+}
+fn h_section_29() {
+    h_case("inputs_337", 24, h_s("return typeof input"));
+    h_case("inputs_338", 24, h_s("return String(input)"));
+    h_case("inputs_339", 24, h_s("return JSON.stringify(input)"));
+    h_case("inputs_340", 24, h_s("return input + 1"));
+    h_case("inputs_341", 24, h_s("return input * 2"));
+    h_case("inputs_342", 24, h_s("return !input"));
+    h_case("inputs_343", 24, h_s("return input === input"));
+    h_case("inputs_344", 24, h_s("return input?.length"));
+    h_case("inputs_345", 24, h_s("return input[0]"));
+    h_case("inputs_346", 24, h_s("return input?.[0]"));
+    h_case("inputs_347", 24, h_s("return input ?? 'dflt'"));
+    h_case("inputs_348", 24, h_s("return Boolean(input)"));
+    h_case("inputs_349", 24, h_s("return Number(input)"));
+    h_case("inputs_350", 25, h_s("return input"));
+    h_case("inputs_351", 25, h_s("return typeof input"));
+    h_case("inputs_352", 25, h_s("return String(input)"));
+    h_case("inputs_353", 25, h_s("return JSON.stringify(input)"));
+    h_case("inputs_354", 25, h_s("return input + 1"));
+    h_case("inputs_355", 25, h_s("return input * 2"));
+    h_case("inputs_356", 25, h_s("return !input"));
+    h_case("inputs_357", 25, h_s("return input === input"));
+    h_case("inputs_358", 25, h_s("return input?.length"));
+    h_case("inputs_359", 25, h_s("return input[0]"));
+    h_case("inputs_360", 25, h_s("return input?.[0]"));
+    h_case("inputs_361", 25, h_s("return input ?? 'dflt'"));
+    h_case("inputs_362", 25, h_s("return Boolean(input)"));
+    h_case("inputs_363", 25, h_s("return Number(input)"));
+    h_case("inputs_364", 26, h_s("return input"));
+    h_case("inputs_365", 26, h_s("return typeof input"));
+    h_case("inputs_366", 26, h_s("return String(input)"));
+    h_case("inputs_367", 26, h_s("return JSON.stringify(input)"));
+    h_case("inputs_368", 26, h_s("return input + 1"));
+    h_case("inputs_369", 26, h_s("return input * 2"));
+    h_case("inputs_370", 26, h_s("return !input"));
+    h_case("inputs_371", 26, h_s("return input === input"));
+    h_case("inputs_372", 26, h_s("return input?.length"));
+    h_case("inputs_373", 26, h_s("return input[0]"));
+    h_case("inputs_374", 26, h_s("return input?.[0]"));
+    h_case("inputs_375", 26, h_s("return input ?? 'dflt'"));
+    h_case("inputs_376", 26, h_s("return Boolean(input)"));
+}
+fn h_section_30() {
+    h_case("inputs_377", 26, h_s("return Number(input)"));
+    h_case("inputs_378", 27, h_s("return input"));
+    h_case("inputs_379", 27, h_s("return typeof input"));
+    h_case("inputs_380", 27, h_s("return String(input)"));
+    h_case("inputs_381", 27, h_s("return JSON.stringify(input)"));
+    h_case("inputs_382", 27, h_s("return input + 1"));
+    h_case("inputs_383", 27, h_s("return input * 2"));
+    h_case("inputs_384", 27, h_s("return !input"));
+    h_case("inputs_385", 27, h_s("return input === input"));
+    h_case("inputs_386", 27, h_s("return input?.length"));
+    h_case("inputs_387", 27, h_s("return input[0]"));
+    h_case("inputs_388", 27, h_s("return input?.[0]"));
+    h_case("inputs_389", 27, h_s("return input ?? 'dflt'"));
+    h_case("inputs_390", 27, h_s("return Boolean(input)"));
+    h_case("inputs_391", 27, h_s("return Number(input)"));
+    h_case("inputs_392", 28, h_s("return input"));
+    h_case("inputs_393", 28, h_s("return typeof input"));
+    h_case("inputs_394", 28, h_s("return String(input)"));
+    h_case("inputs_395", 28, h_s("return JSON.stringify(input)"));
+    h_case("inputs_396", 28, h_s("return input + 1"));
+    h_case("inputs_397", 28, h_s("return input * 2"));
+    h_case("inputs_398", 28, h_s("return !input"));
+    h_case("inputs_399", 28, h_s("return input === input"));
+    h_case("inputs_400", 28, h_s("return input?.length"));
+    h_case("inputs_401", 28, h_s("return input[0]"));
+    h_case("inputs_402", 28, h_s("return input?.[0]"));
+    h_case("inputs_403", 28, h_s("return input ?? 'dflt'"));
+    h_case("inputs_404", 28, h_s("return Boolean(input)"));
+    h_case("inputs_405", 28, h_s("return Number(input)"));
+    h_case("inputs_406", 29, h_s("return input"));
+    h_case("inputs_407", 29, h_s("return typeof input"));
+    h_case("inputs_408", 29, h_s("return String(input)"));
+    h_case("inputs_409", 29, h_s("return JSON.stringify(input)"));
+    h_case("inputs_410", 29, h_s("return input + 1"));
+    h_case("inputs_411", 29, h_s("return input * 2"));
+    h_case("inputs_412", 29, h_s("return !input"));
+    h_case("inputs_413", 29, h_s("return input === input"));
+    h_case("inputs_414", 29, h_s("return input?.length"));
+    h_case("inputs_415", 29, h_s("return input[0]"));
+    h_case("inputs_416", 29, h_s("return input?.[0]"));
+}
+fn h_section_31() {
+    h_case("inputs_417", 29, h_s("return input ?? 'dflt'"));
+    h_case("inputs_418", 29, h_s("return Boolean(input)"));
+    h_case("inputs_419", 29, h_s("return Number(input)"));
+    h_case("inputs_420", 30, h_s("return input"));
+    h_case("inputs_421", 30, h_s("return typeof input"));
+    h_case("inputs_422", 30, h_s("return String(input)"));
+    h_case("inputs_423", 30, h_s("return JSON.stringify(input)"));
+    h_case("inputs_424", 30, h_s("return input + 1"));
+    h_case("inputs_425", 30, h_s("return input * 2"));
+    h_case("inputs_426", 30, h_s("return !input"));
+    h_case("inputs_427", 30, h_s("return input === input"));
+    h_case("inputs_428", 30, h_s("return input?.length"));
+    h_case("inputs_429", 30, h_s("return input[0]"));
+    h_case("inputs_430", 30, h_s("return input?.[0]"));
+    h_case("inputs_431", 30, h_s("return input ?? 'dflt'"));
+    h_case("inputs_432", 30, h_s("return Boolean(input)"));
+    h_case("inputs_433", 30, h_s("return Number(input)"));
+    h_case("inputs_434", 31, h_s("return input"));
+    h_case("inputs_435", 31, h_s("return typeof input"));
+    h_case("inputs_436", 31, h_s("return String(input)"));
+    h_case("inputs_437", 31, h_s("return JSON.stringify(input)"));
+    h_case("inputs_438", 31, h_s("return input + 1"));
+    h_case("inputs_439", 31, h_s("return input * 2"));
+    h_case("inputs_440", 31, h_s("return !input"));
+    h_case("inputs_441", 31, h_s("return input === input"));
+    h_case("inputs_442", 31, h_s("return input?.length"));
+    h_case("inputs_443", 31, h_s("return input[0]"));
+    h_case("inputs_444", 31, h_s("return input?.[0]"));
+    h_case("inputs_445", 31, h_s("return input ?? 'dflt'"));
+    h_case("inputs_446", 31, h_s("return Boolean(input)"));
+    h_case("inputs_447", 31, h_s("return Number(input)"));
+    h_case("inputs_448", 32, h_s("return input"));
+    h_case("inputs_449", 32, h_s("return typeof input"));
+    h_case("inputs_450", 32, h_s("return String(input)"));
+    h_case("inputs_451", 32, h_s("return JSON.stringify(input)"));
+    h_case("inputs_452", 32, h_s("return input + 1"));
+    h_case("inputs_453", 32, h_s("return input * 2"));
+    h_case("inputs_454", 32, h_s("return !input"));
+    h_case("inputs_455", 32, h_s("return input === input"));
+    h_case("inputs_456", 32, h_s("return input?.length"));
+}
+fn h_section_32() {
+    h_case("inputs_457", 32, h_s("return input[0]"));
+    h_case("inputs_458", 32, h_s("return input?.[0]"));
+    h_case("inputs_459", 32, h_s("return input ?? 'dflt'"));
+    h_case("inputs_460", 32, h_s("return Boolean(input)"));
+    h_case("inputs_461", 32, h_s("return Number(input)"));
+    h_case("inputs_462", 33, h_s("return input"));
+    h_case("inputs_463", 33, h_s("return typeof input"));
+    h_case("inputs_464", 33, h_s("return String(input)"));
+    h_case("inputs_465", 33, h_s("return JSON.stringify(input)"));
+    h_case("inputs_466", 33, h_s("return input + 1"));
+    h_case("inputs_467", 33, h_s("return input * 2"));
+    h_case("inputs_468", 33, h_s("return !input"));
+    h_case("inputs_469", 33, h_s("return input === input"));
+    h_case("inputs_470", 33, h_s("return input?.length"));
+    h_case("inputs_471", 33, h_s("return input[0]"));
+    h_case("inputs_472", 33, h_s("return input?.[0]"));
+    h_case("inputs_473", 33, h_s("return input ?? 'dflt'"));
+    h_case("inputs_474", 33, h_s("return Boolean(input)"));
+    h_case("inputs_475", 33, h_s("return Number(input)"));
+    h_case("inputobj_000", 23, h_s("return input.name"));
+    h_case("inputobj_001", 23, h_s("return input.age + 1"));
+    h_case("inputobj_002", 23, h_s("return input.tags[1]"));
+    h_case("inputobj_003", 23, h_s("return input.tags.length"));
+    h_case("inputobj_004", 23, h_s("return input.nested.deep[2].z"));
+    h_case("inputobj_005", 23, h_s("return input['weird key']"));
+    h_case("inputobj_006", 23, h_s("return input['']"));
+    h_case("inputobj_007", 23, h_s("return input.length"));
+    h_case("inputobj_008", 23, h_s("return input.missing"));
+    h_case("inputobj_009", 23, h_s("return input.missing?.x"));
+    h_case("inputobj_010", 23, h_s("return input.missing.x"));
+    h_case("inputobj_011", 23, h_s("return { state: input.state, name: input.name }"));
+    h_case("inputobj_012", 23, h_s("return `hi ${input.name}, ${input.age}`"));
+    h_case("inputarr_000", 22, h_s("return input[5].x"));
+    h_case("inputarr_001", 22, h_s("return input[6].x"));
+    h_case("inputarr_002", 22, h_s("return input.length"));
+    h_case("inputarr_003", 22, h_s("return input[100]"));
+    h_case("inputarr_004", 22, h_s("return input[1] + input[4]"));
+    h_case("inputarr_005", 22, h_s("return input.map"));
+    h_case("inputarr_006", 22, h_s("return input[6]?.x"));
+    h_case("inputdup_000", 24, h_s("return input.a"));
+}
+fn h_section_33() {
+    h_case("inputdup_001", 24, h_s("return JSON.stringify(input)"));
+    h_case("inputdup_002", 24, h_s("return input.b"));
+    h_case("inputnan_000", 12, h_s("return input + 1"));
+    h_case("inputnan_001", 12, h_s("return 1 + input"));
+    h_case("inputnan_002", 12, h_s("return input * 2"));
+    h_case("inputnan_003", 12, h_s("return String(input)"));
+    h_case("inputnan_004", 12, h_s("return Math.abs(input)"));
+    h_case("inputnan_005", 12, h_s("return Math.floor(input)"));
+    h_case("inputnan_006", 12, h_s("return Math.round(input)"));
+    h_case("inputnan_007", 12, h_s("return input % 2"));
+    h_case("inputnan_008", 12, h_s("return 2 % input"));
+    h_case("inputnan_009", 12, h_s("return input === input"));
+    h_case("inputnan_010", 12, h_s("return !input"));
+    h_case("inputnan_011", 12, h_s("return input ?? 5"));
+    h_case("inputnan_012", 12, h_s("return JSON.stringify(input)"));
+    h_case("inputnan_013", 12, h_s("return -input"));
+    h_case("inputnan_014", 12, h_s("return +input"));
+    h_case("inputnan_015", 12, h_s("return Math.max(input, 1)"));
+    h_case("inputnan_016", 12, h_s("return Math.max(1, input)"));
+    h_case("inputnan_017", 12, h_s("return Math.min(input, 1)"));
+    h_case("inputnan_018", 12, h_s("return Math.min(1, input)"));
+    h_case("inputnan_019", 13, h_s("return input + 1"));
+    h_case("inputnan_020", 13, h_s("return 1 + input"));
+    h_case("inputnan_021", 13, h_s("return input * 2"));
+    h_case("inputnan_022", 13, h_s("return String(input)"));
+    h_case("inputnan_023", 13, h_s("return Math.abs(input)"));
+    h_case("inputnan_024", 13, h_s("return Math.floor(input)"));
+    h_case("inputnan_025", 13, h_s("return Math.round(input)"));
+    h_case("inputnan_026", 13, h_s("return input % 2"));
+    h_case("inputnan_027", 13, h_s("return 2 % input"));
+    h_case("inputnan_028", 13, h_s("return input === input"));
+    h_case("inputnan_029", 13, h_s("return !input"));
+    h_case("inputnan_030", 13, h_s("return input ?? 5"));
+    h_case("inputnan_031", 13, h_s("return JSON.stringify(input)"));
+    h_case("inputnan_032", 13, h_s("return -input"));
+    h_case("inputnan_033", 13, h_s("return +input"));
+    h_case("inputnan_034", 13, h_s("return Math.max(input, 1)"));
+    h_case("inputnan_035", 13, h_s("return Math.max(1, input)"));
+    h_case("inputnan_036", 13, h_s("return Math.min(input, 1)"));
+    h_case("inputnan_037", 13, h_s("return Math.min(1, input)"));
+}
+fn h_section_34() {
+    h_case("inputnan_038", 14, h_s("return input + 1"));
+    h_case("inputnan_039", 14, h_s("return 1 + input"));
+    h_case("inputnan_040", 14, h_s("return input * 2"));
+    h_case("inputnan_041", 14, h_s("return String(input)"));
+    h_case("inputnan_042", 14, h_s("return Math.abs(input)"));
+    h_case("inputnan_043", 14, h_s("return Math.floor(input)"));
+    h_case("inputnan_044", 14, h_s("return Math.round(input)"));
+    h_case("inputnan_045", 14, h_s("return input % 2"));
+    h_case("inputnan_046", 14, h_s("return 2 % input"));
+    h_case("inputnan_047", 14, h_s("return input === input"));
+    h_case("inputnan_048", 14, h_s("return !input"));
+    h_case("inputnan_049", 14, h_s("return input ?? 5"));
+    h_case("inputnan_050", 14, h_s("return JSON.stringify(input)"));
+    h_case("inputnan_051", 14, h_s("return -input"));
+    h_case("inputnan_052", 14, h_s("return +input"));
+    h_case("inputnan_053", 14, h_s("return Math.max(input, 1)"));
+    h_case("inputnan_054", 14, h_s("return Math.max(1, input)"));
+    h_case("inputnan_055", 14, h_s("return Math.min(input, 1)"));
+    h_case("inputnan_056", 14, h_s("return Math.min(1, input)"));
+    h_case("inputinf_000", 10, h_s("return input - input"));
+    h_case("inputinf_001", 10, h_s("return input * 0"));
+    h_case("inputinf_002", 10, h_s("return input / input"));
+    h_case("inputinf_003", 10, h_s("return input % 2"));
+    h_case("inputinf_004", 10, h_s("return 2 % input"));
+    h_case("inputinf_005", 10, h_s("return String(input)"));
+    h_case("inputinf_006", 10, h_s("return input + 1"));
+    h_case("inputinf_007", 10, h_s("return -input"));
+    h_case("inputinf_008", 11, h_s("return input - input"));
+    h_case("inputinf_009", 11, h_s("return input * 0"));
+    h_case("inputinf_010", 11, h_s("return input / input"));
+    h_case("inputinf_011", 11, h_s("return input % 2"));
+    h_case("inputinf_012", 11, h_s("return 2 % input"));
+    h_case("inputinf_013", 11, h_s("return String(input)"));
+    h_case("inputinf_014", 11, h_s("return input + 1"));
+    h_case("inputinf_015", 11, h_s("return -input"));
+    h_case("inputnegzero_000", 9, h_s("return input === 0"));
+    h_case("inputnegzero_001", 9, h_s("return input === JSON.parse('0.0')"));
+    h_case("inputnegzero_002", 9, h_s("return String(input)"));
+    h_case("inputnegzero_003", 9, h_s("return JSON.stringify(input)"));
+    h_case("inputnegzero_004", 9, h_s("return 1 / input"));
+}
+fn h_section_35() {
+    h_case("inputnegzero_005", 9, h_s("return input + 0"));
+    h_case("inputnegzero_006", 9, h_s("return -input"));
+    h_case("inputnegzero_007", 9, h_s("return Math.abs(input)"));
+    h_case("inputbigfloat_000", 15, h_s("return String(input)"));
+    h_case("inputbigfloat_001", 15, h_s("return input + 1"));
+    h_case("inputbigfloat_002", 15, h_s("return JSON.stringify(input)"));
+    h_case("inputbigfloat_003", 15, h_s("return Math.floor(input)"));
+    h_case("inputbigfloat_004", 15, h_s("return input / input"));
+    h_case("inputsubnormal_000", 16, h_s("return input * 2"));
+    h_case("inputsubnormal_001", 16, h_s("return input / 2"));
+    h_case("inputsubnormal_002", 16, h_s("return String(input)"));
+    h_case("inputsubnormal_003", 16, h_s("return input + input"));
+    h_case("inputsubnormal_004", 16, h_s("return JSON.stringify(input)"));
+    h_case("inputbigint_000", 5, h_s("return input + 1"));
+    h_case("inputbigint_001", 5, h_s("return input * 2"));
+    h_case("inputbigint_002", 5, h_s("return String(input)"));
+    h_case("inputbigint_003", 5, h_s("return JSON.stringify(input)"));
+    h_case("inputbigint_004", 5, h_s("return input - input"));
+    h_case("inputbigint_005", 6, h_s("return input + 1"));
+    h_case("inputbigint_006", 6, h_s("return input * 2"));
+    h_case("inputbigint_007", 6, h_s("return String(input)"));
+    h_case("inputbigint_008", 6, h_s("return JSON.stringify(input)"));
+    h_case("inputbigint_009", 6, h_s("return input - input"));
+    h_case("inputbigint_010", 7, h_s("return input + 1"));
+    h_case("inputbigint_011", 7, h_s("return input * 2"));
+    h_case("inputbigint_012", 7, h_s("return String(input)"));
+    h_case("inputbigint_013", 7, h_s("return JSON.stringify(input)"));
+    h_case("inputbigint_014", 7, h_s("return input - input"));
+    h_case("deep_000", 0, h_cat3(h_s("return "), h_rep("(", 300), h_cat(h_s("1"), h_rep(")", 300))));
+    h_case("deep_001", 0, h_cat(h_s("return "), h_cat(h_rep("1+", 1999), h_s("1"))));
+    h_case("deep_002", 0, h_cat3(h_s("return "), h_rep("!", 500), h_s("true")));
+    h_case("deep_003", 0, h_cat3(h_s("return "), h_rep("[", 200), h_cat(h_s("1"), h_rep("]", 200))));
+    h_case("deep_004", 0, h_cat(h_s("return "), h_cat(h_rep("true ? 1 : ", 200), h_s("2"))));
+    h_case("deep_005", 0, h_cat3(h_rep("if (true) { ", 100), h_s("return 1;"), h_rep(" }", 100)));
+    h_case("deep_006", 0, h_cat(h_s("let a = {x:1}; return a"), h_rep(".x", 500)));
+    h_case("deep_007", 0, h_cat(h_s("return "), h_cat(h_rep("'a' + ", 499), h_s("'a'"))));
+    h_case("deep_008", 0, h_cat3(h_s("return `"), h_rep("${1}", 200), h_s("`")));
+    h_case("deep_009", 0, h_cat3(h_s("return ["), h_cat(h_rep("1,", 999), h_s("1")), h_s("].length")));
+    h_case("deep_010", 0, h_cat3(h_s("return JSON.parse('"), h_cat(h_rep("[", 512), h_cat(h_s("1"), h_rep("]", 512))), h_s("')")));
+    h_case("deep_011", 0, h_cat3(h_s("return JSON.parse('"), h_cat(h_rep("[", 513), h_cat(h_s("1"), h_rep("]", 513))), h_s("')")));
+}
+fn h_section_36() {
+    h_case("deep_012", 0, h_cat3(h_rep("{ ", 200), h_s("return 7;"), h_rep(" }", 200)));
+    h_case("deep_013", 0, h_cat3(h_s("return "), h_cat(h_rep("1+(", 200), h_s("1")), h_rep(")", 200)));
+    h_case("deep_014", 0, h_cat3(h_s("return Math.max("), h_cat(h_rep("1,", 499), h_s("2")), h_s(")")));
+    h_case("deep_015", 0, h_cat3(h_s("return {"), h_cat(h_rep("a:1,", 199), h_s("a:2")), h_s("}")));
+}
+fn h_lex_section_0() {
+    h_lex_case("lex_000", h_s(""));
+    h_lex_case("lex_001", h_s("1 2.5 'a' \"b\" ident $x _ ?. ?? === !== ... => ++ --"));
+    h_lex_case("lex_002", h_s("+= -= *= /= == != <= >= && ||"));
+    h_lex_case("lex_003", h_s("// comment\nx"));
+    h_lex_case("lex_004", h_s("/* block */ y"));
+    h_lex_case("lex_005", h_s("`a${x}b${y}c`"));
+    h_lex_case("lex_006", h_s("`${}`"));
+    h_lex_case("lex_007", h_s("`plain`"));
+    h_lex_case("lex_008", h_s("'a\\nb'"));
+    h_lex_case("lex_009", h_s("'\\u0041'"));
+    h_lex_case("lex_010", h_s("'\\ud800'"));
+    h_lex_case("lex_011", h_s("1e5 .5 5. 1.e5"));
+    h_lex_case("lex_012", h_s("a?.b"));
+    h_lex_case("lex_013", h_s("a ? . b"));
+    h_lex_case("lex_014", h_s("a??b"));
+    h_lex_case("lex_015", h_s("a??.b"));
+    h_lex_case("lex_016", h_s("x=>y"));
+    h_lex_case("lex_017", h_s("0x10"));
+    h_lex_case("lex_018", h_s("1_000"));
+    h_lex_case("lex_019", h_s("1.2.3"));
+    h_lex_case("lex_020", h_s("'unterminated"));
+    h_lex_case("lex_021", h_s("`unterminated"));
+    h_lex_case("lex_022", h_s("`${unterminated"));
+    h_lex_case("lex_023", h_s("@#%^&*()[]{}:;,.?<>+-/="));
+    h_lex_case("lex_024", h_cat(h_byte_str(195), h_byte_str(169)));
+    h_lex_case("lex_025", h_s("a\0b"));
+    h_lex_case("lex_026", h_s("true false null undefined typeof"));
+    h_lex_case("lex_027", h_s("const let var return if else"));
+    h_lex_case("lex_028", h_s("1e+5 1e-5 .5e2"));
+    h_lex_case("lex_029", h_s("'a\\'b'"));
+    h_lex_case("lex_030", h_s("\"a\\\"b\""));
+    h_lex_case("lex_031", h_s("`a\\`b`"));
+    h_lex_case("lex_032", h_s("a...b"));
+    h_lex_case("lex_033", h_s("a....b"));
+    h_lex_case("lex_034", h_s("?."));
+    h_lex_case("lex_035", h_s("??"));
+    h_lex_case("lex_036", h_s("?"));
+    h_lex_case("lex_037", h_s("."));
+    h_lex_case("lex_038", h_s(".."));
+    h_lex_case("lex_039", h_s("..."));
+}
+fn h_lex_section_1() {
+    h_lex_case("lex_040", h_s("...."));
+    h_lex_case("lex_041", h_s("5//comment"));
+    h_lex_case("lex_042", h_s("5/*c*/6"));
+    h_lex_case("lex_043", h_s("/* unterminated"));
+}
+fn h_parse_section_0() {
+    h_parse_case("parse_000", h_s("return 1 + 2 * 3"));
+    h_parse_case("parse_001", h_s("return (1 + 2) * 3"));
+    h_parse_case("parse_002", h_s("return a ?? b || c && d === e < f + g * h"));
+    h_parse_case("parse_003", h_s("return -a.b[0](1, 2)?.c"));
+    h_parse_case("parse_004", h_s("return typeof a + !b"));
+    h_parse_case("parse_005", h_s("return a ? b : c ? d : e"));
+    h_parse_case("parse_006", h_s("return {a:1, 'b':2, 3:4, x}"));
+    h_parse_case("parse_007", h_s("return [1, [2], {a:3}]"));
+    h_parse_case("parse_008", h_s("return `a${x + 1}b${}c`"));
+    h_parse_case("parse_009", h_s("let a = 1; const b = 2; var c = 3; return a"));
+    h_parse_case("parse_010", h_s("a = 1; a += 2; a -= 3; a *= 4; a /= 5"));
+    h_parse_case("parse_011", h_s("if (a) return 1; else if (b) { return 2; } else return 3"));
+    h_parse_case("parse_012", h_s("{ let a = 1; { return a; } }"));
+    h_parse_case("parse_013", h_s("return; return 1"));
+    h_parse_case("parse_014", h_s("a.b.c[0][1](2)(3)"));
+    h_parse_case("parse_015", h_s("return a?.b?.[0]?.c"));
+    h_parse_case("parse_016", h_s("return Math.max(1, 2)"));
+    h_parse_case("parse_017", h_s("return JSON.parse('{}')"));
+    h_parse_case("parse_018", h_s("return !-typeof a"));
+    h_parse_case("parse_019", h_s("return a === b !== c == d != e"));
+    h_parse_case("parse_020", h_s("return a < b <= c > d >= e"));
+    h_parse_case("parse_021", h_s("return 1 +"));
+    h_parse_case("parse_022", h_s("let = 1"));
+    h_parse_case("parse_023", h_s("}"));
+    h_parse_case("parse_024", h_s("{"));
+    h_parse_case("parse_025", h_s("if true return 1"));
+    h_parse_case("parse_026", h_s("return {a:}"));
+    h_parse_case("parse_027", h_s("return [1,,2]"));
+    h_parse_case("parse_028", h_s("return a."));
+    h_parse_case("parse_029", h_s("return a?.()"));
+    h_parse_case("parse_030", h_s("return `${1 2}`"));
+    h_parse_case("parse_031", h_s("x => x"));
+    h_parse_case("parse_032", h_s("return a++"));
+    h_parse_case("parse_033", h_s("let a = 1, b = 2"));
+    h_parse_case("parse_034", h_s("return 1 ? 2"));
+    h_parse_case("parse_035", h_s("else return 1"));
+    h_parse_case("parse_036", h_s("return {true, null: 1}"));
+    h_parse_case("parse_037", h_s("a = b = 1"));
+    h_parse_case("parse_038", h_s("return a = 1"));
+    h_parse_case("parse_039", h_s("if (a) {} else {}"));
+}
+fn h_helper_section() {
+    h_helper_case(0);
+    h_helper_case(1);
+    h_helper_case(2);
+    h_helper_case(3);
+    h_helper_case(4);
+    h_helper_case(5);
+    h_helper_case(6);
+    h_helper_case(7);
+    h_helper_case(8);
+    h_helper_case(9);
+    h_helper_case(10);
+    h_helper_case(11);
+    h_helper_case(12);
+    h_helper_case(13);
+    h_helper_case(14);
+    h_helper_case(15);
+    h_helper_case(16);
+    h_helper_case(17);
+    h_helper_case(18);
+    h_helper_case(19);
+    h_helper_case(20);
+    h_helper_case(21);
+    h_helper_case(22);
+    h_helper_case(23);
+    h_helper_case(24);
+    h_helper_case(25);
+    h_helper_case(26);
+    h_helper_case(27);
+    h_helper_case(28);
+    h_helper_case(29);
+    h_helper_case(30);
+    h_helper_case(31);
+    h_helper_case(32);
+    h_helper_case(33);
+    h_vj_case("vj_000", JsonT::JNumber(h_s("0")));
+    h_vj_case("vj_001", JsonT::JNumber(h_s("-0")));
+    h_vj_case("vj_002", JsonT::JNumber(h_s("1")));
+    h_vj_case("vj_003", JsonT::JNumber(h_s("-1")));
+    h_vj_case("vj_004", JsonT::JNumber(h_s("1.0")));
+    h_vj_case("vj_005", JsonT::JNumber(h_s("1e2")));
+    h_vj_case("vj_006", JsonT::JNumber(h_s("1E+2")));
+    h_vj_case("vj_007", JsonT::JNumber(h_s("0.5")));
+    h_vj_case("vj_008", JsonT::JNumber(h_s("-0.0")));
+    h_vj_case("vj_009", JsonT::JNumber(h_s("4611686018427387903")));
+    h_vj_case("vj_010", JsonT::JNumber(h_s("4611686018427387904")));
+    h_vj_case("vj_011", JsonT::JNumber(h_s("-4611686018427387904")));
+    h_vj_case("vj_012", JsonT::JNumber(h_s("-4611686018427387905")));
+    h_vj_case("vj_013", JsonT::JNumber(h_s("99999999999999999999999999")));
+    h_vj_case("vj_014", JsonT::JNumber(h_s("5e-324")));
+    h_vj_case("vj_015", JsonT::JNumber(h_s("1e999")));
+    h_vj_case("vj_016", JsonT::JNumber(h_s("-1e999")));
+    h_vj_case("vj_017", JsonT::JNumber(h_s("2.5e-324")));
+    h_vj_case("vj_018", JsonT::JNumber(h_s("0.30000000000000004")));
+    h_vj_case("vj_019", JsonT::JNumber(h_s("12345678901234567890")));
+    h_vj_case("vj_020", JsonT::JNumber(h_s("1e-999")));
+    h_vj_case("vj_021", JsonT::JNumber(h_s("9007199254740993")));
+    h_vj_case("vj_022", JsonT::JNull);
+    h_vj_case("vj_023", JsonT::JBool(true));
+    h_vj_case("vj_024", JsonT::JBool(false));
+    h_vj_case("vj_025", JsonT::JString(h_s("hi")));
+    h_vj_case("vj_026", h_jarr2(JsonT::JNumber(h_s("1")), JsonT::JString(h_s("x"))));
+    h_vj_case("vj_027", h_jobj2(h_s("a"), JsonT::JNumber(h_s("1")), h_s("a"), JsonT::JNumber(h_s("2"))));
+    h_vj_case("vj_028", h_jarr1(h_jarr1(JsonT::JBool(false))));
+}
+fn main() {
+    h_section_0();
+    h_section_1();
+    h_section_2();
+    h_section_3();
+    h_section_4();
+    h_section_5();
+    h_section_6();
+    h_section_7();
+    h_section_8();
+    h_section_9();
+    h_section_10();
+    h_section_11();
+    h_section_12();
+    h_section_13();
+    h_section_14();
+    h_section_15();
+    h_section_16();
+    h_section_17();
+    h_section_18();
+    h_section_19();
+    h_section_20();
+    h_section_21();
+    h_section_22();
+    h_section_23();
+    h_section_24();
+    h_section_25();
+    h_section_26();
+    h_section_27();
+    h_section_28();
+    h_section_29();
+    h_section_30();
+    h_section_31();
+    h_section_32();
+    h_section_33();
+    h_section_34();
+    h_section_35();
+    h_section_36();
+    h_lex_section_0();
+    h_lex_section_1();
+    h_parse_section_0();
+    h_helper_section();
+    println("done=1");
+}
