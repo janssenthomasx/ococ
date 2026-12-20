@@ -141,4 +141,5 @@ members = [
     "http_engine",
     "ai_executor",
     "provider3_wire",
+    "protocol",
 ]

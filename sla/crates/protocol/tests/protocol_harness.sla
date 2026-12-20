@@ -1,0 +1,282 @@
+// Differential harness for protocol: mirrors oracle_protocol.ml.
+@import "../src/protocol.sla";
+
+fn h_params(params: &Vec<PtParam>) -> Str {
+    let out: Str = pt_s("");
+    let i: i64 = 0;
+    while i < len(params) {
+        if i > 0 { out = str_cat(out, pt_s(";")); };
+        out = str_cat(out, str_cat(params[i].key, str_cat(pt_s("="), params[i].value)));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return pt_s("true"); };
+    return pt_s("false");
+}
+
+fn h_route_line(i: i64, r: &PtRoute) -> Str {
+    let exp: Str = pt_s("std");
+    if r.experimental { exp = pt_s("exp"); };
+    let out: Str = str_cat(pt_s("r:"), pt_int_to_str(i));
+    out = str_cat(out, pt_s(":"));
+    out = str_cat(out, r.group);
+    out = str_cat(out, pt_s("|"));
+    out = str_cat(out, r.method_);
+    out = str_cat(out, pt_s("|"));
+    out = str_cat(out, r.operation);
+    out = str_cat(out, pt_s("|"));
+    out = str_cat(out, r.path);
+    out = str_cat(out, pt_s("|"));
+    out = str_cat(out, exp);
+    return out;
+}
+
+fn h_routes() {
+    let routes: Vec<PtRoute> = pt_routes();
+    str_println(str_cat(pt_s("routes="), pt_int_to_str(len(routes))));
+    let i: i64 = 0;
+    while i < len(routes) {
+        str_println(h_route_line(i, &routes[i]));
+        i = i + 1;
+    }
+}
+
+fn h_patterns() {
+    let patterns: Vec<Str> = pt_string_patterns();
+    str_println(str_cat(pt_s("patterns="), pt_int_to_str(len(patterns))));
+    let i: i64 = 0;
+    while i < len(patterns) {
+        str_println(str_cat(pt_s("p:"), str_cat(pt_int_to_str(i), str_cat(pt_s(":"), patterns[i]))));
+        i = i + 1;
+    }
+}
+
+fn h_find_one(op: Str) {
+    let r: Option<PtRoute> = pt_find_operation(op);
+    match r {
+        Some(route) => {
+            str_println(str_cat(pt_s("f:"), str_cat(op, str_cat(pt_s("="), str_cat(route.group, str_cat(pt_s("|"), str_cat(route.method_, str_cat(pt_s("|"), route.path))))))));
+        },
+        None => { str_println(str_cat(pt_s("f:"), str_cat(op, pt_s("=none")))); },
+    }
+}
+
+fn h_find() {
+    h_find_one(pt_s("agent.list"));
+    h_find_one(pt_s("experimental.artifacts.list"));
+    h_find_one(pt_s("artifacts.list"));
+    h_find_one(pt_s("experimental.config.update"));
+    h_find_one(pt_s("config.update"));
+    h_find_one(pt_s("experimental.flag.get"));
+    h_find_one(pt_s("session.form.create"));
+    h_find_one(pt_s("no.such.op"));
+    h_find_one(pt_s(""));
+}
+
+fn h_group_one(g: Str) {
+    let rs: Vec<PtRoute> = pt_routes_in_group(g);
+    let ops: Str = pt_s("");
+    let i: i64 = 0;
+    while i < len(rs) {
+        if i > 0 { ops = str_cat(ops, pt_s(",")); };
+        ops = str_cat(ops, rs[i].operation);
+        i = i + 1;
+    }
+    str_println(str_cat(pt_s("g:"), str_cat(g, str_cat(pt_s("="), str_cat(pt_int_to_str(len(rs)), str_cat(pt_s(":"), ops))))));
+}
+
+fn h_groups() {
+    h_group_one(pt_s("server.agent"));
+    h_group_one(pt_s("server.session"));
+    h_group_one(pt_s("server.experimental"));
+    h_group_one(pt_s("server.nope"));
+    h_group_one(pt_s(""));
+}
+
+fn h_split_one(p: Str) {
+    let parts: Vec<Str> = pt_split_path(p);
+    let joined: Str = pt_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { joined = str_cat(joined, pt_s(";")); };
+        joined = str_cat(joined, parts[i]);
+        i = i + 1;
+    }
+    str_println(str_cat(pt_s("s:"), str_cat(p, str_cat(pt_s("=["), str_cat(joined, pt_s("]"))))));
+}
+
+fn h_splits() {
+    h_split_one(pt_s(""));
+    h_split_one(pt_s("/"));
+    h_split_one(pt_s("/a/b"));
+    h_split_one(pt_s("a//b/"));
+    h_split_one(pt_s("///"));
+    h_split_one(pt_s("/api/agent/:agentID"));
+    h_split_one(pt_s("a"));
+}
+
+fn h_template_one(t: Str, p: Str) {
+    let m: PtMatch = pt_match_template(t, p);
+    if m.matched {
+        str_println(str_cat(pt_s("m:"), str_cat(t, str_cat(pt_s("|"), str_cat(p, str_cat(pt_s("=ok:"), h_params(&m.params)))))));
+    } else {
+        str_println(str_cat(pt_s("m:"), str_cat(t, str_cat(pt_s("|"), str_cat(p, pt_s("=none"))))));
+    };
+}
+
+fn h_templates() {
+    h_template_one(pt_s("/api/agent"), pt_s("/api/agent"));
+    h_template_one(pt_s("/api/agent/:agentID"), pt_s("/api/agent/a1"));
+    h_template_one(pt_s("/api/agent/:agentID"), pt_s("/api/agent"));
+    h_template_one(pt_s("/api/agent"), pt_s("/api/agent/extra"));
+    h_template_one(pt_s("/api/experimental/artifacts/:artifactID/view/*"), pt_s("/api/experimental/artifacts/x/view/a/b/c"));
+    h_template_one(pt_s("/api/experimental/artifacts/:artifactID/view/*"), pt_s("/api/experimental/artifacts/x/view"));
+    h_template_one(pt_s("/*"), pt_s("/anything/here"));
+    h_template_one(pt_s("/*"), pt_s(""));
+    h_template_one(pt_s("/*"), pt_s("/"));
+    h_template_one(pt_s("/a/*/b"), pt_s("/a/*/b"));
+    h_template_one(pt_s("/a/*/b"), pt_s("/a/x/b"));
+    h_template_one(pt_s("/a/:/b"), pt_s("/a/zzz/b"));
+    h_template_one(pt_s("/a/:x/:y"), pt_s("/a/1/2"));
+    h_template_one(pt_s(""), pt_s(""));
+    h_template_one(pt_s(""), pt_s("/a"));
+    h_template_one(pt_s("/a"), pt_s(""));
+    h_template_one(pt_s("/a/:x"), pt_s("/a/"));
+    h_template_one(pt_s("/A"), pt_s("/a"));
+}
+
+fn h_route_one(m: Str, p: Str) {
+    let r: PtRouteMatch = pt_match_route(m, p);
+    if r.matched {
+        let routes: Vec<PtRoute> = pt_routes();
+        str_println(str_cat(pt_s("mr:"), str_cat(m, str_cat(pt_s(" "), str_cat(p, str_cat(pt_s("="), str_cat(routes[r.route_index].operation, str_cat(pt_s(":"), h_params(&r.params)))))))));
+    } else {
+        str_println(str_cat(pt_s("mr:"), str_cat(m, str_cat(pt_s(" "), str_cat(p, pt_s("=none"))))));
+    };
+}
+
+fn h_match_routes() {
+    h_route_one(pt_s("GET"), pt_s("/api/agent"));
+    h_route_one(pt_s("GET"), pt_s("/api/agent/abc"));
+    h_route_one(pt_s("POST"), pt_s("/api/agent"));
+    h_route_one(pt_s("GET"), pt_s("/api/agent/abc?x=1&y=2"));
+    h_route_one(pt_s("GET"), pt_s("/api/agent/abc?"));
+    h_route_one(pt_s("GET"), pt_s("?/api/agent"));
+    h_route_one(pt_s("DELETE"), pt_s("/api/experimental/artifacts/id9"));
+    h_route_one(pt_s("GET"), pt_s("/api/experimental/artifacts/id9/view/deep/path"));
+    h_route_one(pt_s("PATCH"), pt_s("/api/experimental/config"));
+    h_route_one(pt_s("GET"), pt_s("/api/experimental/flag"));
+    h_route_one(pt_s("GET"), pt_s("/api/nope"));
+    h_route_one(pt_s("get"), pt_s("/api/agent"));
+    h_route_one(pt_s("GET"), pt_s("/api/session/s1/form/f2/reply"));
+    h_route_one(pt_s("POST"), pt_s("/api/session/s1/form/f2/reply"));
+    h_route_one(pt_s("GET"), pt_s("/api/agent//"));
+    h_route_one(pt_s("GET"), pt_s("api/agent"));
+}
+
+fn h_dump_strs(label: Str, prefix: Str, items: Vec<Str>) {
+    str_println(str_cat(label, str_cat(pt_s("="), pt_int_to_str(len(items)))));
+    let i: i64 = 0;
+    while i < len(items) {
+        str_println(str_cat(prefix, str_cat(pt_int_to_str(i), str_cat(pt_s(":"), items[i]))));
+        i = i + 1;
+    }
+}
+
+fn h_durable_one(t: Str) {
+    str_println(str_cat(pt_s("d:"), str_cat(t, str_cat(pt_s("="), str_cat(h_bool(pt_is_durable_event_type(t)), str_cat(pt_s("/"), pt_int_to_str(pt_durable_version(t))))))));
+}
+
+fn h_durables() {
+    h_durable_one(pt_s("session.created"));
+    h_durable_one(pt_s("session.usage.updated"));
+    h_durable_one(pt_s("session.text.delta"));
+    h_durable_one(pt_s("session.reasoning.delta"));
+    h_durable_one(pt_s("session.tool.input.delta"));
+    h_durable_one(pt_s("session.tool.progress"));
+    h_durable_one(pt_s("session.compaction.delta"));
+    h_durable_one(pt_s("worktree.resolved"));
+    h_durable_one(pt_s("worktree.updated"));
+    h_durable_one(pt_s("session.deleted"));
+    h_durable_one(pt_s("bogus"));
+    h_durable_one(pt_s(""));
+}
+
+fn h_version_one(t: Str) {
+    str_println(str_cat(pt_s("v:"), str_cat(t, str_cat(pt_s("="), pt_int_to_str(pt_durable_version(t))))));
+}
+
+fn h_versions() {
+    h_version_one(pt_s("session.deleted"));
+    h_version_one(pt_s("session.forked"));
+    h_version_one(pt_s("session.instructions.updated"));
+    h_version_one(pt_s("session.tool.success"));
+    h_version_one(pt_s("session.tool.failed"));
+    h_version_one(pt_s("session.created"));
+    h_version_one(pt_s("bogus"));
+}
+
+fn h_event_one(t: Str) {
+    str_println(str_cat(pt_s("e:"), str_cat(t, str_cat(pt_s("="), h_bool(pt_is_event_type(t))))));
+}
+
+fn h_events() {
+    h_event_one(pt_s("session.created"));
+    h_event_one(pt_s("server.connected"));
+    h_event_one(pt_s("rpc.foo"));
+    h_event_one(pt_s("rpc."));
+    h_event_one(pt_s("rpc"));
+    h_event_one(pt_s("rpcx.y"));
+    h_event_one(pt_s("RPC.foo"));
+    h_event_one(pt_s("bogus"));
+    h_event_one(pt_s(""));
+    h_event_one(pt_s("session.status"));
+}
+
+fn h_errors() {
+    let errors: Vec<PtError> = pt_errors();
+    str_println(str_cat(pt_s("errors="), pt_int_to_str(len(errors))));
+    let i: i64 = 0;
+    while i < len(errors) {
+        str_println(str_cat(pt_s("er:"), str_cat(errors[i].name, str_cat(pt_s("="), pt_int_to_str(errors[i].status)))));
+        i = i + 1;
+    }
+}
+
+fn h_status_one(n: Str) {
+    let s: Option<i64> = pt_error_status(n);
+    match s {
+        Some(v) => { str_println(str_cat(pt_s("es:"), str_cat(n, str_cat(pt_s("="), pt_int_to_str(v))))); },
+        None => { str_println(str_cat(pt_s("es:"), str_cat(n, pt_s("=none")))); },
+    }
+}
+
+fn h_statuses() {
+    h_status_one(pt_s("SessionNotFoundError"));
+    h_status_one(pt_s("WorktreeError"));
+    h_status_one(pt_s("VcsInitNotSupportedError"));
+    h_status_one(pt_s("NopeError"));
+    h_status_one(pt_s(""));
+}
+
+fn main() {
+    h_routes();
+    h_patterns();
+    h_find();
+    h_groups();
+    h_splits();
+    h_templates();
+    h_match_routes();
+    h_dump_strs(pt_s("session_events"), pt_s("se:"), pt_session_event_types());
+    h_dump_strs(pt_s("other_events"), pt_s("oe:"), pt_other_event_types());
+    h_dump_strs(pt_s("durable_events"), pt_s("de:"), pt_durable_event_types());
+    str_println(str_cat(pt_s("event_types="), pt_int_to_str(len(pt_event_types()))));
+    h_durables();
+    h_versions();
+    h_events();
+    h_errors();
+    h_statuses();
+}

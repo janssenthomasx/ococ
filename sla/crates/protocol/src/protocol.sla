@@ -1,0 +1,745 @@
+// protocol: SLA port of lib/protocol.ml (server/protocol contract).
+// Route table, event type tables and error table transcribed 1:1;
+// matching logic (template capture, query stripping, experimental
+// prefixing) mirrors the OCaml definitions.
+@import "../../str_util/src/str_util.sla";
+
+fn pt_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn pt_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64) as i64;
+}
+
+fn pt_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn pt_int_to_str(v: i64) -> Str {
+    if v == 0 { return pt_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Vec<u8> = Vec::new();
+    while n > 0 {
+        out.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    if neg { rev.push(45 as u8); };
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn pt_mem_str(v: Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+struct PtRoute {
+    group: Str,
+    method_: Str,
+    operation: Str,
+    path: Str,
+    experimental: bool,
+}
+
+fn pt_is_experimental_path(path: Str) -> bool {
+    if str_equal(path, pt_s("/api/experimental")) { return true; };
+    let prefix: Str = pt_s("/api/experimental/");
+    if path.len as i64 < prefix.len as i64 { return false; };
+    return str_equal(pt_sub(path, 0, prefix.len as i64), prefix);
+}
+
+fn pt_route(group: Str, method_: Str, operation: Str, path: Str) -> PtRoute {
+    let experimental: bool = pt_is_experimental_path(path);
+    let op: Str = operation;
+    if experimental {
+        let has_prefix: bool = false;
+        if op.len as i64 >= 13 && str_equal(pt_sub(op, 0, 13), pt_s("experimental.")) { has_prefix = true; };
+        if !has_prefix { op = str_cat(pt_s("experimental."), op); };
+    };
+    return PtRoute { group: group, method_: method_, operation: op, path: path, experimental: experimental };
+}
+
+fn pt_push_route(v: &Vec<PtRoute>, group: Str, method_: Str, operation: Str, path: Str) -> void {
+    v.push(pt_route(group, method_, operation, path));
+}
+
+fn pt_routes_chunk0(v: &Vec<PtRoute>) -> void {
+    pt_push_route(v, pt_s("server.agent"), pt_s("GET"), pt_s("agent.list"), pt_s("/api/agent"));
+    pt_push_route(v, pt_s("server.agent"), pt_s("GET"), pt_s("agent.get"), pt_s("/api/agent/:agentID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("artifacts.providers"), pt_s("/api/experimental/artifacts/providers"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("artifacts.list"), pt_s("/api/experimental/artifacts"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("artifacts.create"), pt_s("/api/experimental/artifacts"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("artifacts.get"), pt_s("/api/experimental/artifacts/:artifactID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("PATCH"), pt_s("artifacts.update"), pt_s("/api/experimental/artifacts/:artifactID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("DELETE"), pt_s("artifacts.delete"), pt_s("/api/experimental/artifacts/:artifactID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("artifacts.view"), pt_s("/api/experimental/artifacts/:artifactID/view/*"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("automation.create"), pt_s("/api/experimental/automation"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("automation.list"), pt_s("/api/experimental/automation"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("automation.get"), pt_s("/api/experimental/automation/:automationID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("PATCH"), pt_s("automation.update"), pt_s("/api/experimental/automation/:automationID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("automation.pause"), pt_s("/api/experimental/automation/:automationID/pause"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("automation.resume"), pt_s("/api/experimental/automation/:automationID/resume"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("automation.run"), pt_s("/api/experimental/automation/:automationID/run"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("DELETE"), pt_s("automation.delete"), pt_s("/api/experimental/automation/:automationID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("blob.list"), pt_s("/api/experimental/blob"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("blob.create"), pt_s("/api/experimental/blob"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("blob.get"), pt_s("/api/experimental/blob/:blobID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("blob.content"), pt_s("/api/experimental/blob/:blobID/content"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("PATCH"), pt_s("blob.update"), pt_s("/api/experimental/blob/:blobID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("DELETE"), pt_s("blob.remove"), pt_s("/api/experimental/blob/:blobID"));
+    pt_push_route(v, pt_s("server.command"), pt_s("GET"), pt_s("command.list"), pt_s("/api/command"));
+    pt_push_route(v, pt_s("server.config"), pt_s("GET"), pt_s("config.get"), pt_s("/api/config"));
+    pt_push_route(v, pt_s("server.config"), pt_s("GET"), pt_s("config.shells"), pt_s("/api/config/shell"));
+    pt_push_route(v, pt_s("server.config"), pt_s("PATCH"), pt_s("config.update"), pt_s("/api/experimental/config"));
+    pt_push_route(v, pt_s("server.credential"), pt_s("GET"), pt_s("credential.list"), pt_s("/api/credential"));
+    pt_push_route(v, pt_s("server.credential"), pt_s("POST"), pt_s("credential.create"), pt_s("/api/credential"));
+    pt_push_route(v, pt_s("server.credential"), pt_s("PATCH"), pt_s("credential.update"), pt_s("/api/credential/:credentialID"));
+    pt_push_route(v, pt_s("server.credential"), pt_s("POST"), pt_s("credential.activate"), pt_s("/api/credential/:credentialID/activate"));
+    pt_push_route(v, pt_s("server.credential"), pt_s("DELETE"), pt_s("credential.remove"), pt_s("/api/credential/:credentialID"));
+    pt_push_route(v, pt_s("server.debug"), pt_s("POST"), pt_s("debug.heapDump"), pt_s("/api/debug/heap-dump"));
+    pt_push_route(v, pt_s("server.debug"), pt_s("GET"), pt_s("debug.location"), pt_s("/api/debug/location"));
+    pt_push_route(v, pt_s("server.debug"), pt_s("DELETE"), pt_s("debug.location.evict"), pt_s("/api/debug/location"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("secret.list"), pt_s("/api/experimental/secret"));
+}
+
+fn pt_routes_chunk1(v: &Vec<PtRoute>) -> void {
+    pt_push_route(v, pt_s("server.experimental"), pt_s("PUT"), pt_s("secret.set"), pt_s("/api/experimental/secret"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("DELETE"), pt_s("secret.remove"), pt_s("/api/experimental/secret"));
+    pt_push_route(v, pt_s("server.event"), pt_s("GET"), pt_s("event.subscribe"), pt_s("/api/event"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("browser.tunnel"), pt_s("/api/experimental/browser/tunnel"));
+    pt_push_route(v, pt_s("server.flag"), pt_s("GET"), pt_s("experimental.flag.get"), pt_s("/api/experimental/flag"));
+    pt_push_route(v, pt_s("server.form"), pt_s("GET"), pt_s("form.list"), pt_s("/api/form"));
+    pt_push_route(v, pt_s("server.fs"), pt_s("GET"), pt_s("fs.read"), pt_s("/api/fs/read/*"));
+    pt_push_route(v, pt_s("server.fs"), pt_s("GET"), pt_s("fs.list"), pt_s("/api/fs/list"));
+    pt_push_route(v, pt_s("server.fs"), pt_s("GET"), pt_s("fs.find"), pt_s("/api/fs/find"));
+    pt_push_route(v, pt_s("server.fs"), pt_s("POST"), pt_s("fs.write"), pt_s("/api/experimental/fs/write"));
+    pt_push_route(v, pt_s("server.fs"), pt_s("POST"), pt_s("fs.watch"), pt_s("/api/experimental/fs/watch"));
+    pt_push_route(v, pt_s("server.fs"), pt_s("DELETE"), pt_s("fs.unwatch"), pt_s("/api/experimental/fs/watch"));
+    pt_push_route(v, pt_s("server.generate"), pt_s("POST"), pt_s("generate.text"), pt_s("/api/experimental/generate/text"));
+    pt_push_route(v, pt_s("server.generate"), pt_s("POST"), pt_s("generate.textLegacy"), pt_s("/api/experimental/generate"));
+    pt_push_route(v, pt_s("server.generate"), pt_s("POST"), pt_s("generate.image"), pt_s("/api/experimental/generate/image"));
+    pt_push_route(v, pt_s("server.generate"), pt_s("POST"), pt_s("generate.speech"), pt_s("/api/experimental/generate/speech"));
+    pt_push_route(v, pt_s("server.generate"), pt_s("POST"), pt_s("generate.transcription"), pt_s("/api/experimental/generate/transcription"));
+    pt_push_route(v, pt_s("server.generate"), pt_s("POST"), pt_s("generate.video.create"), pt_s("/api/experimental/generate/video"));
+    pt_push_route(v, pt_s("server.generate"), pt_s("GET"), pt_s("generate.video.get"), pt_s("/api/experimental/generate/video/:id"));
+    pt_push_route(v, pt_s("server.generate"), pt_s("POST"), pt_s("generate.decisions"), pt_s("/api/experimental/generate/decisions"));
+    pt_push_route(v, pt_s("server.integration"), pt_s("GET"), pt_s("integration.list"), pt_s("/api/integration"));
+    pt_push_route(v, pt_s("server.integration"), pt_s("GET"), pt_s("integration.get"), pt_s("/api/integration/:integrationID"));
+    pt_push_route(v, pt_s("server.integration"), pt_s("POST"), pt_s("integration.wellknown.add"), pt_s("/api/experimental/integration/wellknown"));
+    pt_push_route(v, pt_s("server.integration"), pt_s("POST"), pt_s("integration.connect.key"), pt_s("/api/integration/:integrationID/connect/key"));
+    pt_push_route(v, pt_s("server.integration"), pt_s("POST"), pt_s("integration.connect.external"), pt_s("/api/integration/:integrationID/connect/external"));
+    pt_push_route(v, pt_s("server.integration"), pt_s("POST"), pt_s("integration.oauth.connect"), pt_s("/api/integration/:integrationID/connect/oauth"));
+    pt_push_route(v, pt_s("server.integration"), pt_s("GET"), pt_s("integration.oauth.status"), pt_s("/api/integration/:integrationID/connect/oauth/:attemptID"));
+    pt_push_route(v, pt_s("server.integration"), pt_s("POST"), pt_s("integration.oauth.complete"), pt_s("/api/integration/:integrationID/connect/oauth/:attemptID/complete"));
+    pt_push_route(v, pt_s("server.integration"), pt_s("DELETE"), pt_s("integration.oauth.cancel"), pt_s("/api/integration/:integrationID/connect/oauth/:attemptID"));
+    pt_push_route(v, pt_s("server.integration"), pt_s("POST"), pt_s("integration.command.connect"), pt_s("/api/integration/:integrationID/connect/command"));
+    pt_push_route(v, pt_s("server.integration"), pt_s("GET"), pt_s("integration.command.status"), pt_s("/api/integration/:integrationID/connect/command/:attemptID"));
+    pt_push_route(v, pt_s("server.integration"), pt_s("DELETE"), pt_s("integration.command.cancel"), pt_s("/api/integration/:integrationID/connect/command/:attemptID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("job.list"), pt_s("/api/experimental/job"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("job.cancel"), pt_s("/api/experimental/job/:id/cancel"));
+    pt_push_route(v, pt_s("server.location"), pt_s("GET"), pt_s("location.get"), pt_s("/api/location"));
+    pt_push_route(v, pt_s("server.location"), pt_s("POST"), pt_s("location.reload"), pt_s("/api/location/reload"));
+}
+
+fn pt_routes_chunk2(v: &Vec<PtRoute>) -> void {
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("location.scratch"), pt_s("/api/experimental/location/scratch"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("machine.link"), pt_s("/api/experimental/machine/link"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("machine.list"), pt_s("/api/experimental/machine"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("machine.add"), pt_s("/api/experimental/machine"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("DELETE"), pt_s("machine.remove"), pt_s("/api/experimental/machine/:name"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("machine.update"), pt_s("/api/experimental/machine/:name/update"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("machine.file.ticket"), pt_s("/api/experimental/machine/file/ticket"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("machine.file.read"), pt_s("/api/experimental/machine/file/read"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("machine.file.list"), pt_s("/api/experimental/machine/file/list"));
+    pt_push_route(v, pt_s("server.mcp"), pt_s("GET"), pt_s("mcp.list"), pt_s("/api/mcp"));
+    pt_push_route(v, pt_s("server.mcp"), pt_s("PUT"), pt_s("mcp.add"), pt_s("/api/experimental/mcp/:server"));
+    pt_push_route(v, pt_s("server.mcp"), pt_s("DELETE"), pt_s("mcp.remove"), pt_s("/api/experimental/mcp/:server"));
+    pt_push_route(v, pt_s("server.mcp"), pt_s("POST"), pt_s("mcp.connect"), pt_s("/api/experimental/mcp/:server/connect"));
+    pt_push_route(v, pt_s("server.mcp"), pt_s("POST"), pt_s("mcp.disconnect"), pt_s("/api/experimental/mcp/:server/disconnect"));
+    pt_push_route(v, pt_s("server.mcp"), pt_s("GET"), pt_s("mcp.resource.catalog"), pt_s("/api/mcp/resource"));
+    pt_push_route(v, pt_s("server.mcp"), pt_s("POST"), pt_s("mcp.app.resource"), pt_s("/api/experimental/mcp/:server/app/resource"));
+    pt_push_route(v, pt_s("server.mcp"), pt_s("POST"), pt_s("mcp.app.call"), pt_s("/api/experimental/mcp/:server/app/call"));
+    pt_push_route(v, pt_s("server.mcp"), pt_s("POST"), pt_s("mcp.clientToken"), pt_s("/api/experimental/client-mcp/token"));
+    pt_push_route(v, pt_s("server.mcp"), pt_s("GET"), pt_s("mcp.client"), pt_s("/api/experimental/client-mcp"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("media.get"), pt_s("/api/experimental/media/:hash"));
+    pt_push_route(v, pt_s("server.message"), pt_s("GET"), pt_s("session.messages"), pt_s("/api/session/:sessionID/message"));
+    pt_push_route(v, pt_s("server.migration"), pt_s("GET"), pt_s("migration.v1.status"), pt_s("/api/experimental/migration/v1"));
+    pt_push_route(v, pt_s("server.model"), pt_s("GET"), pt_s("model.list"), pt_s("/api/model"));
+    pt_push_route(v, pt_s("server.model"), pt_s("GET"), pt_s("model.default"), pt_s("/api/model/default"));
+    pt_push_route(v, pt_s("server.permission"), pt_s("GET"), pt_s("permission.request.list"), pt_s("/api/permission/request"));
+    pt_push_route(v, pt_s("server.permission"), pt_s("GET"), pt_s("permission.saved.list"), pt_s("/api/permission/saved"));
+    pt_push_route(v, pt_s("server.permission"), pt_s("PATCH"), pt_s("permission.saved.update"), pt_s("/api/permission/saved/:id"));
+    pt_push_route(v, pt_s("server.permission"), pt_s("DELETE"), pt_s("permission.saved.remove"), pt_s("/api/permission/saved/:id"));
+    pt_push_route(v, pt_s("server.permission"), pt_s("POST"), pt_s("session.permission.create"), pt_s("/api/session/:sessionID/permission"));
+    pt_push_route(v, pt_s("server.permission"), pt_s("GET"), pt_s("session.permission.list"), pt_s("/api/session/:sessionID/permission"));
+    pt_push_route(v, pt_s("server.permission"), pt_s("GET"), pt_s("session.permission.get"), pt_s("/api/session/:sessionID/permission/:requestID"));
+    pt_push_route(v, pt_s("server.permission"), pt_s("POST"), pt_s("session.permission.reply"), pt_s("/api/session/:sessionID/permission/:requestID/reply"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("persistentPty.read"), pt_s("/api/experimental/session/:sessionID/terminal/read"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("persistentPty.list"), pt_s("/api/experimental/session/:sessionID/terminal"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("persistentPty.create"), pt_s("/api/experimental/session/:sessionID/terminal"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("persistentPty.shutdown"), pt_s("/api/experimental/persistent-pty/shutdown"));
+}
+
+fn pt_routes_chunk3(v: &Vec<PtRoute>) -> void {
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("persistentPty.handoff"), pt_s("/api/experimental/persistent-pty/handoff"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("persistentPty.get"), pt_s("/api/experimental/persistent-pty/:ptyID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("PUT"), pt_s("persistentPty.update"), pt_s("/api/experimental/persistent-pty/:ptyID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("persistentPty.snapshot"), pt_s("/api/experimental/persistent-pty/:ptyID/snapshot"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("DELETE"), pt_s("persistentPty.remove"), pt_s("/api/experimental/persistent-pty/:ptyID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("persistentPty.connectToken"), pt_s("/api/experimental/persistent-pty/:ptyID/connect-token"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("persistentPty.connect"), pt_s("/api/experimental/persistent-pty/:ptyID/connect"));
+    pt_push_route(v, pt_s("server.plugin"), pt_s("GET"), pt_s("plugin.list"), pt_s("/api/plugin"));
+    pt_push_route(v, pt_s("server.plugin"), pt_s("GET"), pt_s("plugin.gui"), pt_s("/api/plugin/gui"));
+    pt_push_route(v, pt_s("server.plugin"), pt_s("POST"), pt_s("plugin.check"), pt_s("/api/plugin/check"));
+    pt_push_route(v, pt_s("server.plugin"), pt_s("POST"), pt_s("plugin.update"), pt_s("/api/plugin/update"));
+    pt_push_route(v, pt_s("server.project"), pt_s("GET"), pt_s("project.list"), pt_s("/api/project"));
+    pt_push_route(v, pt_s("server.project"), pt_s("PATCH"), pt_s("project.update"), pt_s("/api/project/:projectID"));
+    pt_push_route(v, pt_s("server.provider"), pt_s("GET"), pt_s("provider.list"), pt_s("/api/provider"));
+    pt_push_route(v, pt_s("server.provider"), pt_s("GET"), pt_s("provider.get"), pt_s("/api/provider/:providerID"));
+    pt_push_route(v, pt_s("server.pty"), pt_s("GET"), pt_s("pty.list"), pt_s("/api/pty"));
+    pt_push_route(v, pt_s("server.pty"), pt_s("POST"), pt_s("pty.create"), pt_s("/api/pty"));
+    pt_push_route(v, pt_s("server.pty"), pt_s("GET"), pt_s("pty.get"), pt_s("/api/pty/:ptyID"));
+    pt_push_route(v, pt_s("server.pty"), pt_s("PUT"), pt_s("pty.update"), pt_s("/api/pty/:ptyID"));
+    pt_push_route(v, pt_s("server.pty"), pt_s("DELETE"), pt_s("pty.remove"), pt_s("/api/pty/:ptyID"));
+    pt_push_route(v, pt_s("server.pty"), pt_s("POST"), pt_s("pty.connectToken"), pt_s("/api/pty/:ptyID/connect-token"));
+    pt_push_route(v, pt_s("server.pty"), pt_s("GET"), pt_s("pty.connect"), pt_s("/api/pty/:ptyID/connect"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("GET"), pt_s("push.get"), pt_s("/api/experimental/push"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("PUT"), pt_s("push.device.register"), pt_s("/api/experimental/push/device/:deviceID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("DELETE"), pt_s("push.device.remove"), pt_s("/api/experimental/push/device/:deviceID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("PATCH"), pt_s("push.device.update"), pt_s("/api/experimental/push/device/:deviceID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("PUT"), pt_s("push.device.session.set"), pt_s("/api/experimental/push/device/:deviceID/session/:sessionID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("DELETE"), pt_s("push.device.session.remove"), pt_s("/api/experimental/push/device/:deviceID/session/:sessionID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("PUT"), pt_s("push.session.set"), pt_s("/api/experimental/push/session/:sessionID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("DELETE"), pt_s("push.session.remove"), pt_s("/api/experimental/push/session/:sessionID"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("PUT"), pt_s("push.settings.set"), pt_s("/api/experimental/push/settings"));
+    pt_push_route(v, pt_s("server.reference"), pt_s("GET"), pt_s("reference.list"), pt_s("/api/reference"));
+    pt_push_route(v, pt_s("server.rpc"), pt_s("POST"), pt_s("rpc.call"), pt_s("/api/rpc/:rpcID/:method"));
+    pt_push_route(v, pt_s("server.server"), pt_s("GET"), pt_s("server.info"), pt_s("/api/info"));
+    pt_push_route(v, pt_s("server.server"), pt_s("POST"), pt_s("server.pair"), pt_s("/api/pair"));
+    pt_push_route(v, pt_s("server.server"), pt_s("GET"), pt_s("server.connect"), pt_s("/auth/connect/:code"));
+}
+
+fn pt_routes_chunk4(v: &Vec<PtRoute>) -> void {
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.list"), pt_s("/api/session"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.stats"), pt_s("/api/experimental/session/stats"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.create"), pt_s("/api/session"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.import"), pt_s("/api/experimental/session/import"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.export"), pt_s("/api/experimental/session/:sessionID/export"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.active"), pt_s("/api/session/active"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.get"), pt_s("/api/session/:sessionID"));
+    pt_push_route(v, pt_s("server.session"), pt_s("DELETE"), pt_s("session.remove"), pt_s("/api/session/:sessionID"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.fork"), pt_s("/api/session/:sessionID/fork"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.switchAgent"), pt_s("/api/session/:sessionID/agent"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.switchModel"), pt_s("/api/session/:sessionID/model"));
+    pt_push_route(v, pt_s("server.session"), pt_s("PATCH"), pt_s("session.update"), pt_s("/api/session/:sessionID"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.move"), pt_s("/api/session/:sessionID/move"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.prompt"), pt_s("/api/session/:sessionID/prompt"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.command"), pt_s("/api/session/:sessionID/command"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.skill"), pt_s("/api/experimental/session/:sessionID/skill"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.synthetic"), pt_s("/api/session/:sessionID/synthetic"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.shell"), pt_s("/api/session/:sessionID/shell"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.compact"), pt_s("/api/session/:sessionID/compact"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.wait"), pt_s("/api/experimental/session/:sessionID/wait"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.revert.stage"), pt_s("/api/session/:sessionID/revert/stage"));
+    pt_push_route(v, pt_s("server.session"), pt_s("DELETE"), pt_s("session.revert.clear"), pt_s("/api/session/:sessionID/revert"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.revert.commit"), pt_s("/api/session/:sessionID/revert/commit"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.contextUsage"), pt_s("/api/experimental/session/:sessionID/context/usage"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.contextRaw"), pt_s("/api/experimental/session/:sessionID/context/raw"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.asset"), pt_s("/api/experimental/session/:sessionID/asset"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.context"), pt_s("/api/session/:sessionID/context"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.diff"), pt_s("/api/session/:sessionID/diff"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.inbox.list"), pt_s("/api/session/:sessionID/inbox"));
+    pt_push_route(v, pt_s("server.session"), pt_s("DELETE"), pt_s("session.inbox.cancel"), pt_s("/api/session/:sessionID/inbox/:inboxID"));
+    pt_push_route(v, pt_s("server.session"), pt_s("PATCH"), pt_s("session.inbox.update"), pt_s("/api/session/:sessionID/inbox/:inboxID"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.instructions.entry.list"), pt_s("/api/experimental/session/:sessionID/instructions/entries"));
+    pt_push_route(v, pt_s("server.session"), pt_s("PUT"), pt_s("session.instructions.entry.put"), pt_s("/api/experimental/session/:sessionID/instructions/entries/:key"));
+    pt_push_route(v, pt_s("server.session"), pt_s("DELETE"), pt_s("session.instructions.entry.remove"), pt_s("/api/experimental/session/:sessionID/instructions/entries/:key"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.generate"), pt_s("/api/session/:sessionID/generate"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.log"), pt_s("/api/experimental/session/:sessionID/log"));
+}
+
+fn pt_routes_chunk5(v: &Vec<PtRoute>) -> void {
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.interrupt"), pt_s("/api/session/:sessionID/interrupt"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.background"), pt_s("/api/session/:sessionID/background"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.message"), pt_s("/api/session/:sessionID/message/:messageID"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.form.list"), pt_s("/api/session/:sessionID/form"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.form.create"), pt_s("/api/session/:sessionID/form"));
+    pt_push_route(v, pt_s("server.session"), pt_s("GET"), pt_s("session.form.get"), pt_s("/api/session/:sessionID/form/:formID"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.form.reply"), pt_s("/api/session/:sessionID/form/:formID/reply"));
+    pt_push_route(v, pt_s("server.session"), pt_s("DELETE"), pt_s("session.form.cancel"), pt_s("/api/session/:sessionID/form/:formID"));
+    pt_push_route(v, pt_s("server.session"), pt_s("PUT"), pt_s("session.environment"), pt_s("/api/session/:sessionID/environment"));
+    pt_push_route(v, pt_s("server.session"), pt_s("POST"), pt_s("session.view"), pt_s("/api/session/:sessionID/view"));
+    pt_push_route(v, pt_s("server.shell"), pt_s("GET"), pt_s("shell.list"), pt_s("/api/shell"));
+    pt_push_route(v, pt_s("server.shell"), pt_s("POST"), pt_s("shell.create"), pt_s("/api/shell"));
+    pt_push_route(v, pt_s("server.shell"), pt_s("GET"), pt_s("shell.get"), pt_s("/api/shell/:id"));
+    pt_push_route(v, pt_s("server.shell"), pt_s("GET"), pt_s("shell.output"), pt_s("/api/shell/:id/output"));
+    pt_push_route(v, pt_s("server.shell"), pt_s("DELETE"), pt_s("shell.remove"), pt_s("/api/shell/:id"));
+    pt_push_route(v, pt_s("server.skill"), pt_s("GET"), pt_s("skill.list"), pt_s("/api/skill"));
+    pt_push_route(v, pt_s("server.skill"), pt_s("GET"), pt_s("skill.file"), pt_s("/api/experimental/skill/:skillID/file/*"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("space.write"), pt_s("/api/experimental/space/write"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("space.sync"), pt_s("/api/experimental/space/sync"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("space.subscribe"), pt_s("/api/experimental/space/subscribe"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("space.unsubscribe"), pt_s("/api/experimental/space/unsubscribe"));
+    pt_push_route(v, pt_s("server.experimental"), pt_s("POST"), pt_s("space.reset"), pt_s("/api/experimental/space/reset"));
+    pt_push_route(v, pt_s("server.usage"), pt_s("GET"), pt_s("usage.limits"), pt_s("/api/experimental/usage/limits"));
+    pt_push_route(v, pt_s("server.vcs"), pt_s("POST"), pt_s("vcs.init"), pt_s("/api/vcs/init"));
+    pt_push_route(v, pt_s("server.vcs"), pt_s("GET"), pt_s("vcs.get"), pt_s("/api/vcs"));
+    pt_push_route(v, pt_s("server.vcs"), pt_s("GET"), pt_s("vcs.base"), pt_s("/api/vcs/base"));
+    pt_push_route(v, pt_s("server.vcs"), pt_s("GET"), pt_s("vcs.status"), pt_s("/api/vcs/status"));
+    pt_push_route(v, pt_s("server.vcs"), pt_s("GET"), pt_s("vcs.branch.list"), pt_s("/api/vcs/branch"));
+    pt_push_route(v, pt_s("server.vcs"), pt_s("GET"), pt_s("vcs.diff"), pt_s("/api/vcs/diff"));
+    pt_push_route(v, pt_s("server.voice"), pt_s("GET"), pt_s("voice.models"), pt_s("/api/experimental/voice/models"));
+    pt_push_route(v, pt_s("server.voice"), pt_s("POST"), pt_s("voice.session"), pt_s("/api/experimental/voice/session"));
+    pt_push_route(v, pt_s("server.websearch"), pt_s("GET"), pt_s("websearch.providers"), pt_s("/api/websearch/provider"));
+    pt_push_route(v, pt_s("server.websearch"), pt_s("POST"), pt_s("websearch.query"), pt_s("/api/websearch"));
+    pt_push_route(v, pt_s("server.worktree"), pt_s("GET"), pt_s("worktree.list"), pt_s("/api/worktree"));
+    pt_push_route(v, pt_s("server.worktree"), pt_s("POST"), pt_s("worktree.create"), pt_s("/api/worktree"));
+    pt_push_route(v, pt_s("server.worktree"), pt_s("DELETE"), pt_s("worktree.remove"), pt_s("/api/worktree"));
+}
+
+fn pt_routes_chunk6(v: &Vec<PtRoute>) -> void {
+    pt_push_route(v, pt_s("server.worktree"), pt_s("POST"), pt_s("worktree.refresh"), pt_s("/api/worktree/refresh"));
+}
+
+fn pt_routes() -> Vec<PtRoute> {
+    let v: Vec<PtRoute> = Vec::new();
+    pt_routes_chunk0(&v);
+    pt_routes_chunk1(&v);
+    pt_routes_chunk2(&v);
+    pt_routes_chunk3(&v);
+    pt_routes_chunk4(&v);
+    pt_routes_chunk5(&v);
+    pt_routes_chunk6(&v);
+    return v;
+}
+
+fn pt_string_patterns() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pt_s("^[^/#]+\\/[^#]+(?:#[^#]+)?$"));
+    v.push(pt_s("^[^/#]+$"));
+    v.push(pt_s("^[^#]+$"));
+    v.push(pt_s("^#[0-9a-fA-F]{6}$"));
+    v.push(pt_s("^[a-z0-9][a-z0-9._-]*$"));
+    v.push(pt_s("^[a-z][a-z0-9._-]*$"));
+    v.push(pt_s("^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"));
+    return v;
+}
+
+fn pt_session_event_types_chunk0(v: &Vec<Str>) -> void {
+    v.push(pt_s("session.created"));
+    v.push(pt_s("session.agent.selected"));
+    v.push(pt_s("session.model.selected"));
+    v.push(pt_s("session.moved"));
+    v.push(pt_s("session.renamed"));
+    v.push(pt_s("session.metadata.updated"));
+    v.push(pt_s("session.permissions"));
+    v.push(pt_s("session.viewed"));
+    v.push(pt_s("session.archived"));
+    v.push(pt_s("session.unarchived"));
+    v.push(pt_s("session.message.content.updated"));
+    v.push(pt_s("session.usage.recorded"));
+    v.push(pt_s("session.usage.updated"));
+    v.push(pt_s("session.deleted"));
+    v.push(pt_s("session.forked"));
+    v.push(pt_s("session.inbox.delivered"));
+    v.push(pt_s("session.inbox.enqueued"));
+    v.push(pt_s("session.inbox.cancelled"));
+    v.push(pt_s("session.inbox.delivery.changed"));
+    v.push(pt_s("session.execution.started"));
+    v.push(pt_s("session.execution.succeeded"));
+    v.push(pt_s("session.execution.failed"));
+    v.push(pt_s("session.execution.interrupted"));
+    v.push(pt_s("session.instructions.updated"));
+    v.push(pt_s("session.synthetic"));
+    v.push(pt_s("session.skill.activated"));
+    v.push(pt_s("session.shell.started"));
+    v.push(pt_s("session.shell.ended"));
+}
+
+fn pt_session_event_types_chunk1(v: &Vec<Str>) -> void {
+    v.push(pt_s("session.step.started"));
+    v.push(pt_s("session.step.first-token"));
+    v.push(pt_s("session.step.streamed"));
+    v.push(pt_s("session.step.ended"));
+    v.push(pt_s("session.step.failed"));
+    v.push(pt_s("session.text.started"));
+    v.push(pt_s("session.text.delta"));
+    v.push(pt_s("session.text.ended"));
+    v.push(pt_s("session.reasoning.started"));
+    v.push(pt_s("session.reasoning.delta"));
+    v.push(pt_s("session.reasoning.ended"));
+    v.push(pt_s("session.tool.input.started"));
+    v.push(pt_s("session.tool.input.delta"));
+    v.push(pt_s("session.tool.input.ended"));
+    v.push(pt_s("session.tool.called"));
+    v.push(pt_s("session.tool.durable"));
+    v.push(pt_s("session.tool.progress"));
+    v.push(pt_s("session.tool.success"));
+    v.push(pt_s("session.tool.failed"));
+    v.push(pt_s("session.retry.scheduled"));
+    v.push(pt_s("session.compaction.started"));
+    v.push(pt_s("session.compaction.delta"));
+    v.push(pt_s("session.compaction.ended"));
+    v.push(pt_s("session.compaction.failed"));
+    v.push(pt_s("session.revert.staged"));
+    v.push(pt_s("session.revert.cleared"));
+    v.push(pt_s("session.revert.committed"));
+}
+
+fn pt_session_event_types() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    pt_session_event_types_chunk0(&v);
+    pt_session_event_types_chunk1(&v);
+    return v;
+}
+
+fn pt_other_event_types_chunk0(v: &Vec<Str>) -> void {
+    v.push(pt_s("server.connected"));
+    v.push(pt_s("session.status"));
+    v.push(pt_s("session.idle"));
+    v.push(pt_s("permission.asked"));
+    v.push(pt_s("permission.replied"));
+    v.push(pt_s("form.created"));
+    v.push(pt_s("form.replied"));
+    v.push(pt_s("form.cancelled"));
+    v.push(pt_s("model.updated"));
+    v.push(pt_s("provider.updated"));
+    v.push(pt_s("agent.updated"));
+    v.push(pt_s("config.updated"));
+    v.push(pt_s("project.updated"));
+    v.push(pt_s("command.updated"));
+    v.push(pt_s("skill.updated"));
+    v.push(pt_s("plugin.updated"));
+    v.push(pt_s("filesystem.changed"));
+    v.push(pt_s("pty.created"));
+    v.push(pt_s("pty.updated"));
+    v.push(pt_s("pty.exited"));
+    v.push(pt_s("pty.deleted"));
+    v.push(pt_s("persistent-pty.added"));
+    v.push(pt_s("persistent-pty.removed"));
+    v.push(pt_s("persistent-pty.updated"));
+    v.push(pt_s("shell.created"));
+    v.push(pt_s("shell.exited"));
+    v.push(pt_s("shell.deleted"));
+    v.push(pt_s("credential.updated"));
+}
+
+fn pt_other_event_types_chunk1(v: &Vec<Str>) -> void {
+    v.push(pt_s("credential.switched"));
+    v.push(pt_s("integration.updated"));
+    v.push(pt_s("reference.updated"));
+    v.push(pt_s("websearch.updated"));
+    v.push(pt_s("models-dev.refreshed"));
+    v.push(pt_s("location.shutdown"));
+    v.push(pt_s("tui.command.execute"));
+    v.push(pt_s("tui.prompt.append"));
+    v.push(pt_s("tui.session.select"));
+    v.push(pt_s("tui.toast.show"));
+    v.push(pt_s("installation.update-available"));
+    v.push(pt_s("installation.updated"));
+    v.push(pt_s("vcs.branch.updated"));
+    v.push(pt_s("mcp.status.changed"));
+    v.push(pt_s("mcp.resources.changed"));
+    v.push(pt_s("experimental.mcp.event"));
+    v.push(pt_s("experimental.job.updated"));
+    v.push(pt_s("experimental.push.updated"));
+    v.push(pt_s("artifact.updated"));
+    v.push(pt_s("env_secret.updated"));
+    v.push(pt_s("experimental.space.updated"));
+    v.push(pt_s("experimental.space.deleted"));
+    v.push(pt_s("experimental.space.resync"));
+    v.push(pt_s("session.asset.added"));
+    v.push(pt_s("session.asset.updated"));
+    v.push(pt_s("session.asset.removed"));
+    v.push(pt_s("worktree.updated"));
+    v.push(pt_s("worktree.resolved"));
+}
+
+fn pt_other_event_types() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    pt_other_event_types_chunk0(&v);
+    pt_other_event_types_chunk1(&v);
+    return v;
+}
+
+fn pt_ephemeral_event_types() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(pt_s("session.usage.updated"));
+    v.push(pt_s("session.text.delta"));
+    v.push(pt_s("session.reasoning.delta"));
+    v.push(pt_s("session.tool.input.delta"));
+    v.push(pt_s("session.tool.progress"));
+    v.push(pt_s("session.compaction.delta"));
+    return v;
+}
+
+fn pt_durable_event_types() -> Vec<Str> {
+    let session: Vec<Str> = pt_session_event_types();
+    let ephemeral: Vec<Str> = pt_ephemeral_event_types();
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(session) {
+        if !pt_mem_str(ephemeral, session[i]) { out.push(session[i]); };
+        i = i + 1;
+    }
+    out.push(pt_s("worktree.resolved"));
+    return out;
+}
+
+fn pt_is_durable_event_type(type_: Str) -> bool {
+    return pt_mem_str(pt_durable_event_types(), type_);
+}
+
+fn pt_durable_version(type_: Str) -> i64 {
+    let v2: Vec<Str> = Vec::new();
+    v2.push(pt_s("session.deleted"));
+    v2.push(pt_s("session.forked"));
+    v2.push(pt_s("session.instructions.updated"));
+    v2.push(pt_s("session.tool.success"));
+    v2.push(pt_s("session.tool.failed"));
+    if pt_mem_str(v2, type_) { return 2; };
+    return 1;
+}
+
+fn pt_event_types() -> Vec<Str> {
+    let out: Vec<Str> = pt_session_event_types();
+    let other: Vec<Str> = pt_other_event_types();
+    let i: i64 = 0;
+    while i < len(other) {
+        out.push(other[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_is_event_type(type_: Str) -> bool {
+    if pt_mem_str(pt_event_types(), type_) { return true; };
+    if type_.len as i64 > 4 && str_equal(pt_sub(type_, 0, 4), pt_s("rpc.")) { return true; };
+    return false;
+}
+
+struct PtError {
+    name: Str,
+    status: i64,
+}
+
+fn pt_push_error(v: &Vec<PtError>, name: Str, status: i64) -> void {
+    v.push(PtError { name: name, status: status });
+}
+
+fn pt_errors_chunk0(v: &Vec<PtError>) -> void {
+    pt_push_error(v, pt_s("LocationNotFoundError"), 404);
+    pt_push_error(v, pt_s("InvalidRequestError"), 400);
+    pt_push_error(v, pt_s("RpcError"), 400);
+    pt_push_error(v, pt_s("RpcInternalError"), 500);
+    pt_push_error(v, pt_s("UnauthorizedError"), 401);
+    pt_push_error(v, pt_s("ConflictError"), 409);
+    pt_push_error(v, pt_s("SessionBusyError"), 409);
+    pt_push_error(v, pt_s("ServiceUnavailableError"), 503);
+    pt_push_error(v, pt_s("UnknownError"), 500);
+    pt_push_error(v, pt_s("ProviderNotFoundError"), 404);
+    pt_push_error(v, pt_s("IntegrationNotFoundError"), 404);
+    pt_push_error(v, pt_s("IntegrationAttemptNotFoundError"), 404);
+    pt_push_error(v, pt_s("IntegrationMethodNotFoundError"), 404);
+    pt_push_error(v, pt_s("ProjectNotFoundError"), 404);
+    pt_push_error(v, pt_s("FileNotFoundError"), 404);
+    pt_push_error(v, pt_s("PluginNotFoundError"), 404);
+    pt_push_error(v, pt_s("AgentNotFoundError"), 404);
+    pt_push_error(v, pt_s("SessionNotFoundError"), 404);
+    pt_push_error(v, pt_s("MessageNotFoundError"), 404);
+    pt_push_error(v, pt_s("SkillNotFoundError"), 404);
+    pt_push_error(v, pt_s("SkillLoadError"), 502);
+    pt_push_error(v, pt_s("McpServerNotFoundError"), 404);
+    pt_push_error(v, pt_s("CommandNotFoundError"), 404);
+}
+
+fn pt_errors_chunk1(v: &Vec<PtError>) -> void {
+    pt_push_error(v, pt_s("CommandExecutionError"), 500);
+    pt_push_error(v, pt_s("InvalidCursorError"), 400);
+    pt_push_error(v, pt_s("PermissionNotFoundError"), 404);
+    pt_push_error(v, pt_s("PermissionSavedNotFoundError"), 404);
+    pt_push_error(v, pt_s("FormNotFoundError"), 404);
+    pt_push_error(v, pt_s("FormAlreadySettledError"), 409);
+    pt_push_error(v, pt_s("FormInvalidAnswerError"), 400);
+    pt_push_error(v, pt_s("ForbiddenError"), 403);
+    pt_push_error(v, pt_s("PtyNotFoundError"), 404);
+    pt_push_error(v, pt_s("PtyFeatureUnsupportedError"), 501);
+    pt_push_error(v, pt_s("ShellNotFoundError"), 404);
+    pt_push_error(v, pt_s("ModelNotFoundError"), 404);
+    pt_push_error(v, pt_s("UnsupportedModelError"), 422);
+    pt_push_error(v, pt_s("ProviderRequestError"), 502);
+    pt_push_error(v, pt_s("AutomationNotFoundError"), 404);
+    pt_push_error(v, pt_s("VideoNotFoundError"), 404);
+    pt_push_error(v, pt_s("BlobNotFoundError"), 404);
+    pt_push_error(v, pt_s("ArtifactNotFoundError"), 404);
+    pt_push_error(v, pt_s("MachineNotFoundError"), 404);
+    pt_push_error(v, pt_s("PushDeviceNotFoundError"), 404);
+    pt_push_error(v, pt_s("WorktreeError"), 400);
+    pt_push_error(v, pt_s("VcsInitNotSupportedError"), 501);
+}
+
+fn pt_errors() -> Vec<PtError> {
+    let v: Vec<PtError> = Vec::new();
+    pt_errors_chunk0(&v);
+    pt_errors_chunk1(&v);
+    return v;
+}
+
+fn pt_error_status(name: Str) -> Option<i64> {
+    let errors: Vec<PtError> = pt_errors();
+    let i: i64 = 0;
+    while i < len(errors) {
+        if str_equal(errors[i].name, name) { return Some(errors[i].status); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn pt_find_operation_index(operation: Str) -> i64 {
+    let routes: Vec<PtRoute> = pt_routes();
+    let i: i64 = 0;
+    while i < len(routes) {
+        if str_equal(routes[i].operation, operation) { return i; };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn pt_route_at(routes: &Vec<PtRoute>, i: i64) -> PtRoute {
+    let r: PtRoute = routes[i];
+    return PtRoute { group: r.group, method_: r.method_, operation: r.operation, path: r.path, experimental: r.experimental };
+}
+
+fn pt_find_operation(operation: Str) -> Option<PtRoute> {
+    let routes: Vec<PtRoute> = pt_routes();
+    let i: i64 = 0;
+    while i < len(routes) {
+        if str_equal(routes[i].operation, operation) { return Some(pt_route_at(&routes, i)); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn pt_routes_in_group(group: Str) -> Vec<PtRoute> {
+    let routes: Vec<PtRoute> = pt_routes();
+    let out: Vec<PtRoute> = Vec::new();
+    let i: i64 = 0;
+    while i < len(routes) {
+        if str_equal(routes[i].group, group) { out.push(pt_route_at(&routes, i)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_split_path(path: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: i64 = path.len as i64;
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= n {
+        if i == n || pt_byte(path, i) == 47 {
+            if i > start { out.push(pt_sub(path, start, i - start)); };
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct PtParam {
+    key: Str,
+    value: Str,
+}
+
+struct PtMatch {
+    matched: bool,
+    params: Vec<PtParam>,
+}
+
+fn pt_join_slash(parts: &Vec<Str>, from: i64) -> Str {
+    let out: Str = pt_s("");
+    let i: i64 = from;
+    while i < len(parts) {
+        if i > from { out = str_cat(out, pt_s("/")); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn pt_match_template(template: Str, path: Str) -> PtMatch {
+    let t: Vec<Str> = pt_split_path(template);
+    let p: Vec<Str> = pt_split_path(path);
+    let params: Vec<PtParam> = Vec::new();
+    let ti: i64 = 0;
+    let pi: i64 = 0;
+    while true {
+        if ti >= len(t) && pi >= len(p) {
+            return PtMatch { matched: true, params: params };
+        };
+        if ti < len(t) && ti == len(t) - 1 && str_equal(t[ti], pt_s("*")) {
+            params.push(PtParam { key: pt_s("*"), value: pt_join_slash(&p, pi) });
+            return PtMatch { matched: true, params: params };
+        };
+        if ti >= len(t) || pi >= len(p) {
+            return PtMatch { matched: false, params: Vec::new() };
+        };
+        let seg: Str = t[ti];
+        if seg.len as i64 > 0 && pt_byte(seg, 0) == 58 {
+            params.push(PtParam { key: pt_sub(seg, 1, seg.len as i64 - 1), value: p[pi] });
+            ti = ti + 1;
+            pi = pi + 1;
+        } else {
+            if str_equal(seg, p[pi]) {
+                ti = ti + 1;
+                pi = pi + 1;
+            } else {
+                return PtMatch { matched: false, params: Vec::new() };
+            };
+        };
+    }
+    return PtMatch { matched: false, params: Vec::new() };
+}
+
+struct PtRouteMatch {
+    matched: bool,
+    route_index: i64,
+    params: Vec<PtParam>,
+}
+
+fn pt_strip_query(path: Str) -> Str {
+    let i: i64 = 0;
+    while i < path.len as i64 {
+        if pt_byte(path, i) == 63 { return pt_sub(path, 0, i); };
+        i = i + 1;
+    }
+    return path;
+}
+
+fn pt_match_route(method_: Str, path: Str) -> PtRouteMatch {
+    let clean: Str = pt_strip_query(path);
+    let routes: Vec<PtRoute> = pt_routes();
+    let i: i64 = 0;
+    while i < len(routes) {
+        if str_equal(routes[i].method_, method_) {
+            let m: PtMatch = pt_match_template(routes[i].path, clean);
+            if m.matched {
+                return PtRouteMatch { matched: true, route_index: i, params: m.params };
+            };
+        };
+        i = i + 1;
+    }
+    return PtRouteMatch { matched: false, route_index: -1, params: Vec::new() };
+}
