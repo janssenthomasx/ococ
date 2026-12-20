@@ -170,7 +170,6 @@ members = [
   "web_bundle",
   "system_prompt",
   "machine",
-  "embedding",
   "session_asset",
   "turn",
 ]
