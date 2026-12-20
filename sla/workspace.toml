@@ -7,9 +7,6 @@
 #
 # Members are listed in dependency order: leaves first.
 members = [
-    "crates/pty_socket",
-    "crates/ai_async_tools",
-    "crates/tui_effects",
     "str_util",
     "json",
     "float_bits_util",
@@ -99,7 +96,11 @@ members = [
     "shell_registry",
     "runner_multistep",
     "file_access",
-    "config_update", "deps", "tool_output", "oauth_refresh", "generation",
+    "config_update",
+    "deps",
+    "tool_output",
+    "oauth_refresh",
+    "generation",
     "x25519",
     "provider_packages",
     "mcp_resilience",
@@ -108,4 +109,7 @@ members = [
     "mime",
     "codemode_path",
     "machine_iroh",
+    "ai_async_tools",
+    "pty_socket",
+    "tui_effects",
 ]
