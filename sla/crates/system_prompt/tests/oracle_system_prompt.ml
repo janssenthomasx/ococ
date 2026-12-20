@@ -23,10 +23,14 @@ let esc s =
 
 let fnv s =
 <<<<<<< HEAD
+<<<<<<< HEAD
   let h = ref 0xcbf29ce484222325L in
 =======
   let h = ref 14695981039346656037L in
 >>>>>>> 689d5c6 (system_prompt: SLA port text (batch AA), differential pending lead rerun)
+=======
+  let h = ref 0xcbf29ce484222325L in
+>>>>>>> 8493422 (system_prompt: AA fix round, objdiff 238 lines 0 diff)
   String.iter
     (fun c ->
       h := Int64.mul (Int64.logxor !h (Int64.of_int (Char.code c))) 1099511628211L)
@@ -253,10 +257,14 @@ let () =
       line
         ("optimize:" ^ name)
 <<<<<<< HEAD
+<<<<<<< HEAD
         (apply_optimize base ~model_id:id ?name:nm ?family:fam tools))
 =======
         (apply_optimize base ~model_id:id ~name:nm ~family:fam tools))
 >>>>>>> 689d5c6 (system_prompt: SLA port text (batch AA), differential pending lead rerun)
+=======
+        (apply_optimize base ~model_id:id ?name:nm ?family:fam tools))
+>>>>>>> 8493422 (system_prompt: AA fix round, objdiff 238 lines 0 diff)
     optimize_cases;
   line "optimize:emptybase" (apply_optimize "" ~model_id:"claude" []);
   (* date_string at fixed epochs (TZ=UTC0) *)
