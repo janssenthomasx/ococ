@@ -1,0 +1,1809 @@
+// Differential harness for the store_wiring crate.
+// Mirrors store_wiring_oracle.ml line for line: same
+// scripted mirror disks, clock, id counters and print
+// formats. Probe subprocess outcomes are injected from
+// the mirror disk state (the oracle materializes a real
+// sqlite file from the same state and runs real sqlite3).
+@import "../src/store_wiring.sla"
+
+fn hs(s: string) -> Str {
+    return sw_s(s);
+}
+
+fn opt_str(v: Option<Str>) -> Str {
+    match v {
+        Some(x) => { return x; },
+        None => { return hs("-"); }
+    };
+}
+
+fn opt_i64_str(v: Option<i64>) -> Str {
+    match v {
+        Some(x) => { return sw_i64_str(x); },
+        None => { return hs("-"); }
+    };
+}
+
+fn model_str(v: Option<SwModel>) -> Str {
+    match v {
+        Some(m) => { return sw_cat3(m.id, hs("@"), m.provider); },
+        None => { return hs("-"); }
+    };
+}
+
+fn line(parts: Vec<Str>) {
+    str_println(sw_strs_join(&parts, hs("")));
+}
+
+fn session_summary(s: &SwSession) -> Str {
+    let msg_ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(s.msgs) {
+        msg_ids.push(s.msgs[i].id);
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(s.id);
+    parts.push(hs("|"));
+    parts.push(opt_str(s.parent));
+    parts.push(hs("|"));
+    parts.push(s.project);
+    parts.push(hs("|"));
+    parts.push(s.directory);
+    parts.push(hs("|"));
+    parts.push(opt_str(s.subpath));
+    parts.push(hs("|"));
+    parts.push(opt_str(s.title));
+    parts.push(hs("|"));
+    parts.push(opt_str(s.agent));
+    parts.push(hs("|"));
+    parts.push(model_str(s.model));
+    parts.push(hs("|"));
+    parts.push(sw_i64_str(s.created));
+    parts.push(hs("|"));
+    parts.push(sw_i64_str(s.updated));
+    parts.push(hs("|"));
+    parts.push(opt_i64_str(s.archived));
+    parts.push(hs("|"));
+    parts.push(sw_strs_join(&msg_ids, hs(",")));
+    return sw_strs_join(&parts, hs(""));
+}
+
+fn print_status(label: Str, status: &SwStatus) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" status known="));
+    parts.push(sw_i64_str(status.known));
+    parts.push(hs(" boot="));
+    parts.push(sw_bool_str(status.bootstrapped));
+    parts.push(hs(" completed=["));
+    parts.push(sw_strs_join(&status.completed, hs(",")));
+    parts.push(hs("] pending=["));
+    parts.push(sw_strs_join(&status.pending, hs(",")));
+    parts.push(hs("] unknown=["));
+    parts.push(sw_strs_join(&status.unknown, hs(",")));
+    parts.push(hs("]"));
+    line(parts);
+}
+
+fn print_err(label: Str, err: &SwError) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" err "));
+    parts.push(sw_error_to_string(err));
+    line(parts);
+}
+
+fn print_result_session(label: Str, r: SwResSession) {
+    if r.ok {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" ok "));
+        parts.push(session_summary(&r.session));
+        line(parts);
+    } else {
+        print_err(label, &r.err);
+    };
+}
+
+fn print_result_opt_session(label: Str, r: SwResOptSession) {
+    if !r.ok {
+        print_err(label, &r.err);
+        return;
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    if r.has {
+        parts.push(hs(" ok some "));
+        parts.push(session_summary(&r.session));
+    } else {
+        parts.push(hs(" ok none"));
+    };
+    line(parts);
+}
+
+fn ids_of(sessions: &Vec<SwSession>) -> Str {
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sessions) {
+        ids.push(sessions[i].id);
+        i = i + 1;
+    }
+    return sw_strs_join(&ids, hs(","));
+}
+
+fn print_result_sessions(label: Str, r: SwResSessions) {
+    if !r.ok {
+        print_err(label, &r.err);
+        return;
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" ok ["));
+    parts.push(ids_of(&r.sessions));
+    parts.push(hs("]"));
+    line(parts);
+}
+
+fn print_result_unit(label: Str, r: SwResUnit) {
+    if r.ok {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" ok"));
+        line(parts);
+    } else {
+        print_err(label, &r.err);
+    };
+}
+
+fn print_result_bool(label: Str, r: SwResBool) {
+    if !r.ok {
+        print_err(label, &r.err);
+        return;
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" ok "));
+    parts.push(sw_bool_str(r.value));
+    line(parts);
+}
+
+fn cred_summary(e: &SwCredEntry) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(e.id);
+    parts.push(hs("|"));
+    parts.push(e.integration);
+    parts.push(hs("|"));
+    parts.push(e.label);
+    parts.push(hs("|"));
+    parts.push(sw_bool_str(e.active));
+    parts.push(hs("|"));
+    parts.push(sw_value_to_string(&e.value));
+    return sw_strs_join(&parts, hs(""));
+}
+
+fn print_result_cred(label: Str, r: SwResCred) {
+    if !r.ok {
+        print_err(label, &r.err);
+        return;
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" ok "));
+    parts.push(cred_summary(&r.entry));
+    line(parts);
+}
+
+fn print_result_opt_cred(label: Str, r: SwResOptCred) {
+    if !r.ok {
+        print_err(label, &r.err);
+        return;
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    if r.has {
+        parts.push(hs(" ok some "));
+        parts.push(cred_summary(&r.entry));
+    } else {
+        parts.push(hs(" ok none"));
+    };
+    line(parts);
+}
+
+fn print_result_creds(label: Str, r: SwResCreds) {
+    if !r.ok {
+        print_err(label, &r.err);
+        return;
+    };
+    let sums: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.entries) {
+        sums.push(cred_summary(&r.entries[i]));
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" ok ["));
+    parts.push(sw_strs_join(&sums, hs(",")));
+    parts.push(hs("]"));
+    line(parts);
+}
+
+fn print_cache(label: Str, store: &SwStore) {
+    let ids: Vec<Str> = sw_cache_cached_ids(store);
+    sw_strs_sort(&ids);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" cache ["));
+    parts.push(sw_strs_join(&ids, hs(",")));
+    parts.push(hs("] hydrated="));
+    parts.push(sw_i64_str(sw_cache_hydrated_count(&store.sessions)));
+    line(parts);
+    let i: i64 = 0;
+    while i < len(ids) {
+        let found: Option<SwSession> = sw_cache_cached(store, ids[i]);
+        match found {
+            Some(session) => {
+                let idx: i64 = sw_cache_index(&store.sessions, ids[i]);
+                let persisted: bool = store.sessions.entries[idx].persisted;
+                let evicted: bool = store.sessions.entries[idx].evicted;
+                let p2: Vec<Str> = Vec::new();
+                p2.push(label);
+                p2.push(hs(" cached "));
+                p2.push(session_summary(&session));
+                p2.push(hs(" persisted="));
+                p2.push(sw_bool_str(persisted));
+                p2.push(hs(" evicted="));
+                p2.push(sw_bool_str(evicted));
+                line(p2);
+            },
+            None => {
+                let p2: Vec<Str> = Vec::new();
+                p2.push(label);
+                p2.push(hs(" cached "));
+                p2.push(ids[i]);
+                p2.push(hs(" missing"));
+                line(p2);
+            }
+        };
+        i = i + 1;
+    }
+}
+
+fn print_cred_cache(label: Str, store: &SwStore) {
+    let entries: Vec<SwCredEntry> = sw_cred_cache_all(&store.credentials);
+    let sums: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        sums.push(cred_summary(&entries[i]));
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" credcache ["));
+    parts.push(sw_strs_join(&sums, hs(",")));
+    parts.push(hs("]"));
+    line(parts);
+    let integrations: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(entries) {
+        if !sw_strs_mem(&integrations, entries[j].integration) {
+            integrations.push(entries[j].integration);
+        };
+        j = j + 1;
+    }
+    sw_strs_sort(&integrations);
+    let k: i64 = 0;
+    while k < len(integrations) {
+        let active: Option<SwCredEntry> =
+            sw_cred_cache_active(&store.credentials, integrations[k]);
+        let p2: Vec<Str> = Vec::new();
+        p2.push(label);
+        p2.push(hs(" credactive "));
+        p2.push(integrations[k]);
+        p2.push(hs("="));
+        match active {
+            Some(e) => { p2.push(e.id); },
+            None => { p2.push(hs("-")); }
+        };
+        line(p2);
+        k = k + 1;
+    }
+}
+
+fn print_disk_tables(w: &SwWorld, label: Str, disk: i64) {
+    let p1: Vec<Str> = Vec::new();
+    p1.push(label);
+    p1.push(hs(" tables ["));
+    p1.push(sw_strs_join(&w.disks[disk].tables, hs(",")));
+    p1.push(hs("]"));
+    line(p1);
+    let p2: Vec<Str> = Vec::new();
+    p2.push(label);
+    p2.push(hs(" journal ["));
+    p2.push(sw_strs_join(&w.disks[disk].journal, hs(",")));
+    p2.push(hs("]"));
+    line(p2);
+}
+
+fn print_disk_creds(w: &SwWorld, label: Str, disk: i64) {
+    let i: i64 = 0;
+    while i < len(w.disks[disk].creds) {
+        let row: SwCredRow = w.disks[disk].creds[i];
+        let active_text: Str = match row.active {
+            Some(n) => { sw_i64_str(n) },
+            None => { hs("null") }
+        };
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" credrow "));
+        parts.push(row.id);
+        parts.push(hs("|"));
+        parts.push(opt_str(row.integration));
+        parts.push(hs("|"));
+        parts.push(row.label);
+        parts.push(hs("|"));
+        parts.push(active_text);
+        parts.push(hs("|"));
+        parts.push(sw_i64_str(row.created));
+        parts.push(hs("|"));
+        parts.push(row.value_text);
+        line(parts);
+        i = i + 1;
+    }
+}
+
+fn print_disk_sessions(w: &SwWorld, label: Str, disk: i64) {
+    let j: i64 = 0;
+    while j < len(w.disks[disk].sessions) {
+        let row: SwSessRow = w.disks[disk].sessions[j];
+        let msg_texts: Vec<Str> = Vec::new();
+        let m: i64 = 0;
+        while m < len(row.msgs) {
+            msg_texts.push(sw_cat3(
+                sw_i64_str(row.msgs[m].seq), hs(":"), row.msgs[m].msg.id));
+            m = m + 1;
+        }
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" sessrow "));
+        parts.push(row.id);
+        parts.push(hs("|"));
+        parts.push(opt_str(row.parent));
+        parts.push(hs("|"));
+        parts.push(row.project);
+        parts.push(hs("|"));
+        parts.push(row.directory);
+        parts.push(hs("|"));
+        parts.push(opt_str(row.path));
+        parts.push(hs("|"));
+        parts.push(row.slug);
+        parts.push(hs("|"));
+        parts.push(row.version);
+        parts.push(hs("|"));
+        parts.push(opt_str(row.title));
+        parts.push(hs("|"));
+        parts.push(model_str(row.model));
+        parts.push(hs("|"));
+        parts.push(sw_i64_str(row.created));
+        parts.push(hs("|"));
+        parts.push(sw_i64_str(row.updated));
+        parts.push(hs("|"));
+        parts.push(opt_i64_str(row.archived));
+        parts.push(hs("|"));
+        parts.push(sw_strs_join(&msg_texts, hs(",")));
+        line(parts);
+        j = j + 1;
+    }
+}
+
+fn print_disk_projects(w: &SwWorld, label: Str, disk: i64) {
+    let k: i64 = 0;
+    while k < len(w.disks[disk].projects) {
+        let p: SwProject = w.disks[disk].projects[k];
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" project "));
+        parts.push(p.id);
+        parts.push(hs("|"));
+        parts.push(p.worktree);
+        parts.push(hs("|"));
+        parts.push(sw_i64_str(p.created));
+        parts.push(hs("|"));
+        parts.push(sw_i64_str(p.updated));
+        line(parts);
+        k = k + 1;
+    }
+}
+
+fn print_disk_kv(w: &SwWorld, label: Str, disk: i64) {
+    let kv_sorted: Vec<SwKv> = Vec::new();
+    let q: i64 = 0;
+    while q < len(w.disks[disk].kv) {
+        kv_sorted.push(w.disks[disk].kv[q]);
+        q = q + 1;
+    }
+    let a: i64 = 1;
+    while a < len(kv_sorted) {
+        let b: i64 = a;
+        while b > 0 && sw_str_cmp(kv_sorted[b - 1].key, kv_sorted[b].key) > 0 {
+            let tmp: SwKv = kv_sorted[b - 1];
+            kv_sorted[b - 1] = kv_sorted[b];
+            kv_sorted[b] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+    let q2: i64 = 0;
+    while q2 < len(kv_sorted) {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" kv "));
+        parts.push(kv_sorted[q2].key);
+        parts.push(hs("="));
+        parts.push(kv_sorted[q2].value);
+        line(parts);
+        q2 = q2 + 1;
+    }
+}
+
+fn print_disk_instr(w: &SwWorld, label: Str, disk: i64) {
+    let z: i64 = 0;
+    while z < len(w.disks[disk].instr) {
+        let row: SwInstrRow = w.disks[disk].instr[z];
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" instr "));
+        parts.push(row.session);
+        parts.push(hs("|"));
+        parts.push(row.key);
+        parts.push(hs("|"));
+        parts.push(opt_str(row.value));
+        parts.push(hs("|"));
+        parts.push(sw_bool_str(row.removed));
+        line(parts);
+        z = z + 1;
+    }
+}
+
+fn print_disk(w: &SwWorld, label: Str, path: Str) {
+    let disk: i64 = sw_disk_index(w, path);
+    print_disk_tables(w, label, disk);
+    print_disk_creds(w, label, disk);
+    print_disk_sessions(w, label, disk);
+    print_disk_projects(w, label, disk);
+    print_disk_kv(w, label, disk);
+    print_disk_instr(w, label, disk);
+}
+
+fn escape_newlines(text: Str) -> Str {
+    let out: Str = str_empty();
+    let i: u64 = 0;
+    while i < text.len {
+        if str_byte(text, i) == 10 {
+            out = str_cat(out, hs("\\n"));
+        } else {
+            out = str_cat(out, str_sub(text, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn print_log(w: &SwWorld, label: Str, path: Str) {
+    let disk: i64 = sw_disk_index(w, path);
+    let i: i64 = 0;
+    while i < len(w.disks[disk].log) {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" log "));
+        parts.push(escape_newlines(w.disks[disk].log[i]));
+        line(parts);
+        i = i + 1;
+    }
+}
+
+fn open_ok(w: &SwWorld, label: Str, r: SwResStore) -> SwStore {
+    if !r.ok {
+        print_err(label, &r.err);
+        panic(9201);
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" open ok path="));
+    parts.push(r.store.path);
+    parts.push(hs(" memory="));
+    parts.push(sw_bool_str(sw_is_memory(&r.store)));
+    line(parts);
+    print_status(label, &r.store.status);
+    return r.store;
+}
+
+fn open_expect(label: Str, r: SwResStore) -> SwStore {
+    if !r.ok {
+        print_err(label, &r.err);
+        panic(9202);
+    };
+    return r.store;
+}
+
+fn loc_a() -> SwLocation {
+    return sw_default_location(hs("/work/a"));
+}
+
+fn msg(id: Str, typ: Str) -> SwMessage {
+    return SwMessage { id: id, typ: typ };
+}
+
+// ---- P0: pure surface ----
+
+fn strs2(a: Str, b: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(a);
+    out.push(b);
+    return out;
+}
+
+fn pure() {
+    let e1: SwError = sw_err_store(sw_sqlite_error(hs("boom")));
+    str_println(sw_cat(hs("P0 e1 "), sw_error_to_string(&e1)));
+    let e2: SwError = sw_err_store(sw_sql_error(1, hs("x1")));
+    str_println(sw_cat(hs("P0 e2 "), sw_error_to_string(&e2)));
+    let e3: SwError = sw_err_store(sw_sql_error(2, hs("bad row")));
+    str_println(sw_cat(hs("P0 e3 "), sw_error_to_string(&e3)));
+    let e4: SwError = sw_err_store(sw_sql_error(3, hs("nope")));
+    str_println(sw_cat(hs("P0 e4 "), sw_error_to_string(&e4)));
+    let e5: SwError = SwError { tag: 1, sql: sw_sqlite_error(str_empty()), pending: Vec::new() };
+    str_println(sw_cat(hs("P0 e5 "), sw_error_to_string(&e5)));
+    let p6: Vec<Str> = Vec::new();
+    p6.push(hs("a"));
+    let e6: SwError = SwError { tag: 1, sql: sw_sqlite_error(str_empty()), pending: p6 };
+    str_println(sw_cat(hs("P0 e6 "), sw_error_to_string(&e6)));
+    let p7: Vec<Str> = Vec::new();
+    p7.push(hs("a"));
+    p7.push(hs("b"));
+    p7.push(hs("c"));
+    let e7: SwError = SwError { tag: 1, sql: sw_sqlite_error(str_empty()), pending: p7 };
+    str_println(sw_cat(hs("P0 e7 "), sw_error_to_string(&e7)));
+    let e8: SwError = sw_err_not_empty();
+    str_println(sw_cat(hs("P0 e8 "), sw_error_to_string(&e8)));
+    let sub1: Vec<Str> = Vec::new();
+    str_println(sw_cat(hs("P0 sub1 "), sw_bool_str(sw_subset_only(&sub1))));
+    let sub2: Vec<Str> = Vec::new();
+    sub2.push(hs("migration"));
+    str_println(sw_cat(hs("P0 sub2 "), sw_bool_str(sw_subset_only(&sub2))));
+    let sub3: Vec<Str> = Vec::new();
+    sub3.push(hs("session_v2"));
+    str_println(sw_cat(hs("P0 sub3 "), sw_bool_str(sw_subset_only(&sub3))));
+    let sub4: Vec<Str> = Vec::new();
+    sub4.push(hs("session"));
+    str_println(sw_cat(hs("P0 sub4 "), sw_bool_str(sw_subset_only(&sub4))));
+    let sub5: Vec<Str> = Vec::new();
+    sub5.push(hs("migration"));
+    sub5.push(hs("kv"));
+    sub5.push(hs("nope"));
+    str_println(sw_cat(hs("P0 sub5 "), sw_bool_str(sw_subset_only(&sub5))));
+    let sub6: Vec<Str> = sw_subset_tables();
+    str_println(sw_cat(hs("P0 sub6 "), sw_bool_str(sw_subset_only(&sub6))));
+    let sub7: Vec<Str> = Vec::new();
+    sub7.push(hs("_x"));
+    str_println(sw_cat(hs("P0 sub7 "), sw_bool_str(sw_subset_only(&sub7))));
+    let sub8: Vec<Str> = Vec::new();
+    sub8.push(hs("kv"));
+    sub8.push(hs("migration"));
+    sub8.push(hs("kv"));
+    str_println(sw_cat(hs("P0 sub8 "), sw_bool_str(sw_subset_only(&sub8))));
+    let known: Vec<Str> = sw_known_migrations();
+    let id1: Str = known[0];
+    let id2: Str = known[1];
+    let id3: Str = known[2];
+    let kp: Vec<Str> = Vec::new();
+    kp.push(hs("P0 known count="));
+    kp.push(sw_i64_str(len(known)));
+    kp.push(hs(" first="));
+    kp.push(id1);
+    kp.push(hs(" last="));
+    kp.push(known[len(known) - 1]);
+    line(kp);
+    let subset: Vec<Str> = sw_subset_tables();
+    let sp: Vec<Str> = Vec::new();
+    sp.push(hs("P0 subset count="));
+    sp.push(sw_i64_str(len(subset)));
+    sp.push(hs(" ["));
+    sp.push(sw_strs_join(&subset, hs(",")));
+    sp.push(hs("]"));
+    line(sp);
+    let st1: SwStatus = sw_status_of(Vec::new(), true);
+    print_status(hs("P0 st1"), &st1);
+    let st2: SwStatus = sw_status_of(Vec::new(), false);
+    print_status(hs("P0 st2"), &st2);
+    let c3: Vec<Str> = Vec::new();
+    c3.push(id1);
+    c3.push(id2);
+    c3.push(id3);
+    let st3: SwStatus = sw_status_of(c3, false);
+    print_status(hs("P0 st3"), &st3);
+    let st4: SwStatus = sw_status_of(sw_known_migrations(), true);
+    print_status(hs("P0 st4"), &st4);
+    let c5: Vec<Str> = sw_known_migrations();
+    c5.push(hs("2099_future"));
+    c5.push(hs("aaa"));
+    let st5: SwStatus = sw_status_of(c5, false);
+    print_status(hs("P0 st5"), &st5);
+    let c6: Vec<Str> = Vec::new();
+    c6.push(hs("b_unknown"));
+    c6.push(hs("a_unknown"));
+    c6.push(id1);
+    c6.push(id2);
+    let st6: SwStatus = sw_status_of(c6, false);
+    print_status(hs("P0 st6"), &st6);
+    let c7: Vec<Str> = Vec::new();
+    c7.push(id1);
+    c7.push(id1);
+    c7.push(id2);
+    let st7: SwStatus = sw_status_of(c7, false);
+    print_status(hs("P0 st7"), &st7);
+    print_loc(hs("P0 loc1"), sw_default_location(hs("")));
+    print_loc(hs("P0 loc2"), sw_default_location(hs("/")));
+    print_loc(hs("P0 loc3"), sw_default_location(hs("a")));
+    print_loc(hs("P0 loc4"), sw_default_location(hs("a/b")));
+    print_loc(hs("P0 loc5"), sw_default_location(hs("a/b/")));
+    print_loc(hs("P0 loc6"), sw_default_location(hs("/x/y")));
+    print_loc(hs("P0 loc7"), sw_default_location(hs("a//b")));
+    print_loc(hs("P0 loc8"), sw_default_location(hs(".")));
+    print_loc(hs("P0 loc9"), sw_default_location(hs("..")));
+    print_loc(hs("P0 loc10"), sw_default_location(hs("a/.")));
+    print_loc(hs("P0 loc11"), sw_default_location(hs("/a//")));
+    print_loc(hs("P0 loc12"), sw_default_location_v(hs("/x/y"), hs("9.9")));
+    str_println(sw_cat(hs("P0 cli1 "), sw_cli_path(hs(":memory:"))));
+    str_println(sw_cat(hs("P0 cli2 "), sw_cli_path(hs(""))));
+    str_println(sw_cat(hs("P0 cli3 "), sw_cli_path(hs("-x.db"))));
+    str_println(sw_cat(hs("P0 cli4 "), sw_cli_path(hs("a.db"))));
+    str_println(sw_cat(hs("P0 cli5 "), sw_cli_path(hs("/-x"))));
+    str_println(sw_cat(hs("P0 cli6 "), sw_cli_path(hs("--x"))));
+    str_println(sw_cat(hs("P0 cli7 "), sw_cli_path(hs("-"))));
+    str_println(sw_cat(hs("P0 sql1 "), sw_sql_text(hs(""))));
+    str_println(sw_cat(hs("P0 sql2 "), sw_sql_text(hs("a"))));
+    str_println(sw_cat(hs("P0 sql3 "), sw_sql_text(hs("a'b"))));
+    let e_acute: Vec<u8> = Vec::new();
+    e_acute.push(195 as u8);
+    e_acute.push(169 as u8);
+    str_println(sw_cat(hs("P0 sql4 "), sw_sql_text(str_from_vec(e_acute))));
+    str_println(sw_cat(hs("P0 sql5 "), sw_sql_text(hs("a\nb"))));
+    let nul_text: Vec<u8> = Vec::new();
+    nul_text.push(0 as u8);
+    nul_text.push(120 as u8);
+    str_println(sw_cat(hs("P0 sql6 "), sw_sql_text(str_from_vec(nul_text))));
+}
+
+fn print_loc(label: Str, loc: SwLocation) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" "));
+    parts.push(loc.project_id);
+    parts.push(hs("|"));
+    parts.push(loc.directory);
+    parts.push(hs("|"));
+    parts.push(loc.slug);
+    parts.push(hs("|"));
+    parts.push(loc.version);
+    parts.push(hs("|"));
+    parts.push(opt_str(loc.workspace));
+    parts.push(hs("|"));
+    parts.push(opt_str(loc.path));
+    line(parts);
+}
+
+// ---- P1: probe ----
+
+fn print_probe(label: Str, r: SwResProbe) {
+    if !r.ok {
+        print_err(label, &r.err);
+        return;
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" probe tables=["));
+    parts.push(sw_strs_join(&r.tables, hs(",")));
+    parts.push(hs("] completed="));
+    if r.has_completed {
+        parts.push(hs("some["));
+        parts.push(sw_strs_join(&r.completed, hs(",")));
+        parts.push(hs("]"));
+    } else {
+        parts.push(hs("none"));
+    };
+    line(parts);
+}
+
+fn print_argv(w: &SwWorld, label: Str) {
+    let i: i64 = 0;
+    while i < len(w.argv_log) {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" argv "));
+        parts.push(w.argv_log[i]);
+        line(parts);
+        i = i + 1;
+    }
+    while len(w.argv_log) > 0 {
+        let dropped_v: Str = w.argv_log.pop().unwrap();
+    }
+}
+
+fn set_tables(w: &SwWorld, path: Str, tables: Vec<Str>) {
+    let disk: i64 = sw_disk_index(w, path);
+    while len(w.disks[disk].tables) > 0 {
+        let dropped_v: Str = w.disks[disk].tables.pop().unwrap();
+    }
+    let i: i64 = 0;
+    while i < len(tables) {
+        w.disks[disk].tables.push(tables[i]);
+        i = i + 1;
+    }
+    w.disks[disk].file_state = 3;
+}
+
+fn set_journal(w: &SwWorld, path: Str, ids: Vec<Str>) {
+    let disk: i64 = sw_disk_index(w, path);
+    while len(w.disks[disk].journal) > 0 {
+        let dropped_v: Str = w.disks[disk].journal.pop().unwrap();
+    }
+    let i: i64 = 0;
+    while i < len(ids) {
+        w.disks[disk].journal.push(ids[i]);
+        i = i + 1;
+    }
+}
+
+fn probe_scenarios(w: &SwWorld) {
+    print_probe(hs("P1-1"), sw_probe(w, hs("sqlite3"), hs(":memory:")));
+    let d2: i64 = sw_disk_index(w, hs("p2.db"));
+    w.disks[d2].file_state = 0;
+    print_probe(hs("P1-2"), sw_probe(w, hs("sqlite3"), hs("p2.db")));
+    let d3: i64 = sw_disk_index(w, hs("p3.db"));
+    w.disks[d3].file_state = 1;
+    print_probe(hs("P1-3"), sw_probe(w, hs("sqlite3"), hs("p3.db")));
+    let t4: Vec<Str> = Vec::new();
+    t4.push(hs("foo"));
+    set_tables(w, hs("p4.db"), t4);
+    print_probe(hs("P1-4"), sw_probe(w, hs("sqlite3"), hs("p4.db")));
+    let t5: Vec<Str> = Vec::new();
+    t5.push(hs("_embed"));
+    t5.push(hs("session_v2"));
+    t5.push(hs("_zz"));
+    set_tables(w, hs("p5.db"), t5);
+    print_probe(hs("P1-5"), sw_probe(w, hs("sqlite3"), hs("p5.db")));
+    let known: Vec<Str> = sw_known_migrations();
+    let id1: Str = known[0];
+    let id2: Str = known[1];
+    let t6: Vec<Str> = Vec::new();
+    t6.push(hs("migration"));
+    t6.push(hs("session_v2"));
+    t6.push(hs("_x"));
+    set_tables(w, hs("p6.db"), t6);
+    let j6: Vec<Str> = Vec::new();
+    j6.push(id2);
+    j6.push(id1);
+    j6.push(hs("unknown9"));
+    set_journal(w, hs("p6.db"), j6);
+    print_probe(hs("P1-6"), sw_probe(w, hs("sqlite3"), hs("p6.db")));
+    let d7: i64 = sw_disk_index(w, hs("p7.db"));
+    w.disks[d7].file_state = 2;
+    w.disks[d7].probe_mode = 1;
+    w.disks[d7].probe_code = 26;
+    print_probe(hs("P1-7"), sw_probe(w, hs("sqlite3"), hs("p7.db")));
+    let d6: i64 = sw_disk_index(w, hs("p6.db"));
+    w.disks[d6].probe_mode = 2;
+    w.disks[d6].probe_code = -10;
+    print_probe(hs("P1-8"), sw_probe(w, hs("./sig.sh"), hs("p6.db")));
+    w.disks[d6].probe_mode = 3;
+    print_probe(hs("P1-9"), sw_probe(w, hs("/nonexistent/sw-sqlite3"), hs("p6.db")));
+    w.disks[d6].probe_mode = 0;
+    let t_ten: Vec<Str> = Vec::new();
+    t_ten.push(hs("migration"));
+    set_tables(w, hs("p10.db"), t_ten);
+    let d_ten: i64 = sw_disk_index(w, hs("p10.db"));
+    w.disks[d_ten].probe_mode = 4;
+    w.disks[d_ten].probe_code = 1;
+    print_probe(hs("P1-10"), sw_probe(w, hs("sqlite3"), hs("p10.db")));
+    let t_eleven: Vec<Str> = Vec::new();
+    t_eleven.push(hs("migration"));
+    set_tables(w, hs("-dash.db"), t_eleven);
+    let j_eleven: Vec<Str> = Vec::new();
+    j_eleven.push(id1);
+    set_journal(w, hs("-dash.db"), j_eleven);
+    while len(w.argv_log) > 0 {
+        let dropped_v: Str = w.argv_log.pop().unwrap();
+    }
+    print_probe(hs("P1-11"), sw_probe(w, hs("./wrap.sh"), hs("-dash.db")));
+    print_argv(w, hs("P1-11"));
+    print_probe(hs("P1-12"), sw_probe(w, hs("./wrap.sh"), hs("p4.db")));
+    print_argv(w, hs("P1-12"));
+}
+
+// ---- O: open_store decisions ----
+
+fn open_loc(w: &SwWorld, path: Str) -> SwResStore {
+    return sw_open_store(w, hs("sqlite3"), true, loc_a(), false, str_empty(), path);
+}
+
+fn set_fail_tags(w: &SwWorld, path: Str, tags: Vec<Str>) {
+    let disk: i64 = sw_disk_index(w, path);
+    w.disks[disk].fail_tags = tags;
+}
+
+fn open_scenarios(w: &SwWorld) {
+    open_scenarios_a(w);
+    open_scenarios_b(w);
+    open_scenarios_c(w);
+}
+
+fn open_scenarios_a(w: &SwWorld) {
+    let known: Vec<Str> = sw_known_migrations();
+    let id1: Str = known[0];
+    let id2: Str = known[1];
+    let id3: Str = known[2];
+    let id4: Str = known[3];
+    let id5: Str = known[4];
+    // O1 fresh bootstrap + reopen
+    w.clock = 5000;
+    let d1: i64 = sw_disk_index(w, hs("o1.db"));
+    w.disks[d1].file_state = 0;
+    sw_mirror_clear_log(w, hs("o1.db"));
+    let store: SwStore = open_ok(w, hs("O1"), open_loc(w, hs("o1.db")));
+    print_log(w, hs("O1"), hs("o1.db"));
+    print_disk(w, hs("O1"), hs("o1.db"));
+    print_cred_cache(hs("O1"), &store);
+    let lp: Vec<Str> = Vec::new();
+    lp.push(hs("O1 location "));
+    lp.push(store.location.project_id);
+    lp.push(hs("|"));
+    lp.push(store.location.directory);
+    lp.push(hs("|"));
+    lp.push(store.location.slug);
+    lp.push(hs("|"));
+    lp.push(store.location.version);
+    line(lp);
+    sw_close(&store);
+    sw_mirror_clear_log(w, hs("o1.db"));
+    let store2: SwStore = open_ok(w, hs("O1R"), open_loc(w, hs("o1.db")));
+    let bp: Vec<Str> = Vec::new();
+    bp.push(hs("O1R begin="));
+    bp.push(sw_i64_str(sw_count_log_containing(w, hs("o1.db"), hs("BEGIN IMMEDIATE;"))));
+    bp.push(hs(" pragma_off="));
+    bp.push(sw_i64_str(sw_count_log_containing(w, hs("o1.db"), hs("PRAGMA foreign_keys = OFF;"))));
+    line(bp);
+    sw_close(&store2);
+    // O2 memory lifecycle
+    w.clock = 5100;
+    let mstore: SwStore = open_ok(w, hs("O2"),
+        sw_open_store(w, hs("sqlite3"), true, loc_a(), false, str_empty(), hs(":memory:")));
+    print_result_session(hs("O2 create"),
+        sw_create_session(w, &mstore, Some(hs("mem1")), None, None, None, None));
+    sw_close(&mstore);
+    let mstore2: SwStore = open_ok(w, hs("O2R"),
+        sw_open_store(w, hs("sqlite3"), true, loc_a(), false, str_empty(), hs(":memory:")));
+    print_result_sessions(hs("O2R list"),
+        sw_list_sessions(w, &mstore2, sw_list_args_default()));
+    sw_close(&mstore2);
+    // O3 database-not-empty gate
+    let t3: Vec<Str> = Vec::new();
+    t3.push(hs("foo"));
+    set_tables(w, hs("o3.db"), t3);
+    let r3: SwResStore = open_loc(w, hs("o3.db"));
+    if r3.ok {
+        str_println(hs("O3 open ok unexpected"));
+    } else {
+        print_err(hs("O3"), &r3.err);
+    };
+    let t3b: Vec<Str> = Vec::new();
+    t3b.push(hs("foo"));
+    t3b.push(hs("session"));
+    set_tables(w, hs("o3.db"), t3b);
+    let store3: SwStore = open_ok(w, hs("O3B"), open_loc(w, hs("o3.db")));
+    print_disk(w, hs("O3B"), hs("o3.db"));
+    sw_close(&store3);
+    // O4 subset schema without journal bootstraps
+    set_tables(w, hs("o4.db"), sw_full_tables());
+    let store4: SwStore = open_ok(w, hs("O4"), open_loc(w, hs("o4.db")));
+    sw_close(&store4);
+    // O5 partial upgrade with unknown id
+    let t5: Vec<Str> = Vec::new();
+    t5.push(hs("migration"));
+    t5.push(hs("session_v2"));
+    set_tables(w, hs("o5.db"), t5);
+    let j5: Vec<Str> = Vec::new();
+    j5.push(id1);
+    j5.push(id2);
+    j5.push(id3);
+    j5.push(hs("20990101000000_future"));
+    set_journal(w, hs("o5.db"), j5);
+    sw_mirror_clear_log(w, hs("o5.db"));
+    let store5: SwStore = open_ok(w, hs("O5"), open_loc(w, hs("o5.db")));
+    let bp_five: Vec<Str> = Vec::new();
+    bp_five.push(hs("O5 begin="));
+    bp_five.push(sw_i64_str(sw_count_log_containing(w, hs("o5.db"), hs("BEGIN IMMEDIATE;"))));
+    bp_five.push(hs(" pragma_off="));
+    bp_five.push(sw_i64_str(sw_count_log_containing(w, hs("o5.db"), hs("PRAGMA foreign_keys = OFF;"))));
+    bp_five.push(hs(" pragma_on="));
+    bp_five.push(sw_i64_str(sw_count_log_containing(w, hs("o5.db"), hs("PRAGMA foreign_keys = ON;"))));
+    line(bp_five);
+    sw_close(&store5);
+}
+
+fn open_scenarios_b(w: &SwWorld) {
+    let known: Vec<Str> = sw_known_migrations();
+    let id1: Str = known[0];
+    let id2: Str = known[1];
+    let id3: Str = known[2];
+    let id4: Str = known[3];
+    let id5: Str = known[4];
+    // O6 empty journal upgrades
+    let t6: Vec<Str> = Vec::new();
+    t6.push(hs("migration"));
+    t6.push(hs("session_v2"));
+    set_tables(w, hs("o6.db"), t6);
+    set_journal(w, hs("o6.db"), Vec::new());
+    let store6: SwStore = open_ok(w, hs("O6"), open_loc(w, hs("o6.db")));
+    sw_close(&store6);
+    // O7 drizzle name seeding
+    let t7: Vec<Str> = Vec::new();
+    t7.push(hs("migration"));
+    t7.push(hs("session_v2"));
+    t7.push(hs("__drizzle_migrations"));
+    set_tables(w, hs("o7.db"), t7);
+    set_journal(w, hs("o7.db"), Vec::new());
+    let d7: i64 = sw_disk_index(w, hs("o7.db"));
+    w.disks[d7].drizzle_kind = 1;
+    w.disks[d7].drizzle_names.push(Some(id1));
+    let no_name: Option<Str> = None;
+    w.disks[d7].drizzle_names.push(no_name);
+    w.disks[d7].drizzle_names.push(Some(hs("2098_unknown_name")));
+    w.disks[d7].drizzle_names.push(Some(id5));
+    let store7: SwStore = open_ok(w, hs("O7"), open_loc(w, hs("o7.db")));
+    sw_close(&store7);
+    // O8 drizzle created_at seeding
+    let t8: Vec<Str> = Vec::new();
+    t8.push(hs("migration"));
+    t8.push(hs("session_v2"));
+    t8.push(hs("__drizzle_migrations"));
+    set_tables(w, hs("o8.db"), t8);
+    set_journal(w, hs("o8.db"), Vec::new());
+    let d8: i64 = sw_disk_index(w, hs("o8.db"));
+    w.disks[d8].drizzle_kind = 2;
+    w.disks[d8].drizzle_created.push(hs("1772228279000"));
+    w.disks[d8].drizzle_created.push(hs("1769552633000"));
+    let store8: SwStore = open_ok(w, hs("O8"), open_loc(w, hs("o8.db")));
+    sw_close(&store8);
+    // O9 drizzle created_at unmatched
+    let t9: Vec<Str> = Vec::new();
+    t9.push(hs("migration"));
+    t9.push(hs("session_v2"));
+    t9.push(hs("__drizzle_migrations"));
+    set_tables(w, hs("o9.db"), t9);
+    set_journal(w, hs("o9.db"), Vec::new());
+    let d9: i64 = sw_disk_index(w, hs("o9.db"));
+    w.disks[d9].drizzle_kind = 2;
+    w.disks[d9].drizzle_created.push(hs("1700000000000"));
+    let r9: SwResStore = open_loc(w, hs("o9.db"));
+    if r9.ok {
+        str_println(hs("O9 open ok unexpected"));
+    } else {
+        print_err(hs("O9"), &r9.err);
+    };
+    // O10 migration failure then retry
+    let t_ten: Vec<Str> = Vec::new();
+    t_ten.push(hs("migration"));
+    t_ten.push(hs("session_v2"));
+    set_tables(w, hs("o10.db"), t_ten);
+    let j_ten: Vec<Str> = Vec::new();
+    j_ten.push(id1);
+    set_journal(w, hs("o10.db"), j_ten);
+    let d_ten: i64 = sw_disk_index(w, hs("o10.db"));
+    w.disks[d_ten].fail_migrations.push(id4);
+    let r_ten: SwResStore = open_loc(w, hs("o10.db"));
+    if r_ten.ok {
+        str_println(hs("O10 open ok unexpected"));
+    } else {
+        print_err(hs("O10"), &r_ten.err);
+    };
+    let jp: Vec<Str> = Vec::new();
+    jp.push(hs("O10 journal ["));
+    jp.push(sw_strs_join(&w.disks[d_ten].journal, hs(",")));
+    jp.push(hs("]"));
+    line(jp);
+    w.disks[d_ten].fail_migrations = Vec::new();
+    let store_ten: SwStore = open_ok(w, hs("O10R"), open_loc(w, hs("o10.db")));
+    sw_close(&store_ten);
+    // O11 bootstrap exec failure
+    let d_eleven: i64 = sw_disk_index(w, hs("o11.db"));
+    w.disks[d_eleven].file_state = 0;
+    let ft_eleven: Vec<Str> = Vec::new();
+    ft_eleven.push(hs("INSERT OR IGNORE INTO \"migration\""));
+    set_fail_tags(w, hs("o11.db"), ft_eleven);
+    let r_eleven: SwResStore = open_loc(w, hs("o11.db"));
+    if r_eleven.ok {
+        str_println(hs("O11 open ok unexpected"));
+    } else {
+        print_err(hs("O11"), &r_eleven.err);
+    };
+    print_disk(w, hs("O11"), hs("o11.db"));
+    set_fail_tags(w, hs("o11.db"), Vec::new());
+    let store_eleven: SwStore = open_ok(w, hs("O11R"), open_loc(w, hs("o11.db")));
+    sw_close(&store_eleven);
+    // O12 open failures
+    let d_twelve: i64 = sw_disk_index(w, hs("o12.db"));
+    w.disks[d_twelve].file_state = 0;
+    w.disks[d_twelve].fail_open = true;
+    let r_twelve: SwResStore = open_loc(w, hs("o12.db"));
+    if r_twelve.ok {
+        str_println(hs("O12 open ok unexpected"));
+    } else {
+        print_err(hs("O12"), &r_twelve.err);
+    };
+    w.disks[d_twelve].fail_open = false;
+    w.disks[d_twelve].file_state = 2;
+    w.disks[d_twelve].probe_mode = 1;
+    w.disks[d_twelve].probe_code = 26;
+    let r_twelve_b: SwResStore = open_loc(w, hs("o12.db"));
+    if r_twelve_b.ok {
+        str_println(hs("O12B open ok unexpected"));
+    } else {
+        print_err(hs("O12B"), &r_twelve_b.err);
+    };
+}
+
+fn open_scenarios_c(w: &SwWorld) {
+    // O14 open_default + explicit data_dir
+    w.gp_data = hs("/data2");
+    w.gp_db = hs(":memory:");
+    let store_fourteen: SwStore = open_ok(w, hs("O14"),
+        sw_open_default(w, hs("sqlite3"), true, loc_a(), false, str_empty()));
+    sw_close(&store_fourteen);
+    let d_fourteen: i64 = sw_disk_index(w, hs("o14.db"));
+    w.disks[d_fourteen].file_state = 0;
+    sw_mirror_set_auth(w, hs("o14.db"), hs("/data2/auth.json"),
+        Some(hs("{\"openai\":{\"type\":\"api\",\"key\":\"sk-def\"}}")));
+    w.gp_db = hs("o14.db");
+    let store_fourteen_b: SwStore = open_ok(w, hs("O14B"),
+        sw_open_default(w, hs("sqlite3"), true, loc_a(), false, str_empty()));
+    print_cred_cache(hs("O14B"), &store_fourteen_b);
+    sw_close(&store_fourteen_b);
+    let d_fourteen_c: i64 = sw_disk_index(w, hs("o14c.db"));
+    w.disks[d_fourteen_c].file_state = 0;
+    sw_mirror_set_auth(w, hs("o14c.db"), hs("/data3/auth.json"),
+        Some(hs("{\"xai\":{\"type\":\"api\",\"key\":\"sk-x\"}}")));
+    let store_fourteen_c: SwStore = open_ok(w, hs("O14C"),
+        sw_open_store(w, hs("sqlite3"), true, loc_a(), true, hs("/data3"), hs("o14c.db")));
+    print_cred_cache(hs("O14C"), &store_fourteen_c);
+    sw_close(&store_fourteen_c);
+    w.gp_data = hs("/data");
+    w.gp_db = hs("/data/opencode.db");
+    // O15 default location + explicit location
+    let d_fifteen: i64 = sw_disk_index(w, hs("o15.db"));
+    w.disks[d_fifteen].file_state = 0;
+    let store_fifteen: SwStore = open_ok(w, hs("O15"),
+        sw_open_store(w, hs("sqlite3"), false, loc_a(), false, str_empty(), hs("o15.db")));
+    let lp_fifteen: Vec<Str> = Vec::new();
+    lp_fifteen.push(hs("O15 location "));
+    lp_fifteen.push(store_fifteen.location.project_id);
+    lp_fifteen.push(hs("|"));
+    lp_fifteen.push(store_fifteen.location.directory);
+    lp_fifteen.push(hs("|"));
+    lp_fifteen.push(sw_filename_concat(w.cwd, store_fifteen.location.slug));
+    lp_fifteen.push(hs("|"));
+    lp_fifteen.push(store_fifteen.location.version);
+    line(lp_fifteen);
+    sw_close(&store_fifteen);
+    let d_fifteen_b: i64 = sw_disk_index(w, hs("o15b.db"));
+    w.disks[d_fifteen_b].file_state = 0;
+    let explicit: SwLocation = SwLocation {
+        project_id: hs("proj9"),
+        directory: hs("/work/dir"),
+        slug: hs("dir"),
+        version: hs("1.2"),
+        workspace: Some(hs("ws1")),
+        path: Some(hs("sub")),
+    };
+    let store_fifteen_b: SwStore = open_ok(w, hs("O15B"),
+        sw_open_store(w, hs("sqlite3"), true, explicit, false, str_empty(), hs("o15b.db")));
+    print_result_session(hs("O15B create"),
+        sw_create_session(w, &store_fifteen_b, Some(hs("exp1")), None, None, None, None));
+    print_disk(w, hs("O15B"), hs("o15b.db"));
+    sw_close(&store_fifteen_b);
+}
+
+// ---- O13: legacy auth.json import matrix ----
+
+fn legacy_case(w: &SwWorld, label: Str, auth: Option<Str>, seed: i64) {
+    let path: Str = sw_cat3(hs("o13"), label, hs(".db"));
+    let disk: i64 = sw_disk_index(w, path);
+    w.disks[disk].file_state = 0;
+    if seed == 1 {
+        sw_kv_set(w, disk, hs("wellknown:sources"), hs("[\"old\",\"wk\"]"));
+    };
+    if seed == 2 {
+        sw_mirror_add_cred(w, path, hs("pre1"), Some(hs("openai")), hs("Old"),
+            hs("{\"type\":\"key\",\"key\":\"old\"}"), Some(1), 10);
+    };
+    sw_mirror_set_auth(w, path, hs("/data/auth.json"), auth);
+    w.clock = 7000;
+    let store: SwStore = open_ok(w, sw_cat(hs("O13"), label), open_loc(w, path));
+    print_disk(w, sw_cat(hs("O13"), label), path);
+    print_cred_cache(sw_cat(hs("O13"), label), &store);
+    sw_close(&store);
+}
+
+fn legacy_scenarios(w: &SwWorld) {
+    legacy_case(w, hs("a"), None, 0);
+    legacy_case(w, hs("b"), Some(hs("{bad json")), 0);
+    legacy_case(w, hs("c"), Some(hs("[1,2]")), 0);
+    legacy_case(w, hs("d"), Some(hs("{\"openai\":{\"type\":\"api\",\"key\":\"sk-1\"}}")), 0);
+    legacy_case(w, hs("e"), Some(hs("{\"openai\":{\"type\":\"oauth\",\"refresh\":\"r1\",\"access\":\"a1\",\"expires\":123,\"accountId\":\"acc1\"}}")), 0);
+    legacy_case(w, hs("f"), Some(hs("{\"github-copilot\":{\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":0}}")), 0);
+    legacy_case(w, hs("g"), Some(hs("{\"acme\":{\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":9,\"enterpriseUrl\":\"https://e.example\"},\"bad\":{\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":9,\"accountId\":5}}")), 0);
+    legacy_case(w, hs("h"), Some(hs("{\"n1\":{\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":-5},\"n2\":{\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":1.5},\"n3\":{\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":\"123\"}}")), 0);
+    legacy_case(w, hs("i"), Some(hs("{\"m1\":{\"type\":\"api\",\"key\":\"k\",\"metadata\":{\"k\":\"v\",\"n\":2}},\"m2\":{\"type\":\"api\",\"key\":\"k2\",\"metadata\":{\"a\":\"1\",\"b\":\"2\"}}}")), 0);
+    legacy_case(w, hs("j"), Some(hs("{\"wk\":{\"type\":\"wellknown\",\"key\":\"k\",\"token\":\"tok\"}}")), 0);
+    legacy_case(w, hs("j2"), Some(hs("{\"wk\":{\"type\":\"wellknown\",\"key\":\"k\",\"token\":\"tok\"}}")), 1);
+    legacy_case(w, hs("k"), Some(hs("{\"openai///\":{\"type\":\"api\",\"key\":\"sk-s\"},\"///\":{\"type\":\"api\",\"key\":\"sk-none\"}}")), 0);
+    legacy_case(w, hs("l"), Some(hs("{\"openai\":{\"type\":\"api\",\"key\":\"sk-new\"},\"xai\":{\"type\":\"api\",\"key\":\"sk-x\"}}")), 2);
+    legacy_case(w, hs("m"), Some(hs("{\"openai\":{\"type\":\"api\",\"key\":\"k1\"},\"openai/\":{\"type\":\"api\",\"key\":\"k2\"}}")), 0);
+    legacy_case(w, hs("n"), Some(hs("{\"x\":{\"type\":\"weird\"},\"y\":\"str\",\"z\":{\"key\":\"k\"},\"w\":{\"type\":\"api\"}}")), 0);
+    legacy_case(w, hs("o"), Some(hs("{\"opencode\":{\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":5},\"xai\":{\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":6},\"other\":{\"type\":\"oauth\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":7,\"accountId\":\"a1\",\"enterpriseUrl\":\"u1\"}}")), 0);
+}
+
+// ---- S: session adapter flow ----
+
+fn append_print(w: &SwWorld, store: &SwStore, label: Str, sid: Str, m: SwMessage) {
+    let r: SwResI64 = sw_append_message(w, store, sid, m);
+    if r.ok {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(label);
+        parts.push(hs(" ok seq="));
+        parts.push(sw_i64_str(r.value));
+        line(parts);
+    } else {
+        print_err(label, &r.err);
+    };
+}
+
+fn print_messages(label: Str, r: SwResMessages) {
+    if !r.ok {
+        print_err(label, &r.err);
+        return;
+    };
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.msgs) {
+        ids.push(r.msgs[i].id);
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" ok ["));
+    parts.push(sw_strs_join(&ids, hs(",")));
+    parts.push(hs("]"));
+    line(parts);
+}
+
+fn list_args(order: i64, parent_kind: i64, parent_id: Str,
+             search: Option<Str>, directory: Option<Str>,
+             project_id: Option<Str>, archived: Option<bool>,
+             limit: i64) -> SwListArgs {
+    return SwListArgs {
+        order: order,
+        parent_kind: parent_kind,
+        parent_id: parent_id,
+        search: search,
+        directory: directory,
+        project_id: project_id,
+        archived: archived,
+        limit: limit,
+    };
+}
+
+fn cache_list_print(w: &SwWorld, store: &SwStore, label: Str,
+                    args: SwBackendListArgs) {
+    let rows: Vec<SwSession> = sw_cache_list(w, store, args);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" ok ["));
+    parts.push(ids_of(&rows));
+    parts.push(hs("]"));
+    line(parts);
+}
+
+fn backend_args(subpath: Option<Str>, limit: i64) -> SwBackendListArgs {
+    return SwBackendListArgs {
+        order: 1,
+        parent_kind: 0,
+        parent_id: str_empty(),
+        search: None,
+        directory: None,
+        project_id: None,
+        subpath: subpath,
+        archived: None,
+        limit: limit,
+    };
+}
+
+fn print_owner(w: &SwWorld, store: &SwStore, label: Str, mid: Str) {
+    let r: SwResOwner = sw_cache_find_owner(w, store, mid);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    if r.has {
+        parts.push(hs(" owner "));
+        parts.push(r.session_id);
+        parts.push(hs(":"));
+        parts.push(r.msg.id);
+    } else {
+        parts.push(hs(" owner none"));
+    };
+    line(parts);
+}
+
+fn print_instr(label: Str, r: SwResInstr) {
+    if !r.ok {
+        print_err(label, &r.err);
+        return;
+    };
+    let texts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.entries) {
+        texts.push(sw_cat3(r.entries[i].key, hs("="),
+            jsonm_to_string(&r.entries[i].json)));
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(label);
+    parts.push(hs(" ok ["));
+    parts.push(sw_strs_join(&texts, hs(",")));
+    parts.push(hs("]"));
+    line(parts);
+}
+
+fn session_scenarios(w: &SwWorld) {
+    w.clock = 100;
+    let ds1: i64 = sw_disk_index(w, hs("s1.db"));
+    w.disks[ds1].file_state = 0;
+    let store: SwStore = open_ok(w, hs("S1"), open_loc(w, hs("s1.db")));
+    print_result_session(hs("S1 create-gen"),
+        sw_create_session(w, &store, None, None, None, None, None));
+    w.clock = 200;
+    print_result_session(hs("S1 create-mine"),
+        sw_create_session(w, &store, Some(hs("mine")), None, Some(hs("build")),
+            Some(SwModel { id: hs("m1"), provider: hs("prov") }),
+            Some(hs("Hello World"))));
+    print_result_session(hs("S1 create-mine-again"),
+        sw_create_session(w, &store, Some(hs("mine")), None, None, None,
+            Some(hs("Other"))));
+    sw_cache_forget(&store, hs("mine"));
+    print_result_session(hs("S1 create-mine-recorded"),
+        sw_create_session(w, &store, Some(hs("mine")), None, None, None,
+            Some(hs("Other"))));
+    w.clock = 205;
+    print_result_session(hs("S1 create-child"),
+        sw_create_session(w, &store, None, Some(hs("mine")), None, None,
+            Some(hs("Child One"))));
+    print_result_session(hs("S1 create-ghost-parent"),
+        sw_create_session(w, &store, None, Some(hs("ghost")), None, None, None));
+    print_result_opt_session(hs("S1 get-mine"), sw_get_session(w, &store, hs("mine")));
+    print_result_opt_session(hs("S1 get-ghost"), sw_get_session(w, &store, hs("ghost")));
+    w.clock = 210;
+    append_print(w, &store, hs("S1 append-u1"), hs("mine"), msg(hs("u1"), hs("user")));
+    w.clock = 220;
+    append_print(w, &store, hs("S1 append-a1"), hs("mine"), msg(hs("a1"), hs("assistant")));
+    w.clock = 230;
+    append_print(w, &store, hs("S1 append-u2"), hs("mine"), msg(hs("u2"), hs("user")));
+    append_print(w, &store, hs("S1 append-ghost"), hs("ghost"), msg(hs("g1"), hs("user")));
+    print_result_opt_session(hs("S1 get-mine2"), sw_get_session(w, &store, hs("mine")));
+    print_messages(hs("S1 msgs-desc"),
+        sw_messages(w, &store, hs("mine"), 1, None, None));
+    print_messages(hs("S1 msgs-asc"),
+        sw_messages(w, &store, hs("mine"), 0, None, None));
+    print_messages(hs("S1 msgs-limit2"),
+        sw_messages(w, &store, hs("mine"), 1, Some(2), None));
+    print_messages(hs("S1 msgs-user"),
+        sw_messages(w, &store, hs("mine"), 1, None, Some(hs("user"))));
+    print_messages(hs("S1 msgs-ghost"),
+        sw_messages(w, &store, hs("ghost"), 1, None, None));
+    w.clock = 300;
+    let draft: SwSession = sw_session_create(w, hs("draft1"), None, None, None,
+        Some(hs("Draft")));
+    print_result_session(hs("S1 put-draft"), sw_put_session(w, &store, &draft));
+    w.clock = 310;
+    sw_session_add_message(w, &draft, msg(hs("m9"), hs("user")));
+    print_result_session(hs("S1 put-draft2"), sw_put_session(w, &store, &draft));
+    print_result_opt_session(hs("S1 get-draft"), sw_get_session(w, &store, hs("draft1")));
+    print_result_sessions(hs("S1 list"),
+        sw_list_sessions(w, &store, sw_list_args_default()));
+    print_result_sessions(hs("S1 list-asc"),
+        sw_list_sessions(w, &store, list_args(0, 0, str_empty(), None, None, None, None, 50)));
+    print_result_sessions(hs("S1 list-root"),
+        sw_list_sessions(w, &store, list_args(1, 1, str_empty(), None, None, None, None, 50)));
+    print_result_sessions(hs("S1 list-parent"),
+        sw_list_sessions(w, &store, list_args(1, 2, hs("mine"), None, None, None, None, 50)));
+    print_result_sessions(hs("S1 children"), sw_children(w, &store, hs("mine")));
+    print_result_sessions(hs("S1 list-search"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), Some(hs("hello")), None, None, None, 50)));
+    print_result_sessions(hs("S1 list-search-upper"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), Some(hs("HELLO")), None, None, None, 50)));
+    print_result_sessions(hs("S1 list-search-under"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), Some(hs("h_llo")), None, None, None, 50)));
+    print_result_sessions(hs("S1 list-search-pct"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), Some(hs("%world%")), None, None, None, 50)));
+    print_result_sessions(hs("S1 list-search-empty"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), Some(hs("")), None, None, None, 50)));
+    print_result_sessions(hs("S1 list-search-draft"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), Some(hs("draft")), None, None, None, 50)));
+    print_result_sessions(hs("S1 list-search-none"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), Some(hs("zzz")), None, None, None, 50)));
+    print_result_sessions(hs("S1 list-dir"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), None, Some(hs("/work/a")), None, None, 50)));
+    print_result_sessions(hs("S1 list-dir-none"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), None, Some(hs("/nope")), None, None, 50)));
+    print_result_sessions(hs("S1 list-project"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), None, None, Some(hs("global:/work/a")), None, 50)));
+    print_result_sessions(hs("S1 list-arch-false"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), None, None, None, Some(false), 50)));
+    let child_list: SwResSessions = sw_list_sessions(w, &store,
+        list_args(1, 2, hs("mine"), None, None, None, None, 50));
+    let child_id: Str = child_list.sessions[0].id;
+    sw_mirror_update_session_archived(w, hs("s1.db"), child_id, Some(999));
+    print_result_sessions(hs("S1 list-arch-true"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), None, None, None, Some(true), 50)));
+    print_result_sessions(hs("S1 list-limit2"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), None, None, None, None, 2)));
+    print_result_sessions(hs("S1 list-limit0"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), None, None, None, None, 0)));
+    print_result_sessions(hs("S1 list-limit-neg"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), None, None, None, None, -1)));
+    sw_mirror_update_session_path(w, hs("s1.db"), child_id, Some(hs("sub1")));
+    sw_cache_forget(&store, child_id);
+    cache_list_print(w, &store, hs("S1 cache-list"), backend_args(None, 50));
+    cache_list_print(w, &store, hs("S1 cache-list-subpath"),
+        backend_args(Some(hs("sub1")), 50));
+    cache_list_print(w, &store, hs("S1 cache-list-subpath-none"),
+        backend_args(Some(hs("nope")), 50));
+    cache_list_print(w, &store, hs("S1 cache-list-limit1"), backend_args(None, 1));
+    cache_list_print(w, &store, hs("S1 cache-list-limit0"), backend_args(None, 0));
+    w.clock = 400;
+    let draft2: SwSession = sw_session_create(w, hs("draft2"), None, None, None,
+        Some(hs("CacheOnly")));
+    let put2: SwSession = sw_cache_put(w, &store, draft2);
+    cache_list_print(w, &store, hs("S1 cache-list-draft"), backend_args(None, 50));
+    print_result_sessions(hs("S1 list-draft-absent"),
+        sw_list_sessions(w, &store, sw_list_args_default()));
+    sw_mirror_update_session_title(w, hs("s1.db"), hs("mine"), Some(hs("Renamed")));
+    print_result_unit(hs("S1 sync1"), sw_sync(w, &store));
+    print_cache(hs("S1"), &store);
+    print_result_opt_session(hs("S1 get-renamed"), sw_get_session(w, &store, hs("mine")));
+    print_result_opt_session(hs("S1 get-child"), sw_get_session(w, &store, child_id));
+    sw_mirror_delete_session(w, hs("s1.db"), child_id);
+    print_result_unit(hs("S1 sync2"), sw_sync(w, &store));
+    print_result_opt_session(hs("S1 get-child-kept"), sw_get_session(w, &store, child_id));
+    print_result_unit(hs("S1 remove-child"), sw_remove_session(w, &store, child_id));
+    print_result_opt_session(hs("S1 get-child-gone"), sw_get_session(w, &store, child_id));
+    print_result_unit(hs("S1 remove-mine"), sw_remove_session(w, &store, hs("mine")));
+    print_result_opt_session(hs("S1 get-mine-gone"), sw_get_session(w, &store, hs("mine")));
+    print_result_unit(hs("S1 remove-mine-again"), sw_remove_session(w, &store, hs("mine")));
+    w.clock = 500;
+    print_result_session(hs("S1 create-victim"),
+        sw_create_session(w, &store, Some(hs("victim")), None, None, None, None));
+    print_result_session(hs("S1 create-victim-kid"),
+        sw_create_session(w, &store, Some(hs("victim-kid")), Some(hs("victim")), None, None, None));
+    let ft_rm: Vec<Str> = Vec::new();
+    ft_rm.push(hs("remove_session"));
+    set_fail_tags(w, hs("s1.db"), ft_rm);
+    print_result_unit(hs("S1 remove-victim-fail"), sw_remove_session(w, &store, hs("victim")));
+    print_result_opt_session(hs("S1 get-victim-back"), sw_get_session(w, &store, hs("victim")));
+    set_fail_tags(w, hs("s1.db"), Vec::new());
+    print_result_unit(hs("S1 remove-victim"), sw_remove_session(w, &store, hs("victim")));
+    print_result_opt_session(hs("S1 get-victim-gone"), sw_get_session(w, &store, hs("victim")));
+    print_result_opt_session(hs("S1 get-kid-gone"), sw_get_session(w, &store, hs("victim-kid")));
+    w.clock = 600;
+    print_result_session(hs("S1 create-cold"),
+        sw_create_session(w, &store, Some(hs("cold")), None, None, None, None));
+    sw_cache_forget(&store, hs("cold"));
+    append_print(w, &store, hs("S1 append-cold"), hs("cold"), msg(hs("c1"), hs("user")));
+    print_cache(hs("S1C"), &store);
+    print_result_opt_session(hs("S1 get-cold"), sw_get_session(w, &store, hs("cold")));
+    print_owner(w, &store, hs("S1 owner-c1-cached"), hs("c1"));
+    sw_cache_forget(&store, hs("cold"));
+    print_owner(w, &store, hs("S1 owner-c1-backend"), hs("c1"));
+    print_owner(w, &store, hs("S1 owner-u1"), hs("u1"));
+    print_owner(w, &store, hs("S1 owner-zzz"), hs("zzz"));
+    print_result_unit(hs("S1 instr-put1"),
+        sw_instruction_put(w, &store, hs("cold"), hs("k1"), Some(JsonT::JString(hs("v1")))));
+    let obj_fields: Vec<JsonTField> = Vec::new();
+    obj_fields.push(JsonTField { key: hs("a"), value: JsonT::JNumber(hs("1")) });
+    print_result_unit(hs("S1 instr-put2"),
+        sw_instruction_put(w, &store, hs("cold"), hs("k2"), Some(JsonT::JObject(obj_fields))));
+    print_instr(hs("S1 instr-list"), sw_instruction_entries(w, &store, hs("cold")));
+    print_result_unit(hs("S1 instr-remove"),
+        sw_instruction_put(w, &store, hs("cold"), hs("k1"), None));
+    print_instr(hs("S1 instr-list2"), sw_instruction_entries(w, &store, hs("cold")));
+    print_result_unit(hs("S1 instr-overwrite"),
+        sw_instruction_put(w, &store, hs("cold"), hs("k2"), Some(JsonT::JNumber(hs("42")))));
+    print_instr(hs("S1 instr-list3"), sw_instruction_entries(w, &store, hs("cold")));
+    print_instr(hs("S1 instr-ghost"), sw_instruction_entries(w, &store, hs("ghost")));
+    print_result_unit(hs("S1 instr-put-ghost"),
+        sw_instruction_put(w, &store, hs("ghost"), hs("k"), Some(JsonT::JNull)));
+    print_instr(hs("S1 instr-ghost2"), sw_instruction_entries(w, &store, hs("ghost")));
+    let ft_ls: Vec<Str> = Vec::new();
+    ft_ls.push(hs("list_sessions"));
+    set_fail_tags(w, hs("s1.db"), ft_ls);
+    print_result_unit(hs("S1 sync-fail"), sw_sync(w, &store));
+    print_cred_cache(hs("S1F"), &store);
+    let ft_gs: Vec<Str> = Vec::new();
+    ft_gs.push(hs("get_session"));
+    set_fail_tags(w, hs("s1.db"), ft_gs);
+    sw_cache_forget(&store, hs("cold"));
+    print_result_opt_session(hs("S1 get-cold-fail"), sw_get_session(w, &store, hs("cold")));
+    set_fail_tags(w, hs("s1.db"), Vec::new());
+    print_result_opt_session(hs("S1 get-cold-ok"), sw_get_session(w, &store, hs("cold")));
+    print_disk(w, hs("S1"), hs("s1.db"));
+    sw_close(&store);
+    let loc_b: SwLocation = sw_default_location(hs("/work/b"));
+    let store_p: SwStore = open_ok(w, hs("S1P"),
+        sw_open_store(w, hs("sqlite3"), true, loc_b, false, str_empty(), hs("s1.db")));
+    w.clock = 700;
+    print_result_session(hs("S1P create"),
+        sw_create_session(w, &store_p, Some(hs("pb1")), None, None, None, None));
+    print_disk(w, hs("S1P"), hs("s1.db"));
+    sw_close(&store_p);
+    let loc_b2: SwLocation = SwLocation {
+        project_id: hs("global:/work/b"),
+        directory: hs("/work/b2"),
+        slug: hs("b2"),
+        version: hs("2.5.1"),
+        workspace: None,
+        path: None,
+    };
+    let store_q: SwStore = open_ok(w, hs("S1Q"),
+        sw_open_store(w, hs("sqlite3"), true, loc_b2, false, str_empty(), hs("s1.db")));
+    w.clock = 800;
+    print_result_session(hs("S1Q create"),
+        sw_create_session(w, &store_q, Some(hs("pb2")), None, None, None, None));
+    print_disk(w, hs("S1Q"), hs("s1.db"));
+    sw_close(&store_q);
+}
+
+// ---- S2: hydrate eviction ----
+
+fn eviction_scenarios(w: &SwWorld) {
+    let ds2: i64 = sw_disk_index(w, hs("s2.db"));
+    w.disks[ds2].file_state = 0;
+    let store: SwStore = open_ok(w, hs("S2"), open_loc(w, hs("s2.db")));
+    store.sessions.max_hydrated = 3;
+    evict_create(w, &store, hs("ea"), 1001);
+    evict_create(w, &store, hs("eb"), 1002);
+    evict_create(w, &store, hs("ec"), 1003);
+    evict_mutate(&store, hs("ea"), hs("MutA"));
+    evict_create(w, &store, hs("ed"), 1004);
+    evict_state(&store, hs("eb"));
+    evict_create(w, &store, hs("ee"), 1005);
+    evict_state(&store, hs("ec"));
+    evict_create(w, &store, hs("ef"), 1006);
+    evict_state(&store, hs("ea"));
+    print_result_sessions(hs("S2 search-muta"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), Some(hs("muta")), None, None, None, 50)));
+    print_result_opt_session(hs("S2 get-ea"), sw_get_session(w, &store, hs("ea")));
+    append_print(w, &store, hs("S2 append-eb"), hs("eb"), msg(hs("ebm1"), hs("user")));
+    print_result_opt_session(hs("S2 get-eb"), sw_get_session(w, &store, hs("eb")));
+    evict_state(&store, hs("ed"));
+    evict_mutate(&store, hs("ef"), hs("DirtyF"));
+    let ft_save: Vec<Str> = Vec::new();
+    ft_save.push(hs("save_session"));
+    set_fail_tags(w, hs("s2.db"), ft_save);
+    evict_create(w, &store, hs("eg"), 1007);
+    evict_create(w, &store, hs("eh"), 1008);
+    evict_create(w, &store, hs("ei"), 1009);
+    evict_state(&store, hs("ef"));
+    evict_state(&store, hs("eg"));
+    print_result_sessions(hs("S2 search-dirtyf"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), Some(hs("dirtyf")), None, None, None, 50)));
+    set_fail_tags(w, hs("s2.db"), Vec::new());
+    print_result_opt_session(hs("S2 get-eh"), sw_get_session(w, &store, hs("eh")));
+    print_result_opt_session(hs("S2 get-ei"), sw_get_session(w, &store, hs("ei")));
+    evict_create(w, &store, hs("ej"), 1010);
+    evict_state(&store, hs("ef"));
+    print_result_sessions(hs("S2 search-dirtyf2"),
+        sw_list_sessions(w, &store, list_args(1, 0, str_empty(), Some(hs("dirtyf")), None, None, None, 50)));
+    print_cache(hs("S2"), &store);
+    sw_close(&store);
+}
+
+fn evict_create(w: &SwWorld, store: &SwStore, id: Str, clock: i64) {
+    w.clock = clock;
+    print_result_session(sw_cat(hs("S2 create-"), id),
+        sw_create_session(w, store, Some(id), None, None, None, None));
+}
+
+fn evict_state(store: &SwStore, id: Str) {
+    let idx: i64 = sw_cache_index(&store.sessions, id);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("S2 state "));
+    parts.push(id);
+    if idx >= 0 {
+        parts.push(hs(" persisted="));
+        parts.push(sw_bool_str(store.sessions.entries[idx].persisted));
+        parts.push(hs(" evicted="));
+        parts.push(sw_bool_str(store.sessions.entries[idx].evicted));
+    } else {
+        parts.push(hs(" missing"));
+    };
+    line(parts);
+}
+
+fn evict_mutate(store: &SwStore, id: Str, title: Str) {
+    let found: Option<SwSession> = sw_cache_cached(store, id);
+    match found {
+        Some(_) => {
+            let idx: i64 = sw_cache_index(&store.sessions, id);
+            store.sessions.entries[idx].session.title = Some(title);
+        },
+        None => { panic(9203); }
+    };
+}
+
+// ---- S3: closed-store semantics ----
+
+fn closed_scenarios(w: &SwWorld) {
+    let ds3: i64 = sw_disk_index(w, hs("s3.db"));
+    w.disks[ds3].file_state = 0;
+    w.clock = 3000;
+    let store: SwStore = open_ok(w, hs("S3"), open_loc(w, hs("s3.db")));
+    print_result_session(hs("S3 create"),
+        sw_create_session(w, &store, Some(hs("cs1")), None, None, None, None));
+    print_result_cred(hs("S3 cred-create"),
+        sw_credential_create(w, &store, None, None, None, hs("openai"),
+            sw_cred_key(hs("k1"))));
+    sw_close(&store);
+    sw_close(&store);
+    let cp: Vec<Str> = Vec::new();
+    cp.push(hs("S3 closed path="));
+    cp.push(store.path);
+    cp.push(hs(" memory="));
+    cp.push(sw_bool_str(sw_is_memory(&store)));
+    line(cp);
+    print_status(hs("S3"), &store.status);
+    print_result_opt_session(hs("S3 get"), sw_get_session(w, &store, hs("cs1")));
+    print_result_session(hs("S3 create2"),
+        sw_create_session(w, &store, Some(hs("cs2")), None, None, None, None));
+    print_result_sessions(hs("S3 list"),
+        sw_list_sessions(w, &store, sw_list_args_default()));
+    append_print(w, &store, hs("S3 append"), hs("cs1"), msg(hs("x1"), hs("user")));
+    print_result_unit(hs("S3 remove"), sw_remove_session(w, &store, hs("cs1")));
+    print_result_creds(hs("S3 cred-all"), sw_credential_all(w, &store));
+    print_result_unit(hs("S3 sync"), sw_sync(w, &store));
+    sw_set_media_blob(&store, true, Some(hs("/blobs")));
+    let mp: Vec<Str> = Vec::new();
+    mp.push(hs("S3 media enabled="));
+    mp.push(sw_bool_str(store.conn.media));
+    mp.push(hs(" dir="));
+    mp.push(opt_str(store.conn.blob_dir));
+    line(mp);
+    let got: Option<SwSession> = sw_cache_get(w, &store, hs("cs1"));
+    match got {
+        Some(s) => {
+            str_println(sw_cat(hs("S3 cache-get some "), session_summary(&s)));
+        },
+        None => { str_println(hs("S3 cache-get none")); }
+    };
+    let meta: Option<SwSession> = sw_cache_get_metadata(w, &store, hs("nope"));
+    match meta {
+        Some(s) => {
+            str_println(sw_cat(hs("S3 cache-meta some "), s.id));
+        },
+        None => { str_println(hs("S3 cache-meta none")); }
+    };
+    let rows: Vec<SwSession> = sw_cache_list(w, &store, backend_args(None, 50));
+    let rp: Vec<Str> = Vec::new();
+    rp.push(hs("S3 cache-list ["));
+    rp.push(ids_of(&rows));
+    rp.push(hs("]"));
+    line(rp);
+    print_result_unit(hs("S3 refresh"), sw_refresh_credentials(w, &store));
+    print_cred_cache(hs("S3"), &store);
+    let mstore: SwStore = open_ok(w, hs("S3M"),
+        sw_open_store(w, hs("sqlite3"), true, loc_a(), false, str_empty(), hs(":memory:")));
+    print_result_session(hs("S3M create"),
+        sw_create_session(w, &mstore, Some(hs("ms1")), None, None, None, None));
+    sw_close(&mstore);
+    print_result_unit(hs("S3M refresh"), sw_refresh_credentials(w, &mstore));
+    print_result_creds(hs("S3M cred-all"), sw_credential_all(w, &mstore));
+}
+
+// ---- S4: reopen persistence ----
+
+fn persistence_scenarios(w: &SwWorld) {
+    let ds4: i64 = sw_disk_index(w, hs("s4.db"));
+    w.disks[ds4].file_state = 0;
+    w.clock = 4000;
+    let store: SwStore = open_ok(w, hs("S4"), open_loc(w, hs("s4.db")));
+    print_result_session(hs("S4 parent"),
+        sw_create_session(w, &store, Some(hs("par")), None, None, None,
+            Some(hs("Parent"))));
+    w.clock = 4001;
+    print_result_session(hs("S4 child"),
+        sw_create_session(w, &store, Some(hs("kid")), Some(hs("par")), None, None, None));
+    append_print(w, &store, hs("S4 append"), hs("par"), msg(hs("pm1"), hs("user")));
+    print_result_cred(hs("S4 cred"),
+        sw_credential_create(w, &store, None, None, None, hs("openai"),
+            sw_cred_key(hs("kk"))));
+    sw_close(&store);
+    w.clock = 4002;
+    let store2: SwStore = open_ok(w, hs("S4R"), open_loc(w, hs("s4.db")));
+    print_cache(hs("S4R"), &store2);
+    print_result_opt_session(hs("S4R get-par"), sw_get_session(w, &store2, hs("par")));
+    print_result_sessions(hs("S4R children"), sw_children(w, &store2, hs("par")));
+    print_cred_cache(hs("S4R"), &store2);
+    sw_close(&store2);
+}
+
+// ---- C: credential adapter ----
+
+fn credential_scenarios(w: &SwWorld) {
+    let dc1: i64 = sw_disk_index(w, hs("c1.db"));
+    w.disks[dc1].file_state = 0;
+    w.clock = 5000;
+    let store: SwStore = open_ok(w, hs("C1"), open_loc(w, hs("c1.db")));
+    print_result_cred(hs("C1 create1"),
+        sw_credential_create(w, &store, None, None, None, hs("openai"),
+            sw_cred_key(hs("k1"))));
+    w.clock = 5001;
+    print_result_cred(hs("C1 create2"),
+        sw_credential_create(w, &store, None, None, Some(false), hs("openai"),
+            sw_cred_key(hs("k2"))));
+    w.clock = 5002;
+    print_result_cred(hs("C1 create3"),
+        sw_credential_create(w, &store, None, None, Some(false), hs("anthropic"),
+            sw_cred_key(hs("k3"))));
+    let all1: SwResCreds = sw_credential_all(w, &store);
+    let first_id: Str = all1.entries[0].id;
+    print_result_cred(hs("C1 create-dup"),
+        sw_credential_create(w, &store, Some(first_id), None, None, hs("openai"),
+            sw_cred_key(hs("kx"))));
+    print_result_creds(hs("C1 all"), sw_credential_all(w, &store));
+    print_result_creds(hs("C1 list-openai"), sw_credential_list(w, &store, hs("openai")));
+    print_result_opt_cred(hs("C1 active-openai"),
+        sw_credential_active(w, &store, hs("openai")));
+    print_result_opt_cred(hs("C1 get-ghost"), sw_credential_get(w, &store, hs("ghost")));
+    let list1: SwResCreds = sw_credential_list(w, &store, hs("openai"));
+    let second_id: Str = str_empty();
+    let si: i64 = 0;
+    while si < len(list1.entries) {
+        if !list1.entries[si].active && second_id.len == 0 {
+            second_id = list1.entries[si].id;
+        };
+        si = si + 1;
+    }
+    print_result_bool(hs("C1 activate2"), sw_credential_activate(w, &store, second_id));
+    print_result_opt_cred(hs("C1 active2"),
+        sw_credential_active(w, &store, hs("openai")));
+    print_result_bool(hs("C1 activate2-again"),
+        sw_credential_activate(w, &store, second_id));
+    print_result_bool(hs("C1 activate-ghost"),
+        sw_credential_activate(w, &store, hs("ghost")));
+    print_cred_cache(hs("C1"), &store);
+    print_result_bool(hs("C1 update-label"),
+        sw_credential_update(w, &store, first_id, Some(hs("Main")), None));
+    print_result_bool(hs("C1 update-label-same"),
+        sw_credential_update(w, &store, first_id, Some(hs("Main")), None));
+    print_result_bool(hs("C1 update-ghost"),
+        sw_credential_update(w, &store, hs("ghost"), Some(hs("X")), None));
+    print_result_bool(hs("C1 update-value"),
+        sw_credential_update(w, &store, second_id, None, Some(sw_cred_key(hs("k2b")))));
+    print_result_creds(hs("C1 all2"), sw_credential_all(w, &store));
+    print_result_bool(hs("C1 remove-active"), sw_credential_remove(w, &store, second_id));
+    print_result_opt_cred(hs("C1 active3"),
+        sw_credential_active(w, &store, hs("openai")));
+    print_result_bool(hs("C1 remove-first"), sw_credential_remove(w, &store, first_id));
+    print_result_opt_cred(hs("C1 active4"),
+        sw_credential_active(w, &store, hs("openai")));
+    print_result_bool(hs("C1 remove-ghost"), sw_credential_remove(w, &store, hs("ghost")));
+    print_cred_cache(hs("C1B"), &store);
+    sw_close(&store);
+    // C2 legacy NULL-active + NULL-integration rows
+    sw_mirror_add_cred(w, hs("c1.db"), hs("legacy1"), Some(hs("old")), hs("Legacy"),
+        hs("{\"type\":\"key\",\"key\":\"lk\"}"), None, 50);
+    sw_mirror_add_cred(w, hs("c1.db"), hs("nullint"), None, hs("Null"),
+        hs("{\"type\":\"key\",\"key\":\"nk\"}"), None, 51);
+    let store2: SwStore = open_ok(w, hs("C2"), open_loc(w, hs("c1.db")));
+    print_result_creds(hs("C2 all"), sw_credential_all(w, &store2));
+    print_result_opt_cred(hs("C2 active-old"),
+        sw_credential_active(w, &store2, hs("old")));
+    print_result_opt_cred(hs("C2 get-nullint"), sw_credential_get(w, &store2, hs("nullint")));
+    w.clock = 5010;
+    print_result_cred(hs("C2 create-old-inactive"),
+        sw_credential_create(w, &store2, None, None, Some(false), hs("old"),
+            sw_cred_key(hs("newk"))));
+    print_result_opt_cred(hs("C2 active-old2"),
+        sw_credential_active(w, &store2, hs("old")));
+    print_disk(w, hs("C2"), hs("c1.db"));
+    print_result_bool(hs("C2 remove-nullint"), sw_credential_remove(w, &store2, hs("nullint")));
+    print_result_bool(hs("C2 remove-nullint2"), sw_credential_remove(w, &store2, hs("nullint")));
+    print_cred_cache(hs("C2"), &store2);
+    sw_close(&store2);
+    // C3 bad stored values
+    sw_mirror_add_cred(w, hs("c1.db"), hs("badopen"), Some(hs("bad")), hs("Bad"),
+        hs("{oops"), Some(0), 59);
+    let r_open_bad: SwResStore = open_loc(w, hs("c1.db"));
+    if r_open_bad.ok {
+        str_println(hs("C3 open-bad ok unexpected"));
+    } else {
+        print_err(hs("C3 open-bad"), &r_open_bad.err);
+    };
+    sw_mirror_drop_cred(w, hs("c1.db"), hs("badopen"));
+    bad_case(w, hs("1"), hs("{oops"));
+    bad_case(w, hs("2"), hs("{\"type\":\"weird\"}"));
+    bad_case(w, hs("3"), hs("{\"type\":\"oauth\",\"methodID\":\"m\",\"refresh\":\"r\",\"access\":\"a\",\"expires\":-1}"));
+    bad_case(w, hs("4"), hs("{\"type\":\"key\"}"));
+    bad_case(w, hs("5"), hs("{\"type\":\"key\",\"key\":5}"));
+    bad_case(w, hs("6"), hs("[]"));
+    bad_case(w, hs("7"), hs("{\"type\":\"key\",\"key\":\"k\",\"metadata\":5}"));
+    bad_case(w, hs("8"), hs("{\"type\":\"key\",\"key\":\"k\",\"configuration\":5}"));
+    bad_case(w, hs("9"), hs("{\"key\":\"k\"}"));
+    bad_case(w, hs("10"), hs("{\"type\":5,\"key\":\"k\"}"));
+    // C4 configuration merge decode
+    sw_mirror_add_cred(w, hs("c1.db"), hs("cfg1"), Some(hs("cfg")), hs("Cfg"),
+        hs("{\"type\":\"key\",\"key\":\"k\",\"metadata\":{\"a\":\"1\",\"b\":\"2\"},\"configuration\":{\"b\":\"9\",\"c\":\"3\"}}"),
+        Some(1), 70);
+    let store4: SwStore = open_ok(w, hs("C4"), open_loc(w, hs("c1.db")));
+    print_result_opt_cred(hs("C4 get-cfg"), sw_credential_get(w, &store4, hs("cfg1")));
+    sw_close(&store4);
+    sw_mirror_drop_cred(w, hs("c1.db"), hs("cfg1"));
+    // C5 two bad rows: fold order decides the reported error
+    sw_mirror_add_cred(w, hs("c1.db"), hs("badA"), Some(hs("bad")), hs("Bad"),
+        hs("{\"type\":\"weird\"}"), Some(0), 80);
+    sw_mirror_add_cred(w, hs("c1.db"), hs("badB"), Some(hs("bad")), hs("Bad"),
+        hs("{\"type\":\"key\"}"), Some(0), 81);
+    let r5: SwResStore = open_loc(w, hs("c1.db"));
+    if r5.ok {
+        str_println(hs("C5 open ok unexpected"));
+    } else {
+        print_err(hs("C5"), &r5.err);
+    };
+    sw_mirror_drop_cred(w, hs("c1.db"), hs("badA"));
+    sw_mirror_drop_cred(w, hs("c1.db"), hs("badB"));
+    // C6 refresh failure after a landed create
+    let store6: SwStore = open_ok(w, hs("C6"), open_loc(w, hs("c1.db")));
+    let ft_ca: Vec<Str> = Vec::new();
+    ft_ca.push(hs("credential_all"));
+    set_fail_tags(w, hs("c1.db"), ft_ca);
+    print_result_cred(hs("C6 create-refresh-fail"),
+        sw_credential_create(w, &store6, None, None, None, hs("openai"),
+            sw_cred_key(hs("kr"))));
+    set_fail_tags(w, hs("c1.db"), Vec::new());
+    print_result_creds(hs("C6 all"), sw_credential_all(w, &store6));
+    print_cred_cache(hs("C6"), &store6);
+    sw_close(&store6);
+}
+
+fn bad_case(w: &SwWorld, label: Str, value: Str) {
+    let store: SwStore = open_expect(hs("C3"), open_loc(w, hs("c1.db")));
+    let bad_id: Str = sw_cat(hs("bad"), label);
+    sw_mirror_add_cred(w, hs("c1.db"), bad_id, Some(hs("bad")), hs("Bad"),
+        value, Some(0), 60);
+    print_result_creds(sw_cat(hs("C3 bad"), label), sw_credential_all(w, &store));
+    sw_close(&store);
+    sw_mirror_drop_cred(w, hs("c1.db"), bad_id);
+}
+
+fn main() {
+    let w: SwWorld = sw_world_make();
+    w.clock = 1000;
+    pure();
+    probe_scenarios(&w);
+    open_scenarios(&w);
+    legacy_scenarios(&w);
+    session_scenarios(&w);
+    eviction_scenarios(&w);
+    closed_scenarios(&w);
+    persistence_scenarios(&w);
+    credential_scenarios(&w);
+    str_println(hs("DONE"));
+}

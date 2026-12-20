@@ -134,4 +134,5 @@ members = [
     "server_sse",
     "ai_freeform",
     "sqrequest",
+    "store_wiring",
 ]

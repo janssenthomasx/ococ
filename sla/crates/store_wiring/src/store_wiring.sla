@@ -1,0 +1,5372 @@
+// Store_wiring -- SLA port of lib/store_wiring.ml (the
+// SQLite store wiring layer: probe / bootstrap / upgrade
+// decisions, migration status, lazy session backend,
+// credential cache load, sync, and the write-through
+// session/credential adapters).
+//
+// Dependencies Migrations and Sqlite_store are not ported
+// yet, so the surfaces Store_wiring reads and writes are
+// modeled as scripted mirror state in this file, with the
+// real modules' observable semantics transcribed:
+//   - Sqlite_store mirror: disk registry (tables, migration
+//     journal, Drizzle journal, credential rows incl. NULL
+//     integration/active legacy rows, session rows,
+//     messages, instruction entries, projects, kv),
+//     cli_path / sql_text encodings, credential ordering
+//     and activation rules, session list filters/order/
+//     limits, append seq allocation, closed-connection
+//     respawn for file databases and the :memory: reopen
+//     refusal.
+//   - Migrations mirror: applyOnly (journal creation,
+//     Drizzle seeding by name or created_at prefix,
+//     per-migration transactions in apply order) and the
+//     legacy auth.json credential import. Migration bodies
+//     are no-ops apart from their journal insert; the
+//     schema they would build is unobservable past
+//     Store_wiring's reopen with the full schema.
+//   - Session_store mirror: lazy cache (get/put/cached/
+//     forget/mark_persisted, list merge, remove tree,
+//     title matching, hydrate eviction by count with
+//     save-on-evict fingerprints).
+//   - Credential mirror: the in-memory cache semantics
+//     (create/activate/update/remove, active selection,
+//     value JSON encode/decode with the real error texts).
+// The probe's subprocess face is injected: file existence,
+// size and run outcomes come from the mirror disk, while
+// the probe decision logic, argv construction and error
+// texts are ported verbatim. The oracle side runs the
+// real probe against real sqlite3 output from a
+// materialized file with the same disk state.
+// Time, id counters, cwd and Global_paths are scripted
+// through SwWorld so both sides observe identical values.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+// ---- small helpers ----
+
+fn sw_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn sw_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn sw_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn sw_i64_str(v: i64) -> Str {
+    if v == 0 { return sw_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sw_pad6(v: i64) -> Str {
+    let text: Str = sw_i64_str(v);
+    let out: Str = text;
+    while out.len < 6 {
+        out = str_cat(sw_s("0"), out);
+    }
+    return out;
+}
+
+fn sw_bool_str(v: bool) -> Str {
+    if v { return sw_s("true"); };
+    return sw_s("false");
+}
+
+fn sw_str_cmp(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    while i < n {
+        let ba: i64 = str_byte(a, i);
+        let bb: i64 = str_byte(b, i);
+        if ba != bb {
+            if ba < bb { return -1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn sw_strs_mem(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(v) && !found {
+        if str_equal(v[i], s) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sw_strs_push(v: &Vec<Str>, s: Str) {
+    v.push(s);
+}
+
+fn sw_strs_copy(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sw_strs_join(v: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sw_strs_sort(v: &Vec<Str>) {
+    let i: i64 = 1;
+    while i < len(v) {
+        let j: i64 = i;
+        while j > 0 && sw_str_cmp(v[j - 1], v[j]) > 0 {
+            let tmp: Str = v[j - 1];
+            v[j - 1] = v[j];
+            v[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn sw_contains(hay: Str, needle: Str) -> bool {
+    if needle.len == 0 { return true; };
+    if needle.len > hay.len { return false; };
+    let last: u64 = hay.len - needle.len;
+    let i: u64 = 0;
+    let found: bool = false;
+    while i <= last && !found {
+        let j: u64 = 0;
+        let same: bool = true;
+        while j < needle.len && same {
+            if str_byte(hay, i + j) != str_byte(needle, j) { same = false; };
+            j = j + 1;
+        }
+        if same { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sw_starts_with(s: Str, prefix: Str) -> bool {
+    if prefix.len > s.len { return false; };
+    let i: u64 = 0;
+    let same: bool = true;
+    while i < prefix.len && same {
+        if str_byte(s, i) != str_byte(prefix, i) { same = false; };
+        i = i + 1;
+    }
+    return same;
+}
+
+fn sw_hex_encode(s: Str) -> Str {
+    let hex: Str = sw_s("0123456789abcdef");
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        out.push(str_byte(hex, (b >> 4) as u64) as u8);
+        out.push(str_byte(hex, (b & 15) as u64) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn sw_hex_digit(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+
+fn sw_hex_decode(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i + 1 < s.len {
+        let hi: i64 = sw_hex_digit(str_byte(s, i));
+        let lo: i64 = sw_hex_digit(str_byte(s, i + 1));
+        out.push(((hi * 16) + lo) as u8);
+        i = i + 2;
+    }
+    return str_from_vec(out);
+}
+
+// All CAST(x'..' AS TEXT) literal values in order.
+fn sw_cast_literals(sql: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: u64 = sql.len;
+    let i: u64 = 0;
+    while i < n {
+        if i + 7 < n && str_equal(str_sub(sql, i, 7), sw_s("CAST(x'")) {
+            let j: u64 = i + 7;
+            while j < n && str_byte(sql, j) != 39 {
+                j = j + 1;
+            }
+            out.push(sw_hex_decode(str_sub(sql, i + 7, j - i - 7)));
+            i = j;
+        } else {
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+// Filename.basename: trailing slashes stripped, then the
+// component after the last slash; "" maps to ".", an
+// all-slash path maps to "/".
+fn sw_basename(path: Str) -> Str {
+    if path.len == 0 { return sw_s("."); };
+    let end: u64 = path.len;
+    while end > 0 && str_byte(path, end - 1) == 47 {
+        end = end - 1;
+    }
+    if end == 0 { return sw_s("/"); };
+    let start: u64 = end;
+    while start > 0 && str_byte(path, start - 1) != 47 {
+        start = start - 1;
+    }
+    return str_sub(path, start, end - start);
+}
+
+// ---- errors ----
+
+// Sqlite_store.error mirror. tag: 0 Sqlite_error,
+// 1 Not_found, 2 Decode_error, 3 Invalid.
+struct SwSqlError {
+    tag: i64,
+    msg: Str,
+}
+
+fn sw_sql_error(tag: i64, msg: Str) -> SwSqlError {
+    return SwSqlError { tag: tag, msg: msg };
+}
+
+fn sw_sqlite_error(msg: Str) -> SwSqlError {
+    return sw_sql_error(0, msg);
+}
+
+fn sw_sql_error_to_string(e: &SwSqlError) -> Str {
+    if e.tag == 1 { return sw_cat(sw_s("not found: "), e.msg); };
+    return e.msg;
+}
+
+// Store_wiring.error mirror. tag: 0 Store,
+// 1 Migration_pending, 2 Database_not_empty.
+struct SwError {
+    tag: i64,
+    sql: SwSqlError,
+    pending: Vec<Str>,
+}
+
+fn sw_err_store(sql: SwSqlError) -> SwError {
+    return SwError { tag: 0, sql: sql, pending: Vec::new() };
+}
+
+fn sw_err_not_empty() -> SwError {
+    return SwError {
+        tag: 2,
+        sql: sw_sqlite_error(str_empty()),
+        pending: Vec::new(),
+    };
+}
+
+fn sw_error_to_string(e: &SwError) -> Str {
+    if e.tag == 0 { return sw_sql_error_to_string(&e.sql); };
+    if e.tag == 1 {
+        return sw_cat(
+            sw_s("database migrations pending: "),
+            sw_strs_join(&e.pending, sw_s(", ")));
+    };
+    return sw_s("Database is not empty and has no session table");
+}
+
+// ---- domain types ----
+
+struct SwMessage {
+    id: Str,
+    typ: Str,
+}
+
+struct SwModel {
+    id: Str,
+    provider: Str,
+}
+
+struct SwSession {
+    obj: i64,
+    id: Str,
+    parent: Option<Str>,
+    project: Str,
+    agent: Option<Str>,
+    model: Option<SwModel>,
+    title: Option<Str>,
+    directory: Str,
+    workspace: Option<Str>,
+    subpath: Option<Str>,
+    created: i64,
+    updated: i64,
+    archived: Option<i64>,
+    msgs: Vec<SwMessage>,
+}
+
+struct SwLocation {
+    project_id: Str,
+    directory: Str,
+    slug: Str,
+    version: Str,
+    workspace: Option<Str>,
+    path: Option<Str>,
+}
+
+struct SwStatus {
+    known: i64,
+    completed: Vec<Str>,
+    pending: Vec<Str>,
+    unknown: Vec<Str>,
+    bootstrapped: bool,
+}
+
+// Credential.value mirror. tag: 0 Key, 1 OAuth, 2 External.
+struct SwCredValue {
+    tag: i64,
+    key: Str,
+    method: Str,
+    refresh: Str,
+    access: Str,
+    expires: i64,
+    has_meta: bool,
+    meta: Vec<JsonTField>,
+}
+
+struct SwCredEntry {
+    id: Str,
+    integration: Str,
+    label: Str,
+    active: bool,
+    value: SwCredValue,
+}
+
+fn sw_cred_key(key: Str) -> SwCredValue {
+    return SwCredValue {
+        tag: 0,
+        key: key,
+        method: str_empty(),
+        refresh: str_empty(),
+        access: str_empty(),
+        expires: 0,
+        has_meta: false,
+        meta: Vec::new(),
+    };
+}
+
+fn sw_empty_session() -> SwSession {
+    return SwSession {
+        obj: 0,
+        id: str_empty(),
+        parent: None,
+        project: str_empty(),
+        agent: None,
+        model: None,
+        title: None,
+        directory: str_empty(),
+        workspace: None,
+        subpath: None,
+        created: 0,
+        updated: 0,
+        archived: None,
+        msgs: Vec::new(),
+    };
+}
+
+fn sw_empty_status() -> SwStatus {
+    return SwStatus {
+        known: 0,
+        completed: Vec::new(),
+        pending: Vec::new(),
+        unknown: Vec::new(),
+        bootstrapped: false,
+    };
+}
+
+fn sw_empty_cred_entry() -> SwCredEntry {
+    return SwCredEntry {
+        id: str_empty(),
+        integration: str_empty(),
+        label: str_empty(),
+        active: false,
+        value: sw_cred_key(str_empty()),
+    };
+}
+
+fn sw_default_location(directory: Str) -> SwLocation {
+    return sw_default_location_v(directory, sw_s("2.5.1"));
+}
+
+fn sw_default_location_v(directory: Str, version: Str) -> SwLocation {
+    return SwLocation {
+        project_id: sw_cat(sw_s("global:"), directory),
+        directory: directory,
+        slug: sw_basename(directory),
+        version: version,
+        workspace: None,
+        path: None,
+    };
+}
+
+// ---- result types ----
+
+struct SwResUnit {
+    ok: bool,
+    err: SwError,
+}
+
+struct SwResSqlUnit {
+    ok: bool,
+    err: SwSqlError,
+}
+
+struct SwResBool {
+    ok: bool,
+    err: SwError,
+    value: bool,
+}
+
+struct SwResI64 {
+    ok: bool,
+    err: SwError,
+    value: i64,
+}
+
+struct SwResSession {
+    ok: bool,
+    err: SwError,
+    session: SwSession,
+}
+
+struct SwResOptSession {
+    ok: bool,
+    err: SwError,
+    has: bool,
+    session: SwSession,
+}
+
+struct SwResSessions {
+    ok: bool,
+    err: SwError,
+    sessions: Vec<SwSession>,
+}
+
+struct SwResMessages {
+    ok: bool,
+    err: SwError,
+    msgs: Vec<SwMessage>,
+}
+
+struct SwResCred {
+    ok: bool,
+    err: SwError,
+    entry: SwCredEntry,
+}
+
+struct SwResOptCred {
+    ok: bool,
+    err: SwError,
+    has: bool,
+    entry: SwCredEntry,
+}
+
+struct SwResCreds {
+    ok: bool,
+    err: SwError,
+    entries: Vec<SwCredEntry>,
+}
+
+struct SwInstrEntry {
+    key: Str,
+    json: JsonT,
+}
+
+struct SwResInstr {
+    ok: bool,
+    err: SwError,
+    entries: Vec<SwInstrEntry>,
+}
+
+struct SwResStatus {
+    ok: bool,
+    err: SwError,
+    status: SwStatus,
+}
+
+struct SwResProbe {
+    ok: bool,
+    err: SwError,
+    tables: Vec<Str>,
+    has_completed: bool,
+    completed: Vec<Str>,
+}
+
+struct SwResIds {
+    ok: bool,
+    err: SwSqlError,
+    ids: Vec<Str>,
+}
+
+fn sw_ok_unit() -> SwResUnit {
+    return SwResUnit { ok: true, err: sw_err_not_empty() };
+}
+
+fn sw_err_unit(e: SwError) -> SwResUnit {
+    return SwResUnit { ok: false, err: e };
+}
+
+fn sw_lift_unit(r: SwResSqlUnit) -> SwResUnit {
+    if r.ok { return sw_ok_unit(); };
+    return sw_err_unit(sw_err_store(r.err));
+}
+
+// ---- constants (Migrations.ids / Sqlite_store.full_tables) ----
+
+fn sw_known_migrations_a(out: &Vec<Str>) {
+    out.push(sw_s("20260127222353_familiar_lady_ursula"));
+    out.push(sw_s("20260211171708_add_project_commands"));
+    out.push(sw_s("20260213144116_wakeful_the_professor"));
+    out.push(sw_s("20260225215848_workspace"));
+    out.push(sw_s("20260227213759_add_session_workspace_id"));
+    out.push(sw_s("20260228203230_blue_harpoon"));
+    out.push(sw_s("20260303231226_add_workspace_fields"));
+    out.push(sw_s("20260309230000_move_org_to_state"));
+    out.push(sw_s("20260312043431_session_message_cursor"));
+    out.push(sw_s("20260323234822_events"));
+    out.push(sw_s("20260410174513_workspace-name"));
+    out.push(sw_s("20260413175956_chief_energizer"));
+    out.push(sw_s("20260423070820_add_icon_url_override"));
+    out.push(sw_s("20260427172553_slow_nightmare"));
+    out.push(sw_s("20260428004200_add_session_path"));
+    out.push(sw_s("20260501142318_next_venus"));
+    out.push(sw_s("20260504145000_add_sync_owner"));
+    out.push(sw_s("20260507164347_add_workspace_time"));
+    out.push(sw_s("20260510033149_session_usage"));
+    out.push(sw_s("20260511000411_data_migration_state"));
+    out.push(sw_s("20260511173437_session-metadata"));
+    out.push(sw_s("20260601010001_normalize_storage_paths"));
+    out.push(sw_s("20260601202201_amazing_prowler"));
+    out.push(sw_s("20260602002951_lowly_union_jack"));
+    out.push(sw_s("20260602182828_add_project_directories"));
+    out.push(sw_s("20260603001617_session_message_projection_indexes"));
+    out.push(sw_s("20260603040000_session_message_projection_order"));
+    out.push(sw_s("20260603141458_session_input_inbox"));
+    out.push(sw_s("20260603160727_jittery_ezekiel_stane"));
+    out.push(sw_s("20260604172448_event_sourced_session_input"));
+    out.push(sw_s("20260605003541_add_session_context_snapshot"));
+    out.push(sw_s("20260605042240_add_context_epoch_agent"));
+    out.push(sw_s("20260611035744_credential"));
+    out.push(sw_s("20260611192811_lush_chimera"));
+    out.push(sw_s("20260612174303_project_dir_strategy"));
+    out.push(sw_s("20260622142730_simplify_session_context_epoch"));
+    out.push(sw_s("20260622170816_reset_v2_session_state"));
+    out.push(sw_s("20260622202450_simplify_session_input"));
+    out.push(sw_s("20260804233008_loose_psylocke"));
+}
+
+fn sw_known_migrations_b(out: &Vec<Str>) {
+    out.push(sw_s("20260805200742_import_legacy_credentials"));
+    out.push(sw_s("20260808023530_workspace_domain"));
+    out.push(sw_s("20260811161259_execution_claim_attempts"));
+    out.push(sw_s("20260812181746_session_inbox"));
+    out.push(sw_s("20260812213948_worktree"));
+    out.push(sw_s("20260819222447_session_viewed_state"));
+    out.push(sw_s("20260823191254_nullable_workspace_binding"));
+    out.push(sw_s("20260910120000_clear_v1_session_permission"));
+    out.push(sw_s("20260923013825_project_time_active"));
+    out.push(sw_s("20261007190000_azure_cli_external_credential"));
+    out.push(sw_s("20261010180456_project_time_archived"));
+    out.push(sw_s("20261024002554_session_allowance"));
+    out.push(sw_s("20261024175301_drop_session_allowance"));
+    out.push(sw_s("20261025123711_blob"));
+    out.push(sw_s("20261025154125_drop_session_pending"));
+    out.push(sw_s("20261026223005_schedule"));
+    out.push(sw_s("20261029002625_session_part"));
+    out.push(sw_s("20261029073502_session_time_busy"));
+    out.push(sw_s("20261029165540_schedule_checks"));
+    out.push(sw_s("20261030054400_job"));
+    out.push(sw_s("20261116043204_automation"));
+    out.push(sw_s("20261116181958_automation_event_position"));
+    out.push(sw_s("20261116213417_automation_active_index"));
+    out.push(sw_s("20261119211416_machine"));
+    out.push(sw_s("20261120004954_machine-key"));
+    out.push(sw_s("20261123115523_space"));
+    out.push(sw_s("20261125001949_artifact"));
+    out.push(sw_s("20261125002931_artifact-provider"));
+    out.push(sw_s("20261130201611_blob_catalog"));
+    out.push(sw_s("20261201211559_inbox_wake_on_restart"));
+    out.push(sw_s("20261202041631_blob_hash"));
+    out.push(sw_s("20261202051500_blob_hash_cleanup"));
+    out.push(sw_s("20261203211648_session_parent_time_updated"));
+    out.push(sw_s("20261206024613_codemode_repl"));
+    out.push(sw_s("20261206082423_codemode_repl_metadata"));
+    out.push(sw_s("20261209143635_add_env_secret"));
+    out.push(sw_s("20261209191917_session_media_blobs"));
+    out.push(sw_s("20261210063519_automation_timeout"));
+    out.push(sw_s("20261211112203_session_asset"));
+}
+
+fn sw_known_migrations() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    sw_known_migrations_a(&out);
+    sw_known_migrations_b(&out);
+    return out;
+}
+
+// foreign_keys flag per known migration, same order.
+fn sw_migration_fk(index: i64) -> bool {
+    if index == 10 { return false; };
+    if index == 29 { return false; };
+    if index == 34 { return false; };
+    if index == 45 { return false; };
+    return true;
+}
+
+fn sw_full_tables() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sw_s("account_state"));
+    out.push(sw_s("account"));
+    out.push(sw_s("control_account"));
+    out.push(sw_s("artifact"));
+    out.push(sw_s("automation"));
+    out.push(sw_s("blob_v2"));
+    out.push(sw_s("codemode_repl_blob_ref"));
+    out.push(sw_s("codemode_repl_blob"));
+    out.push(sw_s("codemode_repl_session"));
+    out.push(sw_s("credential"));
+    out.push(sw_s("env_secret"));
+    out.push(sw_s("event_sequence"));
+    out.push(sw_s("event"));
+    out.push(sw_s("job"));
+    out.push(sw_s("kv"));
+    out.push(sw_s("machine"));
+    out.push(sw_s("permission"));
+    out.push(sw_s("project_directory"));
+    out.push(sw_s("project"));
+    out.push(sw_s("blob_ref_v2"));
+    out.push(sw_s("instruction_blob"));
+    out.push(sw_s("instruction_entry"));
+    out.push(sw_s("instruction_state"));
+    out.push(sw_s("blob_ref"));
+    out.push(sw_s("blob"));
+    out.push(sw_s("session_asset"));
+    out.push(sw_s("session_inbox"));
+    out.push(sw_s("session_message"));
+    out.push(sw_s("session_part"));
+    out.push(sw_s("session_v2"));
+    out.push(sw_s("space"));
+    out.push(sw_s("workspace"));
+    out.push(sw_s("worktree"));
+    return out;
+}
+
+fn sw_subset_tables() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(sw_s("migration"));
+    let full: Vec<Str> = sw_full_tables();
+    let i: i64 = 0;
+    while i < len(full) {
+        out.push(full[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sw_subset_only(tables: &Vec<Str>) -> bool {
+    let subset: Vec<Str> = sw_subset_tables();
+    let i: i64 = 0;
+    let all: bool = true;
+    while i < len(tables) {
+        if !sw_strs_mem(&subset, tables[i]) { all = false; };
+        i = i + 1;
+    }
+    return all;
+}
+
+fn sw_status_of(completed: Vec<Str>, bootstrapped: bool) -> SwStatus {
+    let known: Vec<Str> = sw_known_migrations();
+    let pending: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(known) {
+        if !sw_strs_mem(&completed, known[i]) { pending.push(known[i]); };
+        i = i + 1;
+    }
+    let unknown: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(completed) {
+        if !sw_strs_mem(&known, completed[j]) { unknown.push(completed[j]); };
+        j = j + 1;
+    }
+    return SwStatus {
+        known: len(known),
+        completed: completed,
+        pending: pending,
+        unknown: unknown,
+        bootstrapped: bootstrapped,
+    };
+}
+
+fn sw_cli_path(path: Str) -> Str {
+    if str_equal(path, sw_s(":memory:")) { return path; };
+    if path.len == 0 { return path; };
+    if str_byte(path, 0) != 45 { return path; };
+    return sw_cat(sw_s("./"), path);
+}
+
+fn sw_sql_text(s: Str) -> Str {
+    return sw_cat3(sw_s("CAST(x'"), sw_hex_encode(s), sw_s("' AS TEXT)"));
+}
+
+// ---- JSON error locator ----
+// jsonm_parse reports only success/failure; the credential
+// decode path surfaces Json.error_to_string ("<message> at
+// line <l> column <c>"). This validator mirrors
+// lib/json.ml's fail sites for the malformed shapes the
+// differential exercises, computing the same message and
+// position. Only called when jsonm_parse has failed.
+
+struct SwJsonScan {
+    input: Str,
+    pos: i64,
+    failed: bool,
+    message: Str,
+    fail_pos: i64,
+}
+
+fn sw_js_fail(p: &SwJsonScan, at: i64, message: Str) {
+    if !p.failed {
+        p.failed = true;
+        p.message = message;
+        p.fail_pos = at;
+    };
+}
+
+fn sw_js_byte(p: &SwJsonScan, at: i64) -> i64 {
+    if at < 0 || at >= p.input.len as i64 { return -1; };
+    return str_byte(p.input, at as u64);
+}
+
+fn sw_js_skip(p: &SwJsonScan) {
+    let going: bool = true;
+    while going && !p.failed {
+        let b: i64 = sw_js_byte(p, p.pos);
+        if p.pos == 0 && p.input.len >= 3
+            && sw_js_byte(p, 0) == 239 && sw_js_byte(p, 1) == 187
+            && sw_js_byte(p, 2) == 191 {
+            p.pos = 3;
+        } else if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos = p.pos + 1;
+        } else if b == 47 && sw_js_byte(p, p.pos + 1) == 47 {
+            while p.pos < p.input.len as i64 && sw_js_byte(p, p.pos) != 10 {
+                p.pos = p.pos + 1;
+            }
+        } else if b == 47 && sw_js_byte(p, p.pos + 1) == 42 {
+            let start: i64 = p.pos;
+            p.pos = p.pos + 2;
+            let closed: bool = false;
+            while p.pos + 1 < p.input.len as i64 && !closed {
+                if sw_js_byte(p, p.pos) == 42 && sw_js_byte(p, p.pos + 1) == 47 {
+                    p.pos = p.pos + 2;
+                    closed = true;
+                } else {
+                    p.pos = p.pos + 1;
+                };
+            }
+            if !closed { sw_js_fail(p, start, sw_s("Unterminated comment")); };
+        } else {
+            going = false;
+        };
+    }
+}
+
+fn sw_js_expect(p: &SwJsonScan, byte: i64) {
+    sw_js_skip(p);
+    if p.failed { return; };
+    if sw_js_byte(p, p.pos) == byte {
+        p.pos = p.pos + 1;
+    } else {
+        let msg: Vec<u8> = Vec::new();
+        let head: Str = sw_s("Expected '");
+        let i: u64 = 0;
+        while i < head.len {
+            msg.push(str_byte(head, i) as u8);
+            i = i + 1;
+        }
+        msg.push(byte as u8);
+        msg.push(39 as u8);
+        sw_js_fail(p, p.pos, str_from_vec(msg));
+    };
+}
+
+fn sw_js_string(p: &SwJsonScan) {
+    // pos at opening quote
+    p.pos = p.pos + 1;
+    let done: bool = false;
+    while !done && !p.failed {
+        let b: i64 = sw_js_byte(p, p.pos);
+        if b < 0 {
+            sw_js_fail(p, p.pos, sw_s("Unterminated string"));
+        } else if b == 34 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else if b == 92 {
+            p.pos = p.pos + 1;
+            let e: i64 = sw_js_byte(p, p.pos);
+            if e < 0 {
+                sw_js_fail(p, p.pos, sw_s("Unterminated string"));
+            } else if e == 117 {
+                p.pos = p.pos + 1;
+                if p.pos + 4 > p.input.len as i64 {
+                    sw_js_fail(p, p.pos, sw_s("Invalid unicode escape"));
+                } else {
+                    let k: i64 = 0;
+                    while k < 4 && !p.failed {
+                        if sw_hex_digit(sw_js_byte(p, p.pos + k)) < 0 {
+                            sw_js_fail(p, p.pos, sw_s("Invalid unicode escape"));
+                        };
+                        k = k + 1;
+                    }
+                    p.pos = p.pos + 4;
+                };
+            } else if e == 34 || e == 92 || e == 47 || e == 98 || e == 102
+                || e == 110 || e == 114 || e == 116 {
+                p.pos = p.pos + 1;
+            } else {
+                sw_js_fail(p, p.pos, sw_s("Invalid escape sequence"));
+            };
+        } else if b < 32 {
+            sw_js_fail(p, p.pos, sw_s("Control character in string"));
+        } else {
+            p.pos = p.pos + 1;
+        };
+    }
+}
+
+fn sw_js_digit(p: &SwJsonScan, at: i64) -> bool {
+    let b: i64 = sw_js_byte(p, at);
+    return b >= 48 && b <= 57;
+}
+
+fn sw_js_number(p: &SwJsonScan) {
+    let start: i64 = p.pos;
+    if sw_js_byte(p, p.pos) == 45 { p.pos = p.pos + 1; };
+    if p.pos >= p.input.len as i64 {
+        sw_js_fail(p, start, sw_s("Invalid number"));
+        return;
+    };
+    if sw_js_byte(p, p.pos) == 48 {
+        p.pos = p.pos + 1;
+    } else if sw_js_digit(p, p.pos) {
+        while sw_js_digit(p, p.pos) { p.pos = p.pos + 1; }
+    } else {
+        sw_js_fail(p, start, sw_s("Invalid number"));
+        return;
+    };
+    if sw_js_byte(p, p.pos) == 46 {
+        p.pos = p.pos + 1;
+        if !sw_js_digit(p, p.pos) {
+            sw_js_fail(p, p.pos, sw_s("Invalid number"));
+            return;
+        };
+        while sw_js_digit(p, p.pos) { p.pos = p.pos + 1; }
+    };
+    let b: i64 = sw_js_byte(p, p.pos);
+    if b == 101 || b == 69 {
+        p.pos = p.pos + 1;
+        let s: i64 = sw_js_byte(p, p.pos);
+        if s == 43 || s == 45 { p.pos = p.pos + 1; };
+        if !sw_js_digit(p, p.pos) {
+            sw_js_fail(p, p.pos, sw_s("Invalid number"));
+            return;
+        };
+        while sw_js_digit(p, p.pos) { p.pos = p.pos + 1; }
+    };
+}
+
+fn sw_js_literal(p: &SwJsonScan, word: Str) {
+    let start: i64 = p.pos;
+    let i: u64 = 0;
+    let same: bool = true;
+    while i < word.len && same {
+        if sw_js_byte(p, start + i as i64) != str_byte(word, i) { same = false; };
+        i = i + 1;
+    }
+    if same {
+        p.pos = start + word.len as i64;
+    } else {
+        sw_js_fail(p, start, sw_cat(sw_s("Expected "), word));
+    };
+}
+
+fn sw_js_value(p: &SwJsonScan, depth: i64) {
+    if p.failed { return; };
+    if depth > 512 {
+        sw_js_fail(p, p.pos, sw_s("Maximum JSON nesting depth exceeded"));
+        return;
+    };
+    sw_js_skip(p);
+    if p.failed { return; };
+    let b: i64 = sw_js_byte(p, p.pos);
+    if b < 0 {
+        sw_js_fail(p, p.pos, sw_s("Unexpected end of input"));
+        return;
+    };
+    if b == 123 {
+        p.pos = p.pos + 1;
+        sw_js_skip(p);
+        if sw_js_byte(p, p.pos) == 125 {
+            p.pos = p.pos + 1;
+            return;
+        };
+        let going: bool = true;
+        while going && !p.failed {
+            sw_js_skip(p);
+            if sw_js_byte(p, p.pos) != 34 {
+                sw_js_fail(p, p.pos, sw_s("Expected string key"));
+                return;
+            };
+            sw_js_string(p);
+            if p.failed { return; };
+            sw_js_expect(p, 58);
+            if p.failed { return; };
+            sw_js_value(p, depth + 1);
+            if p.failed { return; };
+            sw_js_skip(p);
+            let c: i64 = sw_js_byte(p, p.pos);
+            if c == 44 {
+                p.pos = p.pos + 1;
+            } else if c == 125 {
+                p.pos = p.pos + 1;
+                going = false;
+            } else if c < 0 {
+                sw_js_fail(p, p.pos, sw_s("Expected ',' or '}'"));
+                return;
+            } else {
+                sw_js_fail(p, p.pos, sw_s("Expected ',' or '}'"));
+                return;
+            };
+        }
+        return;
+    };
+    if b == 91 {
+        p.pos = p.pos + 1;
+        sw_js_skip(p);
+        if sw_js_byte(p, p.pos) == 93 {
+            p.pos = p.pos + 1;
+            return;
+        };
+        let going: bool = true;
+        while going && !p.failed {
+            sw_js_value(p, depth + 1);
+            if p.failed { return; };
+            sw_js_skip(p);
+            let c: i64 = sw_js_byte(p, p.pos);
+            if c == 44 {
+                p.pos = p.pos + 1;
+            } else if c == 93 {
+                p.pos = p.pos + 1;
+                going = false;
+            } else {
+                sw_js_fail(p, p.pos, sw_s("Expected ',' or ']'"));
+                return;
+            };
+        }
+        return;
+    };
+    if b == 34 { sw_js_string(p); return; };
+    if b == 116 { sw_js_literal(p, sw_s("true")); return; };
+    if b == 102 { sw_js_literal(p, sw_s("false")); return; };
+    if b == 110 { sw_js_literal(p, sw_s("null")); return; };
+    if b == 45 || sw_js_digit(p, p.pos) { sw_js_number(p); return; };
+    let msg: Vec<u8> = Vec::new();
+    let head: Str = sw_s("Unexpected character '");
+    let i: u64 = 0;
+    while i < head.len {
+        msg.push(str_byte(head, i) as u8);
+        i = i + 1;
+    }
+    msg.push(b as u8);
+    msg.push(39 as u8);
+    sw_js_fail(p, p.pos, str_from_vec(msg));
+}
+
+fn sw_json_error_text(input: Str) -> Str {
+    let p: SwJsonScan = SwJsonScan {
+        input: input,
+        pos: 0,
+        failed: false,
+        message: str_empty(),
+        fail_pos: 0,
+    };
+    sw_js_value(&p, 0);
+    if !p.failed {
+        sw_js_skip(&p);
+        if p.pos != input.len as i64 {
+            sw_js_fail(&p, p.pos, sw_s("Unexpected trailing content"));
+        };
+    };
+    let line: i64 = 1;
+    let line_start: i64 = 0;
+    let limit: i64 = p.fail_pos;
+    if limit > input.len as i64 { limit = input.len as i64; };
+    let i: i64 = 0;
+    while i < limit {
+        if str_byte(input, i as u64) == 10 {
+            line = line + 1;
+            line_start = i + 1;
+        };
+        i = i + 1;
+    }
+    let column: i64 = p.fail_pos - line_start + 1;
+    return sw_cat3(
+        sw_cat3(p.message, sw_s(" at line "), sw_i64_str(line)),
+        sw_s(" column "),
+        sw_i64_str(column));
+}
+
+// Json.as_int mirror: float value integral and |v| < 2^53.
+// Computed exactly on the decimal text; agrees with the
+// float route except for inputs whose fractional part
+// rounds away beyond f64 precision near 2^53.
+fn sw_json_as_int(value: &JsonT) -> Option<i64> {
+    let raw: Str = match value {
+        JsonT::JNumber(s) => { s },
+        _ => { return None; }
+    };
+    let n: u64 = raw.len;
+    let i: u64 = 0;
+    let neg: bool = false;
+    if i < n && str_byte(raw, i) == 45 { neg = true; i = i + 1; };
+    let digits: Vec<u8> = Vec::new();
+    while i < n && str_byte(raw, i) >= 48 && str_byte(raw, i) <= 57 {
+        digits.push(str_byte(raw, i) as u8);
+        i = i + 1;
+    }
+    let frac: i64 = 0;
+    if i < n && str_byte(raw, i) == 46 {
+        i = i + 1;
+        while i < n && str_byte(raw, i) >= 48 && str_byte(raw, i) <= 57 {
+            digits.push(str_byte(raw, i) as u8);
+            frac = frac + 1;
+            i = i + 1;
+        }
+    };
+    let exp: i64 = 0;
+    if i < n && (str_byte(raw, i) == 101 || str_byte(raw, i) == 69) {
+        i = i + 1;
+        let eneg: bool = false;
+        if i < n && str_byte(raw, i) == 43 { i = i + 1; };
+        if i < n && str_byte(raw, i) == 45 { eneg = true; i = i + 1; };
+        let e: i64 = 0;
+        while i < n && str_byte(raw, i) >= 48 && str_byte(raw, i) <= 57 {
+            e = e * 10 + (str_byte(raw, i) - 48);
+            if e > 10000 { e = 10000; };
+            i = i + 1;
+        }
+        if eneg { exp = 0 - e; } else { exp = e; };
+    };
+    // strip leading zeros
+    let first: i64 = 0;
+    while first < len(digits) && digits[first] == 48 { first = first + 1; }
+    if first >= len(digits) { return Some(0); };
+    let shift: i64 = exp - frac;
+    let eff_len: i64 = len(digits) - first;
+    if shift < 0 {
+        let need: i64 = 0 - shift;
+        if need >= eff_len { return None; };
+        let k: i64 = 0;
+        while k < need {
+            if digits[len(digits) - 1 - k] != 48 { return None; };
+            k = k + 1;
+        }
+        eff_len = eff_len - need;
+        shift = 0;
+    };
+    let total: i64 = eff_len + shift;
+    if total > 16 { return None; };
+    let v: i64 = 0;
+    let k: i64 = 0;
+    while k < eff_len {
+        v = v * 10 + (digits[first + k] as i64 - 48);
+        k = k + 1;
+    }
+    let s2: i64 = 0;
+    while s2 < shift {
+        v = v * 10;
+        s2 = s2 + 1;
+    }
+    if v >= 9007199254740992 { return None; };
+    if neg { return Some(0 - v); };
+    return Some(v);
+}
+
+// ---- credential value JSON ----
+
+fn sw_meta_fields(v: &SwCredValue) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v.meta) {
+        out.push(JsonTField {
+            key: v.meta[i].key,
+            value: json_t_clone(&v.meta[i].value),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sw_jstr_field(key: Str, value: Str) -> JsonTField {
+    return JsonTField { key: key, value: JsonT::JString(value) };
+}
+
+fn sw_value_fields_key(v: &SwCredValue, fields: &Vec<JsonTField>) {
+    fields.push(sw_jstr_field(sw_s("type"), sw_s("key")));
+    fields.push(sw_jstr_field(sw_s("key"), v.key));
+}
+
+fn sw_value_fields_oauth(v: &SwCredValue, fields: &Vec<JsonTField>) {
+    fields.push(sw_jstr_field(sw_s("type"), sw_s("oauth")));
+    fields.push(sw_jstr_field(sw_s("methodID"), v.method));
+    fields.push(sw_jstr_field(sw_s("refresh"), v.refresh));
+}
+
+fn sw_value_fields_oauth_b(v: &SwCredValue, fields: &Vec<JsonTField>) {
+    fields.push(sw_jstr_field(sw_s("access"), v.access));
+    fields.push(JsonTField {
+        key: sw_s("expires"),
+        value: JsonT::JNumber(sw_i64_str(v.expires)),
+    });
+}
+
+fn sw_value_fields_external(v: &SwCredValue, fields: &Vec<JsonTField>) {
+    fields.push(sw_jstr_field(sw_s("type"), sw_s("external")));
+    fields.push(sw_jstr_field(sw_s("methodID"), v.method));
+}
+
+fn sw_value_to_json(v: &SwCredValue) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    if v.tag == 0 {
+        sw_value_fields_key(v, &fields);
+    } else if v.tag == 1 {
+        sw_value_fields_oauth(v, &fields);
+        sw_value_fields_oauth_b(v, &fields);
+    } else {
+        sw_value_fields_external(v, &fields);
+    };
+    if v.has_meta {
+        fields.push(JsonTField {
+            key: sw_s("metadata"),
+            value: JsonT::JObject(sw_meta_fields(v)),
+        });
+    };
+    return JsonT::JObject(fields);
+}
+
+fn sw_value_to_string(v: &SwCredValue) -> Str {
+    let j: JsonT = sw_value_to_json(v);
+    return jsonm_to_string(&j);
+}
+
+struct SwResValue {
+    ok: bool,
+    err: Str,
+    value: SwCredValue,
+}
+
+fn sw_value_err(message: Str) -> SwResValue {
+    return SwResValue { ok: false, err: message, value: sw_cred_key(str_empty()) };
+}
+
+fn sw_required_string(fields: &Vec<JsonTField>, name: Str) -> SwResValue {
+    let found: Option<JsonT> = json_find_in_fields(name, fields);
+    let out: SwResValue = sw_value_err(sw_cat(sw_s("missing "), name));
+    let done: bool = false;
+    match found {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => {
+                    out = SwResValue { ok: true, err: str_empty(), value: sw_cred_key(s) };
+                    done = true;
+                },
+                _ => {
+                    out = sw_value_err(sw_cat(name, sw_s(" must be a string")));
+                    done = true;
+                }
+            };
+        },
+        None => { done = true; }
+    };
+    return out;
+}
+
+struct SwMetaRes {
+    ok: bool,
+    err: Str,
+    has_meta: bool,
+    meta: Vec<JsonTField>,
+}
+
+fn sw_ok_value(tag: i64, key: Str, method: Str, refresh: Str, access: Str,
+               expires: i64, has_meta: bool, meta: Vec<JsonTField>) -> SwResValue {
+    return SwResValue {
+        ok: true,
+        err: str_empty(),
+        value: SwCredValue {
+            tag: tag,
+            key: key,
+            method: method,
+            refresh: refresh,
+            access: access,
+            expires: expires,
+            has_meta: has_meta,
+            meta: meta,
+        },
+    };
+}
+
+fn sw_clone_fields_into(src: &Vec<JsonTField>, out: &Vec<JsonTField>) {
+    let i: i64 = 0;
+    while i < len(src) {
+        out.push(JsonTField {
+            key: src[i].key,
+            value: json_t_clone(&src[i].value),
+        });
+        i = i + 1;
+    }
+}
+
+fn sw_value_meta(fields: &Vec<JsonTField>) -> SwMetaRes {
+    let meta: Vec<JsonTField> = Vec::new();
+    let meta_found: Option<JsonT> = json_find_in_fields(sw_s("metadata"), fields);
+    match meta_found {
+        Some(mv) => {
+            match mv {
+                JsonT::JObject(mfs) => {
+                    sw_clone_fields_into(&mfs, &meta);
+                    return SwMetaRes {
+                        ok: true, err: str_empty(), has_meta: true, meta: meta,
+                    };
+                },
+                _ => {
+                    return SwMetaRes {
+                        ok: false,
+                        err: sw_s("metadata must be an object"),
+                        has_meta: false,
+                        meta: meta,
+                    };
+                }
+            };
+        },
+        None => {}
+    };
+    return SwMetaRes { ok: true, err: str_empty(), has_meta: false, meta: meta };
+}
+
+fn sw_merge_meta(meta: &Vec<JsonTField>, cfs: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let merged: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(meta) {
+        let in_cfg: bool = false;
+        let j: i64 = 0;
+        while j < len(cfs) {
+            if str_equal(cfs[j].key, meta[i].key) { in_cfg = true; };
+            j = j + 1;
+        }
+        if !in_cfg {
+            merged.push(JsonTField {
+                key: meta[i].key,
+                value: json_t_clone(&meta[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    sw_clone_fields_into(cfs, &merged);
+    return merged;
+}
+
+fn sw_value_key(fields: &Vec<JsonTField>, has_meta: bool,
+                meta: Vec<JsonTField>) -> SwResValue {
+    let key_r: SwResValue = sw_required_string(fields, sw_s("key"));
+    if !key_r.ok { return key_r; };
+    let cfg_found: Option<JsonT> =
+        json_find_in_fields(sw_s("configuration"), fields);
+    match cfg_found {
+        Some(cv) => {
+            match cv {
+                JsonT::JObject(cfs) => {
+                    let merged: Vec<JsonTField> = sw_merge_meta(&meta, &cfs);
+                    return sw_ok_value(0, key_r.value.key, str_empty(),
+                        str_empty(), str_empty(), 0, true, merged);
+                },
+                _ => { return sw_value_err(sw_s("configuration must be an object")); }
+            };
+        },
+        None => {}
+    };
+    return sw_ok_value(0, key_r.value.key, str_empty(), str_empty(),
+        str_empty(), 0, has_meta, meta);
+}
+
+fn sw_value_oauth(fields: &Vec<JsonTField>, has_meta: bool,
+                  meta: Vec<JsonTField>) -> SwResValue {
+    let method_r: SwResValue = sw_required_string(fields, sw_s("methodID"));
+    if !method_r.ok { return method_r; };
+    let refresh_r: SwResValue = sw_required_string(fields, sw_s("refresh"));
+    if !refresh_r.ok { return refresh_r; };
+    let access_r: SwResValue = sw_required_string(fields, sw_s("access"));
+    if !access_r.ok { return access_r; };
+    let exp_found: Option<JsonT> = json_find_in_fields(sw_s("expires"), fields);
+    let expires: i64 = 0;
+    let exp_ok: bool = false;
+    let exp_missing: bool = false;
+    match exp_found {
+        Some(ev) => {
+            let as_int: Option<i64> = sw_json_as_int(&ev);
+            match as_int {
+                Some(n) => {
+                    if n >= 0 { expires = n; exp_ok = true; };
+                },
+                None => {}
+            };
+        },
+        None => { exp_missing = true; }
+    };
+    if exp_missing { return sw_value_err(sw_s("missing expires")); };
+    if !exp_ok {
+        return sw_value_err(sw_s("expires must be a non-negative integer"));
+    };
+    return sw_ok_value(1, str_empty(), method_r.value.key, refresh_r.value.key,
+        access_r.value.key, expires, has_meta, meta);
+}
+
+fn sw_value_external(fields: &Vec<JsonTField>, has_meta: bool,
+                     meta: Vec<JsonTField>) -> SwResValue {
+    let method_r: SwResValue = sw_required_string(fields, sw_s("methodID"));
+    if !method_r.ok { return method_r; };
+    return sw_ok_value(2, str_empty(), method_r.value.key, str_empty(),
+        str_empty(), 0, has_meta, meta);
+}
+
+fn sw_value_of_json(json: &JsonT) -> SwResValue {
+    let fields: Vec<JsonTField> = match json {
+        JsonT::JObject(fs) => { fs },
+        _ => { return sw_value_err(sw_s("credential value must be an object")); }
+    };
+    let type_r: SwResValue = sw_required_string(&fields, sw_s("type"));
+    if !type_r.ok { return type_r; };
+    let type_name: Str = type_r.value.key;
+    let meta_r: SwMetaRes = sw_value_meta(&fields);
+    if !meta_r.ok { return sw_value_err(meta_r.err); };
+    if str_equal(type_name, sw_s("key")) {
+        return sw_value_key(&fields, meta_r.has_meta, meta_r.meta);
+    };
+    if str_equal(type_name, sw_s("oauth")) {
+        return sw_value_oauth(&fields, meta_r.has_meta, meta_r.meta);
+    };
+    if str_equal(type_name, sw_s("external")) {
+        return sw_value_external(&fields, meta_r.has_meta, meta_r.meta);
+    };
+    return sw_value_err(sw_cat(sw_s("unknown credential type: "), type_name));
+}
+
+fn sw_value_of_string(text: Str) -> SwResValue {
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    match parsed {
+        Some(json) => { return sw_value_of_json(&json); },
+        None => { return sw_value_err(sw_json_error_text(text)); }
+    };
+}
+
+// ---- title matching (Session_store.title_matches) ----
+
+struct SwCp {
+    cp: i64,
+    step: i64,
+}
+
+fn sw_decode(s: Str, at: i64) -> SwCp {
+    let n: i64 = s.len as i64;
+    let b0: i64 = str_byte(s, at as u64);
+    if b0 < 128 { return SwCp { cp: b0, step: 1 }; };
+    let c1: bool = at + 1 < n && str_byte(s, (at + 1) as u64) >= 128
+        && str_byte(s, (at + 1) as u64) < 192;
+    if b0 >= 194 && b0 < 224 && c1 {
+        return SwCp {
+            cp: ((b0 & 31) << 6) | (str_byte(s, (at + 1) as u64) & 63),
+            step: 2,
+        };
+    };
+    let c2: bool = at + 2 < n && str_byte(s, (at + 2) as u64) >= 128
+        && str_byte(s, (at + 2) as u64) < 192;
+    let ok3: bool = true;
+    if b0 == 224 && str_byte(s, (at + 1) as u64) < 160 { ok3 = false; };
+    if b0 == 237 && str_byte(s, (at + 1) as u64) >= 160 { ok3 = false; };
+    if b0 >= 224 && b0 < 240 && at + 2 < n && c1 && c2 && ok3 {
+        return SwCp {
+            cp: ((b0 & 15) << 12)
+                | ((str_byte(s, (at + 1) as u64) & 63) << 6)
+                | (str_byte(s, (at + 2) as u64) & 63),
+            step: 3,
+        };
+    };
+    let c3: bool = at + 3 < n && str_byte(s, (at + 3) as u64) >= 128
+        && str_byte(s, (at + 3) as u64) < 192;
+    let ok4: bool = true;
+    if b0 == 240 && str_byte(s, (at + 1) as u64) < 144 { ok4 = false; };
+    if b0 == 244 && str_byte(s, (at + 1) as u64) >= 144 { ok4 = false; };
+    if b0 >= 240 && b0 <= 244 && at + 3 < n && c1 && c2 && c3 && ok4 {
+        return SwCp {
+            cp: ((b0 & 7) << 18)
+                | ((str_byte(s, (at + 1) as u64) & 63) << 12)
+                | ((str_byte(s, (at + 2) as u64) & 63) << 6)
+                | (str_byte(s, (at + 3) as u64) & 63),
+            step: 4,
+        };
+    };
+    return SwCp { cp: 65533, step: 1 };
+}
+
+fn sw_codepoints(s: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let d: SwCp = sw_decode(s, i);
+        out.push(d.cp);
+        i = i + d.step;
+    }
+    return out;
+}
+
+fn sw_lowercase_single(cp: i64) -> i64 {
+    // single-codepoint lowercase, or -1 when the real
+    // lowercase_cp yields a multi-codepoint result.
+    if cp >= 65 && cp <= 90 { return cp + 32; };
+    if cp == 304 { return -1; };
+    if cp >= 192 && cp <= 222 && cp != 215 { return cp + 32; };
+    if cp >= 256 && cp <= 303 && cp % 2 == 0 { return cp + 1; };
+    if cp >= 306 && cp <= 311 && cp % 2 == 0 { return cp + 1; };
+    if cp >= 313 && cp <= 328 && cp % 2 == 1 { return cp + 1; };
+    if cp >= 330 && cp <= 375 && cp % 2 == 0 { return cp + 1; };
+    if cp == 376 { return 255; };
+    if cp >= 377 && cp <= 382 && cp % 2 == 1 { return cp + 1; };
+    if cp >= 913 && cp <= 929 { return cp + 32; };
+    if cp >= 931 && cp <= 939 { return cp + 32; };
+    if cp >= 1024 && cp <= 1039 { return cp + 80; };
+    if cp >= 1040 && cp <= 1071 { return cp + 32; };
+    if cp >= 65313 && cp <= 65338 { return cp + 32; };
+    if cp == 8490 { return 107; };
+    if cp == 8491 { return 229; };
+    return cp;
+}
+
+fn sw_uppercase_single(cp: i64) -> i64 {
+    if cp >= 97 && cp <= 122 { return cp - 32; };
+    if cp == 223 { return -1; };
+    if cp == 305 { return 73; };
+    if cp == 383 { return 83; };
+    if cp >= 224 && cp <= 254 && cp != 247 { return cp - 32; };
+    if cp == 255 { return 376; };
+    if cp == 181 { return 924; };
+    if cp >= 257 && cp <= 303 && cp % 2 == 1 { return cp - 1; };
+    if cp >= 307 && cp <= 311 && cp % 2 == 1 { return cp - 1; };
+    if cp >= 314 && cp <= 328 && cp % 2 == 0 { return cp - 1; };
+    if cp >= 331 && cp <= 375 && cp % 2 == 1 { return cp - 1; };
+    if cp >= 378 && cp <= 382 && cp % 2 == 0 { return cp - 1; };
+    if cp >= 945 && cp <= 961 { return cp - 32; };
+    if cp == 962 { return 931; };
+    if cp >= 963 && cp <= 971 { return cp - 32; };
+    if cp >= 1104 && cp <= 1119 { return cp - 80; };
+    if cp >= 1072 && cp <= 1103 { return cp - 32; };
+    if cp >= 65345 && cp <= 65370 { return cp - 32; };
+    return cp;
+}
+
+fn sw_title_variants(cp: i64, out: &Vec<i64>) {
+    out.push(cp);
+    let lo: i64 = sw_lowercase_single(cp);
+    if lo >= 0 && lo != cp { out.push(lo); };
+    let up: i64 = sw_uppercase_single(cp);
+    if up >= 0 && up != cp && up != lo { out.push(up); };
+}
+
+fn sw_i64s_mem(v: &Vec<i64>, x: i64) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(v) && !found {
+        if v[i] == x { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sw_tm_go(pat: &Vec<i64>, text: &Vec<i64>, pi: i64, ti: i64) -> bool {
+    if pi >= len(pat) { return ti >= len(text); };
+    let pc: i64 = pat[pi];
+    if pc == 37 {
+        let k: i64 = ti;
+        let matched: bool = false;
+        while k <= len(text) && !matched {
+            if sw_tm_go(pat, text, pi + 1, k) { matched = true; };
+            k = k + 1;
+        }
+        return matched;
+    };
+    if pc == 95 {
+        if ti >= len(text) { return false; };
+        return sw_tm_go(pat, text, pi + 1, ti + 1);
+    };
+    if ti >= len(text) { return false; };
+    let variants: Vec<i64> = Vec::new();
+    sw_title_variants(pc, &variants);
+    if !sw_i64s_mem(&variants, text[ti]) { return false; };
+    return sw_tm_go(pat, text, pi + 1, ti + 1);
+}
+
+fn sw_title_matches(search: Str, title: Str) -> bool {
+    let pat: Vec<i64> = sw_codepoints(search);
+    let text: Vec<i64> = sw_codepoints(title);
+    return sw_tm_go(&pat, &text, 0, 0);
+}
+
+// ---- mirror world / disk / connection ----
+
+struct SwCredRow {
+    id: Str,
+    integration: Option<Str>,
+    label: Str,
+    value_text: Str,
+    active: Option<i64>,
+    created: i64,
+    seq: i64,
+}
+
+struct SwMsgRow {
+    seq: i64,
+    msg: SwMessage,
+}
+
+struct SwSessRow {
+    id: Str,
+    parent: Option<Str>,
+    project: Str,
+    directory: Str,
+    workspace: Option<Str>,
+    path: Option<Str>,
+    slug: Str,
+    version: Str,
+    title: Option<Str>,
+    agent: Option<Str>,
+    model: Option<SwModel>,
+    created: i64,
+    updated: i64,
+    archived: Option<i64>,
+    msgs: Vec<SwMsgRow>,
+}
+
+struct SwInstrRow {
+    session: Str,
+    key: Str,
+    value: Option<Str>,
+    removed: bool,
+}
+
+struct SwProject {
+    id: Str,
+    worktree: Str,
+    vcs: Option<Str>,
+    name: Option<Str>,
+    created: i64,
+    updated: i64,
+}
+
+struct SwKv {
+    key: Str,
+    value: Str,
+}
+
+struct SwAuth {
+    path: Str,
+    content: Str,
+}
+
+// file_state: 0 absent, 1 zero, 2 corrupt, 3 normal.
+// drizzle_kind: 0 none, 1 names, 2 created_at.
+// probe_mode: 0 normal, 1 exit on tables run,
+// 2 signal on tables run, 3 unix error,
+// 4 exit on completed run.
+struct SwDisk {
+    path: Str,
+    tables: Vec<Str>,
+    journal: Vec<Str>,
+    drizzle_kind: i64,
+    drizzle_names: Vec<Option<Str>>,
+    drizzle_created: Vec<Str>,
+    creds: Vec<SwCredRow>,
+    cred_seq: i64,
+    sessions: Vec<SwSessRow>,
+    instr: Vec<SwInstrRow>,
+    projects: Vec<SwProject>,
+    kv: Vec<SwKv>,
+    auth: Vec<SwAuth>,
+    file_state: i64,
+    log: Vec<Str>,
+    fail_tags: Vec<Str>,
+    fail_migrations: Vec<Str>,
+    fail_open: bool,
+    probe_mode: i64,
+    probe_code: i64,
+}
+
+struct SwConn {
+    path: Str,
+    disk: i64,
+    schema: bool,
+    closed: bool,
+    media: bool,
+    blob_dir: Option<Str>,
+}
+
+struct SwWorld {
+    disks: Vec<SwDisk>,
+    clock: i64,
+    sess_counter: i64,
+    cred_counter: i64,
+    obj_counter: i64,
+    cwd: Str,
+    gp_data: Str,
+    gp_db: Str,
+    argv_log: Vec<Str>,
+}
+
+fn sw_world_make() -> SwWorld {
+    return SwWorld {
+        disks: Vec::new(),
+        clock: 0,
+        sess_counter: 0,
+        cred_counter: 0,
+        obj_counter: 0,
+        cwd: sw_s("CWD"),
+        gp_data: sw_s("/data"),
+        gp_db: sw_s("/data/opencode.db"),
+        argv_log: Vec::new(),
+    };
+}
+
+fn sw_fresh_disk(path: Str) -> SwDisk {
+    return SwDisk {
+        path: path,
+        tables: Vec::new(),
+        journal: Vec::new(),
+        drizzle_kind: 0,
+        drizzle_names: Vec::new(),
+        drizzle_created: Vec::new(),
+        creds: Vec::new(),
+        cred_seq: 0,
+        sessions: Vec::new(),
+        instr: Vec::new(),
+        projects: Vec::new(),
+        kv: Vec::new(),
+        auth: Vec::new(),
+        file_state: 0,
+        log: Vec::new(),
+        fail_tags: Vec::new(),
+        fail_migrations: Vec::new(),
+        fail_open: false,
+        probe_mode: 0,
+        probe_code: 0,
+    };
+}
+
+fn sw_disk_index(w: &SwWorld, path: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(w.disks) && found < 0 {
+        if str_equal(w.disks[i].path, path) { found = i; };
+        i = i + 1;
+    }
+    if found >= 0 { return found; };
+    w.disks.push(sw_fresh_disk(path));
+    return len(w.disks) - 1;
+}
+
+fn sw_now(w: &SwWorld) -> i64 {
+    return w.clock;
+}
+
+fn sw_next_obj(w: &SwWorld) -> i64 {
+    w.obj_counter = w.obj_counter + 1;
+    return w.obj_counter;
+}
+
+fn sw_create_session_id(w: &SwWorld) -> Str {
+    w.sess_counter = w.sess_counter + 1;
+    return sw_cat(sw_s("ses_"), sw_pad6(w.sess_counter));
+}
+
+fn sw_create_cred_id(w: &SwWorld) -> Str {
+    w.cred_counter = w.cred_counter + 1;
+    return sw_cat(sw_s("cred_"), sw_pad6(w.cred_counter));
+}
+
+fn sw_apply_schema(w: &SwWorld, disk: i64) {
+    let full: Vec<Str> = sw_full_tables();
+    let i: i64 = 0;
+    while i < len(full) {
+        if !sw_strs_mem(&w.disks[disk].tables, full[i]) {
+            w.disks[disk].tables.push(full[i]);
+        };
+        i = i + 1;
+    }
+}
+
+struct SwResConn {
+    ok: bool,
+    err: SwSqlError,
+    conn: SwConn,
+}
+
+fn sw_sql_open(w: &SwWorld, schema: bool, path: Str) -> SwResConn {
+    if str_equal(path, sw_s(":memory:")) {
+        let disk: i64 = len(w.disks);
+        w.disks.push(sw_fresh_disk(sw_cat(sw_s(":memory:#"), sw_i64_str(disk))));
+        if schema { sw_apply_schema(w, disk); };
+        return SwResConn {
+            ok: true,
+            err: sw_sqlite_error(str_empty()),
+            conn: SwConn {
+                path: path,
+                disk: disk,
+                schema: schema,
+                closed: false,
+                media: false,
+                blob_dir: None,
+            },
+        };
+    };
+    let disk: i64 = sw_disk_index(w, path);
+    if w.disks[disk].fail_open {
+        return SwResConn {
+            ok: false,
+            err: sw_sqlite_error(sw_s("scripted failure: open")),
+            conn: SwConn {
+                path: path,
+                disk: disk,
+                schema: schema,
+                closed: true,
+                media: false,
+                blob_dir: None,
+            },
+        };
+    };
+    if schema { sw_apply_schema(w, disk); };
+    if w.disks[disk].file_state == 0 { w.disks[disk].file_state = 3; };
+    return SwResConn {
+        ok: true,
+        err: sw_sqlite_error(str_empty()),
+        conn: SwConn {
+            path: path,
+            disk: disk,
+            schema: schema,
+            closed: false,
+            media: false,
+            blob_dir: None,
+        },
+    };
+}
+
+fn sw_sql_close(conn: &SwConn) {
+    conn.closed = true;
+}
+
+fn sw_ensure_conn(w: &SwWorld, conn: &SwConn) -> SwResSqlUnit {
+    if !conn.closed {
+        return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+    };
+    if str_equal(conn.path, sw_s(":memory:")) {
+        return SwResSqlUnit {
+            ok: false,
+            err: sw_sqlite_error(
+                sw_s("sqlite3 connection is closed and :memory: cannot be reopened")),
+        };
+    };
+    conn.closed = false;
+    if conn.schema { sw_apply_schema(w, conn.disk); };
+    return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+}
+
+fn sw_fail_check(w: &SwWorld, conn: &SwConn, text: Str) -> SwResSqlUnit {
+    let tags: Vec<Str> = w.disks[conn.disk].fail_tags;
+    let i: i64 = 0;
+    while i < len(tags) {
+        if sw_contains(text, tags[i]) {
+            return SwResSqlUnit {
+                ok: false,
+                err: sw_sqlite_error(sw_cat(sw_s("scripted failure: "), tags[i])),
+            };
+        };
+        i = i + 1;
+    }
+    return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+}
+
+fn sw_fail_op(w: &SwWorld, conn: &SwConn, op: Str) -> SwResSqlUnit {
+    if sw_strs_mem(&w.disks[conn.disk].fail_tags, op) {
+        return SwResSqlUnit {
+            ok: false,
+            err: sw_sqlite_error(sw_cat(sw_s("scripted failure: "), op)),
+        };
+    };
+    return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+}
+
+fn sw_journal_add(w: &SwWorld, disk: i64, id: Str) {
+    if !sw_strs_mem(&w.disks[disk].tables, sw_s("migration")) {
+        w.disks[disk].tables.push(sw_s("migration"));
+    };
+    if !sw_strs_mem(&w.disks[disk].journal, id) {
+        w.disks[disk].journal.push(id);
+    };
+}
+
+fn sw_sql_exec(w: &SwWorld, conn: &SwConn, script: Str) -> SwResSqlUnit {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok { return r; };
+    w.disks[conn.disk].log.push(script);
+    let f: SwResSqlUnit = sw_fail_check(w, conn, script);
+    if !f.ok { return f; };
+    let disk: i64 = conn.disk;
+    if sw_contains(script, sw_s("CREATE TABLE IF NOT EXISTS \"migration\"")) {
+        if !sw_strs_mem(&w.disks[disk].tables, sw_s("migration")) {
+            w.disks[disk].tables.push(sw_s("migration"));
+        };
+        return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+    };
+    if sw_contains(script, sw_s("SELECT name,")) {
+        if w.disks[disk].drizzle_kind == 1 {
+            let i: i64 = 0;
+            while i < len(w.disks[disk].drizzle_names) {
+                let name: Option<Str> = w.disks[disk].drizzle_names[i];
+                match name {
+                    Some(n) => { sw_journal_add(w, disk, n); },
+                    None => {}
+                };
+                i = i + 1;
+            }
+        };
+        return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+    };
+    if sw_contains(script, sw_s("INTO \"migration\"")) {
+        let ids: Vec<Str> = sw_cast_literals(script);
+        let i: i64 = 0;
+        while i < len(ids) {
+            sw_journal_add(w, disk, ids[i]);
+            i = i + 1;
+        }
+        return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+    };
+    return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+}
+
+fn sw_sql_query_ids(w: &SwWorld, conn: &SwConn, rest: Str) -> SwResIds {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok { return SwResIds { ok: false, err: r.err, ids: Vec::new() }; };
+    let f: SwResSqlUnit = sw_fail_check(w, conn, rest);
+    if !f.ok { return SwResIds { ok: false, err: f.err, ids: Vec::new() }; };
+    if sw_contains(rest, sw_s("ORDER BY id ASC")) {
+        let ids: Vec<Str> = sw_strs_copy(&w.disks[conn.disk].journal);
+        sw_strs_sort(&ids);
+        return SwResIds { ok: true, err: sw_sqlite_error(str_empty()), ids: ids };
+    };
+    if sw_contains(rest, sw_s("\"migration\"")) {
+        return SwResIds {
+            ok: true,
+            err: sw_sqlite_error(str_empty()),
+            ids: sw_strs_copy(&w.disks[conn.disk].journal),
+        };
+    };
+    return SwResIds { ok: true, err: sw_sqlite_error(str_empty()), ids: Vec::new() };
+}
+
+// ---- session rows ----
+
+fn sw_row_index(w: &SwWorld, disk: i64, id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(w.disks[disk].sessions) && found < 0 {
+        if str_equal(w.disks[disk].sessions[i].id, id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sw_session_of_row(w: &SwWorld, row: &SwSessRow, with_history: bool) -> SwSession {
+    let msgs: Vec<SwMessage> = Vec::new();
+    if with_history {
+        // msgs stored in seq order already (append/save
+        // maintain it); sort by seq defensively via
+        // insertion into a copy.
+        let sorted: Vec<SwMsgRow> = Vec::new();
+        let i: i64 = 0;
+        while i < len(row.msgs) {
+            sorted.push(row.msgs[i]);
+            i = i + 1;
+        }
+        let a: i64 = 1;
+        while a < len(sorted) {
+            let b: i64 = a;
+            while b > 0 && sorted[b - 1].seq > sorted[b].seq {
+                let tmp: SwMsgRow = sorted[b - 1];
+                sorted[b - 1] = sorted[b];
+                sorted[b] = tmp;
+                b = b - 1;
+            }
+            a = a + 1;
+        }
+        let j: i64 = 0;
+        while j < len(sorted) {
+            msgs.push(sorted[j].msg);
+            j = j + 1;
+        }
+    };
+    return SwSession {
+        obj: sw_next_obj(w),
+        id: row.id,
+        parent: row.parent,
+        project: row.project,
+        agent: row.agent,
+        model: row.model,
+        title: row.title,
+        directory: row.directory,
+        workspace: row.workspace,
+        subpath: row.path,
+        created: row.created,
+        updated: row.updated,
+        archived: row.archived,
+        msgs: msgs,
+    };
+}
+
+fn sw_session_create(w: &SwWorld, id: Str, parent: Option<Str>,
+                     agent: Option<Str>, model: Option<SwModel>,
+                     title: Option<Str>) -> SwSession {
+    let now: i64 = sw_now(w);
+    return SwSession {
+        obj: sw_next_obj(w),
+        id: id,
+        parent: parent,
+        project: sw_s("global"),
+        agent: agent,
+        model: model,
+        title: title,
+        directory: w.cwd,
+        workspace: None,
+        subpath: None,
+        created: now,
+        updated: now,
+        archived: None,
+        msgs: Vec::new(),
+    };
+}
+
+fn sw_session_add_message(w: &SwWorld, s: &SwSession, m: SwMessage) {
+    let idx: i64 = -1;
+    let i: i64 = 0;
+    while i < len(s.msgs) && idx < 0 {
+        if str_equal(s.msgs[i].id, m.id) { idx = i; };
+        i = i + 1;
+    }
+    if idx >= 0 {
+        s.msgs[idx] = m;
+    } else {
+        s.msgs.push(m);
+    };
+    s.updated = sw_now(w);
+}
+
+struct SwResOptSessionSql {
+    ok: bool,
+    err: SwSqlError,
+    has: bool,
+    session: SwSession,
+}
+
+fn sw_sql_get_session(w: &SwWorld, conn: &SwConn, id: Str) -> SwResOptSessionSql {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok {
+        return SwResOptSessionSql { ok: false, err: r.err, has: false, session: sw_empty_session() };
+    };
+    let f: SwResSqlUnit = sw_fail_op(w, conn, sw_s("get_session"));
+    if !f.ok {
+        return SwResOptSessionSql { ok: false, err: f.err, has: false, session: sw_empty_session() };
+    };
+    let idx: i64 = sw_row_index(w, conn.disk, id);
+    if idx < 0 {
+        return SwResOptSessionSql { ok: true, err: sw_sqlite_error(str_empty()), has: false, session: sw_empty_session() };
+    };
+    return SwResOptSessionSql {
+        ok: true,
+        err: sw_sqlite_error(str_empty()),
+        has: true,
+        session: sw_session_of_row(w, &w.disks[conn.disk].sessions[idx], true),
+    };
+}
+
+fn sw_sql_get_metadata(w: &SwWorld, conn: &SwConn, id: Str) -> SwResOptSessionSql {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok {
+        return SwResOptSessionSql { ok: false, err: r.err, has: false, session: sw_empty_session() };
+    };
+    let f: SwResSqlUnit = sw_fail_op(w, conn, sw_s("get_session_metadata"));
+    if !f.ok {
+        return SwResOptSessionSql { ok: false, err: f.err, has: false, session: sw_empty_session() };
+    };
+    let idx: i64 = sw_row_index(w, conn.disk, id);
+    if idx < 0 {
+        return SwResOptSessionSql { ok: true, err: sw_sqlite_error(str_empty()), has: false, session: sw_empty_session() };
+    };
+    return SwResOptSessionSql {
+        ok: true,
+        err: sw_sqlite_error(str_empty()),
+        has: true,
+        session: sw_session_of_row(w, &w.disks[conn.disk].sessions[idx], false),
+    };
+}
+
+struct SwResSessionSql {
+    ok: bool,
+    err: SwSqlError,
+    session: SwSession,
+}
+
+fn sw_row_from_session(s: &SwSession, loc: &SwLocation, has_loc: bool,
+                       existing: &SwSessRow, has_existing: bool) -> SwSessRow {
+    let project: Str = s.project;
+    let directory: Str = s.directory;
+    let workspace: Option<Str> = s.workspace;
+    let path: Option<Str> = s.subpath;
+    let slug: Str = str_empty();
+    let version: Str = str_empty();
+    if has_loc {
+        project = loc.project_id;
+        directory = loc.directory;
+        workspace = loc.workspace;
+        path = loc.path;
+        slug = loc.slug;
+        version = loc.version;
+    } else if has_existing && str_equal(s.project, sw_s("global")) {
+        project = existing.project;
+        directory = existing.directory;
+        workspace = existing.workspace;
+        path = existing.path;
+        slug = existing.slug;
+        version = existing.version;
+    } else if has_existing {
+        slug = existing.slug;
+        version = existing.version;
+    };
+    let created: i64 = s.created;
+    let msgs: Vec<SwMsgRow> = Vec::new();
+    if has_existing {
+        created = existing.created;
+        let i: i64 = 0;
+        while i < len(existing.msgs) {
+            msgs.push(existing.msgs[i]);
+            i = i + 1;
+        }
+    };
+    return SwSessRow {
+        id: s.id,
+        parent: s.parent,
+        project: project,
+        directory: directory,
+        workspace: workspace,
+        path: path,
+        slug: slug,
+        version: version,
+        title: s.title,
+        agent: s.agent,
+        model: s.model,
+        created: created,
+        updated: s.updated,
+        archived: s.archived,
+        msgs: msgs,
+    };
+}
+
+fn sw_sql_put_session(w: &SwWorld, conn: &SwConn, s: &SwSession,
+                      loc: &SwLocation, has_loc: bool) -> SwResSessionSql {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok {
+        return SwResSessionSql { ok: false, err: r.err, session: sw_empty_session() };
+    };
+    let disk: i64 = conn.disk;
+    let idx: i64 = sw_row_index(w, disk, s.id);
+    if idx >= 0 {
+        let row: SwSessRow = sw_row_from_session(
+            s, loc, has_loc, &w.disks[disk].sessions[idx], true);
+        w.disks[disk].sessions[idx] = row;
+        return SwResSessionSql { ok: true, err: sw_sqlite_error(str_empty()), session: s };
+    };
+    if !has_loc {
+        return SwResSessionSql {
+            ok: false,
+            err: sw_sql_error(3, sw_s("session_location is required to insert a new session row (project_id, directory, slug, version are NOT NULL)")),
+            session: sw_empty_session(),
+        };
+    };
+    let dummy: SwSessRow = SwSessRow {
+        id: str_empty(), parent: None, project: str_empty(),
+        directory: str_empty(), workspace: None, path: None,
+        slug: str_empty(), version: str_empty(), title: None,
+        agent: None, model: None, created: 0, updated: 0,
+        archived: None, msgs: Vec::new(),
+    };
+    let row: SwSessRow = sw_row_from_session(s, loc, true, &dummy, false);
+    w.disks[disk].sessions.push(row);
+    return SwResSessionSql { ok: true, err: sw_sqlite_error(str_empty()), session: s };
+}
+
+fn sw_sql_save_session(w: &SwWorld, conn: &SwConn, s: &SwSession,
+                       loc: &SwLocation, has_loc: bool) -> SwResSessionSql {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok {
+        return SwResSessionSql { ok: false, err: r.err, session: sw_empty_session() };
+    };
+    let f: SwResSqlUnit = sw_fail_op(w, conn, sw_s("save_session"));
+    if !f.ok {
+        return SwResSessionSql { ok: false, err: f.err, session: sw_empty_session() };
+    };
+    let put: SwResSessionSql = sw_sql_put_session(w, conn, s, loc, has_loc);
+    if !put.ok { return put; };
+    let disk: i64 = conn.disk;
+    let idx: i64 = sw_row_index(w, disk, s.id);
+    let msgs: Vec<SwMsgRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(s.msgs) {
+        msgs.push(SwMsgRow { seq: i, msg: s.msgs[i] });
+        i = i + 1;
+    }
+    w.disks[disk].sessions[idx].msgs = msgs;
+    return SwResSessionSql { ok: true, err: sw_sqlite_error(str_empty()), session: s };
+}
+
+fn sw_sql_create_session(w: &SwWorld, conn: &SwConn, id: Option<Str>,
+                         parent: Option<Str>, agent: Option<Str>,
+                         model: Option<SwModel>, title: Option<Str>,
+                         loc: &SwLocation) -> SwResSessionSql {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok {
+        return SwResSessionSql { ok: false, err: r.err, session: sw_empty_session() };
+    };
+    let sid: Str = match id {
+        Some(v) => { v },
+        None => { sw_create_session_id(w) }
+    };
+    let existing: SwResOptSessionSql = sw_sql_get_session(w, conn, sid);
+    if !existing.ok {
+        return SwResSessionSql { ok: false, err: existing.err, session: sw_empty_session() };
+    };
+    if existing.has {
+        return SwResSessionSql { ok: true, err: sw_sqlite_error(str_empty()), session: existing.session };
+    };
+    let parent_ok: bool = true;
+    match parent {
+        Some(pid) => {
+            if sw_row_index(w, conn.disk, pid) < 0 { parent_ok = false; };
+        },
+        None => {}
+    };
+    if !parent_ok {
+        let pid: Str = match parent {
+            Some(v) => { v },
+            None => { str_empty() }
+        };
+        return SwResSessionSql {
+            ok: false,
+            err: sw_sql_error(1, pid),
+            session: sw_empty_session(),
+        };
+    };
+    let session: SwSession = sw_session_create(w, sid, parent, agent, model, title);
+    return sw_sql_put_session(w, conn, &session, loc, true);
+}
+
+// order: 0 Asc, 1 Desc. parent_kind: 0 All, 1 Root,
+// 2 Parent(parent_id).
+struct SwListArgs {
+    order: i64,
+    parent_kind: i64,
+    parent_id: Str,
+    search: Option<Str>,
+    directory: Option<Str>,
+    project_id: Option<Str>,
+    archived: Option<bool>,
+    limit: i64,
+}
+
+fn sw_list_args_default() -> SwListArgs {
+    return SwListArgs {
+        order: 1,
+        parent_kind: 0,
+        parent_id: str_empty(),
+        search: None,
+        directory: None,
+        project_id: None,
+        archived: None,
+        limit: 50,
+    };
+}
+
+fn sw_row_cmp(a: &SwSessRow, b: &SwSessRow, order: i64) -> i64 {
+    let by: i64 = 0;
+    if a.updated < b.updated { by = -1; };
+    if a.updated > b.updated { by = 1; };
+    if by == 0 { by = sw_str_cmp(a.id, b.id); };
+    if order == 0 { return by; };
+    return 0 - by;
+}
+
+fn sw_row_parent_matches(args: &SwListArgs, row: &SwSessRow) -> bool {
+    if args.parent_kind == 1 {
+        match row.parent {
+            Some(_) => { return false; },
+            None => {}
+        };
+    };
+    if args.parent_kind == 2 {
+        let same: bool = false;
+        match row.parent {
+            Some(pid) => { if str_equal(pid, args.parent_id) { same = true; }; },
+            None => {}
+        };
+        if !same { return false; };
+    };
+    return true;
+}
+
+fn sw_row_search_matches(args: &SwListArgs, row: &SwSessRow) -> bool {
+    match args.search {
+        Some(pattern) => {
+            if pattern.len > 0 {
+                let hit: bool = false;
+                match row.title {
+                    Some(title) => {
+                        if sw_title_matches(
+                            sw_cat3(sw_s("%"), pattern, sw_s("%")), title) {
+                            hit = true;
+                        };
+                    },
+                    None => {}
+                };
+                if !hit { return false; };
+            };
+        },
+        None => {}
+    };
+    return true;
+}
+
+fn sw_row_matches(args: &SwListArgs, row: &SwSessRow) -> bool {
+    if !sw_row_parent_matches(args, row) { return false; };
+    if !sw_row_search_matches(args, row) { return false; };
+    match args.directory {
+        Some(d) => { if !str_equal(row.directory, d) { return false; }; },
+        None => {}
+    };
+    match args.project_id {
+        Some(p) => { if !str_equal(row.project, p) { return false; }; },
+        None => {}
+    };
+    match args.archived {
+        Some(want) => {
+            let has: bool = false;
+            match row.archived {
+                Some(_) => { has = true; },
+                None => {}
+            };
+            if has != want { return false; };
+        },
+        None => {}
+    };
+    return true;
+}
+
+fn sw_sort_rows(rows: &Vec<SwSessRow>, order: i64) {
+    let a: i64 = 1;
+    while a < len(rows) {
+        let b: i64 = a;
+        while b > 0 && sw_row_cmp(&rows[b - 1], &rows[b], order) > 0 {
+            let tmp: SwSessRow = rows[b - 1];
+            rows[b - 1] = rows[b];
+            rows[b] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+}
+
+fn sw_sql_list_sessions(w: &SwWorld, conn: &SwConn, args: &SwListArgs) -> SwResSessions {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok {
+        return SwResSessions { ok: false, err: sw_err_store(r.err), sessions: Vec::new() };
+    };
+    let f: SwResSqlUnit = sw_fail_op(w, conn, sw_s("list_sessions"));
+    if !f.ok {
+        return SwResSessions { ok: false, err: sw_err_store(f.err), sessions: Vec::new() };
+    };
+    let disk: i64 = conn.disk;
+    let rows: Vec<SwSessRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.disks[disk].sessions) {
+        let row: SwSessRow = w.disks[disk].sessions[i];
+        if sw_row_matches(args, &row) { rows.push(row); };
+        i = i + 1;
+    }
+    sw_sort_rows(&rows, args.order);
+    let out: Vec<SwSession> = Vec::new();
+    let limit: i64 = args.limit;
+    let j: i64 = 0;
+    while j < len(rows) {
+        if limit < 0 || j < limit {
+            out.push(sw_session_of_row(w, &rows[j], false));
+        };
+        j = j + 1;
+    }
+    return SwResSessions { ok: true, err: sw_err_not_empty(), sessions: out };
+}
+
+fn sw_sql_children(w: &SwWorld, conn: &SwConn, id: Str) -> SwResSessions {
+    let args: SwListArgs = SwListArgs {
+        order: 1,
+        parent_kind: 2,
+        parent_id: id,
+        search: None,
+        directory: None,
+        project_id: None,
+        archived: None,
+        limit: 4611686018427387903,
+    };
+    return sw_sql_list_sessions(w, conn, &args);
+}
+
+fn sw_sql_remove_session(w: &SwWorld, conn: &SwConn, id: Str) -> SwResSqlUnit {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok { return r; };
+    let f: SwResSqlUnit = sw_fail_op(w, conn, sw_s("remove_session"));
+    if !f.ok { return f; };
+    let disk: i64 = conn.disk;
+    if sw_row_index(w, disk, id) < 0 {
+        return SwResSqlUnit { ok: false, err: sw_sql_error(1, id) };
+    };
+    let ids: Vec<Str> = Vec::new();
+    ids.push(id);
+    let changed: bool = true;
+    while changed {
+        changed = false;
+        let i: i64 = 0;
+        while i < len(w.disks[disk].sessions) {
+            let row: SwSessRow = w.disks[disk].sessions[i];
+            match row.parent {
+                Some(pid) => {
+                    if sw_strs_mem(&ids, pid) && !sw_strs_mem(&ids, row.id) {
+                        ids.push(row.id);
+                        changed = true;
+                    };
+                },
+                None => {}
+            };
+            i = i + 1;
+        }
+    }
+    // compact sessions + instr in place
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(w.disks[disk].sessions) {
+        if !sw_strs_mem(&ids, w.disks[disk].sessions[read].id) {
+            w.disks[disk].sessions[write] = w.disks[disk].sessions[read];
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(w.disks[disk].sessions) > write {
+        let dropped_v: SwSessRow = w.disks[disk].sessions.pop().unwrap();
+    }
+    let write2: i64 = 0;
+    let read2: i64 = 0;
+    while read2 < len(w.disks[disk].instr) {
+        if !sw_strs_mem(&ids, w.disks[disk].instr[read2].session) {
+            w.disks[disk].instr[write2] = w.disks[disk].instr[read2];
+            write2 = write2 + 1;
+        };
+        read2 = read2 + 1;
+    }
+    while len(w.disks[disk].instr) > write2 {
+        let dropped2_v: SwInstrRow = w.disks[disk].instr.pop().unwrap();
+    }
+    return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+}
+
+struct SwResSeq {
+    ok: bool,
+    err: SwSqlError,
+    seq: i64,
+}
+
+fn sw_sql_append_message(w: &SwWorld, conn: &SwConn, sid: Str, m: SwMessage) -> SwResSeq {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok { return SwResSeq { ok: false, err: r.err, seq: 0 }; };
+    let f: SwResSqlUnit = sw_fail_op(w, conn, sw_s("append_message"));
+    if !f.ok { return SwResSeq { ok: false, err: f.err, seq: 0 }; };
+    let disk: i64 = conn.disk;
+    let idx: i64 = sw_row_index(w, disk, sid);
+    if idx < 0 {
+        return SwResSeq { ok: false, err: sw_sql_error(1, sid), seq: 0 };
+    };
+    let seq: i64 = 0;
+    let dup: bool = false;
+    let i: i64 = 0;
+    while i < len(w.disks[disk].sessions[idx].msgs) {
+        let mr: SwMsgRow = w.disks[disk].sessions[idx].msgs[i];
+        if str_equal(mr.msg.id, m.id) { dup = true; };
+        if mr.seq + 1 > seq { seq = mr.seq + 1; };
+        i = i + 1;
+    }
+    if dup {
+        return SwResSeq {
+            ok: false,
+            err: sw_sqlite_error(sw_s("UNIQUE constraint failed: session_message.id")),
+            seq: 0,
+        };
+    };
+    w.disks[disk].sessions[idx].msgs.push(SwMsgRow { seq: seq, msg: m });
+    w.disks[disk].sessions[idx].updated = sw_now(w);
+    return SwResSeq { ok: true, err: sw_sqlite_error(str_empty()), seq: seq };
+}
+
+fn sw_sql_messages(w: &SwWorld, conn: &SwConn, sid: Str, order: i64,
+                   limit: Option<i64>, type_: Option<Str>) -> SwResMessages {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok {
+        return SwResMessages { ok: false, err: sw_err_store(r.err), msgs: Vec::new() };
+    };
+    let f: SwResSqlUnit = sw_fail_op(w, conn, sw_s("messages"));
+    if !f.ok {
+        return SwResMessages { ok: false, err: sw_err_store(f.err), msgs: Vec::new() };
+    };
+    let disk: i64 = conn.disk;
+    let idx: i64 = sw_row_index(w, disk, sid);
+    if idx < 0 {
+        return SwResMessages {
+            ok: false,
+            err: sw_err_store(sw_sql_error(1, sid)),
+            msgs: Vec::new(),
+        };
+    };
+    let rows: Vec<SwMsgRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.disks[disk].sessions[idx].msgs) {
+        let mr: SwMsgRow = w.disks[disk].sessions[idx].msgs[i];
+        let keep: bool = true;
+        match type_ {
+            Some(wanted) => {
+                if !str_equal(mr.msg.typ, wanted) { keep = false; };
+            },
+            None => {}
+        };
+        if keep { rows.push(mr); };
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(rows) {
+        let b: i64 = a;
+        let out_of_order: bool = false;
+        while b > 0 {
+            if order == 0 { out_of_order = rows[b - 1].seq > rows[b].seq; }
+            else { out_of_order = rows[b - 1].seq < rows[b].seq; };
+            if !out_of_order { b = 0; } else {
+                let tmp: SwMsgRow = rows[b - 1];
+                rows[b - 1] = rows[b];
+                rows[b] = tmp;
+                b = b - 1;
+            };
+        }
+        a = a + 1;
+    }
+    let out: Vec<SwMessage> = Vec::new();
+    let lim: i64 = -1;
+    match limit {
+        Some(n) => { lim = n; },
+        None => {}
+    };
+    let j: i64 = 0;
+    while j < len(rows) {
+        if lim < 0 || j < lim { out.push(rows[j].msg); };
+        j = j + 1;
+    }
+    return SwResMessages { ok: true, err: sw_err_not_empty(), msgs: out };
+}
+
+struct SwResOwner {
+    ok: bool,
+    err: SwSqlError,
+    has: bool,
+    session_id: Str,
+    msg: SwMessage,
+}
+
+fn sw_sql_get_message(w: &SwWorld, conn: &SwConn, mid: Str) -> SwResOwner {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok {
+        return SwResOwner { ok: false, err: r.err, has: false, session_id: str_empty(), msg: SwMessage { id: str_empty(), typ: str_empty() } };
+    };
+    let f: SwResSqlUnit = sw_fail_op(w, conn, sw_s("get_message"));
+    if !f.ok {
+        return SwResOwner { ok: false, err: f.err, has: false, session_id: str_empty(), msg: SwMessage { id: str_empty(), typ: str_empty() } };
+    };
+    let disk: i64 = conn.disk;
+    let i: i64 = 0;
+    while i < len(w.disks[disk].sessions) {
+        let j: i64 = 0;
+        while j < len(w.disks[disk].sessions[i].msgs) {
+            let mr: SwMsgRow = w.disks[disk].sessions[i].msgs[j];
+            if str_equal(mr.msg.id, mid) {
+                return SwResOwner {
+                    ok: true,
+                    err: sw_sqlite_error(str_empty()),
+                    has: true,
+                    session_id: w.disks[disk].sessions[i].id,
+                    msg: mr.msg,
+                };
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return SwResOwner { ok: true, err: sw_sqlite_error(str_empty()), has: false, session_id: str_empty(), msg: SwMessage { id: str_empty(), typ: str_empty() } };
+}
+
+// ---- instruction entries / projects / media ----
+
+fn sw_instr_collect_row(row: &SwInstrRow, sid: Str, out: &Vec<SwInstrEntry>) {
+    if str_equal(row.session, sid) && !row.removed {
+        match row.value {
+            Some(value) => {
+                if value.len > 0 {
+                    let parsed: Option<JsonT> = jsonm_parse(value);
+                    match parsed {
+                        Some(json) => {
+                            out.push(SwInstrEntry { key: row.key, json: json });
+                        },
+                        None => {}
+                    };
+                };
+            },
+            None => {}
+        };
+    };
+}
+
+fn sw_sql_instruction_entries(w: &SwWorld, conn: &SwConn, sid: Str) -> SwResInstr {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok {
+        return SwResInstr { ok: false, err: sw_err_store(r.err), entries: Vec::new() };
+    };
+    let out: Vec<SwInstrEntry> = Vec::new();
+    let disk: i64 = conn.disk;
+    let i: i64 = 0;
+    while i < len(w.disks[disk].instr) {
+        let row: SwInstrRow = w.disks[disk].instr[i];
+        sw_instr_collect_row(&row, sid, &out);
+        i = i + 1;
+    }
+    return SwResInstr { ok: true, err: sw_err_not_empty(), entries: out };
+}
+
+fn sw_sql_instruction_put(w: &SwWorld, conn: &SwConn, sid: Str, key: Str,
+                          value: Option<JsonT>) -> SwResSqlUnit {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok { return r; };
+    let stored: Option<Str> = None;
+    let removed: bool = true;
+    match value {
+        Some(json) => {
+            stored = Some(jsonm_to_string(&json));
+            removed = false;
+        },
+        None => {}
+    };
+    let disk: i64 = conn.disk;
+    let idx: i64 = -1;
+    let i: i64 = 0;
+    while i < len(w.disks[disk].instr) && idx < 0 {
+        if str_equal(w.disks[disk].instr[i].session, sid)
+            && str_equal(w.disks[disk].instr[i].key, key) {
+            idx = i;
+        };
+        i = i + 1;
+    }
+    if idx >= 0 {
+        w.disks[disk].instr[idx].value = stored;
+        w.disks[disk].instr[idx].removed = removed;
+    } else {
+        w.disks[disk].instr.push(SwInstrRow {
+            session: sid,
+            key: key,
+            value: stored,
+            removed: removed,
+        });
+    };
+    return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+}
+
+fn sw_sql_upsert_project(w: &SwWorld, conn: &SwConn, id: Str, worktree: Str) -> SwResSqlUnit {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok { return r; };
+    let disk: i64 = conn.disk;
+    let now: i64 = sw_now(w);
+    let idx: i64 = -1;
+    let i: i64 = 0;
+    while i < len(w.disks[disk].projects) && idx < 0 {
+        if str_equal(w.disks[disk].projects[i].id, id) { idx = i; };
+        i = i + 1;
+    }
+    if idx >= 0 {
+        w.disks[disk].projects[idx].vcs = None;
+        w.disks[disk].projects[idx].updated = now;
+    } else {
+        w.disks[disk].projects.push(SwProject {
+            id: id,
+            worktree: worktree,
+            vcs: None,
+            name: None,
+            created: now,
+            updated: now,
+        });
+    };
+    return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+}
+
+fn sw_sql_set_media_blob(conn: &SwConn, enabled: bool, blob_dir: Option<Str>) {
+    conn.media = enabled;
+    conn.blob_dir = blob_dir;
+}
+
+// ---- credential rows (Sqlite_store credential face) ----
+
+struct SwResCredSql {
+    ok: bool,
+    err: SwSqlError,
+    has: bool,
+    entry: SwCredEntry,
+}
+
+struct SwResCredsSql {
+    ok: bool,
+    err: SwSqlError,
+    entries: Vec<SwCredEntry>,
+}
+
+fn sw_cred_of_row(row: &SwCredRow) -> SwResCredSql {
+    match row.integration {
+        None => {
+            return SwResCredSql { ok: true, err: sw_sqlite_error(str_empty()), has: false, entry: sw_empty_cred_entry() };
+        },
+        Some(integration) => {
+            let decoded: SwResValue = sw_value_of_string(row.value_text);
+            if !decoded.ok {
+                return SwResCredSql {
+                    ok: false,
+                    err: sw_sql_error(2, decoded.err),
+                    has: false,
+                    entry: sw_empty_cred_entry(),
+                };
+            };
+            let active: bool = false;
+            match row.active {
+                Some(n) => { if n == 1 { active = true; }; },
+                None => {}
+            };
+            return SwResCredSql {
+                ok: true,
+                err: sw_sqlite_error(str_empty()),
+                has: true,
+                entry: SwCredEntry {
+                    id: row.id,
+                    integration: integration,
+                    label: row.label,
+                    active: active,
+                    value: decoded.value,
+                },
+            };
+        }
+    };
+}
+
+fn sw_active_rank(active: Option<i64>) -> i64 {
+    match active {
+        None => { return 0; },
+        Some(n) => {
+            if n == 0 { return 1; };
+            return 2;
+        }
+    };
+}
+
+fn sw_cred_row_cmp(a: &SwCredRow, b: &SwCredRow) -> i64 {
+    let ra: i64 = sw_active_rank(a.active);
+    let rb: i64 = sw_active_rank(b.active);
+    if ra != rb {
+        if ra < rb { return -1; };
+        return 1;
+    };
+    if a.created != b.created {
+        if a.created < b.created { return -1; };
+        return 1;
+    };
+    return sw_str_cmp(a.id, b.id);
+}
+
+fn sw_cred_rows_sorted(rows: &Vec<SwCredRow>) {
+    let a: i64 = 1;
+    while a < len(rows) {
+        let b: i64 = a;
+        while b > 0 && sw_cred_row_cmp(&rows[b - 1], &rows[b]) > 0 {
+            let tmp: SwCredRow = rows[b - 1];
+            rows[b - 1] = rows[b];
+            rows[b] = tmp;
+            b = b - 1;
+        }
+        a = a + 1;
+    }
+}
+
+fn sw_credential_rows(w: &SwWorld, conn: &SwConn, rows: Vec<SwCredRow>) -> SwResCredsSql {
+    sw_cred_rows_sorted(&rows);
+    // fold_right: the last bad row in sorted order reports.
+    let i: i64 = len(rows) - 1;
+    while i >= 0 {
+        let r: SwResCredSql = sw_cred_of_row(&rows[i]);
+        if !r.ok {
+            return SwResCredsSql { ok: false, err: r.err, entries: Vec::new() };
+        };
+        i = i - 1;
+    }
+    let out: Vec<SwCredEntry> = Vec::new();
+    let j: i64 = 0;
+    while j < len(rows) {
+        let r: SwResCredSql = sw_cred_of_row(&rows[j]);
+        if r.has { out.push(r.entry); };
+        j = j + 1;
+    }
+    return SwResCredsSql { ok: true, err: sw_sqlite_error(str_empty()), entries: out };
+}
+
+fn sw_sql_credential_all(w: &SwWorld, conn: &SwConn) -> SwResCredsSql {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok { return SwResCredsSql { ok: false, err: r.err, entries: Vec::new() }; };
+    let f: SwResSqlUnit = sw_fail_op(w, conn, sw_s("credential_all"));
+    if !f.ok { return SwResCredsSql { ok: false, err: f.err, entries: Vec::new() }; };
+    let rows: Vec<SwCredRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.disks[conn.disk].creds) {
+        rows.push(w.disks[conn.disk].creds[i]);
+        i = i + 1;
+    }
+    return sw_credential_rows(w, conn, rows);
+}
+
+fn sw_sql_credential_list(w: &SwWorld, conn: &SwConn, integration: Str) -> SwResCredsSql {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok { return SwResCredsSql { ok: false, err: r.err, entries: Vec::new() }; };
+    let rows: Vec<SwCredRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.disks[conn.disk].creds) {
+        let row: SwCredRow = w.disks[conn.disk].creds[i];
+        match row.integration {
+            Some(v) => { if str_equal(v, integration) { rows.push(row); }; },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return sw_credential_rows(w, conn, rows);
+}
+
+fn sw_sql_credential_get(w: &SwWorld, conn: &SwConn, id: Str) -> SwResCredSql {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok {
+        return SwResCredSql { ok: false, err: r.err, has: false, entry: sw_empty_cred_entry() };
+    };
+    let i: i64 = 0;
+    while i < len(w.disks[conn.disk].creds) {
+        if str_equal(w.disks[conn.disk].creds[i].id, id) {
+            return sw_cred_of_row(&w.disks[conn.disk].creds[i]);
+        };
+        i = i + 1;
+    }
+    return SwResCredSql { ok: true, err: sw_sqlite_error(str_empty()), has: false, entry: sw_empty_cred_entry() };
+}
+
+fn sw_sql_credential_active(w: &SwWorld, conn: &SwConn, integration: Str) -> SwResCredSql {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok {
+        return SwResCredSql { ok: false, err: r.err, has: false, entry: sw_empty_cred_entry() };
+    };
+    let disk: i64 = conn.disk;
+    let best: i64 = -1;
+    let i: i64 = 0;
+    while i < len(w.disks[disk].creds) {
+        let row: SwCredRow = w.disks[disk].creds[i];
+        let same: bool = false;
+        match row.integration {
+            Some(v) => { if str_equal(v, integration) { same = true; }; },
+            None => {}
+        };
+        if same {
+            if best < 0 {
+                best = i;
+            } else {
+                let cur: SwCredRow = w.disks[disk].creds[best];
+                let ra: i64 = sw_active_rank(row.active);
+                let rb: i64 = sw_active_rank(cur.active);
+                let better: bool = false;
+                if ra > rb { better = true; };
+                if ra == rb && row.created > cur.created { better = true; };
+                if ra == rb && row.created == cur.created
+                    && sw_str_cmp(row.id, cur.id) > 0 { better = true; };
+                if better { best = i; };
+            };
+        };
+        i = i + 1;
+    }
+    if best < 0 {
+        return SwResCredSql { ok: true, err: sw_sqlite_error(str_empty()), has: false, entry: sw_empty_cred_entry() };
+    };
+    return sw_cred_of_row(&w.disks[disk].creds[best]);
+}
+
+fn sw_set_cred_active(w: &SwWorld, disk: i64, integration: Str, active_id: Str) {
+    let i: i64 = 0;
+    while i < len(w.disks[disk].creds) {
+        let same: bool = false;
+        match w.disks[disk].creds[i].integration {
+            Some(v) => { if str_equal(v, integration) { same = true; }; },
+            None => {}
+        };
+        if same {
+            if str_equal(w.disks[disk].creds[i].id, active_id) {
+                w.disks[disk].creds[i].active = Some(1);
+            } else {
+                w.disks[disk].creds[i].active = Some(0);
+            };
+        };
+        i = i + 1;
+    }
+}
+
+fn sw_sql_credential_create(w: &SwWorld, conn: &SwConn, id: Option<Str>,
+                            label: Option<Str>, activate: Option<bool>,
+                            integration: Str, value: &SwCredValue) -> SwResCredSql {
+    let r: SwResSqlUnit = sw_ensure_conn(w, conn);
+    if !r.ok {
+        return SwResCredSql { ok: false, err: r.err, has: false, entry: sw_empty_cred_entry() };
+    };
+    let f: SwResSqlUnit = sw_fail_op(w, conn, sw_s("credential_create"));
+    if !f.ok {
+        return SwResCredSql { ok: false, err: f.err, has: false, entry: sw_empty_cred_entry() };
+    };
+    let disk: i64 = conn.disk;
+    // Credential.create_id is evaluated eagerly as the Option.value
+    // default, so the counter ticks even when an id is supplied.
+    let generated: Str = sw_create_cred_id(w);
+    let cid: Str = match id {
+        Some(v) => { v },
+        None => { generated }
+    };
+    let present: bool = false;
+    let i: i64 = 0;
+    while i < len(w.disks[disk].creds) {
+        if str_equal(w.disks[disk].creds[i].id, cid) { present = true; };
+        i = i + 1;
+    }
+    if present {
+        return SwResCredSql {
+            ok: false,
+            err: sw_sql_error(3, sw_cat(sw_s("credential already exists: "), cid)),
+            has: false,
+            entry: sw_empty_cred_entry(),
+        };
+    };
+    let current: SwResCredSql = sw_sql_credential_active(w, conn, integration);
+    if !current.ok { return current; };
+    let do_activate: bool = true;
+    match activate {
+        Some(false) => { do_activate = !current.has; },
+        _ => {}
+    };
+    let entry_label: Str = match label {
+        Some(v) => { v },
+        None => { sw_s("default") }
+    };
+    if do_activate {
+        sw_set_cred_active(w, disk, integration, cid);
+    } else if current.has && !current.entry.active {
+        let j: i64 = 0;
+        while j < len(w.disks[disk].creds) {
+            if str_equal(w.disks[disk].creds[j].id, current.entry.id) {
+                w.disks[disk].creds[j].active = Some(1);
+            };
+            j = j + 1;
+        }
+    };
+    w.disks[disk].cred_seq = w.disks[disk].cred_seq + 1;
+    let active_val: i64 = 0;
+    if do_activate { active_val = 1; };
+    w.disks[disk].creds.push(SwCredRow {
+        id: cid,
+        integration: Some(integration),
+        label: entry_label,
+        value_text: sw_value_to_string(value),
+        active: Some(active_val),
+        created: sw_now(w),
+        seq: w.disks[disk].cred_seq,
+    });
+    return SwResCredSql {
+        ok: true,
+        err: sw_sqlite_error(str_empty()),
+        has: true,
+        entry: SwCredEntry {
+            id: cid,
+            integration: integration,
+            label: entry_label,
+            active: do_activate,
+            value: value,
+        },
+    };
+}
+
+struct SwResBoolSql {
+    ok: bool,
+    err: SwSqlError,
+    value: bool,
+}
+
+fn sw_sql_credential_activate(w: &SwWorld, conn: &SwConn, id: Str) -> SwResBoolSql {
+    let entry: SwResCredSql = sw_sql_credential_get(w, conn, id);
+    if !entry.ok { return SwResBoolSql { ok: false, err: entry.err, value: false }; };
+    if !entry.has {
+        return SwResBoolSql { ok: true, err: sw_sqlite_error(str_empty()), value: false };
+    };
+    let current: SwResCredSql =
+        sw_sql_credential_active(w, conn, entry.entry.integration);
+    if !current.ok { return SwResBoolSql { ok: false, err: current.err, value: false }; };
+    if current.has && str_equal(current.entry.id, id) {
+        return SwResBoolSql { ok: true, err: sw_sqlite_error(str_empty()), value: true };
+    };
+    sw_set_cred_active(w, conn.disk, entry.entry.integration, id);
+    return SwResBoolSql { ok: true, err: sw_sqlite_error(str_empty()), value: true };
+}
+
+fn sw_sql_credential_update(w: &SwWorld, conn: &SwConn, id: Str,
+                            label: Option<Str>, value: Option<SwCredValue>) -> SwResBoolSql {
+    let entry: SwResCredSql = sw_sql_credential_get(w, conn, id);
+    if !entry.ok { return SwResBoolSql { ok: false, err: entry.err, value: false }; };
+    if !entry.has {
+        return SwResBoolSql { ok: true, err: sw_sqlite_error(str_empty()), value: false };
+    };
+    let has_label: bool = false;
+    let has_value: bool = false;
+    match label {
+        Some(_) => { has_label = true; },
+        None => {}
+    };
+    match value {
+        Some(_) => { has_value = true; },
+        None => {}
+    };
+    if !has_label && !has_value {
+        return SwResBoolSql { ok: true, err: sw_sqlite_error(str_empty()), value: true };
+    };
+    let same_label: bool = false;
+    match label {
+        Some(v) => { if str_equal(v, entry.entry.label) { same_label = true; }; },
+        None => {}
+    };
+    if same_label && !has_value {
+        return SwResBoolSql { ok: true, err: sw_sqlite_error(str_empty()), value: true };
+    };
+    let disk: i64 = conn.disk;
+    let i: i64 = 0;
+    while i < len(w.disks[disk].creds) {
+        if str_equal(w.disks[disk].creds[i].id, id) {
+            match label {
+                Some(v) => { w.disks[disk].creds[i].label = v; },
+                None => {}
+            };
+            match value {
+                Some(v) => {
+                    w.disks[disk].creds[i].value_text = sw_value_to_string(&v);
+                },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return SwResBoolSql { ok: true, err: sw_sqlite_error(str_empty()), value: true };
+}
+
+fn sw_sql_credential_remove(w: &SwWorld, conn: &SwConn, id: Str) -> SwResBoolSql {
+    let entry: SwResCredSql = sw_sql_credential_get(w, conn, id);
+    if !entry.ok { return SwResBoolSql { ok: false, err: entry.err, value: false }; };
+    let disk: i64 = conn.disk;
+    if !entry.has {
+        let present: bool = false;
+        let i: i64 = 0;
+        while i < len(w.disks[disk].creds) {
+            if str_equal(w.disks[disk].creds[i].id, id) { present = true; };
+            i = i + 1;
+        }
+        if !present {
+            return SwResBoolSql { ok: true, err: sw_sqlite_error(str_empty()), value: false };
+        };
+        sw_cred_delete(w, disk, id);
+        return SwResBoolSql { ok: true, err: sw_sqlite_error(str_empty()), value: true };
+    };
+    let current: SwResCredSql =
+        sw_sql_credential_active(w, conn, entry.entry.integration);
+    if !current.ok { return SwResBoolSql { ok: false, err: current.err, value: false }; };
+    let was_active: bool = current.has && str_equal(current.entry.id, id);
+    sw_cred_delete(w, disk, id);
+    if was_active {
+        let best: i64 = -1;
+        let i: i64 = 0;
+        while i < len(w.disks[disk].creds) {
+            let row: SwCredRow = w.disks[disk].creds[i];
+            let same: bool = false;
+            match row.integration {
+                Some(v) => { if str_equal(v, entry.entry.integration) { same = true; }; },
+                None => {}
+            };
+            if same {
+                if best < 0 {
+                    best = i;
+                } else {
+                    let cur: SwCredRow = w.disks[disk].creds[best];
+                    let better: bool = false;
+                    if row.created > cur.created { better = true; };
+                    if row.created == cur.created
+                        && sw_str_cmp(row.id, cur.id) > 0 { better = true; };
+                    if better { best = i; };
+                };
+            };
+            i = i + 1;
+        }
+        if best >= 0 {
+            sw_set_cred_active(w, disk, entry.entry.integration,
+                w.disks[disk].creds[best].id);
+        };
+    };
+    return SwResBoolSql { ok: true, err: sw_sqlite_error(str_empty()), value: true };
+}
+
+fn sw_cred_delete(w: &SwWorld, disk: i64, id: Str) {
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(w.disks[disk].creds) {
+        if !str_equal(w.disks[disk].creds[read].id, id) {
+            w.disks[disk].creds[write] = w.disks[disk].creds[read];
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(w.disks[disk].creds) > write {
+        let dropped_v: SwCredRow = w.disks[disk].creds.pop().unwrap();
+    }
+}
+
+// ---- credential in-memory cache (Credential mirror) ----
+
+struct SwCredStored {
+    entry: SwCredEntry,
+    seq: i64,
+}
+
+struct SwCredCache {
+    rows: Vec<SwCredStored>,
+    next_seq: i64,
+}
+
+fn sw_cred_cache_make() -> SwCredCache {
+    return SwCredCache { rows: Vec::new(), next_seq: 0 };
+}
+
+fn sw_cred_cache_sorted(cache: &SwCredCache) -> Vec<SwCredStored> {
+    let rows: Vec<SwCredStored> = Vec::new();
+    let i: i64 = 0;
+    while i < len(cache.rows) {
+        rows.push(cache.rows[i]);
+        i = i + 1;
+    }
+    let a: i64 = 1;
+    while a < len(rows) {
+        let b: i64 = a;
+        while b > 0 {
+            let x: SwCredStored = rows[b - 1];
+            let y: SwCredStored = rows[b];
+            let out_of_order: bool = false;
+            if !x.entry.active && y.entry.active { out_of_order = false; }
+            else if x.entry.active && !y.entry.active { out_of_order = true; }
+            else if x.seq != y.seq { out_of_order = x.seq > y.seq; }
+            else { out_of_order = sw_str_cmp(x.entry.id, y.entry.id) > 0; };
+            if !out_of_order { b = 0; } else {
+                rows[b - 1] = y;
+                rows[b] = x;
+                b = b - 1;
+            };
+        }
+        a = a + 1;
+    }
+    return rows;
+}
+
+fn sw_cred_cache_all(cache: &SwCredCache) -> Vec<SwCredEntry> {
+    let sorted: Vec<SwCredStored> = sw_cred_cache_sorted(cache);
+    let out: Vec<SwCredEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sorted) {
+        out.push(sorted[i].entry);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sw_cred_cache_get(cache: &SwCredCache, id: Str) -> Option<SwCredEntry> {
+    let i: i64 = 0;
+    while i < len(cache.rows) {
+        if str_equal(cache.rows[i].entry.id, id) {
+            return Some(cache.rows[i].entry);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn sw_cred_cache_active(cache: &SwCredCache, integration: Str) -> Option<SwCredEntry> {
+    let best: i64 = -1;
+    let i: i64 = 0;
+    while i < len(cache.rows) {
+        let row: SwCredStored = cache.rows[i];
+        if str_equal(row.entry.integration, integration) {
+            if best < 0 {
+                best = i;
+            } else {
+                let cur: SwCredStored = cache.rows[best];
+                let better: bool = false;
+                if row.entry.active && !cur.entry.active { better = true; };
+                if row.entry.active == cur.entry.active && row.seq > cur.seq {
+                    better = true;
+                };
+                if row.entry.active == cur.entry.active && row.seq == cur.seq
+                    && sw_str_cmp(row.entry.id, cur.entry.id) > 0 {
+                    better = true;
+                };
+                if better { best = i; };
+            };
+        };
+        i = i + 1;
+    }
+    if best < 0 { return None; };
+    return Some(cache.rows[best].entry);
+}
+
+fn sw_cred_cache_set_active(cache: &SwCredCache, integration: Str, active_id: Str) {
+    let i: i64 = 0;
+    while i < len(cache.rows) {
+        if str_equal(cache.rows[i].entry.integration, integration) {
+            cache.rows[i].entry.active = str_equal(cache.rows[i].entry.id, active_id);
+        };
+        i = i + 1;
+    }
+}
+
+// Credential.create mirror. The real create raises
+// invalid_arg on a duplicate id; the load_credentials
+// path never presents one (database ids are unique), so
+// the mirror returns the existing entry instead.
+fn sw_cred_entry_clone(entry: &SwCredEntry) -> SwCredEntry {
+    let meta_copy: Vec<JsonTField> = Vec::new();
+    sw_clone_fields_into(&entry.value.meta, &meta_copy);
+    return SwCredEntry {
+        id: entry.id,
+        integration: entry.integration,
+        label: entry.label,
+        active: entry.active,
+        value: SwCredValue {
+            tag: entry.value.tag,
+            key: entry.value.key,
+            method: entry.value.method,
+            refresh: entry.value.refresh,
+            access: entry.value.access,
+            expires: entry.value.expires,
+            has_meta: entry.value.has_meta,
+            meta: meta_copy,
+        },
+    };
+}
+
+fn sw_cred_cache_create(w: &SwWorld, cache: &SwCredCache, id: Option<Str>,
+                        label: Option<Str>, activate: Option<bool>,
+                        integration: Str, value: &SwCredValue) -> SwCredEntry {
+    // Credential.create_id is evaluated eagerly as the Option.value
+    // default, so the counter ticks even when an id is supplied.
+    let generated: Str = sw_create_cred_id(w);
+    let cid: Str = match id {
+        Some(v) => { v },
+        None => { generated }
+    };
+    let existing: Option<SwCredEntry> = sw_cred_cache_get(cache, cid);
+    match existing {
+        Some(e) => { return e; },
+        None => {}
+    };
+    let current: Option<SwCredEntry> = sw_cred_cache_active(cache, integration);
+    let do_activate: bool = true;
+    match activate {
+        Some(false) => {
+            match current {
+                Some(_) => { do_activate = false; },
+                None => { do_activate = true; }
+            };
+        },
+        _ => {}
+    };
+    let entry_label: Str = match label {
+        Some(v) => { v },
+        None => { sw_s("default") }
+    };
+    let entry: SwCredEntry = SwCredEntry {
+        id: cid,
+        integration: integration,
+        label: entry_label,
+        active: do_activate,
+        value: value,
+    };
+    if do_activate { sw_cred_cache_set_active(cache, integration, cid); };
+    let stored: SwCredEntry = sw_cred_entry_clone(&entry);
+    cache.rows.push(SwCredStored { entry: stored, seq: cache.next_seq });
+    cache.next_seq = cache.next_seq + 1;
+    return entry;
+}
+
+fn sw_cred_cache_activate(cache: &SwCredCache, id: Str) -> bool {
+    let found: Option<SwCredEntry> = sw_cred_cache_get(cache, id);
+    match found {
+        None => { return false; },
+        Some(entry) => {
+            let current: Option<SwCredEntry> =
+                sw_cred_cache_active(cache, entry.integration);
+            let already: bool = false;
+            match current {
+                Some(c) => { if str_equal(c.id, id) { already = true; }; },
+                None => {}
+            };
+            if !already {
+                sw_cred_cache_set_active(cache, entry.integration, id);
+            };
+            return true;
+        }
+    };
+}
+
+// ---- session cache (Session_store mirror) ----
+
+struct SwCacheEntry {
+    session: SwSession,
+    persisted: bool,
+    evicted: bool,
+    last_access: i64,
+    fingerprint: Str,
+}
+
+struct SwCache {
+    entries: Vec<SwCacheEntry>,
+    clock: i64,
+    max_hydrated: i64,
+    has_backend: bool,
+}
+
+struct SwStore {
+    conn: SwConn,
+    path: Str,
+    location: SwLocation,
+    sessions: SwCache,
+    credentials: SwCredCache,
+    status: SwStatus,
+    closed: bool,
+}
+
+fn sw_cache_make() -> SwCache {
+    return SwCache {
+        entries: Vec::new(),
+        clock: 0,
+        max_hydrated: 32,
+        has_backend: false,
+    };
+}
+
+fn sw_fingerprint(s: &SwSession) -> Str {
+    let model_text: Str = str_empty();
+    match s.model {
+        Some(m) => {
+            model_text = sw_cat3(m.id, sw_s("/"), m.provider);
+        },
+        None => {}
+    };
+    let title: Str = match s.title {
+        Some(v) => { v },
+        None => { str_empty() }
+    };
+    let agent: Str = match s.agent {
+        Some(v) => { v },
+        None => { str_empty() }
+    };
+    let archived: Str = match s.archived {
+        Some(v) => { sw_i64_str(v) },
+        None => { str_empty() }
+    };
+    return sw_cat3(
+        sw_cat3(sw_i64_str(len(s.msgs)), sw_s("|"), sw_i64_str(s.updated)),
+        sw_cat3(sw_s("|"), title, sw_cat3(sw_s("|"), agent, sw_s("|"))),
+        sw_cat3(model_text, sw_s("|0|"), archived));
+}
+
+fn sw_cache_touch(cache: &SwCache, idx: i64) {
+    cache.clock = cache.clock + 1;
+    cache.entries[idx].last_access = cache.clock;
+}
+
+fn sw_cache_index(cache: &SwCache, id: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(cache.entries) && found < 0 {
+        if str_equal(cache.entries[i].session.id, id) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn sw_cache_hydrated_count(cache: &SwCache) -> i64 {
+    let n: i64 = 0;
+    let i: i64 = 0;
+    while i < len(cache.entries) {
+        if !cache.entries[i].evicted { n = n + 1; };
+        i = i + 1;
+    }
+    return n;
+}
+
+// Backend faces (Store_wiring.install_backend mirror):
+// total callbacks; a closed store or backend failure
+// reads as absence.
+fn sw_backend_load(w: &SwWorld, store: &SwStore, id: Str) -> Option<SwSession> {
+    if store.closed { return None; };
+    let r: SwResOptSessionSql = sw_sql_get_session(w, &store.conn, id);
+    if !r.ok { return None; };
+    if !r.has { return None; };
+    return Some(r.session);
+}
+
+fn sw_backend_load_metadata(w: &SwWorld, store: &SwStore, id: Str) -> Option<SwSession> {
+    if store.closed { return None; };
+    let r: SwResOptSessionSql = sw_sql_get_metadata(w, &store.conn, id);
+    if !r.ok { return None; };
+    if !r.has { return None; };
+    return Some(r.session);
+}
+
+fn sw_take_sessions(sessions: &Vec<SwSession>, limit: i64) -> Vec<SwSession> {
+    let out: Vec<SwSession> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sessions) {
+        if i < limit { out.push(sessions[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+struct SwBackendListArgs {
+    order: i64,
+    parent_kind: i64,
+    parent_id: Str,
+    search: Option<Str>,
+    directory: Option<Str>,
+    project_id: Option<Str>,
+    subpath: Option<Str>,
+    archived: Option<bool>,
+    limit: i64,
+}
+
+fn sw_backend_list(w: &SwWorld, store: &SwStore, args: &SwBackendListArgs) -> Vec<SwSession> {
+    if store.closed { return Vec::new(); };
+    let has_subpath: bool = false;
+    match args.subpath {
+        Some(_) => { has_subpath = true; },
+        None => {}
+    };
+    let fetch_limit: i64 = args.limit;
+    if has_subpath { fetch_limit = 4611686018427387903; };
+    let sql_args: SwListArgs = SwListArgs {
+        order: args.order,
+        parent_kind: args.parent_kind,
+        parent_id: args.parent_id,
+        search: args.search,
+        directory: args.directory,
+        project_id: args.project_id,
+        archived: args.archived,
+        limit: fetch_limit,
+    };
+    let r: SwResSessions = sw_sql_list_sessions(w, &store.conn, &sql_args);
+    if !r.ok { return Vec::new(); };
+    let filtered: Vec<SwSession> = Vec::new();
+    let i: i64 = 0;
+    while i < len(r.sessions) {
+        let keep: bool = true;
+        match args.subpath {
+            Some(sp) => {
+                let same: bool = false;
+                match r.sessions[i].subpath {
+                    Some(v) => { if str_equal(v, sp) { same = true; }; },
+                    None => {}
+                };
+                if !same { keep = false; };
+            },
+            None => {}
+        };
+        if keep { filtered.push(r.sessions[i]); };
+        i = i + 1;
+    }
+    return sw_take_sessions(&filtered, args.limit);
+}
+
+fn sw_backend_save(w: &SwWorld, store: &SwStore, s: &SwSession) -> bool {
+    if store.closed { return false; };
+    let r: SwResSessionSql =
+        sw_sql_save_session(w, &store.conn, s, &store.location, true);
+    return r.ok;
+}
+
+fn sw_backend_remove(w: &SwWorld, store: &SwStore, id: Str) {
+    if store.closed { return; };
+    let r: SwResSqlUnit = sw_sql_remove_session(w, &store.conn, id);
+}
+
+fn sw_backend_message_owner(w: &SwWorld, store: &SwStore, mid: Str) -> SwResOwner {
+    if store.closed {
+        return SwResOwner {
+            ok: true,
+            err: sw_sqlite_error(str_empty()),
+            has: false,
+            session_id: str_empty(),
+            msg: SwMessage { id: str_empty(), typ: str_empty() },
+        };
+    };
+    let r: SwResOwner = sw_sql_get_message(w, &store.conn, mid);
+    if !r.ok {
+        return SwResOwner {
+            ok: true,
+            err: sw_sqlite_error(str_empty()),
+            has: false,
+            session_id: str_empty(),
+            msg: SwMessage { id: str_empty(), typ: str_empty() },
+        };
+    };
+    return r;
+}
+
+fn sw_cache_evict_if_needed(w: &SwWorld, store: &SwStore, protect: Str) {
+    if !store.sessions.has_backend { return; };
+    let going: bool = true;
+    while going {
+        if sw_cache_hydrated_count(&store.sessions) <= store.sessions.max_hydrated {
+            going = false;
+        } else {
+            let best: i64 = -1;
+            let i: i64 = 0;
+            while i < len(store.sessions.entries) {
+                let e: SwCacheEntry = store.sessions.entries[i];
+                if !e.evicted && e.persisted && !str_equal(e.session.id, protect) {
+                    if best < 0 {
+                        best = i;
+                    } else if e.last_access < store.sessions.entries[best].last_access {
+                        best = i;
+                    };
+                };
+                i = i + 1;
+            }
+            if best < 0 {
+                going = false;
+            } else {
+                let clean: bool = str_equal(
+                    sw_fingerprint(&store.sessions.entries[best].session),
+                    store.sessions.entries[best].fingerprint);
+                let saved: bool = true;
+                if !clean {
+                    saved = sw_backend_save(w, store, &store.sessions.entries[best].session);
+                };
+                if saved {
+                    if !clean {
+                        store.sessions.entries[best].fingerprint =
+                            sw_fingerprint(&store.sessions.entries[best].session);
+                    };
+                    store.sessions.entries[best].session.msgs = Vec::new();
+                    store.sessions.entries[best].evicted = true;
+                } else {
+                    sw_cache_touch(&store.sessions, best);
+                };
+            };
+        };
+    }
+}
+
+fn sw_cache_insert(w: &SwWorld, store: &SwStore, persisted: bool, s: SwSession) {
+    let idx: i64 = sw_cache_index(&store.sessions, s.id);
+    let fp: Str = sw_fingerprint(&s);
+    let entry: SwCacheEntry = SwCacheEntry {
+        session: s,
+        persisted: persisted,
+        evicted: false,
+        last_access: 0,
+        fingerprint: fp,
+    };
+    if idx >= 0 {
+        store.sessions.entries[idx] = entry;
+        sw_cache_touch(&store.sessions, idx);
+    } else {
+        store.sessions.entries.push(entry);
+        sw_cache_touch(&store.sessions, len(store.sessions.entries) - 1);
+    };
+}
+
+fn sw_cache_cached(store: &SwStore, id: Str) -> Option<SwSession> {
+    let idx: i64 = sw_cache_index(&store.sessions, id);
+    if idx < 0 { return None; };
+    sw_cache_touch(&store.sessions, idx);
+    return Some(store.sessions.entries[idx].session);
+}
+
+fn sw_cache_cached_ids(store: &SwStore) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.sessions.entries) {
+        out.push(store.sessions.entries[i].session.id);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sw_cache_forget(store: &SwStore, id: Str) {
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(store.sessions.entries) {
+        if !str_equal(store.sessions.entries[read].session.id, id) {
+            store.sessions.entries[write] = store.sessions.entries[read];
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(store.sessions.entries) > write {
+        let dropped_v: SwCacheEntry = store.sessions.entries.pop().unwrap();
+    }
+}
+
+fn sw_cache_mark_persisted(store: &SwStore, id: Str) {
+    let idx: i64 = sw_cache_index(&store.sessions, id);
+    if idx >= 0 {
+        store.sessions.entries[idx].persisted = true;
+        if !store.sessions.entries[idx].evicted {
+            store.sessions.entries[idx].fingerprint =
+                sw_fingerprint(&store.sessions.entries[idx].session);
+        };
+    };
+}
+
+fn sw_cache_refill(w: &SwWorld, store: &SwStore, idx: i64) -> bool {
+    let loaded: Option<SwSession> =
+        sw_backend_load(w, store, store.sessions.entries[idx].session.id);
+    match loaded {
+        None => { return false; },
+        Some(loaded_session) => {
+            let merged: Vec<SwMessage> = Vec::new();
+            let i: i64 = 0;
+            while i < len(loaded_session.msgs) {
+                merged.push(loaded_session.msgs[i]);
+                i = i + 1;
+            }
+            let j: i64 = 0;
+            while j < len(store.sessions.entries[idx].session.msgs) {
+                let m: SwMessage = store.sessions.entries[idx].session.msgs[j];
+                let in_loaded: bool = false;
+                let k: i64 = 0;
+                while k < len(loaded_session.msgs) {
+                    if str_equal(loaded_session.msgs[k].id, m.id) { in_loaded = true; };
+                    k = k + 1;
+                }
+                if !in_loaded { merged.push(m); };
+                j = j + 1;
+            }
+            store.sessions.entries[idx].session.msgs = merged;
+            store.sessions.entries[idx].evicted = false;
+            store.sessions.entries[idx].fingerprint =
+                sw_fingerprint(&store.sessions.entries[idx].session);
+            return true;
+        }
+    };
+}
+
+fn sw_cache_get(w: &SwWorld, store: &SwStore, id: Str) -> Option<SwSession> {
+    let idx: i64 = sw_cache_index(&store.sessions, id);
+    if idx >= 0 {
+        if !store.sessions.entries[idx].evicted {
+            sw_cache_touch(&store.sessions, idx);
+            return Some(store.sessions.entries[idx].session);
+        };
+        if !store.sessions.has_backend {
+            sw_cache_touch(&store.sessions, idx);
+            return Some(store.sessions.entries[idx].session);
+        };
+        if sw_cache_refill(w, store, idx) {
+            sw_cache_touch(&store.sessions, idx);
+            sw_cache_evict_if_needed(w, store, id);
+            return Some(store.sessions.entries[idx].session);
+        };
+        return None;
+    };
+    if !store.sessions.has_backend { return None; };
+    let loaded: Option<SwSession> = sw_backend_load(w, store, id);
+    match loaded {
+        None => { return None; },
+        Some(session) => {
+            sw_cache_insert(w, store, true, session);
+            sw_cache_evict_if_needed(w, store, id);
+            return Some(session);
+        }
+    };
+}
+
+fn sw_cache_get_metadata(w: &SwWorld, store: &SwStore, id: Str) -> Option<SwSession> {
+    let idx: i64 = sw_cache_index(&store.sessions, id);
+    if idx >= 0 { return Some(store.sessions.entries[idx].session); };
+    if !store.sessions.has_backend { return None; };
+    return sw_backend_load_metadata(w, store, id);
+}
+
+fn sw_cache_put(w: &SwWorld, store: &SwStore, s: SwSession) -> SwSession {
+    let idx: i64 = sw_cache_index(&store.sessions, s.id);
+    let persisted: bool = false;
+    if idx >= 0 {
+        if store.sessions.entries[idx].persisted
+            && store.sessions.entries[idx].session.obj == s.obj {
+            persisted = true;
+        };
+    };
+    sw_cache_insert(w, store, persisted, s);
+    sw_cache_evict_if_needed(w, store, s.id);
+    return s;
+}
+
+fn sw_session_cmp(a: &SwSession, b: &SwSession, order: i64) -> i64 {
+    let by: i64 = 0;
+    if a.updated < b.updated { by = -1; };
+    if a.updated > b.updated { by = 1; };
+    if by == 0 { by = sw_str_cmp(a.id, b.id); };
+    if order == 0 { return by; };
+    return 0 - by;
+}
+
+fn sw_session_matches(args: &SwBackendListArgs, s: &SwSession) -> bool {
+    if args.parent_kind == 1 {
+        match s.parent {
+            Some(_) => { return false; },
+            None => {}
+        };
+    };
+    if args.parent_kind == 2 {
+        let same: bool = false;
+        match s.parent {
+            Some(pid) => { if str_equal(pid, args.parent_id) { same = true; }; },
+            None => {}
+        };
+        if !same { return false; };
+    };
+    match args.directory {
+        Some(d) => { if !str_equal(s.directory, d) { return false; }; },
+        None => {}
+    };
+    match args.project_id {
+        Some(p) => { if !str_equal(s.project, p) { return false; }; },
+        None => {}
+    };
+    match args.subpath {
+        Some(sp) => {
+            let same: bool = false;
+            match s.subpath {
+                Some(v) => { if str_equal(v, sp) { same = true; }; },
+                None => {}
+            };
+            if !same { return false; };
+        },
+        None => {}
+    };
+    match args.archived {
+        Some(want) => {
+            let has: bool = false;
+            match s.archived {
+                Some(_) => { has = true; },
+                None => {}
+            };
+            if has != want { return false; };
+        },
+        None => {}
+    };
+    match args.search {
+        Some(pattern) => {
+            if pattern.len > 0 {
+                let hit: bool = false;
+                match s.title {
+                    Some(title) => {
+                        if sw_title_matches(
+                            sw_cat3(sw_s("%"), pattern, sw_s("%")), title) {
+                            hit = true;
+                        };
+                    },
+                    None => {}
+                };
+                if !hit { return false; };
+            };
+        },
+        None => {}
+    };
+    return true;
+}
+
+fn sw_cache_fetch_backend(w: &SwWorld, store: &SwStore,
+                          args: &SwBackendListArgs,
+                          cached_count: i64) -> Vec<SwSession> {
+    let backend_rows: Vec<SwSession> = Vec::new();
+    if store.sessions.has_backend {
+        let fetch_limit: i64 = args.limit + cached_count;
+        if args.limit >= 2305843009213693951 { fetch_limit = 4611686018427387903; };
+        let fetch_args: SwBackendListArgs = SwBackendListArgs {
+            order: args.order,
+            parent_kind: args.parent_kind,
+            parent_id: args.parent_id,
+            search: args.search,
+            directory: args.directory,
+            project_id: args.project_id,
+            subpath: args.subpath,
+            archived: args.archived,
+            limit: fetch_limit,
+        };
+        let rows: Vec<SwSession> = sw_backend_list(w, store, &fetch_args);
+        let j: i64 = 0;
+        while j < len(rows) {
+            backend_rows.push(rows[j]);
+            j = j + 1;
+        }
+    };
+    return backend_rows;
+}
+
+fn sw_cache_merge(args: &SwBackendListArgs, cached: &Vec<SwSession>,
+                  backend_rows: &Vec<SwSession>) -> Vec<SwSession> {
+    let cached_ids: Vec<Str> = Vec::new();
+    let i2: i64 = 0;
+    while i2 < len(cached) {
+        cached_ids.push(cached[i2].id);
+        i2 = i2 + 1;
+    }
+    let merged: Vec<SwSession> = Vec::new();
+    let a: i64 = 0;
+    while a < len(cached) {
+        if sw_session_matches(args, &cached[a]) { merged.push(cached[a]); };
+        a = a + 1;
+    }
+    let b: i64 = 0;
+    while b < len(backend_rows) {
+        if !sw_strs_mem(&cached_ids, backend_rows[b].id)
+            && sw_session_matches(args, &backend_rows[b]) {
+            merged.push(backend_rows[b]);
+        };
+        b = b + 1;
+    }
+    return merged;
+}
+
+fn sw_sort_sessions(sessions: &Vec<SwSession>, order: i64) {
+    let x: i64 = 1;
+    while x < len(sessions) {
+        let y: i64 = x;
+        while y > 0 && sw_session_cmp(&sessions[y - 1], &sessions[y], order) > 0 {
+            let tmp: SwSession = sessions[y - 1];
+            sessions[y - 1] = sessions[y];
+            sessions[y] = tmp;
+            y = y - 1;
+        }
+        x = x + 1;
+    }
+}
+
+fn sw_cache_list(w: &SwWorld, store: &SwStore, args: SwBackendListArgs) -> Vec<SwSession> {
+    if args.limit <= 0 { return Vec::new(); };
+    let cached: Vec<SwSession> = Vec::new();
+    let i: i64 = 0;
+    while i < len(store.sessions.entries) {
+        cached.push(store.sessions.entries[i].session);
+        i = i + 1;
+    }
+    let backend_rows: Vec<SwSession> =
+        sw_cache_fetch_backend(w, store, &args, len(cached));
+    let merged: Vec<SwSession> = sw_cache_merge(&args, &cached, &backend_rows);
+    sw_sort_sessions(&merged, args.order);
+    return sw_take_sessions(&merged, args.limit);
+}
+
+fn sw_cache_children(w: &SwWorld, store: &SwStore, id: Str) -> Vec<SwSession> {
+    let args: SwBackendListArgs = SwBackendListArgs {
+        order: 1,
+        parent_kind: 2,
+        parent_id: id,
+        search: None,
+        directory: None,
+        project_id: None,
+        subpath: None,
+        archived: None,
+        limit: 4611686018427387903,
+    };
+    return sw_cache_list(w, store, args);
+}
+
+fn sw_cache_find_owner(w: &SwWorld, store: &SwStore, mid: Str) -> SwResOwner {
+    let i: i64 = 0;
+    while i < len(store.sessions.entries) {
+        let j: i64 = 0;
+        while j < len(store.sessions.entries[i].session.msgs) {
+            let m: SwMessage = store.sessions.entries[i].session.msgs[j];
+            if str_equal(m.id, mid) {
+                return SwResOwner {
+                    ok: true,
+                    err: sw_sqlite_error(str_empty()),
+                    has: true,
+                    session_id: store.sessions.entries[i].session.id,
+                    msg: m,
+                };
+            };
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if !store.sessions.has_backend {
+        return SwResOwner {
+            ok: true,
+            err: sw_sqlite_error(str_empty()),
+            has: false,
+            session_id: str_empty(),
+            msg: SwMessage { id: str_empty(), typ: str_empty() },
+        };
+    };
+    return sw_backend_message_owner(w, store, mid);
+}
+
+struct SwResCacheRemove {
+    ok: bool,
+    not_found: Str,
+}
+
+fn sw_cache_remove(w: &SwWorld, store: &SwStore, id: Str) -> SwResCacheRemove {
+    let meta: Option<SwSession> = sw_cache_get_metadata(w, store, id);
+    match meta {
+        None => { return SwResCacheRemove { ok: false, not_found: id }; },
+        Some(_) => {}
+    };
+    let ids: Vec<Str> = Vec::new();
+    ids.push(id);
+    let changed: bool = true;
+    while changed {
+        changed = false;
+        let i: i64 = 0;
+        while i < len(ids) {
+            let kids: Vec<SwSession> = sw_cache_children(w, store, ids[i]);
+            let j: i64 = 0;
+            while j < len(kids) {
+                if !sw_strs_mem(&ids, kids[j].id) {
+                    ids.push(kids[j].id);
+                    changed = true;
+                };
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    let k: i64 = 0;
+    while k < len(ids) {
+        sw_cache_forget(store, ids[k]);
+        if k == 0 && store.sessions.has_backend {
+            sw_backend_remove(w, store, id);
+        };
+        k = k + 1;
+    }
+    return SwResCacheRemove { ok: true, not_found: str_empty() };
+}
+
+// ---- migrations mirror ----
+
+fn sw_mig_exec(w: &SwWorld, conn: &SwConn, script: Str) -> SwResSqlUnit {
+    return sw_sql_exec(w, conn, script);
+}
+
+fn sw_completed_ids(w: &SwWorld, conn: &SwConn) -> SwResIds {
+    return sw_sql_query_ids(w, conn, sw_s("FROM \"migration\""));
+}
+
+// strftime('%Y%m%d%H%M%S', created_at / 1000, 'unixepoch')
+fn sw_prefix_of_created_at(created_at: Str) -> Str {
+    let ms: i64 = 0;
+    let i: u64 = 0;
+    let neg: bool = false;
+    if i < created_at.len && str_byte(created_at, i) == 45 {
+        neg = true;
+        i = i + 1;
+    };
+    while i < created_at.len {
+        let b: i64 = str_byte(created_at, i);
+        if b < 48 || b > 57 { return str_empty(); };
+        ms = ms * 10 + (b - 48);
+        i = i + 1;
+    }
+    if neg { ms = 0 - ms; };
+    let secs: i64 = ms / 1000;
+    let days: i64 = secs / 86400;
+    let rem: i64 = secs - days * 86400;
+    let hour: i64 = rem / 3600;
+    let minute: i64 = (rem - hour * 3600) / 60;
+    let second: i64 = rem - hour * 3600 - minute * 60;
+    let z: i64 = days + 719468;
+    let era: i64 = z / 146097;
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let day: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let month: i64 = mp + 3;
+    if mp >= 10 { month = mp - 9; };
+    let year: i64 = y;
+    if month <= 2 { year = y + 1; };
+    return sw_cat3(
+        sw_cat3(sw_pad_num(year, 4), sw_pad_num(month, 2), sw_pad_num(day, 2)),
+        sw_pad_num(hour, 2),
+        sw_cat(sw_pad_num(minute, 2), sw_pad_num(second, 2)));
+}
+
+fn sw_pad_num(v: i64, width: i64) -> Str {
+    let out: Str = sw_i64_str(v);
+    while out.len < width as u64 {
+        out = str_cat(sw_s("0"), out);
+    }
+    return out;
+}
+
+fn sw_seed_from_drizzle(w: &SwWorld, conn: &SwConn) -> SwResSqlUnit {
+    let disk: i64 = conn.disk;
+    if w.disks[disk].drizzle_kind == 0 {
+        return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+    };
+    if w.disks[disk].drizzle_kind == 1 {
+        return sw_mig_exec(w, conn, sw_cat3(
+            sw_s("INSERT OR IGNORE INTO \"migration\" (id, time_completed) SELECT name, "),
+            sw_i64_str(sw_now(w)),
+            sw_s(" FROM \"__drizzle_migrations\" WHERE name IS NOT NULL;")));
+    };
+    let known: Vec<Str> = sw_known_migrations();
+    let i: i64 = 0;
+    while i < len(w.disks[disk].drizzle_created) {
+        let created_at: Str = w.disks[disk].drizzle_created[i];
+        let prefix: Str = sw_prefix_of_created_at(created_at);
+        let found: i64 = -1;
+        let j: i64 = 0;
+        while j < len(known) && found < 0 {
+            let mid: Str = known[j];
+            if mid.len > prefix.len
+                && str_equal(str_sub(mid, 0, prefix.len + 1),
+                    sw_cat(prefix, sw_s("_"))) {
+                found = j;
+            };
+            j = j + 1;
+        }
+        if found < 0 {
+            return SwResSqlUnit {
+                ok: false,
+                err: sw_sqlite_error(sw_cat3(
+                    sw_s("Legacy migration timestamp "),
+                    created_at,
+                    sw_s(" does not match any known migration"))),
+            };
+        };
+        let r: SwResSqlUnit = sw_mig_exec(w, conn, sw_cat3(
+            sw_s("INSERT OR IGNORE INTO \"migration\" (id, time_completed) VALUES ("),
+            sw_cat3(sw_sql_text(known[found]), sw_s(", "), sw_i64_str(sw_now(w))),
+            sw_s(");")));
+        if !r.ok { return r; };
+        i = i + 1;
+    }
+    return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+}
+
+fn sw_apply_one(w: &SwWorld, conn: &SwConn, index: i64, mid: Str) -> SwResSqlUnit {
+    if !sw_migration_fk(index) {
+        let r0: SwResSqlUnit = sw_mig_exec(w, conn, sw_s("PRAGMA foreign_keys = OFF;"));
+        if !r0.ok { return r0; };
+        let result: SwResSqlUnit = sw_apply_one_run(w, conn, mid);
+        let r1: SwResSqlUnit = sw_mig_exec(w, conn, sw_s("PRAGMA foreign_keys = ON;"));
+        if !r1.ok { return r1; };
+        return result;
+    };
+    return sw_apply_one_run(w, conn, mid);
+}
+
+fn sw_apply_one_run(w: &SwWorld, conn: &SwConn, mid: Str) -> SwResSqlUnit {
+    let r: SwResSqlUnit = sw_mig_exec(w, conn, sw_s("BEGIN IMMEDIATE;"));
+    if !r.ok { return r; };
+    let result: SwResSqlUnit = SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+    if sw_strs_mem(&w.disks[conn.disk].fail_migrations, mid) {
+        result = SwResSqlUnit {
+            ok: false,
+            err: sw_sqlite_error(sw_cat(sw_s("migration failed: "), mid)),
+        };
+    } else {
+        result = sw_mig_exec(w, conn, sw_cat3(
+            sw_s("INSERT INTO \"migration\" (id, time_completed) VALUES ("),
+            sw_cat3(sw_sql_text(mid), sw_s(", "), sw_i64_str(sw_now(w))),
+            sw_s(");")));
+    };
+    if result.ok {
+        return sw_mig_exec(w, conn, sw_s("COMMIT;"));
+    };
+    let rb: SwResSqlUnit = sw_mig_exec(w, conn, sw_s("ROLLBACK;"));
+    return result;
+}
+
+fn sw_migrations_apply(w: &SwWorld, conn: &SwConn) -> SwResIds {
+    let r: SwResSqlUnit = sw_mig_exec(w, conn,
+        sw_s("CREATE TABLE IF NOT EXISTS \"migration\" (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL);"));
+    if !r.ok { return SwResIds { ok: false, err: r.err, ids: Vec::new() }; };
+    let c1: SwResIds = sw_completed_ids(w, conn);
+    if !c1.ok { return c1; };
+    let completed: Vec<Str> = c1.ids;
+    if len(completed) == 0 {
+        let s: SwResSqlUnit = sw_seed_from_drizzle(w, conn);
+        if !s.ok { return SwResIds { ok: false, err: s.err, ids: Vec::new() }; };
+        let c2: SwResIds = sw_completed_ids(w, conn);
+        if !c2.ok { return c2; };
+        completed = c2.ids;
+    };
+    let known: Vec<Str> = sw_known_migrations();
+    let applied: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(known) {
+        if !sw_strs_mem(&completed, known[i]) {
+            let one: SwResSqlUnit = sw_apply_one(w, conn, i, known[i]);
+            if !one.ok {
+                return SwResIds { ok: false, err: one.err, ids: Vec::new() };
+            };
+            applied.push(known[i]);
+        };
+        i = i + 1;
+    }
+    return SwResIds { ok: true, err: sw_sqlite_error(str_empty()), ids: applied };
+}
+
+// legacy auth.json import
+
+struct SwLegacy {
+    kind: i64,
+    key: Str,
+    token: Str,
+    refresh: Str,
+    access: Str,
+    expires: i64,
+    account: Option<Str>,
+    enterprise: Option<Str>,
+    has_meta: bool,
+    meta: Vec<SwKv>,
+}
+
+fn sw_legacy_none() -> SwLegacy {
+    return SwLegacy {
+        kind: -1,
+        key: str_empty(),
+        token: str_empty(),
+        refresh: str_empty(),
+        access: str_empty(),
+        expires: 0,
+        account: None,
+        enterprise: None,
+        has_meta: false,
+        meta: Vec::new(),
+    };
+}
+
+fn sw_json_string_field(fields: &Vec<JsonTField>, name: Str) -> Option<Str> {
+    let found: Option<JsonT> = json_find_in_fields(name, fields);
+    match found {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { return Some(s); },
+                _ => { return None; }
+            };
+        },
+        None => { return None; }
+    };
+}
+
+struct SwOptOptStr {
+    ok: bool,
+    value: Option<Str>,
+}
+
+fn sw_json_optional_string_field(fields: &Vec<JsonTField>, name: Str) -> SwOptOptStr {
+    let found: Option<JsonT> = json_find_in_fields(name, fields);
+    match found {
+        None => { return SwOptOptStr { ok: true, value: None }; },
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => {
+                    return SwOptOptStr { ok: true, value: Some(s) };
+                },
+                _ => { return SwOptOptStr { ok: false, value: None }; }
+            };
+        }
+    };
+}
+
+fn sw_legacy_value_of_json(json: &JsonT) -> SwLegacy {
+    let fields: Vec<JsonTField> = match json {
+        JsonT::JObject(fs) => { fs },
+        _ => { return sw_legacy_none(); }
+    };
+    let type_name: Option<Str> = sw_json_string_field(&fields, sw_s("type"));
+    let tn: Str = match type_name {
+        Some(v) => { v },
+        None => { return sw_legacy_none(); }
+    };
+    if str_equal(tn, sw_s("oauth")) {
+        let refresh: Option<Str> = sw_json_string_field(&fields, sw_s("refresh"));
+        let access: Option<Str> = sw_json_string_field(&fields, sw_s("access"));
+        let expires_j: Option<JsonT> = json_find_in_fields(sw_s("expires"), &fields);
+        let account: SwOptOptStr = sw_json_optional_string_field(&fields, sw_s("accountId"));
+        let enterprise: SwOptOptStr =
+            sw_json_optional_string_field(&fields, sw_s("enterpriseUrl"));
+        let r: Str = match refresh {
+            Some(v) => { v },
+            None => { return sw_legacy_none(); }
+        };
+        let a: Str = match access {
+            Some(v) => { v },
+            None => { return sw_legacy_none(); }
+        };
+        if !account.ok || !enterprise.ok { return sw_legacy_none(); };
+        let expires: i64 = 0;
+        let exp_ok: bool = false;
+        match expires_j {
+            Some(ev) => {
+                let as_int: Option<i64> = sw_json_as_int(&ev);
+                match as_int {
+                    Some(n) => {
+                        if n >= 0 { expires = n; exp_ok = true; };
+                    },
+                    None => {}
+                };
+            },
+            None => {}
+        };
+        if !exp_ok { return sw_legacy_none(); };
+        let out: SwLegacy = sw_legacy_none();
+        out.kind = 0;
+        out.refresh = r;
+        out.access = a;
+        out.expires = expires;
+        out.account = account.value;
+        out.enterprise = enterprise.value;
+        return out;
+    };
+    if str_equal(tn, sw_s("api")) {
+        let has_meta: bool = false;
+        let meta: Vec<SwKv> = Vec::new();
+        let meta_j: Option<JsonT> = json_find_in_fields(sw_s("metadata"), &fields);
+        match meta_j {
+            Some(mv) => {
+                match mv {
+                    JsonT::JObject(mfs) => {
+                        has_meta = true;
+                        let i: i64 = 0;
+                        while i < len(mfs) {
+                            match mfs[i].value {
+                                JsonT::JString(sv) => {
+                                    meta.push(SwKv { key: mfs[i].key, value: sv });
+                                },
+                                _ => { return sw_legacy_none(); }
+                            };
+                            i = i + 1;
+                        }
+                    },
+                    _ => { return sw_legacy_none(); }
+                };
+            },
+            None => {}
+        };
+        let key: Option<Str> = sw_json_string_field(&fields, sw_s("key"));
+        let k: Str = match key {
+            Some(v) => { v },
+            None => { return sw_legacy_none(); }
+        };
+        let out: SwLegacy = sw_legacy_none();
+        out.kind = 1;
+        out.key = k;
+        out.has_meta = has_meta;
+        out.meta = meta;
+        return out;
+    };
+    if str_equal(tn, sw_s("wellknown")) {
+        let key: Option<Str> = sw_json_string_field(&fields, sw_s("key"));
+        let token: Option<Str> = sw_json_string_field(&fields, sw_s("token"));
+        let k: Str = match key {
+            Some(v) => { v },
+            None => { return sw_legacy_none(); }
+        };
+        let t: Str = match token {
+            Some(v) => { v },
+            None => { return sw_legacy_none(); }
+        };
+        let out: SwLegacy = sw_legacy_none();
+        out.kind = 2;
+        out.key = k;
+        out.token = t;
+        return out;
+    };
+    return sw_legacy_none();
+}
+
+fn sw_strip_trailing_slashes(s: Str) -> Str {
+    let end: u64 = s.len;
+    while end > 0 && str_byte(s, end - 1) == 47 {
+        end = end - 1;
+    }
+    return str_sub(s, 0, end);
+}
+
+fn sw_legacy_method_id(integration: Str) -> Str {
+    if str_equal(integration, sw_s("openai")) { return sw_s("chatgpt-browser"); };
+    if str_equal(integration, sw_s("github-copilot")) { return sw_s("device"); };
+    if str_equal(integration, sw_s("opencode")) { return sw_s("device"); };
+    if str_equal(integration, sw_s("xai")) { return sw_s("device"); };
+    return sw_s("oauth");
+}
+
+fn sw_kv_get(w: &SwWorld, disk: i64, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(w.disks[disk].kv) {
+        if str_equal(w.disks[disk].kv[i].key, key) {
+            return Some(w.disks[disk].kv[i].value);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn sw_kv_set(w: &SwWorld, disk: i64, key: Str, value: Str) {
+    let i: i64 = 0;
+    let done: bool = false;
+    while i < len(w.disks[disk].kv) && !done {
+        if str_equal(w.disks[disk].kv[i].key, key) {
+            w.disks[disk].kv[i].value = value;
+            done = true;
+        };
+        i = i + 1;
+    }
+    if !done {
+        w.disks[disk].kv.push(SwKv { key: key, value: value });
+    };
+}
+
+struct SwLegacyEntries {
+    found: bool,
+    entries: Vec<JsonTField>,
+}
+
+fn sw_legacy_read_entries(w: &SwWorld, disk: i64, filepath: Str) -> SwLegacyEntries {
+    let content: Option<Str> = None;
+    let i: i64 = 0;
+    while i < len(w.disks[disk].auth) {
+        if str_equal(w.disks[disk].auth[i].path, filepath) {
+            content = Some(w.disks[disk].auth[i].content);
+        };
+        i = i + 1;
+    }
+    let text: Str = match content {
+        Some(v) => { v },
+        None => { return SwLegacyEntries { found: false, entries: Vec::new() }; }
+    };
+    let parsed: Option<JsonT> = jsonm_parse(text);
+    let entries: Vec<JsonTField> = Vec::new();
+    let is_object: bool = false;
+    match parsed {
+        Some(json) => {
+            match json {
+                JsonT::JObject(fs) => {
+                    is_object = true;
+                    let j: i64 = 0;
+                    while j < len(fs) {
+                        entries.push(fs[j]);
+                        j = j + 1;
+                    }
+                },
+                _ => {}
+            };
+        },
+        None => {}
+    };
+    return SwLegacyEntries { found: is_object, entries: entries };
+}
+
+fn sw_legacy_build_value(legacy: &SwLegacy, integration: Str) -> SwCredValue {
+    let value: SwCredValue = sw_cred_key(str_empty());
+    if legacy.kind == 1 {
+        value.tag = 0;
+        value.key = legacy.key;
+        value.has_meta = legacy.has_meta;
+        let m: i64 = 0;
+        while m < len(legacy.meta) {
+            value.meta.push(JsonTField {
+                key: legacy.meta[m].key,
+                value: JsonT::JString(legacy.meta[m].value),
+            });
+            m = m + 1;
+        }
+    } else if legacy.kind == 2 {
+        value.tag = 0;
+        value.key = legacy.token;
+        value.has_meta = false;
+    } else {
+        value.tag = 1;
+        value.method = sw_legacy_method_id(integration);
+        value.refresh = legacy.refresh;
+        value.access = legacy.access;
+        value.expires = legacy.expires;
+        sw_legacy_build_oauth_meta(legacy, &value);
+    };
+    return value;
+}
+
+fn sw_legacy_build_oauth_meta(legacy: &SwLegacy, value: &SwCredValue) {
+    let has_any: bool = false;
+    match legacy.account {
+        Some(_) => { has_any = true; },
+        None => {}
+    };
+    match legacy.enterprise {
+        Some(_) => { has_any = true; },
+        None => {}
+    };
+    if has_any {
+        value.has_meta = true;
+        match legacy.account {
+            Some(av) => {
+                value.meta.push(JsonTField {
+                    key: sw_s("accountID"),
+                    value: JsonT::JString(av),
+                });
+            },
+            None => {}
+        };
+        match legacy.enterprise {
+            Some(ev) => {
+                value.meta.push(JsonTField {
+                    key: sw_s("enterpriseUrl"),
+                    value: JsonT::JString(ev),
+                });
+            },
+            None => {}
+        };
+    };
+}
+
+fn sw_legacy_import_entry(w: &SwWorld, disk: i64, entry: &JsonTField,
+                          origins: &Vec<Str>) {
+    let legacy: SwLegacy = sw_legacy_value_of_json(&entry.value);
+    if legacy.kind < 0 { return; };
+    let integration: Str = sw_strip_trailing_slashes(entry.key);
+    if integration.len == 0 { return; };
+    if legacy.kind == 2 { origins.push(integration); };
+    let exists: bool = false;
+    let c: i64 = 0;
+    while c < len(w.disks[disk].creds) {
+        match w.disks[disk].creds[c].integration {
+            Some(v) => {
+                if str_equal(v, integration) { exists = true; };
+            },
+            None => {}
+        };
+        c = c + 1;
+    }
+    if exists { return; };
+    let value: SwCredValue = sw_legacy_build_value(&legacy, integration);
+    let label: Str = sw_s("API key");
+    if value.tag == 1 { label = sw_s("OAuth"); };
+    w.disks[disk].cred_seq = w.disks[disk].cred_seq + 1;
+    w.disks[disk].creds.push(SwCredRow {
+        id: sw_create_cred_id(w),
+        integration: Some(integration),
+        label: label,
+        value_text: sw_value_to_string(&value),
+        active: None,
+        created: sw_now(w),
+        seq: w.disks[disk].cred_seq,
+    });
+}
+
+fn sw_legacy_merge_origins(w: &SwWorld, disk: i64, origins: &Vec<Str>) {
+    let current: Vec<Str> = Vec::new();
+    let stored: Option<Str> = sw_kv_get(w, disk, sw_s("wellknown:sources"));
+    match stored {
+        Some(value) => {
+            let parsed2: Option<JsonT> = jsonm_parse(value);
+            match parsed2 {
+                Some(json) => {
+                    match json {
+                        JsonT::JArray(items) => {
+                            let j: i64 = 0;
+                            while j < len(items) {
+                                match items[j] {
+                                    JsonT::JString(sv) => { current.push(sv); },
+                                    _ => {}
+                                };
+                                j = j + 1;
+                            }
+                        },
+                        _ => {}
+                    };
+                },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    let merged: Vec<Str> = Vec::new();
+    let a: i64 = 0;
+    while a < len(current) {
+        if !sw_strs_mem(&merged, current[a]) { merged.push(current[a]); };
+        a = a + 1;
+    }
+    let b: i64 = 0;
+    while b < len(origins) {
+        if !sw_strs_mem(&merged, origins[b]) { merged.push(origins[b]); };
+        b = b + 1;
+    }
+    let arr: Vec<JsonT> = Vec::new();
+    let k: i64 = 0;
+    while k < len(merged) {
+        arr.push(JsonT::JString(merged[k]));
+        k = k + 1;
+    }
+    let jarr: JsonT = JsonT::JArray(arr);
+    sw_kv_set(w, disk, sw_s("wellknown:sources"), jsonm_to_string(&jarr));
+}
+
+fn sw_import_legacy(w: &SwWorld, conn: &SwConn, filepath: Str) -> SwResSqlUnit {
+    let disk: i64 = conn.disk;
+    let read: SwLegacyEntries = sw_legacy_read_entries(w, disk, filepath);
+    if !read.found {
+        return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+    };
+    let origins: Vec<Str> = Vec::new();
+    let e: i64 = 0;
+    while e < len(read.entries) {
+        sw_legacy_import_entry(w, disk, &read.entries[e], &origins);
+        e = e + 1;
+    }
+    if len(origins) > 0 {
+        sw_legacy_merge_origins(w, disk, &origins);
+    };
+    return SwResSqlUnit { ok: true, err: sw_sqlite_error(str_empty()) };
+}
+
+fn sw_filename_concat(dir: Str, name: Str) -> Str {
+    if dir.len == 0 { return name; };
+    if str_byte(dir, dir.len - 1) == 47 { return sw_cat(dir, name); };
+    return sw_cat3(dir, sw_s("/"), name);
+}
+
+fn sw_ensure_open(store: &SwStore) -> SwResUnit {
+    if store.closed {
+        return sw_err_unit(sw_err_store(
+            sw_sqlite_error(sw_s("store is closed"))));
+    };
+    return sw_ok_unit();
+}
+
+fn sw_is_memory(store: &SwStore) -> bool {
+    return str_equal(store.path, sw_s(":memory:"));
+}
+
+// ---- probe ----
+
+struct SwRunOutcome {
+    ok: bool,
+    err: SwError,
+    lines: Vec<Str>,
+}
+
+fn sw_probe_run(w: &SwWorld, disk: i64, sqlite3: Str, path: Str, sql: Str,
+                is_completed: bool) -> SwRunOutcome {
+    w.argv_log.push(sw_cat3(
+        sw_s("-readonly -batch -noheader -list "),
+        sw_cli_path(path),
+        sw_cat(sw_s(" "), sql)));
+    let mode: i64 = w.disks[disk].probe_mode;
+    let code: i64 = w.disks[disk].probe_code;
+    if mode == 3 {
+        return SwRunOutcome {
+            ok: false,
+            err: sw_err_store(sw_sqlite_error(sw_cat3(
+                sw_s("cannot execute "),
+                sqlite3,
+                sw_s(": No such file or directory")))),
+            lines: Vec::new(),
+        };
+    };
+    if mode == 2 && !is_completed {
+        return SwRunOutcome {
+            ok: false,
+            err: sw_err_store(sw_sqlite_error(sw_cat3(
+                sw_s("cannot read database: "),
+                path,
+                sw_cat3(sw_s(" (sqlite3 killed by signal "),
+                    sw_i64_str(code), sw_s(")"))))),
+            lines: Vec::new(),
+        };
+    };
+    if (mode == 1 && !is_completed) || (mode == 4 && is_completed) {
+        return SwRunOutcome {
+            ok: false,
+            err: sw_err_store(sw_sqlite_error(sw_cat3(
+                sw_s("cannot read database: "),
+                path,
+                sw_cat3(sw_s(" (sqlite3 exited with code "),
+                    sw_i64_str(code), sw_s(")"))))),
+            lines: Vec::new(),
+        };
+    };
+    let lines: Vec<Str> = Vec::new();
+    if is_completed {
+        // SELECT id FROM migration over a TEXT PRIMARY KEY
+        // journal scans the covering index: id order.
+        let ids: Vec<Str> = sw_strs_copy(&w.disks[disk].journal);
+        sw_strs_sort(&ids);
+        let i: i64 = 0;
+        while i < len(ids) {
+            lines.push(ids[i]);
+            i = i + 1;
+        }
+    } else {
+        let i: i64 = 0;
+        while i < len(w.disks[disk].tables) {
+            let table: Str = w.disks[disk].tables[i];
+            let excluded: bool = false;
+            if sw_starts_with(table, sw_s("sqlite_")) { excluded = true; };
+            if table.len > 0 && str_byte(table, 0) == 95 { excluded = true; };
+            if !excluded { lines.push(table); };
+            i = i + 1;
+        }
+    };
+    return SwRunOutcome { ok: true, err: sw_err_not_empty(), lines: lines };
+}
+
+fn sw_probe(w: &SwWorld, sqlite3: Str, path: Str) -> SwResProbe {
+    if str_equal(path, sw_s(":memory:")) {
+        return SwResProbe {
+            ok: true, err: sw_err_not_empty(),
+            tables: Vec::new(), has_completed: false, completed: Vec::new(),
+        };
+    };
+    let disk: i64 = sw_disk_index(w, path);
+    if w.disks[disk].file_state == 0 {
+        return SwResProbe {
+            ok: true, err: sw_err_not_empty(),
+            tables: Vec::new(), has_completed: false, completed: Vec::new(),
+        };
+    };
+    if w.disks[disk].file_state == 1 {
+        return SwResProbe {
+            ok: true, err: sw_err_not_empty(),
+            tables: Vec::new(), has_completed: false, completed: Vec::new(),
+        };
+    };
+    let tables_r: SwRunOutcome = sw_probe_run(w, disk, sqlite3, path,
+        sw_s("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 1) <> '_';"),
+        false);
+    if !tables_r.ok {
+        return SwResProbe {
+            ok: false, err: tables_r.err,
+            tables: Vec::new(), has_completed: false, completed: Vec::new(),
+        };
+    };
+    if sw_strs_mem(&tables_r.lines, sw_s("migration")) {
+        let completed_r: SwRunOutcome = sw_probe_run(w, disk, sqlite3, path,
+            sw_s("SELECT id FROM migration;"), true);
+        if !completed_r.ok {
+            return SwResProbe {
+                ok: false, err: completed_r.err,
+                tables: Vec::new(), has_completed: false, completed: Vec::new(),
+            };
+        };
+        return SwResProbe {
+            ok: true, err: sw_err_not_empty(),
+            tables: tables_r.lines, has_completed: true,
+            completed: completed_r.lines,
+        };
+    };
+    return SwResProbe {
+        ok: true, err: sw_err_not_empty(),
+        tables: tables_r.lines, has_completed: false, completed: Vec::new(),
+    };
+}
+
+// ---- bootstrap / upgrade ----
+
+fn sw_bootstrap(w: &SwWorld, conn: &SwConn, data_dir: Str) -> SwResStatus {
+    let r1: SwResSqlUnit = sw_sql_exec(w, conn,
+        sw_s("CREATE TABLE IF NOT EXISTS \"migration\" (id TEXT PRIMARY           KEY, time_completed INTEGER NOT NULL);"));
+    if !r1.ok {
+        return SwResStatus { ok: false, err: sw_err_store(r1.err), status: sw_empty_status() };
+    };
+    let now: i64 = sw_now(w);
+    let known: Vec<Str> = sw_known_migrations();
+    let script: Str = sw_s("BEGIN IMMEDIATE;\n");
+    let i: i64 = 0;
+    while i < len(known) {
+        if i > 0 { script = sw_cat(script, sw_s("\n")); };
+        script = sw_cat(script, sw_cat3(
+            sw_s("INSERT OR IGNORE INTO \"migration\" (id, time_completed) VALUES ("),
+            sw_cat3(sw_sql_text(known[i]), sw_s(", "), sw_i64_str(now)),
+            sw_s(");")));
+        i = i + 1;
+    }
+    script = sw_cat(script, sw_s("\nCOMMIT;"));
+    let r2: SwResSqlUnit = sw_sql_exec(w, conn, script);
+    if !r2.ok {
+        return SwResStatus { ok: false, err: sw_err_store(r2.err), status: sw_empty_status() };
+    };
+    let r3: SwResSqlUnit = sw_import_legacy(w, conn,
+        sw_filename_concat(data_dir, sw_s("auth.json")));
+    if !r3.ok {
+        return SwResStatus { ok: false, err: sw_err_store(r3.err), status: sw_empty_status() };
+    };
+    return SwResStatus {
+        ok: true,
+        err: sw_err_not_empty(),
+        status: sw_status_of(sw_known_migrations(), true),
+    };
+}
+
+fn sw_upgrade(w: &SwWorld, conn: &SwConn, data_dir: Str) -> SwResStatus {
+    let applied: SwResIds = sw_migrations_apply(w, conn);
+    if !applied.ok {
+        return SwResStatus { ok: false, err: sw_err_store(applied.err), status: sw_empty_status() };
+    };
+    let rows: SwResIds = sw_sql_query_ids(w, conn,
+        sw_s("FROM migration ORDER BY id ASC"));
+    if !rows.ok {
+        return SwResStatus { ok: false, err: sw_err_store(rows.err), status: sw_empty_status() };
+    };
+    return SwResStatus {
+        ok: true,
+        err: sw_err_not_empty(),
+        status: sw_status_of(rows.ids, false),
+    };
+}
+
+// ---- credential load / sync ----
+
+struct SwResCredCache {
+    ok: bool,
+    err: SwError,
+    cache: SwCredCache,
+}
+
+fn sw_load_credentials(w: &SwWorld, conn: &SwConn) -> SwResCredCache {
+    let entries_r: SwResCredsSql = sw_sql_credential_all(w, conn);
+    if !entries_r.ok {
+        return SwResCredCache {
+            ok: false,
+            err: sw_err_store(entries_r.err),
+            cache: sw_cred_cache_make(),
+        };
+    };
+    let cache: SwCredCache = sw_cred_cache_make();
+    let i: i64 = 0;
+    while i < len(entries_r.entries) {
+        let e: SwCredEntry = entries_r.entries[i];
+        let ignored: SwCredEntry = sw_cred_cache_create(w, &cache,
+            Some(e.id), Some(e.label), Some(false), e.integration, &e.value);
+        i = i + 1;
+    }
+    // integrations in reverse first-seen order (fold prepend)
+    let first_seen: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(entries_r.entries) {
+        if !sw_strs_mem(&first_seen, entries_r.entries[j].integration) {
+            first_seen.push(entries_r.entries[j].integration);
+        };
+        j = j + 1;
+    }
+    let integrations: Vec<Str> = Vec::new();
+    let k: i64 = len(first_seen) - 1;
+    while k >= 0 {
+        integrations.push(first_seen[k]);
+        k = k - 1;
+    }
+    let m: i64 = 0;
+    while m < len(integrations) {
+        let active: SwResCredSql =
+            sw_sql_credential_active(w, conn, integrations[m]);
+        if !active.ok {
+            return SwResCredCache {
+                ok: false,
+                err: sw_err_store(active.err),
+                cache: sw_cred_cache_make(),
+            };
+        };
+        if active.has {
+            let ignored2: bool = sw_cred_cache_activate(&cache, active.entry.id);
+        };
+        m = m + 1;
+    }
+    return SwResCredCache { ok: true, err: sw_err_not_empty(), cache: cache };
+}
+
+fn sw_sync(w: &SwWorld, store: &SwStore) -> SwResUnit {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok { return open_r; };
+    let cached_ids: Vec<Str> = sw_cache_cached_ids(store);
+    if len(cached_ids) > 0 {
+        let args: SwListArgs = SwListArgs {
+            order: 1,
+            parent_kind: 0,
+            parent_id: str_empty(),
+            search: None,
+            directory: None,
+            project_id: None,
+            archived: None,
+            limit: 4611686018427387903,
+        };
+        let listed: SwResSessions = sw_sql_list_sessions(w, &store.conn, &args);
+        if !listed.ok { return sw_err_unit(listed.err); };
+        let persisted: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(listed.sessions) {
+            persisted.push(listed.sessions[i].id);
+            i = i + 1;
+        }
+        let j: i64 = 0;
+        while j < len(cached_ids) {
+            if sw_strs_mem(&persisted, cached_ids[j]) {
+                sw_cache_forget(store, cached_ids[j]);
+            };
+            j = j + 1;
+        }
+    };
+    let creds: SwResCredCache = sw_load_credentials(w, &store.conn);
+    if !creds.ok { return sw_err_unit(creds.err); };
+    store.credentials = creds.cache;
+    return sw_ok_unit();
+}
+
+// ---- open / close ----
+
+struct SwResStore {
+    ok: bool,
+    err: SwError,
+    store: SwStore,
+}
+
+fn sw_empty_store() -> SwStore {
+    return SwStore {
+        conn: SwConn {
+            path: str_empty(),
+            disk: -1,
+            schema: true,
+            closed: true,
+            media: false,
+            blob_dir: None,
+        },
+        path: str_empty(),
+        location: sw_default_location(str_empty()),
+        sessions: sw_cache_make(),
+        credentials: sw_cred_cache_make(),
+        status: sw_empty_status(),
+        closed: true,
+    };
+}
+
+fn sw_store_err(err: SwError) -> SwResStore {
+    return SwResStore { ok: false, err: err, store: sw_empty_store() };
+}
+
+struct SwOpenConn {
+    ok: bool,
+    err: SwError,
+    conn: SwConn,
+    status: SwStatus,
+}
+
+fn sw_open_fresh(w: &SwWorld, path: Str, eff_data_dir: Str) -> SwOpenConn {
+    let opened: SwResConn = sw_sql_open(w, true, path);
+    if !opened.ok {
+        return SwOpenConn {
+            ok: false, err: sw_err_store(opened.err),
+            conn: opened.conn, status: sw_empty_status(),
+        };
+    };
+    let conn: SwConn = opened.conn;
+    let boot: SwResStatus = sw_bootstrap(w, &conn, eff_data_dir);
+    if !boot.ok {
+        sw_sql_close(&conn);
+        return SwOpenConn {
+            ok: false, err: boot.err, conn: conn, status: sw_empty_status(),
+        };
+    };
+    return SwOpenConn { ok: true, err: sw_err_not_empty(), conn: conn, status: boot.status };
+}
+
+fn sw_open_upgrade(w: &SwWorld, path: Str, eff_data_dir: Str) -> SwOpenConn {
+    let raw: SwResConn = sw_sql_open(w, false, path);
+    if !raw.ok {
+        return SwOpenConn {
+            ok: false, err: sw_err_store(raw.err),
+            conn: raw.conn, status: sw_empty_status(),
+        };
+    };
+    let raw_conn: SwConn = raw.conn;
+    let upgraded: SwResStatus = sw_upgrade(w, &raw_conn, eff_data_dir);
+    sw_sql_close(&raw_conn);
+    if !upgraded.ok {
+        return SwOpenConn {
+            ok: false, err: upgraded.err, conn: raw_conn, status: sw_empty_status(),
+        };
+    };
+    let opened: SwResConn = sw_sql_open(w, true, path);
+    if !opened.ok {
+        return SwOpenConn {
+            ok: false, err: sw_err_store(opened.err),
+            conn: opened.conn, status: sw_empty_status(),
+        };
+    };
+    return SwOpenConn {
+        ok: true, err: sw_err_not_empty(), conn: opened.conn, status: upgraded.status,
+    };
+}
+
+fn sw_make_store(conn: SwConn, path: Str, location: SwLocation,
+                 status: SwStatus) -> SwStore {
+    let store: SwStore = SwStore {
+        conn: conn,
+        path: path,
+        location: location,
+        sessions: sw_cache_make(),
+        credentials: sw_cred_cache_make(),
+        status: status,
+        closed: false,
+    };
+    store.sessions.has_backend = true;
+    return store;
+}
+
+fn sw_open_conn_for(w: &SwWorld, sqlite3: Str, path: Str,
+                    eff_data_dir: Str) -> SwOpenConn {
+    let probe_r: SwResProbe = sw_probe(w, sqlite3, path);
+    if !probe_r.ok {
+        return SwOpenConn {
+            ok: false, err: probe_r.err,
+            conn: SwConn {
+                path: path, disk: -1, schema: true, closed: true,
+                media: false, blob_dir: None,
+            },
+            status: sw_empty_status(),
+        };
+    };
+    if len(probe_r.tables) > 0
+        && !sw_strs_mem(&probe_r.tables, sw_s("session"))
+        && !sw_strs_mem(&probe_r.tables, sw_s("session_v2")) {
+        return SwOpenConn {
+            ok: false, err: sw_err_not_empty(),
+            conn: SwConn {
+                path: path, disk: -1, schema: true, closed: true,
+                media: false, blob_dir: None,
+            },
+            status: sw_empty_status(),
+        };
+    };
+    let fresh: bool = !probe_r.has_completed && sw_subset_only(&probe_r.tables);
+    if fresh { return sw_open_fresh(w, path, eff_data_dir); };
+    return sw_open_upgrade(w, path, eff_data_dir);
+}
+
+fn sw_open_store(w: &SwWorld, sqlite3: Str, has_loc: bool, loc: SwLocation,
+                 has_data_dir: bool, data_dir: Str, path: Str) -> SwResStore {
+    let eff_data_dir: Str = w.gp_data;
+    if has_data_dir { eff_data_dir = data_dir; };
+    let opened: SwOpenConn = sw_open_conn_for(w, sqlite3, path, eff_data_dir);
+    if !opened.ok { return sw_store_err(opened.err); };
+    let location: SwLocation = loc;
+    if !has_loc { location = sw_default_location(w.cwd); };
+    let store: SwStore = sw_make_store(opened.conn, path, location, opened.status);
+    let sync_r: SwResUnit = sw_sync(w, &store);
+    if !sync_r.ok {
+        sw_sql_close(&store.conn);
+        return sw_store_err(sync_r.err);
+    };
+    return SwResStore { ok: true, err: sw_err_not_empty(), store: store };
+}
+
+fn sw_open_default(w: &SwWorld, sqlite3: Str, has_loc: bool, loc: SwLocation,
+                   has_data_dir: bool, data_dir: Str) -> SwResStore {
+    return sw_open_store(w, sqlite3, has_loc, loc, has_data_dir, data_dir, w.gp_db);
+}
+
+fn sw_close(store: &SwStore) {
+    if !store.closed {
+        store.closed = true;
+        sw_sql_close(&store.conn);
+    };
+}
+
+fn sw_set_media_blob(store: &SwStore, enabled: bool, blob_dir: Option<Str>) {
+    sw_sql_set_media_blob(&store.conn, enabled, blob_dir);
+}
+
+// ---- session adapter ----
+
+fn sw_ensure_project(w: &SwWorld, store: &SwStore) -> SwResUnit {
+    let r: SwResSqlUnit = sw_sql_upsert_project(w, &store.conn,
+        store.location.project_id, store.location.directory);
+    return sw_lift_unit(r);
+}
+
+fn sw_create_session(w: &SwWorld, store: &SwStore, id: Option<Str>,
+                     parent: Option<Str>, agent: Option<Str>,
+                     model: Option<SwModel>, title: Option<Str>) -> SwResSession {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResSession { ok: false, err: open_r.err, session: sw_empty_session() };
+    };
+    match id {
+        Some(sid) => {
+            let recorded: Option<SwSession> = sw_cache_cached(store, sid);
+            match recorded {
+                Some(session) => {
+                    return SwResSession {
+                        ok: true,
+                        err: sw_err_not_empty(),
+                        session: session,
+                    };
+                },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    let proj: SwResUnit = sw_ensure_project(w, store);
+    if !proj.ok {
+        return SwResSession { ok: false, err: proj.err, session: sw_empty_session() };
+    };
+    let created: SwResSessionSql = sw_sql_create_session(w, &store.conn,
+        id, parent, agent, model, title, &store.location);
+    if !created.ok {
+        return SwResSession {
+            ok: false,
+            err: sw_err_store(created.err),
+            session: sw_empty_session(),
+        };
+    };
+    let session: SwSession = created.session;
+    let loaded: Option<SwSession> = sw_cache_get(w, store, session.id);
+    match loaded {
+        Some(s) => { session = s; },
+        None => {}
+    };
+    let put: SwSession = sw_cache_put(w, store, session);
+    sw_cache_mark_persisted(store, session.id);
+    return SwResSession { ok: true, err: sw_err_not_empty(), session: session };
+}
+
+fn sw_get_session(w: &SwWorld, store: &SwStore, id: Str) -> SwResOptSession {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResOptSession { ok: false, err: open_r.err, has: false, session: sw_empty_session() };
+    };
+    let found: Option<SwSession> = sw_cache_get(w, store, id);
+    match found {
+        Some(s) => {
+            return SwResOptSession { ok: true, err: sw_err_not_empty(), has: true, session: s };
+        },
+        None => {
+            return SwResOptSession { ok: true, err: sw_err_not_empty(), has: false, session: sw_empty_session() };
+        }
+    };
+}
+
+fn sw_put_session(w: &SwWorld, store: &SwStore, s: &SwSession) -> SwResSession {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResSession { ok: false, err: open_r.err, session: sw_empty_session() };
+    };
+    let proj: SwResUnit = sw_ensure_project(w, store);
+    if !proj.ok {
+        return SwResSession { ok: false, err: proj.err, session: sw_empty_session() };
+    };
+    let saved: SwResSessionSql =
+        sw_sql_save_session(w, &store.conn, s, &store.location, true);
+    if !saved.ok {
+        return SwResSession {
+            ok: false,
+            err: sw_err_store(saved.err),
+            session: sw_empty_session(),
+        };
+    };
+    let saved_id: Str = saved.session.id;
+    let put: SwSession = sw_cache_put(w, store, saved.session);
+    sw_cache_mark_persisted(store, saved_id);
+    return SwResSession { ok: true, err: sw_err_not_empty(), session: put };
+}
+
+fn sw_list_sessions(w: &SwWorld, store: &SwStore, args: SwListArgs) -> SwResSessions {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResSessions { ok: false, err: open_r.err, sessions: Vec::new() };
+    };
+    return sw_sql_list_sessions(w, &store.conn, &args);
+}
+
+fn sw_children(w: &SwWorld, store: &SwStore, id: Str) -> SwResSessions {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResSessions { ok: false, err: open_r.err, sessions: Vec::new() };
+    };
+    return sw_sql_children(w, &store.conn, id);
+}
+
+fn sw_remove_session(w: &SwWorld, store: &SwStore, id: Str) -> SwResUnit {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok { return open_r; };
+    let r: SwResCacheRemove = sw_cache_remove(w, store, id);
+    if r.ok { return sw_ok_unit(); };
+    return sw_err_unit(sw_err_store(sw_sql_error(1, r.not_found)));
+}
+
+fn sw_append_message(w: &SwWorld, store: &SwStore, sid: Str, m: SwMessage) -> SwResI64 {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResI64 { ok: false, err: open_r.err, value: 0 };
+    };
+    let r: SwResSeq = sw_sql_append_message(w, &store.conn, sid, m);
+    if !r.ok {
+        return SwResI64 { ok: false, err: sw_err_store(r.err), value: 0 };
+    };
+    let idx: i64 = sw_cache_index(&store.sessions, sid);
+    if idx >= 0 {
+        sw_session_add_message(w, &store.sessions.entries[idx].session, m);
+    };
+    return SwResI64 { ok: true, err: sw_err_not_empty(), value: r.seq };
+}
+
+fn sw_instruction_entries(w: &SwWorld, store: &SwStore, sid: Str) -> SwResInstr {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResInstr { ok: false, err: open_r.err, entries: Vec::new() };
+    };
+    return sw_sql_instruction_entries(w, &store.conn, sid);
+}
+
+fn sw_instruction_put(w: &SwWorld, store: &SwStore, sid: Str, key: Str,
+                      value: Option<JsonT>) -> SwResUnit {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok { return open_r; };
+    let r: SwResSqlUnit = sw_sql_instruction_put(w, &store.conn, sid, key, value);
+    return sw_lift_unit(r);
+}
+
+fn sw_messages(w: &SwWorld, store: &SwStore, sid: Str, order: i64,
+               limit: Option<i64>, type_: Option<Str>) -> SwResMessages {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResMessages { ok: false, err: open_r.err, msgs: Vec::new() };
+    };
+    return sw_sql_messages(w, &store.conn, sid, order, limit, type_);
+}
+
+// ---- credential adapter ----
+
+fn sw_refresh_credentials(w: &SwWorld, store: &SwStore) -> SwResUnit {
+    let creds: SwResCredCache = sw_load_credentials(w, &store.conn);
+    if !creds.ok { return sw_err_unit(creds.err); };
+    store.credentials = creds.cache;
+    return sw_ok_unit();
+}
+
+fn sw_credential_create(w: &SwWorld, store: &SwStore, id: Option<Str>,
+                        label: Option<Str>, activate: Option<bool>,
+                        integration: Str, value: SwCredValue) -> SwResCred {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResCred { ok: false, err: open_r.err, entry: sw_empty_cred_entry() };
+    };
+    let created: SwResCredSql = sw_sql_credential_create(w, &store.conn,
+        id, label, activate, integration, &value);
+    if !created.ok {
+        return SwResCred {
+            ok: false,
+            err: sw_err_store(created.err),
+            entry: sw_empty_cred_entry(),
+        };
+    };
+    let refreshed: SwResUnit = sw_refresh_credentials(w, store);
+    if !refreshed.ok {
+        return SwResCred { ok: false, err: refreshed.err, entry: sw_empty_cred_entry() };
+    };
+    return SwResCred { ok: true, err: sw_err_not_empty(), entry: created.entry };
+}
+
+fn sw_credential_all(w: &SwWorld, store: &SwStore) -> SwResCreds {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResCreds { ok: false, err: open_r.err, entries: Vec::new() };
+    };
+    let r: SwResCredsSql = sw_sql_credential_all(w, &store.conn);
+    if !r.ok {
+        return SwResCreds { ok: false, err: sw_err_store(r.err), entries: Vec::new() };
+    };
+    return SwResCreds { ok: true, err: sw_err_not_empty(), entries: r.entries };
+}
+
+fn sw_credential_list(w: &SwWorld, store: &SwStore, integration: Str) -> SwResCreds {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResCreds { ok: false, err: open_r.err, entries: Vec::new() };
+    };
+    let r: SwResCredsSql = sw_sql_credential_list(w, &store.conn, integration);
+    if !r.ok {
+        return SwResCreds { ok: false, err: sw_err_store(r.err), entries: Vec::new() };
+    };
+    return SwResCreds { ok: true, err: sw_err_not_empty(), entries: r.entries };
+}
+
+fn sw_credential_get(w: &SwWorld, store: &SwStore, id: Str) -> SwResOptCred {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResOptCred { ok: false, err: open_r.err, has: false, entry: sw_empty_cred_entry() };
+    };
+    let r: SwResCredSql = sw_sql_credential_get(w, &store.conn, id);
+    if !r.ok {
+        return SwResOptCred { ok: false, err: sw_err_store(r.err), has: false, entry: sw_empty_cred_entry() };
+    };
+    return SwResOptCred { ok: true, err: sw_err_not_empty(), has: r.has, entry: r.entry };
+}
+
+fn sw_credential_active(w: &SwWorld, store: &SwStore, integration: Str) -> SwResOptCred {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResOptCred { ok: false, err: open_r.err, has: false, entry: sw_empty_cred_entry() };
+    };
+    let r: SwResCredSql = sw_sql_credential_active(w, &store.conn, integration);
+    if !r.ok {
+        return SwResOptCred { ok: false, err: sw_err_store(r.err), has: false, entry: sw_empty_cred_entry() };
+    };
+    return SwResOptCred { ok: true, err: sw_err_not_empty(), has: r.has, entry: r.entry };
+}
+
+fn sw_credential_activate(w: &SwWorld, store: &SwStore, id: Str) -> SwResBool {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResBool { ok: false, err: open_r.err, value: false };
+    };
+    let r: SwResBoolSql = sw_sql_credential_activate(w, &store.conn, id);
+    if !r.ok {
+        return SwResBool { ok: false, err: sw_err_store(r.err), value: false };
+    };
+    let refreshed: SwResUnit = sw_refresh_credentials(w, store);
+    if !refreshed.ok {
+        return SwResBool { ok: false, err: refreshed.err, value: false };
+    };
+    return SwResBool { ok: true, err: sw_err_not_empty(), value: r.value };
+}
+
+fn sw_credential_update(w: &SwWorld, store: &SwStore, id: Str,
+                        label: Option<Str>, value: Option<SwCredValue>) -> SwResBool {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResBool { ok: false, err: open_r.err, value: false };
+    };
+    let r: SwResBoolSql = sw_sql_credential_update(w, &store.conn, id, label, value);
+    if !r.ok {
+        return SwResBool { ok: false, err: sw_err_store(r.err), value: false };
+    };
+    let refreshed: SwResUnit = sw_refresh_credentials(w, store);
+    if !refreshed.ok {
+        return SwResBool { ok: false, err: refreshed.err, value: false };
+    };
+    return SwResBool { ok: true, err: sw_err_not_empty(), value: r.value };
+}
+
+fn sw_credential_remove(w: &SwWorld, store: &SwStore, id: Str) -> SwResBool {
+    let open_r: SwResUnit = sw_ensure_open(store);
+    if !open_r.ok {
+        return SwResBool { ok: false, err: open_r.err, value: false };
+    };
+    let r: SwResBoolSql = sw_sql_credential_remove(w, &store.conn, id);
+    if !r.ok {
+        return SwResBool { ok: false, err: sw_err_store(r.err), value: false };
+    };
+    let refreshed: SwResUnit = sw_refresh_credentials(w, store);
+    if !refreshed.ok {
+        return SwResBool { ok: false, err: refreshed.err, value: false };
+    };
+    return SwResBool { ok: true, err: sw_err_not_empty(), value: r.value };
+}
+
+// ---- mirror edit helpers (differential driver surface) ----
+
+fn sw_mirror_add_cred(w: &SwWorld, path: Str, id: Str, integration: Option<Str>,
+                      label: Str, value: Str, active: Option<i64>, created: i64) {
+    let disk: i64 = sw_disk_index(w, path);
+    w.disks[disk].cred_seq = w.disks[disk].cred_seq + 1;
+    w.disks[disk].creds.push(SwCredRow {
+        id: id,
+        integration: integration,
+        label: label,
+        value_text: value,
+        active: active,
+        created: created,
+        seq: w.disks[disk].cred_seq,
+    });
+}
+
+fn sw_mirror_drop_cred(w: &SwWorld, path: Str, id: Str) {
+    let disk: i64 = sw_disk_index(w, path);
+    sw_cred_delete(w, disk, id);
+}
+
+fn sw_mirror_set_auth(w: &SwWorld, path: Str, filepath: Str, content: Option<Str>) {
+    let disk: i64 = sw_disk_index(w, path);
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(w.disks[disk].auth) {
+        if !str_equal(w.disks[disk].auth[read].path, filepath) {
+            w.disks[disk].auth[write] = w.disks[disk].auth[read];
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(w.disks[disk].auth) > write {
+        let dropped_v: SwAuth = w.disks[disk].auth.pop().unwrap();
+    }
+    match content {
+        Some(text) => {
+            w.disks[disk].auth.push(SwAuth { path: filepath, content: text });
+        },
+        None => {}
+    };
+}
+
+fn sw_mirror_update_session_title(w: &SwWorld, path: Str, id: Str, title: Option<Str>) {
+    let disk: i64 = sw_disk_index(w, path);
+    let idx: i64 = sw_row_index(w, disk, id);
+    if idx >= 0 { w.disks[disk].sessions[idx].title = title; };
+}
+
+fn sw_mirror_update_session_archived(w: &SwWorld, path: Str, id: Str, archived: Option<i64>) {
+    let disk: i64 = sw_disk_index(w, path);
+    let idx: i64 = sw_row_index(w, disk, id);
+    if idx >= 0 { w.disks[disk].sessions[idx].archived = archived; };
+}
+
+fn sw_mirror_update_session_path(w: &SwWorld, path: Str, id: Str, spath: Option<Str>) {
+    let disk: i64 = sw_disk_index(w, path);
+    let idx: i64 = sw_row_index(w, disk, id);
+    if idx >= 0 { w.disks[disk].sessions[idx].path = spath; };
+}
+
+fn sw_mirror_delete_session(w: &SwWorld, path: Str, id: Str) {
+    let disk: i64 = sw_disk_index(w, path);
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(w.disks[disk].sessions) {
+        if !str_equal(w.disks[disk].sessions[read].id, id) {
+            w.disks[disk].sessions[write] = w.disks[disk].sessions[read];
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(w.disks[disk].sessions) > write {
+        let dropped_v: SwSessRow = w.disks[disk].sessions.pop().unwrap();
+    }
+}
+
+fn sw_mirror_clear_log(w: &SwWorld, path: Str) {
+    let disk: i64 = sw_disk_index(w, path);
+    while len(w.disks[disk].log) > 0 {
+        let dropped_v: Str = w.disks[disk].log.pop().unwrap();
+    }
+}
+
+fn sw_count_log_containing(w: &SwWorld, path: Str, needle: Str) -> i64 {
+    let disk: i64 = sw_disk_index(w, path);
+    let n: i64 = 0;
+    let i: i64 = 0;
+    while i < len(w.disks[disk].log) {
+        if sw_contains(w.disks[disk].log[i], needle) { n = n + 1; };
+        i = i + 1;
+    }
+    return n;
+}

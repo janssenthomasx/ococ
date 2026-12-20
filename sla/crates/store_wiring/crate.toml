@@ -1,0 +1,4 @@
+[crate]
+name = "store_wiring"
+version = "0.1.0"
+entry = "src/store_wiring.sla"
