@@ -1,0 +1,369 @@
+// Differential harness for variant: mirrors oracle_variant.ml.
+@import "../src/variant.sla";
+
+fn h_scenario(name: Str) {
+    str_println(str_cat(va_s("== "), name));
+}
+
+fn h_dump_json(has: bool, j: &JsonT) -> Str {
+    if has == false {
+        return va_s("-");
+    };
+    return jsonm_to_string(j);
+}
+
+fn h_parse_int(s: Str) -> i64 {
+    let neg: bool = false;
+    let i: i64 = 0;
+    if s.len > 0 && str_byte(s, 0) == 45 {
+        neg = true;
+        i = 1;
+    };
+    let v: i64 = 0;
+    while i < s.len as i64 {
+        v = v * 10 + (str_byte(s, i as u64) - 48);
+        i = i + 1;
+    }
+    if neg {
+        return 0 - v;
+    };
+    return v;
+}
+
+fn h_split(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= s.len as i64 {
+        if i == s.len as i64 || str_byte(s, i as u64) == sep {
+            out.push(str_sub(s, start as u64, (i - start) as u64));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_parse_support(spec: Str) -> Vec<VaSupport> {
+    let out: Vec<VaSupport> = Vec::new();
+    if spec.len == 0 {
+        return out;
+    };
+    let items: Vec<Str> = h_split(spec, 59);
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(h_parse_one(items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_parse_one(item: Str) -> VaSupport {
+    if str_equal(item, va_s("T")) {
+        return va_toggle_support();
+    };
+    if str_equal(item, va_s("E")) {
+        return va_effort_none();
+    };
+    if item.len > 2 && str_equal(str_sub(item, 0, 2), va_s("E:")) {
+        return va_effort_some(h_split(str_sub(item, 2, item.len - 2), 44));
+    };
+    if item.len > 2 && str_equal(str_sub(item, 0, 2), va_s("B:")) {
+        let parts: Vec<Str> = h_split(str_sub(item, 2, item.len - 2), 58);
+        let has_min: bool = false;
+        let lo: i64 = 0;
+        let has_max: bool = false;
+        let hi: i64 = 0;
+        if len(parts) == 2 {
+            if parts[0].len > 0 {
+                has_min = true;
+                lo = h_parse_int(parts[0]);
+            };
+            if parts[1].len > 0 {
+                has_max = true;
+                hi = h_parse_int(parts[1]);
+            };
+        };
+        return va_budget_support(has_min, lo, has_max, hi);
+    };
+    return va_toggle_support();
+}
+
+fn h_case(db: &PpDb, label: Str, provider_id: Str, id: Str, model_id: Str, package: Str, limit: i64, spec: Str) {
+    h_scenario(label);
+    let model: VaModel = VaModel { provider_id: provider_id, id: id, has_model_id: model_id.len > 0, model_id: model_id, has_package: package.len > 0, package: package, limit_output: limit };
+    let supports: Vec<VaSupport> = h_parse_support(spec);
+    let variants: Vec<VaVariant> = va_resolve(db, &model, &supports);
+    let i: i64 = 0;
+    while i < len(variants) {
+        str_println(str_cat(str_cat(str_cat(str_cat(str_cat(va_s("v "), variants[i].id), va_s(" s=")), h_dump_json(variants[i].has_settings, &variants[i].settings)), va_s(" b=")), h_dump_json(variants[i].has_body, &variants[i].body)));
+        i = i + 1;
+    }
+}
+
+fn h_dump_support(s: &VaSupport) -> Str {
+    if s.kind == 1 {
+        return va_s("T");
+    };
+    if s.kind == 2 {
+        let lo: Str = va_s("-");
+        if s.has_min {
+            lo = va_int_to_str(s.min_v);
+        };
+        let hi: Str = va_s("-");
+        if s.has_max {
+            hi = va_int_to_str(s.max_v);
+        };
+        return str_cat(str_cat(str_cat(str_cat(va_s("B("), lo), va_s(",")), hi), va_s(")"));
+    };
+    if s.has_values == false {
+        return va_s("E(-)");
+    };
+    let joined: Str = va_s("");
+    let i: i64 = 0;
+    while i < len(s.values) {
+        if i > 0 {
+            joined = str_cat(joined, va_s(","));
+        };
+        joined = str_cat(joined, s.values[i]);
+        i = i + 1;
+    }
+    return str_cat(str_cat(va_s("E("), joined), va_s(")"));
+}
+
+fn h_supports_case(label: Str, json_text: Str) {
+    h_scenario(label);
+    let parsed: Option<JsonT> = jsonm_parse(json_text);
+    let reasoning: JsonT = JsonT::JNull;
+    match parsed {
+        Option::Some(j) => { reasoning = j; },
+        Option::None => { },
+    }
+    let supports: Vec<VaSupport> = va_supports(&reasoning);
+    let joined: Str = va_s("");
+    let i: i64 = 0;
+    while i < len(supports) {
+        if i > 0 {
+            joined = str_cat(joined, va_s(";"));
+        };
+        joined = str_cat(joined, h_dump_support(&supports[i]));
+        i = i + 1;
+    }
+    str_println(str_cat(str_cat(va_s("sup ["), joined), va_s("]")));
+}
+
+fn h_cases_0(db: &PpDb) {
+    h_case(db, va_s("pkg_none"), va_s("openai"), va_s("gpt-5"), va_s(""), va_s(""), 8000, va_s("E"));
+    h_case(db, va_s("pkg_unknown"), va_s("openai"), va_s("gpt-5"), va_s(""), va_s("aisdk:nope"), 8000, va_s("E"));
+    h_case(db, va_s("pkg_opencode_root"), va_s("openai"), va_s("gpt-5"), va_s(""), va_s("@opencode/ai/providers/opencode"), 8000, va_s("E"));
+    h_case(db, va_s("openai_chat"), va_s("openai"), va_s("gpt-5"), va_s(""), va_s("@opencode/ai/providers/openai/chat"), 8000, va_s("E"));
+    h_case(db, va_s("openai_chat_values"), va_s("openai"), va_s("gpt-5"), va_s(""), va_s("@opencode/ai/providers/openai/chat"), 8000, va_s("E:minimal,high"));
+    h_case(db, va_s("openai_chat_toggle"), va_s("openai"), va_s("gpt-5"), va_s(""), va_s("@opencode/ai/providers/openai/chat"), 8000, va_s("T"));
+    h_case(db, va_s("openai_responses"), va_s("openai"), va_s("gpt-5"), va_s(""), va_s("@opencode/ai/providers/openai/responses"), 8000, va_s("E"));
+    h_case(db, va_s("openai_responses_toggle_effort"), va_s("openai"), va_s("gpt-5"), va_s(""), va_s("@opencode/ai/providers/openai/responses"), 8000, va_s("T;E:low,high"));
+    h_case(db, va_s("openai_responses_toggle_budget"), va_s("openai"), va_s("gpt-5"), va_s(""), va_s("@opencode/ai/providers/openai/responses"), 8000, va_s("T;B::"));
+    h_case(db, va_s("azure_responses"), va_s("azure"), va_s("gpt-5"), va_s(""), va_s("@opencode/ai/providers/azure/responses"), 8000, va_s("E"));
+    h_case(db, va_s("anthropic_opus46"), va_s("anthropic"), va_s("claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("E"));
+    h_case(db, va_s("anthropic_opus45"), va_s("anthropic"), va_s("claude-opus-4-5"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("E"));
+    h_case(db, va_s("anthropic_opus45_small"), va_s("anthropic"), va_s("claude-opus-4-5"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 1000, va_s("E"));
+    h_case(db, va_s("anthropic_sonnet37"), va_s("anthropic"), va_s("claude-3-7-sonnet"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 8000, va_s("E"));
+    h_case(db, va_s("anthropic_sonnet37_toggle"), va_s("anthropic"), va_s("claude-3-7-sonnet"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 8000, va_s("T"));
+    h_case(db, va_s("anthropic_fable"), va_s("anthropic"), va_s("claude-fable-5"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("E:none,low"));
+}
+
+fn h_cases_1(db: &PpDb) {
+    h_case(db, va_s("anthropic_fable_toggle"), va_s("anthropic"), va_s("claude-fable-5"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("T"));
+    h_case(db, va_s("anthropic_mythos_preview"), va_s("anthropic"), va_s("claude-mythos-preview"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("T"));
+    h_case(db, va_s("anthropic_budget"), va_s("anthropic"), va_s("claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("B:1024:"));
+    h_case(db, va_s("anthropic_budget_big"), va_s("anthropic"), va_s("claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 100000, va_s("B::"));
+    h_case(db, va_s("anthropic_budget_zero"), va_s("anthropic"), va_s("claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 1, va_s("B::"));
+    h_case(db, va_s("anthropic_version_first"), va_s("anthropic"), va_s("claude-4-6-opus"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("E"));
+    h_case(db, va_s("anthropic_dot_version"), va_s("anthropic"), va_s("claude-sonnet-4.5"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("E"));
+    h_case(db, va_s("anthropic_no_family"), va_s("anthropic"), va_s("claude-instant"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 8000, va_s("E"));
+    h_case(db, va_s("anthropic_haiku45"), va_s("anthropic"), va_s("claude-haiku-4-5"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 8000, va_s("T"));
+    h_case(db, va_s("anthropic_opus47"), va_s("anthropic"), va_s("claude-opus-4-7"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("E"));
+    h_case(db, va_s("anthropic_effort_none_value"), va_s("anthropic"), va_s("claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("E:none,high"));
+    h_case(db, va_s("google_gemini"), va_s("google"), va_s("gemini-2.5-pro"), va_s(""), va_s("@opencode/ai/providers/google"), 8000, va_s("E"));
+    h_case(db, va_s("google_gemini_toggle"), va_s("google"), va_s("gemini-2.5-pro"), va_s(""), va_s("@opencode/ai/providers/google"), 8000, va_s("T"));
+    h_case(db, va_s("google_gemini_budget"), va_s("google"), va_s("gemini-2.5-pro"), va_s(""), va_s("@opencode/ai/providers/google"), 8000, va_s("B:128:4096"));
+    h_case(db, va_s("google_interactions"), va_s("google"), va_s("gemini-3-pro"), va_s(""), va_s("@opencode/ai/providers/google/interactions"), 8000, va_s("T"));
+    h_case(db, va_s("google_interactions_mixed"), va_s("google"), va_s("gemini-3-pro"), va_s(""), va_s("@opencode/ai/providers/google/interactions"), 8000, va_s("T;B::"));
+}
+
+fn h_cases_2(db: &PpDb) {
+    h_case(db, va_s("google_interactions_effort"), va_s("google"), va_s("gemini-3-pro"), va_s(""), va_s("@opencode/ai/providers/google/interactions"), 8000, va_s("E:low,high"));
+    h_case(db, va_s("google_images"), va_s("google"), va_s("gemini-image"), va_s(""), va_s("@opencode/ai/providers/google/images"), 8000, va_s("T"));
+    h_case(db, va_s("vertex_chat_deepseek"), va_s("google-vertex"), va_s("deepseek-v3"), va_s(""), va_s("@opencode/ai/providers/google-vertex/chat"), 8000, va_s("T"));
+    h_case(db, va_s("vertex_chat_other"), va_s("google-vertex"), va_s("gemini-2.5"), va_s(""), va_s("@opencode/ai/providers/google-vertex/chat"), 8000, va_s("T"));
+    h_case(db, va_s("vertex_responses"), va_s("google-vertex"), va_s("gemini-2.5"), va_s(""), va_s("@opencode/ai/providers/google-vertex/responses"), 8000, va_s("E"));
+    h_case(db, va_s("mistral_chat"), va_s("mistral"), va_s("mistral-large"), va_s(""), va_s("@opencode/ai/providers/mistral"), 8000, va_s("E"));
+    h_case(db, va_s("bedrock_claude"), va_s("amazon-bedrock"), va_s("anthropic.claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/amazon-bedrock"), 32000, va_s("E"));
+    h_case(db, va_s("bedrock_claude_manual"), va_s("amazon-bedrock"), va_s("anthropic.claude-3-7-sonnet"), va_s(""), va_s("@opencode/ai/providers/amazon-bedrock"), 8000, va_s("E:low"));
+    h_case(db, va_s("bedrock_claude_toggle"), va_s("amazon-bedrock"), va_s("anthropic.claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/amazon-bedrock"), 32000, va_s("T"));
+    h_case(db, va_s("bedrock_claude_budget"), va_s("amazon-bedrock"), va_s("anthropic.claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/amazon-bedrock"), 32000, va_s("B::"));
+    h_case(db, va_s("bedrock_gptoss"), va_s("amazon-bedrock"), va_s("openai.gpt-oss-120b"), va_s(""), va_s("@opencode/ai/providers/amazon-bedrock"), 8000, va_s("E:low"));
+    h_case(db, va_s("bedrock_openai"), va_s("amazon-bedrock"), va_s("openai.gpt-5"), va_s(""), va_s("@opencode/ai/providers/amazon-bedrock"), 8000, va_s("E:low"));
+    h_case(db, va_s("bedrock_xai"), va_s("amazon-bedrock"), va_s("xai.grok-4"), va_s(""), va_s("@opencode/ai/providers/amazon-bedrock"), 8000, va_s("E:low"));
+    h_case(db, va_s("bedrock_nova"), va_s("amazon-bedrock"), va_s("amazon.nova-pro"), va_s(""), va_s("@opencode/ai/providers/amazon-bedrock"), 8000, va_s("E:low"));
+    h_case(db, va_s("bedrock_nova_toggle"), va_s("amazon-bedrock"), va_s("amazon.nova-pro"), va_s(""), va_s("@opencode/ai/providers/amazon-bedrock"), 8000, va_s("T"));
+    h_case(db, va_s("bedrock_nova_budget"), va_s("amazon-bedrock"), va_s("amazon.nova-pro"), va_s(""), va_s("@opencode/ai/providers/amazon-bedrock"), 8000, va_s("B:100:1000"));
+}
+
+fn h_cases_3(db: &PpDb) {
+    h_case(db, va_s("cohere_toggle"), va_s("cohere"), va_s("command-a"), va_s(""), va_s("@opencode/ai/providers/cohere"), 8000, va_s("T"));
+    h_case(db, va_s("cohere_effort"), va_s("cohere"), va_s("command-a"), va_s(""), va_s("@opencode/ai/providers/cohere"), 8000, va_s("E"));
+    h_case(db, va_s("cohere_budget"), va_s("cohere"), va_s("command-a"), va_s(""), va_s("@opencode/ai/providers/cohere"), 8000, va_s("B:50:500"));
+    h_case(db, va_s("cohere_chat_api"), va_s("cohere"), va_s("command-a"), va_s(""), va_s("@opencode/ai/providers/cohere/chat"), 8000, va_s("E:low"));
+    h_case(db, va_s("alibaba_chat"), va_s("alibaba"), va_s("qwen3-max"), va_s(""), va_s("@opencode/ai/providers/alibaba"), 8000, va_s("E"));
+    h_case(db, va_s("alibaba_chat_glm"), va_s("alibaba"), va_s("glm-4.6"), va_s(""), va_s("@opencode/ai/providers/alibaba"), 8000, va_s("E"));
+    h_case(db, va_s("alibaba_chat_none"), va_s("alibaba"), va_s("qwen3-max"), va_s(""), va_s("@opencode/ai/providers/alibaba"), 8000, va_s("E:none,low"));
+    h_case(db, va_s("alibaba_chat_thinking_fixed"), va_s("alibaba"), va_s("qwen3-thinking"), va_s(""), va_s("@opencode/ai/providers/alibaba"), 8000, va_s("E"));
+    h_case(db, va_s("alibaba_chat_thinking_values"), va_s("alibaba"), va_s("qwen3-thinking"), va_s(""), va_s("@opencode/ai/providers/alibaba"), 8000, va_s("E:low"));
+    h_case(db, va_s("alibaba_toggle"), va_s("alibaba"), va_s("qwen3-max"), va_s(""), va_s("@opencode/ai/providers/alibaba"), 8000, va_s("T"));
+    h_case(db, va_s("alibaba_budget"), va_s("alibaba"), va_s("qwen3-max"), va_s(""), va_s("@opencode/ai/providers/alibaba"), 100000, va_s("B::"));
+    h_case(db, va_s("alibaba_messages"), va_s("alibaba"), va_s("qwen3-max"), va_s(""), va_s("@opencode/ai/providers/alibaba/messages"), 8000, va_s("E"));
+    h_case(db, va_s("alibaba_messages_toggle"), va_s("alibaba"), va_s("qwen3-max"), va_s(""), va_s("@opencode/ai/providers/alibaba/messages"), 8000, va_s("T"));
+    h_case(db, va_s("alibaba_messages_budget"), va_s("alibaba"), va_s("qwen3-max"), va_s(""), va_s("@opencode/ai/providers/alibaba/messages"), 8000, va_s("B::"));
+    h_case(db, va_s("baseten_glm52"), va_s("baseten"), va_s("glm-5.2"), va_s(""), va_s("@opencode/ai/providers/baseten"), 8000, va_s("E:none,low"));
+    h_case(db, va_s("baseten_deepseek"), va_s("baseten"), va_s("deepseek-v4-pro-0813"), va_s(""), va_s("@opencode/ai/providers/baseten"), 8000, va_s("E:none,low"));
+}
+
+fn h_cases_4(db: &PpDb) {
+    h_case(db, va_s("baseten_plain"), va_s("baseten"), va_s("llama-4"), va_s(""), va_s("@opencode/ai/providers/baseten"), 8000, va_s("E"));
+    h_case(db, va_s("baseten_toggle"), va_s("baseten"), va_s("llama-4"), va_s(""), va_s("@opencode/ai/providers/baseten"), 8000, va_s("T"));
+    h_case(db, va_s("cloudflare_openai"), va_s("cloudflare-ai-gateway"), va_s("openai/gpt-5"), va_s(""), va_s("@opencode/ai/providers/cloudflare-ai-gateway"), 8000, va_s("E"));
+    h_case(db, va_s("cloudflare_anthropic"), va_s("cloudflare-ai-gateway"), va_s("anthropic/claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/cloudflare-ai-gateway"), 32000, va_s("E"));
+    h_case(db, va_s("cloudflare_other"), va_s("cloudflare-ai-gateway"), va_s("meta/llama"), va_s(""), va_s("@opencode/ai/providers/cloudflare-ai-gateway"), 8000, va_s("E"));
+    h_case(db, va_s("workers_ai"), va_s("cloudflare-workers-ai"), va_s("@cf/meta/llama"), va_s(""), va_s("@opencode/ai/providers/cloudflare-workers-ai"), 8000, va_s("E:none,low"));
+    h_case(db, va_s("workers_ai_toggle"), va_s("cloudflare-workers-ai"), va_s("@cf/meta/llama"), va_s(""), va_s("@opencode/ai/providers/cloudflare-workers-ai"), 8000, va_s("T"));
+    h_case(db, va_s("deepinfra_kimi27"), va_s("deepinfra"), va_s("moonshotai/Kimi-K2.7-Code"), va_s(""), va_s("@opencode/ai/providers/deepinfra"), 8000, va_s("E"));
+    h_case(db, va_s("deepinfra_toggle"), va_s("deepinfra"), va_s("meta/llama"), va_s(""), va_s("@opencode/ai/providers/deepinfra"), 8000, va_s("T"));
+    h_case(db, va_s("deepinfra_effort"), va_s("deepinfra"), va_s("meta/llama"), va_s(""), va_s("@opencode/ai/providers/deepinfra"), 8000, va_s("E:low"));
+    h_case(db, va_s("deepseek_chat"), va_s("deepseek"), va_s("deepseek-chat"), va_s(""), va_s("@opencode/ai/providers/deepseek"), 8000, va_s("E"));
+    h_case(db, va_s("deepseek_chat_none"), va_s("deepseek"), va_s("deepseek-chat"), va_s(""), va_s("@opencode/ai/providers/deepseek"), 8000, va_s("E:none,high"));
+    h_case(db, va_s("deepseek_toggle"), va_s("deepseek"), va_s("deepseek-chat"), va_s(""), va_s("@opencode/ai/providers/deepseek"), 8000, va_s("T"));
+    h_case(db, va_s("digitalocean_responses"), va_s("digitalocean"), va_s("gpt-5"), va_s(""), va_s("@opencode/ai/providers/digitalocean/responses"), 8000, va_s("E"));
+    h_case(db, va_s("minimax_m2"), va_s("minimax"), va_s("MiniMax-M2"), va_s(""), va_s("@opencode/ai/providers/minimax/messages"), 8000, va_s("T"));
+    h_case(db, va_s("minimax_m27"), va_s("minimax"), va_s("MiniMax-M2.7"), va_s(""), va_s("@opencode/ai/providers/minimax/messages"), 8000, va_s("E"));
+}
+
+fn h_cases_5(db: &PpDb) {
+    h_case(db, va_s("minimax_m3"), va_s("minimax"), va_s("MiniMax-M3"), va_s(""), va_s("@opencode/ai/providers/minimax/messages"), 8000, va_s("T"));
+    h_case(db, va_s("minimax_m3_effort_values"), va_s("minimax"), va_s("MiniMax-M3"), va_s(""), va_s("@opencode/ai/providers/minimax/messages"), 8000, va_s("E:low"));
+    h_case(db, va_s("moonshot_k26_toggle"), va_s("moonshotai"), va_s("kimi-k2.6"), va_s(""), va_s("@opencode/ai/providers/moonshotai"), 8000, va_s("T"));
+    h_case(db, va_s("moonshot_k26_effort_none"), va_s("moonshotai"), va_s("kimi-k2.6"), va_s(""), va_s("@opencode/ai/providers/moonshotai"), 8000, va_s("E"));
+    h_case(db, va_s("moonshot_k26_values"), va_s("moonshotai"), va_s("kimi-k2.6"), va_s(""), va_s("@opencode/ai/providers/moonshotai"), 8000, va_s("E:low"));
+    h_case(db, va_s("moonshot_k27_fixed"), va_s("moonshotai"), va_s("kimi-k2.7-code"), va_s(""), va_s("@opencode/ai/providers/moonshotai"), 8000, va_s("E"));
+    h_case(db, va_s("moonshot_k3"), va_s("moonshotai"), va_s("kimi-k3"), va_s(""), va_s("@opencode/ai/providers/moonshotai"), 8000, va_s("E"));
+    h_case(db, va_s("moonshot_messages_k2"), va_s("moonshotai"), va_s("kimi-k2"), va_s(""), va_s("@opencode/ai/providers/moonshotai/messages"), 8000, va_s("E"));
+    h_case(db, va_s("moonshot_messages_other"), va_s("moonshotai"), va_s("moonshot-v1"), va_s(""), va_s("@opencode/ai/providers/moonshotai/messages"), 8000, va_s("E"));
+    h_case(db, va_s("openai_compatible_nvidia"), va_s("nvidia"), va_s("qwen3"), va_s(""), va_s("@opencode/ai/providers/openai-compatible"), 8000, va_s("E"));
+    h_case(db, va_s("openai_compatible_other"), va_s("togetherai"), va_s("llama"), va_s(""), va_s("@opencode/ai/providers/openai-compatible"), 8000, va_s("E"));
+    h_case(db, va_s("nvidia_deepseek_v4_toggle"), va_s("nvidia"), va_s("deepseek-v4"), va_s(""), va_s("@opencode/ai/providers/openai-compatible"), 8000, va_s("T"));
+    h_case(db, va_s("nvidia_deepseek_v4_effort"), va_s("nvidia"), va_s("deepseek-v4"), va_s(""), va_s("@opencode/ai/providers/openai-compatible"), 8000, va_s("E"));
+    h_case(db, va_s("nvidia_kimi26"), va_s("nvidia"), va_s("kimi-k2.6"), va_s(""), va_s("@opencode/ai/providers/openai-compatible"), 8000, va_s("E:low"));
+    h_case(db, va_s("nvidia_kimi_k3"), va_s("nvidia"), va_s("kimi-k3"), va_s(""), va_s("@opencode/ai/providers/openai-compatible"), 8000, va_s("E"));
+    h_case(db, va_s("nvidia_minimax_m3"), va_s("nvidia"), va_s("minimax-m3"), va_s(""), va_s("@opencode/ai/providers/openai-compatible"), 8000, va_s("E:low"));
+}
+
+fn h_cases_6(db: &PpDb) {
+    h_case(db, va_s("nvidia_glm"), va_s("nvidia"), va_s("glm-4.6"), va_s(""), va_s("@opencode/ai/providers/openai-compatible"), 8000, va_s("E:low"));
+    h_case(db, va_s("nvidia_qwen_budget"), va_s("nvidia"), va_s("qwen3"), va_s(""), va_s("@opencode/ai/providers/openai-compatible"), 8000, va_s("B:100:2000"));
+    h_case(db, va_s("nvidia_qwen_toggle"), va_s("nvidia"), va_s("qwen3"), va_s(""), va_s("@opencode/ai/providers/openai-compatible"), 8000, va_s("T"));
+    h_case(db, va_s("nvidia_plain_effort"), va_s("nvidia"), va_s("llama"), va_s(""), va_s("@opencode/ai/providers/openai-compatible"), 8000, va_s("E:low"));
+    h_case(db, va_s("openrouter_chat"), va_s("openrouter"), va_s("openai/gpt-5"), va_s(""), va_s("@opencode/ai/providers/openrouter"), 8000, va_s("E"));
+    h_case(db, va_s("openrouter_toggle"), va_s("openrouter"), va_s("openai/gpt-5"), va_s(""), va_s("@opencode/ai/providers/openrouter"), 8000, va_s("T"));
+    h_case(db, va_s("openrouter_budget"), va_s("openrouter"), va_s("openai/gpt-5"), va_s(""), va_s("@opencode/ai/providers/openrouter"), 8000, va_s("B::"));
+    h_case(db, va_s("venice_chat"), va_s("venice"), va_s("llama"), va_s(""), va_s("@opencode/ai/providers/venice"), 8000, va_s("T"));
+    h_case(db, va_s("venice_effort"), va_s("venice"), va_s("llama"), va_s(""), va_s("@opencode/ai/providers/venice"), 8000, va_s("E"));
+    h_case(db, va_s("xai_responses"), va_s("xai"), va_s("grok-4"), va_s(""), va_s("@opencode/ai/providers/xai"), 8000, va_s("E"));
+    h_case(db, va_s("zai_glm52"), va_s("zai"), va_s("glm-5.2"), va_s(""), va_s("@opencode/ai/providers/zai"), 8000, va_s("E"));
+    h_case(db, va_s("zai_glm53"), va_s("zai"), va_s("glm-5.3"), va_s(""), va_s("@opencode/ai/providers/zai"), 8000, va_s("E"));
+    h_case(db, va_s("zai_glm46_toggle"), va_s("zai"), va_s("glm-4.6"), va_s(""), va_s("@opencode/ai/providers/zai"), 8000, va_s("T"));
+    h_case(db, va_s("zai_glm46_effort_none"), va_s("zai"), va_s("glm-4.6"), va_s(""), va_s("@opencode/ai/providers/zai"), 8000, va_s("E"));
+    h_case(db, va_s("zai_glm46_values"), va_s("zai"), va_s("glm-4.6"), va_s(""), va_s("@opencode/ai/providers/zai"), 8000, va_s("E:minimal,high"));
+    h_case(db, va_s("zai_no_version"), va_s("zai"), va_s("glm"), va_s(""), va_s("@opencode/ai/providers/zai"), 8000, va_s("E"));
+}
+
+fn h_cases_7(db: &PpDb) {
+    h_case(db, va_s("zai_coding_plan"), va_s("zai-coding-plan"), va_s("glm-4.6"), va_s(""), va_s("@opencode/ai/providers/zai-coding-plan"), 8000, va_s("T"));
+    h_case(db, va_s("zai_messages_forced"), va_s("zai-coding-plan"), va_s("glm-5.3"), va_s(""), va_s("@opencode/ai/providers/zai-coding-plan/messages"), 8000, va_s("E"));
+    h_case(db, va_s("zai_messages_forced_toggle"), va_s("zai-coding-plan"), va_s("glm-5.3"), va_s(""), va_s("@opencode/ai/providers/zai-coding-plan/messages"), 8000, va_s("T"));
+    h_case(db, va_s("zai_messages_plain"), va_s("zai-coding-plan"), va_s("glm-4.6"), va_s(""), va_s("@opencode/ai/providers/zai-coding-plan/messages"), 8000, va_s("T"));
+    h_case(db, va_s("vercel_chat"), va_s("vercel-ai-gateway"), va_s("meta/llama"), va_s(""), va_s("@opencode/ai/providers/vercel-ai-gateway/chat"), 8000, va_s("E:low"));
+    h_case(db, va_s("vercel_chat_toggle"), va_s("vercel-ai-gateway"), va_s("meta/llama"), va_s(""), va_s("@opencode/ai/providers/vercel-ai-gateway/chat"), 8000, va_s("T"));
+    h_case(db, va_s("vercel_chat_budget"), va_s("vercel-ai-gateway"), va_s("meta/llama"), va_s(""), va_s("@opencode/ai/providers/vercel-ai-gateway/chat"), 8000, va_s("B::"));
+    h_case(db, va_s("vercel_chat_budget_alibaba"), va_s("vercel-ai-gateway"), va_s("alibaba/qwen"), va_s(""), va_s("@opencode/ai/providers/vercel-ai-gateway/chat"), 100000, va_s("B::"));
+    h_case(db, va_s("vercel_messages_anthropic"), va_s("vercel-ai-gateway"), va_s("anthropic/claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/vercel-ai-gateway/messages"), 32000, va_s("E"));
+    h_case(db, va_s("vercel_messages_other"), va_s("vercel-ai-gateway"), va_s("meta/llama"), va_s(""), va_s("@opencode/ai/providers/vercel-ai-gateway/messages"), 8000, va_s("T"));
+    h_case(db, va_s("vercel_responses_gpt"), va_s("vercel-ai-gateway"), va_s("openai/gpt-5"), va_s(""), va_s("@opencode/ai/providers/vercel-ai-gateway/responses"), 8000, va_s("E"));
+    h_case(db, va_s("vercel_responses_other"), va_s("vercel-ai-gateway"), va_s("meta/llama"), va_s(""), va_s("@opencode/ai/providers/vercel-ai-gateway/responses"), 8000, va_s("E"));
+    h_case(db, va_s("vercel_gateway_root_gpt"), va_s("vercel-ai-gateway"), va_s("openai/gpt-5"), va_s(""), va_s("@opencode/ai/providers/vercel-ai-gateway"), 8000, va_s("E"));
+    h_case(db, va_s("vercel_gateway_root_grok"), va_s("vercel-ai-gateway"), va_s("spacexai/grok-4"), va_s(""), va_s("@opencode/ai/providers/vercel-ai-gateway"), 8000, va_s("E"));
+    h_case(db, va_s("vercel_gateway_root_anthropic"), va_s("vercel-ai-gateway"), va_s("anthropic/claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/vercel-ai-gateway"), 32000, va_s("E"));
+    h_case(db, va_s("aisdk_venice"), va_s("venice"), va_s("llama"), va_s(""), va_s("aisdk:venice-ai-sdk-provider"), 8000, va_s("T"));
+}
+
+fn h_cases_8(db: &PpDb) {
+    h_case(db, va_s("aisdk_gateway"), va_s("vercel-ai-gateway"), va_s("openai/gpt-5"), va_s(""), va_s("aisdk:@ai-sdk/gateway"), 8000, va_s("E"));
+    h_case(db, va_s("aisdk_sap_anthropic"), va_s("sap"), va_s("anthropic-claude"), va_s(""), va_s("aisdk:@jerome-benoit/sap-ai-provider-v2"), 32000, va_s("E:low"));
+    h_case(db, va_s("aisdk_sap_gemini"), va_s("sap"), va_s("gemini-2.5"), va_s(""), va_s("aisdk:@jerome-benoit/sap-ai-provider"), 8000, va_s("T"));
+    h_case(db, va_s("aisdk_sap_nova"), va_s("sap"), va_s("amazon--nova-pro"), va_s(""), va_s("aisdk:@jerome-benoit/sap-ai-provider-v2"), 8000, va_s("E:low"));
+    h_case(db, va_s("aisdk_sap_cohere_toggle"), va_s("sap"), va_s("cohere-command"), va_s(""), va_s("aisdk:@jerome-benoit/sap-ai-provider-v2"), 8000, va_s("T"));
+    h_case(db, va_s("aisdk_sap_plain"), va_s("sap"), va_s("llama"), va_s(""), va_s("aisdk:@jerome-benoit/sap-ai-provider-v2"), 8000, va_s("E:low"));
+    h_case(db, va_s("aisdk_sap_plain_toggle"), va_s("sap"), va_s("llama"), va_s(""), va_s("aisdk:@jerome-benoit/sap-ai-provider-v2"), 8000, va_s("T"));
+    h_case(db, va_s("aisdk_sap_budget_anthropic"), va_s("sap"), va_s("anthropic-claude"), va_s(""), va_s("aisdk:@jerome-benoit/sap-ai-provider-v2"), 32000, va_s("B::"));
+    h_case(db, va_s("aisdk_sap_budget_gemini"), va_s("sap"), va_s("gemini-2.5"), va_s(""), va_s("aisdk:@jerome-benoit/sap-ai-provider-v2"), 8000, va_s("B::"));
+    h_case(db, va_s("aisdk_sap_budget_cohere"), va_s("sap"), va_s("cohere-command"), va_s(""), va_s("aisdk:@jerome-benoit/sap-ai-provider-v2"), 8000, va_s("B::"));
+    h_case(db, va_s("aisdk_sap_budget_other"), va_s("sap"), va_s("llama"), va_s(""), va_s("aisdk:@jerome-benoit/sap-ai-provider-v2"), 8000, va_s("B::"));
+    h_case(db, va_s("aisdk_gitlab_claude"), va_s("gitlab"), va_s("claude-opus-4-6"), va_s(""), va_s("aisdk:gitlab-ai-provider"), 32000, va_s("E"));
+    h_case(db, va_s("aisdk_gitlab_claude_manual"), va_s("gitlab"), va_s("claude-3-7-sonnet"), va_s(""), va_s("aisdk:gitlab-ai-provider"), 8000, va_s("E"));
+    h_case(db, va_s("aisdk_gitlab_claude_toggle"), va_s("gitlab"), va_s("claude-opus-4-6"), va_s(""), va_s("aisdk:gitlab-ai-provider"), 32000, va_s("T"));
+    h_case(db, va_s("aisdk_gitlab_claude_manual_toggle"), va_s("gitlab"), va_s("claude-3-7-sonnet"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 8000, va_s("T"));
+    h_case(db, va_s("aisdk_gitlab_gpt"), va_s("gitlab"), va_s("gpt-5"), va_s(""), va_s("aisdk:gitlab-ai-provider"), 8000, va_s("E:low"));
+}
+
+fn h_cases_9(db: &PpDb) {
+    h_case(db, va_s("aisdk_gitlab_duo"), va_s("gitlab"), va_s("duo-workflow-x"), va_s(""), va_s("aisdk:gitlab-ai-provider"), 8000, va_s("E"));
+    h_case(db, va_s("aisdk_gitlab_other"), va_s("gitlab"), va_s("llama"), va_s(""), va_s("aisdk:gitlab-ai-provider"), 8000, va_s("E"));
+    h_case(db, va_s("model_id_override"), va_s("anthropic"), va_s("custom"), va_s("claude-opus-4-6"), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("E"));
+    h_case(db, va_s("dedupe_none"), va_s("openai"), va_s("gpt-5"), va_s(""), va_s("@opencode/ai/providers/openai/responses"), 8000, va_s("T;E:none,low"));
+    h_case(db, va_s("empty_supports"), va_s("openai"), va_s("gpt-5"), va_s(""), va_s("@opencode/ai/providers/openai/chat"), 8000, va_s(""));
+    h_case(db, va_s("budget_only_no_toggle"), va_s("anthropic"), va_s("claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("B:2000:3000"));
+    h_case(db, va_s("effort_dup_ids"), va_s("openai"), va_s("gpt-5"), va_s(""), va_s("@opencode/ai/providers/openai/chat"), 8000, va_s("E:low,low,high"));
+    h_case(db, va_s("budget_min_gt_max"), va_s("anthropic"), va_s("claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("B:5000:100"));
+    h_case(db, va_s("budget_negative"), va_s("anthropic"), va_s("claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 32000, va_s("B:-5:-1"));
+    h_case(db, va_s("limit_zero"), va_s("anthropic"), va_s("claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/anthropic"), 0, va_s("B::"));
+    h_case(db, va_s("limit_negative"), va_s("anthropic"), va_s("claude-opus-4-6"), va_s(""), va_s("@opencode/ai/providers/anthropic"), -100, va_s("B::"));
+}
+
+fn h_supports_cases() {
+    h_supports_case(va_s("sup_empty"), va_s("{}"));
+    h_supports_case(va_s("sup_unsupported"), va_s("{\"supported\":false,\"toggle\":true}"));
+    h_supports_case(va_s("sup_toggle"), va_s("{\"supported\":true,\"toggle\":true}"));
+    h_supports_case(va_s("sup_effort"), va_s("{\"supported\":true,\"effort\":[\"default\",\"low\",\"high\",3,null]}"));
+    h_supports_case(va_s("sup_budget"), va_s("{\"supported\":true,\"budget\":{\"min\":100,\"max\":2000}}"));
+    h_supports_case(va_s("sup_budget_float"), va_s("{\"supported\":true,\"budget\":{\"min\":1.5,\"max\":2000.0}}"));
+    h_supports_case(va_s("sup_budget_nonobj"), va_s("{\"supported\":true,\"budget\":5}"));
+    h_supports_case(va_s("sup_all"), va_s("{\"supported\":true,\"toggle\":true,\"effort\":[\"low\"],\"budget\":{}}"));
+    h_supports_case(va_s("sup_effort_empty"), va_s("{\"supported\":true,\"effort\":[]}"));
+    h_supports_case(va_s("sup_effort_nonarray"), va_s("{\"supported\":true,\"effort\":\"high\"}"));
+    h_supports_case(va_s("sup_nonobj"), va_s("\"x\""));
+    h_supports_case(va_s("sup_supported_string"), va_s("{\"supported\":\"yes\",\"toggle\":true}"));
+}
+
+fn main() {
+    let db: PpDb = pp_db();
+    h_supports_cases();
+    h_cases_0(&db);
+    h_cases_1(&db);
+    h_cases_2(&db);
+    h_cases_3(&db);
+    h_cases_4(&db);
+    h_cases_5(&db);
+    h_cases_6(&db);
+    h_cases_7(&db);
+    h_cases_8(&db);
+    h_cases_9(&db);
+    str_println(va_s("== done"));
+}

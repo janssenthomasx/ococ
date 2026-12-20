@@ -176,4 +176,5 @@ members = [
     "tui_plugin_js",
     "tool_task",
     "codemode_ocaml",
+    "variant",
 ]

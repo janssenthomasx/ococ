@@ -1,0 +1,2216 @@
+// Port of lib/variant.ml: reasoning variant spellings per provider
+// package/API dialect. resolve() picks the protocol for the model's
+// package, then combines the toggle "none" variant with the effort
+// (or budget) variants, deduplicated by id.
+//
+// Modeling notes:
+// - OCaml protocol functions become protocol ids dispatched by
+//   va_protocol_run; spell closures become spell ids (TODO G183).
+// - parse_digits overflow (OCaml int_of_string Failure on absurd
+//   digit runs in model ids) is modeled as no match (TODO G183);
+//   the differential avoids such ids.
+
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../generation/src/generation.sla";
+@import "../../provider_packages/src/provider_packages.sla";
+
+fn va_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn va_int_to_str(n: i64) -> Str {
+    if n == 0 {
+        return va_s("0");
+    };
+    let neg: bool = n < 0;
+    let m: i64 = n;
+    if neg {
+        m = 0 - n;
+    };
+    let digits: Vec<u8> = Vec::new();
+    while m > 0 {
+        digits.push((48 + (m % 10)) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg {
+        out.push(45);
+    };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn va_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < s.len as i64 {
+        let b: i64 = str_byte(s, i as u64);
+        if b >= 65 && b <= 90 {
+            out.push((b + 32) as u8);
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn va_contains(haystack: Str, needle: Str) -> bool {
+    if needle.len == 0 {
+        return true;
+    };
+    if needle.len > haystack.len {
+        return false;
+    };
+    let n: i64 = needle.len as i64;
+    let h: i64 = haystack.len as i64;
+    let i: i64 = 0;
+    while i + n <= h {
+        if str_equal(str_sub(haystack, i as u64, n as u64), needle) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn va_starts_with(value: Str, prefix: Str) -> bool {
+    if value.len < prefix.len {
+        return false;
+    };
+    return str_equal(str_sub(value, 0, prefix.len), prefix);
+}
+
+fn va_min(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    };
+    return b;
+}
+
+fn va_max(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a;
+    };
+    return b;
+}
+
+// ---------- JsonT helpers (lib/json.ml Json face) ----------
+
+fn va_jstr(s: Str) -> JsonT {
+    return JsonT::JString(s);
+}
+
+fn va_jint(n: i64) -> JsonT {
+    return JsonT::JNumber(va_int_to_str(n));
+}
+
+fn va_jbool(b: bool) -> JsonT {
+    return JsonT::JBool(b);
+}
+
+fn va_fpush(fields: &Vec<JsonTField>, key: Str, value: JsonT) {
+    fields.push(JsonTField { key: key, value: value });
+}
+
+fn va_obj1(k1: string, v1: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    va_fpush(&fields, va_s(k1), v1);
+    return JsonT::JObject(fields);
+}
+
+fn va_obj2(k1: string, v1: JsonT, k2: string, v2: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    va_fpush(&fields, va_s(k1), v1);
+    va_fpush(&fields, va_s(k2), v2);
+    return JsonT::JObject(fields);
+}
+
+fn va_obj3(k1: string, v1: JsonT, k2: string, v2: JsonT, k3: string, v3: JsonT) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    va_fpush(&fields, va_s(k1), v1);
+    va_fpush(&fields, va_s(k2), v2);
+    va_fpush(&fields, va_s(k3), v3);
+    return JsonT::JObject(fields);
+}
+
+fn va_find(j: &JsonT, key: Str) -> Option<JsonT> {
+    let owned: JsonT = json_t_clone(j);
+    match owned {
+        JsonT::JObject(fields) => {
+            let i: i64 = 0;
+            while i < len(fields) {
+                if str_equal(fields[i].key, key) {
+                    return Option::Some(json_t_clone(&fields[i].value));
+                };
+                i = i + 1;
+            }
+            return Option::None;
+        },
+        _ => { return Option::None; },
+    }
+    return Option::None;
+}
+
+fn va_as_int(j: &JsonT) -> Option<i64> {
+    let owned: JsonT = json_t_clone(j);
+    match owned {
+        JsonT::JNumber(raw) => {
+            let parsed: GnParse = gn_float_bits_of_string(raw);
+            if parsed.ok == false {
+                return Option::None;
+            };
+            let f: f64 = f64_from_bits(parsed.bits as i64);
+            let af: f64 = f;
+            if af < 0.0 {
+                af = 0.0 - af;
+            };
+            if f == f && af < 9007199254740992.0 {
+                let t: i64 = f as i64;
+                if (t as f64) == f {
+                    return Option::Some(t);
+                };
+            };
+            return Option::None;
+        },
+        _ => { return Option::None; },
+    }
+    return Option::None;
+}
+
+// ---------- types ----------
+
+struct VaSupport {
+    kind: i64,
+    has_values: bool,
+    values: Vec<Str>,
+    has_min: bool,
+    min_v: i64,
+    has_max: bool,
+    max_v: i64,
+}
+
+fn va_effort_none() -> VaSupport {
+    return VaSupport { kind: 0, has_values: false, values: Vec::new(), has_min: false, min_v: 0, has_max: false, max_v: 0 };
+}
+
+fn va_effort_some(values: Vec<Str>) -> VaSupport {
+    return VaSupport { kind: 0, has_values: true, values: values, has_min: false, min_v: 0, has_max: false, max_v: 0 };
+}
+
+fn va_toggle_support() -> VaSupport {
+    return VaSupport { kind: 1, has_values: false, values: Vec::new(), has_min: false, min_v: 0, has_max: false, max_v: 0 };
+}
+
+fn va_budget_support(has_min: bool, min_v: i64, has_max: bool, max_v: i64) -> VaSupport {
+    return VaSupport { kind: 2, has_values: false, values: Vec::new(), has_min: has_min, min_v: min_v, has_max: has_max, max_v: max_v };
+}
+
+struct VaModel {
+    provider_id: Str,
+    id: Str,
+    has_model_id: bool,
+    model_id: Str,
+    has_package: bool,
+    package: Str,
+    limit_output: i64,
+}
+
+struct VaVariant {
+    id: Str,
+    has_settings: bool,
+    settings: JsonT,
+    has_body: bool,
+    body: JsonT,
+}
+
+struct VaOverlay {
+    has_settings: bool,
+    settings: JsonT,
+    has_body: bool,
+    body: JsonT,
+}
+
+fn va_no_overlay() -> VaOverlay {
+    return VaOverlay { has_settings: false, settings: JsonT::JNull, has_body: false, body: JsonT::JNull };
+}
+
+fn va_settings_overlay(obj: JsonT) -> VaOverlay {
+    return VaOverlay { has_settings: true, settings: obj, has_body: false, body: JsonT::JNull };
+}
+
+fn va_body_overlay(obj: JsonT) -> VaOverlay {
+    return VaOverlay { has_settings: false, settings: JsonT::JNull, has_body: true, body: obj };
+}
+
+struct VaOptJson {
+    has: bool,
+    value: JsonT,
+}
+
+fn va_merge_json(base: &VaOptJson, overlay: &VaOptJson) -> VaOptJson {
+    if base.has == false {
+        return VaOptJson { has: overlay.has, value: json_t_clone(&overlay.value) };
+    };
+    if overlay.has == false {
+        return VaOptJson { has: base.has, value: json_t_clone(&base.value) };
+    };
+    let both_obj: bool = false;
+    match base.value {
+        JsonT::JObject(_) => {
+            match overlay.value {
+                JsonT::JObject(_) => { both_obj = true; },
+                _ => { },
+            }
+        },
+        _ => { },
+    }
+    if both_obj == false {
+        return VaOptJson { has: true, value: json_t_clone(&overlay.value) };
+    };
+    return va_merge_objects(&base.value, &overlay.value);
+}
+
+fn va_merge_objects(base: &JsonT, overlay: &JsonT) -> VaOptJson {
+    let out: Vec<JsonTField> = Vec::new();
+    match base {
+        JsonT::JObject(base_fields) => {
+            match overlay {
+                JsonT::JObject(overlay_fields) => {
+                    let i: i64 = 0;
+                    while i < len(base_fields) {
+                        if va_mem_assoc(&overlay_fields, base_fields[i].key) == false {
+                            va_push_field(&out, &base_fields, i);
+                        };
+                        i = i + 1;
+                    }
+                    i = 0;
+                    while i < len(overlay_fields) {
+                        va_push_field(&out, &overlay_fields, i);
+                        i = i + 1;
+                    }
+                },
+                _ => { },
+            }
+        },
+        _ => { },
+    }
+    return VaOptJson { has: true, value: JsonT::JObject(out) };
+}
+
+fn va_push_field(out: &Vec<JsonTField>, fields: &Vec<JsonTField>, i: i64) {
+    out.push(JsonTField { key: fields[i].key, value: json_t_clone(&fields[i].value) });
+}
+
+fn va_mem_assoc(fields: &Vec<JsonTField>, key: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn va_merge_overlay(a: &VaOverlay, b: &VaOverlay) -> VaOverlay {
+    let a_s: VaOptJson = VaOptJson { has: a.has_settings, value: json_t_clone(&a.settings) };
+    let b_s: VaOptJson = VaOptJson { has: b.has_settings, value: json_t_clone(&b.settings) };
+    let a_b: VaOptJson = VaOptJson { has: a.has_body, value: json_t_clone(&a.body) };
+    let b_b: VaOptJson = VaOptJson { has: b.has_body, value: json_t_clone(&b.body) };
+    let s: VaOptJson = va_merge_json(&a_s, &b_s);
+    let bd: VaOptJson = va_merge_json(&a_b, &b_b);
+    return VaOverlay { has_settings: s.has, settings: s.value, has_body: bd.has, body: bd.value };
+}
+
+fn va_variant(id: Str, overlay: VaOverlay) -> VaVariant {
+    return VaVariant { id: id, has_settings: overlay.has_settings, settings: overlay.settings, has_body: overlay.has_body, body: overlay.body };
+}
+
+fn va_push_one(out: &Vec<VaVariant>, id: string, overlay: VaOverlay) {
+    out.push(va_variant(va_s(id), overlay));
+}
+
+fn va_toggle(off: VaOverlay, on: VaOverlay) -> Vec<VaVariant> {
+    let out: Vec<VaVariant> = Vec::new();
+    va_push_one(&out, "none", off);
+    va_push_one(&out, "thinking", on);
+    return out;
+}
+
+fn va_model_id(model: &VaModel) -> Str {
+    if model.has_model_id {
+        return model.model_id;
+    };
+    return model.id;
+}
+
+fn va_efforts_default() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(va_s("low"));
+    out.push(va_s("medium"));
+    out.push(va_s("high"));
+    return out;
+}
+
+fn va_values_or(support: &VaSupport, defaults: Vec<Str>) -> Vec<Str> {
+    if support.has_values {
+        let out: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(support.values) {
+            out.push(support.values[i]);
+            i = i + 1;
+        }
+        return out;
+    };
+    return defaults;
+}
+
+// ---------- overlay spell building blocks ----------
+
+fn va_thinking(type_: Str, extra: Vec<JsonTField>) -> VaOverlay {
+    let fields: Vec<JsonTField> = Vec::new();
+    va_fpush(&fields, va_s("type"), va_jstr(type_));
+    let i: i64 = 0;
+    while i < len(extra) {
+        va_push_field(&fields, &extra, i);
+        i = i + 1;
+    }
+    return va_settings_overlay(va_obj1("thinking", JsonT::JObject(fields)));
+}
+
+fn va_thinking0(type_: string) -> VaOverlay {
+    return va_thinking(va_s(type_), Vec::new());
+}
+
+fn va_thinking_budget(tokens: i64) -> VaOverlay {
+    let extra: Vec<JsonTField> = Vec::new();
+    va_fpush(&extra, va_s("budgetTokens"), va_jint(tokens));
+    return va_thinking(va_s("enabled"), extra);
+}
+
+fn va_thinking_body(type_: string) -> VaOverlay {
+    return va_body_overlay(va_obj1("thinking", va_obj1("type", va_jstr(va_s(type_)))));
+}
+
+fn va_reasoning_effort(effort: Str) -> VaOverlay {
+    return va_settings_overlay(va_obj1("reasoningEffort", va_jstr(effort)));
+}
+
+fn va_reasoning_enabled(enabled: bool) -> VaOverlay {
+    return va_settings_overlay(va_obj1("reasoning", va_obj1("enabled", va_jbool(enabled))));
+}
+
+fn va_enable_thinking(enabled: bool) -> VaOverlay {
+    return va_settings_overlay(va_obj1("enableThinking", va_jbool(enabled)));
+}
+
+fn va_chat_template(kwargs: Vec<JsonTField>) -> VaOverlay {
+    return va_body_overlay(va_obj1("chat_template_kwargs", JsonT::JObject(kwargs)));
+}
+
+fn va_template_toggle(key: Str) -> Vec<VaVariant> {
+    let off_f: Vec<JsonTField> = Vec::new();
+    va_fpush(&off_f, key, va_jbool(false));
+    let on_f: Vec<JsonTField> = Vec::new();
+    va_fpush(&on_f, key, va_jbool(true));
+    return va_toggle(va_chat_template(off_f), va_chat_template(on_f));
+}
+
+fn va_encrypted_reasoning() -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    items.push(va_jstr(va_s("reasoning.encrypted_content")));
+    return JsonT::JArray(items);
+}
+
+fn va_adaptive_thinking() -> JsonT {
+    return va_obj2("type", va_jstr(va_s("adaptive")), "display", va_jstr(va_s("summarized")));
+}
+
+fn va_responses_effort(effort: Str) -> VaOverlay {
+    return va_settings_overlay(va_obj3("reasoningEffort", va_jstr(effort), "reasoningSummary", va_jstr(va_s("auto")), "include", va_encrypted_reasoning()));
+}
+
+// ---------- budgets ----------
+
+fn va_budgets(model: &VaModel, support: &VaSupport, spell_id: i64, has_ceiling: bool, ceiling_v: i64) -> Vec<VaVariant> {
+    let ceiling: i64 = model.limit_output;
+    if has_ceiling {
+        ceiling = ceiling_v;
+    };
+    let max_default: i64 = ceiling - 1;
+    let max_budget: i64 = max_default;
+    if support.has_max {
+        max_budget = support.max_v;
+    };
+    let maximum: i64 = va_min(max_budget, va_min(model.limit_output - 1, ceiling - 1));
+    let out: Vec<VaVariant> = Vec::new();
+    if maximum <= 0 {
+        return out;
+    };
+    let min_budget: i64 = 0;
+    if support.has_min {
+        min_budget = support.min_v;
+    };
+    let high: i64 = va_min(va_max(min_budget, (maximum + 1) / 2), maximum);
+    va_push_budget(&out, "high", spell_id, model, high);
+    va_push_budget(&out, "max", spell_id, model, maximum);
+    return out;
+}
+
+fn va_push_budget(out: &Vec<VaVariant>, id: string, spell_id: i64, model: &VaModel, tokens: i64) {
+    let overlay: VaOverlay = va_no_overlay();
+    va_budget_spell_into(&overlay, spell_id, model, tokens);
+    out.push(va_variant(va_s(id), overlay));
+}
+
+fn va_set_settings(out: &VaOverlay, obj: JsonT) {
+    out.has_settings = true;
+    out.settings = obj;
+    out.has_body = false;
+}
+
+fn va_set_body(out: &VaOverlay, obj: JsonT) {
+    out.has_settings = false;
+    out.has_body = true;
+    out.body = obj;
+}
+
+fn va_budget_spell_into(out: &VaOverlay, spell_id: i64, model: &VaModel, tokens: i64) {
+    if spell_id <= 5 {
+        va_bs_a(out, spell_id, tokens);
+    } else {
+        va_bs_b(out, spell_id, model, tokens);
+    };
+}
+
+fn va_bs_a(out: &VaOverlay, spell_id: i64, tokens: i64) {
+    if spell_id == 0 {
+        va_set_settings(out, va_thinking_budget_obj(tokens));
+    } else if spell_id == 1 {
+        va_bs_1(out, tokens);
+    } else if spell_id == 2 {
+        va_set_settings(out, va_obj2("enableThinking", va_jbool(true), "thinkingBudget", va_jint(tokens)));
+    } else if spell_id == 4 {
+        va_set_settings(out, va_obj1("thinkingConfig", va_obj2("includeThoughts", va_jbool(true), "thinkingBudget", va_jint(tokens))));
+    } else {
+        va_set_settings(out, va_obj1("reasoning", va_obj1("max_tokens", va_jint(tokens))));
+    };
+}
+
+fn va_bs_b(out: &VaOverlay, spell_id: i64, model: &VaModel, tokens: i64) {
+    if spell_id == 6 {
+        va_bs_6(out, model, tokens);
+    } else if spell_id == 7 {
+        va_bs_7(out, tokens);
+    } else if spell_id == 8 {
+        va_set_settings(out, va_obj1("modelParams", va_obj1("additionalModelRequestFields", va_obj1("thinking", va_obj2("type", va_jstr(va_s("enabled")), "budget_tokens", va_jint(tokens))))));
+    } else if spell_id == 9 {
+        va_set_settings(out, va_obj1("modelParams", va_obj1("thinkingConfig", va_obj2("includeThoughts", va_jbool(true), "thinkingBudget", va_jint(tokens)))));
+    } else {
+        va_set_settings(out, va_obj1("modelParams", va_obj1("thinking", va_obj2("type", va_jstr(va_s("enabled")), "token_budget", va_jint(tokens)))));
+    };
+}
+
+fn va_bs_1(out: &VaOverlay, tokens: i64) {
+    let fields: Vec<JsonTField> = Vec::new();
+    va_fpush(&fields, va_s("chat_template_kwargs"), va_obj1("enable_thinking", va_jbool(true)));
+    va_fpush(&fields, va_s("reasoning_budget"), va_jint(tokens));
+    va_set_body(out, JsonT::JObject(fields));
+}
+
+fn va_bs_6(out: &VaOverlay, model: &VaModel, tokens: i64) {
+    if va_contains(va_model_id(model), va_s("anthropic")) {
+        va_set_settings(out, va_thinking_budget_obj(tokens));
+    } else {
+        va_set_body(out, va_obj1("additionalModelRequestFields", va_obj1("reasoningConfig", va_obj2("type", va_jstr(va_s("enabled")), "budgetTokens", va_jint(tokens)))));
+    };
+}
+
+fn va_bs_7(out: &VaOverlay, tokens: i64) {
+    let extra: Vec<JsonTField> = Vec::new();
+    va_fpush(&extra, va_s("tokenBudget"), va_jint(tokens));
+    va_set_settings(out, va_thinking_obj(va_s("enabled"), extra));
+}
+
+fn va_thinking_obj(type_: Str, extra: Vec<JsonTField>) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    va_fpush(&fields, va_s("type"), va_jstr(type_));
+    let i: i64 = 0;
+    while i < len(extra) {
+        va_push_field(&fields, &extra, i);
+        i = i + 1;
+    }
+    return va_obj1("thinking", JsonT::JObject(fields));
+}
+
+fn va_thinking_budget_obj(tokens: i64) -> JsonT {
+    let extra: Vec<JsonTField> = Vec::new();
+    va_fpush(&extra, va_s("budgetTokens"), va_jint(tokens));
+    return va_thinking_obj(va_s("enabled"), extra);
+}
+
+fn va_sap(fields_obj: JsonT) -> VaOverlay {
+    return va_settings_overlay(va_obj1("modelParams", fields_obj));
+}
+
+// ---------- Claude version recognition ----------
+
+struct VaClaudeInfo {
+    has_family: bool,
+    family: Str,
+    major: i64,
+    minor: i64,
+    manual: bool,
+    always: bool,
+}
+
+struct VaDigits {
+    ok: bool,
+    value: i64,
+    stop: i64,
+}
+
+fn va_parse_digits(value: Str, start: i64) -> VaDigits {
+    let i: i64 = start;
+    while i < value.len as i64 {
+        let b: i64 = str_byte(value, i as u64);
+        if b < 48 || b > 57 {
+            break;
+        };
+        i = i + 1;
+    }
+    if i == start {
+        return VaDigits { ok: false, value: 0, stop: start };
+    };
+    let v: i64 = 0;
+    let j: i64 = start;
+    while j < i {
+        let d: i64 = str_byte(value, j as u64) - 48;
+        if v > 461168601842738790 {
+            return VaDigits { ok: false, value: 0, stop: start };
+        };
+        v = v * 10 + d;
+        j = j + 1;
+    }
+    return VaDigits { ok: true, value: v, stop: i };
+}
+
+struct VaMinor {
+    minor: i64,
+    stop: i64,
+}
+
+fn va_parse_minor(value: Str, start: i64) -> VaMinor {
+    if start < value.len as i64 {
+        let b: i64 = str_byte(value, start as u64);
+        if b == 46 || b == 45 {
+            let d: VaDigits = va_parse_digits(value, start + 1);
+            if d.ok {
+                return VaMinor { minor: d.value, stop: d.stop };
+            };
+            return VaMinor { minor: 0, stop: start };
+        };
+    };
+    return VaMinor { minor: 0, stop: start };
+}
+
+fn va_families() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(va_s("opus"));
+    out.push(va_s("sonnet"));
+    out.push(va_s("haiku"));
+    out.push(va_s("fable"));
+    out.push(va_s("mythos"));
+    return out;
+}
+
+struct VaFamHit {
+    found: bool,
+    family: Str,
+    major: i64,
+    minor: i64,
+}
+
+fn va_family_first(id: Str) -> VaFamHit {
+    let length: i64 = id.len as i64;
+    let families: Vec<Str> = va_families();
+    let i: i64 = 0;
+    while i < length {
+        let f: i64 = 0;
+        while f < len(families) {
+            let family: Str = families[f];
+            let suffix: Str = str_sub(id, i as u64, (length - i) as u64);
+            if va_starts_with(suffix, str_cat(family, va_s("-"))) {
+                let d: VaDigits = va_parse_digits(id, i + family.len as i64 + 1);
+                if d.ok {
+                    let m: VaMinor = va_parse_minor(id, d.stop);
+                    return VaFamHit { found: true, family: family, major: d.value, minor: m.minor };
+                };
+            };
+            f = f + 1;
+        }
+        i = i + 1;
+    }
+    return VaFamHit { found: false, family: va_s(""), major: 0, minor: 0 };
+}
+
+fn va_version_first(id: Str) -> VaFamHit {
+    let length: i64 = id.len as i64;
+    let families: Vec<Str> = va_families();
+    let i: i64 = 0;
+    while i + 7 <= length {
+        if str_equal(str_sub(id, i as u64, 7), va_s("claude-")) == false {
+            i = i + 1;
+            continue;
+        };
+        let d: VaDigits = va_parse_digits(id, i + 7);
+        if d.ok == false {
+            i = i + 1;
+            continue;
+        };
+        let m: VaMinor = va_parse_minor(id, d.stop);
+        if m.stop < length && str_byte(id, m.stop as u64) == 45 {
+            let rest: Str = str_sub(id, (m.stop + 1) as u64, (length - m.stop - 1) as u64);
+            let f: i64 = 0;
+            while f < len(families) {
+                if va_starts_with(rest, families[f]) {
+                    return VaFamHit { found: true, family: families[f], major: d.value, minor: m.minor };
+                };
+                f = f + 1;
+            }
+        };
+        i = i + 1;
+    }
+    return VaFamHit { found: false, family: va_s(""), major: 0, minor: 0 };
+}
+
+fn va_claude_info(model: &VaModel) -> VaClaudeInfo {
+    let id: Str = va_lower(va_model_id(model));
+    let ff: VaFamHit = va_family_first(id);
+    let hit: VaFamHit = ff;
+    if hit.found == false {
+        hit = va_version_first(id);
+    };
+    let manual: bool = (hit.major == 3 && hit.minor == 7) || (hit.major == 4 && hit.minor < 6);
+    let always: bool = (hit.found && str_equal(hit.family, va_s("fable"))) || (hit.found && str_equal(hit.family, va_s("mythos"))) || va_contains(id, va_s("mythos-preview"));
+    return VaClaudeInfo { has_family: hit.found, family: hit.family, major: hit.major, minor: hit.minor, manual: manual, always: always };
+}
+
+struct VaOptOverlay {
+    has: bool,
+    overlay: VaOverlay,
+}
+
+fn va_manual_thinking(model: &VaModel) -> VaOptOverlay {
+    let tokens: i64 = va_min(16000, model.limit_output - 1);
+    if tokens < 1024 {
+        return VaOptOverlay { has: false, overlay: va_no_overlay() };
+    };
+    return VaOptOverlay { has: true, overlay: va_thinking_budget(tokens) };
+}
+
+// ---------- effort spells ----------
+
+fn va_overlay_copy_into(out: &VaOverlay, src: &VaOverlay) {
+    out.has_settings = src.has_settings;
+    out.settings = json_t_clone(&src.settings);
+    out.has_body = src.has_body;
+    out.body = json_t_clone(&src.body);
+}
+
+fn va_spell_into(out: &VaOverlay, spell_id: i64, model: &VaModel, effort: Str) {
+    if spell_id <= 6 {
+        va_spell_a(out, spell_id, effort);
+    } else if spell_id <= 11 {
+        va_spell_b(out, spell_id, model, effort);
+    } else {
+        va_spell_c(out, spell_id, model, effort);
+    };
+}
+
+fn va_spell_a(out: &VaOverlay, spell_id: i64, effort: Str) {
+    if spell_id == 0 {
+        va_set_settings(out, va_obj1("reasoningEffort", va_jstr(effort)));
+    } else if spell_id == 1 {
+        va_set_settings(out, va_obj3("reasoningEffort", va_jstr(effort), "reasoningSummary", va_jstr(va_s("auto")), "include", va_encrypted_reasoning()));
+    } else if spell_id == 2 {
+        va_set_settings(out, va_obj2("thinkingLevel", va_jstr(effort), "thinkingSummaries", va_jstr(va_s("auto"))));
+    } else if spell_id == 3 {
+        va_set_settings(out, va_obj1("generation_config", va_obj1("thinking_level", va_jstr(effort))));
+    } else if spell_id == 5 {
+        va_spell_5(out, effort);
+    } else {
+        va_spell_6(out, effort);
+    };
+}
+
+fn va_spell_5(out: &VaOverlay, effort: Str) {
+    if str_equal(effort, va_s("none")) {
+        va_set_body(out, va_obj1("thinking", va_obj1("type", va_jstr(va_s("disabled")))));
+    } else {
+        let a: VaOverlay = va_reasoning_effort(effort);
+        let b: VaOverlay = va_thinking_body("enabled");
+        let merged: VaOverlay = va_merge_overlay(&a, &b);
+        va_overlay_copy_into(out, &merged);
+    };
+}
+
+fn va_spell_6(out: &VaOverlay, effort: Str) {
+    let f: Vec<JsonTField> = Vec::new();
+    if str_equal(effort, va_s("none")) {
+        va_fpush(&f, va_s("thinking"), va_jbool(false));
+    } else {
+        va_fpush(&f, va_s("thinking"), va_jbool(true));
+        va_fpush(&f, va_s("reasoning_effort"), va_jstr(effort));
+    };
+    va_set_body(out, va_obj1("chat_template_kwargs", JsonT::JObject(f)));
+}
+
+fn va_spell_b(out: &VaOverlay, spell_id: i64, model: &VaModel, effort: Str) {
+    if spell_id == 7 {
+        if str_equal(effort, va_s("none")) {
+            va_set_body(out, va_obj1("chat_template_kwargs", va_obj2("enable_thinking", va_jbool(false), "thinking", va_jbool(false))));
+        } else {
+            va_set_settings(out, va_obj1("reasoningEffort", va_jstr(effort)));
+        };
+    } else if spell_id == 8 {
+        let merged: VaOverlay = va_baseten_spell(model, effort);
+        va_overlay_copy_into(out, &merged);
+    } else if spell_id == 9 {
+        if str_equal(effort, va_s("none")) {
+            va_set_settings(out, va_obj1("enableThinking", va_jbool(false)));
+        } else {
+            va_set_settings(out, va_obj2("enableThinking", va_jbool(true), "reasoningEffort", va_jstr(effort)));
+        };
+    } else if spell_id == 10 {
+        if str_equal(effort, va_s("none")) || str_equal(effort, va_s("minimal")) {
+            va_set_settings(out, va_thinking_obj(va_s("disabled"), Vec::new()));
+        } else {
+            va_set_settings(out, va_obj2("thinking", va_obj2("type", va_jstr(va_s("enabled")), "clear_thinking", va_jbool(false)), "reasoningEffort", va_jstr(effort)));
+        };
+    } else {
+        va_set_settings(out, va_obj1("effort", va_jstr(effort)));
+    };
+}
+
+fn va_spell_c(out: &VaOverlay, spell_id: i64, model: &VaModel, effort: Str) {
+    if spell_id == 12 {
+        va_spell_12(out, effort);
+    } else if spell_id == 13 {
+        va_spell_13(out, effort);
+    } else if spell_id == 14 {
+        va_set_settings(out, va_obj1("thinkingConfig", va_obj2("includeThoughts", va_jbool(true), "thinkingLevel", va_jstr(effort))));
+    } else if spell_id == 15 {
+        va_set_settings(out, va_obj1("reasoning", va_obj1("effort", va_jstr(effort))));
+    } else if spell_id == 16 {
+        let merged: VaOverlay = va_bedrock_spell(model, effort);
+        va_overlay_copy_into(out, &merged);
+    } else {
+        let merged: VaOverlay = va_sap_spell(model, effort);
+        va_overlay_copy_into(out, &merged);
+    };
+}
+
+fn va_spell_12(out: &VaOverlay, effort: Str) {
+    if str_equal(effort, va_s("none")) {
+        va_set_settings(out, va_thinking_obj(va_s("disabled"), Vec::new()));
+    } else {
+        let a: VaOverlay = va_thinking0("enabled");
+        let b: VaOverlay = va_settings_overlay(va_obj1("effort", va_jstr(effort)));
+        let merged: VaOverlay = va_merge_overlay(&a, &b);
+        va_overlay_copy_into(out, &merged);
+    };
+}
+
+fn va_spell_13(out: &VaOverlay, effort: Str) {
+    let type_: Str = va_s("enabled");
+    if str_equal(effort, va_s("none")) || str_equal(effort, va_s("minimal")) {
+        type_ = va_s("disabled");
+    };
+    let a: VaOverlay = va_thinking(type_, Vec::new());
+    let b: VaOverlay = va_settings_overlay(va_obj1("effort", va_jstr(effort)));
+    let merged: VaOverlay = va_merge_overlay(&a, &b);
+    va_overlay_copy_into(out, &merged);
+}
+
+fn va_workers_template(enabled: bool) -> VaOverlay {
+    return va_body_overlay(va_obj1("chat_template_kwargs", va_obj2("enable_thinking", va_jbool(enabled), "thinking", va_jbool(enabled))));
+}
+
+fn va_baseten_template(enable: bool) -> VaOverlay {
+    return va_body_overlay(va_obj1("chat_template_args", va_obj1("enable_thinking", va_jbool(enable))));
+}
+
+fn va_baseten_spell(model: &VaModel, effort: Str) -> VaOverlay {
+    let id: Str = va_lower(va_model_id(model));
+    let glm: bool = va_contains(id, va_s("glm-5.2")) || va_contains(id, va_s("glm-5-2")) || va_contains(id, va_s("glm-5p2"));
+    let overlay: VaOverlay = va_reasoning_effort(effort);
+    if glm {
+        let t: VaOverlay = va_baseten_template(str_equal(effort, va_s("none")) == false);
+        overlay = va_merge_overlay(&overlay, &t);
+    };
+    if va_contains(id, va_s("deepseek-v4-pro-0813")) && str_equal(effort, va_s("none")) == false {
+        let t: VaOverlay = va_thinking_body("enabled");
+        overlay = va_merge_overlay(&overlay, &t);
+    };
+    return overlay;
+}
+
+fn va_bedrock_fields(fields: Vec<JsonTField>) -> VaOverlay {
+    return va_body_overlay(va_obj1("additionalModelRequestFields", JsonT::JObject(fields)));
+}
+
+fn va_bedrock_spell(model: &VaModel, effort: Str) -> VaOverlay {
+    let id: Str = va_model_id(model);
+    if va_contains(id, va_s("anthropic")) {
+        let fields: Vec<JsonTField> = Vec::new();
+        let info: VaClaudeInfo = va_claude_info(model);
+        if info.manual == false {
+            va_fpush(&fields, va_s("thinking"), va_adaptive_thinking());
+        };
+        va_fpush(&fields, va_s("output_config"), va_obj1("effort", va_jstr(effort)));
+        return va_bedrock_fields(fields);
+    };
+    if va_contains(id, va_s("openai.gpt-oss")) {
+        let fields: Vec<JsonTField> = Vec::new();
+        va_fpush(&fields, va_s("reasoning_effort"), va_jstr(effort));
+        return va_bedrock_fields(fields);
+    };
+    if va_contains(id, va_s("openai.")) || va_contains(id, va_s("xai.")) {
+        let fields: Vec<JsonTField> = Vec::new();
+        va_fpush(&fields, va_s("reasoning"), va_obj1("effort", va_jstr(effort)));
+        return va_bedrock_fields(fields);
+    };
+    let fields: Vec<JsonTField> = Vec::new();
+    va_fpush(&fields, va_s("reasoningConfig"), va_obj2("type", va_jstr(va_s("enabled")), "maxReasoningEffort", va_jstr(effort)));
+    return va_bedrock_fields(fields);
+}
+
+fn va_sap_spell_anthropic(model: &VaModel, effort: Str) -> VaOverlay {
+    let fields: Vec<JsonTField> = Vec::new();
+    let info: VaClaudeInfo = va_claude_info(model);
+    if info.manual == false {
+        va_fpush(&fields, va_s("thinking"), va_adaptive_thinking());
+    };
+    va_fpush(&fields, va_s("output_config"), va_obj1("effort", va_jstr(effort)));
+    return va_sap(va_obj1("additionalModelRequestFields", JsonT::JObject(fields)));
+}
+
+fn va_sap_spell(model: &VaModel, effort: Str) -> VaOverlay {
+    let id: Str = va_model_id(model);
+    if va_contains(id, va_s("anthropic")) {
+        return va_sap_spell_anthropic(model, effort);
+    };
+    if va_contains(id, va_s("gemini")) {
+        return va_sap(va_obj1("thinkingConfig", va_obj2("includeThoughts", va_jbool(true), "thinkingLevel", va_jstr(effort))));
+    };
+    if va_contains(id, va_s("amazon--nova")) {
+        return va_sap(va_obj1("additionalModelRequestFields", va_obj1("output_config", va_obj1("effort", va_jstr(effort)))));
+    };
+    return va_sap(va_obj1("reasoning_effort", va_jstr(effort)));
+}
+
+fn va_efforts_or(model: &VaModel, support: &VaSupport, defaults: Vec<Str>, spell_id: i64) -> Vec<VaVariant> {
+    let values: Vec<Str> = va_values_or(support, defaults);
+    return va_efforts(model, &values, spell_id);
+}
+
+fn va_efforts(model: &VaModel, values: &Vec<Str>, spell_id: i64) -> Vec<VaVariant> {
+    let out: Vec<VaVariant> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        va_push_effort(&out, model, values[i], spell_id);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn va_push_effort(out: &Vec<VaVariant>, model: &VaModel, effort: Str, spell_id: i64) {
+    let overlay: VaOverlay = va_no_overlay();
+    va_spell_into(&overlay, spell_id, model, effort);
+    out.push(va_variant(effort, overlay));
+}
+
+fn va_str_list2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(va_s(a));
+    out.push(va_s(b));
+    return out;
+}
+
+fn va_str_list3(a: string, b: string, c: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(va_s(a));
+    out.push(va_s(b));
+    out.push(va_s(c));
+    return out;
+}
+
+fn va_all_toggle(supports: &Vec<VaSupport>) -> bool {
+    let i: i64 = 0;
+    while i < len(supports) {
+        if supports[i].kind != 1 {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn va_is_effort_none(support: &VaSupport) -> bool {
+    return support.kind == 0 && support.has_values == false;
+}
+
+// ---------- protocols ----------
+
+fn va_p_openai_chat(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_efforts_default(), 0);
+    };
+    return Vec::new();
+}
+
+fn va_p_vertex_chat(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 1 {
+        if va_contains(va_lower(va_model_id(model)), va_s("deepseek")) {
+            return va_template_toggle(va_s("thinking"));
+        };
+        return va_template_toggle(va_s("enable_thinking"));
+    };
+    return va_p_openai_chat(model, support);
+}
+
+fn va_p_openai_responses(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 0 {
+        let defaults: Vec<Str> = Vec::new();
+        defaults.push(va_s("none"));
+        defaults.push(va_s("minimal"));
+        defaults.push(va_s("low"));
+        defaults.push(va_s("medium"));
+        defaults.push(va_s("high"));
+        defaults.push(va_s("xhigh"));
+        return va_efforts_or(model, support, defaults, 1);
+    };
+    return Vec::new();
+}
+
+fn va_p_open_responses(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_efforts_default(), 1);
+    };
+    return Vec::new();
+}
+
+fn va_p_google_interactions(model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if support.kind == 1 && va_all_toggle(supports) {
+        return va_toggle(va_settings_overlay(va_obj1("thinkingLevel", va_jstr(va_s("minimal")))), va_settings_overlay(va_obj2("thinkingLevel", va_jstr(va_s("high")), "thinkingSummaries", va_jstr(va_s("auto")))));
+    };
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_efforts_default(), 2);
+    };
+    return Vec::new();
+}
+
+fn va_p_google_interactions_images(model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if support.kind == 1 && va_all_toggle(supports) {
+        return va_toggle(va_settings_overlay(va_obj1("generation_config", va_obj1("thinking_level", va_jstr(va_s("minimal"))))), va_settings_overlay(va_obj1("generation_config", va_obj1("thinking_level", va_jstr(va_s("high"))))));
+    };
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_efforts_default(), 3);
+    };
+    return Vec::new();
+}
+
+fn va_anthropic_defaults(info: &VaClaudeInfo) -> Vec<Str> {
+    let defaults: Vec<Str> = va_efforts_default();
+    if info.major == 4 && info.minor == 6 {
+        defaults.push(va_s("max"));
+    } else {
+        defaults.push(va_s("xhigh"));
+        defaults.push(va_s("max"));
+    };
+    return defaults;
+}
+
+fn va_anthropic_push(out: &Vec<VaVariant>, enabled: &VaOverlay, effort: Str) {
+    let overlay: VaOverlay = va_no_overlay();
+    if str_equal(effort, va_s("none")) {
+        va_set_settings(&overlay, va_thinking_obj(va_s("disabled"), Vec::new()));
+    } else {
+        va_anthropic_merge_into(&overlay, enabled, effort);
+    };
+    out.push(va_variant(effort, overlay));
+}
+
+fn va_anthropic_merge_into(out: &VaOverlay, enabled: &VaOverlay, effort: Str) {
+    let b: VaOverlay = va_settings_overlay(va_obj1("effort", va_jstr(effort)));
+    let merged: VaOverlay = va_merge_overlay(enabled, &b);
+    va_overlay_copy_into(out, &merged);
+}
+
+fn va_anthropic_enabled(model: &VaModel, opus45: bool) -> VaOptOverlay {
+    if opus45 {
+        return va_manual_thinking(model);
+    };
+    return VaOptOverlay { has: true, overlay: va_settings_overlay(va_obj1("thinking", va_adaptive_thinking())) };
+}
+
+fn va_anthropic_effort(model: &VaModel, support: &VaSupport, info: &VaClaudeInfo, opus45: bool) -> Vec<VaVariant> {
+    if info.manual && opus45 == false {
+        let budget: VaSupport = va_budget_support(true, 1024, false, 0);
+        return va_budgets(model, &budget, 0, true, 32000);
+    };
+    let enabled: VaOptOverlay = va_anthropic_enabled(model, opus45);
+    if enabled.has == false {
+        return Vec::new();
+    };
+    let values: Vec<Str> = va_values_or(support, va_anthropic_defaults(info));
+    let out: Vec<VaVariant> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        if info.always && str_equal(values[i], va_s("none")) {
+            i = i + 1;
+            continue;
+        };
+        va_anthropic_push(&out, &enabled.overlay, values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn va_anthropic_toggle(model: &VaModel, info: &VaClaudeInfo) -> Vec<VaVariant> {
+    if info.always {
+        return Vec::new();
+    };
+    let enabled: VaOptOverlay = va_anthropic_enabled(model, info.manual);
+    if enabled.has == false {
+        return Vec::new();
+    };
+    return va_toggle(va_thinking0("disabled"), enabled.overlay);
+}
+
+fn va_p_anthropic_messages(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let info: VaClaudeInfo = va_claude_info(model);
+    let opus45: bool = info.has_family && str_equal(info.family, va_s("opus")) && info.major == 4 && info.minor == 5;
+    if support.kind == 0 {
+        return va_anthropic_effort(model, support, &info, opus45);
+    };
+    if support.kind == 1 {
+        return va_anthropic_toggle(model, &info);
+    };
+    return va_budgets(model, support, 0, true, 32000);
+}
+
+fn va_p_cloudflare(model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    let id: Str = va_model_id(model);
+    if va_starts_with(id, va_s("openai/")) {
+        return va_p_openai_responses(model, support);
+    };
+    if va_starts_with(id, va_s("anthropic/")) {
+        return va_p_anthropic_messages(model, support);
+    };
+    return va_p_openai_chat(model, support);
+}
+
+fn va_p_deepseek_chat(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_str_list3("low", "high", "max"), 5);
+    };
+    if support.kind == 1 {
+        return va_toggle(va_thinking_body("disabled"), va_thinking_body("enabled"));
+    };
+    return Vec::new();
+}
+
+fn va_nvidia_deepseek(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 1 {
+        return va_template_toggle(va_s("thinking"));
+    };
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_str_list3("none", "high", "max"), 6);
+    };
+    return Vec::new();
+}
+
+fn va_nvidia_kimi_k3(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 1 {
+        return va_template_toggle(va_s("thinking"));
+    };
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_str_list3("low", "high", "max"), 0);
+    };
+    return Vec::new();
+}
+
+fn va_nvidia_minimax() -> Vec<VaVariant> {
+    let off_f: Vec<JsonTField> = Vec::new();
+    va_fpush(&off_f, va_s("thinking_mode"), va_jstr(va_s("disabled")));
+    let on_f: Vec<JsonTField> = Vec::new();
+    va_fpush(&on_f, va_s("thinking_mode"), va_jstr(va_s("enabled")));
+    return va_toggle(va_chat_template(off_f), va_chat_template(on_f));
+}
+
+fn va_nvidia_glm() -> Vec<VaVariant> {
+    let off_f: Vec<JsonTField> = Vec::new();
+    va_fpush(&off_f, va_s("enable_thinking"), va_jbool(false));
+    let on_f: Vec<JsonTField> = Vec::new();
+    va_fpush(&on_f, va_s("enable_thinking"), va_jbool(true));
+    va_fpush(&on_f, va_s("clear_thinking"), va_jbool(false));
+    return va_toggle(va_chat_template(off_f), va_chat_template(on_f));
+}
+
+fn va_nvidia_toggle_only(id: Str) -> bool {
+    return va_contains(id, va_s("qwen")) || va_contains(id, va_s("gemma")) || va_contains(id, va_s("nemotron"));
+}
+
+fn va_nvidia_fallback(model: &VaModel, support: &VaSupport, id: Str) -> Vec<VaVariant> {
+    let toggle_only: bool = va_nvidia_toggle_only(id);
+    if support.kind == 0 {
+        if toggle_only && support.has_values == false {
+            return va_template_toggle(va_s("enable_thinking"));
+        };
+        return va_p_openai_chat(model, support);
+    };
+    if support.kind == 1 {
+        return va_template_toggle(va_s("enable_thinking"));
+    };
+    return va_budgets(model, support, 1, false, 0);
+}
+
+fn va_nvidia_a(model: &VaModel, support: &VaSupport, id: Str) -> Vec<VaVariant> {
+    if va_contains(id, va_s("deepseek-v4")) {
+        return va_nvidia_deepseek(model, support);
+    };
+    if va_contains(id, va_s("kimi-k2.6")) || va_contains(id, va_s("kimi-k2-6")) {
+        return va_template_toggle(va_s("thinking"));
+    };
+    return va_nvidia_kimi_k3(model, support);
+}
+
+fn va_nvidia_b(model: &VaModel, support: &VaSupport, id: Str) -> Vec<VaVariant> {
+    if va_contains(id, va_s("minimax-m3")) {
+        return va_nvidia_minimax();
+    };
+    if va_contains(id, va_s("glm")) {
+        return va_nvidia_glm();
+    };
+    return va_nvidia_fallback(model, support, id);
+}
+
+fn va_p_nvidia_chat(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let id: Str = va_lower(va_model_id(model));
+    if va_contains(id, va_s("deepseek-v4")) || va_contains(id, va_s("kimi-k2.6")) || va_contains(id, va_s("kimi-k2-6")) || va_contains(id, va_s("kimi-k3")) {
+        return va_nvidia_a(model, support, id);
+    };
+    return va_nvidia_b(model, support, id);
+}
+
+fn va_p_workers_ai(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_efforts_default(), 7);
+    };
+    if support.kind == 1 {
+        return va_toggle(va_workers_template(false), va_workers_template(true));
+    };
+    return Vec::new();
+}
+
+fn va_p_baseten(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_efforts_default(), 8);
+    };
+    if support.kind == 1 {
+        return va_toggle(va_baseten_template(false), va_baseten_template(true));
+    };
+    return Vec::new();
+}
+
+fn va_deepinfra_kimi(id: Str) -> bool {
+    return va_contains(id, va_s("kimi-k2.7-code")) || va_contains(id, va_s("kimi-k2-7-code")) || va_contains(id, va_s("kimik2.7-code")) || va_contains(id, va_s("kimik2-7-code")) || va_contains(id, va_s("kimi.k2.7-code")) || va_contains(id, va_s("kimi.k2-7-code"));
+}
+
+fn va_p_deepinfra(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let id: Str = va_lower(va_model_id(model));
+    let kimi: bool = va_deepinfra_kimi(id);
+    if kimi {
+        return Vec::new();
+    };
+    if support.kind == 0 {
+        return va_p_openai_chat(model, support);
+    };
+    if support.kind == 1 {
+        return va_deepinfra_toggle();
+    };
+    return Vec::new();
+}
+
+fn va_deepinfra_toggle() -> Vec<VaVariant> {
+    return va_toggle(va_body_overlay(va_obj1("reasoning", va_obj1("enabled", va_jbool(false)))), va_body_overlay(va_obj1("reasoning", va_obj1("enabled", va_jbool(true)))));
+}
+
+fn va_p_openai_compatible(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if str_equal(model.provider_id, va_s("nvidia")) {
+        return va_p_nvidia_chat(model, support);
+    };
+    return va_p_openai_chat(model, support);
+}
+
+fn va_p_venice(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_efforts_default(), 0);
+    };
+    if support.kind == 1 {
+        return va_toggle(va_reasoning_enabled(false), va_reasoning_enabled(true));
+    };
+    return Vec::new();
+}
+
+fn va_moonshot_toggleable(id: Str) -> bool {
+    return va_contains(id, va_s("k2.5")) || va_contains(id, va_s("k2-5")) || va_contains(id, va_s("k2.6")) || va_contains(id, va_s("k2-6"));
+}
+
+fn va_moonshot_fixed(id: Str) -> bool {
+    return va_contains(id, va_s("k2-thinking")) || va_contains(id, va_s("k2.7-code")) || va_contains(id, va_s("k2-7-code"));
+}
+
+fn va_p_moonshot_chat(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let id: Str = va_lower(va_model_id(model));
+    let toggleable: bool = va_moonshot_toggleable(id);
+    let fixed: bool = va_moonshot_fixed(id);
+    if fixed {
+        return Vec::new();
+    };
+    if toggleable {
+        return va_moonshot_toggleable_run(support);
+    };
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_str_list3("low", "high", "max"), 0);
+    };
+    return Vec::new();
+}
+
+fn va_moonshot_toggleable_run(support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 1 || va_is_effort_none(support) {
+        return va_toggle(va_thinking0("disabled"), va_thinking0("enabled"));
+    };
+    return Vec::new();
+}
+
+fn va_alibaba_fixed(id: Str) -> bool {
+    return va_contains(id, va_s("-thinking")) || va_contains(id, va_s("qwq")) || va_contains(id, va_s("deepseek-r1")) || va_contains(id, va_s("minimax-m2"));
+}
+
+fn va_alibaba_defaults(id: Str) -> Vec<Str> {
+    if va_contains(id, va_s("glm")) || va_contains(id, va_s("deepseek")) {
+        return va_str_list2("high", "max");
+    };
+    return va_str_list3("low", "medium", "xhigh");
+}
+
+fn va_p_alibaba_chat(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let id: Str = va_lower(va_model_id(model));
+    if support.kind == 0 {
+        return va_alibaba_chat_effort(model, support, id);
+    };
+    if support.kind == 1 {
+        return va_alibaba_toggle();
+    };
+    return va_budgets(model, support, 2, true, 64000);
+}
+
+fn va_alibaba_chat_effort(model: &VaModel, support: &VaSupport, id: Str) -> Vec<VaVariant> {
+    if va_alibaba_fixed(id) && support.has_values == false {
+        return Vec::new();
+    };
+    return va_efforts_or(model, support, va_alibaba_defaults(id), 9);
+}
+
+fn va_alibaba_toggle() -> Vec<VaVariant> {
+    return va_toggle(va_enable_thinking(false), va_enable_thinking(true));
+}
+
+struct VaGlmVersion {
+    found: bool,
+    major: i64,
+    minor: i64,
+}
+
+fn va_glm_version(id: Str) -> VaGlmVersion {
+    let length: i64 = id.len as i64;
+    let i: i64 = 0;
+    while i + 3 <= length {
+        if str_equal(str_sub(id, i as u64, 3), va_s("glm")) == false {
+            i = i + 1;
+            continue;
+        };
+        let start: i64 = i + 3;
+        if start < length && str_byte(id, start as u64) == 45 {
+            start = i + 4;
+        };
+        let d: VaDigits = va_parse_digits(id, start);
+        if d.ok == false {
+            i = i + 1;
+            continue;
+        };
+        let minor: i64 = 0;
+        if d.stop < length {
+            let b: i64 = str_byte(id, d.stop as u64);
+            if b == 46 || b == 45 || b == 112 {
+                let md: VaDigits = va_parse_digits(id, d.stop + 1);
+                if md.ok {
+                    minor = md.value;
+                };
+            };
+        };
+        return VaGlmVersion { found: true, major: d.value, minor: minor };
+    }
+    return VaGlmVersion { found: false, major: 0, minor: 0 };
+}
+
+fn va_p_zai_chat(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let id: Str = va_lower(va_model_id(model));
+    let version: VaGlmVersion = va_glm_version(id);
+    let coding: bool = model.has_package && va_contains(model.package, va_s("zai-coding-plan"));
+    let latest: bool = coding || version.found == false || version.major > 5 || (version.major == 5 && version.minor >= 3);
+    let effort: bool = version.major == 5 && version.minor == 2;
+    if support.kind == 1 || (latest == false && effort == false && va_is_effort_none(support)) {
+        return va_zai_toggle(latest);
+    };
+    if support.kind == 0 {
+        let defaults: Vec<Str> = va_str_list2("high", "max");
+        if latest {
+            defaults = va_str_list3("low", "high", "max");
+        };
+        return va_efforts_or(model, support, defaults, 10);
+    };
+    return Vec::new();
+}
+
+fn va_zai_toggle(latest: bool) -> Vec<VaVariant> {
+    if latest {
+        return Vec::new();
+    };
+    let extra: Vec<JsonTField> = Vec::new();
+    va_fpush(&extra, va_s("clear_thinking"), va_jbool(false));
+    return va_toggle(va_thinking0("disabled"), va_thinking(va_s("enabled"), extra));
+}
+
+fn va_p_minimax_messages(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let id: Str = va_lower(va_model_id(model));
+    let m2: bool = va_minimax_m2(id, va_s("minimax-m2")) || va_minimax_m2(id, va_s("minimaxm2")) || va_minimax_m2(id, va_s("minimax.m2"));
+    if m2 {
+        return Vec::new();
+    };
+    let configurable: bool = support.kind == 1 || va_is_effort_none(support);
+    if configurable == false {
+        return Vec::new();
+    };
+    return va_toggle(va_thinking0("disabled"), va_thinking0("adaptive"));
+}
+
+fn va_minimax_m2(id: Str, prefix: Str) -> bool {
+    let length: i64 = id.len as i64;
+    let plen: i64 = prefix.len as i64;
+    let i: i64 = 0;
+    while i + plen <= length {
+        if str_equal(str_sub(id, i as u64, plen as u64), prefix) {
+            let after: i64 = i + plen;
+            if after >= length {
+                return true;
+            };
+            let b: i64 = str_byte(id, after as u64);
+            return b == 46 || b == 45;
+        };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn va_p_moonshot_messages(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let id: Str = va_lower(va_model_id(model));
+    let k2: bool = va_contains(id, va_s("kimi-k2")) || va_contains(id, va_s("kimik2")) || va_contains(id, va_s("kimi.k2"));
+    if support.kind == 0 && k2 == false {
+        return va_efforts_or(model, support, va_str_list3("low", "high", "max"), 11);
+    };
+    return Vec::new();
+}
+
+fn va_p_alibaba_messages(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let id: Str = va_lower(va_model_id(model));
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_alibaba_defaults(id), 12);
+    };
+    if support.kind == 1 {
+        return va_toggle(va_thinking0("disabled"), va_thinking0("enabled"));
+    };
+    return va_budgets(model, support, 0, true, 64000);
+}
+
+fn va_zai_forced(id: Str) -> bool {
+    return va_contains(id, va_s("glm-5.3")) || va_contains(id, va_s("glm-5-3")) || va_contains(id, va_s("glm-5p3"));
+}
+
+fn va_p_zai_messages(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let id: Str = va_lower(va_model_id(model));
+    let forced: bool = va_zai_forced(id);
+    if support.kind == 0 {
+        let defaults: Vec<Str> = va_str_list2("high", "max");
+        if forced {
+            defaults = va_str_list3("low", "high", "max");
+        };
+        return va_efforts_or(model, support, defaults, 13);
+    };
+    if support.kind == 1 {
+        return va_zai_messages_toggle(forced);
+    };
+    return Vec::new();
+}
+
+fn va_zai_messages_toggle(forced: bool) -> Vec<VaVariant> {
+    if forced {
+        return Vec::new();
+    };
+    return va_toggle(va_thinking0("disabled"), va_thinking0("enabled"));
+}
+
+fn va_p_gemini(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_efforts_default(), 14);
+    };
+    if support.kind == 1 {
+        return va_toggle(va_settings_overlay(va_obj1("thinkingConfig", va_obj2("includeThoughts", va_jbool(false), "thinkingBudget", va_jint(0)))), va_settings_overlay(va_obj1("thinkingConfig", va_obj2("includeThoughts", va_jbool(true), "thinkingBudget", va_jint(0 - 1)))));
+    };
+    return va_budgets(model, support, 4, false, 0);
+}
+
+fn va_p_openrouter(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_efforts_default(), 15);
+    };
+    if support.kind == 1 {
+        return va_toggle(va_reasoning_enabled(false), va_reasoning_enabled(true));
+    };
+    return va_budgets(model, support, 5, false, 0);
+}
+
+fn va_bedrock_toggle_claude() -> Vec<VaVariant> {
+    let off_f: Vec<JsonTField> = Vec::new();
+    va_fpush(&off_f, va_s("thinking"), va_obj1("type", va_jstr(va_s("disabled"))));
+    let on_f: Vec<JsonTField> = Vec::new();
+    va_fpush(&on_f, va_s("thinking"), va_adaptive_thinking());
+    return va_toggle(va_bedrock_fields(off_f), va_bedrock_fields(on_f));
+}
+
+fn va_bedrock_toggle_other() -> Vec<VaVariant> {
+    let off_f: Vec<JsonTField> = Vec::new();
+    va_fpush(&off_f, va_s("reasoningConfig"), va_obj1("type", va_jstr(va_s("disabled"))));
+    let on_f: Vec<JsonTField> = Vec::new();
+    va_fpush(&on_f, va_s("reasoningConfig"), va_obj1("type", va_jstr(va_s("enabled"))));
+    return va_toggle(va_bedrock_fields(off_f), va_bedrock_fields(on_f));
+}
+
+fn va_p_bedrock(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let id: Str = va_model_id(model);
+    let claude: bool = va_contains(id, va_s("anthropic"));
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_efforts_default(), 16);
+    };
+    if support.kind == 1 {
+        if claude {
+            return va_bedrock_toggle_claude();
+        };
+        return va_bedrock_toggle_other();
+    };
+    return va_bedrock_budget(model, support, claude);
+}
+
+fn va_bedrock_budget(model: &VaModel, support: &VaSupport, claude: bool) -> Vec<VaVariant> {
+    let ceiling: i64 = model.limit_output;
+    if claude {
+        ceiling = 32000;
+    };
+    return va_budgets(model, support, 6, true, ceiling);
+}
+
+fn va_p_cohere(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 1 {
+        return va_toggle(va_thinking0("disabled"), va_thinking0("enabled"));
+    };
+    if support.kind == 2 {
+        return va_budgets(model, support, 7, false, 0);
+    };
+    return Vec::new();
+}
+
+fn va_p_vercel_chat(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if support.kind == 0 {
+        return va_p_openai_chat(model, support);
+    };
+    if support.kind == 1 {
+        return va_toggle(va_thinking0("disabled"), va_thinking0("adaptive"));
+    };
+    let ceiling: i64 = model.limit_output;
+    if va_starts_with(va_model_id(model), va_s("alibaba/")) {
+        ceiling = 64000;
+    };
+    return va_budgets(model, support, 0, true, ceiling);
+}
+
+fn va_p_vercel_messages(model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if va_starts_with(va_model_id(model), va_s("anthropic/")) {
+        return va_p_anthropic_messages(model, support);
+    };
+    return va_p_vercel_chat(model, support);
+}
+
+fn va_p_vercel_gateway(model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    let id: Str = va_model_id(model);
+    if va_starts_with(id, va_s("openai/gpt-")) {
+        return va_p_openai_responses(model, support);
+    };
+    if va_starts_with(id, va_s("spacexai/grok-")) {
+        return va_p_open_responses(model, support);
+    };
+    return va_p_vercel_messages(model, support, supports);
+}
+
+fn va_p_vercel_responses(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    if va_starts_with(va_model_id(model), va_s("openai/gpt-")) {
+        return va_p_openai_responses(model, support);
+    };
+    return va_p_open_responses(model, support);
+}
+
+fn va_p_sap(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let id: Str = va_model_id(model);
+    if support.kind == 0 {
+        return va_efforts_or(model, support, va_efforts_default(), 17);
+    };
+    if support.kind == 1 {
+        return va_sap_toggle(id);
+    };
+    return va_sap_budget(model, support, id);
+}
+
+fn va_sap_budget(model: &VaModel, support: &VaSupport, id: Str) -> Vec<VaVariant> {
+    if va_contains(id, va_s("anthropic")) {
+        return va_budgets(model, support, 8, true, 32000);
+    };
+    if va_contains(id, va_s("gemini")) {
+        return va_budgets(model, support, 9, false, 0);
+    };
+    if va_contains(id, va_s("cohere")) {
+        return va_budgets(model, support, 10, false, 0);
+    };
+    return Vec::new();
+}
+
+fn va_sap_toggle_gemini() -> Vec<VaVariant> {
+    return va_toggle(va_sap(va_obj1("thinkingConfig", va_obj2("includeThoughts", va_jbool(false), "thinkingBudget", va_jint(0)))), va_sap(va_obj1("thinkingConfig", va_obj2("includeThoughts", va_jbool(true), "thinkingBudget", va_jint(0 - 1)))));
+}
+
+fn va_sap_toggle_cohere() -> Vec<VaVariant> {
+    return va_toggle(va_sap(va_obj1("thinking", va_obj1("type", va_jstr(va_s("disabled"))))), va_sap(va_obj1("thinking", va_obj1("type", va_jstr(va_s("enabled"))))));
+}
+
+fn va_sap_toggle_nova() -> Vec<VaVariant> {
+    return va_toggle(va_sap(va_obj1("additionalModelRequestFields", va_obj1("thinking", va_obj1("type", va_jstr(va_s("disabled")))))), va_sap(va_obj1("additionalModelRequestFields", va_obj1("thinking", va_obj1("type", va_jstr(va_s("enabled")))))));
+}
+
+fn va_sap_toggle_anthropic() -> Vec<VaVariant> {
+    return va_toggle(va_sap(va_obj1("additionalModelRequestFields", va_obj1("thinking", va_obj1("type", va_jstr(va_s("disabled")))))), va_sap(va_obj1("additionalModelRequestFields", va_obj1("thinking", va_adaptive_thinking()))));
+}
+
+fn va_sap_toggle_a(id: Str) -> Vec<VaVariant> {
+    if va_contains(id, va_s("gemini")) {
+        return va_sap_toggle_gemini();
+    };
+    return va_sap_toggle_cohere();
+}
+
+fn va_sap_toggle_b(id: Str) -> Vec<VaVariant> {
+    if va_contains(id, va_s("amazon--nova")) {
+        return va_sap_toggle_nova();
+    };
+    if va_contains(id, va_s("anthropic")) {
+        return va_sap_toggle_anthropic();
+    };
+    return Vec::new();
+}
+
+fn va_sap_toggle(id: Str) -> Vec<VaVariant> {
+    if va_contains(id, va_s("gemini")) || va_contains(id, va_s("cohere")) {
+        return va_sap_toggle_a(id);
+    };
+    return va_sap_toggle_b(id);
+}
+
+fn va_gitlab_push(out: &Vec<VaVariant>, effort: Str) {
+    let overlay: VaOverlay = va_no_overlay();
+    if str_equal(effort, va_s("none")) {
+        va_set_settings(&overlay, va_thinking_obj(va_s("disabled"), Vec::new()));
+    } else {
+        let extra: Vec<JsonTField> = Vec::new();
+        va_fpush(&extra, va_s("effort"), va_jstr(effort));
+        va_set_settings(&overlay, va_thinking_obj(va_s("adaptive"), extra));
+    };
+    out.push(va_variant(effort, overlay));
+}
+
+fn va_gitlab_effort(model: &VaModel, support: &VaSupport, info: &VaClaudeInfo) -> Vec<VaVariant> {
+    if info.manual {
+        let budget: VaSupport = va_budget_support(true, 1024, false, 0);
+        return va_budgets(model, &budget, 0, true, 32000);
+    };
+    let values: Vec<Str> = va_values_or(support, va_anthropic_defaults(info));
+    let out: Vec<VaVariant> = Vec::new();
+    let i: i64 = 0;
+    while i < len(values) {
+        va_gitlab_push(&out, values[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn va_gitlab_enabled(model: &VaModel, manual: bool) -> VaOptOverlay {
+    if manual {
+        return va_manual_thinking(model);
+    };
+    return VaOptOverlay { has: true, overlay: va_thinking(va_s("adaptive"), va_gitlab_high_extra()) };
+}
+
+fn va_gitlab_toggle(model: &VaModel, info: &VaClaudeInfo) -> Vec<VaVariant> {
+    if info.always {
+        return Vec::new();
+    };
+    let enabled: VaOptOverlay = va_gitlab_enabled(model, info.manual);
+    if enabled.has == false {
+        return Vec::new();
+    };
+    return va_toggle(va_thinking0("disabled"), enabled.overlay);
+}
+
+fn va_p_gitlab_anthropic(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let info: VaClaudeInfo = va_claude_info(model);
+    if support.kind == 0 {
+        return va_gitlab_effort(model, support, &info);
+    };
+    if support.kind == 1 {
+        return va_gitlab_toggle(model, &info);
+    };
+    return va_budgets(model, support, 0, true, 32000);
+}
+
+fn va_gitlab_high_extra() -> Vec<JsonTField> {
+    let extra: Vec<JsonTField> = Vec::new();
+    va_fpush(&extra, va_s("effort"), va_jstr(va_s("high")));
+    return extra;
+}
+
+fn va_p_gitlab(model: &VaModel, support: &VaSupport) -> Vec<VaVariant> {
+    let id: Str = va_lower(va_model_id(model));
+    if va_starts_with(id, va_s("duo-workflow")) {
+        return Vec::new();
+    };
+    let info: VaClaudeInfo = va_claude_info(model);
+    if info.has_family {
+        return va_p_gitlab_anthropic(model, support);
+    };
+    return va_gitlab_fallback(model, support, id);
+}
+
+fn va_gitlab_fallback(model: &VaModel, support: &VaSupport, id: Str) -> Vec<VaVariant> {
+    if va_contains(id, va_s("gpt")) || va_contains(id, va_s("codex")) {
+        return va_p_openai_chat(model, support);
+    };
+    return Vec::new();
+}
+
+fn va_pr_0(protocol: i64, model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if protocol == 0 {
+        return va_p_openai_chat(model, support);
+    };
+    if protocol == 1 {
+        return va_p_openai_responses(model, support);
+    };
+    if protocol == 2 {
+        return va_p_anthropic_messages(model, support);
+    };
+    return va_p_gemini(model, support);
+}
+
+fn va_pr_1(protocol: i64, model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if protocol == 4 {
+        return va_p_google_interactions(model, support, supports);
+    };
+    if protocol == 5 {
+        return va_p_google_interactions_images(model, support, supports);
+    };
+    if protocol == 6 {
+        return va_p_bedrock(model, support);
+    };
+    return va_p_cohere(model, support);
+}
+
+fn va_pr_2(protocol: i64, model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if protocol == 8 {
+        return va_p_alibaba_chat(model, support);
+    };
+    if protocol == 9 {
+        return va_p_alibaba_messages(model, support);
+    };
+    if protocol == 10 {
+        return va_p_baseten(model, support);
+    };
+    return va_p_cloudflare(model, support, supports);
+}
+
+fn va_pr_3(protocol: i64, model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if protocol == 12 {
+        return va_p_workers_ai(model, support);
+    };
+    if protocol == 13 {
+        return va_p_deepinfra(model, support);
+    };
+    if protocol == 14 {
+        return va_p_deepseek_chat(model, support);
+    };
+    return va_p_open_responses(model, support);
+}
+
+fn va_pr_4(protocol: i64, model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if protocol == 16 {
+        return va_p_vertex_chat(model, support);
+    };
+    if protocol == 17 {
+        return va_p_minimax_messages(model, support);
+    };
+    if protocol == 18 {
+        return va_p_moonshot_chat(model, support);
+    };
+    return va_p_moonshot_messages(model, support);
+}
+
+fn va_pr_5(protocol: i64, model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if protocol == 20 {
+        return va_p_openai_compatible(model, support);
+    };
+    if protocol == 21 {
+        return va_p_openrouter(model, support);
+    };
+    if protocol == 22 {
+        return va_p_venice(model, support);
+    };
+    return va_p_vercel_chat(model, support);
+}
+
+fn va_pr_6(protocol: i64, model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if protocol == 24 {
+        return va_p_vercel_messages(model, support, supports);
+    };
+    if protocol == 25 {
+        return va_p_vercel_responses(model, support);
+    };
+    if protocol == 26 {
+        return va_p_zai_chat(model, support);
+    };
+    return va_p_zai_messages(model, support);
+}
+
+fn va_pr_7(protocol: i64, model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if protocol == 28 {
+        return va_p_vercel_gateway(model, support, supports);
+    };
+    if protocol == 29 {
+        return va_p_sap(model, support);
+    };
+    return va_p_gitlab(model, support);
+}
+
+fn va_pr_a(protocol: i64, model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if protocol <= 3 {
+        return va_pr_0(protocol, model, support, supports);
+    };
+    if protocol <= 7 {
+        return va_pr_1(protocol, model, support, supports);
+    };
+    if protocol <= 11 {
+        return va_pr_2(protocol, model, support, supports);
+    };
+    return va_pr_3(protocol, model, support, supports);
+}
+
+fn va_pr_b(protocol: i64, model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if protocol <= 19 {
+        return va_pr_4(protocol, model, support, supports);
+    };
+    if protocol <= 23 {
+        return va_pr_5(protocol, model, support, supports);
+    };
+    if protocol <= 27 {
+        return va_pr_6(protocol, model, support, supports);
+    };
+    return va_pr_7(protocol, model, support, supports);
+}
+
+fn va_protocol_run(protocol: i64, model: &VaModel, support: &VaSupport, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if protocol <= 15 {
+        return va_pr_a(protocol, model, support, supports);
+    };
+    return va_pr_b(protocol, model, support, supports);
+}
+
+// ---------- protocol tables ----------
+
+fn va_api_protocol(api: Str) -> i64 {
+    if str_equal(api, va_s("chat-completions")) {
+        return 0;
+    };
+    if str_equal(api, va_s("responses")) {
+        return 1;
+    };
+    if str_equal(api, va_s("messages")) {
+        return 2;
+    };
+    if str_equal(api, va_s("generate-content")) || str_equal(api, va_s("google-images")) {
+        return 3;
+    };
+    if str_equal(api, va_s("interactions")) {
+        return 4;
+    };
+    if str_equal(api, va_s("interactions-images")) {
+        return 5;
+    };
+    if str_equal(api, va_s("mistral-chat")) {
+        return 0;
+    };
+    if str_equal(api, va_s("converse")) {
+        return 6;
+    };
+    if str_equal(api, va_s("cohere-chat")) {
+        return 7;
+    };
+    return 0 - 1;
+}
+
+fn va_provider_api_protocol(key: Str) -> i64 {
+    if str_equal(key, va_s("alibaba:chat-completions")) {
+        return 8;
+    };
+    if str_equal(key, va_s("alibaba:messages")) {
+        return 9;
+    };
+    if str_equal(key, va_s("baseten:chat-completions")) {
+        return 10;
+    };
+    if str_equal(key, va_s("cloudflare-ai-gateway:chat-completions")) {
+        return 11;
+    };
+    if str_equal(key, va_s("cloudflare-workers-ai:chat-completions")) {
+        return 12;
+    };
+    if str_equal(key, va_s("deepinfra:chat-completions")) {
+        return 13;
+    };
+    if str_equal(key, va_s("deepseek:chat-completions")) {
+        return 14;
+    };
+    if str_equal(key, va_s("digitalocean:responses")) {
+        return 15;
+    };
+    if str_equal(key, va_s("google-vertex:chat-completions")) {
+        return 16;
+    };
+    if str_equal(key, va_s("google-vertex:responses")) {
+        return 15;
+    };
+    if str_equal(key, va_s("minimax:messages")) {
+        return 17;
+    };
+    if str_equal(key, va_s("moonshotai:chat-completions")) {
+        return 18;
+    };
+    if str_equal(key, va_s("moonshotai:messages")) {
+        return 19;
+    };
+    if str_equal(key, va_s("openai-compatible:chat-completions")) {
+        return 20;
+    };
+    if str_equal(key, va_s("openai-compatible:responses")) {
+        return 15;
+    };
+    if str_equal(key, va_s("openrouter:chat-completions")) {
+        return 21;
+    };
+    if str_equal(key, va_s("openrouter:responses")) {
+        return 15;
+    };
+    if str_equal(key, va_s("venice:chat-completions")) {
+        return 22;
+    };
+    if str_equal(key, va_s("venice:responses")) {
+        return 15;
+    };
+    if str_equal(key, va_s("vercel-ai-gateway:chat-completions")) {
+        return 23;
+    };
+    if str_equal(key, va_s("vercel-ai-gateway:messages")) {
+        return 24;
+    };
+    if str_equal(key, va_s("vercel-ai-gateway:responses")) {
+        return 25;
+    };
+    if str_equal(key, va_s("xai:responses")) {
+        return 15;
+    };
+    if str_equal(key, va_s("zai:chat-completions")) || str_equal(key, va_s("zai-coding-plan:chat-completions")) {
+        return 26;
+    };
+    if str_equal(key, va_s("zai-coding-plan:messages")) {
+        return 27;
+    };
+    return 0 - 1;
+}
+
+fn va_aisdk_protocol(specifier: Str) -> i64 {
+    if str_equal(specifier, va_s("aisdk:venice-ai-sdk-provider")) {
+        return 22;
+    };
+    if str_equal(specifier, va_s("aisdk:@ai-sdk/gateway")) {
+        return 28;
+    };
+    if str_equal(specifier, va_s("aisdk:@jerome-benoit/sap-ai-provider-v2")) || str_equal(specifier, va_s("aisdk:@jerome-benoit/sap-ai-provider")) {
+        return 29;
+    };
+    if str_equal(specifier, va_s("aisdk:gitlab-ai-provider")) {
+        return 30;
+    };
+    return 0 - 1;
+}
+
+fn va_protocol_for(db: &PpDb, specifier: Str) -> i64 {
+    if str_equal(specifier, va_s("@opencode/ai/providers/vercel-ai-gateway")) {
+        return 28;
+    };
+    if str_equal(specifier, va_s("@opencode/ai/providers/opencode")) {
+        return 0 - 1;
+    };
+    let spec: Option<PpSpec> = pp_get(db, specifier);
+    match spec {
+        Option::Some(s) => {
+            let key: Str = str_cat(str_cat(s.provider, va_s(":")), s.api);
+            let found: i64 = va_provider_api_protocol(key);
+            if found >= 0 {
+                return found;
+            };
+            return va_api_protocol(s.api);
+        },
+        Option::None => {
+            return va_aisdk_protocol(specifier);
+        },
+    }
+    return 0 - 1;
+}
+
+// ---------- supports() and resolve() ----------
+
+fn va_bool_field(reasoning: &JsonT, key: string) -> bool {
+    let v: Option<JsonT> = va_find(reasoning, va_s(key));
+    match v {
+        Option::Some(j) => {
+            match j {
+                JsonT::JBool(b) => { return b; },
+                _ => { return false; },
+            }
+        },
+        Option::None => { return false; },
+    }
+    return false;
+}
+
+fn va_supports(reasoning: &JsonT) -> Vec<VaSupport> {
+    let out: Vec<VaSupport> = Vec::new();
+    if va_bool_field(reasoning, "supported") == false {
+        return out;
+    };
+    if va_bool_field(reasoning, "toggle") {
+        out.push(va_toggle_support());
+    };
+    let effort: Option<JsonT> = va_find(reasoning, va_s("effort"));
+    match effort {
+        Option::Some(j) => {
+            match j {
+                JsonT::JArray(values) => {
+                    let kept: Vec<Str> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(values) {
+                        va_effort_keep(&values, &kept, i);
+                        i = i + 1;
+                    }
+                    out.push(va_effort_some(kept));
+                },
+                _ => { },
+            }
+        },
+        Option::None => { },
+    }
+    let budget: Option<JsonT> = va_find(reasoning, va_s("budget"));
+    match budget {
+        Option::Some(b) => {
+            out.push(va_budget_of(&b));
+        },
+        Option::None => { },
+    }
+    return out;
+}
+
+fn va_effort_keep(values: &Vec<JsonT>, kept: &Vec<Str>, i: i64) {
+    match values[i] {
+        JsonT::JString(s) => {
+            if str_equal(s, va_s("default")) == false {
+                kept.push(s);
+            };
+        },
+        _ => { },
+    }
+}
+
+fn va_budget_of(budget: &JsonT) -> VaSupport {
+    let min_v: Option<i64> = va_budget_bound(budget, "min");
+    let max_v: Option<i64> = va_budget_bound(budget, "max");
+    let has_min: bool = false;
+    let lo: i64 = 0;
+    match min_v {
+        Option::Some(v) => {
+            has_min = true;
+            lo = v;
+        },
+        Option::None => { },
+    }
+    let has_max: bool = false;
+    let hi: i64 = 0;
+    match max_v {
+        Option::Some(v) => {
+            has_max = true;
+            hi = v;
+        },
+        Option::None => { },
+    }
+    return va_budget_support(has_min, lo, has_max, hi);
+}
+
+fn va_budget_bound(budget: &JsonT, key: string) -> Option<i64> {
+    let v: Option<JsonT> = va_find(budget, va_s(key));
+    match v {
+        Option::Some(j) => { return va_as_int(&j); },
+        Option::None => { return Option::None; },
+    }
+    return Option::None;
+}
+
+fn va_find_support(supports: &Vec<VaSupport>, kind: i64) -> i64 {
+    let i: i64 = 0;
+    while i < len(supports) {
+        if supports[i].kind == kind {
+            return i;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn va_has_toggle(supports: &Vec<VaSupport>) -> bool {
+    return va_find_support(supports, 1) >= 0;
+}
+
+fn va_resolve_toggle(protocol: i64, model: &VaModel, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if va_has_toggle(supports) {
+        let t: VaSupport = va_toggle_support();
+        return va_protocol_run(protocol, model, &t, supports);
+    };
+    return Vec::new();
+}
+
+fn va_resolve_main(protocol: i64, model: &VaModel, supports: &Vec<VaSupport>, toggle_variants: &Vec<VaVariant>) -> Vec<VaVariant> {
+    let effort_i: i64 = va_find_support(supports, 0);
+    let budget_i: i64 = va_find_support(supports, 2);
+    if effort_i >= 0 {
+        return va_protocol_run(protocol, model, &supports[effort_i], supports);
+    };
+    if budget_i >= 0 {
+        return va_protocol_run(protocol, model, &supports[budget_i], supports);
+    };
+    let out: Vec<VaVariant> = Vec::new();
+    let i: i64 = 0;
+    while i < len(toggle_variants) {
+        va_push_variant(&out, toggle_variants, i);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn va_resolve_combine(toggle_variants: &Vec<VaVariant>, main: &Vec<VaVariant>) -> Vec<VaVariant> {
+    let combined: Vec<VaVariant> = Vec::new();
+    let i: i64 = 0;
+    while i < len(toggle_variants) {
+        if str_equal(toggle_variants[i].id, va_s("none")) {
+            va_push_variant(&combined, toggle_variants, i);
+        };
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(main) {
+        va_push_variant(&combined, main, i);
+        i = i + 1;
+    }
+    return combined;
+}
+
+fn va_dedupe(combined: &Vec<VaVariant>) -> Vec<VaVariant> {
+    let out: Vec<VaVariant> = Vec::new();
+    let seen: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(combined) {
+        if va_mem_str(&seen, combined[i].id) == false {
+            seen.push(combined[i].id);
+            va_push_variant(&out, combined, i);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn va_resolve(db: &PpDb, model: &VaModel, supports: &Vec<VaSupport>) -> Vec<VaVariant> {
+    if model.has_package == false {
+        return Vec::new();
+    };
+    let protocol: i64 = va_protocol_for(db, model.package);
+    if protocol < 0 {
+        return Vec::new();
+    };
+    let toggle_variants: Vec<VaVariant> = va_resolve_toggle(protocol, model, supports);
+    let main: Vec<VaVariant> = va_resolve_main(protocol, model, supports, &toggle_variants);
+    let combined: Vec<VaVariant> = va_resolve_combine(&toggle_variants, &main);
+    return va_dedupe(&combined);
+}
+
+fn va_push_variant(out: &Vec<VaVariant>, variants: &Vec<VaVariant>, i: i64) {
+    out.push(VaVariant { id: variants[i].id, has_settings: variants[i].has_settings, settings: json_t_clone(&variants[i].settings), has_body: variants[i].has_body, body: json_t_clone(&variants[i].body) });
+}
+
+fn va_mem_str(list: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], s) {
+            return true;
+        };
+        i = i + 1;
+    }
+    return false;
+}
