@@ -1,0 +1,2740 @@
+// codemode: SLA port of lib/codemode.ml (Code Mode subsystem
+// semantics: model-policy hidden tools, execute description,
+// catalog build/render/update diff, instructions source,
+// @input heredoc blocks, opencode:///api/ path, agents display
+// rows, result formatting, progress row caps).
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - OCaml string -> Str (str_util); string list -> Vec<Str>.
+//   - (string * string) list -> Vec<CmPair>; option -> Option.
+//   - Json.t (lib/json.ml) -> JsonT (json crate);
+//     Message.json -> Json (message crate, Float bits u64).
+//   - Instructions.make_source closure -> CmSource value plus
+//     cm_source_read/initial/changed/removed mirroring the
+//     make_source closure semantics (host injection surface:
+//     the inventory option is captured in CmSource; the
+//     Empty_instruction_render raise is panic 9201, G3).
+//   - cap_input's `int ref` -> threaded CmCapResult.shown.
+//   - Tui_util.utf8_length/utf8_prefix -> cm_utf8_length/
+//     cm_utf8_prefix local mirrors (decode verbatim).
+//   - Printf "%g" -> cm_format_g (exact bignum rounding,
+//     same construction as generation's gn_format_g).
+//   - Float.round(len/4) in token_estimate -> (len + 2) / 4
+//     integer arithmetic, exact for every length.
+//   - List.sort (stable) -> stable insertion sorts below.
+@import "../../str_util/src/str_util.sla";
+@import "../../json/src/json.sla";
+@import "../../message/src/message.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+
+fn cm_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn cm_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64) as i64;
+}
+
+fn cm_sub(s: Str, start: i64, n: i64) -> Str {
+    return str_sub(s, start as u64, n as u64);
+}
+
+fn cm_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn cm_int_to_str(v: i64) -> Str {
+    if v == 0 { return cm_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let out: Vec<u8> = Vec::new();
+    while n > 0 {
+        out.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let rev: Vec<u8> = Vec::new();
+    if neg { rev.push(45 as u8); };
+    let i: i64 = len(out) - 1;
+    while i >= 0 {
+        rev.push(out[i]);
+        i = i - 1;
+    }
+    return str_from_vec(rev);
+}
+
+fn cm_ellipsis() -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(226 as u8);
+    out.push(128 as u8);
+    out.push(166 as u8);
+    return str_from_vec(out);
+}
+
+fn cm_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < cm_len(s) {
+        let c: i64 = cm_byte(s, i);
+        if c >= 65 && c <= 90 { c = c + 32; };
+        out.push(c as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// String.contains-style substring search; empty needle matches.
+fn cm_contains(hay: Str, needle: Str) -> bool {
+    let lh: i64 = cm_len(hay);
+    let ln: i64 = cm_len(needle);
+    if ln == 0 { return true; };
+    let i: i64 = 0;
+    while i + ln <= lh {
+        if str_equal(cm_sub(hay, i, ln), needle) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn cm_starts_with(s: Str, prefix: Str) -> bool {
+    if cm_len(s) < cm_len(prefix) { return false; };
+    return str_equal(cm_sub(s, 0, cm_len(prefix)), prefix);
+}
+
+fn cm_mem_str(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i], s) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// String.split_on_char: always at least one piece.
+fn cm_split_char(s: Str, byte: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let n: i64 = cm_len(s);
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i <= n {
+        if i == n || cm_byte(s, i) == byte {
+            out.push(cm_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cm_join(parts: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = cm_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cm_clone_strs(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// String.compare: lexicographic byte order.
+fn cm_str_compare(a: Str, b: Str) -> i64 {
+    let la: i64 = cm_len(a);
+    let lb: i64 = cm_len(b);
+    let n: i64 = la;
+    if lb < n { n = lb; };
+    let i: i64 = 0;
+    while i < n {
+        let ca: i64 = cm_byte(a, i);
+        let cb: i64 = cm_byte(b, i);
+        if ca != cb {
+            if ca < cb { return -1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if la == lb { return 0; };
+    if la < lb { return -1; };
+    return 1;
+}
+
+// String.escaped.
+fn cm_escaped(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < cm_len(s) {
+        let c: i64 = cm_byte(s, i);
+        if c == 34 {
+            out.push(92 as u8);
+            out.push(34 as u8);
+        } else if c == 92 {
+            out.push(92 as u8);
+            out.push(92 as u8);
+        } else if c == 10 {
+            out.push(92 as u8);
+            out.push(110 as u8);
+        } else if c == 13 {
+            out.push(92 as u8);
+            out.push(114 as u8);
+        } else if c == 9 {
+            out.push(92 as u8);
+            out.push(116 as u8);
+        } else if c == 8 {
+            out.push(92 as u8);
+            out.push(98 as u8);
+        } else if c >= 32 && c <= 126 {
+            out.push(c as u8);
+        } else {
+            out.push(92 as u8);
+            out.push((48 + c / 100) as u8);
+            out.push((48 + (c / 10) % 10) as u8);
+            out.push((48 + c % 10) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+struct CmPair {
+    key: Str,
+    value: Str,
+}
+
+fn cm_pair(key: Str, value: Str) -> CmPair {
+    return CmPair { key: key, value: value };
+}
+
+// List.assoc_opt over CmPair list (first match wins).
+fn cm_assoc_opt(v: &Vec<CmPair>, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i].key, key) { return Some(v[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn cm_mem_pair_key(v: &Vec<CmPair>, key: Str) -> bool {
+    let i: i64 = 0;
+    while i < len(v) {
+        if str_equal(v[i].key, key) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- Tui_util.utf8_length / utf8_prefix mirrors ----
+
+struct CmDecode {
+    cp: i64,
+    step: i64,
+}
+
+fn cm_utf8_cont(s: Str, j: i64) -> bool {
+    if j >= cm_len(s) { return false; };
+    let b: i64 = cm_byte(s, j);
+    return b >= 128 && b < 192;
+}
+
+fn cm_utf8_decode(s: Str, i: i64) -> CmDecode {
+    let n: i64 = cm_len(s);
+    let c: i64 = cm_byte(s, i);
+    if c < 128 { return CmDecode { cp: c, step: 1 }; };
+    if c >= 194 && c < 224 && cm_utf8_cont(s, i + 1) {
+        return CmDecode { cp: ((c & 31) << 6) | (cm_byte(s, i + 1) & 63), step: 2 };
+    };
+    if c >= 224 && c < 240 && i + 2 < n && cm_utf8_cont(s, i + 1) && cm_utf8_cont(s, i + 2) {
+        let ok: bool = true;
+        if c == 224 && cm_byte(s, i + 1) < 160 { ok = false; };
+        if c == 237 && cm_byte(s, i + 1) >= 160 { ok = false; };
+        if ok {
+            return CmDecode { cp: ((c & 15) << 12) | ((cm_byte(s, i + 1) & 63) << 6) | (cm_byte(s, i + 2) & 63), step: 3 };
+        };
+    };
+    if c >= 240 && c <= 244 && i + 3 < n && cm_utf8_cont(s, i + 1) && cm_utf8_cont(s, i + 2) && cm_utf8_cont(s, i + 3) {
+        let ok: bool = true;
+        if c == 240 && cm_byte(s, i + 1) < 144 { ok = false; };
+        if c == 244 && cm_byte(s, i + 1) >= 144 { ok = false; };
+        if ok {
+            return CmDecode { cp: ((c & 7) << 18) | ((cm_byte(s, i + 1) & 63) << 12) | ((cm_byte(s, i + 2) & 63) << 6) | (cm_byte(s, i + 3) & 63), step: 4 };
+        };
+    };
+    return CmDecode { cp: 65533, step: 1 };
+}
+
+fn cm_utf8_length(s: Str) -> i64 {
+    let n: i64 = cm_len(s);
+    let i: i64 = 0;
+    let count: i64 = 0;
+    while i < n {
+        let d: CmDecode = cm_utf8_decode(s, i);
+        i = i + d.step;
+        count = count + 1;
+    }
+    return count;
+}
+
+fn cm_utf8_prefix(s: Str, count: i64) -> Str {
+    if count <= 0 { return cm_s(""); };
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    let kept: i64 = 0;
+    while i < cm_len(s) && kept < count {
+        let d: CmDecode = cm_utf8_decode(s, i);
+        if d.cp == 65533 && d.step == 1 && cm_byte(s, i) >= 128 {
+            out.push(239 as u8);
+            out.push(191 as u8);
+            out.push(189 as u8);
+        } else {
+            let k: i64 = 0;
+            while k < d.step {
+                out.push(cm_byte(s, i + k) as u8);
+                k = k + 1;
+            }
+        };
+        i = i + d.step;
+        kept = kept + 1;
+    }
+    return str_from_vec(out);
+}
+
+// ---- tool/model-policy.ts ----
+
+fn cm_full_codemode_hidden() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(cm_s("glob"));
+    v.push(cm_s("grep"));
+    v.push(cm_s("webfetch"));
+    return v;
+}
+
+fn cm_uses_patch(id: Str, model_id: Str) -> bool {
+    let id_l: Str = cm_lowercase(id);
+    let model_l: Str = cm_lowercase(model_id);
+    let gpt: bool = cm_contains(id_l, cm_s("gpt-")) || cm_contains(model_l, cm_s("gpt-"));
+    if !gpt { return false; };
+    if cm_contains(id_l, cm_s("oss")) || cm_contains(model_l, cm_s("oss")) { return false; };
+    if cm_contains(id_l, cm_s("gpt-4")) || cm_contains(model_l, cm_s("gpt-4")) { return false; };
+    return true;
+}
+
+fn cm_add_hidden(hidden: &Vec<Str>, name: Str) -> void {
+    if !cm_mem_str(hidden, name) { hidden.push(name); };
+}
+
+// model: Option<CmPair> = Some (id, model_id).
+fn cm_model_tools_hidden(model: Option<CmPair>, websearch: bool, full_codemode: bool) -> Vec<Str> {
+    let hidden: Vec<Str> = Vec::new();
+    if !websearch { cm_add_hidden(&hidden, cm_s("websearch")); };
+    if full_codemode {
+        let full_hidden: Vec<Str> = cm_full_codemode_hidden();
+        let i: i64 = 0;
+        while i < len(full_hidden) {
+            cm_add_hidden(&hidden, full_hidden[i]);
+            i = i + 1;
+        }
+    };
+    match model {
+        Some(pair) => {
+            if cm_uses_patch(pair.key, pair.value) {
+                cm_add_hidden(&hidden, cm_s("edit"));
+                cm_add_hidden(&hidden, cm_s("write"));
+            } else {
+                cm_add_hidden(&hidden, cm_s("patch"));
+            };
+        },
+        None => {},
+    }
+    return hidden;
+}
+
+// ---- codemode/tool.ts: mode + extensions ----
+
+struct CmMode {
+    full: bool,
+    agents: bool,
+    repl: bool,
+    subagent: bool,
+}
+
+fn cm_plain_mode() -> CmMode {
+    return CmMode { full: false, agents: false, repl: false, subagent: false };
+}
+
+fn cm_run_extensions(mode: CmMode) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(cm_s("fetch"));
+    if mode.full {
+        v.push(cm_s("path"));
+        v.push(cm_s("bun"));
+    };
+    if mode.agents { v.push(cm_s("agents")); };
+    return v;
+}
+
+fn cm_execute_description_with_agents(agents: bool, full: bool, repl: bool, wait: bool) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    if full {
+        parts.push(cm_s("Run OCaml in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results."));
+    } else {
+        parts.push(cm_s("Run OCaml in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results."));
+    };
+    parts.push(cm_s("Send plain OCaml exactly as written: no code fence, JSON or other wrapper. Tool calls are OCaml: let a = tools.read {|{\"path\":\"README.md\"}|} in return a.content"));
+    parts.push(cm_s("The `session_id` value is the calling session's ID."));
+    if repl {
+        parts.push(cm_s("Persistent REPL: top-level variables persist across calls (redeclarable); keep reused data in variables instead of re-reading files or re-running commands."));
+    } else {
+        parts.push(cm_s("Each call is a fresh program; nothing carries over from earlier calls."));
+    };
+    if full {
+        parts.push(cm_s("`fetch` does HTTP: let r = fetch { url = \"https://..\"; method = \"POST\"; headers = {..}; body = \"..\" } in return r.body (r.status/r.ok/r.headers/r.url/r.redirected too; r.body collects the whole body, fetch_read r takes one {done; value} chunk at a time for streaming, fetch_text r / fetch_json r collect, fetch_cancel r drops it; a body is single-consume; fetch \"https://..\" for a plain GET). `Bun.file_text \"path\"`, `Bun.write { path = ..; data = .. }`, `Bun.glob { pattern = \"**/*.ml\"; cwd = .. }` (returns matched path strings), `Bun.file_exists`, `Bun.delete` access files. `Path.join [\"a\"; \"b\"]`, `Path.resolve [\"a\"]` (from the session directory), `Path.relative (\"a\", \"c\")`, `Path.dirname/basename/extname/parse`, `Path.sep`, `Path.posix.*`, `Path.win32.*` are pure path functions. No imports or timers. All other external access is via `tools`."));
+    } else {
+        parts.push(cm_s("`fetch` does HTTP: let r = fetch { url = \"https://..\"; method = \"POST\"; body = \"..\" } in return r.body (fetch_read r streams {done; value} chunks, fetch_text r / fetch_json r collect, fetch_cancel r drops it; fetch \"https://..\" for a plain GET). No imports, direct filesystem access or timers. All other external access is via `tools`."));
+    };
+    parts.push(cm_s("Inside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>.[\"tool-name\"] input`. Input is a JSON literal {|..|}, a record { field = value }, or a value."));
+    parts.push(cm_s("Prefer an explicit `return`; if omitted, the final expression becomes the result. Bind steps with let .. in, access fields with x.field, index with x.(i), concatenate strings with ^."));
+    parts.push(cm_s("Every call completes before the next binding runs; dependent steps in order. Independent calls together with all [fun () -> tools.a ..; fun () -> tools.b ..]. Do as much as you can in one program."));
+    if agents {
+        parts.push(cm_s("`agent { prompt = ..; agent = \"explore\"; schema = {..} }` starts a subagent and returns its result; `llm { prompt = .. }` makes one fast model call; `agent_start { agent = .. }` returns { id } for `worker_ask { id = w.id; prompt = .. }`, `worker_jobs { id = w.id }`, `worker_stop`, `worker_close`."));
+    } else if full {
+        // OCaml parses `parts @ (if agents then [...] else [] @
+        // if full then [...] else [])`: with agents=true the
+        // full tail is not appended. Mirrored bug-for-bug.
+        if wait {
+            parts.push(cm_s("If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. Until it finishes, do other work, or call the top-level `wait` tool when you have nothing else to do to block and get its result. Don't poll, sleep, or run it again."));
+        } else {
+            parts.push(cm_s("If a script is still running after its timeout (2 minutes by default), it moves to the background and keeps going; `background: true` starts it there. You will be notified when it finishes. Don't poll, sleep, or run it again."));
+        };
+        parts.push(cm_s("Put multi-line text in an input block and read it as `inputs.<name>`; nothing in it needs escaping. Pick a tag absent from the text and close with a line of just that tag, not a comment; for a trailing newline, leave an empty line before it."));
+        parts.push(cm_s("// @input: readme <<'END'"));
+        parts.push(cm_s("Run `npm run ${task}` from C:\\work\\app"));
+        parts.push(cm_s("END"));
+        parts.push(cm_s("let _ = tools.write { path = \"README.md\"; content = inputs.readme } in return \"done\""));
+        parts.push(cm_s("A multi-line command works the same way: `tools.shell { command = inputs.cmd }`."));
+    };
+    return cm_join(&parts, cm_s("\n"));
+}
+
+fn cm_execute_description(full: bool, repl: bool, wait: bool) -> Str {
+    return cm_execute_description_with_agents(false, full, repl, wait);
+}
+
+fn cm_full_input_timeout_description() -> Str {
+    return cm_s("Optional time in milliseconds to wait for the script before moving it to the background (default 120000). The script keeps running in the background after that; it is never stopped. With `background: true` the call returns immediately instead.");
+}
+
+fn cm_full_input_background_description() -> Str {
+    return cm_s("Start the script in the background and return its job ID at once, for work you don't need to wait on.");
+}
+
+fn cm_qualified_name(namespace: Option<Str>, name: Str) -> Str {
+    match namespace {
+        Some(ns) => { return str_cat(ns, str_cat(cm_s("."), name)); },
+        None => { return name; },
+    }
+    return name;
+}
+
+// tools: (registry id, registration qualified-name string) list.
+fn cm_find_tool(tools: &Vec<CmPair>, name: Str) -> Option<CmPair> {
+    let direct: Option<Str> = cm_assoc_opt(tools, name);
+    match direct {
+        Some(registration) => { return Some(cm_pair(name, registration)); },
+        None => {},
+    }
+    let id_bytes: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < cm_len(name) {
+        let c: i64 = cm_byte(name, i);
+        if c == 46 { id_bytes.push(95 as u8); } else { id_bytes.push(c as u8); };
+        i = i + 1;
+    }
+    let id: Str = str_from_vec(id_bytes);
+    let by_id: Option<Str> = cm_assoc_opt(tools, id);
+    match by_id {
+        Some(registration) => {
+            if str_equal(cm_qualified_name(None, registration), name) {
+                return Some(cm_pair(id, registration));
+            };
+        },
+        None => {},
+    }
+    let j: i64 = 0;
+    while j < len(tools) {
+        if str_equal(cm_qualified_name(None, tools[j].value), name) {
+            return Some(cm_pair(tools[j].key, tools[j].value));
+        };
+        j = j + 1;
+    }
+    return None;
+}
+
+// ---- codemode/catalog.ts ----
+
+struct CmCatalogTool {
+    name: Str,
+    description: Str,
+    signature: Str,
+    pinned: bool,
+    order: i64,
+}
+
+struct CmNamespace {
+    name: Str,
+    description: Option<Str>,
+    tools: Vec<CmEntry>,
+}
+
+enum CmEntry {
+    Tool(CmCatalogTool),
+    Namespace(CmNamespace),
+}
+
+struct CmBlockPath {
+    path: Vec<Str>,
+    text: Str,
+}
+
+enum CmBlock {
+    Tool(CmBlockPath),
+    Namespace(CmBlockPath),
+    Unlisted(CmBlockPath),
+    Other(Str),
+    More(Str),
+}
+
+struct CmCatalog {
+    header: Str,
+    blocks: Vec<CmBlock>,
+}
+
+fn cm_clone_tool(t: &CmCatalogTool) -> CmCatalogTool {
+    return CmCatalogTool { name: t.name, description: t.description, signature: t.signature, pinned: t.pinned, order: t.order };
+}
+
+fn cm_clone_entry(e: &CmEntry) -> CmEntry {
+    return match e {
+        CmEntry::Tool(t) => { CmEntry::Tool(cm_clone_tool(&t)) },
+        CmEntry::Namespace(ns) => {
+            let tools: Vec<CmEntry> = Vec::new();
+            let i: i64 = 0;
+            while i < len(ns.tools) {
+                tools.push(cm_clone_entry(&ns.tools[i]));
+                i = i + 1;
+            }
+            CmEntry::Namespace(CmNamespace { name: ns.name, description: ns.description, tools: tools })
+        },
+    };
+}
+
+fn cm_clone_block(b: &CmBlock) -> CmBlock {
+    return match b {
+        CmBlock::Tool(p) => { CmBlock::Tool(CmBlockPath { path: cm_clone_strs(&p.path), text: p.text }) },
+        CmBlock::Namespace(p) => { CmBlock::Namespace(CmBlockPath { path: cm_clone_strs(&p.path), text: p.text }) },
+        CmBlock::Unlisted(p) => { CmBlock::Unlisted(CmBlockPath { path: cm_clone_strs(&p.path), text: p.text }) },
+        CmBlock::Other(t) => { CmBlock::Other(t) },
+        CmBlock::More(t) => { CmBlock::More(t) },
+    };
+}
+
+fn cm_block_key(b: &CmBlock) -> Str {
+    return match b {
+        CmBlock::Other(_) => { cm_s("other") },
+        CmBlock::More(_) => { cm_s("more") },
+        CmBlock::Tool(p) => { str_cat(cm_s("tool:"), cm_join(&p.path, cm_s("."))) },
+        CmBlock::Unlisted(p) => { str_cat(cm_s("tool:"), cm_join(&p.path, cm_s("."))) },
+        CmBlock::Namespace(p) => { str_cat(cm_s("namespace:"), cm_join(&p.path, cm_s("."))) },
+    };
+}
+
+fn cm_block_text(b: &CmBlock) -> Str {
+    return match b {
+        CmBlock::Tool(p) => { p.text },
+        CmBlock::Namespace(p) => { p.text },
+        CmBlock::Unlisted(p) => { p.text },
+        CmBlock::Other(t) => { t },
+        CmBlock::More(t) => { t },
+    };
+}
+
+// Block path for Tool/Namespace/Unlisted; empty for Other/More
+// (callers only ask where the OCaml match binds a path).
+fn cm_block_path(b: &CmBlock) -> Vec<Str> {
+    return match b {
+        CmBlock::Tool(p) => { cm_clone_strs(&p.path) },
+        CmBlock::Namespace(p) => { cm_clone_strs(&p.path) },
+        CmBlock::Unlisted(p) => { cm_clone_strs(&p.path) },
+        CmBlock::Other(_) => { Vec::new() },
+        CmBlock::More(_) => { Vec::new() },
+    };
+}
+
+// tag: 0 tool, 1 namespace, 2 unlisted, 3 other, 4 more.
+fn cm_block_tag(b: &CmBlock) -> i64 {
+    return match b {
+        CmBlock::Tool(_) => { 0 },
+        CmBlock::Namespace(_) => { 1 },
+        CmBlock::Unlisted(_) => { 2 },
+        CmBlock::Other(_) => { 3 },
+        CmBlock::More(_) => { 4 },
+    };
+}
+
+fn cm_identifier_segment(s: Str) -> bool {
+    if cm_len(s) == 0 { return false; };
+    let i: i64 = 0;
+    while i < cm_len(s) {
+        let c: i64 = cm_byte(s, i);
+        let alpha: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 36;
+        let ok: bool = alpha || (c >= 48 && c <= 57);
+        if i == 0 {
+            if !alpha { return false; };
+        } else if !ok {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn cm_tool_expression(path: Str) -> Str {
+    let segments: Vec<Str> = cm_split_char(path, 46);
+    let out: Str = cm_s("tools");
+    let i: i64 = 0;
+    while i < len(segments) {
+        let segment: Str = segments[i];
+        if cm_identifier_segment(segment) {
+            out = str_cat(out, str_cat(cm_s("."), segment));
+        } else {
+            out = str_cat(out, str_cat(cm_s("[\""), str_cat(cm_escaped(segment), cm_s("\"]"))));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cm_search_signature() -> Str {
+    return cm_s("search \"query\"  or  search { query = \"...\"; namespace = \"...\"; limit = 10; offset = 0 }  (every field optional), returning { items; remaining; next } where each item is { path; description; signature }");
+}
+
+fn cm_header() -> Str {
+    return str_cat(cm_s("# Code Mode\n\nThe tools and namespaces below, and `search`, cannot be called directly: they only work as OCaml inside `execute` (a confined OCaml subset; JavaScript/TypeScript programs are rejected). Every other tool you have is a normal tool call: call it directly, never inside `execute`.\n\nTools with signatures below are ready to call on `tools` as OCaml: `let r = tools.ns.tool_name { field = value } in return r` (no `await`, no call parentheses; input is a record `{ field = value }`, a JSON literal `{|...|}`, or a plain value). For any other tool (standalone tools without signatures, or tools in a namespace) call `search \"query\"` first and use the exact `path` it returns, for example `tools.github.get_issue { id = 1 }`. Search before saying you can't do something. Never guess names or arguments.\n\n- "), cm_search_signature());
+}
+
+fn cm_is_space(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+fn cm_trim(s: Str) -> Str {
+    let n: i64 = cm_len(s);
+    let i: i64 = 0;
+    let j: i64 = n - 1;
+    while i < n && cm_is_space(cm_byte(s, i)) { i = i + 1; }
+    while j >= i && cm_is_space(cm_byte(s, j)) { j = j - 1; }
+    if j < i { return cm_s(""); };
+    return cm_sub(s, i, j - i + 1);
+}
+
+fn cm_trim_end(s: Str) -> Str {
+    let j: i64 = cm_len(s) - 1;
+    while j >= 0 && (cm_byte(s, j) == 32 || cm_byte(s, j) == 9 || cm_byte(s, j) == 13) {
+        j = j - 1;
+    }
+    return cm_sub(s, 0, j + 1);
+}
+
+// is_namespace=false -> Block_tool, true -> Block_namespace.
+fn cm_listing(is_namespace: bool, path: &Vec<Str>, head: Str, description: Option<Str>, suffix: Str) -> CmBlock {
+    let desc: Str = cm_s("");
+    match description {
+        Some(d) => { desc = d; },
+        None => {},
+    }
+    let lines: Vec<Str> = cm_split_char(cm_trim(desc), 10);
+    let first: Str = lines[0];
+    let text_lines: Vec<Str> = Vec::new();
+    let head_line: Str = str_cat(cm_s("- "), head);
+    if cm_len(first) > 0 {
+        head_line = str_cat(head_line, str_cat(cm_s(" // "), cm_trim_end(first)));
+    };
+    head_line = str_cat(head_line, suffix);
+    text_lines.push(head_line);
+    let i: i64 = 1;
+    while i < len(lines) {
+        text_lines.push(cm_trim_end(str_cat(cm_s("  // "), lines[i])));
+        i = i + 1;
+    }
+    let text: Str = cm_join(&text_lines, cm_s("\n"));
+    if len(path) != 1 {
+        let indented: Vec<Str> = Vec::new();
+        let split: Vec<Str> = cm_split_char(text, 10);
+        let j: i64 = 0;
+        while j < len(split) {
+            indented.push(str_cat(cm_s("  "), split[j]));
+            j = j + 1;
+        }
+        text = cm_join(&indented, cm_s("\n"));
+    };
+    let block_path: CmBlockPath = CmBlockPath { path: cm_clone_strs(path), text: text };
+    if is_namespace {
+        return CmBlock::Namespace(block_path);
+    };
+    return CmBlock::Tool(block_path);
+}
+
+fn cm_sentence_of(description: Str) -> Str {
+    let lines: Vec<Str> = cm_split_char(cm_trim(description), 10);
+    let first: Str = cm_trim(lines[0]);
+    let n: i64 = cm_len(first);
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = cm_byte(first, i);
+        if (c == 46 || c == 33 || c == 63) && (i + 1 == n || cm_byte(first, i + 1) == 32 || cm_byte(first, i + 1) == 9) {
+            return cm_sub(first, 0, i + 1);
+        };
+        i = i + 1;
+    }
+    return first;
+}
+
+fn cm_token_estimate(s: Str) -> i64 {
+    let v: i64 = (cm_len(s) + 2) / 4;
+    if v < 0 { return 0; };
+    return v;
+}
+
+fn cm_other_budget() -> i64 {
+    return 2000;
+}
+
+// Stable insertion sort of CmPair list by key (String.compare).
+fn cm_sort_pairs_by_key(v: &Vec<CmPair>) -> void {
+    let i: i64 = 1;
+    while i < len(v) {
+        let tmp: CmPair = cm_pair(v[i].key, v[i].value);
+        let j: i64 = i - 1;
+        while j >= 0 && cm_str_compare(v[j].key, tmp.key) > 0 {
+            v[j + 1] = cm_pair(v[j].key, v[j].value);
+            j = j - 1;
+        }
+        v[j + 1] = tmp;
+        i = i + 1;
+    }
+}
+
+fn cm_other_blocks(unpinned: &Vec<CmCatalogTool>) -> Vec<CmBlock> {
+    let out: Vec<CmBlock> = Vec::new();
+    if len(unpinned) == 0 { return out; };
+    let shown: Vec<CmPair> = Vec::new();
+    let total: i64 = 0;
+    let stopped: bool = false;
+    let i: i64 = 0;
+    while i < len(unpinned) {
+        if !stopped {
+            let tool: CmCatalogTool = cm_clone_tool(&unpinned[i]);
+            let sentence: Str = cm_sentence_of(tool.description);
+            let text: Str = str_cat(cm_s("- "), cm_tool_expression(tool.name));
+            if cm_len(sentence) > 0 {
+                text = str_cat(text, str_cat(cm_s(" // "), sentence));
+            };
+            total = total + cm_token_estimate(text);
+            if total > cm_other_budget() {
+                stopped = true;
+            } else {
+                shown.push(cm_pair(tool.name, text));
+            };
+        };
+        i = i + 1;
+    }
+    cm_sort_pairs_by_key(&shown);
+    out.push(CmBlock::Other(cm_s("Other tools (look up the signature with `search \"query\"` before calling):")));
+    let j: i64 = 0;
+    while j < len(shown) {
+        let path: Vec<Str> = Vec::new();
+        path.push(shown[j].key);
+        out.push(CmBlock::Unlisted(CmBlockPath { path: path, text: shown[j].value }));
+        j = j + 1;
+    }
+    if len(shown) != len(unpinned) {
+        out.push(CmBlock::More(cm_s("More tools aren't listed here: find them with `search \"query\"`.")));
+    };
+    return out;
+}
+
+fn cm_by_name(a: Str, b: Str) -> i64 {
+    return cm_str_compare(a, b);
+}
+
+fn cm_entry_name(e: &CmEntry) -> Str {
+    return match e {
+        CmEntry::Tool(t) => { t.name },
+        CmEntry::Namespace(ns) => { ns.name },
+    };
+}
+
+fn cm_has_tools(e: &CmEntry) -> bool {
+    return match e {
+        CmEntry::Tool(_) => { true },
+        CmEntry::Namespace(ns) => {
+            let found: bool = false;
+            let i: i64 = 0;
+            while i < len(ns.tools) && !found {
+                if cm_has_tools(&ns.tools[i]) { found = true; };
+                i = i + 1;
+            }
+            found
+        },
+    };
+}
+
+fn cm_described(description: Option<Str>) -> bool {
+    match description {
+        Some(d) => { return cm_len(cm_trim(d)) > 0; },
+        None => { return false; },
+    }
+    return false;
+}
+
+fn cm_folded_into(tools: &Vec<CmEntry>, out: &Vec<CmCatalogTool>) -> void {
+    let i: i64 = 0;
+    while i < len(tools) {
+        match tools[i] {
+            CmEntry::Tool(t) => { out.push(cm_clone_tool(&t)); },
+            CmEntry::Namespace(ns) => {
+                if !cm_described(ns.description) {
+                    cm_folded_into(&ns.tools, out);
+                };
+            },
+        }
+        i = i + 1;
+    }
+}
+
+fn cm_folded(tools: &Vec<CmEntry>) -> Vec<CmCatalogTool> {
+    let out: Vec<CmCatalogTool> = Vec::new();
+    cm_folded_into(tools, &out);
+    return out;
+}
+
+fn cm_more_suffix(tools: &Vec<CmCatalogTool>) -> Str {
+    let any_pinned: bool = false;
+    let any_unpinned: bool = false;
+    let i: i64 = 0;
+    while i < len(tools) {
+        if tools[i].pinned { any_pinned = true; } else { any_unpinned = true; };
+        i = i + 1;
+    }
+    if any_pinned && any_unpinned {
+        return cm_s(" (more: search)");
+    };
+    return cm_s("");
+}
+
+// Stable insertion sort of entries by entry_name.
+fn cm_sort_entries_by_name(v: &Vec<CmEntry>) -> void {
+    let i: i64 = 1;
+    while i < len(v) {
+        let tmp: CmEntry = cm_clone_entry(&v[i]);
+        let tmp_name: Str = cm_entry_name(&tmp);
+        let j: i64 = i - 1;
+        while j >= 0 && cm_by_name(cm_entry_name(&v[j]), tmp_name) > 0 {
+            v[j + 1] = cm_clone_entry(&v[j]);
+            j = j - 1;
+        }
+        v[j + 1] = tmp;
+        i = i + 1;
+    }
+}
+
+fn cm_namespace_blocks_into(parent: &Vec<Str>, entry: &CmEntry, out: &Vec<CmBlock>) -> void {
+    match entry {
+        CmEntry::Tool(_) => {},
+        CmEntry::Namespace(ns) => {
+            if cm_has_tools(entry) {
+                let path: Vec<Str> = cm_clone_strs(parent);
+                path.push(ns.name);
+                if len(parent) == 0 || cm_described(ns.description) {
+                    let folded: Vec<CmCatalogTool> = cm_folded(&ns.tools);
+                    out.push(cm_listing(true, &path, cm_join(&path, cm_s(".")), ns.description, cm_more_suffix(&folded)));
+                };
+                let children: Vec<CmEntry> = Vec::new();
+                let i: i64 = 0;
+                while i < len(ns.tools) {
+                    children.push(cm_clone_entry(&ns.tools[i]));
+                    i = i + 1;
+                }
+                cm_sort_entries_by_name(&children);
+                let j: i64 = 0;
+                while j < len(children) {
+                    match children[j] {
+                        CmEntry::Namespace(_) => {
+                            cm_namespace_blocks_into(&path, &children[j], out);
+                        },
+                        CmEntry::Tool(tool) => {
+                            if tool.pinned {
+                                let tool_path: Vec<Str> = cm_clone_strs(&path);
+                                tool_path.push(tool.name);
+                                out.push(cm_listing(false, &tool_path, tool.signature, Some(tool.description), cm_s("")));
+                            };
+                        },
+                    }
+                    j = j + 1;
+                }
+            };
+        },
+    }
+}
+
+fn cm_namespace_blocks(parent: &Vec<Str>, entry: &CmEntry) -> Vec<CmBlock> {
+    let out: Vec<CmBlock> = Vec::new();
+    cm_namespace_blocks_into(parent, entry, &out);
+    return out;
+}
+
+// Stable insertion sort of catalog tools by order.
+fn cm_sort_tools_by_order(v: &Vec<CmCatalogTool>) -> void {
+    let i: i64 = 1;
+    while i < len(v) {
+        let tmp: CmCatalogTool = cm_clone_tool(&v[i]);
+        let j: i64 = i - 1;
+        while j >= 0 && v[j].order > tmp.order {
+            v[j + 1] = cm_clone_tool(&v[j]);
+            j = j - 1;
+        }
+        v[j + 1] = tmp;
+        i = i + 1;
+    }
+}
+
+fn cm_build_catalog(inventory: &Vec<CmEntry>) -> CmCatalog {
+    let entries: Vec<CmEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(inventory) {
+        entries.push(cm_clone_entry(&inventory[i]));
+        i = i + 1;
+    }
+    cm_sort_entries_by_name(&entries);
+    let tools: Vec<CmCatalogTool> = Vec::new();
+    let j: i64 = 0;
+    while j < len(entries) {
+        match entries[j] {
+            CmEntry::Tool(t) => { tools.push(cm_clone_tool(&t)); },
+            CmEntry::Namespace(_) => {},
+        }
+        j = j + 1;
+    }
+    let blocks: Vec<CmBlock> = Vec::new();
+    let k: i64 = 0;
+    while k < len(tools) {
+        if tools[k].pinned {
+            let path: Vec<Str> = Vec::new();
+            path.push(tools[k].name);
+            blocks.push(cm_listing(false, &path, tools[k].signature, Some(tools[k].description), cm_s("")));
+        };
+        k = k + 1;
+    }
+    let unpinned: Vec<CmCatalogTool> = Vec::new();
+    let m: i64 = 0;
+    while m < len(tools) {
+        if !tools[m].pinned { unpinned.push(cm_clone_tool(&tools[m])); };
+        m = m + 1;
+    }
+    cm_sort_tools_by_order(&unpinned);
+    let others: Vec<CmBlock> = cm_other_blocks(&unpinned);
+    let n: i64 = 0;
+    while n < len(others) {
+        blocks.push(cm_clone_block(&others[n]));
+        n = n + 1;
+    }
+    let p: i64 = 0;
+    while p < len(entries) {
+        match entries[p] {
+            CmEntry::Namespace(_) => {
+                let empty_parent: Vec<Str> = Vec::new();
+                cm_namespace_blocks_into(&empty_parent, &entries[p], &blocks);
+            },
+            CmEntry::Tool(_) => {},
+        }
+        p = p + 1;
+    }
+    return CmCatalog { header: cm_header(), blocks: blocks };
+}
+
+// ---- codemode/instructions.ts ----
+
+fn cm_empty_catalog_text() -> Str {
+    return cm_s("No Code Mode tools are currently available. Later Code Mode catalog updates may add or remove tools. Do not call `execute` unless there is at least one available Code Mode tool.");
+}
+
+fn cm_removed_text() -> Str {
+    return cm_s("The `execute` tool is no longer available. Permitted tools are now available as direct tool calls.");
+}
+
+fn cm_standalone(b: &CmBlock) -> bool {
+    return match b {
+        CmBlock::Other(_) => { true },
+        CmBlock::Unlisted(_) => { true },
+        CmBlock::More(_) => { true },
+        CmBlock::Tool(p) => { len(p.path) == 1 },
+        CmBlock::Namespace(_) => { false },
+    };
+}
+
+fn cm_section(title: Str, body: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if cm_len(body) > 0 {
+        out.push(str_cat(title, str_cat(cm_s("\n"), body)));
+    };
+    return out;
+}
+
+fn cm_blocks_text(blocks: &Vec<CmBlock>, want_standalone: bool) -> Str {
+    let texts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(blocks) {
+        if cm_standalone(&blocks[i]) == want_standalone {
+            texts.push(cm_block_text(&blocks[i]));
+        };
+        i = i + 1;
+    }
+    return cm_join(&texts, cm_s("\n"));
+}
+
+fn cm_render_catalog(catalog: &CmCatalog) -> Str {
+    if len(catalog.blocks) == 0 {
+        return cm_empty_catalog_text();
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(catalog.header);
+    let tools_section: Vec<Str> = cm_section(cm_s("## Tools\n"), cm_blocks_text(&catalog.blocks, true));
+    let i: i64 = 0;
+    while i < len(tools_section) {
+        parts.push(tools_section[i]);
+        i = i + 1;
+    }
+    let ns_section: Vec<Str> = cm_section(
+        cm_s("## Namespaces\n\nA namespace is not a tool. Call `search { namespace = \"...\" }` to find its tools."),
+        cm_blocks_text(&catalog.blocks, false));
+    let j: i64 = 0;
+    while j < len(ns_section) {
+        parts.push(ns_section[j]);
+        j = j + 1;
+    }
+    return cm_join(&parts, cm_s("\n\n"));
+}
+
+fn cm_dedent2(text: Str) -> Str {
+    let lines: Vec<Str> = cm_split_char(text, 10);
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        if cm_len(line) >= 2 && str_equal(cm_sub(line, 0, 2), cm_s("  ")) {
+            out.push(cm_sub(line, 2, cm_len(line) - 2));
+        } else {
+            out.push(line);
+        };
+        i = i + 1;
+    }
+    return cm_join(&out, cm_s("\n"));
+}
+
+fn cm_push_strs(dst: &Vec<Str>, src: &Vec<Str>) -> void {
+    let i: i64 = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+// Intermediate state for cm_update_catalog, split into phases
+// to stay under the fn-size guard.
+struct CmUpdateWork {
+    upserted: Vec<CmBlock>,
+    removed: Vec<CmBlock>,
+    listed_top: Vec<Str>,
+    gone: Vec<Str>,
+    unlisted_entries: Vec<Str>,
+    outer: Vec<Str>,
+    kept: Vec<CmBlock>,
+}
+
+fn cm_update_diff(previous: &CmCatalog, current: &CmCatalog, work: &CmUpdateWork) -> void {
+    let before: Vec<CmPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(previous.blocks) {
+        before.push(cm_pair(cm_block_key(&previous.blocks[i]), cm_block_text(&previous.blocks[i])));
+        i = i + 1;
+    }
+    let after: Vec<Str> = Vec::new();
+    let j: i64 = 0;
+    while j < len(current.blocks) {
+        after.push(cm_block_key(&current.blocks[j]));
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < len(current.blocks) {
+        let prior: Option<Str> = cm_assoc_opt(&before, cm_block_key(&current.blocks[k]));
+        let same: bool = false;
+        match prior {
+            Some(text) => { same = str_equal(text, cm_block_text(&current.blocks[k])); },
+            None => {},
+        }
+        if !same {
+            work.upserted.push(cm_clone_block(&current.blocks[k]));
+        };
+        k = k + 1;
+    }
+    let m: i64 = 0;
+    while m < len(previous.blocks) {
+        if !cm_mem_str(&after, cm_block_key(&previous.blocks[m])) {
+            work.removed.push(cm_clone_block(&previous.blocks[m]));
+        };
+        m = m + 1;
+    }
+    let n: i64 = 0;
+    while n < len(current.blocks) {
+        match current.blocks[n] {
+            CmBlock::Namespace(p) => {
+                if len(p.path) == 1 { work.listed_top.push(p.path[0]); };
+            },
+            _ => {},
+        }
+        n = n + 1;
+    }
+}
+
+fn cm_update_gone(work: &CmUpdateWork) -> void {
+    let dropped: Vec<Vec<Str>> = Vec::new();
+    let p: i64 = 0;
+    while p < len(work.removed) {
+        match work.removed[p] {
+            CmBlock::Namespace(bp) => { dropped.push(cm_clone_strs(&bp.path)); },
+            _ => {},
+        }
+        p = p + 1;
+    }
+    let q: i64 = 0;
+    while q < len(dropped) {
+        if len(dropped[q]) > 0 {
+            let top: Str = dropped[q][0];
+            if cm_mem_str(&work.listed_top, top) {
+                work.unlisted_entries.push(cm_join(&dropped[q], cm_s(".")));
+            } else {
+                work.gone.push(cm_join(&dropped[q], cm_s(".")));
+            };
+        };
+        q = q + 1;
+    }
+    let r: i64 = 0;
+    while r < len(work.gone) {
+        let name: Str = work.gone[r];
+        let has_parent: bool = false;
+        let s: i64 = 0;
+        while s < len(work.gone) {
+            let parent: Str = work.gone[s];
+            if !str_equal(parent, name) && cm_starts_with(name, str_cat(parent, cm_s("."))) {
+                has_parent = true;
+            };
+            s = s + 1;
+        }
+        if !has_parent { work.outer.push(name); };
+        r = r + 1;
+    }
+    let t: i64 = 0;
+    while t < len(work.removed) {
+        let tag: i64 = cm_block_tag(&work.removed[t]);
+        if tag == 3 || tag == 4 {
+            work.kept.push(cm_clone_block(&work.removed[t]));
+        } else {
+            let removed_path: Vec<Str> = cm_block_path(&work.removed[t]);
+            let joined: Str = cm_join(&removed_path, cm_s("."));
+            let under_gone: bool = false;
+            let u: i64 = 0;
+            while u < len(work.gone) {
+                if cm_starts_with(joined, str_cat(work.gone[u], cm_s("."))) {
+                    under_gone = true;
+                };
+                u = u + 1;
+            }
+            if !under_gone {
+                work.kept.push(cm_clone_block(&work.removed[t]));
+            };
+        };
+        t = t + 1;
+    }
+}
+
+fn cm_update_assemble(current: &CmCatalog, work: &CmUpdateWork, replacement: Str) -> Option<Str> {
+    let listed_tools: Vec<Str> = Vec::new();
+    let listed_namespaces: Vec<Str> = Vec::new();
+    let v: i64 = 0;
+    while v < len(work.upserted) {
+        match work.upserted[v] {
+            CmBlock::Tool(bp) => {
+                if len(bp.path) == 1 { listed_tools.push(bp.text); } else { listed_tools.push(cm_dedent2(bp.text)); };
+            },
+            CmBlock::Namespace(bp) => {
+                if len(bp.path) == 1 { listed_namespaces.push(bp.text); } else { listed_namespaces.push(cm_dedent2(bp.text)); };
+            },
+            _ => {},
+        }
+        v = v + 1;
+    }
+    let tool_names: Vec<Str> = Vec::new();
+    let unlisted_names_list: Vec<Str> = Vec::new();
+    let w: i64 = 0;
+    while w < len(work.kept) {
+        match work.kept[w] {
+            CmBlock::Tool(bp) => {
+                tool_names.push(cm_tool_expression(cm_join(&bp.path, cm_s("."))));
+            },
+            CmBlock::Unlisted(bp) => {
+                unlisted_names_list.push(cm_tool_expression(cm_join(&bp.path, cm_s("."))));
+            },
+            _ => {},
+        }
+        w = w + 1;
+    }
+    let heading: Option<CmBlock> = None;
+    let heading_found: bool = false;
+    let x: i64 = 0;
+    while x < len(current.blocks) {
+        if cm_block_tag(&current.blocks[x]) == 3 && !heading_found {
+            heading = Some(cm_clone_block(&current.blocks[x]));
+            heading_found = true;
+        };
+        x = x + 1;
+    }
+    let others: Vec<CmBlock> = Vec::new();
+    let y: i64 = 0;
+    while y < len(work.upserted) {
+        let tag: i64 = cm_block_tag(&work.upserted[y]);
+        if tag == 2 || tag == 3 || tag == 4 {
+            others.push(cm_clone_block(&work.upserted[y]));
+        };
+        y = y + 1;
+    }
+    let unlisted_names: Str = cm_s("");
+    if heading_found {
+        unlisted_names = cm_join(&unlisted_names_list, cm_s(", "));
+    };
+    let parts: Vec<Str> = Vec::new();
+    parts.push(cm_s("Code Mode catalog updated."));
+    let tools_sec: Vec<Str> = cm_section(
+        cm_s("Added or updated tools (replaces any earlier signature):"),
+        cm_join(&listed_tools, cm_s("\n")));
+    cm_push_strs(&parts, &tools_sec);
+    let ns_sec: Vec<Str> = cm_section(
+        cm_s("Added or updated namespaces (replaces any earlier entry):"),
+        cm_join(&listed_namespaces, cm_s("\n")));
+    cm_push_strs(&parts, &ns_sec);
+    match heading {
+        Some(heading_block) => {
+            if len(others) > 0 {
+                let lines: Vec<Str> = Vec::new();
+                lines.push(cm_block_text(&heading_block));
+                let a: i64 = 0;
+                while a < len(others) {
+                    if cm_block_tag(&others[a]) == 2 {
+                        lines.push(cm_block_text(&others[a]));
+                    };
+                    a = a + 1;
+                }
+                let b: i64 = 0;
+                while b < len(others) {
+                    if cm_block_tag(&others[b]) == 4 {
+                        lines.push(cm_block_text(&others[b]));
+                    };
+                    b = b + 1;
+                }
+                parts.push(cm_join(&lines, cm_s("\n")));
+            };
+        },
+        None => {},
+    }
+    let kept_has_more: bool = false;
+    let kept_has_other: bool = false;
+    let c: i64 = 0;
+    while c < len(work.kept) {
+        if cm_block_tag(&work.kept[c]) == 4 { kept_has_more = true; };
+        if cm_block_tag(&work.kept[c]) == 3 { kept_has_other = true; };
+        c = c + 1;
+    }
+    if heading_found {
+        if kept_has_more {
+            parts.push(cm_s("Every other tool is listed now."));
+        };
+    } else if kept_has_other {
+        parts.push(cm_s("No other tools are listed now."));
+    };
+    cm_update_inline(&parts, cm_s("No longer listed (search before calling; the tool may be gone):"), unlisted_names);
+    cm_update_inline(&parts, cm_s("Signatures removed (search before calling; the tool may be gone):"), cm_join(&tool_names, cm_s(", ")));
+    let outer_quoted: Vec<Str> = cm_quoted(&work.outer);
+    cm_update_inline(&parts, cm_s("Namespaces no longer available (do not call):"), cm_join(&outer_quoted, cm_s(", ")));
+    let entries_quoted: Vec<Str> = cm_quoted(&work.unlisted_entries);
+    cm_update_inline(&parts, cm_s("Namespace entries removed (search before calling):"), cm_join(&entries_quoted, cm_s(", ")));
+    if len(parts) == 1 {
+        return None;
+    };
+    let text: Str = cm_join(&parts, cm_s("\n\n"));
+    if cm_len(text) < cm_len(replacement) {
+        return Some(text);
+    };
+    return Some(replacement);
+}
+
+fn cm_quoted(names: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(names) {
+        out.push(str_cat(cm_s("`"), str_cat(names[i], cm_s("`"))));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cm_update_inline(parts: &Vec<Str>, title: Str, body: Str) -> void {
+    if cm_len(body) > 0 {
+        parts.push(str_cat(title, str_cat(cm_s(" "), str_cat(body, cm_s(".")))));
+    };
+}
+
+fn cm_update_catalog(previous: &CmCatalog, current: &CmCatalog) -> Option<Str> {
+    if len(previous.blocks) == 0 && len(current.blocks) == 0 {
+        return None;
+    };
+    let replacement: Str = str_cat(
+        cm_s("Code Mode catalog updated. This catalog replaces the previous one:\n\n"),
+        cm_render_catalog(current));
+    if len(previous.blocks) == 0 || len(current.blocks) == 0 || !str_equal(previous.header, current.header) {
+        return Some(replacement);
+    };
+    let work: CmUpdateWork = CmUpdateWork {
+        upserted: Vec::new(),
+        removed: Vec::new(),
+        listed_top: Vec::new(),
+        gone: Vec::new(),
+        unlisted_entries: Vec::new(),
+        outer: Vec::new(),
+        kept: Vec::new(),
+    };
+    cm_update_diff(previous, current, &work);
+    cm_update_gone(&work);
+    return cm_update_assemble(current, &work, replacement);
+}
+
+fn cm_instructions_key() -> Str {
+    return cm_s("core/codemode");
+}
+
+fn cm_json_field(key: Str, value: JsonT) -> JsonTField {
+    return JsonTField { key: key, value: value };
+}
+
+fn cm_block_tag_name(b: &CmBlock) -> Str {
+    let tag: i64 = cm_block_tag(b);
+    if tag == 0 { return cm_s("tool"); };
+    if tag == 1 { return cm_s("namespace"); };
+    if tag == 2 { return cm_s("unlisted"); };
+    if tag == 3 { return cm_s("other"); };
+    return cm_s("more");
+}
+
+fn cm_path_json(path: &Vec<Str>) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(path) {
+        items.push(JsonT::JString(path[i]));
+        i = i + 1;
+    }
+    return JsonT::JArray(items);
+}
+
+fn cm_block_to_json(b: &CmBlock) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(cm_json_field(cm_s("_tag"), JsonT::JString(cm_block_tag_name(b))));
+    let tag: i64 = cm_block_tag(b);
+    if tag == 0 || tag == 1 || tag == 2 {
+        let path: Vec<Str> = cm_block_path(b);
+        fields.push(cm_json_field(cm_s("path"), cm_path_json(&path)));
+    };
+    fields.push(cm_json_field(cm_s("text"), JsonT::JString(cm_block_text(b))));
+    return JsonT::JObject(fields);
+}
+
+fn cm_catalog_to_json(catalog: &CmCatalog) -> JsonT {
+    let items: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(catalog.blocks) {
+        items.push(cm_block_to_json(&catalog.blocks[i]));
+        i = i + 1;
+    }
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(cm_json_field(cm_s("header"), JsonT::JString(catalog.header)));
+    fields.push(cm_json_field(cm_s("blocks"), JsonT::JArray(items)));
+    return JsonT::JObject(fields);
+}
+
+fn cm_json_find_str(key: Str, value: &JsonT) -> Option<Str> {
+    let found: Option<JsonT> = json_find(key, value);
+    match found {
+        Some(v) => { return json_as_string(&v); },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn cm_block_of_json(value: &JsonT) -> Option<CmBlock> {
+    let text_opt: Option<Str> = cm_json_find_str(cm_s("text"), value);
+    let tag_opt: Option<Str> = cm_json_find_str(cm_s("_tag"), value);
+    let path_opt: Option<Vec<Str>> = None;
+    let path_value: Option<JsonT> = json_find(cm_s("path"), value);
+    match path_value {
+        Some(pv) => {
+            match pv {
+                JsonT::JArray(items) => {
+                    let parts: Vec<Str> = Vec::new();
+                    let all_some: bool = true;
+                    let i: i64 = 0;
+                    while i < len(items) {
+                        let part: Option<Str> = json_as_string(&items[i]);
+                        match part {
+                            Some(s) => { parts.push(s); },
+                            None => { all_some = false; },
+                        }
+                        i = i + 1;
+                    }
+                    if all_some {
+                        path_opt = Some(parts);
+                    };
+                },
+                _ => {},
+            }
+        },
+        None => {},
+    }
+    match tag_opt {
+        Some(tag) => {
+            match text_opt {
+                Some(text) => {
+                    if str_equal(tag, cm_s("tool")) {
+                        match path_opt {
+                            Some(path) => { return Some(CmBlock::Tool(CmBlockPath { path: path, text: text })); },
+                            None => { return None; },
+                        }
+                    } else if str_equal(tag, cm_s("namespace")) {
+                        match path_opt {
+                            Some(path) => { return Some(CmBlock::Namespace(CmBlockPath { path: path, text: text })); },
+                            None => { return None; },
+                        }
+                    } else if str_equal(tag, cm_s("unlisted")) {
+                        match path_opt {
+                            Some(path) => { return Some(CmBlock::Unlisted(CmBlockPath { path: path, text: text })); },
+                            None => { return None; },
+                        }
+                    } else if str_equal(tag, cm_s("other")) {
+                        return Some(CmBlock::Other(text));
+                    } else if str_equal(tag, cm_s("more")) {
+                        return Some(CmBlock::More(text));
+                    } else {
+                        return None;
+                    };
+                },
+                None => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn cm_catalog_of_json(value: &JsonT) -> Option<CmCatalog> {
+    let header_opt: Option<Str> = cm_json_find_str(cm_s("header"), value);
+    let blocks_value: Option<JsonT> = json_find(cm_s("blocks"), value);
+    match header_opt {
+        Some(header) => {
+            match blocks_value {
+                Some(bv) => {
+                    match bv {
+                        JsonT::JArray(items) => {
+                            let blocks: Vec<CmBlock> = Vec::new();
+                            let all_some: bool = true;
+                            let i: i64 = 0;
+                            while i < len(items) {
+                                let block: Option<CmBlock> = cm_block_of_json(&items[i]);
+                                match block {
+                                    Some(b) => { blocks.push(cm_clone_block(&b)); },
+                                    None => { all_some = false; },
+                                }
+                                i = i + 1;
+                            }
+                            if all_some {
+                                return Some(CmCatalog { header: header, blocks: blocks });
+                            };
+                            return None;
+                        },
+                        _ => { return None; },
+                    }
+                },
+                None => { return None; },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+// Instructions.make_source closure, host-injected inventory.
+struct CmSource {
+    key: Str,
+    has_inventory: bool,
+    inventory: Vec<CmEntry>,
+}
+
+enum CmObserved {
+    Value(JsonT),
+    Unavailable,
+    Removed,
+}
+
+fn cm_instructions_source(inventory: Option<Vec<CmEntry>>) -> CmSource {
+    match inventory {
+        Some(entries) => {
+            return CmSource { key: cm_instructions_key(), has_inventory: true, inventory: entries };
+        },
+        None => {
+            let empty: Vec<CmEntry> = Vec::new();
+            return CmSource { key: cm_instructions_key(), has_inventory: false, inventory: empty };
+        },
+    }
+    let empty2: Vec<CmEntry> = Vec::new();
+    return CmSource { key: cm_instructions_key(), has_inventory: false, inventory: empty2 };
+}
+
+fn cm_source_read(source: &CmSource) -> CmObserved {
+    if !source.has_inventory {
+        return CmObserved::Removed;
+    };
+    let catalog: CmCatalog = cm_build_catalog(&source.inventory);
+    return CmObserved::Value(cm_catalog_to_json(&catalog));
+}
+
+// require_instruction_text: Empty_instruction_render raise.
+fn cm_require_text(text: Str) -> Str {
+    if cm_len(text) == 0 {
+        panic(9201);
+    };
+    return text;
+}
+
+fn cm_source_initial(source: &CmSource, value: &JsonT) -> Option<Str> {
+    let decoded: Option<CmCatalog> = cm_catalog_of_json(value);
+    match decoded {
+        Some(catalog) => {
+            return Some(cm_require_text(cm_render_catalog(&catalog)));
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn cm_source_changed(source: &CmSource, previous: &JsonT, current: &JsonT) -> Option<Str> {
+    let after_opt: Option<CmCatalog> = cm_catalog_of_json(current);
+    match after_opt {
+        Some(after) => {
+            let before_opt: Option<CmCatalog> = cm_catalog_of_json(previous);
+            match before_opt {
+                Some(before) => {
+                    let changed: Option<Str> = cm_update_catalog(&before, &after);
+                    match changed {
+                        Some(text) => { return Some(cm_require_text(text)); },
+                        None => { return None; },
+                    }
+                },
+                None => {
+                    return Some(cm_require_text(cm_render_catalog(&after)));
+                },
+            }
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+fn cm_source_removed(source: &CmSource, previous: &JsonT) -> Option<Str> {
+    let decoded: Option<CmCatalog> = cm_catalog_of_json(previous);
+    match decoded {
+        Some(_) => {
+            return Some(cm_require_text(cm_removed_text()));
+        },
+        None => { return None; },
+    }
+    return None;
+}
+
+// ---- codemode/input-blocks.ts ----
+
+struct CmDiagnostic {
+    kind: Str,
+    message: Str,
+    line: i64,
+    column: i64,
+}
+
+struct CmCollision {
+    line: i64,
+    opener: i64,
+}
+
+struct CmParsedInputs {
+    code: Str,
+    inputs: Option<Vec<CmPair>>,
+    collision: Option<CmCollision>,
+}
+
+fn cm_strip_cr(line: Str) -> Str {
+    if cm_len(line) > 0 && cm_byte(line, cm_len(line) - 1) == 13 {
+        return cm_sub(line, 0, cm_len(line) - 1);
+    };
+    return line;
+}
+
+fn cm_ident(s: Str) -> bool {
+    if cm_len(s) == 0 { return false; };
+    let i: i64 = 0;
+    while i < cm_len(s) {
+        let c: i64 = cm_byte(s, i);
+        let alpha: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 36;
+        if i == 0 {
+            if !alpha { return false; };
+        } else if !alpha && !(c >= 48 && c <= 57) {
+            return false;
+        };
+        i = i + 1;
+    }
+    return true;
+}
+
+struct CmOpenerScan {
+    line: Str,
+    len: i64,
+    i: i64,
+}
+
+fn cm_scan_skip_space(scan: &CmOpenerScan) -> void {
+    while scan.i < scan.len && (cm_byte(scan.line, scan.i) == 32 || cm_byte(scan.line, scan.i) == 9) {
+        scan.i = scan.i + 1;
+    }
+}
+
+fn cm_scan_expect(scan: &CmOpenerScan, s: Str) -> bool {
+    let l: i64 = cm_len(s);
+    if scan.i + l <= scan.len && str_equal(cm_sub(scan.line, scan.i, l), s) {
+        scan.i = scan.i + l;
+        return true;
+    };
+    return false;
+}
+
+fn cm_scan_take_ident(scan: &CmOpenerScan) -> Str {
+    let start: i64 = scan.i;
+    while scan.i < scan.len {
+        let c: i64 = cm_byte(scan.line, scan.i);
+        let ok: bool = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 36;
+        if !ok {
+            return cm_sub(scan.line, start, scan.i - start);
+        };
+        scan.i = scan.i + 1;
+    }
+    return cm_sub(scan.line, start, scan.i - start);
+}
+
+// OPENER pattern: returns Some (name, tag).
+fn cm_opener(raw_line: Str) -> Option<CmPair> {
+    let line: Str = cm_strip_cr(raw_line);
+    let scan: CmOpenerScan = CmOpenerScan { line: line, len: cm_len(line), i: 0 };
+    cm_scan_skip_space(&scan);
+    if !cm_scan_expect(&scan, cm_s("//")) { return None; };
+    cm_scan_skip_space(&scan);
+    if !cm_scan_expect(&scan, cm_s("@input:")) { return None; };
+    cm_scan_skip_space(&scan);
+    let name: Str = cm_scan_take_ident(&scan);
+    cm_scan_skip_space(&scan);
+    if !cm_ident(name) { return None; };
+    if !cm_scan_expect(&scan, cm_s("<<")) { return None; };
+    cm_scan_skip_space(&scan);
+    let quote: i64 = -1;
+    if scan.i < scan.len && (cm_byte(scan.line, scan.i) == 39 || cm_byte(scan.line, scan.i) == 34) {
+        quote = cm_byte(scan.line, scan.i);
+        scan.i = scan.i + 1;
+    };
+    let tag: Str = cm_scan_take_ident(&scan);
+    let quote_ok: bool = true;
+    if quote >= 0 {
+        if scan.i < scan.len && cm_byte(scan.line, scan.i) == quote {
+            scan.i = scan.i + 1;
+        } else {
+            quote_ok = false;
+        };
+    };
+    cm_scan_skip_space(&scan);
+    if cm_ident(tag) && quote_ok && scan.i == scan.len {
+        return Some(cm_pair(name, tag));
+    };
+    return None;
+}
+
+struct CmOpenerAt {
+    tag: Str,
+    index: i64,
+}
+
+fn cm_parse_input_blocks(source: Str) -> Result<CmParsedInputs, CmDiagnostic> {
+    let lines: Vec<Str> = cm_split_char(source, 10);
+    let n: i64 = len(lines);
+    let inputs: Vec<CmPair> = Vec::new();
+    let openers: Vec<CmOpenerAt> = Vec::new();
+    let program: Vec<Str> = Vec::new();
+    let fill: i64 = 0;
+    while fill < n {
+        program.push(cm_s(""));
+        fill = fill + 1;
+    }
+    let started: bool = false;
+    let error: Option<CmDiagnostic> = None;
+    let index: i64 = 0;
+    while index < n {
+        let has_error: bool = false;
+        match error {
+            Some(_) => { has_error = true; },
+            None => {},
+        }
+        if has_error {
+            index = n;
+        } else {
+            let i: i64 = index;
+            let opener: Option<CmPair> = cm_opener(lines[i]);
+            match opener {
+                Some(pair) => {
+                    let name: Str = pair.key;
+                    let tag: Str = pair.value;
+                    let close: i64 = -1;
+                    let j: i64 = i + 1;
+                    while j < n {
+                        if close == -1 && str_equal(cm_strip_cr(lines[j]), tag) {
+                            close = j;
+                        };
+                        j = j + 1;
+                    }
+                    if close == -1 && started {
+                        if cm_len(cm_trim(lines[i])) > 0 { started = true; };
+                        program[i] = lines[i];
+                        index = index + 1;
+                    } else if cm_mem_pair_key(&inputs, name) {
+                        error = Some(CmDiagnostic {
+                            kind: cm_s("ParseError"),
+                            message: str_cat(cm_s("SyntaxError: duplicate input block name \""), str_cat(name, str_cat(cm_s("\" at <program>:"), str_cat(cm_int_to_str(i + 1), cm_s(":1"))))),
+                            line: i + 1,
+                            column: 1,
+                        });
+                    } else if close == -1 {
+                        error = Some(CmDiagnostic {
+                            kind: cm_s("ParseError"),
+                            message: str_cat(cm_s("SyntaxError: input block \""), str_cat(name, str_cat(cm_s("\" has no closing "), str_cat(tag, str_cat(cm_s(" line at <program>:"), str_cat(cm_int_to_str(i + 1), cm_s(":1"))))))),
+                            line: i + 1,
+                            column: 1,
+                        });
+                    } else {
+                        let body_lines: Vec<Str> = Vec::new();
+                        let b: i64 = i + 1;
+                        while b < close {
+                            body_lines.push(lines[b]);
+                            b = b + 1;
+                        }
+                        let body: Str = cm_strip_cr(cm_join(&body_lines, cm_s("\n")));
+                        inputs.push(cm_pair(name, body));
+                        openers.push(CmOpenerAt { tag: tag, index: i });
+                        index = close + 1;
+                    };
+                },
+                None => {
+                    if cm_len(cm_trim(lines[i])) > 0 { started = true; };
+                    program[i] = lines[i];
+                    index = index + 1;
+                },
+            }
+        };
+    }
+    match error {
+        Some(e) => { return Err(e); },
+        None => {},
+    }
+    let collision: Option<CmCollision> = None;
+    let i: i64 = 0;
+    while i < n {
+        let has_collision: bool = false;
+        match collision {
+            Some(_) => { has_collision = true; },
+            None => {},
+        }
+        if !has_collision {
+            let j: i64 = len(openers) - 1;
+            let found: bool = false;
+            while j >= 0 && !found {
+                if str_equal(openers[j].tag, cm_strip_cr(program[i])) && openers[j].index < i {
+                    collision = Some(CmCollision { line: i + 1, opener: openers[j].index + 1 });
+                    found = true;
+                };
+                j = j - 1;
+            }
+        };
+        i = i + 1;
+    }
+    let inputs_opt: Option<Vec<CmPair>> = None;
+    if len(inputs) > 0 {
+        inputs_opt = Some(inputs);
+    };
+    return Ok(CmParsedInputs {
+        code: cm_join(&program, cm_s("\n")),
+        inputs: inputs_opt,
+        collision: collision,
+    });
+}
+
+fn cm_explain_input_error(parsed: &CmParsedInputs, error: CmDiagnostic) -> CmDiagnostic {
+    match parsed.collision {
+        None => { return error; },
+        Some(collision) => {
+            if !str_equal(error.kind, cm_s("ParseError")) {
+                return error;
+            };
+            let marker: Str = cm_s("\n    at ");
+            let at: i64 = -1;
+            let i: i64 = 0;
+            while i + cm_len(marker) <= cm_len(error.message) && at == -1 {
+                if str_equal(cm_sub(error.message, i, cm_len(marker)), marker) {
+                    at = i;
+                };
+                i = i + 1;
+            }
+            let text: Str = error.message;
+            if at >= 0 {
+                text = cm_sub(error.message, 0, at);
+            };
+            let message: Str = text;
+            if !(cm_len(text) > 0 && cm_byte(text, cm_len(text) - 1) == 46) {
+                message = str_cat(message, cm_s("."));
+            };
+            message = str_cat(message, str_cat(cm_s(" Line "), str_cat(cm_int_to_str(collision.line),
+                str_cat(cm_s(" equals the tag of the input block opened at line "), str_cat(cm_int_to_str(collision.opener),
+                str_cat(cm_s("; if the block ended early before line "), str_cat(cm_int_to_str(collision.line),
+                cm_s(", pick a tag the text doesn't contain."))))))));
+            if at >= 0 {
+                message = str_cat(message, cm_sub(error.message, at, cm_len(error.message) - at));
+            };
+            return CmDiagnostic { kind: error.kind, message: message, line: error.line, column: error.column };
+        },
+    }
+    return error;
+}
+
+// ---- codemode/api.ts ----
+
+fn cm_api_unavailable_message() -> Str {
+    return cm_s("opencode:// URLs are unavailable in this environment.");
+}
+
+fn cm_api_disabled_message() -> Str {
+    return cm_s("opencode:// URLs are off. In a local or dev build, enable them with OPENCODE_FLAGS=opencode_api or \"experimental\": { \"opencode_api\": true }.");
+}
+
+fn cm_api_error(raw: Str) -> Str {
+    return str_cat(cm_s("Invalid opencode URI \""), str_cat(raw,
+        cm_s("\": use opencode:///api/..., for example \"opencode:///api/session\".")));
+}
+
+fn cm_api_path(raw: Str) -> Result<Str, Str> {
+    let prefix: Str = cm_s("opencode:///");
+    if cm_starts_with(raw, prefix) {
+        let rest: Str = cm_sub(raw, cm_len(prefix) - 1, cm_len(raw) - cm_len(prefix) + 1);
+        let hash: i64 = -1;
+        let i: i64 = 0;
+        while i < cm_len(rest) && hash == -1 {
+            if cm_byte(rest, i) == 35 { hash = i; };
+            i = i + 1;
+        }
+        if hash >= 0 {
+            rest = cm_sub(rest, 0, hash);
+        };
+        if cm_starts_with(rest, cm_s("/api/")) {
+            return Ok(rest);
+        };
+        return Err(cm_api_error(raw));
+    };
+    return Err(cm_api_error(raw));
+}
+
+// ---- Message.json helpers ----
+
+fn cm_clone_json_arr(items: &Vec<Json>) -> Json {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(cm_clone_json(&items[i]));
+        i = i + 1;
+    }
+    return Json::Arr(out);
+}
+
+fn cm_clone_json_obj(fields: &Vec<JsonField>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonField { key: fields[i].key, value: cm_clone_json(&fields[i].value) });
+        i = i + 1;
+    }
+    return Json::Obj(out);
+}
+
+fn cm_clone_json(j: &Json) -> Json {
+    return match j {
+        Json::Null => { Json::Null },
+        Json::Bool(b) => { Json::Bool(b) },
+        Json::Int(v) => { Json::Int(v) },
+        Json::Float(bits) => { Json::Float(bits) },
+        Json::Text(s) => { Json::Text(s) },
+        Json::Arr(items) => { cm_clone_json_arr(&items) },
+        Json::Obj(fields) => { cm_clone_json_obj(&fields) },
+    };
+}
+
+fn cm_json_field_str(j: &Json, key: Str) -> Option<Str> {
+    return match j {
+        Json::Obj(fields) => {
+            let found: Option<Str> = None;
+            let i: i64 = 0;
+            let done: bool = false;
+            while i < len(fields) && !done {
+                if str_equal(fields[i].key, key) {
+                    done = true;
+                    match fields[i].value {
+                        Json::Text(s) => { found = Some(s); },
+                        _ => {},
+                    }
+                };
+                i = i + 1;
+            }
+            found
+        },
+        _ => { None },
+    };
+}
+
+fn cm_json_has_field(j: &Json, key: Str) -> bool {
+    return match j {
+        Json::Obj(fields) => {
+            let found: bool = false;
+            let i: i64 = 0;
+            while i < len(fields) {
+                if str_equal(fields[i].key, key) { found = true; };
+                i = i + 1;
+            }
+            found
+        },
+        _ => { false },
+    };
+}
+
+// ---- codemode/agents.ts ----
+
+fn cm_agents_metadata_key() -> Str {
+    return cm_s("codemodeAgent");
+}
+
+fn cm_agents_output_tool() -> Str {
+    return cm_s("structured_output");
+}
+
+fn cm_agents_removed_text() -> Str {
+    return cm_s("agent(), agent.start() and llm() are no longer available in Code Mode scripts.");
+}
+
+fn cm_push_display_field(out: &Vec<JsonField>, options: &Json, key: Str) -> void {
+    let value: Option<Str> = cm_json_field_str(options, key);
+    match value {
+        Some(v) => { out.push(JsonField { key: key, value: Json::Text(v) }); },
+        None => {},
+    }
+}
+
+fn cm_agents_display(name: Str, args: &Vec<Json>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    if str_equal(name, cm_s("agent.start")) {
+        let options: Json = Json::Null;
+        if len(args) > 0 {
+            options = cm_clone_json(&args[0]);
+        };
+        cm_push_display_field(&out, &options, cm_s("label"));
+        cm_push_display_field(&out, &options, cm_s("agent"));
+        cm_push_display_field(&out, &options, cm_s("model"));
+        return out;
+    };
+    let prompt: Str = cm_s("");
+    if len(args) > 0 {
+        match args[0] {
+            Json::Text(s) => { prompt = s; },
+            _ => {},
+        }
+    };
+    let options: Json = Json::Null;
+    if len(args) > 1 {
+        options = cm_clone_json(&args[1]);
+    };
+    if cm_utf8_length(prompt) > 200 {
+        prompt = str_cat(cm_utf8_prefix(prompt, 199), cm_ellipsis());
+    };
+    out.push(JsonField { key: cm_s("prompt"), value: Json::Text(prompt) });
+    cm_push_display_field(&out, &options, cm_s("label"));
+    if str_equal(name, cm_s("agent")) {
+        cm_push_display_field(&out, &options, cm_s("agent"));
+    };
+    cm_push_display_field(&out, &options, cm_s("model"));
+    if cm_json_has_field(&options, cm_s("schema")) {
+        out.push(JsonField { key: cm_s("schema"), value: Json::Bool(true) });
+    };
+    return out;
+}
+
+// ---- Printf "%g" mirror (exact bignum rounding; bignum
+// helpers cm_bn_* follow the generation crate construction) ----
+fn cm_bn_zero() -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(0);
+    return b;
+}
+
+fn cm_bn_is_zero(b: &Vec<u32>) -> bool {
+    let i: i64 = 0;
+    let zero: bool = true;
+    while i < len(b) {
+        if b[i] != 0 { zero = false; };
+        i = i + 1;
+    }
+    return zero;
+}
+
+fn cm_bn_bitlen(b: &Vec<u32>) -> i64 {
+    let i: i64 = len(b) - 1;
+    while i > 0 && b[i] == 0 { i = i - 1; }
+    let top: u32 = b[i];
+    let bits: i64 = 0;
+    let t: u32 = top;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return i * 32 + bits;
+}
+
+fn cm_bn_mul_small(b: &Vec<u32>, m: u32) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) {
+        let cur: u64 = (b[i] as u64) * (m as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push((carry & 4294967295) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn cm_bn_add_small(b: &Vec<u32>, a: u32) {
+    let carry: u64 = a as u64;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(b) { b.push(0); };
+        let cur: u64 = (b[i] as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn cm_bn_copy(b: &Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn cm_bn_shl(b: &Vec<u32>, k: i64) -> Vec<u32> {
+    if k == 0 { return cm_bn_copy(b); };
+    let limb_shift: i64 = k / 32;
+    let bit_shift: u64 = (k % 32) as u64;
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < limb_shift {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u32 = 0;
+    let j: i64 = 0;
+    while j < len(b) {
+        let cur: u64 = ((b[j] as u64) << bit_shift) | (carry as u64);
+        out.push((cur & 4294967295) as u32);
+        carry = (cur >> 32) as u32;
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry); };
+    return out;
+}
+
+fn cm_bn_cmp(a: &Vec<u32>, b: &Vec<u32>) -> i64 {
+    let la: i64 = cm_bn_bitlen(a);
+    let lb: i64 = cm_bn_bitlen(b);
+    if la < lb { return -1; };
+    if la > lb { return 1; };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u32 = 0;
+        if i < len(a) { av = a[i]; };
+        let bv: u32 = 0;
+        if i < len(b) { bv = b[i]; };
+        if av < bv { return -1; };
+        if av > bv { return 1; };
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn cm_bn_sub(a: &Vec<u32>, b: &Vec<u32>) {
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            a[i] = (cur & 4294967295) as u32;
+            borrow = 1;
+        } else {
+            a[i] = cur as u32;
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+}
+
+struct CmDiv {
+    q: u64,
+    sticky: bool,
+}
+
+// Quotient must fit in 62 bits (callers scale accordingly).
+fn cm_bn_div_q(num: &Vec<u32>, den: &Vec<u32>) -> CmDiv {
+    let rem: Vec<u32> = cm_bn_copy(num);
+    let q: u64 = 0;
+    let shift: i64 = cm_bn_bitlen(num) - cm_bn_bitlen(den);
+    let i: i64 = shift;
+    while i >= 0 {
+        let d: Vec<u32> = cm_bn_shl(den, i);
+        if cm_bn_cmp(&rem, &d) >= 0 {
+            cm_bn_sub(&rem, &d);
+            q = q | (1 << (i as u64));
+        };
+        i = i - 1;
+    }
+    return CmDiv { q: q, sticky: !cm_bn_is_zero(&rem) };
+}
+
+fn cm_u64_bitlen(v: u64) -> i64 {
+    let bits: i64 = 0;
+    let t: u64 = v;
+    while t > 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return bits;
+}
+
+// Round num/den * 2^exp2 to f64 bits (positive, round to
+// nearest even, subnormals and overflow included).
+fn cm_round_ratio(num: &Vec<u32>, den: &Vec<u32>, exp2: i64) -> u64 {
+    if cm_bn_is_zero(num) { return 0; };
+    let bl: i64 = cm_bn_bitlen(num) - cm_bn_bitlen(den);
+    let k: i64 = 60 - bl;
+    let n2: Vec<u32> = cm_bn_copy(num);
+    let d2: Vec<u32> = cm_bn_copy(den);
+    if k >= 0 {
+        n2 = cm_bn_shl(num, k);
+    } else {
+        d2 = cm_bn_shl(den, 0 - k);
+    };
+    let div: CmDiv = cm_bn_div_q(&n2, &d2);
+    let q: u64 = div.q;
+    let e2: i64 = exp2 - k;
+    let qbits: i64 = cm_u64_bitlen(q);
+    let shift: i64 = qbits - 53;
+    let e: i64 = e2 + shift + 52;
+    if e < -1022 {
+        let s: i64 = 0 - (e2 + 1074);
+        let units: u64 = q >> (s as u64);
+        let dropped: u64 = q & ((1 << (s as u64)) - 1);
+        let halfway: u64 = 1 << ((s - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || units % 2 == 1)) {
+            units = units + 1;
+        };
+        return units;
+    };
+    let mant: u64 = q;
+    if shift > 0 {
+        mant = q >> (shift as u64);
+        let dropped: u64 = q & ((1 << (shift as u64)) - 1);
+        let halfway: u64 = 1 << ((shift - 1) as u64);
+        if dropped > halfway || (dropped == halfway && (div.sticky || mant % 2 == 1)) {
+            mant = mant + 1;
+        };
+    } else if shift < 0 {
+        mant = q << ((0 - shift) as u64);
+    };
+    let ee: i64 = e;
+    if mant == 9007199254740992 {
+        mant = mant >> 1;
+        ee = ee + 1;
+    };
+    if ee > 1023 { return 9218868437227405312; };
+    return (((ee + 1023) as u64) << 52) | (mant - 4503599627370496);
+}
+
+struct CmParts {
+    m: u64,
+    e: i64,
+}
+
+// Decompose positive finite f64: value = m * 2^e.
+fn cm_f64_parts(f: f64) -> CmParts {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 0 {
+        return CmParts { m: frac, e: -1074 };
+    };
+    return CmParts { m: frac | 4503599627370496, e: (exp_field as i64) - 1075 };
+}
+
+fn cm_bn_from_u64(v: u64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push((v & 4294967295) as u32);
+    b.push((v >> 32) as u32);
+    return b;
+}
+
+// Exact round-half-even of m * 2^e * 10^k to an integer
+// (result assumed to fit i64 comfortably).
+fn cm_round_scaled_int(m: u64, e: i64, k: i64) -> i64 {
+    if m == 0 { return 0; };
+    let num: Vec<u32> = cm_bn_from_u64(m);
+    let den: Vec<u32> = Vec::new();
+    den.push(1);
+    let exp2: i64 = e + k;
+    if k >= 0 {
+        let p5: Vec<u32> = cm_bn_pow5(k);
+        cm_bn_mul_bn(&num, &p5);
+    } else {
+        den = cm_bn_pow5(0 - k);
+    };
+    let bl: i64 = cm_bn_bitlen(&num) - cm_bn_bitlen(&den);
+    let kk: i64 = 60 - bl;
+    let n2: Vec<u32> = cm_bn_copy(&num);
+    let d2: Vec<u32> = cm_bn_copy(&den);
+    if kk >= 0 {
+        n2 = cm_bn_shl(&num, kk);
+    } else {
+        d2 = cm_bn_shl(&den, 0 - kk);
+    };
+    let div: CmDiv = cm_bn_div_q(&n2, &d2);
+    let e2: i64 = exp2 - kk;
+    let sh: i64 = 0 - e2;
+    if sh <= 0 {
+        return (div.q << ((0 - sh) as u64)) as i64;
+    };
+    let intpart: u64 = div.q >> (sh as u64);
+    let dropped: u64 = div.q & ((1 << (sh as u64)) - 1);
+    let halfway: u64 = 1 << ((sh - 1) as u64);
+    if dropped > halfway || (dropped == halfway && (div.sticky || intpart % 2 == 1)) {
+        intpart = intpart + 1;
+    };
+    return intpart as i64;
+}
+
+fn cm_bn_pow5(e: i64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(1);
+    let i: i64 = 0;
+    while i < e {
+        cm_bn_mul_small(&b, 5);
+        i = i + 1;
+    }
+    return b;
+}
+
+fn cm_bn_add_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) || carry > 0 {
+        if i >= len(a) { a.push(0); };
+        let bv: u64 = 0;
+        if i < len(b) { bv = b[i] as u64; };
+        let cur: u64 = (a[i] as u64) + bv + carry;
+        a[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn cm_bn_mul_bn(a: &Vec<u32>, b: &Vec<u32>) {
+    let out: Vec<u32> = Vec::new();
+    let total: i64 = len(a) + len(b);
+    let z: i64 = 0;
+    while z < total {
+        out.push(0);
+        z = z + 1;
+    }
+    let i: i64 = 0;
+    while i < len(a) {
+        let carry: u64 = 0;
+        let j: i64 = 0;
+        while j < len(b) {
+            let cur: u64 = (out[i + j] as u64) + (a[i] as u64) * (b[j] as u64) + carry;
+            out[i + j] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            j = j + 1;
+        }
+        let k: i64 = i + len(b);
+        while carry > 0 {
+            let cur: u64 = (out[k] as u64) + carry;
+            out[k] = (cur & 4294967295) as u32;
+            carry = cur >> 32;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let n: i64 = 0;
+    while n < len(out) {
+        if n < len(a) { a[n] = out[n]; } else { a.push(out[n]); };
+        n = n + 1;
+    }
+}
+
+fn cm_digits6(m: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let div: i64 = 100000;
+    let v: i64 = m;
+    while div >= 1 {
+        out.push((48 + v / div) as u8);
+        v = v % div;
+        div = div / 10;
+    }
+    return str_from_vec(out);
+}
+
+fn cm_trim_zeros(s: Str) -> Str {
+    let stop: i64 = cm_len(s);
+    while stop > 0 && cm_byte(s, stop - 1) == 48 { stop = stop - 1; }
+    return cm_sub(s, 0, stop);
+}
+
+fn cm_format_g(f: f64) -> Str {
+    return cm_format_g_bits(f64_to_bits(f));
+}
+
+fn cm_format_g_bits(bits: u64) -> Str {
+    let f: f64 = f64_from_bits(bits);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac_field: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac_field != 0 {
+            if neg { return cm_s("-nan"); };
+            return cm_s("nan");
+        };
+        if neg { return cm_s("-inf"); };
+        return cm_s("inf");
+    };
+    if f == 0.0 {
+        if neg { return cm_s("-0"); };
+        return cm_s("0");
+    };
+    let a: f64 = f;
+    if neg { a = 0.0 - f; };
+    let x: f64 = a;
+    let e10: i64 = 0;
+    while x >= 10.0 {
+        x = x / 10.0;
+        e10 = e10 + 1;
+    }
+    while x < 1.0 {
+        x = x * 10.0;
+        e10 = e10 - 1;
+    }
+    let parts: CmParts = cm_f64_parts(a);
+    let m: i64 = cm_round_scaled_int(parts.m, parts.e, 5 - e10);
+    if m >= 1000000 {
+        m = 100000;
+        e10 = e10 + 1;
+    } else if m < 100000 {
+        e10 = e10 - 1;
+        m = cm_round_scaled_int(parts.m, parts.e, 5 - e10);
+        if m >= 1000000 {
+            m = 100000;
+            e10 = e10 + 1;
+        };
+    };
+    let digits: Str = cm_digits6(m);
+    let out: Str = cm_s("");
+    if neg { out = cm_s("-"); };
+    if e10 >= -4 && e10 < 6 {
+        if e10 >= 0 {
+            out = str_cat(out, cm_sub(digits, 0, e10 + 1));
+            let frac: Str = cm_trim_zeros(cm_sub(digits, e10 + 1, 5 - e10));
+            if cm_len(frac) > 0 {
+                out = str_cat(out, cm_s("."));
+                out = str_cat(out, frac);
+            };
+        } else {
+            out = str_cat(out, cm_s("0."));
+            let zeros: i64 = 0 - e10 - 1;
+            let zi: i64 = 0;
+            while zi < zeros {
+                out = str_cat(out, cm_s("0"));
+                zi = zi + 1;
+            }
+            out = str_cat(out, cm_trim_zeros(digits));
+        };
+        return out;
+    };
+    out = str_cat(out, cm_sub(digits, 0, 1));
+    let frac: Str = cm_trim_zeros(cm_sub(digits, 1, 5));
+    if cm_len(frac) > 0 {
+        out = str_cat(out, cm_s("."));
+        out = str_cat(out, frac);
+    };
+    out = str_cat(out, cm_s("e"));
+    if e10 < 0 {
+        out = str_cat(out, cm_s("-"));
+        e10 = 0 - e10;
+    } else {
+        out = str_cat(out, cm_s("+"));
+    };
+    if e10 < 10 { out = str_cat(out, cm_s("0")); };
+    out = str_cat(out, cm_int_to_str(e10));
+    return out;
+}
+
+// ---- codemode/tool.ts: result formatting ----
+
+struct CmExecuteCall {
+    tool: Str,
+    status: Str,
+    input: Option<Json>,
+}
+
+fn cm_json_compact(value: &Json) -> Str {
+    return match value {
+        Json::Null => { cm_s("null") },
+        Json::Bool(b) => {
+            if b { cm_s("true") } else { cm_s("false") }
+        },
+        Json::Int(v) => { cm_int_to_str(v) },
+        Json::Float(bits) => { cm_format_g_bits(bits) },
+        Json::Text(s) => { str_cat(cm_s("\""), str_cat(cm_escaped(s), cm_s("\""))) },
+        Json::Arr(items) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                parts.push(cm_json_compact(&items[i]));
+                i = i + 1;
+            }
+            str_cat(cm_s("["), str_cat(cm_join(&parts, cm_s(",")), cm_s("]")))
+        },
+        Json::Obj(fields) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                let part: Str = str_cat(cm_s("\""), str_cat(cm_escaped(fields[i].key),
+                    str_cat(cm_s("\":"), cm_json_compact(&fields[i].value))));
+                parts.push(part);
+                i = i + 1;
+            }
+            str_cat(cm_s("{"), str_cat(cm_join(&parts, cm_s(",")), cm_s("}")))
+        },
+    };
+}
+
+fn cm_call_line(call: &CmExecuteCall, limit: i64) -> Str {
+    let input_json: Json = Json::Obj(Vec::new());
+    match call.input {
+        Some(v) => { input_json = cm_clone_json(&v); },
+        None => {},
+    }
+    let input: Str = cm_json_compact(&input_json);
+    if cm_utf8_length(input) > limit {
+        input = str_cat(cm_utf8_prefix(input, limit), cm_ellipsis());
+    };
+    return str_cat(call.tool, str_cat(cm_s("("), str_cat(input, cm_s(")"))));
+}
+
+fn cm_format_ok_output(value: Option<Json>) -> Str {
+    match value {
+        Some(v) => {
+            match v {
+                Json::Text(s) => { return s; },
+                _ => { return cm_json_compact(&v); },
+            }
+        },
+        None => { return cm_s("null"); },
+    }
+    return cm_s("null");
+}
+
+fn cm_format_error_output(error_message: Str, error_kind: Str,
+                          suggestions: &Vec<Str>,
+                          calls: &Vec<CmExecuteCall>) -> Str {
+    let failed: Vec<i64> = Vec::new();
+    let ran: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(calls) {
+        if str_equal(calls[i].status, cm_s("error")) {
+            failed.push(i);
+        };
+        if str_equal(calls[i].status, cm_s("completed")) || str_equal(calls[i].status, cm_s("interrupted")) {
+            ran.push(i);
+        };
+        i = i + 1;
+    }
+    let lines: Vec<Str> = Vec::new();
+    lines.push(error_message);
+    let j: i64 = 0;
+    while j < len(suggestions) {
+        if !cm_contains(error_message, suggestions[j]) {
+            lines.push(suggestions[j]);
+        };
+        j = j + 1;
+    }
+    if str_equal(error_kind, cm_s("ToolFailure")) && len(failed) == 1 && len(calls) >= 2 {
+        lines.push(cm_s(""));
+        lines.push(str_cat(cm_s("Failed call: "), cm_call_line(&calls[failed[0]], 300)));
+    };
+    cm_format_ran_lines(calls, &ran, &lines);
+    return cm_trim(cm_join(&lines, cm_s("\n")));
+}
+
+fn cm_format_ran_lines(calls: &Vec<CmExecuteCall>, ran: &Vec<i64>, lines: &Vec<Str>) -> void {
+    if len(ran) == 0 { return; };
+    lines.push(cm_s(""));
+    lines.push(cm_s("Tool calls that already ran; a failed script doesn't undo them:"));
+    let start: i64 = 0;
+    if len(ran) > 10 {
+        start = len(ran) - 10;
+        lines.push(str_cat(cm_s("- "), str_cat(cm_ellipsis(), str_cat(cm_s(" "), str_cat(cm_int_to_str(len(ran) - 10), cm_s(" earlier calls"))))));
+    };
+    let k: i64 = start;
+    while k < len(ran) {
+        let call_index: i64 = ran[k];
+        let line: Str = str_cat(cm_s("- "), cm_call_line(&calls[call_index], 150));
+        if str_equal(calls[call_index].status, cm_s("interrupted")) {
+            line = str_cat(line, cm_s(" (interrupted; it may have partly run)"));
+        };
+        lines.push(line);
+        k = k + 1;
+    }
+}
+
+fn cm_format_result(ok: bool, value: Option<Json>, error_message: Str, error_kind: Str,
+                    suggestions: &Vec<Str>, warnings: &Vec<CmPair>, logs: &Vec<Str>,
+                    calls: &Vec<CmExecuteCall>) -> Str {
+    let output: Str = cm_s("");
+    if ok {
+        output = cm_format_ok_output(value);
+    } else {
+        output = cm_format_error_output(error_message, error_kind, suggestions, calls);
+    };
+    let warnings_part: Option<Str> = None;
+    if ok && len(warnings) > 0 {
+        let lines: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(warnings) {
+            lines.push(str_cat(cm_s("- ["), str_cat(warnings[i].key, str_cat(cm_s("] "), warnings[i].value))));
+            i = i + 1;
+        }
+        warnings_part = Some(str_cat(cm_s("Warnings:\n"), cm_join(&lines, cm_s("\n"))));
+    };
+    let logs_part: Option<Str> = None;
+    if len(logs) > 0 {
+        logs_part = Some(str_cat(cm_s("Logs:\n"), cm_join(logs, cm_s("\n"))));
+    };
+    let value_is_null: bool = false;
+    match value {
+        Some(v) => {
+            match v {
+                Json::Null => { value_is_null = true; },
+                _ => {},
+            }
+        },
+        None => {},
+    }
+    let has_warnings: bool = false;
+    match warnings_part {
+        Some(_) => { has_warnings = true; },
+        None => {},
+    }
+    let has_logs: bool = false;
+    match logs_part {
+        Some(_) => { has_logs = true; },
+        None => {},
+    }
+    let parts: Vec<Str> = Vec::new();
+    if !(ok && value_is_null && (has_warnings || has_logs)) {
+        if cm_len(output) > 0 { parts.push(output); };
+    };
+    match warnings_part {
+        Some(text) => {
+            if cm_len(text) > 0 { parts.push(text); };
+        },
+        None => {},
+    }
+    match logs_part {
+        Some(text) => {
+            if cm_len(text) > 0 { parts.push(text); };
+        },
+        None => {},
+    }
+    return cm_join(&parts, cm_s("\n\n"));
+}
+
+// progress row input caps
+fn cm_row_string_chars() -> i64 { return 16000; }
+fn cm_row_budget_chars() -> i64 { return 1000000; }
+fn cm_row_preview_chars() -> i64 { return 200; }
+
+struct CmCapResult {
+    value: Json,
+    shown: i64,
+}
+
+fn cm_cap_text(shown: i64, s: Str) -> CmCapResult {
+    let limit: i64 = cm_row_preview_chars();
+    if shown < cm_row_budget_chars() {
+        limit = cm_row_string_chars();
+    };
+    let length: i64 = cm_utf8_length(s);
+    let counted: i64 = length;
+    if limit < counted { counted = limit; };
+    let new_shown: i64 = shown + counted;
+    if length > limit {
+        let capped: Str = str_cat(cm_utf8_prefix(s, limit),
+            str_cat(cm_ellipsis(), str_cat(cm_s(" ["), str_cat(cm_int_to_str(length - limit), cm_s(" more chars]")))));
+        return CmCapResult { value: Json::Text(capped), shown: new_shown };
+    };
+    return CmCapResult { value: Json::Text(s), shown: new_shown };
+}
+
+fn cm_cap_arr(shown: i64, items: &Vec<Json>) -> CmCapResult {
+    let out: Vec<Json> = Vec::new();
+    let current: i64 = shown;
+    let i: i64 = 0;
+    while i < len(items) {
+        let result: CmCapResult = cm_cap_value(current, &items[i]);
+        out.push(cm_clone_json(&result.value));
+        current = result.shown;
+        i = i + 1;
+    }
+    return CmCapResult { value: Json::Arr(out), shown: current };
+}
+
+fn cm_cap_obj(shown: i64, fields: &Vec<JsonField>) -> CmCapResult {
+    let out: Vec<JsonField> = Vec::new();
+    let current: i64 = shown;
+    let i: i64 = 0;
+    while i < len(fields) {
+        let result: CmCapResult = cm_cap_value(current, &fields[i].value);
+        out.push(JsonField { key: fields[i].key, value: cm_clone_json(&result.value) });
+        current = result.shown;
+        i = i + 1;
+    }
+    return CmCapResult { value: Json::Obj(out), shown: current };
+}
+
+fn cm_cap_value(shown: i64, value: &Json) -> CmCapResult {
+    return match value {
+        Json::Text(s) => { cm_cap_text(shown, s) },
+        Json::Arr(items) => { cm_cap_arr(shown, &items) },
+        Json::Obj(fields) => { cm_cap_obj(shown, &fields) },
+        _ => { CmCapResult { value: cm_clone_json(value), shown: shown } },
+    };
+}
+
+// cap_input: shown is the OCaml `int ref` contents on entry;
+// result.shown is its contents on exit.
+fn cm_cap_input(shown: i64, input: &Json) -> CmCapResult {
+    return match input {
+        Json::Obj(fields) => {
+            let out: Vec<JsonField> = Vec::new();
+            let current: i64 = shown;
+            let i: i64 = 0;
+            while i < len(fields) {
+                let result: CmCapResult = cm_cap_value(current, &fields[i].value);
+                out.push(JsonField { key: fields[i].key, value: cm_clone_json(&result.value) });
+                current = result.shown;
+                i = i + 1;
+            }
+            CmCapResult { value: Json::Obj(out), shown: current }
+        },
+        _ => { CmCapResult { value: cm_clone_json(input), shown: shown } },
+    };
+}
+
+fn cm_wrap_input(value: &Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(JsonField { key: cm_s("input"), value: cm_clone_json(value) });
+    return Json::Obj(fields);
+}
+
+fn cm_display_input(input: Option<Json>) -> Option<Json> {
+    match input {
+        None => { return None; },
+        Some(v) => {
+            match v {
+                Json::Null => { return None; },
+                Json::Obj(fields) => {
+                    if len(fields) == 0 {
+                        return None;
+                    };
+                    return Some(Json::Obj(fields));
+                },
+                _ => {
+                    return Some(cm_wrap_input(&v));
+                },
+            }
+        },
+    }
+    return None;
+}

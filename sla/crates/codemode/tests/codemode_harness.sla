@@ -1,0 +1,1738 @@
+// Differential harness for codemode: mirrors oracle_codemode.ml.
+@import "../src/codemode.sla";
+
+fn h_show(s: Str) -> Str {
+    return str_cat(cm_s("\""), str_cat(cm_escaped(s), cm_s("\"")));
+}
+
+fn h_show_list(xs: &Vec<Str>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(xs) {
+        parts.push(h_show(xs[i]));
+        i = i + 1;
+    }
+    return str_cat(cm_s("["), str_cat(cm_join(&parts, cm_s(",")), cm_s("]")));
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return cm_s("true"); };
+    return cm_s("false");
+}
+
+fn h_opt(o: Option<Str>) -> Str {
+    match o {
+        Some(s) => { return str_cat(cm_s("some:"), h_show(s)); },
+        None => { return cm_s("none"); },
+    }
+    return cm_s("none");
+}
+
+fn h_show_json_t(v: &JsonT) -> Str {
+    return match v {
+        JsonT::JNull => { cm_s("null") },
+        JsonT::JBool(b) => { str_cat(cm_s("bool:"), h_bool(b)) },
+        JsonT::JNumber(n) => { str_cat(cm_s("num:"), h_show(n)) },
+        JsonT::JString(s) => { str_cat(cm_s("str:"), h_show(s)) },
+        JsonT::JArray(items) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                parts.push(h_show_json_t(&items[i]));
+                i = i + 1;
+            }
+            str_cat(cm_s("arr:["), str_cat(cm_join(&parts, cm_s(",")), cm_s("]")))
+        },
+        JsonT::JObject(fields) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                parts.push(str_cat(h_show(fields[i].key), str_cat(cm_s("="), h_show_json_t(&fields[i].value))));
+                i = i + 1;
+            }
+            str_cat(cm_s("obj:{"), str_cat(cm_join(&parts, cm_s(",")), cm_s("}")))
+        },
+    };
+}
+
+fn h_show_msg_json(v: &Json) -> Str {
+    return match v {
+        Json::Null => { cm_s("null") },
+        Json::Bool(b) => { str_cat(cm_s("bool:"), h_bool(b)) },
+        Json::Int(i) => { str_cat(cm_s("int:"), cm_int_to_str(i)) },
+        Json::Float(bits) => { str_cat(cm_s("float:"), cm_format_g_bits(bits)) },
+        Json::Text(s) => { str_cat(cm_s("str:"), h_show(s)) },
+        Json::Arr(items) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(items) {
+                parts.push(h_show_msg_json(&items[i]));
+                i = i + 1;
+            }
+            str_cat(cm_s("arr:["), str_cat(cm_join(&parts, cm_s(",")), cm_s("]")))
+        },
+        Json::Obj(fields) => {
+            let parts: Vec<Str> = Vec::new();
+            let i: i64 = 0;
+            while i < len(fields) {
+                parts.push(str_cat(h_show(fields[i].key), str_cat(cm_s("="), h_show_msg_json(&fields[i].value))));
+                i = i + 1;
+            }
+            str_cat(cm_s("obj:{"), str_cat(cm_join(&parts, cm_s(",")), cm_s("}")))
+        },
+    };
+}
+
+fn h_block_tag_name(b: &CmBlock) -> Str {
+    let tag: i64 = cm_block_tag(b);
+    if tag == 0 { return cm_s("tool"); };
+    if tag == 1 { return cm_s("namespace"); };
+    if tag == 2 { return cm_s("unlisted"); };
+    if tag == 3 { return cm_s("other"); };
+    return cm_s("more");
+}
+
+fn h_show_block(b: &CmBlock) -> Str {
+    let path: Vec<Str> = cm_block_path(b);
+    let out: Str = str_cat(h_block_tag_name(b), cm_s(":"));
+    out = str_cat(out, h_show_list(&path));
+    out = str_cat(out, cm_s(":"));
+    out = str_cat(out, h_show(cm_block_text(b)));
+    out = str_cat(out, cm_s(":key="));
+    out = str_cat(out, h_show(cm_block_key(b)));
+    return out;
+}
+
+fn h_show_blocks(bs: &Vec<CmBlock>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bs) {
+        parts.push(h_show_block(&bs[i]));
+        i = i + 1;
+    }
+    return str_cat(cm_s("["), str_cat(cm_join(&parts, cm_s(";")), cm_s("]")));
+}
+
+fn h_show_catalog(c: &CmCatalog) -> Str {
+    return str_cat(cm_s("header="), str_cat(h_show(c.header),
+        str_cat(cm_s(" blocks="), h_show_blocks(&c.blocks))));
+}
+
+fn h_tool(name: string, description: Str, signature: string, pinned: bool, order: i64) -> CmCatalogTool {
+    return CmCatalogTool { name: cm_s(name), description: description, signature: cm_s(signature), pinned: pinned, order: order };
+}
+
+fn h_tool_s(name: string, description: string, signature: string, pinned: bool, order: i64) -> CmCatalogTool {
+    return h_tool(name, cm_s(description), signature, pinned, order);
+}
+
+fn h_et(t: CmCatalogTool) -> CmEntry {
+    return CmEntry::Tool(t);
+}
+
+fn h_ns(name: string, description: Option<Str>, tools: Vec<CmEntry>) -> CmEntry {
+    return CmEntry::Namespace(CmNamespace { name: cm_s(name), description: description, tools: tools });
+}
+
+fn h_entries1(a: CmEntry) -> Vec<CmEntry> {
+    let v: Vec<CmEntry> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_make(n: i64, byte: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(byte as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_repeat(s: Str, n: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        let k: i64 = 0;
+        while k < cm_len(s) {
+            out.push(cm_byte(s, k) as u8);
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_bytes2(a: i64, b: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    out.push(a as u8);
+    out.push(b as u8);
+    return str_from_vec(out);
+}
+
+fn h_line(s: Str) -> void {
+    str_println(s);
+}
+
+fn h_model_policy() -> void {
+    let full_hidden: Vec<Str> = cm_full_codemode_hidden();
+    h_line(str_cat(cm_s("full_hidden="), h_show_list(&full_hidden)));
+    let ids: Vec<Str> = Vec::new();
+    let models: Vec<Str> = Vec::new();
+    ids.push(cm_s("gpt-5")); models.push(cm_s("gpt-5"));
+    ids.push(cm_s("openai")); models.push(cm_s("gpt-4o"));
+    ids.push(cm_s("gpt-oss-120b")); models.push(cm_s("x"));
+    ids.push(cm_s("x")); models.push(cm_s("GPT-5-OSS"));
+    ids.push(cm_s("claude")); models.push(cm_s("sonnet"));
+    ids.push(cm_s("gpt-")); models.push(cm_s(""));
+    ids.push(cm_s("")); models.push(cm_s("gpt-"));
+    ids.push(cm_s("agpt-4x")); models.push(cm_s("gpt-5"));
+    ids.push(cm_s("GPT-5")); models.push(cm_s("oss"));
+    ids.push(cm_s("")); models.push(cm_s(""));
+    let i: i64 = 0;
+    while i < len(ids) {
+        h_line(str_cat(cm_s("uses_patch:"), str_cat(h_show(ids[i]),
+            str_cat(cm_s("|"), str_cat(h_show(models[i]),
+            str_cat(cm_s("="), h_bool(cm_uses_patch(ids[i], models[i]))))))));
+        i = i + 1;
+    }
+    h_hidden_case(None, true, false);
+    h_hidden_case(None, false, false);
+    h_hidden_case(None, true, true);
+    h_hidden_case(None, false, true);
+    h_hidden_case(Some(cm_pair(cm_s("gpt-5"), cm_s("gpt-5"))), true, false);
+    h_hidden_case(Some(cm_pair(cm_s("gpt-5"), cm_s("gpt-5"))), false, true);
+    h_hidden_case(Some(cm_pair(cm_s("claude"), cm_s("sonnet"))), true, true);
+    h_hidden_case(Some(cm_pair(cm_s("gpt-4o"), cm_s("gpt-4o"))), false, false);
+}
+
+fn h_hidden_case(model: Option<CmPair>, websearch: bool, full_codemode: bool) -> void {
+    let label: Str = cm_s("none");
+    match model {
+        Some(pair) => { label = str_cat(h_show(pair.key), str_cat(cm_s(","), h_show(pair.value))); },
+        None => {},
+    }
+    let hidden: Vec<Str> = cm_model_tools_hidden(model, websearch, full_codemode);
+    h_line(str_cat(cm_s("hidden:"), str_cat(label,
+        str_cat(cm_s("|"), str_cat(h_bool(websearch),
+        str_cat(cm_s("|"), str_cat(h_bool(full_codemode),
+        str_cat(cm_s("="), h_show_list(&hidden)))))))));
+}
+
+fn h_mode_desc() -> void {
+    let plain: CmMode = cm_plain_mode();
+    h_line(str_cat(cm_s("plain_mode="), str_cat(h_bool(plain.full),
+        str_cat(cm_s(","), str_cat(h_bool(plain.agents),
+        str_cat(cm_s(","), str_cat(h_bool(plain.repl),
+        str_cat(cm_s(","), h_bool(plain.subagent)))))))));
+    h_extensions_case(false, false, false, false);
+    h_extensions_case(true, false, false, false);
+    h_extensions_case(false, true, false, false);
+    h_extensions_case(true, true, true, true);
+    h_extensions_case(false, false, true, true);
+    let a: i64 = 0;
+    while a < 2 {
+        let f: i64 = 0;
+        while f < 2 {
+            let r: i64 = 0;
+            while r < 2 {
+                let w: i64 = 0;
+                while w < 2 {
+                    h_line(str_cat(cm_s("desc:"), str_cat(h_bool(a == 1),
+                        str_cat(cm_s(","), str_cat(h_bool(f == 1),
+                        str_cat(cm_s(","), str_cat(h_bool(r == 1),
+                        str_cat(cm_s(","), str_cat(h_bool(w == 1),
+                        str_cat(cm_s("="), h_show(cm_execute_description_with_agents(a == 1, f == 1, r == 1, w == 1))))))))))));
+                    w = w + 1;
+                }
+                r = r + 1;
+            }
+            f = f + 1;
+        }
+        a = a + 1;
+    }
+    h_line(str_cat(cm_s("desc_plain:true,true,true="), h_show(cm_execute_description(true, true, true))));
+    h_line(str_cat(cm_s("desc_plain:false,false,false="), h_show(cm_execute_description(false, false, false))));
+    h_line(str_cat(cm_s("timeout_desc="), h_show(cm_full_input_timeout_description())));
+    h_line(str_cat(cm_s("background_desc="), h_show(cm_full_input_background_description())));
+    h_line(str_cat(cm_s("qualified_none="), h_show(cm_qualified_name(None, cm_s("read")))));
+    h_line(str_cat(cm_s("qualified_ns="), h_show(cm_qualified_name(Some(cm_s("github")), cm_s("get_issue")))));
+    h_line(str_cat(cm_s("qualified_empty_ns="), h_show(cm_qualified_name(Some(cm_s("")), cm_s("x")))));
+    let registry: Vec<CmPair> = Vec::new();
+    registry.push(cm_pair(cm_s("read"), cm_s("read")));
+    registry.push(cm_pair(cm_s("github_get_issue"), cm_s("github.get_issue")));
+    registry.push(cm_pair(cm_s("weird"), cm_s("ns.tool-name")));
+    registry.push(cm_pair(cm_s("a_b"), cm_s("a.b")));
+    registry.push(cm_pair(cm_s("a.b"), cm_s("other")));
+    registry.push(cm_pair(cm_s("dup"), cm_s("first")));
+    registry.push(cm_pair(cm_s("dup"), cm_s("second")));
+    let names: Vec<Str> = Vec::new();
+    names.push(cm_s("read"));
+    names.push(cm_s("github.get_issue"));
+    names.push(cm_s("github_get_issue"));
+    names.push(cm_s("ns.tool-name"));
+    names.push(cm_s("a.b"));
+    names.push(cm_s("a_b"));
+    names.push(cm_s("dup"));
+    names.push(cm_s("missing"));
+    names.push(cm_s(""));
+    names.push(cm_s("other"));
+    let i: i64 = 0;
+    while i < len(names) {
+        let found: Option<CmPair> = cm_find_tool(&registry, names[i]);
+        let shown: Str = cm_s("none");
+        match found {
+            Some(pair) => { shown = str_cat(h_show(pair.key), str_cat(cm_s(","), h_show(pair.value))); },
+            None => {},
+        }
+        h_line(str_cat(cm_s("find:"), str_cat(h_show(names[i]), str_cat(cm_s("="), shown))));
+        i = i + 1;
+    }
+    let empty_registry: Vec<CmPair> = Vec::new();
+    let found_empty: Option<CmPair> = cm_find_tool(&empty_registry, cm_s("x"));
+    let shown_empty: Str = cm_s("none");
+    match found_empty {
+        Some(_) => { shown_empty = cm_s("some"); },
+        None => {},
+    }
+    h_line(str_cat(cm_s("find_empty="), shown_empty));
+}
+
+fn h_extensions_case(full: bool, agents: bool, repl: bool, subagent: bool) -> void {
+    let mode: CmMode = CmMode { full: full, agents: agents, repl: repl, subagent: subagent };
+    let ext: Vec<Str> = cm_run_extensions(mode);
+    h_line(str_cat(cm_s("extensions:"), str_cat(h_bool(full),
+        str_cat(cm_s(","), str_cat(h_bool(agents),
+        str_cat(cm_s(","), str_cat(h_bool(repl),
+        str_cat(cm_s(","), str_cat(h_bool(subagent),
+        str_cat(cm_s("="), h_show_list(&ext)))))))))));
+}
+
+fn h_str_case(label: string, s: Str, result: Str) -> void {
+    h_line(str_cat(cm_s(label), str_cat(h_show(s), str_cat(cm_s("="), result))));
+}
+
+fn h_catalog_primitives1() -> void {
+    let idents: Vec<Str> = Vec::new();
+    idents.push(cm_s(""));
+    idents.push(cm_s("a"));
+    idents.push(cm_s("_x"));
+    idents.push(cm_s("$x"));
+    idents.push(cm_s("9x"));
+    idents.push(cm_s("a-b"));
+    idents.push(cm_s("aB09_$"));
+    idents.push(cm_s("a b"));
+    idents.push(cm_s("a.b"));
+    idents.push(h_bytes2(195, 169));
+    let i: i64 = 0;
+    while i < len(idents) {
+        h_str_case("ident:", idents[i], h_bool(cm_identifier_segment(idents[i])));
+        i = i + 1;
+    }
+    let exprs: Vec<Str> = Vec::new();
+    exprs.push(cm_s("read"));
+    exprs.push(cm_s("github.get_issue"));
+    exprs.push(cm_s("ns.tool-name"));
+    exprs.push(cm_s("a.9lives.b"));
+    exprs.push(cm_s(""));
+    exprs.push(cm_s("a..b"));
+    exprs.push(cm_s(".a"));
+    exprs.push(cm_s("a."));
+    exprs.push(cm_s("x.\"quoted\""));
+    exprs.push(cm_s("x.back\\slash"));
+    exprs.push(cm_s("x.tab\there"));
+    exprs.push(cm_s("x.new\nline"));
+    let ctrl: Vec<u8> = Vec::new();
+    ctrl.push(120 as u8);
+    ctrl.push(46 as u8);
+    ctrl.push(1 as u8);
+    ctrl.push(127 as u8);
+    ctrl.push(128 as u8);
+    exprs.push(str_from_vec(ctrl));
+    let j: i64 = 0;
+    while j < len(exprs) {
+        h_str_case("tool_expr:", exprs[j], h_show(cm_tool_expression(exprs[j])));
+        j = j + 1;
+    }
+    h_line(str_cat(cm_s("search_signature="), h_show(cm_search_signature())));
+    h_line(str_cat(cm_s("header="), h_show(cm_header())));
+    let trims: Vec<Str> = Vec::new();
+    trims.push(cm_s(""));
+    trims.push(cm_s(" "));
+    trims.push(cm_s("  a  "));
+    trims.push(cm_s("\t\n\r a b \r\n\t"));
+    trims.push(cm_s("a"));
+    let vt: Vec<u8> = Vec::new();
+    vt.push(11 as u8);
+    vt.push(97 as u8);
+    vt.push(12 as u8);
+    trims.push(str_from_vec(vt));
+    let k: i64 = 0;
+    while k < len(trims) {
+        h_str_case("trim:", trims[k], h_show(cm_trim(trims[k])));
+        k = k + 1;
+    }
+    let trim_ends: Vec<Str> = Vec::new();
+    trim_ends.push(cm_s(""));
+    trim_ends.push(cm_s("a  "));
+    trim_ends.push(cm_s("a\t\r"));
+    trim_ends.push(cm_s("a\n"));
+    trim_ends.push(cm_s("a \n "));
+    trim_ends.push(cm_s("   "));
+    let m: i64 = 0;
+    while m < len(trim_ends) {
+        h_str_case("trim_end:", trim_ends[m], h_show(cm_trim_end(trim_ends[m])));
+        m = m + 1;
+    }
+}
+
+fn h_catalog_primitives2() -> void {
+    h_listing_case(false, h_path1("read"), "read(path)", Some(cm_s("Read a file. More.")), "");
+    h_listing_case(false, h_path2("ns", "read"), "read(path)", Some(cm_s("Read.\nSecond line  \n\nFourth")), "");
+    h_listing_case(true, h_path1("github"), "github", Some(cm_s("GitHub tools")), " (more: search)");
+    h_listing_case(true, h_path2("a", "b"), "a.b", None, "");
+    h_listing_case(false, h_path1("x"), "x()", Some(cm_s("")), "");
+    h_listing_case(false, h_path1("x"), "x()", None, "");
+    h_listing_case(false, h_path1("x"), "x()", Some(cm_s("   \n  ")), "");
+    h_listing_case(false, h_path1("x"), "x()", Some(cm_s("\nFirst after blank")), "");
+    let empty_path: Vec<Str> = Vec::new();
+    h_listing_case(true, empty_path, "root", Some(cm_s("Root desc")), "");
+    let sentences: Vec<Str> = Vec::new();
+    sentences.push(cm_s(""));
+    sentences.push(cm_s("One. Two."));
+    sentences.push(cm_s("One!Two"));
+    sentences.push(cm_s("One? Two"));
+    sentences.push(cm_s("No end"));
+    sentences.push(cm_s("  Trimmed. Rest"));
+    sentences.push(cm_s("First line\nSecond. Third"));
+    sentences.push(cm_s("a.b c"));
+    sentences.push(cm_s("."));
+    sentences.push(cm_s("End."));
+    sentences.push(cm_s("Tab.\tNext"));
+    let n: i64 = 0;
+    while n < len(sentences) {
+        h_str_case("sentence:", sentences[n], h_show(cm_sentence_of(sentences[n])));
+        n = n + 1;
+    }
+    let counts: Vec<i64> = Vec::new();
+    counts.push(0); counts.push(1); counts.push(2); counts.push(3);
+    counts.push(4); counts.push(5); counts.push(6); counts.push(7);
+    counts.push(8); counts.push(9); counts.push(10); counts.push(100);
+    counts.push(101);
+    let p: i64 = 0;
+    while p < len(counts) {
+        h_line(str_cat(cm_s("token_est:"), str_cat(cm_int_to_str(counts[p]),
+            str_cat(cm_s("="), cm_int_to_str(cm_token_estimate(h_make(counts[p], 120)))))));
+        p = p + 1;
+    }
+    h_line(str_cat(cm_s("other_budget="), cm_int_to_str(cm_other_budget())));
+    h_other_case(0, h_tools0());
+    let case1: Vec<CmCatalogTool> = Vec::new();
+    case1.push(h_tool_s("b_tool", "Bee. More", "b()", false, 2));
+    case1.push(h_tool_s("a_tool", "Ay", "a()", false, 1));
+    h_other_case(1, case1);
+    let case2: Vec<CmCatalogTool> = Vec::new();
+    case2.push(h_tool_s("x", "", "x()", false, 0));
+    h_other_case(2, case2);
+    let case3: Vec<CmCatalogTool> = Vec::new();
+    case3.push(h_tool("big1", str_cat(h_make(4000, 97), cm_s(".")), "big1()", false, 0));
+    case3.push(h_tool_s("small", "Small.", "s()", false, 1));
+    h_other_case(3, case3);
+    let case4: Vec<CmCatalogTool> = Vec::new();
+    case4.push(h_tool("t1", h_make(3000, 97), "t1()", false, 0));
+    case4.push(h_tool("t2", h_make(3000, 98), "t2()", false, 1));
+    case4.push(h_tool_s("t3", "Tiny.", "t3()", false, 2));
+    h_other_case(4, case4);
+    let case5: Vec<CmCatalogTool> = Vec::new();
+    case5.push(h_tool_s("zeta", "Z.", "z()", false, 0));
+    case5.push(h_tool_s("alpha", "A.", "a()", false, 0));
+    case5.push(h_tool_s("mid", "M.", "m()", false, 0));
+    h_other_case(5, case5);
+}
+
+fn h_catalog_primitives3() -> void {
+    h_line(str_cat(cm_s("by_name="), str_cat(cm_int_to_str(cm_by_name(cm_s("a"), cm_s("b"))),
+        str_cat(cm_s(","), str_cat(cm_int_to_str(cm_by_name(cm_s("b"), cm_s("a"))),
+        str_cat(cm_s(","), cm_int_to_str(cm_by_name(cm_s("a"), cm_s("a")))))))));
+    let nested: CmEntry = h_nested();
+    let tool_entry: CmEntry = h_et(h_tool_s("t", "", "", false, 0));
+    h_line(str_cat(cm_s("entry_name_tool="), h_show(cm_entry_name(&tool_entry))));
+    h_line(str_cat(cm_s("entry_name_ns="), h_show(cm_entry_name(&nested))));
+    h_line(str_cat(cm_s("has_tools_nested="), h_bool(cm_has_tools(&nested))));
+    let empty_ns: CmEntry = h_ns("e", None, h_entries0());
+    h_line(str_cat(cm_s("has_tools_empty="), h_bool(cm_has_tools(&empty_ns))));
+    h_line(str_cat(cm_s("has_tools_tool="), h_bool(cm_has_tools(&tool_entry))));
+    h_described_case(None);
+    h_described_case(Some(cm_s("")));
+    h_described_case(Some(cm_s("  ")));
+    h_described_case(Some(cm_s(" x ")));
+    let nested_tools: Vec<CmEntry> = h_ns_tools(&nested);
+    let folded: Vec<CmCatalogTool> = cm_folded(&nested_tools);
+    let folded_names: Vec<Str> = Vec::new();
+    let q: i64 = 0;
+    while q < len(folded) {
+        folded_names.push(folded[q].name);
+        q = q + 1;
+    }
+    h_line(str_cat(cm_s("folded="), h_show_list(&folded_names)));
+    h_more_case(h_tools0());
+    let more1: Vec<CmCatalogTool> = Vec::new();
+    more1.push(h_tool_s("a", "", "", true, 0));
+    h_more_case(more1);
+    let more2: Vec<CmCatalogTool> = Vec::new();
+    more2.push(h_tool_s("a", "", "", false, 0));
+    h_more_case(more2);
+    let more3: Vec<CmCatalogTool> = Vec::new();
+    more3.push(h_tool_s("a", "", "", true, 0));
+    more3.push(h_tool_s("b", "", "", false, 0));
+    h_more_case(more3);
+    let no_parent: Vec<Str> = Vec::new();
+    let ns_blocks: Vec<CmBlock> = cm_namespace_blocks(&no_parent, &nested);
+    h_line(str_cat(cm_s("namespace_blocks_nested="), h_show_blocks(&ns_blocks)));
+    let root_parent: Vec<Str> = h_path1("root");
+    let ns_blocks2: Vec<CmBlock> = cm_namespace_blocks(&root_parent, &nested);
+    h_line(str_cat(cm_s("namespace_blocks_parent="), h_show_blocks(&ns_blocks2)));
+    let pinned_entry: CmEntry = h_et(h_tool_s("t", "", "", true, 0));
+    let ns_blocks3: Vec<CmBlock> = cm_namespace_blocks(&no_parent, &pinned_entry);
+    h_line(str_cat(cm_s("namespace_blocks_tool="), h_show_blocks(&ns_blocks3)));
+}
+
+fn h_catalog_primitives() -> void {
+    h_catalog_primitives1();
+    h_catalog_primitives2();
+    h_catalog_primitives3();
+}
+
+fn h_path1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(cm_s(a));
+    return v;
+}
+
+fn h_path2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(cm_s(a));
+    v.push(cm_s(b));
+    return v;
+}
+
+fn h_tools0() -> Vec<CmCatalogTool> {
+    let v: Vec<CmCatalogTool> = Vec::new();
+    return v;
+}
+
+fn h_entries0() -> Vec<CmEntry> {
+    let v: Vec<CmEntry> = Vec::new();
+    return v;
+}
+
+fn h_listing_case(is_namespace: bool, path: Vec<Str>, head: string, description: Option<Str>, suffix: string) -> void {
+    let label: Str = cm_s("tool");
+    if is_namespace { label = cm_s("ns"); };
+    let block: CmBlock = cm_listing(is_namespace, &path, cm_s(head), description, cm_s(suffix));
+    h_line(str_cat(cm_s("listing:"), str_cat(label, str_cat(cm_s("="), h_show_block(&block)))));
+}
+
+fn h_other_case(index: i64, tools: Vec<CmCatalogTool>) -> void {
+    let blocks: Vec<CmBlock> = cm_other_blocks(&tools);
+    h_line(str_cat(cm_s("other_blocks:"), str_cat(cm_int_to_str(index),
+        str_cat(cm_s("="), h_show_blocks(&blocks)))));
+}
+
+fn h_described_case(d: Option<Str>) -> void {
+    h_line(str_cat(cm_s("described:"), str_cat(h_opt(d),
+        str_cat(cm_s("="), h_bool(cm_described(d))))));
+}
+
+fn h_more_case(tools: Vec<CmCatalogTool>) -> void {
+    h_line(str_cat(cm_s("more_suffix="), h_show(cm_more_suffix(&tools))));
+}
+
+fn h_nested() -> CmEntry {
+    let inner_tools: Vec<CmEntry> = Vec::new();
+    inner_tools.push(h_et(h_tool_s("leaf", "Leaf.", "leaf()", false, 0)));
+    let hollow_tools: Vec<CmEntry> = Vec::new();
+    hollow_tools.push(h_ns("void", None, h_entries0()));
+    let outer_tools: Vec<CmEntry> = Vec::new();
+    outer_tools.push(h_et(h_tool_s("deep", "Deep.", "deep()", true, 0)));
+    outer_tools.push(h_ns("inner", Some(cm_s("Inner ns")), inner_tools));
+    outer_tools.push(h_ns("empty", None, h_entries0()));
+    outer_tools.push(h_ns("hollow", Some(cm_s("Hollow")), hollow_tools));
+    return h_ns("outer", None, outer_tools);
+}
+
+fn h_ns_tools(e: &CmEntry) -> Vec<CmEntry> {
+    return match e {
+        CmEntry::Namespace(ns) => {
+            let out: Vec<CmEntry> = Vec::new();
+            let i: i64 = 0;
+            while i < len(ns.tools) {
+                out.push(cm_clone_entry(&ns.tools[i]));
+                i = i + 1;
+            }
+            out
+        },
+        CmEntry::Tool(_) => { h_entries0() },
+    };
+}
+
+fn h_build_case(index: i64, inventory: Vec<CmEntry>) -> void {
+    let catalog: CmCatalog = cm_build_catalog(&inventory);
+    h_line(str_cat(cm_s("build:"), str_cat(cm_int_to_str(index),
+        str_cat(cm_s("="), h_show_catalog(&catalog)))));
+    h_line(str_cat(cm_s("render:"), str_cat(cm_int_to_str(index),
+        str_cat(cm_s("="), h_show(cm_render_catalog(&catalog))))));
+}
+
+fn h_build_render1() -> void {
+    h_build_case(0, h_entries0());
+    h_build_case(1, h_entries1(h_et(h_tool_s("read", "Read file.", "read(path)", true, 0))));
+    let inv2: Vec<CmEntry> = Vec::new();
+    inv2.push(h_et(h_tool_s("zeta", "Zed.", "zeta()", false, 5)));
+    inv2.push(h_et(h_tool_s("alpha", "Alpha. More", "alpha()", true, 1)));
+    inv2.push(h_et(h_tool_s("mid", "Mid.", "mid()", false, 3)));
+    h_build_case(2, inv2);
+}
+
+fn h_build_render2() -> void {
+    let gh_tools: Vec<CmEntry> = Vec::new();
+    gh_tools.push(h_et(h_tool_s("get_issue", "Get issue.", "get_issue(id)", true, 0)));
+    gh_tools.push(h_et(h_tool_s("list", "List.", "list()", false, 1)));
+    let bare_tools: Vec<CmEntry> = Vec::new();
+    bare_tools.push(h_et(h_tool_s("hidden_tool", "Hidden.", "hidden()", true, 0)));
+    let inv3: Vec<CmEntry> = Vec::new();
+    inv3.push(h_ns("github", Some(cm_s("GitHub")), gh_tools));
+    inv3.push(h_et(h_tool_s("read", "Read.", "read()", true, 0)));
+    inv3.push(h_ns("bare", None, bare_tools));
+    h_build_case(3, inv3);
+}
+
+fn h_build_render3() -> void {
+    let b_tools: Vec<CmEntry> = Vec::new();
+    b_tools.push(h_et(h_tool_s("c", "Cee.", "c()", true, 0)));
+    let a_tools: Vec<CmEntry> = Vec::new();
+    a_tools.push(h_ns("b", Some(cm_s("Bee")), b_tools));
+    a_tools.push(h_et(h_tool_s("d", "Dee.", "d()", true, 0)));
+    h_build_case(4, h_entries1(h_ns("a", None, a_tools)));
+    let inv5: Vec<CmEntry> = Vec::new();
+    inv5.push(h_et(h_tool_s("same", "First.", "same()", false, 2)));
+    inv5.push(h_et(h_tool_s("same", "Second.", "same()", false, 1)));
+    inv5.push(h_et(h_tool_s("aaa", "A.", "aaa()", false, 1)));
+    h_build_case(5, inv5);
+}
+
+
+fn h_build_render() -> void {
+    h_build_render1();
+    h_build_render2();
+    h_build_render3();
+}
+
+fn h_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn h_block_tool1(name: string, text: string) -> CmBlock {
+    return CmBlock::Tool(CmBlockPath { path: h_path1(name), text: cm_s(text) });
+}
+
+fn h_block_tool2(a: string, b: string, text: string) -> CmBlock {
+    return CmBlock::Tool(CmBlockPath { path: h_path2(a, b), text: cm_s(text) });
+}
+
+fn h_block_ns1(name: string, text: string) -> CmBlock {
+    return CmBlock::Namespace(CmBlockPath { path: h_path1(name), text: cm_s(text) });
+}
+
+fn h_block_ns2(a: string, b: string, text: string) -> CmBlock {
+    return CmBlock::Namespace(CmBlockPath { path: h_path2(a, b), text: cm_s(text) });
+}
+
+fn h_block_unlisted(name: string, text: string) -> CmBlock {
+    return CmBlock::Unlisted(CmBlockPath { path: h_path1(name), text: cm_s(text) });
+}
+
+fn h_cat_blocks(header: string, blocks: Vec<CmBlock>) -> CmCatalog {
+    return CmCatalog { header: cm_s(header), blocks: blocks };
+}
+
+fn h_blocks1(a: CmBlock) -> Vec<CmBlock> {
+    let v: Vec<CmBlock> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_blocks0() -> Vec<CmBlock> {
+    let v: Vec<CmBlock> = Vec::new();
+    return v;
+}
+
+fn h_update_case(index: i64, previous: CmCatalog, current: CmCatalog) -> void {
+    let out: Str = cm_s("update:");
+    out = h_cat(out, cm_int_to_str(index));
+    out = h_cat(out, cm_s("="));
+    out = h_cat(out, h_opt(cm_update_catalog(&previous, &current)));
+    h_line(out);
+}
+
+fn h_instructions1() -> void {
+    h_line(h_cat(cm_s("empty_catalog_text="), h_show(cm_empty_catalog_text())));
+    h_line(h_cat(cm_s("removed_text="), h_show(cm_removed_text())));
+    h_standalone_case(h_block_tool1("a", "t"));
+    h_standalone_case(h_block_tool2("a", "b", "t"));
+    h_standalone_case(h_block_ns1("a", "t"));
+    h_standalone_case(h_block_unlisted("a", "t"));
+    h_standalone_case(CmBlock::Other(cm_s("t")));
+    h_standalone_case(CmBlock::More(cm_s("t")));
+    let sec_empty: Vec<Str> = cm_section(cm_s("T"), cm_s(""));
+    h_line(h_cat(cm_s("section_empty="), h_show_list(&sec_empty)));
+    let sec_full: Vec<Str> = cm_section(cm_s("T"), cm_s("body"));
+    h_line(h_cat(cm_s("section_full="), h_show_list(&sec_full)));
+    let empty_cat: CmCatalog = h_cat_blocks("H", h_blocks0());
+    h_line(h_cat(cm_s("render_empty="), h_show(cm_render_catalog(&empty_cat))));
+    let ns_only: CmCatalog = h_cat_blocks("H", h_blocks1(h_block_ns1("a", "- a")));
+    h_line(h_cat(cm_s("render_ns_only="), h_show(cm_render_catalog(&ns_only))));
+    let dedents: Vec<Str> = Vec::new();
+    dedents.push(cm_s(""));
+    dedents.push(cm_s("  a"));
+    dedents.push(cm_s(" a"));
+    dedents.push(cm_s("    a"));
+    dedents.push(cm_s("  a\n  b\nc"));
+    dedents.push(cm_s("  "));
+    let i: i64 = 0;
+    while i < len(dedents) {
+        h_str_case("dedent2:", dedents[i], h_show(cm_dedent2(dedents[i])));
+        i = i + 1;
+    }
+    h_update_case(0, h_cat_blocks("H", h_blocks0()), h_cat_blocks("H", h_blocks0()));
+    h_update_case(1, h_cat_blocks("H", h_blocks0()),
+        h_cat_blocks("H", h_blocks1(h_block_tool1("a", "- a()"))));
+    h_update_case(2, h_cat_blocks("H", h_blocks1(h_block_tool1("a", "- a()"))),
+        h_cat_blocks("H", h_blocks0()));
+    h_update_case(3, h_cat_blocks("H1", h_blocks1(h_block_tool1("a", "- a()"))),
+        h_cat_blocks("H2", h_blocks1(h_block_tool1("a", "- a()"))));
+    h_update_case(4, h_cat_blocks("H", h_blocks1(h_block_tool1("a", "- a()"))),
+        h_cat_blocks("H", h_blocks1(h_block_tool1("a", "- a()"))));
+}
+
+fn h_instructions2a() -> void {
+    let cur5: Vec<CmBlock> = Vec::new();
+    cur5.push(h_block_tool1("a", "- a(x)"));
+    cur5.push(h_block_tool1("b", "- b()"));
+    h_update_case(5, h_cat_blocks("H", h_blocks1(h_block_tool1("a", "- a()"))),
+        h_cat_blocks("H", cur5));
+}
+
+fn h_instructions2b() -> void {
+    let prev6: Vec<CmBlock> = Vec::new();
+    prev6.push(h_block_tool1("a", "- a()"));
+    prev6.push(h_block_tool1("b", "- b()"));
+    h_update_case(6, h_cat_blocks("H", prev6),
+        h_cat_blocks("H", h_blocks1(h_block_tool1("a", "- a()"))));
+}
+
+fn h_instructions2c() -> void {
+    let prev7: Vec<CmBlock> = Vec::new();
+    prev7.push(h_block_ns1("gh", "- gh"));
+    prev7.push(h_block_tool2("gh", "get", "  - get()"));
+    prev7.push(h_block_tool1("read", "- read()"));
+    h_update_case(7, h_cat_blocks("H", prev7),
+        h_cat_blocks("H", h_blocks1(h_block_tool1("read", "- read()"))));
+}
+
+fn h_instructions2d() -> void {
+    let prev8: Vec<CmBlock> = Vec::new();
+    prev8.push(h_block_ns1("gh", "- gh"));
+    prev8.push(h_block_ns2("gh", "sub", "  - gh.sub"));
+    let sub_tool_path: Vec<Str> = Vec::new();
+    sub_tool_path.push(cm_s("gh"));
+    sub_tool_path.push(cm_s("sub"));
+    sub_tool_path.push(cm_s("x"));
+    prev8.push(CmBlock::Tool(CmBlockPath { path: sub_tool_path, text: cm_s("  - x()") }));
+    h_update_case(8, h_cat_blocks("H", prev8),
+        h_cat_blocks("H", h_blocks1(h_block_ns1("gh", "- gh"))));
+}
+
+fn h_prev9_blocks() -> Vec<CmBlock> {
+    let prev9: Vec<CmBlock> = Vec::new();
+    prev9.push(CmBlock::Other(cm_s("Other tools:")));
+    prev9.push(h_block_unlisted("a", "- tools.a"));
+    prev9.push(h_block_unlisted("b", "- tools.b"));
+    prev9.push(CmBlock::More(cm_s("More tools")));
+    return prev9;
+}
+
+fn h_cur9_blocks() -> Vec<CmBlock> {
+    let cur9: Vec<CmBlock> = Vec::new();
+    cur9.push(CmBlock::Other(cm_s("Other tools:")));
+    cur9.push(h_block_unlisted("a", "- tools.a // changed"));
+    cur9.push(h_block_unlisted("c", "- tools.c"));
+    return cur9;
+}
+
+fn h_instructions2e() -> void {
+    h_update_case(9, h_cat_blocks("H", h_prev9_blocks()), h_cat_blocks("H", h_cur9_blocks()));
+}
+
+fn h_instructions3a() -> void {
+    let prev10: Vec<CmBlock> = Vec::new();
+    prev10.push(CmBlock::Other(cm_s("Other tools:")));
+    prev10.push(h_block_unlisted("a", "- tools.a"));
+    h_update_case(10, h_cat_blocks("H", prev10),
+        h_cat_blocks("H", h_blocks1(h_block_tool1("a", "- a()"))));
+}
+
+fn h_instructions3b() -> void {
+    let cur11: Vec<CmBlock> = Vec::new();
+    cur11.push(h_block_tool1("a", "- a()"));
+    cur11.push(CmBlock::Other(cm_s("Other tools:")));
+    cur11.push(h_block_unlisted("b", "- tools.b"));
+    cur11.push(CmBlock::More(cm_s("More tools")));
+    h_update_case(11, h_cat_blocks("H", h_blocks1(h_block_tool1("a", "- a()"))),
+        h_cat_blocks("H", cur11));
+}
+
+fn h_instructions3c() -> void {
+    let prev12: Vec<CmBlock> = Vec::new();
+    prev12.push(h_block_ns1("gh", "- gh"));
+    prev12.push(h_block_ns2("gh", "sub", "  - gh.sub"));
+    h_update_case(12, h_cat_blocks("H", prev12), h_cat_blocks("H", h_blocks0()));
+}
+
+fn h_instructions3d() -> void {
+    let prev13: Vec<CmBlock> = Vec::new();
+    let t: i64 = 0;
+    while t < 20 {
+        let name: Str = h_cat(cm_s("t"), cm_int_to_str(t));
+        let path: Vec<Str> = Vec::new();
+        path.push(name);
+        prev13.push(CmBlock::Tool(CmBlockPath { path: path, text: cm_s("- t()") }));
+        t = t + 1;
+    }
+    h_update_case(13, h_cat_blocks("H", prev13),
+        h_cat_blocks("H", h_blocks1(h_block_tool1("only", "- only()"))));
+}
+
+fn h_instructions() -> void {
+    h_instructions1();
+    h_instructions2a();
+    h_instructions2b();
+    h_instructions2c();
+    h_instructions2d();
+    h_instructions2e();
+    h_instructions3a();
+    h_instructions3b();
+    h_instructions3c();
+    h_instructions3d();
+}
+
+fn h_standalone_case(b: CmBlock) -> void {
+    let out: Str = cm_s("standalone:");
+    out = h_cat(out, h_show_block(&b));
+    out = h_cat(out, cm_s("="));
+    out = h_cat(out, h_bool(cm_standalone(&b)));
+    h_line(out);
+}
+
+fn h_jt_field(key: string, value: JsonT) -> JsonTField {
+    return JsonTField { key: cm_s(key), value: value };
+}
+
+
+fn h_jt_push_str(fields: &Vec<JsonTField>, key: string, value: string) -> void {
+    fields.push(h_jt_field(key, JsonT::JString(cm_s(value))));
+}
+
+fn h_jt_push_num(fields: &Vec<JsonTField>, key: string, value: string) -> void {
+    fields.push(h_jt_field(key, JsonT::JNumber(cm_s(value))));
+}
+
+fn h_jt_push_arr(fields: &Vec<JsonTField>, key: string, items: Vec<JsonT>) -> void {
+    fields.push(h_jt_field(key, JsonT::JArray(items)));
+}
+
+fn h_jt_items_push_str(items: &Vec<JsonT>, value: string) -> void {
+    items.push(JsonT::JString(cm_s(value)));
+}
+
+fn h_jt_items_push_num(items: &Vec<JsonT>, value: string) -> void {
+    items.push(JsonT::JNumber(cm_s(value)));
+}
+
+fn h_jt_obj(fields: Vec<JsonTField>) -> JsonT {
+    return JsonT::JObject(fields);
+}
+
+fn h_sample_catalog() -> CmCatalog {
+    let gh_tools: Vec<CmEntry> = Vec::new();
+    gh_tools.push(h_et(h_tool_s("get", "Get.", "get()", true, 0)));
+    let inventory: Vec<CmEntry> = Vec::new();
+    inventory.push(h_et(h_tool_s("read", "Read.", "read()", true, 0)));
+    inventory.push(h_et(h_tool_s("other_tool", "Other.", "other()", false, 1)));
+    inventory.push(h_ns("gh", Some(cm_s("GitHub")), gh_tools));
+    return cm_build_catalog(&inventory);
+}
+
+fn h_catalog_json1a() -> void {
+    h_line(h_cat(cm_s("instructions_key="), h_show(cm_instructions_key())));
+    let sample: CmCatalog = h_sample_catalog();
+    let i: i64 = 0;
+    while i < len(sample.blocks) {
+        let out: Str = cm_s("block_json:");
+        out = h_cat(out, h_show_block(&sample.blocks[i]));
+        out = h_cat(out, cm_s("="));
+        let block_json: JsonT = cm_block_to_json(&sample.blocks[i]);
+        out = h_cat(out, h_show_json_t(&block_json));
+        h_line(out);
+        i = i + 1;
+    }
+    let catalog_json: JsonT = cm_catalog_to_json(&sample);
+    h_line(h_cat(cm_s("catalog_json="), h_show_json_t(&catalog_json)));
+    let case_value_0: JsonT = h_json_case0();
+    h_block_of_json_case(0, &case_value_0);
+}
+
+fn h_catalog_json1b() -> void {
+    let fields1: Vec<JsonTField> = Vec::new();
+    h_jt_push_str(&fields1, "_tag", "other");
+    h_jt_push_str(&fields1, "text", "o");
+    let case_value_1: JsonT = h_jt_obj(fields1);
+    h_block_of_json_case(1, &case_value_1);
+}
+
+fn h_catalog_json1c() -> void {
+    let fields2: Vec<JsonTField> = Vec::new();
+    h_jt_push_str(&fields2, "_tag", "more");
+    let empty_items: Vec<JsonT> = Vec::new();
+    h_jt_push_arr(&fields2, "path", empty_items);
+    h_jt_push_str(&fields2, "text", "m");
+    let case_value_2: JsonT = h_jt_obj(fields2);
+    h_block_of_json_case(2, &case_value_2);
+}
+
+fn h_fields3() -> Vec<JsonTField> {
+    let fields3: Vec<JsonTField> = Vec::new();
+    h_jt_push_str(&fields3, "_tag", "unlisted");
+    let items3: Vec<JsonT> = Vec::new();
+    h_jt_items_push_str(&items3, "a");
+    h_jt_items_push_num(&items3, "1");
+    h_jt_push_arr(&fields3, "path", items3);
+    h_jt_push_str(&fields3, "text", "t");
+    return fields3;
+}
+
+fn h_catalog_json2a() -> void {
+    let case_value_3: JsonT = h_jt_obj(h_fields3());
+    h_block_of_json_case(3, &case_value_3);
+}
+
+fn h_catalog_json2b() -> void {
+    let fields4: Vec<JsonTField> = Vec::new();
+    h_jt_push_str(&fields4, "_tag", "bogus");
+    h_jt_push_str(&fields4, "text", "t");
+    let case_value_4: JsonT = h_jt_obj(fields4);
+    h_block_of_json_case(4, &case_value_4);
+}
+
+fn h_catalog_json2c() -> void {
+    let fields5: Vec<JsonTField> = Vec::new();
+    h_jt_push_str(&fields5, "_tag", "tool");
+    h_jt_push_str(&fields5, "text", "t");
+    let case_value_5: JsonT = h_jt_obj(fields5);
+    h_block_of_json_case(5, &case_value_5);
+}
+
+fn h_catalog_json2d() -> void {
+    let fields6: Vec<JsonTField> = Vec::new();
+    h_jt_push_str(&fields6, "text", "t");
+    let case_value_6: JsonT = h_jt_obj(fields6);
+    h_block_of_json_case(6, &case_value_6);
+}
+
+fn h_catalog_json2e() -> void {
+    let case_value_7: JsonT = JsonT::JString(cm_s("nope"));
+    h_block_of_json_case(7, &case_value_7);
+}
+
+fn h_catalog_json2f() -> void {
+    let fields8: Vec<JsonTField> = Vec::new();
+    h_jt_push_str(&fields8, "text", "first");
+    h_jt_push_str(&fields8, "text", "second");
+    h_jt_push_str(&fields8, "_tag", "other");
+    let case_value_8: JsonT = h_jt_obj(fields8);
+    h_block_of_json_case(8, &case_value_8);
+}
+
+fn h_catalog_json2g() -> void {
+    let sample: CmCatalog = h_sample_catalog();
+    let case_value_0: JsonT = cm_catalog_to_json(&sample);
+    h_catalog_of_json_case(0, &case_value_0);
+    let cfields1: Vec<JsonTField> = Vec::new();
+    h_jt_push_str(&cfields1, "header", "H");
+    let cempty: Vec<JsonT> = Vec::new();
+    h_jt_push_arr(&cfields1, "blocks", cempty);
+    let case_value_1: JsonT = h_jt_obj(cfields1);
+    h_catalog_of_json_case(1, &case_value_1);
+}
+
+fn h_catalog_json2h() -> void {
+    let cfields2: Vec<JsonTField> = Vec::new();
+    h_jt_push_str(&cfields2, "header", "H");
+    let case_value_2: JsonT = h_jt_obj(cfields2);
+    h_catalog_of_json_case(2, &case_value_2);
+}
+
+fn h_catalog_json2i() -> void {
+    let cfields3: Vec<JsonTField> = Vec::new();
+    h_jt_push_num(&cfields3, "header", "1");
+    let cempty3: Vec<JsonT> = Vec::new();
+    h_jt_push_arr(&cfields3, "blocks", cempty3);
+    let case_value_3: JsonT = h_jt_obj(cfields3);
+    h_catalog_of_json_case(3, &case_value_3);
+}
+
+fn h_catalog_json2j() -> void {
+    let cfields4: Vec<JsonTField> = Vec::new();
+    h_jt_push_str(&cfields4, "header", "H");
+    let citems4: Vec<JsonT> = Vec::new();
+    h_jt_items_push_str(&citems4, "x");
+    h_jt_push_arr(&cfields4, "blocks", citems4);
+    let case_value_4: JsonT = h_jt_obj(cfields4);
+    h_catalog_of_json_case(4, &case_value_4);
+    let case_value_5: JsonT = JsonT::JNull;
+    h_catalog_of_json_case(5, &case_value_5);
+}
+
+fn h_catalog_json3() -> void {
+    let sample: CmCatalog = h_sample_catalog();
+    let source_inventory: Vec<CmEntry> = Vec::new();
+    source_inventory.push(h_et(h_tool_s("read", "Read.", "read()", true, 0)));
+    let source_some: CmSource = cm_instructions_source(Some(source_inventory));
+    let source_none: CmSource = cm_instructions_source(None);
+    h_line(h_cat(cm_s("source_key="), h_show(source_some.key)));
+    h_line(h_cat(cm_s("source_read_some="), h_show_observed(cm_source_read(&source_some))));
+    h_line(h_cat(cm_s("source_read_none="), h_show_observed(cm_source_read(&source_none))));
+    let stored: JsonT = cm_catalog_to_json(&sample);
+    let null_json: JsonT = JsonT::JNull;
+    h_line(h_cat(cm_s("source_initial="), h_opt(cm_source_initial(&source_some, &stored))));
+    h_line(h_cat(cm_s("source_initial_bad="), h_opt(cm_source_initial(&source_some, &null_json))));
+    h_line(h_cat(cm_s("source_changed_same="), h_opt(cm_source_changed(&source_some, &stored, &stored))));
+    h_line(h_cat(cm_s("source_changed_bad_prev="), h_opt(cm_source_changed(&source_some, &null_json, &stored))));
+    h_line(h_cat(cm_s("source_changed_bad_cur="), h_opt(cm_source_changed(&source_some, &stored, &null_json))));
+    h_line(h_cat(cm_s("source_removed="), h_opt(cm_source_removed(&source_some, &stored))));
+    h_line(h_cat(cm_s("source_removed_bad="), h_opt(cm_source_removed(&source_some, &null_json))));
+}
+
+fn h_catalog_json() -> void {
+    h_catalog_json1a();
+    h_catalog_json1b();
+    h_catalog_json1c();
+    h_catalog_json2a();
+    h_catalog_json2b();
+    h_catalog_json2c();
+    h_catalog_json2d();
+    h_catalog_json2e();
+    h_catalog_json2f();
+    h_catalog_json2g();
+    h_catalog_json2h();
+    h_catalog_json2i();
+    h_catalog_json2j();
+    h_catalog_json3();
+}
+
+fn h_json_case0() -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    h_jt_push_str(&fields, "_tag", "tool");
+    let items: Vec<JsonT> = Vec::new();
+    h_jt_items_push_str(&items, "a");
+    h_jt_items_push_str(&items, "b");
+    h_jt_push_arr(&fields, "path", items);
+    h_jt_push_str(&fields, "text", "t");
+    return h_jt_obj(fields);
+}
+
+fn h_block_of_json_case(index: i64, value: &JsonT) -> void {
+    let block: Option<CmBlock> = cm_block_of_json(value);
+    let shown: Str = cm_s("none");
+    match block {
+        Some(b) => { shown = h_show_block(&b); },
+        None => {},
+    }
+    let out: Str = cm_s("block_of_json:");
+    out = h_cat(out, cm_int_to_str(index));
+    out = h_cat(out, cm_s("="));
+    out = h_cat(out, shown);
+    h_line(out);
+}
+
+fn h_catalog_of_json_case(index: i64, value: &JsonT) -> void {
+    let catalog: Option<CmCatalog> = cm_catalog_of_json(value);
+    let shown: Str = cm_s("none");
+    match catalog {
+        Some(c) => { shown = h_show_catalog(&c); },
+        None => {},
+    }
+    let out: Str = cm_s("catalog_of_json:");
+    out = h_cat(out, cm_int_to_str(index));
+    out = h_cat(out, cm_s("="));
+    out = h_cat(out, shown);
+    h_line(out);
+}
+
+fn h_show_observed(observed: CmObserved) -> Str {
+    return match observed {
+        CmObserved::Value(v) => { h_cat(cm_s("value:"), h_show_json_t(&v)) },
+        CmObserved::Unavailable => { cm_s("unavailable") },
+        CmObserved::Removed => { cm_s("removed") },
+    };
+}
+
+fn h_inputs1() -> void {
+    let strips: Vec<Str> = Vec::new();
+    strips.push(cm_s(""));
+    strips.push(cm_s("a"));
+    strips.push(cm_s("a\r"));
+    strips.push(cm_s("a\r\r"));
+    strips.push(cm_s("\r"));
+    let i: i64 = 0;
+    while i < len(strips) {
+        h_str_case("strip_cr:", strips[i], h_show(cm_strip_cr(strips[i])));
+        i = i + 1;
+    }
+    let cases: Vec<Str> = Vec::new();
+    cases.push(cm_s(""));
+    cases.push(cm_s("let x = 1"));
+    cases.push(cm_s("// @input: readme <<'END'\nhello\nworld\nEND\nlet y = inputs.readme"));
+    cases.push(cm_s("// @input: a <<EOF\nbody\nEOF"));
+    cases.push(cm_s("  //   @input:   a   <<   \"TAG\"  \nbody\nTAG\ncode"));
+    cases.push(cm_s("// @input: a <<'END'\nno close"));
+    cases.push(cm_s("code first\n// @input: a <<'END'\nno close"));
+    cases.push(cm_s("// @input: a <<'END'\nx\nEND\n// @input: a <<'END'\ny\nEND"));
+    cases.push(cm_s("// @input: a <<'END'\nEND\ncode"));
+    cases.push(cm_s("// @input: a <<'END'\n\n\nEND"));
+    cases.push(cm_s("// @input: a <<'END'\r\nline1\r\nline2\r\nEND\r\ncode"));
+    cases.push(cm_s("// @input: _a$1 <<'T2'\nbody\nT2"));
+    cases.push(cm_s("// @input: 9bad <<'END'\nbody\nEND"));
+    cases.push(cm_s("// @input: a <<'9TAG'\nbody\n9TAG"));
+    cases.push(cm_s("//@input:a<<END\nbody\nEND"));
+    cases.push(cm_s("// @input: a <<'END' extra\nbody\nEND"));
+    cases.push(cm_s("// @input: a <<'END\"\nbody\nEND"));
+    cases.push(cm_s("// @input: a <<END'\nbody\nEND"));
+    cases.push(cm_s("text\nEND\n// @input: a <<'END'\nbody\nEND"));
+    cases.push(cm_s("// @input: a <<'END'\nbody\nEND\nEND"));
+    cases.push(cm_s("// @input: a <<'A'\nx\nA\n// @input: b <<'B'\ny\nB\nrun"));
+    cases.push(cm_s("  \n\t\n// @input: a <<'END'\nbody\nEND"));
+    cases.push(cm_s("// comment\n// @input: a <<'END'\nbody\nEND"));
+    cases.push(cm_s("// @input: a <<'END'\n// @input: b <<'B'\nEND"));
+    cases.push(cm_s("code\n// @input: late <<'END'\nbody\nEND\nmore"));
+    let j: i64 = 0;
+    while j < len(cases) {
+        h_input_case(j, cases[j]);
+        j = j + 1;
+    }
+}
+
+fn h_inputs2() -> void {
+    h_explain_case(0, cm_s("// @input: a <<'END'\nbody\nEND\nEND"),
+        CmDiagnostic { kind: cm_s("ParseError"), message: cm_s("SyntaxError: boom"), line: 4, column: 1 });
+    h_explain_case(1, cm_s("// @input: a <<'END'\nbody\nEND\nEND"),
+        CmDiagnostic { kind: cm_s("ParseError"), message: cm_s("SyntaxError: boom.\n    at <program>:4:1"), line: 4, column: 1 });
+    h_explain_case(2, cm_s("// @input: a <<'END'\nbody\nEND\nEND"),
+        CmDiagnostic { kind: cm_s("Other"), message: cm_s("boom"), line: 4, column: 1 });
+    h_explain_case(3, cm_s("plain code"),
+        CmDiagnostic { kind: cm_s("ParseError"), message: cm_s("boom"), line: 1, column: 1 });
+    h_explain_case(4, cm_s("// @input: a <<'END'\nbody\nEND\nEND"),
+        CmDiagnostic { kind: cm_s("ParseError"), message: cm_s(""), line: 4, column: 1 });
+}
+
+fn h_inputs() -> void {
+    h_inputs1();
+    h_inputs2();
+}
+
+fn h_input_case(index: i64, source: Str) -> void {
+    let result: Result<CmParsedInputs, CmDiagnostic> = cm_parse_input_blocks(source);
+    let shown: Str = cm_s("");
+    match result {
+        Ok(parsed) => {
+            shown = h_cat(cm_s("ok:code="), h_show(parsed.code));
+            shown = h_cat(shown, cm_s(" inputs="));
+            match parsed.inputs {
+                Some(pairs) => {
+                    let parts: Vec<Str> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(pairs) {
+                        parts.push(h_cat(h_show(pairs[i].key), h_cat(cm_s("="), h_show(pairs[i].value))));
+                        i = i + 1;
+                    }
+                    shown = h_cat(shown, h_cat(cm_s("["), h_cat(cm_join(&parts, cm_s(",")), cm_s("]"))));
+                },
+                None => { shown = h_cat(shown, cm_s("none")); },
+            }
+            shown = h_cat(shown, cm_s(" collision="));
+            match parsed.collision {
+                Some(c) => {
+                    shown = h_cat(shown, cm_int_to_str(c.line));
+                    shown = h_cat(shown, cm_s(","));
+                    shown = h_cat(shown, cm_int_to_str(c.opener));
+                },
+                None => { shown = h_cat(shown, cm_s("none")); },
+            }
+        },
+        Err(e) => {
+            shown = h_cat(cm_s("error:"), h_show(e.kind));
+            shown = h_cat(shown, cm_s(","));
+            shown = h_cat(shown, h_show(e.message));
+            shown = h_cat(shown, cm_s(","));
+            shown = h_cat(shown, cm_int_to_str(e.line));
+            shown = h_cat(shown, cm_s(","));
+            shown = h_cat(shown, cm_int_to_str(e.column));
+        },
+    }
+    let out: Str = cm_s("inputs:");
+    out = h_cat(out, cm_int_to_str(index));
+    out = h_cat(out, cm_s("="));
+    out = h_cat(out, shown);
+    h_line(out);
+}
+
+fn h_explain_case(index: i64, source: Str, error: CmDiagnostic) -> void {
+    let result: Result<CmParsedInputs, CmDiagnostic> = cm_parse_input_blocks(source);
+    match result {
+        Ok(parsed) => {
+            let explained: CmDiagnostic = cm_explain_input_error(&parsed, error);
+            let out: Str = cm_s("explain:");
+            out = h_cat(out, cm_int_to_str(index));
+            out = h_cat(out, cm_s("="));
+            out = h_cat(out, h_show(explained.kind));
+            out = h_cat(out, cm_s(","));
+            out = h_cat(out, h_show(explained.message));
+            out = h_cat(out, cm_s(","));
+            out = h_cat(out, cm_int_to_str(explained.line));
+            out = h_cat(out, cm_s(","));
+            out = h_cat(out, cm_int_to_str(explained.column));
+            h_line(out);
+        },
+        Err(_) => { h_line(cm_s("explain:unexpected-error")); },
+    }
+}
+
+fn h_api() -> void {
+    h_line(h_cat(cm_s("api_unavailable="), h_show(cm_api_unavailable_message())));
+    h_line(h_cat(cm_s("api_disabled="), h_show(cm_api_disabled_message())));
+    let cases: Vec<Str> = Vec::new();
+    cases.push(cm_s("opencode:///api/session"));
+    cases.push(cm_s("opencode:///api/session?x=1#frag"));
+    cases.push(cm_s("opencode:///api/session#frag?x=1"));
+    cases.push(cm_s("opencode:///api/"));
+    cases.push(cm_s("opencode:///api"));
+    cases.push(cm_s("opencode://api/session"));
+    cases.push(cm_s("opencode:///other"));
+    cases.push(cm_s("https://example.com/api/session"));
+    cases.push(cm_s(""));
+    cases.push(cm_s("opencode:///"));
+    cases.push(cm_s("opencode:///api/a\"b"));
+    let i: i64 = 0;
+    while i < len(cases) {
+        let result: Result<Str, Str> = cm_api_path(cases[i]);
+        let shown: Str = cm_s("");
+        match result {
+            Ok(p) => { shown = h_cat(cm_s("ok:"), h_show(p)); },
+            Err(e) => { shown = h_cat(cm_s("error:"), h_show(e)); },
+        }
+        h_str_case("api_path:", cases[i], shown);
+        i = i + 1;
+    }
+}
+
+fn h_jfield(key: string, value: Json) -> JsonField {
+    return JsonField { key: cm_s(key), value: value };
+}
+
+fn h_jstr(s: Str) -> Json {
+    return Json::Text(s);
+}
+
+
+fn h_j_push_text(fields: &Vec<JsonField>, key: string, value: Str) -> void {
+    fields.push(h_jfield(key, Json::Text(value)));
+}
+
+fn h_j_push_json(fields: &Vec<JsonField>, key: string, value: Json) -> void {
+    fields.push(h_jfield(key, value));
+}
+
+fn h_jobj(fields: Vec<JsonField>) -> Json {
+    return Json::Obj(fields);
+}
+
+fn h_args1(a: Json) -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_args2(a: Json, b: Json) -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_args0() -> Vec<Json> {
+    let v: Vec<Json> = Vec::new();
+    return v;
+}
+
+fn h_display_case(index: i64, name: string, args: Vec<Json>) -> void {
+    let fields: Vec<JsonField> = cm_agents_display(cm_s(name), &args);
+    let shown: Json = Json::Obj(fields);
+    let out: Str = cm_s("agents_display:");
+    out = h_cat(out, cm_int_to_str(index));
+    out = h_cat(out, cm_s("="));
+    out = h_cat(out, h_show_msg_json(&shown));
+    h_line(out);
+}
+
+fn h_agents1a() -> void {
+    h_line(h_cat(cm_s("agents_metadata_key="), h_show(cm_agents_metadata_key())));
+    h_line(h_cat(cm_s("agents_output_tool="), h_show(cm_agents_output_tool())));
+    h_line(h_cat(cm_s("agents_removed="), h_show(cm_agents_removed_text())));
+    let f0: Vec<JsonField> = Vec::new();
+    h_j_push_text(&f0, "label", cm_s("L"));
+    h_j_push_text(&f0, "agent", cm_s("explore"));
+    h_j_push_text(&f0, "model", cm_s("m"));
+    h_display_case(0, "agent.start", h_args1(h_jobj(f0)));
+}
+
+fn h_agents1b() -> void {
+    let f1: Vec<JsonField> = Vec::new();
+    h_j_push_text(&f1, "agent", cm_s("explore"));
+    h_display_case(1, "agent.start", h_args1(h_jobj(f1)));
+    h_display_case(2, "agent.start", h_args0());
+    h_display_case(3, "agent.start", h_args1(h_jstr(cm_s("notobject"))));
+}
+
+fn h_agents1c() -> void {
+    let f4: Vec<JsonField> = Vec::new();
+    h_j_push_json(&f4, "label", Json::Int(3));
+    h_j_push_text(&f4, "model", cm_s("m"));
+    h_display_case(4, "agent.start", h_args1(h_jobj(f4)));
+}
+
+fn h_agents1d() -> void {
+    let f5: Vec<JsonField> = Vec::new();
+    h_j_push_text(&f5, "label", cm_s("L"));
+    h_j_push_text(&f5, "agent", cm_s("explore"));
+    h_j_push_text(&f5, "model", cm_s("m"));
+    let empty_fields: Vec<JsonField> = Vec::new();
+    h_j_push_json(&f5, "schema", h_jobj(empty_fields));
+    h_display_case(5, "agent", h_args2(h_jstr(cm_s("do it")), h_jobj(f5)));
+}
+
+fn h_agents1e() -> void {
+    let f6: Vec<JsonField> = Vec::new();
+    h_j_push_text(&f6, "agent", cm_s("ignored"));
+    h_j_push_text(&f6, "model", cm_s("m"));
+    h_display_case(6, "llm", h_args2(h_jstr(cm_s("prompt")), h_jobj(f6)));
+}
+
+fn h_agents2a() -> void {
+    h_display_case(7, "agent", h_args1(h_jstr(h_make(201, 120))));
+    h_display_case(8, "agent", h_args1(h_jstr(h_make(200, 120))));
+    h_display_case(9, "agent", h_args1(h_jstr(h_repeat(h_bytes2(195, 169), 201))));
+}
+
+fn h_agents2b() -> void {
+    h_display_case(10, "agent", h_args1(h_jstr(str_cat(h_make(199, 120), h_bytes2(255, 254)))));
+    h_display_case(11, "agent", h_args0());
+}
+
+fn h_agents2c() -> void {
+    let f12: Vec<JsonField> = Vec::new();
+    h_j_push_json(&f12, "schema", Json::Null);
+    h_display_case(12, "agent", h_args2(Json::Int(1), h_jobj(f12)));
+    let f13: Vec<JsonField> = Vec::new();
+    h_j_push_text(&f13, "label", cm_s("L"));
+    h_display_case(13, "worker", h_args2(h_jstr(cm_s("p")), h_jobj(f13)));
+}
+
+fn h_agents() -> void {
+    h_agents1a();
+    h_agents1b();
+    h_agents1c();
+    h_agents1d();
+    h_agents1e();
+    h_agents2a();
+    h_agents2b();
+    h_agents2c();
+}
+
+fn h_result1a() -> void {
+    let bits_cases: Vec<u64> = Vec::new();
+    bits_cases.push(0);
+    bits_cases.push(9223372036854775808);
+    bits_cases.push(4607182418800017408);
+    bits_cases.push(4609434218613702656);
+    bits_cases.push(13835621005235585024);
+    bits_cases.push(4681608360884174848);
+    bits_cases.push(4696837146684686336);
+    bits_cases.push(4698053236609777664);
+    bits_cases.push(4547007122018943789);
+    bits_cases.push(4532020583610935537);
+    bits_cases.push(4906019910204099648);
+    bits_cases.push(4608238818662014491);
+    bits_cases.push(4696837142389719040);
+    bits_cases.push(4537999922764202797);
+    bits_cases.push(9218868437227405312);
+    bits_cases.push(18442240474082181120);
+    bits_cases.push(9221120237041090560);
+    bits_cases.push(18444492273895866368);
+    bits_cases.push(1);
+    bits_cases.push(9218868437227405311);
+    bits_cases.push(4614256656552045841);
+    bits_cases.push(4502148214488346440);
+    bits_cases.push(4862596398305394688);
+    let i: i64 = 0;
+    while i < len(bits_cases) {
+        let value: Json = Json::Float(bits_cases[i]);
+        let out: Str = cm_s("json_compact_float:");
+        out = h_cat(out, cm_int_to_str(i));
+        out = h_cat(out, cm_s("="));
+        out = h_cat(out, h_show(cm_json_compact(&value)));
+        h_line(out);
+        i = i + 1;
+    }
+    h_compact_case(0, Json::Null);
+    h_compact_case(1, Json::Bool(true));
+    h_compact_case(2, Json::Bool(false));
+    h_compact_case(3, Json::Int(0));
+    h_compact_case(4, Json::Int(-42));
+}
+
+fn h_result1b() -> void {
+    let esc_bytes: Vec<u8> = Vec::new();
+    let esc_prefix: Str = cm_s("hi \"there\" \\ \n\t\r");
+    let e: i64 = 0;
+    while e < cm_len(esc_prefix) {
+        esc_bytes.push(cm_byte(esc_prefix, e) as u8);
+        e = e + 1;
+    }
+    esc_bytes.push(8 as u8);
+    esc_bytes.push(1 as u8);
+    esc_bytes.push(127 as u8);
+    esc_bytes.push(128 as u8);
+    h_compact_case(5, Json::Text(str_from_vec(esc_bytes)));
+    let empty_items: Vec<Json> = Vec::new();
+    h_compact_case(6, Json::Arr(empty_items));
+    let items7: Vec<Json> = Vec::new();
+    items7.push(Json::Int(1));
+    items7.push(h_jstr(cm_s("x")));
+    items7.push(Json::Null);
+    h_compact_case(7, Json::Arr(items7));
+}
+
+fn h_result1c() -> void {
+    let empty_fields: Vec<JsonField> = Vec::new();
+    h_compact_case(8, Json::Obj(empty_fields));
+}
+
+fn h_result1d() -> void {
+    let fields9: Vec<JsonField> = Vec::new();
+    h_j_push_json(&fields9, "a", Json::Int(1));
+    let inner9: Vec<Json> = Vec::new();
+    inner9.push(Json::Bool(false));
+    fields9.push(h_jfield("b\"c", Json::Arr(inner9)));
+    h_compact_case(9, Json::Obj(fields9));
+}
+
+fn h_result1e() -> void {
+    let deep_items: Vec<Json> = Vec::new();
+    deep_items.push(Json::Int(9));
+    let deep_fields: Vec<JsonField> = Vec::new();
+    h_j_push_json(&deep_fields, "deep", Json::Arr(deep_items));
+    let outer10: Vec<Json> = Vec::new();
+    outer10.push(Json::Obj(deep_fields));
+    h_compact_case(10, Json::Arr(outer10));
+}
+
+fn h_result2() -> void {
+    let path_fields: Vec<JsonField> = Vec::new();
+    h_j_push_text(&path_fields, "path", cm_s("a.ml"));
+    h_call_line_case(0, CmExecuteCall { tool: cm_s("read"), status: cm_s("completed"), input: Some(h_jobj(path_fields)) }, 150);
+    h_call_line_case(1, CmExecuteCall { tool: cm_s("read"), status: cm_s("completed"), input: None }, 150);
+    h_call_line_case(2, CmExecuteCall { tool: cm_s("read"), status: cm_s("completed"), input: Some(h_jstr(h_make(100, 120))) }, 20);
+    let k_fields: Vec<JsonField> = Vec::new();
+    h_j_push_text(&k_fields, "k", h_repeat(h_bytes2(195, 169), 50));
+    h_call_line_case(3, CmExecuteCall { tool: cm_s("t"), status: cm_s("error"), input: Some(h_jobj(k_fields)) }, 30);
+}
+
+fn h_result3() -> void {
+    h_format_cases();
+    let out: Str = cm_s("row_caps=");
+    out = h_cat(out, cm_int_to_str(cm_row_string_chars()));
+    out = h_cat(out, cm_s(","));
+    out = h_cat(out, cm_int_to_str(cm_row_budget_chars()));
+    out = h_cat(out, cm_s(","));
+    out = h_cat(out, cm_int_to_str(cm_row_preview_chars()));
+    h_line(out);
+    h_cap_cases();
+    h_display_input_case(0, None);
+    h_display_input_case(1, Some(Json::Null));
+    let empty_f: Vec<JsonField> = Vec::new();
+    h_display_input_case(2, Some(Json::Obj(empty_f)));
+    let a_fields: Vec<JsonField> = Vec::new();
+    h_j_push_json(&a_fields, "a", Json::Int(1));
+    h_display_input_case(3, Some(h_jobj(a_fields)));
+    h_display_input_case(4, Some(h_jstr(cm_s("x"))));
+    let empty_a: Vec<Json> = Vec::new();
+    h_display_input_case(5, Some(Json::Arr(empty_a)));
+    h_display_input_case(6, Some(Json::Int(0)));
+}
+
+fn h_result() -> void {
+    h_result1a();
+    h_result1b();
+    h_result1c();
+    h_result1d();
+    h_result1e();
+    h_result2();
+    h_result3();
+}
+
+fn h_compact_case(index: i64, value: Json) -> void {
+    let out: Str = cm_s("json_compact:");
+    out = h_cat(out, cm_int_to_str(index));
+    out = h_cat(out, cm_s("="));
+    out = h_cat(out, h_show(cm_json_compact(&value)));
+    h_line(out);
+}
+
+fn h_call_line_case(index: i64, call: CmExecuteCall, limit: i64) -> void {
+    let out: Str = cm_s("call_line:");
+    out = h_cat(out, cm_int_to_str(index));
+    out = h_cat(out, cm_s("="));
+    out = h_cat(out, h_show(cm_call_line(&call, limit)));
+    h_line(out);
+}
+
+fn h_strs0() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    return v;
+}
+
+fn h_pairs0() -> Vec<CmPair> {
+    let v: Vec<CmPair> = Vec::new();
+    return v;
+}
+
+fn h_calls0() -> Vec<CmExecuteCall> {
+    let v: Vec<CmExecuteCall> = Vec::new();
+    return v;
+}
+
+fn h_format_case(index: i64, ok: bool, value: Option<Json>, error_message: string,
+                 error_kind: string, suggestions: Vec<Str>, warnings: Vec<CmPair>,
+                 logs: Vec<Str>, calls: Vec<CmExecuteCall>) -> void {
+    let result: Str = cm_format_result(ok, value, cm_s(error_message), cm_s(error_kind),
+        &suggestions, &warnings, &logs, &calls);
+    let out: Str = cm_s("format_result:");
+    out = h_cat(out, cm_int_to_str(index));
+    out = h_cat(out, cm_s("="));
+    out = h_cat(out, h_show(result));
+    h_line(out);
+}
+
+fn h_call(tool: string, status: string, input: Option<Json>) -> CmExecuteCall {
+    return CmExecuteCall { tool: cm_s(tool), status: cm_s(status), input: input };
+}
+
+
+fn h_push_call_path(calls: &Vec<CmExecuteCall>, tool: string, status: string, path: string) -> void {
+    calls.push(h_call(tool, status, Some(h_path_obj(path))));
+}
+
+fn h_push_call_none(calls: &Vec<CmExecuteCall>, tool: string, status: string) -> void {
+    calls.push(h_call(tool, status, None));
+}
+
+fn h_path_obj(path: string) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_j_push_text(&fields, "path", cm_s(path));
+    return h_jobj(fields);
+}
+
+fn h_format_cases1() -> void {
+    h_format_case(0, true, Some(h_jstr(cm_s("done"))), "", "", h_strs0(), h_pairs0(), h_strs0(), h_calls0());
+    h_format_case(1, true, Some(Json::Int(42)), "", "", h_strs0(), h_pairs0(), h_strs0(), h_calls0());
+    h_format_case(2, true, None, "", "", h_strs0(), h_pairs0(), h_strs0(), h_calls0());
+    let logs3: Vec<Str> = Vec::new();
+    logs3.push(cm_s("log line"));
+    h_format_case(3, true, Some(Json::Null), "", "", h_strs0(), h_pairs0(), logs3, h_calls0());
+    let warn4: Vec<CmPair> = Vec::new();
+    warn4.push(cm_pair(cm_s("warn"), cm_s("careful")));
+    h_format_case(4, true, Some(Json::Null), "", "", h_strs0(), warn4, h_strs0(), h_calls0());
+    let warn5: Vec<CmPair> = Vec::new();
+    warn5.push(cm_pair(cm_s("w1"), cm_s("m1")));
+    warn5.push(cm_pair(cm_s("w2"), cm_s("m2")));
+    let logs5: Vec<Str> = Vec::new();
+    logs5.push(cm_s("l1"));
+    logs5.push(cm_s("l2"));
+    h_format_case(5, true, Some(h_jstr(cm_s("out"))), "", "", h_strs0(), warn5, logs5, h_calls0());
+    let logs6: Vec<Str> = Vec::new();
+    logs6.push(cm_s("only log"));
+    h_format_case(6, true, Some(h_jstr(cm_s(""))), "", "", h_strs0(), h_pairs0(), logs6, h_calls0());
+    let sugg7: Vec<Str> = Vec::new();
+    sugg7.push(cm_s("try again"));
+    h_format_case(7, false, None, "it broke", "Other", sugg7, h_pairs0(), h_strs0(), h_calls0());
+    let sugg8: Vec<Str> = Vec::new();
+    sugg8.push(cm_s("try again"));
+    sugg8.push(cm_s("other hint"));
+    h_format_case(8, false, None, "it broke; try again later", "Other", sugg8, h_pairs0(), h_strs0(), h_calls0());
+    let logs9: Vec<Str> = Vec::new();
+    logs9.push(cm_s("log"));
+    h_format_case(9, false, None, "  padded error  ", "Other", h_strs0(), h_pairs0(), logs9, h_calls0());
+}
+
+fn h_calls10() -> Vec<CmExecuteCall> {
+    let calls10: Vec<CmExecuteCall> = Vec::new();
+    h_push_call_path(&calls10, "read", "completed", "a");
+    h_push_call_path(&calls10, "write", "error", "b");
+    return calls10;
+}
+
+fn h_format_cases2a() -> void {
+    h_format_case(10, false, None, "failed", "ToolFailure", h_strs0(), h_pairs0(), h_strs0(), h_calls10());
+}
+
+fn h_format_cases2b() -> void {
+    let calls11: Vec<CmExecuteCall> = Vec::new();
+    h_push_call_none(&calls11, "read", "completed");
+    h_push_call_none(&calls11, "write", "error");
+    h_format_case(11, false, None, "failed", "Other", h_strs0(), h_pairs0(), h_strs0(), calls11);
+}
+
+fn h_format_cases2c() -> void {
+    let calls12: Vec<CmExecuteCall> = Vec::new();
+    h_push_call_none(&calls12, "write", "error");
+    h_format_case(12, false, None, "failed", "ToolFailure", h_strs0(), h_pairs0(), h_strs0(), calls12);
+}
+
+fn h_format_cases2d() -> void {
+    let calls13: Vec<CmExecuteCall> = Vec::new();
+    h_push_call_none(&calls13, "a", "error");
+    h_push_call_none(&calls13, "b", "error");
+    h_push_call_none(&calls13, "c", "completed");
+    h_format_case(13, false, None, "failed", "ToolFailure", h_strs0(), h_pairs0(), h_strs0(), calls13);
+}
+
+fn h_format_cases3() -> void {
+    let calls14: Vec<CmExecuteCall> = Vec::new();
+    let i: i64 = 0;
+    while i < 12 {
+        let status: Str = cm_s("completed");
+        if i == 11 { status = cm_s("interrupted"); };
+        let name: Str = h_cat(cm_s("t"), cm_int_to_str(i));
+        calls14.push(CmExecuteCall { tool: name, status: status, input: None });
+        i = i + 1;
+    }
+    h_format_case(14, false, None, "failed", "Other", h_strs0(), h_pairs0(), h_strs0(), calls14);
+    let calls15: Vec<CmExecuteCall> = Vec::new();
+    h_push_call_none(&calls15, "run", "running");
+    h_push_call_none(&calls15, "x", "completed");
+    h_format_case(15, false, None, "failed", "Other", h_strs0(), h_pairs0(), h_strs0(), calls15);
+    let warn16: Vec<CmPair> = Vec::new();
+    warn16.push(cm_pair(cm_s("w"), cm_s("m")));
+    let calls16: Vec<CmExecuteCall> = Vec::new();
+    h_push_call_none(&calls16, "a", "error");
+    h_format_case(16, true, Some(h_jstr(cm_s("ok"))), "", "", h_strs0(), warn16, h_strs0(), calls16);
+}
+
+fn h_format_cases() -> void {
+    h_format_cases1();
+    h_format_cases2a();
+    h_format_cases2b();
+    h_format_cases2c();
+    h_format_cases2d();
+    h_format_cases3();
+}
+
+fn h_cap_case(index: i64, shown0: i64, input: Json) -> void {
+    let result: CmCapResult = cm_cap_input(shown0, &input);
+    let compact: Str = cm_json_compact(&result.value);
+    let shown_compact: Str = h_show(compact);
+    if cm_len(compact) > 160 {
+        shown_compact = cm_s("len=");
+        shown_compact = h_cat(shown_compact, cm_int_to_str(cm_len(compact)));
+        shown_compact = h_cat(shown_compact, cm_s(":"));
+        shown_compact = h_cat(shown_compact, h_show(cm_sub(compact, 0, 60)));
+        shown_compact = h_cat(shown_compact, cm_s("..."));
+        shown_compact = h_cat(shown_compact, h_show(cm_sub(compact, cm_len(compact) - 60, 60)));
+    };
+    let out: Str = cm_s("cap_input:");
+    out = h_cat(out, cm_int_to_str(index));
+    out = h_cat(out, cm_s("=shown="));
+    out = h_cat(out, cm_int_to_str(result.shown));
+    out = h_cat(out, cm_s(" value="));
+    out = h_cat(out, shown_compact);
+    h_line(out);
+}
+
+fn h_cap_obj1(key: string, value: Json) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(h_jfield(key, value));
+    return h_jobj(fields);
+}
+
+fn h_cap_cases() -> void {
+    h_cap_case(0, 0, h_cap_obj1("a", h_jstr(cm_s("short"))));
+    h_cap_case(1, 0, h_cap_obj1("a", h_jstr(h_make(16001, 120))));
+    h_cap_case(2, 0, h_cap_obj1("a", h_jstr(h_make(16000, 120))));
+    let fields3: Vec<JsonField> = Vec::new();
+    h_j_push_text(&fields3, "a", h_make(500, 121));
+    h_j_push_text(&fields3, "b", h_make(500, 122));
+    h_cap_case(3, 999999, h_jobj(fields3));
+    h_cap_case(4, 1000000, h_cap_obj1("a", h_jstr(h_make(500, 121))));
+    let arr5: Vec<Json> = Vec::new();
+    arr5.push(h_jstr(h_make(17000, 97)));
+    arr5.push(Json::Int(1));
+    let fields5: Vec<JsonField> = Vec::new();
+    h_j_push_json(&fields5, "arr", Json::Arr(arr5));
+    h_j_push_json(&fields5, "n", Json::Int(2));
+    h_cap_case(5, 0, h_jobj(fields5));
+    h_cap_case(6, 0, h_jstr(h_make(20000, 120)));
+    let arr7: Vec<Json> = Vec::new();
+    arr7.push(h_jstr(h_make(20000, 120)));
+    h_cap_case(7, 0, Json::Arr(arr7));
+    h_cap_case(8, 0, h_cap_obj1("u", h_jstr(h_repeat(h_bytes2(195, 169), 16001))));
+    let empty_fields: Vec<JsonField> = Vec::new();
+    h_cap_case(9, 0, Json::Obj(empty_fields));
+}
+
+fn h_display_input_case(index: i64, input: Option<Json>) -> void {
+    let result: Option<Json> = cm_display_input(input);
+    let shown: Str = cm_s("none");
+    match result {
+        Some(v) => { shown = h_show_msg_json(&v); },
+        None => {},
+    }
+    let out: Str = cm_s("display_input:");
+    out = h_cat(out, cm_int_to_str(index));
+    out = h_cat(out, cm_s("="));
+    out = h_cat(out, shown);
+    h_line(out);
+}
+
+fn main() {
+    h_model_policy();
+    h_mode_desc();
+    h_catalog_primitives();
+    h_build_render();
+    h_instructions();
+    h_catalog_json();
+    h_inputs();
+    h_api();
+    h_agents();
+    h_result();
+}
