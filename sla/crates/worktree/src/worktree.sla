@@ -8,26 +8,26 @@
 //   - Filesystem (stat/lstat/realpath/mkdir/rmdir/unlink/
 //     readdir) is a scripted fact table on WtWorld: dirs,
 //     files (incl. symlinks) and a realpath map for symlink
-//     resolution (TODO G222). The oracle runs the real
+//     resolution (TODO G272). The oracle runs the real
 //     filesystem under a temp root with the same layout.
 //   - git subprocesses are scripted rules keyed by
 //     "cwd|args" with mkdir/rmdir side effects; every call
-//     is logged (TODO G221). The oracle puts a fake `git`
+//     is logged (TODO G271). The oracle puts a fake `git`
 //     first on PATH implementing the same rules over real
 //     directories.
 //   - Random.int (slug_create) is an injected index queue
 //     calibrated to the oracle's Random.init sequence; the
 //     adjective/noun lists and the adj-then-noun call order
-//     are the ported behavior (TODO G220).
+//     are the ported behavior (TODO G270).
 //   - The sqlite backend mirrors Sqlite_store's worktree
 //     ops (absolute-path validation, claim semantics,
 //     transaction rollback) with a logical clock standing
 //     in for now_ms() and scripted Sqlite_error failures
-//     surfacing through or_die as Failure (TODO G223).
+//     surfacing through or_die as Failure (TODO G273).
 //   - Strategy closures, load_settings and on_updated are
 //     scripted tables/queues on WtWorld; the start command
 //     is a scripted exit/signal outcome with its
-//     command/cwd/env parameters logged (TODO G224). The
+//     command/cwd/env parameters logged (TODO G274). The
 //     oracle runs real closures, real bash and the real
 //     git_strategy against the fake git.
 //   - Modeled exceptions (Failure from or_die, Unix_error
@@ -832,7 +832,7 @@ fn wt_slug_list(which: i64) -> Vec<Str> {
     return out;
 }
 
-// slug_create: Random.int injected as an index queue (TODO G220).
+// slug_create: Random.int injected as an index queue (TODO G270).
 fn wt_slug_create(w: &WtWorld) -> Str {
     let adjs: Vec<Str> = wt_slug_list(0);
     let nouns: Vec<Str> = wt_slug_list(1);
@@ -873,7 +873,7 @@ fn wt_worktree_name_of_input(w: &WtWorld, value: Str) -> Str {
     return slug;
 }
 
-// ---------- filesystem helpers (scripted facts, TODO G222) ----------
+// ---------- filesystem helpers (scripted facts, TODO G272) ----------
 
 fn wt_rp_index(w: &WtWorld, path: Str) -> i64 {
     return wt_strs_index(&w.rp_from, path);
@@ -1201,7 +1201,7 @@ fn wt_rows_remove(w: &WtWorld, project_id: Str, directory: Str) -> bool {
     return true;
 }
 
-// Sqlite_store.worktree_absolute (TODO G223).
+// Sqlite_store.worktree_absolute (TODO G273).
 fn wt_sqlite_absolute(w: &WtWorld, directory: Str) -> bool {
     let windows_drive: bool = directory.len >= 3
         && ((str_byte(directory, 0) >= 97 && str_byte(directory, 0) <= 122)
@@ -1311,7 +1311,7 @@ fn wt_txn_rollback(w: &WtWorld) {
 }
 
 // Scripted transaction bodies for the differential (the
-// closure surface of store_transaction; TODO G224):
+// closure surface of store_transaction; TODO G274):
 //   0: create row, return
 //   1: create row, raise Failure "scripted boom"
 //   2: raise immediately
@@ -1401,7 +1401,7 @@ fn wt_operation_error(strategy: Str, operation: Str, e: WtError) -> WtError {
         0 - 1);
 }
 
-// ---------- git strategy (scripted subprocess, TODO G221) ----------
+// ---------- git strategy (scripted subprocess, TODO G271) ----------
 
 fn wt_git_run(w: &WtWorld, cwd: Str, args: Vec<Str>) -> WtGitRes {
     let key: Str = wt_cat3(cwd, wt_s("|"), wt_strs_join(&args, wt_s(" ")));
@@ -1531,7 +1531,7 @@ struct WtResEntries {
     err: WtError,
 }
 
-// Scripted strategy dispatch (TODO G224). The "git" id runs
+// Scripted strategy dispatch (TODO G274). The "git" id runs
 // the ported git strategy; other ids pop scripted outcomes.
 fn wt_strat_index(w: &WtWorld, id: Str) -> i64 {
     let i: i64 = 0;
@@ -1647,7 +1647,7 @@ fn wt_source(w: &WtWorld, project_id: Str, source_directory: Str) -> WtResStr {
 
 // Start command: scripted exit/signal outcome; the command,
 // cwd and OPENCODE_WORKTREE_* env values are logged
-// (TODO G224). The oracle execs real bash.
+// (TODO G274). The oracle execs real bash.
 fn wt_run_start_command(w: &WtWorld, command: Str, cwd: Str, source_directory: Str, directory: Str) -> WtResUnit {
     w.start_log.push(wt_cat4(wt_s("cmd="), command, wt_s(" cwd="), wt_cat4(cwd, wt_s(" base="), source_directory, wt_cat2(wt_s(" path="), directory))));
     if w.start_pos >= len(w.start_q) {

@@ -4,7 +4,7 @@
 // real lib/tool_bash.ml against real /bin/sh children,
 // real temp dirs and a real /etc/passwd; this harness
 // scripts the same host outcomes as injected TbHost
-// facts (G235-G239). Paths, shell ids, pids and temp
+// facts (G285-G289). Paths, shell ids, pids and temp
 // file names are normalized identically on both sides.
 @import "../src/tool_bash.sla"
 

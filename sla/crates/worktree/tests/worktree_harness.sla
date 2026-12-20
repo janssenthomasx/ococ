@@ -4,7 +4,7 @@
 // real lib/worktree.ml against real temp directories, a
 // fake `git` on PATH, real bash start commands and a
 // mirror Sqlite_store stub; this harness scripts the same
-// host facts on WtWorld (G220-G224).
+// host facts on WtWorld (G270-G274).
 
 @import "../src/worktree.sla"
 

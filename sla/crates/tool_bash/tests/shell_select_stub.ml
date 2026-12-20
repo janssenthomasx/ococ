@@ -7,7 +7,7 @@
    the differential host) and reads environment,
    executables, files and realpaths from refs the oracle
    sets per case, mirroring the SLA SsFacts surface
-   (G237). *)
+   (G287). *)
 
 type platform = Unix | Darwin | Win32
 

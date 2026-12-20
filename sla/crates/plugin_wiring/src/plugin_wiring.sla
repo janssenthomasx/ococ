@@ -5,7 +5,7 @@
 // activation, reload, artifact providers and the
 // experimental.artifact reverse-RPC bookkeeping.
 //
-// Host faces are injected facts (G245-G249): the file
+// Host faces are injected facts (G295-G299): the file
 // system is a scripted table (PwFsEntry), plugin
 // processes are scripted hosts (spawn / load / hook /
 // tool / artifact / dispose outcomes queued per key),
@@ -32,7 +32,7 @@
 //     through the reverse-RPC entry points.
 //   - Tool_loop.settled content timestamps are fixed
 //     at 0 (the harness prints the settled state sans
-//     times on both sides; G247).
+//     times on both sides; G297).
 
 @import "../../json/src/json.sla"
 @import "../../message/src/message.sla"
@@ -1676,7 +1676,7 @@ struct PwEntrypoints {
     gui_error: Str,
 }
 
-// TODO(G245): Plugin.resolve_entrypoints injected as a per-directory table.
+// TODO(G295): Plugin.resolve_entrypoints injected as a per-directory table.
 struct PwEntrypointRow {
     directory: Str,
     entrypoints: PwEntrypoints,
@@ -1686,7 +1686,7 @@ struct PwEntrypointRow {
 // its key and a used flag; next-step scans take the
 // first unused step with a matching key (queue order
 // preserved by Vec order).
-// TODO(G246): Plugin_js transport scripted as injected steps (spawn/load/hook/tool/artifact/dispose).
+// TODO(G296): Plugin_js transport scripted as injected steps (spawn/load/hook/tool/artifact/dispose).
 struct PwSpawnStep {
     program: Str,
     used: bool,
@@ -2133,7 +2133,7 @@ fn pw_fs_executable(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScri
 // File contents for the revision digest: open_in_bin +
 // input_all; a Sys_error yields "" (modeled for missing
 // or non-regular paths; unreadable-regular-file errors
-// are the G249 exclusion).
+// are the G299 exclusion).
 fn pw_fs_read(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, path: Str) -> Str {
     let idx: i64 = pw_fs_find(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, pw_fs_resolve(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, path, true));
     if idx < 0 { return str_empty(); };
@@ -2344,7 +2344,7 @@ fn pw_no_entrypoints(tag: i64) -> PwEntrypoints {
 }
 
 // Plugin.resolve_entrypoints answered from the injected
-// table (G245): full module resolution (exports maps,
+// table (G295): full module resolution (exports maps,
 // node_modules lookup, package.json main, gui
 // classification) is the Plugin module's own surface;
 // wiring only consumes the resolved entrypoints.
@@ -2520,7 +2520,7 @@ fn pw_ocaml_resolve_tui_entry(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_
 // ---- Plugin_js mirror (scripted plugin processes) ----
 // The transport itself is the plugin_js crate's surface;
 // wiring consumes spawn/load/hook/tool/artifact/dispose
-// outcomes, scripted here per key (G246). Load results
+// outcomes, scripted here per key (G296). Load results
 // are parsed into PwLoaded with the original's parsing
 // (hooks filtered by Plugin.is_hook_point, tool/native/
 // freeform shapes, provider snapshots).
@@ -3288,7 +3288,7 @@ fn pw_js_shutdown(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScript
 
 // ---- Plugin_transform mirror ----
 // The domain registry as seed states plus ordered
-// transform snapshots (G248): registry_seed_json folds
+// transform snapshots (G298): registry_seed_json folds
 // the snapshots' editor operations over the seed states
 // exactly like State.get replays transforms; dispose
 // removes a snapshot. Update events follow State:
@@ -3349,7 +3349,7 @@ struct PwSnapMeta {
 // snapshot store and publication state so each piece's
 // literal stays under the fn-size guard.
 struct PwSnapStore {
-// TODO(G248): transform registry mirrored as seed + ordered snapshots.
+// TODO(G298): transform registry mirrored as seed + ordered snapshots.
     snaps: Vec<PwSnapMeta>,
     snap_agent: Vec<JsonT>,
     snap_command: Vec<JsonT>,
@@ -4341,7 +4341,7 @@ fn pw_builtin_names(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScri
 // Scripted built-in execution (Tool_loop.execute_call's
 // leaf behavior is the tool loop's own surface; wiring
 // delegates and settles around it).
-// TODO(G247): builtin outcomes scripted; execute_calls_with decline modeled sequentially.
+// TODO(G297): builtin outcomes scripted; execute_calls_with decline modeled sequentially.
 fn pw_builtin_execute(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, context: &PwContext, call: &PwCall, list: &PwSettledList, idx: i64) {
     let outcome: PwOutcome = pw_next_builtin_outcome(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, call.name);
     let parts: Vec<Str> = Vec::new();
@@ -4768,7 +4768,7 @@ fn pw_installed(item: &PwPlanItem, directory: Str, name: Str) -> PwPlanItem {
     };
 }
 
-// TODO(G249): unreadable-entrypoint Sys_error arm and def_load raise excluded (nondeterministic).
+// TODO(G299): unreadable-entrypoint Sys_error arm and def_load raise excluded (nondeterministic).
 fn pw_revision(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScriptEnvB, script_c: &PwScriptEnvC, store_a: &PwStoreEnvA, tool_env: &PwToolEnv, transform_env: &PwTransformEnv, item: &PwPlanItem) -> Str {
     let ep: PwResStr = pw_entrypoint_of(fs_env, script_a, script_b, script_c, store_a, tool_env, transform_env, item);
     if !ep.ok { return str_empty(); };
@@ -5822,7 +5822,7 @@ fn pw_execute_calls(fs_env: &PwFsEnv, script_a: &PwScriptEnvA, script_b: &PwScri
         i = i + 1;
     }
     // Decline settlement (sequential model of
-    // execute_calls_with, G247): siblings settled after
+    // execute_calls_with, G297): siblings settled after
     // the first decline settle interrupted.
     let decline_at: i64 = -1;
     let j: i64 = 0;

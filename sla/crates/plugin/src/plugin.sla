@@ -9,12 +9,12 @@
 //     json_find / json_find_in_fields, Json.to_string ->
 //     json_t_to_string.
 //   - Config.t -> its plugins field only (Option<Vec<JsonT>>);
-//     config_model does not model Config.t yet (TODO G225).
+//     config_model does not model Config.t yet (TODO G275).
 //   - Plugin_ocaml.is_executable_file -> pl_is_executable_file
 //     over fs_util stat-follow + exec bits (the plugin_ocaml
 //     crate's sa_fs_metadata form is lstat-based and diverges
 //     on symlinks; access(2) class selection unmodeled,
-//     TODO G226).
+//     TODO G276).
 //   - Host filesystem (Sys/Unix/Filename) -> sa_std fs
 //     metadata/read_dir/read_link + fs_util stat-follow +
 //     filename_util concat/dirname; Filename.basename /
@@ -29,7 +29,7 @@
 //     trace-accumulating PlEvent; register returns a
 //     registration id and pl_dispose removes it (the OCaml
 //     dispose closure + active ref). Mid-trigger registry
-//     mutation by a callback is unmodeled (TODO G227).
+//     mutation by a callback is unmodeled (TODO G277).
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
 @import "../../filename_util/src/filename_util.sla"
@@ -261,7 +261,7 @@ fn pl_lstat_kind(path: Str) -> PlKind {
 // matching the kernel's ELOOP bound) instead of one stat
 // syscall; readdir is capped at 100000 entries and the cwd
 // falls back to "/" when sa_env_current_dir fails, where
-// Sys.getcwd would raise (TODO G229).
+// Sys.getcwd would raise (TODO G279).
 fn pl_stat_kind(path: Str) -> PlKind {
     return match fs_stat_follow(path) {
         Some(st) => {
@@ -295,7 +295,7 @@ fn pl_is_file(path: Str) -> bool {
 
 // Plugin_ocaml.is_executable_file: stat S_REG && access X_OK,
 // Unix_error -> false. access(2) euid/egid class selection
-// has no surface; any exec bit counts (TODO G226).
+// has no surface; any exec bit counts (TODO G276).
 fn pl_is_executable_file(path: Str) -> bool {
     return match fs_stat_follow(path) {
         Some(st) => { st.is_file && (st.mode & 73) != 0 },
@@ -334,7 +334,7 @@ enum PlRead {
 // open_in_bin + In_channel.input_all: open failure is
 // RMissing (OCaml None), a read failure after a successful
 // open (a directory) is RRaised (OCaml Sys_error escapes).
-// The read is capped at 256 MiB (TODO G228).
+// The read is capped at 256 MiB (TODO G278).
 fn pl_read_file_outcome(path: Str) -> PlRead {
     let fh: u64 = 0;
     let rco: i32 = sa_std_fs_open_read(path.ptr as ptr, path.len, &fh);
@@ -442,7 +442,7 @@ fn pl_decode_entries(values: &Vec<JsonT>) -> PlEntriesRes {
     return PlEntriesRes { entries: entries, diagnostics: diagnostics };
 }
 
-// Config.t is mirrored by its plugins field (TODO G225).
+// Config.t is mirrored by its plugins field (TODO G275).
 fn pl_entries_of_config(plugins: Option<Vec<JsonT>>) -> PlEntriesRes {
     return match plugins {
         None => { PlEntriesRes { entries: Vec::new(), diagnostics: Vec::new() } },

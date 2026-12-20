@@ -2,7 +2,7 @@
    semantics and seed/snapshot parsing, with a State-lite
    registry (rebuild by replay, batch-coalesced notify,
    changes-projection publish) matching core/state.ts as
-   transcribed in the real module (G248). *)
+   transcribed in the real module (G298). *)
 
 type json = Json.t
 

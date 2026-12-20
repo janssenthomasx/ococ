@@ -2,7 +2,7 @@
    shapes, make_item/create defaults, group_order and the
    visible_options semantics reachable from connect
    (create-time states, filter always ""), carrying the
-   same surface as the SLA mirror in connect.sla (G231).
+   same surface as the SLA mirror in connect.sla (G281).
    The fuzzy-filter branch needs a non-empty filter,
    which connect never sets. *)
 

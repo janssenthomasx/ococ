@@ -5,7 +5,7 @@
 # Turn / Ai_core / Ai_freeform / Provider_openai) against
 # scripted requests and stream payloads. The SLA side ports
 # provider_mistral with the same surfaces mirrored locally
-# (see sla/GAPS.md G240-G244).
+# (see sla/GAPS.md G290-G294).
 # Route: TEST_SLA --dump-sa -> SA build-asm whole ->
 # as/ld -> native run. Every step capped at 120s.
 set -u

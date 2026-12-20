@@ -1,5 +1,5 @@
 (* Mirror stub for lib/message.ml (json / error / tool state
-   surface). Timestamps are pinned to 0 (G247): the
+   surface). Timestamps are pinned to 0 (G297): the
    differential prints settled state without times. *)
 
 type json =

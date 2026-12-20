@@ -2,7 +2,7 @@
    surface tool_bash uses, but register/watch only log
    and capture the poll/cancel closures plus the
    notice_metadata ref so the oracle can drive them
-   deterministically (G238). Log line formats match the
+   deterministically (G288). Log line formats match the
    SLA harness reg_log entries. *)
 
 type kind = Shell | Image | Video

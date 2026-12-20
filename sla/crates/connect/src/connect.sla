@@ -21,26 +21,26 @@
 //     uses (form_field/method_/integration shapes,
 //     connect_methods, field_active, form_pattern_match,
 //     form_valid_url, form_valid_date_time, valid_email,
-//     valid_date) is mirrored locally below (G230). The
+//     valid_date) is mirrored locally below (G280). The
 //     oracle runs the real lib/auth_login.ml.
 //   - Tui_dialog is not ported yet: the item/state shapes,
 //     make_item/create defaults, group_order and the
 //     create-time visible_options semantics connect can
-//     reach are mirrored locally (G231). The oracle runs
+//     reach are mirrored locally (G281). The oracle runs
 //     the real connect.ml against a stub carrying the
 //     same surface.
 //   - Tui.truncate -> Tui_util.string_width/take_width
-//     ported locally with the real range tables (G232).
+//     ported locally with the real range tables (G282).
 //   - Provider_plugins.all -> the registry data connect
 //     reads (integration_id + methods) mirrored locally
-//     (G233); the oracle runs the real provider_plugins.
+//     (G283); the oracle runs the real provider_plugins.
 //   - Sys.getenv_opt (GITLAB_INSTANCE_URL in oauth_form)
-//     -> an injected Vec<EnvPair> environment (G234);
+//     -> an injected Vec<EnvPair> environment (G284);
 //     builtin_integrations' connections_of callback ->
 //     an assoc table of per-integration connections.
 //   - List.hd on empty members (accounts_dialog) raises
 //     in OCaml; the port falls back to a blank
-//     integration title (G234).
+//     integration title (G284).
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
 @import "../../float_bits_util/src/float_bits_util.sla"
@@ -298,7 +298,7 @@ fn cn_jfield(key: Str, value: JsonT) -> JsonTField {
     return JsonTField { key: key, value: value };
 }
 
-// ---- Auth_login mirror (G230) ----
+// ---- Auth_login mirror (G280) ----
 
 struct CnWhen {
     key: Str,
@@ -1395,7 +1395,7 @@ fn cn_format_g(f: f64) -> Str {
     out = str_cat(out, cn_i64_str(e10));
     return out;
 }
-// ---- Auth_login.form_pattern_match mirror (G230) ----
+// ---- Auth_login.form_pattern_match mirror (G280) ----
 //
 // The OCaml matcher parses the JS pattern subset into
 // alternatives of quantified atoms (char predicates,
@@ -1814,7 +1814,7 @@ fn cn_al_form_pattern_match(pattern: Str, value: Str) -> Option<bool> {
     return Some(false);
 }
 
-// ---- Tui_util width tables (G232, generated from
+// ---- Tui_util width tables (G282, generated from
 // lib/tui_util.ml range arrays, flat lo/hi pairs) ----
 
 fn cn_extend_ranges_c0(v: &Vec<i64>) {
@@ -2686,7 +2686,7 @@ fn cn_wide_ranges() -> Vec<i64> {
     return v;
 }
 
-// ---- Tui_util.string_width / take_width port (G232) ----
+// ---- Tui_util.string_width / take_width port (G282) ----
 
 struct CnDecode {
     cp: i64,
@@ -3129,7 +3129,7 @@ fn cn_truncate(width: i64, s: Str) -> Str {
     return cn_take_width(s, width);
 }
 
-// ---- Tui_dialog mirror (G231) ----
+// ---- Tui_dialog mirror (G281) ----
 //
 // The item/state shapes, make_item/create defaults,
 // group_order and the visible_options semantics reachable
@@ -3310,7 +3310,7 @@ fn cn_dlg_create(
     // Only the destructive focused colors are observable
     // through connect (account-item row colors and the
     // dialog state); the full theme is rendering state
-    // (G231), so the dialog carries just those colors.
+    // (G281), so the dialog carries just those colors.
     let theme_bg: TtColor = TtColor { r: 0, g: 0, b: 0, a: 0 };
     let theme_fg: TtColor = TtColor { r: 0, g: 0, b: 0, a: 0 };
     match theme {

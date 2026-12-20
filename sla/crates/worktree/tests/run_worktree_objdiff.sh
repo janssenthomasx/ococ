@@ -5,7 +5,7 @@
 # fake `git` first on PATH implementing scripted rules,
 # real bash start commands and scripted strategy/settings
 # closures. The SLA side ports worktree with the same
-# host facts scripted on WtWorld (G220-G224).
+# host facts scripted on WtWorld (G270-G274).
 # Route: TEST_SLA --dump-sa -> SA build-asm whole ->
 # as/ld -> native run. Every step capped at 120s.
 set -u

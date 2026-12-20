@@ -1,6 +1,6 @@
 (* Mirror stub for lib/plugin.ml: the surface plugin_wiring.ml
    consumes, with the real operation/discovery logic. Only
-   resolve_entrypoints is scripted (injected table, G245):
+   resolve_entrypoints is scripted (injected table, G295):
    the oracle driver fills [entrypoint_rows]. *)
 
 type entry =

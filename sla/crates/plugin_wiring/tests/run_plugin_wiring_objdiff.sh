@@ -6,7 +6,7 @@
 # Message / Codemode_exec / Artifact_provider /
 # Catalog_fetch / Ai_freeform whose surfaces carry the same
 # scripted behavior the SLA side models as injected facts
-# (G245-G249). Route: TEST_SLA --dump-sa -> SA build-asm
+# (G295-G299). Route: TEST_SLA --dump-sa -> SA build-asm
 # whole -> as/ld -> native run. Every step capped at 120s.
 set -u
 REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"

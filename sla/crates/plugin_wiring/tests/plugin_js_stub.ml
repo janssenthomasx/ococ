@@ -1,5 +1,5 @@
 (* Mirror stub for lib/plugin_js.ml: scripted plugin hosts
-   (G246). The oracle driver queues spawn/load/hook/tool/
+   (G296). The oracle driver queues spawn/load/hook/tool/
    artifact/dispose outcomes; every host-visible event is
    logged to Pwlog in the SLA harness canonical form. Load
    result parsing and reload application are the real

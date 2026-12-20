@@ -1,7 +1,7 @@
 (* Mirror stub for lib/tool_loop.ml: fixed builtin registry
    (search/question/read), scripted builtin outcomes, real
    settle/failed settlement, sequential decline model of
-   execute_calls_with (G247). *)
+   execute_calls_with (G297). *)
 
 type codemode_option = Direct | Codemode | Full_codemode
 

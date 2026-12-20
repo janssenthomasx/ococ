@@ -3876,3 +3876,435 @@ al_import_text therefore restores the selection directly
 on the returned store after an activating create; the
 observable entry set, active flags, summary and skip
 semantics match the original differentially.
+## G270. Random.int injected as a slug index queue (batch AC2, worktree)
+
+slug_create's two Random.int draws are an injected
+(adj, noun) index queue on WtWorld, calibrated to the
+oracle's Random.init 12345 sequence (the oracle's
+bytecode evaluates the noun draw first, which the queue
+mirrors). The adjective/noun lists, the indexing and
+the "-" join are ported behavior and differentially
+covered; the stdlib PRNG itself is not reimplemented.
+
+## G271. git subprocess scripted as keyed rules (batch AC2, worktree)
+
+run_capture/git_run (fork/pipe/thread drain, waitpid
+ECHILD arm) are modeled as scripted rules keyed by
+"cwd|args" with code/stdout/stderr and mkdir/rmdir side
+effects, logging every call. The oracle puts a fake
+`git` first on PATH implementing the same rules over
+real directories, so git_discover parsing, the
+worktree add/remove/list argv shapes, porcelain parsing
+and git_worktree_error wording/forceRequired are
+differentially covered; real git's own message texts
+are inputs, not ported behavior. The ECHILD and
+pipe-deadlock arms of run_capture are not modeled.
+
+## G272. Filesystem modeled as scripted fact tables (batch AC2, worktree)
+
+stat/lstat/realpath/mkdir/rmdir/unlink/readdir are
+scripted tables on WtWorld (dirs, files incl. symlinks,
+a realpath map, a cwd fact) with a kernel-style path
+walk (relative absolutization, "." / ".." folding,
+intermediate symlink splicing, trailing-slash ENOTDIR).
+The oracle runs the real filesystem under a temp root
+with the same layout. Modeled exceptions (mkdir
+ENOTDIR under a file) surface through WtWorld.exn.
+Permission-denied arms, symlink loops past the walk's
+40-restart cap detail, and hardlink identity are not
+modeled.
+
+## G273. Sqlite backend mirrored with a logical clock (batch AC2, worktree)
+
+The Sqlite_store worktree ops are mirrored in the
+crate (absolute-path validation incl. the Windows-drive
+arm, claim-on-conflict semantics, list ordering,
+transaction rollback with nested-join) and in the
+oracle's sqlite_store stub over an in-memory table.
+time_created uses a logical clock standing in for
+now_ms(), so same-millisecond tie-breaking by directory
+is ported in the comparator but unreachable under both
+deterministic clocks. Scripted Sqlite_error failures
+(incl. a skip count) surface through or_die as Failure;
+the real store's SQL text, hex row encoding and
+connection-death rollback are not modeled.
+
+## G274. Strategy/settings/start-command closures scripted (batch AC2, worktree)
+
+Strategy create/remove/list closures, the service's
+load_settings and on_updated, resolve_project, and the
+start command (fork/exec bash with OPENCODE_WORKTREE_*
+env) are scripted tables/queues on WtWorld: strategy
+outcomes pop per call with a call log, load_settings is
+keyed by project worktree, on_updated appends to a log,
+and start outcomes script exit-code vs signaled with
+command/cwd/base/path logged. The oracle runs real
+closures, the real git_strategy, and real bash (env
+dumped to a file, exit codes, SIGKILL), so service
+create/remove/refresh control flow, operation_error
+wrapping, discard paths and start-failure cleanup are
+differentially covered. store_transaction's closure
+body is scripted by kind (create / create+raise / raise
+/ nested+raise).
+## G275. Config.t mirrored by its plugins field (batch AC2, plugin)
+
+entries_of_config and builtin_enabled_of_config take the
+Config.t plugins field (Option<Vec<JsonT>>) directly;
+config_model does not model Config.t yet. The oracle runs
+the real plugin.ml against a Config stub carrying the
+same field, so entry decoding and builtin enablement are
+differentially identical; only the record wrapper is
+absent.
+
+## G276. is_executable_file over stat-follow + exec bits (batch AC2, plugin)
+
+Plugin_ocaml.is_executable_file is Unix.stat S_REG &&
+access X_OK. The port uses fs_util stat-follow (S_REG)
+plus any-exec-bit, because access(2) euid/egid class
+selection has no surface (same class as G10/G25) and the
+plugin_ocaml crate's sa_fs_metadata form is lstat-based,
+which diverges on symlinks to executables. Under root
+the two coincide; for a non-root owner whose class bits
+deny X while another class allows it, the port can
+report executable where the original does not.
+
+## G277. Hook registry callbacks scripted as tag/fail (batch AC2, plugin)
+
+The polymorphic 'event registry has no first-class
+closures in the SLA subset: callbacks are scripted
+(tag, optional failure) pairs over a trace-accumulating
+PlEvent, register returns a registration id, and
+pl_dispose removes it (the OCaml dispose closure with
+its active ref). Registration order, provider scoping,
+failure short-circuit and disposal are differentially
+identical; arbitrary event mutation beyond the trace
+append, and a callback registering/disposing during a
+trigger (the original iterates the pre-trigger list),
+are unmodeled.
+
+## G278. package.json read capped at 256 MiB; fifo manifests excluded (batch AC2, plugin)
+
+package_manifest / package_name distinguish open
+failure (None) from read failure after a successful
+open (a directory), carried as MRaised/ORaised/PRaised/
+ERaised where OCaml raises Sys_error out of
+In_channel.input_all. The whole-file read is capped at
+256 MiB where input_all is unbounded, so a larger
+package.json reads as raised instead of parsing. A
+package.json that is a fifo blocks on open in both
+implementations and is excluded from the differential
+fixtures.
+
+## G279. Host FS surface approximations (batch AC2, plugin)
+
+Unix.stat is fs_util's manual symlink chain (depth 40,
+the kernel ELOOP bound) rather than one syscall;
+Sys.readdir is sa_std read_dir capped at 100000
+entries where the original is unbounded; Sys.getcwd is
+sa_env_current_dir with a "/" fallback where the
+original raises on a deleted cwd. All three coincide
+on the differential fixture tree; the divergences need
+a >100000-child directory, a deleted cwd, or a symlink
+chain whose intermediate ".." resolution differs
+between the manual chain and the kernel (none observed:
+the kernel still resolves every appended target).
+## G285. Shell_analysis PowerShell scanner unreachable; passwd homes injected (batch AC2, tool_bash)
+
+lib/tool_bash.ml calls Shell_analysis.requests without
+?shell, so parse defaults to "bash" and the PowerShell
+scanner/parse (~1400 lines, the only Permission.
+wildcard_match caller) is unreachable from tool_bash.
+The POSIX scanner, parse and requests logic are ported
+in full in tool_bash.sla; the PowerShell surface is
+excluded. passwd_homes() reading /etc/passwd becomes
+the injected TbHost.passwd fact table in file order
+(lookup from the end, matching the original's cons
+order); the oracle reads the real /etc/passwd.
+Tui_util.utf8_prefix/decode are mirrored locally; the
+oracle stub carries them verbatim from lib/tui_util.ml.
+
+## G286. Execute host transport injected; some spawn/wait arms not differentially forced (batch AC2, tool_bash)
+
+fork/setsid/waitpid/clock/cancel/output-file access are
+injected TbHost facts (spawn_kind, wait_kind, reap
+outcomes, file_content/file_missing, cancel script,
+authorize script); the oracle runs real /bin/sh
+children in temp dirs and drives the same outcomes.
+Mirrored but not differentially forced (cannot be
+produced deterministically on the differential host):
+the 10 s spawn-deadline Failure arm, chdir ENOTDIR/
+EPERM spawn arms (the host runs as root, so chmod-000
+chdir EACCES is not reproducible), the WSTOPPED poll
+arm (waitpid without WUNTRACED never reports it),
+temp_file/openfile failure arms, and the
+Timeout+stops non-codemode Ok arm (unreachable in the
+original: stops without codemode/automation implies
+background, which never waits).
+
+## G287. Tool_read/File_access and Shell_select host surfaces mirrored over facts (batch AC2, tool_bash)
+
+Tool_read.access_context/resolve_target are mirrored
+over the file_access crate with FaFsFacts (directory =
+cwd, project_directory = project_root or cwd, home =
+host home or cwd); the oracle stub carries the real
+access_context over the real lib/file_access.ml.
+Shell_select name/args/environment go through the
+shell_select crate's SsFacts; the oracle face stub
+copies the real name/meta/args/compatible/rooted logic
+and reads SHELL/PATH/executables/files/realpaths from
+refs mirroring SsFacts. Filesystem probing itself is
+covered by the shell_select and file_access crates'
+own differentials. os_name's Win32/Cygwin/Darwin arms
+are mirrored but only the Unix arm is differentially
+exercised (the oracle host is Linux).
+
+## G288. Background_jobs registry modeled as reg log plus poll/cancel state machine (batch AC2, tool_bash)
+
+Background_jobs.register/watch/register_blocking/
+unregister_blocking become TbHost.reg_log entries with
+the same observable arguments, and the poll/cancel
+closures become the explicit TbBgJob state machine
+(tb_bg_poll/tb_bg_cancel: deadline TERM, 3 s grace
+KILL, ECHILD arm, timeout flag). The oracle stub
+records the same log lines, captures the real poll/
+cancel closures and drives them; watch-thread timing,
+claim and notification delivery of the real registry
+are not modeled. The Message.json surface used by
+on_interrupted (Bool/String) is carried by the message
+crate's Json constructors; the oracle stub mirrors the
+type.
+
+## G289. Wall/pid/temp-path nondeterminism normalized; float formatting exact (batch AC2, tool_bash)
+
+wall_time_seconds, child pids, shell ids and temp
+file paths differ run to run: the differential
+normalizes them identically on both sides (wall-time
+bucket, shell-id shape, PID and sh_*.out path
+substitution, work-prefix substitution) while the
+shell-id derivation itself is unit-tested with fixed
+pids. Timeout caps above the observable range
+(600000 / 7200000 ms) are validated by formula
+construction on observable subranges; the literals are
+ported verbatim. Float formatting is bignum-exact:
+%.1f in format_size is round-half-even over the exact
+rational bytes/1048576, KB is Float.round (half away
+from zero) as (bytes+512)/1024, and %g timeout seconds
+go through shell_result's sr_g6.
+## G280. Auth_login surface mirrored locally (batch AC2, connect)
+
+Auth_login is not ported yet. The surface connect uses —
+the form_field/method_/integration shapes, connect_methods
+(env dropped, key methods last, stable), field_active
+(when eq/neq over assoc answers, array membership with
+the string/number/bool coercions, Json.equal otherwise),
+form_pattern_match (the JS pattern subset matcher: parse
+to quantified atoms with groups/alternation, unanchored
+existence search; the port computes reachable end
+positions instead of continuations, which decides the
+same existence question including the group-progress and
+anchor single-step rules), form_valid_url,
+form_valid_date_time, valid_email and valid_date — is
+mirrored in the connect crate. The oracle runs the real
+lib/auth_login.ml. Json.equal and Json.as_float
+(float_of_string_opt) are likewise mirrored over JsonT
+with exact bignum float parsing and Printf %g.
+
+## G281. Tui_dialog create-time surface mirrored (batch AC2, connect)
+
+Tui_dialog is not ported yet. The item/state shapes,
+make_item and create defaults, group_order (categories
+in first-seen order) and the visible_options semantics
+for the states connect builds are mirrored in the
+connect crate; the oracle runs the real connect.ml
+against a stub carrying the same surface. Connect only
+ever creates dialogs (filter is always ""), so the
+fuzzy-filter branch of visible_options (non-empty
+filter) is unreachable from connect and is not mirrored;
+the mirror falls back to the grouped enabled order
+there. The theme surface is the ported tui_theme crate
+on the SLA side and a two-color stub (the destructive
+focused hexes) on the oracle side.
+
+## G282. Tui.truncate width tables ported in-crate (batch AC2, connect)
+
+Tui.truncate goes through Tui_util.string_width /
+take_width (grapheme segmentation, ANSI CSI/OSC
+handling, East Asian wide and emoji widths). The port
+carries the real range tables (Extend, SpacingMark,
+Prepend, Extended_Pictographic, Wide) and the
+decode/codepoints/graphemes/cp_width/grapheme_width/
+strip_ansi/string_width/take_width logic in the connect
+crate, generated from lib/tui_util.ml; the oracle runs
+the real tui_util.ml. Tables are rebuilt per predicate
+call (representation only; observable widths identical).
+
+## G283. Provider_plugins registry data mirrored (batch AC2, connect)
+
+Provider_plugins is not ported yet. builtin_integrations
+reads only each plugin's integration_id and methods
+(kind, method_id, label, env_names, form field
+key/title/required); that registry data (all 23
+plugins, including the Cloudflare form fields and the
+Modal/LiteLLM env names) is mirrored in the connect
+crate. The oracle runs the real lib/provider_plugins.ml
+(with a compile-only Models_catalog stub for the gateway
+matching connect never reaches).
+
+## G284. Host facts injected: getenv, connections_of, List.hd (batch AC2, connect)
+
+oauth_form reads GITLAB_INSTANCE_URL via Sys.getenv_opt;
+the port takes an injected Vec<EnvPair> environment and
+the oracle drives the real getenv with Unix.putenv.
+builtin_integrations' connections_of callback becomes
+an assoc table of per-integration connections (missing
+ids yield []). accounts_dialog on empty members raises
+Failure("hd") in OCaml (List.hd); the port falls back
+to a blank integration (empty dialog title) — the only
+divergence, confined to that raising arm, which the
+differential does not exercise.
+## G290. Provider_openai surface mirrored locally (batch AC2, provider_mistral)
+
+provider_mistral touches Provider_openai.tool / tool_call /
+tool_choice, the JSON helpers (obj/str/field/string_field/
+float_field/int_field/opt_field), json_to_string and the
+error type with classify. The port mirrors these verbatim;
+classify delegates to the already-ported provider_error
+crate (pe_classify_provider_failure / pe_problem_of_reason)
+with http=None, matching mistral's classify call shape.
+The oracle runs the real provider_mistral.ml against
+tests/provider_openai_stub.ml carrying the same surface
+extracted from lib/provider_openai.ml, delegating to the
+real lib/provider_error.ml. When Provider_openai itself is
+ported, the mirror should be replaced by an import.
+
+## G291. Ai_core Media/Content_part mirrored locally (batch AC2, provider_mistral)
+
+media_of_asset and the canonical-part conversions touch
+Ai_core.Media.asset/source, Media.inline (base64 encode)
+and Ai_core.Content_part.t. The port mirrors the asset
+surface (Bytes/Base64/Url/Ref) and a local base64 encoder;
+the oracle uses tests/ai_core_stub.ml with base64_encode
+and inline verbatim from lib/ai_core.ml. The Ref variant's
+provider/id fields are unobservable through mistral
+(Ref maps to Url ""), so the mirror keeps a unit Ref.
+
+## G292. Turn event/usage/finish surface mirrored locally (batch AC2, provider_mistral)
+
+The stream parser emits Turn.event values and reports
+Turn.usage / Turn.finish_details; Turn.with_raw prepends
+the Raw event under include_raw. The port flattens events
+into a tagged PmEvent struct (kinds 0-12) and mirrors
+finish_reason names (stop/length/tool-calls/
+content-filter/error/unknown), usage fields and the
+with_raw prepend (parsed JSON, else the raw string
+payload). The oracle runs against tests/turn_stub.ml
+extracted verbatim from lib/turn.ml. Step_start /
+Tool_result / Compaction events are never produced by
+mistral and are not modeled.
+
+## G293. Stream.Json mirrored locally (batch AC2, provider_mistral)
+
+step parses payloads with Stream.Json.parse_opt. The
+stream crate cannot be imported alongside generation
+(duplicate u64_bitlen), so the port carries a local
+Stream.Json mirror: same grammar (whitespace set,
+string escapes incl. \u with OCaml int_of_string
+underscore rules and surrogate handling, number scan
+charset [0-9+-.eE] with int-first then float semantics,
+duplicate keys preserved, trailing garbage rejected).
+Float tokens go through generation's exactly-rounded
+gn_float_bits_of_string. The OCaml recursive parser can
+raise an uncaught Stack_overflow on deeply nested input;
+the mirror is recursive too but the differential keeps
+nesting modest, so that arm is not covered. The oracle
+uses tests/stream_stub.ml (Stream.Json verbatim).
+
+## G294. Float/int exactness and List.sort replication (batch AC2, provider_mistral)
+
+json_to_string formats Float with %.1f when integral and
+%g otherwise. The port implements %.1f exactly (integer-
+valued floats only, digits via mantissa doubling) and
+%g via generation's gn_format_g (bignum exact rounding),
+with a local negative-NaN special case: OCaml %g prints
+"-nan" for negative NaN, gn_format_g prints "nan".
+int_of_float (error-code and float index coercion) is
+modeled on OCaml 4.14 semantics: out-of-range, NaN and
+infinities map to 0, in-range values truncate and wrap
+modulo 2^63 into the 63-bit int range. The completed-
+tool ordering replicates OCaml List.sort (stable merge
+sort with n=2/n=3 sorting networks and rev_merge/
+rev_merge_rev) exactly, because mistral's comparator
+returns 0 for non-Index key pairs and the result is
+algorithm-dependent; verified against OCaml probe
+traces including comparison call sequences.
+## G295. Plugin.resolve_entrypoints injected as a per-directory table (batch AC2, plugin_wiring)
+
+Plugin.resolve_entrypoints reads package metadata from the
+filesystem (package.json entrypoints, SDK resolution);
+plugin_wiring only consumes the resulting entrypoints
+record. The port takes a per-directory entrypoint table
+as injected facts (default: all-None row), and the oracle
+stub answers from the same table keyed by directory. The
+real resolver's metadata rules stay with the Plugin crate
+port; features_of/entrypoint_of wiring logic over the
+table is differentially covered.
+
+## G296. Plugin_js transport modeled as scripted hosts (batch AC2, plugin_wiring)
+
+Plugin_js spawn/load/hook/tool/artifact/dispose outcomes
+are scripted per program/plugin (queues of ok/err steps,
+load-time reverse calls, hook event modes) on both sides:
+the SLA port consumes injected steps, the oracle stub
+carries the same tables while running the real
+plugin_wiring.ml. The result-JSON parsing (hooks, tools,
+rpcs, commands, artifact/callback providers, transforms)
+is ported for real and differentially covered; only the
+process/pipe transport is scripted, which is the
+plugin_js crate's own surface (G205). Unscripted requests
+fail deterministically with "unscripted ..." errors on
+both sides. Timeout behavior is internal to Plugin_js
+and only forwarded by the wiring; it is not observable
+in this differential.
+
+## G297. Tool_loop builtins scripted; execute_calls_with decline model sequential (batch AC2, plugin_wiring)
+
+The builtin registry is a fixed three-definition set
+(search/question/read) with scripted per-name outcome
+queues on both sides; settle/failed settlement, the
+declined/dismissed/result-missing/interrupted errors and
+the reset_declined call are ported for real. The original
+execute_calls_with runs siblings concurrently and fails
+those finishing after the first Declined; the port models
+this sequentially (execute in order, then re-settle
+non-Declined outcomes after the first Declined as Failed
+tools_interrupted), which matches the observable settled
+list. Settled timestamps are fixed at 0 on both sides
+(Message.now_ms stub) and excluded from the canonical
+print.
+
+## G298. Plugin_transform mirrored as seed + ordered snapshots (batch AC2, plugin_wiring)
+
+The transform registry is modeled as a parsed seed state
+plus an ordered list of applied snapshots; seed_json
+folds the real editor operations over the seed and the
+event stream follows the real State semantics (projection
+compare for agent/command/skill, unconditional
+provider/model publish, batched first-changed order,
+reverse-order disposal). The oracle stub implements the
+same editors and State-lite over the same inputs. The
+original's group failure/report path is unreachable for
+JSON snapshots (editors cannot fail on JSON values), so
+it is not differentially exercised.
+
+## G299. Nondeterministic arms excluded from the plugin_wiring differential (batch AC2, plugin_wiring)
+
+Two arms cannot be reproduced deterministically and are
+excluded: (1) revision computation when the entrypoint
+file exists but is unreadable (Sys_error -> "") — a
+race/root-dependent arm; entrypoint error -> "" is
+covered. (2) activate's def_load raising an exception —
+the original does not catch it, so it would crash the
+caller; close-raise (which the original swallows) is
+modeled and covered. Host operations against an already
+shut-down host are likewise not exercised: the wiring
+never requests a host after shutdown in these scenarios.

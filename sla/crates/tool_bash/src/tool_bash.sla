@@ -9,21 +9,21 @@
 //     in full below; the PowerShell scanner is unreachable
 //     from tool_bash (parse defaults shell="bash") and
 //     /etc/passwd homes are an injected fact table
-//     (GAPS.md G235).
+//     (GAPS.md G285).
 //   - Tool_read.resolve_target is mirrored over the
 //     file_access crate with FaFsFacts; Shell_select via
-//     SsFacts (G237). Shell_result via sr_*; Json.Bool via
+//     SsFacts (G287). Shell_result via sr_*; Json.Bool via
 //     JsonE; Message.Bool/String via the message crate's
 //     Json Bool/Text constructors.
 //   - The execution host (fork/setsid/waitpid/clock/file)
 //     is modeled as injected TbHost facts: spawn outcome,
 //     wait outcome, output-file content, authorize script,
-//     cancel script (G236). Background_jobs register/watch
+//     cancel script (G286). Background_jobs register/watch
 //     become a reg log plus an explicit TbBgJob poll/cancel
-//     state machine (G238). Wall time, pids and temp paths
+//     state machine (G288). Wall time, pids and temp paths
 //     are normalized by the differential; float formatting
 //     (%.1f / %g / Float.round) is exact rational arithmetic
-//     (G239).
+//     (G289).
 @import "../../str_util/src/str_util.sla"
 @import "../../json/src/json.sla"
 @import "../../float_bits_util/src/float_bits_util.sla"

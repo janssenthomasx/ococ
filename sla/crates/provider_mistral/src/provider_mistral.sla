@@ -5,25 +5,25 @@
 // mapping and error events.
 //
 // Mirrored dependency surfaces:
-//   - Provider_openai (TODO G240): tool/tool_call/tool_choice,
+//   - Provider_openai (TODO G290): tool/tool_call/tool_choice,
 //     the Message.json helpers (obj/str/field/string_field/
 //     float_field/int_field/opt_field/json_to_string) and the
 //     error record + classify. classify delegates to the
 //     provider_error crate (pe_classify_provider_failure /
 //     pe_problem_of_reason), exactly like the original
 //     delegates to Provider_error.
-//   - Ai_core.Media / Ai_core.Content_part (TODO G241): asset
+//   - Ai_core.Media / Ai_core.Content_part (TODO G291): asset
 //     sources, inline (base64 encoding) and canonical parts.
-//   - Turn (TODO G242): finish reasons/details, usage and the
+//   - Turn (TODO G292): finish reasons/details, usage and the
 //     event constructors provider_mistral builds, plus
 //     with_raw/raw_of_payload.
-//   - Stream.Json.parse_opt (TODO G243): mirrored locally
+//   - Stream.Json.parse_opt (TODO G293): mirrored locally
 //     (pm_json_parse_opt) over the generation crate's exact
 //     float parser; the stream crate cannot be imported
 //     alongside generation (duplicate u64_bitlen).
 // Floats travel as f64 bit patterns (u64) in Json::Float and
 // in every float option; json_to_string's %.1f / %g rendering
-// is exact (TODO G244).
+// is exact (TODO G294).
 
 @import "../../str_util/src/str_util.sla";
 @import "../../float_bits_util/src/float_bits_util.sla";
@@ -184,7 +184,7 @@ fn pm_native_keys() -> Vec<Str> {
     return out;
 }
 
-// ---------- Provider_openai mirrors (TODO G240) ----------
+// ---------- Provider_openai mirrors (TODO G290) ----------
 
 enum PmFreeform {
     FfText(Option<Str>),
@@ -289,7 +289,7 @@ fn pm_classify(message: Str, status: Option<i64>, raw_body: Str) -> PmError {
     };
 }
 
-// ---------- Message.json helpers (TODO G240) ----------
+// ---------- Message.json helpers (TODO G290) ----------
 
 fn pm_json_clone_arr(items: &Vec<Json>) -> Vec<Json> {
     let out: Vec<Json> = Vec::new();
@@ -1112,7 +1112,7 @@ fn pm_media_of_tool_file(mime: Str, uri: Str) -> PmMedia {
     return PmMedia { media_type: mime, source: PmMediaSource::MsBase64(uri) };
 }
 
-// Ai_core mirrors (TODO G241).
+// Ai_core mirrors (TODO G291).
 
 enum PmAssetSource {
     AsBytes(Str),
@@ -1854,7 +1854,7 @@ fn pm_body(request: &PmRequest) -> PmResJson {
     return pm_res_ok(pm_obj(fields));
 }
 
-// ---------- Turn mirrors (TODO G242) ----------
+// ---------- Turn mirrors (TODO G292) ----------
 
 enum PmFinishReason {
     FrStop,
@@ -2030,7 +2030,7 @@ fn pm_res_events_err(error: PmError) -> PmResEvents {
     return PmResEvents { ok: false, events: Vec::new(), error: error };
 }
 
-// ---------- Stream.Json mirror (TODO G243) ----------
+// ---------- Stream.Json mirror (TODO G293) ----------
 
 struct PmJsonRes {
     ok: bool,

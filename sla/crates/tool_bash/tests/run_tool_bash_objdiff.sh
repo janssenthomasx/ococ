@@ -8,7 +8,7 @@
 # dirs. The SLA side ports tool_bash with the host
 # transport (spawn/wait/clock/cancel/filesystem facts)
 # scripted as injected TbHost facts mirroring the same
-# outcomes (G235-G239).
+# outcomes (G285-G289).
 # Route: TEST_SLA --dump-sa -> SA build-asm whole ->
 # as/ld -> native run. Every step capped at 120s.
 set -u

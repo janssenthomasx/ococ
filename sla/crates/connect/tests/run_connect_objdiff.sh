@@ -5,7 +5,7 @@
 # lib/tui_util.ml; mirror stubs for Credential, Fuzzy,
 # Models_catalog, Tui_theme, Tui_dialog, Tui). The SLA
 # side ports connect with the unported dependency surfaces
-# mirrored locally (G230-G234).
+# mirrored locally (G280-G284).
 # Route: TEST_SLA --dump-sa -> SA build-asm whole ->
 # as/ld -> native run. Every step capped at 120s.
 set -u
