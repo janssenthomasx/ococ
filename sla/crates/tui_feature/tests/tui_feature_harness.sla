@@ -1,0 +1,2133 @@
+// Differential harness for tui_feature: mirrors
+// tests/oracle_tui_feature.ml case-for-case.
+
+@import "../src/tui_feature.sla"
+
+fn h_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+// Marker unescape for VT chunk literals: \e ESC, \a BEL,
+// \xHH raw byte, \\ backslash; other bytes pass through.
+fn h_unesc(s: Str) -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < tf_len(s) {
+        let c: i64 = str_byte(s, i as u64);
+        if c == 92 && i + 1 < tf_len(s) {
+            let n: i64 = str_byte(s, (i + 1) as u64);
+            if n == 101 {
+                bytes.push(27 as u8);
+                i = i + 2;
+            } else if n == 97 {
+                bytes.push(7 as u8);
+                i = i + 2;
+            } else if n == 120 && i + 3 < tf_len(s) {
+                let hi: i64 = tf_digit_val(str_byte(s, (i + 2) as u64));
+                let lo: i64 = tf_digit_val(str_byte(s, (i + 3) as u64));
+                bytes.push((hi * 16 + lo) as u8);
+                i = i + 4;
+            } else if n == 92 {
+                bytes.push(92 as u8);
+                i = i + 2;
+            } else {
+                bytes.push(c as u8);
+                i = i + 1;
+            };
+        } else {
+            bytes.push(c as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(bytes);
+}
+
+fn h_u(s: string) -> Str {
+    return h_unesc(str_from_string(s));
+}
+
+fn h_dec3(c: i64) -> Str {
+    let out: Str = gn_i64_str(c / 100);
+    out = str_cat(out, gn_i64_str((c / 10) % 10));
+    out = str_cat(out, gn_i64_str(c % 10));
+    return out;
+}
+
+// OCaml Printf "%S" quoting.
+fn h_q(s: Str) -> Str {
+    let out: Str = h_s("\"");
+    let i: u64 = 0;
+    while i < s.len {
+        let c: i64 = str_byte(s, i);
+        if c == 34 { out = str_cat(out, h_s("\\\"")); }
+        else if c == 92 { out = str_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, h_s("\\n")); }
+        else if c == 13 { out = str_cat(out, h_s("\\r")); }
+        else if c == 9 { out = str_cat(out, h_s("\\t")); }
+        else if c == 8 { out = str_cat(out, h_s("\\b")); }
+        else if c < 32 || c >= 127 {
+            out = str_cat(out, h_s("\\"));
+            out = str_cat(out, h_dec3(c));
+        } else {
+            out = str_cat(out, str_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    out = str_cat(out, h_s("\""));
+    return out;
+}
+
+fn h_print(s: Str) {
+    str_println(s);
+}
+
+fn h_label(label: string) {
+    h_print(str_cat(h_s("== "), h_s(label)));
+}
+
+fn h_b(b: bool) -> Str {
+    if b { return h_s("true"); };
+    return h_s("false");
+}
+
+fn h_opt_s(v: TfOptStr) -> Str {
+    if v.has { return h_q(v.value); };
+    return h_s("-");
+}
+
+fn h_opt_i(v: TfOptI) -> Str {
+    if v.has { return gn_i64_str(v.value); };
+    return h_s("-");
+}
+
+fn h_list_s(xs: &Vec<Str>) -> Str {
+    let out: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_q(xs[i]));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_list_i(xs: &Vec<i64>) -> Str {
+    let out: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(xs) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, gn_i64_str(xs[i]));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_list_s_val(v: Vec<Str>) -> Str {
+    return h_list_s(&v);
+}
+
+fn h_list_i_val(v: Vec<i64>) -> Str {
+    return h_list_i(&v);
+}
+
+fn h_cat(parts: Vec<Str>) -> Str {
+    return tf_join(h_s(""), &parts);
+}
+
+fn h_parts2(a: Str, b: Str) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_line2(a: Str, b: Str) {
+    h_print(str_cat(a, b));
+}
+
+fn h_host() -> TfHost {
+    return TfHost { tz_offset_min: 0 };
+}
+
+// ---------- message / prompt ----------
+
+fn h_msg(kind: i64, text: string) -> TfMessage {
+    return TfMessage {
+        kind: kind,
+        text: h_s(text),
+        content: Vec::new(),
+        time_created: 0,
+        has_tokens: false,
+        tok_input: 0,
+        tok_output: 0,
+        tok_reasoning: 0,
+        tok_cache_read: 0,
+        tok_cache_write: 0,
+    };
+}
+
+fn h_text_part(text: string) -> TfContent {
+    return TfContent { is_text: true, text: h_s(text) };
+}
+
+fn h_other_part() -> TfContent {
+    return TfContent { is_text: false, text: h_s("") };
+}
+
+fn h_copy_case(name: string, m: TfMessage) {
+    let out: Str = h_s("copy ");
+    out = str_cat(out, h_s(name));
+    out = str_cat(out, h_s(" "));
+    out = str_cat(out, h_q(tf_message_copy_text(&m)));
+    out = str_cat(out, h_s(" restored "));
+    out = str_cat(out, h_opt_s(tf_restored_prompt_text(&m)));
+    h_print(out);
+}
+
+fn h_copy() {
+    h_label("copy");
+    h_copy_case("user", h_msg(0, "hello world"));
+    h_copy_case("user-empty", h_msg(0, ""));
+    let assistant: TfMessage = h_msg(1, "");
+    assistant.content.push(h_text_part("one"));
+    assistant.content.push(h_other_part());
+    assistant.content.push(h_text_part("two"));
+    assistant.content.push(h_other_part());
+    assistant.content.push(h_text_part("three"));
+    h_copy_case("assistant", assistant);
+    h_copy_case("assistant-empty", h_msg(1, ""));
+    let notext: TfMessage = h_msg(1, "");
+    notext.content.push(h_other_part());
+    notext.content.push(h_other_part());
+    h_copy_case("assistant-notext", notext);
+    h_copy_case("system", h_msg(2, "sys text"));
+    h_copy_case("synthetic", h_msg(3, "syn text"));
+    h_copy_case("skill", h_msg(4, "skill text"));
+    h_copy_case("agent-selected", h_msg(5, ""));
+    h_copy_case("idle", h_msg(5, ""));
+    h_copy_case("shell", h_msg(5, ""));
+    h_label("append");
+    h_append_case("", "x");
+    h_append_case("x", "");
+    h_append_case("", "");
+    h_append_case("a", "b");
+    h_append_case("a\n", "b");
+}
+
+fn h_append_case(d: string, r: string) {
+    let ds: Str = h_s(d);
+    let rs: Str = h_s(r);
+    let out: Str = h_s("append ");
+    out = str_cat(out, h_q(ds));
+    out = str_cat(out, h_s(" "));
+    out = str_cat(out, h_q(rs));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_q(tf_append_prompt(ds, rs)));
+    h_print(out);
+}
+
+// ---------- diff sources / parse_patch ----------
+
+fn h_print_files(tag: string, files: &Vec<TfDiffFile>) {
+    let ts: Str = h_s(tag);
+    let out: Str = ts;
+    out = str_cat(out, h_s(" count "));
+    out = str_cat(out, gn_i64_str(len(files)));
+    h_print(out);
+    let i: i64 = 0;
+    while i < len(files) {
+        let f: TfDiffFile = files[i];
+        let line: Str = ts;
+        line = str_cat(line, h_s(" file "));
+        line = str_cat(line, gn_i64_str(i));
+        line = str_cat(line, h_s(" "));
+        line = str_cat(line, h_q(f.file));
+        line = str_cat(line, h_s(" add "));
+        line = str_cat(line, gn_i64_str(f.additions));
+        line = str_cat(line, h_s(" del "));
+        line = str_cat(line, gn_i64_str(f.deletions));
+        line = str_cat(line, h_s(" status "));
+        line = str_cat(line, h_q(f.status));
+        line = str_cat(line, h_s(" patch "));
+        line = str_cat(line, h_q(f.patch));
+        h_print(line);
+        i = i + 1;
+    }
+}
+
+fn h_sources_parse() {
+    h_label("sources");
+    h_label_case("branch");
+    h_label_case("committed");
+    h_label_case("working");
+    h_label_case("turn");
+    h_label_case("other");
+    h_label_case("");
+    h_label("parse");
+    let multi: Str = h_s("diff --git a/src/a.ml b/src/a.ml\nindex 111..222 100644\n--- a/src/a.ml\n+++ b/src/a.ml\n@@ -1,3 +1,3 @@\n context\n-old line\n+new line\ndiff --git a/new.txt b/new.txt\nnew file mode 100644\nindex 000..333\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+added\ndiff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\nindex 444..000\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed\n");
+    let pf_multi: Vec<TfDiffFile> = tf_parse_patch(multi);
+    h_print_files("multi", &pf_multi);
+    let pf_bare: Vec<TfDiffFile> = tf_parse_patch(h_s("--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-a\n+b\n"));
+    h_print_files("bare", &pf_bare);
+    let pf_empty: Vec<TfDiffFile> = tf_parse_patch(h_s(""));
+    h_print_files("empty", &pf_empty);
+    let pf_header_only: Vec<TfDiffFile> = tf_parse_patch(h_s("diff --git a/x b/x\n"));
+    h_print_files("header-only", &pf_header_only);
+    let pf_no_newline: Vec<TfDiffFile> = tf_parse_patch(h_s("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b"));
+    h_print_files("no-newline", &pf_no_newline);
+    let pf_plus_content: Vec<TfDiffFile> = tf_parse_patch(h_s("--- a/x\n+++ b/x\n@@ -1 +1 @@\n+++not-a-header\n---also-content\n+real\n-real\n"));
+    h_print_files("plus-content", &pf_plus_content);
+    let pf_devnull_add: Vec<TfDiffFile> = tf_parse_patch(h_s("--- /dev/null\n+++ b/y\n@@ -0,0 +1 @@\n+hi\n"));
+    h_print_files("devnull-add", &pf_devnull_add);
+    let pf_crlf: Vec<TfDiffFile> = tf_parse_patch(h_s("--- a/x\r\n+++ b/x\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n"));
+    h_print_files("crlf", &pf_crlf);
+    let pf_blank_patch: Vec<TfDiffFile> = tf_parse_patch(h_s("diff --git a/x b/x\n+++ b/x\n   \n"));
+    h_print_files("blank-patch", &pf_blank_patch);
+    let pf_two_bare: Vec<TfDiffFile> = tf_parse_patch(h_s("+++ b/one\n@@ -1 +1 @@\n-a\n+++ b/two\n@@ -1 +1 @@\n-b\n"));
+    h_print_files("two-bare", &pf_two_bare);
+    h_label("hunks");
+    h_hunk_case("@@ -1 +1 @@\n x\n@@ -5 +5 @@\n y");
+    h_hunk_case("@@-1 +1 @@\n@@x\n@@\n");
+    h_hunk_case("no hunks");
+    h_hunk_case("");
+    h_hunk_case("@@ -1,2 +3,4 @@ func\n@@ -9 +9 @@");
+}
+
+fn h_label_case(m: string) {
+    let ms: Str = h_s(m);
+    let out: Str = h_s("label ");
+    out = str_cat(out, h_q(ms));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_q(tf_diff_source_label(ms)));
+    h_print(out);
+}
+
+fn h_hunk_case(p: string) {
+    let ps: Str = h_s(p);
+    let out: Str = h_s("hunks ");
+    out = str_cat(out, h_q(ps));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_list_i_val(tf_hunk_starts(ps)));
+    h_print(out);
+}
+
+// ---------- file tree ----------
+
+fn h_mk_file(file: string) -> TfDiffFile {
+    return TfDiffFile {
+        file: h_s(file),
+        patch: h_s("@@ -1 +1 @@\n-a\n+b"),
+        additions: 1,
+        deletions: 1,
+        status: h_s("modified"),
+    };
+}
+
+fn h_print_tree(tag: string, tree: &TfFileTree) {
+    let ts: Str = h_s(tag);
+    let out: Str = ts;
+    out = str_cat(out, h_s(" roots "));
+    out = str_cat(out, h_list_i(&tree.roots));
+    h_print(out);
+    let i: i64 = 0;
+    while i < len(tree.nodes) {
+        let n: TfTreeNode = tree.nodes[i];
+        let line: Str = ts;
+        line = str_cat(line, h_s(" node "));
+        line = str_cat(line, gn_i64_str(i));
+        line = str_cat(line, h_s(" id "));
+        line = str_cat(line, gn_i64_str(n.id));
+        line = str_cat(line, h_s(" name "));
+        line = str_cat(line, h_q(n.name));
+        line = str_cat(line, h_s(" parent "));
+        if n.has_parent {
+            line = str_cat(line, gn_i64_str(n.parent));
+        } else {
+            line = str_cat(line, h_s("-"));
+        };
+        line = str_cat(line, h_s(" depth "));
+        line = str_cat(line, gn_i64_str(n.depth));
+        line = str_cat(line, h_s(" kind "));
+        if n.is_dir {
+            line = str_cat(line, h_s("dir"));
+        } else {
+            line = str_cat(line, h_s("file"));
+        };
+        line = str_cat(line, h_s(" file "));
+        if n.has_file_index {
+            line = str_cat(line, gn_i64_str(n.file_index));
+        } else {
+            line = str_cat(line, h_s("-"));
+        };
+        line = str_cat(line, h_s(" children "));
+        line = str_cat(line, h_list_i(&n.children));
+        h_print(line);
+        i = i + 1;
+    }
+}
+
+fn h_print_rows(tag: string, rows: &Vec<TfTreeRow>) {
+    let ts: Str = h_s(tag);
+    let i: i64 = 0;
+    while i < len(rows) {
+        let r: TfTreeRow = rows[i];
+        let line: Str = ts;
+        line = str_cat(line, h_s(" row "));
+        line = str_cat(line, gn_i64_str(i));
+        line = str_cat(line, h_s(" id "));
+        line = str_cat(line, gn_i64_str(r.row_id));
+        line = str_cat(line, h_s(" depth "));
+        line = str_cat(line, gn_i64_str(r.row_depth));
+        line = str_cat(line, h_s(" kind "));
+        if r.is_dir {
+            line = str_cat(line, h_s("dir"));
+        } else {
+            line = str_cat(line, h_s("file"));
+        };
+        line = str_cat(line, h_s(" name "));
+        line = str_cat(line, h_q(r.row_name));
+        line = str_cat(line, h_s(" file "));
+        if r.has_file_index {
+            line = str_cat(line, gn_i64_str(r.file_index));
+        } else {
+            line = str_cat(line, h_s("-"));
+        };
+        h_print(line);
+        i = i + 1;
+    }
+}
+
+fn h_find_dir(tree: &TfFileTree, name: string) -> i64 {
+    let i: i64 = 0;
+    while i < len(tree.nodes) {
+        if tree.nodes[i].is_dir && str_equal(tree.nodes[i].name, h_s(name)) {
+            return tree.nodes[i].id;
+        };
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn h_vec1(a: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn h_vec2(a: i64, b: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn h_tree() {
+    h_label("tree");
+    let files: Vec<TfDiffFile> = Vec::new();
+    files.push(h_mk_file("src/a.ml"));
+    files.push(h_mk_file("src/b.ml"));
+    files.push(h_mk_file("src/sub/c.ml"));
+    files.push(h_mk_file("top.ml"));
+    files.push(h_mk_file("a/b/c/d.txt"));
+    files.push(h_mk_file("a/b/e.txt"));
+    files.push(h_mk_file("Z.txt"));
+    files.push(h_mk_file("a.txt"));
+    files.push(h_mk_file("src/sub/deep/f.ml"));
+    let tree: TfFileTree = tf_build_file_tree(&files);
+    h_print_tree("tree", &tree);
+    let empty_files: Vec<TfDiffFile> = Vec::new();
+    let tree_empty: TfFileTree = tf_build_file_tree(&empty_files);
+    h_print_tree("tree-empty", &tree_empty);
+    let slash_files: Vec<TfDiffFile> = Vec::new();
+    slash_files.push(h_mk_file("/x/y.txt"));
+    slash_files.push(h_mk_file("x//z.txt"));
+    slash_files.push(h_mk_file("/"));
+    let tree_slash: TfFileTree = tf_build_file_tree(&slash_files);
+    h_print_tree("tree-slash", &tree_slash);
+    let empty_exp: Vec<i64> = Vec::new();
+    let rows_none: Vec<TfTreeRow> = tf_flatten_file_tree(&tree, false, &empty_exp);
+    h_print_rows("flat-none", &rows_none);
+    let all_dirs: Vec<i64> = tf_all_expanded_directories(&tree);
+    let rows_all2: Vec<TfTreeRow> = tf_flatten_file_tree(&tree, true, &all_dirs);
+    h_print_rows("flat-all", &rows_all2);
+    let rows_empty: Vec<TfTreeRow> = tf_flatten_file_tree(&tree, true, &empty_exp);
+    h_print_rows("flat-empty", &rows_empty);
+    let out: Str = h_s("all-dirs ");
+    out = str_cat(out, h_list_i(&all_dirs));
+    h_print(out);
+    let src_id: i64 = h_find_dir(&tree, "src");
+    let a_id: i64 = h_find_dir(&tree, "a");
+    let b_id: i64 = h_find_dir(&tree, "b");
+    let exp_src: Vec<i64> = h_vec1(src_id);
+    let rows_src: Vec<TfTreeRow> = tf_flatten_file_tree(&tree, true, &exp_src);
+    h_print_rows("flat-src", &rows_src);
+    let exp_a: Vec<i64> = h_vec1(a_id);
+    let rows_a: Vec<TfTreeRow> = tf_flatten_file_tree(&tree, true, &exp_a);
+    h_print_rows("flat-a", &rows_a);
+    let exp_b: Vec<i64> = h_vec1(b_id);
+    let rows_b: Vec<TfTreeRow> = tf_flatten_file_tree(&tree, true, &exp_b);
+    h_print_rows("flat-b", &rows_b);
+    let exp_ab: Vec<i64> = h_vec2(a_id, b_id);
+    let rows_ab: Vec<TfTreeRow> = tf_flatten_file_tree(&tree, true, &exp_ab);
+    h_print_rows("flat-ab", &rows_ab);
+    h_toggle_case("toggle-add", &tree, &empty_exp, true, src_id);
+    let tog_src_a: Vec<i64> = h_vec2(src_id, a_id);
+    h_toggle_case("toggle-remove", &tree, &tog_src_a, true, src_id);
+    let tog_src: Vec<i64> = h_vec1(src_id);
+    h_toggle_case("toggle-file", &tree, &tog_src, true, 3);
+    h_toggle_case("toggle-oob", &tree, &tog_src, true, 999);
+    h_toggle_case("toggle-neg", &tree, &tog_src, true, -1);
+    h_toggle_case("toggle-none", &tree, &tog_src, false, 0);
+    let tog_dup: Vec<i64> = h_vec2(src_id, src_id);
+    h_toggle_case("toggle-dup", &tree, &tog_dup, true, src_id);
+    let i: i64 = 0;
+    while i < len(files) {
+        let line: Str = h_s("parents ");
+        line = str_cat(line, gn_i64_str(i));
+        line = str_cat(line, h_s(" "));
+        line = str_cat(line, h_list_i_val(tf_file_parent_directories(&tree, i)));
+        h_print(line);
+        i = i + 1;
+    }
+    let line: Str = h_s("parents-missing ");
+    line = str_cat(line, h_list_i_val(tf_file_parent_directories(&tree, 42)));
+    h_print(line);
+    let rows_all: Vec<TfTreeRow> = tf_flatten_file_tree(&tree, false, &empty_exp);
+    let indexes: Vec<i64> = tf_ordered_patch_file_indexes(&rows_all);
+    line = h_s("ordered ");
+    line = str_cat(line, h_list_i(&indexes));
+    h_print(line);
+    h_move_case(&indexes, false, 0, 0);
+    h_move_case(&indexes, false, 0, 1);
+    h_move_case(&indexes, true, 0, 1);
+    h_move_case(&indexes, true, 0, -1);
+    h_move_case(&indexes, true, 8, 1);
+    h_move_case(&indexes, true, 8, 5);
+    h_move_case(&indexes, true, 99, 1);
+    h_move_case(&indexes, true, 3, 2);
+    h_move_case(&indexes, true, 3, -2);
+    line = h_s("move-empty ");
+    line = str_cat(line, h_opt_i(tf_move_patch_file_index(&empty_exp, false, 0, 1)));
+    h_print(line);
+    line = h_s("move-empty-cur ");
+    line = str_cat(line, h_opt_i(tf_move_patch_file_index(&empty_exp, true, 1, 1)));
+    h_print(line);
+    h_label("layout");
+    h_show_tree_case(true, 1);
+    h_show_tree_case(true, 0);
+    h_show_tree_case(false, 3);
+    h_show_tree_case(false, 0);
+    h_compact_case(0);
+    h_compact_case(87);
+    h_compact_case(88);
+    h_compact_case(89);
+    h_compact_case(200);
+    h_needs_base_case("branch");
+    h_needs_base_case("committed");
+    h_needs_base_case("working");
+    h_needs_base_case("turn");
+    h_needs_base_case("");
+}
+
+fn h_toggle_case(name: string, tree: &TfFileTree, expanded: &Vec<i64>, has_sel: bool, sel: i64) {
+    let ns: Str = h_s(name);
+    let out: Str = ns;
+    out = str_cat(out, h_s(" "));
+    out = str_cat(out, h_list_i_val(tf_toggle_directory(tree, expanded, has_sel, sel)));
+    h_print(out);
+}
+
+fn h_move_case(indexes: &Vec<i64>, has_cur: bool, cur: i64, off: i64) {
+    let out: Str = h_s("move cur ");
+    if has_cur {
+        out = str_cat(out, gn_i64_str(cur));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    out = str_cat(out, h_s(" off "));
+    out = str_cat(out, gn_i64_str(off));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_opt_i(tf_move_patch_file_index(indexes, has_cur, cur, off)));
+    h_print(out);
+}
+
+fn h_show_tree_case(e: bool, c: i64) {
+    let out: Str = h_s("show-tree ");
+    out = str_cat(out, h_b(e));
+    out = str_cat(out, h_s(" "));
+    out = str_cat(out, gn_i64_str(c));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_b(tf_show_file_tree(e, c)));
+    h_print(out);
+}
+
+fn h_compact_case(w: i64) {
+    let out: Str = h_s("compact ");
+    out = str_cat(out, gn_i64_str(w));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_b(tf_diff_compact(w)));
+    h_print(out);
+}
+
+fn h_needs_base_case(m: string) {
+    let ms: Str = h_s(m);
+    let out: Str = h_s("needs-base ");
+    out = str_cat(out, h_q(ms));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_b(tf_diff_needs_base(ms)));
+    h_print(out);
+}
+
+// ---------- diff body state / source detail ----------
+
+fn h_body_name(state: TfDiffBody) -> Str {
+    if state.kind == 0 { return h_s("loading"); };
+    if state.kind == 1 {
+        let out: Str = h_s("error ");
+        return str_cat(out, h_q(state.text));
+    };
+    if state.kind == 2 { return h_s("unavailable"); };
+    if state.kind == 3 { return h_s("empty"); };
+    return h_s("files");
+}
+
+fn h_detail(idx: i64) -> TfOptStr {
+    if idx == 0 { return tf_opt_str_none(); };
+    if idx == 1 { return tf_opt_str_some(h_s("Diff unavailable")); };
+    if idx == 2 { return tf_opt_str_some(h_s("Base or diff unavailable")); };
+    if idx == 3 { return tf_opt_str_some(h_s("Base not reported")); };
+    return tf_opt_str_some(h_s("other"));
+}
+
+fn h_mode(idx: i64) -> Str {
+    if idx == 0 { return h_s("branch"); };
+    if idx == 1 { return h_s("committed"); };
+    if idx == 2 { return h_s("working"); };
+    return h_s("turn");
+}
+
+fn h_body_state() {
+    h_label("body-state");
+    let li: i64 = 0;
+    while li < 2 {
+        let loading: bool = li == 0;
+        let mi: i64 = 0;
+        while mi < 4 {
+            let di: i64 = 0;
+            while di < 5 {
+                let fci: i64 = 0;
+                while fci < 2 {
+                    let fc: i64 = 0;
+                    if fci == 1 { fc = 3; };
+                    let mode: Str = h_mode(mi);
+                    let detail: TfOptStr = h_detail(di);
+                    let st: TfDiffBody = tf_diff_body_state(loading, mode, detail, fc);
+                    let out: Str = h_s("body loading ");
+                    out = str_cat(out, h_b(loading));
+                    out = str_cat(out, h_s(" mode "));
+                    out = str_cat(out, h_q(mode));
+                    out = str_cat(out, h_s(" detail "));
+                    out = str_cat(out, h_opt_s(detail));
+                    out = str_cat(out, h_s(" fc "));
+                    out = str_cat(out, gn_i64_str(fc));
+                    out = str_cat(out, h_s(" -> "));
+                    out = str_cat(out, h_body_name(st));
+                    out = str_cat(out, h_s(" text "));
+                    out = str_cat(out, h_opt_s(tf_diff_body_state_text(st)));
+                    h_print(out);
+                    fci = fci + 1;
+                }
+                di = di + 1;
+            }
+            mi = mi + 1;
+        }
+        li = li + 1;
+    }
+    h_label("source-detail");
+    li = 0;
+    while li < 2 {
+        let loading: bool = li == 0;
+        let mi: i64 = 0;
+        while mi < 4 {
+            let di: i64 = 0;
+            while di < 5 {
+                let mode: Str = h_mode(mi);
+                let detail: TfOptStr = h_detail(di);
+                let out: Str = h_s("sdetail loading ");
+                out = str_cat(out, h_b(loading));
+                out = str_cat(out, h_s(" mode "));
+                out = str_cat(out, h_q(mode));
+                out = str_cat(out, h_s(" detail "));
+                out = str_cat(out, h_opt_s(detail));
+                out = str_cat(out, h_s(" -> "));
+                out = str_cat(out, h_opt_s(tf_diff_source_detail(loading, mode, detail)));
+                h_print(out);
+                di = di + 1;
+            }
+            mi = mi + 1;
+        }
+        li = li + 1;
+    }
+}
+
+// ---------- help groups ----------
+
+fn h_print_help(tag: Str, groups: &Vec<TfHelpGroup>) {
+    let gi: i64 = 0;
+    while gi < len(groups) {
+        let out: Str = str_cat(tag, h_s(" group "));
+        out = str_cat(out, h_q(groups[gi].title));
+        h_print(out);
+        let ri: i64 = 0;
+        while ri < len(groups[gi].rows) {
+            let r: TfHelpRow = groups[gi].rows[ri];
+            let line: Str = str_cat(tag, h_s(" row ids "));
+            line = str_cat(line, h_list_s(&r.ids));
+            line = str_cat(line, h_s(" all "));
+            line = str_cat(line, h_b(r.all_bindings));
+            line = str_cat(line, h_s(" literal "));
+            if r.has_literal {
+                line = str_cat(line, h_q(r.literal));
+            } else {
+                line = str_cat(line, h_s("-"));
+            };
+            line = str_cat(line, h_s(" label "));
+            line = str_cat(line, h_q(r.label));
+            h_print(line);
+            ri = ri + 1;
+        }
+        gi = gi + 1;
+    }
+}
+
+fn h_help() {
+    h_label("help");
+    let si: i64 = 0;
+    while si < 2 {
+        let single: bool = si == 1;
+        let ti: i64 = 0;
+        while ti < 2 {
+            let tree_flag: bool = ti == 1;
+            let fi: i64 = 0;
+            while fi < 2 {
+                let fs: bool = fi == 1;
+                let tag: Str = h_s("help-");
+                tag = str_cat(tag, h_b(single));
+                tag = str_cat(tag, h_s("-"));
+                tag = str_cat(tag, h_b(tree_flag));
+                tag = str_cat(tag, h_s("-"));
+                tag = str_cat(tag, h_b(fs));
+                let help_groups: Vec<TfHelpGroup> = tf_diff_help_groups(single, tree_flag, fs);
+                h_print_help(tag, &help_groups);
+                fi = fi + 1;
+            }
+            ti = ti + 1;
+        }
+        si = si + 1;
+    }
+    let groups: Vec<TfHelpGroup> = tf_diff_help_groups(false, true, true);
+    h_help_height_case(&groups, 0);
+    h_help_height_case(&groups, 5);
+    h_help_height_case(&groups, 10);
+    h_help_height_case(&groups, 30);
+    h_help_height_case(&groups, 100);
+    let empty_groups: Vec<TfHelpGroup> = Vec::new();
+    let out: Str = h_s("help-height-empty ");
+    out = str_cat(out, gn_i64_str(tf_diff_help_height(20, &empty_groups)));
+    h_print(out);
+}
+
+fn h_help_height_case(groups: &Vec<TfHelpGroup>, h: i64) {
+    let out: Str = h_s("help-height ");
+    out = str_cat(out, gn_i64_str(h));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, gn_i64_str(tf_diff_help_height(h, groups)));
+    h_print(out);
+}
+
+// ---------- body lines / jump / split ----------
+
+fn h_show_body(tag: string, files: &Vec<TfDiffFile>, visible: &Vec<i64>, reviewed: &Vec<Str>) {
+    let ts: Str = h_s(tag);
+    let result: TfBodyLines = tf_diff_body_lines(files, visible, reviewed);
+    let out: Str = ts;
+    out = str_cat(out, h_s(" lines "));
+    out = str_cat(out, h_list_s(&result.lines));
+    h_print(out);
+    let fa: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(result.file_anchors) {
+        if i > 0 { fa = str_cat(fa, h_s(";")); };
+        fa = str_cat(fa, gn_i64_str(result.file_anchors[i].file_index));
+        fa = str_cat(fa, h_s(":"));
+        fa = str_cat(fa, gn_i64_str(result.file_anchors[i].line));
+        i = i + 1;
+    }
+    fa = str_cat(fa, h_s("]"));
+    out = ts;
+    out = str_cat(out, h_s(" file-anchors "));
+    out = str_cat(out, fa);
+    h_print(out);
+    let ha: Str = h_s("[");
+    i = 0;
+    while i < len(result.hunk_anchors) {
+        if i > 0 { ha = str_cat(ha, h_s(";")); };
+        ha = str_cat(ha, gn_i64_str(result.hunk_anchors[i].file_index));
+        ha = str_cat(ha, h_s(":"));
+        ha = str_cat(ha, gn_i64_str(result.hunk_anchors[i].hunk_index));
+        ha = str_cat(ha, h_s(":"));
+        ha = str_cat(ha, gn_i64_str(result.hunk_anchors[i].line));
+        i = i + 1;
+    }
+    ha = str_cat(ha, h_s("]"));
+    out = ts;
+    out = str_cat(out, h_s(" hunk-anchors "));
+    out = str_cat(out, ha);
+    h_print(out);
+}
+
+fn h_vec3(a: i64, b: i64, c: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    return v;
+}
+
+fn h_strs1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(h_s(a));
+    return v;
+}
+
+fn h_strs2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(h_s(a));
+    v.push(h_s(b));
+    return v;
+}
+
+fn h_jump_case(anchors: &Vec<TfHunkAnchor>, tag: string, has_sel: bool, sf: i64, sh: i64, ss: i64, scroll: i64, offset: i64) {
+    let ts: Str = h_s(tag);
+    let result: TfJumpResult = tf_jump_hunk(anchors, has_sel, sf, sh, ss, scroll, offset);
+    let out: Str = h_s("jump ");
+    out = str_cat(out, ts);
+    out = str_cat(out, h_s(" -> "));
+    if result.has {
+        out = str_cat(out, gn_i64_str(result.anchor.file_index));
+        out = str_cat(out, h_s(":"));
+        out = str_cat(out, gn_i64_str(result.anchor.hunk_index));
+        out = str_cat(out, h_s(":"));
+        out = str_cat(out, gn_i64_str(result.anchor.line));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    h_print(out);
+}
+
+fn h_body_jump_split() {
+    h_label("body-lines");
+    let multi: Str = h_s("diff --git a/src/a.ml b/src/a.ml\nindex 111..222 100644\n--- a/src/a.ml\n+++ b/src/a.ml\n@@ -1,3 +1,3 @@\n context\n-old line\n+new line\ndiff --git a/new.txt b/new.txt\nnew file mode 100644\nindex 000..333\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+added\ndiff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\nindex 444..000\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed\n");
+    let files: Vec<TfDiffFile> = tf_parse_patch(multi);
+    let empty_i: Vec<i64> = Vec::new();
+    let empty_s: Vec<Str> = Vec::new();
+    let vis_all: Vec<i64> = h_vec3(0, 1, 2);
+    let rev_src: Vec<Str> = h_strs1("src/a.ml");
+    h_show_body("all", &files, &vis_all, &rev_src);
+    let vis_subset: Vec<i64> = h_vec2(2, 0);
+    h_show_body("subset", &files, &vis_subset, &empty_s);
+    let vis_oob: Vec<i64> = h_vec2(5, 1);
+    let rev_oob: Vec<Str> = h_strs2("new.txt", "gone.txt");
+    h_show_body("oob", &files, &vis_oob, &rev_oob);
+    let vis_dup: Vec<i64> = h_vec2(1, 1);
+    h_show_body("dup", &files, &vis_dup, &empty_s);
+    h_show_body("none", &files, &empty_i, &empty_s);
+    h_label("jump");
+    let anchors: Vec<TfHunkAnchor> = Vec::new();
+    anchors.push(TfHunkAnchor { file_index: 0, hunk_index: 0, line: 5 });
+    anchors.push(TfHunkAnchor { file_index: 0, hunk_index: 1, line: 12 });
+    anchors.push(TfHunkAnchor { file_index: 1, hunk_index: 0, line: 20 });
+    anchors.push(TfHunkAnchor { file_index: 1, hunk_index: 1, line: 30 });
+    anchors.push(TfHunkAnchor { file_index: 2, hunk_index: 0, line: 12 });
+    h_jump_case(&anchors, "sel-next", true, 0, 0, 10, 10, 1);
+    h_jump_case(&anchors, "sel-prev", true, 0, 0, 10, 10, -1);
+    h_jump_case(&anchors, "sel-next2", true, 0, 0, 10, 10, 2);
+    h_jump_case(&anchors, "sel-past-end", true, 1, 1, 10, 10, 1);
+    h_jump_case(&anchors, "sel-scroll-mismatch", true, 0, 0, 9, 10, 1);
+    h_jump_case(&anchors, "sel-missing", true, 9, 9, 10, 10, 1);
+    h_jump_case(&anchors, "nosel-next", false, 0, 0, 0, 10, 1);
+    h_jump_case(&anchors, "nosel-prev", false, 0, 0, 0, 10, -1);
+    h_jump_case(&anchors, "nosel-zero", false, 0, 0, 0, 10, 0);
+    h_jump_case(&anchors, "nosel-two", false, 0, 0, 0, 10, 2);
+    h_jump_case(&anchors, "top-next", false, 0, 0, 0, 0, 1);
+    h_jump_case(&anchors, "bottom-prev", false, 0, 0, 0, 100, -1);
+    h_jump_case(&anchors, "bottom-next", false, 0, 0, 0, 100, 1);
+    h_jump_case(&anchors, "exact-top", false, 0, 0, 0, 10, 1);
+    let empty_anchors: Vec<TfHunkAnchor> = Vec::new();
+    let result: TfJumpResult = tf_jump_hunk(&empty_anchors, false, 0, 0, 0, 0, 1);
+    let out: Str = h_s("jump-empty ");
+    if result.has {
+        out = str_cat(out, h_s("some"));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    h_print(out);
+    h_label("split");
+    let split_lines: Vec<Str> = Vec::new();
+    split_lines.push(h_s("diff --git a/x b/x"));
+    split_lines.push(h_s("--- a/x"));
+    split_lines.push(h_s("+++ b/x"));
+    split_lines.push(h_s("@@ -1,5 +1,5 @@"));
+    split_lines.push(h_s(" context line"));
+    split_lines.push(h_s("-old one"));
+    split_lines.push(h_s("-old two"));
+    split_lines.push(h_s("+new one"));
+    split_lines.push(h_s("+new two"));
+    split_lines.push(h_s("+new three"));
+    split_lines.push(h_s(" middle"));
+    split_lines.push(h_s("+only add"));
+    split_lines.push(h_s("-only del"));
+    split_lines.push(h_s("no leading space"));
+    split_lines.push(h_s(""));
+    split_lines.push(h_s("index abc..def"));
+    split_lines.push(h_s("new file mode 100644"));
+    split_lines.push(h_s("deleted file mode 100644"));
+    split_lines.push(h_s("-del after header"));
+    split_lines.push(h_s(" tail"));
+    h_split_case(&split_lines, 3);
+    h_split_case(&split_lines, 4);
+    h_split_case(&split_lines, 20);
+    h_split_case(&split_lines, 21);
+    h_split_case(&split_lines, 80);
+    let wide_lines: Vec<Str> = Vec::new();
+    wide_lines.push(h_u("-中文字符串测试"));
+    wide_lines.push(h_s("+short"));
+    wide_lines.push(h_u(" context 中文 tail"));
+    out = h_s("split-wide ");
+    out = str_cat(out, h_list_s_val(tf_split_diff_lines(16, &wide_lines)));
+    h_print(out);
+    let ansi_lines: Vec<Str> = Vec::new();
+    ansi_lines.push(h_u("-\\e[31mred text here\\e[0m"));
+    ansi_lines.push(h_s("+plain"));
+    out = h_s("split-ansi ");
+    out = str_cat(out, h_list_s_val(tf_split_diff_lines(14, &ansi_lines)));
+    h_print(out);
+    let empty_lines: Vec<Str> = Vec::new();
+    out = h_s("split-empty ");
+    out = str_cat(out, h_list_s_val(tf_split_diff_lines(20, &empty_lines)));
+    h_print(out);
+}
+
+fn h_split_case(lines: &Vec<Str>, w: i64) {
+    let out: Str = h_s("split w ");
+    out = str_cat(out, gn_i64_str(w));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_list_s_val(tf_split_diff_lines(w, lines)));
+    h_print(out);
+}
+
+// ---------- plugins ----------
+
+fn h_entry() -> TfPluginEntry {
+    return TfPluginEntry {
+        key: h_s("k"),
+        is_tui: false,
+        internal: false,
+        has_id: false,
+        id: h_s(""),
+        target: h_s("tgt"),
+        status: h_s("active"),
+        has_error: false,
+        error: h_s(""),
+        has_error_ref: false,
+        error_ref: h_s(""),
+        has_version: false,
+        version: h_s(""),
+        outdated: false,
+        updating: false,
+        local: false,
+        has_package_target: false,
+        package_target: h_s(""),
+    };
+}
+
+fn h_print_entry(tag: string, e: TfPluginEntry) {
+    let ts: Str = h_s(tag);
+    let out: Str = ts;
+    out = str_cat(out, h_s(" entry key "));
+    out = str_cat(out, h_q(e.key));
+    out = str_cat(out, h_s(" runtime "));
+    if e.is_tui {
+        out = str_cat(out, h_s("tui"));
+    } else {
+        out = str_cat(out, h_s("server"));
+    };
+    out = str_cat(out, h_s(" internal "));
+    out = str_cat(out, h_b(e.internal));
+    out = str_cat(out, h_s(" id "));
+    if e.has_id {
+        out = str_cat(out, h_q(e.id));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    out = str_cat(out, h_s(" target "));
+    out = str_cat(out, h_q(e.target));
+    out = str_cat(out, h_s(" status "));
+    out = str_cat(out, h_q(e.status));
+    out = str_cat(out, h_s(" error "));
+    if e.has_error {
+        out = str_cat(out, h_q(e.error));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    out = str_cat(out, h_s(" ref "));
+    if e.has_error_ref {
+        out = str_cat(out, h_q(e.error_ref));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    out = str_cat(out, h_s(" version "));
+    if e.has_version {
+        out = str_cat(out, h_q(e.version));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    out = str_cat(out, h_s(" outdated "));
+    out = str_cat(out, h_b(e.outdated));
+    out = str_cat(out, h_s(" updating "));
+    out = str_cat(out, h_b(e.updating));
+    out = str_cat(out, h_s(" local "));
+    out = str_cat(out, h_b(e.local));
+    out = str_cat(out, h_s(" pkg "));
+    if e.has_package_target {
+        out = str_cat(out, h_q(e.package_target));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    out = str_cat(out, h_s(" label "));
+    out = str_cat(out, h_q(tf_plugin_label(&e)));
+    out = str_cat(out, h_s(" footer "));
+    out = str_cat(out, h_opt_s(tf_plugin_footer(&e)));
+    out = str_cat(out, h_s(" updatable "));
+    out = str_cat(out, h_b(tf_plugin_updatable(&e)));
+    h_print(out);
+}
+
+fn h_local_case(t: string) {
+    let ts: Str = h_s(t);
+    let out: Str = h_s("local-target ");
+    out = str_cat(out, h_q(ts));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_b(tf_plugin_is_local_target(ts)));
+    h_print(out);
+}
+
+fn h_version_case(v: string) {
+    let vs: Str = h_s(v);
+    let out: Str = h_s("display-version ");
+    out = str_cat(out, h_q(vs));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_q(tf_display_version(vs)));
+    h_print(out);
+}
+
+fn h_repeat(c: string, n: i64) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < n {
+        out = str_cat(out, h_s(c));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_keys_list(entries: &Vec<TfPluginEntry>) -> Str {
+    let out: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(entries) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_q(entries[i].key));
+        i = i + 1;
+    }
+    return str_cat(out, h_s("]"));
+}
+
+fn h_keys_list_val(v: Vec<TfPluginEntry>) -> Str {
+    return h_keys_list(&v);
+}
+
+fn h_plugins() {
+    h_label("plugins");
+    h_local_case("file:///x");
+    h_local_case("./x");
+    h_local_case("../x");
+    h_local_case("/abs");
+    h_local_case("pkg@1");
+    h_local_case("");
+    h_local_case("file:");
+    h_local_case(".");
+    h_local_case("..");
+    h_version_case("0123456789abcdef0123456789abcdef01234567");
+    h_version_case("0123456789ABCDEF0123456789abcdef01234567");
+    h_version_case("0123456789abcdef0123456789abcdef0123456");
+    h_version_case("0123456789abcdef0123456789abcdef012345678");
+    let out: Str = h_s("display-version ");
+    let v64a: Str = h_repeat("a", 64);
+    out = str_cat(out, h_q(v64a));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_q(tf_display_version(v64a)));
+    h_print(out);
+    out = h_s("display-version ");
+    let v64g: Str = h_repeat("g", 64);
+    out = str_cat(out, h_q(v64g));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_q(tf_display_version(v64g)));
+    h_print(out);
+    h_version_case("1.2.3");
+    h_version_case("");
+    h_print_entry("plain", h_entry());
+    let e: TfPluginEntry = h_entry();
+    e.status = h_s("inactive");
+    h_print_entry("inactive", e);
+    e = h_entry();
+    e.status = h_s("failed");
+    e.has_error = true;
+    e.error = h_s("boom");
+    e.has_error_ref = true;
+    e.error_ref = h_s("r1");
+    h_print_entry("failed", e);
+    e = h_entry();
+    e.local = true;
+    e.target = h_s("./x");
+    h_print_entry("local", e);
+    e = h_entry();
+    e.has_version = true;
+    e.version = h_s("1.2.3");
+    e.outdated = true;
+    e.has_package_target = true;
+    e.package_target = h_s("pkg");
+    h_print_entry("versioned", e);
+    e = h_entry();
+    e.has_version = true;
+    e.version = h_s("0123456789abcdef0123456789abcdef01234567");
+    e.outdated = true;
+    e.updating = true;
+    e.has_package_target = true;
+    e.package_target = h_s("pkg");
+    h_print_entry("updating", e);
+    e = h_entry();
+    e.is_tui = true;
+    e.has_id = true;
+    e.id = h_s("my.plugin");
+    e.outdated = true;
+    e.has_package_target = true;
+    e.package_target = h_s("pkg");
+    h_print_entry("tui-entry", e);
+    h_plugin_sort();
+    h_plugin_infos();
+}
+
+fn h_plugin_sort() {
+    let entries: Vec<TfPluginEntry> = Vec::new();
+    let e: TfPluginEntry = h_entry();
+    e.key = h_s("s1");
+    e.target = h_s("zeta");
+    entries.push(e);
+    e = h_entry();
+    e.key = h_s("t1");
+    e.is_tui = true;
+    e.has_id = true;
+    e.id = h_s("beta");
+    entries.push(e);
+    e = h_entry();
+    e.key = h_s("s2");
+    e.has_id = true;
+    e.id = h_s("alpha");
+    entries.push(e);
+    e = h_entry();
+    e.key = h_s("t2");
+    e.is_tui = true;
+    e.target = h_s("alpha");
+    entries.push(e);
+    e = h_entry();
+    e.key = h_s("s3");
+    e.target = h_s("alpha");
+    entries.push(e);
+    e = h_entry();
+    e.key = h_s("t3");
+    e.is_tui = true;
+    e.has_id = true;
+    e.id = h_s("beta");
+    e.target = h_s("other");
+    entries.push(e);
+    let out: Str = h_s("sorted ");
+    out = str_cat(out, h_keys_list_val(tf_sort_plugin_entries(&entries)));
+    h_print(out);
+    let vis: Vec<TfPluginEntry> = Vec::new();
+    e = h_entry();
+    e.key = h_s("pub");
+    vis.push(e);
+    e = h_entry();
+    e.key = h_s("int");
+    e.internal = true;
+    vis.push(e);
+    e = h_entry();
+    e.key = h_s("int-failed");
+    e.internal = true;
+    e.status = h_s("failed");
+    vis.push(e);
+    e = h_entry();
+    e.key = h_s("pub-inactive");
+    e.status = h_s("inactive");
+    vis.push(e);
+    out = h_s("visible-hide ");
+    out = str_cat(out, h_keys_list_val(tf_visible_plugin_entries(false, &vis)));
+    h_print(out);
+    out = h_s("visible-show ");
+    out = str_cat(out, h_keys_list_val(tf_visible_plugin_entries(true, &vis)));
+    h_print(out);
+}
+
+fn h_plugin_infos() {
+    h_label("plugin-infos");
+    let infos: Vec<TfPluginInfo> = Vec::new();
+    infos.push(TfPluginInfo {
+        has_id: true, id: h_s("pkg-a"), source_kind: 1, target: h_s("pkg-a@1"),
+        has_version: true, version: h_s("1.0"), outdated: true, updating: false,
+        feat_server: true, feat_tui: true, failed: false, error: h_s(""),
+        has_error_ref: false, error_ref: h_s(""),
+    });
+    infos.push(TfPluginInfo {
+        has_id: false, id: h_s(""), source_kind: 1, target: h_s("pkg-b"),
+        has_version: false, version: h_s(""), outdated: false, updating: true,
+        feat_server: false, feat_tui: true, failed: true, error: h_s("load fail"),
+        has_error_ref: true, error_ref: h_s("ref9"),
+    });
+    infos.push(TfPluginInfo {
+        has_id: true, id: h_s("loc"), source_kind: 2, target: h_s("./plugins/loc"),
+        has_version: false, version: h_s(""), outdated: false, updating: false,
+        feat_server: true, feat_tui: false, failed: false, error: h_s(""),
+        has_error_ref: false, error_ref: h_s(""),
+    });
+    infos.push(TfPluginInfo {
+        has_id: true, id: h_s("core"), source_kind: 0, target: h_s(""),
+        has_version: false, version: h_s(""), outdated: false, updating: false,
+        feat_server: false, feat_tui: true, failed: false, error: h_s(""),
+        has_error_ref: false, error_ref: h_s(""),
+    });
+    infos.push(TfPluginInfo {
+        has_id: false, id: h_s(""), source_kind: 3, target: h_s(""),
+        has_version: false, version: h_s(""), outdated: false, updating: false,
+        feat_server: false, feat_tui: false, failed: false, error: h_s(""),
+        has_error_ref: false, error_ref: h_s(""),
+    });
+    infos.push(TfPluginInfo {
+        has_id: true, id: h_s("srv-fail"), source_kind: 1, target: h_s("srv"),
+        has_version: true, version: h_s("2.0"), outdated: false, updating: false,
+        feat_server: false, feat_tui: false, failed: true, error: h_s("x"),
+        has_error_ref: false, error_ref: h_s(""),
+    });
+    infos.push(TfPluginInfo {
+        has_id: true, id: h_s("tui-fail"), source_kind: 2, target: h_s("/abs/p"),
+        has_version: false, version: h_s(""), outdated: false, updating: false,
+        feat_server: false, feat_tui: true, failed: true, error: h_s("y"),
+        has_error_ref: true, error_ref: h_s("rr"),
+    });
+    let from_infos: Vec<TfPluginEntry> = tf_plugin_entries_of_infos(&infos);
+    let i: i64 = 0;
+    while i < len(from_infos) {
+        h_print_entry("info", from_infos[i]);
+        i = i + 1;
+    }
+    h_label("builtin-entries");
+    let active: Vec<Str> = Vec::new();
+    active.push(h_s("opencode.diff"));
+    active.push(h_s("opencode.system"));
+    let builtins: Vec<TfPluginEntry> = tf_builtin_plugin_entries(&active);
+    i = 0;
+    while i < len(builtins) {
+        h_print_entry("builtin", builtins[i]);
+        i = i + 1;
+    }
+    let no_active: Vec<Str> = Vec::new();
+    builtins = tf_builtin_plugin_entries(&no_active);
+    i = 0;
+    while i < len(builtins) {
+        h_print_entry("builtin-none", builtins[i]);
+        i = i + 1;
+    }
+}
+
+// ---------- stats ----------
+
+fn h_ms(y: i64, m: i64, d: i64) -> f64 {
+    return (tf_days_from_civil(y, m, d) as f64) * 86400000.0;
+}
+
+fn h_ms_i64(y: i64, m: i64, d: i64, h: i64) -> i64 {
+    return tf_days_from_civil(y, m, d) * 86400000 + h * 3600000;
+}
+
+fn h_number_case(v: f64) {
+    let out: Str = h_s("number ");
+    out = str_cat(out, gn_format_g(v));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_q(tf_stats_number(v)));
+    h_print(out);
+}
+
+fn h_big_case(s: string) {
+    let ss: Str = h_s(s);
+    let result: TfBigLines = tf_big_number_lines(ss);
+    let out: Str = h_s("big ");
+    out = str_cat(out, h_q(ss));
+    out = str_cat(out, h_s(" -> "));
+    if result.has {
+        out = str_cat(out, h_list_s(&result.lines));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    h_print(out);
+}
+
+fn h_dates_case(f: f64, t: f64) {
+    let out: Str = h_s("dates ");
+    out = str_cat(out, gn_format_g(f));
+    out = str_cat(out, h_s(" "));
+    out = str_cat(out, gn_format_g(t));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_q(tf_stats_dates(h_host(), f, t)));
+    h_print(out);
+}
+
+fn h_act() -> Vec<TfActivity> {
+    let act: Vec<TfActivity> = Vec::new();
+    act.push(TfActivity { date: h_s("2026-01-01"), steps: 1 });
+    act.push(TfActivity { date: h_s("2026-01-02"), steps: 5 });
+    act.push(TfActivity { date: h_s("2026-01-03"), steps: 10 });
+    act.push(TfActivity { date: h_s("2026-01-05"), steps: 3 });
+    act.push(TfActivity { date: h_s("2026-02-14"), steps: 7 });
+    return act;
+}
+
+fn h_cal_case(tag: string, activity: &Vec<TfActivity>, from_ms: f64, to_ms: f64, max_weeks: i64) {
+    let ts: Str = h_s(tag);
+    let cal: TfCalendar = tf_activity_calendar(h_host(), activity, from_ms, to_ms, max_weeks);
+    let weeks: Str = h_s("[");
+    let i: i64 = 0;
+    while i < len(cal.weeks) {
+        if i > 0 { weeks = str_cat(weeks, h_s(";")); };
+        weeks = str_cat(weeks, h_list_i(&cal.weeks[i].levels));
+        i = i + 1;
+    }
+    weeks = str_cat(weeks, h_s("]"));
+    let out: Str = ts;
+    out = str_cat(out, h_s(" weeks "));
+    out = str_cat(out, weeks);
+    h_print(out);
+    let months: Str = h_s("[");
+    i = 0;
+    while i < len(cal.months) {
+        if i > 0 { months = str_cat(months, h_s(";")); };
+        months = str_cat(months, h_q(cal.months[i].label));
+        months = str_cat(months, h_s(":"));
+        months = str_cat(months, gn_i64_str(cal.months[i].span));
+        i = i + 1;
+    }
+    months = str_cat(months, h_s("]"));
+    out = ts;
+    out = str_cat(out, h_s(" months "));
+    out = str_cat(out, months);
+    out = str_cat(out, h_s(" clipped "));
+    out = str_cat(out, h_b(cal.clipped));
+    h_print(out);
+}
+
+fn h_poster_case(tag: string, tw: i64, th: i64, logo: &Vec<Str>, stats: &TfStatsInput) {
+    let ts: Str = h_s(tag);
+    let out: Str = ts;
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_list_s_val(tf_stats_poster_lines(h_host(), tw, th, logo, stats)));
+    h_print(out);
+}
+
+fn h_stats1(tokens: f64) -> TfStatsInput {
+    return TfStatsInput {
+        tokens: f64_to_bits(tokens),
+        streak: 12,
+        active_days: 34,
+        sessions: 56,
+        activity: h_act(),
+        range_from_ms: f64_to_bits(h_ms(2026, 1, 1)),
+        range_to_ms: f64_to_bits(h_ms(2026, 3, 1)),
+    };
+}
+
+fn h_stats() {
+    h_label("stats-number");
+    h_number_case(0.0);
+    h_number_case(0.4);
+    h_number_case(0.5);
+    h_number_case(1.5);
+    h_number_case(2.5);
+    h_number_case(3.5);
+    h_number_case(-0.4);
+    h_number_case(-0.5);
+    h_number_case(-1.5);
+    h_number_case(-2.5);
+    h_number_case(999.4);
+    h_number_case(999.5);
+    h_number_case(1000.0);
+    h_number_case(1234.0);
+    h_number_case(1250.0);
+    h_number_case(1350.0);
+    h_number_case(1150.0);
+    h_number_case(9999.0);
+    h_number_case(99949.0);
+    h_number_case(999949.0);
+    h_number_case(999950.0);
+    h_number_case(1000000.0);
+    h_number_case(1250000.0);
+    h_number_case(5650000000.0);
+    h_number_case(7850000000000.0);
+    h_number_case(123456789012345.0);
+    h_number_case(-1500.0);
+    h_number_case(-999.5);
+    h_number_case(42.0);
+    h_number_case(100.0);
+    h_number_case(10000.0);
+    h_number_case(10500.0);
+    h_number_case(11500.0);
+    h_label("big-number");
+    h_big_case("1.2K");
+    h_big_case("999");
+    h_big_case("5.6B");
+    h_big_case("7.8T");
+    h_big_case("12M");
+    h_big_case("0");
+    h_big_case("3.4M");
+    h_big_case("abc");
+    h_big_case("");
+    h_big_case("-1.5K");
+    h_big_case("1,000");
+    h_label("stats-dates");
+    h_dates_case(h_ms(2026, 1, 15), h_ms(2026, 1, 20));
+    h_dates_case(h_ms(2026, 1, 1), h_ms(2026, 12, 31));
+    h_dates_case(h_ms(2025, 12, 1), h_ms(2026, 1, 31));
+    h_dates_case(h_ms(2026, 3, 10), h_ms(2026, 3, 10));
+    h_dates_case(h_ms(2026, 3, 10), h_ms(2026, 3, 9));
+    h_dates_case(h_ms(2024, 2, 1), h_ms(2024, 3, 1));
+    h_dates_case(h_ms(2026, 6, 15) + 43200000.0, h_ms(2026, 7, 15));
+    h_label("calendar");
+    let act: Vec<TfActivity> = h_act();
+    h_cal_case("cal-jan", &act, h_ms(2026, 1, 1), h_ms(2026, 2, 1), 53);
+    h_cal_case("cal-clipped", &act, h_ms(2026, 1, 1), h_ms(2026, 3, 1), 4);
+    h_cal_case("cal-empty", &act, h_ms(2026, 1, 10), h_ms(2026, 1, 10), 10);
+    h_cal_case("cal-reversed", &act, h_ms(2026, 2, 1), h_ms(2026, 1, 1), 10);
+    h_cal_case("cal-maxweeks0", &act, h_ms(2026, 1, 1), h_ms(2026, 2, 1), 0);
+    let no_act: Vec<TfActivity> = Vec::new();
+    h_cal_case("cal-noact", &no_act, h_ms(2026, 1, 1), h_ms(2026, 1, 15), 10);
+    h_cal_case("cal-year", &act, h_ms(2025, 12, 28), h_ms(2026, 1, 5), 10);
+    h_label("poster");
+    let stats1: TfStatsInput = h_stats1(1234567.0);
+    let logo2: Vec<Str> = Vec::new();
+    logo2.push(h_s("LOGO1"));
+    logo2.push(h_s("LOGO2"));
+    let logo1: Vec<Str> = Vec::new();
+    logo1.push(h_s("LOGO1"));
+    let logo0: Vec<Str> = Vec::new();
+    h_poster_case("poster-wide", 128, 40, &logo2, &stats1);
+    h_poster_case("poster-compact", 128, 30, &logo1, &stats1);
+    h_poster_case("poster-mid", 58, 40, &logo0, &stats1);
+    h_poster_case("poster-narrow", 48, 40, &logo0, &stats1);
+    h_poster_case("poster-tiny", 20, 40, &logo0, &stats1);
+    let stats_small: TfStatsInput = h_stats1(42.0);
+    h_poster_case("poster-small-num", 128, 40, &logo0, &stats_small);
+    let stats_neg: TfStatsInput = h_stats1(-1500.0);
+    h_poster_case("poster-neg", 128, 40, &logo0, &stats_neg);
+    let stats_huge: TfStatsInput = h_stats1(999950.0);
+    h_poster_case("poster-huge", 128, 40, &logo0, &stats_huge);
+    let stats_none: TfStatsInput = h_stats1(1234567.0);
+    stats_none.activity = Vec::new();
+    stats_none.streak = 0;
+    stats_none.active_days = 0;
+    stats_none.sessions = 0;
+    h_poster_case("poster-noact", 128, 40, &logo0, &stats_none);
+    h_poster_case("poster-clipped", 40, 40, &logo0, &stats1);
+}
+
+// ---------- stats_of_sessions ----------
+
+fn h_assistant(tc: i64, has_tokens: bool, ti: f64, to: f64, tr: f64, tcr: f64, tcw: f64) -> TfMessage {
+    let m: TfMessage = h_msg(1, "");
+    m.time_created = tc;
+    m.has_tokens = has_tokens;
+    m.tok_input = f64_to_bits(ti);
+    m.tok_output = f64_to_bits(to);
+    m.tok_reasoning = f64_to_bits(tr);
+    m.tok_cache_read = f64_to_bits(tcr);
+    m.tok_cache_write = f64_to_bits(tcw);
+    return m;
+}
+
+fn h_show_stats(tag: string, st: TfStatsInput) {
+    let ts: Str = h_s(tag);
+    let out: Str = ts;
+    out = str_cat(out, h_s(" tokens "));
+    out = str_cat(out, gn_format_g(f64_from_bits(st.tokens)));
+    out = str_cat(out, h_s(" streak "));
+    out = str_cat(out, gn_i64_str(st.streak));
+    out = str_cat(out, h_s(" active "));
+    out = str_cat(out, gn_i64_str(st.active_days));
+    out = str_cat(out, h_s(" sessions "));
+    out = str_cat(out, gn_i64_str(st.sessions));
+    out = str_cat(out, h_s(" from "));
+    out = str_cat(out, gn_format_g(f64_from_bits(st.range_from_ms)));
+    out = str_cat(out, h_s(" to "));
+    out = str_cat(out, gn_format_g(f64_from_bits(st.range_to_ms)));
+    out = str_cat(out, h_s(" activity ["));
+    let i: i64 = 0;
+    while i < len(st.activity) {
+        if i > 0 { out = str_cat(out, h_s(";")); };
+        out = str_cat(out, h_q(st.activity[i].date));
+        out = str_cat(out, h_s(":"));
+        out = str_cat(out, gn_i64_str(st.activity[i].steps));
+        i = i + 1;
+    }
+    out = str_cat(out, h_s("]"));
+    h_print(out);
+}
+
+fn h_sess1() -> TfSessionIn {
+    let hist: Vec<TfMessage> = Vec::new();
+    hist.push(h_msg(0, "hi"));
+    hist.push(h_assistant(h_ms_i64(2026, 1, 2, 10), true, 100.0, 50.0, 10.0, 5.0, 2.0));
+    hist.push(h_assistant(h_ms_i64(2026, 1, 3, 10), true, 1.5, 2.5, 0.0, 0.0, 0.0));
+    hist.push(h_assistant(h_ms_i64(2026, 1, 4, 10), false, 0.0, 0.0, 0.0, 0.0, 0.0));
+    return TfSessionIn {
+        has_parent: false,
+        time_created: h_ms_i64(2026, 1, 2, 0),
+        history: hist,
+        has_loaded: false,
+        loaded: Vec::new(),
+    };
+}
+
+fn h_sess2() -> TfSessionIn {
+    let hist: Vec<TfMessage> = Vec::new();
+    hist.push(h_assistant(h_ms_i64(2026, 1, 5, 10), true, 10.0, 0.0, 0.0, 0.0, 0.0));
+    return TfSessionIn {
+        has_parent: true,
+        time_created: h_ms_i64(2026, 1, 5, 0),
+        history: hist,
+        has_loaded: false,
+        loaded: Vec::new(),
+    };
+}
+
+fn h_sess3() -> TfSessionIn {
+    let hist: Vec<TfMessage> = Vec::new();
+    hist.push(h_assistant(h_ms_i64(2026, 1, 6, 10), true, 999.0, 0.0, 0.0, 0.0, 0.0));
+    return TfSessionIn {
+        has_parent: false,
+        time_created: h_ms_i64(2025, 12, 31, 0),
+        history: hist,
+        has_loaded: false,
+        loaded: Vec::new(),
+    };
+}
+
+fn h_sess4() -> TfSessionIn {
+    let hist: Vec<TfMessage> = Vec::new();
+    hist.push(h_assistant(h_ms_i64(2026, 1, 20, 10), true, 7.0, 0.0, 0.0, 0.0, 0.0));
+    let loaded: Vec<TfMessage> = Vec::new();
+    loaded.push(h_assistant(h_ms_i64(2026, 1, 21, 10), true, 20.0, 0.0, 0.0, 0.0, 0.0));
+    loaded.push(h_assistant(h_ms_i64(2026, 1, 22, 10), true, 30.0, 0.0, 0.0, 0.0, 0.0));
+    return TfSessionIn {
+        has_parent: false,
+        time_created: h_ms_i64(2026, 1, 20, 0),
+        history: hist,
+        has_loaded: true,
+        loaded: loaded,
+    };
+}
+
+fn h_sess5() -> TfSessionIn {
+    let hist: Vec<TfMessage> = Vec::new();
+    hist.push(h_assistant(h_ms_i64(2026, 1, 7, 10), true, 5.0, 0.0, 0.0, 0.0, 0.0));
+    return TfSessionIn {
+        has_parent: false,
+        time_created: h_ms_i64(2026, 3, 1, 0),
+        history: hist,
+        has_loaded: false,
+        loaded: Vec::new(),
+    };
+}
+
+fn h_sess6() -> TfSessionIn {
+    let hist: Vec<TfMessage> = Vec::new();
+    hist.push(h_assistant(h_ms_i64(2025, 12, 31, 23), true, 3.0, 0.0, 0.0, 0.0, 0.0));
+    hist.push(h_assistant(h_ms_i64(2026, 2, 1, 0), true, 4.0, 0.0, 0.0, 0.0, 0.0));
+    return TfSessionIn {
+        has_parent: false,
+        time_created: h_ms_i64(2026, 1, 10, 0),
+        history: hist,
+        has_loaded: false,
+        loaded: Vec::new(),
+    };
+}
+
+fn h_push_sess(sessions: &Vec<TfSessionIn>, s: TfSessionIn) {
+    sessions.push(s);
+}
+
+fn h_build_sessions() -> Vec<TfSessionIn> {
+    let sessions: Vec<TfSessionIn> = Vec::new();
+    h_push_sess(&sessions, h_sess1());
+    h_push_sess(&sessions, h_sess2());
+    h_push_sess(&sessions, h_sess3());
+    h_push_sess(&sessions, h_sess4());
+    h_push_sess(&sessions, h_sess5());
+    h_push_sess(&sessions, h_sess6());
+    return sessions;
+}
+
+fn h_stats_sessions_a() {
+    let from_ms: f64 = h_ms(2026, 1, 1);
+    let to_ms: f64 = h_ms(2026, 2, 1);
+    let sessions: Vec<TfSessionIn> = h_build_sessions();
+    h_show_stats("stats-loaded", tf_stats_of_sessions(h_host(), from_ms, to_ms, &sessions));
+    let sessions_default: Vec<TfSessionIn> = Vec::new();
+    let i: i64 = 0;
+    while i < len(sessions) {
+        let s: TfSessionIn = sessions[i];
+        s.has_loaded = false;
+        sessions_default.push(s);
+        i = i + 1;
+    }
+    h_show_stats("stats-default", tf_stats_of_sessions(h_host(), from_ms, to_ms, &sessions_default));
+}
+
+fn h_stats_sessions_b() {
+    let from_ms: f64 = h_ms(2026, 1, 1);
+    let to_ms: f64 = h_ms(2026, 2, 1);
+    let sessions: Vec<TfSessionIn> = h_build_sessions();
+    let empty_sessions: Vec<TfSessionIn> = Vec::new();
+    h_show_stats("stats-empty", tf_stats_of_sessions(h_host(), from_ms, to_ms, &empty_sessions));
+    h_show_stats("stats-norange", tf_stats_of_sessions(h_host(), to_ms, from_ms, &sessions));
+}
+
+fn h_stats_sessions() {
+    h_label("stats-sessions");
+    h_stats_sessions_a();
+    h_stats_sessions_b();
+}
+
+// ---------- update notification ----------
+
+fn h_update_case(kind: i64, version: string, remote: bool) {
+    let vs: Str = h_s(version);
+    let n: TfUpdateNotification = TfUpdateNotification {
+        kind: kind,
+        version: vs,
+        remote: remote,
+    };
+    let out: Str = h_s("update ");
+    if kind == 0 {
+        out = str_cat(out, h_s("available"));
+    } else {
+        out = str_cat(out, h_s("installed"));
+    };
+    out = str_cat(out, h_s(" "));
+    out = str_cat(out, h_q(vs));
+    out = str_cat(out, h_s(" "));
+    out = str_cat(out, h_b(remote));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_opt_s(tf_update_notification_text(&n)));
+    h_print(out);
+}
+
+fn h_update() {
+    h_label("update");
+    h_update_case(0, "1.2.3", false);
+    h_update_case(1, "1.2.3", false);
+    h_update_case(0, "2.0", true);
+    h_update_case(1, "2.0", true);
+    h_update_case(0, "", false);
+}
+
+// ---------- VT terminal ----------
+
+fn h_show_vt(tag: string, vt: TfVt) -> TfVt {
+    let ts: Str = h_s(tag);
+    let cursor: TfCursor = tf_vt_cursor(&vt);
+    let out: Str = ts;
+    out = str_cat(out, h_s(" lines "));
+    out = str_cat(out, h_list_s_val(tf_vt_lines(&vt)));
+    h_print(out);
+    out = ts;
+    out = str_cat(out, h_s(" styled "));
+    out = str_cat(out, h_list_s_val(tf_vt_styled_lines(&vt)));
+    h_print(out);
+    out = ts;
+    out = str_cat(out, h_s(" cursor "));
+    out = str_cat(out, gn_i64_str(cursor.x));
+    out = str_cat(out, h_s(" "));
+    out = str_cat(out, gn_i64_str(cursor.y));
+    out = str_cat(out, h_s(" title "));
+    out = str_cat(out, h_opt_s(tf_vt_title(&vt)));
+    out = str_cat(out, h_s(" scrollback "));
+    out = str_cat(out, h_list_s(&vt.scrollback));
+    h_print(out);
+    out = ts;
+    out = str_cat(out, h_s(" pending "));
+    out = str_cat(out, h_q(vt.pending));
+    out = str_cat(out, h_s(" sgr "));
+    out = str_cat(out, h_q(vt.sgr));
+    h_print(out);
+    let drained: TfDrainResult = tf_vt_drain_responses(vt);
+    out = ts;
+    out = str_cat(out, h_s(" responses "));
+    out = str_cat(out, h_q(drained.text));
+    h_print(out);
+    return drained.vt;
+}
+
+fn h_feed1(tag: string, cols: i64, rows: i64, chunk: Str) -> TfVt {
+    let vt: TfVt = tf_vt_create(cols, rows);
+    vt = tf_vt_feed(vt, chunk);
+    return h_show_vt(tag, vt);
+}
+
+fn h_feed2(tag: string, cols: i64, rows: i64, c1: Str, c2: Str) -> TfVt {
+    let vt: TfVt = tf_vt_create(cols, rows);
+    vt = tf_vt_feed(vt, c1);
+    vt = tf_vt_feed(vt, c2);
+    return h_show_vt(tag, vt);
+}
+
+fn h_feed3(tag: string, cols: i64, rows: i64, c1: Str, c2: Str, c3: Str) -> TfVt {
+    let vt: TfVt = tf_vt_create(cols, rows);
+    vt = tf_vt_feed(vt, c1);
+    vt = tf_vt_feed(vt, c2);
+    vt = tf_vt_feed(vt, c3);
+    return h_show_vt(tag, vt);
+}
+
+fn h_vt() {
+    h_vt_0();
+    h_vt_1();
+    h_vt_4();
+    h_vt_2();
+    h_vt_3();
+}
+
+fn h_vt_0() {
+    h_label("vt");
+    let ignored: TfVt = h_feed1("vt-plain", 10, 3, h_s("hello"));
+    ignored = h_feed1("vt-wrap", 5, 3, h_s("abcdefghijklm"));
+    ignored = h_feed1("vt-newlines", 10, 3, h_s("one\ntwo\nthree\nfour"));
+    ignored = h_feed3("vt-cr-bs-tab", 20, 2, h_s("abc\rX"), h_u("yz\\x08\\x08Q"), h_s("\tT"));
+    ignored = h_feed1("vt-tab-edge", 10, 2, h_s("12345678\tZ"));
+    ignored = h_feed1("vt-ctrl-skip", 10, 2, h_u("a\\x01\\x02\\x7fb"));
+    ignored = h_feed1("vt-csi-move", 10, 3, h_u("abc\\e[2;5HX\\e[AY\\e[2CZ\\e[DW"));
+    ignored = h_feed1("vt-csi-efg", 10, 3, h_u("abc\\e[EX\\e[FY\\e[5GZ\\e[2dW\\e[`V"));
+    ignored = h_feed1("vt-csi-j0", 10, 3, h_u("aaa\nbbb\nccc\\e[2;2H\\e[J"));
+    ignored = h_feed1("vt-csi-j1", 10, 3, h_u("aaa\nbbb\nccc\\e[2;2H\\e[1J"));
+}
+
+fn h_vt_1() {
+    let ignored: TfVt = h_feed1("vt-csi-j2", 10, 3, h_u("aaa\nbbb\nccc\\e[2J"));
+    ignored = h_feed1("vt-csi-j3", 10, 3, h_u("aaa\nbbb\nccc\\e[3J"));
+    ignored = h_feed1("vt-csi-k", 10, 2, h_u("abcdef\\e[3D\\e[K"));
+    ignored = h_feed1("vt-csi-k1", 10, 2, h_u("abcdef\\e[3D\\e[1K"));
+    ignored = h_feed1("vt-csi-k2", 10, 2, h_u("abcdef\\e[3D\\e[2K"));
+    ignored = h_feed1("vt-csi-lm", 10, 4, h_u("1\n2\n3\n4\\e[2;1H\\e[L"));
+    ignored = h_feed1("vt-csi-m", 10, 4, h_u("1\n2\n3\n4\\e[2;1H\\e[M"));
+}
+
+fn h_vt_4() {
+    let ignored: TfVt = h_feed1("vt-csi-p", 10, 2, h_u("abcdef\\e[3D\\e[2P"));
+    ignored = h_feed1("vt-csi-at", 10, 2, h_u("abcdef\\e[3D\\e[2@"));
+    ignored = h_feed1("vt-csi-x", 10, 2, h_u("abcdef\\e[3D\\e[2X"));
+    ignored = h_feed1("vt-csi-s", 10, 3, h_u("1\n2\n3\\e[2S"));
+    ignored = h_feed1("vt-csi-unknown", 10, 2, h_u("ab\\e[?25l\\e[>4;1mcd\\e[200~ef"));
+    ignored = h_feed1("vt-sgr", 20, 2, h_u("\\e[31mred\\e[1mbold-red\\e[0mplain\\e[32mgreen"));
+    ignored = h_feed1("vt-sgr-empty", 20, 2, h_u("\\e[31mA\\e[mB\\e[0mC"));
+    ignored = h_feed1("vt-osc-title", 10, 2, h_u("\\e]0;My Title\\ahi"));
+}
+
+fn h_vt_2() {
+    let ignored: TfVt = h_feed1("vt-osc-title2", 10, 2, h_u("\\e]2;T2\\e\\hi"));
+    ignored = h_feed1("vt-osc-title-empty", 10, 2, h_u("\\e]0;First\\a\\e]0;\\ax"));
+    ignored = h_feed1("vt-osc-semi", 10, 2, h_u("\\e]0;a;b;c\\ax"));
+    ignored = h_feed1("vt-dcs", 10, 2, h_u("\\ePz$rg\\e\\\\after"));
+    ignored = h_feed1("vt-apc", 10, 2, h_u("\\e_Gi=1;data\\aafter"));
+    ignored = h_feed1("vt-charset", 10, 2, h_u("\\e(Babc\\e#8xyz"));
+    ignored = h_feed1("vt-ris", 10, 3, h_u("abc\ndef\\ecxy"));
+    ignored = h_feed1("vt-ind-nel-ri", 10, 3, h_u("ab\\eDc\\eEd\\eMe"));
+    ignored = h_feed1("vt-esc-other", 10, 2, h_u("a\\e=b\\e7c"));
+    ignored = h_feed2("vt-pending-csi", 10, 2, h_u("ab\\e[3"), h_s("1mcd"));
+    ignored = h_feed2("vt-pending-esc", 10, 2, h_u("ab\\e"), h_s("[31mcd"));
+    ignored = h_feed2("vt-pending-osc", 10, 2, h_u("ab\\e]0;Ti"), h_u("tle\\acd"));
+    ignored = h_feed2("vt-pending-utf8", 10, 2, h_u("a\\xe4\\xb8"), h_u("\\xadb"));
+}
+
+fn h_vt_3() {
+    let ignored: TfVt = h_feed1("vt-wide", 10, 3, h_u("中文x"));
+    ignored = h_feed1("vt-wide-edge", 5, 3, h_u("abcd中e"));
+    ignored = h_feed1("vt-combining", 10, 2, h_u("éx"));
+    ignored = h_feed1("vt-invalid", 10, 2, h_u("a\\x80b\\xffc"));
+    ignored = h_feed2("vt-pending-charset", 10, 2, h_u("ab\\e("), h_s("Bcd"));
+    let vt: TfVt = h_feed1("vt-resize-before", 10, 3, h_s("abcdefghij\nklmnop"));
+    vt = tf_vt_resize(vt, 5, 2);
+    vt = h_show_vt("vt-resize-shrink", vt);
+    vt = tf_vt_resize(vt, 12, 4);
+    vt = h_show_vt("vt-resize-grow", vt);
+    vt = tf_vt_resize(vt, 0, 0);
+    vt = h_show_vt("vt-resize-zero", vt);
+    let vt0: TfVt = tf_vt_create(0, 0);
+    vt0 = tf_vt_feed(vt0, h_s("x"));
+    ignored = h_show_vt("vt-create-zero", vt0);
+    h_vt_osc_color();
+}
+
+fn h_drain_line(tag: string, vt: TfVt) -> TfVt {
+    let ts: Str = h_s(tag);
+    let drained: TfDrainResult = tf_vt_drain_responses(vt);
+    let out: Str = ts;
+    out = str_cat(out, h_s(" "));
+    out = str_cat(out, h_q(drained.text));
+    h_print(out);
+    return drained.vt;
+}
+
+fn h_palette_line(tag: string, vt: &TfVt) {
+    let ts: Str = h_s(tag);
+    let result: TfVtPaletteResult = tf_vt_palette(vt);
+    let out: Str = ts;
+    out = str_cat(out, h_s(" "));
+    if result.has {
+        let pal: TtPalette = result.palette;
+        out = str_cat(out, h_s("pal "));
+        out = str_cat(out, gn_i64_str(len(pal.ansi16)));
+        out = str_cat(out, h_s(" fg "));
+        out = str_cat(out, gn_i64_str(pal.foreground.r));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, gn_i64_str(pal.foreground.g));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, gn_i64_str(pal.foreground.b));
+        out = str_cat(out, h_s(" bg "));
+        out = str_cat(out, gn_i64_str(pal.background.r));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, gn_i64_str(pal.background.g));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, gn_i64_str(pal.background.b));
+        out = str_cat(out, h_s(" first "));
+        out = str_cat(out, gn_i64_str(pal.ansi16[1].r));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, gn_i64_str(pal.ansi16[1].g));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, gn_i64_str(pal.ansi16[1].b));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    h_print(out);
+}
+
+fn h_vt_osc_color() {
+    let vt: TfVt = h_vt_osc_a();
+    let vt2: TfVt = h_vt_osc_b(vt);
+    h_vt_theme_palette();
+}
+
+fn h_vt_osc_a() -> TfVt {
+    h_label("vt-osc-color");
+    let vt: TfVt = tf_vt_create(10, 2);
+    vt = tf_vt_feed(vt, h_u("\\e]4;1;?\\a"));
+    vt = h_drain_line("osc4-query-default", vt);
+    vt = tf_vt_feed(vt, h_u("\\e]4;1;#ff0000;2;rgb:00/ff/00;3;#0f0\\a"));
+    vt = tf_vt_feed(vt, h_u("\\e]4;1;?;2;?;3;?\\a"));
+    vt = h_drain_line("osc4-query-set", vt);
+    vt = tf_vt_feed(vt, h_u("\\e]4;4;rgb:ffff/0000/8080;5;#123456789;6;#1234\\a"));
+    vt = tf_vt_feed(vt, h_u("\\e]4;4;?;5;?;6;?\\a"));
+    vt = h_drain_line("osc4-forms", vt);
+    vt = tf_vt_feed(vt, h_u("\\e]4;99;#ffffff;1;bad;2;#xyz\\a"));
+    vt = tf_vt_feed(vt, h_u("\\e]4;1;?;2;?\\a"));
+    vt = h_drain_line("osc4-bad", vt);
+    vt = tf_vt_feed(vt, h_u("\\e]10;?\\a"));
+    return vt;
+}
+
+fn h_vt_osc_b(vt: TfVt) -> TfVt {
+    vt = h_drain_line("osc10-query-none", vt);
+    vt = tf_vt_feed(vt, h_u("\\e]10;#112233\\a\\e]11;rgb:ff/ff/ff\\a"));
+    vt = tf_vt_feed(vt, h_u("\\e]10;?\\a\\e]11;?\\a"));
+    vt = h_drain_line("osc10-11-query", vt);
+    h_palette_line("vt-palette", &vt);
+    vt = tf_vt_feed(vt, h_u("\\e]104;1\\a\\e]4;1;?;2;?\\a"));
+    vt = h_drain_line("osc104-one", vt);
+    vt = tf_vt_feed(vt, h_u("\\e]110\\a\\e]10;?\\a"));
+    vt = h_drain_line("osc110", vt);
+    vt = tf_vt_feed(vt, h_u("\\e]111\\a\\e]11;?\\a"));
+    vt = h_drain_line("osc111", vt);
+    vt = tf_vt_feed(vt, h_u("\\e]104\\a"));
+    let result: TfVtPaletteResult = tf_vt_palette(&vt);
+    let out: Str = h_s("vt-palette-after104 ");
+    if result.has {
+        out = str_cat(out, h_s("some"));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    h_print(out);
+    return vt;
+}
+
+fn h_vt_theme_palette() {
+    h_label("vt-theme-palette");
+    let palette: Vec<TtColor> = Vec::new();
+    let i: i64 = 0;
+    while i < 16 {
+        palette.push(tt_rgb(i * 16, 255 - i * 16, i * 8));
+        i = i + 1;
+    }
+    let theme_palette: TtPalette = TtPalette {
+        ansi16: palette,
+        foreground: tt_rgb(200, 201, 202),
+        background: tt_rgb(10, 11, 12),
+    };
+    let vt: TfVt = tf_vt_create(20, 2);
+    vt = tf_vt_apply_theme_palette(vt, &theme_palette);
+    let result: TfVtPaletteResult = tf_vt_palette(&vt);
+    let out: Str = h_s("theme-palette ");
+    if result.has {
+        let pal: TtPalette = result.palette;
+        out = str_cat(out, h_s("pal "));
+        out = str_cat(out, gn_i64_str(len(pal.ansi16)));
+        out = str_cat(out, h_s(" fg "));
+        out = str_cat(out, gn_i64_str(pal.foreground.r));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, gn_i64_str(pal.foreground.g));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, gn_i64_str(pal.foreground.b));
+        out = str_cat(out, h_s(" bg "));
+        out = str_cat(out, gn_i64_str(pal.background.r));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, gn_i64_str(pal.background.g));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, gn_i64_str(pal.background.b));
+        out = str_cat(out, h_s(" p3 "));
+        out = str_cat(out, gn_i64_str(pal.ansi16[3].r));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, gn_i64_str(pal.ansi16[3].g));
+        out = str_cat(out, h_s(","));
+        out = str_cat(out, gn_i64_str(pal.ansi16[3].b));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    h_print(out);
+    vt = tf_vt_feed(vt, h_u("\\e[31mred\\e[0m \\e[1;34mblue\\e[0m"));
+    out = h_s("styled-palette ");
+    out = str_cat(out, h_list_s_val(tf_vt_styled_lines_palette(&theme_palette.ansi16, theme_palette.foreground, theme_palette.background, &vt)));
+    h_print(out);
+    h_label("sgr-palette");
+    h_sgr_case(&theme_palette, "");
+    h_sgr_case(&theme_palette, "0");
+    h_sgr_case(&theme_palette, "1");
+    h_sgr_case(&theme_palette, "31");
+    h_sgr_case(&theme_palette, "91");
+    h_sgr_case(&theme_palette, "41");
+    h_sgr_case(&theme_palette, "101");
+    h_sgr_case(&theme_palette, "1;31");
+    h_sgr_case(&theme_palette, "31;1");
+    h_sgr_case(&theme_palette, "38;5;9");
+    h_sgr_case(&theme_palette, "38;5;200");
+    h_sgr_case(&theme_palette, "48;5;15");
+    h_sgr_case(&theme_palette, "48;5;16");
+    h_sgr_case(&theme_palette, "38;2;1;2;3");
+    h_sgr_case(&theme_palette, "48;2;300;-5;12");
+    h_sgr_case(&theme_palette, "39");
+    h_sgr_case(&theme_palette, "49");
+    h_sgr_case(&theme_palette, "39;49");
+    h_sgr_case(&theme_palette, "38;5");
+    h_sgr_case(&theme_palette, "38;2;1;2");
+    h_sgr_case(&theme_palette, "38");
+    h_sgr_case(&theme_palette, "5");
+    h_sgr_case(&theme_palette, "38:5:9");
+    h_sgr_case(&theme_palette, "01");
+    h_sgr_case(&theme_palette, "31;;32");
+    h_sgr_case(&theme_palette, "999");
+    h_sgr_case(&theme_palette, "38;5;0");
+    h_sgr_case(&theme_palette, "58;5;9");
+    h_sgr_case(&theme_palette, "4;3;38;5;12;48;5;3");
+}
+
+fn h_sgr_case(palette: &TtPalette, sgr: string) {
+    let ss: Str = h_s(sgr);
+    let out: Str = h_s("sgr ");
+    out = str_cat(out, h_q(ss));
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_q(tf_sgr_through_palette(&palette.ansi16, palette.foreground, palette.background, ss)));
+    h_print(out);
+}
+
+// ---------- key_to_bytes ----------
+
+fn h_key_case(tag: string, kind: i64, code: i64, mods: i64) {
+    let ts: Str = h_s(tag);
+    let out: Str = h_s("key ");
+    out = str_cat(out, ts);
+    out = str_cat(out, h_s(" -> "));
+    out = str_cat(out, h_q(tf_key_to_bytes(TfKey { kind: kind, code: code, mods: mods })));
+    h_print(out);
+}
+
+fn h_keys() {
+    h_label("keys");
+    h_key_case("ascii-a", 0, 97, 0);
+    h_key_case("ascii-A", 0, 65, 0);
+    h_key_case("ascii-ctrl-a", 0, 97, 1);
+    h_key_case("ascii-ctrl-A", 0, 65, 1);
+    h_key_case("ascii-ctrl-lbracket", 0, 91, 1);
+    h_key_case("ascii-ctrl-space", 0, 32, 1);
+    h_key_case("ascii-ctrl-qmark", 0, 63, 1);
+    h_key_case("ascii-ctrl-meta", 0, 98, 3);
+    h_key_case("ascii-meta", 0, 120, 2);
+    h_key_case("ascii-shift", 0, 120, 4);
+    h_key_case("uchar-e", 1, 233, 0);
+    h_key_case("uchar-emoji", 1, 128512, 0);
+    h_key_case("uchar-meta", 1, 20013, 2);
+    h_key_case("enter", 2, 0, 0);
+    h_key_case("enter-ctrl", 2, 0, 1);
+    h_key_case("escape", 3, 0, 0);
+    h_key_case("tab", 4, 0, 0);
+    h_key_case("tab-shift", 4, 0, 4);
+    h_key_case("tab-meta", 4, 0, 2);
+    h_key_case("backspace", 5, 0, 0);
+    h_key_case("up", 6, 0, 0);
+    h_key_case("down", 6, 1, 0);
+    h_key_case("right", 6, 2, 0);
+    h_key_case("left", 6, 3, 0);
+    h_key_case("up-meta", 6, 0, 2);
+    h_key_case("down-ctrl", 6, 1, 1);
+    h_key_case("home", 7, 0, 0);
+    h_key_case("end", 8, 0, 0);
+    h_key_case("pageup", 9, 0, 0);
+    h_key_case("pagedown", 9, 1, 0);
+    h_key_case("insert", 10, 0, 0);
+    h_key_case("delete", 11, 0, 0);
+    h_key_case("f0", 12, 0, 0);
+    h_key_case("f1", 12, 1, 0);
+    h_key_case("f2", 12, 2, 0);
+    h_key_case("f3", 12, 3, 0);
+    h_key_case("f4", 12, 4, 0);
+    h_key_case("f5", 12, 5, 0);
+    h_key_case("f6", 12, 6, 0);
+    h_key_case("f7", 12, 7, 0);
+    h_key_case("f8", 12, 8, 0);
+    h_key_case("f9", 12, 9, 0);
+    h_key_case("f10", 12, 10, 0);
+    h_key_case("f11", 12, 11, 0);
+    h_key_case("f12", 12, 12, 0);
+    h_key_case("f13", 12, 13, 0);
+    h_key_case("f20", 12, 20, 0);
+    h_key_case("mouse", 13, 0, 0);
+    h_key_case("paste", 13, 0, 0);
+    h_key_case("resize", 13, 0, 0);
+}
+
+// ---------- tui plugin lifecycle ----------
+
+fn h_print_reg(tag: string, reg: &TfTuiPlugin, ok: bool) {
+    let ts: Str = h_s(tag);
+    let out: Str = ts;
+    out = str_cat(out, h_s(" ok "));
+    out = str_cat(out, h_b(ok));
+    out = str_cat(out, h_s(" id "));
+    out = str_cat(out, h_q(reg.id));
+    out = str_cat(out, h_s(" active "));
+    out = str_cat(out, h_b(reg.active));
+    out = str_cat(out, h_s(" routes "));
+    out = str_cat(out, h_list_s(&reg.routes));
+    out = str_cat(out, h_s(" slots "));
+    out = str_cat(out, h_list_s(&reg.slots));
+    out = str_cat(out, h_s(" cleanups "));
+    out = str_cat(out, gn_i64_str(reg.cleanups));
+    out = str_cat(out, h_s(" error "));
+    if reg.has_error {
+        out = str_cat(out, h_q(reg.error));
+    } else {
+        out = str_cat(out, h_s("-"));
+    };
+    h_print(out);
+}
+
+fn h_lifecycle() {
+    h_label("lifecycle");
+    let reg: TfTuiPlugin = tf_tui_plugin_register(h_s("plug1"));
+    h_print_reg("register", &reg, false);
+    let routes: Vec<Str> = Vec::new();
+    routes.push(h_s("r1"));
+    routes.push(h_s("r2"));
+    let slots: Vec<Str> = Vec::new();
+    slots.push(h_s("s1"));
+    let result: TfPluginResult = tf_tui_plugin_activate(reg, TfSetup {
+        ok: true,
+        routes: routes,
+        slots: slots,
+        cleanups: 3,
+        error: h_s(""),
+    });
+    h_print_reg("activate-ok", &result.reg, result.ok);
+    result = tf_tui_plugin_deactivate(result.reg, true);
+    h_print_reg("deactivate-ok", &result.reg, result.ok);
+    result = tf_tui_plugin_deactivate(result.reg, true);
+    h_print_reg("deactivate-inactive", &result.reg, result.ok);
+    result = tf_tui_plugin_activate(result.reg, TfSetup {
+        ok: false,
+        routes: Vec::new(),
+        slots: Vec::new(),
+        cleanups: 0,
+        error: h_s("setup blew up"),
+    });
+    h_print_reg("activate-err", &result.reg, result.ok);
+    let routes9: Vec<Str> = Vec::new();
+    routes9.push(h_s("r9"));
+    result = tf_tui_plugin_activate(result.reg, TfSetup {
+        ok: true,
+        routes: routes9,
+        slots: Vec::new(),
+        cleanups: 1,
+        error: h_s(""),
+    });
+    h_print_reg("activate-again", &result.reg, result.ok);
+    result = tf_tui_plugin_deactivate(result.reg, false);
+    h_print_reg("deactivate-err", &result.reg, result.ok);
+    let reg2: TfTuiPlugin = tf_tui_plugin_register(h_s("plug2"));
+    let result2: TfPluginResult = tf_tui_plugin_activate(reg2, TfSetup {
+        ok: true,
+        routes: Vec::new(),
+        slots: Vec::new(),
+        cleanups: 0,
+        error: h_s(""),
+    });
+    h_print_reg("activate-empty", &result2.reg, result2.ok);
+    let cleared: TfTuiPlugin = tf_tui_plugin_clear_contributions(result2.reg);
+    h_print_reg("clear", &cleared, false);
+}
+
+fn main() {
+    h_copy();
+    h_sources_parse();
+    h_tree();
+    h_body_state();
+    h_help();
+    h_body_jump_split();
+    h_plugins();
+    h_stats();
+    h_stats_sessions();
+    h_update();
+    h_vt();
+    h_keys();
+    h_lifecycle();
+}

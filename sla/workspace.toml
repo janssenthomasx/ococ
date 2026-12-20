@@ -203,4 +203,5 @@ members = [
     "provider_alibaba",
     "catalog_fetch",
     "ai_media_jobs",
+    "tui_feature",
 ]

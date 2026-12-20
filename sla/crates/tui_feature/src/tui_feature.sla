@@ -1,0 +1,4475 @@
+// Tui_feature -- SLA port of lib/tui_feature.ml: feature-plugin
+// TUI surfaces (diff viewer file tree / hunks / split view,
+// plugins dialog entries, stats poster, home update
+// notification, embedded VT terminal screen, JS TUI plugin
+// lifecycle, dialog-message copy / prompt restore).
+//
+// Representation mappings (behavior identical; see GAPS.md
+// G270-G279):
+//   - Message.t -> TfMessage: kind tag (0 User, 1 Assistant,
+//     2 System, 3 Synthetic, 4 Skill, 5 other), text, assistant
+//     content as TfContent (only Text carries text), base
+//     time_created (i64 ms), tokens as f64 bit patterns (G6).
+//   - Plugin.info -> TfPluginInfo (source kind tag, features,
+//     failed state). Session.t -> TfSessionIn (has_parent,
+//     time_created, history, plus the load_history injection:
+//     has_loaded/loaded stand in for the load_history callback,
+//     G270). Stats_debug.activity/calendar are ported here
+//     (TfActivity/TfCalendar) since no stats_debug crate exists
+//     yet; days_from_civil/civil_from_days verbatim.
+//   - Unix.localtime -> TfHost.tz_offset_min: local date is
+//     computed from ms + fixed offset (G271; the differential
+//     pins TZ=UTC0 on the oracle side, offset 0 here).
+//   - Tui.text_width/truncate -> Tui_util.string_width /
+//     take_width ported in full (decode, grapheme tables
+//     generated verbatim from lib/tui_util.ml ranges, GB rules).
+//   - Tui_theme.color -> tui_theme crate TtColor; theme ->
+//     TtPalette via tt_terminal_palette (vt_apply_theme_palette
+//     takes the palette directly, G272).
+//   - Notty.Unescape.event -> TfKey (kind tag + code + mods
+//     bitmask ctrl=1 meta=2 shift=4) (G273).
+//   - tui plugin setup/cleanup callbacks -> TfSetup/TfCleanup
+//     outcome values (G274).
+//   - OCaml List.sort (stable) -> stable insertion sorts.
+//   - Printf "%.1f" -> tf_format_f1 (exact round-half-even,
+//     same construction as provider_cohere pc_format_f1).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../generation/src/generation.sla"
+@import "../../tui_theme/src/tui_theme.sla"
+
+fn tf_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn tf_esc_str() -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    bytes.push(27 as u8);
+    return str_from_vec(bytes);
+}
+
+fn tf_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+struct TfOptStr {
+    has: bool,
+    value: Str,
+}
+
+struct TfOptI {
+    has: bool,
+    value: i64,
+}
+
+fn tf_opt_str_none() -> TfOptStr {
+    return TfOptStr { has: false, value: tf_s("") };
+}
+
+fn tf_opt_str_some(v: Str) -> TfOptStr {
+    return TfOptStr { has: true, value: v };
+}
+
+fn tf_opt_i_none() -> TfOptI {
+    return TfOptI { has: false, value: 0 };
+}
+
+fn tf_opt_i_some(v: i64) -> TfOptI {
+    return TfOptI { has: true, value: v };
+}
+
+fn tf_opt_str_eq(a: TfOptStr, b: Str) -> bool {
+    if !a.has { return false; };
+    return str_equal(a.value, b);
+}
+
+struct TfHost {
+    tz_offset_min: i64,
+}
+
+// ---------- byte-string helpers (OCaml String/List faces) ----------
+
+fn tf_starts_with(s: Str, prefix: Str) -> bool {
+    let n: i64 = tf_len(prefix);
+    if tf_len(s) < n { return false; };
+    let i: i64 = 0;
+    while i < n {
+        if str_byte(s, i as u64) != str_byte(prefix, i as u64) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tf_starts_lit(s: Str, prefix: string) -> bool {
+    return tf_starts_with(s, tf_s(prefix));
+}
+
+fn tf_strip_prefix(s: Str, prefix: Str) -> Str {
+    if tf_starts_with(s, prefix) {
+        return str_sub(s, prefix.len, s.len - prefix.len);
+    };
+    return s;
+}
+
+fn tf_strip_lit(s: Str, prefix: string) -> Str {
+    return tf_strip_prefix(s, tf_s(prefix));
+}
+
+// OCaml String.compare: lexicographic byte order, shorter first.
+fn tf_str_compare(a: Str, b: Str) -> i64 {
+    let n: i64 = tf_len(a);
+    if tf_len(b) < n { n = tf_len(b); };
+    let i: i64 = 0;
+    while i < n {
+        let x: i64 = str_byte(a, i as u64);
+        let y: i64 = str_byte(b, i as u64);
+        if x != y {
+            if x < y { return -1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if tf_len(a) == tf_len(b) { return 0; };
+    if tf_len(a) < tf_len(b) { return -1; };
+    return 1;
+}
+
+// OCaml String.split_on_char: always at least one piece.
+fn tf_split(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    while i < tf_len(s) {
+        if str_byte(s, i as u64) == sep {
+            out.push(str_sub(s, start as u64, (i - start) as u64));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start as u64, (tf_len(s) - start) as u64));
+    return out;
+}
+
+fn tf_join(sep: Str, parts: &Vec<Str>) -> Str {
+    let out: Str = tf_s("");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, parts[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tf_is_trim_space(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 12;
+}
+
+// OCaml String.trim.
+fn tf_trim(s: Str) -> Str {
+    let lo: i64 = 0;
+    let hi: i64 = tf_len(s);
+    while lo < hi && tf_is_trim_space(str_byte(s, lo as u64)) {
+        lo = lo + 1;
+    }
+    while hi > lo && tf_is_trim_space(str_byte(s, (hi - 1) as u64)) {
+        hi = hi - 1;
+    }
+    return str_sub(s, lo as u64, (hi - lo) as u64);
+}
+
+fn tf_mem_str(v: Str, list: &Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if str_equal(list[i], v) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tf_mem_i64(v: i64, list: &Vec<i64>) -> bool {
+    let i: i64 = 0;
+    while i < len(list) {
+        if list[i] == v { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tf_sub_from(s: Str, start: i64) -> Str {
+    return str_sub(s, start as u64, (tf_len(s) - start) as u64);
+}
+
+// Printf "%02x" for a clamped channel.
+fn tf_hex2(n: i64) -> Str {
+    let digits: Str = tf_s("0123456789abcdef");
+    let out: Str = str_sub(digits, ((n / 16) % 16) as u64, 1);
+    return str_cat(out, str_sub(digits, (n % 16) as u64, 1));
+}
+
+// Printf "%04d" / "%02d" for non-negative small ints.
+fn tf_pad_num(n: i64, width: i64) -> Str {
+    let s: Str = gn_i64_str(n);
+    while tf_len(s) < width {
+        s = str_cat(tf_s("0"), s);
+    }
+    return s;
+}
+
+// OCaml int_of_string_opt: optional sign, 0x/0o/0b prefixes,
+// underscores after the first digit; overflow -> None (63-bit).
+struct TfParseI {
+    ok: bool,
+    value: i64,
+}
+
+fn tf_digit_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return -1;
+}
+
+fn tf_int_of_string_opt(s: Str) -> TfParseI {
+    let bad: TfParseI = TfParseI { ok: false, value: 0 };
+    let n: i64 = tf_len(s);
+    if n == 0 { return bad; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    let c0: i64 = str_byte(s, 0);
+    if c0 == 45 { neg = true; i = 1; }
+    else if c0 == 43 { i = 1; };
+    if i >= n { return bad; };
+    let base: i64 = 10;
+    if i + 1 < n && str_byte(s, i as u64) == 48 {
+        let c1: i64 = str_byte(s, (i + 1) as u64);
+        if c1 == 120 || c1 == 88 { base = 16; i = i + 2; }
+        else if c1 == 111 || c1 == 79 { base = 8; i = i + 2; }
+        else if c1 == 98 || c1 == 66 { base = 2; i = i + 2; };
+    };
+    if i >= n { return bad; };
+    // first char after sign/prefix must be a digit in base
+    let first: i64 = tf_digit_val(str_byte(s, i as u64));
+    if first < 0 || first >= base { return bad; };
+    let acc: i64 = 0;
+    let limit: i64 = 4611686018427387903;
+    while i < n {
+        let c: i64 = str_byte(s, i as u64);
+        if c == 95 {
+            i = i + 1;
+        } else {
+            let d: i64 = tf_digit_val(c);
+            if d < 0 || d >= base { return bad; };
+            if acc > (limit - d) / base { return bad; };
+            acc = acc * base + d;
+            i = i + 1;
+        };
+    }
+    if neg { acc = 0 - acc; };
+    return TfParseI { ok: true, value: acc };
+}
+
+// int_of_string on a digit-filtered string (vt_csi): the OCaml
+// original raises Failure on overflow; the port saturates at
+// the 63-bit limit instead (G275; differential inputs stay in
+// range, where both agree).
+fn tf_int_of_digits(s: Str) -> i64 {
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i < tf_len(s) {
+        let d: i64 = str_byte(s, i as u64) - 48;
+        if acc <= 461168601842738790 { acc = acc * 10 + d; };
+        i = i + 1;
+    }
+    return acc;
+}
+
+// ---------- exact Printf "%.1f" (round-half-even) ----------
+
+fn tf_digits_double(digits: &Vec<i64>) {
+    let carry: i64 = 0;
+    let i: i64 = 0;
+    while i < len(digits) {
+        let v: i64 = digits[i] * 2 + carry;
+        digits[i] = v % 10;
+        carry = v / 10;
+        i = i + 1;
+    }
+    if carry > 0 { digits.push(carry); };
+}
+
+fn tf_format_f1(f: f64) -> Str {
+    let bits: u64 = f64_to_bits(f);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac != 0 {
+            if neg { return tf_s("-nan"); };
+            return tf_s("nan");
+        };
+        if neg { return tf_s("-inf"); };
+        return tf_s("inf");
+    };
+    let a: f64 = f;
+    if neg { a = 0.0 - f; };
+    let parts: GnParts = gn_f64_parts(a);
+    let m5: u64 = parts.m * 5;
+    let sh: i64 = parts.e + 1;
+    let digits: Vec<i64> = Vec::new();
+    if sh >= 0 {
+        let v: u64 = m5;
+        if v == 0 { digits.push(0); };
+        while v > 0 {
+            digits.push((v % 10) as i64);
+            v = v / 10;
+        }
+        let i: i64 = 0;
+        while i < sh {
+            tf_digits_double(&digits);
+            i = i + 1;
+        }
+    } else {
+        let s: i64 = 0 - sh;
+        let q: u64 = 0;
+        if s < 64 {
+            q = m5 >> (s as u64);
+            let dropped: u64 = m5 & ((1 << (s as u64)) - 1);
+            let halfway: u64 = 1 << ((s - 1) as u64);
+            if dropped > halfway || (dropped == halfway && (q & 1) == 1) {
+                q = q + 1;
+            };
+        };
+        let v: u64 = q;
+        if v == 0 { digits.push(0); };
+        while v > 0 {
+            digits.push((v % 10) as i64);
+            v = v / 10;
+        }
+    };
+    let out: Str = tf_s("");
+    if neg { out = str_cat(out, tf_s("-")); };
+    if len(digits) == 1 {
+        out = str_cat(out, tf_s("0."));
+        out = str_cat(out, gn_i64_str(digits[0]));
+        return out;
+    };
+    let i: i64 = len(digits) - 1;
+    while i >= 1 {
+        out = str_cat(out, gn_i64_str(digits[i]));
+        i = i - 1;
+    }
+    out = str_cat(out, tf_s("."));
+    out = str_cat(out, gn_i64_str(digits[0]));
+    return out;
+}
+
+// int_of_float (floor (value +. 0.5)) for the stats_number
+// small branch; inputs stay well inside i64 range.
+fn tf_floor_i64(x: f64) -> i64 {
+    let i: i64 = x as i64;
+    if (i as f64) > x { return i - 1; };
+    return i;
+}
+
+fn tf_ceil_i64(x: f64) -> i64 {
+    let i: i64 = x as i64;
+    if (i as f64) < x { return i + 1; };
+    return i;
+}
+
+// ---------- civil calendar (Stats_debug verbatim) + localtime ----------
+
+fn tf_days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = y0;
+    if m <= 2 { y = y - 1; };
+    let era: i64 = y;
+    if y < 0 { era = y - 399; };
+    era = era / 400;
+    let yoe: i64 = y - era * 400;
+    let mp: i64 = (m + 9) % 12;
+    let doy: i64 = (153 * mp + 2) / 5 + d - 1;
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+struct TfCivil {
+    y: i64,
+    m: i64,
+    d: i64,
+}
+
+fn tf_civil_from_days(z0: i64) -> TfCivil {
+    let z: i64 = z0 + 719468;
+    let era: i64 = z;
+    if z < 0 { era = z - 146096; };
+    era = era / 146097;
+    let doe: i64 = z - era * 146097;
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y: i64 = yoe + era * 400;
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp: i64 = (5 * doy + 2) / 153;
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1;
+    let m: i64 = mp - 9;
+    if mp < 10 { m = mp + 3; };
+    let yy: i64 = y;
+    if m <= 2 { yy = y + 1; };
+    return TfCivil { y: yy, m: m, d: d };
+}
+
+// Local date of an epoch-ms instant under the host offset
+// (Unix.localtime date part; G271).
+fn tf_local_civil(host: TfHost, ms: f64) -> TfCivil {
+    let shifted: f64 = ms + (host.tz_offset_min as f64) * 60000.0;
+    let days: i64 = tf_floor_i64(shifted / 86400000.0);
+    return tf_civil_from_days(days);
+}
+
+fn tf_ordinal_of_ms(host: TfHost, ms: f64) -> i64 {
+    let c: TfCivil = tf_local_civil(host, ms);
+    return tf_days_from_civil(c.y, c.m, c.d);
+}
+
+// ---------- Tui_util width (verbatim port) ----------
+
+struct TfDecode {
+    cp: i64,
+    step: i64,
+}
+
+fn tf_cont(s: Str, j: i64) -> bool {
+    if j >= tf_len(s) { return false; };
+    let b: i64 = str_byte(s, j as u64);
+    return b >= 128 && b < 192;
+}
+
+fn tf_decode(s: Str, i: i64) -> TfDecode {
+    let n: i64 = tf_len(s);
+    let c: i64 = str_byte(s, i as u64);
+    if c < 128 { return TfDecode { cp: c, step: 1 }; };
+    if c >= 194 && c < 224 && tf_cont(s, i + 1) {
+        let cp: i64 = ((c & 31) << 6) | (str_byte(s, (i + 1) as u64) & 63);
+        return TfDecode { cp: cp, step: 2 };
+    };
+    if c >= 224 && c < 240 && i + 2 < n && tf_cont(s, i + 1) && tf_cont(s, i + 2) {
+        let b1: i64 = str_byte(s, (i + 1) as u64);
+        let ok: bool = true;
+        if c == 224 && b1 < 160 { ok = false; };
+        if c == 237 && b1 >= 160 { ok = false; };
+        if ok {
+            let cp: i64 = ((c & 15) << 12) | ((b1 & 63) << 6) | (str_byte(s, (i + 2) as u64) & 63);
+            return TfDecode { cp: cp, step: 3 };
+        };
+    };
+    if c >= 240 && c <= 244 && i + 3 < n && tf_cont(s, i + 1) && tf_cont(s, i + 2) && tf_cont(s, i + 3) {
+        let b1: i64 = str_byte(s, (i + 1) as u64);
+        let ok: bool = true;
+        if c == 240 && b1 < 144 { ok = false; };
+        if c == 244 && b1 >= 144 { ok = false; };
+        if ok {
+            let cp: i64 = ((c & 7) << 18) | ((b1 & 63) << 12) | ((str_byte(s, (i + 2) as u64) & 63) << 6) | (str_byte(s, (i + 3) as u64) & 63);
+            return TfDecode { cp: cp, step: 4 };
+        };
+    };
+    return TfDecode { cp: 65533, step: 1 };
+}
+
+struct TfCp {
+    cp: i64,
+    text: Str,
+}
+
+fn tf_codepoints(s: Str) -> Vec<TfCp> {
+    let out: Vec<TfCp> = Vec::new();
+    let i: i64 = 0;
+    while i < tf_len(s) {
+        let d: TfDecode = tf_decode(s, i);
+        let text: Str = str_sub(s, i as u64, d.step as u64);
+        if d.cp == 65533 && d.step == 1 && str_byte(s, i as u64) >= 128 {
+            text = tf_s("�");
+        };
+        out.push(TfCp { cp: d.cp, text: text });
+        i = i + d.step;
+    }
+    return out;
+}
+
+fn tf_is_control(cp: i64) -> bool {
+    if cp < 32 && cp != 13 && cp != 10 { return true; };
+    if cp >= 127 && cp <= 159 { return true; };
+    if cp == 173 || cp == 1564 || cp == 6158 { return true; };
+    if cp == 8203 || (cp >= 8206 && cp <= 8207) { return true; };
+    if cp >= 8234 && cp <= 8238 { return true; };
+    if cp >= 8288 && cp <= 8292 { return true; };
+    if cp >= 8294 && cp <= 8303 { return true; };
+    if cp == 65279 || (cp >= 65520 && cp <= 65531) { return true; };
+    return false;
+}
+
+fn tf_is_virama(cp: i64) -> bool {
+    if cp == 2381 || cp == 2509 || cp == 2637 || cp == 2765 || cp == 2893 { return true; };
+    if cp == 3021 || cp == 3149 || cp == 3277 || cp == 3405 || cp == 3530 { return true; };
+    if cp == 3769 || cp == 3770 || cp == 4153 || cp == 6097 || cp == 6099 { return true; };
+    if cp == 6981 || cp == 43403 || cp == 43456 || cp == 43766 || cp == 69753 { return true; };
+    if cp == 69939 || cp == 70080 || cp == 70209 || cp == 71458 || cp == 72263 { return true; };
+    if cp == 72383 || cp == 93685 { return true; };
+    return false;
+}
+
+// jamo class: 0 Other, 1 L, 2 V, 3 T, 4 LV, 5 LVT
+fn tf_jamo_class(cp: i64) -> i64 {
+    if (cp >= 4352 && cp <= 4447) || (cp >= 43360 && cp <= 43388) { return 1; };
+    if (cp >= 4448 && cp <= 4607) || (cp >= 55216 && cp <= 55238) { return 2; };
+    if (cp >= 4520 && cp <= 4607) || (cp >= 55291 && cp <= 55295) { return 3; };
+    if cp >= 44032 && cp <= 55203 {
+        if (cp - 44032) % 28 == 0 { return 4; };
+        return 5;
+    };
+    return 0;
+}
+
+fn tf_ri_run_before(cps: &Vec<TfCp>, i: i64) -> i64 {
+    let count: i64 = 0;
+    let j: i64 = i - 1;
+    while j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if cp >= 127462 && cp <= 127487 {
+            count = count + 1;
+            j = j - 1;
+        } else {
+            return count;
+        };
+    }
+    return count;
+}
+
+fn tf_emoji_zwj_before(cps: &Vec<TfCp>, i: i64) -> bool {
+    if i < 2 { return false; };
+    if cps[i - 1].cp != 8205 { return false; };
+    let j: i64 = i - 2;
+    while j >= 0 {
+        let cp: i64 = cps[j].cp;
+        if tf_is_extend(cp) {
+            j = j - 1;
+        } else {
+            return tf_is_ext_pict(cp);
+        };
+    }
+    return false;
+}
+
+fn tf_break_before(cps: &Vec<TfCp>, i: i64) -> bool {
+    if i == 0 { return true; };
+    let prev: i64 = cps[i - 1].cp;
+    let cp: i64 = cps[i].cp;
+    if prev == 13 && cp == 10 { return false; };
+    if prev == 13 || prev == 10 || tf_is_control(prev) { return true; };
+    if cp == 13 || cp == 10 || tf_is_control(cp) { return true; };
+    let jp: i64 = tf_jamo_class(prev);
+    let jc: i64 = tf_jamo_class(cp);
+    if jp == 1 && (jc == 1 || jc == 2 || jc == 4 || jc == 5) { return false; };
+    if (jp == 4 || jp == 2) && (jc == 2 || jc == 3) { return false; };
+    if (jp == 5 || jp == 3) && jc == 3 { return false; };
+    if tf_is_extend(cp) || cp == 8205 { return false; };
+    if tf_is_spacing_mark(cp) { return false; };
+    if tf_is_prepend(prev) { return false; };
+    if tf_is_virama(prev) { return false; };
+    if tf_is_extend(prev) && i >= 2 && tf_is_virama(cps[i - 2].cp) { return false; };
+    if tf_emoji_zwj_before(cps, i) && tf_is_ext_pict(cp) { return false; };
+    if cp >= 127462 && cp <= 127487 && prev >= 127462 && prev <= 127487 {
+        if tf_ri_run_before(cps, i) % 2 == 1 { return false; };
+    };
+    return true;
+}
+
+fn tf_graphemes(s: Str) -> Vec<Str> {
+    let cps: Vec<TfCp> = tf_codepoints(s);
+    let out: Vec<Str> = Vec::new();
+    let current: Str = tf_s("");
+    let i: i64 = 0;
+    while i < len(cps) {
+        if tf_break_before(&cps, i) && tf_len(current) > 0 {
+            out.push(current);
+            current = tf_s("");
+        };
+        current = str_cat(current, cps[i].text);
+        i = i + 1;
+    }
+    if tf_len(current) > 0 { out.push(current); };
+    return out;
+}
+
+fn tf_cp_width(cp: i64) -> i64 {
+    if cp < 768 {
+        if cp == 0 || tf_is_control(cp) { return 0; };
+        return 1;
+    };
+    if cp >= 19968 && cp <= 40959 { return 2; };
+    if cp == 8205 || cp == 8204 || tf_is_control(cp) { return 0; };
+    if tf_is_extend(cp) { return 0; };
+    if cp >= 4448 && cp <= 4607 { return 0; };
+    if tf_is_wide(cp) { return 2; };
+    if cp == 10697 { return 2; };
+    return 1;
+}
+
+fn tf_grapheme_width(g: Str) -> i64 {
+    let cps: Vec<TfCp> = tf_codepoints(g);
+    let has_zwj: bool = false;
+    let has_keycap: bool = false;
+    let has_vs16: bool = false;
+    let has_ri: bool = false;
+    let has_pict: bool = false;
+    let sum: i64 = 0;
+    let i: i64 = 0;
+    while i < len(cps) {
+        let cp: i64 = cps[i].cp;
+        if cp == 8205 { has_zwj = true; };
+        if cp == 8419 { has_keycap = true; };
+        if cp == 65039 { has_vs16 = true; };
+        if cp >= 127462 && cp <= 127487 { has_ri = true; };
+        if tf_is_ext_pict(cp) { has_pict = true; };
+        sum = sum + tf_cp_width(cp);
+        i = i + 1;
+    }
+    if has_zwj { return 2; };
+    if has_keycap { return 2; };
+    if has_vs16 {
+        if has_pict { return 2; };
+        return sum;
+    };
+    if has_ri { return 2; };
+    return sum;
+}
+
+fn tf_strip_ansi(s: Str) -> Str {
+    let out: Str = tf_s("");
+    let n: i64 = tf_len(s);
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = str_byte(s, i as u64);
+        if c == 27 && i + 1 < n && str_byte(s, (i + 1) as u64) == 91 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                let cc: i64 = str_byte(s, j as u64);
+                if cc >= 64 && cc <= 126 {
+                    i = j + 1;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { i = n; };
+        } else if c == 27 && i + 1 < n && str_byte(s, (i + 1) as u64) == 93 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                let cc: i64 = str_byte(s, j as u64);
+                if cc == 7 {
+                    i = j + 1;
+                    done = true;
+                } else if cc == 27 && j + 1 < n && str_byte(s, (j + 1) as u64) == 92 {
+                    i = j + 2;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { i = n; };
+        } else {
+            out = str_cat(out, str_sub(s, i as u64, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+// Tui.text_width = Tui_util.string_width.
+fn tf_text_width(s: Str) -> i64 {
+    let n: i64 = tf_len(s);
+    let i: i64 = 0;
+    let acc: i64 = 0;
+    while i < n {
+        let c: i64 = str_byte(s, i as u64);
+        if c == 27 && i + 1 < n && str_byte(s, (i + 1) as u64) == 91 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                let cc: i64 = str_byte(s, j as u64);
+                if cc >= 64 && cc <= 126 {
+                    i = j + 1;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { return acc; };
+        } else if c == 27 && i + 1 < n && str_byte(s, (i + 1) as u64) == 93 {
+            let j: i64 = i + 2;
+            let done: bool = false;
+            while j < n && !done {
+                let cc: i64 = str_byte(s, j as u64);
+                if cc == 7 {
+                    i = j + 1;
+                    done = true;
+                } else if cc == 27 && j + 1 < n && str_byte(s, (j + 1) as u64) == 92 {
+                    i = j + 2;
+                    done = true;
+                } else {
+                    j = j + 1;
+                };
+            }
+            if !done { return acc; };
+        } else {
+            let d: TfDecode = tf_decode(s, i);
+            if d.cp == 8205 || d.cp == 8419 || d.cp == 65039 || (d.cp >= 127462 && d.cp <= 127487) {
+                let gs: Vec<Str> = tf_graphemes(tf_strip_ansi(s));
+                let total: i64 = 0;
+                let k: i64 = 0;
+                while k < len(gs) {
+                    total = total + tf_grapheme_width(gs[k]);
+                    k = k + 1;
+                }
+                return total;
+            };
+            acc = acc + tf_cp_width(d.cp);
+            i = i + d.step;
+        };
+    }
+    return acc;
+}
+
+// Stop index (exclusive) of the CSI sequence starting at i
+// (ESC [ ... final byte 0x40-0x7E), clamped to n.
+fn tf_csi_stop(s: Str, i: i64) -> i64 {
+    let n: i64 = tf_len(s);
+    let j: i64 = i + 2;
+    while j < n {
+        let cc: i64 = str_byte(s, j as u64);
+        if cc >= 64 && cc <= 126 {
+            return j + 1;
+        };
+        j = j + 1;
+    }
+    return n;
+}
+
+// Stop index (exclusive) of the OSC sequence starting at i
+// (ESC ] ... BEL or ST), clamped to n.
+fn tf_osc_stop(s: Str, i: i64) -> i64 {
+    let n: i64 = tf_len(s);
+    let j: i64 = i + 2;
+    while j < n {
+        let cc: i64 = str_byte(s, j as u64);
+        if cc == 7 { return j + 1; };
+        if cc == 27 && j + 1 < n && str_byte(s, (j + 1) as u64) == 92 {
+            return j + 2;
+        };
+        j = j + 1;
+    }
+    return n;
+}
+
+// Tui.truncate = Tui_util.take_width (when over width).
+fn tf_take_width(s: Str, width: i64) -> Str {
+    if width <= 0 { return tf_s(""); };
+    if tf_text_width(s) <= width { return s; };
+    let n: i64 = tf_len(s);
+    let buf: Str = tf_s("");
+    let used: i64 = 0;
+    let saw_escape: bool = false;
+    let stopped: bool = false;
+    let i: i64 = 0;
+    while !stopped && i < n {
+        let c: i64 = str_byte(s, i as u64);
+        if c == 27 && i + 1 < n && str_byte(s, (i + 1) as u64) == 91 {
+            let stop: i64 = tf_csi_stop(s, i);
+            buf = str_cat(buf, str_sub(s, i as u64, (stop - i) as u64));
+            saw_escape = true;
+            i = stop;
+        } else if c == 27 && i + 1 < n && str_byte(s, (i + 1) as u64) == 93 {
+            let stop: i64 = tf_osc_stop(s, i);
+            buf = str_cat(buf, str_sub(s, i as u64, (stop - i) as u64));
+            saw_escape = true;
+            i = stop;
+        } else {
+            let j: i64 = i;
+            while j < n && str_byte(s, j as u64) != 27 {
+                j = j + 1;
+            }
+            let run: Str = str_sub(s, i as u64, (j - i) as u64);
+            let gs: Vec<Str> = tf_graphemes(run);
+            let k: i64 = 0;
+            while k < len(gs) && !stopped {
+                let next: i64 = tf_text_width(gs[k]);
+                if used + next > width {
+                    stopped = true;
+                } else {
+                    buf = str_cat(buf, gs[k]);
+                    used = used + next;
+                };
+                k = k + 1;
+            }
+            i = j;
+        };
+    }
+    if saw_escape { buf = str_cat(buf, str_cat(tf_esc_str(), tf_s("[0m"))); };
+    return buf;
+}
+
+fn tf_truncate(width: i64, s: Str) -> Str {
+    if tf_text_width(s) <= width { return s; };
+    return tf_take_width(s, width);
+}
+fn tf_is_extend_0(cp: i64) -> bool {
+    if cp >= 768 && cp <= 879 { return true; };
+    if cp >= 1155 && cp <= 1161 { return true; };
+    if cp >= 1425 && cp <= 1469 { return true; };
+    if cp >= 1471 && cp <= 1471 { return true; };
+    if cp >= 1473 && cp <= 1474 { return true; };
+    if cp >= 1476 && cp <= 1479 { return true; };
+    if cp >= 1552 && cp <= 1562 { return true; };
+    if cp >= 1611 && cp <= 1631 { return true; };
+    if cp >= 1648 && cp <= 1648 { return true; };
+    if cp >= 1750 && cp <= 1756 { return true; };
+    if cp >= 1759 && cp <= 1764 { return true; };
+    if cp >= 1767 && cp <= 1768 { return true; };
+    if cp >= 1770 && cp <= 1773 { return true; };
+    if cp >= 1809 && cp <= 1809 { return true; };
+    if cp >= 1840 && cp <= 1866 { return true; };
+    if cp >= 1958 && cp <= 1968 { return true; };
+    if cp >= 2027 && cp <= 2035 { return true; };
+    if cp >= 2070 && cp <= 2073 { return true; };
+    if cp >= 2075 && cp <= 2083 { return true; };
+    if cp >= 2085 && cp <= 2087 { return true; };
+    if cp >= 2089 && cp <= 2093 { return true; };
+    if cp >= 2137 && cp <= 2139 { return true; };
+    if cp >= 2259 && cp <= 2306 { return true; };
+    if cp >= 2362 && cp <= 2362 { return true; };
+    if cp >= 2364 && cp <= 2364 { return true; };
+    if cp >= 2369 && cp <= 2376 { return true; };
+    if cp >= 2381 && cp <= 2381 { return true; };
+    if cp >= 2385 && cp <= 2391 { return true; };
+    if cp >= 2402 && cp <= 2403 { return true; };
+    if cp >= 2433 && cp <= 2433 { return true; };
+    if cp >= 2492 && cp <= 2492 { return true; };
+    if cp >= 2497 && cp <= 2500 { return true; };
+    if cp >= 2509 && cp <= 2509 { return true; };
+    if cp >= 2530 && cp <= 2531 { return true; };
+    if cp >= 2561 && cp <= 2562 { return true; };
+    if cp >= 2620 && cp <= 2620 { return true; };
+    if cp >= 2625 && cp <= 2626 { return true; };
+    if cp >= 2631 && cp <= 2632 { return true; };
+    if cp >= 2635 && cp <= 2637 { return true; };
+    if cp >= 2641 && cp <= 2641 { return true; };
+    return false;
+}
+fn tf_is_extend_1(cp: i64) -> bool {
+    if cp >= 2672 && cp <= 2673 { return true; };
+    if cp >= 2677 && cp <= 2677 { return true; };
+    if cp >= 2689 && cp <= 2690 { return true; };
+    if cp >= 2748 && cp <= 2748 { return true; };
+    if cp >= 2753 && cp <= 2757 { return true; };
+    if cp >= 2759 && cp <= 2760 { return true; };
+    if cp >= 2765 && cp <= 2765 { return true; };
+    if cp >= 2786 && cp <= 2787 { return true; };
+    if cp >= 2817 && cp <= 2817 { return true; };
+    if cp >= 2876 && cp <= 2876 { return true; };
+    if cp >= 2879 && cp <= 2879 { return true; };
+    if cp >= 2881 && cp <= 2884 { return true; };
+    if cp >= 2893 && cp <= 2893 { return true; };
+    if cp >= 2902 && cp <= 2902 { return true; };
+    if cp >= 2914 && cp <= 2915 { return true; };
+    if cp >= 2946 && cp <= 2946 { return true; };
+    if cp >= 3008 && cp <= 3008 { return true; };
+    if cp >= 3021 && cp <= 3021 { return true; };
+    if cp >= 3072 && cp <= 3072 { return true; };
+    if cp >= 3134 && cp <= 3136 { return true; };
+    if cp >= 3142 && cp <= 3144 { return true; };
+    if cp >= 3146 && cp <= 3149 { return true; };
+    if cp >= 3157 && cp <= 3158 { return true; };
+    if cp >= 3170 && cp <= 3171 { return true; };
+    if cp >= 3201 && cp <= 3201 { return true; };
+    if cp >= 3260 && cp <= 3260 { return true; };
+    if cp >= 3263 && cp <= 3263 { return true; };
+    if cp >= 3270 && cp <= 3270 { return true; };
+    if cp >= 3276 && cp <= 3277 { return true; };
+    if cp >= 3298 && cp <= 3299 { return true; };
+    if cp >= 3329 && cp <= 3329 { return true; };
+    if cp >= 3393 && cp <= 3396 { return true; };
+    if cp >= 3405 && cp <= 3405 { return true; };
+    if cp >= 3426 && cp <= 3427 { return true; };
+    if cp >= 3530 && cp <= 3530 { return true; };
+    if cp >= 3538 && cp <= 3540 { return true; };
+    if cp >= 3542 && cp <= 3542 { return true; };
+    if cp >= 3633 && cp <= 3633 { return true; };
+    if cp >= 3636 && cp <= 3642 { return true; };
+    if cp >= 3655 && cp <= 3662 { return true; };
+    return false;
+}
+fn tf_is_extend_2(cp: i64) -> bool {
+    if cp >= 3761 && cp <= 3761 { return true; };
+    if cp >= 3764 && cp <= 3769 { return true; };
+    if cp >= 3771 && cp <= 3772 { return true; };
+    if cp >= 3784 && cp <= 3789 { return true; };
+    if cp >= 3864 && cp <= 3865 { return true; };
+    if cp >= 3893 && cp <= 3893 { return true; };
+    if cp >= 3895 && cp <= 3895 { return true; };
+    if cp >= 3897 && cp <= 3897 { return true; };
+    if cp >= 3953 && cp <= 3966 { return true; };
+    if cp >= 3968 && cp <= 3972 { return true; };
+    if cp >= 3974 && cp <= 3975 { return true; };
+    if cp >= 3981 && cp <= 3991 { return true; };
+    if cp >= 3993 && cp <= 4028 { return true; };
+    if cp >= 4038 && cp <= 4038 { return true; };
+    if cp >= 4141 && cp <= 4144 { return true; };
+    if cp >= 4146 && cp <= 4151 { return true; };
+    if cp >= 4153 && cp <= 4154 { return true; };
+    if cp >= 4157 && cp <= 4158 { return true; };
+    if cp >= 4184 && cp <= 4185 { return true; };
+    if cp >= 4190 && cp <= 4192 { return true; };
+    if cp >= 4209 && cp <= 4212 { return true; };
+    if cp >= 4226 && cp <= 4226 { return true; };
+    if cp >= 4229 && cp <= 4230 { return true; };
+    if cp >= 4237 && cp <= 4237 { return true; };
+    if cp >= 4253 && cp <= 4253 { return true; };
+    if cp >= 4448 && cp <= 4607 { return true; };
+    if cp >= 4957 && cp <= 4959 { return true; };
+    if cp >= 5906 && cp <= 5908 { return true; };
+    if cp >= 5938 && cp <= 5940 { return true; };
+    if cp >= 5970 && cp <= 5971 { return true; };
+    if cp >= 6002 && cp <= 6003 { return true; };
+    if cp >= 6068 && cp <= 6069 { return true; };
+    if cp >= 6071 && cp <= 6077 { return true; };
+    if cp >= 6086 && cp <= 6086 { return true; };
+    if cp >= 6089 && cp <= 6099 { return true; };
+    if cp >= 6109 && cp <= 6109 { return true; };
+    if cp >= 6155 && cp <= 6158 { return true; };
+    if cp >= 6313 && cp <= 6313 { return true; };
+    if cp >= 6432 && cp <= 6434 { return true; };
+    if cp >= 6439 && cp <= 6440 { return true; };
+    return false;
+}
+fn tf_is_extend_3(cp: i64) -> bool {
+    if cp >= 6450 && cp <= 6450 { return true; };
+    if cp >= 6457 && cp <= 6459 { return true; };
+    if cp >= 6679 && cp <= 6680 { return true; };
+    if cp >= 6683 && cp <= 6683 { return true; };
+    if cp >= 6742 && cp <= 6742 { return true; };
+    if cp >= 6744 && cp <= 6750 { return true; };
+    if cp >= 6752 && cp <= 6752 { return true; };
+    if cp >= 6754 && cp <= 6754 { return true; };
+    if cp >= 6757 && cp <= 6764 { return true; };
+    if cp >= 6771 && cp <= 6780 { return true; };
+    if cp >= 6783 && cp <= 6783 { return true; };
+    if cp >= 6832 && cp <= 6846 { return true; };
+    if cp >= 6912 && cp <= 6915 { return true; };
+    if cp >= 6964 && cp <= 6964 { return true; };
+    if cp >= 6966 && cp <= 6970 { return true; };
+    if cp >= 6972 && cp <= 6972 { return true; };
+    if cp >= 6978 && cp <= 6978 { return true; };
+    if cp >= 7019 && cp <= 7027 { return true; };
+    if cp >= 7040 && cp <= 7041 { return true; };
+    if cp >= 7074 && cp <= 7077 { return true; };
+    if cp >= 7080 && cp <= 7081 { return true; };
+    if cp >= 7083 && cp <= 7085 { return true; };
+    if cp >= 7142 && cp <= 7142 { return true; };
+    if cp >= 7144 && cp <= 7145 { return true; };
+    if cp >= 7149 && cp <= 7149 { return true; };
+    if cp >= 7151 && cp <= 7153 { return true; };
+    if cp >= 7212 && cp <= 7219 { return true; };
+    if cp >= 7222 && cp <= 7223 { return true; };
+    if cp >= 7376 && cp <= 7378 { return true; };
+    if cp >= 7380 && cp <= 7392 { return true; };
+    if cp >= 7394 && cp <= 7400 { return true; };
+    if cp >= 7405 && cp <= 7405 { return true; };
+    if cp >= 7412 && cp <= 7412 { return true; };
+    if cp >= 7416 && cp <= 7417 { return true; };
+    if cp >= 7616 && cp <= 7669 { return true; };
+    if cp >= 7676 && cp <= 7679 { return true; };
+    if cp >= 8204 && cp <= 8204 { return true; };
+    if cp >= 8400 && cp <= 8432 { return true; };
+    if cp >= 11503 && cp <= 11505 { return true; };
+    if cp >= 11647 && cp <= 11647 { return true; };
+    return false;
+}
+fn tf_is_extend_4(cp: i64) -> bool {
+    if cp >= 11744 && cp <= 11775 { return true; };
+    if cp >= 12330 && cp <= 12335 { return true; };
+    if cp >= 12441 && cp <= 12442 { return true; };
+    if cp >= 42607 && cp <= 42610 { return true; };
+    if cp >= 42612 && cp <= 42621 { return true; };
+    if cp >= 42654 && cp <= 42655 { return true; };
+    if cp >= 42736 && cp <= 42737 { return true; };
+    if cp >= 43010 && cp <= 43010 { return true; };
+    if cp >= 43014 && cp <= 43014 { return true; };
+    if cp >= 43019 && cp <= 43019 { return true; };
+    if cp >= 43045 && cp <= 43046 { return true; };
+    if cp >= 43204 && cp <= 43204 { return true; };
+    if cp >= 43232 && cp <= 43249 { return true; };
+    if cp >= 43302 && cp <= 43309 { return true; };
+    if cp >= 43335 && cp <= 43345 { return true; };
+    if cp >= 43392 && cp <= 43394 { return true; };
+    if cp >= 43443 && cp <= 43443 { return true; };
+    if cp >= 43446 && cp <= 43449 { return true; };
+    if cp >= 43452 && cp <= 43452 { return true; };
+    if cp >= 43493 && cp <= 43493 { return true; };
+    if cp >= 43561 && cp <= 43566 { return true; };
+    if cp >= 43569 && cp <= 43570 { return true; };
+    if cp >= 43573 && cp <= 43574 { return true; };
+    if cp >= 43587 && cp <= 43587 { return true; };
+    if cp >= 43596 && cp <= 43596 { return true; };
+    if cp >= 43644 && cp <= 43644 { return true; };
+    if cp >= 43696 && cp <= 43696 { return true; };
+    if cp >= 43698 && cp <= 43700 { return true; };
+    if cp >= 43703 && cp <= 43704 { return true; };
+    if cp >= 43710 && cp <= 43711 { return true; };
+    if cp >= 43713 && cp <= 43713 { return true; };
+    if cp >= 43756 && cp <= 43757 { return true; };
+    if cp >= 43766 && cp <= 43766 { return true; };
+    if cp >= 44005 && cp <= 44005 { return true; };
+    if cp >= 44008 && cp <= 44008 { return true; };
+    if cp >= 44013 && cp <= 44013 { return true; };
+    if cp >= 64286 && cp <= 64286 { return true; };
+    if cp >= 65024 && cp <= 65039 { return true; };
+    if cp >= 65056 && cp <= 65071 { return true; };
+    if cp >= 66045 && cp <= 66045 { return true; };
+    return false;
+}
+fn tf_is_extend_5(cp: i64) -> bool {
+    if cp >= 66272 && cp <= 66272 { return true; };
+    if cp >= 66422 && cp <= 66426 { return true; };
+    if cp >= 68097 && cp <= 68099 { return true; };
+    if cp >= 68101 && cp <= 68102 { return true; };
+    if cp >= 68108 && cp <= 68111 { return true; };
+    if cp >= 68152 && cp <= 68154 { return true; };
+    if cp >= 68159 && cp <= 68159 { return true; };
+    if cp >= 68325 && cp <= 68326 { return true; };
+    if cp >= 69633 && cp <= 69633 { return true; };
+    if cp >= 69688 && cp <= 69702 { return true; };
+    if cp >= 69744 && cp <= 69744 { return true; };
+    if cp >= 69747 && cp <= 69748 { return true; };
+    if cp >= 69759 && cp <= 69761 { return true; };
+    if cp >= 69811 && cp <= 69814 { return true; };
+    if cp >= 69817 && cp <= 69818 { return true; };
+    if cp >= 69888 && cp <= 69890 { return true; };
+    if cp >= 69927 && cp <= 69931 { return true; };
+    if cp >= 69933 && cp <= 69940 { return true; };
+    if cp >= 70003 && cp <= 70003 { return true; };
+    if cp >= 70016 && cp <= 70017 { return true; };
+    if cp >= 70070 && cp <= 70078 { return true; };
+    if cp >= 70090 && cp <= 70092 { return true; };
+    if cp >= 70191 && cp <= 70193 { return true; };
+    if cp >= 70196 && cp <= 70196 { return true; };
+    if cp >= 70198 && cp <= 70199 { return true; };
+    if cp >= 70367 && cp <= 70367 { return true; };
+    if cp >= 70371 && cp <= 70378 { return true; };
+    if cp >= 70400 && cp <= 70401 { return true; };
+    if cp >= 70460 && cp <= 70460 { return true; };
+    if cp >= 70464 && cp <= 70464 { return true; };
+    if cp >= 70502 && cp <= 70508 { return true; };
+    if cp >= 70512 && cp <= 70516 { return true; };
+    if cp >= 70712 && cp <= 70719 { return true; };
+    if cp >= 70722 && cp <= 70724 { return true; };
+    if cp >= 70726 && cp <= 70726 { return true; };
+    if cp >= 70835 && cp <= 70840 { return true; };
+    if cp >= 70842 && cp <= 70842 { return true; };
+    if cp >= 70847 && cp <= 70848 { return true; };
+    if cp >= 70850 && cp <= 70851 { return true; };
+    if cp >= 71090 && cp <= 71093 { return true; };
+    return false;
+}
+fn tf_is_extend_6(cp: i64) -> bool {
+    if cp >= 71100 && cp <= 71101 { return true; };
+    if cp >= 71103 && cp <= 71104 { return true; };
+    if cp >= 71132 && cp <= 71133 { return true; };
+    if cp >= 71219 && cp <= 71226 { return true; };
+    if cp >= 71229 && cp <= 71229 { return true; };
+    if cp >= 71231 && cp <= 71232 { return true; };
+    if cp >= 71339 && cp <= 71339 { return true; };
+    if cp >= 71341 && cp <= 71341 { return true; };
+    if cp >= 71344 && cp <= 71349 { return true; };
+    if cp >= 71351 && cp <= 71351 { return true; };
+    if cp >= 71453 && cp <= 71455 { return true; };
+    if cp >= 71458 && cp <= 71461 { return true; };
+    if cp >= 71463 && cp <= 71467 { return true; };
+    if cp >= 72193 && cp <= 72202 { return true; };
+    if cp >= 72243 && cp <= 72248 { return true; };
+    if cp >= 72251 && cp <= 72254 { return true; };
+    if cp >= 72263 && cp <= 72263 { return true; };
+    if cp >= 72273 && cp <= 72278 { return true; };
+    if cp >= 72281 && cp <= 72283 { return true; };
+    if cp >= 72330 && cp <= 72342 { return true; };
+    if cp >= 72344 && cp <= 72345 { return true; };
+    if cp >= 72752 && cp <= 72758 { return true; };
+    if cp >= 72760 && cp <= 72765 { return true; };
+    if cp >= 72767 && cp <= 72767 { return true; };
+    if cp >= 72850 && cp <= 72871 { return true; };
+    if cp >= 72874 && cp <= 72880 { return true; };
+    if cp >= 72882 && cp <= 72883 { return true; };
+    if cp >= 72885 && cp <= 72886 { return true; };
+    if cp >= 92912 && cp <= 92916 { return true; };
+    if cp >= 92976 && cp <= 92982 { return true; };
+    if cp >= 94031 && cp <= 94031 { return true; };
+    if cp >= 94095 && cp <= 94098 { return true; };
+    if cp >= 94180 && cp <= 94180 { return true; };
+    if cp >= 113821 && cp <= 113822 { return true; };
+    if cp >= 119143 && cp <= 119145 { return true; };
+    if cp >= 119163 && cp <= 119170 { return true; };
+    if cp >= 119173 && cp <= 119179 { return true; };
+    if cp >= 119210 && cp <= 119213 { return true; };
+    if cp >= 119362 && cp <= 119364 { return true; };
+    if cp >= 121344 && cp <= 121398 { return true; };
+    return false;
+}
+fn tf_is_extend_7(cp: i64) -> bool {
+    if cp >= 121403 && cp <= 121452 { return true; };
+    if cp >= 121461 && cp <= 121461 { return true; };
+    if cp >= 121476 && cp <= 121476 { return true; };
+    if cp >= 121499 && cp <= 121503 { return true; };
+    if cp >= 121505 && cp <= 121519 { return true; };
+    if cp >= 125136 && cp <= 125142 { return true; };
+    if cp >= 917760 && cp <= 917999 { return true; };
+    return false;
+}
+fn tf_is_extend(cp: i64) -> bool {
+    if tf_is_extend_0(cp) { return true; };
+    if tf_is_extend_1(cp) { return true; };
+    if tf_is_extend_2(cp) { return true; };
+    if tf_is_extend_3(cp) { return true; };
+    if tf_is_extend_4(cp) { return true; };
+    if tf_is_extend_5(cp) { return true; };
+    if tf_is_extend_6(cp) { return true; };
+    if tf_is_extend_7(cp) { return true; };
+    return false;
+}
+fn tf_is_spacing_mark_0(cp: i64) -> bool {
+    if cp >= 2307 && cp <= 2307 { return true; };
+    if cp >= 2363 && cp <= 2363 { return true; };
+    if cp >= 2366 && cp <= 2368 { return true; };
+    if cp >= 2377 && cp <= 2380 { return true; };
+    if cp >= 2382 && cp <= 2383 { return true; };
+    if cp >= 2434 && cp <= 2435 { return true; };
+    if cp >= 2494 && cp <= 2496 { return true; };
+    if cp >= 2503 && cp <= 2504 { return true; };
+    if cp >= 2507 && cp <= 2508 { return true; };
+    if cp >= 2519 && cp <= 2519 { return true; };
+    if cp >= 2563 && cp <= 2563 { return true; };
+    if cp >= 2622 && cp <= 2624 { return true; };
+    if cp >= 2691 && cp <= 2691 { return true; };
+    if cp >= 2750 && cp <= 2752 { return true; };
+    if cp >= 2761 && cp <= 2761 { return true; };
+    if cp >= 2763 && cp <= 2764 { return true; };
+    if cp >= 2818 && cp <= 2819 { return true; };
+    if cp >= 2878 && cp <= 2878 { return true; };
+    if cp >= 2880 && cp <= 2880 { return true; };
+    if cp >= 2887 && cp <= 2888 { return true; };
+    if cp >= 2891 && cp <= 2892 { return true; };
+    if cp >= 2903 && cp <= 2903 { return true; };
+    if cp >= 3006 && cp <= 3007 { return true; };
+    if cp >= 3009 && cp <= 3010 { return true; };
+    if cp >= 3014 && cp <= 3016 { return true; };
+    if cp >= 3018 && cp <= 3020 { return true; };
+    if cp >= 3031 && cp <= 3031 { return true; };
+    if cp >= 3073 && cp <= 3075 { return true; };
+    if cp >= 3137 && cp <= 3140 { return true; };
+    if cp >= 3202 && cp <= 3203 { return true; };
+    if cp >= 3262 && cp <= 3262 { return true; };
+    if cp >= 3264 && cp <= 3268 { return true; };
+    if cp >= 3271 && cp <= 3272 { return true; };
+    if cp >= 3274 && cp <= 3275 { return true; };
+    if cp >= 3285 && cp <= 3286 { return true; };
+    if cp >= 3330 && cp <= 3331 { return true; };
+    if cp >= 3390 && cp <= 3392 { return true; };
+    if cp >= 3398 && cp <= 3400 { return true; };
+    if cp >= 3402 && cp <= 3404 { return true; };
+    if cp >= 3415 && cp <= 3415 { return true; };
+    return false;
+}
+fn tf_is_spacing_mark_1(cp: i64) -> bool {
+    if cp >= 3458 && cp <= 3458 { return true; };
+    if cp >= 3530 && cp <= 3530 { return true; };
+    if cp >= 3535 && cp <= 3537 { return true; };
+    if cp >= 3544 && cp <= 3551 { return true; };
+    if cp >= 3570 && cp <= 3571 { return true; };
+    if cp >= 3634 && cp <= 3635 { return true; };
+    if cp >= 3653 && cp <= 3654 { return true; };
+    if cp >= 3762 && cp <= 3763 { return true; };
+    if cp >= 3781 && cp <= 3782 { return true; };
+    if cp >= 3902 && cp <= 3902 { return true; };
+    if cp >= 3903 && cp <= 3903 { return true; };
+    if cp >= 3967 && cp <= 3967 { return true; };
+    if cp >= 4139 && cp <= 4140 { return true; };
+    if cp >= 4145 && cp <= 4145 { return true; };
+    if cp >= 4152 && cp <= 4152 { return true; };
+    if cp >= 4155 && cp <= 4156 { return true; };
+    if cp >= 4182 && cp <= 4183 { return true; };
+    if cp >= 4194 && cp <= 4196 { return true; };
+    if cp >= 4199 && cp <= 4205 { return true; };
+    if cp >= 4227 && cp <= 4228 { return true; };
+    if cp >= 4231 && cp <= 4236 { return true; };
+    if cp >= 4239 && cp <= 4239 { return true; };
+    if cp >= 4250 && cp <= 4252 { return true; };
+    if cp >= 6070 && cp <= 6070 { return true; };
+    if cp >= 6078 && cp <= 6085 { return true; };
+    if cp >= 6087 && cp <= 6088 { return true; };
+    if cp >= 6435 && cp <= 6438 { return true; };
+    if cp >= 6441 && cp <= 6443 { return true; };
+    if cp >= 6448 && cp <= 6449 { return true; };
+    if cp >= 6451 && cp <= 6456 { return true; };
+    if cp >= 6576 && cp <= 6592 { return true; };
+    if cp >= 6600 && cp <= 6601 { return true; };
+    if cp >= 6681 && cp <= 6682 { return true; };
+    if cp >= 6741 && cp <= 6741 { return true; };
+    if cp >= 6743 && cp <= 6743 { return true; };
+    if cp >= 6753 && cp <= 6753 { return true; };
+    if cp >= 6755 && cp <= 6756 { return true; };
+    if cp >= 6765 && cp <= 6770 { return true; };
+    if cp >= 6916 && cp <= 6916 { return true; };
+    if cp >= 6965 && cp <= 6965 { return true; };
+    return false;
+}
+fn tf_is_spacing_mark_2(cp: i64) -> bool {
+    if cp >= 6971 && cp <= 6971 { return true; };
+    if cp >= 6973 && cp <= 6977 { return true; };
+    if cp >= 6979 && cp <= 6980 { return true; };
+    if cp >= 7042 && cp <= 7042 { return true; };
+    if cp >= 7073 && cp <= 7073 { return true; };
+    if cp >= 7078 && cp <= 7079 { return true; };
+    if cp >= 7082 && cp <= 7082 { return true; };
+    if cp >= 7143 && cp <= 7143 { return true; };
+    if cp >= 7146 && cp <= 7148 { return true; };
+    if cp >= 7150 && cp <= 7150 { return true; };
+    if cp >= 7154 && cp <= 7155 { return true; };
+    if cp >= 7204 && cp <= 7211 { return true; };
+    if cp >= 7220 && cp <= 7221 { return true; };
+    if cp >= 7393 && cp <= 7393 { return true; };
+    if cp >= 7415 && cp <= 7415 { return true; };
+    if cp >= 12334 && cp <= 12335 { return true; };
+    if cp >= 42888 && cp <= 42888 { return true; };
+    if cp >= 43043 && cp <= 43044 { return true; };
+    if cp >= 43047 && cp <= 43047 { return true; };
+    if cp >= 43136 && cp <= 43137 { return true; };
+    if cp >= 43188 && cp <= 43203 { return true; };
+    if cp >= 43346 && cp <= 43347 { return true; };
+    if cp >= 43395 && cp <= 43395 { return true; };
+    if cp >= 43444 && cp <= 43445 { return true; };
+    if cp >= 43450 && cp <= 43451 { return true; };
+    if cp >= 43454 && cp <= 43456 { return true; };
+    if cp >= 43494 && cp <= 43494 { return true; };
+    if cp >= 43567 && cp <= 43568 { return true; };
+    if cp >= 43571 && cp <= 43572 { return true; };
+    if cp >= 43584 && cp <= 43586 { return true; };
+    if cp >= 43643 && cp <= 43643 { return true; };
+    if cp >= 43697 && cp <= 43697 { return true; };
+    if cp >= 43701 && cp <= 43702 { return true; };
+    if cp >= 43705 && cp <= 43709 { return true; };
+    if cp >= 43712 && cp <= 43712 { return true; };
+    if cp >= 43714 && cp <= 43714 { return true; };
+    if cp >= 43739 && cp <= 43741 { return true; };
+    if cp >= 44003 && cp <= 44004 { return true; };
+    if cp >= 44006 && cp <= 44007 { return true; };
+    if cp >= 44009 && cp <= 44010 { return true; };
+    return false;
+}
+fn tf_is_spacing_mark_3(cp: i64) -> bool {
+    if cp >= 44012 && cp <= 44012 { return true; };
+    if cp >= 69635 && cp <= 69635 { return true; };
+    if cp >= 69762 && cp <= 69762 { return true; };
+    if cp >= 69808 && cp <= 69810 { return true; };
+    if cp >= 69815 && cp <= 69816 { return true; };
+    if cp >= 69891 && cp <= 69891 { return true; };
+    if cp >= 70018 && cp <= 70018 { return true; };
+    if cp >= 70067 && cp <= 70069 { return true; };
+    if cp >= 70079 && cp <= 70080 { return true; };
+    if cp >= 70082 && cp <= 70083 { return true; };
+    if cp >= 70089 && cp <= 70089 { return true; };
+    if cp >= 70094 && cp <= 70095 { return true; };
+    if cp >= 70188 && cp <= 70190 { return true; };
+    if cp >= 70194 && cp <= 70195 { return true; };
+    if cp >= 70197 && cp <= 70197 { return true; };
+    if cp >= 70368 && cp <= 70370 { return true; };
+    if cp >= 70402 && cp <= 70403 { return true; };
+    if cp >= 70461 && cp <= 70462 { return true; };
+    if cp >= 70463 && cp <= 70463 { return true; };
+    if cp >= 70465 && cp <= 70472 { return true; };
+    if cp >= 70475 && cp <= 70476 { return true; };
+    if cp >= 70487 && cp <= 70487 { return true; };
+    if cp >= 70493 && cp <= 70497 { return true; };
+    if cp >= 70709 && cp <= 70711 { return true; };
+    if cp >= 70720 && cp <= 70721 { return true; };
+    if cp >= 70725 && cp <= 70725 { return true; };
+    if cp >= 70833 && cp <= 70834 { return true; };
+    if cp >= 70841 && cp <= 70841 { return true; };
+    if cp >= 70843 && cp <= 70846 { return true; };
+    if cp >= 70849 && cp <= 70849 { return true; };
+    if cp >= 71087 && cp <= 71089 { return true; };
+    if cp >= 71096 && cp <= 71099 { return true; };
+    if cp >= 71102 && cp <= 71102 { return true; };
+    if cp >= 71105 && cp <= 71131 { return true; };
+    if cp >= 71216 && cp <= 71218 { return true; };
+    if cp >= 71227 && cp <= 71228 { return true; };
+    if cp >= 71230 && cp <= 71230 { return true; };
+    if cp >= 71235 && cp <= 71235 { return true; };
+    if cp >= 71245 && cp <= 71245 { return true; };
+    if cp >= 71350 && cp <= 71350 { return true; };
+    return false;
+}
+fn tf_is_spacing_mark_4(cp: i64) -> bool {
+    if cp >= 71424 && cp <= 71425 { return true; };
+    if cp >= 71428 && cp <= 71428 { return true; };
+    if cp >= 71456 && cp <= 71457 { return true; };
+    if cp >= 71462 && cp <= 71462 { return true; };
+    if cp >= 72203 && cp <= 72242 { return true; };
+    if cp >= 72249 && cp <= 72250 { return true; };
+    if cp >= 72255 && cp <= 72262 { return true; };
+    if cp >= 72264 && cp <= 72266 { return true; };
+    if cp >= 72279 && cp <= 72280 { return true; };
+    if cp >= 72284 && cp <= 72323 { return true; };
+    if cp >= 72326 && cp <= 72329 { return true; };
+    if cp >= 72343 && cp <= 72343 { return true; };
+    if cp >= 72748 && cp <= 72751 { return true; };
+    if cp >= 72766 && cp <= 72766 { return true; };
+    if cp >= 72768 && cp <= 72773 { return true; };
+    if cp >= 72784 && cp <= 72812 { return true; };
+    if cp >= 72850 && cp <= 72850 { return true; };
+    if cp >= 92981 && cp <= 92981 { return true; };
+    if cp >= 94033 && cp <= 94078 { return true; };
+    if cp >= 94099 && cp <= 94111 { return true; };
+    if cp >= 94179 && cp <= 94179 { return true; };
+    if cp >= 113823 && cp <= 113823 { return true; };
+    if cp >= 119141 && cp <= 119142 { return true; };
+    if cp >= 119149 && cp <= 119154 { return true; };
+    return false;
+}
+fn tf_is_spacing_mark(cp: i64) -> bool {
+    if tf_is_spacing_mark_0(cp) { return true; };
+    if tf_is_spacing_mark_1(cp) { return true; };
+    if tf_is_spacing_mark_2(cp) { return true; };
+    if tf_is_spacing_mark_3(cp) { return true; };
+    if tf_is_spacing_mark_4(cp) { return true; };
+    return false;
+}
+fn tf_is_prepend_0(cp: i64) -> bool {
+    if cp >= 1536 && cp <= 1541 { return true; };
+    if cp >= 1757 && cp <= 1757 { return true; };
+    if cp >= 1807 && cp <= 1807 { return true; };
+    if cp >= 2192 && cp <= 2193 { return true; };
+    if cp >= 2274 && cp <= 2274 { return true; };
+    if cp >= 3406 && cp <= 3406 { return true; };
+    if cp >= 68102 && cp <= 68107 { return true; };
+    if cp >= 68117 && cp <= 68117 { return true; };
+    if cp >= 68152 && cp <= 68154 { return true; };
+    if cp >= 68159 && cp <= 68159 { return true; };
+    if cp >= 68325 && cp <= 68326 { return true; };
+    if cp >= 69821 && cp <= 69821 { return true; };
+    if cp >= 69837 && cp <= 69837 { return true; };
+    if cp >= 70080 && cp <= 70080 { return true; };
+    if cp >= 70082 && cp <= 70085 { return true; };
+    if cp >= 70089 && cp <= 70089 { return true; };
+    if cp >= 70096 && cp <= 70096 { return true; };
+    if cp >= 113824 && cp <= 113827 { return true; };
+    if cp >= 119155 && cp <= 119162 { return true; };
+    return false;
+}
+fn tf_is_prepend(cp: i64) -> bool {
+    if tf_is_prepend_0(cp) { return true; };
+    return false;
+}
+fn tf_is_ext_pict_0(cp: i64) -> bool {
+    if cp >= 169 && cp <= 169 { return true; };
+    if cp >= 174 && cp <= 174 { return true; };
+    if cp >= 8252 && cp <= 8252 { return true; };
+    if cp >= 8265 && cp <= 8265 { return true; };
+    if cp >= 8482 && cp <= 8482 { return true; };
+    if cp >= 8505 && cp <= 8505 { return true; };
+    if cp >= 8596 && cp <= 8601 { return true; };
+    if cp >= 8617 && cp <= 8618 { return true; };
+    if cp >= 8986 && cp <= 8987 { return true; };
+    if cp >= 9000 && cp <= 9000 { return true; };
+    if cp >= 9096 && cp <= 9096 { return true; };
+    if cp >= 9167 && cp <= 9167 { return true; };
+    if cp >= 9193 && cp <= 9203 { return true; };
+    if cp >= 9208 && cp <= 9210 { return true; };
+    if cp >= 9410 && cp <= 9410 { return true; };
+    if cp >= 9642 && cp <= 9643 { return true; };
+    if cp >= 9654 && cp <= 9654 { return true; };
+    if cp >= 9664 && cp <= 9664 { return true; };
+    if cp >= 9723 && cp <= 9726 { return true; };
+    if cp >= 9728 && cp <= 10175 { return true; };
+    if cp >= 10548 && cp <= 10549 { return true; };
+    if cp >= 11013 && cp <= 11015 { return true; };
+    if cp >= 11035 && cp <= 11036 { return true; };
+    if cp >= 11088 && cp <= 11088 { return true; };
+    if cp >= 11093 && cp <= 11093 { return true; };
+    if cp >= 12336 && cp <= 12336 { return true; };
+    if cp >= 12349 && cp <= 12349 { return true; };
+    if cp >= 12951 && cp <= 12951 { return true; };
+    if cp >= 12953 && cp <= 12953 { return true; };
+    if cp >= 126976 && cp <= 129791 { return true; };
+    return false;
+}
+fn tf_is_ext_pict(cp: i64) -> bool {
+    if tf_is_ext_pict_0(cp) { return true; };
+    return false;
+}
+fn tf_is_wide_0(cp: i64) -> bool {
+    if cp >= 4352 && cp <= 4447 { return true; };
+    if cp >= 8986 && cp <= 8987 { return true; };
+    if cp >= 9001 && cp <= 9002 { return true; };
+    if cp >= 9193 && cp <= 9196 { return true; };
+    if cp >= 9200 && cp <= 9200 { return true; };
+    if cp >= 9203 && cp <= 9203 { return true; };
+    if cp >= 9725 && cp <= 9726 { return true; };
+    if cp >= 9748 && cp <= 9749 { return true; };
+    if cp >= 9800 && cp <= 9811 { return true; };
+    if cp >= 9855 && cp <= 9855 { return true; };
+    if cp >= 9875 && cp <= 9875 { return true; };
+    if cp >= 9889 && cp <= 9889 { return true; };
+    if cp >= 9898 && cp <= 9899 { return true; };
+    if cp >= 9917 && cp <= 9918 { return true; };
+    if cp >= 9924 && cp <= 9925 { return true; };
+    if cp >= 9934 && cp <= 9934 { return true; };
+    if cp >= 9940 && cp <= 9940 { return true; };
+    if cp >= 9962 && cp <= 9962 { return true; };
+    if cp >= 9970 && cp <= 9971 { return true; };
+    if cp >= 9973 && cp <= 9973 { return true; };
+    if cp >= 9978 && cp <= 9978 { return true; };
+    if cp >= 9981 && cp <= 9981 { return true; };
+    if cp >= 9989 && cp <= 9989 { return true; };
+    if cp >= 9994 && cp <= 9995 { return true; };
+    if cp >= 10024 && cp <= 10024 { return true; };
+    if cp >= 10060 && cp <= 10060 { return true; };
+    if cp >= 10062 && cp <= 10062 { return true; };
+    if cp >= 10067 && cp <= 10069 { return true; };
+    if cp >= 10071 && cp <= 10071 { return true; };
+    if cp >= 10133 && cp <= 10135 { return true; };
+    if cp >= 10160 && cp <= 10160 { return true; };
+    if cp >= 10175 && cp <= 10175 { return true; };
+    if cp >= 11035 && cp <= 11036 { return true; };
+    if cp >= 11088 && cp <= 11088 { return true; };
+    if cp >= 11093 && cp <= 11093 { return true; };
+    if cp >= 11904 && cp <= 12350 { return true; };
+    if cp >= 12353 && cp <= 13311 { return true; };
+    if cp >= 13312 && cp <= 19903 { return true; };
+    if cp >= 19968 && cp <= 40959 { return true; };
+    if cp >= 40960 && cp <= 42191 { return true; };
+    return false;
+}
+fn tf_is_wide_1(cp: i64) -> bool {
+    if cp >= 44032 && cp <= 55203 { return true; };
+    if cp >= 63744 && cp <= 64255 { return true; };
+    if cp >= 65040 && cp <= 65049 { return true; };
+    if cp >= 65072 && cp <= 65106 { return true; };
+    if cp >= 65108 && cp <= 65126 { return true; };
+    if cp >= 65128 && cp <= 65131 { return true; };
+    if cp >= 65280 && cp <= 65376 { return true; };
+    if cp >= 65504 && cp <= 65510 { return true; };
+    if cp >= 94176 && cp <= 94180 { return true; };
+    if cp >= 94208 && cp <= 100343 { return true; };
+    if cp >= 100352 && cp <= 101589 { return true; };
+    if cp >= 101632 && cp <= 101640 { return true; };
+    if cp >= 110576 && cp <= 110579 { return true; };
+    if cp >= 110581 && cp <= 110587 { return true; };
+    if cp >= 110589 && cp <= 110590 { return true; };
+    if cp >= 110592 && cp <= 110930 { return true; };
+    if cp >= 110948 && cp <= 110951 { return true; };
+    if cp >= 110960 && cp <= 111355 { return true; };
+    if cp >= 126980 && cp <= 126980 { return true; };
+    if cp >= 127183 && cp <= 127183 { return true; };
+    if cp >= 127374 && cp <= 127374 { return true; };
+    if cp >= 127377 && cp <= 127386 { return true; };
+    if cp >= 127488 && cp <= 127490 { return true; };
+    if cp >= 127504 && cp <= 127547 { return true; };
+    if cp >= 127552 && cp <= 127560 { return true; };
+    if cp >= 127568 && cp <= 127569 { return true; };
+    if cp >= 127584 && cp <= 127589 { return true; };
+    if cp >= 127744 && cp <= 127776 { return true; };
+    if cp >= 127789 && cp <= 127797 { return true; };
+    if cp >= 127799 && cp <= 127868 { return true; };
+    if cp >= 127870 && cp <= 127891 { return true; };
+    if cp >= 127904 && cp <= 127946 { return true; };
+    if cp >= 127951 && cp <= 127955 { return true; };
+    if cp >= 127968 && cp <= 127984 { return true; };
+    if cp >= 127988 && cp <= 127988 { return true; };
+    if cp >= 127992 && cp <= 128062 { return true; };
+    if cp >= 128064 && cp <= 128064 { return true; };
+    if cp >= 128066 && cp <= 128252 { return true; };
+    if cp >= 128255 && cp <= 128317 { return true; };
+    if cp >= 128331 && cp <= 128334 { return true; };
+    return false;
+}
+fn tf_is_wide_2(cp: i64) -> bool {
+    if cp >= 128336 && cp <= 128359 { return true; };
+    if cp >= 128378 && cp <= 128378 { return true; };
+    if cp >= 128405 && cp <= 128406 { return true; };
+    if cp >= 128420 && cp <= 128420 { return true; };
+    if cp >= 128507 && cp <= 128591 { return true; };
+    if cp >= 128640 && cp <= 128709 { return true; };
+    if cp >= 128716 && cp <= 128716 { return true; };
+    if cp >= 128720 && cp <= 128722 { return true; };
+    if cp >= 128725 && cp <= 128727 { return true; };
+    if cp >= 128732 && cp <= 128735 { return true; };
+    if cp >= 128747 && cp <= 128748 { return true; };
+    if cp >= 128756 && cp <= 128764 { return true; };
+    if cp >= 128992 && cp <= 129003 { return true; };
+    if cp >= 129008 && cp <= 129008 { return true; };
+    if cp >= 129292 && cp <= 129338 { return true; };
+    if cp >= 129340 && cp <= 129349 { return true; };
+    if cp >= 129351 && cp <= 129535 { return true; };
+    if cp >= 129648 && cp <= 129652 { return true; };
+    if cp >= 129656 && cp <= 129660 { return true; };
+    if cp >= 129664 && cp <= 129670 { return true; };
+    if cp >= 129680 && cp <= 129708 { return true; };
+    if cp >= 129712 && cp <= 129722 { return true; };
+    if cp >= 129728 && cp <= 129733 { return true; };
+    if cp >= 129744 && cp <= 129753 { return true; };
+    if cp >= 129760 && cp <= 129767 { return true; };
+    if cp >= 129776 && cp <= 129782 { return true; };
+    if cp >= 131072 && cp <= 196605 { return true; };
+    if cp >= 196608 && cp <= 262141 { return true; };
+    return false;
+}
+fn tf_is_wide(cp: i64) -> bool {
+    if tf_is_wide_0(cp) { return true; };
+    if tf_is_wide_1(cp) { return true; };
+    if tf_is_wide_2(cp) { return true; };
+    return false;
+}
+
+// ---------- dialog-message copy / prompt restore ----------
+
+// TfMessage.kind: 0 User, 1 Assistant, 2 System, 3 Synthetic,
+// 4 Skill, 5 other (AgentSelected/ModelSelected/Idle/
+// Compaction/LocationSwitched/Shell).
+struct TfContent {
+    is_text: bool,
+    text: Str,
+}
+
+struct TfMessage {
+    kind: i64,
+    text: Str,
+    content: Vec<TfContent>,
+    time_created: i64,
+    has_tokens: bool,
+    tok_input: u64,
+    tok_output: u64,
+    tok_reasoning: u64,
+    tok_cache_read: u64,
+    tok_cache_write: u64,
+}
+
+fn tf_message_copy_text(message: &TfMessage) -> Str {
+    if message.kind == 0 { return message.text; };
+    if message.kind == 1 {
+        let parts: Vec<Str> = Vec::new();
+        let i: i64 = 0;
+        while i < len(message.content) {
+            if message.content[i].is_text {
+                parts.push(message.content[i].text);
+            };
+            i = i + 1;
+        }
+        return tf_join(tf_s("\n"), &parts);
+    };
+    if message.kind == 2 || message.kind == 3 || message.kind == 4 {
+        return message.text;
+    };
+    return tf_s("");
+}
+
+fn tf_restored_prompt_text(message: &TfMessage) -> TfOptStr {
+    if message.kind == 0 { return tf_opt_str_some(message.text); };
+    return tf_opt_str_none();
+}
+
+fn tf_append_prompt(draft: Str, restored: Str) -> Str {
+    if tf_len(draft) == 0 { return restored; };
+    if tf_len(restored) == 0 { return draft; };
+    let out: Str = str_cat(draft, tf_s("\n\n"));
+    return str_cat(out, restored);
+}
+
+// ---------- diff viewer ----------
+
+struct TfDiffFile {
+    file: Str,
+    patch: Str,
+    additions: i64,
+    deletions: i64,
+    status: Str,
+}
+
+fn tf_diff_source_label(mode: Str) -> Str {
+    if str_equal(mode, tf_s("branch")) { return tf_s("All"); };
+    if str_equal(mode, tf_s("committed")) { return tf_s("Committed"); };
+    if str_equal(mode, tf_s("working")) { return tf_s("Uncommitted"); };
+    if str_equal(mode, tf_s("turn")) { return tf_s("Last turn"); };
+    return mode;
+}
+
+struct TfPatchCur {
+    has: bool,
+    file: Str,
+    patch_lines: Vec<Str>,
+    additions: i64,
+    deletions: i64,
+    status: Str,
+}
+
+fn tf_patch_flush(cur: &TfPatchCur, files: &Vec<TfDiffFile>) {
+    if !cur.has { return; };
+    if tf_len(cur.file) > 0 || len(cur.patch_lines) > 0 {
+        files.push(TfDiffFile {
+            file: cur.file,
+            patch: tf_join(tf_s("\n"), &cur.patch_lines),
+            additions: cur.additions,
+            deletions: cur.deletions,
+            status: cur.status,
+        });
+    };
+}
+
+fn tf_parse_patch(text: Str) -> Vec<TfDiffFile> {
+    let lines: Vec<Str> = tf_split(text, 10);
+    let files: Vec<TfDiffFile> = Vec::new();
+    let cur: TfPatchCur = TfPatchCur {
+        has: false,
+        file: tf_s(""),
+        patch_lines: Vec::new(),
+        additions: 0,
+        deletions: 0,
+        status: tf_s("modified"),
+    };
+    let li: i64 = 0;
+    while li < len(lines) {
+        let line: Str = lines[li];
+        if tf_starts_lit(line, "diff --git ") {
+            tf_patch_flush(&cur, &files);
+            cur.has = true;
+            cur.file = tf_s("");
+            cur.patch_lines = Vec::new();
+            cur.patch_lines.push(line);
+            cur.additions = 0;
+            cur.deletions = 0;
+            cur.status = tf_s("modified");
+        } else {
+            if !cur.has {
+                cur.has = true;
+                cur.file = tf_s("");
+                cur.patch_lines = Vec::new();
+                cur.additions = 0;
+                cur.deletions = 0;
+                cur.status = tf_s("modified");
+            };
+            let file: Str = cur.file;
+            let status: Str = cur.status;
+            if tf_starts_lit(line, "new file mode") {
+                status = tf_s("added");
+            } else if tf_starts_lit(line, "deleted file mode") {
+                status = tf_s("deleted");
+            } else if tf_starts_lit(line, "+++ ") {
+                let path: Str = tf_strip_lit(tf_sub_from(line, 4), "b/");
+                if str_equal(path, tf_s("/dev/null")) {
+                    status = tf_s("deleted");
+                } else {
+                    file = path;
+                };
+            } else if tf_starts_lit(line, "--- ") && tf_len(file) == 0 {
+                let path: Str = tf_strip_lit(tf_sub_from(line, 4), "a/");
+                if str_equal(path, tf_s("/dev/null")) {
+                    status = tf_s("added");
+                } else {
+                    file = path;
+                };
+            };
+            let add: i64 = cur.additions;
+            let del: i64 = cur.deletions;
+            if tf_starts_lit(line, "+") && !tf_starts_lit(line, "+++") {
+                add = add + 1;
+            } else if tf_starts_lit(line, "-") && !tf_starts_lit(line, "---") {
+                del = del + 1;
+            };
+            cur.file = file;
+            cur.status = status;
+            cur.additions = add;
+            cur.deletions = del;
+            cur.patch_lines.push(line);
+        };
+        li = li + 1;
+    }
+    tf_patch_flush(&cur, &files);
+    let out: Vec<TfDiffFile> = Vec::new();
+    let i: i64 = 0;
+    while i < len(files) {
+        if tf_len(files[i].file) > 0 && tf_len(tf_trim(files[i].patch)) > 0 {
+            out.push(files[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tf_hunk_starts(patch: Str) -> Vec<i64> {
+    let lines: Vec<Str> = tf_split(patch, 10);
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        if tf_starts_lit(lines[i], "@@ ") || tf_starts_lit(lines[i], "@@-") {
+            out.push(i);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// --- file tree ---
+
+struct TfTreeNode {
+    id: i64,
+    name: Str,
+    has_parent: bool,
+    parent: i64,
+    children: Vec<i64>,
+    depth: i64,
+    is_dir: bool,
+    has_file_index: bool,
+    file_index: i64,
+}
+
+struct TfFileTree {
+    roots: Vec<i64>,
+    nodes: Vec<TfTreeNode>,
+}
+
+struct TfTreeRow {
+    row_id: i64,
+    row_depth: i64,
+    is_dir: bool,
+    row_name: Str,
+    has_file_index: bool,
+    file_index: i64,
+}
+
+struct TfDirEntry {
+    path: Str,
+    id: i64,
+}
+
+fn tf_tree_add_node(nodes: &Vec<TfTreeNode>, roots: &Vec<i64>, name: Str, has_parent: bool, parent: i64, depth: i64, is_dir: bool, has_file_index: bool, file_index: i64) -> i64 {
+    let id: i64 = len(nodes);
+    nodes.push(TfTreeNode {
+        id: id,
+        name: name,
+        has_parent: has_parent,
+        parent: parent,
+        children: Vec::new(),
+        depth: depth,
+        is_dir: is_dir,
+        has_file_index: has_file_index,
+        file_index: file_index,
+    });
+    if !has_parent {
+        roots.push(id);
+    } else {
+        let pnode: TfTreeNode = nodes[parent];
+        pnode.children.push(id);
+        nodes[parent] = pnode;
+    };
+    return id;
+}
+
+fn tf_compare_nodes(nodes: &Vec<TfTreeNode>, left: i64, right: i64) -> i64 {
+    let a: TfTreeNode = nodes[left];
+    let b: TfTreeNode = nodes[right];
+    if a.is_dir != b.is_dir {
+        if a.is_dir { return -1; };
+        return 1;
+    };
+    let order: i64 = tf_str_compare(a.name, b.name);
+    if order != 0 { return order; };
+    if left < right { return -1; };
+    if left > right { return 1; };
+    return 0;
+}
+
+// Stable insertion sort of node ids by tf_compare_nodes.
+fn tf_sort_node_ids(nodes: &Vec<TfTreeNode>, ids: &Vec<i64>) -> Vec<i64> {
+    let sorted: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ids) {
+        sorted.push(ids[i]);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(sorted) {
+        let j: i64 = i;
+        while j > 0 && tf_compare_nodes(nodes, sorted[j - 1], sorted[j]) > 0 {
+            let tmp: i64 = sorted[j - 1];
+            sorted[j - 1] = sorted[j];
+            sorted[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    return sorted;
+}
+
+fn tf_build_file_tree(files: &Vec<TfDiffFile>) -> TfFileTree {
+    let nodes: Vec<TfTreeNode> = Vec::new();
+    let roots: Vec<i64> = Vec::new();
+    let dir_by_path: Vec<TfDirEntry> = Vec::new();
+    let fi: i64 = 0;
+    while fi < len(files) {
+        let raw_segments: Vec<Str> = tf_split(files[fi].file, 47);
+        let segments: Vec<Str> = Vec::new();
+        let si: i64 = 0;
+        while si < len(raw_segments) {
+            if tf_len(raw_segments[si]) > 0 { segments.push(raw_segments[si]); };
+            si = si + 1;
+        }
+        if len(segments) > 0 {
+            let has_parent: bool = false;
+            let parent: i64 = 0;
+            let depth: i64 = 0;
+            let path: Str = tf_s("");
+            let di: i64 = 0;
+            while di < len(segments) - 1 {
+                let segment: Str = segments[di];
+                if tf_len(path) == 0 {
+                    path = segment;
+                } else {
+                    path = str_cat(str_cat(path, tf_s("/")), segment);
+                };
+                let found: i64 = -1;
+                let k: i64 = 0;
+                while k < len(dir_by_path) {
+                    if str_equal(dir_by_path[k].path, path) { found = dir_by_path[k].id; };
+                    k = k + 1;
+                }
+                if found >= 0 {
+                    has_parent = true;
+                    parent = found;
+                } else {
+                    let id: i64 = tf_tree_add_node(&nodes, &roots, segment, has_parent, parent, depth, true, false, 0);
+                    dir_by_path.push(TfDirEntry { path: path, id: id });
+                    has_parent = true;
+                    parent = id;
+                };
+                depth = depth + 1;
+                di = di + 1;
+            }
+            let leaf: Str = segments[len(segments) - 1];
+            let ignored: i64 = tf_tree_add_node(&nodes, &roots, leaf, has_parent, parent, depth, false, true, fi);
+        };
+        fi = fi + 1;
+    }
+    let sorted_roots: Vec<i64> = tf_sort_node_ids(&nodes, &roots);
+    let i: i64 = 0;
+    while i < len(nodes) {
+        let node: TfTreeNode = nodes[i];
+        node.children = tf_sort_node_ids(&nodes, &node.children);
+        nodes[i] = node;
+        i = i + 1;
+    }
+    return TfFileTree { roots: sorted_roots, nodes: nodes };
+}
+
+fn tf_collapsed_chain(tree: &TfFileTree, id: i64) -> Vec<TfTreeNode> {
+    let out: Vec<TfTreeNode> = Vec::new();
+    let cur: i64 = id;
+    let cont: bool = true;
+    while cont {
+        let node: TfTreeNode = tree.nodes[cur];
+        out.push(node);
+        if len(node.children) == 1 && tree.nodes[node.children[0]].is_dir {
+            cur = node.children[0];
+        } else {
+            cont = false;
+        };
+    }
+    return out;
+}
+
+struct TfVisitFrame {
+    id: i64,
+    depth: i64,
+}
+
+// flatten_file_tree: expanded = None shows all children.
+fn tf_flatten_file_tree(tree: &TfFileTree, has_expanded: bool, expanded: &Vec<i64>) -> Vec<TfTreeRow> {
+    let rows: Vec<TfTreeRow> = Vec::new();
+    // Explicit stack of frames to visit in order (LIFO with
+    // reversed pushes preserves the recursive order).
+    let stack: Vec<TfVisitFrame> = Vec::new();
+    let ri: i64 = len(tree.roots) - 1;
+    while ri >= 0 {
+        stack.push(TfVisitFrame { id: tree.roots[ri], depth: 0 });
+        ri = ri - 1;
+    }
+    while len(stack) > 0 {
+        let frame: TfVisitFrame = stack[len(stack) - 1];
+        // pop last
+        let shrunk: Vec<TfVisitFrame> = Vec::new();
+        let k: i64 = 0;
+        while k < len(stack) - 1 {
+            shrunk.push(stack[k]);
+            k = k + 1;
+        }
+        stack = shrunk;
+        let node: TfTreeNode = tree.nodes[frame.id];
+        if !node.is_dir {
+            rows.push(TfTreeRow {
+                row_id: node.id,
+                row_depth: frame.depth,
+                is_dir: false,
+                row_name: node.name,
+                has_file_index: node.has_file_index,
+                file_index: node.file_index,
+            });
+        } else {
+            let chain: Vec<TfTreeNode> = tf_collapsed_chain(tree, frame.id);
+            let last: TfTreeNode = chain[len(chain) - 1];
+            let names: Vec<Str> = Vec::new();
+            let ci: i64 = 0;
+            while ci < len(chain) {
+                names.push(chain[ci].name);
+                ci = ci + 1;
+            }
+            rows.push(TfTreeRow {
+                row_id: node.id,
+                row_depth: frame.depth,
+                is_dir: true,
+                row_name: tf_join(tf_s("/"), &names),
+                has_file_index: node.has_file_index,
+                file_index: node.file_index,
+            });
+            let is_expanded: bool = true;
+            if has_expanded {
+                is_expanded = tf_mem_i64(node.id, expanded);
+            };
+            if is_expanded {
+                ci = len(last.children) - 1;
+                while ci >= 0 {
+                    stack.push(TfVisitFrame { id: last.children[ci], depth: frame.depth + 1 });
+                    ci = ci - 1;
+                }
+            };
+        };
+    }
+    return rows;
+}
+
+fn tf_all_expanded_directories(tree: &TfFileTree) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(tree.nodes) {
+        if tree.nodes[i].is_dir { out.push(tree.nodes[i].id); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tf_toggle_directory(tree: &TfFileTree, expanded: &Vec<i64>, has_selected: bool, selected: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let valid: bool = false;
+    if has_selected && selected >= 0 && selected < len(tree.nodes) && tree.nodes[selected].is_dir {
+        valid = true;
+    };
+    if !valid {
+        let i: i64 = 0;
+        while i < len(expanded) {
+            out.push(expanded[i]);
+            i = i + 1;
+        }
+        return out;
+    };
+    if tf_mem_i64(selected, expanded) {
+        let i: i64 = 0;
+        while i < len(expanded) {
+            if expanded[i] != selected { out.push(expanded[i]); };
+            i = i + 1;
+        }
+        return out;
+    };
+    out.push(selected);
+    let i: i64 = 0;
+    while i < len(expanded) {
+        out.push(expanded[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tf_file_parent_directories(tree: &TfFileTree, file_index: i64) -> Vec<i64> {
+    let found: i64 = -1;
+    let i: i64 = 0;
+    while i < len(tree.nodes) {
+        let node: TfTreeNode = tree.nodes[i];
+        if found < 0 && !node.is_dir && node.has_file_index && node.file_index == file_index {
+            found = i;
+        };
+        i = i + 1;
+    }
+    let out: Vec<i64> = Vec::new();
+    if found < 0 { return out; };
+    // go acc parent: prepend while walking up -> root-first.
+    let rev: Vec<i64> = Vec::new();
+    let node: TfTreeNode = tree.nodes[found];
+    let has: bool = node.has_parent;
+    let cur: i64 = node.parent;
+    while has {
+        rev.push(cur);
+        let pnode: TfTreeNode = tree.nodes[cur];
+        has = pnode.has_parent;
+        cur = pnode.parent;
+    }
+    i = len(rev) - 1;
+    while i >= 0 {
+        out.push(rev[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn tf_ordered_patch_file_indexes(rows: &Vec<TfTreeRow>) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(rows) {
+        if rows[i].has_file_index { out.push(rows[i].file_index); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tf_move_patch_file_index(indexes: &Vec<i64>, has_current: bool, current: i64, offset: i64) -> TfOptI {
+    if len(indexes) == 0 { return tf_opt_i_none(); };
+    let position: i64 = -1;
+    if has_current {
+        let i: i64 = 0;
+        while i < len(indexes) {
+            if position < 0 && indexes[i] == current { position = i; };
+            i = i + 1;
+        }
+    };
+    if position == -1 { return tf_opt_i_some(indexes[0]); };
+    let target: i64 = position + offset;
+    if target < 0 { target = 0; };
+    if target > len(indexes) - 1 { target = len(indexes) - 1; };
+    return tf_opt_i_some(indexes[target]);
+}
+
+fn tf_show_file_tree(enabled: bool, file_count: i64) -> bool {
+    return enabled && file_count > 0;
+}
+
+fn tf_diff_full_layout_min_width() -> i64 {
+    return 30 + 2 * 2 + 108 / 2;
+}
+
+fn tf_diff_compact(width: i64) -> bool {
+    return width < tf_diff_full_layout_min_width();
+}
+
+fn tf_diff_needs_base(mode: Str) -> bool {
+    return str_equal(mode, tf_s("branch")) || str_equal(mode, tf_s("committed"));
+}
+
+// DiffBody kind: 0 loading, 1 error, 2 unavailable, 3 empty, 4 files.
+struct TfDiffBody {
+    kind: i64,
+    text: Str,
+}
+
+fn tf_diff_body_state(loading: bool, mode: Str, detail: TfOptStr, file_count: i64) -> TfDiffBody {
+    if loading { return TfDiffBody { kind: 0, text: tf_s("") }; };
+    if tf_opt_str_eq(detail, tf_s("Diff unavailable")) || tf_opt_str_eq(detail, tf_s("Base or diff unavailable")) {
+        let text: Str = tf_s("Could not load diff. Reopen the diff viewer to try again.");
+        if tf_diff_needs_base(mode) && !tf_opt_str_eq(detail, tf_s("Diff unavailable")) {
+            text = tf_s("Could not load diff. Choose a base branch from Diff source, or select Uncommitted.");
+        };
+        return TfDiffBody { kind: 1, text: text };
+    };
+    if str_equal(mode, tf_s("committed")) && tf_opt_str_eq(detail, tf_s("Base not reported")) {
+        return TfDiffBody { kind: 2, text: tf_s("") };
+    };
+    if file_count == 0 { return TfDiffBody { kind: 3, text: tf_s("") }; };
+    return TfDiffBody { kind: 4, text: tf_s("") };
+}
+
+fn tf_diff_body_state_text(state: TfDiffBody) -> TfOptStr {
+    if state.kind == 0 { return tf_opt_str_some(tf_s("Loading diff…")); };
+    if state.kind == 1 { return tf_opt_str_some(state.text); };
+    if state.kind == 2 {
+        return tf_opt_str_some(tf_s("Committed comparison unavailable without base metadata. Choose a base branch from Diff source."));
+    };
+    if state.kind == 3 { return tf_opt_str_some(tf_s("No changes to show")); };
+    return tf_opt_str_none();
+}
+
+fn tf_diff_source_detail(loading: bool, mode: Str, detail: TfOptStr) -> TfOptStr {
+    if str_equal(mode, tf_s("turn")) {
+        if tf_opt_str_eq(detail, tf_s("Diff unavailable")) { return detail; };
+        return tf_opt_str_none();
+    };
+    if str_equal(mode, tf_s("working")) {
+        return tf_opt_str_some(tf_s("vs HEAD"));
+    };
+    if tf_opt_str_eq(detail, tf_s("Base or diff unavailable")) { return detail; };
+    if loading { return tf_opt_str_some(tf_s("Resolving diff…")); };
+    return detail;
+}
+
+// --- diff help dialog ---
+
+struct TfHelpRow {
+    ids: Vec<Str>,
+    all_bindings: bool,
+    has_literal: bool,
+    literal: Str,
+    label: Str,
+}
+
+struct TfHelpGroup {
+    title: Str,
+    rows: Vec<TfHelpRow>,
+}
+
+fn tf_help_row(all_bindings: bool, has_literal: bool, literal: Str, ids: Vec<Str>, label: Str) -> TfHelpRow {
+    return TfHelpRow {
+        ids: ids,
+        all_bindings: all_bindings,
+        has_literal: has_literal,
+        literal: literal,
+        label: label,
+    };
+}
+
+fn tf_ids1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(tf_s(a));
+    return v;
+}
+
+fn tf_ids2(a: string, b: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v.push(tf_s(a));
+    v.push(tf_s(b));
+    return v;
+}
+
+fn tf_ids0() -> Vec<Str> {
+    return Vec::new();
+}
+
+fn tf_help_review_rows(single: bool) -> Vec<TfHelpRow> {
+    let review: Vec<TfHelpRow> = Vec::new();
+    review.push(tf_help_row(true, false, tf_s(""), tf_ids1("diff.next_file"), tf_s("Next file")));
+    review.push(tf_help_row(true, false, tf_s(""), tf_ids1("diff.previous_file"), tf_s("Previous file")));
+    let reviewed_label: Str = tf_s("Review + collapse / reopen");
+    if single { reviewed_label = tf_s("Review + next / reopen"); };
+    review.push(tf_help_row(false, false, tf_s(""), tf_ids1("diff.mark_reviewed"), reviewed_label));
+    review.push(tf_help_row(false, false, tf_s(""), tf_ids2("diff.next_hunk", "diff.previous_hunk"), tf_s("Next / previous change")));
+    review.push(tf_help_row(false, true, tf_s("right-click"), tf_ids0(), tf_s("File menu (heading or tree)")));
+    return review;
+}
+
+fn tf_help_scroll_rows() -> Vec<TfHelpRow> {
+    let scroll: Vec<TfHelpRow> = Vec::new();
+    scroll.push(tf_help_row(false, false, tf_s(""), tf_ids2("diff.down", "diff.up"), tf_s("Down / up")));
+    scroll.push(tf_help_row(false, false, tf_s(""), tf_ids2("diff.half_page.down", "diff.half_page.up"), tf_s("Half page down / up")));
+    scroll.push(tf_help_row(false, false, tf_s(""), tf_ids2("diff.page.down", "diff.page.up"), tf_s("Page down / up")));
+    scroll.push(tf_help_row(false, false, tf_s(""), tf_ids2("diff.first", "diff.last"), tf_s("First / last")));
+    return scroll;
+}
+
+fn tf_help_view_rows(tree: bool, fullscreen: bool) -> Vec<TfHelpRow> {
+    let view: Vec<TfHelpRow> = Vec::new();
+    view.push(tf_help_row(false, false, tf_s(""), tf_ids1("diff.toggle_view"), tf_s("Split / unified")));
+    view.push(tf_help_row(false, false, tf_s(""), tf_ids1("diff.single_patch"), tf_s("All files / single file")));
+    if tree {
+        view.push(tf_help_row(false, false, tf_s(""), tf_ids1("diff.toggle_file_tree"), tf_s("Show / hide file tree")));
+    };
+    view.push(tf_help_row(false, false, tf_s(""), tf_ids1("diff.switch_source"), tf_s("Switch diff source")));
+    if fullscreen {
+        view.push(tf_help_row(false, false, tf_s(""), tf_ids1("diff.toggle_fullscreen"), tf_s("Full screen / split view")));
+    };
+    view.push(tf_help_row(true, false, tf_s(""), tf_ids1("diff.close"), tf_s("Close diff viewer")));
+    return view;
+}
+
+fn tf_diff_help_groups(single: bool, tree: bool, fullscreen: bool) -> Vec<TfHelpGroup> {
+    let groups: Vec<TfHelpGroup> = Vec::new();
+    groups.push(TfHelpGroup { title: tf_s("Review"), rows: tf_help_review_rows(single) });
+    groups.push(TfHelpGroup { title: tf_s("Scroll"), rows: tf_help_scroll_rows() });
+    groups.push(TfHelpGroup { title: tf_s("View"), rows: tf_help_view_rows(tree, fullscreen) });
+    return groups;
+}
+
+fn tf_diff_help_height(terminal_height: i64, groups: &Vec<TfHelpGroup>) -> i64 {
+    let content: i64 = -1;
+    let i: i64 = 0;
+    while i < len(groups) {
+        content = content + len(groups[i].rows) + 2;
+        i = i + 1;
+    }
+    let capped: i64 = terminal_height - 6;
+    if content < capped { capped = content; };
+    if capped < 1 { return 1; };
+    return capped;
+}
+
+// --- rendered diff body + anchors ---
+
+struct TfFileAnchor {
+    file_index: i64,
+    line: i64,
+}
+
+struct TfHunkAnchor {
+    file_index: i64,
+    hunk_index: i64,
+    line: i64,
+}
+
+struct TfBodyLines {
+    lines: Vec<Str>,
+    file_anchors: Vec<TfFileAnchor>,
+    hunk_anchors: Vec<TfHunkAnchor>,
+}
+
+fn tf_diff_body_lines(files: &Vec<TfDiffFile>, visible: &Vec<i64>, reviewed: &Vec<Str>) -> TfBodyLines {
+    let lines: Vec<Str> = Vec::new();
+    let file_anchors: Vec<TfFileAnchor> = Vec::new();
+    let raw_hunks: Vec<TfHunkAnchor> = Vec::new();
+    let vi: i64 = 0;
+    while vi < len(visible) {
+        let file_index: i64 = visible[vi];
+        if file_index >= 0 && file_index < len(files) {
+            let file: TfDiffFile = files[file_index];
+            file_anchors.push(TfFileAnchor { file_index: file_index, line: len(lines) });
+            let mark: Str = tf_s("");
+            if tf_mem_str(file.file, reviewed) { mark = tf_s("✓ "); };
+            let header: Str = str_cat(mark, file.file);
+            header = str_cat(header, tf_s("  +"));
+            header = str_cat(header, gn_i64_str(file.additions));
+            header = str_cat(header, tf_s(" -"));
+            header = str_cat(header, gn_i64_str(file.deletions));
+            lines.push(header);
+            let patch_lines: Vec<Str> = tf_split(file.patch, 10);
+            let pi: i64 = 0;
+            while pi < len(patch_lines) {
+                let line: Str = patch_lines[pi];
+                if tf_starts_lit(line, "@@ ") || tf_starts_lit(line, "@@-") {
+                    raw_hunks.push(TfHunkAnchor { file_index: file_index, hunk_index: 0, line: len(lines) });
+                };
+                lines.push(line);
+                pi = pi + 1;
+            }
+            lines.push(tf_s(""));
+        };
+        vi = vi + 1;
+    }
+    // renumber hunks per file in chronological order
+    let counts: Vec<TfFileAnchor> = Vec::new();
+    let hunk_anchors: Vec<TfHunkAnchor> = Vec::new();
+    let hi: i64 = 0;
+    while hi < len(raw_hunks) {
+        let anchor: TfHunkAnchor = raw_hunks[hi];
+        let n: i64 = 0;
+        let slot: i64 = -1;
+        let k: i64 = 0;
+        while k < len(counts) {
+            if counts[k].file_index == anchor.file_index {
+                slot = k;
+                n = counts[k].line;
+            };
+            k = k + 1;
+        }
+        if slot < 0 {
+            counts.push(TfFileAnchor { file_index: anchor.file_index, line: 1 });
+        } else {
+            let entry: TfFileAnchor = counts[slot];
+            entry.line = n + 1;
+            counts[slot] = entry;
+        };
+        hunk_anchors.push(TfHunkAnchor { file_index: anchor.file_index, hunk_index: n, line: anchor.line });
+        hi = hi + 1;
+    }
+    return TfBodyLines { lines: lines, file_anchors: file_anchors, hunk_anchors: hunk_anchors };
+}
+
+struct TfJumpResult {
+    has: bool,
+    anchor: TfHunkAnchor,
+}
+
+fn tf_jump_hunk(anchors: &Vec<TfHunkAnchor>, has_selected: bool, sel_file: i64, sel_hunk: i64, sel_scroll: i64, scroll_top: i64, offset: i64) -> TfJumpResult {
+    // stable sort by line
+    let sorted: Vec<TfHunkAnchor> = Vec::new();
+    let i: i64 = 0;
+    while i < len(anchors) {
+        sorted.push(anchors[i]);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(sorted) {
+        let j: i64 = i;
+        while j > 0 && sorted[j - 1].line > sorted[j].line {
+            let tmp: TfHunkAnchor = sorted[j - 1];
+            sorted[j - 1] = sorted[j];
+            sorted[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    let selected_index: i64 = -1;
+    if has_selected && sel_scroll == scroll_top {
+        i = 0;
+        while i < len(sorted) {
+            if selected_index < 0 && sorted[i].file_index == sel_file && sorted[i].hunk_index == sel_hunk {
+                selected_index = i;
+            };
+            i = i + 1;
+        }
+    };
+    let content_top: i64 = scroll_top + 2;
+    let none_result: TfJumpResult = TfJumpResult { has: false, anchor: TfHunkAnchor { file_index: 0, hunk_index: 0, line: 0 } };
+    if selected_index != -1 && selected_index + offset >= 0 {
+        let target: i64 = selected_index + offset;
+        if target < len(sorted) {
+            return TfJumpResult { has: true, anchor: sorted[target] };
+        };
+        return none_result;
+    };
+    if offset == 1 {
+        i = 0;
+        while i < len(sorted) {
+            if sorted[i].line > content_top {
+                return TfJumpResult { has: true, anchor: sorted[i] };
+            };
+            i = i + 1;
+        }
+        return none_result;
+    };
+    i = len(sorted) - 1;
+    while i >= 0 {
+        if sorted[i].line < content_top {
+            return TfJumpResult { has: true, anchor: sorted[i] };
+        };
+        i = i - 1;
+    }
+    return none_result;
+}
+
+// --- split view ---
+
+fn tf_split_pad(half: i64, text: Str) -> Str {
+    let t: Str = tf_truncate(half, text);
+    let pad: i64 = half - tf_text_width(t);
+    if pad < 0 { pad = 0; };
+    let out: Str = t;
+    let i: i64 = 0;
+    while i < pad {
+        out = str_cat(out, tf_s(" "));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tf_split_pair(half: i64, left: Str, right: Str) -> Str {
+    let out: Str = tf_split_pad(half, left);
+    out = str_cat(out, tf_s(" │ "));
+    return str_cat(out, tf_split_pad(half, right));
+}
+
+fn tf_is_del_line(line: Str) -> bool {
+    return tf_starts_lit(line, "-") && !tf_starts_lit(line, "---");
+}
+
+fn tf_is_add_line(line: Str) -> bool {
+    return tf_starts_lit(line, "+") && !tf_starts_lit(line, "+++");
+}
+
+fn tf_split_is_header(line: Str) -> bool {
+    if tf_starts_lit(line, "diff --git") { return true; };
+    if tf_starts_lit(line, "---") { return true; };
+    if tf_starts_lit(line, "+++") { return true; };
+    if tf_starts_lit(line, "@@") { return true; };
+    if tf_starts_lit(line, "index ") { return true; };
+    if tf_starts_lit(line, "new file") { return true; };
+    if tf_starts_lit(line, "deleted file") { return true; };
+    if tf_len(line) == 0 { return true; };
+    return false;
+}
+
+fn tf_split_diff_lines(width: i64, lines: &Vec<Str>) -> Vec<Str> {
+    let half: i64 = (width - 3) / 2;
+    if half < 1 { half = 1; };
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lines) {
+        let line: Str = lines[i];
+        if tf_is_del_line(line) {
+            let dels: Vec<Str> = Vec::new();
+            while i < len(lines) && tf_is_del_line(lines[i]) {
+                dels.push(lines[i]);
+                i = i + 1;
+            }
+            let adds: Vec<Str> = Vec::new();
+            while i < len(lines) && tf_is_add_line(lines[i]) {
+                adds.push(lines[i]);
+                i = i + 1;
+            }
+            let rows: i64 = len(dels);
+            if len(adds) > rows { rows = len(adds); };
+            let r: i64 = 0;
+            while r < rows {
+                let left: Str = tf_s("");
+                if r < len(dels) { left = dels[r]; };
+                let right: Str = tf_s("");
+                if r < len(adds) { right = adds[r]; };
+                out.push(tf_split_pair(half, left, right));
+                r = r + 1;
+            }
+        } else if tf_is_add_line(line) {
+            while i < len(lines) && tf_is_add_line(lines[i]) {
+                out.push(tf_split_pair(half, tf_s(""), lines[i]));
+                i = i + 1;
+            }
+        } else if tf_split_is_header(line) {
+            out.push(line);
+            i = i + 1;
+        } else {
+            let text: Str = line;
+            if tf_starts_lit(line, " ") { text = tf_sub_from(line, 1); };
+            out.push(tf_split_pair(half, text, text));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+// ---------- plugins dialog ----------
+
+struct TfPluginEntry {
+    key: Str,
+    is_tui: bool,
+    internal: bool,
+    has_id: bool,
+    id: Str,
+    target: Str,
+    status: Str,
+    has_error: bool,
+    error: Str,
+    has_error_ref: bool,
+    error_ref: Str,
+    has_version: bool,
+    version: Str,
+    outdated: bool,
+    updating: bool,
+    local: bool,
+    has_package_target: bool,
+    package_target: Str,
+}
+
+fn tf_plugin_label(entry: &TfPluginEntry) -> Str {
+    if entry.has_id { return entry.id; };
+    return entry.target;
+}
+
+fn tf_plugin_is_local_target(target: Str) -> bool {
+    if tf_starts_lit(target, "file://") { return true; };
+    if tf_starts_lit(target, "./") { return true; };
+    if tf_starts_lit(target, "../") { return true; };
+    if tf_len(target) > 0 && str_byte(target, 0) == 47 { return true; };
+    return false;
+}
+
+fn tf_is_hex_byte(c: i64) -> bool {
+    if c >= 48 && c <= 57 { return true; };
+    if c >= 97 && c <= 102 { return true; };
+    if c >= 65 && c <= 70 { return true; };
+    return false;
+}
+
+fn tf_display_version(version: Str) -> Str {
+    let length: i64 = tf_len(version);
+    if length == 40 || length == 64 {
+        let all_hex: bool = true;
+        let i: i64 = 0;
+        while i < length {
+            if !tf_is_hex_byte(str_byte(version, i as u64)) { all_hex = false; };
+            i = i + 1;
+        }
+        if all_hex { return str_sub(version, 0, 7); };
+    };
+    return version;
+}
+
+fn tf_plugin_footer(entry: &TfPluginEntry) -> TfOptStr {
+    let details: Vec<Str> = Vec::new();
+    if !str_equal(entry.status, tf_s("active")) { details.push(entry.status); };
+    if entry.local { details.push(tf_s("local")); };
+    if entry.has_version { details.push(tf_display_version(entry.version)); };
+    if entry.outdated { details.push(tf_s("update available")); };
+    if len(details) == 0 { return tf_opt_str_none(); };
+    return tf_opt_str_some(tf_join(tf_s(", "), &details));
+}
+
+fn tf_plugin_updatable(entry: &TfPluginEntry) -> bool {
+    return !entry.is_tui && entry.has_package_target && entry.outdated && !entry.updating;
+}
+
+// Stable insertion sort by label.
+fn tf_sort_entries_by_label(entries: &Vec<TfPluginEntry>) -> Vec<TfPluginEntry> {
+    let sorted: Vec<TfPluginEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        sorted.push(entries[i]);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(sorted) {
+        let j: i64 = i;
+        while j > 0 && tf_str_compare(tf_plugin_label(&sorted[j - 1]), tf_plugin_label(&sorted[j])) > 0 {
+            let tmp: TfPluginEntry = sorted[j - 1];
+            sorted[j - 1] = sorted[j];
+            sorted[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    return sorted;
+}
+
+fn tf_sort_plugin_entries(entries: &Vec<TfPluginEntry>) -> Vec<TfPluginEntry> {
+    let tui: Vec<TfPluginEntry> = Vec::new();
+    let server: Vec<TfPluginEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        if entries[i].is_tui {
+            tui.push(entries[i]);
+        } else {
+            server.push(entries[i]);
+        };
+        i = i + 1;
+    }
+    let sorted_tui: Vec<TfPluginEntry> = tf_sort_entries_by_label(&tui);
+    let sorted_server: Vec<TfPluginEntry> = tf_sort_entries_by_label(&server);
+    let out: Vec<TfPluginEntry> = Vec::new();
+    i = 0;
+    while i < len(sorted_tui) {
+        out.push(sorted_tui[i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(sorted_server) {
+        out.push(sorted_server[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tf_visible_plugin_entries(show_internal: bool, entries: &Vec<TfPluginEntry>) -> Vec<TfPluginEntry> {
+    let out: Vec<TfPluginEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        let entry: TfPluginEntry = entries[i];
+        if show_internal || !entry.internal || str_equal(entry.status, tf_s("failed")) {
+            out.push(entry);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// TfPluginInfo.source_kind: 0 Builtin, 1 Package, 2 Local, 3 Sdk.
+struct TfPluginInfo {
+    has_id: bool,
+    id: Str,
+    source_kind: i64,
+    target: Str,
+    has_version: bool,
+    version: Str,
+    outdated: bool,
+    updating: bool,
+    feat_server: bool,
+    feat_tui: bool,
+    failed: bool,
+    error: Str,
+    has_error_ref: bool,
+    error_ref: Str,
+}
+
+fn tf_plugin_entries_of_infos(infos: &Vec<TfPluginInfo>) -> Vec<TfPluginEntry> {
+    let out: Vec<TfPluginEntry> = Vec::new();
+    let ii: i64 = 0;
+    while ii < len(infos) {
+        let info: TfPluginInfo = infos[ii];
+        let target: Str = tf_s("");
+        let has_version: bool = false;
+        let version: Str = tf_s("");
+        let outdated: bool = false;
+        let updating: bool = false;
+        let has_package_target: bool = false;
+        let package_target: Str = tf_s("");
+        let local: bool = false;
+        if info.source_kind == 1 {
+            target = info.target;
+            has_version = info.has_version;
+            version = info.version;
+            outdated = info.outdated;
+            updating = info.updating;
+            has_package_target = true;
+            package_target = info.target;
+        } else if info.source_kind == 2 {
+            target = info.target;
+            local = true;
+        } else if info.source_kind == 0 {
+            target = tf_s("builtin");
+        } else {
+            target = tf_s("sdk");
+        };
+        let status: Str = tf_s("active");
+        let has_error: bool = false;
+        let error: Str = tf_s("");
+        let has_error_ref: bool = false;
+        let error_ref: Str = tf_s("");
+        if info.failed {
+            status = tf_s("failed");
+            has_error = true;
+            error = info.error;
+            has_error_ref = info.has_error_ref;
+            error_ref = info.error_ref;
+        };
+        let label: Str = target;
+        if info.has_id { label = info.id; };
+        let internal: bool = info.source_kind == 0;
+        if info.feat_tui {
+            out.push(TfPluginEntry {
+                key: str_cat(tf_s("tui:"), label),
+                is_tui: true,
+                internal: internal,
+                has_id: info.has_id,
+                id: info.id,
+                target: target,
+                status: status,
+                has_error: has_error,
+                error: error,
+                has_error_ref: false,
+                error_ref: tf_s(""),
+                has_version: false,
+                version: tf_s(""),
+                outdated: false,
+                updating: false,
+                local: local,
+                has_package_target: false,
+                package_target: tf_s(""),
+            });
+        };
+        if info.feat_server || str_equal(status, tf_s("failed")) {
+            out.push(TfPluginEntry {
+                key: str_cat(tf_s("server:"), label),
+                is_tui: false,
+                internal: internal,
+                has_id: info.has_id,
+                id: info.id,
+                target: target,
+                status: status,
+                has_error: has_error,
+                error: error,
+                has_error_ref: has_error_ref,
+                error_ref: error_ref,
+                has_version: has_version,
+                version: version,
+                outdated: outdated,
+                updating: updating,
+                local: local,
+                has_package_target: has_package_target,
+                package_target: package_target,
+            });
+        };
+        ii = ii + 1;
+    }
+    return out;
+}
+
+fn tf_builtin_plugin_entries(active: &Vec<Str>) -> Vec<TfPluginEntry> {
+    let ids: Vec<Str> = Vec::new();
+    ids.push(tf_s("opencode.diff"));
+    ids.push(tf_s("opencode.stats"));
+    ids.push(tf_s("opencode.home"));
+    ids.push(tf_s("opencode.session"));
+    ids.push(tf_s("opencode.system"));
+    let out: Vec<TfPluginEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(ids) {
+        let id: Str = ids[i];
+        if !str_equal(id, tf_s("opencode.plugins")) {
+            let status: Str = tf_s("inactive");
+            if tf_mem_str(id, active) { status = tf_s("active"); };
+            out.push(TfPluginEntry {
+                key: str_cat(tf_s("tui:"), id),
+                is_tui: true,
+                internal: true,
+                has_id: true,
+                id: id,
+                target: id,
+                status: status,
+                has_error: false,
+                error: tf_s(""),
+                has_error_ref: false,
+                error_ref: tf_s(""),
+                has_version: false,
+                version: tf_s(""),
+                outdated: false,
+                updating: false,
+                local: false,
+                has_package_target: false,
+                package_target: tf_s(""),
+            });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------- stats poster ----------
+
+struct TfActivity {
+    date: Str,
+    steps: i64,
+}
+
+struct TfStatsInput {
+    tokens: u64,
+    streak: i64,
+    active_days: i64,
+    sessions: i64,
+    activity: Vec<TfActivity>,
+    range_from_ms: u64,
+    range_to_ms: u64,
+}
+
+fn tf_trim_decimal(v: f64) -> Str {
+    let s: Str = tf_format_f1(v);
+    if tf_len(s) >= 2 && str_equal(str_sub(s, (tf_len(s) - 2) as u64, 2), tf_s(".0")) {
+        return str_sub(s, 0, (tf_len(s) - 2) as u64);
+    };
+    return s;
+}
+
+fn tf_stats_number(value: f64) -> Str {
+    let abs: f64 = value;
+    if value < 0.0 { abs = 0.0 - value; };
+    if abs >= 1000000000000.0 {
+        return str_cat(tf_trim_decimal(value / 1000000000000.0), tf_s("T"));
+    };
+    if abs >= 1000000000.0 {
+        return str_cat(tf_trim_decimal(value / 1000000000.0), tf_s("B"));
+    };
+    if abs >= 1000000.0 {
+        return str_cat(tf_trim_decimal(value / 1000000.0), tf_s("M"));
+    };
+    if abs >= 1000.0 {
+        return str_cat(tf_trim_decimal(value / 1000.0), tf_s("K"));
+    };
+    return gn_i64_str(tf_floor_i64(value + 0.5));
+}
+
+struct TfDigitRows {
+    has: bool,
+    rows: Vec<Str>,
+}
+
+fn tf_digit_pattern(c: i64) -> Str {
+    if c == 48 { return tf_s("111/101/101/101/111"); };
+    if c == 49 { return tf_s("010/110/010/010/111"); };
+    if c == 50 { return tf_s("111/001/111/100/111"); };
+    if c == 51 { return tf_s("111/001/111/001/111"); };
+    if c == 52 { return tf_s("101/101/111/001/001"); };
+    if c == 53 { return tf_s("111/100/111/001/111"); };
+    if c == 54 { return tf_s("111/100/111/101/111"); };
+    if c == 55 { return tf_s("111/001/010/010/010"); };
+    if c == 56 { return tf_s("111/101/111/101/111"); };
+    if c == 57 { return tf_s("111/101/111/001/111"); };
+    if c == 46 { return tf_s("0/0/0/0/1"); };
+    if c == 75 { return tf_s("101/110/100/110/101"); };
+    if c == 77 { return tf_s("10001/11011/10101/10001/10001"); };
+    if c == 66 { return tf_s("110/101/110/101/110"); };
+    if c == 84 { return tf_s("111/010/010/010/010"); };
+    return tf_s("");
+}
+
+fn tf_digit_rows(c: i64) -> TfDigitRows {
+    let pattern: Str = tf_digit_pattern(c);
+    if tf_len(pattern) == 0 {
+        return TfDigitRows { has: false, rows: Vec::new() };
+    };
+    return TfDigitRows { has: true, rows: tf_split(pattern, 47) };
+}
+
+struct TfBigLines {
+    has: bool,
+    lines: Vec<Str>,
+}
+
+fn tf_big_number_lines(number: Str) -> TfBigLines {
+    let letters: Vec<TfDigitRows> = Vec::new();
+    let i: i64 = 0;
+    while i < tf_len(number) {
+        let d: TfDigitRows = tf_digit_rows(str_byte(number, i as u64));
+        if !d.has { return TfBigLines { has: false, lines: Vec::new() }; };
+        letters.push(d);
+        i = i + 1;
+    }
+    let lines: Vec<Str> = Vec::new();
+    let row: i64 = 0;
+    while row < 5 {
+        let line: Str = tf_s("");
+        let li: i64 = 0;
+        while li < len(letters) {
+            if li > 0 { line = str_cat(line, tf_s("  ")); };
+            let cells: Str = letters[li].rows[row];
+            let ci: i64 = 0;
+            while ci < tf_len(cells) {
+                if str_byte(cells, ci as u64) == 49 {
+                    line = str_cat(line, tf_s("██"));
+                } else {
+                    line = str_cat(line, tf_s("  "));
+                };
+                ci = ci + 1;
+            }
+            li = li + 1;
+        }
+        lines.push(line);
+        row = row + 1;
+    }
+    return TfBigLines { has: true, lines: lines };
+}
+
+fn tf_month_short(m: i64) -> Str {
+    if m == 1 { return tf_s("Jan"); };
+    if m == 2 { return tf_s("Feb"); };
+    if m == 3 { return tf_s("Mar"); };
+    if m == 4 { return tf_s("Apr"); };
+    if m == 5 { return tf_s("May"); };
+    if m == 6 { return tf_s("Jun"); };
+    if m == 7 { return tf_s("Jul"); };
+    if m == 8 { return tf_s("Aug"); };
+    if m == 9 { return tf_s("Sep"); };
+    if m == 10 { return tf_s("Oct"); };
+    if m == 11 { return tf_s("Nov"); };
+    return tf_s("Dec");
+}
+
+fn tf_stats_dates(host: TfHost, from_ms: f64, to_ms: f64) -> Str {
+    let from: TfCivil = tf_local_civil(host, from_ms);
+    let end_ms: f64 = to_ms - 1.0;
+    if end_ms < from_ms { end_ms = from_ms; };
+    let to_c: TfCivil = tf_local_civil(host, end_ms);
+    if from.y == to_c.y && from.m == to_c.m {
+        let out: Str = str_cat(tf_month_short(from.m), tf_s(" "));
+        return str_cat(out, gn_i64_str(from.y));
+    };
+    if from.y == to_c.y {
+        let out: Str = str_cat(tf_month_short(from.m), tf_s(" – "));
+        out = str_cat(out, tf_month_short(to_c.m));
+        out = str_cat(out, tf_s(" "));
+        return str_cat(out, gn_i64_str(from.y));
+    };
+    let out: Str = str_cat(tf_month_short(from.m), tf_s(" "));
+    out = str_cat(out, gn_i64_str(from.y));
+    out = str_cat(out, tf_s(" – "));
+    out = str_cat(out, tf_month_short(to_c.m));
+    out = str_cat(out, tf_s(" "));
+    return str_cat(out, gn_i64_str(to_c.y));
+}
+
+fn tf_pad_right(text: Str, width: i64) -> Str {
+    let w: i64 = tf_text_width(text);
+    if w >= width { return text; };
+    let out: Str = text;
+    let i: i64 = 0;
+    while i < width - w {
+        out = str_cat(out, tf_s(" "));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tf_center_line(width: i64, text: Str) -> Str {
+    let w: i64 = tf_text_width(text);
+    if w >= width { return text; };
+    let left: i64 = (width - w) / 2;
+    let out: Str = tf_s("");
+    let i: i64 = 0;
+    while i < left {
+        out = str_cat(out, tf_s(" "));
+        i = i + 1;
+    }
+    out = str_cat(out, text);
+    let right: i64 = width - w - left;
+    i = 0;
+    while i < right {
+        out = str_cat(out, tf_s(" "));
+        i = i + 1;
+    }
+    return out;
+}
+
+// --- Stats_debug.activity_calendar (verbatim port) ---
+
+struct TfWeek {
+    levels: Vec<i64>,
+}
+
+struct TfMonthSpan {
+    label: Str,
+    span: i64,
+}
+
+struct TfCalendar {
+    weeks: Vec<TfWeek>,
+    months: Vec<TfMonthSpan>,
+    clipped: bool,
+}
+
+fn tf_level_of(steps: i64, levels: &Vec<i64>) -> i64 {
+    if steps == 0 { return 0; };
+    let idx: i64 = len(levels);
+    let i: i64 = 0;
+    while i < len(levels) {
+        if idx == len(levels) && levels[i] == steps { idx = i; };
+        i = i + 1;
+    }
+    let v: i64 = tf_ceil_i64(((idx + 1) as f64) / (len(levels) as f64) * 4.0);
+    if v < 1 { return 1; };
+    return v;
+}
+
+fn tf_activity_calendar(host: TfHost, activity: &Vec<TfActivity>, from_ms: f64, to_ms: f64, max_weeks: i64) -> TfCalendar {
+    let from: i64 = tf_ordinal_of_ms(host, from_ms);
+    let to_ord: i64 = tf_ordinal_of_ms(host, to_ms - 1.0);
+    let utc_day_from: i64 = ((from + 4) % 7 + 7) % 7;
+    let monday: i64 = from - ((utc_day_from + 6) % 7);
+    let total: i64 = 0;
+    if to_ms > from_ms { total = (to_ord - monday) / 7 + 1; };
+    let cap: i64 = max_weeks;
+    if cap < 1 { cap = 1; };
+    if cap > 53 { cap = 53; };
+    let count: i64 = total;
+    if cap < count { count = cap; };
+    let skip: i64 = total - count;
+    if skip < 0 { skip = 0; };
+    let start: i64 = monday + skip * 7;
+    // levels: sort_uniq of steps > 0
+    let raw_levels: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(activity) {
+        if activity[i].steps > 0 { raw_levels.push(activity[i].steps); };
+        i = i + 1;
+    }
+    let sorted_levels: Vec<i64> = Vec::new();
+    i = 0;
+    while i < len(raw_levels) {
+        sorted_levels.push(raw_levels[i]);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(sorted_levels) {
+        let j: i64 = i;
+        while j > 0 && sorted_levels[j - 1] > sorted_levels[j] {
+            let tmp: i64 = sorted_levels[j - 1];
+            sorted_levels[j - 1] = sorted_levels[j];
+            sorted_levels[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    let levels: Vec<i64> = Vec::new();
+    i = 0;
+    while i < len(sorted_levels) {
+        if len(levels) == 0 || levels[len(levels) - 1] != sorted_levels[i] {
+            levels.push(sorted_levels[i]);
+        };
+        i = i + 1;
+    }
+    let weeks: Vec<TfWeek> = Vec::new();
+    let week: i64 = 0;
+    while week < count {
+        let days: Vec<i64> = Vec::new();
+        let day: i64 = 0;
+        while day < 7 {
+            let date: i64 = start + week * 7 + day;
+            if date < from || date > to_ord {
+                days.push(-1);
+            } else {
+                let c: TfCivil = tf_civil_from_days(date);
+                let key: Str = str_cat(tf_pad_num(c.y, 4), tf_s("-"));
+                key = str_cat(key, tf_pad_num(c.m, 2));
+                key = str_cat(key, tf_s("-"));
+                key = str_cat(key, tf_pad_num(c.d, 2));
+                let steps: i64 = 0;
+                let ai: i64 = 0;
+                let found: bool = false;
+                while ai < len(activity) {
+                    if !found && str_equal(activity[ai].date, key) {
+                        steps = activity[ai].steps;
+                        found = true;
+                    };
+                    ai = ai + 1;
+                }
+                days.push(tf_level_of(steps, &levels));
+            };
+            day = day + 1;
+        }
+        weeks.push(TfWeek { levels: days });
+        week = week + 1;
+    }
+    // month labels
+    let starts: Vec<TfMonthSpan> = Vec::new();
+    let start_weeks: Vec<i64> = Vec::new();
+    let prev: Str = tf_s("");
+    week = 0;
+    while week < count {
+        let ordinal: i64 = start + week * 7 + 3;
+        if ordinal < from { ordinal = from; };
+        if ordinal > to_ord { ordinal = to_ord; };
+        let c: TfCivil = tf_civil_from_days(ordinal);
+        let label: Str = tf_month_short(c.m);
+        if week == 0 || !str_equal(label, prev) {
+            starts.push(TfMonthSpan { label: label, span: 0 });
+            start_weeks.push(week);
+            prev = label;
+        };
+        week = week + 1;
+    }
+    let months: Vec<TfMonthSpan> = Vec::new();
+    i = 0;
+    while i < len(starts) {
+        let next: i64 = count;
+        if i + 1 < len(start_weeks) { next = start_weeks[i + 1]; };
+        months.push(TfMonthSpan { label: starts[i].label, span: next - start_weeks[i] });
+        i = i + 1;
+    }
+    return TfCalendar { weeks: weeks, months: months, clipped: count < total };
+}
+
+fn tf_stats_poster_lines(host: TfHost, terminal_width: i64, terminal_height: i64, logo_lines: &Vec<Str>, stats: &TfStatsInput) -> Vec<Str> {
+    let width: i64 = terminal_width - 8;
+    if width > 110 { width = 110; };
+    if width < 12 { width = 12; };
+    let compact: bool = terminal_height < 38;
+    let from_ms: f64 = f64_from_bits(stats.range_from_ms);
+    let to_ms: f64 = f64_from_bits(stats.range_to_ms);
+    let number: Str = tf_stats_number(f64_from_bits(stats.tokens));
+    let out: Vec<Str> = Vec::new();
+    // header
+    if width < 44 {
+        out.push(tf_s("opencode / stats"));
+        out.push(tf_stats_dates(host, from_ms, to_ms));
+    } else {
+        let dates: Str = tf_stats_dates(host, from_ms, to_ms);
+        let padw: i64 = width - tf_text_width(dates);
+        if padw < 0 { padw = 0; };
+        out.push(str_cat(tf_pad_right(tf_s("opencode / stats"), padw), dates));
+    };
+    // gap
+    out.push(tf_s(""));
+    if !compact { out.push(tf_s("")); };
+    if !compact {
+        let i: i64 = 0;
+        while i < len(logo_lines) {
+            out.push(logo_lines[i]);
+            i = i + 1;
+        }
+        out.push(tf_s(""));
+        out.push(tf_s(""));
+    };
+    // large number
+    let big: TfBigLines = tf_big_number_lines(number);
+    let use_big: bool = big.has;
+    if use_big {
+        let i: i64 = 0;
+        while i < len(big.lines) {
+            if tf_text_width(big.lines[i]) > width { use_big = false; };
+            i = i + 1;
+        }
+    };
+    if use_big {
+        let i: i64 = 0;
+        while i < len(big.lines) {
+            out.push(tf_center_line(width, big.lines[i]));
+            i = i + 1;
+        }
+    } else {
+        out.push(tf_center_line(width, number));
+    };
+    out.push(tf_center_line(width, tf_s("TOKENS")));
+    out.push(tf_s(""));
+    if !compact { out.push(tf_s("")); };
+    // calendar
+    let calendar: TfCalendar = tf_activity_calendar(host, &stats.activity, from_ms, to_ms, (width - 4) / 2);
+    let months_line: Str = tf_s("    ");
+    let i: i64 = 0;
+    while i < len(calendar.months) {
+        let label: Str = calendar.months[i].label;
+        let span: i64 = calendar.months[i].span;
+        let shown: Str = tf_s("");
+        if tf_len(label) <= span * 2 { shown = label; };
+        months_line = str_cat(months_line, tf_pad_right(shown, span * 2));
+        i = i + 1;
+    }
+    out.push(tf_center_line(width, tf_trim(months_line)));
+    let day_labels: Vec<Str> = Vec::new();
+    day_labels.push(tf_s("M"));
+    day_labels.push(tf_s("T"));
+    day_labels.push(tf_s("W"));
+    day_labels.push(tf_s("T"));
+    day_labels.push(tf_s("F"));
+    day_labels.push(tf_s("S"));
+    day_labels.push(tf_s("S"));
+    let day: i64 = 0;
+    while day < 7 {
+        let row: Str = str_cat(day_labels[day], tf_s("   "));
+        let wi: i64 = 0;
+        while wi < len(calendar.weeks) {
+            let level: i64 = calendar.weeks[wi].levels[day];
+            if level < 0 {
+                row = str_cat(row, tf_s("  "));
+            } else if level == 0 {
+                row = str_cat(row, tf_s("· "));
+            } else {
+                row = str_cat(row, tf_s("■ "));
+            };
+            wi = wi + 1;
+        }
+        out.push(tf_center_line(width, row));
+        day = day + 1;
+    }
+    if calendar.clipped {
+        let note: Str = str_cat(tf_s("Your last "), gn_i64_str(len(calendar.weeks)));
+        note = str_cat(note, tf_s(" weeks"));
+        out.push(tf_center_line(width, note));
+    };
+    out.push(tf_s(""));
+    if !compact { out.push(tf_s("")); };
+    // metrics
+    let cell: i64 = width / 3;
+    if cell < 1 { cell = 1; };
+    let m0: Str = str_cat(tf_stats_number(stats.streak as f64), tf_s(" days"));
+    let m1: Str = tf_stats_number(stats.active_days as f64);
+    let m2: Str = tf_stats_number(stats.sessions as f64);
+    let values_line: Str = str_cat(tf_center_line(cell, m0), tf_center_line(cell, m1));
+    values_line = str_cat(values_line, tf_center_line(cell, m2));
+    out.push(values_line);
+    let labels_line: Str = str_cat(tf_center_line(cell, tf_s("best streak")), tf_center_line(cell, tf_s("active days")));
+    labels_line = str_cat(labels_line, tf_center_line(cell, tf_s("sessions")));
+    out.push(labels_line);
+    out.push(tf_s(""));
+    if !compact { out.push(tf_s("")); };
+    let foot_pad: i64 = width - tf_len(tf_s("opencode.ai"));
+    if foot_pad < 0 { foot_pad = 0; };
+    out.push(str_cat(tf_pad_right(tf_s(""), foot_pad), tf_s("opencode.ai")));
+    return out;
+}
+
+// --- stats_of_sessions ---
+
+struct TfSessionIn {
+    has_parent: bool,
+    time_created: i64,
+    history: Vec<TfMessage>,
+    has_loaded: bool,
+    loaded: Vec<TfMessage>,
+}
+
+fn tf_in_range(ms: i64, from_ms: f64, to_ms: f64) -> bool {
+    let f: f64 = ms as f64;
+    return f >= from_ms && f < to_ms;
+}
+
+fn tf_stats_of_sessions(host: TfHost, from_ms: f64, to_ms: f64, sessions: &Vec<TfSessionIn>) -> TfStatsInput {
+    let tokens: f64 = 0.0;
+    let activity: Vec<TfActivity> = Vec::new();
+    let counted: i64 = 0;
+    let si: i64 = 0;
+    while si < len(sessions) {
+        if !sessions[si].has_parent && tf_in_range(sessions[si].time_created, from_ms, to_ms) {
+            counted = counted + 1;
+        };
+        si = si + 1;
+    }
+    si = 0;
+    while si < len(sessions) {
+        let listed: TfSessionIn = sessions[si];
+        let history: Vec<TfMessage> = listed.history;
+        if listed.has_loaded { history = listed.loaded; };
+        let mi: i64 = 0;
+        while mi < len(history) {
+            let message: TfMessage = history[mi];
+            if message.kind == 1 && tf_in_range(message.time_created, from_ms, to_ms) {
+                let c: TfCivil = tf_local_civil(host, message.time_created as f64);
+                let day: Str = str_cat(tf_pad_num(c.y, 4), tf_s("-"));
+                day = str_cat(day, tf_pad_num(c.m, 2));
+                day = str_cat(day, tf_s("-"));
+                day = str_cat(day, tf_pad_num(c.d, 2));
+                let slot: i64 = -1;
+                let k: i64 = 0;
+                while k < len(activity) {
+                    if slot < 0 && str_equal(activity[k].date, day) { slot = k; };
+                    k = k + 1;
+                }
+                if slot < 0 {
+                    activity.push(TfActivity { date: day, steps: 1 });
+                } else {
+                    let entry: TfActivity = activity[slot];
+                    entry.steps = entry.steps + 1;
+                    activity[slot] = entry;
+                };
+                if message.has_tokens {
+                    tokens = tokens + f64_from_bits(message.tok_input);
+                    tokens = tokens + f64_from_bits(message.tok_output);
+                    tokens = tokens + f64_from_bits(message.tok_reasoning);
+                    tokens = tokens + f64_from_bits(message.tok_cache_read);
+                    tokens = tokens + f64_from_bits(message.tok_cache_write);
+                };
+            };
+            mi = mi + 1;
+        }
+        si = si + 1;
+    }
+    // sort days by date string (stable)
+    let days: Vec<TfActivity> = Vec::new();
+    let i: i64 = 0;
+    while i < len(activity) {
+        days.push(activity[i]);
+        i = i + 1;
+    }
+    i = 1;
+    while i < len(days) {
+        let j: i64 = i;
+        while j > 0 && tf_str_compare(days[j - 1].date, days[j].date) > 0 {
+            let tmp: TfActivity = days[j - 1];
+            days[j - 1] = days[j];
+            days[j] = tmp;
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    let best: i64 = 0;
+    let run: i64 = 0;
+    let has_prev: bool = false;
+    let prev: i64 = 0;
+    i = 0;
+    while i < len(days) {
+        let day: Str = days[i].date;
+        let y: i64 = tf_int_of_digits(str_sub(day, 0, 4));
+        let m: i64 = tf_int_of_digits(str_sub(day, 5, 2));
+        let d: i64 = tf_int_of_digits(str_sub(day, 8, 2));
+        let ordinal: i64 = tf_days_from_civil(y, m, d);
+        if has_prev && prev == ordinal - 1 {
+            run = run + 1;
+        } else {
+            run = 1;
+        };
+        if run > best { best = run; };
+        has_prev = true;
+        prev = ordinal;
+        i = i + 1;
+    }
+    return TfStatsInput {
+        tokens: f64_to_bits(tokens),
+        streak: best,
+        active_days: len(days),
+        sessions: counted,
+        activity: days,
+        range_from_ms: f64_to_bits(from_ms),
+        range_to_ms: f64_to_bits(to_ms),
+    };
+}
+
+// ---------- home update notification ----------
+
+// kind: 0 Available, 1 Installed.
+struct TfUpdateNotification {
+    kind: i64,
+    version: Str,
+    remote: bool,
+}
+
+fn tf_update_notification_text(notification: &TfUpdateNotification) -> TfOptStr {
+    if notification.remote {
+        if notification.kind == 0 {
+            return tf_opt_str_some(tf_s("remote server update available"));
+        };
+        return tf_opt_str_none();
+    };
+    if notification.kind == 0 {
+        return tf_opt_str_some(str_cat(tf_s("/update to install v"), notification.version));
+    };
+    return tf_opt_str_some(str_cat(tf_s("/exit restart to use v"), notification.version));
+}
+
+// ---------- embedded terminal screen ----------
+
+struct TfCell {
+    text: Str,
+    sgr: Str,
+}
+
+struct TfVtRow {
+    cells: Vec<TfCell>,
+}
+
+struct TfVt {
+    cols: i64,
+    rows: i64,
+    grid: Vec<TfVtRow>,
+    cx: i64,
+    cy: i64,
+    scrollback: Vec<Str>,
+    pending: Str,
+    sgr: Str,
+    has_title: bool,
+    title: Str,
+    has_palette: bool,
+    palette: Vec<TtColor>,
+    has_fg: bool,
+    fg: TtColor,
+    has_bg: bool,
+    bg: TtColor,
+    responses: Vec<Str>,
+}
+
+fn tf_blank_row(cols: i64) -> TfVtRow {
+    let cells: Vec<TfCell> = Vec::new();
+    let i: i64 = 0;
+    while i < cols {
+        cells.push(TfCell { text: tf_s(" "), sgr: tf_s("") });
+        i = i + 1;
+    }
+    return TfVtRow { cells: cells };
+}
+
+fn tf_vt_create(cols0: i64, rows0: i64) -> TfVt {
+    let cols: i64 = cols0;
+    if cols < 1 { cols = 1; };
+    let rows: i64 = rows0;
+    if rows < 1 { rows = 1; };
+    let grid: Vec<TfVtRow> = Vec::new();
+    let y: i64 = 0;
+    while y < rows {
+        grid.push(tf_blank_row(cols));
+        y = y + 1;
+    }
+    return TfVt {
+        cols: cols,
+        rows: rows,
+        grid: grid,
+        cx: 0,
+        cy: 0,
+        scrollback: Vec::new(),
+        pending: tf_s(""),
+        sgr: tf_s(""),
+        has_title: false,
+        title: tf_s(""),
+        has_palette: false,
+        palette: Vec::new(),
+        has_fg: false,
+        fg: tt_rgb(0, 0, 0),
+        has_bg: false,
+        bg: tt_rgb(0, 0, 0),
+        responses: Vec::new(),
+    };
+}
+
+fn tf_vt_resize(vt: TfVt, cols0: i64, rows0: i64) -> TfVt {
+    let cols: i64 = cols0;
+    if cols < 1 { cols = 1; };
+    let rows: i64 = rows0;
+    if rows < 1 { rows = 1; };
+    let grid: Vec<TfVtRow> = Vec::new();
+    let y: i64 = 0;
+    while y < rows {
+        let cells: Vec<TfCell> = Vec::new();
+        let x: i64 = 0;
+        while x < cols {
+            if y < vt.rows && x < vt.cols {
+                cells.push(vt.grid[y].cells[x]);
+            } else {
+                cells.push(TfCell { text: tf_s(" "), sgr: tf_s("") });
+            };
+            x = x + 1;
+        }
+        grid.push(TfVtRow { cells: cells });
+        y = y + 1;
+    }
+    vt.cols = cols;
+    vt.rows = rows;
+    vt.grid = grid;
+    if vt.cx > cols - 1 { vt.cx = cols - 1; };
+    if vt.cy > rows - 1 { vt.cy = rows - 1; };
+    return vt;
+}
+
+fn tf_vt_set_cell(vt: TfVt, x: i64, y: i64, cell: TfCell) -> TfVt {
+    let row: TfVtRow = vt.grid[y];
+    row.cells[x] = cell;
+    vt.grid[y] = row;
+    return vt;
+}
+
+fn tf_vt_scroll_up(vt: TfVt) -> TfVt {
+    let top: Str = tf_s("");
+    let x: i64 = 0;
+    while x < vt.cols {
+        top = str_cat(top, vt.grid[0].cells[x].text);
+        x = x + 1;
+    }
+    vt.scrollback.push(top);
+    if len(vt.scrollback) > 1000 {
+        let kept: Vec<Str> = Vec::new();
+        let start: i64 = len(vt.scrollback) - 1000;
+        let i: i64 = start;
+        while i < len(vt.scrollback) {
+            kept.push(vt.scrollback[i]);
+            i = i + 1;
+        }
+        vt.scrollback = kept;
+    };
+    let y: i64 = 0;
+    while y < vt.rows - 1 {
+        vt.grid[y] = vt.grid[y + 1];
+        y = y + 1;
+    }
+    vt.grid[vt.rows - 1] = tf_blank_row(vt.cols);
+    return vt;
+}
+
+fn tf_vt_newline(vt: TfVt) -> TfVt {
+    if vt.cy >= vt.rows - 1 {
+        return tf_vt_scroll_up(vt);
+    };
+    vt.cy = vt.cy + 1;
+    return vt;
+}
+
+fn tf_vt_put(vt: TfVt, text: Str) -> TfVt {
+    let width: i64 = tf_text_width(text);
+    if width < 1 { width = 1; };
+    if vt.cx + width > vt.cols {
+        vt.cx = 0;
+        vt = tf_vt_newline(vt);
+    };
+    vt = tf_vt_set_cell(vt, vt.cx, vt.cy, TfCell { text: text, sgr: vt.sgr });
+    let i: i64 = 1;
+    while i < width {
+        if vt.cx + i < vt.cols {
+            vt = tf_vt_set_cell(vt, vt.cx + i, vt.cy, TfCell { text: tf_s(""), sgr: vt.sgr });
+        };
+        i = i + 1;
+    }
+    vt.cx = vt.cx + width;
+    if vt.cx >= vt.cols {
+        vt.cx = 0;
+        vt = tf_vt_newline(vt);
+    };
+    return vt;
+}
+
+fn tf_vt_erase_line(vt: TfVt, from: i64, to: i64) -> TfVt {
+    let lo: i64 = from;
+    if lo < 0 { lo = 0; };
+    let hi: i64 = to;
+    if hi > vt.cols - 1 { hi = vt.cols - 1; };
+    let x: i64 = lo;
+    while x <= hi {
+        vt = tf_vt_set_cell(vt, x, vt.cy, TfCell { text: tf_s(" "), sgr: tf_s("") });
+        x = x + 1;
+    }
+    return vt;
+}
+
+fn tf_vt_csi_nums(params: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    if tf_len(params) == 0 { return out; };
+    let parts: Vec<Str> = tf_split(params, 59);
+    let i: i64 = 0;
+    while i < len(parts) {
+        let p: Str = parts[i];
+        let digits: Str = tf_s("");
+        let k: i64 = 0;
+        while k < tf_len(p) {
+            let c: i64 = str_byte(p, k as u64);
+            if c >= 48 && c <= 57 {
+                digits = str_cat(digits, str_sub(p, k as u64, 1));
+            };
+            k = k + 1;
+        }
+        if tf_len(digits) == 0 {
+            out.push(0);
+        } else {
+            out.push(tf_int_of_digits(digits));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tf_vt_arg(nums: &Vec<i64>, index: i64, default: i64) -> i64 {
+    if index < len(nums) && nums[index] > 0 { return nums[index]; };
+    return default;
+}
+
+fn tf_vt_csi_j(vt: TfVt, nums: &Vec<i64>) -> TfVt {
+    let mode: i64 = tf_vt_arg(nums, 0, 0);
+    if mode == 0 {
+        vt = tf_vt_erase_line(vt, vt.cx, vt.cols - 1);
+        let y: i64 = vt.cy + 1;
+        while y < vt.rows {
+            vt.grid[y] = tf_blank_row(vt.cols);
+            y = y + 1;
+        }
+        return vt;
+    };
+    if mode == 1 {
+        vt = tf_vt_erase_line(vt, 0, vt.cx);
+        let y: i64 = 0;
+        while y < vt.cy {
+            vt.grid[y] = tf_blank_row(vt.cols);
+            y = y + 1;
+        }
+        return vt;
+    };
+    let y: i64 = 0;
+    while y < vt.rows {
+        vt.grid[y] = tf_blank_row(vt.cols);
+        y = y + 1;
+    }
+    vt.scrollback = Vec::new();
+    return vt;
+}
+
+fn tf_vt_csi_insert_lines(vt: TfVt, n: i64) -> TfVt {
+    let t: i64 = 0;
+    while t < n {
+        let y: i64 = vt.rows - 1;
+        while y > vt.cy {
+            vt.grid[y] = vt.grid[y - 1];
+            y = y - 1;
+        }
+        vt.grid[vt.cy] = tf_blank_row(vt.cols);
+        t = t + 1;
+    }
+    return vt;
+}
+
+fn tf_vt_csi_delete_lines(vt: TfVt, n: i64) -> TfVt {
+    let t: i64 = 0;
+    while t < n {
+        let y: i64 = vt.cy;
+        while y < vt.rows - 1 {
+            vt.grid[y] = vt.grid[y + 1];
+            y = y + 1;
+        }
+        vt.grid[vt.rows - 1] = tf_blank_row(vt.cols);
+        t = t + 1;
+    }
+    return vt;
+}
+
+fn tf_vt_csi_delete_chars(vt: TfVt, n: i64) -> TfVt {
+    let x: i64 = vt.cx;
+    while x < vt.cols {
+        if x + n < vt.cols {
+            let cell: TfCell = vt.grid[vt.cy].cells[x + n];
+            vt = tf_vt_set_cell(vt, x, vt.cy, cell);
+        } else {
+            vt = tf_vt_set_cell(vt, x, vt.cy, TfCell { text: tf_s(" "), sgr: tf_s("") });
+        };
+        x = x + 1;
+    }
+    return vt;
+}
+
+fn tf_vt_csi_insert_chars(vt: TfVt, n: i64) -> TfVt {
+    let x: i64 = vt.cols - 1;
+    while x >= vt.cx {
+        if x - n >= vt.cx {
+            let cell: TfCell = vt.grid[vt.cy].cells[x - n];
+            vt = tf_vt_set_cell(vt, x, vt.cy, cell);
+        } else {
+            vt = tf_vt_set_cell(vt, x, vt.cy, TfCell { text: tf_s(" "), sgr: tf_s("") });
+        };
+        x = x - 1;
+    }
+    return vt;
+}
+
+fn tf_vt_csi_cursor(vt: TfVt, nums: &Vec<i64>, final: i64) -> TfVt {
+    if final == 65 {
+        vt.cy = vt.cy - tf_vt_arg(nums, 0, 1);
+        if vt.cy < 0 { vt.cy = 0; };
+        return vt;
+    };
+    if final == 66 {
+        vt.cy = vt.cy + tf_vt_arg(nums, 0, 1);
+        if vt.cy > vt.rows - 1 { vt.cy = vt.rows - 1; };
+        return vt;
+    };
+    if final == 67 {
+        vt.cx = vt.cx + tf_vt_arg(nums, 0, 1);
+        if vt.cx > vt.cols - 1 { vt.cx = vt.cols - 1; };
+        return vt;
+    };
+    if final == 68 {
+        vt.cx = vt.cx - tf_vt_arg(nums, 0, 1);
+        if vt.cx < 0 { vt.cx = 0; };
+        return vt;
+    };
+    if final == 69 {
+        vt.cy = vt.cy + tf_vt_arg(nums, 0, 1);
+        if vt.cy > vt.rows - 1 { vt.cy = vt.rows - 1; };
+        vt.cx = 0;
+        return vt;
+    };
+    if final == 70 {
+        vt.cy = vt.cy - tf_vt_arg(nums, 0, 1);
+        if vt.cy < 0 { vt.cy = 0; };
+        vt.cx = 0;
+        return vt;
+    };
+    if final == 71 || final == 96 {
+        vt.cx = tf_vt_arg(nums, 0, 1) - 1;
+        if vt.cx > vt.cols - 1 { vt.cx = vt.cols - 1; };
+        return vt;
+    };
+    if final == 72 || final == 102 {
+        vt.cy = tf_vt_arg(nums, 0, 1) - 1;
+        if vt.cy > vt.rows - 1 { vt.cy = vt.rows - 1; };
+        vt.cx = tf_vt_arg(nums, 1, 1) - 1;
+        if vt.cx > vt.cols - 1 { vt.cx = vt.cols - 1; };
+        return vt;
+    };
+    if final == 100 {
+        vt.cy = tf_vt_arg(nums, 0, 1) - 1;
+        if vt.cy > vt.rows - 1 { vt.cy = vt.rows - 1; };
+        return vt;
+    };
+    return vt;
+}
+
+fn tf_vt_csi_erase(vt: TfVt, nums: &Vec<i64>, final: i64) -> TfVt {
+    if final == 74 { return tf_vt_csi_j(vt, nums); };
+    if final == 75 {
+        let mode: i64 = tf_vt_arg(nums, 0, 0);
+        if mode == 0 { return tf_vt_erase_line(vt, vt.cx, vt.cols - 1); };
+        if mode == 1 { return tf_vt_erase_line(vt, 0, vt.cx); };
+        return tf_vt_erase_line(vt, 0, vt.cols - 1);
+    };
+    if final == 88 { return tf_vt_erase_line(vt, vt.cx, vt.cx + tf_vt_arg(nums, 0, 1) - 1); };
+    return vt;
+}
+
+fn tf_vt_csi_edit(vt: TfVt, nums: &Vec<i64>, params: Str, final: i64) -> TfVt {
+    if final == 76 { return tf_vt_csi_insert_lines(vt, tf_vt_arg(nums, 0, 1)); };
+    if final == 77 { return tf_vt_csi_delete_lines(vt, tf_vt_arg(nums, 0, 1)); };
+    if final == 80 { return tf_vt_csi_delete_chars(vt, tf_vt_arg(nums, 0, 1)); };
+    if final == 64 { return tf_vt_csi_insert_chars(vt, tf_vt_arg(nums, 0, 1)); };
+    if final == 83 {
+        let t: i64 = 0;
+        let n: i64 = tf_vt_arg(nums, 0, 1);
+        while t < n {
+            vt = tf_vt_scroll_up(vt);
+            t = t + 1;
+        }
+        return vt;
+    };
+    if final == 109 {
+        if tf_len(params) == 0 || str_equal(params, tf_s("0")) {
+            vt.sgr = tf_s("");
+        } else if tf_len(vt.sgr) == 0 {
+            vt.sgr = params;
+        } else {
+            vt.sgr = str_cat(str_cat(vt.sgr, tf_s(";")), params);
+        };
+        return vt;
+    };
+    return vt;
+}
+
+fn tf_vt_csi(vt: TfVt, params: Str, final: i64) -> TfVt {
+    let nums: Vec<i64> = tf_vt_csi_nums(params);
+    if final == 65 || final == 66 || final == 67 || final == 68 || final == 69 || final == 70 || final == 71 || final == 96 || final == 72 || final == 102 || final == 100 {
+        return tf_vt_csi_cursor(vt, &nums, final);
+    };
+    if final == 74 || final == 75 || final == 88 {
+        return tf_vt_csi_erase(vt, &nums, final);
+    };
+    return tf_vt_csi_edit(vt, &nums, params, final);
+}
+
+fn tf_utf8_length(first: i64) -> i64 {
+    if first < 128 { return 1; };
+    if first >= 240 { return 4; };
+    if first >= 224 { return 3; };
+    if first >= 192 { return 2; };
+    return 1;
+}
+
+struct TfColorOpt {
+    has: bool,
+    color: TtColor,
+}
+
+fn tf_vt_scale(value: i64, digits: i64) -> i64 {
+    let max: i64 = (1 << ((4 * digits) as u64)) - 1;
+    return value * 255 / max;
+}
+
+fn tf_vt_hex(text: Str) -> TfParseI {
+    let s: Str = str_cat(tf_s("0x"), text);
+    return tf_int_of_string_opt(s);
+}
+
+fn tf_vt_parse_color(spec: Str) -> TfColorOpt {
+    let none: TfColorOpt = TfColorOpt { has: false, color: tt_rgb(0, 0, 0) };
+    if tf_len(spec) > 1 && str_byte(spec, 0) == 35 {
+        let body: Str = tf_sub_from(spec, 1);
+        let n: i64 = tf_len(body);
+        if n % 3 == 0 && n >= 3 && n <= 12 {
+            let digits: i64 = n / 3;
+            let r: TfParseI = tf_vt_hex(str_sub(body, 0, digits as u64));
+            let g: TfParseI = tf_vt_hex(str_sub(body, digits as u64, digits as u64));
+            let b: TfParseI = tf_vt_hex(str_sub(body, (2 * digits) as u64, digits as u64));
+            if r.ok && g.ok && b.ok {
+                return TfColorOpt {
+                    has: true,
+                    color: tt_rgb(tf_vt_scale(r.value, digits), tf_vt_scale(g.value, digits), tf_vt_scale(b.value, digits)),
+                };
+            };
+        };
+        return none;
+    };
+    if tf_len(spec) > 4 && str_equal(str_sub(spec, 0, 4), tf_s("rgb:")) {
+        let parts: Vec<Str> = tf_split(tf_sub_from(spec, 4), 47);
+        if len(parts) == 3 {
+            let r: TfParseI = tf_vt_hex(parts[0]);
+            let g: TfParseI = tf_vt_hex(parts[1]);
+            let b: TfParseI = tf_vt_hex(parts[2]);
+            if r.ok && g.ok && b.ok {
+                return TfColorOpt {
+                    has: true,
+                    color: tt_rgb(tf_vt_scale(r.value, tf_len(parts[0])), tf_vt_scale(g.value, tf_len(parts[1])), tf_vt_scale(b.value, tf_len(parts[2]))),
+                };
+            };
+        };
+        return none;
+    };
+    return none;
+}
+
+fn tf_vt_color_reply(code: i64, has_index: bool, index: i64, color: TtColor) -> Str {
+    let out: Str = str_cat(str_cat(tf_esc_str(), tf_s("]")), gn_i64_str(code));
+    out = str_cat(out, tf_s(";"));
+    if has_index {
+        out = str_cat(out, gn_i64_str(index));
+        out = str_cat(out, tf_s(";"));
+    };
+    out = str_cat(out, tf_s("rgb:"));
+    let r: Str = tf_hex2(tt_clamp_channel(color.r));
+    let g: Str = tf_hex2(tt_clamp_channel(color.g));
+    let b: Str = tf_hex2(tt_clamp_channel(color.b));
+    out = str_cat(out, r);
+    out = str_cat(out, r);
+    out = str_cat(out, tf_s("/"));
+    out = str_cat(out, g);
+    out = str_cat(out, g);
+    out = str_cat(out, tf_s("/"));
+    out = str_cat(out, b);
+    out = str_cat(out, b);
+    out = str_cat(out, str_cat(tf_esc_str(), tf_s("\\")));
+    return out;
+}
+
+fn tf_vt_osc4(vt: TfVt, parts: &Vec<Str>) -> TfVt {
+    if !vt.has_palette {
+        let palette: Vec<TtColor> = Vec::new();
+        let i: i64 = 0;
+        while i < 16 {
+            palette.push(tt_rgb(0, 0, 0));
+            i = i + 1;
+        }
+        vt.palette = palette;
+        vt.has_palette = true;
+    };
+    let i: i64 = 1;
+    while i + 1 < len(parts) {
+        let parsed: TfParseI = tf_int_of_string_opt(parts[i]);
+        let spec: Str = parts[i + 1];
+        if parsed.ok && parsed.value >= 0 && parsed.value < 16 {
+            let index: i64 = parsed.value;
+            if str_equal(spec, tf_s("?")) {
+                vt.responses.push(tf_vt_color_reply(4, true, index, vt.palette[index]));
+            } else {
+                let color: TfColorOpt = tf_vt_parse_color(spec);
+                if color.has {
+                    vt.palette[index] = color.color;
+                };
+            };
+        };
+        i = i + 2;
+    }
+    return vt;
+}
+
+fn tf_vt_osc(vt: TfVt, body: Str) -> TfVt {
+    let parts: Vec<Str> = tf_split(body, 59);
+    if len(parts) == 0 { return vt; };
+    let head: Str = parts[0];
+    if str_equal(head, tf_s("0")) || str_equal(head, tf_s("2")) {
+        let rest: Vec<Str> = Vec::new();
+        let i: i64 = 1;
+        while i < len(parts) {
+            rest.push(parts[i]);
+            i = i + 1;
+        }
+        let title: Str = tf_join(tf_s(";"), &rest);
+        if tf_len(title) > 0 {
+            vt.has_title = true;
+            vt.title = title;
+        };
+        return vt;
+    };
+    if str_equal(head, tf_s("4")) {
+        return tf_vt_osc4(vt, &parts);
+    };
+    if (str_equal(head, tf_s("10")) || str_equal(head, tf_s("11"))) && len(parts) >= 2 {
+        let is_fg: bool = str_equal(head, tf_s("10"));
+        let spec: Str = parts[1];
+        if str_equal(spec, tf_s("?")) {
+            if is_fg && vt.has_fg {
+                vt.responses.push(tf_vt_color_reply(10, false, 0, vt.fg));
+            };
+            if !is_fg && vt.has_bg {
+                vt.responses.push(tf_vt_color_reply(11, false, 0, vt.bg));
+            };
+        } else {
+            let color: TfColorOpt = tf_vt_parse_color(spec);
+            if color.has {
+                if is_fg {
+                    vt.has_fg = true;
+                    vt.fg = color.color;
+                } else {
+                    vt.has_bg = true;
+                    vt.bg = color.color;
+                };
+            };
+        };
+        return vt;
+    };
+    if str_equal(head, tf_s("104")) {
+        if len(parts) == 1 {
+            vt.has_palette = false;
+            vt.palette = Vec::new();
+            return vt;
+        };
+        if vt.has_palette {
+            let i: i64 = 1;
+            while i < len(parts) {
+                let parsed: TfParseI = tf_int_of_string_opt(parts[i]);
+                if parsed.ok && parsed.value >= 0 && parsed.value < 16 {
+                    vt.palette[parsed.value] = tt_rgb(0, 0, 0);
+                };
+                i = i + 1;
+            }
+        };
+        return vt;
+    };
+    if str_equal(head, tf_s("110")) && len(parts) == 1 {
+        vt.has_fg = false;
+        return vt;
+    };
+    if str_equal(head, tf_s("111")) && len(parts) == 1 {
+        vt.has_bg = false;
+        return vt;
+    };
+    return vt;
+}
+
+fn tf_clone_colors(colors: &Vec<TtColor>) -> Vec<TtColor> {
+    let out: Vec<TtColor> = Vec::new();
+    let i: i64 = 0;
+    while i < len(colors) {
+        out.push(colors[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tf_vt_apply_theme_palette(vt: TfVt, palette: &TtPalette) -> TfVt {
+    vt.has_palette = true;
+    vt.palette = tf_clone_colors(&palette.ansi16);
+    vt.has_fg = true;
+    vt.fg = palette.foreground;
+    vt.has_bg = true;
+    vt.bg = palette.background;
+    return vt;
+}
+
+struct TfVtPaletteResult {
+    has: bool,
+    palette: TtPalette,
+}
+
+fn tf_vt_palette(vt: &TfVt) -> TfVtPaletteResult {
+    if vt.has_palette && vt.has_fg && vt.has_bg {
+        return TfVtPaletteResult {
+            has: true,
+            palette: TtPalette { ansi16: tf_clone_colors(&vt.palette), foreground: vt.fg, background: vt.bg },
+        };
+    };
+    return TfVtPaletteResult {
+        has: false,
+        palette: TtPalette { ansi16: Vec::new(), foreground: tt_rgb(0, 0, 0), background: tt_rgb(0, 0, 0) },
+    };
+}
+
+struct TfDrainResult {
+    vt: TfVt,
+    text: Str,
+}
+
+fn tf_vt_drain_responses(vt: TfVt) -> TfDrainResult {
+    let text: Str = tf_join(tf_s(""), &vt.responses);
+    vt.responses = Vec::new();
+    return TfDrainResult { vt: vt, text: text };
+}
+
+struct TfFeedStep {
+    vt: TfVt,
+    next: i64,
+    pending: Str,
+    has_pending: bool,
+}
+
+// ESC [ ... : CSI dispatch or pending.
+fn tf_vt_feed_csi(vt: TfVt, text: Str, i: i64) -> TfFeedStep {
+    let n: i64 = tf_len(text);
+    let j: i64 = i + 2;
+    while j < n {
+        let c: i64 = str_byte(text, j as u64);
+        if c >= 64 && c <= 126 {
+            let params: Str = str_sub(text, (i + 2) as u64, (j - i - 2) as u64);
+            let vt2: TfVt = tf_vt_csi(vt, params, c);
+            return TfFeedStep { vt: vt2, next: j + 1, pending: tf_s(""), has_pending: false };
+        };
+        j = j + 1;
+    }
+    return TfFeedStep { vt: vt, next: n, pending: str_sub(text, i as u64, (n - i) as u64), has_pending: true };
+}
+
+// ESC ] / P / X / ^ / _ string sequences: BEL or ST terminated.
+fn tf_vt_feed_string(vt: TfVt, text: Str, i: i64) -> TfFeedStep {
+    let n: i64 = tf_len(text);
+    let j: i64 = i + 2;
+    while j < n {
+        let c: i64 = str_byte(text, j as u64);
+        if c == 7 {
+            if str_byte(text, (i + 1) as u64) == 93 {
+                let body_len: i64 = j - i - 2;
+                if body_len < 0 { body_len = 0; };
+                vt = tf_vt_osc(vt, str_sub(text, (i + 2) as u64, body_len as u64));
+            };
+            return TfFeedStep { vt: vt, next: j + 1, pending: tf_s(""), has_pending: false };
+        };
+        if c == 27 && j + 1 < n && str_byte(text, (j + 1) as u64) == 92 {
+            if str_byte(text, (i + 1) as u64) == 93 {
+                let body_len: i64 = j - i - 2;
+                if body_len < 0 { body_len = 0; };
+                vt = tf_vt_osc(vt, str_sub(text, (i + 2) as u64, body_len as u64));
+            };
+            return TfFeedStep { vt: vt, next: j + 2, pending: tf_s(""), has_pending: false };
+        };
+        j = j + 1;
+    }
+    return TfFeedStep { vt: vt, next: n, pending: str_sub(text, i as u64, (n - i) as u64), has_pending: true };
+}
+
+fn tf_vt_ris(vt: TfVt) -> TfVt {
+    let y: i64 = 0;
+    while y < vt.rows {
+        vt.grid[y] = tf_blank_row(vt.cols);
+        y = y + 1;
+    }
+    vt.cx = 0;
+    vt.cy = 0;
+    vt.scrollback = Vec::new();
+    vt.sgr = tf_s("");
+    vt.has_palette = false;
+    vt.palette = Vec::new();
+    vt.has_fg = false;
+    vt.has_bg = false;
+    return vt;
+}
+
+fn tf_vt_feed_escape_simple(vt: TfVt, next_c: i64) -> TfVt {
+    if next_c == 99 { return tf_vt_ris(vt); };
+    if next_c == 68 { return tf_vt_newline(vt); };
+    if next_c == 69 {
+        vt.cx = 0;
+        return tf_vt_newline(vt);
+    };
+    if next_c == 77 {
+        vt.cy = vt.cy - 1;
+        if vt.cy < 0 { vt.cy = 0; };
+        return vt;
+    };
+    return vt;
+}
+
+fn tf_vt_feed_escape(vt: TfVt, text: Str, i: i64) -> TfFeedStep {
+    let n: i64 = tf_len(text);
+    let next_c: i64 = str_byte(text, (i + 1) as u64);
+    if next_c == 91 { return tf_vt_feed_csi(vt, text, i); };
+    if next_c == 93 || next_c == 80 || next_c == 88 || next_c == 94 || next_c == 95 {
+        return tf_vt_feed_string(vt, text, i);
+    };
+    if next_c == 40 || next_c == 41 || next_c == 42 || next_c == 43 || next_c == 45 || next_c == 46 || next_c == 47 || next_c == 35 {
+        if i + 2 >= n {
+            return TfFeedStep { vt: vt, next: n, pending: str_sub(text, i as u64, (n - i) as u64), has_pending: true };
+        };
+        return TfFeedStep { vt: vt, next: i + 3, pending: tf_s(""), has_pending: false };
+    };
+    let vt2: TfVt = tf_vt_feed_escape_simple(vt, next_c);
+    return TfFeedStep { vt: vt2, next: i + 2, pending: tf_s(""), has_pending: false };
+}
+
+fn tf_vt_feed(vt: TfVt, input: Str) -> TfVt {
+    let text: Str = str_cat(vt.pending, input);
+    vt.pending = tf_s("");
+    let n: i64 = tf_len(text);
+    let i: i64 = 0;
+    while i < n {
+        let c: i64 = str_byte(text, i as u64);
+        if c == 27 {
+            if i + 1 >= n {
+                vt.pending = str_sub(text, i as u64, (n - i) as u64);
+                i = n;
+            } else {
+                let step: TfFeedStep = tf_vt_feed_escape(vt, text, i);
+                vt = step.vt;
+                if step.has_pending { vt.pending = step.pending; };
+                i = step.next;
+            };
+        } else if c == 13 {
+            vt.cx = 0;
+            i = i + 1;
+        } else if c == 10 || c == 11 || c == 12 {
+            vt = tf_vt_newline(vt);
+            i = i + 1;
+        } else if c == 8 {
+            vt.cx = vt.cx - 1;
+            if vt.cx < 0 { vt.cx = 0; };
+            i = i + 1;
+        } else if c == 9 {
+            vt.cx = ((vt.cx / 8) + 1) * 8;
+            if vt.cx > vt.cols - 1 { vt.cx = vt.cols - 1; };
+            i = i + 1;
+        } else if c < 32 || c == 127 {
+            i = i + 1;
+        } else {
+            let length: i64 = tf_utf8_length(c);
+            if i + length > n {
+                vt.pending = str_sub(text, i as u64, (n - i) as u64);
+                i = n;
+            } else {
+                vt = tf_vt_put(vt, str_sub(text, i as u64, length as u64));
+                i = i + length;
+            };
+        };
+    }
+    return vt;
+}
+
+fn tf_vt_row_plain(vt: &TfVt, y: i64) -> Str {
+    let line: Str = tf_s("");
+    let x: i64 = 0;
+    while x < vt.cols {
+        line = str_cat(line, vt.grid[y].cells[x].text);
+        x = x + 1;
+    }
+    return line;
+}
+
+fn tf_vt_trimmed_len(line: Str) -> i64 {
+    let i: i64 = tf_len(line);
+    while i > 0 && str_byte(line, (i - 1) as u64) == 32 {
+        i = i - 1;
+    }
+    return i;
+}
+
+fn tf_vt_lines(vt: &TfVt) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let y: i64 = 0;
+    while y < vt.rows {
+        let line: Str = tf_vt_row_plain(vt, y);
+        out.push(str_sub(line, 0, tf_vt_trimmed_len(line) as u64));
+        y = y + 1;
+    }
+    return out;
+}
+
+fn tf_vt_title(vt: &TfVt) -> TfOptStr {
+    if vt.has_title { return tf_opt_str_some(vt.title); };
+    return tf_opt_str_none();
+}
+
+fn tf_vt_styled_lines(vt: &TfVt) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let y: i64 = 0;
+    while y < vt.rows {
+        let buf: Str = tf_s("");
+        let current: Str = tf_s("");
+        let x: i64 = 0;
+        while x < vt.cols {
+            let cell: TfCell = vt.grid[y].cells[x];
+            if !str_equal(cell.sgr, current) {
+                if tf_len(cell.sgr) == 0 {
+                    buf = str_cat(buf, str_cat(tf_esc_str(), tf_s("[0m")));
+                } else {
+                    buf = str_cat(buf, str_cat(tf_esc_str(), tf_s("[0;")));
+                    buf = str_cat(buf, cell.sgr);
+                    buf = str_cat(buf, tf_s("m"));
+                };
+                current = cell.sgr;
+            };
+            buf = str_cat(buf, cell.text);
+            x = x + 1;
+        }
+        if tf_len(current) > 0 { buf = str_cat(buf, str_cat(tf_esc_str(), tf_s("[0m"))); };
+        let plain: Str = tf_vt_row_plain(vt, y);
+        if tf_vt_trimmed_len(plain) == 0 {
+            out.push(tf_s(""));
+        } else {
+            out.push(buf);
+        };
+        y = y + 1;
+    }
+    return out;
+}
+
+fn tf_sgr_truecolor(prefix: Str, color: TtColor) -> Str {
+    let out: Str = str_cat(prefix, tf_s(";2;"));
+    out = str_cat(out, gn_i64_str(tt_clamp_channel(color.r)));
+    out = str_cat(out, tf_s(";"));
+    out = str_cat(out, gn_i64_str(tt_clamp_channel(color.g)));
+    out = str_cat(out, tf_s(";"));
+    out = str_cat(out, gn_i64_str(tt_clamp_channel(color.b)));
+    return out;
+}
+
+fn tf_sgr_params(sgr: Str) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    if tf_len(sgr) == 0 { return out; };
+    let parts: Vec<Str> = tf_split(sgr, 59);
+    let i: i64 = 0;
+    while i < len(parts) {
+        if tf_len(parts[i]) == 0 {
+            out.push(0);
+        } else {
+            let parsed: TfParseI = tf_int_of_string_opt(parts[i]);
+            if parsed.ok {
+                out.push(parsed.value);
+            } else {
+                out.push(0);
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tf_sgr_through_palette(palette: &Vec<TtColor>, fg: TtColor, bg: TtColor, sgr: Str) -> Str {
+    let params: Vec<i64> = tf_sgr_params(sgr);
+    let out_parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(params) {
+        let n: i64 = params[i];
+        if n >= 30 && n <= 37 {
+            out_parts.push(tf_sgr_truecolor(tf_s("38"), palette[n - 30]));
+            i = i + 1;
+        } else if n >= 90 && n <= 97 {
+            out_parts.push(tf_sgr_truecolor(tf_s("38"), palette[n - 90 + 8]));
+            i = i + 1;
+        } else if n >= 40 && n <= 47 {
+            out_parts.push(tf_sgr_truecolor(tf_s("48"), palette[n - 40]));
+            i = i + 1;
+        } else if n >= 100 && n <= 107 {
+            out_parts.push(tf_sgr_truecolor(tf_s("48"), palette[n - 100 + 8]));
+            i = i + 1;
+        } else if n == 38 && i + 2 < len(params) && params[i + 1] == 5 && params[i + 2] < 16 {
+            out_parts.push(tf_sgr_truecolor(tf_s("38"), palette[params[i + 2]]));
+            i = i + 3;
+        } else if n == 48 && i + 2 < len(params) && params[i + 1] == 5 && params[i + 2] < 16 {
+            out_parts.push(tf_sgr_truecolor(tf_s("48"), palette[params[i + 2]]));
+            i = i + 3;
+        } else if n == 38 && i + 2 < len(params) && params[i + 1] == 5 {
+            let p: Str = str_cat(tf_s("38;5;"), gn_i64_str(params[i + 2]));
+            out_parts.push(p);
+            i = i + 3;
+        } else if n == 48 && i + 2 < len(params) && params[i + 1] == 5 {
+            let p: Str = str_cat(tf_s("48;5;"), gn_i64_str(params[i + 2]));
+            out_parts.push(p);
+            i = i + 3;
+        } else if n == 38 && i + 4 < len(params) && params[i + 1] == 2 {
+            let p: Str = tf_sgr_truecolor(tf_s("38"), tt_rgb(params[i + 2], params[i + 3], params[i + 4]));
+            out_parts.push(p);
+            i = i + 5;
+        } else if n == 48 && i + 4 < len(params) && params[i + 1] == 2 {
+            let p: Str = tf_sgr_truecolor(tf_s("48"), tt_rgb(params[i + 2], params[i + 3], params[i + 4]));
+            out_parts.push(p);
+            i = i + 5;
+        } else if n == 39 {
+            out_parts.push(tf_sgr_truecolor(tf_s("38"), fg));
+            i = i + 1;
+        } else if n == 49 {
+            out_parts.push(tf_sgr_truecolor(tf_s("48"), bg));
+            i = i + 1;
+        } else {
+            out_parts.push(gn_i64_str(n));
+            i = i + 1;
+        };
+    }
+    return tf_join(tf_s(";"), &out_parts);
+}
+
+fn tf_vt_styled_lines_palette(palette: &Vec<TtColor>, fg: TtColor, bg: TtColor, vt: &TfVt) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let y: i64 = 0;
+    while y < vt.rows {
+        let buf: Str = tf_s("");
+        let current: Str = tf_s("");
+        let x: i64 = 0;
+        while x < vt.cols {
+            let cell: TfCell = vt.grid[y].cells[x];
+            if !str_equal(cell.sgr, current) {
+                if tf_len(cell.sgr) == 0 {
+                    buf = str_cat(buf, str_cat(tf_esc_str(), tf_s("[0m")));
+                } else {
+                    buf = str_cat(buf, str_cat(tf_esc_str(), tf_s("[0;")));
+                    buf = str_cat(buf, tf_sgr_through_palette(palette, fg, bg, cell.sgr));
+                    buf = str_cat(buf, tf_s("m"));
+                };
+                current = cell.sgr;
+            };
+            buf = str_cat(buf, cell.text);
+            x = x + 1;
+        }
+        if tf_len(current) > 0 { buf = str_cat(buf, str_cat(tf_esc_str(), tf_s("[0m"))); };
+        let plain: Str = tf_vt_row_plain(vt, y);
+        if tf_vt_trimmed_len(plain) == 0 {
+            out.push(tf_s(""));
+        } else {
+            out.push(buf);
+        };
+        y = y + 1;
+    }
+    return out;
+}
+
+struct TfCursor {
+    x: i64,
+    y: i64,
+}
+
+fn tf_vt_cursor(vt: &TfVt) -> TfCursor {
+    return TfCursor { x: vt.cx, y: vt.cy };
+}
+
+// ---------- key press -> pty bytes ----------
+
+// TfKey.kind: 0 ASCII (code=byte), 1 Uchar (code=codepoint),
+// 2 Enter, 3 Escape, 4 Tab, 5 Backspace, 6 Arrow (code:
+// 0 Up 1 Down 2 Right 3 Left), 7 Home, 8 End, 9 Page (code:
+// 0 Up 1 Down), 10 Insert, 11 Delete, 12 Function (code=n),
+// 13 other event. mods bitmask: 1 Ctrl, 2 Meta, 4 Shift.
+struct TfKey {
+    kind: i64,
+    code: i64,
+    mods: i64,
+}
+
+fn tf_utf8_encode(cp: i64) -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    if cp < 128 {
+        bytes.push(cp as u8);
+    } else if cp < 2048 {
+        bytes.push((192 | (cp >> 6)) as u8);
+        bytes.push((128 | (cp & 63)) as u8);
+    } else if cp < 65536 {
+        bytes.push((224 | (cp >> 12)) as u8);
+        bytes.push((128 | ((cp >> 6) & 63)) as u8);
+        bytes.push((128 | (cp & 63)) as u8);
+    } else {
+        bytes.push((240 | (cp >> 18)) as u8);
+        bytes.push((128 | ((cp >> 12) & 63)) as u8);
+        bytes.push((128 | ((cp >> 6) & 63)) as u8);
+        bytes.push((128 | (cp & 63)) as u8);
+    };
+    return str_from_vec(bytes);
+}
+
+fn tf_single_byte(c: i64) -> Str {
+    let bytes: Vec<u8> = Vec::new();
+    bytes.push(c as u8);
+    return str_from_vec(bytes);
+}
+
+fn tf_key_to_bytes(event: TfKey) -> Str {
+    let ctrl: bool = (event.mods & 1) != 0;
+    let meta: bool = (event.mods & 2) != 0;
+    let shift: bool = (event.mods & 4) != 0;
+    if event.kind == 0 {
+        if ctrl {
+            let upper: i64 = event.code;
+            if upper >= 97 && upper <= 122 { upper = upper - 32; };
+            let code: i64 = upper - 64;
+            if code >= 0 && code < 32 { return tf_single_byte(code); };
+            return tf_s("");
+        };
+        if meta { return str_cat(tf_esc_str(), tf_single_byte(event.code)); };
+        return tf_single_byte(event.code);
+    };
+    if event.kind == 1 {
+        let text: Str = tf_utf8_encode(event.code);
+        if meta { return str_cat(tf_esc_str(), text); };
+        return text;
+    };
+    if event.kind == 2 { return tf_s("\r"); };
+    if event.kind == 3 { return tf_esc_str(); };
+    if event.kind == 4 {
+        if shift { return str_cat(tf_esc_str(), tf_s("[Z")); };
+        return tf_s("\t");
+    };
+    if event.kind == 5 { return tf_single_byte(127); };
+    if event.kind == 6 {
+        let letter: Str = tf_s("A");
+        if event.code == 1 { letter = tf_s("B"); };
+        if event.code == 2 { letter = tf_s("C"); };
+        if event.code == 3 { letter = tf_s("D"); };
+        if meta {
+            return str_cat(str_cat(tf_esc_str(), tf_s("[1;3")), letter);
+        };
+        return str_cat(str_cat(tf_esc_str(), tf_s("[")), letter);
+    };
+    if event.kind == 7 { return str_cat(tf_esc_str(), tf_s("[H")); };
+    if event.kind == 8 { return str_cat(tf_esc_str(), tf_s("[F")); };
+    if event.kind == 9 {
+        if event.code == 0 { return str_cat(tf_esc_str(), tf_s("[5~")); };
+        return str_cat(tf_esc_str(), tf_s("[6~"));
+    };
+    if event.kind == 10 { return str_cat(tf_esc_str(), tf_s("[2~")); };
+    if event.kind == 11 { return str_cat(tf_esc_str(), tf_s("[3~")); };
+    if event.kind == 12 {
+        let n: i64 = event.code;
+        if n >= 1 && n <= 4 {
+            return str_cat(str_cat(tf_esc_str(), tf_s("O")), tf_single_byte(80 + n - 1));
+        };
+        let code: i64 = 0;
+        if n == 5 { code = 15; };
+        if n == 6 { code = 17; };
+        if n == 7 { code = 18; };
+        if n == 8 { code = 19; };
+        if n == 9 { code = 20; };
+        if n == 10 { code = 21; };
+        if n == 11 { code = 23; };
+        if n == 12 { code = 24; };
+        if code == 0 { return tf_s(""); };
+        let out: Str = str_cat(str_cat(tf_esc_str(), tf_s("[")), gn_i64_str(code));
+        return str_cat(out, tf_s("~"));
+    };
+    return tf_s("");
+}
+
+// ---------- JS TUI plugin lifecycle ----------
+
+struct TfTuiPlugin {
+    id: Str,
+    active: bool,
+    routes: Vec<Str>,
+    slots: Vec<Str>,
+    cleanups: i64,
+    has_error: bool,
+    error: Str,
+}
+
+struct TfSetup {
+    ok: bool,
+    routes: Vec<Str>,
+    slots: Vec<Str>,
+    cleanups: i64,
+    error: Str,
+}
+
+struct TfPluginResult {
+    reg: TfTuiPlugin,
+    ok: bool,
+}
+
+fn tf_tui_plugin_register(id: Str) -> TfTuiPlugin {
+    return TfTuiPlugin {
+        id: id,
+        active: false,
+        routes: Vec::new(),
+        slots: Vec::new(),
+        cleanups: 0,
+        has_error: false,
+        error: tf_s(""),
+    };
+}
+
+fn tf_tui_plugin_clear_contributions(reg: TfTuiPlugin) -> TfTuiPlugin {
+    reg.routes = Vec::new();
+    reg.slots = Vec::new();
+    return reg;
+}
+
+fn tf_tui_plugin_activate(reg: TfTuiPlugin, setup: TfSetup) -> TfPluginResult {
+    reg.active = false;
+    reg.cleanups = 0;
+    reg = tf_tui_plugin_clear_contributions(reg);
+    if setup.ok {
+        reg.active = true;
+        reg.routes = setup.routes;
+        reg.slots = setup.slots;
+        reg.cleanups = setup.cleanups;
+        reg.has_error = false;
+        reg.error = tf_s("");
+        return TfPluginResult { reg: reg, ok: true };
+    };
+    reg = tf_tui_plugin_clear_contributions(reg);
+    reg.has_error = true;
+    reg.error = setup.error;
+    return TfPluginResult { reg: reg, ok: false };
+}
+
+fn tf_tui_plugin_deactivate(reg: TfTuiPlugin, cleanup_ok: bool) -> TfPluginResult {
+    if !reg.active {
+        return TfPluginResult { reg: reg, ok: false };
+    };
+    reg.active = false;
+    reg.cleanups = 0;
+    reg = tf_tui_plugin_clear_contributions(reg);
+    // The original returns true for both Ok and Error cleanup
+    // outcomes (bug-for-bug: match result with Ok () -> true
+    // | Error _ -> true).
+    let ignored: bool = cleanup_ok;
+    return TfPluginResult { reg: reg, ok: true };
+}
