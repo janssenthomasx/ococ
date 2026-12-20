@@ -1,0 +1,1739 @@
+// Api_with -- SLA port of lib/api_with.ml: Api.with merging,
+// Api.http / Api.make records, compileRequest's name/body for
+// custom APIs, resolveApiKey, and the request normalization a
+// custom API receives.
+//
+// Port notes:
+// - Json.t is JsonT (json crate). OCaml assoc-list semantics
+//   (List.remove_assoc / List.assoc_opt, first match) are
+//   reproduced exactly; folds prepend then reverse, as the
+//   original.
+// - by_model's By_model closure (string -> Json.t option) is
+//   scripted as a model table plus default (G65: no first-class
+//   functions). Composition of two scripted tables computes the
+//   merged table entry-wise, which is exactly the closure
+//   composition on every model id the table names and on the
+//   default.
+// - base_url_lazy's (unit -> string) closure is scripted as its
+//   resolved value (G65); resolved_base_url reads it at request
+//   time, same observable result.
+// - custom_stream (request -> key -> events) is scripted as an
+//   AwStreamScript (G66): fixed events, key-presence-selected
+//   events, or fixed events plus a tools-count delta computed
+//   from the normalized request.
+// - resolve_api_key's env lookup (string -> string option) is a
+//   host-supplied table (G67).
+// - Ai_loop is not ported yet (G64): the request/message/part/
+//   event records and fold_tool_updates (= plan with no native
+//   kinds) are mirrored here over ToolEntry (tool_updates
+//   crate). plan's declarable/placeable closures are scripted:
+//   declarable as a name denylist, placeable as an allowed-index
+//   list (G65).
+// - Embedding.merge_native_options is merge_json_records (deep
+//   merge); mirrored locally until the embedding crate lands
+//   (G64).
+
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+@import "../../tool_updates/src/tool_updates.sla"
+
+struct AwPair {
+    key: Str,
+    value: Str,
+}
+
+struct AwOptPair {
+    key: Str,
+    value: Option<Str>,
+}
+
+struct AwHeaderPair {
+    name: Str,
+    value: Str,
+}
+
+enum AwAuthKind {
+    AwBearer(Str),
+    AwHeader(AwHeaderPair),
+    AwCustomAuth,
+    AwNoAuth,
+}
+
+// By-model values are stored as printed JSON text (G62:
+// aggregate JSON in returned structs inlines deep-copy glue
+// past the fn-size limit). jsonm_to_string/jsonm_parse
+// round-trip the values exactly.
+struct AwModelEntry {
+    model_id: Str,
+    value_text: Str,
+    has_value: bool,
+}
+
+struct AwByModel {
+    is_table: bool,
+    fixed_text: Str,
+    entries: Vec<AwModelEntry>,
+    default_text: Str,
+    has_default: bool,
+}
+
+fn aw_fixed(j: JsonT) -> AwByModel {
+    return AwByModel {
+        is_table: false,
+        fixed_text: jsonm_to_string(&j),
+        entries: Vec::new(),
+        default_text: aw_lit(""),
+        has_default: false,
+    };
+}
+
+fn aw_entry(model_id: Str, value: Option<JsonT>) -> AwModelEntry {
+    return match value {
+        Some(j) => { AwModelEntry { model_id: model_id, value_text: jsonm_to_string(&j), has_value: true } },
+        None => { AwModelEntry { model_id: model_id, value_text: aw_lit(""), has_value: false } }
+    };
+}
+
+fn aw_table(entries: Vec<AwModelEntry>, default_value: Option<JsonT>) -> AwByModel {
+    return match default_value {
+        Some(j) => {
+            AwByModel {
+                is_table: true,
+                fixed_text: aw_lit(""),
+                entries: entries,
+                default_text: jsonm_to_string(&j),
+                has_default: true,
+            }
+        },
+        None => {
+            AwByModel {
+                is_table: true,
+                fixed_text: aw_lit(""),
+                entries: entries,
+                default_text: aw_lit(""),
+                has_default: false,
+            }
+        }
+    };
+}
+
+fn aw_parse_text(text: Str) -> Option<JsonT> {
+    return jsonm_parse(text);
+}
+
+struct AwErr {
+    tag: Str,
+    message: Str,
+}
+
+// --- Ai_loop mirror (G64) ---
+
+struct AwToolCall {
+    id: Str,
+    name: Str,
+    namespace: Option<Str>,
+    input_text: Str,
+    provider_executed: Option<bool>,
+    native_text: Str,
+    has_native: bool,
+}
+
+enum AwPart {
+    AwText(Str),
+    AwToolCallPart(AwToolCall),
+    AwOtherPart(Str),
+}
+
+// ToolEntry lists ride as encoded JSON text (G62): a
+// Vec<ToolEntry> field inlines ~4800 instructions of clone
+// glue per construction/push site.
+struct AwToolChanges {
+    add: Vec<Str>,
+    remove: Vec<Str>,
+}
+
+struct AwMessage {
+    role: Str,
+    content: Vec<AwPart>,
+    tools: Option<AwToolChanges>,
+    tool_id: Option<Str>,
+    tool_name: Option<Str>,
+    tool_namespace: Option<Str>,
+    tool_result_text: Str,
+    has_tool_result: bool,
+    tool_native_text: Str,
+    has_tool_native: bool,
+}
+
+struct AwToolChoice {
+    kind: Str,
+    disable_parallel: Option<bool>,
+}
+
+struct AwRequest {
+    model_id: Str,
+    provider: Str,
+    tools: Vec<ToolEntry>,
+    messages: Vec<AwMessage>,
+    tool_choice: Option<AwToolChoice>,
+    tool_updates: Option<Vec<Str>>,
+    encoding_kinds: Option<Vec<Str>>,
+    declarable_deny: Vec<Str>,
+    declarable_set: bool,
+    placeable_allow: Vec<i64>,
+    placeable_set: bool,
+}
+
+// Event mirror: tag 0 Step_start, 1 Text_delta(text),
+// 2 Tool_call_event(call), 3 Tool_input_error_event(text=id),
+// 4 Tool_result_event(text=id, name), 5 Step_finish(reason),
+// 6 Finish(reason), 7 Other_event.
+struct AwEvent {
+    tag: i64,
+    text: Str,
+    name: Str,
+    reason: Str,
+    call: Option<AwToolCall>,
+}
+
+struct AwStreamScript {
+    mode: i64,
+    events: Vec<AwEvent>,
+    key_events: Vec<AwEvent>,
+    nokey_events: Vec<AwEvent>,
+}
+
+struct AwApi {
+    name: Str,
+    kind: Str,
+    protocol: Str,
+    path: Str,
+    base_url: Option<Str>,
+    base_url_lazy: Option<Str>,
+    query: Option<Vec<AwPair>>,
+    headers: Vec<AwPair>,
+    auth: Option<AwAuthKind>,
+    metadata_key: Option<Str>,
+    capabilities: Option<AwByModel>,
+    compatibility: Option<AwByModel>,
+    options: Option<AwByModel>,
+    custom_stream: Option<AwStreamScript>,
+}
+
+struct AwPatch {
+    p_base_url_set: bool,
+    p_base_url: Option<Str>,
+    p_base_url_lazy: Option<Str>,
+    p_query: Option<Vec<AwOptPair>>,
+    p_auth: Option<AwAuthKind>,
+    p_metadata_key: Option<Str>,
+    p_capabilities: Option<AwByModel>,
+    p_compatibility: Option<AwByModel>,
+    p_options: Option<AwByModel>,
+    p_headers: Option<Vec<AwOptPair>>,
+}
+
+fn aw_empty_patch() -> AwPatch {
+    return AwPatch {
+        p_base_url_set: false,
+        p_base_url: None,
+        p_base_url_lazy: None,
+        p_query: None,
+        p_auth: None,
+        p_metadata_key: None,
+        p_capabilities: None,
+        p_compatibility: None,
+        p_options: None,
+        p_headers: None,
+    };
+}
+
+// --- small helpers ---
+
+fn aw_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn aw_str_eq(a: Str, b: Str) -> bool {
+    return str_equal(a, b);
+}
+
+fn aw_push_pair(v: Vec<AwPair>, item: AwPair) -> Vec<AwPair> {
+    v.push(item);
+    return v;
+}
+
+fn aw_push_field(v: Vec<JsonTField>, item: JsonTField) -> Vec<JsonTField> {
+    v.push(item);
+    return v;
+}
+
+fn aw_push_json(v: Vec<JsonT>, item: JsonT) -> Vec<JsonT> {
+    v.push(item);
+    return v;
+}
+
+fn aw_push_str(v: Vec<Str>, item: Str) -> Vec<Str> {
+    v.push(item);
+    return v;
+}
+
+fn aw_push_opt_json(v: Vec<Option<JsonT>>, item: Option<JsonT>) -> Vec<Option<JsonT>> {
+    v.push(item);
+    return v;
+}
+
+fn aw_str_mem(name: Str, names: &Vec<Str>) -> bool {
+    let i: i64 = 0;
+    while i < len(names) {
+        if aw_str_eq(names[i], name) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// List.remove_assoc: drop the first pair with this key.
+fn aw_remove_assoc_pairs(pairs: Vec<AwPair>, key: Str) -> Vec<AwPair> {
+    let out: Vec<AwPair> = Vec::new();
+    let dropped: bool = false;
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if !dropped && aw_str_eq(pairs[i].key, key) {
+            dropped = true;
+        } else {
+            out = aw_push_pair(out, pairs[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_remove_assoc_fields(fields: Vec<JsonTField>, key: Str) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let dropped: bool = false;
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !dropped && aw_str_eq(fields[i].key, key) {
+            dropped = true;
+        } else {
+            out = aw_push_field(out, fields[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_assoc_opt(fields: &Vec<JsonTField>, key: Str) -> Option<JsonT> {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if aw_str_eq(fields[i].key, key) {
+            return Some(json_t_clone(&fields[i].value));
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn aw_rev_pairs(pairs: Vec<AwPair>) -> Vec<AwPair> {
+    let out: Vec<AwPair> = Vec::new();
+    let i: i64 = len(pairs) - 1;
+    while i >= 0 {
+        out = aw_push_pair(out, pairs[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn aw_rev_fields(fields: Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = len(fields) - 1;
+    while i >= 0 {
+        out = aw_push_field(out, fields[i]);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn aw_prepend_pair(item: AwPair, rest: Vec<AwPair>) -> Vec<AwPair> {
+    let out: Vec<AwPair> = Vec::new();
+    out = aw_push_pair(out, item);
+    let i: i64 = 0;
+    while i < len(rest) {
+        out = aw_push_pair(out, rest[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_prepend_field(item: JsonTField, rest: Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    out = aw_push_field(out, item);
+    let i: i64 = 0;
+    while i < len(rest) {
+        out = aw_push_field(out, rest[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_defined(pairs: Vec<AwOptPair>) -> Vec<AwPair> {
+    let out: Vec<AwPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pairs) {
+        match pairs[i].value {
+            Some(v) => { out = aw_push_pair(out, AwPair { key: pairs[i].key, value: v }); },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_merge_record(base: Option<Vec<AwPair>>, next: Option<Vec<AwOptPair>>) -> Option<Vec<AwPair>> {
+    match next {
+        None => { return base; },
+        Some(n) => {
+            let clean: Vec<AwPair> = aw_defined(n);
+            match base {
+                None => { return Some(clean); },
+                Some(b) => {
+                    let acc: Vec<AwPair> = aw_rev_pairs(b);
+                    let i: i64 = 0;
+                    while i < len(clean) {
+                        acc = aw_prepend_pair(clean[i], aw_remove_assoc_pairs(acc, clean[i].key));
+                        i = i + 1;
+                    }
+                    return Some(aw_rev_pairs(acc));
+                }
+            };
+        }
+    };
+    return None;
+}
+
+fn aw_obj_fields(v: &JsonT) -> Vec<JsonTField> {
+    return match v {
+        JsonT::JObject(fields) => { aw_clone_fields(&fields) },
+        _ => { let e: Vec<JsonTField> = Vec::new(); e }
+    };
+}
+
+fn aw_is_record(v: &JsonT) -> bool {
+    return match v {
+        JsonT::JObject(_) => { true },
+        _ => { false }
+    };
+}
+
+fn aw_clone_fields(fields: &Vec<JsonTField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out = aw_push_field(out, fields[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_clone_strs(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out = aw_push_str(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_clone_pairs(v: &Vec<AwPair>) -> Vec<AwPair> {
+    let out: Vec<AwPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out = aw_push_pair(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_clone_opt(v: Option<JsonT>) -> Option<JsonT> {
+    return match v {
+        Some(j) => { Some(json_t_clone(&j)) },
+        None => { None }
+    };
+}
+
+// --- merges ---
+
+// One capabilities layer fold step over acc (prepended order).
+fn aw_cap_layer(acc: Vec<JsonTField>, layer: JsonT) -> Vec<JsonTField> {
+    let fields: Vec<JsonTField> = aw_obj_fields(&layer);
+    let i: i64 = 0;
+    while i < len(fields) {
+        let key: Str = fields[i].key;
+        let after: JsonT = json_t_clone(&fields[i].value);
+        let before: Option<JsonT> = aw_assoc_opt(&acc, key);
+        let both_records: bool = match before {
+            Some(b) => { aw_is_record(&b) && aw_is_record(&after) },
+            None => { false }
+        };
+        if both_records {
+            let bfields: Vec<JsonTField> = match before {
+                Some(b) => { aw_obj_fields(&b) },
+                None => { let e: Vec<JsonTField> = Vec::new(); e }
+            };
+            let inner: Vec<JsonTField> = aw_rev_fields(bfields);
+            let afields: Vec<JsonTField> = aw_obj_fields(&after);
+            let j: i64 = 0;
+            while j < len(afields) {
+                inner = aw_prepend_field(afields[j], aw_remove_assoc_fields(inner, afields[j].key));
+                j = j + 1;
+            }
+            let merged_inner: Vec<JsonTField> = aw_rev_fields(inner);
+            acc = aw_prepend_field(JsonTField { key: key, value: JsonT::JObject(merged_inner) }, aw_remove_assoc_fields(acc, key));
+        } else {
+            acc = aw_prepend_field(JsonTField { key: key, value: after }, aw_remove_assoc_fields(acc, key));
+        };
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn aw_merge_capabilities(layers: Vec<Option<JsonT>>) -> Option<JsonT> {
+    let defined: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(layers) {
+        match layers[i] {
+            Some(j) => { defined = aw_push_json(defined, j); },
+            None => {}
+        };
+        i = i + 1;
+    }
+    if len(defined) == 0 { return None; };
+    let acc: Vec<JsonTField> = Vec::new();
+    let k: i64 = 0;
+    while k < len(defined) {
+        acc = aw_cap_layer(acc, defined[k]);
+        k = k + 1;
+    }
+    return Some(JsonT::JObject(aw_rev_fields(acc)));
+}
+
+// merge_json_records: deep merge, later records win, nested
+// records merge recursively, arrays/primitives/null replace.
+fn aw_defined_json(items: Vec<Option<JsonT>>) -> Vec<JsonT> {
+    let defined: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        match items[i] {
+            Some(j) => { defined = aw_push_json(defined, j); },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return defined;
+}
+
+fn aw_mjr_entry(fields: Vec<JsonTField>, entry: JsonTField) -> Vec<JsonTField> {
+    let key: Str = entry.key;
+    let value: JsonT = json_t_clone(&entry.value);
+    let existing: Option<JsonT> = aw_assoc_opt(&fields, key);
+    let deep: bool = match existing {
+        Some(e) => { aw_is_record(&e) && aw_is_record(&value) },
+        None => { false }
+    };
+    if deep {
+        let pair: Vec<Option<JsonT>> = Vec::new();
+        pair = aw_push_opt_json(pair, existing);
+        pair = aw_push_opt_json(pair, Some(value));
+        let merged: Option<JsonT> = aw_merge_json_records(pair);
+        let mval: JsonT = match merged {
+            Some(m) => { m },
+            None => { json_t_clone(&entry.value) }
+        };
+        return aw_prepend_field(JsonTField { key: key, value: mval }, aw_remove_assoc_fields(fields, key));
+    };
+    return aw_prepend_field(JsonTField { key: key, value: value }, aw_remove_assoc_fields(fields, key));
+}
+
+fn aw_mjr_item(fields: Vec<JsonTField>, item: JsonT) -> Vec<JsonTField> {
+    if !aw_is_record(&item) { return fields; };
+    let entries: Vec<JsonTField> = aw_obj_fields(&item);
+    let j: i64 = 0;
+    while j < len(entries) {
+        fields = aw_mjr_entry(fields, entries[j]);
+        j = j + 1;
+    }
+    return fields;
+}
+
+fn aw_merge_json_records(items: Vec<Option<JsonT>>) -> Option<JsonT> {
+    let defined: Vec<JsonT> = aw_defined_json(items);
+    if len(defined) == 0 { return None; };
+    let fields: Vec<JsonTField> = Vec::new();
+    let k: i64 = 0;
+    while k < len(defined) {
+        fields = aw_mjr_item(fields, defined[k]);
+        k = k + 1;
+    }
+    if len(fields) == 0 { return None; };
+    return Some(JsonT::JObject(aw_rev_fields(fields)));
+}
+
+fn aw_merge_native_options(items: Vec<Option<JsonT>>) -> Option<JsonT> {
+    return aw_merge_json_records(items);
+}
+
+fn aw_merge_request_options(items: Vec<Option<JsonT>>) -> Option<JsonT> {
+    let defined: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        match items[i] {
+            Some(j) => { defined = aw_push_json(defined, j); },
+            None => {}
+        };
+        i = i + 1;
+    }
+    let native_items: Vec<Option<JsonT>> = Vec::new();
+    let k: i64 = 0;
+    while k < len(defined) {
+        let item_fields: Vec<JsonTField> = aw_obj_fields(&defined[k]);
+        native_items = aw_push_opt_json(native_items, aw_assoc_opt(&item_fields, aw_lit("native")));
+        k = k + 1;
+    }
+    let native: Option<JsonT> = aw_merge_native_options(native_items);
+    let acc: Vec<JsonTField> = Vec::new();
+    let m: i64 = 0;
+    while m < len(defined) {
+        let fields: Vec<JsonTField> = aw_obj_fields(&defined[m]);
+        let j: i64 = 0;
+        while j < len(fields) {
+            if !aw_str_eq(fields[j].key, aw_lit("native")) {
+                acc = aw_prepend_field(fields[j], aw_remove_assoc_fields(acc, fields[j].key));
+            };
+            j = j + 1;
+        }
+        m = m + 1;
+    }
+    let merged: Vec<JsonTField> = aw_rev_fields(acc);
+    match native {
+        Some(n) => { merged = aw_push_field(merged, JsonTField { key: aw_lit("native"), value: n }); },
+        None => {}
+    };
+    if len(merged) == 0 { return None; };
+    return Some(JsonT::JObject(merged));
+}
+
+fn aw_merge_compatibility(base: Option<JsonT>, next: Option<JsonT>) -> Option<JsonT> {
+    match base {
+        None => { return next; },
+        Some(b) => {
+            match next {
+                None => { return Some(b); },
+                Some(n) => {
+                    let acc: Vec<JsonTField> = aw_rev_fields(aw_obj_fields(&b));
+                    let fields: Vec<JsonTField> = aw_obj_fields(&n);
+                    let i: i64 = 0;
+                    while i < len(fields) {
+                        acc = aw_prepend_field(fields[i], aw_remove_assoc_fields(acc, fields[i].key));
+                        i = i + 1;
+                    }
+                    return Some(JsonT::JObject(aw_rev_fields(acc)));
+                }
+            };
+        }
+    };
+    return None;
+}
+
+// merge pair dispatch: mode 0 options, 1 capabilities,
+// 2 compatibility.
+fn aw_opts2(base: Option<JsonT>, next: Option<JsonT>) -> Vec<Option<JsonT>> {
+    let items: Vec<Option<JsonT>> = Vec::new();
+    items = aw_push_opt_json(items, base);
+    items = aw_push_opt_json(items, next);
+    return items;
+}
+
+fn aw_merge_pair_options(base: Option<JsonT>, next: Option<JsonT>) -> Option<JsonT> {
+    return aw_merge_request_options(aw_opts2(base, next));
+}
+
+fn aw_merge_pair_caps(base: Option<JsonT>, next: Option<JsonT>) -> Option<JsonT> {
+    return aw_merge_capabilities(aw_opts2(base, next));
+}
+
+fn aw_merge_pair(mode: i64, base: Option<JsonT>, next: Option<JsonT>) -> Option<JsonT> {
+    if mode == 0 { return aw_merge_pair_options(base, next); };
+    if mode == 1 { return aw_merge_pair_caps(base, next); };
+    return aw_merge_compatibility(base, next);
+}
+
+fn aw_by_model_value(value: &AwByModel, model_id: Str) -> Option<JsonT> {
+    if !value.is_table {
+        return aw_parse_text(value.fixed_text);
+    };
+    let i: i64 = 0;
+    while i < len(value.entries) {
+        if aw_str_eq(value.entries[i].model_id, model_id) {
+            if value.entries[i].has_value {
+                return aw_parse_text(value.entries[i].value_text);
+            };
+            return None;
+        };
+        i = i + 1;
+    }
+    if value.has_default {
+        return aw_parse_text(value.default_text);
+    };
+    return None;
+}
+
+fn aw_by_model_default(value: &AwByModel) -> Option<JsonT> {
+    if !value.is_table {
+        return aw_parse_text(value.fixed_text);
+    };
+    if value.has_default {
+        return aw_parse_text(value.default_text);
+    };
+    return None;
+}
+
+fn aw_by_model_keys(value: &AwByModel) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    if value.is_table {
+        let i: i64 = 0;
+        while i < len(value.entries) {
+            out = aw_push_str(out, value.entries[i].model_id);
+            i = i + 1;
+        }
+    };
+    return out;
+}
+
+fn aw_merge_by_model(mode: i64, base: Option<AwByModel>, next: Option<AwByModel>) -> Option<AwByModel> {
+    match base {
+        None => { return next; },
+        Some(b) => {
+            match next {
+                None => { return Some(b); },
+                Some(n) => {
+                    if !b.is_table && !n.is_table {
+                        match aw_merge_pair(mode, aw_parse_text(b.fixed_text), aw_parse_text(n.fixed_text)) {
+                            Some(m) => { return Some(aw_fixed(m)); },
+                            None => { return None; }
+                        };
+                    };
+                    let keys: Vec<Str> = aw_by_model_keys(&b);
+                    let nkeys: Vec<Str> = aw_by_model_keys(&n);
+                    let i: i64 = 0;
+                    while i < len(nkeys) {
+                        if !aw_str_mem(nkeys[i], &keys) {
+                            keys = aw_push_str(keys, nkeys[i]);
+                        };
+                        i = i + 1;
+                    }
+                    let entries: Vec<AwModelEntry> = Vec::new();
+                    let k: i64 = 0;
+                    while k < len(keys) {
+                        let merged: Option<JsonT> = aw_merge_pair(mode, aw_by_model_value(&b, keys[k]), aw_by_model_value(&n, keys[k]));
+                        entries.push(aw_entry(keys[k], merged));
+                        k = k + 1;
+                    }
+                    let dflt: Option<JsonT> = aw_merge_pair(mode, aw_by_model_default(&b), aw_by_model_default(&n));
+                    return Some(aw_table(entries, dflt));
+                }
+            };
+        }
+    };
+    return None;
+}
+
+// --- ToolEntry text encoding (G62) ---
+
+fn aw_jsong_to_t(g: &JsonG) -> JsonT {
+    return match g {
+        JsonG::Null => { JsonT::JNull },
+        JsonG::Bool(b) => { JsonT::JBool(b) },
+        JsonG::Number(n) => { JsonT::JNumber(n) },
+        JsonG::Text(s) => { JsonT::JString(s) },
+        JsonG::Arr(items) => { JsonT::JArray(aw_jsong_arr_to_t(&items)) },
+        JsonG::Obj(fields) => { JsonT::JObject(aw_jsong_obj_to_t(&fields)) }
+    };
+}
+
+fn aw_jsong_arr_to_t(items: &Vec<JsonG>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out = aw_push_json(out, aw_jsong_to_t(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_jsong_obj_to_t(fields: &Vec<JsonGField>) -> Vec<JsonTField> {
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out = aw_push_field(out, JsonTField { key: fields[i].key, value: aw_jsong_to_t(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_t_to_jsong(j: &JsonT) -> JsonG {
+    return match j {
+        JsonT::JNull => { JsonG::Null },
+        JsonT::JBool(b) => { JsonG::Bool(b) },
+        JsonT::JNumber(n) => { JsonG::Number(n) },
+        JsonT::JString(s) => { JsonG::Text(s) },
+        JsonT::JArray(items) => { JsonG::Arr(aw_t_arr_to_jsong(&items)) },
+        JsonT::JObject(fields) => { JsonG::Obj(aw_t_obj_to_jsong(&fields)) }
+    };
+}
+
+fn aw_t_arr_to_jsong(items: &Vec<JsonT>) -> Vec<JsonG> {
+    let out: Vec<JsonG> = Vec::new();
+    let i: i64 = 0;
+    while i < len(items) {
+        out.push(aw_t_to_jsong(&items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_t_obj_to_jsong(fields: &Vec<JsonTField>) -> Vec<JsonGField> {
+    let out: Vec<JsonGField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonGField { key: fields[i].key, value: aw_t_to_jsong(&fields[i].value) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_entry_to_t(e: &ToolEntry) -> JsonT {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields = aw_push_field(fields, JsonTField { key: aw_lit("ns"), value: JsonT::JBool(e.is_ns) });
+    fields = aw_push_field(fields, JsonTField { key: aw_lit("name"), value: JsonT::JString(e.name) });
+    fields = aw_push_field(fields, JsonTField { key: aw_lit("desc"), value: JsonT::JString(e.description) });
+    fields = aw_push_field(fields, JsonTField { key: aw_lit("schema"), value: aw_jsong_to_t(&e.schema) });
+    fields = aw_push_field(fields, JsonTField { key: aw_lit("tools"), value: JsonT::JArray(aw_entries_to_t(&e.tools)) });
+    return JsonT::JObject(fields);
+}
+
+fn aw_entries_to_t(entries: &Vec<ToolEntry>) -> Vec<JsonT> {
+    let out: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        out = aw_push_json(out, aw_entry_to_t(&entries[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_entry_encode(e: &ToolEntry) -> Str {
+    let j: JsonT = aw_entry_to_t(e);
+    return jsonm_to_string(&j);
+}
+
+fn aw_entries_encode(entries: &Vec<ToolEntry>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        out = aw_push_str(out, aw_entry_encode(&entries[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_t_field_str(j: &JsonT, key: string) -> Str {
+    let fields: Vec<JsonTField> = aw_obj_fields(j);
+    return match aw_assoc_opt(&fields, aw_lit(key)) {
+        Some(v) => {
+            match v {
+                JsonT::JString(s) => { s },
+                _ => { aw_lit("") }
+            }
+        },
+        None => { aw_lit("") }
+    };
+}
+
+fn aw_t_field_bool(j: &JsonT, key: string) -> bool {
+    let fields: Vec<JsonTField> = aw_obj_fields(j);
+    return match aw_assoc_opt(&fields, aw_lit(key)) {
+        Some(v) => {
+            match v {
+                JsonT::JBool(b) => { b },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn aw_t_field_json(j: &JsonT, key: string) -> JsonT {
+    let fields: Vec<JsonTField> = aw_obj_fields(j);
+    return match aw_assoc_opt(&fields, aw_lit(key)) {
+        Some(v) => { v },
+        None => { JsonT::JNull }
+    };
+}
+
+fn aw_entry_from_t(j: &JsonT) -> ToolEntry {
+    let tools_j: JsonT = aw_t_field_json(j, "tools");
+    let schema_j: JsonT = aw_t_field_json(j, "schema");
+    return ToolEntry {
+        is_ns: aw_t_field_bool(j, "ns"),
+        name: aw_t_field_str(j, "name"),
+        description: aw_t_field_str(j, "desc"),
+        schema: aw_t_to_jsong(&schema_j),
+        tools: aw_entries_from_t(&tools_j),
+    };
+}
+
+fn aw_entries_from_t(j: &JsonT) -> Vec<ToolEntry> {
+    let out: Vec<ToolEntry> = Vec::new();
+    match j {
+        JsonT::JArray(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                out = aw_push_entry(out, aw_entry_from_t(&items[i]));
+                i = i + 1;
+            }
+        },
+        _ => {}
+    };
+    return out;
+}
+
+fn aw_entry_decode(text: Str) -> ToolEntry {
+    return match jsonm_parse(text) {
+        Some(j) => { aw_entry_from_t(&j) },
+        None => { ToolEntry { is_ns: false, name: aw_lit(""), description: aw_lit(""), schema: JsonG::Null, tools: Vec::new() } }
+    };
+}
+
+fn aw_entries_decode(texts: &Vec<Str>) -> Vec<ToolEntry> {
+    let out: Vec<ToolEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(texts) {
+        out = aw_push_entry(out, aw_entry_decode(texts[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_push_entry(v: Vec<ToolEntry>, item: ToolEntry) -> Vec<ToolEntry> {
+    v.push(item);
+    return v;
+}
+
+fn aw_clone_entries(entries: &Vec<ToolEntry>) -> Vec<ToolEntry> {
+    let out: Vec<ToolEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        out = aw_push_entry(out, entries[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_entry_names(entries: &Vec<ToolEntry>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        out = aw_push_str(out, tool_entry_name(entries[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Flattened tool names (namespace paths joined with "_"),
+// the name set tool_names computes; used for the withdrawn
+// nonemptiness check in plan kinds.
+fn aw_flat_names_into(entries: &Vec<ToolEntry>, prefix: Str, out: Vec<Str>) -> Vec<Str> {
+    let i: i64 = 0;
+    while i < len(entries) {
+        let e: ToolEntry = entries[i];
+        let joined: Str = e.name;
+        if prefix.len > 0 {
+            joined = str_cat(str_cat(prefix, aw_lit("_")), e.name);
+        };
+        if e.is_ns {
+            out = aw_flat_names_into(&e.tools, joined, out);
+        } else {
+            out = aw_push_str(out, joined);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_withdrawn_nonempty(before: &Vec<ToolEntry>, after: &Vec<ToolEntry>) -> bool {
+    let kept: Vec<Str> = aw_flat_names_into(after, aw_lit(""), Vec::new());
+    let names: Vec<Str> = aw_flat_names_into(before, aw_lit(""), Vec::new());
+    let i: i64 = 0;
+    while i < len(names) {
+        if !aw_str_mem(names[i], &kept) { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+// --- Ai_loop plan / fold_tool_updates mirror (G64) ---
+
+fn aw_declarable(req: &AwRequest, entry: ToolEntry) -> bool {
+    if !req.declarable_set { return true; };
+    return !aw_str_mem(tool_entry_name(entry), &req.declarable_deny);
+}
+
+fn aw_placeable(req: &AwRequest, index: i64) -> bool {
+    if !req.placeable_set { return true; };
+    let i: i64 = 0;
+    while i < len(req.placeable_allow) {
+        if req.placeable_allow[i] == index { return true; };
+        i = i + 1;
+    }
+    return false;
+}
+
+fn aw_first_turn(messages: &Vec<AwMessage>) -> i64 {
+    let i: i64 = 0;
+    while i < len(messages) {
+        if !aw_str_eq(messages[i].role, aw_lit("system")) { return i; };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn aw_plan_change_indices(req: &AwRequest) -> Vec<i64> {
+    let idxs: Vec<i64> = Vec::new();
+    let i: i64 = 0;
+    while i < len(req.messages) {
+        if aw_str_eq(req.messages[i].role, aw_lit("system")) {
+            match req.messages[i].tools {
+                Some(_) => { idxs.push(i); },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return idxs;
+}
+
+fn aw_plan_change_at(req: &AwRequest, index: i64) -> AwToolChanges {
+    return match req.messages[index].tools {
+        Some(c) => { c },
+        None => { AwToolChanges { add: Vec::new(), remove: Vec::new() } }
+    };
+}
+
+fn aw_plan_removed(tools: &Vec<ToolEntry>, change: &AwToolChanges, added: &Vec<Str>) -> Vec<ToolEntry> {
+    let removed: Vec<ToolEntry> = Vec::new();
+    let ti: i64 = 0;
+    while ti < len(tools) {
+        let nm: Str = tool_entry_name(tools[ti]);
+        if aw_str_mem(nm, &change.remove) && !aw_str_mem(nm, added) {
+            removed = aw_push_entry(removed, tools[ti]);
+        };
+        ti = ti + 1;
+    }
+    return removed;
+}
+
+fn aw_plan_kinds(removed_nonempty: bool, withdrawn: bool, added: &Vec<Str>, declared: &Vec<Str>) -> Vec<Str> {
+    let kinds: Vec<Str> = Vec::new();
+    if removed_nonempty || withdrawn {
+        kinds = aw_push_str(kinds, aw_lit("remove"));
+    };
+    let ai: i64 = 0;
+    while ai < len(added) {
+        if aw_str_mem(added[ai], declared) {
+            kinds = aw_push_str(kinds, aw_lit("replace"));
+        } else {
+            kinds = aw_push_str(kinds, aw_lit("add"));
+        };
+        ai = ai + 1;
+    }
+    return kinds;
+}
+
+fn aw_plan_decl_ok(req: &AwRequest, add_entries: &Vec<ToolEntry>, removed: &Vec<ToolEntry>) -> bool {
+    let di: i64 = 0;
+    while di < len(add_entries) {
+        if !aw_declarable(req, add_entries[di]) { return false; };
+        di = di + 1;
+    }
+    let ri: i64 = 0;
+    while ri < len(removed) {
+        if !aw_declarable(req, removed[ri]) { return false; };
+        ri = ri + 1;
+    }
+    return true;
+}
+
+fn aw_plan_kinds_ok(kinds: &Vec<Str>, supported: &Vec<Str>) -> bool {
+    let ki: i64 = 0;
+    while ki < len(kinds) {
+        if !aw_str_mem(kinds[ki], supported) { return false; };
+        ki = ki + 1;
+    }
+    return true;
+}
+
+struct AwPlanState {
+    tools: Vec<ToolEntry>,
+    declared: Vec<Str>,
+    idxs: Vec<i64>,
+    natives: Vec<bool>,
+    tools_list: Vec<Str>,
+}
+
+fn aw_plan_next_tools(tools: &Vec<ToolEntry>, add_entries: &Vec<ToolEntry>, remove: &Vec<Str>) -> Vec<ToolEntry> {
+    return tool_fold_tools(aw_clone_entries(tools), aw_clone_entries(add_entries), aw_clone_strs(remove));
+}
+
+fn aw_plan_native(req: &AwRequest, first_turn: i64, index: i64, supported: &Vec<Str>, tools: &Vec<ToolEntry>, next_tools: &Vec<ToolEntry>, add_entries: &Vec<ToolEntry>, removed: &Vec<ToolEntry>, added: &Vec<Str>, declared: &Vec<Str>) -> bool {
+    let withdrawn: bool = aw_withdrawn_nonempty(tools, next_tools);
+    let kinds: Vec<Str> = aw_plan_kinds(len(removed) > 0, withdrawn, added, declared);
+    return first_turn != 0 - 1 && index > first_turn && aw_plan_kinds_ok(&kinds, supported) && aw_plan_decl_ok(req, add_entries, removed) && aw_placeable(req, index);
+}
+
+fn aw_tools_snapshot(tools: &Vec<ToolEntry>) -> Str {
+    let j: JsonT = JsonT::JArray(aw_entries_to_t(tools));
+    return jsonm_to_string(&j);
+}
+
+fn aw_tools_restore(text: Str) -> Vec<ToolEntry> {
+    return match jsonm_parse(text) {
+        Some(j) => { aw_entries_from_t(&j) },
+        None => { Vec::new() }
+    };
+}
+
+fn aw_plan_record(state: AwPlanState, index: i64, native: bool, next_tools: Vec<ToolEntry>, added: &Vec<Str>) -> AwPlanState {
+    state.idxs.push(index);
+    state.natives.push(native);
+    state.tools_list.push(aw_tools_snapshot(&next_tools));
+    state.tools = next_tools;
+    let dj: i64 = 0;
+    while dj < len(added) {
+        state.declared = aw_push_str(state.declared, added[dj]);
+        dj = dj + 1;
+    }
+    return state;
+}
+
+fn aw_plan_advance(state: AwPlanState, req: &AwRequest, first_turn: i64, supported: &Vec<Str>, index: i64) -> AwPlanState {
+    let change: AwToolChanges = aw_plan_change_at(req, index);
+    let add_entries: Vec<ToolEntry> = aw_entries_decode(&change.add);
+    let added: Vec<Str> = aw_entry_names(&add_entries);
+    let removed: Vec<ToolEntry> = aw_plan_removed(&state.tools, &change, &added);
+    let next_tools: Vec<ToolEntry> = aw_plan_next_tools(&state.tools, &add_entries, &change.remove);
+    let native: bool = aw_plan_native(req, first_turn, index, supported, &state.tools, &next_tools, &add_entries, &removed, &added, &state.declared);
+    return aw_plan_record(state, index, native, next_tools, &added);
+}
+
+fn aw_plan_pass1(req: &AwRequest, change_idx: &Vec<i64>, first_turn: i64, supported: &Vec<Str>) -> AwPlanState {
+    let state: AwPlanState = AwPlanState {
+        tools: aw_clone_entries(&req.tools),
+        declared: aw_entry_names(&req.tools),
+        idxs: Vec::new(),
+        natives: Vec::new(),
+        tools_list: Vec::new(),
+    };
+    let ci: i64 = 0;
+    while ci < len(change_idx) {
+        state = aw_plan_advance(state, req, first_turn, supported, change_idx[ci]);
+        ci = ci + 1;
+    }
+    return state;
+}
+
+fn aw_plan_cut(natives: &Vec<bool>) -> i64 {
+    let cut: i64 = 0 - 1;
+    let si: i64 = 0;
+    while si < len(natives) {
+        if !natives[si] { cut = si; };
+        si = si + 1;
+    }
+    return cut;
+}
+
+struct AwPlanKept {
+    idxs: Vec<i64>,
+    adds: Vec<Vec<Str>>,
+    removes: Vec<Vec<Str>>,
+}
+
+fn aw_plan_pass2(req: &AwRequest, change_idx: &Vec<i64>, cut: i64) -> AwPlanKept {
+    let kept: AwPlanKept = AwPlanKept { idxs: Vec::new(), adds: Vec::new(), removes: Vec::new() };
+    let tools: Vec<ToolEntry> = aw_clone_entries(&req.tools);
+    let ci: i64 = 0;
+    while ci < len(change_idx) {
+        let index: i64 = change_idx[ci];
+        let change: AwToolChanges = aw_plan_change_at(req, index);
+        let add_entries: Vec<ToolEntry> = aw_entries_decode(&change.add);
+        let added: Vec<Str> = aw_entry_names(&add_entries);
+        let removed: Vec<ToolEntry> = aw_plan_removed(&tools, &change, &added);
+        if ci > cut {
+            kept.idxs.push(index);
+            kept.adds.push(aw_clone_strs(&change.add));
+            kept.removes.push(aw_entry_names(&removed));
+        };
+        tools = tool_fold_tools(tools, add_entries, aw_clone_strs(&change.remove));
+        ci = ci + 1;
+    }
+    return kept;
+}
+
+fn aw_kept_at(kept: &AwPlanKept, index: i64) -> Option<AwToolChanges> {
+    let i: i64 = 0;
+    while i < len(kept.idxs) {
+        if kept.idxs[i] == index {
+            return Some(AwToolChanges { add: kept.adds[i], remove: kept.removes[i] });
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn aw_msg_with_tools(msg: AwMessage, changes: AwToolChanges) -> AwMessage {
+    return AwMessage {
+        role: msg.role,
+        content: msg.content,
+        tools: Some(changes),
+        tool_id: msg.tool_id,
+        tool_name: msg.tool_name,
+        tool_namespace: msg.tool_namespace,
+        tool_result_text: msg.tool_result_text,
+        has_tool_result: msg.has_tool_result,
+        tool_native_text: msg.tool_native_text,
+        has_tool_native: msg.has_tool_native,
+    };
+}
+
+fn aw_msg_without_tools(msg: AwMessage) -> AwMessage {
+    return AwMessage {
+        role: msg.role,
+        content: msg.content,
+        tools: None,
+        tool_id: None,
+        tool_name: msg.tool_name,
+        tool_namespace: msg.tool_namespace,
+        tool_result_text: msg.tool_result_text,
+        has_tool_result: msg.has_tool_result,
+        tool_native_text: msg.tool_native_text,
+        has_tool_native: msg.has_tool_native,
+    };
+}
+
+struct AwMsgOut {
+    keep: bool,
+    msg: AwMessage,
+}
+
+fn aw_plan_message(msg: AwMessage, kept: &AwPlanKept, index: i64) -> AwMsgOut {
+    let is_marker: bool = aw_str_eq(msg.role, aw_lit("system")) && match msg.tools { Some(_) => { true }, None => { false } };
+    if !is_marker {
+        return AwMsgOut { keep: true, msg: msg };
+    };
+    let kept_changes: Option<AwToolChanges> = aw_kept_at(kept, index);
+    let keep_msg: bool = match kept_changes {
+        Some(c) => { len(c.add) > 0 || len(c.remove) > 0 },
+        None => { false }
+    };
+    if keep_msg {
+        let c2: AwToolChanges = match kept_changes {
+            Some(c) => { c },
+            None => { AwToolChanges { add: Vec::new(), remove: Vec::new() } }
+        };
+        return AwMsgOut { keep: true, msg: aw_msg_with_tools(msg, c2) };
+    };
+    if len(msg.content) > 0 {
+        return AwMsgOut { keep: true, msg: aw_msg_without_tools(msg) };
+    };
+    return AwMsgOut { keep: false, msg: msg };
+}
+
+fn aw_plan_messages(req: &AwRequest, kept: &AwPlanKept) -> Vec<AwMessage> {
+    let out: Vec<AwMessage> = Vec::new();
+    let mi: i64 = 0;
+    while mi < len(req.messages) {
+        let r: AwMsgOut = aw_plan_message(req.messages[mi], kept, mi);
+        if r.keep {
+            out.push(r.msg);
+        };
+        mi = mi + 1;
+    }
+    return out;
+}
+
+fn aw_request_with(req: &AwRequest, tools: Vec<ToolEntry>, messages: Vec<AwMessage>) -> AwRequest {
+    return AwRequest {
+        model_id: req.model_id,
+        provider: req.provider,
+        tools: tools,
+        messages: messages,
+        tool_choice: req.tool_choice,
+        tool_updates: req.tool_updates,
+        encoding_kinds: req.encoding_kinds,
+        declarable_deny: req.declarable_deny,
+        declarable_set: req.declarable_set,
+        placeable_allow: req.placeable_allow,
+        placeable_set: req.placeable_set,
+    };
+}
+
+fn aw_plan_out_tools(req: &AwRequest, state: &AwPlanState, cut: i64) -> Vec<ToolEntry> {
+    if cut >= 0 { return aw_tools_restore(state.tools_list[cut]); };
+    return aw_clone_entries(&req.tools);
+}
+
+fn aw_plan(req: AwRequest, supported: Vec<Str>) -> AwRequest {
+    let change_idx: Vec<i64> = aw_plan_change_indices(&req);
+    if len(change_idx) == 0 { return req; };
+    let first_turn: i64 = aw_first_turn(&req.messages);
+    let state: AwPlanState = aw_plan_pass1(&req, &change_idx, first_turn, &supported);
+    let cut: i64 = aw_plan_cut(&state.natives);
+    let out_tools: Vec<ToolEntry> = aw_plan_out_tools(&req, &state, cut);
+    let kept: AwPlanKept = aw_plan_pass2(&req, &change_idx, cut);
+    let out_messages: Vec<AwMessage> = aw_plan_messages(&req, &kept);
+    return aw_request_with(&req, out_tools, out_messages);
+}
+
+fn aw_fold_tool_updates(req: AwRequest) -> AwRequest {
+    let none_kinds: Vec<Str> = Vec::new();
+    return aw_plan(req, none_kinds);
+}
+
+fn aw_user(text: Str) -> AwMessage {
+    let content: Vec<AwPart> = Vec::new();
+    content.push(AwPart::AwText(text));
+    return AwMessage {
+        role: aw_lit("user"),
+        content: content,
+        tools: None,
+        tool_id: None,
+        tool_name: None,
+        tool_namespace: None,
+        tool_result_text: aw_lit(""),
+        has_tool_result: false,
+        tool_native_text: aw_lit(""),
+        has_tool_native: false,
+    };
+}
+
+// --- Api.with ---
+
+fn aw_with_language(api: AwApi, patch: AwPatch) -> AwApi {
+    let base_url: Option<Str> = api.base_url;
+    if patch.p_base_url_set {
+        match patch.p_base_url {
+            Some(u) => { base_url = Some(u); },
+            None => {}
+        };
+    };
+    let base_url_lazy: Option<Str> = match patch.p_base_url_lazy {
+        Some(_) => { patch.p_base_url_lazy },
+        None => { api.base_url_lazy }
+    };
+    let auth: Option<AwAuthKind> = match patch.p_auth {
+        Some(_) => { patch.p_auth },
+        None => { api.auth }
+    };
+    let metadata_key: Option<Str> = match patch.p_metadata_key {
+        Some(_) => { patch.p_metadata_key },
+        None => { api.metadata_key }
+    };
+    return AwApi {
+        name: api.name,
+        kind: api.kind,
+        protocol: api.protocol,
+        path: api.path,
+        base_url: base_url,
+        base_url_lazy: base_url_lazy,
+        query: aw_merge_record(api.query, patch.p_query),
+        headers: api.headers,
+        auth: auth,
+        metadata_key: metadata_key,
+        capabilities: aw_merge_by_model(1, api.capabilities, patch.p_capabilities),
+        compatibility: aw_merge_by_model(2, api.compatibility, patch.p_compatibility),
+        options: aw_merge_by_model(0, api.options, patch.p_options),
+        custom_stream: api.custom_stream,
+    };
+}
+
+fn aw_with_media(api: AwApi, patch: AwPatch) -> AwApi {
+    let lang_patch: AwPatch = AwPatch {
+        p_base_url_set: patch.p_base_url_set,
+        p_base_url: patch.p_base_url,
+        p_base_url_lazy: patch.p_base_url_lazy,
+        p_query: patch.p_query,
+        p_auth: patch.p_auth,
+        p_metadata_key: patch.p_metadata_key,
+        p_capabilities: None,
+        p_compatibility: None,
+        p_options: None,
+        p_headers: None,
+    };
+    let orig_headers: Vec<AwPair> = aw_clone_pairs(&api.headers);
+    let merged: AwApi = aw_with_language(api, lang_patch);
+    let headers: Vec<AwPair> = match aw_merge_record(Some(orig_headers), patch.p_headers) {
+        Some(h) => { h },
+        None => { aw_clone_pairs(&merged.headers) }
+    };
+    return AwApi {
+        name: merged.name,
+        kind: merged.kind,
+        protocol: merged.protocol,
+        path: merged.path,
+        base_url: merged.base_url,
+        base_url_lazy: merged.base_url_lazy,
+        query: merged.query,
+        headers: headers,
+        auth: merged.auth,
+        metadata_key: merged.metadata_key,
+        capabilities: merged.capabilities,
+        compatibility: merged.compatibility,
+        options: merged.options,
+        custom_stream: merged.custom_stream,
+    };
+}
+
+fn aw_model_options(api: AwApi, model_id: Str) -> Option<JsonT> {
+    return match api.options {
+        Some(o) => { aw_by_model_value(&o, model_id) },
+        None => { None }
+    };
+}
+
+fn aw_resolved_base_url(api: AwApi) -> Option<Str> {
+    return match api.base_url_lazy {
+        Some(u) => { Some(u) },
+        None => { api.base_url }
+    };
+}
+
+struct AwStrResult {
+    ok: bool,
+    value: Str,
+    err: AwErr,
+}
+
+fn aw_request_url(api: AwApi) -> AwStrResult {
+    match aw_resolved_base_url(api) {
+        None => {
+            return AwStrResult { ok: false, value: aw_lit(""), err: AwErr { tag: aw_lit(""), message: aw_lit("needs a baseURL") } };
+        },
+        Some(base0) => {
+            let base: Str = base0;
+            if base.len > 0 && str_byte(base, base.len - 1) == 47 {
+                base = str_sub(base, 0, base.len - 1);
+            };
+            let url: Str = str_cat(base, api.path);
+            match api.query {
+                Some(q) => {
+                    if len(q) == 0 {
+                        return AwStrResult { ok: true, value: url, err: AwErr { tag: aw_lit(""), message: aw_lit("") } };
+                    };
+                    let joined: Str = aw_lit("");
+                    let i: i64 = 0;
+                    while i < len(q) {
+                        if i > 0 { joined = str_cat(joined, aw_lit("&")); };
+                        joined = str_cat(joined, str_cat(str_cat(q[i].key, aw_lit("=")), q[i].value));
+                        i = i + 1;
+                    }
+                    return AwStrResult { ok: true, value: str_cat(str_cat(url, aw_lit("?")), joined), err: AwErr { tag: aw_lit(""), message: aw_lit("") } };
+                },
+                None => {
+                    return AwStrResult { ok: true, value: url, err: AwErr { tag: aw_lit(""), message: aw_lit("") } };
+                }
+            };
+        }
+    };
+    return AwStrResult { ok: false, value: aw_lit(""), err: AwErr { tag: aw_lit(""), message: aw_lit("") } };
+}
+
+fn aw_compile_http(provider: Str, api: AwApi) -> AwStrResult {
+    let r: AwStrResult = aw_request_url(api);
+    if r.ok { return r; };
+    return AwStrResult {
+        ok: false,
+        value: aw_lit(""),
+        err: AwErr {
+            tag: aw_lit("InvalidRequest"),
+            message: str_cat(str_cat(str_cat(provider, aw_lit("/")), api.name), aw_lit(" needs a baseURL")),
+        },
+    };
+}
+
+// --- resolveApiKey ---
+
+enum AwAuthSource {
+    AwKeySource(Str),
+    AwEnvSource(Vec<Str>),
+    AwKeylessSource,
+    AwTokenSource,
+    AwCustomSource,
+    AwNoSource,
+}
+
+struct AwKeyResult {
+    ok: bool,
+    key: Option<Str>,
+    err: AwErr,
+}
+
+fn aw_explicit_key(value: Str) -> AwKeyResult {
+    if value.len == 0 {
+        return AwKeyResult { ok: false, key: None, err: AwErr { tag: aw_lit("Authentication"), message: aw_lit("Missing auth credential: apiKey") } };
+    };
+    if aw_str_eq(value, aw_lit("<redacted>")) {
+        return AwKeyResult { ok: false, key: None, err: AwErr { tag: aw_lit("Authentication"), message: aw_lit("The API key is the \"<redacted>\" placeholder a printed key leaves") } };
+    };
+    return AwKeyResult { ok: true, key: Some(value), err: AwErr { tag: aw_lit(""), message: aw_lit("") } };
+}
+
+fn aw_env_lookup(env: Vec<AwPair>, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    while i < len(env) {
+        if aw_str_eq(env[i].key, name) { return Some(env[i].value); };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn aw_resolve_api_key(env: Vec<AwPair>, source: AwAuthSource, request_key: Option<Str>) -> AwKeyResult {
+    match request_key {
+        Some(k) => { return aw_explicit_key(k); },
+        None => {}
+    };
+    return match source {
+        AwAuthSource::AwKeySource(k) => { aw_explicit_key(k) },
+        AwAuthSource::AwEnvSource(vars) => { aw_env_first(env, vars) },
+        _ => { AwKeyResult { ok: true, key: None, err: AwErr { tag: aw_lit(""), message: aw_lit("") } } }
+    };
+}
+
+fn aw_env_first(env: Vec<AwPair>, vars: Vec<Str>) -> AwKeyResult {
+    let i: i64 = 0;
+    while i < len(vars) {
+        match aw_env_lookup(env, vars[i]) {
+            Some(v) => {
+                if v.len > 0 {
+                    return AwKeyResult { ok: true, key: Some(v), err: AwErr { tag: aw_lit(""), message: aw_lit("") } };
+                };
+            },
+            None => {}
+        };
+        i = i + 1;
+    }
+    return AwKeyResult { ok: true, key: None, err: AwErr { tag: aw_lit(""), message: aw_lit("") } };
+}
+
+// --- Api.make normalization ---
+
+fn aw_escape_system_update(text: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < text.len {
+        let b: i64 = str_byte(text, i);
+        if b == 38 {
+            out = aw_push_lit_bytes(out, "&amp;");
+        } else if b == 60 {
+            out = aw_push_lit_bytes(out, "&lt;");
+        } else if b == 62 {
+            out = aw_push_lit_bytes(out, "&gt;");
+        } else {
+            out.push(b as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn aw_push_lit_bytes(out: Vec<u8>, s: string) -> Vec<u8> {
+    let v: Str = str_from_string(s);
+    let i: u64 = 0;
+    while i < v.len {
+        out.push(str_byte(v, i) as u8);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn aw_wrap_system_update(texts: Vec<Str>) -> Str {
+    let joined: Str = aw_lit("");
+    let i: i64 = 0;
+    while i < len(texts) {
+        if i > 0 { joined = str_cat(joined, aw_lit("\n")); };
+        joined = str_cat(joined, texts[i]);
+        i = i + 1;
+    }
+    return str_cat(str_cat(aw_lit("<system-update>\n"), aw_escape_system_update(joined)), aw_lit("\n</system-update>"));
+}
+
+fn aw_normalize_tools(flat: &AwRequest) -> Vec<ToolEntry> {
+    let defs: Vec<ToolDefinition> = tool_flatten_tools(aw_clone_entries(&flat.tools));
+    let tools: Vec<ToolEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(defs) {
+        tools = aw_push_entry(tools, ToolEntry {
+            is_ns: false,
+            name: defs[i].name,
+            description: defs[i].description,
+            schema: defs[i].schema,
+            tools: Vec::new(),
+        });
+        i = i + 1;
+    }
+    return tools;
+}
+
+fn aw_normalize_message(msg: AwMessage) -> AwMessage {
+    if !aw_str_eq(msg.role, aw_lit("system")) {
+        return msg;
+    };
+    let texts: Vec<Str> = Vec::new();
+    let pi: i64 = 0;
+    while pi < len(msg.content) {
+        match msg.content[pi] {
+            AwPart::AwText(t) => { texts = aw_push_str(texts, t); },
+            _ => {}
+        };
+        pi = pi + 1;
+    }
+    return aw_user(aw_wrap_system_update(texts));
+}
+
+fn aw_normalize_messages(flat: &AwRequest) -> Vec<AwMessage> {
+    let messages: Vec<AwMessage> = Vec::new();
+    let mi: i64 = 0;
+    while mi < len(flat.messages) {
+        messages.push(aw_normalize_message(flat.messages[mi]));
+        mi = mi + 1;
+    }
+    return messages;
+}
+
+fn aw_normalize(req: AwRequest) -> AwRequest {
+    let flat: AwRequest = aw_fold_tool_updates(req);
+    let tools: Vec<ToolEntry> = aw_normalize_tools(&flat);
+    let messages: Vec<AwMessage> = aw_normalize_messages(&flat);
+    return aw_request_with(&flat, tools, messages);
+}
+
+struct AwRunResult {
+    ok: bool,
+    events: Vec<AwEvent>,
+    err: AwErr,
+}
+
+fn aw_stream_run(script: AwStreamScript, req: AwRequest, api_key: Option<Str>) -> Vec<AwEvent> {
+    if script.mode == 1 {
+        return match api_key {
+            Some(_) => { script.key_events },
+            None => { script.nokey_events }
+        };
+    };
+    if script.mode == 2 {
+        let out: Vec<AwEvent> = Vec::new();
+        out.push(AwEvent {
+            tag: 1,
+            text: str_cat(aw_lit("tools="), aw_i64_str(len(req.tools))),
+            name: aw_lit(""),
+            reason: aw_lit(""),
+            call: None,
+        });
+        let i: i64 = 0;
+        while i < len(script.events) {
+            out.push(script.events[i]);
+            i = i + 1;
+        }
+        return out;
+    };
+    return script.events;
+}
+
+fn aw_i64_str(n: i64) -> Str {
+    if n == 0 { return aw_lit("0"); };
+    let neg: bool = n < 0;
+    let m: i64 = n;
+    if neg { m = 0 - n; };
+    let digits: Vec<u8> = Vec::new();
+    while m > 0 {
+        digits.push((48 + (m % 10)) as u8);
+        m = m / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn aw_run_custom(env: Vec<AwPair>, api: AwApi, source: AwAuthSource, request_key: Option<Str>, req: AwRequest) -> AwRunResult {
+    match api.custom_stream {
+        None => {
+            return AwRunResult { ok: false, events: Vec::new(), err: AwErr { tag: aw_lit("Provider"), message: aw_lit("not a custom API") } };
+        },
+        Some(script) => {
+            let key: AwKeyResult = aw_resolve_api_key(env, source, request_key);
+            if !key.ok {
+                return AwRunResult { ok: false, events: Vec::new(), err: key.err };
+            };
+            let events: Vec<AwEvent> = aw_stream_run(script, aw_normalize(req), key.key);
+            let finished: bool = false;
+            let i: i64 = 0;
+            while i < len(events) {
+                if events[i].tag == 6 { finished = true; };
+                i = i + 1;
+            }
+            if finished {
+                return AwRunResult { ok: true, events: events, err: AwErr { tag: aw_lit(""), message: aw_lit("") } };
+            };
+            return AwRunResult { ok: false, events: Vec::new(), err: AwErr { tag: aw_lit("Provider"), message: aw_lit("incomplete-stream") } };
+        }
+    };
+    return AwRunResult { ok: false, events: Vec::new(), err: AwErr { tag: aw_lit(""), message: aw_lit("") } };
+}
+
+struct AwCompiled {
+    api_name: Str,
+    protocol: Str,
+    metadata_key: Str,
+    body: JsonT,
+}
+
+fn aw_compile_body(req: &AwRequest) -> JsonT {
+    let msgs: Vec<JsonT> = Vec::new();
+    let i: i64 = 0;
+    while i < len(req.messages) {
+        let fields: Vec<JsonTField> = Vec::new();
+        fields = aw_push_field(fields, JsonTField { key: aw_lit("role"), value: JsonT::JString(req.messages[i].role) });
+        msgs = aw_push_json(msgs, JsonT::JObject(fields));
+        i = i + 1;
+    }
+    let body_fields: Vec<JsonTField> = Vec::new();
+    body_fields = aw_push_field(body_fields, JsonTField { key: aw_lit("messages"), value: JsonT::JArray(msgs) });
+    return JsonT::JObject(body_fields);
+}
+
+fn aw_compile_custom(provider: Str, api: AwApi, req: AwRequest) -> AwCompiled {
+    let metadata_key: Str = match api.metadata_key {
+        Some(k) => { k },
+        None => { provider }
+    };
+    return AwCompiled {
+        api_name: api.name,
+        protocol: api.name,
+        metadata_key: metadata_key,
+        body: aw_compile_body(&req),
+    };
+}

@@ -1,0 +1,969 @@
+// Differential harness for api_with. Prints canonical lines;
+// api_with_oracle.ml prints the identical format from
+// lib/api_with.ml (+ lib/ai_loop.ml, lib/tool_updates.ml,
+// lib/embedding.ml, lib/json.ml). Injection surfaces: by-model
+// closures are model tables, base_url_lazy is its resolved
+// value, env is a table, custom streams are AwStreamScripts;
+// the oracle implements the same scripts as closures.
+@import "../src/api_with.sla"
+
+fn h_esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 32 && b <= 126 && b != 92 {
+            out.push(b as u8);
+        } else if b == 92 {
+            out.push(92);
+            out.push(92);
+        } else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b >> 4;
+            let lo: i64 = b & 15;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn h_line(s: Str) {
+    str_println(s);
+}
+
+fn h_kv(k: string, v: Str) {
+    h_line(str_cat(str_cat(str_from_string(k), str_from_string("=")), v));
+}
+
+fn h_canon_t(j: JsonT) -> Str {
+    return match j {
+        JsonT::JNull => { str_from_string("null") },
+        JsonT::JBool(b) => { if b { str_from_string("true") } else { str_from_string("false") } },
+        JsonT::JNumber(n) => { str_cat(str_from_string("num:"), n) },
+        JsonT::JString(s) => { str_cat(str_cat(str_from_string("str:\""), h_esc(s)), str_from_string("\"")) },
+        JsonT::JArray(items) => { h_canon_t_arr(items) },
+        JsonT::JObject(fields) => { h_canon_t_obj(fields) }
+    };
+}
+
+fn h_canon_t_arr(items: Vec<JsonT>) -> Str {
+    let s: Str = str_from_string("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { s = str_cat(s, str_from_string(",")); };
+        s = str_cat(s, h_canon_t(items[i]));
+        i = i + 1;
+    }
+    return str_cat(s, str_from_string("]"));
+}
+
+fn h_canon_t_obj(fields: Vec<JsonTField>) -> Str {
+    let s: Str = str_from_string("{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { s = str_cat(s, str_from_string(",")); };
+        s = str_cat(s, h_esc(fields[i].key));
+        s = str_cat(s, str_from_string(":"));
+        s = str_cat(s, h_canon_t(fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(s, str_from_string("}"));
+}
+
+fn canon_opt_t(v: Option<JsonT>) -> Str {
+    return match v {
+        Some(j) => { h_canon_t(j) },
+        None => { str_from_string("-") }
+    };
+}
+
+fn canon_text(txt: Str) -> Str {
+    return match jsonm_parse(txt) {
+        Some(j) => { h_canon_t(j) },
+        None => { str_from_string("parsefail") }
+    };
+}
+
+fn canon_opt_text(txt: Str, has: bool) -> Str {
+    if !has { return str_from_string("-"); };
+    return canon_text(txt);
+}
+
+fn canon_opt_s(v: Option<Str>) -> Str {
+    return match v {
+        Some(s) => { h_esc(s) },
+        None => { str_from_string("-") }
+    };
+}
+
+fn canon_pairs(pairs: Vec<AwPair>) -> Str {
+    let s: Str = str_from_string("[");
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if i > 0 { s = str_cat(s, str_from_string(",")); };
+        s = str_cat(s, str_cat(str_cat(h_esc(pairs[i].key), str_from_string("=")), h_esc(pairs[i].value)));
+        i = i + 1;
+    }
+    return str_cat(s, str_from_string("]"));
+}
+
+fn canon_opt_pairs(v: Option<Vec<AwPair>>) -> Str {
+    return match v {
+        Some(p) => { canon_pairs(p) },
+        None => { str_from_string("-") }
+    };
+}
+
+fn canon_auth(v: Option<AwAuthKind>) -> Str {
+    return match v {
+        None => { str_from_string("-") },
+        Some(a) => {
+            match a {
+                AwAuthKind::AwBearer(k) => { str_cat(str_from_string("bearer:"), h_esc(k)) },
+                AwAuthKind::AwHeader(h) => { str_cat(str_cat(str_cat(str_from_string("header:"), h_esc(h.name)), str_from_string("=")), h_esc(h.value)) },
+                AwAuthKind::AwCustomAuth => { str_from_string("custom") },
+                AwAuthKind::AwNoAuth => { str_from_string("noauth") }
+            }
+        }
+    };
+}
+
+fn canon_bymodel(v: Option<AwByModel>) -> Str {
+    let s: Str = str_from_string("m1:");
+    s = str_cat(s, canon_opt_t(aw_bymodel_at(v, str_from_string("m1"))));
+    s = str_cat(s, str_from_string(" m2:"));
+    s = str_cat(s, canon_opt_t(aw_bymodel_at(v, str_from_string("m2"))));
+    s = str_cat(s, str_from_string(" m3:"));
+    s = str_cat(s, canon_opt_t(aw_bymodel_at(v, str_from_string("m3"))));
+    s = str_cat(s, str_from_string(" zzz:"));
+    s = str_cat(s, canon_opt_t(aw_bymodel_at(v, str_from_string("zzz"))));
+    return s;
+}
+
+fn aw_bymodel_at(v: Option<AwByModel>, model: Str) -> Option<JsonT> {
+    return match v {
+        Some(b) => { let bb: AwByModel = b; aw_by_model_value(&bb, model) },
+        None => { None }
+    };
+}
+
+fn canon_api(api: AwApi) -> Str {
+    let s: Str = str_from_string("api(");
+    s = str_cat(s, h_esc(api.name));
+    s = str_cat(s, str_from_string("|"));
+    s = str_cat(s, h_esc(api.kind));
+    s = str_cat(s, str_from_string("|"));
+    s = str_cat(s, h_esc(api.protocol));
+    s = str_cat(s, str_from_string("|"));
+    s = str_cat(s, h_esc(api.path));
+    s = str_cat(s, str_from_string("|base="));
+    s = str_cat(s, canon_opt_s(api.base_url));
+    s = str_cat(s, str_from_string("|lazy="));
+    s = str_cat(s, canon_opt_s(api.base_url_lazy));
+    s = str_cat(s, str_from_string("|q="));
+    s = str_cat(s, canon_opt_pairs(api.query));
+    s = str_cat(s, str_from_string("|h="));
+    s = str_cat(s, canon_pairs(api.headers));
+    s = str_cat(s, str_from_string("|auth="));
+    s = str_cat(s, canon_auth(api.auth));
+    s = str_cat(s, str_from_string("|meta="));
+    s = str_cat(s, canon_opt_s(api.metadata_key));
+    s = str_cat(s, str_from_string("|opt="));
+    s = str_cat(s, canon_bymodel(api.options));
+    s = str_cat(s, str_from_string("|cap="));
+    s = str_cat(s, canon_bymodel(api.capabilities));
+    s = str_cat(s, str_from_string("|compat="));
+    s = str_cat(s, canon_bymodel(api.compatibility));
+    s = str_cat(s, str_from_string(")"));
+    return s;
+}
+
+// --- builders ---
+
+fn hS(s: string) -> Str { return str_from_string(s); }
+
+fn h_jstr(s: string) -> JsonT { return JsonT::JString(hS(s)); }
+fn h_jnum(s: string) -> JsonT { return JsonT::JNumber(hS(s)); }
+fn h_jbool(b: bool) -> JsonT { return JsonT::JBool(b); }
+
+fn h_jf(k: string, v: JsonT) -> JsonTField {
+    return JsonTField { key: hS(k), value: v };
+}
+
+fn h_jobj1(a: JsonTField) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f = aw_push_field(f, a);
+    return JsonT::JObject(f);
+}
+
+fn h_jobj2(a: JsonTField, b: JsonTField) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f = aw_push_field(f, a);
+    f = aw_push_field(f, b);
+    return JsonT::JObject(f);
+}
+
+fn h_jobj3(a: JsonTField, b: JsonTField, c: JsonTField) -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    f = aw_push_field(f, a);
+    f = aw_push_field(f, b);
+    f = aw_push_field(f, c);
+    return JsonT::JObject(f);
+}
+
+fn h_jobj0() -> JsonT {
+    let f: Vec<JsonTField> = Vec::new();
+    return JsonT::JObject(f);
+}
+
+fn h_jarr2(a: JsonT, b: JsonT) -> JsonT {
+    let v: Vec<JsonT> = Vec::new();
+    v = aw_push_json(v, a);
+    v = aw_push_json(v, b);
+    return JsonT::JArray(v);
+}
+
+fn h_pair(k: string, v: string) -> AwPair {
+    return AwPair { key: hS(k), value: hS(v) };
+}
+
+fn h_opair(k: string, v: Option<Str>) -> AwOptPair {
+    return AwOptPair { key: hS(k), value: v };
+}
+
+fn h_pairs2(a: AwPair, b: AwPair) -> Vec<AwPair> {
+    let v: Vec<AwPair> = Vec::new();
+    v = aw_push_pair(v, a);
+    v = aw_push_pair(v, b);
+    return v;
+}
+
+fn h_pairs1(a: AwPair) -> Vec<AwPair> {
+    let v: Vec<AwPair> = Vec::new();
+    v = aw_push_pair(v, a);
+    return v;
+}
+
+fn h_opairs2(a: AwOptPair, b: AwOptPair) -> Vec<AwOptPair> {
+    let v: Vec<AwOptPair> = Vec::new();
+    v = aw_push_opair(v, a);
+    v = aw_push_opair(v, b);
+    return v;
+}
+
+fn h_opairs3(a: AwOptPair, b: AwOptPair, c: AwOptPair) -> Vec<AwOptPair> {
+    let v: Vec<AwOptPair> = Vec::new();
+    v = aw_push_opair(v, a);
+    v = aw_push_opair(v, b);
+    v = aw_push_opair(v, c);
+    return v;
+}
+
+fn aw_push_opair(v: Vec<AwOptPair>, item: AwOptPair) -> Vec<AwOptPair> {
+    v.push(item);
+    return v;
+}
+
+fn opts1(a: Option<JsonT>) -> Vec<Option<JsonT>> {
+    let v: Vec<Option<JsonT>> = Vec::new();
+    v = aw_push_opt_json(v, a);
+    return v;
+}
+
+fn opts2(a: Option<JsonT>, b: Option<JsonT>) -> Vec<Option<JsonT>> {
+    let v: Vec<Option<JsonT>> = Vec::new();
+    v = aw_push_opt_json(v, a);
+    v = aw_push_opt_json(v, b);
+    return v;
+}
+
+fn opts3(a: Option<JsonT>, b: Option<JsonT>, c: Option<JsonT>) -> Vec<Option<JsonT>> {
+    let v: Vec<Option<JsonT>> = Vec::new();
+    v = aw_push_opt_json(v, a);
+    v = aw_push_opt_json(v, b);
+    v = aw_push_opt_json(v, c);
+    return v;
+}
+
+fn base_api() -> AwApi {
+    return AwApi {
+        name: hS("chat"),
+        kind: hS("language"),
+        protocol: hS("openai"),
+        path: hS("/v1/chat"),
+        base_url: Some(hS("https://api.example.com/")),
+        base_url_lazy: None,
+        query: Some(h_pairs2(h_pair("v", "1"), h_pair("lang", "en"))),
+        headers: h_pairs1(h_pair("x-app", "oc")),
+        auth: Some(AwAuthKind::AwBearer(hS("sk-base"))),
+        metadata_key: None,
+        capabilities: Some(aw_fixed(h_jobj2(h_jf("tools", h_jobj2(h_jf("updates", h_jbool(true)), h_jf("max", h_jnum("4")))), h_jf("vision", h_jbool(false))))),
+        compatibility: Some(aw_fixed(h_jobj2(h_jf("strict", h_jbool(true)), h_jf("legacy", h_jstr("a"))))),
+        options: Some(aw_fixed(h_jobj3(h_jf("temp", h_jnum("0.5")), h_jf("native", h_jobj2(h_jf("a", h_jobj1(h_jf("x", h_jnum("1")))), h_jf("b", h_jnum("2")))), h_jf("top", h_jnum("9"))))),
+        custom_stream: None,
+    };
+}
+
+// --- request builders / canon ---
+
+fn schema_g(n: string) -> JsonG {
+    let f: Vec<JsonGField> = Vec::new();
+    f.push(JsonGField { key: hS("type"), value: JsonG::Text(hS("object")) });
+    f.push(JsonGField { key: hS("n"), value: JsonG::Number(hS(n)) });
+    return JsonG::Obj(f);
+}
+
+fn tdef(name: string, desc: string) -> ToolEntry {
+    return tool_define(hS(name), hS(desc), schema_g("1"), None);
+}
+
+fn tdef2(name: string, desc: string) -> ToolEntry {
+    return tool_define(hS(name), hS(desc), schema_g("3"), Some(schema_g("2")));
+}
+
+fn tns(name: string, tools: Vec<ToolEntry>) -> ToolEntry {
+    return tool_namespace(hS(name), tools);
+}
+
+fn entries1(a: ToolEntry) -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = aw_push_entry(v, a);
+    return v;
+}
+
+fn entries2(a: ToolEntry, b: ToolEntry) -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = aw_push_entry(v, a);
+    v = aw_push_entry(v, b);
+    return v;
+}
+
+fn entries3(a: ToolEntry, b: ToolEntry, c: ToolEntry) -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    v = aw_push_entry(v, a);
+    v = aw_push_entry(v, b);
+    v = aw_push_entry(v, c);
+    return v;
+}
+
+fn canon_entry(e: ToolEntry) -> Str {
+    if e.is_ns {
+        let s: Str = str_cat(str_from_string("ns("), h_esc(e.name));
+        s = str_cat(s, str_from_string(",["));
+        let i: i64 = 0;
+        while i < len(e.tools) {
+            if i > 0 { s = str_cat(s, str_from_string(",")); };
+            s = str_cat(s, canon_entry(e.tools[i]));
+            i = i + 1;
+        }
+        return str_cat(s, str_from_string("])"));
+    };
+    let d: ToolDefinition = ToolDefinition { name: e.name, description: e.description, schema: e.schema };
+    let s: Str = str_cat(str_from_string("def("), h_esc(d.name));
+    s = str_cat(s, str_from_string("|"));
+    s = str_cat(s, h_esc(d.description));
+    s = str_cat(s, str_from_string("|"));
+    s = str_cat(s, jsong_canon(tool_def_input_schema(d)));
+    s = str_cat(s, str_from_string("|"));
+    s = str_cat(s, match tool_def_output_schema(d) { Some(j) => { jsong_canon(j) }, None => { str_from_string("-") } });
+    return str_cat(s, str_from_string(")"));
+}
+
+fn canon_entries(es: Vec<ToolEntry>) -> Str {
+    let s: Str = str_from_string("[");
+    let i: i64 = 0;
+    while i < len(es) {
+        if i > 0 { s = str_cat(s, str_from_string(",")); };
+        s = str_cat(s, canon_entry(es[i]));
+        i = i + 1;
+    }
+    return str_cat(s, str_from_string("]"));
+}
+
+fn canon_part(p: AwPart) -> Str {
+    return match p {
+        AwPart::AwText(t) => { str_cat(str_from_string("text:"), h_esc(t)) },
+        AwPart::AwToolCallPart(c) => {
+            let s: Str = str_cat(str_from_string("call:"), h_esc(c.id));
+            s = str_cat(s, str_from_string("|"));
+            s = str_cat(s, h_esc(c.name));
+            s = str_cat(s, str_from_string("|ns="));
+            s = str_cat(s, canon_opt_s(c.namespace));
+            s = str_cat(s, str_from_string("|in="));
+            s = str_cat(s, canon_text(c.input_text));
+            s = str_cat(s, str_from_string("|pe="));
+            s = str_cat(s, canon_opt_b(c.provider_executed));
+            s = str_cat(s, str_from_string("|nat="));
+            s = str_cat(s, canon_opt_text(c.native_text, c.has_native));
+            s
+        },
+        AwPart::AwOtherPart(j) => { str_cat(str_from_string("other:"), canon_text(j)) }
+    };
+}
+
+fn canon_opt_b(v: Option<bool>) -> Str {
+    return match v {
+        Some(b) => { if b { str_from_string("true") } else { str_from_string("false") } },
+        None => { str_from_string("-") }
+    };
+}
+
+fn canon_changes(c: AwToolChanges) -> Str {
+    let s: Str = str_from_string("add=");
+    s = str_cat(s, canon_entries(aw_entries_decode(&c.add)));
+    s = str_cat(s, str_from_string(" rem=["));
+    let i: i64 = 0;
+    while i < len(c.remove) {
+        if i > 0 { s = str_cat(s, str_from_string(",")); };
+        s = str_cat(s, h_esc(c.remove[i]));
+        i = i + 1;
+    }
+    return str_cat(s, str_from_string("]"));
+}
+
+fn canon_message(m: AwMessage) -> Str {
+    let s: Str = str_cat(str_from_string("msg("), h_esc(m.role));
+    s = str_cat(s, str_from_string("|"));
+    let i: i64 = 0;
+    while i < len(m.content) {
+        if i > 0 { s = str_cat(s, str_from_string(",")); };
+        s = str_cat(s, canon_part(m.content[i]));
+        i = i + 1;
+    }
+    s = str_cat(s, str_from_string("|tools="));
+    s = str_cat(s, match m.tools { Some(c) => { canon_changes(c) }, None => { str_from_string("-") } });
+    s = str_cat(s, str_from_string("|tid="));
+    s = str_cat(s, canon_opt_s(m.tool_id));
+    s = str_cat(s, str_from_string("|tname="));
+    s = str_cat(s, canon_opt_s(m.tool_name));
+    s = str_cat(s, str_from_string("|tns="));
+    s = str_cat(s, canon_opt_s(m.tool_namespace));
+    s = str_cat(s, str_from_string("|tres="));
+    s = str_cat(s, canon_opt_text(m.tool_result_text, m.has_tool_result));
+    s = str_cat(s, str_from_string("|tnat="));
+    s = str_cat(s, canon_opt_text(m.tool_native_text, m.has_tool_native));
+    return str_cat(s, str_from_string(")"));
+}
+
+fn canon_request(r: AwRequest) -> Str {
+    let s: Str = str_from_string("req(tools=");
+    s = str_cat(s, canon_entries(r.tools));
+    s = str_cat(s, str_from_string("|msgs=["));
+    let i: i64 = 0;
+    while i < len(r.messages) {
+        if i > 0 { s = str_cat(s, str_from_string(",")); };
+        s = str_cat(s, canon_message(r.messages[i]));
+        i = i + 1;
+    }
+    return str_cat(s, str_from_string("])"));
+}
+
+fn canon_event(e: AwEvent) -> Str {
+    if e.tag == 0 { return str_from_string("step_start"); };
+    if e.tag == 1 { return str_cat(str_from_string("text:"), h_esc(e.text)); };
+    if e.tag == 2 {
+        return match e.call {
+            Some(c) => { str_cat(str_cat(str_from_string("call:"), h_esc(c.id)), str_cat(str_from_string("|"), h_esc(c.name))) },
+            None => { str_from_string("call:-") }
+        };
+    };
+    if e.tag == 3 { return str_cat(str_from_string("input_error:"), h_esc(e.text)); };
+    if e.tag == 4 { return str_cat(str_cat(str_from_string("result:"), h_esc(e.text)), str_cat(str_from_string("|"), h_esc(e.name))); };
+    if e.tag == 5 { return str_cat(str_from_string("step_finish:"), h_esc(e.reason)); };
+    if e.tag == 6 { return str_cat(str_from_string("finish:"), h_esc(e.reason)); };
+    return str_from_string("other");
+}
+
+fn canon_events(es: Vec<AwEvent>) -> Str {
+    let s: Str = str_from_string("[");
+    let i: i64 = 0;
+    while i < len(es) {
+        if i > 0 { s = str_cat(s, str_from_string(",")); };
+        s = str_cat(s, canon_event(es[i]));
+        i = i + 1;
+    }
+    return str_cat(s, str_from_string("]"));
+}
+
+fn msg(role: string, parts: Vec<AwPart>) -> AwMessage {
+    return AwMessage {
+        role: hS(role),
+        content: parts,
+        tools: None,
+        tool_id: None,
+        tool_name: None,
+        tool_namespace: None,
+        tool_result_text: hS(""),
+        has_tool_result: false,
+        tool_native_text: hS(""),
+        has_tool_native: false,
+    };
+}
+
+fn text_part(t: string) -> AwPart {
+    return AwPart::AwText(hS(t));
+}
+
+fn parts1(a: AwPart) -> Vec<AwPart> {
+    let v: Vec<AwPart> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn parts2(a: AwPart, b: AwPart) -> Vec<AwPart> {
+    let v: Vec<AwPart> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn parts0() -> Vec<AwPart> {
+    let v: Vec<AwPart> = Vec::new();
+    return v;
+}
+
+fn tools_msg(add: Vec<ToolEntry>, remove: Vec<Str>, parts: Vec<AwPart>) -> AwMessage {
+    return AwMessage {
+        role: hS("system"),
+        content: parts,
+        tools: Some(AwToolChanges { add: aw_entries_encode(&add), remove: remove }),
+        tool_id: None,
+        tool_name: None,
+        tool_namespace: None,
+        tool_result_text: hS(""),
+        has_tool_result: false,
+        tool_native_text: hS(""),
+        has_tool_native: false,
+    };
+}
+
+fn strs1(a: string) -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    v = aw_push_str(v, hS(a));
+    return v;
+}
+
+fn strs0() -> Vec<Str> {
+    let v: Vec<Str> = Vec::new();
+    return v;
+}
+
+fn push_msg(v: Vec<AwMessage>, m: AwMessage) -> Vec<AwMessage> {
+    v.push(m);
+    return v;
+}
+
+fn msgs1(a: AwMessage) -> Vec<AwMessage> {
+    return push_msg(Vec::new(), a);
+}
+
+fn msgs2(a: AwMessage, b: AwMessage) -> Vec<AwMessage> {
+    return push_msg(msgs1(a), b);
+}
+
+fn msgs3(a: AwMessage, b: AwMessage, c: AwMessage) -> Vec<AwMessage> {
+    return push_msg(msgs2(a, b), c);
+}
+
+fn msgs4(a: AwMessage, b: AwMessage, c: AwMessage, d: AwMessage) -> Vec<AwMessage> {
+    return push_msg(msgs3(a, b, c), d);
+}
+
+fn req(tools: Vec<ToolEntry>, messages: Vec<AwMessage>) -> AwRequest {
+    return AwRequest {
+        model_id: hS("m1"),
+        provider: hS("prov"),
+        tools: tools,
+        messages: messages,
+        tool_choice: None,
+        tool_updates: None,
+        encoding_kinds: None,
+        declarable_deny: strs0(),
+        declarable_set: false,
+        placeable_allow: Vec::new(),
+        placeable_set: false,
+    };
+}
+
+fn ev(tag: i64, text: string) -> AwEvent {
+    return AwEvent { tag: tag, text: hS(text), name: hS(""), reason: hS(""), call: None };
+}
+
+fn ev_finish(reason: string) -> AwEvent {
+    return AwEvent { tag: 6, text: hS(""), name: hS(""), reason: hS(reason), call: None };
+}
+
+fn evs2(a: AwEvent, b: AwEvent) -> Vec<AwEvent> {
+    let v: Vec<AwEvent> = Vec::new();
+    v.push(a);
+    v.push(b);
+    return v;
+}
+
+fn evs1(a: AwEvent) -> Vec<AwEvent> {
+    let v: Vec<AwEvent> = Vec::new();
+    v.push(a);
+    return v;
+}
+
+fn evs0() -> Vec<AwEvent> {
+    let v: Vec<AwEvent> = Vec::new();
+    return v;
+}
+
+fn script0(events: Vec<AwEvent>) -> AwStreamScript {
+    return AwStreamScript { mode: 0, events: events, key_events: evs0(), nokey_events: evs0() };
+}
+
+fn with_stream(api: AwApi, script: AwStreamScript) -> AwApi {
+    return AwApi {
+        name: api.name,
+        kind: api.kind,
+        protocol: api.protocol,
+        path: api.path,
+        base_url: api.base_url,
+        base_url_lazy: api.base_url_lazy,
+        query: api.query,
+        headers: api.headers,
+        auth: api.auth,
+        metadata_key: api.metadata_key,
+        capabilities: api.capabilities,
+        compatibility: api.compatibility,
+        options: api.options,
+        custom_stream: Some(script),
+    };
+}
+
+// --- scenarios ---
+
+fn sc_merge_record() {
+    h_kv("mr1", canon_opt_pairs(aw_merge_record(None, Some(h_opairs2(h_opair("a", Some(hS("1"))), h_opair("b", None))))));
+    h_kv("mr2", canon_opt_pairs(aw_merge_record(Some(h_pairs2(h_pair("a", "1"), h_pair("b", "2"))), None)));
+    h_kv("mr3", canon_opt_pairs(aw_merge_record(Some(h_pairs2(h_pair("a", "1"), h_pair("b", "2"))), Some(h_opairs3(h_opair("b", Some(hS("9"))), h_opair("c", Some(hS("3"))), h_opair("a", None))))));
+    h_kv("mr4", canon_opt_pairs(aw_merge_record(None, None)));
+    h_kv("mr5", canon_opt_pairs(aw_merge_record(Some(h_pairs1(h_pair("a", "1"))), Some(h_opairs2(h_opair("a", Some(hS("x"))), h_opair("a", Some(hS("y"))))))));
+}
+
+fn sc_capabilities() {
+    h_kv("cap1", canon_opt_t(aw_merge_capabilities(opts1(None))));
+    h_kv("cap2", canon_opt_t(aw_merge_capabilities(opts2(Some(h_jobj2(h_jf("tools", h_jobj2(h_jf("updates", h_jbool(true)), h_jf("max", h_jnum("4")))), h_jf("vision", h_jbool(false)))), Some(h_jobj2(h_jf("tools", h_jobj1(h_jf("max", h_jnum("8")))), h_jf("audio", h_jbool(true))))))));
+    h_kv("cap3", canon_opt_t(aw_merge_capabilities(opts2(Some(h_jobj1(h_jf("tools", h_jobj1(h_jf("max", h_jnum("4")))))), Some(h_jobj1(h_jf("tools", h_jstr("off"))))))));
+    h_kv("cap4", canon_opt_t(aw_merge_capabilities(opts2(Some(h_jobj1(h_jf("tools", h_jstr("off")))), Some(h_jobj1(h_jf("tools", h_jobj1(h_jf("max", h_jnum("4"))))))))));
+    h_kv("cap5", canon_opt_t(aw_merge_capabilities(opts3(Some(h_jobj1(h_jf("a", h_jnum("1")))), Some(h_jarr2(h_jnum("1"), h_jnum("2"))), Some(h_jobj1(h_jf("b", h_jnum("2"))))))));
+    h_kv("cap6", canon_opt_t(aw_merge_capabilities(opts2(Some(h_jobj2(h_jf("x", h_jnum("1")), h_jf("y", h_jnum("2")))), Some(h_jobj1(h_jf("x", h_jnum("9"))))))));
+}
+
+fn sc_options() {
+    h_kv("opt1", canon_opt_t(aw_merge_request_options(opts2(None, None))));
+    h_kv("opt2", canon_opt_t(aw_merge_request_options(opts2(Some(h_jobj2(h_jf("temp", h_jnum("0.5")), h_jf("native", h_jobj2(h_jf("a", h_jobj2(h_jf("x", h_jnum("1")), h_jf("y", h_jnum("2")))), h_jf("b", h_jnum("2")))))), Some(h_jobj2(h_jf("native", h_jobj2(h_jf("a", h_jobj1(h_jf("y", h_jnum("9")))), h_jf("c", h_jnum("3")))), h_jf("top", h_jnum("9"))))))));
+    h_kv("opt3", canon_opt_t(aw_merge_request_options(opts1(Some(h_jobj1(h_jf("native", h_jobj0())))))));
+    h_kv("opt4", canon_opt_t(aw_merge_request_options(opts2(Some(h_jobj1(h_jf("native", h_jobj1(h_jf("a", h_jnum("1")))))), Some(h_jobj1(h_jf("native", h_jstr("raw"))))))));
+    h_kv("opt5", canon_opt_t(aw_merge_request_options(opts2(Some(h_jobj1(h_jf("native", h_jarr2(h_jnum("1"), h_jnum("2"))))), Some(h_jobj1(h_jf("native", h_jobj1(h_jf("a", h_jnum("1"))))))))));
+    h_kv("opt6", canon_opt_t(aw_merge_request_options(opts2(Some(h_jobj1(h_jf("a", h_jnum("1")))), Some(h_jobj1(h_jf("a", h_jnum("2"))))))));
+    h_kv("opt7", canon_opt_t(aw_merge_native_options(opts2(Some(h_jobj1(h_jf("a", h_jobj2(h_jf("x", h_jnum("1")), h_jf("y", h_jnum("2")))))), Some(h_jobj1(h_jf("a", h_jobj1(h_jf("y", h_jnum("9"))))))))));
+    h_kv("opt8", canon_opt_t(aw_merge_native_options(opts1(Some(h_jstr("raw"))))));
+}
+
+fn sc_compat() {
+    h_kv("compat1", canon_opt_t(aw_merge_compatibility(None, Some(h_jobj1(h_jf("a", h_jnum("1")))))));
+    h_kv("compat2", canon_opt_t(aw_merge_compatibility(Some(h_jobj1(h_jf("a", h_jnum("1")))), None)));
+    h_kv("compat3", canon_opt_t(aw_merge_compatibility(Some(h_jobj2(h_jf("a", h_jnum("1")), h_jf("b", h_jnum("2")))), Some(h_jobj2(h_jf("b", h_jnum("9")), h_jf("c", h_jnum("3")))))));
+    h_kv("compat4", canon_opt_t(aw_merge_compatibility(None, None)));
+}
+
+fn patch_base_url(v: Option<Str>) -> AwPatch {
+    let p: AwPatch = aw_empty_patch();
+    p.p_base_url_set = true;
+    p.p_base_url = v;
+    return p;
+}
+
+fn sc_with() {
+        h_kv("w0", canon_api(aw_with_language(base_api(), aw_empty_patch())));
+    h_kv("w1", canon_api(aw_with_language(base_api(), patch_base_url(None))));
+    h_kv("w2", canon_api(aw_with_language(base_api(), patch_base_url(Some(hS("https://other.example.com"))))));
+    let p3: AwPatch = aw_empty_patch();
+    p3.p_base_url_lazy = Some(hS("https://lazy.example.com"));
+    h_kv("w3", canon_api(aw_with_language(base_api(), p3)));
+    let p4: AwPatch = aw_empty_patch();
+    p4.p_query = Some(h_opairs3(h_opair("lang", Some(hS("fr"))), h_opair("debug", Some(hS("1"))), h_opair("v", None)));
+    h_kv("w4", canon_api(aw_with_language(base_api(), p4)));
+    let p5: AwPatch = aw_empty_patch();
+    p5.p_auth = Some(AwAuthKind::AwHeader(AwHeaderPair { name: hS("x-key"), value: hS("hv") }));
+    p5.p_metadata_key = Some(hS("mk"));
+    h_kv("w5", canon_api(aw_with_language(base_api(), p5)));
+    let p6: AwPatch = aw_empty_patch();
+    p6.p_options = Some(aw_fixed(h_jobj2(h_jf("temp", h_jnum("1")), h_jf("native", h_jobj1(h_jf("a", h_jobj1(h_jf("z", h_jnum("3")))))))));
+    h_kv("w6", canon_api(aw_with_language(base_api(), p6)));
+    let p7: AwPatch = aw_empty_patch();
+    p7.p_capabilities = Some(aw_fixed(h_jobj1(h_jf("tools", h_jobj1(h_jf("max", h_jnum("8")))))));
+    p7.p_compatibility = Some(aw_fixed(h_jobj1(h_jf("legacy", h_jstr("b")))));
+    h_kv("w7", canon_api(aw_with_language(base_api(), p7)));
+}
+
+fn model_table_api() -> AwApi {
+    let api: AwApi = base_api();
+    let entries: Vec<AwModelEntry> = Vec::new();
+    entries.push(aw_entry(hS("m1"), Some(h_jobj1(h_jf("a", h_jnum("1"))))));
+    entries.push(aw_entry(hS("m2"), None));
+    api.options = Some(aw_table(entries, Some(h_jobj1(h_jf("d", h_jnum("0"))))));
+    let centries: Vec<AwModelEntry> = Vec::new();
+    centries.push(aw_entry(hS("m1"), Some(h_jobj1(h_jf("tools", h_jobj1(h_jf("max", h_jnum("2"))))))));
+    api.capabilities = Some(aw_table(centries, None));
+    return api;
+}
+
+fn sc_with_bymodel() {
+        h_kv("bm0", canon_api(model_table_api()));
+    let p1: AwPatch = aw_empty_patch();
+    p1.p_options = Some(aw_fixed(h_jobj2(h_jf("b", h_jnum("2")), h_jf("native", h_jobj1(h_jf("x", h_jnum("1")))))));
+    h_kv("bm1", canon_api(aw_with_language(model_table_api(), p1)));
+    let pentries: Vec<AwModelEntry> = Vec::new();
+    pentries.push(aw_entry(hS("m1"), Some(h_jobj1(h_jf("tools", h_jobj1(h_jf("updates", h_jbool(false))))))));
+    pentries.push(aw_entry(hS("m3"), Some(h_jobj1(h_jf("vision", h_jbool(true))))));
+    let p2: AwPatch = aw_empty_patch();
+    p2.p_capabilities = Some(aw_table(pentries, Some(h_jobj1(h_jf("audio", h_jbool(true))))));
+    h_kv("bm2", canon_api(aw_with_language(model_table_api(), p2)));
+    let p3: AwPatch = aw_empty_patch();
+    p3.p_options = Some(aw_fixed(h_jobj0()));
+    let api2: AwApi = base_api();
+    api2.options = Some(aw_fixed(h_jobj0()));
+    h_kv("bm3", canon_api(aw_with_language(api2, p3)));
+    h_kv("bm4", canon_opt_t(aw_model_options(model_table_api(), hS("m1"))));
+    h_kv("bm5", canon_opt_t(aw_model_options(model_table_api(), hS("m2"))));
+    h_kv("bm6", canon_opt_t(aw_model_options(model_table_api(), hS("zzz"))));
+    let api3: AwApi = base_api();
+    api3.options = None;
+    h_kv("bm7", canon_opt_t(aw_model_options(api3, hS("m1"))));
+}
+
+fn sc_with_media() {
+        let p1: AwPatch = aw_empty_patch();
+    p1.p_headers = Some(h_opairs3(h_opair("x-app", Some(hS("oc2"))), h_opair("x-new", Some(hS("n"))), h_opair("x-gone", None)));
+    p1.p_options = Some(aw_fixed(h_jobj1(h_jf("temp", h_jnum("2")))));
+    p1.p_capabilities = Some(aw_fixed(h_jobj1(h_jf("vision", h_jbool(true)))));
+    h_kv("wm1", canon_api(aw_with_media(base_api(), p1)));
+    h_kv("wm2", canon_api(aw_with_media(base_api(), aw_empty_patch())));
+    let api2: AwApi = base_api();
+    api2.headers = Vec::new();
+    h_kv("wm3", canon_api(aw_with_media(api2, p1)));
+}
+
+fn canon_str_result(r: AwStrResult) -> Str {
+    if r.ok { return str_cat(str_from_string("ok:"), h_esc(r.value)); };
+    return str_cat(str_cat(str_cat(str_from_string("err:"), h_esc(r.err.tag)), str_from_string(":")), h_esc(r.err.message));
+}
+
+fn api_no_base() -> AwApi {
+    let a: AwApi = base_api();
+    a.base_url = None;
+    return a;
+}
+
+fn api_lazy() -> AwApi {
+    let a: AwApi = base_api();
+    a.base_url_lazy = Some(hS("https://lazy.example.com/"));
+    return a;
+}
+
+fn sc_url() {
+        h_kv("url1", canon_str_result(aw_request_url(base_api())));
+    h_kv("url2", canon_str_result(aw_compile_http(hS("prov"), base_api())));
+    let api2: AwApi = base_api();
+    api2.base_url = None;
+    h_kv("url3", canon_str_result(aw_request_url(api_no_base())));
+    h_kv("url4", canon_str_result(aw_compile_http(hS("prov"), api_no_base())));
+    let api3: AwApi = base_api();
+    api3.base_url = Some(hS("https://h.example.com"));
+    api3.query = None;
+    h_kv("url5", canon_str_result(aw_request_url(api3)));
+    let api4: AwApi = base_api();
+    api4.query = Some(Vec::new());
+    h_kv("url6", canon_str_result(aw_request_url(api4)));
+    let api5: AwApi = base_api();
+    api5.base_url_lazy = Some(hS("https://lazy.example.com/"));
+    h_kv("url7", canon_str_result(aw_request_url(api_lazy())));
+    h_kv("url8", canon_opt_s(aw_resolved_base_url(api_lazy())));
+    h_kv("url9", canon_opt_s(aw_resolved_base_url(api_no_base())));
+}
+
+fn canon_key_result(r: AwKeyResult) -> Str {
+    if r.ok { return str_cat(str_from_string("ok:"), canon_opt_s(r.key)); };
+    return str_cat(str_cat(str_cat(str_from_string("err:"), h_esc(r.err.tag)), str_from_string(":")), h_esc(r.err.message));
+}
+
+fn sc_keys() {
+    let env: Vec<AwPair> = h_pairs2(h_pair("K2", ""), h_pair("K3", "v3"));
+    h_kv("key1", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwNoSource, Some(hS("req-key")))));
+    h_kv("key2", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwNoSource, Some(hS("")))));
+    h_kv("key3", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwNoSource, Some(hS("<redacted>")))));
+    h_kv("key4", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwKeySource(hS("pk")), None)));
+    h_kv("key5", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwKeySource(hS("")), None)));
+    h_kv("key6", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwKeySource(hS("<redacted>")), None)));
+    let vars: Vec<Str> = Vec::new();
+    vars = aw_push_str(vars, hS("K1"));
+    vars = aw_push_str(vars, hS("K2"));
+    vars = aw_push_str(vars, hS("K3"));
+    h_kv("key7", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwEnvSource(vars), None)));
+    h_kv("key8", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwEnvSource(strs0()), None)));
+    h_kv("key9", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwKeylessSource, None)));
+    h_kv("key10", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwTokenSource, None)));
+    h_kv("key11", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwCustomSource, None)));
+    h_kv("key12", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwNoSource, None)));
+    h_kv("key13", canon_key_result(aw_resolve_api_key(env, AwAuthSource::AwKeySource(hS("pk")), Some(hS("req")))));
+}
+
+fn sc_escape() {
+    h_kv("esc1", h_esc(aw_escape_system_update(hS("a & b <c> d"))));
+    h_kv("esc2", h_esc(aw_escape_system_update(hS(""))));
+    h_kv("esc3", h_esc(aw_wrap_system_update(strs0())));
+    let texts: Vec<Str> = Vec::new();
+    texts = aw_push_str(texts, hS("one"));
+    texts = aw_push_str(texts, hS("two <x>"));
+    h_kv("esc4", h_esc(aw_wrap_system_update(texts)));
+}
+
+fn sc_normalize() {
+    let r1: AwRequest = req(
+        entries2(tdef("a", "da"), tns("n", entries2(tdef("b", "db"), tdef2("c", "dc")))),
+        msgs3(msg("system", parts1(text_part("be nice"))), msg("user", parts1(text_part("hi"))), msg("assistant", parts1(text_part("ok"))))
+    );
+    h_kv("norm1", canon_request(aw_normalize(r1)));
+    let r2: AwRequest = req(
+        entries1(tdef("a", "da")),
+        msgs4(
+            tools_msg(entries1(tdef("b", "db")), strs0(), parts0()),
+            msg("user", parts1(text_part("hi"))),
+            tools_msg(entries1(tdef("c", "dc")), strs1("a"), parts0()),
+            msg("assistant", parts1(text_part("ok")))
+        )
+    );
+    h_kv("norm2", canon_request(aw_normalize(r2)));
+    let r3: AwRequest = req(
+        entries1(tdef("a", "da")),
+        msgs2(
+            tools_msg(entries1(tdef("b", "db")), strs0(), parts1(text_part("note"))),
+            msg("user", parts1(text_part("hi")))
+        )
+    );
+    h_kv("norm3", canon_request(aw_normalize(r3)));
+    let call_input: JsonT = h_jobj1(h_jf("x", h_jnum("1")));
+    let call: AwToolCall = AwToolCall { id: hS("c1"), name: hS("a"), namespace: None, input_text: jsonm_to_string(&call_input), provider_executed: Some(true), native_text: hS(""), has_native: false };
+    let r4: AwRequest = req(
+        entries0(),
+        msgs2(
+            msg("system", parts2(AwPart::AwToolCallPart(call), text_part("keep <this>"))),
+            msg("user", parts1(text_part("hi")))
+        )
+    );
+    h_kv("norm4", canon_request(aw_normalize(r4)));
+    let r5: AwRequest = req(entries0(), msgs1(msg("system", parts0())));
+    h_kv("norm5", canon_request(aw_normalize(r5)));
+    let r6: AwRequest = req(
+        entries2(tdef("a", "da"), tdef("b", "db")),
+        msgs2(
+            msg("user", parts1(text_part("hi"))),
+            tools_msg(entries1(tdef("a", "da2")), strs1("ghost"), parts0())
+        )
+    );
+    h_kv("norm6", canon_request(aw_normalize(r6)));
+    let r7: AwRequest = req(
+        entries1(tdef("a", "da")),
+        msgs2(
+            msg("user", parts1(text_part("hi"))),
+            tools_msg(entries0(), strs1("ghost"), parts0())
+        )
+    );
+    h_kv("norm7", canon_request(aw_normalize(r7)));
+    let r8: AwRequest = req(
+        entries1(tns("n", entries2(tdef("b", "db"), tdef("b", "db2")))),
+        msgs1(msg("user", parts1(text_part("hi"))))
+    );
+    h_kv("norm8", canon_request(aw_normalize(r8)));
+}
+
+fn entries0() -> Vec<ToolEntry> {
+    let v: Vec<ToolEntry> = Vec::new();
+    return v;
+}
+
+fn canon_run_result(r: AwRunResult) -> Str {
+    if r.ok { return str_cat(str_from_string("ok:"), canon_events(r.events)); };
+    return str_cat(str_cat(str_cat(str_from_string("err:"), h_esc(r.err.tag)), str_from_string(":")), h_esc(r.err.message));
+}
+
+fn run_req() -> AwRequest {
+    return req(entries1(tdef("a", "da")), msgs1(msg("user", parts1(text_part("hi")))));
+}
+
+fn sc_run() {
+    let env: Vec<AwPair> = h_pairs1(h_pair("K3", "v3"));
+            h_kv("run1", canon_run_result(aw_run_custom(env, base_api(), AwAuthSource::AwNoSource, None, run_req())));
+    let api2: AwApi = with_stream(base_api(), script0(evs2(ev(1, "hello"), ev_finish("stop"))));
+    h_kv("run2", canon_run_result(aw_run_custom(env, api2, AwAuthSource::AwNoSource, None, run_req())));
+    let api3: AwApi = with_stream(base_api(), script0(evs1(ev(1, "hello"))));
+    h_kv("run3", canon_run_result(aw_run_custom(env, api3, AwAuthSource::AwNoSource, None, run_req())));
+    let script1: AwStreamScript = AwStreamScript {
+        mode: 1,
+        events: evs0(),
+        key_events: evs2(ev(1, "with-key"), ev_finish("stop")),
+        nokey_events: evs2(ev(1, "no-key"), ev_finish("stop")),
+    };
+    let api4: AwApi = with_stream(base_api(), script1);
+    let vars: Vec<Str> = strs1("K3");
+    h_kv("run4", canon_run_result(aw_run_custom(env, api4, AwAuthSource::AwEnvSource(vars), None, run_req())));
+    h_kv("run5", canon_run_result(aw_run_custom(env, api4, AwAuthSource::AwKeylessSource, None, run_req())));
+    h_kv("run6", canon_run_result(aw_run_custom(env, api4, AwAuthSource::AwNoSource, Some(hS("<redacted>")), run_req())));
+    let script2: AwStreamScript = AwStreamScript { mode: 2, events: evs1(ev_finish("stop")), key_events: evs0(), nokey_events: evs0() };
+    let api5: AwApi = with_stream(base_api(), script2);
+    let r2: AwRequest = req(
+        entries2(tdef("a", "da"), tns("n", entries2(tdef("b", "db"), tdef("c", "dc")))),
+        msgs1(msg("system", parts1(text_part("sys"))))
+    );
+    h_kv("run7", canon_run_result(aw_run_custom(env, api5, AwAuthSource::AwNoSource, None, r2)));
+    h_kv("run8", canon_run_result(aw_run_custom(env, api3, AwAuthSource::AwNoSource, Some(hS("")), run_req())));
+}
+
+fn canon_compiled(c: AwCompiled) -> Str {
+    let s: Str = str_from_string("compiled(");
+    s = str_cat(s, h_esc(c.api_name));
+    s = str_cat(s, str_from_string("|"));
+    s = str_cat(s, h_esc(c.protocol));
+    s = str_cat(s, str_from_string("|"));
+    s = str_cat(s, h_esc(c.metadata_key));
+    s = str_cat(s, str_from_string("|"));
+    s = str_cat(s, h_canon_t(c.body));
+    return str_cat(s, str_from_string(")"));
+}
+
+fn comp_req() -> AwRequest {
+    return req(entries0(), msgs3(msg("system", parts1(text_part("s"))), msg("user", parts1(text_part("u"))), msg("tool", parts0())));
+}
+
+fn sc_compile() {
+            h_kv("comp1", canon_compiled(aw_compile_custom(hS("prov"), base_api(), comp_req())));
+    let api2: AwApi = base_api();
+    api2.metadata_key = Some(hS("mk"));
+    h_kv("comp2", canon_compiled(aw_compile_custom(hS("prov"), api2, comp_req())));
+    let r2: AwRequest = req(entries0(), Vec::new());
+    h_kv("comp3", canon_compiled(aw_compile_custom(hS("prov"), base_api(), r2)));
+}
+
+fn main() {
+    sc_merge_record();
+    sc_capabilities();
+    sc_options();
+    sc_compat();
+    sc_with();
+    sc_with_bymodel();
+    sc_with_media();
+    sc_url();
+    sc_keys();
+    sc_escape();
+    sc_normalize();
+    sc_run();
+    sc_compile();
+}

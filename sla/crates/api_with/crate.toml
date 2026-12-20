@@ -1,0 +1,4 @@
+name = "api_with"
+deps = ["str_util", "json", "tool_updates"]
+entry = "src/api_with.sla"
+oracle = "lib/api_with.ml"

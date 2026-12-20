@@ -124,4 +124,5 @@ members = [
     "tool_schema_projection",
     "ai_speech",
     "openapi",
+    "api_with",
 ]
