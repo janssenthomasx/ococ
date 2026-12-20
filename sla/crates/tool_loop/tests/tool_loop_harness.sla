@@ -1,0 +1,4120 @@
+// Differential harness for the tool_loop SLA port
+// (batch AF2): mirrors tool_loop_oracle.ml case for
+// case and prints identical canonical lines.
+@import "../src/tool_loop.sla";
+
+fn h_print(s: Str) {
+    str_println(s);
+}
+
+fn h_begin(name: string) {
+    h_print(str_cat(tl_s("CASE "), tl_s(name)));
+}
+
+fn h_js(s: string) -> Json {
+    return tl_jstr(tl_s(s));
+}
+
+fn h_ji(v: i64) -> Json {
+    return tl_jint(v);
+}
+
+fn h_jb(b: bool) -> Json {
+    return tl_jbool(b);
+}
+
+fn h_jf(x: f64) -> Json {
+    return tl_jfloat(f64_to_bits(x));
+}
+
+fn h_obj(fields: Vec<JsonField>) -> Json {
+    return Json::Obj(fields);
+}
+
+fn h_arr(items: Vec<Json>) -> Json {
+    return Json::Arr(items);
+}
+
+fn h_push_s(fields: &Vec<JsonField>, key: string, value: string) {
+    fields.push(tl_f(tl_s(key), tl_jstr(tl_s(value))));
+}
+
+fn h_push_i(fields: &Vec<JsonField>, key: string, value: i64) {
+    fields.push(tl_f(tl_s(key), tl_jint(value)));
+}
+
+fn h_push_b(fields: &Vec<JsonField>, key: string, value: bool) {
+    fields.push(tl_f(tl_s(key), tl_jbool(value)));
+}
+
+fn h_push_f(fields: &Vec<JsonField>, key: string, value: f64) {
+    fields.push(tl_f(tl_s(key), tl_jfloat(f64_to_bits(value))));
+}
+
+fn h_push_j(fields: &Vec<JsonField>, key: string, value: Json) {
+    fields.push(tl_f(tl_s(key), value));
+}
+
+fn h_meta1(key: string, value: Json) -> TlMeta {
+    let fields: Vec<JsonField> = Vec::new();
+    fields.push(tl_f(tl_s(key), value));
+    return tl_meta_some(fields);
+}
+
+fn h_call(id: string, name: string, input: Json) -> TlCall {
+    return tl_call_make(tl_s(id), tl_s(name), input, false);
+}
+
+fn h_call_pe(id: string, name: string, input: Json) -> TlCall {
+    return tl_call_make(tl_s(id), tl_s(name), input, true);
+}
+
+fn h_show_opt_json(o: &TlOptJson) -> Str {
+    if !o.has { return tl_s("-"); };
+    let v: Json = tl_opt_json_value(o);
+    return tl_show_json_compact(&v);
+}
+
+fn h_show_parts(parts: &Vec<TlToolContent>) -> Str {
+    let out: Str = tl_s("[");
+    let i: i64 = 0;
+    while i < len(parts) {
+        if i > 0 { out = str_cat(out, tl_s(";")); };
+        if parts[i].kind == 0 {
+            out = str_cat(out, str_cat(tl_s("T"), tl_esc(parts[i].text)));
+        } else {
+            out = str_cat(out, str_cat(tl_s("F"), tl_esc(parts[i].uri)));
+            out = str_cat(out, str_cat(tl_s(","), tl_esc(parts[i].mime)));
+            out = str_cat(out, tl_s(","));
+            if parts[i].has_name {
+                out = str_cat(out, tl_esc(parts[i].name));
+            } else {
+                out = str_cat(out, tl_s("-"));
+            };
+        };
+        i = i + 1;
+    }
+    return str_cat(out, tl_s("]"));
+}
+
+fn h_show_err(e: &TlError) -> Str {
+    let out: Str = str_cat(tl_esc(e.type_), tl_s(":"));
+    out = str_cat(out, tl_esc(e.message));
+    out = str_cat(out, tl_s(":"));
+    if e.has_status {
+        out = str_cat(out, tl_i64_str(e.status));
+    } else {
+        out = str_cat(out, tl_s("-"));
+    };
+    out = str_cat(out, tl_s(":"));
+    if e.has_retry {
+        out = str_cat(out, tl_i64_str(e.retry));
+    } else {
+        out = str_cat(out, tl_s("-"));
+    };
+    return out;
+}
+
+fn h_show_state_input(c: &TlAssistantContent) -> Str {
+    let fields: Vec<JsonField> = tl_state_input_fields(&c.state);
+    let j: Json = Json::Obj(fields);
+    return tl_show_json_compact(&j);
+}
+
+fn h_show_state(c: &TlAssistantContent) -> Str {
+    if c.kind != 3 { return tl_s("-"); };
+    if c.state.kind == 0 {
+        return str_cat(tl_s("streaming:"), tl_esc(c.state.stream_input));
+    };
+    let input: Str = h_show_state_input(c);
+    if c.state.kind == 1 {
+        let meta_fields: Vec<JsonField> = tl_state_run_meta_fields(&c.state);
+        let meta_j: Json = Json::Obj(meta_fields);
+        let out: Str = str_cat(tl_s("running:input="), input);
+        out = str_cat(out, str_cat(tl_s(":meta="), tl_show_json_compact(&meta_j)));
+        out = str_cat(out, str_cat(tl_s(":data="), h_show_opt_json(&c.state.data)));
+        return out;
+    };
+    if c.state.kind == 2 {
+        let meta: TlMeta = tl_state_meta(&c.state);
+        let out: Str = str_cat(tl_s("completed:input="), input);
+        out = str_cat(out, str_cat(tl_s(":content="), h_show_parts(&c.state.content)));
+        out = str_cat(out, str_cat(tl_s(":meta="), tl_show_meta_compact(&meta)));
+        return out;
+    };
+    let meta2: TlMeta = tl_state_meta(&c.state);
+    let out2: Str = str_cat(tl_s("error:input="), input);
+    out2 = str_cat(out2, str_cat(tl_s(":error="), h_show_err(&c.state.error)));
+    out2 = str_cat(out2, tl_s(":content="));
+    if c.state.has_content {
+        out2 = str_cat(out2, h_show_parts(&c.state.content));
+    } else {
+        out2 = str_cat(out2, tl_s("-"));
+    };
+    out2 = str_cat(out2, str_cat(tl_s(":meta="), tl_show_meta_compact(&meta2)));
+    return out2;
+}
+
+fn h_opt_time(has: bool, v: i64) -> Str {
+    if has { return tl_i64_str(v); };
+    return tl_s("-");
+}
+
+fn h_print_settled(head: &TlSettledHead, content: &TlAssistantContent, show_times: bool) {
+    let kind: Str = tl_s("declined");
+    let parts: Str = tl_s("[]");
+    let meta: Str = tl_s("-");
+    let output: Str = tl_s("-");
+    let error: Str = tl_s("-");
+    if head.outcome.kind == 0 {
+        kind = tl_s("completed");
+        parts = h_show_parts(&head.outcome.content);
+        meta = tl_show_meta_compact(&head.outcome.meta);
+        output = h_show_opt_json(&head.outcome.output);
+    } else if head.outcome.kind == 1 {
+        kind = tl_s("failed");
+        error = h_show_err(&head.outcome.error);
+    } else {
+        let de: TlError = tl_declined_error_for(&head.call);
+        error = h_show_err(&de);
+    };
+    let times: Str = tl_s("-");
+    if show_times && content.kind == 3 {
+        times = str_cat(tl_i64_str(content.time_created), tl_s(","));
+        times = str_cat(times, h_opt_time(content.has_ran, content.ran));
+        times = str_cat(times, str_cat(tl_s(","), h_opt_time(content.has_completed, content.completed)));
+    };
+    let result_j: Json = tl_tool_result_json(head);
+    let line: Str = str_cat(tl_s("settled id="), tl_esc(head.call.id));
+    line = str_cat(line, str_cat(tl_s(" name="), tl_esc(head.call.name)));
+    line = str_cat(line, str_cat(tl_s(" pe="), tl_bool_text(head.call.provider_executed)));
+    line = str_cat(line, str_cat(tl_s(" kind="), kind));
+    line = str_cat(line, str_cat(tl_s(" content="), parts));
+    line = str_cat(line, str_cat(tl_s(" meta="), meta));
+    line = str_cat(line, str_cat(tl_s(" output="), output));
+    line = str_cat(line, str_cat(tl_s(" error="), error));
+    line = str_cat(line, str_cat(tl_s(" errmeta="), tl_show_meta_compact(&head.error_meta)));
+    line = str_cat(line, str_cat(tl_s(" state="), h_show_state(content)));
+    line = str_cat(line, str_cat(tl_s(" times="), times));
+    line = str_cat(line, str_cat(tl_s(" result="), tl_show_json_compact(&result_j)));
+    h_print(line);
+}
+
+fn h_print_lines(lines: &Vec<Str>) {
+    let i: i64 = 0;
+    while i < len(lines) {
+        h_print(lines[i]);
+        i = i + 1;
+    }
+}
+
+fn h_saved_text(ctx: &TlCtx) -> Str {
+    let out: Str = tl_s("[");
+    let i: i64 = 0;
+    while i < len(ctx.saved) {
+        if i > 0 { out = str_cat(out, tl_s(",")); };
+        out = str_cat(out, ctx.saved[i].k);
+        out = str_cat(out, str_cat(tl_s("="), ctx.saved[i].v));
+        i = i + 1;
+    }
+    return str_cat(out, tl_s("]"));
+}
+
+fn h_todos_text(ctx: &TlCtx) -> Str {
+    let out: Str = tl_s("[");
+    let i: i64 = 0;
+    while i < len(ctx.todo_state) {
+        if i > 0 { out = str_cat(out, tl_s(",")); };
+        out = str_cat(out, tl_esc(ctx.todo_state[i].content));
+        out = str_cat(out, str_cat(tl_s(":"), ctx.todo_state[i].status));
+        i = i + 1;
+    }
+    return str_cat(out, tl_s("]"));
+}
+
+fn h_case_tail(ctx: &TlCtx) {
+    h_print_lines(&ctx.ask_log);
+    h_print_lines(&ctx.save_log);
+    h_print_lines(&ctx.progress_log);
+    h_print_lines(&ctx.discover_log);
+    h_print_lines(&ctx.form_log);
+    h_print_lines(&ctx.misc_log);
+    let line: Str = str_cat(tl_s("declined="), tl_bool_text(ctx.declined));
+    line = str_cat(line, str_cat(tl_s(" saved="), h_saved_text(ctx)));
+    line = str_cat(line, str_cat(tl_s(" todos="), h_todos_text(ctx)));
+    line = str_cat(line, str_cat(tl_s(" clock="), tl_i64_str(ctx.clock)));
+    h_print(line);
+}
+
+fn h_allow_all(ctx: &TlCtx) {
+    ctx.policy.push(TlRule { action: tl_s("*"), resource: tl_s("*"), effect: 0 });
+}
+
+fn h_rule(ctx: &TlCtx, action: string, resource: string, effect: i64) {
+    ctx.policy.push(TlRule { action: tl_s(action), resource: tl_s(resource), effect: effect });
+}
+
+fn h_ask_once(sa: &TlScriptsA) {
+    sa.ask_script.push(TlAskReply { kind: 0, feedback: tl_opt_str_none() });
+}
+
+fn h_ask_always(sa: &TlScriptsA) {
+    sa.ask_script.push(TlAskReply { kind: 1, feedback: tl_opt_str_none() });
+}
+
+fn h_ask_reject(sa: &TlScriptsA, has_feedback: bool, feedback: string) {
+    let fb: TlOptStr = tl_opt_str_none();
+    if has_feedback { fb = tl_opt_str_some(tl_s(feedback)); };
+    sa.ask_script.push(TlAskReply { kind: 2, feedback: fb });
+}
+
+fn h_run_call(ctx: &TlCtx, sa: &TlScriptsA, sb1: &TlScriptsB1, sbsub: &TlScriptsSub, sbweb: &TlScriptsWeb, sbcls: &TlScriptsClassify, sbenv: &TlScriptsEnv, sbns: &TlScriptsNs, sbpub: &TlScriptsPub, heads: &Vec<TlSettledHead>, contents: &Vec<TlAssistantContent>, call: TlCall) {
+    tl_settleds_push_dummy(heads, contents);
+    let idx: i64 = len(heads) - 1;
+    tl_execute_call_into(&heads[idx], &contents[idx], ctx, sa, sb1, sbsub, sbweb, sbcls, sbenv, sbns, sbpub, &call);
+    h_print_settled(&heads[idx], &contents[idx], true);
+}
+
+fn h_run_calls(ctx: &TlCtx, sa: &TlScriptsA, sb1: &TlScriptsB1, sbsub: &TlScriptsSub, sbweb: &TlScriptsWeb, sbcls: &TlScriptsClassify, sbenv: &TlScriptsEnv, sbns: &TlScriptsNs, sbpub: &TlScriptsPub, heads: &Vec<TlSettledHead>, contents: &Vec<TlAssistantContent>, calls: &Vec<TlCall>) {
+    let start: i64 = len(heads);
+    tl_execute_calls_into(heads, contents, ctx, sa, sb1, sbsub, sbweb, sbcls, sbenv, sbns, sbpub, calls);
+    let show_times: bool = len(calls) <= 1;
+    let i: i64 = start;
+    while i < len(heads) {
+        h_print_settled(&heads[i], &contents[i], show_times);
+        i = i + 1;
+    }
+}
+
+fn h_finish_name(reason: i64) -> Str {
+    if reason == 0 { return tl_s("stop"); };
+    if reason == 1 { return tl_s("length"); };
+    if reason == 2 { return tl_s("tool_calls"); };
+    if reason == 3 { return tl_s("content_filter"); };
+    if reason == 4 { return tl_s("error"); };
+    return tl_s("unknown");
+}
+
+fn h_print_step(step: &TlStepResult, heads: &Vec<TlSettledHead>, contents: &Vec<TlAssistantContent>) {
+    let line: Str = str_cat(tl_s("step settled="), tl_i64_str(step.settled_len));
+    line = str_cat(line, str_cat(tl_s(" needs="), tl_bool_text(step.needs_continuation)));
+    line = str_cat(line, str_cat(tl_s(" declined="), tl_bool_text(step.declined)));
+    line = str_cat(line, str_cat(tl_s(" ends="), tl_bool_text(step.ends_turn)));
+    line = str_cat(line, str_cat(tl_s(" finish="), h_finish_name(step.finish_reason)));
+    h_print(line);
+    let i: i64 = 0;
+    while i < step.settled_len {
+        h_print_settled(&heads[step.settled_start + i], &contents[step.settled_start + i], false);
+        i = i + 1;
+    }
+}
+
+fn h_ac_text(text: string) -> TlAssistantContent {
+    let a: TlAssistantContent = tl_ac_dummy();
+    a.kind = 0;
+    a.text = tl_s(text);
+    return a;
+}
+
+fn h_ac_reasoning(text: string) -> TlAssistantContent {
+    let a: TlAssistantContent = tl_ac_dummy();
+    a.kind = 1;
+    a.text = tl_s(text);
+    return a;
+}
+
+fn h_ac_compaction() -> TlAssistantContent {
+    let a: TlAssistantContent = tl_ac_dummy();
+    a.kind = 2;
+    a.provider = tl_s("p");
+    a.comp_id = tl_opt_str_some(tl_s("c1"));
+    a.comp_text = tl_opt_str_some(tl_s("sum"));
+    return a;
+}
+
+fn h_ac_tool_running(id: string, name: string, input_fields: Vec<JsonField>, executed_kind: i64) -> TlAssistantContent {
+    let a: TlAssistantContent = tl_ac_dummy();
+    a.kind = 3;
+    a.tool_id = tl_s(id);
+    a.tool_name = tl_s(name);
+    a.has_executed = executed_kind != 0;
+    a.executed = executed_kind == 1;
+    a.state.kind = 1;
+    tl_state_set_input(&a.state, input_fields);
+    a.time_created = 0;
+    return a;
+}
+
+fn h_ac_tool_streaming(id: string, name: string, raw: Str, executed_kind: i64) -> TlAssistantContent {
+    let a: TlAssistantContent = tl_ac_dummy();
+    a.kind = 3;
+    a.tool_id = tl_s(id);
+    a.tool_name = tl_s(name);
+    a.has_executed = executed_kind != 0;
+    a.executed = executed_kind == 1;
+    a.state.kind = 0;
+    a.state.stream_input = raw;
+    a.time_created = 0;
+    return a;
+}
+
+fn h_repeat_x(n: i64) -> Str {
+    let out: Str = tl_s("x");
+    while tl_len(out) < n {
+        out = str_cat(out, out);
+    }
+    return tl_sub(out, 0, n);
+}
+
+fn h_str_bytes(bytes: Vec<u8>) -> Str {
+    return str_from_vec(bytes);
+}
+
+fn h_esc_test_str() -> Str {
+    let b: Vec<u8> = Vec::new();
+    b.push(97 as u8);
+    b.push(34 as u8);
+    b.push(98 as u8);
+    b.push(92 as u8);
+    b.push(99 as u8);
+    b.push(10 as u8);
+    b.push(100 as u8);
+    b.push(13 as u8);
+    b.push(101 as u8);
+    b.push(9 as u8);
+    b.push(102 as u8);
+    b.push(1 as u8);
+    b.push(103 as u8);
+    b.push(127 as u8);
+    b.push(104 as u8);
+    return h_str_bytes(b);
+}
+
+fn h_codemode_text(codemode: i64) -> Str {
+    if codemode == 0 { return tl_s("direct"); };
+    if codemode == 1 { return tl_s("codemode"); };
+    return tl_s("full");
+}
+
+fn h_freeform_text(d: &TlDefinition) -> Str {
+    if d.freeform_kind == 0 { return tl_s("-"); };
+    let field: Str = tl_s("-");
+    if d.freeform_field.has { field = d.freeform_field.v; };
+    if d.freeform_kind == 1 {
+        return str_cat(tl_s("text:"), field);
+    };
+    if d.freeform_kind == 2 {
+        return str_cat(str_cat(str_cat(tl_s("lark:"), d.freeform_grammar), tl_s(":")), field);
+    };
+    return str_cat(str_cat(str_cat(tl_s("regex:"), d.freeform_grammar), tl_s(":")), field);
+}
+
+fn h_opt_esc(o: &TlOptStr) -> Str {
+    if o.has { return tl_esc(o.v); };
+    return tl_s("-");
+}
+
+fn h_print_def(d: &TlDefinition) {
+    let async_text: Str = tl_s("-");
+    if d.async_has { async_text = tl_bool_text(d.async_v); };
+    let line: Str = str_cat(tl_s("def name="), tl_esc(d.name));
+    line = str_cat(line, str_cat(tl_s(" id="), tl_esc(d.id)));
+    line = str_cat(line, str_cat(tl_s(" desc="), tl_esc(d.description)));
+    line = str_cat(line, str_cat(tl_s(" cmdesc="), h_opt_esc(&d.codemode_description)));
+    line = str_cat(line, str_cat(tl_s(" action="), tl_esc(d.permission_action)));
+    line = str_cat(line, str_cat(tl_s(" codemode="), h_codemode_text(d.codemode)));
+    line = str_cat(line, str_cat(tl_s(" ns="), h_opt_esc(&d.namespace)));
+    line = str_cat(line, str_cat(tl_s(" leaf="), tl_esc(d.leaf_name)));
+    line = str_cat(line, str_cat(tl_s(" idem="), tl_bool_text(d.idempotent)));
+    line = str_cat(line, str_cat(tl_s(" pinned="), tl_bool_text(d.pinned)));
+    line = str_cat(line, str_cat(tl_s(" async="), async_text));
+    line = str_cat(line, str_cat(tl_s(" native="), h_show_opt_json(&d.native)));
+    line = str_cat(line, str_cat(tl_s(" freeform="), h_freeform_text(d)));
+    line = str_cat(line, str_cat(tl_s(" qualified="), tl_esc(tl_qualified_path(d))));
+    h_print(line);
+}
+
+fn h_case_registry() {
+    h_begin("registry");
+    let ctx: TlCtx = tl_ctx_new();
+    let registry: Vec<TlDefinition> = tl_registry();
+    let names: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(registry) {
+        names.push(registry[i].name);
+        i = i + 1;
+    }
+    h_print(str_cat(tl_s("names="), tl_show_strs_compact(&names)));
+    let j: i64 = 0;
+    while j < len(registry) {
+        h_print_def(&registry[j]);
+        j = j + 1;
+    }
+    let find_read: Str = tl_s("-");
+    let ri: i64 = tl_find_definition_index(tl_s("read"));
+    if ri >= 0 { find_read = tl_esc(registry[ri].name); };
+    let find_missing: Str = tl_s("-");
+    let mi: i64 = tl_find_definition_index(tl_s("nope"));
+    if mi >= 0 { find_missing = tl_esc(registry[mi].name); };
+    h_print(str_cat(str_cat(str_cat(tl_s("find_read="), find_read), tl_s(" find_missing=")), find_missing));
+    h_print(str_cat(tl_s("max_steps="), tl_esc(tl_max_steps_prompt())));
+    h_case_tail(&ctx);
+}
+
+fn h_issues(n: i64) -> Vec<TlIssue> {
+    let out: Vec<TlIssue> = Vec::new();
+    let i: i64 = 0;
+    while i < n {
+        out.push(TlIssue { path: str_cat(tl_s("p"), tl_i64_str(i)), message: str_cat(tl_s("m"), tl_i64_str(i)) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_pure_j1() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_j(&fields, "s", Json::Text(h_esc_test_str()));
+    h_push_i(&fields, "i", -42);
+    h_push_f(&fields, "f", 0.1);
+    h_push_f(&fields, "g", 2.0);
+    h_push_f(&fields, "h", 1e21);
+    h_push_b(&fields, "b", true);
+    h_push_j(&fields, "n", Json::Null);
+    let arr: Vec<Json> = Vec::new();
+    arr.push(h_ji(1));
+    arr.push(h_js("x"));
+    h_push_j(&fields, "a", h_arr(arr));
+    let ofields: Vec<JsonField> = Vec::new();
+    h_push_f(&ofields, "k", -0.5);
+    h_push_j(&fields, "o", h_obj(ofields));
+    h_push_j(&fields, "e", h_arr(Vec::new()));
+    h_push_j(&fields, "eo", h_obj(Vec::new()));
+    return h_obj(fields);
+}
+
+fn h_pure_j2() -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_f(&fields, "a", 1e15);
+    h_push_f(&fields, "b", 999999999999999.0);
+    h_push_f(&fields, "c", 1e-5);
+    h_push_f(&fields, "d", 123456789.25);
+    return h_obj(fields);
+}
+
+fn h_opt_bool_text(o: TlOptBoolRes) -> Str {
+    if o.has { return tl_bool_text(o.v); };
+    return tl_s("-");
+}
+
+fn h_opt_i64_text(o: TlOptI64) -> Str {
+    if o.has { return tl_i64_str(o.v); };
+    return tl_s("-");
+}
+
+fn h_opt_str_esc(o: TlOptStr) -> Str {
+    if o.has { return tl_esc(o.v); };
+    return tl_s("-");
+}
+
+fn h_dec_build(mode: i64, decoder: &TlDecoder) -> Str {
+    if mode == 0 {
+        let a: Str = tl_req_string(decoder, tl_s("a"));
+        let b: TlOptBoolRes = tl_opt_bool(decoder, tl_s("b"));
+        let c: TlOptI64 = tl_opt_int(decoder, tl_s("c"), false, 0, tl_s("Expected a value greater than or equal to 0"));
+        let e: TlOptStr = tl_opt_string(decoder, tl_s("e"));
+        let out: Str = str_cat(tl_esc(a), tl_s(","));
+        out = str_cat(out, h_opt_bool_text(b));
+        out = str_cat(out, str_cat(tl_s(","), h_opt_i64_text(c)));
+        out = str_cat(out, str_cat(tl_s(","), h_opt_str_esc(e)));
+        return out;
+    };
+    if mode == 1 {
+        let a2: Str = tl_req_string(decoder, tl_s("a"));
+        let b2: TlOptBoolRes = tl_opt_bool(decoder, tl_s("b"));
+        let c2: TlOptI64 = tl_opt_int(decoder, tl_s("c"), false, 0, tl_s("Expected a value greater than or equal to 0"));
+        let d2: TlOptI64 = tl_opt_int(decoder, tl_s("d"), false, 0, tl_s("Expected a value greater than or equal to 0"));
+        return str_cat(tl_s("c="), h_opt_i64_text(c2));
+    };
+    if mode == 2 {
+        let c3: TlOptI64 = tl_opt_int(decoder, tl_s("c"), true, 0, tl_s("Expected a value greater than or equal to 0"));
+        return tl_s("done");
+    };
+    return tl_s("done");
+}
+
+fn h_dec_case(name: string, input: Json, mode: i64) {
+    let name_s: Str = tl_s(name);
+    let dres: TlDecoderRes = tl_decoder_of(name_s, &input, tl_opt_str_none());
+    if !dres.ok {
+        h_print(str_cat(str_cat(str_cat(tl_s("dec "), name_s), tl_s(" err=")), tl_esc(dres.err)));
+        return;
+    };
+    let decoder: TlDecoder = dres.decoder;
+    let built: Str = h_dec_build(mode, &decoder);
+    let fin: TlFinishRes = tl_finish_decode(name_s, &input, &decoder, tl_opt_str_none());
+    if fin.ok {
+        h_print(str_cat(str_cat(str_cat(tl_s("dec "), name_s), tl_s(" ok=")), built));
+    } else {
+        h_print(str_cat(str_cat(str_cat(tl_s("dec "), name_s), tl_s(" err=")), tl_esc(fin.err)));
+    };
+}
+
+fn h_case_pure() {
+    h_begin("pure");
+    let ctx: TlCtx = tl_ctx_new();
+    let j1: Json = h_pure_j1();
+    h_print(str_cat(tl_s("jts="), tl_esc(tl_json_to_string(false, &j1))));
+    h_print(str_cat(tl_s("jtsp="), tl_esc(tl_json_to_string(true, &j1))));
+    let j2: Json = h_pure_j2();
+    h_print(str_cat(tl_s("jts2="), tl_esc(tl_json_to_string(false, &j2))));
+    let issues0: Vec<TlIssue> = Vec::new();
+    let empty_obj: Json = h_obj(Vec::new());
+    h_print(str_cat(tl_s("inv0="), tl_esc(tl_invalid_arguments(tl_s("tool"), &issues0, &empty_obj, tl_opt_str_none()))));
+    let issues5: Vec<TlIssue> = h_issues(5);
+    let inv5_fields: Vec<JsonField> = Vec::new();
+    h_push_i(&inv5_fields, "x", 1);
+    let inv5_input: Json = h_obj(inv5_fields);
+    h_print(str_cat(tl_s("inv5="), tl_esc(tl_invalid_arguments(tl_s("tool"), &issues5, &inv5_input, tl_opt_str_none()))));
+    let issues6: Vec<TlIssue> = h_issues(6);
+    let inv6_items: Vec<Json> = Vec::new();
+    inv6_items.push(h_js("y"));
+    let inv6_input: Json = h_arr(inv6_items);
+    h_print(str_cat(tl_s("inv6="), tl_esc(tl_invalid_arguments(tl_s("tool"), &issues6, &inv6_input, tl_opt_str_some(tl_s("{ x: string }"))))));
+    let issues8: Vec<TlIssue> = h_issues(8);
+    let null_j: Json = Json::Null;
+    h_print(str_cat(tl_s("inv8="), tl_esc(tl_invalid_arguments(tl_s("tool"), &issues8, &null_j, tl_opt_str_none()))));
+    h_print(str_cat(tl_s("b64="), tl_esc(tl_base64_encode(tl_s("hello?")))));
+    h_print(str_cat(tl_s("b64e="), tl_esc(tl_base64_encode(str_empty()))));
+    let b64b: Vec<u8> = Vec::new();
+    b64b.push(255 as u8);
+    b64b.push(254 as u8);
+    b64b.push(253 as u8);
+    h_print(str_cat(tl_s("b64p="), tl_esc(tl_base64_encode(h_str_bytes(b64b)))));
+    let diff: TlFileDiff = TlFileDiff { file: tl_s("f.txt"), patch: tl_s("@@ x"), additions: 3, deletions: 1, status: tl_s("modified") };
+    let diff_j: Json = tl_diff_json(&diff);
+    h_print(str_cat(tl_s("diff="), tl_show_json_compact(&diff_j)));
+    let d1_fields: Vec<JsonField> = Vec::new();
+    h_push_s(&d1_fields, "a", "v");
+    h_push_b(&d1_fields, "b", true);
+    h_push_i(&d1_fields, "c", 7);
+    h_dec_case("t", h_obj(d1_fields), 0);
+    let d2_fields: Vec<JsonField> = Vec::new();
+    h_push_s(&d2_fields, "b", "x");
+    h_push_f(&d2_fields, "c", 3.0);
+    h_push_f(&d2_fields, "d", 3.5);
+    h_dec_case("t", h_obj(d2_fields), 1);
+    let d3_fields: Vec<JsonField> = Vec::new();
+    h_push_i(&d3_fields, "c", -2);
+    h_dec_case("t", h_obj(d3_fields), 2);
+    h_dec_case("t", h_arr(Vec::new()), 3);
+    h_case_tail(&ctx);
+}
+
+fn h_settle_print(ctx: &TlCtx, sa: &TlScriptsA, sb1: &TlScriptsB1, sbsub: &TlScriptsSub, sbweb: &TlScriptsWeb, sbcls: &TlScriptsClassify, sbenv: &TlScriptsEnv, sbns: &TlScriptsNs, sbpub: &TlScriptsPub, heads: &Vec<TlSettledHead>, contents: &Vec<TlAssistantContent>, call: &TlCall, outcome: TlOutcome) {
+    tl_settleds_push_dummy(heads, contents);
+    let idx: i64 = len(heads) - 1;
+    tl_settle_plain_into(&heads[idx], &contents[idx], ctx, sa, sb1, sbsub, sbweb, sbcls, sbenv, sbns, sbpub, call, outcome);
+    h_print_settled(&heads[idx], &contents[idx], true);
+}
+
+fn h_failed_print(ctx: &TlCtx, sa: &TlScriptsA, sb1: &TlScriptsB1, sbsub: &TlScriptsSub, sbweb: &TlScriptsWeb, sbcls: &TlScriptsClassify, sbenv: &TlScriptsEnv, sbns: &TlScriptsNs, sbpub: &TlScriptsPub, heads: &Vec<TlSettledHead>, contents: &Vec<TlAssistantContent>, call: &TlCall, type_: string, message: string) {
+    tl_settleds_push_dummy(heads, contents);
+    let idx: i64 = len(heads) - 1;
+    tl_failed_into(&heads[idx], &contents[idx], ctx, sa, sb1, sbsub, sbweb, sbcls, sbenv, sbns, sbpub, call, tl_s(type_), tl_s(message));
+    h_print_settled(&heads[idx], &contents[idx], true);
+}
+
+fn h_failed_meta_print(ctx: &TlCtx, sa: &TlScriptsA, sb1: &TlScriptsB1, sbsub: &TlScriptsSub, sbweb: &TlScriptsWeb, sbcls: &TlScriptsClassify, sbenv: &TlScriptsEnv, sbns: &TlScriptsNs, sbpub: &TlScriptsPub, heads: &Vec<TlSettledHead>, contents: &Vec<TlAssistantContent>, call: &TlCall, type_: string, message: string, meta: TlMeta) {
+    tl_settleds_push_dummy(heads, contents);
+    let idx: i64 = len(heads) - 1;
+    tl_failed_with_metadata_into(&heads[idx], &contents[idx], ctx, sa, sb1, sbsub, sbweb, sbcls, sbenv, sbns, sbpub, call, tl_s(type_), tl_s(message), meta);
+    h_print_settled(&heads[idx], &contents[idx], true);
+}
+
+fn h_case_settle() {
+    h_begin("settle");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    let c1_fields: Vec<JsonField> = Vec::new();
+    h_push_s(&c1_fields, "path", "a.txt");
+    let c1: TlCall = h_call("c1", "read", h_obj(c1_fields));
+    let parts1: Vec<TlToolContent> = Vec::new();
+    parts1.push(tl_tc_text(tl_s("hi")));
+    h_settle_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &c1, tl_outcome_completed(parts1, h_meta1("k", h_js("v")), tl_opt_json_some(h_ji(3))));
+    h_failed_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &c1, "tool.execution", "boom");
+    h_failed_meta_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &c1, "unknown", "bad", h_meta1("m", h_jb(true)));
+    h_settle_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &c1, tl_outcome_declined());
+    let c2: TlCall = h_call("c2", "question", h_obj(Vec::new()));
+    h_settle_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &c2, tl_outcome_declined());
+    let c3: TlCall = h_call_pe("c3", "read", h_obj(Vec::new()));
+    let parts3: Vec<TlToolContent> = Vec::new();
+    parts3.push(tl_tc_text(tl_s("a")));
+    parts3.push(tl_tc_file(tl_s("file:///x"), tl_s("image/png"), tl_opt_str_some(tl_s("x.png"))));
+    h_settle_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &c3, tl_outcome_completed(parts3, tl_meta_none(), tl_opt_json_none()));
+    let src_idx: i64 = len(heads);
+    tl_settleds_push_dummy(&heads, &contents);
+    tl_failed_with_metadata_into(&heads[src_idx], &contents[src_idx], &ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &c1, tl_s("tool.execution"), tl_s("first"), h_meta1("a", h_ji(1)));
+    tl_settleds_push_dummy(&heads, &contents);
+    let di: i64 = len(heads) - 1;
+    let meta_b: TlMeta = h_meta1("b", h_ji(2));
+    tl_with_error_metadata_into(&heads[di], &contents[di], &heads[src_idx], &contents[src_idx], &meta_b);
+    h_print_settled(&heads[di], &contents[di], true);
+    tl_settleds_push_dummy(&heads, &contents);
+    let di2: i64 = len(heads) - 1;
+    let meta_none: TlMeta = tl_meta_none();
+    tl_with_error_metadata_into(&heads[di2], &contents[di2], &heads[src_idx], &contents[src_idx], &meta_none);
+    h_print_settled(&heads[di2], &contents[di2], true);
+    let tc_file: TlToolContent = tl_tc_file(tl_s("u"), tl_s("m"), tl_opt_str_none());
+    let tcj: Json = tl_tool_content_json(&tc_file);
+    h_print(str_cat(tl_s("tcj="), tl_show_json_compact(&tcj)));
+    let tc_text: TlToolContent = tl_tc_text(tl_s("t"));
+    let tcj2: Json = tl_tool_content_json(&tc_text);
+    h_print(str_cat(tl_s("tcj2="), tl_show_json_compact(&tcj2)));
+    h_case_tail(&ctx);
+}
+
+fn h_read_call(id: string, path: string) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "path", path);
+    return h_call(id, "read", h_obj(fields));
+}
+
+fn h_case_auth() {
+    h_begin("auth");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a1", "a.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_auth_deny() {
+    h_begin("auth_deny");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_rule(&ctx, "read", "*", 1);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a2", "a.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_auth_ask_once() {
+    h_begin("auth_ask_once");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    ctx.message_id = tl_opt_str_some(tl_s("msg1"));
+    ctx.permission_scope = tl_opt_str_some(tl_s("scope1"));
+    h_ask_once(&sa);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a3", "a.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_auth_ask_always() {
+    h_begin("auth_ask_always");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_ask_always(&sa);
+    h_ask_always(&sa);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a4", "a.txt"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a5", "a.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_auth_reject_feedback() {
+    h_begin("auth_reject_feedback");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_ask_reject(&sa, true, "try another way");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a6", "a.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_auth_reject_declined() {
+    h_begin("auth_reject_declined");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_ask_reject(&sa, false, "");
+    h_ask_once(&sa);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a7", "a.txt"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a8", "b.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_auth_default_reject() {
+    h_begin("auth_default_reject");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a9", "a.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_auth_saved() {
+    h_begin("auth_saved");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    ctx.saved.push(tl_pair(tl_s("read"), tl_s("a.txt")));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a10", "a.txt"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a11", "b.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_managed(ctx: &TlCtx, action: string, resource: string, effect: string, message: string) {
+    ctx.managed.push(TlManaged { action: tl_s(action), resource: tl_s(resource), effect: tl_s(effect), message: tl_s(message) });
+}
+
+fn h_case_auth_managed_deny() {
+    h_begin("auth_managed_deny");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_managed(&ctx, "read", "*", "deny", "Acme");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a12", "a.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_auth_managed_deny_empty() {
+    h_begin("auth_managed_deny_empty");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_managed(&ctx, "read", "a.txt", "deny", "");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a13", "a.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_auth_managed_ask() {
+    h_begin("auth_managed_ask");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_managed(&ctx, "read", "*", "ask", "");
+    h_ask_once(&sa);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a14", "a.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_auth_unattended_allow() {
+    h_begin("auth_unattended_allow");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    ctx.unattended.has = true;
+    ctx.unattended.rules.push(TlRule { action: tl_s("read"), resource: tl_s("*"), effect: 0 });
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a15", "a.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_auth_unattended_deny() {
+    h_begin("auth_unattended_deny");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    ctx.unattended.has = true;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("a16", "a.txt"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_auth_plan_rewrite() {
+    h_begin("auth_plan_rewrite");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    ctx.agent_id = tl_opt_str_some(tl_s("plan"));
+    ctx.home = tl_opt_str_some(tl_s("/home/u"));
+    h_rule(&ctx, "edit", "*", 1);
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "path", "x.txt");
+    h_push_s(&fields, "oldString", "a");
+    h_push_s(&fields, "newString", "b");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("a17", "edit", h_obj(fields)));
+    h_case_tail(&ctx);
+}
+
+fn h_read_call2(id: string, path: string, has_offset: bool, offset: i64, has_limit: bool, limit: i64) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "path", path);
+    if has_offset { h_push_i(&fields, "offset", offset); };
+    if has_limit { h_push_i(&fields, "limit", limit); };
+    return h_call(id, "read", h_obj(fields));
+}
+
+fn h_case_read() {
+    h_begin("read");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.discover_has = true;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("r1", "a.txt"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call2("r2", "a.txt", true, 3, true, 2));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("r3", "ERR:gone"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("r4", "DIR:x"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call2("r5", "DIRN:x", true, 2, false, 0));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("r6", "DIREMPTY"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("r7", "MEDIAIMG"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("r8", "MEDIAIMGERR"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("r9", "MEDIAIMGBIG"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("r10", "MEDIAIMGUNAVAIL"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("r11", "MEDIAPDF"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("r12", "B64:xyz"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call2("r13", "OVERSIZED", true, 9, false, 0));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("r14", "EMPTYFILE"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call2("r15", "a.txt", false, 0, true, 0));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("r16", "TRUNCfile"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_read_decode() {
+    h_begin("read_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("rd1", "read", h_obj(Vec::new())));
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_i(&f2, "path", 3);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("rd2", "read", h_obj(f2)));
+    let f3: Vec<JsonField> = Vec::new();
+    h_push_s(&f3, "path", "a");
+    h_push_f(&f3, "offset", 1.5);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("rd3", "read", h_obj(f3)));
+    let f4: Vec<JsonField> = Vec::new();
+    h_push_s(&f4, "path", "a");
+    h_push_f(&f4, "offset", 2.0);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("rd4", "read", h_obj(f4)));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("rd5", "read", h_arr(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_skill_push(ctx: &TlCtx, id: string, kind: i64, err: string, name: string, path: string, content: string) {
+    ctx.skill_table.push(TlSkillEntry { id: tl_s(id), kind: kind, err: tl_s(err), name: tl_s(name), path: tl_s(path), content: tl_s(content), files: Vec::new() });
+}
+
+fn h_skill_file(ctx: &TlCtx, file: string, content: string) {
+    let idx: i64 = len(ctx.skill_table) - 1;
+    ctx.skill_table[idx].files.push(tl_pair(tl_s(file), tl_s(content)));
+}
+
+fn h_case_read_skill_virtual() {
+    h_begin("read_skill_virtual");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.skill_resolve_has = true;
+    h_skill_push(&ctx, "sk1", 0, "", "Skill One", "skill://sk1/SKILL.md", "manifest body");
+    h_skill_file(&ctx, "SKILL.md", "manifest body");
+    h_skill_file(&ctx, "guide.md", "guide body");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("rs1", "skill://sk1"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("rs2", "skill://sk1/guide.md"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("rs3", "skill://sk1/missing.md"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("rs4", "skill://unknown"));
+    h_case_tail(&ctx);
+}
+
+fn h_glob_call(id: string, pattern: string, has_limit: bool, limit: i64, has_path: bool, path: string, has_hidden: bool, hidden: bool) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "pattern", pattern);
+    if has_path { h_push_s(&fields, "path", path); };
+    if has_hidden { h_push_b(&fields, "hidden", hidden); };
+    if has_limit { h_push_i(&fields, "limit", limit); };
+    return h_call(id, "glob", h_obj(fields));
+}
+
+fn h_grep_call(id: string, pattern: string, full: bool) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "pattern", pattern);
+    if full {
+        h_push_s(&fields, "path", "src");
+        h_push_s(&fields, "include", "*.ml");
+        h_push_b(&fields, "literal", true);
+        h_push_b(&fields, "caseSensitive", false);
+        h_push_i(&fields, "limit", 5);
+    };
+    return h_call(id, "grep", h_obj(fields));
+}
+
+fn h_case_glob_grep() {
+    h_begin("glob_grep");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_glob_call("g1", "*.ml", false, 0, false, "", false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_glob_call("g2", "none*", false, 0, false, "", false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_glob_call("g3", "ERR", false, 0, false, "", false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_glob_call("g4", "*.ml", true, 1, false, "", false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_glob_call("g5", "*.ml", false, 0, true, "src", true, true));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_grep_call("g6", "hit", false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_grep_call("g7", "many", false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_grep_call("g8", "ERR", false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_grep_call("g9", "hit", true));
+    h_case_tail(&ctx);
+}
+
+fn h_case_glob_grep_decode() {
+    h_begin("glob_grep_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("gd1", "glob", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_glob_call("gd2", "x", true, 0, false, "", false, false));
+    let f3: Vec<JsonField> = Vec::new();
+    h_push_i(&f3, "pattern", 1);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("gd3", "grep", h_obj(f3)));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("gd4", "grep", h_arr(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_edit_call(id: string, path: string, old_s: string, new_s: string, has_replace: bool, replace_all: bool) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "path", path);
+    h_push_s(&fields, "oldString", old_s);
+    h_push_s(&fields, "newString", new_s);
+    if has_replace { h_push_b(&fields, "replaceAll", replace_all); };
+    return h_call(id, "edit", h_obj(fields));
+}
+
+fn h_write_call(id: string, path: string, content: string) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "path", path);
+    h_push_s(&fields, "content", content);
+    return h_call(id, "write", h_obj(fields));
+}
+
+fn h_patch_call(id: string, text: string) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "patchText", text);
+    return h_call(id, "patch", h_obj(fields));
+}
+
+fn h_case_edit_write_patch() {
+    h_begin("edit_write_patch");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.formatter_has = true;
+    ctx.formatter_paths.push(tl_s("fmt.txt"));
+    ctx.formatter_paths.push(tl_s("f1"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_edit_call("e1", "a.txt", "a", "b", false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_edit_call("e2", "fmt.txt", "a", "b", true, true));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_edit_call("e3", "a.txt", "a", "a", false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_edit_call("e4", "a.txt", "", "b", false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_edit_call("e5", "MISS", "a", "b", false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_edit_call("e6", "ERR", "a", "b", false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_write_call("w1", "new.txt", "l1\nl2"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_write_call("w2", "fmt.txt", ""));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_write_call("w3", "ERR", "x"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_patch_call("p1", "diff..."));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_patch_call("p2", "EXTMETA diff"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_patch_call("p3", "EXTACT diff"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_patch_call("p4", "ERR diff"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_edit_decode() {
+    h_begin("edit_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_s(&f1, "path", "a");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("ed1", "edit", h_obj(f1)));
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_s(&f2, "path", "a");
+    h_push_i(&f2, "content", 1);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("ed2", "write", h_obj(f2)));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("ed3", "patch", h_obj(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_shell_call(id: string, command: string, has_workdir: bool, workdir: string, has_timeout: bool, timeout: i64, has_bg: bool, bg: bool, has_persistent: bool, persistent: bool) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "command", command);
+    if has_workdir { h_push_s(&fields, "workdir", workdir); };
+    if has_timeout { h_push_i(&fields, "timeout", timeout); };
+    if has_bg { h_push_b(&fields, "background", bg); };
+    if has_persistent { h_push_b(&fields, "persistent", persistent); };
+    return h_call(id, "shell", h_obj(fields));
+}
+
+fn h_case_shell() {
+    h_begin("shell");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.shell_env_has = true;
+    ctx.shell_env.push(tl_pair(tl_s("K1"), tl_s("V1")));
+    ctx.shell_env.push(tl_pair(tl_s("K2"), tl_s("V2")));
+    ctx.shell_select_has = true;
+    ctx.shell_select_resolved = tl_s("/bin/zsh");
+    ctx.progress_has = true;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s1", "ls -la", false, "", false, 0, false, false, false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s2", "make", true, "/tmp", true, 5000, false, false, false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s3", "sleep BG", false, "", false, 0, false, false, false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s4", "run", false, "", false, 0, true, true, false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s5", "kill SIGNAL", false, "", false, 0, false, false, false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s6", "fail EXIT3", false, "", false, 0, false, false, false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s7", "big TRUNC", false, "", false, 0, false, false, false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s8", "ps PID WALL", false, "", false, 0, false, false, false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s9", "quiet EMPTYOUT", false, "", false, 0, false, false, false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s10", "slow TIMEOUT", false, "", false, 0, false, false, false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s11", "boom ERR", false, "", false, 0, false, false, false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s12", "stop INT", false, "", false, 0, false, false, false, false));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("s13", "two DENY2", false, "", false, 0, false, false, false, false));
+    h_case_tail(&ctx);
+}
+
+fn h_case_shell_variants() {
+    h_begin("shell_variants");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.codemode = true;
+    ctx.codemode_shell_timeout = true;
+    ctx.subagent_join = true;
+    ctx.wait_offered = true;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("sv1", "ls", false, "", false, 0, false, false, true, true));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("sv2", "ls", false, "", true, 99999999, false, false, false, false));
+    h_case_tail(&ctx);
+}
+
+fn h_case_shell_interrupted() {
+    h_begin("shell_interrupted");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.transport_interrupted = true;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("si1", "ls", false, "", false, 0, false, false, false, false));
+    h_case_tail(&ctx);
+}
+
+fn h_case_shell_session_interrupted() {
+    h_begin("shell_session_interrupted");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.session_interrupted.push(tl_s("ses_1"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("si2", "ls", false, "", false, 0, false, false, false, false));
+    h_case_tail(&ctx);
+}
+
+fn h_case_shell_decode() {
+    h_begin("shell_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("sd1", "shell", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_shell_call("sd2", "ls", false, "", true, -1, false, false, false, false));
+    let f3: Vec<JsonField> = Vec::new();
+    h_push_s(&f3, "command", "ls");
+    h_push_s(&f3, "background", "x");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("sd3", "shell", h_obj(f3)));
+    h_case_tail(&ctx);
+}
+
+fn h_option(label: string, description: string) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "label", label);
+    h_push_s(&fields, "description", description);
+    return h_obj(fields);
+}
+
+fn h_question_q1() -> Json {
+    let opts1: Vec<Json> = Vec::new();
+    opts1.push(h_option("A", "first"));
+    opts1.push(h_option("B", "second"));
+    let q1: Vec<JsonField> = Vec::new();
+    h_push_s(&q1, "question", "Pick one?");
+    h_push_s(&q1, "header", "Choice");
+    h_push_j(&q1, "options", h_arr(opts1));
+    return h_obj(q1);
+}
+
+fn h_question_q2() -> Json {
+    let opts2: Vec<Json> = Vec::new();
+    opts2.push(h_option("X", "ex"));
+    let q2: Vec<JsonField> = Vec::new();
+    h_push_s(&q2, "question", "Pick many?");
+    h_push_s(&q2, "header", "Multi");
+    h_push_b(&q2, "multiple", true);
+    h_push_j(&q2, "options", h_arr(opts2));
+    return h_obj(q2);
+}
+
+fn h_question_input() -> Json {
+    let questions: Vec<Json> = Vec::new();
+    questions.push(h_question_q1());
+    questions.push(h_question_q2());
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_j(&fields, "questions", h_arr(questions));
+    return h_obj(fields);
+}
+
+fn h_answer(key: string, multiple: bool, v1: string, has_v2: bool, v2: string) -> TlAnswer {
+    let values: Vec<Str> = Vec::new();
+    values.push(tl_s(v1));
+    if has_v2 { values.push(tl_s(v2)); };
+    return TlAnswer { key: tl_s(key), multiple: multiple, values: values };
+}
+
+fn h_q_answered(sa: &TlScriptsA, answers: Vec<TlAnswer>) {
+    sa.question_script.push(TlQRes { kind: 0, msg: str_empty(), answers: answers });
+}
+
+fn h_q_cancel_msg(sa: &TlScriptsA, msg: string) {
+    sa.question_script.push(TlQRes { kind: 1, msg: tl_s(msg), answers: Vec::new() });
+}
+
+fn h_q_cancel_none(sa: &TlScriptsA) {
+    sa.question_script.push(TlQRes { kind: 2, msg: str_empty(), answers: Vec::new() });
+}
+
+fn h_case_question() {
+    h_begin("question");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.question_has = true;
+    ctx.message_id = tl_opt_str_some(tl_s("msg9"));
+    let answers: Vec<TlAnswer> = Vec::new();
+    answers.push(h_answer("q0", false, "A", false, ""));
+    answers.push(h_answer("q1", true, "X", true, "Y"));
+    h_q_answered(&sa, answers);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("q1", "question", h_question_input()));
+    h_case_tail(&ctx);
+}
+
+fn h_case_question_partial() {
+    h_begin("question_partial");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.question_has = true;
+    let answers: Vec<TlAnswer> = Vec::new();
+    answers.push(h_answer("q0", false, "B", false, ""));
+    h_q_answered(&sa, answers);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("q2", "question", h_question_input()));
+    h_case_tail(&ctx);
+}
+
+fn h_case_question_cancel_msg() {
+    h_begin("question_cancel_msg");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.question_has = true;
+    h_q_cancel_msg(&sa, "not now");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("q3", "question", h_question_input()));
+    h_case_tail(&ctx);
+}
+
+fn h_case_question_cancel_none() {
+    h_begin("question_cancel_none");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.question_has = true;
+    h_q_cancel_none(&sa);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("q4", "question", h_question_input()));
+    h_case_tail(&ctx);
+}
+
+fn h_case_question_no_handler() {
+    h_begin("question_no_handler");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("q5", "question", h_question_input()));
+    h_case_tail(&ctx);
+}
+
+fn h_case_question_codemode_parent() {
+    h_begin("question_codemode_parent");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.question_has = true;
+    ctx.codemode = true;
+    ctx.parent_call_id = tl_opt_str_some(tl_s("parent1"));
+    h_q_answered(&sa, Vec::new());
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("q6", "question", h_question_input()));
+    h_case_tail(&ctx);
+}
+
+fn h_case_question_decode() {
+    h_begin("question_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.question_has = true;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("qd1", "question", h_obj(Vec::new())));
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_j(&f2, "questions", h_arr(Vec::new()));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("qd2", "question", h_obj(f2)));
+    let opt: Vec<JsonField> = Vec::new();
+    h_push_s(&opt, "label", "A");
+    let opts: Vec<Json> = Vec::new();
+    opts.push(h_obj(opt));
+    let qf: Vec<JsonField> = Vec::new();
+    h_push_s(&qf, "question", "Q?");
+    h_push_s(&qf, "header", "H");
+    h_push_j(&qf, "options", h_arr(opts));
+    h_push_s(&qf, "multiple", "yes");
+    let questions: Vec<Json> = Vec::new();
+    questions.push(h_obj(qf));
+    let f3: Vec<JsonField> = Vec::new();
+    h_push_j(&f3, "questions", h_arr(questions));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("qd3", "question", h_obj(f3)));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("qd4", "question", h_arr(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_todo_item(content: string, status: string) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "content", content);
+    h_push_s(&fields, "status", status);
+    return h_obj(fields);
+}
+
+fn h_todo_input(items: Vec<Json>) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_j(&fields, "todos", h_arr(items));
+    return h_obj(fields);
+}
+
+fn h_todo_items2() -> Vec<Json> {
+    let items: Vec<Json> = Vec::new();
+    items.push(h_todo_item("first task", "completed"));
+    items.push(h_todo_item("second \"quoted\"", "in_progress"));
+    items.push(h_todo_item("third", "pending"));
+    items.push(h_todo_item("fourth", "cancelled"));
+    return items;
+}
+
+fn h_case_todo() {
+    h_begin("todo");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("t1", "todowrite", h_todo_input(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("t2", "todowrite", h_todo_input(h_todo_items2())));
+    let items3: Vec<Json> = Vec::new();
+    items3.push(h_todo_item("only", "pending"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("t3", "todowrite", h_todo_input(items3)));
+    h_case_tail(&ctx);
+}
+
+fn h_case_todo_disabled() {
+    h_begin("todo_disabled");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.todo_enabled.has = true;
+    ctx.todo_enabled.v = false;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("t4", "todowrite", h_todo_input(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_case_todo_decode() {
+    h_begin("todo_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("td1", "todowrite", h_obj(Vec::new())));
+    let items2: Vec<Json> = Vec::new();
+    items2.push(h_todo_item("x", "bogus"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("td2", "todowrite", h_todo_input(items2)));
+    let partial: Vec<JsonField> = Vec::new();
+    h_push_s(&partial, "status", "pending");
+    let items3: Vec<Json> = Vec::new();
+    items3.push(h_obj(partial));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("td3", "todowrite", h_todo_input(items3)));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("td4", "todowrite", h_arr(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_subagent_call(id: string, has_model: bool, model: string, has_session: bool, session: string) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "agent", "build");
+    h_push_s(&fields, "description", "do it");
+    h_push_s(&fields, "prompt", "please");
+    if has_model { h_push_s(&fields, "model", model); };
+    if has_session { h_push_s(&fields, "sessionID", session); };
+    return h_call(id, "subagent", h_obj(fields));
+}
+
+fn h_subagent_call_simple(id: string) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "agent", "build");
+    h_push_s(&fields, "description", "d");
+    h_push_s(&fields, "prompt", "p");
+    return h_call(id, "subagent", h_obj(fields));
+}
+
+fn h_sub_script1(sbsub: &TlScriptsSub) {
+    let out_fields: Vec<JsonField> = Vec::new();
+    h_push_s(&out_fields, "id", "ses_9");
+    let r1: TlHostedRes = tl_hosted_ok(tl_s("sub done"), tl_opt_json_some(h_obj(out_fields)), h_meta1("agent", h_js("build")));
+    r1.progress_meta = h_meta1("stage", h_js("working"));
+    sbsub.subagent_script.push(r1);
+}
+
+fn h_sub_script2(sbsub: &TlScriptsSub) {
+    sbsub.subagent_script.push(tl_hosted_err(tl_s("unknown"), tl_s("sub exploded"), h_meta1("code", h_ji(7))));
+}
+
+fn h_subagent_scripts(sbsub: &TlScriptsSub) {
+    h_sub_script1(sbsub);
+    h_sub_script2(sbsub);
+}
+
+fn h_case_subagent() {
+    h_begin("subagent");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.subagent_has = true;
+    ctx.progress_has = true;
+    h_subagent_scripts(&sbsub);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_subagent_call("sa1", true, "m1", true, "ses_42"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_subagent_call_simple("sa2"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_subagent_unavailable() {
+    h_begin("subagent_unavailable");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_subagent_call_simple("sa3"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_subagent_decode() {
+    h_begin("subagent_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.subagent_has = true;
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_s(&f1, "agent", "build");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("sad1", "subagent", h_obj(f1)));
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_s(&f2, "agent", "build");
+    h_push_s(&f2, "description", "d");
+    h_push_s(&f2, "prompt", "p");
+    h_push_s(&f2, "sessionID", "bad");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("sad2", "subagent", h_obj(f2)));
+    let f3: Vec<JsonField> = Vec::new();
+    h_push_s(&f3, "agent", "build");
+    h_push_s(&f3, "description", "d");
+    h_push_s(&f3, "prompt", "p");
+    h_push_s(&f3, "model", "");
+    h_push_s(&f3, "sessionID", "");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("sad3", "subagent", h_obj(f3)));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("sad4", "subagent", h_arr(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_websearch_call(id: string, query: string) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "query", query);
+    return h_call(id, "websearch", h_obj(fields));
+}
+
+fn h_websearch_script1(sbweb: &TlScriptsWeb) {
+    let out_items: Vec<Json> = Vec::new();
+    out_items.push(h_js("r1"));
+    sbweb.websearch_script.push(tl_hosted_ok(tl_s("results here"), tl_opt_json_some(h_arr(out_items)), h_meta1("n", h_ji(1))));
+}
+
+fn h_websearch_script2(sbweb: &TlScriptsWeb) {
+    sbweb.websearch_script.push(tl_hosted_err(tl_s("tool.execution"), tl_s("search down"), tl_meta_none()));
+}
+
+fn h_websearch_scripts(sbweb: &TlScriptsWeb) {
+    h_websearch_script1(sbweb);
+    h_websearch_script2(sbweb);
+}
+
+fn h_case_websearch() {
+    h_begin("websearch");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.websearch_has = true;
+    h_websearch_scripts(&sbweb);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_websearch_call("ws1", "ocaml"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_websearch_call("ws2", "sla"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_websearch_unavailable() {
+    h_begin("websearch_unavailable");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_websearch_call("ws3", "ocaml"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_websearch_decode() {
+    h_begin("websearch_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("wsd1", "websearch", h_obj(Vec::new())));
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_i(&f2, "query", 3);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("wsd2", "websearch", h_obj(f2)));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("wsd3", "websearch", h_arr(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_webfetch_call(id: string, url: string, has_format: bool, format: string, timeout_kind: i64, timeout_f: f64, timeout_i: i64) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "url", url);
+    if has_format { h_push_s(&fields, "format", format); };
+    if timeout_kind == 1 { h_push_f(&fields, "timeout", timeout_f); };
+    if timeout_kind == 2 { h_push_i(&fields, "timeout", timeout_i); };
+    if timeout_kind == 3 { h_push_s(&fields, "timeout", "soon"); };
+    return h_call(id, "webfetch", h_obj(fields));
+}
+
+fn h_case_webfetch() {
+    h_begin("webfetch");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_webfetch_call("wf1", "https://example.com", false, "", 0, 0.0, 0));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_webfetch_call("wf2", "https://example.com/a", true, "html", 1, 2.5, 0));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_webfetch_call("wf3", "https://example.com/b", true, "text", 2, 0.0, 10));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_webfetch_call("wf4", "https://FAIL.example.com", false, "", 0, 0.0, 0));
+    h_case_tail(&ctx);
+}
+
+fn h_case_webfetch_decode() {
+    h_begin("webfetch_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("wfd1", "webfetch", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_webfetch_call("wfd2", "u", true, "xml", 0, 0.0, 0));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_webfetch_call("wfd3", "u", false, "", 3, 0.0, 0));
+    h_case_tail(&ctx);
+}
+
+fn h_case_webfetch_full_codemode() {
+    h_begin("webfetch_full_codemode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.full_codemode = true;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_webfetch_call("wf5", "https://example.com", false, "", 0, 0.0, 0));
+    h_case_tail(&ctx);
+}
+
+fn h_skill_call(id: string, skill_id: string) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "id", skill_id);
+    return h_call(id, "skill", h_obj(fields));
+}
+
+fn h_case_skill() {
+    h_begin("skill");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.skill_resolve_has = true;
+    h_skill_push(&ctx, "virt", 0, "", "Virtual Skill", "skill://virt/SKILL.md", "  virtual body  ");
+    h_skill_file(&ctx, "SKILL.md", "m");
+    h_skill_file(&ctx, "b.md", "b");
+    h_skill_file(&ctx, "a.md", "a");
+    h_skill_file(&ctx, "c.md", "c");
+    h_skill_push(&ctx, "disk", 0, "", "Disk Skill", "/skills/disk/SKILL.md", "disk body");
+    h_skill_file(&ctx, "z.md", "z");
+    h_skill_file(&ctx, "SKILL.md", "m");
+    h_skill_file(&ctx, "a.md", "a");
+    h_skill_push(&ctx, "none1", 1, "", "", "", "");
+    h_skill_push(&ctx, "err1", 2, "resolve blew up", "", "", "");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_skill_call("sk1", "virt"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_skill_call("sk2", "disk"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_skill_call("sk3", "none1"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_skill_call("sk4", "err1"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_skill_call("sk5", "missing"));
+    h_case_tail(&ctx);
+}
+
+fn h_case_skill_no_resolve() {
+    h_begin("skill_no_resolve");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_skill_call("sk6", "virt"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("sk7", "skill", h_obj(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_str_ok(text: string) -> TlStrRes {
+    return TlStrRes { ok: true, text: tl_s(text) };
+}
+
+fn h_str_err(text: string) -> TlStrRes {
+    return TlStrRes { ok: false, text: tl_s(text) };
+}
+
+fn h_case_wait() {
+    h_begin("wait");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.wait_has = true;
+    sa.wait_script.push(h_str_ok("job done"));
+    sa.wait_script.push(h_str_err("job failed"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("wa1", "wait", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("wa2", "wait", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("wa3", "wait", h_obj(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_case_wait_no_handler() {
+    h_begin("wait_no_handler");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("wa4", "wait", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("wa5", "wait", h_arr(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_cancel_call(id: string, ids: Vec<Json>) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_j(&fields, "ids", h_arr(ids));
+    return h_call(id, "cancel", h_obj(fields));
+}
+
+fn h_case_cancel() {
+    h_begin("cancel");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.cancel_has = true;
+    sa.cancel_script.push(h_str_ok("Cancelled a."));
+    sa.cancel_script.push(h_str_err("cancel failed"));
+    let ids1: Vec<Json> = Vec::new();
+    ids1.push(h_js("a"));
+    ids1.push(h_js("b"));
+    ids1.push(h_js("a"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_cancel_call("ca1", ids1));
+    let ids2: Vec<Json> = Vec::new();
+    ids2.push(h_js("x"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_cancel_call("ca2", ids2));
+    h_case_tail(&ctx);
+}
+
+fn h_case_cancel_no_handler() {
+    h_begin("cancel_no_handler");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    let ids: Vec<Json> = Vec::new();
+    ids.push(h_js("a"));
+    ids.push(h_js("b"));
+    ids.push(h_js("a"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_cancel_call("ca3", ids));
+    h_case_tail(&ctx);
+}
+
+fn h_case_cancel_decode() {
+    h_begin("cancel_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cad1", "cancel", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_cancel_call("cad2", Vec::new()));
+    let ids3: Vec<Json> = Vec::new();
+    ids3.push(h_ji(1));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_cancel_call("cad3", ids3));
+    let f4: Vec<JsonField> = Vec::new();
+    h_push_s(&f4, "ids", "a");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cad4", "cancel", h_obj(f4)));
+    h_case_tail(&ctx);
+}
+
+fn h_jobj1(key: string, value: TlJ) -> TlJ {
+    let fields: Vec<TlJField> = Vec::new();
+    fields.push(TlJField { key: tl_s(key), value: value });
+    return TlJ::JObject(fields);
+}
+
+fn h_env_ok(content: string, meta_j: TlJ, out_name: string, out_status: string, out_scope: string, observe: bool) -> TlEnvRes {
+    return TlEnvRes { ok: true, content: tl_s(content), meta_j: meta_j, out_name: tl_s(out_name), out_status: tl_s(out_status), out_scope: tl_s(out_scope), err: str_empty(), err_meta_has: false, err_meta: TlJ::JNull, observe_form: observe };
+}
+
+fn h_env_err(err: string, err_meta: TlJ) -> TlEnvRes {
+    return TlEnvRes { ok: false, content: str_empty(), meta_j: TlJ::JObject(Vec::new()), out_name: str_empty(), out_status: str_empty(), out_scope: tl_s("project"), err: tl_s(err), err_meta_has: true, err_meta: err_meta, observe_form: false };
+}
+
+fn h_env_call(id: string, name: string, has_reason: bool, reason: string, has_scope: bool, scope: string) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "name", name);
+    if has_reason { h_push_s(&fields, "reason", reason); };
+    if has_scope { h_push_s(&fields, "scope", scope); };
+    return h_call(id, "request_secret", h_obj(fields));
+}
+
+fn h_env_script1(sbenv: &TlScriptsEnv) {
+    sbenv.env_script.push(h_env_ok("secret stored", h_jobj1("stored", TlJ::JBool(true)), "API_KEY", "set", "project", true));
+}
+
+fn h_env_script2(sbenv: &TlScriptsEnv) {
+    sbenv.env_script.push(h_env_err("user refused", h_jobj1("reason", TlJ::JString(tl_s("nope")))));
+}
+
+fn h_env_script3(sbenv: &TlScriptsEnv) {
+    sbenv.env_script.push(h_env_err("plain failure", TlJ::JString(tl_s("not-object"))));
+}
+
+fn h_env_scripts(sbenv: &TlScriptsEnv) {
+    h_env_script1(sbenv);
+    h_env_script2(sbenv);
+    h_env_script3(sbenv);
+}
+
+fn h_case_env_secret() {
+    h_begin("env_secret");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.env_secret_has = true;
+    ctx.message_id = tl_opt_str_some(tl_s("msg7"));
+    h_env_scripts(&sbenv);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_env_call("ev1", "API_KEY", true, "need it", true, "project"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_env_call("ev2", "TOKEN_X", false, "", false, ""));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_env_call("ev3", "OTHER", false, "", false, ""));
+    h_case_tail(&ctx);
+}
+
+fn h_case_env_no_handler() {
+    h_begin("env_no_handler");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_env_call("ev4", "MY_SECRET", false, "", false, ""));
+    h_case_tail(&ctx);
+}
+
+fn h_case_env_decode() {
+    h_begin("env_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.env_secret_has = true;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("evd1", "request_secret", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_env_call("evd2", "lower", false, "", false, ""));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_env_call("evd3", "9BAD", false, "", false, ""));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_env_call("evd4", "", false, "", false, ""));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_env_call("evd5", "OK_NAME", false, "", true, "weird"));
+    let f6: Vec<JsonField> = Vec::new();
+    h_push_s(&f6, "name", "OK_NAME");
+    h_push_i(&f6, "reason", 1);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("evd6", "request_secret", h_obj(f6)));
+    h_case_tail(&ctx);
+}
+
+fn h_case_env_scrub() {
+    h_begin("env_scrub");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.redactor_has = true;
+    ctx.redactor_active = true;
+    ctx.redactor_needles.push(tl_pair(tl_s("API_KEY"), tl_s("s3cr3t")));
+    ctx.redactor_needles.push(tl_pair(tl_s("TOKEN"), tl_s("tok123")));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("sc1", "s3cr3t.txt"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("sc2", "ERR:tok123 leaked"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_write_call("sc3", "out.txt", "has s3cr3t inside"));
+    h_case_tail(&ctx);
+}
+
+fn h_media_ok(content: string, output: TlOptJson, meta: TlMeta) -> TlMediaRes {
+    return TlMediaRes { ok: true, content: tl_s(content), output: output, meta: meta, err: str_empty(), leaf: tl_leaf_script_none() };
+}
+
+fn h_media_err(err: string) -> TlMediaRes {
+    return TlMediaRes { ok: false, content: str_empty(), output: tl_opt_json_none(), meta: tl_meta_none(), err: tl_s(err), leaf: tl_leaf_script_none() };
+}
+
+fn h_media_script1(sb1: &TlScriptsB1) {
+    let out_fields: Vec<JsonField> = Vec::new();
+    h_push_s(&out_fields, "url", "file:///i.png");
+    sb1.media_script.push(h_media_ok("image made", tl_opt_json_some(h_obj(out_fields)), h_meta1("model", h_js("img-1"))));
+}
+
+fn h_media_script2(sb1: &TlScriptsB1) {
+    sb1.media_script.push(h_media_err("model refused"));
+}
+
+fn h_media_script3(sb1: &TlScriptsB1) {
+    let r3: TlMediaRes = h_media_ok("video made", tl_opt_json_none(), tl_meta_none());
+    let leaf_resources: Vec<Str> = Vec::new();
+    leaf_resources.push(tl_s("prompt"));
+    let leaf_save: Vec<Str> = Vec::new();
+    leaf_save.push(tl_s("*"));
+    let leaf_meta: Vec<JsonField> = Vec::new();
+    h_push_s(&leaf_meta, "kind", "video");
+    r3.leaf = TlLeafScript { call: true, action: tl_s("media"), resources: leaf_resources, save: tl_save_some(leaf_save), metadata: leaf_meta };
+    sb1.media_script.push(r3);
+}
+
+fn h_media_scripts(sb1: &TlScriptsB1) {
+    h_media_script1(sb1);
+    h_media_script2(sb1);
+    h_media_script3(sb1);
+}
+
+fn h_media_input1() -> Json {
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_s(&f1, "prompt", "a cat");
+    return h_obj(f1);
+}
+
+fn h_media_input2() -> Json {
+    let images: Vec<Json> = Vec::new();
+    images.push(h_js("a.png"));
+    images.push(h_js("b.png"));
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_s(&f2, "prompt", "a dog");
+    h_push_j(&f2, "images", h_arr(images));
+    h_push_s(&f2, "aspect", "16:9");
+    h_push_s(&f2, "resolution", "hd");
+    h_push_s(&f2, "model", "img-2");
+    h_push_s(&f2, "path", "out.png");
+    return h_obj(f2);
+}
+
+fn h_media_input3() -> Json {
+    let refs: Vec<Json> = Vec::new();
+    refs.push(h_js("r1"));
+    let f3: Vec<JsonField> = Vec::new();
+    h_push_s(&f3, "prompt", "waves");
+    h_push_s(&f3, "start", "s.png");
+    h_push_s(&f3, "end", "e.png");
+    h_push_j(&f3, "references", h_arr(refs));
+    h_push_i(&f3, "duration", 8);
+    h_push_b(&f3, "sound", true);
+    return h_obj(f3);
+}
+
+fn h_case_media() {
+    h_begin("media");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.media_has = true;
+    h_media_scripts(&sb1);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("m1", "generate_image", h_media_input1()));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("m2", "generate_image", h_media_input2()));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("m3", "generate_video", h_media_input3()));
+    h_case_tail(&ctx);
+}
+
+fn h_case_media_no_handler() {
+    h_begin("media_no_handler");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_s(&f1, "prompt", "x");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("m4", "generate_image", h_obj(f1)));
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_s(&f2, "prompt", "x");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("m5", "generate_video", h_obj(f2)));
+    h_case_tail(&ctx);
+}
+
+fn h_case_media_decode() {
+    h_begin("media_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.media_has = true;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("md1", "generate_image", h_obj(Vec::new())));
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_s(&f2, "prompt", "");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("md2", "generate_image", h_obj(f2)));
+    let f3: Vec<JsonField> = Vec::new();
+    h_push_i(&f3, "prompt", 3);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("md3", "generate_image", h_obj(f3)));
+    let many: Vec<Json> = Vec::new();
+    let mi: i64 = 0;
+    while mi < 17 {
+        many.push(h_js("i"));
+        mi = mi + 1;
+    }
+    let f4: Vec<JsonField> = Vec::new();
+    h_push_s(&f4, "prompt", "x");
+    h_push_j(&f4, "images", h_arr(many));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("md4", "generate_image", h_obj(f4)));
+    let bad_images: Vec<Json> = Vec::new();
+    bad_images.push(h_ji(1));
+    let f5: Vec<JsonField> = Vec::new();
+    h_push_s(&f5, "prompt", "x");
+    h_push_j(&f5, "images", h_arr(bad_images));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("md5", "generate_image", h_obj(f5)));
+    let f6: Vec<JsonField> = Vec::new();
+    h_push_s(&f6, "prompt", "x");
+    h_push_i(&f6, "duration", 0);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("md6", "generate_video", h_obj(f6)));
+    let f7: Vec<JsonField> = Vec::new();
+    h_push_s(&f7, "prompt", "x");
+    h_push_f(&f7, "duration", 2.5);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("md7", "generate_video", h_obj(f7)));
+    let f8: Vec<JsonField> = Vec::new();
+    h_push_s(&f8, "prompt", "x");
+    h_push_f(&f8, "duration", 4.0);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("md8", "generate_video", h_obj(f8)));
+    let f9: Vec<JsonField> = Vec::new();
+    h_push_s(&f9, "prompt", "x");
+    h_push_s(&f9, "sound", "yes");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("md9", "generate_video", h_obj(f9)));
+    let f10: Vec<JsonField> = Vec::new();
+    h_push_s(&f10, "prompt", "x");
+    h_push_s(&f10, "start", "");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("md10", "generate_video", h_obj(f10)));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("md11", "generate_image", h_arr(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_cd_ok(content: string, output: TlOptJson, meta: TlMeta) -> TlCdRes {
+    return TlCdRes { ok: true, content: tl_s(content), output: output, meta: meta, err: str_empty(), auth_mode: 0, auth_action: str_empty(), auth_resources: Vec::new(), auth_save: tl_save_none(), auth_meta: Vec::new() };
+}
+
+fn h_cd_err(err: string) -> TlCdRes {
+    return TlCdRes { ok: false, content: str_empty(), output: tl_opt_json_none(), meta: tl_meta_none(), err: tl_s(err), auth_mode: 0, auth_action: str_empty(), auth_resources: Vec::new(), auth_save: tl_save_none(), auth_meta: Vec::new() };
+}
+
+fn h_cd_call(id: string, path_kind: i64, path: string) -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    if path_kind == 0 { h_push_s(&fields, "path", path); };
+    if path_kind == 1 { h_push_j(&fields, "path", Json::Null); };
+    if path_kind == 2 { h_push_i(&fields, "path", 3); };
+    return h_call(id, "cd", h_obj(fields));
+}
+
+fn h_cd_script1(sb1: &TlScriptsB1) {
+    let out_fields: Vec<JsonField> = Vec::new();
+    h_push_s(&out_fields, "cwd", "/tmp");
+    sb1.cd_script.push(h_cd_ok("moved", tl_opt_json_some(h_obj(out_fields)), h_meta1("ok", h_jb(true))));
+}
+
+fn h_cd_script2(sb1: &TlScriptsB1) {
+    sb1.cd_script.push(h_cd_err("cannot move"));
+}
+
+fn h_cd_script3(sb1: &TlScriptsB1) {
+    let r3: TlCdRes = h_cd_ok("moved2", tl_opt_json_none(), tl_meta_none());
+    r3.auth_mode = 1;
+    r3.auth_action = tl_s("external_directory");
+    r3.auth_resources.push(tl_s("/tmp"));
+    let save_items: Vec<Str> = Vec::new();
+    save_items.push(tl_s("*"));
+    r3.auth_save = tl_save_some(save_items);
+    h_push_s(&r3.auth_meta, "path", "/tmp");
+    sb1.cd_script.push(r3);
+}
+
+fn h_cd_scripts(sb1: &TlScriptsB1) {
+    h_cd_script1(sb1);
+    h_cd_script2(sb1);
+    h_cd_script3(sb1);
+}
+
+fn h_case_cd() {
+    h_begin("cd");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.cd_has = true;
+    h_cd_scripts(&sb1);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_cd_call("cd1", 0, "/tmp"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_cd_call("cd2", 1, ""));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_cd_call("cd3", 0, "  /var  "));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_cd_call("cd4", 0, "   "));
+    h_case_tail(&ctx);
+}
+
+fn h_case_cd_no_handler() {
+    h_begin("cd_no_handler");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_cd_call("cd5", 0, "/tmp"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_cd_call("cd6", 1, ""));
+    h_case_tail(&ctx);
+}
+
+fn h_case_cd_decode() {
+    h_begin("cd_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.cd_has = true;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cdd1", "cd", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_cd_call("cdd2", 2, ""));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cdd3", "cd", h_arr(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_choice_str(value: string, description: string, has_extra: bool) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "value", value);
+    h_push_s(&fields, "description", description);
+    if has_extra { h_push_s(&fields, "extra", "drop"); };
+    return h_obj(fields);
+}
+
+fn h_classify_q1() -> Json {
+    let choices: Vec<Json> = Vec::new();
+    choices.push(h_choice_str("happy", "good", true));
+    let c2: Vec<JsonField> = Vec::new();
+    h_push_i(&c2, "value", 3);
+    h_push_s(&c2, "description", "three");
+    choices.push(h_obj(c2));
+    let c3: Vec<JsonField> = Vec::new();
+    h_push_f(&c3, "value", 2.5);
+    h_push_s(&c3, "description", "two point five");
+    choices.push(h_obj(c3));
+    let q1: Vec<JsonField> = Vec::new();
+    h_push_s(&q1, "type", "choice");
+    h_push_s(&q1, "name", "mood");
+    h_push_s(&q1, "instructions", "pick");
+    h_push_j(&q1, "choices", h_arr(choices));
+    return h_obj(q1);
+}
+
+fn h_classify_q2() -> Json {
+    let l1: Vec<JsonField> = Vec::new();
+    h_push_s(&l1, "label", "low");
+    h_push_s(&l1, "description", "l");
+    let l2: Vec<JsonField> = Vec::new();
+    h_push_s(&l2, "label", "high");
+    h_push_s(&l2, "description", "h");
+    h_push_i(&l2, "junk", 1);
+    let levels: Vec<Json> = Vec::new();
+    levels.push(h_obj(l1));
+    levels.push(h_obj(l2));
+    let q2: Vec<JsonField> = Vec::new();
+    h_push_s(&q2, "type", "score");
+    h_push_s(&q2, "name", "quality");
+    h_push_j(&q2, "levels", h_arr(levels));
+    return h_obj(q2);
+}
+
+fn h_classify_cl1_input() -> Json {
+    let questions: Vec<Json> = Vec::new();
+    questions.push(h_classify_q1());
+    questions.push(h_classify_q2());
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "input", "some text");
+    h_push_j(&fields, "questions", h_arr(questions));
+    h_push_s(&fields, "model", "cls-1");
+    return h_obj(fields);
+}
+
+fn h_classify_cl2_part1() -> Json {
+    let p1: Vec<JsonField> = Vec::new();
+    h_push_s(&p1, "type", "text");
+    h_push_s(&p1, "text", "hello");
+    h_push_i(&p1, "drop", 1);
+    return h_obj(p1);
+}
+
+fn h_classify_cl2_part2() -> Json {
+    let inner: Vec<JsonField> = Vec::new();
+    h_push_i(&inner, "a", 1);
+    let p2: Vec<JsonField> = Vec::new();
+    h_push_s(&p2, "type", "json");
+    h_push_j(&p2, "value", h_obj(inner));
+    return h_obj(p2);
+}
+
+fn h_classify_cl2_question() -> Json {
+    let ch: Vec<JsonField> = Vec::new();
+    h_push_b(&ch, "value", true);
+    let choices: Vec<Json> = Vec::new();
+    choices.push(h_obj(ch));
+    let q: Vec<JsonField> = Vec::new();
+    h_push_s(&q, "type", "choice");
+    h_push_s(&q, "name", "yn");
+    h_push_j(&q, "choices", h_arr(choices));
+    return h_obj(q);
+}
+
+fn h_classify_cl2_input() -> Json {
+    let parts: Vec<Json> = Vec::new();
+    parts.push(h_classify_cl2_part1());
+    parts.push(h_classify_cl2_part2());
+    let questions: Vec<Json> = Vec::new();
+    questions.push(h_classify_cl2_question());
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_j(&fields, "input", h_arr(parts));
+    h_push_j(&fields, "questions", h_arr(questions));
+    return h_obj(fields);
+}
+
+fn h_classify_simple_input() -> Json {
+    let ch: Vec<JsonField> = Vec::new();
+    h_push_s(&ch, "value", "a");
+    let choices: Vec<Json> = Vec::new();
+    choices.push(h_obj(ch));
+    let q: Vec<JsonField> = Vec::new();
+    h_push_s(&q, "type", "choice");
+    h_push_s(&q, "name", "q");
+    h_push_j(&q, "choices", h_arr(choices));
+    let questions: Vec<Json> = Vec::new();
+    questions.push(h_obj(q));
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "input", "x");
+    h_push_j(&fields, "questions", h_arr(questions));
+    return h_obj(fields);
+}
+
+fn h_classify_script1(sbcls: &TlScriptsClassify) {
+    let out_fields: Vec<JsonField> = Vec::new();
+    h_push_s(&out_fields, "label", "ok");
+    sbcls.classify_script.push(tl_hosted_ok(tl_s("classified"), tl_opt_json_some(h_obj(out_fields)), tl_meta_none()));
+}
+
+fn h_classify_script2(sbcls: &TlScriptsClassify) {
+    sbcls.classify_script.push(tl_hosted_err(tl_s("tool.execution"), tl_s("classifier down"), tl_meta_none()));
+}
+
+fn h_classify_scripts(sbcls: &TlScriptsClassify) {
+    h_classify_script1(sbcls);
+    h_classify_script2(sbcls);
+}
+
+fn h_case_classify() {
+    h_begin("classify");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.classify_has = true;
+    h_classify_scripts(&sbcls);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cl1", "classify", h_classify_cl1_input()));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cl2", "classify", h_classify_cl2_input()));
+    h_case_tail(&ctx);
+}
+
+fn h_case_classify_no_handler() {
+    h_begin("classify_no_handler");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cl3", "classify", h_classify_simple_input()));
+    h_case_tail(&ctx);
+}
+
+fn h_case_classify_decode() {
+    h_begin("classify_decode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.classify_has = true;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cld1", "classify", h_obj(Vec::new())));
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_j(&f2, "input", h_arr(Vec::new()));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cld2", "classify", h_obj(f2)));
+    let f3: Vec<JsonField> = Vec::new();
+    h_push_i(&f3, "input", 3);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cld3", "classify", h_obj(f3)));
+    let f4: Vec<JsonField> = Vec::new();
+    h_push_s(&f4, "input", "x");
+    h_push_j(&f4, "questions", h_arr(Vec::new()));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cld4", "classify", h_obj(f4)));
+    let bogus_q: Vec<JsonField> = Vec::new();
+    h_push_s(&bogus_q, "type", "bogus");
+    let bogus_questions: Vec<Json> = Vec::new();
+    bogus_questions.push(h_obj(bogus_q));
+    let f5: Vec<JsonField> = Vec::new();
+    h_push_s(&f5, "input", "x");
+    h_push_j(&f5, "questions", h_arr(bogus_questions));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cld5", "classify", h_obj(f5)));
+    let simple: Json = h_classify_simple_input();
+    let f6: Vec<JsonField> = Vec::new();
+    h_push_s(&f6, "input", "x");
+    h_push_i(&f6, "model", 3);
+    let choice_a: Vec<JsonField> = Vec::new();
+    h_push_s(&choice_a, "value", "a");
+    let choices: Vec<Json> = Vec::new();
+    choices.push(h_obj(choice_a));
+    let q1: Vec<JsonField> = Vec::new();
+    h_push_s(&q1, "type", "choice");
+    h_push_s(&q1, "name", "q");
+    h_push_j(&q1, "choices", h_arr(choices));
+    let questions: Vec<Json> = Vec::new();
+    questions.push(h_obj(q1));
+    h_push_j(&f6, "questions", h_arr(questions));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cld6", "classify", h_obj(f6)));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("cld7", "classify", h_arr(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_ns_call(id: string, name: string, fields: Vec<JsonField>) -> TlCall {
+    return h_call(id, name, h_obj(fields));
+}
+
+fn h_ns_script1(sbns: &TlScriptsNs) {
+    let out_fields: Vec<JsonField> = Vec::new();
+    h_push_s(&out_fields, "title", "New");
+    sbns.namespace_script.push(tl_ns_ok(tl_s("renamed"), tl_opt_json_some(h_obj(out_fields)), tl_meta_none()));
+}
+
+fn h_ns_script2(sbns: &TlScriptsNs) {
+    let r2: TlNsRes = tl_ns_ok(tl_s("artifact text"), tl_opt_json_none(), h_meta1("id", h_js("art1")));
+    r2.publish = TlPublishScript { call: true, provider: tl_s("host"), destination: tl_s("dest"), visibility: tl_s("public"), title: tl_s("My Artifact") };
+    r2.pending_set = true;
+    r2.pending_parts.push(tl_tc_text(tl_s("pending text")));
+    r2.pending_parts.push(tl_tc_file(tl_s("file:///a"), tl_s("text/plain"), tl_opt_str_none()));
+    sbns.namespace_script.push(r2);
+}
+
+fn h_ns_script3(sbns: &TlScriptsNs) {
+    sbns.namespace_script.push(tl_ns_ok(tl_s("copied"), tl_opt_json_none(), tl_meta_none()));
+}
+
+fn h_ns_script4(sbns: &TlScriptsNs) {
+    sbns.namespace_script.push(tl_ns_err(tl_s("copy failed")));
+}
+
+fn h_ns_scripts(sbns: &TlScriptsNs) {
+    h_ns_script1(sbns);
+    h_ns_script2(sbns);
+    h_ns_script3(sbns);
+    h_ns_script4(sbns);
+}
+
+fn h_ns_fields1() -> Vec<JsonField> {
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_s(&f1, "title", "New");
+    return f1;
+}
+
+fn h_ns_fields2() -> Vec<JsonField> {
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_s(&f2, "title", "My Artifact");
+    return f2;
+}
+
+fn h_ns_fields3() -> Vec<JsonField> {
+    let f3: Vec<JsonField> = Vec::new();
+    h_push_s(&f3, "from", "a");
+    h_push_s(&f3, "to", "b");
+    return f3;
+}
+
+fn h_ns_fields4() -> Vec<JsonField> {
+    let f4: Vec<JsonField> = Vec::new();
+    h_push_s(&f4, "from", "a");
+    h_push_s(&f4, "to", "c");
+    return f4;
+}
+
+fn h_case_namespace() {
+    h_begin("namespace");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.namespace_has = true;
+    h_ns_scripts(&sbns);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_ns_call("ns1", "opencode_session_rename", h_ns_fields1()));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_ns_call("ns2", "opencode_artifact_create", h_ns_fields2()));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_ns_call("ns3", "machine_copy", h_ns_fields3()));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_ns_call("ns4", "machine_copy", h_ns_fields4()));
+    h_case_tail(&ctx);
+}
+
+fn h_case_namespace_no_handler() {
+    h_begin("namespace_no_handler");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("ns5", "opencode_session_rename", h_obj(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_case_namespace_decode_validate() {
+    h_begin("namespace_decode_validate");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.namespace_has = true;
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_b(&f1, "decode_err", true);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_ns_call("nsd1", "machine_copy", f1));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("nsd2", "machine_copy", h_arr(Vec::new())));
+    let f3: Vec<JsonField> = Vec::new();
+    h_push_s(&f3, "to", "SELF");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_ns_call("nsd3", "machine_copy", f3));
+    h_case_tail(&ctx);
+}
+
+fn h_ns_raise(kind: i64, msg: string) -> TlNsRes {
+    let r: TlNsRes = tl_ns_ok(str_empty(), tl_opt_json_none(), tl_meta_none());
+    r.raise_kind = kind;
+    r.raise_msg = tl_s(msg);
+    return r;
+}
+
+fn h_ns_raise_push1(sbns: &TlScriptsNs) {
+    sbns.namespace_script.push(h_ns_raise(1, "ENOENT"));
+}
+
+fn h_ns_raise_push2(sbns: &TlScriptsNs) {
+    sbns.namespace_script.push(h_ns_raise(1, "EACCES"));
+}
+
+fn h_ns_raise_push3(sbns: &TlScriptsNs) {
+    sbns.namespace_script.push(h_ns_raise(2, "disk gone"));
+}
+
+fn h_ns_raise_push4(sbns: &TlScriptsNs) {
+    sbns.namespace_script.push(h_ns_raise(3, "kaboom"));
+}
+
+fn h_ns_raise_push5(sbns: &TlScriptsNs) {
+    sbns.namespace_script.push(h_ns_raise(4, "bad arg"));
+}
+
+fn h_ns_raise_push6(sbns: &TlScriptsNs) {
+    sbns.namespace_script.push(h_ns_raise(5, ""));
+}
+
+fn h_ns_raise_push7(sbns: &TlScriptsNs) {
+    sbns.namespace_script.push(h_ns_raise(6, ""));
+}
+
+fn h_ns_raises_setup(sbns: &TlScriptsNs) {
+    h_ns_raise_push1(sbns);
+    h_ns_raise_push2(sbns);
+    h_ns_raise_push3(sbns);
+    h_ns_raise_push4(sbns);
+    h_ns_raise_push5(sbns);
+    h_ns_raise_push6(sbns);
+    h_ns_raise_push7(sbns);
+}
+
+fn h_case_namespace_raises() {
+    h_begin("namespace_raises");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.namespace_has = true;
+    h_ns_raises_setup(&sbns);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("nr1", "machine_copy", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("nr2", "machine_copy", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("nr3", "machine_copy", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("nr4", "machine_copy", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("nr5", "machine_copy", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("nr6", "machine_copy", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("nr7", "machine_copy", h_obj(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_ns_leaf_setup(sbns: &TlScriptsNs) {
+    let r: TlNsRes = tl_ns_ok(tl_s("never"), tl_opt_json_none(), tl_meta_none());
+    let resources: Vec<Str> = Vec::new();
+    resources.push(tl_s("x"));
+    r.leaf = TlLeafScript { call: true, action: tl_s("media"), resources: resources, save: tl_save_none(), metadata: Vec::new() };
+    sbns.namespace_script.push(r);
+}
+
+fn h_case_namespace_leaf_decline() {
+    h_begin("namespace_leaf_decline");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_rule(&ctx, "media", "*", 1);
+    ctx.namespace_has = true;
+    h_ns_leaf_setup(&sbns);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("nl1", "machine_copy", h_obj(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_case_structured() {
+    h_begin("structured");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.structured_has = true;
+    sa.structured_script.push(h_str_ok("{\"answer\":1}"));
+    sa.structured_script.push(h_str_err("schema mismatch"));
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_i(&f1, "answer", 1);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("st1", "structured_output", h_obj(f1)));
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_s(&f2, "answer", "x");
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("st2", "structured_output", h_obj(f2)));
+    h_case_tail(&ctx);
+}
+
+fn h_case_structured_codemode() {
+    h_begin("structured_codemode");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.structured_has = true;
+    ctx.codemode = true;
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("st3", "structured_output", h_obj(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_case_structured_no_handler() {
+    h_begin("structured_no_handler");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("st4", "structured_output", h_obj(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_hook_completed(text: string) -> TlHookRes {
+    let parts: Vec<TlToolContent> = Vec::new();
+    parts.push(tl_tc_text(tl_s(text)));
+    return TlHookRes { kind: 0, parts: parts, meta: h_meta1("h", h_jb(true)), output: tl_opt_json_some(h_js("out")), fail_type: str_empty(), fail_msg: str_empty() };
+}
+
+fn h_hook_script1(sa: &TlScriptsA) {
+    sa.hook_script.push(h_hook_completed("hooked"));
+}
+
+fn h_hook_script2(sa: &TlScriptsA) {
+    sa.hook_script.push(TlHookRes { kind: 1, parts: Vec::new(), meta: tl_meta_none(), output: tl_opt_json_none(), fail_type: tl_s("unknown"), fail_msg: tl_s("hook failed") });
+}
+
+fn h_hook_script3(sa: &TlScriptsA) {
+    sa.hook_script.push(TlHookRes { kind: 2, parts: Vec::new(), meta: tl_meta_none(), output: tl_opt_json_none(), fail_type: str_empty(), fail_msg: str_empty() });
+}
+
+fn h_hook_scripts(sa: &TlScriptsA) {
+    h_hook_script1(sa);
+    h_hook_script2(sa);
+    h_hook_script3(sa);
+}
+
+fn h_hook_input1() -> Json {
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_s(&f1, "code", "1+1");
+    return h_obj(f1);
+}
+
+fn h_case_execute_hook() {
+    h_begin("execute_hook");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.execute_hook_has = true;
+    h_hook_scripts(&sa);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("ex1", "execute", h_hook_input1()));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("ex2", "execute", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("ex3", "execute", h_obj(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_case_execute_no_hook() {
+    h_begin("execute_no_hook");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("ex4", "execute", h_obj(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_sim_ok(text: string) -> TlSimRes {
+    let parts: Vec<TlToolContent> = Vec::new();
+    parts.push(tl_tc_text(tl_s(text)));
+    return TlSimRes { ok: true, parts: parts, output: tl_opt_json_some(h_ji(42)), meta: h_meta1("sim", h_jb(true)), err: str_empty() };
+}
+
+fn h_sim_script1(sa: &TlScriptsA) {
+    sa.simulated_tools.push(tl_pair(tl_s("faketool"), tl_s("fake")));
+    sa.simulated_script.push(h_sim_ok("sim result"));
+}
+
+fn h_sim_script2(sa: &TlScriptsA) {
+    sa.simulated_script.push(TlSimRes { ok: false, parts: Vec::new(), output: tl_opt_json_none(), meta: tl_meta_none(), err: tl_s("sim failed") });
+}
+
+fn h_sim_scripts(sa: &TlScriptsA) {
+    h_sim_script1(sa);
+    h_sim_script2(sa);
+}
+
+fn h_sim_input1() -> Json {
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_i(&f1, "x", 1);
+    return h_obj(f1);
+}
+
+fn h_case_simulated() {
+    h_begin("simulated");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.simulated_has = true;
+    h_sim_scripts(&sa);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("sm1", "faketool", h_sim_input1()));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("sm2", "faketool", h_obj(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_case_simulated_no_handler() {
+    h_begin("simulated_no_handler");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    sa.simulated_tools.push(tl_pair(tl_s("faketool"), tl_s("fake")));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("sm3", "faketool", h_obj(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_u2_call() -> TlCall {
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_s(&fields, "path", "a.txt");
+    return h_call_pe("u2", "read", h_obj(fields));
+}
+
+fn h_question_small_option() -> Json {
+    let opt: Vec<JsonField> = Vec::new();
+    h_push_s(&opt, "label", "A");
+    h_push_s(&opt, "description", "a");
+    return h_obj(opt);
+}
+
+fn h_question_small_prompt() -> Json {
+    let opts: Vec<Json> = Vec::new();
+    opts.push(h_question_small_option());
+    let q: Vec<JsonField> = Vec::new();
+    h_push_s(&q, "question", "Q?");
+    h_push_s(&q, "header", "H");
+    h_push_j(&q, "options", h_arr(opts));
+    return h_obj(q);
+}
+
+fn h_question_small_input() -> Json {
+    let questions: Vec<Json> = Vec::new();
+    questions.push(h_question_small_prompt());
+    let fields: Vec<JsonField> = Vec::new();
+    h_push_j(&fields, "questions", h_arr(questions));
+    return h_obj(fields);
+}
+
+fn h_case_unknown_tool() {
+    h_begin("unknown_tool");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("u1", "nosuchtool", h_obj(Vec::new())));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_u2_call());
+    h_case_tail(&ctx);
+}
+
+fn h_case_last_step() {
+    h_begin("last_step");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.last_step = true;
+    ctx.ends_turn_tool = tl_opt_str_some(tl_s("todowrite"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_read_call("ls1", "a.txt"));
+    h_run_call(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, h_call("ls2", "todowrite", h_todo_input(Vec::new())));
+    h_case_tail(&ctx);
+}
+
+fn h_case_calls_empty_single() {
+    h_begin("calls_empty_single");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    let empty_calls: Vec<TlCall> = Vec::new();
+    h_run_calls(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &empty_calls);
+    let calls: Vec<TlCall> = Vec::new();
+    calls.push(h_read_call("c1", "a.txt"));
+    h_run_calls(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &calls);
+    h_case_tail(&ctx);
+}
+
+fn h_case_calls_multi() {
+    h_begin("calls_multi");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    let calls: Vec<TlCall> = Vec::new();
+    calls.push(h_read_call("m1", "a.txt"));
+    calls.push(h_glob_call("m2", "*.ml", false, 0, false, "", false, false));
+    calls.push(h_read_call("m3", "ERR:x"));
+    h_run_calls(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &calls);
+    h_case_tail(&ctx);
+}
+
+fn h_case_calls_decline_flip() {
+    h_begin("calls_decline_flip");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.question_has = true;
+    h_q_cancel_none(&sa);
+    let calls: Vec<TlCall> = Vec::new();
+    calls.push(h_call("d1", "question", h_question_input()));
+    calls.push(h_read_call2("d2", "SLOWa.txt", false, 0, true, 0));
+    calls.push(h_read_call("d3", "SLOWb.txt"));
+    h_run_calls(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &calls);
+    h_case_tail(&ctx);
+}
+
+fn h_with_text(id: string, duration: i64, text: string) -> TlWithCall {
+    return TlWithCall { call: h_call(id, "read", h_obj(Vec::new())), duration: duration, kind: 0, text: tl_s(text), fail_type: str_empty(), fail_msg: str_empty(), raise_kind: 0, raise_msg: str_empty() };
+}
+
+fn h_with_fail(id: string, duration: i64, type_: string, message: string) -> TlWithCall {
+    return TlWithCall { call: h_call(id, "read", h_obj(Vec::new())), duration: duration, kind: 1, text: str_empty(), fail_type: tl_s(type_), fail_msg: tl_s(message), raise_kind: 0, raise_msg: str_empty() };
+}
+
+fn h_with_declined(id: string, duration: i64) -> TlWithCall {
+    return TlWithCall { call: h_call(id, "read", h_obj(Vec::new())), duration: duration, kind: 2, text: str_empty(), fail_type: str_empty(), fail_msg: str_empty(), raise_kind: 0, raise_msg: str_empty() };
+}
+
+fn h_with_raise(id: string, duration: i64, raise_kind: i64, message: string) -> TlWithCall {
+    return TlWithCall { call: h_call(id, "read", h_obj(Vec::new())), duration: duration, kind: 1, text: str_empty(), fail_type: str_empty(), fail_msg: str_empty(), raise_kind: raise_kind, raise_msg: tl_s(message) };
+}
+
+fn h_run_with(ctx: &TlCtx, sa: &TlScriptsA, sb1: &TlScriptsB1, sbsub: &TlScriptsSub, sbweb: &TlScriptsWeb, sbcls: &TlScriptsClassify, sbenv: &TlScriptsEnv, sbns: &TlScriptsNs, sbpub: &TlScriptsPub, heads: &Vec<TlSettledHead>, contents: &Vec<TlAssistantContent>, calls: &Vec<TlWithCall>) {
+    let start: i64 = len(heads);
+    tl_execute_calls_with_into(heads, contents, ctx, sa, sb1, sbsub, sbweb, sbcls, sbenv, sbns, sbpub, calls);
+    let show_times: bool = len(calls) <= 1;
+    let i: i64 = start;
+    while i < len(heads) {
+        h_print_settled(&heads[i], &contents[i], show_times);
+        i = i + 1;
+    }
+}
+
+fn h_with_calls1() -> Vec<TlWithCall> {
+    let calls1: Vec<TlWithCall> = Vec::new();
+    calls1.push(h_with_text("w1", 1, "first"));
+    calls1.push(h_with_text("w2", 3, "second"));
+    calls1.push(h_with_fail("w3", 2, "unknown", "bad"));
+    return calls1;
+}
+
+fn h_with2_push1(calls2: &Vec<TlWithCall>) {
+    calls2.push(h_with_declined("w4", 4));
+}
+
+fn h_with2_push2(calls2: &Vec<TlWithCall>) {
+    calls2.push(h_with_text("w5", 1, "early"));
+}
+
+fn h_with2_push3(calls2: &Vec<TlWithCall>) {
+    calls2.push(h_with_text("w6", 6, "late"));
+}
+
+fn h_with2_push4(calls2: &Vec<TlWithCall>) {
+    calls2.push(h_with_declined("w7", 7));
+}
+
+fn h_with_calls2() -> Vec<TlWithCall> {
+    let calls2: Vec<TlWithCall> = Vec::new();
+    h_with2_push1(&calls2);
+    h_with2_push2(&calls2);
+    h_with2_push3(&calls2);
+    h_with2_push4(&calls2);
+    return calls2;
+}
+
+fn h_with_calls3() -> Vec<TlWithCall> {
+    let calls3: Vec<TlWithCall> = Vec::new();
+    calls3.push(h_with_raise("w8", 1, 1, "bang"));
+    calls3.push(h_with_raise("w9", 2, 2, "nope"));
+    return calls3;
+}
+
+fn h_with_calls4() -> Vec<TlWithCall> {
+    let calls4: Vec<TlWithCall> = Vec::new();
+    calls4.push(h_with_text("w10", 1, "solo"));
+    return calls4;
+}
+
+fn h_case_calls_with() {
+    h_begin("calls_with");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    let calls1: Vec<TlWithCall> = h_with_calls1();
+    h_run_with(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &calls1);
+    let calls2: Vec<TlWithCall> = h_with_calls2();
+    h_run_with(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &calls2);
+    let calls3: Vec<TlWithCall> = h_with_calls3();
+    h_run_with(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &calls3);
+    let calls4: Vec<TlWithCall> = h_with_calls4();
+    h_run_with(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &calls4);
+    let empty_with: Vec<TlWithCall> = Vec::new();
+    h_run_with(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, &empty_with);
+    h_case_tail(&ctx);
+}
+
+fn h_bound_print(ctx: &TlCtx, sa: &TlScriptsA, sb1: &TlScriptsB1, sbsub: &TlScriptsSub, sbweb: &TlScriptsWeb, sbcls: &TlScriptsClassify, sbenv: &TlScriptsEnv, sbns: &TlScriptsNs, sbpub: &TlScriptsPub, heads: &Vec<TlSettledHead>, contents: &Vec<TlAssistantContent>, src_idx: i64) {
+    tl_settleds_push_dummy(heads, contents);
+    let di: i64 = len(heads) - 1;
+    tl_bound_outcome_into(&heads[di], &contents[di], ctx, sa, sb1, sbsub, sbweb, sbcls, sbenv, sbns, sbpub, &heads[src_idx], &contents[src_idx]);
+    h_print_settled(&heads[di], &contents[di], true);
+}
+
+fn h_case_bound() {
+    h_begin("bound");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.tool_output_has = true;
+    ctx.tool_output_max_lines = 2;
+    ctx.tool_output_max_bytes = 20;
+    let parts1: Vec<TlToolContent> = Vec::new();
+    parts1.push(tl_tc_file(tl_s("file:///f"), tl_s("text/plain"), tl_opt_str_none()));
+    parts1.push(tl_tc_text(tl_s("line1\nline2\nline3\nline4")));
+    parts1.push(tl_tc_text(tl_s("extra text")));
+    let src1: i64 = len(heads);
+    tl_settleds_push_dummy(&heads, &contents);
+    let bcall1: TlCall = h_read_call("b1", "a.txt");
+    tl_settle_plain_into(&heads[src1], &contents[src1], &ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &bcall1, tl_outcome_completed(parts1, h_meta1("keep", h_ji(1)), tl_opt_json_some(h_js("out"))));
+    h_bound_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, src1);
+    let src2: i64 = len(heads);
+    tl_settleds_push_dummy(&heads, &contents);
+    let bcall2: TlCall = h_call("b2", "read", h_obj(Vec::new()));
+    tl_settle_plain_into(&heads[src2], &contents[src2], &ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &bcall2, tl_outcome_completed(tl_text_content(tl_s("short")), tl_meta_none(), tl_opt_json_none()));
+    h_bound_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, src2);
+    let src3: i64 = len(heads);
+    tl_settleds_push_dummy(&heads, &contents);
+    let bcall3: TlCall = h_call("b3", "read", h_obj(Vec::new()));
+    tl_settle_plain_into(&heads[src3], &contents[src3], &ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &bcall3, tl_outcome_completed(tl_text_content(tl_s("line1\nline2\nline3")), h_meta1("truncated", h_jb(true)), tl_opt_json_none()));
+    h_bound_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, src3);
+    let src4: i64 = len(heads);
+    tl_settleds_push_dummy(&heads, &contents);
+    let bcall4: TlCall = h_call("b4", "read", h_obj(Vec::new()));
+    tl_failed_with_metadata_into(&heads[src4], &contents[src4], &ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &bcall4, tl_s("unknown"), tl_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), h_meta1("em", h_js("v")));
+    h_bound_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, src4);
+    let src5: i64 = len(heads);
+    tl_settleds_push_dummy(&heads, &contents);
+    let bcall5: TlCall = h_call("b5", "read", h_obj(Vec::new()));
+    tl_settle_plain_into(&heads[src5], &contents[src5], &ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &bcall5, tl_outcome_declined());
+    h_bound_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, src5);
+    h_case_tail(&ctx);
+}
+
+fn h_case_bound_no_tool_output() {
+    h_begin("bound_no_tool_output");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    h_allow_all(&ctx);
+    // The oracle reuses the settled value built in the bound
+    // case (settled at tick 1002) after resetting its clock.
+    ctx.clock = 1002;
+    let src: i64 = len(heads);
+    tl_settleds_push_dummy(&heads, &contents);
+    let bcall2: TlCall = h_call("b2", "read", h_obj(Vec::new()));
+    tl_settle_plain_into(&heads[src], &contents[src], &ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &bcall2, tl_outcome_completed(tl_text_content(tl_s("short")), tl_meta_none(), tl_opt_json_none()));
+    ctx.clock = 1000;
+    h_bound_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &heads, &contents, src);
+    h_case_tail(&ctx);
+}
+
+fn h_settle_turn_print(ctx: &TlCtx, sa: &TlScriptsA, sb1: &TlScriptsB1, sbsub: &TlScriptsSub, sbweb: &TlScriptsWeb, sbcls: &TlScriptsClassify, sbenv: &TlScriptsEnv, sbns: &TlScriptsNs, sbpub: &TlScriptsPub, turn_contents: &Vec<TlAssistantContent>, start: i64, count: i64, finish: i64, turn_invalids: &Vec<TlInvalid>, istart: i64, icount: i64, heads: &Vec<TlSettledHead>, contents: &Vec<TlAssistantContent>, content_arena: &Vec<TlAssistantContent>, invalid_arena: &Vec<TlInvalid>) {
+    let step: TlStepResult = tl_step_result_skeleton();
+    tl_settle_turn_into(&step, ctx, sa, sb1, sbsub, sbweb, sbcls, sbenv, sbns, sbpub, turn_contents, start, count, finish, turn_invalids, istart, icount, heads, contents, content_arena, invalid_arena);
+    h_print_step(&step, heads, contents);
+}
+
+fn h_st_turn_push1(tc: &Vec<TlAssistantContent>) {
+    tc.push(h_ac_text("thinking"));
+}
+
+fn h_st_turn_push2(tc: &Vec<TlAssistantContent>) {
+    tc.push(h_ac_reasoning("reasoning"));
+}
+
+fn h_st_turn_push3(tc: &Vec<TlAssistantContent>) {
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_s(&f1, "path", "a.txt");
+    tc.push(h_ac_tool_running("t1", "read", f1, 0));
+}
+
+fn h_st_turn_push4(tc: &Vec<TlAssistantContent>) {
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_s(&f2, "path", "hosted.txt");
+    tc.push(h_ac_tool_running("t2", "read", f2, 1));
+}
+
+fn h_st_turn_push5(tc: &Vec<TlAssistantContent>) {
+    tc.push(h_ac_tool_streaming("t3", "glob", tl_s("{\"pattern\":"), 0));
+}
+
+fn h_st_turn_push6(tc: &Vec<TlAssistantContent>) {
+    tc.push(h_ac_compaction());
+}
+
+fn h_st_turn_contents() -> Vec<TlAssistantContent> {
+    let tc: Vec<TlAssistantContent> = Vec::new();
+    h_st_turn_push1(&tc);
+    h_st_turn_push2(&tc);
+    h_st_turn_push3(&tc);
+    h_st_turn_push4(&tc);
+    h_st_turn_push5(&tc);
+    h_st_turn_push6(&tc);
+    return tc;
+}
+
+fn h_st_turn_invalids() -> Vec<TlInvalid> {
+    let turn_invalids: Vec<TlInvalid> = Vec::new();
+    turn_invalids.push(TlInvalid { id: tl_s("bad1"), name: tl_s("read"), raw: tl_s("{not json") });
+    return turn_invalids;
+}
+
+fn h_case_settle_turn() {
+    h_begin("settle_turn");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    let content_arena: Vec<TlAssistantContent> = Vec::new();
+    let invalid_arena: Vec<TlInvalid> = Vec::new();
+    h_allow_all(&ctx);
+    let turn_contents: Vec<TlAssistantContent> = h_st_turn_contents();
+    let turn_invalids: Vec<TlInvalid> = h_st_turn_invalids();
+    h_settle_turn_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &turn_contents, 0, len(turn_contents), 2, &turn_invalids, 0, 1, &heads, &contents, &content_arena, &invalid_arena);
+    h_case_tail(&ctx);
+}
+
+fn h_stl_turn_push(tc: &Vec<TlAssistantContent>) {
+    let long_raw: Str = h_repeat_x(2100);
+    tc.push(h_ac_tool_streaming("t4", "shell", long_raw, 0));
+}
+
+fn h_stl_turn_contents() -> Vec<TlAssistantContent> {
+    let tc: Vec<TlAssistantContent> = Vec::new();
+    h_stl_turn_push(&tc);
+    return tc;
+}
+
+fn h_stl_turn_invalids() -> Vec<TlInvalid> {
+    let long_raw: Str = h_repeat_x(2100);
+    let ti: Vec<TlInvalid> = Vec::new();
+    ti.push(TlInvalid { id: tl_s("bad2"), name: tl_s("shell"), raw: long_raw });
+    return ti;
+}
+
+fn h_case_settle_turn_length() {
+    h_begin("settle_turn_length");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    let content_arena: Vec<TlAssistantContent> = Vec::new();
+    let invalid_arena: Vec<TlInvalid> = Vec::new();
+    h_allow_all(&ctx);
+    let turn_contents: Vec<TlAssistantContent> = h_stl_turn_contents();
+    let turn_invalids: Vec<TlInvalid> = h_stl_turn_invalids();
+    h_settle_turn_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &turn_contents, 0, 1, 1, &turn_invalids, 0, 1, &heads, &contents, &content_arena, &invalid_arena);
+    h_case_tail(&ctx);
+}
+
+fn h_ste_turn_push(tc: &Vec<TlAssistantContent>) {
+    tc.push(h_ac_text("done"));
+}
+
+fn h_ste_turn_contents() -> Vec<TlAssistantContent> {
+    let tc: Vec<TlAssistantContent> = Vec::new();
+    h_ste_turn_push(&tc);
+    return tc;
+}
+
+fn h_case_settle_turn_empty() {
+    h_begin("settle_turn_empty");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    let content_arena: Vec<TlAssistantContent> = Vec::new();
+    let invalid_arena: Vec<TlInvalid> = Vec::new();
+    h_allow_all(&ctx);
+    let turn_contents: Vec<TlAssistantContent> = h_ste_turn_contents();
+    let empty_invalids: Vec<TlInvalid> = Vec::new();
+    h_settle_turn_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &turn_contents, 0, 1, 0, &empty_invalids, 0, 0, &heads, &contents, &content_arena, &invalid_arena);
+    h_case_tail(&ctx);
+}
+
+fn h_stends_push1(tc: &Vec<TlAssistantContent>) {
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_j(&f1, "todos", h_arr(Vec::new()));
+    tc.push(h_ac_tool_running("t5", "todowrite", f1, 0));
+}
+
+fn h_stends_push2(tc: &Vec<TlAssistantContent>) {
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_s(&f2, "path", "a.txt");
+    tc.push(h_ac_tool_running("t6", "read", f2, 0));
+}
+
+fn h_stends_turn_contents() -> Vec<TlAssistantContent> {
+    let tc: Vec<TlAssistantContent> = Vec::new();
+    h_stends_push1(&tc);
+    h_stends_push2(&tc);
+    return tc;
+}
+
+fn h_case_settle_turn_ends() {
+    h_begin("settle_turn_ends");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    let content_arena: Vec<TlAssistantContent> = Vec::new();
+    let invalid_arena: Vec<TlInvalid> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.ends_turn_tool = tl_opt_str_some(tl_s("todowrite"));
+    let turn_contents: Vec<TlAssistantContent> = h_stends_turn_contents();
+    let empty_invalids: Vec<TlInvalid> = Vec::new();
+    h_settle_turn_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &turn_contents, 0, 2, 2, &empty_invalids, 0, 0, &heads, &contents, &content_arena, &invalid_arena);
+    h_case_tail(&ctx);
+}
+
+fn h_std_turn_push(tc: &Vec<TlAssistantContent>) {
+    let qinput: Json = h_question_small_input();
+    let qfields: Vec<JsonField> = tl_fields_of(&qinput);
+    tc.push(h_ac_tool_running("t7", "question", qfields, 0));
+}
+
+fn h_std_turn_contents() -> Vec<TlAssistantContent> {
+    let tc: Vec<TlAssistantContent> = Vec::new();
+    h_std_turn_push(&tc);
+    return tc;
+}
+
+fn h_case_settle_turn_declined() {
+    h_begin("settle_turn_declined");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    let content_arena: Vec<TlAssistantContent> = Vec::new();
+    let invalid_arena: Vec<TlInvalid> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.question_has = true;
+    h_q_cancel_none(&sa);
+    let turn_contents: Vec<TlAssistantContent> = h_std_turn_contents();
+    let empty_invalids: Vec<TlInvalid> = Vec::new();
+    h_settle_turn_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, &turn_contents, 0, 1, 2, &empty_invalids, 0, 0, &heads, &contents, &content_arena, &invalid_arena);
+    h_case_tail(&ctx);
+}
+
+fn h_cot_push1(tc: &Vec<TlAssistantContent>) {
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_s(&f1, "path", "a");
+    tc.push(h_ac_tool_running("c1", "read", f1, 1));
+}
+
+fn h_cot_push2(tc: &Vec<TlAssistantContent>) {
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_s(&f2, "pattern", "x");
+    tc.push(h_ac_tool_running("c2", "glob", f2, 2));
+}
+
+fn h_cot_push3(tc: &Vec<TlAssistantContent>) {
+    tc.push(h_ac_tool_streaming("c3", "grep", tl_s("{"), 0));
+}
+
+fn h_cot_push4(tc: &Vec<TlAssistantContent>) {
+    tc.push(h_ac_text("hi"));
+}
+
+fn h_cot_turn_contents() -> Vec<TlAssistantContent> {
+    let tc: Vec<TlAssistantContent> = Vec::new();
+    h_cot_push1(&tc);
+    h_cot_push2(&tc);
+    h_cot_push3(&tc);
+    h_cot_push4(&tc);
+    return tc;
+}
+
+fn h_cot_print_calls(calls: &Vec<TlCall>) {
+    let i: i64 = 0;
+    while i < len(calls) {
+        let input: Json = tl_call_input(&calls[i]);
+        let line: Str = str_cat(tl_s("call id="), tl_esc(calls[i].id));
+        line = str_cat(line, str_cat(tl_s(" name="), tl_esc(calls[i].name)));
+        line = str_cat(line, str_cat(tl_s(" pe="), tl_bool_text(calls[i].provider_executed)));
+        line = str_cat(line, str_cat(tl_s(" input="), tl_show_json_compact(&input)));
+        h_print(line);
+        i = i + 1;
+    }
+}
+
+fn h_case_calls_of_turn() {
+    h_begin("calls_of_turn");
+    let ctx: TlCtx = tl_ctx_new();
+    let turn_contents: Vec<TlAssistantContent> = h_cot_turn_contents();
+    let calls: Vec<TlCall> = Vec::new();
+    tl_calls_of_turn_into(&calls, &turn_contents, 0, len(turn_contents));
+    h_cot_print_calls(&calls);
+    h_case_tail(&ctx);
+}
+
+fn h_turn_ok(sb1: &TlScriptsB1, start: i64, count: i64, finish: i64, istart: i64, icount: i64) {
+    sb1.next_script.push(TlTurnScript { ok: true, err: str_empty(), content_start: start, content_len: count, finish_reason: finish, invalid_start: istart, invalid_len: icount });
+}
+
+fn h_turn_err(sb1: &TlScriptsB1, err: string) {
+    sb1.next_script.push(TlTurnScript { ok: false, err: tl_s(err), content_start: 0, content_len: 0, finish_reason: 0, invalid_start: 0, invalid_len: 0 });
+}
+
+fn h_run_loop_print(ctx: &TlCtx, sa: &TlScriptsA, sb1: &TlScriptsB1, sbsub: &TlScriptsSub, sbweb: &TlScriptsWeb, sbcls: &TlScriptsClassify, sbenv: &TlScriptsEnv, sbns: &TlScriptsNs, sbpub: &TlScriptsPub, has_max: bool, max_steps: i64, turn_contents: &Vec<TlAssistantContent>, turn_invalids: &Vec<TlInvalid>, heads: &Vec<TlSettledHead>, contents: &Vec<TlAssistantContent>, content_arena: &Vec<TlAssistantContent>, invalid_arena: &Vec<TlInvalid>, steps_arena: &Vec<TlStepResult>) {
+    let result: TlLoopResult = tl_loop_result_skeleton();
+    tl_run_loop_into(&result, ctx, sa, sb1, sbsub, sbweb, sbcls, sbenv, sbns, sbpub, has_max, max_steps, turn_contents, turn_invalids, heads, contents, content_arena, invalid_arena, steps_arena);
+    let outcome: Str = tl_s("done");
+    if result.outcome_kind == 1 { outcome = tl_s("declined"); };
+    if result.outcome_kind == 2 { outcome = str_cat(tl_s("errored:"), tl_esc(result.outcome_error)); };
+    h_print(str_cat(str_cat(str_cat(tl_s("loop outcome="), outcome), tl_s(" steps=")), tl_i64_str(result.steps_len)));
+    let i: i64 = 0;
+    while i < result.steps_len {
+        h_print(str_cat(tl_s("hist step="), tl_i64_str(i + 1)));
+        h_print_step(&steps_arena[result.steps_start + i], heads, contents);
+        i = i + 1;
+    }
+}
+
+fn h_rld_push1(tc: &Vec<TlAssistantContent>) {
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_s(&f1, "path", "a.txt");
+    tc.push(h_ac_tool_running("l1", "read", f1, 0));
+}
+
+fn h_rld_push2(tc: &Vec<TlAssistantContent>) {
+    tc.push(h_ac_text("all done"));
+}
+
+fn h_rld_turn_contents() -> Vec<TlAssistantContent> {
+    let tc: Vec<TlAssistantContent> = Vec::new();
+    h_rld_push1(&tc);
+    h_rld_push2(&tc);
+    return tc;
+}
+
+fn h_case_run_loop_done() {
+    h_begin("run_loop_done");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    let content_arena: Vec<TlAssistantContent> = Vec::new();
+    let invalid_arena: Vec<TlInvalid> = Vec::new();
+    let steps_arena: Vec<TlStepResult> = Vec::new();
+    h_allow_all(&ctx);
+    let turn_contents: Vec<TlAssistantContent> = h_rld_turn_contents();
+    h_turn_ok(&sb1, 0, 1, 2, 0, 0);
+    h_turn_ok(&sb1, 1, 1, 0, 0, 0);
+    let empty_invalids: Vec<TlInvalid> = Vec::new();
+    h_run_loop_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, false, 0, &turn_contents, &empty_invalids, &heads, &contents, &content_arena, &invalid_arena, &steps_arena);
+    h_case_tail(&ctx);
+}
+
+fn h_rle_push1(tc: &Vec<TlAssistantContent>) {
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_s(&f1, "path", "a.txt");
+    tc.push(h_ac_tool_running("l2", "read", f1, 0));
+}
+
+fn h_rle_turn_contents() -> Vec<TlAssistantContent> {
+    let tc: Vec<TlAssistantContent> = Vec::new();
+    h_rle_push1(&tc);
+    return tc;
+}
+
+fn h_case_run_loop_error() {
+    h_begin("run_loop_error");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    let content_arena: Vec<TlAssistantContent> = Vec::new();
+    let invalid_arena: Vec<TlInvalid> = Vec::new();
+    let steps_arena: Vec<TlStepResult> = Vec::new();
+    h_allow_all(&ctx);
+    let turn_contents: Vec<TlAssistantContent> = h_rle_turn_contents();
+    h_turn_ok(&sb1, 0, 1, 2, 0, 0);
+    h_turn_err(&sb1, "provider exploded");
+    let empty_invalids: Vec<TlInvalid> = Vec::new();
+    h_run_loop_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, false, 0, &turn_contents, &empty_invalids, &heads, &contents, &content_arena, &invalid_arena, &steps_arena);
+    h_case_tail(&ctx);
+}
+
+fn h_rldc_push1(tc: &Vec<TlAssistantContent>) {
+    let qinput: Json = h_question_small_input();
+    let qfields: Vec<JsonField> = tl_fields_of(&qinput);
+    tc.push(h_ac_tool_running("l3", "question", qfields, 0));
+}
+
+fn h_rldc_turn_contents() -> Vec<TlAssistantContent> {
+    let tc: Vec<TlAssistantContent> = Vec::new();
+    h_rldc_push1(&tc);
+    return tc;
+}
+
+fn h_case_run_loop_declined() {
+    h_begin("run_loop_declined");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    let content_arena: Vec<TlAssistantContent> = Vec::new();
+    let invalid_arena: Vec<TlInvalid> = Vec::new();
+    let steps_arena: Vec<TlStepResult> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.question_has = true;
+    h_q_cancel_none(&sa);
+    let turn_contents: Vec<TlAssistantContent> = h_rldc_turn_contents();
+    h_turn_ok(&sb1, 0, 1, 2, 0, 0);
+    let empty_invalids: Vec<TlInvalid> = Vec::new();
+    h_run_loop_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, false, 0, &turn_contents, &empty_invalids, &heads, &contents, &content_arena, &invalid_arena, &steps_arena);
+    h_case_tail(&ctx);
+}
+
+fn h_rlms_push1(tc: &Vec<TlAssistantContent>) {
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_s(&f1, "path", "a.txt");
+    tc.push(h_ac_tool_running("l4", "read", f1, 0));
+}
+
+fn h_rlms_push2(tc: &Vec<TlAssistantContent>) {
+    let f2: Vec<JsonField> = Vec::new();
+    h_push_s(&f2, "path", "b.txt");
+    tc.push(h_ac_tool_running("l5", "read", f2, 0));
+}
+
+fn h_rlms_push3(tc: &Vec<TlAssistantContent>) {
+    tc.push(h_ac_text("never"));
+}
+
+fn h_rlms_turn_contents() -> Vec<TlAssistantContent> {
+    let tc: Vec<TlAssistantContent> = Vec::new();
+    h_rlms_push1(&tc);
+    h_rlms_push2(&tc);
+    h_rlms_push3(&tc);
+    return tc;
+}
+
+fn h_case_run_loop_max_steps() {
+    h_begin("run_loop_max_steps");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    let content_arena: Vec<TlAssistantContent> = Vec::new();
+    let invalid_arena: Vec<TlInvalid> = Vec::new();
+    let steps_arena: Vec<TlStepResult> = Vec::new();
+    h_allow_all(&ctx);
+    let turn_contents: Vec<TlAssistantContent> = h_rlms_turn_contents();
+    h_turn_ok(&sb1, 0, 1, 2, 0, 0);
+    h_turn_ok(&sb1, 1, 1, 2, 0, 0);
+    h_turn_ok(&sb1, 2, 1, 0, 0, 0);
+    let empty_invalids: Vec<TlInvalid> = Vec::new();
+    h_run_loop_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, true, 2, &turn_contents, &empty_invalids, &heads, &contents, &content_arena, &invalid_arena, &steps_arena);
+    h_case_tail(&ctx);
+}
+
+fn h_rlet_push1(tc: &Vec<TlAssistantContent>) {
+    let f1: Vec<JsonField> = Vec::new();
+    h_push_j(&f1, "todos", h_arr(Vec::new()));
+    tc.push(h_ac_tool_running("l6", "todowrite", f1, 0));
+}
+
+fn h_rlet_turn_contents() -> Vec<TlAssistantContent> {
+    let tc: Vec<TlAssistantContent> = Vec::new();
+    h_rlet_push1(&tc);
+    return tc;
+}
+
+fn h_case_run_loop_ends_turn() {
+    h_begin("run_loop_ends_turn");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    let content_arena: Vec<TlAssistantContent> = Vec::new();
+    let invalid_arena: Vec<TlInvalid> = Vec::new();
+    let steps_arena: Vec<TlStepResult> = Vec::new();
+    h_allow_all(&ctx);
+    ctx.ends_turn_tool = tl_opt_str_some(tl_s("todowrite"));
+    let turn_contents: Vec<TlAssistantContent> = h_rlet_turn_contents();
+    h_turn_ok(&sb1, 0, 1, 2, 0, 0);
+    let empty_invalids: Vec<TlInvalid> = Vec::new();
+    h_run_loop_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, false, 0, &turn_contents, &empty_invalids, &heads, &contents, &content_arena, &invalid_arena, &steps_arena);
+    h_case_tail(&ctx);
+}
+
+fn h_case_run_loop_exhausted() {
+    h_begin("run_loop_exhausted");
+    let ctx: TlCtx = tl_ctx_new();
+    let sa: TlScriptsA = tl_scripts_a_new();
+    let sb1: TlScriptsB1 = tl_scripts_b1_new();
+    let sbsub: TlScriptsSub = tl_scripts_sub_new();
+    let sbweb: TlScriptsWeb = tl_scripts_web_new();
+    let sbcls: TlScriptsClassify = tl_scripts_classify_new();
+    let sbenv: TlScriptsEnv = tl_scripts_env_new();
+    let sbns: TlScriptsNs = tl_scripts_ns_new();
+    let sbpub: TlScriptsPub = tl_scripts_pub_new();
+    let heads: Vec<TlSettledHead> = Vec::new();
+    let contents: Vec<TlAssistantContent> = Vec::new();
+    let content_arena: Vec<TlAssistantContent> = Vec::new();
+    let invalid_arena: Vec<TlInvalid> = Vec::new();
+    let steps_arena: Vec<TlStepResult> = Vec::new();
+    h_allow_all(&ctx);
+    let empty_turn: Vec<TlAssistantContent> = Vec::new();
+    let empty_invalids: Vec<TlInvalid> = Vec::new();
+    h_run_loop_print(&ctx, &sa, &sb1, &sbsub, &sbweb, &sbcls, &sbenv, &sbns, &sbpub, false, 0, &empty_turn, &empty_invalids, &heads, &contents, &content_arena, &invalid_arena, &steps_arena);
+    h_case_tail(&ctx);
+}
+
+fn main() {
+    h_case_registry();
+    h_case_pure();
+    h_case_settle();
+    h_case_auth();
+    h_case_auth_deny();
+    h_case_auth_ask_once();
+    h_case_auth_ask_always();
+    h_case_auth_reject_feedback();
+    h_case_auth_reject_declined();
+    h_case_auth_default_reject();
+    h_case_auth_saved();
+    h_case_auth_managed_deny();
+    h_case_auth_managed_deny_empty();
+    h_case_auth_managed_ask();
+    h_case_auth_unattended_allow();
+    h_case_auth_unattended_deny();
+    h_case_auth_plan_rewrite();
+    h_case_read();
+    h_case_read_decode();
+    h_case_read_skill_virtual();
+    h_case_glob_grep();
+    h_case_glob_grep_decode();
+    h_case_edit_write_patch();
+    h_case_edit_decode();
+    h_case_shell();
+    h_case_shell_variants();
+    h_case_shell_interrupted();
+    h_case_shell_session_interrupted();
+    h_case_shell_decode();
+    h_case_question();
+    h_case_question_partial();
+    h_case_question_cancel_msg();
+    h_case_question_cancel_none();
+    h_case_question_no_handler();
+    h_case_question_codemode_parent();
+    h_case_question_decode();
+    h_case_todo();
+    h_case_todo_disabled();
+    h_case_todo_decode();
+    h_case_subagent();
+    h_case_subagent_unavailable();
+    h_case_subagent_decode();
+    h_case_websearch();
+    h_case_websearch_unavailable();
+    h_case_websearch_decode();
+    h_case_webfetch();
+    h_case_webfetch_decode();
+    h_case_webfetch_full_codemode();
+    h_case_skill();
+    h_case_skill_no_resolve();
+    h_case_wait();
+    h_case_wait_no_handler();
+    h_case_cancel();
+    h_case_cancel_no_handler();
+    h_case_cancel_decode();
+    h_case_env_secret();
+    h_case_env_no_handler();
+    h_case_env_decode();
+    h_case_env_scrub();
+    h_case_media();
+    h_case_media_no_handler();
+    h_case_media_decode();
+    h_case_cd();
+    h_case_cd_no_handler();
+    h_case_cd_decode();
+    h_case_classify();
+    h_case_classify_no_handler();
+    h_case_classify_decode();
+    h_case_namespace();
+    h_case_namespace_no_handler();
+    h_case_namespace_decode_validate();
+    h_case_namespace_raises();
+    h_case_namespace_leaf_decline();
+    h_case_structured();
+    h_case_structured_codemode();
+    h_case_structured_no_handler();
+    h_case_execute_hook();
+    h_case_execute_no_hook();
+    h_case_simulated();
+    h_case_simulated_no_handler();
+    h_case_unknown_tool();
+    h_case_last_step();
+    h_case_calls_empty_single();
+    h_case_calls_multi();
+    h_case_calls_decline_flip();
+    h_case_calls_with();
+    h_case_bound();
+    h_case_bound_no_tool_output();
+    h_case_settle_turn();
+    h_case_settle_turn_length();
+    h_case_settle_turn_empty();
+    h_case_settle_turn_ends();
+    h_case_settle_turn_declined();
+    h_case_calls_of_turn();
+    h_case_run_loop_done();
+    h_case_run_loop_error();
+    h_case_run_loop_declined();
+    h_case_run_loop_max_steps();
+    h_case_run_loop_ends_turn();
+    h_case_run_loop_exhausted();
+}
