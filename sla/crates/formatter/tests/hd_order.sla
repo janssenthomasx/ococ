@@ -1,0 +1,19 @@
+// Sys.readdir order of the two npm_pick head-fallback
+// .bin directories. The differential runner pre-creates
+// those exact directories, probes their readdir order,
+// and regenerates this file in its work copy; the
+// committed default matches the probe on the authoring
+// filesystem.
+fn hd_entries() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(fm_s("bbb"));
+    out.push(fm_s("aaa"));
+    return out;
+}
+
+fn hd_entries2() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(fm_s("bbb"));
+    out.push(fm_s("aaa"));
+    return out;
+}

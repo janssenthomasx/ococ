@@ -1,0 +1,1939 @@
+// Formatter -- SLA port of lib/formatter.ml (the formatter
+// subsystem: built-in formatter table with enabled probes,
+// configured overrides, command cache, first successful
+// matching formatter wins, editor set/remove, transforms).
+//
+// Representation mappings (behavior identical):
+//   - OCaml string -> Str (str_util, GAPS.md G1).
+//   - info.enabled (unit -> string list option) has no
+//     first-class closure form (G22/G30), so each enabled
+//     probe is an FmProbe enum value evaluated by
+//     fm_eval_probe against the world facts; the probe
+//     bodies mirror the OCaml closures step for step.
+//   - The service's getenv / npm_which functions and the
+//     filesystem / subprocess surfaces are injected through
+//     FmWorld: a file table (exists + read_text), a
+//     directory table (Sys.readdir entries, in readdir
+//     order), an executable table (Which_util's
+//     stat-S_REG + access-X_OK facts per candidate path),
+//     a run table (AppProcess outcomes keyed by cwd +
+//     argv, with scripted file effects), the getenv assoc
+//     table, the raw Unix.environment entries, and an
+//     npm_which table used when the default npm resolver
+//     is not selected. The oracle runs the real module
+//     against a real file tree and real /bin/sh fake
+//     formatters with the same facts.
+//   - log appends to FmWorld.logs (the oracle's log
+//     callback appends to a ref list).
+//   - The global next_id counter lives in FmWorld so id
+//     allocation matches the OCaml module-level ref across
+//     services and reloads.
+//   - Config.formatter_config / formatter_entry are
+//     mirrored as FmConfigured / FmEntry (Config itself is
+//     decoded upstream; the oracle stubs the same types).
+//   - Global_paths.join and the cache/bin derivation of
+//     Global_paths.current are mirrored locally (four-line
+//     join; of_env's cache/bin formulas over the process
+//     environment facts).
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+// ---- small helpers ----
+
+fn fm_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn fm_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn fm_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn fm_i64_str(v: i64) -> Str {
+    if v == 0 { return fm_s("0"); };
+    let neg: bool = v < 0;
+    let n: i64 = v;
+    if neg { n = 0 - v; };
+    let digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push((48 + (n % 10)) as u8);
+        n = n / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn fm_bool_str(v: bool) -> Str {
+    if v { return fm_s("true"); };
+    return fm_s("false");
+}
+
+fn fm_strs_join(v: &Vec<Str>, sep: Str) -> Str {
+    let out: Str = fm_s("");
+    let i: i64 = 0;
+    while i < len(v) {
+        if i > 0 { out = str_cat(out, sep); };
+        out = str_cat(out, v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fm_strs_mem(v: &Vec<Str>, s: Str) -> bool {
+    let i: i64 = 0;
+    let found: bool = false;
+    while i < len(v) && !found {
+        if str_equal(v[i], s) { found = true; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn fm_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn fm_rindex_byte(s: Str, byte: i64) -> i64 {
+    let i: i64 = (s.len as i64) - 1;
+    let found: i64 = -1;
+    while i >= 0 && found < 0 {
+        if str_byte(s, i as u64) == byte { found = i; };
+        i = i - 1;
+    }
+    return found;
+}
+
+fn fm_index_byte(s: Str, byte: i64) -> i64 {
+    return str_find_byte(s, 0, byte);
+}
+
+// formatter.ml contains: substring search, empty needle is true.
+fn fm_contains(text: Str, needle: Str) -> bool {
+    let length: i64 = text.len as i64;
+    let size: i64 = needle.len as i64;
+    if size == 0 { return true; };
+    let index: i64 = 0;
+    let found: bool = false;
+    while index + size <= length && !found {
+        if str_equal(fm_sub(text, index, size), needle) { found = true; };
+        index = index + 1;
+    }
+    return found;
+}
+
+// Global_paths.join.
+fn fm_join(dir: Str, name: Str) -> Str {
+    if dir.len == 0 { return name; };
+    if str_byte(dir, dir.len - 1) == 47 { return str_cat(dir, name); };
+    return fm_cat3(dir, fm_s("/"), name);
+}
+
+// formatter.ml dirname (trailing slash trimmed once).
+fn fm_dirname(path: Str) -> Str {
+    let trimmed: Str = path;
+    let length: i64 = path.len as i64;
+    if length > 1 && str_byte(path, (length - 1) as u64) == 47 {
+        trimmed = fm_sub(path, 0, length - 1);
+    };
+    let index: i64 = fm_rindex_byte(trimmed, 47);
+    if index < 0 { return fm_s("."); };
+    if index == 0 { return fm_s("/"); };
+    return fm_sub(trimmed, 0, index);
+}
+
+// Filename.concat for the shapes Which_util produces
+// (directory already ""-mapped to ".", cmd has no slash).
+fn fm_filename_concat(dir: Str, file: Str) -> Str {
+    if dir.len > 0 && str_byte(dir, dir.len - 1) == 47 {
+        return str_cat(dir, file);
+    };
+    return fm_cat3(dir, fm_s("/"), file);
+}
+
+// Node path.extname (formatter.ml extension).
+fn fm_extension(filepath: Str) -> Str {
+    let base: Str = filepath;
+    let slash: i64 = fm_rindex_byte(filepath, 47);
+    if slash >= 0 {
+        base = fm_sub(filepath, slash + 1, (filepath.len as i64) - slash - 1);
+    };
+    let dot: i64 = fm_rindex_byte(base, 46);
+    if dot <= 0 { return fm_s(""); };
+    return fm_sub(base, dot, (base.len as i64) - dot);
+}
+
+// formatter.ml replace_first.
+fn fm_replace_first(text: Str, from: Str, to: Str) -> Str {
+    let length: i64 = text.len as i64;
+    let needle: i64 = from.len as i64;
+    if needle == 0 { return text; };
+    let index: i64 = 0;
+    let done: bool = false;
+    let out: Str = text;
+    while index + needle <= length && !done {
+        if str_equal(fm_sub(text, index, needle), from) {
+            out = fm_cat3(
+                fm_sub(text, 0, index),
+                to,
+                fm_sub(text, index + needle, length - index - needle)
+            );
+            done = true;
+        };
+        index = index + 1;
+    }
+    return out;
+}
+
+// OCaml int_of_string_opt (decimal/hex/octal/binary, sign,
+// underscores between digits, 63-bit overflow -> None).
+fn fm_int_digit_value(b: i64, radix: i64) -> i64 {
+    let v: i64 = -1;
+    if b >= 48 && b <= 57 { v = b - 48; };
+    if b >= 97 && b <= 102 { v = b - 87; };
+    if b >= 65 && b <= 70 { v = b - 55; };
+    if v >= radix { return -1; };
+    return v;
+}
+
+fn fm_int_of_string_opt(s: Str) -> Option<i64> {
+    let n: i64 = s.len as i64;
+    if n == 0 { return None; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    let b0: i64 = str_byte(s, 0);
+    if b0 == 43 { i = 1; };
+    if b0 == 45 { neg = true; i = 1; };
+    if i >= n { return None; };
+    let radix: i64 = 10;
+    if i + 1 < n && str_byte(s, i as u64) == 48 {
+        let b1: i64 = str_byte(s, (i + 1) as u64);
+        if b1 == 120 || b1 == 88 { radix = 16; i = i + 2; };
+        if b1 == 111 || b1 == 79 { radix = 8; i = i + 2; };
+        if b1 == 98 || b1 == 66 { radix = 2; i = i + 2; };
+    };
+    if i >= n { return None; };
+    let value: i64 = 0;
+    let digits: i64 = 0;
+    let prev_digit: bool = false;
+    let bad: bool = false;
+    while i < n && !bad {
+        let b: i64 = str_byte(s, i as u64);
+        if b == 95 {
+            if !prev_digit { bad = true; };
+            prev_digit = false;
+        } else {
+            let d: i64 = fm_int_digit_value(b, radix);
+            if d < 0 {
+                bad = true;
+            } else {
+                // 63-bit overflow guard: value*radix+d must
+                // stay within OCaml int range.
+                if value > (4611686018427387903 - d) / radix {
+                    bad = true;
+                } else {
+                    value = value * radix + d;
+                    digits = digits + 1;
+                    prev_digit = true;
+                };
+            };
+        };
+        i = i + 1;
+    }
+    if bad || digits == 0 || !prev_digit { return None; };
+    if neg { return Some(0 - value); };
+    return Some(value);
+}
+
+// ---- world facts (injected host surface) ----
+
+struct FmPair {
+    key: Str,
+    value: Str,
+}
+
+struct FmFile {
+    path: Str,
+    text: Str,
+}
+
+struct FmDir {
+    path: Str,
+    entries: Vec<Str>,
+}
+
+// Which_util.is_executable facts for one candidate path:
+// stat kind is S_REG and access X_OK succeeds.
+struct FmExec {
+    path: Str,
+    is_reg: bool,
+    x_ok: bool,
+}
+
+// One scripted subprocess outcome. kind: 0 = spawn failure
+// (run_in/run_capture None), 1 = WEXITED code, 2 =
+// WSIGNALED, 3 = WSTOPPED. effects are files the process
+// writes; dir_effects append readdir entries; env_capture
+// writes the looked-up environment values (one per line,
+// "-" for absent) to env_file, mirroring a fake formatter
+// script that records its environment.
+struct FmRun {
+    key: Str,
+    kind: i64,
+    code: i64,
+    output: Str,
+    effects: Vec<FmFile>,
+    dir_effects: Vec<FmFile>,
+    env_capture: bool,
+    env_keys: Vec<Str>,
+    env_file: Str,
+}
+
+struct FmNpmEntry {
+    package: Str,
+    has: bool,
+    path: Str,
+}
+
+struct FmWorld {
+    files: Vec<FmFile>,
+    dirs: Vec<FmDir>,
+    execs: Vec<FmExec>,
+    runs: Vec<FmRun>,
+    getenv_table: Vec<FmPair>,
+    process_env_raw: Vec<Str>,
+    npm_table: Vec<FmNpmEntry>,
+    use_npm_default: bool,
+    next_id: i64,
+    logs: Vec<Str>,
+}
+
+fn fm_world_make() -> FmWorld {
+    return FmWorld {
+        files: Vec::new(),
+        dirs: Vec::new(),
+        execs: Vec::new(),
+        runs: Vec::new(),
+        getenv_table: Vec::new(),
+        process_env_raw: Vec::new(),
+        npm_table: Vec::new(),
+        use_npm_default: false,
+        next_id: 0,
+        logs: Vec::new(),
+    };
+}
+
+fn fm_file_index(w: &FmWorld, path: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(w.files) && found < 0 {
+        if str_equal(w.files[i].path, path) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn fm_dir_index(w: &FmWorld, path: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(w.dirs) && found < 0 {
+        if str_equal(w.dirs[i].path, path) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+// Sys.file_exists (files and directories both exist).
+fn fm_exists(w: &FmWorld, path: Str) -> bool {
+    if fm_file_index(w, path) >= 0 { return true; };
+    return fm_dir_index(w, path) >= 0;
+}
+
+// formatter.ml read_text: None on any Sys_error (missing
+// file, or a directory, whose open fails).
+fn fm_read_text(w: &FmWorld, path: Str) -> Option<Str> {
+    let index: i64 = fm_file_index(w, path);
+    if index < 0 { return None; };
+    return Some(w.files[index].text);
+}
+
+fn fm_read_text_or_empty(w: &FmWorld, path: Str) -> Str {
+    return match fm_read_text(w, path) {
+        Some(text) => { text },
+        None => { fm_s("") }
+    };
+}
+
+fn fm_write_file(w: &FmWorld, path: Str, text: Str) {
+    let index: i64 = fm_file_index(w, path);
+    if index >= 0 {
+        w.files[index].text = text;
+    } else {
+        w.files.push(FmFile { path: path, text: text });
+    };
+}
+
+fn fm_add_dir(w: &FmWorld, path: Str) {
+    if fm_dir_index(w, path) < 0 {
+        w.dirs.push(FmDir { path: path, entries: Vec::new() });
+    };
+}
+
+fn fm_add_dir_entry(w: &FmWorld, dir: Str, entry: Str) {
+    fm_add_dir(w, dir);
+    let index: i64 = fm_dir_index(w, dir);
+    if !fm_strs_mem(&w.dirs[index].entries, entry) {
+        w.dirs[index].entries.push(entry);
+    };
+}
+
+// Sys.readdir: None models the Sys_error arm.
+// TODO(G167): entry order is injected readdir order.
+fn fm_readdir(w: &FmWorld, path: Str) -> Option<Vec<Str>> {
+    let index: i64 = fm_dir_index(w, path);
+    if index < 0 { return None; };
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.dirs[index].entries) {
+        out.push(w.dirs[index].entries[i]);
+        i = i + 1;
+    }
+    return Some(out);
+}
+
+// FSUtil.up (formatter.ml find_up): nearest first, the stop
+// directory itself is checked, then the walk ends.
+fn fm_find_up(w: &FmWorld, start: Str, stop: Str, target: Str) -> Vec<Str> {
+    let found: Vec<Str> = Vec::new();
+    let current: Str = start;
+    let done: bool = false;
+    while !done {
+        let candidate: Str = fm_join(current, target);
+        if fm_exists(w, candidate) { found.push(candidate); };
+        if str_equal(current, stop) {
+            done = true;
+        } else {
+            let parent: Str = fm_dirname(current);
+            if str_equal(parent, current) {
+                done = true;
+            } else {
+                current = parent;
+            };
+        };
+    }
+    return found;
+}
+
+// The injected getenv (service.getenv).
+fn fm_getenv(w: &FmWorld, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    let out: Option<Str> = None;
+    let done: bool = false;
+    while i < len(w.getenv_table) && !done {
+        if str_equal(w.getenv_table[i].key, name) {
+            out = Some(w.getenv_table[i].value);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fm_log(w: &FmWorld, message: Str) {
+    w.logs.push(message);
+}
+
+// ---- environment array (formatter.ml) ----
+
+fn fm_pairs_remove_first(pairs: &Vec<FmPair>, key: Str) -> Vec<FmPair> {
+    let out: Vec<FmPair> = Vec::new();
+    let removed: bool = false;
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if !removed && str_equal(pairs[i].key, key) {
+            removed = true;
+        } else {
+            out.push(FmPair { key: pairs[i].key, value: pairs[i].value });
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fm_pairs_cons_remove(pairs: &Vec<FmPair>, key: Str, value: Str) -> Vec<FmPair> {
+    let rest: Vec<FmPair> = fm_pairs_remove_first(pairs, key);
+    let out: Vec<FmPair> = Vec::new();
+    out.push(FmPair { key: key, value: value });
+    let i: i64 = 0;
+    while i < len(rest) {
+        out.push(FmPair { key: rest[i].key, value: rest[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fm_pairs_rev(pairs: &Vec<FmPair>) -> Vec<FmPair> {
+    let out: Vec<FmPair> = Vec::new();
+    let i: i64 = len(pairs) - 1;
+    while i >= 0 {
+        out.push(FmPair { key: pairs[i].key, value: pairs[i].value });
+        i = i - 1;
+    }
+    return out;
+}
+
+// formatter.ml environment_array: parse Unix.environment,
+// let the injected getenv win for the keys it defines
+// (fold over the base list), then fold the overrides in.
+fn fm_environment_array(w: &FmWorld, overrides: &Vec<FmPair>) -> Vec<Str> {
+    let base: Vec<FmPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(w.process_env_raw) {
+        let entry: Str = w.process_env_raw[i];
+        let eq: i64 = fm_index_byte(entry, 61);
+        if eq >= 0 {
+            base.push(FmPair {
+                key: fm_sub(entry, 0, eq),
+                value: fm_sub(entry, eq + 1, (entry.len as i64) - eq - 1),
+            });
+        };
+        i = i + 1;
+    }
+    let merged: Vec<FmPair> = base;
+    let j: i64 = 0;
+    while j < len(base) {
+        match fm_getenv(w, base[j].key) {
+            Some(value) => {
+                merged = fm_pairs_cons_remove(&merged, base[j].key, value);
+            },
+            None => {}
+        };
+        j = j + 1;
+    }
+    let k: i64 = 0;
+    while k < len(overrides) {
+        merged = fm_pairs_cons_remove(&merged, overrides[k].key, overrides[k].value);
+        k = k + 1;
+    }
+    let out: Vec<Str> = Vec::new();
+    let m: i64 = 0;
+    while m < len(merged) {
+        out.push(fm_cat3(merged[m].key, fm_s("="), merged[m].value));
+        m = m + 1;
+    }
+    return out;
+}
+
+fn fm_env_lookup(env: &Vec<Str>, key: Str) -> Option<Str> {
+    let i: i64 = 0;
+    let out: Option<Str> = None;
+    let done: bool = false;
+    while i < len(env) && !done {
+        let eq: i64 = fm_index_byte(env[i], 61);
+        if eq >= 0 && str_equal(fm_sub(env[i], 0, eq), key) {
+            out = Some(fm_sub(env[i], eq + 1, (env[i].len as i64) - eq - 1));
+            done = true;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- which (formatter.ml which + Which_util.which) ----
+
+fn fm_is_executable(w: &FmWorld, path: Str) -> bool {
+    let i: i64 = 0;
+    let out: bool = false;
+    let done: bool = false;
+    while i < len(w.execs) && !done {
+        if str_equal(w.execs[i].path, path) {
+            out = w.execs[i].is_reg && w.execs[i].x_ok;
+            done = true;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fm_split_colon(s: Str) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: i64 = 0;
+    let i: i64 = 0;
+    let n: i64 = s.len as i64;
+    while i <= n {
+        if i == n || str_byte(s, i as u64) == 58 {
+            out.push(fm_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// Which_util.which with the env list formatter.ml builds:
+// [("PATH", getenv PATH or "")] plus ("Path", v) when the
+// injected getenv defines Path. The env PATH entry is
+// always present, so the base is its value even when "".
+fn fm_which(w: &FmWorld, bin: Str, command: Str) -> Option<Str> {
+    let base: Str = match fm_getenv(w, fm_s("PATH")) {
+        Some(path) => { path },
+        None => { fm_s("") }
+    };
+    let search: Str = base;
+    if base.len > 0 && bin.len > 0 {
+        search = fm_cat3(base, fm_s(":"), bin);
+    } else if base.len == 0 {
+        search = bin;
+    };
+    if fm_contains(command, fm_s("/")) {
+        if fm_is_executable(w, command) { return Some(command); };
+        return None;
+    };
+    let dirs: Vec<Str> = fm_split_colon(search);
+    let i: i64 = 0;
+    let out: Option<Str> = None;
+    let done: bool = false;
+    while i < len(dirs) && !done {
+        let directory: Str = dirs[i];
+        if directory.len == 0 { directory = fm_s("."); };
+        let candidate: Str = fm_filename_concat(directory, command);
+        if fm_is_executable(w, candidate) {
+            out = Some(candidate);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- subprocesses (run_in / run_capture) ----
+
+struct FmRunRes {
+    has: bool,
+    kind: i64,
+    code: i64,
+    output: Str,
+}
+
+fn fm_run_key(cwd: Str, command: &Vec<Str>) -> Str {
+    let sep: Str = fm_s("|");
+    let key: Str = cwd;
+    let i: i64 = 0;
+    while i < len(command) {
+        key = str_cat(key, sep);
+        key = str_cat(key, command[i]);
+        i = i + 1;
+    }
+    return key;
+}
+
+fn fm_run_index(w: &FmWorld, key: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(w.runs) && found < 0 {
+        if str_equal(w.runs[i].key, key) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn fm_apply_run_effects(w: &FmWorld, index: i64, cwd: Str, environment: &Vec<FmPair>) {
+    let i: i64 = 0;
+    while i < len(w.runs[index].effects) {
+        fm_write_file(w, w.runs[index].effects[i].path, w.runs[index].effects[i].text);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(w.runs[index].dir_effects) {
+        fm_add_dir_entry(w, w.runs[index].dir_effects[j].path, w.runs[index].dir_effects[j].text);
+        j = j + 1;
+    }
+    if w.runs[index].env_capture {
+        let env: Vec<Str> = fm_environment_array(w, environment);
+        let lines: Vec<Str> = Vec::new();
+        let k: i64 = 0;
+        while k < len(w.runs[index].env_keys) {
+            match fm_env_lookup(&env, w.runs[index].env_keys[k]) {
+                Some(value) => { lines.push(value); },
+                None => { lines.push(fm_s("-")); }
+            };
+            k = k + 1;
+        }
+        fm_write_file(
+            w,
+            fm_join(cwd, w.runs[index].env_file),
+            fm_strs_join(&lines, fm_s("\n"))
+        );
+    };
+}
+
+fn fm_run_lookup(w: &FmWorld, cwd: Str, environment: &Vec<FmPair>, command: &Vec<Str>) -> FmRunRes {
+    if len(command) == 0 {
+        return FmRunRes { has: false, kind: 0, code: 0, output: fm_s("") };
+    };
+    let index: i64 = fm_run_index(w, fm_run_key(cwd, command));
+    if index < 0 {
+        // TODO(G166): no scripted outcome models the
+        // spawn-failure arm (unreached by the oracle).
+        return FmRunRes { has: false, kind: 0, code: 0, output: fm_s("") };
+    };
+    fm_apply_run_effects(w, index, cwd, environment);
+    if w.runs[index].kind == 0 {
+        return FmRunRes { has: false, kind: 0, code: 0, output: fm_s("") };
+    };
+    return FmRunRes {
+        has: true,
+        kind: w.runs[index].kind,
+        code: w.runs[index].code,
+        output: w.runs[index].output,
+    };
+}
+
+// formatter.ml run_in (stdio ignored, cwd = location).
+fn fm_run_in(w: &FmWorld, cwd: Str, environment: &Vec<FmPair>, command: &Vec<Str>) -> FmRunRes {
+    return fm_run_lookup(w, cwd, environment, command);
+}
+
+// formatter.ml run_capture (stdout+stderr captured).
+fn fm_run_capture(w: &FmWorld, cwd: Str, command: &Vec<Str>) -> FmRunRes {
+    let no_env: Vec<FmPair> = Vec::new();
+    return fm_run_lookup(w, cwd, &no_env, command);
+}
+
+fn fm_exit_code(res: &FmRunRes) -> Option<i64> {
+    if res.kind == 1 { return Some(res.code); };
+    return None;
+}
+
+// ---- JSON helpers (Json.find / has_record_key) ----
+
+fn fm_json_find(value: &JsonT, key: Str) -> Option<JsonT> {
+    return match value {
+        JsonT::JObject(fields) => {
+            let index: i64 = jsonm_field_index(&fields, key);
+            if index < 0 {
+                None
+            } else {
+                Some(fields[index].value)
+            }
+        },
+        _ => { None }
+    };
+}
+
+fn fm_has_record_key(value: &JsonT, field: Str, key: Str) -> bool {
+    return match fm_json_find(value, field) {
+        Some(found) => {
+            match found {
+                JsonT::JObject(fields) => {
+                    jsonm_field_index(&fields, key) >= 0
+                },
+                _ => { false }
+            }
+        },
+        None => { false }
+    };
+}
+
+fn fm_has_dependency(value: &JsonT, dependency: Str) -> bool {
+    if fm_has_record_key(value, fm_s("dependencies"), dependency) {
+        return true;
+    };
+    return fm_has_record_key(value, fm_s("devDependencies"), dependency);
+}
+
+struct FmJsonRes {
+    ok: bool,
+    value: JsonT,
+}
+
+// formatter.ml read_json: raises Not_found when the file is
+// missing or unparseable; ok=false models the raise (the
+// guarded probes turn it into None).
+fn fm_read_json(w: &FmWorld, path: Str) -> FmJsonRes {
+    return match fm_read_text(w, path) {
+        Some(text) => {
+            match jsonm_parse(text) {
+                Some(value) => { FmJsonRes { ok: true, value: value } },
+                None => { FmJsonRes { ok: false, value: JsonT::JNull } }
+            }
+        },
+        None => { FmJsonRes { ok: false, value: JsonT::JNull } }
+    };
+}
+
+// ---- Npm.which (formatter.ml npm_*) ----
+
+fn fm_npm_cache_key(package: Str) -> Str {
+    return str_cat(package, fm_s("@latest"));
+}
+
+// Tool_edit.mkdir_p over the world facts (Tool_read.dirname
+// is the plain rindex dirname, no trailing-slash trim).
+fn fm_tool_dirname(path: Str) -> Str {
+    let index: i64 = fm_rindex_byte(path, 47);
+    if index < 0 { return fm_s("."); };
+    if index == 0 { return fm_s("/"); };
+    return fm_sub(path, 0, index);
+}
+
+fn fm_mkdir_p(w: &FmWorld, dir: Str) {
+    if dir.len == 0 || str_equal(dir, fm_s(".")) || str_equal(dir, fm_s("/")) {
+        return;
+    };
+    if fm_exists(w, dir) { return; };
+    fm_mkdir_p(w, fm_tool_dirname(dir));
+    fm_add_dir(w, dir);
+    // Record the new entry in the parent's readdir facts.
+    let parent: Str = fm_tool_dirname(dir);
+    let base: Str = fm_sub(dir, (parent.len as i64) + 1, (dir.len as i64) - (parent.len as i64) - 1);
+    if parent.len > 0 && !str_equal(parent, fm_s(".")) {
+        fm_add_dir_entry(w, parent, base);
+    };
+}
+
+fn fm_npm_pick(w: &FmWorld, package: Str, directory: Str) -> Option<Str> {
+    let bin_dir: Str = fm_join(fm_join(directory, fm_s("node_modules")), fm_s(".bin"));
+    let files: Vec<Str> = match fm_readdir(w, bin_dir) {
+        Some(entries) => { entries },
+        None => { Vec::new() }
+    };
+    if len(files) == 0 { return None; };
+    if len(files) == 1 { return Some(fm_join(bin_dir, files[0])); };
+    let manifest: Str = fm_join(
+        fm_join(fm_join(directory, fm_s("node_modules")), package),
+        fm_s("package.json")
+    );
+    let parsed: Option<JsonT> = match fm_read_text(w, manifest) {
+        Some(text) => { jsonm_parse(text) },
+        None => { None }
+    };
+    let unscoped: Str = package;
+    if package.len > 0 && str_byte(package, 0) == 64 {
+        let slash: i64 = fm_index_byte(package, 47);
+        if slash >= 0 {
+            unscoped = fm_sub(package, slash + 1, (package.len as i64) - slash - 1);
+        };
+    };
+    let bin_value: Option<JsonT> = match parsed {
+        Some(value) => { fm_json_find(&value, fm_s("bin")) },
+        None => { None }
+    };
+    return match bin_value {
+        Some(found) => {
+            match found {
+                JsonT::JString(_) => { Some(fm_join(bin_dir, unscoped)) },
+                JsonT::JObject(fields) => {
+                    let selected: Option<Str> = None;
+                    if jsonm_field_index(&fields, unscoped) >= 0 {
+                        selected = Some(unscoped);
+                    } else if len(fields) > 0 {
+                        selected = Some(fields[0].key);
+                    };
+                    match selected {
+                        Some(name) => { Some(fm_join(bin_dir, name)) },
+                        None => { None }
+                    }
+                },
+                _ => { Some(fm_join(bin_dir, files[0])) }
+            }
+        },
+        None => { Some(fm_join(bin_dir, files[0])) }
+    };
+}
+
+fn fm_npm_generation(w: &FmWorld, root: Str) -> Option<Str> {
+    return match fm_readdir(w, root) {
+        Some(entries) => {
+            let latest: i64 = -1;
+            let have: bool = false;
+            let i: i64 = 0;
+            while i < len(entries) {
+                match fm_int_of_string_opt(entries[i]) {
+                    Some(value) => {
+                        if !have || value > latest {
+                            latest = value;
+                            have = true;
+                        };
+                    },
+                    None => {}
+                };
+                i = i + 1;
+            }
+            if have {
+                Some(fm_join(root, fm_i64_str(latest)))
+            } else {
+                None
+            }
+        },
+        None => { None }
+    };
+}
+
+fn fm_npm_pick_in_root(w: &FmWorld, package: Str, root: Str) -> Option<Str> {
+    return match fm_npm_generation(w, root) {
+        Some(directory) => { fm_npm_pick(w, package, directory) },
+        None => { None }
+    };
+}
+
+fn fm_npm_install_command(npm: Str, directory: Str, package: Str) -> Vec<Str> {
+    let command: Vec<Str> = Vec::new();
+    command.push(npm);
+    command.push(fm_s("install"));
+    command.push(fm_s("--prefix"));
+    command.push(directory);
+    command.push(fm_s("--ignore-scripts"));
+    command.push(fm_s("--no-audit"));
+    command.push(fm_s("--no-fund"));
+    command.push(fm_s("--save-exact"));
+    command.push(package);
+    return command;
+}
+
+fn fm_npm_which_default(w: &FmWorld, cache_dir: Str, bin: Str, package: Str) -> Option<Str> {
+    let root: Str = fm_join(fm_join(cache_dir, fm_s("npm")), fm_npm_cache_key(package));
+    match fm_npm_pick_in_root(w, package, root) {
+        Some(found) => { return Some(found); },
+        None => {}
+    };
+    return match fm_which(w, bin, fm_s("npm")) {
+        None => { None },
+        Some(npm) => {
+            let directory: Str = match fm_npm_generation(w, root) {
+                Some(existing) => { existing },
+                None => { fm_join(root, fm_s("1")) }
+            };
+            fm_mkdir_p(w, directory);
+            let manifest: Str = fm_join(directory, fm_s("package.json"));
+            if !fm_exists(w, manifest) {
+                fm_write_file(w, manifest, fm_s("{\"private\":true}\n"));
+            };
+            let install_command: Vec<Str> = fm_npm_install_command(npm, directory, package);
+            let res: FmRunRes = fm_run_capture(w, directory, &install_command);
+            if res.has && res.kind == 1 && res.code == 0 {
+                fm_npm_pick_in_root(w, package, root)
+            } else {
+                None
+            }
+        }
+    };
+}
+
+// ---- info / probes / service ----
+
+// TODO(G165): probe enum stands in for the enabled closures.
+enum FmProbe {
+    Exec(Str, Vec<Str>),
+    NpmDep(Str, Vec<Str>),
+    Biome,
+    Clang,
+    Ruff,
+    Air,
+    Uv,
+    Ocamlformat,
+    Pint,
+    Const(bool, Vec<Str>),
+}
+
+struct FmInfo {
+    id: i64,
+    name: Str,
+    environment: Vec<FmPair>,
+    extensions: Vec<Str>,
+    probe: FmProbe,
+}
+
+struct FmCmdRes {
+    has: bool,
+    cmd: Vec<Str>,
+}
+
+fn fm_cmd_none() -> FmCmdRes {
+    return FmCmdRes { has: false, cmd: Vec::new() };
+}
+
+fn fm_cmd_some(cmd: Vec<Str>) -> FmCmdRes {
+    return FmCmdRes { has: true, cmd: cmd };
+}
+
+fn fm_cmd_cons(head: Str, args: &Vec<Str>) -> FmCmdRes {
+    let cmd: Vec<Str> = Vec::new();
+    cmd.push(head);
+    let i: i64 = 0;
+    while i < len(args) {
+        cmd.push(args[i]);
+        i = i + 1;
+    }
+    return fm_cmd_some(cmd);
+}
+
+struct FmEntry {
+    name: Str,
+    has_disabled: bool,
+    disabled: bool,
+    has_command: bool,
+    command: Vec<Str>,
+    has_environment: bool,
+    environment: Vec<FmPair>,
+    has_extensions: bool,
+    extensions: Vec<Str>,
+}
+
+// kind: 0 = None (no mention), 1 = Formatter_bool,
+// 2 = Formatter_entries.
+struct FmConfigured {
+    kind: i64,
+    bool_value: bool,
+    entries: Vec<FmEntry>,
+}
+
+fn fm_config_none() -> FmConfigured {
+    return FmConfigured { kind: 0, bool_value: false, entries: Vec::new() };
+}
+
+fn fm_config_bool(value: bool) -> FmConfigured {
+    return FmConfigured { kind: 1, bool_value: value, entries: Vec::new() };
+}
+
+fn fm_config_entries(entries: Vec<FmEntry>) -> FmConfigured {
+    return FmConfigured { kind: 2, bool_value: false, entries: entries };
+}
+
+// One editor operation of a transform callback. kind:
+// 0 = editor.set (make_info at apply time), 1 =
+// editor.remove.
+struct FmTrOp {
+    kind: i64,
+    name: Str,
+    environment: Vec<FmPair>,
+    extensions: Vec<Str>,
+    probe: FmProbe,
+}
+
+struct FmTransform {
+    ops: Vec<FmTrOp>,
+}
+
+struct FmCacheEntry {
+    id: i64,
+    cmd: Vec<Str>,
+}
+
+struct FmService {
+    directory: Str,
+    worktree: Str,
+    bin: Str,
+    cache_dir: Str,
+    formatters: Vec<FmInfo>,
+    transforms: Vec<FmTransform>,
+    configured: FmConfigured,
+    commands: Vec<FmCacheEntry>,
+}
+
+fn fm_make_info(w: &FmWorld, name: Str, environment: Vec<FmPair>, extensions: Vec<Str>, probe: FmProbe) -> FmInfo {
+    w.next_id = w.next_id + 1;
+    return FmInfo {
+        id: w.next_id,
+        name: name,
+        environment: environment,
+        extensions: extensions,
+        probe: probe,
+    };
+}
+
+fn fm_npm_which(w: &FmWorld, svc: &FmService, package: Str) -> Option<Str> {
+    if w.use_npm_default {
+        return fm_npm_which_default(w, svc.cache_dir, svc.bin, package);
+    };
+    let i: i64 = 0;
+    let out: Option<Str> = None;
+    let done: bool = false;
+    while i < len(w.npm_table) && !done {
+        if str_equal(w.npm_table[i].package, package) {
+            if w.npm_table[i].has { out = Some(w.npm_table[i].path); };
+            done = true;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// executable probe: which(name) -> name :: args.
+fn fm_probe_exec(w: &FmWorld, svc: &FmService, name: Str, args: &Vec<Str>) -> FmCmdRes {
+    return match fm_which(w, svc.bin, name) {
+        Some(found) => { fm_cmd_cons(found, args) },
+        None => { fm_cmd_none() }
+    };
+}
+
+// npm_dependency probe (guarded): first package.json up
+// the tree declaring the dependency wins; an unparseable
+// package.json aborts the whole probe (read_json raise
+// caught by guarded); a dependency whose npm_which is
+// None falls through to the next package.json
+// (List.find_map).
+fn fm_probe_npm_dep(w: &FmWorld, svc: &FmService, package: Str, args: &Vec<Str>) -> FmCmdRes {
+    let files: Vec<Str> = fm_find_up(w, svc.directory, svc.worktree, fm_s("package.json"));
+    let i: i64 = 0;
+    let out: FmCmdRes = fm_cmd_none();
+    let done: bool = false;
+    while i < len(files) && !done {
+        let parsed: FmJsonRes = fm_read_json(w, files[i]);
+        if !parsed.ok {
+            done = true;
+        } else if fm_has_dependency(&parsed.value, package) {
+            match fm_npm_which(w, svc, package) {
+                Some(found) => {
+                    out = fm_cmd_cons(found, args);
+                    done = true;
+                },
+                None => {}
+            };
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// biome probe (guarded): any biome.json / biome.jsonc up
+// the tree (biome.json hits first), then npm_which.
+fn fm_probe_biome(w: &FmWorld, svc: &FmService) -> FmCmdRes {
+    let found_json: Vec<Str> = fm_find_up(w, svc.directory, svc.worktree, fm_s("biome.json"));
+    let found_jsonc: Vec<Str> = fm_find_up(w, svc.directory, svc.worktree, fm_s("biome.jsonc"));
+    if len(found_json) == 0 && len(found_jsonc) == 0 {
+        return fm_cmd_none();
+    };
+    let args: Vec<Str> = Vec::new();
+    args.push(fm_s("format"));
+    args.push(fm_s("--write"));
+    args.push(fm_s("$FILE"));
+    return match fm_npm_which(w, svc, fm_s("@biomejs/biome")) {
+        Some(found) => { fm_cmd_cons(found, &args) },
+        None => { fm_cmd_none() }
+    };
+}
+
+// clang-format / ocamlformat shape (guarded): config file
+// up the tree gates the executable.
+fn fm_probe_config_gated(w: &FmWorld, svc: &FmService, config: Str, name: Str) -> FmCmdRes {
+    let found: Vec<Str> = fm_find_up(w, svc.directory, svc.worktree, config);
+    if len(found) == 0 { return fm_cmd_none(); };
+    let args: Vec<Str> = Vec::new();
+    args.push(fm_s("-i"));
+    args.push(fm_s("$FILE"));
+    return fm_probe_exec(w, svc, name, &args);
+}
+
+fn fm_ruff_config_match(w: &FmWorld, svc: &FmService) -> bool {
+    let configs: Vec<Str> = Vec::new();
+    configs.push(fm_s("pyproject.toml"));
+    configs.push(fm_s("ruff.toml"));
+    configs.push(fm_s(".ruff.toml"));
+    let i: i64 = 0;
+    let matched: bool = false;
+    while i < len(configs) && !matched {
+        let found: Vec<Str> = fm_find_up(w, svc.directory, svc.worktree, configs[i]);
+        if len(found) > 0 {
+            if !str_equal(configs[i], fm_s("pyproject.toml")) {
+                matched = true;
+            } else if fm_contains(fm_read_text_or_empty(w, found[0]), fm_s("[tool.ruff]")) {
+                matched = true;
+            };
+        };
+        i = i + 1;
+    }
+    return matched;
+}
+
+fn fm_ruff_dependency_match(w: &FmWorld, svc: &FmService) -> bool {
+    let deps: Vec<Str> = Vec::new();
+    deps.push(fm_s("requirements.txt"));
+    deps.push(fm_s("pyproject.toml"));
+    deps.push(fm_s("Pipfile"));
+    let i: i64 = 0;
+    let matched: bool = false;
+    while i < len(deps) && !matched {
+        let found: Vec<Str> = fm_find_up(w, svc.directory, svc.worktree, deps[i]);
+        if len(found) > 0 && fm_contains(fm_read_text_or_empty(w, found[0]), fm_s("ruff")) {
+            matched = true;
+        };
+        i = i + 1;
+    }
+    return matched;
+}
+
+fn fm_probe_ruff(w: &FmWorld, svc: &FmService) -> FmCmdRes {
+    return match fm_which(w, svc.bin, fm_s("ruff")) {
+        None => { fm_cmd_none() },
+        Some(found) => {
+            if fm_ruff_config_match(w, svc) || fm_ruff_dependency_match(w, svc) {
+                let args: Vec<Str> = Vec::new();
+                args.push(fm_s("format"));
+                args.push(fm_s("$FILE"));
+                fm_cmd_cons(found, &args)
+            } else {
+                fm_cmd_none()
+            }
+        }
+    };
+}
+
+fn fm_first_line(output: Str) -> Str {
+    let index: i64 = fm_index_byte(output, 10);
+    if index < 0 { return output; };
+    return fm_sub(output, 0, index);
+}
+
+fn fm_probe_air(w: &FmWorld, svc: &FmService) -> FmCmdRes {
+    return match fm_which(w, svc.bin, fm_s("air")) {
+        None => { fm_cmd_none() },
+        Some(found) => {
+            let command: Vec<Str> = Vec::new();
+            command.push(found);
+            command.push(fm_s("--help"));
+            let res: FmRunRes = fm_run_capture(w, svc.directory, &command);
+            if res.has && res.kind == 1 && res.code == 0 {
+                let first: Str = fm_first_line(res.output);
+                if fm_contains(first, fm_s("R language")) && fm_contains(first, fm_s("formatter")) {
+                    let args: Vec<Str> = Vec::new();
+                    args.push(fm_s("format"));
+                    args.push(fm_s("$FILE"));
+                    fm_cmd_cons(found, &args)
+                } else {
+                    fm_cmd_none()
+                }
+            } else {
+                fm_cmd_none()
+            }
+        }
+    };
+}
+
+fn fm_probe_uv(w: &FmWorld, svc: &FmService) -> FmCmdRes {
+    return match fm_which(w, svc.bin, fm_s("uv")) {
+        None => { fm_cmd_none() },
+        Some(found) => {
+            let command: Vec<Str> = Vec::new();
+            command.push(found);
+            command.push(fm_s("format"));
+            command.push(fm_s("--help"));
+            let res: FmRunRes = fm_run_capture(w, svc.directory, &command);
+            if res.has && res.kind == 1 && res.code == 0 {
+                let args: Vec<Str> = Vec::new();
+                args.push(fm_s("format"));
+                args.push(fm_s("--"));
+                args.push(fm_s("$FILE"));
+                fm_cmd_cons(found, &args)
+            } else {
+                fm_cmd_none()
+            }
+        }
+    };
+}
+
+// pint probe (guarded): first composer.json up the tree
+// requiring laravel/pint; unparseable aborts (guarded).
+fn fm_probe_pint(w: &FmWorld, svc: &FmService) -> FmCmdRes {
+    let files: Vec<Str> = fm_find_up(w, svc.directory, svc.worktree, fm_s("composer.json"));
+    let i: i64 = 0;
+    let out: FmCmdRes = fm_cmd_none();
+    let done: bool = false;
+    while i < len(files) && !done {
+        let parsed: FmJsonRes = fm_read_json(w, files[i]);
+        if !parsed.ok {
+            done = true;
+        } else if fm_has_record_key(&parsed.value, fm_s("require"), fm_s("laravel/pint"))
+            || fm_has_record_key(&parsed.value, fm_s("require-dev"), fm_s("laravel/pint")) {
+            let cmd: Vec<Str> = Vec::new();
+            cmd.push(fm_s("./vendor/bin/pint"));
+            cmd.push(fm_s("$FILE"));
+            out = fm_cmd_some(cmd);
+            done = true;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fm_eval_probe(w: &FmWorld, svc: &FmService, probe: &FmProbe) -> FmCmdRes {
+    return match probe {
+        FmProbe::Exec(name, args) => { fm_probe_exec(w, svc, name, &args) },
+        FmProbe::NpmDep(package, args) => { fm_probe_npm_dep(w, svc, package, &args) },
+        FmProbe::Biome => { fm_probe_biome(w, svc) },
+        FmProbe::Clang => {
+            fm_probe_config_gated(w, svc, fm_s(".clang-format"), fm_s("clang-format"))
+        },
+        FmProbe::Ruff => { fm_probe_ruff(w, svc) },
+        FmProbe::Air => { fm_probe_air(w, svc) },
+        FmProbe::Uv => { fm_probe_uv(w, svc) },
+        FmProbe::Ocamlformat => {
+            fm_probe_config_gated(w, svc, fm_s(".ocamlformat"), fm_s("ocamlformat"))
+        },
+        FmProbe::Pint => { fm_probe_pint(w, svc) },
+        FmProbe::Const(has, cmd) => {
+            if has {
+                let copy: Vec<Str> = Vec::new();
+                let i: i64 = 0;
+                while i < len(cmd) {
+                    copy.push(cmd[i]);
+                    i = i + 1;
+                }
+                fm_cmd_some(copy)
+            } else {
+                fm_cmd_none()
+            }
+        }
+    };
+}
+
+// ---- built-ins (formatter/builtins.ts order) ----
+
+fn fm_exts1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(fm_s(a));
+    return out;
+}
+
+fn fm_exts2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(fm_s(a));
+    out.push(fm_s(b));
+    return out;
+}
+
+fn fm_exts3(a: string, b: string, c: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(fm_s(a));
+    out.push(fm_s(b));
+    out.push(fm_s(c));
+    return out;
+}
+
+fn fm_exts4(a: string, b: string, c: string, d: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(fm_s(a));
+    out.push(fm_s(b));
+    out.push(fm_s(c));
+    out.push(fm_s(d));
+    return out;
+}
+
+fn fm_web_extensions_a(out: &Vec<Str>) {
+    out.push(fm_s(".js"));
+    out.push(fm_s(".jsx"));
+    out.push(fm_s(".mjs"));
+    out.push(fm_s(".cjs"));
+    out.push(fm_s(".ts"));
+    out.push(fm_s(".tsx"));
+    out.push(fm_s(".mts"));
+    out.push(fm_s(".cts"));
+    out.push(fm_s(".html"));
+    out.push(fm_s(".htm"));
+    out.push(fm_s(".css"));
+    out.push(fm_s(".scss"));
+    out.push(fm_s(".sass"));
+}
+
+fn fm_web_extensions_b(out: &Vec<Str>) {
+    out.push(fm_s(".less"));
+    out.push(fm_s(".vue"));
+    out.push(fm_s(".svelte"));
+    out.push(fm_s(".json"));
+    out.push(fm_s(".jsonc"));
+    out.push(fm_s(".yaml"));
+    out.push(fm_s(".yml"));
+    out.push(fm_s(".toml"));
+    out.push(fm_s(".xml"));
+    out.push(fm_s(".md"));
+    out.push(fm_s(".mdx"));
+    out.push(fm_s(".graphql"));
+    out.push(fm_s(".gql"));
+}
+
+fn fm_web_extensions() -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    fm_web_extensions_a(&out);
+    fm_web_extensions_b(&out);
+    return out;
+}
+
+fn fm_bun_environment() -> Vec<FmPair> {
+    let out: Vec<FmPair> = Vec::new();
+    out.push(FmPair { key: fm_s("BUN_BE_BUN"), value: fm_s("1") });
+    return out;
+}
+
+fn fm_args1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(fm_s(a));
+    return out;
+}
+
+fn fm_args2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(fm_s(a));
+    out.push(fm_s(b));
+    return out;
+}
+
+fn fm_args3(a: string, b: string, c: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(fm_s(a));
+    out.push(fm_s(b));
+    out.push(fm_s(c));
+    return out;
+}
+
+fn fm_executable(w: &FmWorld, name: Str, extensions: Vec<Str>, args: Vec<Str>) -> FmInfo {
+    return fm_make_info(w, name, Vec::new(), extensions, FmProbe::Exec(name, args));
+}
+
+// Creation order follows formatter.ml builtins (ids are
+// allocated in this order); the registry list swaps oxfmt
+// before prettier.
+fn fm_builtins_a1(w: &FmWorld, out: &Vec<FmInfo>) {
+    out.push(fm_executable(w, fm_s("gofmt"), fm_exts1(".go"), fm_args2("-w", "$FILE")));
+    let mix_exts: Vec<Str> = fm_exts4(".ex", ".exs", ".eex", ".heex");
+    mix_exts.push(fm_s(".leex"));
+    mix_exts.push(fm_s(".neex"));
+    mix_exts.push(fm_s(".sface"));
+    out.push(fm_executable(w, fm_s("mix"), mix_exts, fm_args2("format", "$FILE")));
+}
+
+fn fm_builtins_a2(w: &FmWorld, out: &Vec<FmInfo>) {
+    out.push(fm_make_info(
+        w,
+        fm_s("prettier"),
+        fm_bun_environment(),
+        fm_web_extensions(),
+        FmProbe::NpmDep(fm_s("prettier"), fm_args2("--write", "$FILE"))
+    ));
+}
+
+fn fm_builtins_a3(w: &FmWorld, out: &Vec<FmInfo>) {
+    let oxfmt_exts: Vec<Str> = fm_exts4(".js", ".jsx", ".mjs", ".cjs");
+    oxfmt_exts.push(fm_s(".ts"));
+    oxfmt_exts.push(fm_s(".tsx"));
+    oxfmt_exts.push(fm_s(".mts"));
+    oxfmt_exts.push(fm_s(".cts"));
+    out.push(fm_make_info(
+        w,
+        fm_s("oxfmt"),
+        fm_bun_environment(),
+        oxfmt_exts,
+        FmProbe::NpmDep(fm_s("oxfmt"), fm_args1("$FILE"))
+    ));
+}
+
+fn fm_builtins_a4(w: &FmWorld, out: &Vec<FmInfo>) {
+    out.push(fm_make_info(
+        w,
+        fm_s("biome"),
+        fm_bun_environment(),
+        fm_web_extensions(),
+        FmProbe::Biome
+    ));
+    out.push(fm_executable(w, fm_s("zig"), fm_exts2(".zig", ".zon"), fm_args2("fmt", "$FILE")));
+}
+
+fn fm_builtins_b1(w: &FmWorld, out: &Vec<FmInfo>) {
+    let clang_exts: Vec<Str> = fm_exts4(".c", ".cc", ".cpp", ".cxx");
+    clang_exts.push(fm_s(".c++"));
+    clang_exts.push(fm_s(".h"));
+    clang_exts.push(fm_s(".hh"));
+    clang_exts.push(fm_s(".hpp"));
+    clang_exts.push(fm_s(".hxx"));
+    clang_exts.push(fm_s(".h++"));
+    clang_exts.push(fm_s(".ino"));
+    clang_exts.push(fm_s(".C"));
+    clang_exts.push(fm_s(".H"));
+    out.push(fm_make_info(w, fm_s("clang-format"), Vec::new(), clang_exts, FmProbe::Clang));
+    out.push(fm_executable(w, fm_s("ktlint"), fm_exts2(".kt", ".kts"), fm_args2("-F", "$FILE")));
+}
+
+fn fm_builtins_b2(w: &FmWorld, out: &Vec<FmInfo>) {
+    out.push(fm_make_info(w, fm_s("ruff"), Vec::new(), fm_exts2(".py", ".pyi"), FmProbe::Ruff));
+    out.push(fm_make_info(w, fm_s("air"), Vec::new(), fm_exts1(".R"), FmProbe::Air));
+    out.push(fm_make_info(w, fm_s("uv"), Vec::new(), fm_exts2(".py", ".pyi"), FmProbe::Uv));
+}
+
+fn fm_builtins_b3(w: &FmWorld, out: &Vec<FmInfo>) {
+    out.push(fm_executable(
+        w,
+        fm_s("rubocop"),
+        fm_exts4(".rb", ".rake", ".gemspec", ".ru"),
+        fm_args2("--autocorrect", "$FILE")
+    ));
+    out.push(fm_executable(
+        w,
+        fm_s("standardrb"),
+        fm_exts4(".rb", ".rake", ".gemspec", ".ru"),
+        fm_args2("--fix", "$FILE")
+    ));
+}
+
+fn fm_builtins_c1(w: &FmWorld, out: &Vec<FmInfo>) {
+    out.push(fm_executable(
+        w,
+        fm_s("htmlbeautifier"),
+        fm_exts2(".erb", ".html.erb"),
+        fm_args1("$FILE")
+    ));
+    out.push(fm_executable(w, fm_s("dart"), fm_exts1(".dart"), fm_args2("format", "$FILE")));
+}
+
+fn fm_builtins_c2(w: &FmWorld, out: &Vec<FmInfo>) {
+    out.push(fm_make_info(
+        w,
+        fm_s("ocamlformat"),
+        Vec::new(),
+        fm_exts2(".ml", ".mli"),
+        FmProbe::Ocamlformat
+    ));
+    out.push(fm_executable(
+        w,
+        fm_s("terraform"),
+        fm_exts2(".tf", ".tfvars"),
+        fm_args2("fmt", "$FILE")
+    ));
+}
+
+fn fm_builtins_c3(w: &FmWorld, out: &Vec<FmInfo>) {
+    out.push(fm_executable(
+        w,
+        fm_s("latexindent"),
+        fm_exts1(".tex"),
+        fm_args3("-w", "-s", "$FILE")
+    ));
+    out.push(fm_executable(w, fm_s("gleam"), fm_exts1(".gleam"), fm_args2("format", "$FILE")));
+}
+
+fn fm_builtins_d1(w: &FmWorld, out: &Vec<FmInfo>) {
+    out.push(fm_executable(w, fm_s("shfmt"), fm_exts2(".sh", ".bash"), fm_args2("-w", "$FILE")));
+    out.push(fm_executable(w, fm_s("nixfmt"), fm_exts1(".nix"), fm_args1("$FILE")));
+}
+
+fn fm_builtins_d2(w: &FmWorld, out: &Vec<FmInfo>) {
+    out.push(fm_executable(w, fm_s("rustfmt"), fm_exts1(".rs"), fm_args1("$FILE")));
+    out.push(fm_make_info(w, fm_s("pint"), Vec::new(), fm_exts1(".php"), FmProbe::Pint));
+}
+
+fn fm_builtins_d3(w: &FmWorld, out: &Vec<FmInfo>) {
+    out.push(fm_executable(w, fm_s("ormolu"), fm_exts1(".hs"), fm_args2("-i", "$FILE")));
+    out.push(fm_executable(
+        w,
+        fm_s("cljfmt"),
+        fm_exts4(".clj", ".cljs", ".cljc", ".edn"),
+        fm_args3("fix", "--quiet", "$FILE")
+    ));
+}
+
+fn fm_builtins_d4(w: &FmWorld, out: &Vec<FmInfo>) {
+    out.push(fm_executable(w, fm_s("dfmt"), fm_exts1(".d"), fm_args2("-i", "$FILE")));
+}
+
+
+fn fm_builtins_order_head(created: &Vec<FmInfo>, out: &Vec<FmInfo>) {
+    out.push(created[0]);
+    out.push(created[1]);
+    out.push(created[3]);
+    out.push(created[2]);
+}
+
+fn fm_builtins_order_tail(created: &Vec<FmInfo>, out: &Vec<FmInfo>) {
+    let i: i64 = 4;
+    while i < len(created) {
+        out.push(created[i]);
+        i = i + 1;
+    }
+}
+
+fn fm_builtins(w: &FmWorld) -> Vec<FmInfo> {
+    let created: Vec<FmInfo> = Vec::new();
+    fm_builtins_a1(w, &created);
+    fm_builtins_a2(w, &created);
+    fm_builtins_a3(w, &created);
+    fm_builtins_a4(w, &created);
+    fm_builtins_b1(w, &created);
+    fm_builtins_b2(w, &created);
+    fm_builtins_b3(w, &created);
+    fm_builtins_c1(w, &created);
+    fm_builtins_c2(w, &created);
+    fm_builtins_c3(w, &created);
+    fm_builtins_d1(w, &created);
+    fm_builtins_d2(w, &created);
+    fm_builtins_d3(w, &created);
+    fm_builtins_d4(w, &created);
+    // Registry order: gofmt, mix, oxfmt, prettier, biome,
+    // zig, clang-format, ktlint, ruff, air, uv, rubocop,
+    // standardrb, htmlbeautifier, dart, ocamlformat,
+    // terraform, latexindent, gleam, shfmt, nixfmt,
+    // rustfmt, pint, ormolu, cljfmt, dfmt.
+    let out: Vec<FmInfo> = Vec::new();
+    fm_builtins_order_head(&created, &out);
+    fm_builtins_order_tail(&created, &out);
+    return out;
+}
+
+// ---- editor / configured / reload ----
+
+fn fm_editor_set(svc: &FmService, formatter: FmInfo) {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(svc.formatters) && found < 0 {
+        if str_equal(svc.formatters[i].name, formatter.name) { found = i; };
+        i = i + 1;
+    }
+    if found >= 0 {
+        svc.formatters[found] = formatter;
+    } else {
+        svc.formatters.push(formatter);
+    };
+}
+
+fn fm_editor_remove(svc: &FmService, name: Str) {
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(svc.formatters) {
+        if !str_equal(svc.formatters[read].name, name) {
+            if write != read {
+                svc.formatters[write] = svc.formatters[read];
+            };
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(svc.formatters) > write {
+        let dropped: FmInfo = svc.formatters.pop().unwrap();
+    }
+}
+
+fn fm_find_builtin(built_ins: &Vec<FmInfo>, name: Str) -> i64 {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(built_ins) && found < 0 {
+        if str_equal(built_ins[i].name, name) { found = i; };
+        i = i + 1;
+    }
+    return found;
+}
+
+fn fm_copy_strs(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fm_copy_pairs(v: &Vec<FmPair>) -> Vec<FmPair> {
+    let out: Vec<FmPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(FmPair { key: v[i].key, value: v[i].value });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fm_copy_probe(probe: &FmProbe) -> FmProbe {
+    return match probe {
+        FmProbe::Exec(name, args) => { FmProbe::Exec(name, fm_copy_strs(&args)) },
+        FmProbe::NpmDep(package, args) => {
+            FmProbe::NpmDep(package, fm_copy_strs(&args))
+        },
+        FmProbe::Biome => { FmProbe::Biome },
+        FmProbe::Clang => { FmProbe::Clang },
+        FmProbe::Ruff => { FmProbe::Ruff },
+        FmProbe::Air => { FmProbe::Air },
+        FmProbe::Uv => { FmProbe::Uv },
+        FmProbe::Ocamlformat => { FmProbe::Ocamlformat },
+        FmProbe::Pint => { FmProbe::Pint },
+        FmProbe::Const(has, cmd) => { FmProbe::Const(has, fm_copy_strs(&cmd)) }
+    };
+}
+
+fn fm_apply_entry(w: &FmWorld, svc: &FmService, built_ins: &Vec<FmInfo>, entry: &FmEntry) {
+    if entry.has_disabled && entry.disabled {
+        fm_editor_remove(svc, entry.name);
+        return;
+    };
+    let builtin_index: i64 = fm_find_builtin(built_ins, entry.name);
+    let extensions: Vec<Str> = Vec::new();
+    if entry.has_extensions {
+        extensions = fm_copy_strs(&entry.extensions);
+    } else if builtin_index >= 0 {
+        extensions = fm_copy_strs(&built_ins[builtin_index].extensions);
+    };
+    let environment: Vec<FmPair> = Vec::new();
+    if builtin_index >= 0 {
+        environment = fm_copy_pairs(&built_ins[builtin_index].environment);
+    };
+    if entry.has_environment {
+        let i: i64 = 0;
+        while i < len(entry.environment) {
+            environment = fm_pairs_cons_remove(
+                &environment,
+                entry.environment[i].key,
+                entry.environment[i].value
+            );
+            i = i + 1;
+        }
+        environment = fm_pairs_rev(&environment);
+    } else {
+        // List.rev of the fold over [] is the base itself
+        // folded with no entries then reversed: the OCaml
+        // fold starts from base, conses nothing, then
+        // List.rev reverses the base environment.
+        environment = fm_pairs_rev(&environment);
+    };
+    let probe: FmProbe = FmProbe::Const(false, Vec::new());
+    if entry.has_command {
+        probe = FmProbe::Const(true, fm_copy_strs(&entry.command));
+    } else if builtin_index >= 0 {
+        probe = fm_copy_probe(&built_ins[builtin_index].probe);
+    };
+    fm_editor_set(
+        svc,
+        fm_make_info(w, entry.name, environment, extensions, probe)
+    );
+}
+
+fn fm_apply_configured(w: &FmWorld, svc: &FmService) {
+    if svc.configured.kind == 0 { return; };
+    if svc.configured.kind == 1 {
+        if !svc.configured.bool_value { return; };
+        let built_ins: Vec<FmInfo> = fm_builtins(w);
+        let i: i64 = 0;
+        while i < len(built_ins) {
+            fm_editor_set(svc, built_ins[i]);
+            i = i + 1;
+        }
+        return;
+    };
+    let built_ins: Vec<FmInfo> = fm_builtins(w);
+    let i: i64 = 0;
+    while i < len(built_ins) {
+        fm_editor_set(svc, built_ins[i]);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(svc.configured.entries) {
+        fm_apply_entry(w, svc, &built_ins, &svc.configured.entries[j]);
+        j = j + 1;
+    }
+}
+
+fn fm_apply_transform(w: &FmWorld, svc: &FmService, transform: &FmTransform) {
+    let i: i64 = 0;
+    while i < len(transform.ops) {
+        if transform.ops[i].kind == 0 {
+            fm_editor_set(
+                svc,
+                fm_make_info(
+                    w,
+                    transform.ops[i].name,
+                    fm_copy_pairs(&transform.ops[i].environment),
+                    fm_copy_strs(&transform.ops[i].extensions),
+                    fm_copy_probe(&transform.ops[i].probe)
+                )
+            );
+        } else {
+            fm_editor_remove(svc, transform.ops[i].name);
+        };
+        i = i + 1;
+    }
+}
+
+fn fm_reload(w: &FmWorld, svc: &FmService) {
+    while len(svc.formatters) > 0 {
+        let dropped: FmInfo = svc.formatters.pop().unwrap();
+    }
+    while len(svc.commands) > 0 {
+        let dropped: FmCacheEntry = svc.commands.pop().unwrap();
+    }
+    fm_apply_configured(w, svc);
+    let i: i64 = 0;
+    while i < len(svc.transforms) {
+        fm_apply_transform(w, svc, &svc.transforms[i]);
+        i = i + 1;
+    }
+}
+
+fn fm_create(w: &FmWorld, directory: Str, worktree: Str, bin: Str, cache_dir: Str, configured: FmConfigured) -> FmService {
+    let svc: FmService = FmService {
+        directory: directory,
+        worktree: worktree,
+        bin: bin,
+        cache_dir: cache_dir,
+        formatters: Vec::new(),
+        transforms: Vec::new(),
+        configured: configured,
+        commands: Vec::new(),
+    };
+    fm_reload(w, &svc);
+    return svc;
+}
+
+// Global_paths.current cache/bin derivation over the
+// process environment (of_env): os_home from HOME (passwd
+// fallback is outside the differential surface; the
+// harness always sets HOME), cache =
+// join(env_or XDG_CACHE_HOME (home/.cache), "opencode"),
+// bin = join(cache, "bin").
+fn fm_process_getenv(w: &FmWorld, name: Str) -> Option<Str> {
+    let i: i64 = 0;
+    let out: Option<Str> = None;
+    let done: bool = false;
+    while i < len(w.process_env_raw) && !done {
+        let eq: i64 = fm_index_byte(w.process_env_raw[i], 61);
+        if eq >= 0 && str_equal(fm_sub(w.process_env_raw[i], 0, eq), name) {
+            out = Some(fm_sub(
+                w.process_env_raw[i],
+                eq + 1,
+                (w.process_env_raw[i].len as i64) - eq - 1
+            ));
+            done = true;
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fm_env_or(w: &FmWorld, name: Str, fallback: Str) -> Str {
+    return match fm_process_getenv(w, name) {
+        Some(value) => {
+            if value.len > 0 { value } else { fallback }
+        },
+        None => { fallback }
+    };
+}
+
+// TODO(G168): passwd home fallback not modeled.
+fn fm_default_cache(w: &FmWorld) -> Str {
+    let home: Str = match fm_process_getenv(w, fm_s("HOME")) {
+        Some(value) => {
+            if value.len > 0 { value } else { fm_s("") }
+        },
+        None => { fm_s("") }
+    };
+    return fm_join(
+        fm_env_or(w, fm_s("XDG_CACHE_HOME"), fm_join(home, fm_s(".cache"))),
+        fm_s("opencode")
+    );
+}
+
+fn fm_create_defaults(w: &FmWorld, directory: Str, worktree: Str, configured: FmConfigured) -> FmService {
+    let cache: Str = fm_default_cache(w);
+    return fm_create(w, directory, worktree, fm_join(cache, fm_s("bin")), cache, configured);
+}
+
+// Config.t mirror for of_config (only the formatter
+// field is reachable from Formatter.of_config).
+struct FmConfig {
+    formatter: FmConfigured,
+}
+
+fn fm_of_config(w: &FmWorld, directory: Str, worktree: Str, config: &FmConfig) -> FmService {
+    return fm_create_defaults(w, directory, worktree, config.formatter);
+}
+
+fn fm_set_configured(w: &FmWorld, svc: &FmService, configured: FmConfigured) {
+    svc.configured = configured;
+    fm_reload(w, svc);
+}
+
+fn fm_transform(w: &FmWorld, svc: &FmService, transform: FmTransform) {
+    svc.transforms.push(transform);
+    fm_apply_transform(w, svc, &svc.transforms[len(svc.transforms) - 1]);
+}
+
+// ---- command cache / file ----
+
+fn fm_command(w: &FmWorld, svc: &FmService, formatter: &FmInfo) -> FmCmdRes {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(svc.commands) && found < 0 {
+        if svc.commands[i].id == formatter.id { found = i; };
+        i = i + 1;
+    }
+    if found >= 0 {
+        return fm_cmd_some(fm_copy_strs(&svc.commands[found].cmd));
+    };
+    let resolved: FmCmdRes = fm_eval_probe(w, svc, &formatter.probe);
+    if resolved.has {
+        svc.commands.push(FmCacheEntry {
+            id: formatter.id,
+            cmd: fm_copy_strs(&resolved.cmd),
+        });
+    };
+    return resolved;
+}
+
+fn fm_file(w: &FmWorld, svc: &FmService, local: bool, filepath: Str) -> bool {
+    if !local { return false; };
+    let ext: Str = fm_extension(filepath);
+    let i: i64 = 0;
+    let done: bool = false;
+    let result: bool = false;
+    while i < len(svc.formatters) && !done {
+        if fm_strs_mem(&svc.formatters[i].extensions, ext) {
+            let resolved: FmCmdRes = fm_command(w, svc, &svc.formatters[i]);
+            if resolved.has {
+                let cmd: Vec<Str> = Vec::new();
+                let j: i64 = 0;
+                while j < len(resolved.cmd) {
+                    cmd.push(fm_replace_first(resolved.cmd[j], fm_s("$FILE"), filepath));
+                    j = j + 1;
+                }
+                let joined: Str = fm_strs_join(&cmd, fm_s(" "));
+                fm_log(w, fm_cat3(
+                    fm_cat(fm_s("formatting file "), filepath),
+                    fm_s(": "),
+                    joined
+                ));
+                let res: FmRunRes = fm_run_in(w, svc.directory, &svc.formatters[i].environment, &cmd);
+                if !res.has {
+                    fm_log(w, fm_cat3(
+                        fm_cat(fm_s("failed to format file "), filepath),
+                        fm_s(": "),
+                        joined
+                    ));
+                } else {
+                    match fm_exit_code(&res) {
+                        Some(code) => {
+                            if code == 0 {
+                                result = true;
+                                done = true;
+                            } else {
+                                fm_log(w, fm_cat3(
+                                    fm_cat3(
+                                        fm_cat(fm_s("formatter exited unsuccessfully "), filepath),
+                                        fm_s(": "),
+                                        joined
+                                    ),
+                                    fm_cat3(fm_s(" ("), fm_i64_str(code), fm_s(")")),
+                                    fm_s("")
+                                ));
+                            };
+                        },
+                        None => {}
+                    };
+                };
+            };
+        };
+        i = i + 1;
+    }
+    return result;
+}

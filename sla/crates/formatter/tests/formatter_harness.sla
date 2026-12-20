@@ -1,0 +1,1144 @@
+// Differential harness for the formatter crate.
+// Mirrors formatter_oracle.ml line for line: same scripted
+// file tree, executable facts, subprocess outcomes and
+// print formats. The oracle materializes the same tree
+// for real and runs real /bin/sh fake formatters.
+@import "../src/formatter.sla"
+@import "hd_order.sla"
+
+fn hs(s: string) -> Str {
+    return fm_s(s);
+}
+
+fn line(parts: Vec<Str>) {
+    str_println(fm_strs_join(&parts, hs("")));
+}
+
+fn opt_str(v: Option<Str>) -> Str {
+    return match v {
+        Some(x) => { x },
+        None => { hs("-") }
+    };
+}
+
+fn cmd_str(res: &FmCmdRes) -> Str {
+    if !res.has { return hs("-"); };
+    return fm_strs_join(&res.cmd, hs(" "));
+}
+
+fn env_str(env: &Vec<FmPair>) -> Str {
+    let parts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(env) {
+        parts.push(fm_cat3(env[i].key, hs("="), env[i].value));
+        i = i + 1;
+    }
+    return fm_strs_join(&parts, hs(","));
+}
+
+fn print_registry(w: &FmWorld, svc: &FmService, label: Str) {
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("REG "));
+    parts.push(label);
+    parts.push(hs(" n="));
+    parts.push(fm_i64_str(len(svc.formatters)));
+    line(parts);
+    let i: i64 = 0;
+    while i < len(svc.formatters) {
+        let f: &FmInfo = &svc.formatters[i];
+        let row: Vec<Str> = Vec::new();
+        row.push(hs("F "));
+        row.push(f.name);
+        row.push(hs(" id="));
+        row.push(fm_i64_str(f.id));
+        row.push(hs(" ext=["));
+        row.push(fm_strs_join(&f.extensions, hs(",")));
+        row.push(hs("] env=["));
+        row.push(env_str(&f.environment));
+        row.push(hs("] cmd="));
+        let resolved: FmCmdRes = fm_command(w, svc, f);
+        row.push(cmd_str(&resolved));
+        line(row);
+        i = i + 1;
+    }
+}
+
+fn print_names(svc: &FmService, label: Str) {
+    let names: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(svc.formatters) {
+        names.push(fm_cat3(svc.formatters[i].name, hs("#"), fm_i64_str(svc.formatters[i].id)));
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("NAMES "));
+    parts.push(label);
+    parts.push(hs(" ["));
+    parts.push(fm_strs_join(&names, hs(",")));
+    parts.push(hs("]"));
+    line(parts);
+}
+
+fn print_logs(w: &FmWorld, label: Str) {
+    let i: i64 = 0;
+    while i < len(w.logs) {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(hs("LOG "));
+        parts.push(label);
+        parts.push(hs(" "));
+        parts.push(w.logs[i]);
+        line(parts);
+        i = i + 1;
+    }
+    while len(w.logs) > 0 {
+        let dropped: Str = w.logs.pop().unwrap();
+    }
+}
+
+fn print_cmd(w: &FmWorld, svc: &FmService, label: Str, name: Str) {
+    let i: i64 = 0;
+    let found: i64 = -1;
+    while i < len(svc.formatters) && found < 0 {
+        if str_equal(svc.formatters[i].name, name) { found = i; };
+        i = i + 1;
+    }
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("CMD "));
+    parts.push(label);
+    parts.push(hs(" "));
+    parts.push(name);
+    parts.push(hs(" = "));
+    if found >= 0 {
+        let resolved: FmCmdRes = fm_command(w, svc, &svc.formatters[found]);
+        parts.push(cmd_str(&resolved));
+    } else {
+        parts.push(hs("absent"));
+    };
+    line(parts);
+}
+
+fn print_file(w: &FmWorld, svc: &FmService, label: Str, local: bool, filepath: Str) {
+    let result: bool = fm_file(w, svc, local, filepath);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("FILE "));
+    parts.push(label);
+    parts.push(hs(" "));
+    parts.push(filepath);
+    parts.push(hs(" = "));
+    parts.push(fm_bool_str(result));
+    line(parts);
+    print_logs(w, label);
+}
+
+// ---- world builders ----
+
+fn w_file(w: &FmWorld, path: Str, text: Str) {
+    fm_write_file(w, path, text);
+}
+
+fn w_remove_file(w: &FmWorld, path: Str) {
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(w.files) {
+        if !str_equal(w.files[read].path, path) {
+            if write != read { w.files[write] = w.files[read]; };
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(w.files) > write {
+        let dropped: FmFile = w.files.pop().unwrap();
+    }
+}
+
+fn w_exec(w: &FmWorld, path: Str) {
+    w.execs.push(FmExec { path: path, is_reg: true, x_ok: true });
+}
+
+fn w_exec_facts(w: &FmWorld, path: Str, is_reg: bool, x_ok: bool) {
+    w.execs.push(FmExec { path: path, is_reg: is_reg, x_ok: x_ok });
+}
+
+fn w_remove_exec(w: &FmWorld, path: Str) {
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(w.execs) {
+        if !str_equal(w.execs[read].path, path) {
+            if write != read { w.execs[write] = w.execs[read]; };
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(w.execs) > write {
+        let dropped: FmExec = w.execs.pop().unwrap();
+    }
+}
+
+fn w_run(w: &FmWorld, cwd: Str, command: Vec<Str>, kind: i64, code: i64, output: Str) {
+    w.runs.push(FmRun {
+        key: fm_run_key(cwd, &command),
+        kind: kind,
+        code: code,
+        output: output,
+        effects: Vec::new(),
+        dir_effects: Vec::new(),
+        env_capture: false,
+        env_keys: Vec::new(),
+        env_file: hs(""),
+    });
+}
+
+fn w_set_run(w: &FmWorld, cwd: Str, command: Vec<Str>, kind: i64, code: i64, output: Str) {
+    let index: i64 = fm_run_index(w, fm_run_key(cwd, &command));
+    if index >= 0 {
+        w.runs[index].kind = kind;
+        w.runs[index].code = code;
+        w.runs[index].output = output;
+    } else {
+        w_run(w, cwd, command, kind, code, output);
+    };
+}
+
+fn w_getenv(w: &FmWorld, key: Str, value: Str) {
+    w.getenv_table.push(FmPair { key: key, value: value });
+}
+
+fn w_getenv_clear(w: &FmWorld) {
+    while len(w.getenv_table) > 0 {
+        let dropped: FmPair = w.getenv_table.pop().unwrap();
+    }
+}
+
+fn w_npm(w: &FmWorld, package: Str, path: Str) {
+    w.npm_table.push(FmNpmEntry { package: package, has: true, path: path });
+}
+
+fn w_npm_remove(w: &FmWorld, package: Str) {
+    let write: i64 = 0;
+    let read: i64 = 0;
+    while read < len(w.npm_table) {
+        if !str_equal(w.npm_table[read].package, package) {
+            if write != read { w.npm_table[write] = w.npm_table[read]; };
+            write = write + 1;
+        };
+        read = read + 1;
+    }
+    while len(w.npm_table) > write {
+        let dropped: FmNpmEntry = w.npm_table.pop().unwrap();
+    }
+}
+
+fn cmd_of(parts: Vec<Str>) -> Vec<Str> {
+    return parts;
+}
+
+fn strs1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(hs(a));
+    return out;
+}
+
+fn strs2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(hs(a));
+    out.push(hs(b));
+    return out;
+}
+
+fn strs3(a: string, b: string, c: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(hs(a));
+    out.push(hs(b));
+    out.push(hs(c));
+    return out;
+}
+
+fn strs4(a: string, b: string, c: string, d: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(hs(a));
+    out.push(hs(b));
+    out.push(hs(c));
+    out.push(hs(d));
+    return out;
+}
+
+fn dir_path() -> Str { return hs("/fix/proj"); }
+fn tree_path() -> Str { return hs("/fix"); }
+fn bin_path() -> Str { return hs("/fix/bin"); }
+fn cache_path() -> Str { return hs("/fix/cache"); }
+
+fn make_svc(w: &FmWorld, configured: FmConfigured) -> FmService {
+    return fm_create(w, dir_path(), tree_path(), bin_path(), cache_path(), configured);
+}
+
+fn base_world(w: &FmWorld) {
+    w.process_env_raw.push(hs("PATH=/fix/pb"));
+    w.process_env_raw.push(hs("HOME=/fixhome"));
+    w.process_env_raw.push(hs("MYVAR=proc"));
+    w.process_env_raw.push(hs("EMPTY="));
+    w_getenv(w, hs("PATH"), hs("/fix/pb"));
+}
+
+// ---- S0: pure helpers ----
+
+fn s0_ext_case(path: string) {
+    let p: Str = hs(path);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("ext "));
+    parts.push(p);
+    parts.push(hs(" -> ["));
+    parts.push(fm_extension(p));
+    parts.push(hs("]"));
+    line(parts);
+}
+
+fn s0_rep_case(text: string, from: string, to: string) {
+    let t: Str = hs(text);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("rep "));
+    parts.push(t);
+    parts.push(hs(" -> "));
+    parts.push(fm_replace_first(t, hs(from), hs(to)));
+    line(parts);
+}
+
+fn s0_dir_case(path: string) {
+    let p: Str = hs(path);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("dir "));
+    parts.push(p);
+    parts.push(hs(" -> "));
+    parts.push(fm_dirname(p));
+    line(parts);
+}
+
+fn s0_int_case(text: string) {
+    let t: Str = hs(text);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("int "));
+    parts.push(t);
+    parts.push(hs(" -> "));
+    parts.push(match fm_int_of_string_opt(t) {
+        Some(value) => { fm_i64_str(value) },
+        None => { hs("-") }
+    });
+    line(parts);
+}
+
+fn s0_contains_case(text: string, needle: string) {
+    let t: Str = hs(text);
+    let n: Str = hs(needle);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("contains "));
+    parts.push(t);
+    parts.push(hs(" / "));
+    parts.push(n);
+    parts.push(hs(" -> "));
+    parts.push(fm_bool_str(fm_contains(t, n)));
+    line(parts);
+}
+
+fn s0_pure(w: &FmWorld) {
+    str_println(hs("== S0"));
+    s0_ext_case("/a/b.ml");
+    s0_ext_case("a");
+    s0_ext_case(".hidden");
+    s0_ext_case("a.");
+    s0_ext_case("/x/.ml");
+    s0_ext_case("a.tar.gz");
+    s0_ext_case("..");
+    s0_ext_case("/a.b/c");
+    s0_ext_case("/a/b.c/d.e");
+    s0_ext_case("");
+    s0_rep_case("$FILE$FILE", "$FILE", "/f");
+    s0_rep_case("nope", "$FILE", "/f");
+    s0_rep_case("abc", "", "/f");
+    s0_rep_case("aXbXc", "X", "YY");
+    s0_dir_case("/a/b/c");
+    s0_dir_case("/a");
+    s0_dir_case("/");
+    s0_dir_case("a");
+    s0_dir_case("/a/b/");
+    s0_dir_case(".");
+    s0_dir_case("/a//b");
+    s0_contains_case("hello", "ell");
+    s0_contains_case("hello", "");
+    s0_contains_case("hello", "z");
+    s0_contains_case("", "x");
+    s0_int_case("10");
+    s0_int_case("007");
+    s0_int_case("0x3");
+    s0_int_case("0X1f");
+    s0_int_case("abc");
+    s0_int_case("+3");
+    s0_int_case("-2");
+    s0_int_case("1_0");
+    s0_int_case("0b101");
+    s0_int_case("0o17");
+    s0_int_case("9999999999999999999999");
+    s0_int_case("");
+    s0_int_case("3.5");
+    s0_int_case("_3");
+    // find_up order and stop handling.
+    w_file(w, hs("/fix/t.txt"), hs(""));
+    w_file(w, hs("/fix/a/t.txt"), hs(""));
+    w_file(w, hs("/fix/a/b/c/t.txt"), hs(""));
+    let up1: Vec<Str> = fm_find_up(w, hs("/fix/a/b/c"), hs("/fix"), hs("t.txt"));
+    let p1: Vec<Str> = Vec::new();
+    p1.push(hs("up1 ["));
+    p1.push(fm_strs_join(&up1, hs(",")));
+    p1.push(hs("]"));
+    line(p1);
+    let up2: Vec<Str> = fm_find_up(w, hs("/fix/a/b"), hs("/other"), hs("t.txt"));
+    let p2: Vec<Str> = Vec::new();
+    p2.push(hs("up2 ["));
+    p2.push(fm_strs_join(&up2, hs(",")));
+    p2.push(hs("]"));
+    line(p2);
+    let up3: Vec<Str> = fm_find_up(w, hs("/fix/a/b/c"), hs("/fix/a/b/c"), hs("t.txt"));
+    let p3: Vec<Str> = Vec::new();
+    p3.push(hs("up3 ["));
+    p3.push(fm_strs_join(&up3, hs(",")));
+    p3.push(hs("]"));
+    line(p3);
+    w_remove_file(w, hs("/fix/t.txt"));
+    w_remove_file(w, hs("/fix/a/t.txt"));
+    w_remove_file(w, hs("/fix/a/b/c/t.txt"));
+}
+
+fn s0_env(w: &FmWorld) {
+    w_getenv_clear(w);
+    w_getenv(w, hs("PATH"), hs("/fix/pb2"));
+    w_getenv(w, hs("MYVAR"), hs("getv"));
+    let overrides: Vec<FmPair> = Vec::new();
+    overrides.push(FmPair { key: hs("MYVAR"), value: hs("over") });
+    overrides.push(FmPair { key: hs("NEW"), value: hs("1") });
+    let env: Vec<Str> = fm_environment_array(w, &overrides);
+    let i: i64 = 0;
+    while i < len(env) {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(hs("env "));
+        parts.push(env[i]);
+        line(parts);
+        i = i + 1;
+    }
+    let no_over: Vec<FmPair> = Vec::new();
+    let env2: Vec<Str> = fm_environment_array(w, &no_over);
+    let j: i64 = 0;
+    while j < len(env2) {
+        let parts: Vec<Str> = Vec::new();
+        parts.push(hs("env2 "));
+        parts.push(env2[j]);
+        line(parts);
+        j = j + 1;
+    }
+    w_getenv_clear(w);
+    w_getenv(w, hs("PATH"), hs("/fix/pb"));
+}
+
+fn s0_which_case(w: &FmWorld, label: string, command: string) {
+    let c: Str = hs(command);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("which "));
+    parts.push(hs(label));
+    parts.push(hs(" "));
+    parts.push(c);
+    parts.push(hs(" = "));
+    parts.push(opt_str(fm_which(w, bin_path(), c)));
+    line(parts);
+}
+
+fn s0_which(w: &FmWorld) {
+    w_exec(w, hs("/fix/pb/gofmt"));
+    w_exec(w, hs("/fix/bin/zig"));
+    w_exec_facts(w, hs("/fix/pb/mix"), true, false);
+    w_exec(w, hs("/fix/pb2/mix"));
+    w_exec_facts(w, hs("/fix/pb/dircmd"), false, true);
+    w_exec(w, hs("./dotfmt"));
+    w_getenv_clear(w);
+    w_getenv(w, hs("PATH"), hs("/fix/pb:/fix/pb2"));
+    s0_which_case(w, "a", "gofmt");
+    s0_which_case(w, "a", "zig");
+    s0_which_case(w, "a", "mix");
+    s0_which_case(w, "a", "dircmd");
+    s0_which_case(w, "a", "/fix/pb/gofmt");
+    s0_which_case(w, "a", "/fix/nope");
+    s0_which_case(w, "a", "absent");
+    w_getenv_clear(w);
+    w_getenv(w, hs("PATH"), hs(":/fix/pb"));
+    s0_which_case(w, "b", "dotfmt");
+    s0_which_case(w, "b", "gofmt");
+    w_getenv_clear(w);
+    w_getenv(w, hs("PATH"), hs("/fix/pb/"));
+    s0_which_case(w, "c", "gofmt");
+    w_getenv_clear(w);
+    w_getenv(w, hs("Path"), hs("/fix/pb2"));
+    s0_which_case(w, "d", "gofmt");
+    s0_which_case(w, "d", "zig");
+    w_getenv_clear(w);
+    w_getenv(w, hs("PATH"), hs("/fix/pb"));
+    w_remove_exec(w, hs("/fix/pb/gofmt"));
+    w_remove_exec(w, hs("/fix/bin/zig"));
+    w_remove_exec(w, hs("/fix/pb/mix"));
+    w_remove_exec(w, hs("/fix/pb2/mix"));
+    w_remove_exec(w, hs("/fix/pb/dircmd"));
+    w_remove_exec(w, hs("./dotfmt"));
+}
+
+// ---- rich tree shared by S1-S4 ----
+
+fn rich_tree(w: &FmWorld) {
+    w_file(w, hs("/fix/proj/package.json"), hs("{\"dependencies\":{\"oxfmt\":\"1\"},\"devDependencies\":{\"prettier\":\"2\"}}"));
+    w_file(w, hs("/fix/package.json"), hs("{\"devDependencies\":{\"prettier\":\"9\"}}"));
+    w_file(w, hs("/fix/proj/biome.jsonc"), hs("{}"));
+    w_file(w, hs("/fix/.clang-format"), hs(""));
+    w_file(w, hs("/fix/proj/pyproject.toml"), hs("[tool.ruff]\n"));
+    w_file(w, hs("/fix/proj/.ocamlformat"), hs(""));
+    w_file(w, hs("/fix/proj/composer.json"), hs("{\"require-dev\":{\"laravel/pint\":\"^1\"}}"));
+    w_npm(w, hs("prettier"), hs("/fix/npm/prettier"));
+    w_npm(w, hs("oxfmt"), hs("/fix/npm/oxfmt"));
+    w_npm(w, hs("@biomejs/biome"), hs("/fix/npm/biome"));
+    rich_tree_execs(w);
+}
+
+fn rich_tree_execs(w: &FmWorld) {
+    w_exec(w, hs("/fix/pb/gofmt"));
+    w_exec(w, hs("/fix/pb/mix"));
+    w_exec(w, hs("/fix/pb/zig"));
+    w_exec(w, hs("/fix/pb/clang-format"));
+    w_exec(w, hs("/fix/pb/ktlint"));
+    w_exec(w, hs("/fix/pb/ruff"));
+    w_exec(w, hs("/fix/pb/air"));
+    w_exec(w, hs("/fix/pb/uv"));
+    w_exec(w, hs("/fix/pb/rubocop"));
+    w_exec(w, hs("/fix/pb/standardrb"));
+    w_exec(w, hs("/fix/pb/htmlbeautifier"));
+    w_exec(w, hs("/fix/pb/dart"));
+    w_exec(w, hs("/fix/pb/ocamlformat"));
+    w_exec(w, hs("/fix/pb/terraform"));
+    w_exec(w, hs("/fix/pb/latexindent"));
+    w_exec(w, hs("/fix/pb/gleam"));
+    w_exec(w, hs("/fix/pb/shfmt"));
+    w_exec(w, hs("/fix/pb/nixfmt"));
+    w_exec(w, hs("/fix/pb/rustfmt"));
+    w_exec(w, hs("/fix/pb/ormolu"));
+    w_exec(w, hs("/fix/pb/cljfmt"));
+    w_exec(w, hs("/fix/pb/dfmt"));
+    w_exec(w, hs("/fix/pb/myfmt"));
+    w_run(w, dir_path(), strs2("/fix/pb/air", "--help"), 1, 0, hs("R language formatter\nmore\n"));
+    w_run(w, dir_path(), strs3("/fix/pb/uv", "format", "--help"), 1, 0, hs(""));
+}
+
+fn entry_plain(name: string) -> FmEntry {
+    return FmEntry {
+        name: hs(name),
+        has_disabled: false,
+        disabled: false,
+        has_command: false,
+        command: Vec::new(),
+        has_environment: false,
+        environment: Vec::new(),
+        has_extensions: false,
+        extensions: Vec::new(),
+    };
+}
+
+// ---- S1: registry shapes ----
+
+fn s1_registry(w: &FmWorld) {
+    str_println(hs("== S1"));
+    let svc_none: FmService = make_svc(w, fm_config_none());
+    print_registry(w, &svc_none, hs("none"));
+    let svc_false: FmService = make_svc(w, fm_config_bool(false));
+    print_registry(w, &svc_false, hs("false"));
+    let svc_true: FmService = make_svc(w, fm_config_bool(true));
+    print_registry(w, &svc_true, hs("true-bare"));
+    rich_tree(w);
+    s1_entries(w);
+}
+
+fn s1_entries(w: &FmWorld) {
+    let entries: Vec<FmEntry> = Vec::new();
+    let e_gofmt: FmEntry = entry_plain("gofmt");
+    e_gofmt.has_disabled = true;
+    e_gofmt.disabled = true;
+    entries.push(e_gofmt);
+    let e_prettier: FmEntry = entry_plain("prettier");
+    e_prettier.has_command = true;
+    e_prettier.command = strs3("/fix/pb/prettierx", "--write", "$FILE");
+    entries.push(e_prettier);
+    let e_myfmt: FmEntry = entry_plain("myfmt");
+    e_myfmt.has_command = true;
+    e_myfmt.command = strs2("myfmt", "$FILE");
+    e_myfmt.has_extensions = true;
+    e_myfmt.extensions = strs2(".txt", ".md");
+    e_myfmt.has_environment = true;
+    e_myfmt.environment.push(FmPair { key: hs("A"), value: hs("1") });
+    entries.push(e_myfmt);
+    s1_entries_b(w, &entries);
+}
+
+fn s1_entries_b(w: &FmWorld, entries: &Vec<FmEntry>) {
+    let e_ruff: FmEntry = entry_plain("ruff");
+    e_ruff.has_extensions = true;
+    e_ruff.extensions = strs2(".py", ".pyw");
+    entries.push(e_ruff);
+    let e_biome: FmEntry = entry_plain("biome");
+    e_biome.has_environment = true;
+    e_biome.environment.push(FmPair { key: hs("FOO"), value: hs("bar") });
+    e_biome.environment.push(FmPair { key: hs("BUN_BE_BUN"), value: hs("0") });
+    entries.push(e_biome);
+    entries.push(entry_plain("ghost"));
+    let e_zig: FmEntry = entry_plain("zig");
+    e_zig.has_disabled = true;
+    e_zig.disabled = false;
+    entries.push(e_zig);
+    let owned: Vec<FmEntry> = Vec::new();
+    let i: i64 = 0;
+    while i < len(entries) {
+        owned.push(entries[i]);
+        i = i + 1;
+    }
+    let svc_entries: FmService = make_svc(w, fm_config_entries(owned));
+    print_registry(w, &svc_entries, hs("entries"));
+}
+
+// ---- S2: command resolution sweep + variants ----
+
+fn s2_sweep(w: &FmWorld) {
+    str_println(hs("== S2"));
+    let svc: FmService = make_svc(w, fm_config_bool(true));
+    print_registry(w, &svc, hs("rich"));
+    // V1: unparseable nearest package.json aborts npm probes.
+    w_file(w, hs("/fix/proj/package.json"), hs("{bad"));
+    let svc1: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svc1, hs("v1"), hs("prettier"));
+    print_cmd(w, &svc1, hs("v1"), hs("oxfmt"));
+    // V2: nearest package.json without deps falls through.
+    w_file(w, hs("/fix/proj/package.json"), hs("{\"name\":\"x\"}"));
+    let svc2: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svc2, hs("v2"), hs("prettier"));
+    print_cmd(w, &svc2, hs("v2"), hs("oxfmt"));
+    s2_sweep_b(w);
+}
+
+fn s2_sweep_b(w: &FmWorld) {
+    // V3: npm_which misses.
+    w_file(w, hs("/fix/proj/package.json"), hs("{\"dependencies\":{\"oxfmt\":\"1\"},\"devDependencies\":{\"prettier\":\"2\"}}"));
+    w_npm_remove(w, hs("prettier"));
+    let svc3: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svc3, hs("v3"), hs("prettier"));
+    w_npm(w, hs("prettier"), hs("/fix/npm/prettier"));
+    // V4: biome gating.
+    w_remove_file(w, hs("/fix/proj/biome.jsonc"));
+    let svc4: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svc4, hs("v4a"), hs("biome"));
+    w_file(w, hs("/fix/biome.json"), hs("{}"));
+    let svc4b: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svc4b, hs("v4b"), hs("biome"));
+    w_remove_file(w, hs("/fix/biome.json"));
+    w_file(w, hs("/fix/proj/biome.jsonc"), hs("{}"));
+    s2_sweep_c(w);
+}
+
+fn s2_sweep_c(w: &FmWorld) {
+    // V9: clang gating.
+    w_remove_file(w, hs("/fix/.clang-format"));
+    let svc9: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svc9, hs("v9a"), hs("clang-format"));
+    w_file(w, hs("/fix/.clang-format"), hs(""));
+    w_remove_exec(w, hs("/fix/pb/clang-format"));
+    let svc9b: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svc9b, hs("v9b"), hs("clang-format"));
+    w_exec(w, hs("/fix/pb/clang-format"));
+}
+
+fn s2_ruff(w: &FmWorld) {
+    // (a) requirements dependency match.
+    w_file(w, hs("/fix/proj/pyproject.toml"), hs("[build]\n"));
+    w_file(w, hs("/fix/proj/requirements.txt"), hs("ruff==1\n"));
+    let svca: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svca, hs("ruff-a"), hs("ruff"));
+    // (b) config match only.
+    w_remove_file(w, hs("/fix/proj/requirements.txt"));
+    w_file(w, hs("/fix/proj/pyproject.toml"), hs("[tool.ruff]\n"));
+    let svcb: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svcb, hs("ruff-b"), hs("ruff"));
+    // (c) ruff.toml present (empty) matches by name.
+    w_remove_file(w, hs("/fix/proj/pyproject.toml"));
+    w_file(w, hs("/fix/proj/ruff.toml"), hs(""));
+    let svcc: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svcc, hs("ruff-c"), hs("ruff"));
+    // (d) nothing matches.
+    w_remove_file(w, hs("/fix/proj/ruff.toml"));
+    w_file(w, hs("/fix/proj/Pipfile"), hs("source\n"));
+    let svcd: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svcd, hs("ruff-d"), hs("ruff"));
+    // (e) parent requirements match past a plain pyproject.
+    w_remove_file(w, hs("/fix/proj/Pipfile"));
+    w_file(w, hs("/fix/proj/pyproject.toml"), hs("[build]\n"));
+    w_file(w, hs("/fix/requirements.txt"), hs("ruff\n"));
+    let svce: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svce, hs("ruff-e"), hs("ruff"));
+    w_remove_file(w, hs("/fix/requirements.txt"));
+    // (f) ruff executable missing.
+    w_file(w, hs("/fix/proj/pyproject.toml"), hs("[tool.ruff]\n"));
+    w_remove_exec(w, hs("/fix/pb/ruff"));
+    let svcf: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svcf, hs("ruff-f"), hs("ruff"));
+    w_exec(w, hs("/fix/pb/ruff"));
+}
+
+fn s2_air_uv_pint(w: &FmWorld) {
+    w_set_run(w, dir_path(), strs2("/fix/pb/air", "--help"), 1, 0, hs("R language tool\n"));
+    let svca: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svca, hs("air-a"), hs("air"));
+    w_set_run(w, dir_path(), strs2("/fix/pb/air", "--help"), 1, 0, hs("head\nR language formatter\n"));
+    let svcb: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svcb, hs("air-b"), hs("air"));
+    w_set_run(w, dir_path(), strs2("/fix/pb/air", "--help"), 1, 1, hs("R language formatter\n"));
+    let svcc: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svcc, hs("air-c"), hs("air"));
+    w_set_run(w, dir_path(), strs2("/fix/pb/air", "--help"), 2, 0, hs("R language formatter\n"));
+    let svcd: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svcd, hs("air-d"), hs("air"));
+    w_set_run(w, dir_path(), strs2("/fix/pb/air", "--help"), 1, 0, hs("R language formatter\nmore\n"));
+    w_set_run(w, dir_path(), strs3("/fix/pb/uv", "format", "--help"), 1, 1, hs(""));
+    let svce: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svce, hs("uv-a"), hs("uv"));
+    w_set_run(w, dir_path(), strs3("/fix/pb/uv", "format", "--help"), 1, 0, hs(""));
+    // pint variants.
+    w_file(w, hs("/fix/composer.json"), hs("{\"require\":{\"laravel/pint\":\"1\"}}"));
+    w_file(w, hs("/fix/proj/composer.json"), hs("{bad"));
+    let svcp1: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svcp1, hs("pint-a"), hs("pint"));
+    w_file(w, hs("/fix/proj/composer.json"), hs("{}"));
+    let svcp2: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svcp2, hs("pint-b"), hs("pint"));
+    w_file(w, hs("/fix/proj/composer.json"), hs("{\"require\":{\"laravel/pint\":\"1\"}}"));
+    let svcp3: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svcp3, hs("pint-c"), hs("pint"));
+    w_remove_file(w, hs("/fix/composer.json"));
+    w_file(w, hs("/fix/proj/composer.json"), hs("{\"require-dev\":{\"laravel/pint\":\"^1\"}}"));
+}
+
+fn s2_cache(w: &FmWorld) {
+    w_remove_exec(w, hs("/fix/pb/mix"));
+    let svc: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svc, hs("cache-a"), hs("mix"));
+    w_exec(w, hs("/fix/pb/mix"));
+    print_cmd(w, &svc, hs("cache-b"), hs("mix"));
+    print_cmd(w, &svc, hs("cache-c"), hs("gofmt"));
+    w_remove_exec(w, hs("/fix/pb/gofmt"));
+    print_cmd(w, &svc, hs("cache-d"), hs("gofmt"));
+    w_exec(w, hs("/fix/pb/gofmt"));
+}
+
+// ---- S3: file() ----
+
+fn s3_file(w: &FmWorld) {
+    str_println(hs("== S3"));
+    let svc: FmService = make_svc(w, fm_config_bool(true));
+    w_run(w, dir_path(), strs3("/fix/pb/gofmt", "-w", "/fix/proj/a.go"), 1, 0, hs(""));
+    print_file(w, &svc, hs("go"), true, hs("/fix/proj/a.go"));
+    // py: ruff fails, uv wins.
+    w_run(w, dir_path(), strs3("/fix/pb/ruff", "format", "/fix/proj/a.py"), 1, 1, hs(""));
+    w_run(w, dir_path(), strs4("/fix/pb/uv", "format", "--", "/fix/proj/a.py"), 1, 0, hs(""));
+    print_file(w, &svc, hs("py"), true, hs("/fix/proj/a.py"));
+    // py: ruff signaled (silent), uv exits 3.
+    w_set_run(w, dir_path(), strs3("/fix/pb/ruff", "format", "/fix/proj/a.py"), 2, 0, hs(""));
+    w_set_run(w, dir_path(), strs4("/fix/pb/uv", "format", "--", "/fix/proj/a.py"), 1, 3, hs(""));
+    print_file(w, &svc, hs("py-sig"), true, hs("/fix/proj/a.py"));
+    w_set_run(w, dir_path(), strs3("/fix/pb/ruff", "format", "/fix/proj/a.py"), 1, 1, hs(""));
+    w_set_run(w, dir_path(), strs4("/fix/pb/uv", "format", "--", "/fix/proj/a.py"), 1, 0, hs(""));
+    // rb: rubocop fails, standardrb wins.
+    w_run(w, dir_path(), strs3("/fix/pb/rubocop", "--autocorrect", "/fix/proj/a.rb"), 1, 2, hs(""));
+    w_run(w, dir_path(), strs3("/fix/pb/standardrb", "--fix", "/fix/proj/a.rb"), 1, 0, hs(""));
+    print_file(w, &svc, hs("rb"), true, hs("/fix/proj/a.rb"));
+    s3_file_b(w, &svc);
+}
+
+fn s3_file_b(w: &FmWorld, svc: &FmService) {
+    // non-local, unknown extension, dotfile, case.
+    print_file(w, svc, hs("remote"), false, hs("/fix/proj/a.go"));
+    print_file(w, svc, hs("xyz"), true, hs("/fix/proj/a.xyz"));
+    print_file(w, svc, hs("dotfile"), true, hs("/fix/proj/.ml"));
+    print_file(w, svc, hs("upper"), true, hs("/fix/proj/a.ML"));
+    w_run(w, dir_path(), strs3("/fix/pb/ocamlformat", "-i", "/fix/proj/a.ml"), 1, 0, hs(""));
+    print_file(w, svc, hs("ml"), true, hs("/fix/proj/a.ml"));
+    // pint runs relative to the location directory.
+    w_run(w, dir_path(), strs2("./vendor/bin/pint", "/fix/proj/a.php"), 1, 0, hs(""));
+    print_file(w, svc, hs("php"), true, hs("/fix/proj/a.php"));
+    // gofmt outcome flips between calls (no result caching).
+    w_set_run(w, dir_path(), strs3("/fix/pb/gofmt", "-w", "/fix/proj/a.go"), 1, 1, hs(""));
+    print_file(w, svc, hs("go-again"), true, hs("/fix/proj/a.go"));
+    w_set_run(w, dir_path(), strs3("/fix/pb/gofmt", "-w", "/fix/proj/a.go"), 1, 0, hs(""));
+}
+
+fn s3_custom(w: &FmWorld) {
+    let entries: Vec<FmEntry> = Vec::new();
+    let e_myfmt: FmEntry = entry_plain("myfmt");
+    e_myfmt.has_command = true;
+    e_myfmt.command = strs3("myfmt", "--file=$FILE", "$FILE$FILE");
+    e_myfmt.has_extensions = true;
+    e_myfmt.extensions = strs2(".txt", ".md");
+    entries.push(e_myfmt);
+    let e_nope: FmEntry = entry_plain("nopefmt");
+    e_nope.has_command = true;
+    e_nope.command = strs2("/fix/nope/fmt", "$FILE");
+    e_nope.has_extensions = true;
+    e_nope.extensions = strs2(".zz", ".zz2");
+    entries.push(e_nope);
+    let svc: FmService = make_svc(w, fm_config_entries(entries));
+    w_run(w, dir_path(), strs3("myfmt", "--file=/fix/proj/a.txt", "/fix/proj/a.txt$FILE"), 1, 0, hs(""));
+    print_file(w, &svc, hs("txt"), true, hs("/fix/proj/a.txt"));
+    w_run(w, dir_path(), strs2("/fix/nope/fmt", "/fix/proj/a.zz"), 1, 127, hs(""));
+    print_file(w, &svc, hs("zz"), true, hs("/fix/proj/a.zz"));
+}
+
+fn s3_env_capture(w: &FmWorld) {
+    // prettier via npm table; the run records its env.
+    // oxfmt also matches .js and fails first.
+    w_run(w, dir_path(), strs2("/fix/npm/oxfmt", "/fix/proj/a.js"), 1, 1, hs(""));
+    let svc: FmService = make_svc(w, fm_config_bool(true));
+    let command: Vec<Str> = strs3("/fix/npm/prettier", "--write", "/fix/proj/a.js");
+    let keys: Vec<Str> = Vec::new();
+    keys.push(hs("BUN_BE_BUN"));
+    keys.push(hs("MYVAR"));
+    keys.push(hs("FOO"));
+    keys.push(hs("NOPE"));
+    w.runs.push(FmRun {
+        key: fm_run_key(dir_path(), &command),
+        kind: 1,
+        code: 0,
+        output: hs(""),
+        effects: Vec::new(),
+        dir_effects: Vec::new(),
+        env_capture: true,
+        env_keys: keys,
+        env_file: hs("envseen.txt"),
+    });
+    w_getenv_clear(w);
+    w_getenv(w, hs("PATH"), hs("/fix/pb"));
+    w_getenv(w, hs("MYVAR"), hs("getv"));
+    print_file(w, &svc, hs("js"), true, hs("/fix/proj/a.js"));
+    let seen: Str = fm_read_text_or_empty(w, hs("/fix/proj/envseen.txt"));
+    // flatten newlines for one-line printing
+    let flat: Str = seen;
+    let guard: i64 = 0;
+    while fm_contains(flat, hs("\n")) && guard < 10 {
+        flat = fm_replace_first(flat, hs("\n"), hs(","));
+        guard = guard + 1;
+    }
+    let parts2: Vec<Str> = Vec::new();
+    parts2.push(hs("envseen js ["));
+    parts2.push(flat);
+    parts2.push(hs("]"));
+    line(parts2);
+    // configured environment overrides reach the process.
+    let entries: Vec<FmEntry> = Vec::new();
+    let e_prettier: FmEntry = entry_plain("prettier");
+    e_prettier.has_environment = true;
+    e_prettier.environment.push(FmPair { key: hs("FOO"), value: hs("bar") });
+    e_prettier.environment.push(FmPair { key: hs("BUN_BE_BUN"), value: hs("0") });
+    entries.push(e_prettier);
+    let svc2: FmService = make_svc(w, fm_config_entries(entries));
+    print_file(w, &svc2, hs("js2"), true, hs("/fix/proj/a.js"));
+    let seen2: Str = fm_read_text_or_empty(w, hs("/fix/proj/envseen.txt"));
+    let flat2: Str = seen2;
+    let guard2: i64 = 0;
+    while fm_contains(flat2, hs("\n")) && guard2 < 10 {
+        flat2 = fm_replace_first(flat2, hs("\n"), hs(","));
+        guard2 = guard2 + 1;
+    }
+    let parts3: Vec<Str> = Vec::new();
+    parts3.push(hs("envseen js2 ["));
+    parts3.push(flat2);
+    parts3.push(hs("]"));
+    line(parts3);
+    w_getenv_clear(w);
+    w_getenv(w, hs("PATH"), hs("/fix/pb"));
+}
+
+// ---- S4: transforms / reload / set_configured ----
+
+fn tr_set(name: string, extensions: Vec<Str>, command: Vec<Str>) -> FmTrOp {
+    return FmTrOp {
+        kind: 0,
+        name: hs(name),
+        environment: Vec::new(),
+        extensions: extensions,
+        probe: FmProbe::Const(true, command),
+    };
+}
+
+fn tr_remove(name: string) -> FmTrOp {
+    return FmTrOp {
+        kind: 1,
+        name: hs(name),
+        environment: Vec::new(),
+        extensions: Vec::new(),
+        probe: FmProbe::Const(false, Vec::new()),
+    };
+}
+
+fn s4_transforms(w: &FmWorld) {
+    str_println(hs("== S4"));
+    let svc: FmService = make_svc(w, fm_config_bool(true));
+    let ops: Vec<FmTrOp> = Vec::new();
+    ops.push(tr_set("zeta", strs2(".zeta", ".z"), strs2("zeta", "$FILE")));
+    ops.push(tr_remove("zig"));
+    ops.push(tr_set("gofmt", strs2(".go", ".gofmt"), strs2("gofmt2", "$FILE")));
+    fm_transform(w, &svc, FmTransform { ops: ops });
+    print_names(&svc, hs("t1"));
+    print_cmd(w, &svc, hs("t1"), hs("zeta"));
+    print_cmd(w, &svc, hs("t1"), hs("gofmt"));
+    print_cmd(w, &svc, hs("t1"), hs("zig"));
+    w_run(w, dir_path(), strs2("zeta", "/fix/proj/a.zeta"), 1, 0, hs(""));
+    print_file(w, &svc, hs("zeta"), true, hs("/fix/proj/a.zeta"));
+    w_run(w, dir_path(), strs2("gofmt2", "/fix/proj/a.go"), 1, 0, hs(""));
+    print_file(w, &svc, hs("go2"), true, hs("/fix/proj/a.go"));
+    s4_b(w, &svc);
+}
+
+fn s4_b(w: &FmWorld, svc: &FmService) {
+    // cache survives exec removal until reload.
+    print_cmd(w, svc, hs("t2"), hs("mix"));
+    w_remove_exec(w, hs("/fix/pb/mix"));
+    print_cmd(w, svc, hs("t3"), hs("mix"));
+    fm_set_configured(w, svc, fm_config_bool(true));
+    print_names(svc, hs("t4"));
+    print_cmd(w, svc, hs("t4"), hs("mix"));
+    w_exec(w, hs("/fix/pb/mix"));
+    // configured disable is overridden by the transform.
+    let entries: Vec<FmEntry> = Vec::new();
+    let e_gofmt: FmEntry = entry_plain("gofmt");
+    e_gofmt.has_disabled = true;
+    e_gofmt.disabled = true;
+    entries.push(e_gofmt);
+    fm_set_configured(w, svc, fm_config_entries(entries));
+    print_names(svc, hs("t5"));
+    print_cmd(w, svc, hs("t5"), hs("gofmt"));
+    // no configuration: transforms alone populate.
+    fm_set_configured(w, svc, fm_config_none());
+    print_names(svc, hs("t6"));
+    // a second transform registered later applies after.
+    let ops2: Vec<FmTrOp> = Vec::new();
+    ops2.push(tr_remove("zeta"));
+    ops2.push(tr_set("late", strs2(".late", ".l"), strs2("late", "$FILE")));
+    fm_transform(w, svc, FmTransform { ops: ops2 });
+    print_names(svc, hs("t7"));
+    fm_set_configured(w, svc, fm_config_bool(true));
+    print_names(svc, hs("t8"));
+}
+
+// ---- S5: npm default resolver ----
+
+fn npm_case(w: &FmWorld, label: string, package: string) {
+    let pkg: Str = hs(package);
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("npm "));
+    parts.push(hs(label));
+    parts.push(hs(" "));
+    parts.push(pkg);
+    parts.push(hs(" = "));
+    parts.push(opt_str(fm_npm_which_default(w, cache_path(), bin_path(), pkg)));
+    line(parts);
+}
+
+fn npm_root(package: string) -> Str {
+    return fm_join(fm_join(cache_path(), hs("npm")), fm_npm_cache_key(hs(package)));
+}
+
+fn npm_gen_dir(package: string, generation: string) -> Str {
+    return fm_join(npm_root(package), hs(generation));
+}
+
+fn npm_bin_dir(package: string, generation: string) -> Str {
+    return fm_join(fm_join(npm_gen_dir(package, generation), hs("node_modules")), hs(".bin"));
+}
+
+fn npm_manifest(package: string, generation: string) -> Str {
+    let pkg: Str = hs(package);
+    let root: Str = fm_join(fm_join(cache_path(), hs("npm")), fm_npm_cache_key(pkg));
+    let gen_dir: Str = fm_join(root, hs(generation));
+    return fm_join(
+        fm_join(fm_join(gen_dir, hs("node_modules")), pkg),
+        hs("package.json")
+    );
+}
+
+fn w_dir_entries(w: &FmWorld, path: Str, entries: Vec<Str>) {
+    fm_add_dir(w, path);
+    let index: i64 = fm_dir_index(w, path);
+    let i: i64 = 0;
+    while i < len(entries) {
+        w.dirs[index].entries.push(entries[i]);
+        i = i + 1;
+    }
+}
+
+fn npm_install_run(w: &FmWorld, package: string, directory: Str, code: i64) {
+    let pkg: Str = hs(package);
+    let command: Vec<Str> = fm_npm_install_command(hs("/fix/pb/npm"), directory, pkg);
+    let bin_dir: Str = fm_join(fm_join(directory, hs("node_modules")), hs(".bin"));
+    let dir_effects: Vec<FmFile> = Vec::new();
+    if code == 0 {
+        dir_effects.push(FmFile { path: bin_dir, text: pkg });
+    };
+    w.runs.push(FmRun {
+        key: fm_run_key(directory, &command),
+        kind: 1,
+        code: code,
+        output: hs(""),
+        effects: Vec::new(),
+        dir_effects: dir_effects,
+        env_capture: false,
+        env_keys: Vec::new(),
+        env_file: hs(""),
+    });
+}
+
+fn s5_npm(w: &FmWorld) {
+    str_println(hs("== S5"));
+    w.use_npm_default = true;
+    w_exec(w, hs("/fix/pb/npm"));
+    // N1: latest numeric generation wins (10 over 2).
+    w_dir_entries(w, npm_root("prettier"), strs4("1", "2", "10", "abc"));
+    w_dir_entries(w, npm_bin_dir("prettier", "2"), strs2("prettier", "x"));
+    w_dir_entries(w, npm_bin_dir("prettier", "10"), strs1("prettier"));
+    let svc: FmService = make_svc(w, fm_config_bool(true));
+    npm_case(w, "n1", "prettier");
+    // N13: single .bin entry wins over a manifest bin object.
+    w_file(w, npm_manifest("prettier", "10"), hs("{\"bin\":{\"other\":\"x\"}}"));
+    npm_case(w, "n13", "prettier");
+    // N2: bin object with the unscoped key.
+    w_dir_entries(w, npm_root("oxfmt"), strs1("2"));
+    w_dir_entries(w, npm_bin_dir("oxfmt", "2"), strs2("aaa", "bbb"));
+    w_file(w, npm_manifest("oxfmt", "2"), hs("{\"bin\":{\"other\":\"x\",\"oxfmt\":\"y\"}}"));
+    npm_case(w, "n2", "oxfmt");
+    // N3: bin object without the unscoped key -> first key.
+    w_file(w, npm_manifest("oxfmt", "2"), hs("{\"bin\":{\"zzz\":\"x\",\"aaa\":\"y\"}}"));
+    npm_case(w, "n3", "oxfmt");
+    // N4: bin string -> unscoped name.
+    w_file(w, npm_manifest("oxfmt", "2"), hs("{\"bin\":\"bin/cli.js\"}"));
+    npm_case(w, "n4", "oxfmt");
+    s5_b(w);
+}
+
+fn s5_b(w: &FmWorld) {
+    // N5: manifest missing -> head of readdir (hd_order).
+    w_dir_entries(w, npm_root("hdpkg"), strs1("1"));
+    w_dir_entries(w, npm_bin_dir("hdpkg", "1"), hd_entries());
+    npm_case(w, "n5", "hdpkg");
+    // N6: manifest unparseable -> head of readdir.
+    w_dir_entries(w, npm_root("hdpkg2"), strs1("1"));
+    w_dir_entries(w, npm_bin_dir("hdpkg2", "1"), hd_entries2());
+    w_file(w, npm_manifest("hdpkg2", "1"), hs("{bad"));
+    npm_case(w, "n6", "hdpkg2");
+    // N7: scoped package, bin object and bin string.
+    w_dir_entries(w, npm_root("@biomejs/biome"), strs1("1"));
+    w_dir_entries(w, npm_bin_dir("@biomejs/biome", "1"), strs2("biome", "other"));
+    w_file(w, npm_manifest("@biomejs/biome", "1"), hs("{\"bin\":{\"biome\":\"x\"}}"));
+    npm_case(w, "n7a", "@biomejs/biome");
+    w_file(w, npm_manifest("@biomejs/biome", "1"), hs("{\"bin\":\"cli.js\"}"));
+    npm_case(w, "n7b", "@biomejs/biome");
+    s5_c(w);
+}
+
+fn s5_c(w: &FmWorld) {
+    // N8: install on a cache miss.
+    npm_install_run(w, "newpkg", npm_gen_dir("newpkg", "1"), 0);
+    npm_case(w, "n8", "newpkg");
+    let manifest_text: Str = fm_read_text_or_empty(w, fm_join(npm_gen_dir("newpkg", "1"), hs("package.json")));
+    let mp: Vec<Str> = Vec::new();
+    mp.push(hs("manifest newpkg ["));
+    mp.push(fm_replace_first(manifest_text, hs("\n"), hs("")));
+    mp.push(hs("]"));
+    line(mp);
+    // N9: install fails.
+    npm_install_run(w, "failpkg", npm_gen_dir("failpkg", "1"), 1);
+    npm_case(w, "n9", "failpkg");
+    s5_d(w);
+}
+
+fn s5_d(w: &FmWorld) {
+    // N11: hex generation 0x3 -> root/3 (missing) -> install.
+    w_dir_entries(w, npm_root("hexpkg"), strs2("2", "0x3"));
+    w_dir_entries(w, npm_bin_dir("hexpkg", "0x3"), strs1("hexbin"));
+    w_dir_entries(w, npm_bin_dir("hexpkg", "2"), strs1("hexpkg"));
+    npm_install_run(w, "hexpkg", npm_gen_dir("hexpkg", "3"), 0);
+    npm_case(w, "n11", "hexpkg");
+    // N12: 007 -> root/7 (missing) -> install.
+    w_dir_entries(w, npm_root("zpkg"), strs2("007", "5"));
+    w_dir_entries(w, npm_bin_dir("zpkg", "007"), strs1("zpkg"));
+    w_dir_entries(w, npm_bin_dir("zpkg", "5"), strs1("zpkg"));
+    npm_install_run(w, "zpkg", npm_gen_dir("zpkg", "7"), 0);
+    npm_case(w, "n12", "zpkg");
+    // N10: npm executable missing.
+    w_remove_exec(w, hs("/fix/pb/npm"));
+    npm_case(w, "n10", "neverpkg");
+    w_exec(w, hs("/fix/pb/npm"));
+    // service-level: default npm_which feeds the probes.
+    let svc2: FmService = make_svc(w, fm_config_bool(true));
+    print_cmd(w, &svc2, hs("svc"), hs("prettier"));
+    print_cmd(w, &svc2, hs("svc"), hs("biome"));
+    w.use_npm_default = false;
+}
+
+// ---- S6: defaults / of_config ----
+
+fn s6_defaults(w: &FmWorld) {
+    str_println(hs("== S6"));
+    let svc: FmService = fm_create_defaults(w, dir_path(), tree_path(), fm_config_bool(true));
+    let parts: Vec<Str> = Vec::new();
+    parts.push(hs("defaults cache="));
+    parts.push(svc.cache_dir);
+    parts.push(hs(" bin="));
+    parts.push(svc.bin);
+    line(parts);
+    w.process_env_raw.push(hs("XDG_CACHE_HOME=/fix/xdg"));
+    let svc2: FmService = fm_create_defaults(w, dir_path(), tree_path(), fm_config_bool(true));
+    let parts2: Vec<Str> = Vec::new();
+    parts2.push(hs("xdg cache="));
+    parts2.push(svc2.cache_dir);
+    parts2.push(hs(" bin="));
+    parts2.push(svc2.bin);
+    line(parts2);
+    let config: FmConfig = FmConfig { formatter: fm_config_bool(true) };
+    let svc3: FmService = fm_of_config(w, dir_path(), tree_path(), &config);
+    let parts3: Vec<Str> = Vec::new();
+    parts3.push(hs("of_config n="));
+    parts3.push(fm_i64_str(len(svc3.formatters)));
+    parts3.push(hs(" first="));
+    parts3.push(svc3.formatters[0].name);
+    parts3.push(hs(" last="));
+    parts3.push(svc3.formatters[len(svc3.formatters) - 1].name);
+    line(parts3);
+    let config2: FmConfig = FmConfig { formatter: fm_config_none() };
+    let svc4: FmService = fm_of_config(w, dir_path(), tree_path(), &config2);
+    let parts4: Vec<Str> = Vec::new();
+    parts4.push(hs("of_config none n="));
+    parts4.push(fm_i64_str(len(svc4.formatters)));
+    line(parts4);
+}
+
+fn main() {
+    let w: FmWorld = fm_world_make();
+    base_world(&w);
+    s0_pure(&w);
+    s0_env(&w);
+    s0_which(&w);
+    s1_registry(&w);
+    s2_sweep(&w);
+    s2_ruff(&w);
+    s2_air_uv_pint(&w);
+    s2_cache(&w);
+    s3_file(&w);
+    s3_custom(&w);
+    s3_env_capture(&w);
+    s4_transforms(&w);
+    s5_npm(&w);
+    s6_defaults(&w);
+    str_println(hs("DONE"));
+}
