@@ -1,0 +1,2113 @@
+// Responses_ws -- SLA port of lib/responses_ws.ml
+// (batch AC draft, helping xiaomao; baseline d93bb21).
+//
+// Pure logic is ported in full: websocket URL swap, channel
+// message shaping, continuation checkpoints (canonical /
+// comparable / invariant / incremental / create), and the
+// observer state machine. The sqrequest host pool becomes an
+// explicit two-phase state machine (GAPS.md G10/G11): pool,
+// counters, stream-failure counts, host buffer/pending lines
+// and checkpoints are values the host threads through step
+// functions; each step mutates pool/host/observer in place
+// (mirroring the OCaml mutable records and pool globals),
+// appends the events to deliver to the on_event callback, and
+// returns the next action plus any payload frame to deliver
+// to on_payload. Nothing is fabricated: the host surfaces
+// that cannot exist in the SLA subset are panic trap stubs at
+// the end of this file --
+//   rw_host_sqrequest_find_stub  (Sqrequest.find: PATH lookup)
+//   rw_host_spawn_stub           (Unix.create_process + init)
+//   rw_host_write_line_stub      (Unix.write to host stdin)
+//   rw_host_read_line_stub       (select/read/deadline loop,
+//                                 Provider_transport.interrupted)
+//   rw_host_close_stub           (close line, fd close, waitpid)
+//   rw_host_session_lock_stub    (per-session Mutex queue)
+//   rw_host_on_event_stub        (on_event callback dispatch)
+// The on_handshake/on_send/on_receive/on_payload callbacks are
+// two-phase data: preflight returns url/headers for the
+// handshake hook (affinity is recomputed with rw_affinity
+// after it), attempt_start returns the frame for on_send,
+// frame_step takes the post-on_receive line and returns the
+// payload frame to hand to on_payload. Auth header derivation
+// (Provider_transport.auth_headers) is pure and ported as
+// rw_auth_headers; RwError mirrors Provider_transport.error
+// minus the http context record (never set by this module).
+// Clock reads are injected as now_ms / opened_at_ms (the OCaml
+// opened_at is gettimeofday seconds; age compares in ms).
+// close_all in OCaml folds a Hashtbl (order unspecified);
+// rw_close_all closes in slot order and says so. Aggregate
+// parameters are borrowed (&) throughout: by-value copies of
+// pool/observer/JsonT blow the frontend fn-size guard.
+@import "../../str_util/src/str_util.sla"
+@import "../../json/src/json.sla"
+
+// ---------- small string helpers ----------
+
+fn rw_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn rw_cat(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn rw_cat3(a: Str, b: Str, c: Str) -> Str {
+    return str_cat(str_cat(a, b), c);
+}
+
+fn rw_is_trim_byte(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 12;
+}
+
+// String.trim.
+fn rw_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && rw_is_trim_byte(str_byte(s, lo)) {
+        lo = lo + 1;
+    }
+    let hi: u64 = s.len;
+    while hi > lo && rw_is_trim_byte(str_byte(s, hi - 1)) {
+        hi = hi - 1;
+    }
+    return str_sub(s, lo, hi - lo);
+}
+
+fn rw_lower_byte(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32; };
+    return b;
+}
+
+// String.lowercase_ascii.
+fn rw_lowercase(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        out.push(rw_lower_byte(str_byte(s, i)) as u8);
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+// Byte-wise String.compare (negative / zero / positive).
+fn rw_string_compare(a: Str, b: Str) -> i64 {
+    let n: u64 = a.len;
+    if b.len < n { n = b.len; };
+    let i: u64 = 0;
+    let result: i64 = 0;
+    let done: bool = false;
+    while i < n && !done {
+        let ba: i64 = str_byte(a, i);
+        let bb: i64 = str_byte(b, i);
+        if ba != bb {
+            if ba < bb { result = 0 - 1; } else { result = 1; };
+            done = true;
+        };
+        i = i + 1;
+    }
+    if done { return result; };
+    if a.len < b.len { return 0 - 1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}
+
+fn rw_starts_with(prefix: Str, s: Str) -> bool {
+    if s.len < prefix.len { return false; };
+    let i: u64 = 0;
+    while i < prefix.len {
+        if str_byte(s, i) != str_byte(prefix, i) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// (string * string) pair: headers, event attributes.
+struct RwPair {
+    key: Str,
+    value: Str,
+}
+
+fn rw_pair(key: string, value: string) -> RwPair {
+    return RwPair { key: rw_s(key), value: rw_s(value) };
+}
+
+fn rw_pair_of(key: Str, value: Str) -> RwPair {
+    return RwPair { key: key, value: value };
+}
+
+// ---------- Provider_transport.error / auth (pure faces) ----------
+
+struct RwError {
+    message: Str,
+    problem: Str,
+    status: Option<i64>,
+    code: Option<Str>,
+    retry_after_ms: Option<i64>,
+    retryable: bool,
+    scope: Option<Str>,
+    timeout_ms: Option<i64>,
+    headers: Vec<RwPair>,
+    body: Option<Str>,
+    cause: Option<Str>,
+    delivery: Option<Str>,
+    operation: Option<Str>,
+}
+
+// Provider_transport.make_error with all optional arguments at
+// their defaults; callers set the fields they pass.
+fn rw_make_error(message: Str, problem: Str) -> RwError {
+    return RwError {
+        message: message,
+        problem: problem,
+        status: None,
+        code: None,
+        retry_after_ms: None,
+        retryable: false,
+        scope: None,
+        timeout_ms: None,
+        headers: Vec::new(),
+        body: None,
+        cause: None,
+        delivery: None,
+        operation: None,
+    };
+}
+
+struct RwErrorBox {
+    error: RwError,
+}
+
+fn rw_error_box() -> RwErrorBox {
+    return RwErrorBox { error: rw_make_error(rw_s(""), rw_s("")) };
+}
+
+struct RwApiKey {
+    header: Str,
+    prefix: Str,
+    key: Str,
+}
+
+enum RwAuth {
+    RwNoAuth,
+    RwBearer(Str),
+    RwHeader(RwPair),
+    RwApiKeyAuth(RwApiKey),
+}
+
+// Provider_transport.set_header: drop same-name (ASCII
+// case-insensitive) headers, append the new one.
+fn rw_set_header(headers: Vec<RwPair>, name: Str, value: Str) -> Vec<RwPair> {
+    let lower: Str = rw_lowercase(name);
+    let out: Vec<RwPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        if !str_equal(rw_lowercase(headers[i].key), lower) {
+            out.push(headers[i]);
+        };
+        i = i + 1;
+    }
+    out.push(rw_pair_of(name, value));
+    return out;
+}
+
+fn rw_auth_secret_error(key: Str) -> Option<RwError> {
+    if key.len == 0 {
+        let error: RwError = rw_make_error(
+            rw_s("Missing auth credential: apiKey"), rw_s("auth")
+        );
+        error.delivery = Some(rw_s("not-sent"));
+        error.operation = Some(rw_s("request"));
+        return Some(error);
+    };
+    if str_equal(key, rw_s("<redacted>")) {
+        let error: RwError = rw_make_error(
+            rw_s("The API key is the \"<redacted>\" placeholder a printed key leaves"),
+            rw_s("auth")
+        );
+        error.delivery = Some(rw_s("not-sent"));
+        error.operation = Some(rw_s("request"));
+        return Some(error);
+    };
+    return None;
+}
+
+fn rw_auth_apply(
+    headers: Vec<RwPair>,
+    name: Str,
+    value: Str,
+    key: Str
+) -> Result<Vec<RwPair>, RwError> {
+    match rw_auth_secret_error(key) {
+        Some(error) => { return Err(error); },
+        None => { return Ok(rw_set_header(headers, name, value)); }
+    };
+}
+
+// Provider_transport.auth_headers.
+fn rw_auth_headers(
+    headers: Vec<RwPair>,
+    auth: RwAuth
+) -> Result<Vec<RwPair>, RwError> {
+    return match auth {
+        RwAuth::RwNoAuth => { Ok(headers) },
+        RwAuth::RwBearer(key) => {
+            rw_auth_apply(headers, rw_s("authorization"), rw_cat(rw_s("Bearer "), key), key)
+        },
+        RwAuth::RwHeader(pair) => {
+            rw_auth_apply(headers, pair.key, pair.value, pair.value)
+        },
+        RwAuth::RwApiKeyAuth(api_key) => {
+            rw_auth_apply(
+                headers, api_key.header,
+                rw_cat(api_key.prefix, api_key.key), api_key.key
+            )
+        }
+    };
+}
+
+// ---------- channel message / URL ----------
+
+fn rw_protocol() -> Str {
+    return rw_s("open-responses.websocket.v1");
+}
+
+fn rw_swap_prefix(url: Str, prefix: Str, replacement: Str) -> Option<Str> {
+    if rw_starts_with(prefix, url) {
+        return Some(rw_cat(
+            replacement,
+            str_sub(url, prefix.len, url.len - prefix.len)
+        ));
+    };
+    return None;
+}
+
+fn rw_to_websocket_url(url: Str) -> Option<Str> {
+    match rw_swap_prefix(url, rw_s("https://"), rw_s("wss://")) {
+        Some(value) => { return Some(value); },
+        None => { return rw_swap_prefix(url, rw_s("http://"), rw_s("ws://")); }
+    };
+}
+
+// Json.parse: Ok value / Error _. The json crate parser
+// returns Option; the error detail is discarded by every
+// caller in this module, exactly as in the OCaml.
+fn rw_json_parse(body: Str) -> Option<JsonT> {
+    return jsonm_parse(body);
+}
+
+fn rw_is_object(value: &JsonT) -> bool {
+    return match value {
+        JsonT::JObject(fields) => { true },
+        _ => { false }
+    };
+}
+
+// Object fields, cloned; empty for non-objects (callers check
+// rw_is_object first where the distinction matters).
+fn rw_object_fields(value: &JsonT) -> Vec<JsonTField> {
+    return match value {
+        JsonT::JObject(fields) => { json_t_clone_fields(&fields) },
+        _ => { Vec::new() }
+    };
+}
+
+// channel message(): strip stream/stream_options/background,
+// tag response.create. Body must be a JSON object.
+fn rw_channel_message(body: Str) -> Result<JsonT, Str> {
+    match rw_json_parse(body) {
+        Some(value) => {
+            if rw_is_object(&value) {
+                let fields: Vec<JsonTField> = rw_object_fields(&value);
+                let out: Vec<JsonTField> = Vec::new();
+                out.push(JsonTField {
+                    key: rw_s("type"),
+                    value: JsonT::JString(rw_s("response.create")),
+                });
+                let i: i64 = 0;
+                while i < len(fields) {
+                    let name: Str = fields[i].key;
+                    if !str_equal(name, rw_s("stream"))
+                        && !str_equal(name, rw_s("stream_options"))
+                        && !str_equal(name, rw_s("background")) {
+                        out.push(fields[i]);
+                    };
+                    i = i + 1;
+                }
+                return Ok(JsonT::JObject(out));
+            };
+        },
+        None => {}
+    };
+    return Err(rw_s("Open Responses WebSocket body must be a JSON object"));
+}
+
+// field: List.assoc_opt over Object fields (first match).
+fn rw_field(name: Str, json: &JsonT) -> Option<JsonT> {
+    return json_find(name, json);
+}
+
+fn rw_string_field(name: Str, json: &JsonT) -> Option<Str> {
+    match rw_field(name, json) {
+        Some(value) => {
+            match value {
+                JsonT::JString(s) => { return Some(s); },
+                _ => { return None; }
+            };
+        },
+        None => { return None; }
+    };
+}
+
+fn rw_field_or_null(name: Str, json: &JsonT) -> JsonT {
+    match rw_field(name, json) {
+        Some(value) => { return value; },
+        None => { return JsonT::JNull; }
+    };
+}
+
+// Field push helpers: one shared JsonT copy site instead of
+// inlining the aggregate copy at every construction.
+fn rw_push_field(fields: &Vec<JsonTField>, key: Str, value: &JsonT) {
+    fields.push(JsonTField { key: key, value: json_t_clone(value) });
+}
+
+fn rw_push_string_field(fields: &Vec<JsonTField>, key: string, value: string) {
+    fields.push(JsonTField {
+        key: rw_s(key),
+        value: JsonT::JString(rw_s(value)),
+    });
+}
+
+// ---------- continuation checkpoint ----------
+
+struct RwCheckpoint {
+    response_id: Str,
+    request: JsonT,
+    output: Vec<JsonT>,
+}
+
+// Box for returning a JsonT through a borrowed parameter
+// (by-value JsonT returns blow the fn-size guard).
+struct RwJsonBox {
+    value: JsonT,
+}
+
+fn rw_json_box() -> RwJsonBox {
+    return RwJsonBox { value: JsonT::JNull };
+}
+
+fn rw_checkpoint_clone(checkpoint: &RwCheckpoint) -> RwCheckpoint {
+    return RwCheckpoint {
+        response_id: checkpoint.response_id,
+        request: json_t_clone(&checkpoint.request),
+        output: json_t_clone_items(&checkpoint.output),
+    };
+}
+
+// List.sort by field name (stable), into [out].
+fn rw_sort_fields(fields: &Vec<JsonTField>, out: &Vec<JsonTField>) {
+    let i: i64 = 0;
+    while i < len(fields) {
+        out.push(JsonTField {
+            key: fields[i].key,
+            value: json_t_clone(&fields[i].value),
+        });
+        let j: i64 = len(out) - 1;
+        let swapping: bool = true;
+        while j > 0 && swapping {
+            if rw_string_compare(out[j - 1].key, out[j].key) > 0 {
+                let tmp: JsonTField = JsonTField {
+                    key: out[j - 1].key,
+                    value: json_t_clone(&out[j - 1].value),
+                };
+                out[j - 1] = JsonTField {
+                    key: out[j].key,
+                    value: json_t_clone(&out[j].value),
+                };
+                out[j] = tmp;
+                j = j - 1;
+            } else {
+                swapping = false;
+            };
+        }
+        i = i + 1;
+    }
+}
+
+fn rw_canonical(value: &JsonT) -> Str {
+    return match value {
+        JsonT::JObject(fields) => { rw_canonical_object(&fields) },
+        JsonT::JArray(items) => { rw_canonical_array(&items) },
+        _ => { jsonm_to_string(value) }
+    };
+}
+
+fn rw_canonical_object(fields: &Vec<JsonTField>) -> Str {
+    let sorted: Vec<JsonTField> = Vec::new();
+    rw_sort_fields(fields, &sorted);
+    let out: Str = rw_s("{");
+    let i: i64 = 0;
+    while i < len(sorted) {
+        if i > 0 { out = rw_cat(out, rw_s(",")); };
+        let key_json: JsonT = JsonT::JString(sorted[i].key);
+        out = rw_cat(out, jsonm_to_string(&key_json));
+        out = rw_cat(out, rw_s(":"));
+        out = rw_cat(out, rw_canonical(&sorted[i].value));
+        i = i + 1;
+    }
+    return rw_cat(out, rw_s("}"));
+}
+
+fn rw_canonical_array(items: &Vec<JsonT>) -> Str {
+    let out: Str = rw_s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = rw_cat(out, rw_s(",")); };
+        out = rw_cat(out, rw_canonical(&items[i]));
+        i = i + 1;
+    }
+    return rw_cat(out, rw_s("]"));
+}
+
+fn rw_opt_str_equal(a: Option<Str>, b: string) -> bool {
+    match a {
+        Some(value) => { return str_equal(value, rw_s(b)); },
+        None => { return false; }
+    };
+}
+
+fn rw_comparable_part(part: &JsonT, items: &Vec<JsonT>) {
+    if rw_opt_str_equal(rw_string_field(rw_s("type"), part), "output_text") {
+        let fields: Vec<JsonTField> = Vec::new();
+        rw_push_string_field(&fields, "type", "output_text");
+        let text: JsonT = rw_field_or_null(rw_s("text"), part);
+        rw_push_field(&fields, rw_s("text"), &text);
+        items.push(JsonT::JObject(fields));
+    } else {
+        items.push(json_t_clone(part));
+    };
+}
+
+fn rw_comparable_parts(parts: &Vec<JsonT>, items: &Vec<JsonT>) {
+    let i: i64 = 0;
+    while i < len(parts) {
+        rw_comparable_part(&parts[i], items);
+        i = i + 1;
+    }
+}
+
+fn rw_comparable_message_content(item: &JsonT, out: &RwJsonBox) {
+    out.value = JsonT::JNull;
+    match rw_field(rw_s("content"), item) {
+        Some(value) => {
+            match value {
+                JsonT::JArray(parts) => {
+                    let items: Vec<JsonT> = Vec::new();
+                    rw_comparable_parts(&parts, &items);
+                    out.value = JsonT::JArray(items);
+                },
+                _ => { out.value = value; }
+            };
+        },
+        None => {}
+    };
+}
+
+fn rw_comparable_message(item: &JsonT, out: &RwJsonBox) {
+    let content: RwJsonBox = rw_json_box();
+    rw_comparable_message_content(item, &content);
+    let fields: Vec<JsonTField> = Vec::new();
+    rw_push_string_field(&fields, "role", "assistant");
+    rw_push_field(&fields, rw_s("content"), &content.value);
+    match rw_field(rw_s("phase"), item) {
+        Some(phase) => {
+            rw_push_field(&fields, rw_s("phase"), &phase);
+        },
+        None => {}
+    };
+    out.value = JsonT::JObject(fields);
+}
+
+fn rw_comparable_arguments(item: &JsonT, out: &RwJsonBox) {
+    out.value = JsonT::JNull;
+    match rw_field(rw_s("arguments"), item) {
+        Some(value) => {
+            match value {
+                JsonT::JString(text) => {
+                    match rw_json_parse(text) {
+                        Some(parsed) => { out.value = parsed; },
+                        None => { out.value = JsonT::JString(text); }
+                    };
+                },
+                _ => { out.value = value; }
+            };
+        },
+        None => {}
+    };
+}
+
+fn rw_comparable_function_call(item: &JsonT, out: &RwJsonBox) {
+    let arguments: RwJsonBox = rw_json_box();
+    rw_comparable_arguments(item, &arguments);
+    let fields: Vec<JsonTField> = Vec::new();
+    rw_push_string_field(&fields, "type", "function_call");
+    let call_id: JsonT = rw_field_or_null(rw_s("call_id"), item);
+    rw_push_field(&fields, rw_s("call_id"), &call_id);
+    let name: JsonT = rw_field_or_null(rw_s("name"), item);
+    rw_push_field(&fields, rw_s("name"), &name);
+    rw_push_field(&fields, rw_s("arguments"), &arguments.value);
+    out.value = JsonT::JObject(fields);
+}
+
+fn rw_comparable_tagged(item: &JsonT, tag: string, keys: Vec<Str>, out: &RwJsonBox) {
+    let fields: Vec<JsonTField> = Vec::new();
+    rw_push_string_field(&fields, "type", tag);
+    let i: i64 = 0;
+    while i < len(keys) {
+        let value: JsonT = rw_field_or_null(keys[i], item);
+        rw_push_field(&fields, keys[i], &value);
+        i = i + 1;
+    }
+    out.value = JsonT::JObject(fields);
+}
+
+fn rw_keys2(a: string, b: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(rw_s(a));
+    out.push(rw_s(b));
+    return out;
+}
+
+fn rw_comparable(item: &JsonT, out: &RwJsonBox) {
+    let type_: Option<Str> = rw_string_field(rw_s("type"), item);
+    let role: Option<Str> = rw_string_field(rw_s("role"), item);
+    if rw_opt_str_equal(type_, "message") && rw_opt_str_equal(role, "assistant") {
+        rw_comparable_message(item, out);
+        return;
+    };
+    if rw_opt_str_equal(type_, "function_call") {
+        rw_comparable_function_call(item, out);
+        return;
+    };
+    if rw_opt_str_equal(type_, "custom_tool_call") {
+        let keys: Vec<Str> = rw_keys2("call_id", "name");
+        keys.push(rw_s("input"));
+        rw_comparable_tagged(item, "custom_tool_call", keys, out);
+        return;
+    };
+    if rw_opt_str_equal(type_, "reasoning") {
+        rw_comparable_tagged(
+            item, "reasoning", rw_keys2("summary", "encrypted_content"), out
+        );
+        return;
+    };
+    out.value = json_t_clone(item);
+}
+
+fn rw_invariant(request: &JsonT) -> JsonT {
+    if !rw_is_object(request) { return json_t_clone(request); };
+    let fields: Vec<JsonTField> = rw_object_fields(request);
+    let has_budget: bool = false;
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        let name: Str = fields[i].key;
+        if str_equal(name, rw_s("max_output_tokens")) {
+            has_budget = true;
+        };
+        if !str_equal(name, rw_s("type"))
+            && !str_equal(name, rw_s("input"))
+            && !str_equal(name, rw_s("previous_response_id"))
+            && !str_equal(name, rw_s("max_output_tokens")) {
+            out.push(JsonTField {
+                key: name,
+                value: json_t_clone(&fields[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    if has_budget {
+        out.push(JsonTField {
+            key: rw_s("max_output_tokens"),
+            value: JsonT::JBool(true),
+        });
+    };
+    return JsonT::JObject(out);
+}
+
+fn rw_input_items(request: &JsonT) -> Option<Vec<JsonT>> {
+    match rw_field(rw_s("input"), request) {
+        Some(value) => {
+            match value {
+                JsonT::JArray(items) => { return Some(items); },
+                _ => { return None; }
+            };
+        },
+        None => { return None; }
+    };
+}
+
+// Some delta into [delta_out] (true) or None (false).
+fn rw_incremental(
+    request: &JsonT,
+    checkpoint: &RwCheckpoint,
+    delta_out: &Vec<JsonT>
+) -> bool {
+    let input: Option<Vec<JsonT>> = rw_input_items(request);
+    let previous: Option<Vec<JsonT>> = rw_input_items(&checkpoint.request);
+    match input {
+        Some(input_items) => {
+            match previous {
+                Some(previous_input) => {
+                    let invariant_request: JsonT = rw_invariant(request);
+                    let invariant_previous: JsonT =
+                        rw_invariant(&checkpoint.request);
+                    if !str_equal(
+                        rw_canonical(&invariant_request),
+                        rw_canonical(&invariant_previous)
+                    ) {
+                        return false;
+                    };
+                    let baseline: Vec<JsonT> = Vec::new();
+                    let i: i64 = 0;
+                    while i < len(previous_input) {
+                        baseline.push(json_t_clone(&previous_input[i]));
+                        i = i + 1;
+                    }
+                    let j: i64 = 0;
+                    while j < len(checkpoint.output) {
+                        baseline.push(json_t_clone(&checkpoint.output[j]));
+                        j = j + 1;
+                    }
+                    if len(input_items) <= len(baseline) {
+                        return false;
+                    };
+                    let index: i64 = 0;
+                    while index < len(baseline) {
+                        let comparable_base: RwJsonBox = rw_json_box();
+                        rw_comparable(&baseline[index], &comparable_base);
+                        let comparable_input: RwJsonBox = rw_json_box();
+                        rw_comparable(&input_items[index], &comparable_input);
+                        if !str_equal(
+                            rw_canonical(&comparable_base.value),
+                            rw_canonical(&comparable_input.value)
+                        ) {
+                            return false;
+                        };
+                        index = index + 1;
+                    }
+                    let k: i64 = len(baseline);
+                    while k < len(input_items) {
+                        delta_out.push(json_t_clone(&input_items[k]));
+                        k = k + 1;
+                    }
+                    return true;
+                },
+                None => { return false; }
+            };
+        },
+        None => { return false; }
+    };
+}
+
+enum RwMode {
+    RwFull,
+    RwIncremental,
+}
+
+fn rw_without_field(request: &JsonT, name: Str) -> JsonT {
+    if !rw_is_object(request) { return json_t_clone(request); };
+    let fields: Vec<JsonTField> = rw_object_fields(request);
+    let out: Vec<JsonTField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        if !str_equal(fields[i].key, name) {
+            out.push(JsonTField {
+                key: fields[i].key,
+                value: json_t_clone(&fields[i].value),
+            });
+        };
+        i = i + 1;
+    }
+    return JsonT::JObject(out);
+}
+
+// create without a checkpoint: previous_response_id never
+// rides a full send. Message into [out], mode returned.
+fn rw_create_full(request: &JsonT, out: &RwJsonBox) -> RwMode {
+    out.value = rw_without_field(request, rw_s("previous_response_id"));
+    return RwMode::RwFull;
+}
+
+// create with a checkpoint: when its baseline prefixes the
+// input, send only the delta plus previous_response_id.
+fn rw_create_with(
+    checkpoint: &RwCheckpoint,
+    request: &JsonT,
+    out: &RwJsonBox
+) -> RwMode {
+    let stripped: JsonT = rw_without_field(request, rw_s("previous_response_id"));
+    let delta: Vec<JsonT> = Vec::new();
+    if rw_incremental(&stripped, checkpoint, &delta)
+        && rw_is_object(&stripped) {
+        let no_input: JsonT = rw_without_field(&stripped, rw_s("input"));
+        let fields: Vec<JsonTField> = rw_object_fields(&no_input);
+        fields.push(JsonTField {
+            key: rw_s("input"),
+            value: JsonT::JArray(delta),
+        });
+        fields.push(JsonTField {
+            key: rw_s("previous_response_id"),
+            value: JsonT::JString(checkpoint.response_id),
+        });
+        out.value = JsonT::JObject(fields);
+        return RwMode::RwIncremental;
+    };
+    out.value = stripped;
+    return RwMode::RwFull;
+}
+
+// ---------- observer ----------
+
+// Observation tags (the OCaml observation variants).
+fn rw_obs_frame() -> i64 { return 0; }
+fn rw_obs_completed() -> i64 { return 1; }
+fn rw_obs_incomplete() -> i64 { return 2; }
+fn rw_obs_provider_failure() -> i64 { return 3; }
+fn rw_obs_rejected() -> i64 { return 4; }
+
+// Filled through a borrowed parameter: the enum form copies
+// checkpoint+error payloads at every return and blows the
+// fn-size guard. checkpoint is meaningful for Completed
+// (None = no checkpoint), recovery+error for Rejected, error
+// for ProviderFailure.
+struct RwObservation {
+    tag: i64,
+    checkpoint: Option<RwCheckpoint>,
+    recovery: Str,
+    error: Option<RwError>,
+}
+
+fn rw_observation_blank() -> RwObservation {
+    return RwObservation {
+        tag: 0,
+        checkpoint: None,
+        recovery: rw_s(""),
+        error: None,
+    };
+}
+
+fn rw_obs_set_error(out: &RwObservation, tag: i64, error: RwError) {
+    out.tag = tag;
+    out.checkpoint = None;
+    out.error = Some(error);
+}
+
+struct RwObserver {
+    name: Str,
+    response_id: Option<Str>,
+    terminal: bool,
+    output: Vec<JsonT>,
+    request: JsonT,
+    mode: RwMode,
+}
+
+fn rw_make_observer(name: Str, request: &JsonT, mode: RwMode) -> RwObserver {
+    return RwObserver {
+        name: name,
+        response_id: None,
+        terminal: false,
+        output: Vec::new(),
+        request: json_t_clone(request),
+        mode: mode,
+    };
+}
+
+fn rw_event_error(message: Str, frame: Str) -> RwError {
+    let error: RwError = rw_make_error(message, rw_s("invalid-output"));
+    error.body = Some(frame);
+    return error;
+}
+
+// Fills [error_out]; returns the provider error code.
+fn rw_provider_failure(
+    observer: &RwObserver,
+    frame: Str,
+    event: &JsonT,
+    error_out: &RwErrorBox
+) -> Option<Str> {
+    let detail: JsonT = JsonT::JNull;
+    match rw_field(rw_s("error"), event) {
+        Some(error) => { detail = error; },
+        None => {
+            match rw_field(rw_s("response"), event) {
+                Some(response) => {
+                    detail = rw_field_or_null(rw_s("error"), &response);
+                },
+                None => {}
+            };
+        }
+    };
+    let message: Str = rw_cat(observer.name, rw_s(" stream error"));
+    match rw_string_field(rw_s("message"), &detail) {
+        Some(value) => { message = value; },
+        None => {}
+    };
+    let code: Option<Str> = rw_string_field(rw_s("code"), &detail);
+    error_out.error = rw_make_error(message, rw_s("internal"));
+    error_out.error.code = code;
+    error_out.error.body = Some(frame);
+    return code;
+}
+
+// Some response.id of the event's response object, if present.
+fn rw_event_response_id(event: &JsonT) -> Option<Str> {
+    match rw_field(rw_s("response"), event) {
+        Some(response) => { return rw_string_field(rw_s("id"), &response); },
+        None => { return None; }
+    };
+}
+
+fn rw_id_changed(expected: Option<Str>, actual: Option<Str>) -> bool {
+    match expected {
+        Some(e) => {
+            match actual {
+                Some(a) => { return !str_equal(e, a); },
+                None => { return false; }
+            };
+        },
+        None => { return false; }
+    };
+}
+
+fn rw_observe_error_event(
+    observer: &RwObserver,
+    frame: Str,
+    event: &JsonT,
+    out: &RwObservation
+) {
+    observer.terminal = true;
+    if rw_id_changed(observer.response_id, rw_event_response_id(event)) {
+        rw_obs_set_error(out, rw_obs_provider_failure(), rw_event_error(
+            rw_cat(observer.name, rw_s(" response ID changed during execution")),
+            frame
+        ));
+        return;
+    };
+    let error_box: RwErrorBox = rw_error_box();
+    let code: Option<Str> =
+        rw_provider_failure(observer, frame, event, &error_box);
+    match code {
+        Some(value) => {
+            if str_equal(value, rw_s("previous_response_not_found")) {
+                out.recovery = rw_s("retry-full");
+                rw_obs_set_error(out, rw_obs_rejected(), error_box.error);
+                return;
+            };
+            if str_equal(value, rw_s("websocket_connection_limit_reached")) {
+                out.recovery = rw_s("rotate-and-retry-full");
+                rw_obs_set_error(out, rw_obs_rejected(), error_box.error);
+                return;
+            };
+        },
+        None => {}
+    };
+    match observer.mode {
+        RwMode::RwIncremental => {
+            out.recovery = rw_s("retry-full");
+            rw_obs_set_error(out, rw_obs_rejected(), error_box.error);
+        },
+        RwMode::RwFull => {
+            rw_obs_set_error(
+                out, rw_obs_provider_failure(), error_box.error
+            );
+        }
+    };
+}
+
+fn rw_observe_created(
+    observer: &RwObserver,
+    frame: Str,
+    event: &JsonT,
+    out: &RwObservation
+) {
+    match observer.response_id {
+        Some(existing) => {
+            rw_obs_set_error(out, rw_obs_provider_failure(), rw_event_error(
+                rw_cat(observer.name, rw_s(" emitted duplicate response.created")),
+                frame
+            ));
+            return;
+        },
+        None => {}
+    };
+    match rw_event_response_id(event) {
+        Some(id) => {
+            if id.len == 0 {
+                rw_obs_set_error(out, rw_obs_provider_failure(), rw_event_error(
+                    rw_cat(observer.name, rw_s(" response.created is missing response.id")),
+                    frame
+                ));
+                return;
+            };
+            observer.response_id = Some(id);
+            out.tag = rw_obs_frame();
+            out.error = None;
+        },
+        None => {
+            rw_obs_set_error(out, rw_obs_provider_failure(), rw_event_error(
+                rw_cat(observer.name, rw_s(" response.created is missing response.id")),
+                frame
+            ));
+        }
+    };
+}
+
+fn rw_has_compaction_trigger(request: &JsonT) -> bool {
+    match rw_input_items(request) {
+        Some(items) => {
+            let i: i64 = 0;
+            while i < len(items) {
+                if rw_opt_str_equal(
+                    rw_string_field(rw_s("type"), &items[i]), "compaction_trigger"
+                ) {
+                    return true;
+                };
+                i = i + 1;
+            }
+            return false;
+        },
+        None => { return false; }
+    };
+}
+
+fn rw_observe_completed(
+    observer: &RwObserver,
+    event: &JsonT,
+    response_id: Option<Str>,
+    out: &RwObservation
+) {
+    observer.terminal = true;
+    out.tag = rw_obs_completed();
+    out.checkpoint = None;
+    out.error = None;
+    if rw_has_compaction_trigger(&observer.request) { return; };
+    match response_id {
+        Some(id) => {
+            if rw_trim(id).len == 0 { return; };
+            let output: Vec<JsonT> = json_t_clone_items(&observer.output);
+            match rw_field(rw_s("response"), event) {
+                Some(response) => {
+                    match rw_field(rw_s("output"), &response) {
+                        Some(value) => {
+                            match value {
+                                JsonT::JArray(items) => {
+                                    if len(items) > 0 { output = items; };
+                                },
+                                _ => {}
+                            };
+                        },
+                        None => {}
+                    };
+                },
+                None => {}
+            };
+            out.checkpoint = Some(RwCheckpoint {
+                response_id: id,
+                request: json_t_clone(&observer.request),
+                output: output,
+            });
+        },
+        None => {}
+    };
+}
+
+fn rw_observe_response_event(
+    observer: &RwObserver,
+    frame: Str,
+    event: &JsonT,
+    type_: Str,
+    out: &RwObservation
+) {
+    match observer.response_id {
+        Some(existing) => {},
+        None => {
+            rw_obs_set_error(out, rw_obs_provider_failure(), rw_event_error(
+                rw_cat3(
+                    observer.name, rw_s(" emitted "),
+                    rw_cat(type_, rw_s(" before response.created"))
+                ),
+                frame
+            ));
+            return;
+        }
+    };
+    let response_id: Option<Str> = rw_event_response_id(event);
+    if rw_id_changed(observer.response_id, response_id) {
+        rw_obs_set_error(out, rw_obs_provider_failure(), rw_event_error(
+            rw_cat(observer.name, rw_s(" response ID changed during execution")),
+            frame
+        ));
+        return;
+    };
+    if str_equal(type_, rw_s("response.output_item.done")) {
+        match rw_field(rw_s("item"), event) {
+            Some(item) => { observer.output.push(item); },
+            None => {}
+        };
+    };
+    if str_equal(type_, rw_s("response.completed")) {
+        rw_observe_completed(observer, event, response_id, out);
+        return;
+    };
+    if str_equal(type_, rw_s("response.incomplete")) {
+        observer.terminal = true;
+        out.tag = rw_obs_incomplete();
+        out.checkpoint = None;
+        out.error = None;
+        return;
+    };
+    out.tag = rw_obs_frame();
+    out.error = None;
+}
+
+fn rw_observe(observer: &RwObserver, frame: Str, out: &RwObservation) {
+    match rw_json_parse(frame) {
+        Some(event) => {
+            let type_: Str = rw_s("");
+            match rw_string_field(rw_s("type"), &event) {
+                Some(value) => { type_ = value; },
+                None => {}
+            };
+            if observer.terminal {
+                rw_obs_set_error(out, rw_obs_provider_failure(), rw_event_error(
+                    rw_cat3(
+                        observer.name, rw_s(" emitted "),
+                        rw_cat(type_, rw_s(" after a terminal event"))
+                    ),
+                    frame
+                ));
+                return;
+            };
+            if str_equal(type_, rw_s("error"))
+                || str_equal(type_, rw_s("response.failed")) {
+                rw_observe_error_event(observer, frame, &event, out);
+                return;
+            };
+            if str_equal(type_, rw_s("response.created")) {
+                rw_observe_created(observer, frame, &event, out);
+                return;
+            };
+            if !(type_.len >= 9
+                && str_equal(str_sub(type_, 0, 9), rw_s("response."))) {
+                out.tag = rw_obs_frame();
+                out.error = None;
+                return;
+            };
+            rw_observe_response_event(observer, frame, &event, type_, out);
+        },
+        None => {
+            rw_obs_set_error(out, rw_obs_provider_failure(), rw_event_error(
+                rw_cat3(rw_s("Invalid "), observer.name, rw_s(" WebSocket event")),
+                frame
+            ));
+        }
+    };
+}
+
+// ---------- sqrequest ws host pool (two-phase state) ----------
+
+fn rw_default_rotate_after_ms() -> i64 { return 3300000; }
+fn rw_default_connect_timeout_ms() -> i64 { return 15000; }
+fn rw_max_stream_failures() -> i64 { return 5; }
+fn rw_max_frame_bytes() -> i64 { return 16777216; }
+
+// Host process handle: pid/fds stay host-side behind host_id;
+// buffer/pending/checkpoint/affinity/opened_at are the pure
+// state the pool logic reads.
+struct RwHost {
+    host_id: i64,
+    buffer: Str,
+    pending: Vec<Str>,
+    checkpoint: Option<RwCheckpoint>,
+    affinity: Str,
+    opened_at_ms: i64,
+}
+
+fn rw_make_host(host_id: i64, affinity: Str, opened_at_ms: i64) -> RwHost {
+    return RwHost {
+        host_id: host_id,
+        buffer: rw_s(""),
+        pending: Vec::new(),
+        checkpoint: None,
+        affinity: affinity,
+        opened_at_ms: opened_at_ms,
+    };
+}
+
+fn rw_host_clone_into(from: &RwHost, into: &RwHost) {
+    into.host_id = from.host_id;
+    into.buffer = from.buffer;
+    let pending: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(from.pending) {
+        pending.push(from.pending[i]);
+        i = i + 1;
+    }
+    into.pending = pending;
+    match from.checkpoint {
+        Some(cp) => { into.checkpoint = Some(rw_checkpoint_clone(&cp)); },
+        None => { into.checkpoint = None; }
+    };
+    into.affinity = from.affinity;
+    into.opened_at_ms = from.opened_at_ms;
+}
+
+enum RwEntry {
+    RwHostEntry(RwHost),
+    RwStickyFallback,
+}
+
+struct RwPoolSlot {
+    session: Str,
+    entry: RwEntry,
+}
+
+struct RwCounter {
+    kind: Str,
+    count: i64,
+}
+
+struct RwFailureCount {
+    session: Str,
+    count: i64,
+}
+
+struct RwPool {
+    slots: Vec<RwPoolSlot>,
+    counters: Vec<RwCounter>,
+    failures: Vec<RwFailureCount>,
+}
+
+fn rw_pool_create() -> RwPool {
+    return RwPool {
+        slots: Vec::new(),
+        counters: Vec::new(),
+        failures: Vec::new(),
+    };
+}
+
+struct RwEvent {
+    kind: Str,
+    session: Str,
+    attributes: Vec<RwPair>,
+}
+
+// emit: bump the counter, return the event for the host
+// on_event callback (which the OCaml calls under try/with).
+fn rw_emit(
+    pool: &RwPool,
+    session: Str,
+    kind: Str,
+    attributes: Vec<RwPair>
+) -> RwEvent {
+    let found: bool = false;
+    let i: i64 = 0;
+    while i < len(pool.counters) {
+        if str_equal(pool.counters[i].kind, kind) {
+            pool.counters[i] = RwCounter {
+                kind: kind,
+                count: pool.counters[i].count + 1,
+            };
+            found = true;
+        };
+        i = i + 1;
+    }
+    if !found {
+        pool.counters.push(RwCounter { kind: kind, count: 1 });
+    };
+    return RwEvent { kind: kind, session: session, attributes: attributes };
+}
+
+fn rw_emit_into(
+    pool: &RwPool,
+    events: &Vec<RwEvent>,
+    session: Str,
+    kind: string,
+    attributes: Vec<RwPair>
+) {
+    events.push(rw_emit(pool, session, rw_s(kind), attributes));
+}
+
+fn rw_no_attrs() -> Vec<RwPair> {
+    return Vec::new();
+}
+
+fn rw_one_attr(key: string, value: Str) -> Vec<RwPair> {
+    let out: Vec<RwPair> = Vec::new();
+    out.push(rw_pair_of(rw_s(key), value));
+    return out;
+}
+
+// metrics: counters sorted by event type, into [out].
+fn rw_metrics(pool: &RwPool, out: &Vec<RwCounter>) {
+    let i: i64 = 0;
+    while i < len(pool.counters) {
+        out.push(pool.counters[i]);
+        let j: i64 = len(out) - 1;
+        let swapping: bool = true;
+        while j > 0 && swapping {
+            if rw_string_compare(out[j - 1].kind, out[j].kind) > 0 {
+                let tmp: RwCounter = out[j - 1];
+                out[j - 1] = out[j];
+                out[j] = tmp;
+                j = j - 1;
+            } else {
+                swapping = false;
+            };
+        }
+        i = i + 1;
+    }
+}
+
+fn rw_reset_metrics(pool: &RwPool) {
+    pool.counters = Vec::new();
+}
+
+fn rw_slot_index(pool: &RwPool, session: Str) -> i64 {
+    let i: i64 = 0;
+    while i < len(pool.slots) {
+        if str_equal(pool.slots[i].session, session) {
+            return i;
+        };
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// 0 = no entry, 1 = host, 2 = sticky fallback.
+fn rw_entry_tag(pool: &RwPool, session: Str) -> i64 {
+    let index: i64 = rw_slot_index(pool, session);
+    if index < 0 { return 0; };
+    return match pool.slots[index].entry {
+        RwEntry::RwHostEntry(host) => { 1 },
+        RwEntry::RwStickyFallback => { 2 }
+    };
+}
+
+// Copy the pooled host for [session] into [host]; false when
+// there is no host entry.
+fn rw_entry_host(pool: &RwPool, session: Str, host: &RwHost) -> bool {
+    let index: i64 = rw_slot_index(pool, session);
+    if index < 0 { return false; };
+    return match pool.slots[index].entry {
+        RwEntry::RwHostEntry(pooled) => {
+            rw_host_clone_into(&pooled, host);
+            true
+        },
+        RwEntry::RwStickyFallback => { false }
+    };
+}
+
+fn rw_remove_entry(pool: &RwPool, session: Str) {
+    let index: i64 = rw_slot_index(pool, session);
+    if index < 0 { return; };
+    let i: i64 = index;
+    while i + 1 < len(pool.slots) {
+        pool.slots[i] = pool.slots[i + 1];
+        i = i + 1;
+    }
+    let popped: RwPoolSlot = pool.slots.pop().unwrap();
+}
+
+fn rw_slot_assign_host(
+    pool: &RwPool,
+    index: i64,
+    session: Str,
+    host: &RwHost
+) {
+    let copy: RwHost = rw_make_host(0, rw_s(""), 0);
+    rw_host_clone_into(host, &copy);
+    pool.slots[index] = RwPoolSlot {
+        session: session,
+        entry: RwEntry::RwHostEntry(copy),
+    };
+}
+
+fn rw_slot_push_host(pool: &RwPool, session: Str, host: &RwHost) {
+    let copy: RwHost = rw_make_host(0, rw_s(""), 0);
+    rw_host_clone_into(host, &copy);
+    pool.slots.push(RwPoolSlot {
+        session: session,
+        entry: RwEntry::RwHostEntry(copy),
+    });
+}
+
+fn rw_set_entry_host(pool: &RwPool, session: Str, host: &RwHost) {
+    let index: i64 = rw_slot_index(pool, session);
+    if index >= 0 {
+        rw_slot_assign_host(pool, index, session, host);
+        return;
+    };
+    rw_slot_push_host(pool, session, host);
+}
+
+fn rw_set_entry_sticky(pool: &RwPool, session: Str) {
+    rw_remove_entry(pool, session);
+    pool.slots.push(RwPoolSlot {
+        session: session,
+        entry: RwEntry::RwStickyFallback,
+    });
+}
+
+// Consecutive socket losses: after 5 a sticky session stays on
+// HTTP (websocket-pool.ts streamFailure). Terminal resets.
+// Returns the new count.
+fn rw_note_stream_failure(
+    pool: &RwPool,
+    session: Str,
+    events: &Vec<RwEvent>
+) -> i64 {
+    let count: i64 = 1;
+    let found: bool = false;
+    let i: i64 = 0;
+    while i < len(pool.failures) {
+        if str_equal(pool.failures[i].session, session) {
+            count = pool.failures[i].count + 1;
+            pool.failures[i] = RwFailureCount { session: session, count: count };
+            found = true;
+        };
+        i = i + 1;
+    }
+    if !found {
+        pool.failures.push(RwFailureCount { session: session, count: 1 });
+    };
+    if count >= rw_max_stream_failures() {
+        rw_set_entry_sticky(pool, session);
+        rw_emit_into(
+            pool, events, session, "fallback",
+            rw_one_attr("reason", rw_s("stream-failures"))
+        );
+    };
+    return count;
+}
+
+fn rw_reset_stream_failures(pool: &RwPool, session: Str) {
+    let out: Vec<RwFailureCount> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pool.failures) {
+        if !str_equal(pool.failures[i].session, session) {
+            out.push(pool.failures[i]);
+        };
+        i = i + 1;
+    }
+    pool.failures = out;
+}
+
+// Pool.close: forget the session, HTTP fallback included.
+// Returns the host_id the host must close, if any.
+fn rw_close(
+    pool: &RwPool,
+    session: Str,
+    events: &Vec<RwEvent>
+) -> Option<i64> {
+    let host: RwHost = rw_make_host(0, rw_s(""), 0);
+    let has_host: bool = rw_entry_host(pool, session, &host);
+    rw_remove_entry(pool, session);
+    rw_reset_stream_failures(pool, session);
+    if has_host {
+        rw_emit_into(pool, events, session, "close", rw_no_attrs());
+        return Some(host.host_id);
+    };
+    return None;
+}
+
+// Pool.closeAll. OCaml folds the pool Hashtbl, so its close
+// order is unspecified; this closes in slot order, appending
+// host_ids to close into [hosts_to_close].
+fn rw_close_all(
+    pool: &RwPool,
+    events: &Vec<RwEvent>,
+    hosts_to_close: &Vec<i64>
+) {
+    let sessions: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pool.slots) {
+        sessions.push(pool.slots[i].session);
+        i = i + 1;
+    }
+    let j: i64 = 0;
+    while j < len(sessions) {
+        match rw_close(pool, sessions[j], events) {
+            Some(host_id) => { hosts_to_close.push(host_id); },
+            None => {}
+        };
+        j = j + 1;
+    }
+}
+
+// ---------- host line framing (pure parts) ----------
+
+fn rw_close_message() -> Str {
+    return rw_s("{\"close\":true}");
+}
+
+// spawn_host init frame.
+fn rw_init_header_fields(headers: &Vec<RwPair>, fields: &Vec<JsonTField>) {
+    let i: i64 = 0;
+    while i < len(headers) {
+        let value: JsonT = JsonT::JString(headers[i].value);
+        rw_push_field(fields, headers[i].key, &value);
+        i = i + 1;
+    }
+}
+
+fn rw_init_message(url: Str, headers: &Vec<RwPair>, out: &RwJsonBox) {
+    let header_fields: Vec<JsonTField> = Vec::new();
+    rw_init_header_fields(headers, &header_fields);
+    let fields: Vec<JsonTField> = Vec::new();
+    let init_value: JsonT = JsonT::JBool(true);
+    rw_push_field(&fields, rw_s("init"), &init_value);
+    let url_value: JsonT = JsonT::JString(url);
+    rw_push_field(&fields, rw_s("url"), &url_value);
+    let headers_value: JsonT = JsonT::JObject(header_fields);
+    rw_push_field(&fields, rw_s("headers"), &headers_value);
+    out.value = JsonT::JObject(fields);
+}
+
+// The envelope written to the host for one channel frame.
+fn rw_send_envelope(frame: Str) -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    fields.push(JsonTField {
+        key: rw_s("message"),
+        value: JsonT::JString(frame),
+    });
+    let envelope: JsonT = JsonT::JObject(fields);
+    return jsonm_to_string(&envelope);
+}
+
+struct RwReadLineResult {
+    line: Option<Str>,
+    need_more: bool,
+}
+
+// read_line, pure part: queued pending line first, then a
+// complete buffered line; otherwise the host must read more
+// (deadline/interrupt/EOF are host-side) and append the chunk
+// with rw_host_append_chunk before retrying.
+fn rw_read_line_buffer(host: &RwHost) -> RwReadLineResult {
+    if len(host.pending) > 0 {
+        let line: Str = host.pending[0];
+        let rest: Vec<Str> = Vec::new();
+        let i: i64 = 1;
+        while i < len(host.pending) {
+            rest.push(host.pending[i]);
+            i = i + 1;
+        }
+        host.pending = rest;
+        return RwReadLineResult { line: Some(line), need_more: false };
+    };
+    let index: i64 = str_find_byte(host.buffer, 0, 10);
+    if index >= 0 {
+        let line: Str = str_sub(host.buffer, 0, index as u64);
+        host.buffer = str_sub(
+            host.buffer, (index + 1) as u64,
+            host.buffer.len - (index + 1) as u64
+        );
+        return RwReadLineResult { line: Some(line), need_more: false };
+    };
+    return RwReadLineResult { line: None, need_more: true };
+}
+
+fn rw_host_append_chunk(host: &RwHost, chunk: Str) {
+    host.buffer = rw_cat(host.buffer, chunk);
+}
+
+enum RwReadyVerdict {
+    RwReady,
+    RwConnectError,
+    RwConnectClosed,
+    RwQueued,
+}
+
+// wait_ready, one line: ready resolves connect; error/closed
+// fail it; anything else queues for the exchange reader. The
+// host must feed the next line from the socket, not from the
+// pending queue: the OCaml loop re-reads pending first and
+// spins on a non-ready first line (observed 2026-12-20; the
+// one-step form here queues and returns instead).
+fn rw_wait_ready_step(host: &RwHost, line: Str) -> RwReadyVerdict {
+    match rw_json_parse(line) {
+        Some(json) => {
+            match rw_field(rw_s("ready"), &json) {
+                Some(value) => { return RwReadyVerdict::RwReady; },
+                None => {}
+            };
+            match rw_field(rw_s("error"), &json) {
+                Some(value) => { return RwReadyVerdict::RwConnectError; },
+                None => {}
+            };
+            match rw_field(rw_s("closed"), &json) {
+                Some(value) => { return RwReadyVerdict::RwConnectClosed; },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    host.pending.push(line);
+    return RwReadyVerdict::RwQueued;
+}
+
+// ---------- execute (two-phase) ----------
+
+struct RwPreflightReady {
+    channel: JsonT,
+    url: Str,
+    headers: Vec<RwPair>,
+    affinity: Str,
+}
+
+fn rw_preflight_ready_blank() -> RwPreflightReady {
+    return RwPreflightReady {
+        channel: JsonT::JNull,
+        url: rw_s(""),
+        headers: Vec::new(),
+        affinity: rw_s(""),
+    };
+}
+
+// Preflight tags: 0 failed (error box), 1 fallback, 2 ready.
+fn rw_affinity(url: Str, headers: &Vec<RwPair>) -> Str {
+    let out: Str = rw_cat(url, rw_s("\n"));
+    let i: i64 = 0;
+    while i < len(headers) {
+        if i > 0 { out = rw_cat(out, rw_s("\n")); };
+        out = rw_cat3(out, headers[i].key, rw_s(": "));
+        out = rw_cat(out, headers[i].value);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rw_filter_content_length(headers: Vec<RwPair>) -> Vec<RwPair> {
+    let out: Vec<RwPair> = Vec::new();
+    let i: i64 = 0;
+    while i < len(headers) {
+        if !str_equal(rw_lowercase(headers[i].key), rw_s("content-length")) {
+            out.push(headers[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+// execute_locked up to the pool lookup: channel shaping, URL
+// swap, auth headers, content-length strip. The on_handshake
+// hook then rewrites (url, headers) host-side; affinity here
+// is for the unhooked pair, recompute with rw_affinity after
+// the hook exactly as the OCaml does.
+fn rw_execute_preflight(
+    body: Str,
+    url: Str,
+    headers: Vec<RwPair>,
+    auth: RwAuth,
+    ready: &RwPreflightReady,
+    error_box: &RwErrorBox
+) -> i64 {
+    match rw_channel_message(body) {
+        Ok(channel) => {
+            match rw_to_websocket_url(url) {
+                Some(ws_url) => {
+                    match rw_auth_headers(headers, auth) {
+                        Ok(auth_headers) => {
+                            let filtered: Vec<RwPair> =
+                                rw_filter_content_length(auth_headers);
+                            ready.channel = channel;
+                            ready.url = ws_url;
+                            ready.affinity = rw_affinity(ws_url, &filtered);
+                            ready.headers = filtered;
+                            return 2;
+                        },
+                        Err(error) => {
+                            error_box.error = error;
+                            return 0;
+                        }
+                    };
+                },
+                None => { return 1; }
+            };
+        },
+        Err(message) => {
+            error_box.error = rw_make_error(message, rw_s("invalid-request"));
+            return 0;
+        }
+    };
+}
+
+// Step action tags.
+fn rw_act_fallback() -> i64 { return 0; }
+fn rw_act_done() -> i64 { return 1; }
+fn rw_act_failed() -> i64 { return 2; }
+fn rw_act_read_next() -> i64 { return 3; }
+fn rw_act_retry_full() -> i64 { return 4; }
+fn rw_act_rotate_retry_full() -> i64 { return 5; }
+fn rw_act_spawn_fresh() -> i64 { return 6; }
+fn rw_act_use_host() -> i64 { return 7; }
+
+// Filled through a borrowed parameter (see RwObservation).
+struct RwStepOutcome {
+    action: i64,
+    error: Option<RwError>,
+    payload: Option<Str>,
+    host_to_close: Option<i64>,
+}
+
+fn rw_outcome_blank() -> RwStepOutcome {
+    return RwStepOutcome {
+        action: 0,
+        error: None,
+        payload: None,
+        host_to_close: None,
+    };
+}
+
+fn rw_outcome_set(out: &RwStepOutcome, action: i64) {
+    out.action = action;
+    out.error = None;
+    out.payload = None;
+    out.host_to_close = None;
+}
+
+// Rotation reason for a pooled host, if any: affinity change
+// wins over age (rotateAfterMs).
+fn rw_rotation_reason(
+    host: &RwHost,
+    affinity: Str,
+    now_ms: i64,
+    rotate_after_ms: i64
+) -> Option<Str> {
+    if !str_equal(host.affinity, affinity) {
+        return Some(rw_s("affinity"));
+    };
+    if now_ms - host.opened_at_ms >= rotate_after_ms {
+        return Some(rw_s("age"));
+    };
+    return None;
+}
+
+// Pool lookup decision: sticky fallback, reuse (host filled
+// from the pool), rotate (close the old host, then spawn), or
+// spawn fresh.
+fn rw_execute_entry_decision(
+    pool: &RwPool,
+    session: Str,
+    affinity: Str,
+    now_ms: i64,
+    rotate_after_ms: i64,
+    host: &RwHost,
+    events: &Vec<RwEvent>,
+    out: &RwStepOutcome
+) {
+    let tag: i64 = rw_entry_tag(pool, session);
+    if tag == 2 {
+        rw_outcome_set(out, rw_act_fallback());
+        return;
+    };
+    if tag == 1 {
+        rw_entry_host(pool, session, host);
+        match rw_rotation_reason(host, affinity, now_ms, rotate_after_ms) {
+            Some(reason) => {
+                rw_emit_into(
+                    pool, events, session, "rotation",
+                    rw_one_attr("reason", reason)
+                );
+                rw_emit_into(pool, events, session, "reconnect", rw_no_attrs());
+                rw_emit_into(pool, events, session, "close", rw_no_attrs());
+                rw_outcome_set(out, rw_act_spawn_fresh());
+                out.host_to_close = Some(host.host_id);
+                return;
+            },
+            None => {
+                rw_emit_into(pool, events, session, "reuse", rw_no_attrs());
+                rw_outcome_set(out, rw_act_use_host());
+                return;
+            }
+        };
+    };
+    rw_outcome_set(out, rw_act_spawn_fresh());
+}
+
+enum RwSpawnOutcome {
+    RwSpawnUnavailable,
+    RwConnectFailed,
+    RwConnected,
+}
+
+// spawn() resolution: no sqrequest is a plain fallback (no
+// sticky, no events); connect failure closes the host (its id
+// rides host_to_close), emits connect-failure + fallback and
+// sticks the session to HTTP; success emits connect and hands
+// [host] to the attempt.
+fn rw_execute_spawn_finish(
+    pool: &RwPool,
+    session: Str,
+    outcome: RwSpawnOutcome,
+    host: &RwHost,
+    events: &Vec<RwEvent>,
+    out: &RwStepOutcome
+) {
+    match outcome {
+        RwSpawnOutcome::RwSpawnUnavailable => {
+            rw_outcome_set(out, rw_act_fallback());
+        },
+        RwSpawnOutcome::RwConnectFailed => {
+            rw_emit_into(pool, events, session, "connect-failure", rw_no_attrs());
+            rw_emit_into(pool, events, session, "fallback", rw_no_attrs());
+            rw_set_entry_sticky(pool, session);
+            rw_outcome_set(out, rw_act_fallback());
+            out.host_to_close = Some(host.host_id);
+        },
+        RwSpawnOutcome::RwConnected => {
+            rw_emit_into(pool, events, session, "connect", rw_no_attrs());
+            rw_outcome_set(out, rw_act_use_host());
+        }
+    };
+}
+
+struct RwAttemptStart {
+    frame: Str,
+    envelope: Str,
+    mode: RwMode,
+}
+
+// attempt() prologue: continuation create against the host
+// checkpoint, fresh observer over the channel message (filled
+// into [observer]), frame text for the on_send hook and its
+// host envelope.
+fn rw_attempt_start(
+    host: &RwHost,
+    channel: &JsonT,
+    name: Str,
+    observer: &RwObserver
+) -> RwAttemptStart {
+    let message: RwJsonBox = rw_json_box();
+    let mode: RwMode = match host.checkpoint {
+        Some(cp) => { rw_create_with(&cp, channel, &message) },
+        None => { rw_create_full(channel, &message) }
+    };
+    observer.name = name;
+    observer.response_id = None;
+    observer.terminal = false;
+    observer.output = Vec::new();
+    observer.request = json_t_clone(channel);
+    observer.mode = mode;
+    let frame: Str = jsonm_to_string(&message.value);
+    return RwAttemptStart {
+        frame: frame,
+        envelope: rw_send_envelope(frame),
+        mode: mode,
+    };
+}
+
+// Send outcome: a failed write closes the host, sticks the
+// session to HTTP and falls back; success emits send.
+fn rw_send_result(
+    pool: &RwPool,
+    session: Str,
+    host: &RwHost,
+    sent: bool,
+    events: &Vec<RwEvent>,
+    out: &RwStepOutcome
+) {
+    if !sent {
+        rw_emit_into(pool, events, session, "fallback", rw_no_attrs());
+        rw_set_entry_sticky(pool, session);
+        rw_outcome_set(out, rw_act_fallback());
+        out.host_to_close = Some(host.host_id);
+        return;
+    };
+    rw_emit_into(pool, events, session, "send", rw_no_attrs());
+    rw_outcome_set(out, rw_act_read_next());
+}
+
+// Idle timeout in the read loop.
+fn rw_read_timeout_step(
+    pool: &RwPool,
+    session: Str,
+    host: &RwHost,
+    events: &Vec<RwEvent>,
+    out: &RwStepOutcome
+) {
+    rw_remove_entry(pool, session);
+    rw_emit_into(pool, events, session, "protocol-failure", rw_no_attrs());
+    rw_note_stream_failure(pool, session, events);
+    let error: RwError = rw_make_error(
+        rw_s("WebSocket idle timeout"), rw_s("network")
+    );
+    error.retryable = true;
+    rw_outcome_set(out, rw_act_failed());
+    out.error = Some(error);
+    out.host_to_close = Some(host.host_id);
+}
+
+fn rw_frame_completed_step(
+    pool: &RwPool,
+    session: Str,
+    host: &RwHost,
+    observation: &RwObservation,
+    frame: Str,
+    events: &Vec<RwEvent>,
+    out: &RwStepOutcome
+) {
+    match observation.checkpoint {
+        Some(cp) => { host.checkpoint = Some(rw_checkpoint_clone(&cp)); },
+        None => { host.checkpoint = None; }
+    };
+    rw_set_entry_host(pool, session, host);
+    rw_reset_stream_failures(pool, session);
+    rw_emit_into(
+        pool, events, session, "terminal",
+        rw_one_attr("type", rw_s("completed"))
+    );
+    rw_outcome_set(out, rw_act_done());
+    out.payload = Some(frame);
+}
+
+fn rw_frame_rejected_step(
+    pool: &RwPool,
+    session: Str,
+    host: &RwHost,
+    observation: &RwObservation,
+    retried: bool,
+    events: &Vec<RwEvent>,
+    out: &RwStepOutcome
+) {
+    rw_reset_stream_failures(pool, session);
+    rw_emit_into(
+        pool, events, session, "terminal",
+        rw_one_attr("type", rw_s("rejected"))
+    );
+    rw_emit_into(
+        pool, events, session, "rejection",
+        rw_one_attr("recovery", observation.recovery)
+    );
+    if retried {
+        rw_outcome_set(out, rw_act_failed());
+        out.error = observation.error;
+        return;
+    };
+    if str_equal(observation.recovery, rw_s("rotate-and-retry-full")) {
+        rw_emit_into(
+            pool, events, session, "rotation",
+            rw_one_attr("reason", rw_s("rejected"))
+        );
+        rw_emit_into(pool, events, session, "reconnect", rw_no_attrs());
+        rw_emit_into(pool, events, session, "close", rw_no_attrs());
+        rw_outcome_set(out, rw_act_rotate_retry_full());
+        out.host_to_close = Some(host.host_id);
+        return;
+    };
+    host.checkpoint = None;
+    rw_outcome_set(out, rw_act_retry_full());
+}
+
+// Terminal observation handling inside the read loop. The
+// payload frame rides the outcome for Frame/Completed/
+// Incomplete only (on_payload is not called for failures).
+fn rw_frame_observation_step(
+    pool: &RwPool,
+    session: Str,
+    host: &RwHost,
+    observation: &RwObservation,
+    frame: Str,
+    retried: bool,
+    events: &Vec<RwEvent>,
+    out: &RwStepOutcome
+) {
+    if observation.tag == rw_obs_frame() {
+        rw_outcome_set(out, rw_act_read_next());
+        out.payload = Some(frame);
+        return;
+    };
+    if observation.tag == rw_obs_completed() {
+        rw_frame_completed_step(pool, session, host, observation, frame, events, out);
+        return;
+    };
+    if observation.tag == rw_obs_incomplete() {
+        host.checkpoint = None;
+        rw_set_entry_host(pool, session, host);
+        rw_reset_stream_failures(pool, session);
+        rw_emit_into(
+            pool, events, session, "terminal",
+            rw_one_attr("type", rw_s("incomplete"))
+        );
+        rw_outcome_set(out, rw_act_done());
+        out.payload = Some(frame);
+        return;
+    };
+    if observation.tag == rw_obs_provider_failure() {
+        rw_reset_stream_failures(pool, session);
+        rw_emit_into(
+            pool, events, session, "terminal",
+            rw_one_attr("type", rw_s("provider-failure"))
+        );
+        rw_remove_entry(pool, session);
+        rw_emit_into(pool, events, session, "close", rw_no_attrs());
+        rw_outcome_set(out, rw_act_failed());
+        out.error = observation.error;
+        out.host_to_close = Some(host.host_id);
+        return;
+    };
+    rw_frame_rejected_step(pool, session, host, observation, retried, events, out);
+}
+
+// closed/error host line: before response.created it is a
+// connect failure (sticky fallback); after, a protocol
+// failure counting toward the stream-failure limit.
+fn rw_frame_closed_step(
+    pool: &RwPool,
+    session: Str,
+    host: &RwHost,
+    observer: &RwObserver,
+    message: Str,
+    events: &Vec<RwEvent>,
+    out: &RwStepOutcome
+) {
+    match observer.response_id {
+        Some(existing) => {
+            rw_remove_entry(pool, session);
+            rw_emit_into(pool, events, session, "protocol-failure", rw_no_attrs());
+            rw_note_stream_failure(pool, session, events);
+            let error: RwError = rw_make_error(message, rw_s("network"));
+            error.retryable = true;
+            rw_outcome_set(out, rw_act_failed());
+            out.error = Some(error);
+            out.host_to_close = Some(host.host_id);
+        },
+        None => {
+            rw_emit_into(pool, events, session, "connect-failure", rw_no_attrs());
+            rw_emit_into(pool, events, session, "fallback", rw_no_attrs());
+            rw_set_entry_sticky(pool, session);
+            rw_outcome_set(out, rw_act_fallback());
+            out.host_to_close = Some(host.host_id);
+        }
+    };
+}
+
+// One host line in the read loop (post-on_receive frame text
+// inside the frame envelope). ready/unknown lines loop.
+fn rw_frame_step(
+    pool: &RwPool,
+    session: Str,
+    host: &RwHost,
+    observer: &RwObserver,
+    line: Str,
+    retried: bool,
+    events: &Vec<RwEvent>,
+    out: &RwStepOutcome
+) {
+    match rw_json_parse(line) {
+        Some(json) => {
+            match rw_field(rw_s("ready"), &json) {
+                Some(value) => {
+                    rw_outcome_set(out, rw_act_read_next());
+                    return;
+                },
+                None => {}
+            };
+            match rw_field(rw_s("frame"), &json) {
+                Some(value) => {
+                    let frame: Str = rw_s("");
+                    match rw_string_field(rw_s("frame"), &json) {
+                        Some(text) => { frame = text; },
+                        None => {}
+                    };
+                    if frame.len > rw_max_frame_bytes() as u64 {
+                        rw_emit_into(
+                            pool, events, session, "fallback",
+                            rw_one_attr("reason", rw_s("message-too-large"))
+                        );
+                        rw_set_entry_sticky(pool, session);
+                        rw_outcome_set(out, rw_act_fallback());
+                        out.host_to_close = Some(host.host_id);
+                        return;
+                    };
+                    let observation: RwObservation = rw_observation_blank();
+                    rw_observe(observer, frame, &observation);
+                    rw_frame_observation_step(
+                        pool, session, host, &observation, frame,
+                        retried, events, out
+                    );
+                    return;
+                },
+                None => {}
+            };
+            match rw_field(rw_s("closed"), &json) {
+                Some(value) => {
+                    rw_frame_closed_step(
+                        pool, session, host, observer,
+                        rw_s("WebSocket closed before a terminal event"),
+                        events, out
+                    );
+                    return;
+                },
+                None => {}
+            };
+            match rw_field(rw_s("error"), &json) {
+                Some(value) => {
+                    let message: Str = rw_s("WebSocket error");
+                    match rw_string_field(rw_s("error"), &json) {
+                        Some(text) => { message = text; },
+                        None => {}
+                    };
+                    rw_frame_closed_step(
+                        pool, session, host, observer, message, events, out
+                    );
+                    return;
+                },
+                None => {}
+            };
+        },
+        None => {}
+    };
+    rw_outcome_set(out, rw_act_read_next());
+}
+
+// ---------- host surfaces (panic trap stubs) ----------
+// These never fabricate a result; the host drives the real
+// sqrequest process, sockets, mutexes and callbacks and feeds
+// outcomes back into the step functions above.
+
+fn rw_host_sqrequest_find_stub() -> Option<Str> {
+    panic(9701);
+    return None;
+}
+
+fn rw_host_spawn_stub(url: Str, headers: Vec<RwPair>, affinity: Str) -> Option<i64> {
+    panic(9702);
+    return None;
+}
+
+fn rw_host_write_line_stub(host_id: i64, text: Str) -> bool {
+    panic(9703);
+    return false;
+}
+
+fn rw_host_read_line_stub(host: &RwHost, timeout_ms: i64) -> RwReadLineResult {
+    panic(9704);
+    return RwReadLineResult { line: None, need_more: true };
+}
+
+fn rw_host_close_stub(host_id: i64) -> bool {
+    panic(9705);
+    return false;
+}
+
+fn rw_host_session_lock_stub(session: Str) -> bool {
+    panic(9706);
+    return false;
+}
+
+fn rw_host_on_event_stub(event: RwEvent) -> bool {
+    panic(9707);
+    return false;
+}

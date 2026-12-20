@@ -1,0 +1,1067 @@
+// Differential harness for responses_ws. Mirrors
+// responses_ws_oracle.ml line for line. Execute scenarios are
+// driven through the two-phase step functions with the same
+// scripted host lines the oracle's fake sqrequest host emits.
+@import "../src/responses_ws.sla"
+
+fn line(s: Str) {
+    str_println(s);
+}
+
+fn s(v: string) -> Str {
+    return str_from_string(v);
+}
+
+fn cat2(a: Str, b: Str) -> Str {
+    return str_cat(a, b);
+}
+
+fn lab(label: string, value: Str) {
+    line(cat2(s(label), value));
+}
+
+fn lab2(label: Str, value: Str) {
+    line(cat2(label, value));
+}
+
+fn bool_str(b: bool) -> Str {
+    if b { return s("true"); };
+    return s("false");
+}
+
+fn int_str(n: i64) -> Str {
+    if n == 0 { return s("0"); };
+    let neg: bool = n < 0;
+    let v: i64 = n;
+    if neg { v = 0 - n; };
+    let digits: Vec<u8> = Vec::new();
+    while v > 0 {
+        digits.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    };
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45); };
+    let i: u64 = digits.len();
+    while i > 0 {
+        i = i - 1;
+        out.push(digits[i]);
+    };
+    return str_from_vec(out);
+}
+
+fn opt_str(v: Option<Str>) -> Str {
+    match v {
+        Some(value) => { return value; },
+        None => { return s("-"); }
+    };
+}
+
+fn opt_int(v: Option<i64>) -> Str {
+    match v {
+        Some(value) => { return int_str(value); },
+        None => { return s("-"); }
+    };
+}
+
+fn hj(text: string) -> JsonT {
+    match jsonm_parse(s(text)) {
+        Some(value) => { return value; },
+        None => { return JsonT::JString(s("PARSE-FAIL")); }
+    };
+}
+
+fn json_str(value: &JsonT) -> Str {
+    return jsonm_to_string(value);
+}
+
+fn render_pairs(pairs: Vec<RwPair>) -> Str {
+    let out: Str = s("[");
+    let i: i64 = 0;
+    while i < len(pairs) {
+        if i > 0 { out = cat2(out, s(";")); };
+        out = cat2(out, pairs[i].key);
+        out = cat2(out, s("="));
+        out = cat2(out, pairs[i].value);
+        i = i + 1;
+    }
+    return cat2(out, s("]"));
+}
+
+fn render_error(error: &RwError) -> Str {
+    let out: Str = cat2(error.message, s("|"));
+    out = cat2(out, error.problem);
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_str(error.code));
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_str(error.body));
+    out = cat2(out, s("|"));
+    out = cat2(out, bool_str(error.retryable));
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_str(error.delivery));
+    out = cat2(out, s("|"));
+    out = cat2(out, opt_str(error.operation));
+    return out;
+}
+
+fn render_opt_error(error: Option<RwError>) -> Str {
+    match error {
+        Some(value) => { return render_error(&value); },
+        None => { return s("-"); }
+    };
+}
+
+fn render_events(events: &Vec<RwEvent>) -> Str {
+    let out: Str = s("[");
+    let i: i64 = 0;
+    while i < len(events) {
+        if i > 0 { out = cat2(out, s(";")); };
+        out = cat2(out, events[i].kind);
+        out = cat2(out, s("@"));
+        out = cat2(out, events[i].session);
+        out = cat2(out, render_pairs(events[i].attributes));
+        i = i + 1;
+    }
+    return cat2(out, s("]"));
+}
+
+fn render_metrics(pool: &RwPool) -> Str {
+    let counters: Vec<RwCounter> = Vec::new();
+    rw_metrics(pool, &counters);
+    let out: Str = s("[");
+    let i: i64 = 0;
+    while i < len(counters) {
+        if i > 0 { out = cat2(out, s(";")); };
+        out = cat2(out, counters[i].kind);
+        out = cat2(out, s("="));
+        out = cat2(out, int_str(counters[i].count));
+        i = i + 1;
+    }
+    return cat2(out, s("]"));
+}
+
+fn section_url_channel() {
+    lab("protocol ", rw_protocol());
+    lab("url1 ", opt_str(rw_to_websocket_url(s("https://api.example.com/v1"))));
+    lab("url2 ", opt_str(rw_to_websocket_url(s("http://api.example.com"))));
+    lab("url3 ", opt_str(rw_to_websocket_url(s("ftp://api.example.com"))));
+    lab("url4 ", opt_str(rw_to_websocket_url(s("https://"))));
+    lab("url5 ", opt_str(rw_to_websocket_url(s("HTTPS://api.example.com"))));
+    lab("channel1 ", render_channel(s("{\"model\":\"m\",\"stream\":true,\"stream_options\":{\"x\":1},\"background\":true,\"input\":[]}")));
+    lab("channel2 ", render_channel(s("{\"type\":\"other\",\"model\":\"m\"}")));
+    lab("channel3 ", render_channel(s("[1,2]")));
+    lab("channel4 ", render_channel(s("not json")));
+    lab("channel5 ", render_channel(s("\"text\"")));
+    lab("channel6 ", render_channel(s("{}")));
+}
+
+fn render_channel(body: Str) -> Str {
+    match rw_channel_message(body) {
+        Ok(value) => { return cat2(s("ok:"), json_str(&value)); },
+        Err(message) => { return cat2(s("err:"), message); }
+    };
+}
+
+fn section_canonical() {
+    let value: JsonT = hj("{\"b\":[1,{\"d\":4,\"c\":3}],\"a\":\"x\\\"y\\\\z\\n\"}");
+    lab("canonical1 ", rw_canonical(&value));
+    lab("canonical2 ", canonical_of("[true,null,1.50,\"s\"]"));
+    lab("canonical3 ", canonical_of("{\"a\":1,\"a\":2}"));
+    lab("comparable1 ", render_comparable("{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"m1\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\",\"annotations\":[]},{\"type\":\"other\",\"x\":1}],\"phase\":\"final\"}"));
+    lab("comparable2 ", render_comparable("{\"type\":\"message\",\"role\":\"user\",\"content\":\"hi\"}"));
+    lab("comparable3 ", render_comparable("{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{\\\"b\\\":2,\\\"a\\\":1}\",\"id\":\"x\"}"));
+    lab("comparable4 ", render_comparable("{\"type\":\"function_call\",\"arguments\":\"not json\"}"));
+    lab("comparable5 ", render_comparable("{\"type\":\"custom_tool_call\",\"call_id\":\"c\",\"name\":\"t\",\"input\":\"in\",\"extra\":1}"));
+    lab("comparable6 ", render_comparable("{\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"enc\",\"id\":\"r\"}"));
+    lab("comparable7 ", render_comparable("{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"plain\"}"));
+    lab("invariant1 ", invariant_of("{\"type\":\"response.create\",\"model\":\"m\",\"input\":[],\"previous_response_id\":\"p\",\"max_output_tokens\":100}"));
+    lab("invariant2 ", invariant_of("{\"model\":\"m\",\"input\":[]}"));
+    lab("invariant3 ", invariant_of("[1]"));
+}
+
+fn canonical_of(text: string) -> Str {
+    let value: JsonT = hj(text);
+    return rw_canonical(&value);
+}
+
+fn invariant_of(text: string) -> Str {
+    let value: JsonT = hj(text);
+    let invariant: JsonT = rw_invariant(&value);
+    return json_str(&invariant);
+}
+
+fn render_comparable(text: string) -> Str {
+    let item: JsonT = hj(text);
+    let out: RwJsonBox = rw_json_box();
+    rw_comparable(&item, &out);
+    return rw_canonical(&out.value);
+}
+
+fn checkpoint1() -> RwCheckpoint {
+    let output: Vec<JsonT> = Vec::new();
+    output.push(hj("{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}"));
+    return RwCheckpoint {
+        response_id: s("resp-1"),
+        request: hj("{\"type\":\"response.create\",\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"q1\"}]}"),
+        output: output,
+    };
+}
+
+fn render_create(label: string, checkpoint: Option<RwCheckpoint>, request: string) {
+    let req: JsonT = hj(request);
+    let out: RwJsonBox = rw_json_box();
+    let mode: RwMode = RwMode::RwFull;
+    match checkpoint {
+        Some(cp) => { mode = rw_create_with(&cp, &req, &out); },
+        None => { mode = rw_create_full(&req, &out); }
+    };
+    let mode_str: Str = s("full");
+    match mode {
+        RwMode::RwIncremental => { mode_str = s("incremental"); },
+        RwMode::RwFull => {}
+    };
+    lab(label, cat2(mode_str, cat2(s(" "), json_str(&out.value))));
+}
+
+fn section_create() {
+    render_create("create-full ", None, "{\"type\":\"response.create\",\"model\":\"m\",\"previous_response_id\":\"old\",\"input\":[]}");
+    render_create("create-nonobject ", None, "[1]");
+    render_create("create-delta ", Some(checkpoint1()), "{\"type\":\"response.create\",\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"q1\"},{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"m9\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\",\"annotations\":[1]}]},{\"role\":\"user\",\"content\":\"q2\"}]}");
+    render_create("create-short ", Some(checkpoint1()), "{\"type\":\"response.create\",\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"q1\"}]}");
+    render_create("create-invariant-mismatch ", Some(checkpoint1()), "{\"type\":\"response.create\",\"model\":\"other\",\"input\":[{\"role\":\"user\",\"content\":\"q1\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]},{\"role\":\"user\",\"content\":\"q2\"}]}");
+    render_create("create-prefix-mismatch ", Some(checkpoint1()), "{\"type\":\"response.create\",\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"changed\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]},{\"role\":\"user\",\"content\":\"q2\"}]}");
+    section_create2();
+}
+
+fn section_create2() {
+    render_create("create-budget ", Some(checkpoint_budget()), "{\"type\":\"response.create\",\"model\":\"m\",\"max_output_tokens\":50,\"input\":[{\"role\":\"user\",\"content\":\"q1\"},{\"role\":\"user\",\"content\":\"q2\"}]}");
+    render_create("create-no-input ", Some(checkpoint1()), "{\"type\":\"response.create\",\"model\":\"m\"}");
+}
+
+fn checkpoint_budget() -> RwCheckpoint {
+    return RwCheckpoint {
+        response_id: s("resp-b"),
+        request: hj("{\"type\":\"response.create\",\"model\":\"m\",\"max_output_tokens\":100,\"input\":[{\"role\":\"user\",\"content\":\"q1\"}]}"),
+        output: Vec::new(),
+    };
+}
+
+fn obs_tag_str(tag: i64) -> Str {
+    if tag == 0 { return s("frame"); };
+    if tag == 1 { return s("completed"); };
+    if tag == 2 { return s("incomplete"); };
+    if tag == 3 { return s("provider-failure"); };
+    return s("rejected");
+}
+
+fn render_observation(observer: &RwObserver, obs: &RwObservation) -> Str {
+    let out: Str = obs_tag_str(obs.tag);
+    if obs.tag == 1 {
+        match obs.checkpoint {
+            Some(cp) => {
+                out = cat2(out, s(":"));
+                out = cat2(out, cp.response_id);
+                out = cat2(out, s(":"));
+                out = cat2(out, int_str(len(cp.output)));
+            },
+            None => { out = cat2(out, s(":none")); }
+        };
+    };
+    if obs.tag == 4 {
+        out = cat2(out, s(":"));
+        out = cat2(out, obs.recovery);
+    };
+    if obs.tag == 3 || obs.tag == 4 {
+        out = cat2(out, s(":"));
+        out = cat2(out, render_opt_error(obs.error));
+    };
+    out = cat2(out, s(" term="));
+    out = cat2(out, bool_str(observer.terminal));
+    out = cat2(out, s(" id="));
+    out = cat2(out, opt_str(observer.response_id));
+    out = cat2(out, s(" out="));
+    out = cat2(out, int_str(len(observer.output)));
+    return out;
+}
+
+fn observe_line(observer: &RwObserver, label: string, frame: string) {
+    let obs: RwObservation = rw_observation_blank();
+    rw_observe(observer, s(frame), &obs);
+    lab(label, render_observation(observer, &obs));
+}
+
+fn new_observer(mode: RwMode) -> RwObserver {
+    let request: JsonT = hj("{\"type\":\"response.create\",\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"q\"}]}");
+    return rw_make_observer(s("OpenAI"), &request, mode);
+}
+
+fn section_observer_happy() {
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&observer, "obs-created ", "{\"type\":\"response.created\",\"response\":{\"id\":\"resp-9\"}}");
+    observe_line(&observer, "obs-delta ", "{\"type\":\"response.output_text.delta\",\"response\":{\"id\":\"resp-9\"},\"delta\":\"hi\"}");
+    observe_line(&observer, "obs-item ", "{\"type\":\"response.output_item.done\",\"response\":{\"id\":\"resp-9\"},\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}");
+    observe_line(&observer, "obs-completed ", "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-9\",\"output\":[]}}");
+    observe_line(&observer, "obs-after-terminal ", "{\"type\":\"response.output_text.delta\",\"response\":{\"id\":\"resp-9\"}}");
+}
+
+fn section_observer_completed_output() {
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&observer, "obs2-created ", "{\"type\":\"response.created\",\"response\":{\"id\":\"r2\"}}");
+    observe_line(&observer, "obs2-completed ", "{\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"output\":[{\"type\":\"message\"},{\"type\":\"function_call\"}]}}");
+    let observer2: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&observer2, "obs3-created ", "{\"type\":\"response.created\",\"response\":{\"id\":\"r3\"}}");
+    observe_line(&observer2, "obs3-incomplete ", "{\"type\":\"response.incomplete\",\"response\":{\"id\":\"r3\"}}");
+}
+
+fn section_observer_errors() {
+    let o1: RwObserver = new_observer(RwMode::RwIncremental);
+    observe_line(&o1, "obs-err-created ", "{\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}");
+    observe_line(&o1, "obs-err-notfound ", "{\"type\":\"error\",\"error\":{\"message\":\"gone\",\"code\":\"previous_response_not_found\"}}");
+    let o2: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&o2, "obs-err-limit ", "{\"type\":\"response.failed\",\"response\":{\"id\":\"r2\",\"error\":{\"message\":\"limit\",\"code\":\"websocket_connection_limit_reached\"}}}");
+    let o3: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&o3, "obs-err-other-full ", "{\"type\":\"error\",\"error\":{\"message\":\"boom\",\"code\":\"server_error\"}}");
+    let o4: RwObserver = new_observer(RwMode::RwIncremental);
+    observe_line(&o4, "obs-err-other-incr ", "{\"type\":\"error\",\"error\":{\"message\":\"boom\",\"code\":\"server_error\"}}");
+    let o5: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&o5, "obs-err-nodetail ", "{\"type\":\"error\"}");
+}
+
+fn section_observer_protocol() {
+    let o1: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&o1, "obs-before-created ", "{\"type\":\"response.output_text.delta\",\"delta\":\"x\"}");
+    let o2: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&o2, "obs-nonresponse ", "{\"type\":\"ping\"}");
+    observe_line(&o2, "obs-no-type ", "{\"foo\":1}");
+    observe_line(&o2, "obs-invalid ", "not json");
+    let o3: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&o3, "obs-missing-id ", "{\"type\":\"response.created\",\"response\":{}}");
+    let o4: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&o4, "obs-empty-id ", "{\"type\":\"response.created\",\"response\":{\"id\":\"\"}}");
+    let o5: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&o5, "obs-dup1 ", "{\"type\":\"response.created\",\"response\":{\"id\":\"r5\"}}");
+    observe_line(&o5, "obs-dup2 ", "{\"type\":\"response.created\",\"response\":{\"id\":\"r5\"}}");
+    let o6: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&o6, "obs-idchange1 ", "{\"type\":\"response.created\",\"response\":{\"id\":\"r6\"}}");
+    observe_line(&o6, "obs-idchange2 ", "{\"type\":\"response.output_text.delta\",\"response\":{\"id\":\"other\"}}");
+    let o7: RwObserver = new_observer(RwMode::RwFull);
+    observe_line(&o7, "obs-idchange-err1 ", "{\"type\":\"response.created\",\"response\":{\"id\":\"r7\"}}");
+    observe_line(&o7, "obs-idchange-err2 ", "{\"type\":\"response.failed\",\"response\":{\"id\":\"other\",\"error\":{\"message\":\"x\"}}}");
+}
+
+fn section_observer_compaction() {
+    let request: JsonT = hj("{\"type\":\"response.create\",\"model\":\"m\",\"input\":[{\"type\":\"compaction_trigger\"}]}");
+    let observer: RwObserver = rw_make_observer(s("OpenAI"), &request, RwMode::RwFull);
+    observe_line(&observer, "obs-compact-created ", "{\"type\":\"response.created\",\"response\":{\"id\":\"rc\"}}");
+    observe_line(&observer, "obs-compact-completed ", "{\"type\":\"response.completed\",\"response\":{\"id\":\"rc\",\"output\":[{\"type\":\"compaction\"}]}}");
+}
+
+fn headers2() -> Vec<RwPair> {
+    let out: Vec<RwPair> = Vec::new();
+    out.push(rw_pair("Authorization", "old"));
+    out.push(rw_pair("X-Trace", "1"));
+    return out;
+}
+
+fn render_auth(label: string, auth: RwAuth) {
+    let label_str: Str = s(label);
+    match rw_auth_headers(headers2(), auth) {
+        Ok(headers) => { lab2(label_str, cat2(s("ok:"), render_pairs(headers))); },
+        Err(error) => { lab2(label_str, cat2(s("err:"), render_error(&error))); }
+    };
+}
+
+fn section_auth() {
+    render_auth("auth-none ", RwAuth::RwNoAuth);
+    render_auth("auth-bearer ", RwAuth::RwBearer(s("key1")));
+    render_auth("auth-bearer-empty ", RwAuth::RwBearer(s("")));
+    render_auth("auth-bearer-redacted ", RwAuth::RwBearer(s("<redacted>")));
+    render_auth("auth-header ", RwAuth::RwHeader(rw_pair("x-api-key", "k2")));
+    render_auth("auth-apikey ", RwAuth::RwApiKeyAuth(RwApiKey {
+        header: s("authorization"), prefix: s("Bearer "), key: s("k3"),
+    }));
+    lab("set-header ", render_pairs(rw_set_header(headers2(), s("AUTHORIZATION"), s("new"))));
+}
+
+fn render_preflight(label: string, body: string, url: string, auth: RwAuth) {
+    let label_str: Str = s(label);
+    let headers: Vec<RwPair> = Vec::new();
+    headers.push(rw_pair("Content-Length", "42"));
+    headers.push(rw_pair("X-Trace", "1"));
+    let ready: RwPreflightReady = rw_preflight_ready_blank();
+    let error_box: RwErrorBox = rw_error_box();
+    let tag: i64 = rw_execute_preflight(s(body), s(url), headers, auth, &ready, &error_box);
+    if tag == 0 {
+        lab2(label_str, cat2(s("failed:"), render_error(&error_box.error)));
+    } else {
+        if tag == 1 {
+            lab2(label_str, s("fallback"));
+        } else {
+            let out: Str = cat2(s("ready:"), ready.url);
+            out = cat2(out, s("|"));
+            out = cat2(out, render_pairs(ready.headers));
+            out = cat2(out, s("|"));
+            out = cat2(out, json_str(&ready.channel));
+            lab2(label_str, out);
+            lab2(cat2(label_str, s("affinity ")), ready.affinity);
+        };
+    };
+}
+
+fn section_preflight() {
+    render_preflight("preflight-ok ", "{\"model\":\"m\",\"stream\":true}", "https://api.example.com/v1/responses", RwAuth::RwBearer(s("key1")));
+    render_preflight("preflight-bad-body ", "[1]", "https://api.example.com", RwAuth::RwNoAuth);
+    render_preflight("preflight-bad-url ", "{\"model\":\"m\"}", "ftp://api.example.com", RwAuth::RwNoAuth);
+    render_preflight("preflight-auth-err ", "{\"model\":\"m\"}", "https://api.example.com", RwAuth::RwBearer(s("")));
+}
+
+fn section_pool_metrics() {
+    let pool: RwPool = rw_pool_create();
+    let events: Vec<RwEvent> = Vec::new();
+    rw_emit_into(&pool, &events, s("s1"), "connect", rw_no_attrs());
+    rw_emit_into(&pool, &events, s("s1"), "send", rw_no_attrs());
+    rw_emit_into(&pool, &events, s("s2"), "connect", rw_no_attrs());
+    lab("pool-events ", render_events(&events));
+    lab("pool-metrics ", render_metrics(&pool));
+    rw_reset_metrics(&pool);
+    lab("pool-metrics-reset ", render_metrics(&pool));
+    lab("pool-constants ", cat2(int_str(rw_default_rotate_after_ms()), cat2(s(" "), cat2(int_str(rw_default_connect_timeout_ms()), cat2(s(" "), cat2(int_str(rw_max_stream_failures()), cat2(s(" "), int_str(rw_max_frame_bytes()))))))));
+}
+
+fn section_pool_failures() {
+    let pool: RwPool = rw_pool_create();
+    let events: Vec<RwEvent> = Vec::new();
+    let i: i64 = 0;
+    while i < 5 {
+        let count: i64 = rw_note_stream_failure(&pool, s("s1"), &events);
+        lab("pool-failure ", cat2(int_str(count), cat2(s(" tag="), int_str(rw_entry_tag(&pool, s("s1"))))));
+        i = i + 1;
+    }
+    lab("pool-failure-events ", render_events(&events));
+    lab("pool-failure-metrics ", render_metrics(&pool));
+    rw_reset_stream_failures(&pool, s("s1"));
+    let count2: i64 = rw_note_stream_failure(&pool, s("s1"), &events);
+    lab("pool-failure-after-reset ", int_str(count2));
+}
+
+fn section_pool_close() {
+    let pool: RwPool = rw_pool_create();
+    let events: Vec<RwEvent> = Vec::new();
+    let host: RwHost = rw_make_host(7, s("aff"), 1000);
+    rw_set_entry_host(&pool, s("a"), &host);
+    rw_set_entry_sticky(&pool, s("b"));
+    lab("pool-tags ", cat2(int_str(rw_entry_tag(&pool, s("a"))), cat2(s(" "), cat2(int_str(rw_entry_tag(&pool, s("b"))), cat2(s(" "), int_str(rw_entry_tag(&pool, s("c"))))))));
+    lab("pool-close-a ", bool_str(has_host(rw_close(&pool, s("a"), &events))));
+    lab("pool-close-b ", bool_str(has_host(rw_close(&pool, s("b"), &events))));
+    lab("pool-close-c ", bool_str(has_host(rw_close(&pool, s("c"), &events))));
+    lab("pool-close-events ", render_events(&events));
+    rw_set_entry_host(&pool, s("x"), &host);
+    rw_set_entry_sticky(&pool, s("y"));
+    let hosts: Vec<i64> = Vec::new();
+    rw_close_all(&pool, &events, &hosts);
+    lab("pool-close-all-hosts ", int_str(len(hosts)));
+    lab("pool-close-all-tags ", cat2(int_str(rw_entry_tag(&pool, s("x"))), cat2(s(" "), int_str(rw_entry_tag(&pool, s("y"))))));
+}
+
+fn has_host(v: Option<i64>) -> bool {
+    match v {
+        Some(value) => { return true; },
+        None => { return false; }
+    };
+}
+
+fn render_ints(items: Vec<i64>) -> Str {
+    let out: Str = s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = cat2(out, s(",")); };
+        out = cat2(out, int_str(items[i]));
+        i = i + 1;
+    }
+    return cat2(out, s("]"));
+}
+
+fn section_framing() {
+    let host: RwHost = rw_make_host(1, s("aff"), 0);
+    let r1: RwReadLineResult = rw_read_line_buffer(&host);
+    lab("frame-empty ", cat2(opt_str(r1.line), cat2(s(" "), bool_str(r1.need_more))));
+    rw_host_append_chunk(&host, s("{\"ready\":true}\n{\"fra"));
+    let r2: RwReadLineResult = rw_read_line_buffer(&host);
+    lab("frame-line1 ", opt_str(r2.line));
+    rw_host_append_chunk(&host, s("me\":\"x\"}\nrest"));
+    let r3: RwReadLineResult = rw_read_line_buffer(&host);
+    lab("frame-line2 ", opt_str(r3.line));
+    lab("frame-buffer ", host.buffer);
+    host.pending.push(s("queued"));
+    let r4: RwReadLineResult = rw_read_line_buffer(&host);
+    lab("frame-pending ", opt_str(r4.line));
+    lab("close-message ", rw_close_message());
+    lab("envelope ", rw_send_envelope(s("{\"type\":\"response.create\"}")));
+    let headers: Vec<RwPair> = Vec::new();
+    headers.push(rw_pair("authorization", "Bearer k"));
+    let init: RwJsonBox = rw_json_box();
+    rw_init_message(s("wss://api.example.com"), &headers, &init);
+    lab("init-message ", json_str(&init.value));
+    lab("affinity ", rw_affinity(s("wss://h"), &headers));
+}
+
+fn ready_verdict_str(v: RwReadyVerdict) -> Str {
+    return match v {
+        RwReadyVerdict::RwReady => { s("ready") },
+        RwReadyVerdict::RwConnectError => { s("error") },
+        RwReadyVerdict::RwConnectClosed => { s("closed") },
+        RwReadyVerdict::RwQueued => { s("queued") }
+    };
+}
+
+fn wait_step(host: &RwHost, label: string, line_text: string) {
+    let verdict: RwReadyVerdict = rw_wait_ready_step(host, s(line_text));
+    let ready: bool = false;
+    match verdict {
+        RwReadyVerdict::RwReady => { ready = true; },
+        _ => {}
+    };
+    lab(label, cat2(bool_str(ready), cat2(s(" pending="), int_str(len(host.pending)))));
+}
+
+fn section_wait_ready() {
+    let host: RwHost = rw_make_host(1, s("aff"), 0);
+    wait_step(&host, "wait1 ", "{\"ready\":true}");
+    let host2: RwHost = rw_make_host(2, s("aff"), 0);
+    wait_step(&host2, "wait-error ", "{\"error\":\"no\"}");
+    let host3: RwHost = rw_make_host(3, s("aff"), 0);
+    wait_step(&host3, "wait-closed ", "{\"closed\":true}");
+    let host4: RwHost = rw_make_host(4, s("aff"), 0);
+    wait_step(&host4, "wait-queued ", "{\"frame\":\"early\"}");
+}
+
+// ---------- execute scenarios (two-phase driver) ----------
+
+fn action_str(action: i64) -> Str {
+    if action == 0 { return s("fallback"); };
+    if action == 1 { return s("done"); };
+    if action == 2 { return s("failed"); };
+    if action == 3 { return s("read-next"); };
+    if action == 4 { return s("retry-full"); };
+    if action == 5 { return s("rotate-retry-full"); };
+    if action == 6 { return s("spawn-fresh"); };
+    return s("use-host");
+}
+
+fn render_strs(items: &Vec<Str>) -> Str {
+    let out: Str = s("[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = cat2(out, s(";")); };
+        out = cat2(out, items[i]);
+        i = i + 1;
+    }
+    return cat2(out, s("]"));
+}
+
+fn render_scenario(
+    pool: &RwPool,
+    events: &Vec<RwEvent>,
+    payloads: &Vec<Str>,
+    sent: &Vec<Str>,
+    outcome: &RwStepOutcome,
+    name: string,
+    session: string
+) {
+    let name_str: Str = s(name);
+    let session_str: Str = s(session);
+    let outcome_str: Str = action_str(outcome.action);
+    if outcome.action == 2 {
+        outcome_str = cat2(outcome_str, s(":"));
+        outcome_str = cat2(outcome_str, render_opt_error(outcome.error));
+    };
+    lab2(cat2(name_str, s(" outcome ")), outcome_str);
+    lab2(cat2(name_str, s(" payloads ")), render_strs(payloads));
+    lab2(cat2(name_str, s(" sent ")), render_strs(sent));
+    lab2(cat2(name_str, s(" events ")), render_events(events));
+    lab2(cat2(name_str, s(" metrics ")), render_metrics(pool));
+    lab2(cat2(name_str, s(" entry ")), render_entry(pool, session_str));
+}
+
+fn render_entry(pool: &RwPool, session: Str) -> Str {
+    let tag: i64 = rw_entry_tag(pool, session);
+    if tag == 0 { return s("none"); };
+    if tag == 2 { return s("sticky"); };
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    rw_entry_host(pool, session, &host);
+    match host.checkpoint {
+        Some(cp) => { return cat2(s("host:"), cp.response_id); },
+        None => { return s("host:none"); }
+    };
+}
+
+fn clear_events(events: &Vec<RwEvent>) {
+    while len(events) > 0 {
+        let popped: RwEvent = events.pop().unwrap();
+    }
+}
+
+fn clear_strs(items: &Vec<Str>) {
+    while len(items) > 0 {
+        let popped: Str = items.pop().unwrap();
+    }
+}
+
+// One execute() through the step functions. [lines] are the
+// host lines in order across attempts (ready lines are
+// consumed by spawn, so they are not included); [spawn_tag]
+// is 0 unavailable, 1 connect-failed, 2 connected. A timeout
+// outcome is injected when [timeout] is true after send.
+fn drive(
+    pool: &RwPool,
+    host: &RwHost,
+    observer: &RwObserver,
+    events: &Vec<RwEvent>,
+    payloads: &Vec<Str>,
+    sent: &Vec<Str>,
+    outcome: &RwStepOutcome,
+    next_id: &Vec<i64>,
+    session: Str,
+    body: string,
+    auth_key: string,
+    rotate_after_ms: i64,
+    spawn_tag: i64,
+    timeout: bool,
+    lines: &Vec<Str>
+) {
+    clear_events(events);
+    clear_strs(payloads);
+    clear_strs(sent);
+    rw_reset_metrics(pool);
+    let ready: RwPreflightReady = rw_preflight_ready_blank();
+    let error_box: RwErrorBox = rw_error_box();
+    let tag: i64 = rw_execute_preflight(
+        s(body), s("https://api.example.com/v1/responses"),
+        Vec::new(), RwAuth::RwBearer(s(auth_key)), &ready, &error_box
+    );
+    if tag == 0 {
+        rw_outcome_set(outcome, rw_act_failed());
+        outcome.error = Some(error_box.error);
+        return;
+    };
+    if tag == 1 {
+        rw_outcome_set(outcome, rw_act_fallback());
+        return;
+    };
+    rw_execute_entry_decision(
+        pool, session, ready.affinity, 1000, rotate_after_ms,
+        host, events, outcome
+    );
+    if outcome.action == rw_act_fallback() { return; };
+    if outcome.action == rw_act_spawn_fresh() {
+        drive_spawn(pool, host, events, outcome, next_id, session, ready.affinity, spawn_tag);
+        if outcome.action == rw_act_fallback() { return; };
+    };
+    drive_attempts(pool, host, observer, events, payloads, sent, outcome, next_id, session, &ready, timeout, lines);
+}
+
+fn drive_spawn(
+    pool: &RwPool,
+    host: &RwHost,
+    events: &Vec<RwEvent>,
+    outcome: &RwStepOutcome,
+    next_id: &Vec<i64>,
+    session: Str,
+    affinity: Str,
+    spawn_tag: i64
+) {
+    let fresh: RwHost = rw_make_host(next_id[0], affinity, 1000);
+    rw_host_clone_into(&fresh, host);
+    next_id[0] = next_id[0] + 1;
+    let spawn_outcome: RwSpawnOutcome = RwSpawnOutcome::RwConnected;
+    if spawn_tag == 0 { spawn_outcome = RwSpawnOutcome::RwSpawnUnavailable; };
+    if spawn_tag == 1 { spawn_outcome = RwSpawnOutcome::RwConnectFailed; };
+    rw_execute_spawn_finish(
+        pool, session, spawn_outcome, host, events, outcome
+    );
+}
+
+fn drive_attempts(
+    pool: &RwPool,
+    host: &RwHost,
+    observer: &RwObserver,
+    events: &Vec<RwEvent>,
+    payloads: &Vec<Str>,
+    sent: &Vec<Str>,
+    outcome: &RwStepOutcome,
+    next_id: &Vec<i64>,
+    session: Str,
+    ready: &RwPreflightReady,
+    timeout: bool,
+    lines: &Vec<Str>
+) {
+    let retried: bool = false;
+    let index: i64 = 0;
+    let done: bool = false;
+    while !done {
+        let start: RwAttemptStart = rw_attempt_start(
+            host, &ready.channel, s("OpenAI"), observer
+        );
+        sent.push(start.envelope);
+        rw_send_result(pool, session, host, true, events, outcome);
+        if timeout {
+            rw_read_timeout_step(pool, session, host, events, outcome);
+            return;
+        };
+        let reading: bool = true;
+        while reading {
+            if index >= len(lines) {
+                reading = false;
+                done = true;
+            } else {
+                let host_line: Str = lines[index];
+                index = index + 1;
+                rw_frame_step(
+                    pool, session, host, observer,
+                    host_line, retried, events, outcome
+                );
+                match outcome.payload {
+                    Some(payload) => { payloads.push(payload); },
+                    None => {}
+                };
+                if outcome.action != rw_act_read_next() {
+                    reading = false;
+                };
+            };
+        }
+        if outcome.action == rw_act_retry_full() {
+            retried = true;
+        } else {
+            if outcome.action == rw_act_rotate_retry_full() {
+                retried = true;
+                drive_spawn(pool, host, events, outcome, next_id, session, ready.affinity, 2);
+                if outcome.action == rw_act_fallback() {
+                    done = true;
+                };
+            } else {
+                done = true;
+            };
+        };
+    }
+}
+
+fn lines1(a: string) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    out.push(s(a));
+    return out;
+}
+
+fn frame_line_str(frame: Str) -> Str {
+    let fields: Vec<JsonTField> = Vec::new();
+    let value: JsonT = JsonT::JString(frame);
+    rw_push_field(&fields, s("frame"), &value);
+    let envelope: JsonT = JsonT::JObject(fields);
+    return json_str(&envelope);
+}
+
+fn add_frame(lines: &Vec<Str>, frame: Str) {
+    lines.push(frame_line_str(frame));
+}
+
+fn body_q1() -> string {
+    return "{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"q1\"}]}";
+}
+
+fn body_q2() -> string {
+    return "{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"q1\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]},{\"role\":\"user\",\"content\":\"q2\"}]}";
+}
+
+fn completed_lines(id: string) -> Vec<Str> {
+    let id_str: Str = s(id);
+    let lines: Vec<Str> = Vec::new();
+    add_frame(&lines, cat2(s("{\"type\":\"response.created\",\"response\":{\"id\":\""), cat2(id_str, s("\"}}"))));
+    add_frame(&lines, cat2(s("{\"type\":\"response.completed\",\"response\":{\"id\":\""), cat2(id_str, s("\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}}"))));
+    return lines;
+}
+
+fn empty_lines() -> Vec<Str> {
+    return Vec::new();
+}
+
+fn drive_completed(
+    pool: &RwPool,
+    host: &RwHost,
+    observer: &RwObserver,
+    events: &Vec<RwEvent>,
+    payloads: &Vec<Str>,
+    sent: &Vec<Str>,
+    outcome: &RwStepOutcome,
+    next_id: &Vec<i64>,
+    session: Str,
+    body: string,
+    auth_key: string,
+    rotate_after_ms: i64,
+    id: string
+) {
+    let lines: Vec<Str> = completed_lines(id);
+    drive(pool, host, observer, events, payloads, sent, outcome, next_id, session, body, auth_key, rotate_after_ms, 2, false, &lines);
+}
+
+fn scenario_completed() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    let lines: Vec<Str> = Vec::new();
+    add_frame(&lines, s("{\"type\":\"response.created\",\"response\":{\"id\":\"resp-A\"}}"));
+    add_frame(&lines, s("{\"type\":\"response.output_text.delta\",\"response\":{\"id\":\"resp-A\"},\"delta\":\"hi\"}"));
+    add_frame(&lines, s("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-A\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}}"));
+    drive(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-a"), body_q1(), "key1", rw_default_rotate_after_ms(), 2, false, &lines);
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-a", "sc-a");
+}
+
+fn scenario_reuse_incremental() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    drive_completed(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-b"), body_q1(), "key1", rw_default_rotate_after_ms(), "resp-B");
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-b1", "sc-b");
+    drive_completed(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-b"), body_q2(), "key1", rw_default_rotate_after_ms(), "resp-B2");
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-b2", "sc-b");
+}
+
+fn scenario_rejected_retry() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    drive_completed(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-c"), body_q1(), "key1", rw_default_rotate_after_ms(), "resp-C");
+    let lines: Vec<Str> = Vec::new();
+    add_frame(&lines, s("{\"type\":\"error\",\"error\":{\"message\":\"gone\",\"code\":\"previous_response_not_found\"}}"));
+    add_frame(&lines, s("{\"type\":\"response.created\",\"response\":{\"id\":\"resp-C2\"}}"));
+    add_frame(&lines, s("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-C2\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}]}}"));
+    drive(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-c"), body_q2(), "key1", rw_default_rotate_after_ms(), 2, false, &lines);
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-c2", "sc-c");
+}
+
+fn scenario_rotate_rejected() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    let lines: Vec<Str> = Vec::new();
+    add_frame(&lines, s("{\"type\":\"error\",\"error\":{\"message\":\"limit\",\"code\":\"websocket_connection_limit_reached\"}}"));
+    add_frame(&lines, s("{\"type\":\"response.created\",\"response\":{\"id\":\"resp-D\"}}"));
+    add_frame(&lines, s("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp-D\",\"output\":[]}}"));
+    drive(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-d"), body_q1(), "key1", rw_default_rotate_after_ms(), 2, false, &lines);
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-d", "sc-d");
+}
+
+fn scenario_provider_failure() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    let lines: Vec<Str> = Vec::new();
+    add_frame(&lines, s("{\"type\":\"response.created\",\"response\":{\"id\":\"resp-E\"}}"));
+    add_frame(&lines, s("{\"type\":\"response.failed\",\"response\":{\"id\":\"resp-E\",\"error\":{\"message\":\"boom\",\"code\":\"server_error\"}}}"));
+    drive(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-e"), body_q1(), "key1", rw_default_rotate_after_ms(), 2, false, &lines);
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-e", "sc-e");
+}
+
+fn scenario_closed_before() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    let lines: Vec<Str> = lines1("{\"closed\":true}");
+    drive(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-f"), body_q1(), "key1", rw_default_rotate_after_ms(), 2, false, &lines);
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-f", "sc-f");
+    drive_completed(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-f"), body_q1(), "key1", rw_default_rotate_after_ms(), "resp-F");
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-f2", "sc-f");
+}
+
+fn scenario_closed_after() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    let lines: Vec<Str> = Vec::new();
+    add_frame(&lines, s("{\"type\":\"response.created\",\"response\":{\"id\":\"resp-G\"}}"));
+    lines.push(s("{\"closed\":true}"));
+    drive(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-g"), body_q1(), "key1", rw_default_rotate_after_ms(), 2, false, &lines);
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-g", "sc-g");
+}
+
+fn scenario_error_line() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    let lines: Vec<Str> = Vec::new();
+    add_frame(&lines, s("{\"type\":\"response.created\",\"response\":{\"id\":\"resp-H\"}}"));
+    lines.push(s("{\"error\":\"socket died\"}"));
+    drive(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-h"), body_q1(), "key1", rw_default_rotate_after_ms(), 2, false, &lines);
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-h", "sc-h");
+}
+
+fn scenario_connect_failure() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    let lines: Vec<Str> = empty_lines();
+    drive(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-i"), body_q1(), "key1", rw_default_rotate_after_ms(), 1, false, &lines);
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-i", "sc-i");
+}
+
+fn scenario_spawn_unavailable() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    let lines: Vec<Str> = empty_lines();
+    drive(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-j"), body_q1(), "key1", rw_default_rotate_after_ms(), 0, false, &lines);
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-j", "sc-j");
+}
+
+fn scenario_timeout() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    let lines: Vec<Str> = empty_lines();
+    drive(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-k"), body_q1(), "key1", rw_default_rotate_after_ms(), 2, true, &lines);
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-k", "sc-k");
+}
+
+fn scenario_incomplete() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    drive_completed(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-l"), body_q1(), "key1", rw_default_rotate_after_ms(), "resp-L");
+    let lines: Vec<Str> = Vec::new();
+    add_frame(&lines, s("{\"type\":\"response.created\",\"response\":{\"id\":\"resp-L2\"}}"));
+    add_frame(&lines, s("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp-L2\"}}"));
+    drive(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-l"), body_q2(), "key1", rw_default_rotate_after_ms(), 2, false, &lines);
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-l2", "sc-l");
+}
+
+fn scenario_rotate_affinity() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    drive_completed(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-m"), body_q1(), "key1", rw_default_rotate_after_ms(), "resp-M");
+    drive_completed(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-m"), body_q1(), "key2", rw_default_rotate_after_ms(), "resp-M2");
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-m2", "sc-m");
+}
+
+fn scenario_rotate_age() {
+    let pool: RwPool = rw_pool_create();
+    let host: RwHost = rw_make_host(0, s(""), 0);
+    let observer: RwObserver = new_observer(RwMode::RwFull);
+    let events: Vec<RwEvent> = Vec::new();
+    let payloads: Vec<Str> = Vec::new();
+    let sent: Vec<Str> = Vec::new();
+    let outcome: RwStepOutcome = rw_outcome_blank();
+    let next_id: Vec<i64> = Vec::new();
+    next_id.push(1);
+    drive_completed(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-n"), body_q1(), "key1", rw_default_rotate_after_ms(), "resp-N");
+    drive_completed(&pool, &host, &observer, &events, &payloads, &sent, &outcome, &next_id, s("sc-n"), body_q1(), "key1", 0, "resp-N2");
+    render_scenario(&pool, &events, &payloads, &sent, &outcome, "sc-n2", "sc-n");
+}
+
+fn main() -> i32 {
+    section_url_channel();
+    section_canonical();
+    section_create();
+    section_observer_happy();
+    section_observer_completed_output();
+    section_observer_errors();
+    section_observer_protocol();
+    section_observer_compaction();
+    section_auth();
+    section_preflight();
+    section_pool_metrics();
+    section_pool_failures();
+    section_pool_close();
+    section_framing();
+    section_wait_ready();
+    scenario_completed();
+    scenario_reuse_incremental();
+    scenario_rejected_retry();
+    scenario_rotate_rejected();
+    scenario_provider_failure();
+    scenario_closed_before();
+    scenario_closed_after();
+    scenario_error_line();
+    scenario_connect_failure();
+    scenario_spawn_unavailable();
+    scenario_timeout();
+    scenario_incomplete();
+    scenario_rotate_affinity();
+    scenario_rotate_age();
+    return 0;
+}

@@ -1,0 +1,4 @@
+name = "responses_ws"
+deps = ["str_util", "json"]
+entry = "src/responses_ws.sla"
+oracle = "lib/responses_ws.ml"
