@@ -1,0 +1,458 @@
+@import "../src/stream.sla";
+
+fn l(s: string) -> Str { return str_from_string(s); }
+fn n_str(n: i64) -> Str { return str_from_string(format("{}", n)); }
+fn b_str(b: bool) -> Str { if b { return l("true"); }; return l("false"); }
+
+fn esc(s: Str) -> Str {
+    let clean: bool = true;
+    let ci: i64 = 0;
+    while ci < st_len(s) {
+        let c: i64 = st_byte(s, ci);
+        if c < 32 || c >= 127 || c == 92 { clean = false; };
+        ci = ci + 1;
+    }
+    if clean { return s; };
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < st_len(s) {
+        let c: i64 = st_byte(s, i);
+        if c == 10 { out.push(92 as u8); out.push(110 as u8); }
+        else if c == 13 { out.push(92 as u8); out.push(114 as u8); }
+        else if c == 9 { out.push(92 as u8); out.push(116 as u8); }
+        else if c == 92 { out.push(92 as u8); out.push(92 as u8); }
+        else if c >= 32 && c < 127 { out.push(c as u8); }
+        else {
+            out.push(92 as u8);
+            out.push(120 as u8);
+            let hi: i64 = c / 16;
+            let lo: i64 = c % 16;
+            out.push((if hi < 10 { 48 + hi } else { 87 + hi }) as u8);
+            out.push((if lo < 10 { 48 + lo } else { 87 + lo }) as u8);
+        };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn out_line(s: Str) { str_println(s); }
+
+fn show_payloads(tag: Str, payloads: &Vec<Str>) {
+    out_line(str_cat(str_cat(tag, l("|")), n_str(len(payloads))));
+    let i: i64 = 0;
+    while i < len(payloads) {
+        let p: Str = payloads[i];
+        out_line(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(tag, l(".")), n_str(i)), l("|")), n_str(st_len(p))), l("|")), esc(p)));
+        i = i + 1;
+    }
+}
+
+fn no_events() -> Vec<Str> { return Vec::new(); }
+
+fn parse_case(tag: Str, include_done: bool, has_events: bool, events: Vec<Str>, kind: i64, body: Str) {
+    let r: StParseRes = st_parse_all_result(include_done, has_events, events, kind, body);
+    if r.ok { show_payloads(tag, &r.payloads); }
+    else { out_line(str_cat(str_cat(tag, l("|ERROR|")), r.error)); };
+}
+
+fn pc(tag: Str, body: Str) { parse_case(tag, false, false, no_events(), 0, body); }
+fn pcd(tag: Str, body: Str) { parse_case(tag, true, false, no_events(), 0, body); }
+
+fn ev1(a: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); return v; }
+fn ev2(a: Str, b: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); return v; }
+
+fn feed_chunks(tag: Str, include_done: bool, has_events: bool, events: Vec<Str>, kind: i64, chunks: Vec<Str>) {
+    let parser: StParser = st_create(include_done, has_events, events, kind);
+    let all: Vec<Str> = Vec::new();
+    let error: Str = l("");
+    let ci: i64 = 0;
+    while ci < len(chunks) {
+        if st_len(error) == 0 {
+            let r: StFeedRes = st_feed(&parser, chunks[ci]);
+            if st_len(r.error) > 0 { error = r.error; }
+            else {
+                let j: i64 = 0;
+                while j < len(r.payloads) { all.push(r.payloads[j]); j = j + 1; }
+            };
+        };
+        ci = ci + 1;
+    }
+    if st_len(error) > 0 {
+        out_line(str_cat(str_cat(tag, l("|ERROR|")), error));
+        return;
+    };
+    let fin: Vec<Str> = st_finish(&parser);
+    let j: i64 = 0;
+    while j < len(fin) { all.push(fin[j]); j = j + 1; }
+    show_payloads(tag, &all);
+    out_line(str_cat(str_cat(tag, l("|stopped|")), b_str(parser.stopped)));
+}
+
+fn chunks_of(a: Str, b: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); return v; }
+fn chunks3(a: Str, b: Str, c: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); v.push(c); return v; }
+fn chunks4(a: Str, b: Str, c: Str, d: Str) -> Vec<Str> { let v: Vec<Str> = Vec::new(); v.push(a); v.push(b); v.push(c); v.push(d); return v; }
+
+fn cap_case(tag: Str, chunks: Vec<Str>) {
+    let parser: StParser = st_create(false, false, no_events(), 0);
+    let all: Vec<Str> = Vec::new();
+    let error: Str = l("");
+    let ci: i64 = 0;
+    while ci < len(chunks) {
+        if st_len(error) == 0 {
+            let r: StFeedRes = st_feed(&parser, chunks[ci]);
+            if st_len(r.error) > 0 { error = r.error; }
+            else {
+                let j: i64 = 0;
+                while j < len(r.payloads) { all.push(r.payloads[j]); j = j + 1; }
+            };
+        };
+        ci = ci + 1;
+    }
+    if st_len(error) > 0 {
+        out_line(str_cat(str_cat(tag, l("|ERROR|")), error));
+        return;
+    };
+    let fin: Vec<Str> = st_finish(&parser);
+    let j: i64 = 0;
+    while j < len(fin) { all.push(fin[j]); j = j + 1; }
+    show_payloads(tag, &all);
+}
+
+fn fc(tag: Str, chunks: Vec<Str>) { feed_chunks(tag, false, false, no_events(), 0, chunks); }
+
+fn term_case(tag: Str, kind: i64, body: Str) {
+    let v: Vec<Str> = Vec::new();
+    v.push(body);
+    feed_chunks(tag, false, false, no_events(), kind, v);
+}
+
+fn hex16(bits: u64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: i64 = 15;
+    while i >= 0 {
+        let shift: u64 = (i * 4) as u64;
+        let d: i64 = ((bits >> shift) & 15) as i64;
+        out.push((if d < 10 { 48 + d } else { 87 + d }) as u8);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+fn json_show(j: &Json) -> Str {
+    return match j {
+        Json::Null => { l("null") },
+        Json::Bool(b) => { if b { l("true") } else { l("false") } },
+        Json::Int(v) => { str_cat(l("int:"), n_str(v)) },
+        Json::Float(bits) => { str_cat(l("float:"), hex16(bits)) },
+        Json::Text(s) => { str_cat(l("str:"), esc(s)) },
+        Json::Arr(items) => { json_show_array(&items) },
+        Json::Obj(fields) => { json_show_object(&fields) },
+    };
+}
+
+fn json_show_array(items: &Vec<Json>) -> Str {
+    let out: Str = l("arr[");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, l(",")); };
+        out = str_cat(out, json_show(&items[i]));
+        i = i + 1;
+    }
+    return str_cat(out, l("]"));
+}
+
+fn json_show_object(fields: &Vec<JsonField>) -> Str {
+    let out: Str = l("obj{");
+    let i: i64 = 0;
+    while i < len(fields) {
+        if i > 0 { out = str_cat(out, l(",")); };
+        out = str_cat(str_cat(str_cat(out, esc(fields[i].key)), l("=")), json_show(&fields[i].value));
+        i = i + 1;
+    }
+    return str_cat(out, l("}"));
+}
+
+fn json_case(tag: Str, input: Str) {
+    let r: StJsonRes = st_json_parse(input);
+    if r.kind == 0 {
+        out_line(str_cat(str_cat(tag, l("|ok|")), json_show(&r.value)));
+    } else if r.kind == 1 {
+        out_line(str_cat(str_cat(tag, l("|error|")), r.error));
+    } else {
+        out_line(str_cat(tag, l("|failure")));
+    };
+    let o: StJsonOpt = st_json_parse_opt(input);
+    if o.has {
+        out_line(str_cat(str_cat(tag, l("|opt|")), json_show(&o.value)));
+    } else {
+        out_line(str_cat(tag, l("|opt|none")));
+    };
+}
+
+fn pred_case(tag: Str, payload: Str) {
+    let line: Str = str_cat(tag, l("|done|"));
+    line = str_cat(line, b_str(st_done_terminal(payload)));
+    line = str_cat(line, l("|resp|"));
+    line = str_cat(line, b_str(st_responses_terminal(payload)));
+    line = str_cat(line, l("|cohere|"));
+    line = str_cat(line, b_str(st_cohere_terminal(payload)));
+    line = str_cat(line, l("|google|"));
+    line = str_cat(line, b_str(st_google_terminal(payload)));
+    line = str_cat(line, l("|default|"));
+    line = str_cat(line, b_str(st_default_terminal(payload)));
+    line = str_cat(line, l("|never|"));
+    line = str_cat(line, b_str(false));
+    out_line(line);
+}
+
+fn repeat_byte(b: i64, count: i64) -> Str {
+    let one_v: Vec<u8> = Vec::new();
+    one_v.push(b as u8);
+    let s: Str = str_from_vec(one_v);
+    while st_len(s) < count { s = str_cat(s, s); }
+    return st_sub(s, 0, count);
+}
+
+fn bom_str() -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(239 as u8); v.push(187 as u8); v.push(191 as u8);
+    return str_from_vec(v);
+}
+
+fn b1() -> Str { let v: Vec<u8> = Vec::new(); v.push(239 as u8); return str_from_vec(v); }
+fn b2() -> Str { let v: Vec<u8> = Vec::new(); v.push(239 as u8); v.push(187 as u8); return str_from_vec(v); }
+fn b3() -> Str { let v: Vec<u8> = Vec::new(); v.push(187 as u8); v.push(191 as u8); return str_from_vec(v); }
+fn b4() -> Str { let v: Vec<u8> = Vec::new(); v.push(191 as u8); return str_from_vec(v); }
+
+fn main() {
+    pc(l("b01"), l("data: hello\n\n"));
+    pc(l("b02"), l("data: a\n\ndata: b\n\n"));
+    pc(l("b03"), l("data: a\ndata: b\ndata: c\n\n"));
+    pc(l("b04"), l("data:\n\n"));
+    pc(l("b05"), l("data\n\n"));
+    pc(l("b06"), l("data: \n\n"));
+    pc(l("b07"), l("data:  x\n\n"));
+    pc(l("b08"), l("data:x\n\n"));
+    pc(l("b09"), l("data: null\n\n"));
+    pc(l("b10"), l("data:null\n\n"));
+    pc(l("b11"), l("data: nullx\n\n"));
+    pc(l("b12"), l("data: : keepalive\n\n"));
+    pc(l("b13"), l(": ping\ndata: a\n\n"));
+    pc(l("b14"), l(": only comment\n\n"));
+    pc(l("b15"), l("retry: 100\ndata: a\n\nid: 7\ndata: b\n\n"));
+    pc(l("b16"), l("foo\ndata: a\n\n"));
+    pc(l("b17"), l("data : x\n\ndata: y\n\n"));
+    pc(l("b18"), l("DATA: x\n\ndata: y\n\n"));
+    pc(l("b19"), l("data: a\n\n\n\ndata: b\n\n"));
+    pc(l("b20"), l(""));
+    pc(l("b21"), l("\n\n\n"));
+    pc(l("b22"), l("data: x\n"));
+    pc(l("b23"), l("data: x\n\npartial"));
+    pc(l("b24"), l("data: x"));
+    pc(l("b25"), l("data: a\ndata:\ndata: b\n\n"));
+    pc(l("b26"), l("data: a\ndata: null\n\n"));
+    pc(l("b27"), l("data: [DONE]\n\n"));
+    pcd(l("b28"), l("data: [DONE]\n\n"));
+    pc(l("b29"), l("data: [DONE]\n\ndata: x\n\n"));
+    pcd(l("b30"), l("data: [DONE]\n\ndata: x\n\n"));
+    parse_case(l("e01"), false, true, ev1(l("foo")), 0, l("event: foo\ndata: a\n\n"));
+    parse_case(l("e02"), false, true, ev1(l("foo")), 0, l("data: a\n\n"));
+    parse_case(l("e03"), false, true, ev2(l("foo"), l("bar")), 0, l("event: bar\ndata: a\n\nevent: baz\ndata: b\n\n"));
+    parse_case(l("e04"), false, true, ev1(l("foo")), 0, l("event: foo\n\ndata: x\n\n"));
+    parse_case(l("e05"), false, true, ev1(l("")), 0, l("event\ndata: a\n\n"));
+    parse_case(l("e06"), false, true, ev1(l("")), 0, l("event:\ndata: a\n\n"));
+    parse_case(l("e07"), false, true, ev1(l("foo")), 0, l("event: foo\ndata: [DONE]\n\n"));
+    parse_case(l("e08"), false, true, ev1(l("message")), 0, l("data: [DONE]\n\n"));
+    parse_case(l("e09"), true, true, ev1(l("message")), 0, l("data: [DONE]\n\n"));
+    pc(l("e10"), l("event: anything\ndata: a\n\n"));
+    parse_case(l("e11"), false, true, ev1(l("foo")), 0, l("event: foo \ndata: a\n\n"));
+    parse_case(l("e12"), false, true, ev1(l("foo")), 0, l("event:foo\ndata: a\n\n"));
+    pc(l("l01"), l("data: a\r\n\r\n"));
+    pc(l("l02"), l("data: a\r\r"));
+    pc(l("l03"), l("data: a\r\ndata: b\r\r\n"));
+    pc(l("l04"), l("data: a\n\r\ndata: b\n\n"));
+    pc(l("l05"), l("data: a\r"));
+    pc(l("l06"), l("data: a\r\n"));
+    fc(l("c01"), chunks4(l("da"), l("ta: he"), l("llo\n"), l("\n")));
+    fc(l("c02"), chunks_of(l("data: a\r"), l("\n\r\n")));
+    fc(l("c03"), chunks_of(l("data: a\r"), l("\r")));
+    fc(l("c04"), chunks3(l("data: a\n"), l("\n"), l("data: b\n\n")));
+    let c05: Vec<Str> = Vec::new();
+    c05.push(l("d")); c05.push(l("a")); c05.push(l("t")); c05.push(l("a")); c05.push(l(":"));
+    c05.push(l(" ")); c05.push(l("x")); c05.push(l("\n")); c05.push(l("\n"));
+    fc(l("c05"), c05);
+    fc(l("c06"), chunks_of(l("data: a\r\n\r"), l("\n")));
+    fc(l("c07"), chunks3(l(""), l("data: a\n\n"), l("")));
+    fc(l("c08"), chunks3(l("data: a"), l("\n\n"), l("data: b")));
+    fc(l("m01"), chunks_of(str_cat(bom_str(), l("data: a\n\n")), l("")));
+    fc(l("m02"), chunks_of(b1(), str_cat(b3(), l("data: a\n\n"))));
+    fc(l("m03"), chunks_of(b2(), str_cat(b4(), l("data: a\n\n"))));
+    fc(l("m04"), chunks4(b1(), str_sub(b3(), 0, 1), b4(), l("data: a\n\n")));
+    fc(l("m05"), chunks_of(str_cat(b2(), l("Xdata: a\n\n")), l("")));
+    fc(l("m06"), chunks_of(b2(), l("")));
+    fc(l("m07"), chunks_of(str_cat(b1(), l("data: a\n\n")), l("")));
+    fc(l("m08"), chunks_of(str_cat(str_cat(l("data: a\n\n"), bom_str()), l("data: b\n\n")), l("")));
+    fc(l("m09"), chunks_of(str_cat(str_cat(bom_str(), bom_str()), l("data: a\n\n")), l("")));
+    term_case(l("t01"), 0, l("data: {\"type\":\"response.completed\"}\n\ndata: after\n\n"));
+    term_case(l("t02"), 0, l("data: {\"type\":\"delta\"}\n\ndata: {\"type\":\"error\"}\n\ndata: after\n\n"));
+    term_case(l("t03"), 1, l("data: {\"type\":\"response.completed\"}\n\ndata: after\n\n"));
+    term_case(l("t04"), 2, l("data: [DONE]\n\ndata: after\n\n"));
+    term_case(l("t05"), 3, l("data: {\"type\":\"message-end\"}\n\ndata: after\n\n"));
+    term_case(l("t06"), 4, l("data: {\"type\":\"message-end\"}\n\ndata: after\n\n"));
+    term_case(l("t07"), 5, l("data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_continuation\"}}\n\ndata: after\n\n"));
+    term_case(l("t08"), 5, l("data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"done\"}}\n\ndata: after\n\n"));
+    term_case(l("t09"), 0, l("data: {\"type\":\"response.failed\"}\n\ndata: after\n\n"));
+    term_case(l("t10"), 0, l("data: not json \"response.completed\"\n\ndata: after\n\n"));
+    fc(l("t11"), chunks_of(l("data: {\"type\":\"error\"}\n\n"), l("data: after\n\n")));
+    feed_chunks(l("t12"), true, false, no_events(), 0, chunks_of(l("data: [DONE]\n\n"), l("data: after\n\n")));
+    pred_case(l("p01"), l("[DONE]"));
+    pred_case(l("p02"), l("{\"type\":\"response.completed\"}"));
+    pred_case(l("p03"), l("{\"type\":\"response.incomplete\"}"));
+    pred_case(l("p04"), l("{\"type\":\"error\"}"));
+    pred_case(l("p05"), l("{\"type\":\"delta\",\"note\":\"response.completed\"}"));
+    pred_case(l("p06"), l("{\"type\":\"message-end\"}"));
+    pred_case(l("p07"), l("{\"event_type\":\"interaction.completed\"}"));
+    pred_case(l("p08"), l("{\"event_type\":\"interaction.completed\",\"interaction\":{}}"));
+    pred_case(l("p09"), l("{\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_continuation\"}}"));
+    pred_case(l("p10"), l("{\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":5}}"));
+    pred_case(l("p11"), l("{\"type\":\"response.completed\",\"type\":\"delta\"}"));
+    pred_case(l("p12"), l("{\"type\":\"delta\",\"type\":\"response.completed\"}"));
+    pred_case(l("p13"), l("not json"));
+    pred_case(l("p14"), l("{\"type\":5}"));
+    pred_case(l("p15"), l("{\"type\":\"response.completed\"} trailing"));
+    pred_case(l("p16"), l("[]"));
+    pred_case(l("p17"), l("{\"x\":\"\\\"error\\\"\"}"));
+    pred_case(l("p18"), l("{\"type\":\"errorx\"}"));
+    pred_case(l("p19"), l(" { \"type\" : \"error\" } "));
+    pred_case(l("p20"), l("{\"event_type\":\"interaction.completed\",\"interaction\":\"requires_continuation\"}"));
+    json_case(l("j01"), l("null"));
+    json_case(l("j02"), l("true"));
+    json_case(l("j03"), l("false"));
+    json_case(l("j04"), l("0"));
+    json_case(l("j05"), l("-0"));
+    json_case(l("j06"), l("123"));
+    json_case(l("j07"), l("-123"));
+    json_case(l("j08"), l("+123"));
+    json_case(l("j09"), l("01"));
+    json_case(l("j10"), l("1.5"));
+    json_case(l("j11"), l("1e3"));
+    json_case(l("j12"), l("1E-3"));
+    json_case(l("j13"), l(".5"));
+    json_case(l("j14"), l("1."));
+    json_case(l("j15"), l("1e999"));
+    json_case(l("j16"), l("-1e999"));
+    json_case(l("j17"), l("9999999999999999999"));
+    json_case(l("j18"), l("4611686018427387903"));
+    json_case(l("j19"), l("4611686018427387904"));
+    json_case(l("j20"), l("-4611686018427387904"));
+    json_case(l("j21"), l("0x1F"));
+    json_case(l("j22"), l("1_000"));
+    json_case(l("j23"), l("1e"));
+    json_case(l("j24"), l("-"));
+    json_case(l("j25"), l("1.5e+2"));
+    json_case(l("j26"), l("\"hello\""));
+    json_case(l("j27"), l("\"a\\nb\\t\\\"\\\\\\/\\b\\f\\r\""));
+    json_case(l("j28"), l("\"\\u0041\\u00e9\\u20ac\""));
+    json_case(l("j29"), l("\"\\ud83d\\ude00\""));
+    json_case(l("j30"), l("\"\\ud83d\""));
+    json_case(l("j31"), l("\"\\ude00\""));
+    json_case(l("j32"), l("\"\\ud83d\\u0041\""));
+    json_case(l("j33"), l("\"\\ud83dx\""));
+    json_case(l("j34"), l("\"\\u1_23\""));
+    json_case(l("j35"), l("\"\\u00zz\""));
+    json_case(l("j36"), l("\"\\u041\""));
+    json_case(l("j37"), l("\"abc"));
+    json_case(l("j38"), l("\"a\\qb\""));
+    let j39v: Vec<u8> = Vec::new();
+    j39v.push(34 as u8); j39v.push(97 as u8); j39v.push(1 as u8); j39v.push(98 as u8); j39v.push(34 as u8);
+    json_case(l("j39"), str_from_vec(j39v));
+    json_case(l("j40"), l("[]"));
+    json_case(l("j41"), l("[1,2,3]"));
+    json_case(l("j42"), l("[1,]"));
+    json_case(l("j43"), l("[1 2]"));
+    json_case(l("j44"), l("{}"));
+    json_case(l("j45"), l("{\"a\":1,\"b\":[true,null]}"));
+    json_case(l("j46"), l("{1:2}"));
+    json_case(l("j47"), l("{'a':1}"));
+    json_case(l("j48"), l("{\"a\" 1}"));
+    json_case(l("j49"), l("{\"a\":1 \"b\":2}"));
+    json_case(l("j50"), l("{\"a\":}"));
+    json_case(l("j51"), l("tru"));
+    json_case(l("j52"), l("truex"));
+    json_case(l("j53"), l("nul"));
+    json_case(l("j54"), l("  [ 1 , { \"x\" : \"y\" } ]  "));
+    json_case(l("j55"), l(""));
+    json_case(l("j56"), l("   "));
+    json_case(l("j57"), l("[[]]"));
+    json_case(l("j58"), l("{\"a\":{\"b\":{\"c\":[1,{\"d\":2}]}}}"));
+    json_case(l("j59"), l("\"\\ud83d\\ud83d\""));
+    json_case(l("j60"), l("\"\\uD83D\\uDE00\""));
+    json_case(l("j61"), l("1e-999"));
+    json_case(l("j62"), l("0.1"));
+    json_case(l("j63"), l("3.141592653589793"));
+    json_case(l("j64"), l("[1e2,0.5,-0.0]"));
+    json_case(l("j65"), l("{\"dup\":1,\"dup\":2}"));
+    // r01
+    let p1: StParser = st_create(false, false, no_events(), 0);
+    let all1: Vec<Str> = Vec::new();
+    let ra: StFeedRes = st_feed(&p1, l("data: a\n\n"));
+    let j: i64 = 0;
+    while j < len(ra.payloads) { all1.push(ra.payloads[j]); j = j + 1; }
+    let rb: StFeedRes = st_feed(&p1, l("data: partial\n"));
+    j = 0;
+    while j < len(rb.payloads) { all1.push(rb.payloads[j]); j = j + 1; }
+    let rf: Vec<Str> = st_finish(&p1);
+    j = 0;
+    while j < len(rf) { all1.push(rf[j]); j = j + 1; }
+    let rc: StFeedRes = st_feed(&p1, str_cat(bom_str(), l("data: b\n\n")));
+    j = 0;
+    while j < len(rc.payloads) { all1.push(rc.payloads[j]); j = j + 1; }
+    show_payloads(l("r01"), &all1);
+    out_line(str_cat(l("r01|stopped|"), b_str(p1.stopped)));
+    // r02
+    let p2: StParser = st_create(true, false, no_events(), 0);
+    let all2: Vec<Str> = Vec::new();
+    let r2a: StFeedRes = st_feed(&p2, l("data: [DONE]\n\n"));
+    j = 0;
+    while j < len(r2a.payloads) { all2.push(r2a.payloads[j]); j = j + 1; }
+    let r2f: Vec<Str> = st_finish(&p2);
+    j = 0;
+    while j < len(r2f) { all2.push(r2f[j]); j = j + 1; }
+    let r2c: StFeedRes = st_feed(&p2, l("data: b\n\n"));
+    j = 0;
+    while j < len(r2c.payloads) { all2.push(r2c.payloads[j]); j = j + 1; }
+    show_payloads(l("r02"), &all2);
+    out_line(str_cat(l("r02|stopped|"), b_str(p2.stopped)));
+    // k01
+    let body_v: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < 5000 {
+        let piece: Str = str_cat(str_cat(l("data: v"), n_str(i)), l("\n\n"));
+        let k: i64 = 0;
+        while k < st_len(piece) { body_v.push(st_byte(piece, k) as u8); k = k + 1; }
+        i = i + 1;
+    }
+    let tail_piece: Str = l("data: tail\n\n");
+    let k: i64 = 0;
+    while k < st_len(tail_piece) { body_v.push(st_byte(tail_piece, k) as u8); k = k + 1; }
+    let body: Str = str_from_vec(body_v);
+    let p3: StParser = st_create(false, false, no_events(), 0);
+    let ka: StFeedRes = st_feed(&p3, st_sub(body, 0, 40000));
+    let kb: StFeedRes = st_feed(&p3, st_sub(body, 40000, st_len(body) - 40000));
+    let kall: Vec<Str> = Vec::new();
+    j = 0;
+    while j < len(ka.payloads) { kall.push(ka.payloads[j]); j = j + 1; }
+    j = 0;
+    while j < len(kb.payloads) { kall.push(kb.payloads[j]); j = j + 1; }
+    out_line(str_cat(str_cat(str_cat(str_cat(str_cat(l("k01|"), n_str(len(kall))), l("|")), kall[0]), l("|")), kall[len(kall) - 1]));
+    // caps (chunk-fed to bound arena churn; chunk equivalence is
+    // covered by the c-cases above)
+    let big: Str = repeat_byte(120, 67108865);
+    cap_case(l("x01"), chunks3(l("data: "), big, l("\n\n")));
+    let line40: Str = repeat_byte(121, 41943040);
+    let x02c: Vec<Str> = Vec::new();
+    x02c.push(l("data: ")); x02c.push(line40); x02c.push(l("\ndata: ")); x02c.push(line40); x02c.push(l("\n\n"));
+    cap_case(l("x02"), x02c);
+    let linez: Str = repeat_byte(122, 67108858);
+    cap_case(l("x03"), chunks3(l("data: "), linez, l("\n\n")));
+}
