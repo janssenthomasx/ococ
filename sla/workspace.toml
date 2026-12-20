@@ -251,4 +251,6 @@ members = [
   "tui_util",
   "provider_media",
   "tool_web",
+  "acp",
+  "tui_input",
 ]
