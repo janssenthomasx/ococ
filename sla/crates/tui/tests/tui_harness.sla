@@ -1,0 +1,2151 @@
+// Differential harness for tui: mirrors oracle_tui.ml case
+// for case. The host table models the same fixed filesystem
+// tree the oracle builds under /tmp/ae5-tui-oracle, the same
+// HOME, and scripted winsize/stdin/random surfaces.
+@import "../src/tui.sla";
+
+fn h_s(s: string) -> Str { return tu_s(s); }
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < tu_len(s) {
+        let c: i64 = tu_byte(s, i);
+        if c == 92 { out = str_cat(out, h_s("\\\\")); }
+        else if c == 10 { out = str_cat(out, h_s("\\n")); }
+        else if c == 13 { out = str_cat(out, h_s("\\r")); }
+        else if c == 9 { out = str_cat(out, h_s("\\t")); }
+        else if c < 32 || c > 126 {
+            let hex: Str = h_s("0123456789abcdef");
+            out = str_cat(out, str_cat(str_cat(h_s("\\x"),
+                tu_sub(hex, c / 16, 1)), tu_sub(hex, c % 16, 1)));
+        }
+        else { out = str_cat(out, tu_sub(s, i, 1)); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_line(label: string, value: Str) {
+    str_println(str_cat(str_cat(h_s(label), h_s("=")), h_esc(value)));
+}
+
+fn h_raw(label: string, value: Str) {
+    str_println(str_cat(str_cat(h_s(label), h_s("=")), value));
+}
+
+fn h_bool(b: bool) -> Str {
+    if b { return h_s("1"); };
+    return h_s("0");
+}
+
+fn h_opt(opt: Option<Str>) -> Str {
+    return match opt {
+        Some(s) => { h_esc(s) },
+        None => { h_s("-") }
+    };
+}
+
+fn h_strs(items: &Vec<Str>) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    while i < len(items) {
+        if i > 0 { out = str_cat(out, h_s(",")); };
+        out = str_cat(out, h_esc(items[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_res(label: string, res: TuiStrRes) {
+    if res.ok {
+        h_line(label, res.value);
+    } else {
+        h_line(label, str_cat(h_s("EXC:"), res.err));
+    };
+}
+
+fn h_lines(label: string, res: TuiLinesRes) {
+    let ls: Str = h_s(label);
+    if !res.ok {
+        h_line2(ls, str_cat(h_s("EXC:"), res.err));
+        return;
+    };
+    let i: i64 = 0;
+    while i < len(res.lines) {
+        h_line2(str_cat(ls, str_cat(h_s("."), tu_i64_s(i))),
+                res.lines[i]);
+        i = i + 1;
+    }
+    h_raw2(str_cat(ls, h_s(".count")), tu_i64_s(len(res.lines)));
+}
+
+fn h_color(label: string, res: TuiColorRes) {
+    if res.ok {
+        h_raw(label, str_cat(
+            str_cat(str_cat(tu_i64_s(res.color.r), h_s(",")),
+                    str_cat(tu_i64_s(res.color.g), h_s(","))),
+            str_cat(str_cat(tu_i64_s(res.color.b), h_s(",")),
+                    tu_i64_s(res.color.a))));
+    } else {
+        h_raw(label, str_cat(h_s("EXC:"), res.err));
+    };
+}
+
+fn h_line2(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, h_s("=")), h_esc(value)));
+}
+
+fn h_raw2(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, h_s("=")), value));
+}
+
+fn h_res2(label: Str, res: TuiStrRes) {
+    if res.ok {
+        h_line2(label, res.value);
+    } else {
+        h_line2(label, str_cat(h_s("EXC:"), res.err));
+    };
+}
+
+fn h_lines2(label: Str, res: TuiLinesRes) {
+    if !res.ok {
+        h_line2(label, str_cat(h_s("EXC:"), res.err));
+        return;
+    };
+    let i: i64 = 0;
+    while i < len(res.lines) {
+        h_line2(str_cat(label, str_cat(h_s("."), tu_i64_s(i))),
+                res.lines[i]);
+        i = i + 1;
+    }
+    h_raw2(str_cat(label, h_s(".count")), tu_i64_s(len(res.lines)));
+}
+
+fn h_color2(label: Str, res: TuiColorRes) {
+    if res.ok {
+        h_raw2(label, str_cat(
+            str_cat(str_cat(tu_i64_s(res.color.r), h_s(",")),
+                    str_cat(tu_i64_s(res.color.g), h_s(","))),
+            str_cat(str_cat(tu_i64_s(res.color.b), h_s(",")),
+                    tu_i64_s(res.color.a))));
+    } else {
+        h_raw2(label, str_cat(h_s("EXC:"), res.err));
+    };
+}
+
+fn h_bytes(bytes: Vec<i64>) -> Str {
+    let b: Vec<u8> = Vec::new();
+    let i: i64 = 0;
+    while i < len(bytes) {
+        b.push(bytes[i] as u8);
+        i = i + 1;
+    }
+    return str_from_vec(b);
+}
+
+fn h_byte_list(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64,
+               g: i64, h: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec::new();
+    if a >= 0 { out.push(a); };
+    if b >= 0 { out.push(b); };
+    if c >= 0 { out.push(c); };
+    if d >= 0 { out.push(d); };
+    if e >= 0 { out.push(e); };
+    if f >= 0 { out.push(f); };
+    if g >= 0 { out.push(g); };
+    if h >= 0 { out.push(h); };
+    return out;
+}
+
+// ---- host fixture (mirrors oracle build_fixture) ----
+
+fn h_root() -> Str {
+    let content: Vec<TuiContent> = Vec::new(); return h_s("/tmp/ae5-tui-oracle"); }
+fn h_r(path: string) -> Str { return str_cat(h_root(), h_s(path)); }
+
+fn h_node(host: &Vec<TuiHost>, path: Str, kind: i64, content: Str) {
+    let h: TuiHost = host[0];
+    h.fs.push(TuiFsNode {
+        path: path, kind: kind, content: content, readable: true,
+    });
+    host[0] = h;
+}
+
+fn h_dir(host: &Vec<TuiHost>, path: Str) {
+    h_node(host, path, 1, h_s(""));
+}
+
+fn h_file(host: &Vec<TuiHost>, path: Str, content: string) {
+    h_node(host, path, 2, h_s(content));
+}
+
+fn h_host() -> Vec<TuiHost> {
+    let host: Vec<TuiHost> = tui_host_new();
+    let h: TuiHost = host[0];
+    h.home = h_s("/home/tester");
+    h.has_home = true;
+    h.cwd = h_root();
+    let i: i64 = 0;
+    while i < 10000 { h.random_queue.push(0); i = i + 1; }
+    host[0] = h;
+    h_dir(&host, h_r("/proj/.git"));
+    h_file(&host, h_r("/proj/.git/HEAD"), "ref: refs/heads/main\n");
+    h_file(&host, h_r("/proj/README"), "hi\n");
+    h_dir(&host, h_r("/detached/.git"));
+    h_file(&host, h_r("/detached/.git/HEAD"), "abc123\n");
+    h_dir(&host, h_r("/emptyhead/.git"));
+    h_file(&host, h_r("/emptyhead/.git/HEAD"), "");
+    h_dir(&host, h_r("/nonl/.git"));
+    h_file(&host, h_r("/nonl/.git/HEAD"), "ref: refs/heads/feature/x");
+    h_dir(&host, h_r("/crlf/.git"));
+    h_file(&host, h_r("/crlf/.git/HEAD"), "ref: refs/heads/crlf\r\n");
+    h_dir(&host, h_r("/exactprefix/.git"));
+    h_file(&host, h_r("/exactprefix/.git/HEAD"), "ref: refs/heads/\n");
+    h_dir(&host, h_r("/spacebranch/.git"));
+    h_file(&host, h_r("/spacebranch/.git/HEAD"),
+           "ref: refs/heads/my branch\n");
+    h_dir(&host, h_r("/realgit"));
+    h_file(&host, h_r("/realgit/HEAD"), "ref: refs/heads/wt\n");
+    h_file(&host, h_r("/worktree/.git"), "gitdir: ../realgit\n");
+    h_file(&host, h_r("/worktree/../realgit/HEAD"),
+           "ref: refs/heads/wt\n");
+    h_file(&host, h_r("/worktree_abs/.git"),
+           "gitdir: /tmp/ae5-tui-oracle/realgit\n");
+    h_file(&host, h_r("/worktree_bad/.git"), "hello\n");
+    h_file(&host, h_r("/worktree_empty/.git"), "");
+    h_file(&host, h_r("/worktree_nodir/.git"), "gitdir: ../missing\n");
+    h_file(&host, h_r("/worktree_dot/.git"), "gitdir: ./../realgit\n");
+    h_file(&host, h_r("/worktree_dot/./../realgit/HEAD"),
+           "ref: refs/heads/wt\n");
+    h_dir(&host, h_r("/outer/.git"));
+    h_file(&host, h_r("/outer/.git/HEAD"), "ref: refs/heads/outer\n");
+    h_dir(&host, h_r("/outer/inner/.git"));
+    h_dir(&host, h_r("/deep/d1/.git"));
+    h_file(&host, h_r("/deep/d1/.git/HEAD"), "ref: refs/heads/deep\n");
+    // symlinks resolved by the host table
+    h_dir(&host, h_r("/linkproj/.git"));
+    h_file(&host, h_r("/linkproj/.git/HEAD"), "ref: refs/heads/main\n");
+    h_dir(&host, h_r("/linkgit/.git"));
+    h_file(&host, h_r("/linkgit/.git/HEAD"), "ref: refs/heads/main\n");
+    h_file(&host, h_r("/filelink/.git"), "ref: refs/heads/main\n");
+    // relative paths (oracle chdirs to the fixture root)
+    h_dir(&host, h_s("proj/.git"));
+    h_file(&host, h_s("proj/.git/HEAD"), "ref: refs/heads/main\n");
+    return host;
+}
+
+fn h_deep_dir(n: i64) -> Str {
+    let out: Str = h_r("/deep");
+    let i: i64 = 1;
+    while i <= n {
+        out = str_cat(out, str_cat(h_s("/d"), tu_i64_s(i)));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---- builders ----
+
+fn h_mk(host: &Vec<TuiHost>) -> TuiState {
+    return tui_create(host, tui_create_params_default(),
+                      tui_session_new());
+}
+
+fn h_user(text: Str) -> TuiMsg { return tui_msg_simple(0, text); }
+
+fn h_tokens(input: f64, output: f64, reasoning: f64,
+            cache_read: f64, cache_write: f64) -> TuiTokens {
+    return TuiTokens {
+        input: f64_to_bits(input), output: f64_to_bits(output),
+        reasoning: f64_to_bits(reasoning),
+        cache_read: f64_to_bits(cache_read),
+        cache_write: f64_to_bits(cache_write),
+    };
+}
+
+fn h_assistant(content: &Vec<TuiContent>, has_tokens: bool,
+               tokens: TuiTokens) -> TuiMsg {
+    let cloned: Vec<TuiContent> = Vec::new();
+    let i: i64 = 0;
+    while i < len(content) { cloned.push(content[i]); i = i + 1; }
+    return TuiMsg {
+        kind: 1, text: h_s(""), content: cloned,
+        has_tokens: has_tokens, tokens: tokens,
+    };
+}
+
+fn h_text_part(text: Str) -> TuiContent {
+    return TuiContent { kind: 0, text: text };
+}
+
+fn h_session_with(messages: &Vec<TuiMsg>) -> Vec<TuiSession> {
+    let session: Vec<TuiSession> = tui_session_new();
+    let i: i64 = 0;
+    while i < len(messages) {
+        session[0].messages[0].push(messages[i]);
+        i = i + 1;
+    }
+    return session;
+}
+
+fn h_state_with_session(host: &Vec<TuiHost>,
+                        session: Vec<TuiSession>) -> TuiState {
+    return tui_create(host, tui_create_params_default(), session);
+}
+
+fn h_session_clone(session: &Vec<TuiSession>) -> Vec<TuiSession> {
+    let messages: Vec<TuiMsg> = Vec::new();
+    let i: i64 = 0;
+    while i < len(session[0].messages[0]) {
+        messages.push(session[0].messages[0][i]);
+        i = i + 1;
+    }
+    let holder: Vec<Vec<TuiMsg>> = Vec::new();
+    holder.push(messages);
+    let out: Vec<TuiSession> = Vec::new();
+    out.push(TuiSession { messages: holder });
+    return out;
+}
+
+fn h_state_summary(state: &TuiState) -> Str {
+    let history: Vec<TuiMsg> = tui_session_history(&state.session);
+    let texts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(history) {
+        texts.push(tui_msg_text_of(&history[i]));
+        i = i + 1;
+    }
+    let mode: Str = h_s("normal");
+    if tui_is_shell(state) { mode = h_s("shell"); };
+    return str_cat(
+        str_cat(str_cat(h_s("mode="), mode),
+                str_cat(h_s(" input="), h_esc(state.input))),
+        str_cat(
+            str_cat(h_s(" placeholder="),
+                    tu_i64_s(state.placeholder_index)),
+            str_cat(
+                str_cat(h_s(" count="),
+                        tu_i64_s(tui_session_count(&state.session))),
+                str_cat(h_s(" texts="), h_strs(&texts)))));
+}
+
+fn h_action_text(action_kind: i64, submit_text: Str) -> Str {
+    if action_kind == 1 { return h_s("exit"); };
+    if action_kind == 2 {
+        return str_cat(h_s("submit:"), h_esc(submit_text));
+    };
+    return h_s("continue");
+}
+
+
+fn h_fill_labels(label_models: &Vec<Str>, label_providers: &Vec<Str>, label_mls: &Vec<Str>, label_pls: &Vec<Str>) {
+    label_models.push(h_s("")); label_providers.push(h_s(""));
+    label_mls.push(h_s("")); label_pls.push(h_s(""));
+    label_models.push(h_s("big-pickle")); label_providers.push(h_s(""));
+    label_mls.push(h_s("")); label_pls.push(h_s(""));
+    label_models.push(h_s("big-pickle"));
+
+    label_providers.push(h_s("opencode"));
+    label_mls.push(h_s("")); label_pls.push(h_s(""));
+    label_models.push(h_s("big-pickle"));
+    label_providers.push(h_s("opencode"));
+    label_mls.push(h_s("Big Pickle")); label_pls.push(h_s("OpenCode"));
+    label_models.push(h_s("")); label_providers.push(h_s("opencode"));
+    label_mls.push(h_s("Big Pickle")); label_pls.push(h_s("OpenCode"));
+    label_models.push(h_s("m")); label_providers.push(h_s(""));
+    label_mls.push(h_s("")); label_pls.push(h_s("ProvLabel"));
+
+}
+
+fn h_fill_overrides(overrides: &Vec<Str>) {
+    overrides.push(h_s("#abc")); overrides.push(h_s("#abcd"));
+    overrides.push(h_s("#aabbcc")); overrides.push(h_s("#aabbccdd"));
+
+    overrides.push(h_s("transparent")); overrides.push(h_s("#ABCDEF"));
+    overrides.push(h_s("red")); overrides.push(h_s("#ab"));
+    overrides.push(h_s("#abcde")); overrides.push(h_s("#ggg"));
+    overrides.push(h_s("")); overrides.push(h_s("#12345g"));
+    overrides.push(h_s(" #aabbcc"));
+
+}
+
+fn h_fill_width_a(width_cases: &Vec<Str>) {
+    width_cases.push(h_s(""));
+    width_cases.push(h_s("hello"));
+    width_cases.push(h_bytes(h_byte_list(104, 195, 169, 108, 108, 111, -1, -1)));
+    width_cases.push(h_s("你好世界"));
+}
+
+fn h_fill_width_b(width_cases: &Vec<Str>) {
+
+    width_cases.push(h_s("a你b"));
+    width_cases.push(h_bytes(h_byte_list(101, 204, 129, -1, -1, -1, -1, -1)));
+    width_cases.push(h_bytes(h_byte_list(240, 159, 152, 128, -1, -1, -1, -1)));
+    let family: Vec<i64> = Vec::new();
+    family.push(240); family.push(159); family.push(145); family.push(168);
+    family.push(226); family.push(128); family.push(141);
+    family.push(240); family.push(159); family.push(145); family.push(169);
+    family.push(226); family.push(128); family.push(141);
+    family.push(240); family.push(159); family.push(145); family.push(167);
+    width_cases.push(h_bytes(family));
+    width_cases.push(h_bytes(h_byte_list(240, 159, 135, 186, 240, 159, 135, 184)));
+    width_cases.push(h_bytes(h_byte_list(49, 226, 131, 163, -1, -1, -1, -1)));
+    width_cases.push(h_bytes(h_byte_list(226, 157, 164, 239, 184, 143, -1, -1)));
+    width_cases.push(h_bytes(h_byte_list(226, 157, 164, -1, -1, -1, -1, -1)));
+    let ansi: Str = str_cat(
+        h_bytes(h_byte_list(27, -1, -1, -1, -1, -1, -1, -1)),
+        h_s("[38;2;1;2;3mred"));
+    ansi = str_cat(ansi, h_bytes(h_byte_list(27, -1, -1, -1, -1, -1, -1, -1)));
+    ansi = str_cat(ansi, h_s("[0m"));
+    width_cases.push(ansi);
+    let osc: Str = str_cat(
+        h_bytes(h_byte_list(27, -1, -1, -1, -1, -1, -1, -1)),
+        h_s("]8;;http://x"));
+    osc = str_cat(osc, h_bytes(h_byte_list(7, -1, -1, -1, -1, -1, -1, -1)));
+    osc = str_cat(osc, h_s(" link "));
+    osc = str_cat(osc, h_bytes(h_byte_list(27, -1, -1, -1, -1, -1, -1, -1)));
+    osc = str_cat(osc, h_s("]8;;"));
+    osc = str_cat(osc, h_bytes(h_byte_list(7, -1, -1, -1, -1, -1, -1, -1)));
+    width_cases.push(osc);
+    width_cases.push(h_s("a\tb"));
+}
+
+fn h_fill_width_c(width_cases: &Vec<Str>) {
+
+    width_cases.push(h_bytes(h_byte_list(97, 1, 98, -1, -1, -1, -1, -1)));
+    width_cases.push(h_bytes(h_byte_list(255, 254, -1, -1, -1, -1, -1, -1)));
+    width_cases.push(h_bytes(h_byte_list(97, 226, 130, -1, -1, -1, -1, -1)));
+    width_cases.push(h_s("█▀▀█"));
+    width_cases.push(h_s("┃ ┃"));
+    width_cases.push(h_s("…"));
+    width_cases.push(h_s("·"));
+    width_cases.push(h_bytes(h_byte_list(204, 129, 204, 129, -1, -1, -1, -1)));
+    width_cases.push(h_bytes(h_byte_list(97, 226, 128, 141, 98, -1, -1, -1)));
+    width_cases.push(h_bytes(h_byte_list(240, 159, 145, 141, 240, 159, 143, 189)));
+    width_cases.push(h_bytes(h_byte_list(225, 132, 128, 225, 133, 160, -1, -1)));
+    width_cases.push(h_s("가"));
+    let indic: Vec<i64> = Vec::new();
+    indic.push(224); indic.push(164); indic.push(149);
+    indic.push(224); indic.push(165); indic.push(141);
+    indic.push(224); indic.push(164); indic.push(183);
+    width_cases.push(h_bytes(indic));
+
+}
+
+fn h_fill_logo_custom(logo_custom: &Vec<Str>) {
+    logo_custom.push(h_s("_^~,aZ"));
+    logo_custom.push(h_s(""));
+    logo_custom.push(h_s("___"));
+
+    logo_custom.push(h_bytes(h_byte_list(97, 226, 130, -1, -1, -1, -1, -1)));
+    logo_custom.push(h_bytes(h_byte_list(248, 136, 128, -1, -1, -1, -1, -1)));
+    logo_custom.push(h_bytes(h_byte_list(120, 195, -1, -1, -1, -1, -1, -1)));
+    logo_custom.push(h_s(",,^^~~__"));
+
+}
+
+fn h_fill_git_a(git_cases: &Vec<Str>) {
+
+    // F. git_branch + footer
+    git_cases.push(h_r("/proj"));
+    git_cases.push(h_r("/proj/sub"));
+    git_cases.push(h_r("/proj/sub/deep"));
+    git_cases.push(h_r("/proj/"));
+    git_cases.push(h_r("/proj//sub//"));
+    git_cases.push(h_r("/detached"));
+    git_cases.push(h_r("/emptyhead"));
+    git_cases.push(h_r("/nonl"));
+    git_cases.push(h_r("/crlf"));
+    git_cases.push(h_r("/exactprefix"));
+    git_cases.push(h_r("/spacebranch"));
+    git_cases.push(h_r("/worktree"));
+    git_cases.push(h_r("/worktree_abs"));
+    git_cases.push(h_r("/worktree_bad"));
+    git_cases.push(h_r("/worktree_empty"));
+    git_cases.push(h_r("/worktree_nodir"));
+    git_cases.push(h_r("/worktree_dot"));
+    git_cases.push(h_r("/outer/inner/sub"));
+    git_cases.push(h_r("/outer"));
+    git_cases.push(h_r("/nogit/sub"));
+}
+
+fn h_fill_git_b(git_cases: &Vec<Str>) {
+
+    git_cases.push(h_r("/linkproj"));
+    git_cases.push(h_r("/linkproj/sub"));
+    git_cases.push(h_r("/linkgit"));
+    git_cases.push(h_r("/broken"));
+    git_cases.push(h_r("/filelink"));
+    git_cases.push(h_r("/proj/README"));
+    git_cases.push(h_deep_dir(33));
+    git_cases.push(h_deep_dir(34));
+    git_cases.push(h_deep_dir(40));
+    git_cases.push(h_s(""));
+    git_cases.push(h_s("/"));
+    git_cases.push(h_s("."));
+    git_cases.push(h_s("proj"));
+    git_cases.push(h_s("proj/sub"));
+    git_cases.push(h_s("nogit"));
+    git_cases.push(h_s(".."));
+    git_cases.push(h_root());
+    git_cases.push(h_r("/missing/deep"));
+
+}
+
+fn h_fill_drop_cases(drop_cases: &Vec<Str>) {
+
+    // H. drop_last_char + step
+    drop_cases.push(h_s(""));
+    drop_cases.push(h_s("a"));
+    drop_cases.push(h_s("ab"));
+    drop_cases.push(h_s("a你"));
+    drop_cases.push(h_s("你好"));
+    drop_cases.push(h_bytes(
+        h_byte_list(101, 204, 129, 120, -1, -1, -1, -1)));
+    drop_cases.push(h_bytes(
+        h_byte_list(101, 204, 129, -1, -1, -1, -1, -1)));
+    drop_cases.push(h_bytes(
+        h_byte_list(240, 159, 135, 186, 240, 159, 135, 184)));
+    let zwj_pair: Vec<i64> = Vec::new();
+    zwj_pair.push(240); zwj_pair.push(159); zwj_pair.push(145);
+
+    zwj_pair.push(168); zwj_pair.push(226); zwj_pair.push(128);
+    zwj_pair.push(141); zwj_pair.push(240); zwj_pair.push(159);
+    zwj_pair.push(145); zwj_pair.push(169);
+    drop_cases.push(h_bytes(zwj_pair));
+    drop_cases.push(h_bytes(
+        h_byte_list(255, -1, -1, -1, -1, -1, -1, -1)));
+    drop_cases.push(h_bytes(
+        h_byte_list(97, 255, -1, -1, -1, -1, -1, -1)));
+    drop_cases.push(h_bytes(
+        h_byte_list(255, 255, -1, -1, -1, -1, -1, -1)));
+    drop_cases.push(h_s("abc "));
+
+}
+
+fn h_fill_size_a(size_labels: &Vec<Str>, size_winsize: &Vec<i64>, size_ws_w: &Vec<i64>, size_ws_h: &Vec<i64>, size_cols: &Vec<Str>, size_lines_env: &Vec<Str>) {
+
+    // I. terminal_size + read_key
+    size_labels.push(h_s("terminal_size.winsize"));
+    size_winsize.push(1); size_ws_w.push(100); size_ws_h.push(40);
+}
+
+fn h_fill_size_b(size_labels: &Vec<Str>, size_winsize: &Vec<i64>, size_ws_w: &Vec<i64>, size_ws_h: &Vec<i64>, size_cols: &Vec<Str>, size_lines_env: &Vec<Str>) {
+
+    size_cols.push(h_s("80")); size_lines_env.push(h_s("24"));
+    size_labels.push(h_s("terminal_size.winsize_clamp"));
+    size_winsize.push(1); size_ws_w.push(5000); size_ws_h.push(3000);
+    size_cols.push(h_s("80")); size_lines_env.push(h_s("24"));
+    size_labels.push(h_s("terminal_size.winsize_zero_w"));
+    size_winsize.push(1); size_ws_w.push(0); size_ws_h.push(40);
+    size_cols.push(h_s("90")); size_lines_env.push(h_s("30"));
+    size_labels.push(h_s("terminal_size.winsize_zero_h"));
+    size_winsize.push(1); size_ws_w.push(100); size_ws_h.push(0);
+    size_cols.push(h_s("90")); size_lines_env.push(h_s("30"));
+    size_labels.push(h_s("terminal_size.winsize_neg"));
+    size_winsize.push(1); size_ws_w.push(-5); size_ws_h.push(-5);
+    size_cols.push(h_s("90")); size_lines_env.push(h_s("30"));
+    size_labels.push(h_s("terminal_size.env"));
+    size_winsize.push(0); size_ws_w.push(0); size_ws_h.push(0);
+    size_cols.push(h_s("90")); size_lines_env.push(h_s("30"));
+    size_labels.push(h_s("terminal_size.env_empty"));
+    size_winsize.push(0); size_ws_w.push(0); size_ws_h.push(0);
+    size_cols.push(h_s("")); size_lines_env.push(h_s(""));
+    size_labels.push(h_s("terminal_size.env_bad"));
+    size_winsize.push(0); size_ws_w.push(0); size_ws_h.push(0);
+    size_cols.push(h_s("abc")); size_lines_env.push(h_s("24x"));
+    size_labels.push(h_s("terminal_size.env_hex"));
+    size_winsize.push(0); size_ws_w.push(0); size_ws_h.push(0);
+    size_cols.push(h_s("0x50")); size_lines_env.push(h_s("0o30"));
+    size_labels.push(h_s("terminal_size.env_underscore"));
+    size_winsize.push(0); size_ws_w.push(0); size_ws_h.push(0);
+    size_cols.push(h_s("8_0")); size_lines_env.push(h_s("2_4"));
+    size_labels.push(h_s("terminal_size.env_sign"));
+    size_winsize.push(0); size_ws_w.push(0); size_ws_h.push(0);
+}
+
+fn h_fill_size_c(size_labels: &Vec<Str>, size_winsize: &Vec<i64>, size_ws_w: &Vec<i64>, size_ws_h: &Vec<i64>, size_cols: &Vec<Str>, size_lines_env: &Vec<Str>) {
+
+    size_cols.push(h_s("+80")); size_lines_env.push(h_s("-24"));
+    size_labels.push(h_s("terminal_size.env_space"));
+    size_winsize.push(0); size_ws_w.push(0); size_ws_h.push(0);
+    size_cols.push(h_s(" 80")); size_lines_env.push(h_s("24 "));
+    size_labels.push(h_s("terminal_size.env_huge"));
+    size_winsize.push(0); size_ws_w.push(0); size_ws_h.push(0);
+    size_cols.push(h_s("999999999999999999999"));
+    size_lines_env.push(h_s("24"));
+    size_labels.push(h_s("terminal_size.env_max"));
+    size_winsize.push(0); size_ws_w.push(0); size_ws_h.push(0);
+    size_cols.push(h_s("4611686018427387903"));
+    size_lines_env.push(h_s("24"));
+    size_labels.push(h_s("terminal_size.env_over"));
+    size_winsize.push(0); size_ws_w.push(0); size_ws_h.push(0);
+    size_cols.push(h_s("4611686018427387904"));
+    size_lines_env.push(h_s("24"));
+    size_labels.push(h_s("terminal_size.env_negmax"));
+    size_winsize.push(0); size_ws_w.push(0); size_ws_h.push(0);
+    size_cols.push(h_s("-4611686018427387904"));
+    size_lines_env.push(h_s("24"));
+    size_labels.push(h_s("terminal_size.env_zero"));
+    size_winsize.push(0); size_ws_w.push(0); size_ws_h.push(0);
+    size_cols.push(h_s("0")); size_lines_env.push(h_s("0"));
+
+}
+
+fn h_fill_keys_a(key_labels: &Vec<Str>, key_data: &Vec<Str>, key_counts: &Vec<i64>) {
+    key_labels.push(h_s("read_key.ascii"));
+    key_data.push(h_s("abc")); key_counts.push(4);
+    key_labels.push(h_s("read_key.controls"));
+    key_data.push(h_bytes(h_byte_list(3, 4, 12, 13, 10, 127, 8, 27)));
+    key_counts.push(9);
+    let utf8_data: Vec<i64> = Vec::new();
+    utf8_data.push(195); utf8_data.push(169);
+    utf8_data.push(228); utf8_data.push(189); utf8_data.push(160);
+    utf8_data.push(240); utf8_data.push(159);
+    utf8_data.push(152); utf8_data.push(128);
+    key_labels.push(h_s("read_key.utf8"));
+    key_data.push(h_bytes(utf8_data)); key_counts.push(4);
+    key_labels.push(h_s("read_key.truncated2"));
+    key_data.push(h_bytes(h_byte_list(195, -1, -1, -1, -1, -1, -1, -1)));
+    key_counts.push(2);
+    key_labels.push(h_s("read_key.truncated3"));
+    key_data.push(h_bytes(h_byte_list(228, 189, -1, -1, -1, -1, -1, -1)));
+    key_counts.push(2);
+    key_labels.push(h_s("read_key.truncated4"));
+    key_data.push(h_bytes(h_byte_list(240, 159, 152, -1, -1, -1, -1, -1)));
+    key_counts.push(2);
+    key_labels.push(h_s("read_key.invalid_lead"));
+    key_data.push(h_bytes(h_byte_list(248, 136, 128, 128, -1, -1, -1, -1)));
+    key_counts.push(2);
+}
+
+fn h_fill_keys_b(key_labels: &Vec<Str>, key_data: &Vec<Str>, key_counts: &Vec<i64>) {
+
+    key_labels.push(h_s("read_key.continuation"));
+    key_data.push(h_bytes(h_byte_list(128, 128, -1, -1, -1, -1, -1, -1)));
+    key_counts.push(2);
+    key_labels.push(h_s("read_key.empty"));
+    key_data.push(h_s("")); key_counts.push(1);
+    key_labels.push(h_s("read_key.tab"));
+    key_data.push(h_s("\tx")); key_counts.push(2);
+
+}
+
+fn h_fill_rich_a(msgs: &Vec<TuiMsg>) {
+    let content: Vec<TuiContent> = Vec::new();
+
+
+    // G. message_lines + render
+    msgs.push(h_user(h_s("hello there")));
+    content.push(h_text_part(h_s("general ")));
+    content.push(TuiContent { kind: 1, text: h_s("secret") });
+    content.push(h_text_part(h_s("kenobi")));
+    msgs.push(h_assistant(&content, false, tui_zero_tokens()));
+    msgs.push(tui_msg_simple(2, h_s("sys note")));
+}
+
+fn h_fill_rich_b(msgs: &Vec<TuiMsg>, rich: &Vec<TuiSession>) {
+    msgs.push(tui_msg_simple(3, h_s("synth")));
+    msgs.push(tui_msg_simple(9, h_s("skill text")));
+    msgs.push(tui_msg_simple(6, h_s("")));
+    msgs.push(tui_msg_simple(4, h_s("")));
+    msgs.push(tui_msg_simple(5, h_s("")));
+    msgs.push(tui_msg_simple(7, h_s("")));
+    msgs.push(tui_msg_simple(8, h_s("")));
+
+    msgs.push(tui_msg_simple(10, h_s("")));
+    let built: Vec<TuiSession> = h_session_with(&msgs);
+    rich.push(built[0]);
+}
+
+fn h_fill_rich(rich: &Vec<TuiSession>) {
+    let msgs: Vec<TuiMsg> = Vec::new();
+    h_fill_rich_a(&msgs);
+    h_fill_rich_b(&msgs, rich);
+}
+
+fn h_fill_seq_keys(seq_keys: &Vec<TuiKey>) {
+    let i: i64 = 0;
+    seq_keys.push(tui_key_char(h_s("h")));
+    seq_keys.push(tui_key_char(h_s("i")));
+
+    seq_keys.push(tui_key(2));
+    seq_keys.push(tui_key_char(h_s("ey")));
+    seq_keys.push(tui_key(1));
+    seq_keys.push(tui_key_char(h_s("!")));
+    seq_keys.push(tui_key_char(h_s("ls")));
+    seq_keys.push(tui_key(1));
+    seq_keys.push(tui_key(6));
+    seq_keys.push(tui_key_char(h_s("next")));
+    seq_keys.push(tui_key(3));
+    i = 0;
+}
+
+fn h_created_summary(host: &Vec<TuiHost>) -> Str {
+    let created: TuiState = tui_create(
+        host, tui_create_params_default(), tui_session_new());
+    let cd: Str = h_s("agent=");
+
+    cd = str_cat(cd, h_esc(created.agent));
+    cd = str_cat(cd, str_cat(h_s(" model="), h_esc(created.model)));
+    cd = str_cat(cd, str_cat(h_s(" provider="), h_esc(created.provider)));
+    cd = str_cat(cd, str_cat(h_s(" input="), h_esc(created.input)));
+    cd = str_cat(cd, str_cat(h_s(" mode="),
+        if tui_is_shell(&created) { h_s("shell") } else { h_s("normal") }));
+    cd = str_cat(cd, str_cat(h_s(" dir="), h_esc(created.directory)));
+    cd = str_cat(cd, str_cat(h_s(" color="), h_bool(created.color_enabled)));
+    cd = str_cat(cd, str_cat(h_s(" thinking="), h_bool(created.thinking_show)));
+    cd = str_cat(cd, str_cat(h_s(" grouping="),
+        h_bool(created.session_grouping_auto)));
+    cd = str_cat(cd, str_cat(h_s(" verbosity="),
+        h_esc(created.session_verbosity)));
+    cd = str_cat(cd, str_cat(h_s(" markdown="),
+        h_bool(created.session_markdown_source)));
+    cd = str_cat(cd, str_cat(h_s(" tps="), h_bool(created.tps_show)));
+    cd = str_cat(cd, str_cat(h_s(" agent_index="),
+        tu_i64_s(created.agent_index)));
+    cd = str_cat(cd, str_cat(h_s(" auto="), h_bool(created.auto)));
+    cd = str_cat(cd, str_cat(h_s(" placeholder_in_range="),
+        h_bool(created.placeholder_index >= 0
+            && created.placeholder_index < 1000)));
+    cd = str_cat(cd, str_cat(h_s(" variant="), h_opt(created.variant)));
+    cd = str_cat(cd, str_cat(h_s(" override="),
+        h_opt(created.agent_color_override)));
+    cd = str_cat(cd, str_cat(h_s(" context="),
+        match created.context_limit {
+            None => { h_s("-") },
+            Some(n) => { tu_i64_s(n) }
+        }));
+    return cd;
+}
+
+fn h_created_full_summary(host: &Vec<TuiHost>) -> Str {
+    let full_params: TuiCreateParams = tui_create_params_default();
+    full_params.agent = h_s("custom");
+    full_params.model = h_s("m");
+    full_params.provider = h_s("p");
+    full_params.model_label = h_s("M");
+    full_params.provider_label = h_s("P");
+    full_params.variant = Some(h_s("v"));
+    full_params.directory = h_s("/d");
+    full_params.theme = tui_theme_holder(tui_light_theme_face());
+    full_params.color_enabled = false;
+    full_params.thinking_show = true;
+    full_params.session_grouping_auto = false;
+    full_params.session_verbosity = h_s("high");
+    full_params.session_markdown_source = true;
+    full_params.tps_show = false;
+    full_params.agent_color_override = Some(h_s("#010203"));
+    full_params.agent_index = Some(7);
+    full_params.auto = true;
+    full_params.context_limit = Some(12345);
+    let created_full: TuiState = tui_create(
+        host, full_params, tui_session_new());
+    let cf: Str = h_s("agent=");
+    cf = str_cat(cf, h_esc(created_full.agent));
+    cf = str_cat(cf, str_cat(h_s(" model="), h_esc(created_full.model)));
+
+    cf = str_cat(cf, str_cat(h_s(" provider="),
+        h_esc(created_full.provider)));
+    cf = str_cat(cf, str_cat(h_s(" ml="), h_esc(created_full.model_label)));
+    cf = str_cat(cf, str_cat(h_s(" pl="),
+        h_esc(created_full.provider_label)));
+    cf = str_cat(cf, str_cat(h_s(" variant="), h_opt(created_full.variant)));
+    cf = str_cat(cf, str_cat(h_s(" dir="), h_esc(created_full.directory)));
+    cf = str_cat(cf, str_cat(h_s(" theme="),
+        h_esc(created_full.theme[0].name)));
+    cf = str_cat(cf, str_cat(h_s(" color="),
+        h_bool(created_full.color_enabled)));
+    cf = str_cat(cf, str_cat(h_s(" thinking="),
+        h_bool(created_full.thinking_show)));
+    cf = str_cat(cf, str_cat(h_s(" grouping="),
+        h_bool(created_full.session_grouping_auto)));
+    cf = str_cat(cf, str_cat(h_s(" verbosity="),
+        h_esc(created_full.session_verbosity)));
+    cf = str_cat(cf, str_cat(h_s(" markdown="),
+        h_bool(created_full.session_markdown_source)));
+    cf = str_cat(cf, str_cat(h_s(" tps="), h_bool(created_full.tps_show)));
+    cf = str_cat(cf, str_cat(h_s(" override="),
+        h_opt(created_full.agent_color_override)));
+    cf = str_cat(cf, str_cat(h_s(" agent_index="),
+        tu_i64_s(created_full.agent_index)));
+    cf = str_cat(cf, str_cat(h_s(" auto="), h_bool(created_full.auto)));
+    cf = str_cat(cf, str_cat(h_s(" context="),
+        match created_full.context_limit {
+            None => { h_s("-") },
+            Some(n) => { tu_i64_s(n) }
+        }));
+    return cf;
+}
+
+fn h_run_lines_case(i: i64, data: Str) {
+    let run_host: Vec<TuiHost> = h_host();
+    let rm: TuiHost = run_host[0];
+    rm.stdin_data = data;
+    rm.stdin_pos = 0;
+    rm.stdin_isatty = false;
+    run_host[0] = rm;
+    let session: Vec<TuiSession> = tui_session_new();
+    let params: TuiRunParams = tui_run_params_default();
+    if i == 0 {
+        params.agent = Some(h_s("build"));
+        params.model = Some(h_s("m"));
+    } else if i == 1 {
+        params.directory = Some(h_r("/proj"));
+    };
+    let run_res: TuiRunRes = tui_run(&run_host, params, session);
+    let label: Str = str_cat(h_s("run_lines"), tu_i64_s(i + 1));
+    h_raw2(str_cat(label, h_s(".code")), tu_i64_s(run_res.code));
+    h_raw2(str_cat(label, h_s(".count")),
+           tu_i64_s(tui_session_count(&run_res.session)));
+    let history: Vec<TuiMsg> = tui_session_history(&run_res.session);
+    let texts: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(history) {
+        texts.push(tui_msg_text_of(&history[k]));
+        k = k + 1;
+    }
+    h_raw2(str_cat(label, h_s(".texts")), h_strs(&texts));
+}
+
+fn h_run_tty_case(i: i64) {
+    let run_host: Vec<TuiHost> = h_host();
+    let params: Vec<TuiRunParams> = Vec::new();
+    params.push(tui_run_params_default());
+    h_run_tty_setup(i, &run_host, &params);
+    h_run_tty_capture(i, &run_host, &params);
+}
+
+fn h_theme_holder_clone(holder: &Vec<TuiThemeFace>) -> Vec<TuiThemeFace> {
+    let out: Vec<TuiThemeFace> = Vec::new();
+    out.push(holder[0]);
+    return out;
+}
+
+fn h_chunk_0(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let st: TuiState = h_mk(host);
+        // A. constants, placeholders, hints, labels
+    let tmp_strs0: Vec<Str> = tui_normal_placeholders(); h_raw("normal_placeholders", h_strs(&tmp_strs0));
+    let tmp_strs1: Vec<Str> = tui_shell_placeholders(); h_raw("shell_placeholders", h_strs(&tmp_strs1));
+    h_line("footer_hints", tui_footer_hints());
+    let hint_widths: Vec<i64> = Vec::new();
+    hint_widths.push(-1); hint_widths.push(0); hint_widths.push(43);
+    hint_widths.push(44); hint_widths.push(45); hint_widths.push(100);
+    i = 0;
+    while i < len(hint_widths) {
+        h_line2(str_cat(h_s("shell_footer_hints."),
+                       tu_i64_s(hint_widths[i])),
+               tui_shell_footer_hints(hint_widths[i]));
+        i = i + 1;
+    }
+    let ph_idx: Vec<i64> = Vec::new();
+    ph_idx.push(0); ph_idx.push(1); ph_idx.push(2); ph_idx.push(3);
+    ph_idx.push(1000); ph_idx.push(-1); ph_idx.push(-3);
+    ph_idx.push(4611686018427387903);
+    i = 0;
+    while i < len(ph_idx) {
+        st = h_mk(host);
+        st.placeholder_index = ph_idx[i];
+        h_res2(str_cat(h_s("placeholder.normal."), tu_i64_s(ph_idx[i])),
+              tui_placeholder_text(&st));
+        st.mode = TuiMode::Shell;
+        h_res2(str_cat(h_s("placeholder.shell."), tu_i64_s(ph_idx[i])),
+              tui_placeholder_text(&st));
+        i = i + 1;
+    }
+}
+
+fn h_chunk_1(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let st: TuiState = h_mk(host);
+
+    let agents: Vec<Str> = Vec::new();
+    agents.push(h_s("build")); agents.push(h_s("plan"));
+    agents.push(h_s("my-agent")); agents.push(h_s("my_agent"));
+    agents.push(h_s("a b")); agents.push(h_s("2fa"));
+    agents.push(h_s("ABC")); agents.push(h_s("a1b2"));
+    agents.push(h_s("-x-"));
+    agents.push(h_bytes(h_byte_list(104, 195, 169, 108, 108, 111, -1, -1)));
+    agents.push(h_s("")); agents.push(h_s("a.b_c d"));
+    agents.push(h_s("\tx")); agents.push(h_s("a__b"));
+    agents.push(h_s("9lives")); agents.push(h_s("already Title"));
+    agents.push(h_bytes(h_byte_list(195, 156, 115, 101, 114, -1, -1, -1)));
+    i = 0;
+    while i < len(agents) {
+        h_line2(str_cat(h_s("titlecase."), tu_i64_s(i)),
+               tui_titlecase(agents[i]));
+        st = h_mk(host);
+        st.agent = agents[i];
+        h_line2(str_cat(h_s("agent_label."), tu_i64_s(i)),
+               tui_agent_label(&st));
+        i = i + 1;
+    }
+}
+
+fn h_chunk_2(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let st: TuiState = h_mk(host);
+    let label_models: Vec<Str> = Vec::new();
+    let label_providers: Vec<Str> = Vec::new();
+    let label_mls: Vec<Str> = Vec::new();
+    let label_pls: Vec<Str> = Vec::new();
+    h_fill_labels(&label_models, &label_providers, &label_mls, &label_pls);
+    i = 0;
+    while i < len(label_models) {
+        st = h_mk(host);
+        st.model = label_models[i];
+        st.provider = label_providers[i];
+        st.model_label = label_mls[i];
+        st.provider_label = label_pls[i];
+        h_line2(str_cat(h_s("model_label."), tu_i64_s(i)),
+               tui_model_label(&st));
+        h_line2(str_cat(h_s("provider_label."), tu_i64_s(i)),
+               tui_provider_label(&st));
+        h_line2(str_cat(h_s("metadata_line."), tu_i64_s(i)),
+               tui_metadata_line(&st));
+        i = i + 1;
+    }
+}
+
+fn h_chunk_2x(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.mode = TuiMode::Shell; st.model = h_s("m"); st.provider = h_s("p");
+    h_line("metadata_line.shell", tui_metadata_line(&st));
+    st = h_mk(host);
+    st.auto = true; st.model = h_s("m"); st.provider = h_s("p");
+    h_line("metadata_line.auto", tui_metadata_line(&st));
+}
+
+
+fn h_chunk_3(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let st: TuiState = h_mk(host);
+
+    st = h_mk(host);
+    st.auto = true;
+    h_line("metadata_line.auto_nomodel", tui_metadata_line(&st));
+    st = h_mk(host);
+    st.model = h_s("m"); st.provider = h_s("p");
+}
+
+fn h_chunk_3x(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.model = h_s("m"); st.provider = h_s("p");
+    st.variant = Some(h_s("high"));
+    h_line("metadata_line.variant", tui_metadata_line(&st));
+    st = h_mk(host);
+    st.variant = Some(h_s("high"));
+    h_line("metadata_line.variant_nomodel", tui_metadata_line(&st));
+    st = h_mk(host);
+    st.model = h_s("m"); st.variant = Some(h_s(""));
+    h_line("metadata_line.variant_empty", tui_metadata_line(&st));
+    // B. agent_color, create, styled
+}
+
+fn h_chunk_3b(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let st: TuiState = h_mk(host);
+    let color_idx: Vec<i64> = Vec::new();
+
+    color_idx.push(0); color_idx.push(1); color_idx.push(2);
+    color_idx.push(3); color_idx.push(4); color_idx.push(5);
+    color_idx.push(9); color_idx.push(-1); color_idx.push(-5);
+    color_idx.push(100);
+    i = 0;
+    while i < len(color_idx) {
+        st = h_mk(host);
+        st.agent_index = color_idx[i];
+        h_color2(str_cat(h_s("agent_color.idx."), tu_i64_s(color_idx[i])),
+                tui_agent_color(&st));
+        i = i + 1;
+    }
+}
+
+
+fn h_chunk_4(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let st: TuiState = h_mk(host);
+    let overrides: Vec<Str> = Vec::new();
+    h_fill_overrides(&overrides);
+    i = 0;
+    while i < len(overrides) {
+        st = h_mk(host);
+        st.agent_color_override = Some(overrides[i]);
+        h_color2(str_cat(h_s("agent_color.override."), tu_i64_s(i)),
+                tui_agent_color(&st));
+        i = i + 1;
+    }
+    st = h_mk(host);
+    st.theme = tui_theme_holder(tui_light_theme_face());
+}
+
+fn h_chunk_4b(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let st: TuiState = h_mk(host);
+    st.theme = tui_theme_holder(tui_light_theme_face());
+    st.agent_index = 2;
+    h_color("agent_color.light", tui_agent_color(&st));
+}
+
+fn h_chunk_4b2(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.theme = h_theme_holder_clone(empty_cat);
+    h_color("agent_color.empty_cat", tui_agent_color(&st));
+    st.agent_color_override = Some(h_s("#112233"));
+    h_color("agent_color.empty_cat_override_ok", tui_agent_color(&st));
+    st.agent_color_override = Some(h_s("bad"));
+    h_color("agent_color.empty_cat_override_bad", tui_agent_color(&st));
+    st = h_mk(host);
+    st.theme = h_theme_holder_clone(no400);
+    h_color("agent_color.no400", tui_agent_color(&st));
+}
+
+
+fn h_chunk_5(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    h_raw("create.defaults", h_created_summary(host));
+}
+
+fn h_chunk_6(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let plan_params: TuiCreateParams = tui_create_params_default();
+    plan_params.agent = h_s("plan");
+    let created_plan: TuiState = tui_create(
+        host, plan_params, tui_session_new());
+    h_raw("create.plan_index", tu_i64_s(created_plan.agent_index));
+}
+
+fn h_chunk_7(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    h_raw("create.full", h_created_full_summary(host));
+}
+
+fn h_chunk_8(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let styled_state: TuiState = h_mk(host);
+
+
+    let styled_nocolor: TuiState = h_mk(host);
+    styled_nocolor.color_enabled = false;
+    h_line("styled.fg", tui_styled_fg(
+        &styled_state, None, tt_rgb(10, 20, 30), h_s("hi")));
+    h_line("styled.fg_bg_bold", tui_styled(
+        &styled_state, None, true, tt_rgb(10, 20, 30),
+        true, tt_rgb(1, 2, 3), true, h_s("hi")));
+    h_line("styled.state_off", tui_styled_fg(
+        &styled_nocolor, None, tt_rgb(10, 20, 30), h_s("hi")));
+    h_line("styled.override_on", tui_styled_fg(
+        &styled_nocolor, Some(true), tt_rgb(10, 20, 30), h_s("hi")));
+    h_line("styled.override_off", tui_styled_fg(
+        &styled_state, Some(false), tt_rgb(10, 20, 30), h_s("hi")));
+    h_line("styled.transparent_fg", tui_styled_fg(
+        &styled_state, None, tt_transparent(), h_s("hi")));
+    h_line("styled.empty", tui_styled_fg(
+        &styled_state, None, tt_rgb(10, 20, 30), h_s("")));
+    h_line("styled.no_params", tui_styled(
+        &styled_state, None, false, tt_transparent(),
+        false, tt_transparent(), false, h_s("hi")));
+    h_line("styled.bold_only", tui_styled(
+        &styled_state, None, false, tt_transparent(),
+        false, tt_transparent(), true, h_s("hi")));
+    // C. text_width / truncate / pad / center
+}
+
+fn h_chunk_9(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    // width cases built by h_fill_width_* in chunk 10
+}
+
+fn h_chunk_10(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let label: Str = h_s("");
+    let width_cases: Vec<Str> = Vec::new();
+    h_fill_width_a(&width_cases);
+    h_fill_width_b(&width_cases);
+    h_fill_width_c(&width_cases);
+    let widths: Vec<i64> = Vec::new();
+    widths.push(-1); widths.push(0); widths.push(1);
+    widths.push(2); widths.push(5); widths.push(10);
+    i = 0;
+    while i < len(width_cases) {
+        h_raw2(str_cat(h_s("text_width."), tu_i64_s(i)),
+               tu_i64_s(tui_text_width(width_cases[i])));
+        let j: i64 = 0;
+        while j < len(widths) {
+            label = str_cat(
+                str_cat(h_s("."), tu_i64_s(i)),
+                str_cat(h_s("."), tu_i64_s(widths[j])));
+            h_line2(str_cat(h_s("truncate"), label),
+                    tui_truncate(widths[j], width_cases[i]));
+            h_line2(str_cat(h_s("pad"), label),
+                    tui_pad(widths[j], width_cases[i]));
+            h_line2(str_cat(h_s("center"), label),
+                    tui_center(widths[j], width_cases[i]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn h_chunk_11(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let styled_state: TuiState = h_mk(host);
+
+    // D. logo
+    let tmp_strs2: Vec<Str> = tui_logo_left(); h_raw("logo_left", h_strs(&tmp_strs2));
+    let tmp_strs3: Vec<Str> = tui_logo_right(); h_raw("logo_right", h_strs(&tmp_strs3));
+    let tmp_strs4: Vec<Str> = tui_logo_lines(); h_raw("logo_lines", h_strs(&tmp_strs4));
+    let tmp_strs5: Vec<Str> = tui_go_right(); h_raw("go_right", h_strs(&tmp_strs5));
+    let logo_all: Vec<Str> = Vec::new();
+    i = 0;
+    while i < 4 { logo_all.push(tui_logo_left()[i]); i = i + 1; }
+    i = 0;
+    while i < 4 { logo_all.push(tui_logo_right()[i]); i = i + 1; }
+    i = 0;
+    while i < len(logo_all) {
+        h_res2(str_cat(h_s("logo_segment.left."), tu_i64_s(i)),
+               tui_logo_segment(&styled_state, None,
+                                styled_state.theme[0].text_muted, false,
+                                logo_all[i]));
+        h_res2(str_cat(h_s("logo_segment.right."), tu_i64_s(i)),
+               tui_logo_segment(&styled_state, None,
+                                styled_state.theme[0].text_base, true,
+                                logo_all[i]));
+        h_res2(str_cat(h_s("logo_segment.nocolor."), tu_i64_s(i)),
+               tui_logo_segment(&styled_state, Some(false),
+                                styled_state.theme[0].text_base, true,
+                                logo_all[i]));
+        i = i + 1;
+    }
+}
+
+fn h_chunk_12(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let styled_state: TuiState = h_mk(host);
+    let logo_custom: Vec<Str> = Vec::new();
+    h_fill_logo_custom(&logo_custom);
+    i = 0;
+    while i < len(logo_custom) {
+        h_res2(str_cat(h_s("logo_segment.custom."), tu_i64_s(i)),
+               tui_logo_segment(&styled_state, None,
+                                tt_rgb(200, 100, 50), true,
+                                logo_custom[i]));
+        i = i + 1;
+    }
+    let logo_widths: Vec<i64> = Vec::new();
+    logo_widths.push(0); logo_widths.push(10); logo_widths.push(21);
+    logo_widths.push(22); logo_widths.push(43); logo_widths.push(44);
+    logo_widths.push(75); logo_widths.push(80);
+    i = 0;
+    while i < len(logo_widths) {
+        let idx: i64 = 0;
+        while idx < 4 {
+            h_res2(str_cat(
+                str_cat(h_s("logo_line."), tu_i64_s(logo_widths[i])),
+                str_cat(h_s("."), tu_i64_s(idx))),
+                tui_logo_line(&styled_state, None, logo_widths[i], idx));
+            idx = idx + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn h_chunk_13(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let styled_state: TuiState = h_mk(host);
+    let bad_idx: Vec<i64> = Vec::new();
+    bad_idx.push(-1); bad_idx.push(4); bad_idx.push(100);
+
+    i = 0;
+    while i < len(bad_idx) {
+        h_res2(str_cat(h_s("logo_line.badidx."), tu_i64_s(bad_idx[i])),
+               tui_logo_line(&styled_state, None, 80, bad_idx[i]));
+        i = i + 1;
+    }
+    h_res("logo_line.nocolor",
+          tui_logo_line(&styled_state, Some(false), 80, 1));
+    let block_ws: Vec<i64> = Vec::new();
+    let block_hs: Vec<i64> = Vec::new();
+    block_ws.push(80); block_hs.push(24);
+    block_ws.push(44); block_hs.push(12);
+    block_ws.push(43); block_hs.push(12);
+    block_ws.push(22); block_hs.push(12);
+    block_ws.push(21); block_hs.push(12);
+    block_ws.push(10); block_hs.push(12);
+    block_ws.push(0); block_hs.push(12);
+    block_ws.push(80); block_hs.push(11);
+    block_ws.push(80); block_hs.push(0);
+    block_ws.push(30); block_hs.push(20);
+    block_ws.push(21); block_hs.push(100);
+    i = 0;
+    while i < len(block_ws) {
+        h_lines2(str_cat(
+            str_cat(h_s("logo_block."), tu_i64_s(block_ws[i])),
+            str_cat(h_s("x"), tu_i64_s(block_hs[i]))),
+            tui_logo_block(&styled_state, None, block_ws[i], block_hs[i]));
+        i = i + 1;
+    }
+    h_lines("logo_block.nocolor",
+            tui_logo_block(&styled_state, Some(false), 43, 12));
+}
+
+fn h_segment_case(i: i64, st: &TuiState) {
+    h_res2(str_cat(h_s("metadata_segments."), tu_i64_s(i)),
+           tui_metadata_segments(st, None));
+    h_res2(str_cat(h_s("metadata_segments.nocolor."), tu_i64_s(i)),
+           tui_metadata_segments(st, Some(false)));
+}
+
+fn h_chunk_14(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    // E. metadata_segments / prompt_lines
+    let st: TuiState = h_mk(host);
+    h_segment_case(0, &st);
+}
+
+fn h_chunk_14y(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host); st.mode = TuiMode::Shell;
+    h_segment_case(1, &st);
+    st = h_mk(host); st.model = h_s("m");
+    h_segment_case(2, &st);
+    st = h_mk(host); st.model = h_s("m"); st.provider = h_s("p");
+    h_segment_case(3, &st);
+}
+
+fn h_chunk_15(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.model = h_s("m"); st.provider = h_s("p");
+    st.model_label = h_s("M"); st.provider_label = h_s("P");
+    st.variant = Some(h_s("high")); st.auto = true;
+    h_segment_case(4, &st);
+    st = h_mk(host); st.variant = Some(h_s("v"));
+    h_segment_case(5, &st);
+}
+
+fn h_chunk_15x(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.agent_color_override = Some(h_s("#010203")); st.model = h_s("m");
+    h_segment_case(6, &st);
+    st = h_mk(host); st.theme = h_theme_holder_clone(empty_cat);
+    h_res("metadata_segments.empty_cat", tui_metadata_segments(&st, None));
+}
+
+
+fn h_prompt_case(i: i64, w: i64, st: &TuiState) {
+    h_lines2(str_cat(h_s("prompt_lines."), tu_i64_s(i)),
+             tui_prompt_lines(st, None, w));
+    h_lines2(str_cat(h_s("prompt_lines.nocolor."), tu_i64_s(i)),
+             tui_prompt_lines(st, Some(false), w));
+}
+
+fn h_chunk_16(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let st: TuiState = h_mk(host);
+    st.model = h_s("m"); st.provider = h_s("p");
+    h_prompt_case(0, 80, &st);
+}
+
+fn h_chunk_16y(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.model = h_s("m"); st.provider = h_s("p");
+    st.variant = Some(h_s("high"));
+    h_prompt_case(1, 44, &st);
+    st = h_mk(host); st.model = h_s("m"); st.provider = h_s("p");
+    h_prompt_case(2, 43, &st);
+    st = h_mk(host);
+    h_prompt_case(3, 21, &st);
+}
+
+fn h_chunk_17(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    h_prompt_case(4, 10, &st);
+    h_prompt_case(5, 2, &st);
+    h_prompt_case(6, 1, &st);
+    h_prompt_case(7, 0, &st);
+    st = h_mk(host); st.mode = TuiMode::Shell;
+    h_prompt_case(8, 80, &st);
+    h_prompt_case(9, 30, &st);
+}
+
+fn h_chunk_18(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let st: TuiState = h_mk(host);
+    st.input = h_s("hello world");
+    h_prompt_case(10, 80, &st);
+    st = h_mk(host);
+    st.input = h_s("hello world this is a long input line");
+    h_prompt_case(11, 20, &st);
+}
+
+fn h_chunk_18y(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.input = h_s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    h_prompt_case(12, 20, &st);
+    st = h_mk(host); st.input = h_s("line one\nline two");
+    h_prompt_case(13, 20, &st);
+}
+
+fn h_chunk_19(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let st: TuiState = h_mk(host);
+    st.input = h_s("你好世界你好世界你好");
+    h_prompt_case(14, 20, &st);
+}
+
+fn h_chunk_19y(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host); st.input = h_s("word ");
+    h_prompt_case(15, 20, &st);
+    st = h_mk(host); st.input = h_s("!"); st.mode = TuiMode::Shell;
+    h_prompt_case(16, 44, &st);
+    st = h_mk(host); st.placeholder_index = 1;
+    h_prompt_case(17, 80, &st);
+}
+
+fn h_chunk_20(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.placeholder_index = 2; st.mode = TuiMode::Shell;
+    h_prompt_case(18, 80, &st);
+    st = h_mk(host);
+    st.model = h_s("a-very-long-model-name-here");
+    st.provider = h_s("provider"); st.variant = Some(h_s("variant"));
+    h_prompt_case(19, 30, &st);
+}
+
+fn h_chunk_20b(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.auto = true; st.model = h_s("m"); st.provider = h_s("p");
+    h_prompt_case(20, 80, &st);
+    st = h_mk(host); st.theme = h_theme_holder_clone(empty_cat);
+    h_lines("prompt_lines.empty_cat", tui_prompt_lines(&st, None, 80));
+    st = h_mk(host); st.placeholder_index = -1;
+    h_lines("prompt_lines.bad_placeholder",
+            tui_prompt_lines(&st, None, 80));
+}
+
+
+fn h_chunk_21(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    // git cases built by h_fill_git_* in chunk 22
+}
+
+fn h_chunk_22(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let git_cases: Vec<Str> = Vec::new();
+    h_fill_git_a(&git_cases);
+    h_fill_git_b(&git_cases);
+    i = 0;
+    while i < len(git_cases) {
+        h_raw2(str_cat(h_s("git_branch."), tu_i64_s(i)),
+               h_opt(tui_git_branch(host, git_cases[i])));
+        i = i + 1;
+    }
+}
+
+fn h_footer_case(host: &Vec<TuiHost>, i: i64, w: i64, st: &TuiState) {
+    h_line2(str_cat(h_s("footer."), tu_i64_s(i)),
+            tui_footer_line(host, st, None, w));
+    h_line2(str_cat(h_s("footer.nocolor."), tu_i64_s(i)),
+            tui_footer_line(host, st, Some(false), w));
+}
+
+fn h_chunk_23(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let st: TuiState = h_mk(host);
+    h_footer_case(host, 0, 80, &st);
+    h_footer_case(host, 1, 44, &st);
+    h_footer_case(host, 2, 43, &st);
+    h_footer_case(host, 3, 10, &st);
+}
+
+fn h_chunk_23y(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host); st.mode = TuiMode::Shell;
+    h_footer_case(host, 4, 80, &st);
+    h_footer_case(host, 5, 43, &st);
+    st = h_mk(host); st.directory = h_s("/home/tester/proj");
+    h_footer_case(host, 6, 80, &st);
+    st = h_mk(host); st.directory = h_s("/home/tester");
+    h_footer_case(host, 7, 80, &st);
+}
+
+fn h_chunk_24(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.directory = h_s("/home/tester2/proj");
+    h_footer_case(host, 8, 80, &st);
+    st = h_mk(host); st.directory = h_s("/etc");
+    h_footer_case(host, 9, 80, &st);
+    st = h_mk(host); st.directory = h_r("/proj");
+    h_footer_case(host, 10, 80, &st);
+}
+
+fn h_chunk_24b(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let st: TuiState = h_mk(host);
+    st.directory = h_r("/proj/sub");
+    h_footer_case(host, 11, 80, &st);
+}
+
+fn h_chunk_24by(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host); st.directory = h_r("/proj");
+    h_footer_case(host, 12, 30, &st);
+    h_footer_case(host, 13, 10, &st);
+    st = h_mk(host); st.directory = h_s("relative/path");
+    h_footer_case(host, 14, 80, &st);
+    st = h_mk(host); st.directory = h_s("C:\\Users\\tester\\proj");
+    h_footer_case(host, 15, 80, &st);
+}
+
+fn h_chunk_24c(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let hm: TuiHost = host[0];
+    hm.home = h_s("");
+    host[0] = hm;
+    let st: TuiState = h_mk(host);
+    st.directory = h_s("/home/tester/proj");
+    h_line("footer.home_empty",
+           tui_footer_line(host, &st, None, 80));
+    hm.home = h_s("/home/tester");
+    host[0] = hm;
+}
+
+
+fn h_usage_case(host: &Vec<TuiHost>, label: Str, st: &TuiState) {
+    h_line2(str_cat(str_cat(h_s("footer_usage."), label), h_s(".80")),
+            tui_footer_line(host, st, None, 80));
+    h_line2(str_cat(str_cat(h_s("footer_usage."), label), h_s(".43")),
+            tui_footer_line(host, st, None, 43));
+}
+
+fn h_usage_tokens(host: &Vec<TuiHost>, label: Str, has_tokens: bool,
+                  tokens: TuiTokens) {
+    let msgs: Vec<TuiMsg> = Vec::new();
+    let content: Vec<TuiContent> = Vec::new();
+    msgs = Vec::new();
+    content = Vec::new();
+    content.push(h_text_part(h_s("hi")));
+    msgs.push(h_assistant(&content, has_tokens, tokens));
+    let st: TuiState = h_state_with_session(
+        host, h_session_with(&msgs));
+    h_usage_case(host, label, &st);
+}
+
+fn h_chunk_25(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let msgs: Vec<TuiMsg> = Vec::new();
+    msgs = Vec::new();
+    let st: TuiState = h_state_with_session(
+        host, h_session_with(&msgs));
+    h_usage_case(host, h_s("none"), &st);
+    msgs = Vec::new();
+    msgs.push(h_user(h_s("hi")));
+    st = h_state_with_session(host, h_session_with(&msgs));
+    h_usage_case(host, h_s("user_only"), &st);
+    h_usage_tokens(host, h_s("assistant_no_tokens"), false,
+                   tui_zero_tokens());
+    h_usage_tokens(host, h_s("zero"), true,
+                   h_tokens(0.0, 0.0, 0.0, 0.0, 0.0));
+    h_usage_tokens(host, h_s("negative"), true,
+                   h_tokens(-50.0, 0.0, 0.0, 0.0, 0.0));
+    h_usage_tokens(host, h_s("fractional"), true,
+                   h_tokens(100.6, 0.6, 0.0, 0.0, 0.0));
+    h_usage_tokens(host, h_s("sum_all"), true,
+                   h_tokens(10.0, 20.0, 30.0, 40.0, 50.0));
+}
+
+fn h_chunk_26(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let msgs: Vec<TuiMsg> = Vec::new();
+    let content: Vec<TuiContent> = Vec::new();
+    msgs = Vec::new();
+    content = Vec::new(); content.push(h_text_part(h_s("a")));
+    msgs.push(h_assistant(&content, true,
+                              h_tokens(500.0, 0.0, 0.0, 0.0, 0.0)));
+    content = Vec::new(); content.push(h_text_part(h_s("b")));
+    msgs.push(h_assistant(&content, false, tui_zero_tokens()));
+    msgs.push(h_user(h_s("c")));
+    let st: TuiState = h_state_with_session(
+        host, h_session_with(&msgs));
+    h_usage_case(host, h_s("last_with_tokens"), &st);
+    msgs = Vec::new();
+    content = Vec::new(); content.push(h_text_part(h_s("a")));
+    msgs.push(h_assistant(&content, true,
+                              h_tokens(500.0, 0.0, 0.0, 0.0, 0.0)));
+    content = Vec::new(); content.push(h_text_part(h_s("b")));
+    msgs.push(h_assistant(&content, true,
+                              h_tokens(700.0, 0.0, 0.0, 0.0, 0.0)));
+    st = h_state_with_session(host, h_session_with(&msgs));
+    h_usage_case(host, h_s("newest_wins"), &st);
+    h_usage_tokens(host, h_s("nan"), true,
+                   h_tokens(0.0 / 0.0, 0.0, 0.0, 0.0, 0.0));
+    h_usage_tokens(host, h_s("inf"), true,
+                   h_tokens(1.0 / 0.0, 0.0, 0.0, 0.0, 0.0));
+}
+
+
+fn h_chunk_27(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let msgs: Vec<TuiMsg> = Vec::new();
+    let content: Vec<TuiContent> = Vec::new();
+    let locale_amounts: Vec<i64> = Vec::new();
+    h_usage_tokens(host, h_s("huge"), true,
+                   h_tokens(10000000000000000000.0, 0.0, 0.0, 0.0, 0.0));
+    h_usage_tokens(host, h_s("five_e18"), true,
+                   h_tokens(5000000000000000000.0, 0.0, 0.0, 0.0, 0.0));
+    h_usage_tokens(host, h_s("four_e18"), true,
+                   h_tokens(4000000000000000000.0, 0.0, 0.0, 0.0, 0.0));
+    msgs = Vec::new();
+    content = Vec::new(); content.push(h_text_part(h_s("hi")));
+    msgs.push(h_assistant(&content, true,
+                              h_tokens(500.0, 0.0, 0.0, 0.0, 0.0)));
+    let st: TuiState = h_state_with_session(
+        host, h_session_with(&msgs));
+    st.mode = TuiMode::Shell;
+    h_usage_case(host, h_s("shell_mode"), &st);
+    locale_amounts = Vec::new();
+    locale_amounts.push(1); locale_amounts.push(999);
+    locale_amounts.push(1000); locale_amounts.push(1025);
+    locale_amounts.push(1250); locale_amounts.push(1350);
+    locale_amounts.push(9999); locale_amounts.push(10000);
+    locale_amounts.push(999499); locale_amounts.push(999500);
+    locale_amounts.push(999949); locale_amounts.push(999950);
+    locale_amounts.push(1000000); locale_amounts.push(1025000);
+    locale_amounts.push(1234567); locale_amounts.push(1500000);
+    locale_amounts.push(999999999);
+    i = 0;
+    while i < len(locale_amounts) {
+        msgs = Vec::new();
+        content = Vec::new();
+        content.push(h_text_part(h_s("hi")));
+        msgs.push(h_assistant(
+            &content, true,
+            h_tokens(locale_amounts[i] as f64, 0.0, 0.0, 0.0, 0.0)));
+        st = h_state_with_session(host, h_session_with(&msgs));
+        h_line2(str_cat(h_s("footer_locale."),
+                        tu_i64_s(locale_amounts[i])),
+                tui_footer_line(host, &st, None, 80));
+        i = i + 1;
+    }
+}
+
+fn h_chunk_28(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let msgs: Vec<TuiMsg> = Vec::new();
+    let content: Vec<TuiContent> = Vec::new();
+    let percent_amounts: Vec<i64> = Vec::new();
+    let percent_limits: Vec<i64> = Vec::new();
+    percent_amounts = Vec::new();
+    percent_limits = Vec::new();
+    percent_amounts.push(500); percent_limits.push(1000);
+    percent_amounts.push(1); percent_limits.push(8);
+    percent_amounts.push(3); percent_limits.push(8);
+    percent_amounts.push(125); percent_limits.push(1000);
+    percent_amounts.push(2000); percent_limits.push(1000);
+    percent_amounts.push(500); percent_limits.push(0);
+    percent_amounts.push(500); percent_limits.push(-10);
+    percent_amounts.push(500); percent_limits.push(3);
+    percent_amounts.push(1); percent_limits.push(3);
+    percent_amounts.push(2); percent_limits.push(3);
+    i = 0;
+    while i < len(percent_amounts) {
+        msgs = Vec::new();
+        content = Vec::new();
+        content.push(h_text_part(h_s("hi")));
+        msgs.push(h_assistant(
+            &content, true,
+            h_tokens(percent_amounts[i] as f64, 0.0, 0.0, 0.0, 0.0)));
+        let st: TuiState = h_state_with_session(
+            host, h_session_with(&msgs));
+        st.context_limit = Some(percent_limits[i]);
+        h_line2(str_cat(h_s("footer_percent."), tu_i64_s(i)),
+                tui_footer_line(host, &st, None, 80));
+        i = i + 1;
+    }
+}
+
+fn h_chunk_29(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    // G. message_lines + render (rich session filled in main)
+}
+
+fn h_chunk_29b(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let rich_widths: Vec<i64> = Vec::new();
+    rich_widths = Vec::new();
+    rich_widths.push(80); rich_widths.push(20); rich_widths.push(5);
+    rich_widths.push(2); rich_widths.push(1); rich_widths.push(0);
+    rich_widths.push(-3);
+    i = 0;
+    while i < len(rich_widths) {
+        let st: TuiState = h_state_with_session(
+            host, h_session_clone(rich));
+        h_lines2(str_cat(h_s("message_lines.rich."),
+                         tu_i64_s(rich_widths[i])),
+                 tui_lines_ok(tui_message_lines(
+                     &st, None, rich_widths[i])));
+        i = i + 1;
+    }
+}
+
+fn h_chunk_29c(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let msgs: Vec<TuiMsg> = Vec::new();
+    let content: Vec<TuiContent> = Vec::new();
+    let st: TuiState = h_state_with_session(
+        host, h_session_clone(rich));
+    h_lines("message_lines.rich.nocolor",
+            tui_lines_ok(tui_message_lines(&st, Some(false), 40)));
+}
+
+fn h_chunk_29cy(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let msgs: Vec<TuiMsg> = Vec::new();
+    msgs.push(h_user(h_s("first\nsecond\n")));
+    msgs.push(h_user(h_s("")));
+    let content: Vec<TuiContent> = Vec::new();
+    content.push(h_text_part(
+        h_s("a very long assistant line that wraps")));
+    msgs.push(h_assistant(&content, false, tui_zero_tokens()));
+    let st: TuiState = h_state_with_session(host, h_session_with(&msgs));
+    h_lines("message_lines.multiline",
+            tui_lines_ok(tui_message_lines(&st, None, 24)));
+    st = h_mk(host);
+    h_lines("message_lines.empty",
+            tui_lines_ok(tui_message_lines(&st, None, 80)));
+}
+
+
+fn h_render_case(host: &Vec<TuiHost>, i: i64, w: i64, h: i64, st: &TuiState) {
+    h_lines2(str_cat(h_s("render_lines."), tu_i64_s(i)),
+             tui_render_lines(host, st, None, w, h));
+    h_lines2(str_cat(h_s("render_lines.nocolor."), tu_i64_s(i)),
+             tui_render_lines(host, st, Some(false), w, h));
+    h_res2(str_cat(h_s("render."), tu_i64_s(i)),
+           tui_render(host, st, None, w, h));
+}
+
+fn h_chunk_30(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.model = h_s("m"); st.provider = h_s("p");
+    h_render_case(host, 0, 80, 24, &st);
+    st = h_mk(host);
+    h_render_case(host, 1, 40, 20, &st);
+    h_render_case(host, 2, 20, 10, &st);
+    h_render_case(host, 3, 10, 5, &st);
+    h_render_case(host, 4, 44, 12, &st);
+    h_render_case(host, 5, 43, 12, &st);
+    h_render_case(host, 6, 21, 12, &st);
+}
+
+fn h_chunk_31(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_state_with_session(
+        host, h_session_clone(rich));
+    st.model = h_s("m"); st.provider = h_s("p");
+    h_render_case(host, 7, 80, 24, &st);
+    st = h_state_with_session(
+        host, h_session_clone(rich));
+    h_render_case(host, 8, 40, 15, &st);
+}
+
+fn h_chunk_31b(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let st: TuiState = h_state_with_session(
+        host, h_session_clone(rich));
+    st.input = h_s("draft");
+    h_render_case(host, 9, 80, 10, &st);
+    st = h_mk(host);
+    st.mode = TuiMode::Shell; st.directory = h_r("/proj");
+    h_render_case(host, 10, 80, 24, &st);
+}
+
+fn h_chunk_31by(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    h_render_case(host, 11, 1, 1, &st);
+    h_render_case(host, 12, 0, 0, &st);
+    h_render_case(host, 13, -5, -2, &st);
+    st = h_state_with_session(
+        host, h_session_clone(rich));
+    h_render_case(host, 14, 80, 3, &st);
+}
+
+fn h_chunk_31c(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    let clamp_res: TuiLinesRes = tui_render_lines(
+        host, &st, Some(false), 3000, 2000);
+    h_raw("render.clamp.count", tu_i64_s(len(clamp_res.lines)));
+    h_raw("render.clamp.first_len", tu_i64_s(tu_len(clamp_res.lines[0])));
+    h_raw("render.clamp.last_len",
+          tu_i64_s(tu_len(clamp_res.lines[len(clamp_res.lines) - 1])));
+    st = h_mk(host); st.theme = h_theme_holder_clone(empty_cat);
+    h_lines("render.empty_cat",
+            tui_render_lines(host, &st, None, 80, 24));
+}
+
+
+fn h_step_case_print(label: Str, next: &TuiState,
+                     action: &Vec<i64>, submit: &Vec<Str>,
+                     err: &Vec<Str>, orig_count: i64) {
+    if len(err) == 0 {
+        h_raw2(label, str_cat(
+            str_cat(h_action_text(action[0], submit[0]), h_s(" | ")),
+            str_cat(h_state_summary(next),
+                    str_cat(h_s(" | orig_count="),
+                            tu_i64_s(orig_count)))));
+    } else {
+        h_line2(label, str_cat(h_s("EXC:"), err[0]));
+    };
+}
+
+fn h_step_case(label: Str, st: TuiState, key: TuiKey) {
+    // Step in place on st: the oracle reads orig_count after
+    // the step through the original record, whose session is
+    // shared with the returned record, so a submit counts.
+    let action: Vec<i64> = Vec::new();
+    let submit: Vec<Str> = Vec::new();
+    let err: Vec<Str> = Vec::new();
+    tui_step(&st, key, &action, &submit, &err);
+    let orig_count: i64 = tui_session_count(&st.session);
+    h_step_case_print(label, &st, &action, &submit, &err,
+                      orig_count);
+}
+
+fn h_chunk_32(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    // H. drop_last_char + step (cases in chunk 32b)
+}
+
+fn h_chunk_32b(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let drop_cases: Vec<Str> = Vec::new();
+    h_fill_drop_cases(&drop_cases);
+    i = 0;
+    while i < len(drop_cases) {
+        h_res2(str_cat(h_s("drop_last_char."), tu_i64_s(i)),
+               tui_drop_last_char(drop_cases[i]));
+        i = i + 1;
+    }
+}
+
+fn h_chunk_32c(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.input = h_s("x");
+    h_step_case(h_s("step.ctrl_c"), st, tui_key(3));
+    st = h_mk(host); st.mode = TuiMode::Shell;
+    h_step_case(h_s("step.ctrl_d"), st, tui_key(4));
+}
+
+fn h_chunk_32c2(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let st: TuiState = h_mk(host);
+    st.mode = TuiMode::Shell; st.input = h_s("ls");
+    h_step_case(h_s("step.escape_shell"), st, tui_key(6));
+}
+
+fn h_chunk_32c2y(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host); st.input = h_s("x");
+    h_step_case(h_s("step.escape_normal"), st, tui_key(6));
+    st = h_mk(host);
+    h_step_case(h_s("step.enter_empty"), st, tui_key(1));
+    st = h_mk(host); st.input = h_s("   ");
+    h_step_case(h_s("step.enter_spaces"), st, tui_key(1));
+}
+
+
+fn h_chunk_33(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.input = h_s("  hello world  "); st.placeholder_index = 5;
+    h_step_case(h_s("step.enter_submit"), st, tui_key(1));
+    st = h_mk(host);
+    st.mode = TuiMode::Shell; st.input = h_s("ls -la");
+    h_step_case(h_s("step.enter_shell"), st, tui_key(1));
+}
+
+fn h_chunk_332(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    h_step_case(h_s("step.backspace_empty"), st, tui_key(2));
+    st = h_mk(host); st.input = h_s("hello");
+    h_step_case(h_s("step.backspace"), st, tui_key(2));
+    st = h_mk(host); st.input = h_s("a你");
+    h_step_case(h_s("step.backspace_wide"), st, tui_key(2));
+}
+
+fn h_chunk_33b(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    st.input = h_bytes(h_byte_list(255, -1, -1, -1, -1, -1, -1, -1));
+    h_step_case(h_s("step.backspace_invalid"), st, tui_key(2));
+    st = h_mk(host); st.input = h_s("x");
+    h_step_case(h_s("step.ctrl_l"), st, tui_key(5));
+}
+
+fn h_chunk_33b2(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host);
+    h_step_case(h_s("step.bang_empty"), st, tui_key_char(h_s("!")));
+    st = h_mk(host); st.input = h_s("x");
+    h_step_case(h_s("step.bang_nonempty"), st, tui_key_char(h_s("!")));
+    st = h_mk(host); st.mode = TuiMode::Shell;
+    h_step_case(h_s("step.bang_shell"), st, tui_key_char(h_s("!")));
+}
+
+fn h_chunk_33c(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let st: TuiState = h_mk(host); st.input = h_s("he");
+    h_step_case(h_s("step.char"), st, tui_key_char(h_s("llo")));
+    st = h_mk(host); st.input = h_s("he");
+    h_step_case(h_s("step.char_empty"), st, tui_key_char(h_s("")));
+    st = h_mk(host);
+    h_step_case(h_s("step.char_wide"), st, tui_key_char(h_s("你")));
+}
+
+fn h_chunk_33c2(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let st: TuiState = h_mk(host); st.input = h_s("x");
+    h_step_case(h_s("step.other"), st, tui_key(7));
+}
+
+fn h_chunk_33d(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    // seq keys built in chunk 33e
+}
+
+fn h_seq_case(host: &Vec<TuiHost>, seq_state: &TuiState,
+              key: TuiKey, i: i64) {
+    let action_kind: Vec<i64> = Vec::new();
+    let submit: Vec<Str> = Vec::new();
+    let err: Vec<Str> = Vec::new();
+    tui_step(seq_state, key, &action_kind, &submit, &err);
+    let action: Str = h_action_text(action_kind[0], submit[0]);
+    h_raw2(str_cat(h_s("step.seq."), tu_i64_s(i)),
+           str_cat(str_cat(action, h_s(" | ")),
+                   h_state_summary(seq_state)));
+}
+
+fn h_chunk_33e(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let seq_state: TuiState = h_mk(host);
+    let seq_keys: Vec<TuiKey> = Vec::new();
+    h_fill_seq_keys(&seq_keys);
+    let i: i64 = 0;
+    while i < len(seq_keys) {
+        h_seq_case(host, &seq_state, seq_keys[i], i);
+        i = i + 1;
+    }
+    h_lines("step.seq.render",
+            tui_render_lines(host, &seq_state, Some(false),
+                             40, 12));
+}
+
+
+fn h_chunk_34(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    // I. terminal_size + read_key (cases in chunk 36)
+}
+
+fn h_chunk_35(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    // size cases continued in chunk 36
+}
+
+
+fn h_chunk_36(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let size_labels: Vec<Str> = Vec::new();
+    let size_winsize: Vec<i64> = Vec::new();
+    let size_ws_w: Vec<i64> = Vec::new();
+    let size_ws_h: Vec<i64> = Vec::new();
+    let size_cols: Vec<Str> = Vec::new();
+    let size_lines_env: Vec<Str> = Vec::new();
+    h_fill_size_a(&size_labels, &size_winsize, &size_ws_w, &size_ws_h, &size_cols, &size_lines_env);
+    h_fill_size_b(&size_labels, &size_winsize, &size_ws_w, &size_ws_h, &size_cols, &size_lines_env);
+    h_fill_size_c(&size_labels, &size_winsize, &size_ws_w, &size_ws_h, &size_cols, &size_lines_env);
+    i = 0;
+    while i < len(size_labels) {
+        let hm: TuiHost = host[0];
+        hm.winsize_has = size_winsize[i] == 1;
+        hm.winsize_w = size_ws_w[i];
+        hm.winsize_h = size_ws_h[i];
+        hm.columns = size_cols[i];
+        hm.has_columns = true;
+        hm.lines = size_lines_env[i];
+        hm.has_lines = true;
+        host[0] = hm;
+        let size: TuiSize = tui_terminal_size(host);
+        h_raw2(size_labels[i],
+               str_cat(str_cat(tu_i64_s(size.width), h_s("x")),
+                       tu_i64_s(size.height)));
+        i = i + 1;
+    }
+}
+
+fn h_chunk_37(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+
+    let hm: TuiHost = host[0];
+    hm.winsize_has = false;
+    host[0] = hm;
+}
+
+fn h_chunk_38(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    let k: i64 = 0;
+    let key_labels: Vec<Str> = Vec::new();
+    let key_data: Vec<Str> = Vec::new();
+    let key_counts: Vec<i64> = Vec::new();
+    h_fill_keys_a(&key_labels, &key_data, &key_counts);
+    h_fill_keys_b(&key_labels, &key_data, &key_counts);
+    i = 0;
+    while i < len(key_labels) {
+        let hm2: TuiHost = host[0];
+        hm2.stdin_data = key_data[i];
+        hm2.stdin_pos = 0;
+        host[0] = hm2;
+        let out: Str = h_s("");
+        k = 0;
+        while k < key_counts[i] {
+            let key: TuiKey = tui_read_key(host);
+            let text: Str = h_s("other");
+            if key.kind == 0 {
+                text = str_cat(h_s("char:"), h_esc(key.text));
+            } else if key.kind == 1 { text = h_s("enter"); }
+            else if key.kind == 2 { text = h_s("backspace"); }
+            else if key.kind == 3 { text = h_s("ctrl_c"); }
+            else if key.kind == 4 { text = h_s("ctrl_d"); }
+            else if key.kind == 5 { text = h_s("ctrl_l"); }
+            else if key.kind == 6 { text = h_s("escape"); };
+            if k > 0 { out = str_cat(out, h_s(",")); };
+            out = str_cat(out, text);
+            k = k + 1;
+        }
+        h_raw2(key_labels[i], out);
+        i = i + 1;
+    }
+}
+
+fn h_chunk_39(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    // J. run over piped stdin (oracle lines1..3) and over a
+    // pty (oracle tty1..3, capture normalized both sides:
+    // placeholder examples -> PH, CRLF -> LF)
+    let run_data: Vec<Str> = Vec::new();
+    run_data.push(h_s("hello\n\n  spaced  \nlast-no-newline"));
+    run_data.push(h_s("\r\n\ttabbed\t\r\n   \n"));
+    run_data.push(h_s(""));
+    let i: i64 = 0;
+    while i < 3 {
+        h_run_lines_case(i, run_data[i]);
+        i = i + 1;
+    }
+}
+
+fn h_chunk_40(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    // tty run cases in chunk 40b
+}
+
+fn h_run_tty_setup(i: i64, run_host: &Vec<TuiHost>, params: &Vec<TuiRunParams>) {
+
+    let rm: TuiHost = run_host[0];
+    rm.stdin_isatty = true;
+    rm.winsize_has = false;
+    rm.has_columns = true;
+    rm.has_lines = true;
+    if i == 0 {
+        rm.columns = h_s("80");
+        rm.lines = h_s("24");
+        rm.stdin_data = str_cat(h_s("hi\r"),
+            h_bytes(h_byte_list(3, -1, -1, -1, -1, -1, -1, -1)));
+    } else if i == 1 {
+        rm.columns = h_s("40");
+        rm.lines = h_s("12");
+        rm.stdin_data = str_cat(
+            str_cat(h_s("!"),
+                    h_bytes(h_byte_list(27, -1, -1, -1, -1, -1, -1, -1))),
+            str_cat(h_s("ls\r"),
+                    h_bytes(h_byte_list(4, -1, -1, -1, -1, -1, -1, -1))));
+    } else {
+        rm.columns = h_s("80");
+        rm.lines = h_s("24");
+        rm.stdin_data = h_s("");
+    };
+    rm.stdin_pos = 0;
+    run_host[0] = rm;
+    if i == 0 {
+        params[0].agent = Some(h_s("build"));
+        params[0].model = Some(h_s("big-pickle"));
+        params[0].provider = Some(h_s("opencode"));
+        params[0].variant = Some(h_s("high"));
+        params[0].directory = Some(h_r("/proj"));
+    } else if i == 1 {
+        params[0].color_enabled = Some(false);
+        params[0].directory = Some(h_r("/proj"));
+    } else {
+        params[0].has_theme = true;
+        params[0].theme = tui_theme_holder(tui_default_theme_face());
+        let tty_face: TuiThemeFace = params[0].theme[0];
+        tty_face.categorical = Vec::new();
+        params[0].theme[0] = tty_face;
+        params[0].directory = Some(h_r("/proj"));
+    };
+}
+
+// Normalize a placeholder line span (marker to end of line)
+// in a tty capture: the oracle's placeholder example is
+// random and may be truncated at narrow widths, so the
+// differential erases the whole span on both sides.
+fn h_normalize_placeholder(capture: Str, marker: Str) -> Str {
+    let out: Str = h_s("");
+    let i: i64 = 0;
+    let n: i64 = tu_len(capture);
+    let m: i64 = tu_len(marker);
+    while i < n {
+        if i + m <= n && str_equal(tu_sub(capture, i, m), marker) {
+            out = str_cat(out, marker);
+            out = str_cat(out, h_s("… \"PH\""));
+            i = i + m;
+            while i < n && tu_byte(capture, i) != 10 { i = i + 1; }
+        } else {
+            out = str_cat(out, tu_sub(capture, i, 1));
+            i = i + 1;
+        };
+    }
+    return out;
+}
+
+fn h_run_tty_capture(i: i64, run_host: &Vec<TuiHost>, params: &Vec<TuiRunParams>) {
+
+    let run_res: TuiRunRes = tui_run(run_host, params[0], tui_session_new());
+    let capture: Str = run_host[0].stdout_data;
+    if run_res.ok {
+        capture = str_cat(capture,
+            str_cat(h_s("\ncode="), tu_i64_s(run_res.code)));
+        capture = str_cat(capture, h_s("\n"));
+    } else {
+        capture = str_cat(capture,
+            str_cat(h_s("\nEXC:"), run_res.err));
+        capture = str_cat(capture, h_s("\n"));
+    };
+    capture = str_cat(capture,
+        str_cat(h_s("count="),
+                tu_i64_s(tui_session_count(&run_res.session))));
+    capture = str_cat(capture, h_s("\ntexts="));
+    let history: Vec<TuiMsg> = tui_session_history(&run_res.session);
+    let texts: Vec<Str> = Vec::new();
+    let k: i64 = 0;
+    while k < len(history) {
+        texts.push(tui_msg_text_of(&history[k]));
+        k = k + 1;
+    }
+    capture = str_cat(capture, h_strs(&texts));
+    capture = str_cat(capture, h_s("\n"));
+    capture = h_normalize_placeholder(capture, h_s("Ask anything"));
+    capture = h_normalize_placeholder(capture, h_s("Run a command"));
+    capture = tui_replace_all(h_s("\r\n"), h_s("\n"), capture);
+    h_line2(str_cat(str_cat(h_s("run_tty"), tu_i64_s(i + 1)),
+                    h_s(".capture")),
+            capture);
+}
+
+fn h_chunk_40b(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    let i: i64 = 0;
+    while i < 3 {
+        h_run_tty_case(i);
+        i = i + 1;
+    }
+}
+
+
+fn h_empty_cat_holder() -> Vec<TuiThemeFace> {
+    let empty_cat: Vec<TuiThemeFace> =
+        tui_theme_holder(tui_default_theme_face());
+    let empty_cat_face: TuiThemeFace = empty_cat[0];
+    empty_cat_face.categorical = Vec::new();
+    empty_cat[0] = empty_cat_face;
+    return empty_cat;
+}
+
+fn h_no400_holder() -> Vec<TuiThemeFace> {
+    let no400: Vec<TuiThemeFace> =
+        tui_theme_holder(tui_default_theme_face());
+    let no400_scales: Vec<TtScale> = Vec::new();
+    let no400_entries: Vec<TtHueEntry> = Vec::new();
+    no400_entries.push(TtHueEntry { step: 100, color: tt_rgb(1, 2, 3) });
+    no400_scales.push(TtScale { entries: no400_entries });
+    let no400_face: TuiThemeFace = no400[0];
+    no400_face.categorical = no400_scales;
+    no400[0] = no400_face;
+    return no400;
+}
+
+
+
+
+fn main() {
+    let host: Vec<TuiHost> = h_host();
+    let empty_cat: Vec<TuiThemeFace> = h_empty_cat_holder();
+    let no400: Vec<TuiThemeFace> = h_no400_holder();
+    let rich: Vec<TuiSession> = Vec::new();
+    h_fill_rich(&rich);
+    h_run_chunks_a(&host, &empty_cat, &no400, &rich);
+    h_run_chunks_b(&host, &empty_cat, &no400, &rich);
+}
+
+fn h_run_chunks_a(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    h_chunk_0(host, empty_cat, no400, rich);
+    h_chunk_1(host, empty_cat, no400, rich);
+    h_chunk_2(host, empty_cat, no400, rich);
+    h_chunk_2x(host, empty_cat, no400, rich);
+    h_chunk_3(host, empty_cat, no400, rich);
+    h_chunk_3x(host, empty_cat, no400, rich);
+    h_chunk_3b(host, empty_cat, no400, rich);
+    h_chunk_4(host, empty_cat, no400, rich);
+    h_chunk_4b(host, empty_cat, no400, rich);
+    h_chunk_4b2(host, empty_cat, no400, rich);
+    h_chunk_5(host, empty_cat, no400, rich);
+    h_chunk_6(host, empty_cat, no400, rich);
+    h_chunk_7(host, empty_cat, no400, rich);
+    h_chunk_8(host, empty_cat, no400, rich);
+    h_chunk_9(host, empty_cat, no400, rich);
+    h_chunk_10(host, empty_cat, no400, rich);
+    h_chunk_11(host, empty_cat, no400, rich);
+    h_chunk_12(host, empty_cat, no400, rich);
+    h_chunk_13(host, empty_cat, no400, rich);
+    h_chunk_14(host, empty_cat, no400, rich);
+    h_chunk_14y(host, empty_cat, no400, rich);
+    h_chunk_15(host, empty_cat, no400, rich);
+    h_chunk_15x(host, empty_cat, no400, rich);
+    h_chunk_16(host, empty_cat, no400, rich);
+    h_chunk_16y(host, empty_cat, no400, rich);
+    h_chunk_17(host, empty_cat, no400, rich);
+    h_chunk_18(host, empty_cat, no400, rich);
+    h_chunk_18y(host, empty_cat, no400, rich);
+    h_chunk_19(host, empty_cat, no400, rich);
+    h_chunk_19y(host, empty_cat, no400, rich);
+    h_chunk_20(host, empty_cat, no400, rich);
+    h_chunk_20b(host, empty_cat, no400, rich);
+    h_chunk_21(host, empty_cat, no400, rich);
+    h_chunk_22(host, empty_cat, no400, rich);
+    h_chunk_23(host, empty_cat, no400, rich);
+    h_chunk_23y(host, empty_cat, no400, rich);
+    h_chunk_24(host, empty_cat, no400, rich);
+    h_chunk_24b(host, empty_cat, no400, rich);
+    h_chunk_24by(host, empty_cat, no400, rich);
+    h_chunk_24c(host, empty_cat, no400, rich);
+}
+
+fn h_run_chunks_b(host: &Vec<TuiHost>, empty_cat: &Vec<TuiThemeFace>, no400: &Vec<TuiThemeFace>, rich: &Vec<TuiSession>) {
+    h_chunk_25(host, empty_cat, no400, rich);
+    h_chunk_26(host, empty_cat, no400, rich);
+    h_chunk_27(host, empty_cat, no400, rich);
+    h_chunk_28(host, empty_cat, no400, rich);
+    h_chunk_29(host, empty_cat, no400, rich);
+    h_chunk_29b(host, empty_cat, no400, rich);
+    h_chunk_29c(host, empty_cat, no400, rich);
+    h_chunk_29cy(host, empty_cat, no400, rich);
+    h_chunk_30(host, empty_cat, no400, rich);
+    h_chunk_31(host, empty_cat, no400, rich);
+    h_chunk_31b(host, empty_cat, no400, rich);
+    h_chunk_31by(host, empty_cat, no400, rich);
+    h_chunk_31c(host, empty_cat, no400, rich);
+    h_chunk_32(host, empty_cat, no400, rich);
+    h_chunk_32b(host, empty_cat, no400, rich);
+    h_chunk_32c(host, empty_cat, no400, rich);
+    h_chunk_32c2(host, empty_cat, no400, rich);
+    h_chunk_32c2y(host, empty_cat, no400, rich);
+    h_chunk_33(host, empty_cat, no400, rich);
+    h_chunk_332(host, empty_cat, no400, rich);
+    h_chunk_33b(host, empty_cat, no400, rich);
+    h_chunk_33b2(host, empty_cat, no400, rich);
+    h_chunk_33c(host, empty_cat, no400, rich);
+    h_chunk_33c2(host, empty_cat, no400, rich);
+    h_chunk_33d(host, empty_cat, no400, rich);
+    h_chunk_33e(host, empty_cat, no400, rich);
+    h_chunk_34(host, empty_cat, no400, rich);
+    h_chunk_35(host, empty_cat, no400, rich);
+    h_chunk_36(host, empty_cat, no400, rich);
+    h_chunk_37(host, empty_cat, no400, rich);
+    h_chunk_38(host, empty_cat, no400, rich);
+    h_chunk_39(host, empty_cat, no400, rich);
+    h_chunk_40(host, empty_cat, no400, rich);
+    h_chunk_40b(host, empty_cat, no400, rich);
+}
+
