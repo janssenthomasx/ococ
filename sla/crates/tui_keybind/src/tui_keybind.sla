@@ -1,0 +1,730 @@
+// tui_keybind.sla — SLA port of lib/tui_keybind.ml (454 lines):
+// keybind Definitions table (253 entries, mechanically extracted
+// from the OCaml source by script; canonical sha256
+// 6bc22106a9fc23bdc23a42f0e313b2fb365d6693b021b5053fa68ccefa54175d
+// over name|default|description lines) plus binding resolution
+// and dispatch matching. Json face: the json crate JsonT face
+// (json_find / JsonT variants), matching lib/json.ml's
+// Json.find/String/Bool/Object/Array used by the original.
+
+@import "../../json/src/json.sla"
+
+fn kb_lit(s: string) -> Str { return str_from_string(s); }
+
+struct KbDef {
+    name: Str,
+    default: Str,
+    description: Str,
+}
+
+enum KbOptStr {
+    KbNone,
+    KbSome(Str),
+}
+
+enum KbOptDef {
+    KbDefNone,
+    KbDefSome(KbDef),
+}
+
+struct KbBinding {
+    name: Str,
+    keys: Vec<Str>,
+}
+
+enum KbOptKeys {
+    KbKeysNone,
+    KbKeysSome(Vec<Str>),
+}
+
+fn kb_leader_default() -> Str { return kb_lit("ctrl+x"); }
+
+fn kb_is_trim_byte(b: i64) -> i64 {
+    if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 { return 1; };
+    return 0;
+}
+
+fn kb_trim(s: Str) -> Str {
+    let lo: u64 = 0;
+    while lo < s.len && kb_is_trim_byte(str_byte(s, lo)) != 0 { lo = lo + 1; }
+    let hi: u64 = s.len;
+    while hi > lo && kb_is_trim_byte(str_byte(s, hi - 1)) != 0 { hi = hi - 1; }
+    return str_sub(s, lo, hi - lo);
+}
+
+fn kb_lower(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b >= 65 && b <= 90 { out.push((b + 32) as u8); } else { out.push(b as u8); };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn kb_split_char(s: Str, sep: i64) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len {
+        if str_byte(s, i) == sep {
+            out.push(str_sub(s, start, i - start));
+            start = i + 1;
+        };
+        i = i + 1;
+    }
+    out.push(str_sub(s, start, s.len - start));
+    return out;
+}
+
+fn kb_split_keys(key: Str) -> Vec<Str> {
+    if str_equal(key, kb_lit("none")) { return Vec::new(); };
+    let parts: Vec<Str> = kb_split_char(key, 44);
+    let out: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < len(parts) {
+        let t: Str = kb_trim(parts[i]);
+        if t.len > 0 && str_equal(t, kb_lit("none")) == false {
+            out.push(t);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn kb_split_default(default: Str) -> Vec<Str> {
+    if str_equal(default, kb_lit("none")) { return Vec::new(); };
+    return kb_split_char(default, 44);
+}
+
+fn kb_flag(item: &JsonT, field: Str) -> i64 {
+    match json_find(field, item) {
+        Some(v) => {
+            match v {
+                JsonT::JBool(b) => { if b { return 1; }; return 0; },
+                _ => { return 0; },
+            }
+        },
+        None => { return 0; },
+    }
+    return 0;
+}
+
+fn kb_keystroke_key(item: &JsonT) -> KbOptStr {
+    match json_find(kb_lit("name"), item) {
+        Some(v) => {
+            match v {
+                JsonT::JString(name) => {
+                    let out: Str = kb_lit("");
+                    if kb_flag(item, kb_lit("ctrl")) != 0 { out = str_cat(out, kb_lit("ctrl+")); };
+                    if kb_flag(item, kb_lit("meta")) != 0 { out = str_cat(out, kb_lit("alt+")); };
+                    if kb_flag(item, kb_lit("super")) != 0 { out = str_cat(out, kb_lit("super+")); };
+                    if kb_flag(item, kb_lit("hyper")) != 0 { out = str_cat(out, kb_lit("hyper+")); };
+                    if kb_flag(item, kb_lit("shift")) != 0 { out = str_cat(out, kb_lit("shift+")); };
+                    return KbOptStr::KbSome(str_cat(out, name));
+                },
+                _ => { return KbOptStr::KbNone; },
+            }
+        },
+        None => { return KbOptStr::KbNone; },
+    }
+    return KbOptStr::KbNone;
+}
+
+fn kb_keys_of_item(item: &JsonT) -> Vec<Str> {
+    match item {
+        JsonT::JString(key) => { return kb_split_keys(key); },
+        JsonT::JObject(fields) => {
+            match json_find(kb_lit("key"), item) {
+                Some(kv) => {
+                    match kv {
+                        JsonT::JString(key) => { return kb_split_keys(key); },
+                        JsonT::JObject(sf) => {
+                            match kb_keystroke_key(&kv) {
+                                KbOptStr::KbSome(k) => {
+                                    let out: Vec<Str> = Vec::new();
+                                    out.push(k);
+                                    return out;
+                                },
+                                KbOptStr::KbNone => { return Vec::new(); },
+                            }
+                        },
+                        _ => { return kb_keys_stroke_fallback(item); },
+                    }
+                },
+                None => { return kb_keys_stroke_fallback(item); },
+            }
+        },
+        _ => { return Vec::new(); },
+    }
+    return Vec::new();
+}
+
+fn kb_keys_stroke_fallback(item: &JsonT) -> Vec<Str> {
+    match kb_keystroke_key(item) {
+        KbOptStr::KbSome(k) => {
+            let out: Vec<Str> = Vec::new();
+            out.push(k);
+            return out;
+        },
+        KbOptStr::KbNone => { return Vec::new(); },
+    }
+    return Vec::new();
+}
+
+fn kb_keys_of_value(v: &JsonT) -> KbOptKeys {
+    match v {
+        JsonT::JBool(b) => {
+            if b == false { return KbOptKeys::KbKeysSome(Vec::new()); };
+            return KbOptKeys::KbKeysNone;
+        },
+        JsonT::JString(s) => {
+            if str_equal(s, kb_lit("none")) { return KbOptKeys::KbKeysSome(Vec::new()); };
+            return KbOptKeys::KbKeysSome(kb_split_keys(s));
+        },
+        JsonT::JArray(items) => {
+            let out: Vec<Str> = Vec::new();
+            let i: u64 = 0;
+            while i < len(items) {
+                let ks: Vec<Str> = kb_keys_of_item(&items[i]);
+                let j: u64 = 0;
+                while j < len(ks) { out.push(ks[j]); j = j + 1; }
+                i = i + 1;
+            }
+            return KbOptKeys::KbKeysSome(out);
+        },
+        JsonT::JObject(fields) => { return KbOptKeys::KbKeysSome(kb_keys_of_item(v)); },
+        _ => { return KbOptKeys::KbKeysNone; },
+    }
+    return KbOptKeys::KbKeysNone;
+}
+
+fn kb_find(name: Str) -> KbOptDef {
+    let defs: Vec<KbDef> = kb_definitions();
+    let i: u64 = 0;
+    while i < len(defs) {
+        let d: KbDef = defs[i];
+        if str_equal(d.name, name) { return KbOptDef::KbDefSome(d); };
+        i = i + 1;
+    }
+    return KbOptDef::KbDefNone;
+}
+
+fn kb_override_keys(overrides: &Vec<JsonTField>, name: Str, default: Str) -> Vec<Str> {
+    let i: u64 = 0;
+    while i < len(overrides) {
+        let f: JsonTField = overrides[i];
+        if str_equal(f.key, name) {
+            match kb_keys_of_value(&f.value) {
+                KbOptKeys::KbKeysSome(ks) => { return ks; },
+                KbOptKeys::KbKeysNone => { return kb_split_default(default); },
+            }
+        };
+        i = i + 1;
+    }
+    return kb_split_default(default);
+}
+
+fn kb_resolve(config: &JsonT) -> Vec<KbBinding> {
+    let overrides: Vec<JsonTField> = kb_overrides_of(config);
+    let defs: Vec<KbDef> = kb_definitions();
+    let out: Vec<KbBinding> = Vec::new();
+    let i: u64 = 0;
+    while i < len(defs) {
+        let d: KbDef = defs[i];
+        out.push(KbBinding { name: d.name, keys: kb_override_keys(&overrides, d.name, d.default) });
+        i = i + 1;
+    }
+    return out;
+}
+
+fn kb_overrides_of(config: &JsonT) -> Vec<JsonTField> {
+    match json_find(kb_lit("keybinds"), config) {
+        Some(v) => {
+            match v {
+                JsonT::JObject(fields) => { return fields; },
+                _ => { return Vec::new(); },
+            }
+        },
+        None => { return Vec::new(); },
+    }
+    return Vec::new();
+}
+
+fn kb_keys_for(bindings: &Vec<KbBinding>, name: Str) -> Vec<Str> {
+    let i: u64 = 0;
+    while i < len(bindings) {
+        let b: KbBinding = bindings[i];
+        if str_equal(b.name, name) { return b.keys; };
+        i = i + 1;
+    }
+    return Vec::new();
+}
+
+fn kb_leader_key(bindings: &Vec<KbBinding>) -> Str {
+    let ks: Vec<Str> = kb_keys_for(bindings, kb_lit("leader"));
+    if len(ks) > 0 { return ks[0]; };
+    return kb_lit("");
+}
+
+fn kb_leader_of(config: &JsonT) -> Str {
+    let bindings: Vec<KbBinding> = kb_resolve(config);
+    return kb_leader_key(&bindings);
+}
+
+fn kb_expand_leader(leader: Str, key: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < key.len {
+        if i + 8 <= key.len && str_equal(str_sub(key, i, 8), kb_lit("<leader>")) {
+            let j: u64 = 0;
+            while j < leader.len { out.push(str_byte(leader, j) as u8); j = j + 1; }
+            i = i + 8;
+        } else {
+            out.push(str_byte(key, i) as u8);
+            i = i + 1;
+        };
+    }
+    return str_from_vec(out);
+}
+
+fn kb_alias(key: Str, lower: Str, name: Str, value: Str) -> KbOptStr {
+    if str_equal(lower, name) { return KbOptStr::KbSome(value); };
+    let n: u64 = name.len;
+    let l: u64 = lower.len;
+    if l > n && str_equal(str_sub(lower, l - n, n), name) && str_byte(lower, l - n - 1) == 43 {
+        return KbOptStr::KbSome(str_cat(str_sub(key, 0, key.len - n), value));
+    };
+    return KbOptStr::KbNone;
+}
+
+fn kb_normalize_key(key: Str) -> Str {
+    let lower: Str = kb_lower(key);
+    let k: Str = kb_alias_chain(key, lower);
+    if k.len == 1 {
+        let b: i64 = str_byte(k, 0);
+        if b >= 65 && b <= 90 {
+            let out: Vec<u8> = Vec::new();
+            let p: Str = kb_lit("shift+");
+            let j: u64 = 0;
+            while j < p.len { out.push(str_byte(p, j) as u8); j = j + 1; }
+            out.push((b + 32) as u8);
+            return str_from_vec(out);
+        };
+    };
+    if str_equal(k, kb_lit("shift+?")) || str_equal(k, kb_lit("shift+/")) {
+        return kb_lit("?");
+    };
+    return k;
+}
+
+fn kb_alias_chain(key: Str, lower: Str) -> Str {
+    match kb_alias(key, lower, kb_lit("enter"), kb_lit("return")) {
+        KbOptStr::KbSome(v) => { return v; },
+        KbOptStr::KbNone => { },
+    }
+    match kb_alias(key, lower, kb_lit("esc"), kb_lit("escape")) {
+        KbOptStr::KbSome(v) => { return v; },
+        KbOptStr::KbNone => { },
+    }
+    match kb_alias(key, lower, kb_lit("pgup"), kb_lit("pageup")) {
+        KbOptStr::KbSome(v) => { return v; },
+        KbOptStr::KbNone => { },
+    }
+    match kb_alias(key, lower, kb_lit("pgdown"), kb_lit("pagedown")) {
+        KbOptStr::KbSome(v) => { return v; },
+        KbOptStr::KbNone => { },
+    }
+    return key;
+}
+
+fn kb_key_equal(a: Str, b: Str) -> i64 {
+    if str_equal(kb_normalize_key(a), kb_normalize_key(b)) { return 1; };
+    return 0;
+}
+
+fn kb_has_leader_prefix(bound: Str) -> i64 {
+    if bound.len >= 8 && str_equal(str_sub(bound, 0, 8), kb_lit("<leader>")) { return 1; };
+    return 0;
+}
+
+fn kb_matches(bindings: &Vec<KbBinding>, name: Str, key: Str) -> i64 {
+    let ks: Vec<Str> = kb_keys_for(bindings, name);
+    let i: u64 = 0;
+    while i < len(ks) {
+        if kb_key_equal(ks[i], key) != 0 && kb_has_leader_prefix(ks[i]) == 0 { return 1; };
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn kb_leader_commands(bindings: &Vec<KbBinding>, key: Str) -> Vec<Str> {
+    let defs: Vec<KbDef> = kb_definitions();
+    let out: Vec<Str> = Vec::new();
+    let i: u64 = 0;
+    while i < len(defs) {
+        let d: KbDef = defs[i];
+        if kb_def_leader_match(bindings, d.name, key) != 0 { out.push(d.name); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn kb_def_leader_match(bindings: &Vec<KbBinding>, name: Str, key: Str) -> i64 {
+    let ks: Vec<Str> = kb_keys_for(bindings, name);
+    let i: u64 = 0;
+    while i < len(ks) {
+        let bound: Str = ks[i];
+        if kb_has_leader_prefix(bound) != 0 && kb_key_equal(str_sub(bound, 8, bound.len - 8), key) != 0 { return 1; };
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn kb_leader_command(bindings: &Vec<KbBinding>, key: Str) -> KbOptStr {
+    let cmds: Vec<Str> = kb_leader_commands(bindings, key);
+    if len(cmds) > 0 { return KbOptStr::KbSome(cmds[0]); };
+    return KbOptStr::KbNone;
+}
+
+fn kb_is_leader_key(bindings: &Vec<KbBinding>, key: Str) -> i64 {
+    return kb_key_equal(kb_leader_key(bindings), key);
+}
+fn kb_defs_0(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("leader"), default: kb_lit("ctrl+x"), description: kb_lit("Leader key for keybind combinations") });
+    v.push(KbDef { name: kb_lit("app.exit"), default: kb_lit("ctrl+c,ctrl+d,<leader>q"), description: kb_lit("Exit the application") });
+    v.push(KbDef { name: kb_lit("app.clear"), default: kb_lit("ctrl+l"), description: kb_lit("Clear the screen in mini") });
+    v.push(KbDef { name: kb_lit("app.debug"), default: kb_lit("none"), description: kb_lit("Toggle debug panel") });
+    v.push(KbDef { name: kb_lit("app.console"), default: kb_lit("none"), description: kb_lit("Toggle console") });
+    v.push(KbDef { name: kb_lit("app.scrap"), default: kb_lit("none"), description: kb_lit("Open scrap screen") });
+    v.push(KbDef { name: kb_lit("app.toggle.animations"), default: kb_lit("none"), description: kb_lit("Toggle animations") });
+    v.push(KbDef { name: kb_lit("app.toggle.file_context"), default: kb_lit("none"), description: kb_lit("Toggle file context") });
+    v.push(KbDef { name: kb_lit("app.toggle.diffwrap"), default: kb_lit("none"), description: kb_lit("Toggle diff wrapping") });
+    v.push(KbDef { name: kb_lit("app.toggle.paste_summary"), default: kb_lit("none"), description: kb_lit("Toggle paste summary") });
+    v.push(KbDef { name: kb_lit("command.palette.show"), default: kb_lit("ctrl+p"), description: kb_lit("List available commands") });
+    v.push(KbDef { name: kb_lit("help.show"), default: kb_lit("none"), description: kb_lit("Open help dialog") });
+    v.push(KbDef { name: kb_lit("docs.open"), default: kb_lit("none"), description: kb_lit("Open documentation") });
+    v.push(KbDef { name: kb_lit("opencode.settings"), default: kb_lit("none"), description: kb_lit("Open settings") });
+    v.push(KbDef { name: kb_lit("server.pair"), default: kb_lit("none"), description: kb_lit("Pair device") });
+    v.push(KbDef { name: kb_lit("service.restart"), default: kb_lit("none"), description: kb_lit("Restart service") });
+    return v;
+}
+
+fn kb_defs_1(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("location.reload"), default: kb_lit("none"), description: kb_lit("Reload configuration") });
+    v.push(KbDef { name: kb_lit("diff.open"), default: kb_lit("none"), description: kb_lit("Open diff viewer") });
+    v.push(KbDef { name: kb_lit("diff.close"), default: kb_lit("escape,q"), description: kb_lit("Close diff viewer") });
+    v.push(KbDef { name: kb_lit("diff.down"), default: kb_lit("j,down"), description: kb_lit("Move diff viewer down") });
+    v.push(KbDef { name: kb_lit("diff.up"), default: kb_lit("k,up"), description: kb_lit("Move diff viewer up") });
+    v.push(KbDef { name: kb_lit("diff.page.down"), default: kb_lit("pagedown,ctrl+f"), description: kb_lit("Page diff viewer down") });
+    v.push(KbDef { name: kb_lit("diff.page.up"), default: kb_lit("pageup,ctrl+b"), description: kb_lit("Page diff viewer up") });
+    v.push(KbDef { name: kb_lit("diff.half_page.down"), default: kb_lit("ctrl+d"), description: kb_lit("Scroll diff viewer down half a page") });
+    v.push(KbDef { name: kb_lit("diff.half_page.up"), default: kb_lit("ctrl+u"), description: kb_lit("Scroll diff viewer up half a page") });
+    v.push(KbDef { name: kb_lit("diff.first"), default: kb_lit("gg,home"), description: kb_lit("Go to the start of the diff") });
+    v.push(KbDef { name: kb_lit("diff.last"), default: kb_lit("shift+g,end"), description: kb_lit("Go to the end of the diff") });
+    v.push(KbDef { name: kb_lit("diff.toggle"), default: kb_lit("none"), description: kb_lit("Deprecated: file tree is mouse-controlled") });
+    v.push(KbDef { name: kb_lit("diff.expand"), default: kb_lit("none"), description: kb_lit("Deprecated: file tree is mouse-controlled") });
+    v.push(KbDef { name: kb_lit("diff.expand_all"), default: kb_lit("none"), description: kb_lit("Deprecated: file tree is mouse-controlled") });
+    v.push(KbDef { name: kb_lit("diff.collapse"), default: kb_lit("none"), description: kb_lit("Deprecated: file tree is mouse-controlled") });
+    v.push(KbDef { name: kb_lit("diff.switch_focus"), default: kb_lit("none"), description: kb_lit("Deprecated: keyboard navigation always controls the diff") });
+    return v;
+}
+
+fn kb_defs_2(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("diff.next_hunk"), default: kb_lit("]"), description: kb_lit("Jump to next diff hunk") });
+    v.push(KbDef { name: kb_lit("diff.previous_hunk"), default: kb_lit("["), description: kb_lit("Jump to previous diff hunk") });
+    v.push(KbDef { name: kb_lit("diff.next_file"), default: kb_lit("n,alt+down"), description: kb_lit("Jump to next diff file") });
+    v.push(KbDef { name: kb_lit("diff.previous_file"), default: kb_lit("p,alt+up"), description: kb_lit("Jump to previous diff file") });
+    v.push(KbDef { name: kb_lit("diff.toggle_file_tree"), default: kb_lit("b"), description: kb_lit("Toggle diff viewer file tree") });
+    v.push(KbDef { name: kb_lit("diff.single_patch"), default: kb_lit("s"), description: kb_lit("Toggle single patch view") });
+    v.push(KbDef { name: kb_lit("diff.switch_source"), default: kb_lit("d"), description: kb_lit("Switch diff viewer source") });
+    v.push(KbDef { name: kb_lit("diff.toggle_view"), default: kb_lit("v"), description: kb_lit("Toggle diff viewer split or unified view") });
+    v.push(KbDef { name: kb_lit("diff.toggle_fullscreen"), default: kb_lit("f"), description: kb_lit("Toggle diff viewer full screen") });
+    v.push(KbDef { name: kb_lit("diff.mark_reviewed"), default: kb_lit("m"), description: kb_lit("Toggle selected diff file reviewed") });
+    v.push(KbDef { name: kb_lit("diff.help"), default: kb_lit("?,shift+?,shift+/"), description: kb_lit("Show more diff viewer shortcuts") });
+    v.push(KbDef { name: kb_lit("prompt.editor"), default: kb_lit("<leader>e"), description: kb_lit("Open external editor") });
+    v.push(KbDef { name: kb_lit("theme.switch"), default: kb_lit("none"), description: kb_lit("List available themes") });
+    v.push(KbDef { name: kb_lit("theme.switch_mode"), default: kb_lit("none"), description: kb_lit("Switch between light and dark theme mode") });
+    v.push(KbDef { name: kb_lit("theme.mode.lock"), default: kb_lit("none"), description: kb_lit("Lock or unlock theme mode") });
+    v.push(KbDef { name: kb_lit("session.sidebar.toggle"), default: kb_lit("<leader>b"), description: kb_lit("Toggle sidebar") });
+    return v;
+}
+
+fn kb_defs_3(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("pane.focus.left"), default: kb_lit("<leader>left"), description: kb_lit("Focus session pane") });
+    v.push(KbDef { name: kb_lit("pane.focus.right"), default: kb_lit("<leader>right"), description: kb_lit("Focus right pane") });
+    v.push(KbDef { name: kb_lit("terminal.select"), default: kb_lit("<leader>down"), description: kb_lit("Select terminal") });
+    v.push(KbDef { name: kb_lit("terminal.toggle"), default: kb_lit("<leader>t"), description: kb_lit("Toggle terminal pane") });
+    v.push(KbDef { name: kb_lit("terminal.close"), default: kb_lit("<leader>up"), description: kb_lit("Close terminal pane") });
+    v.push(KbDef { name: kb_lit("session.toggle.scrollbar"), default: kb_lit("none"), description: kb_lit("Toggle session scrollbar") });
+    v.push(KbDef { name: kb_lit("opencode.status"), default: kb_lit("<leader>s"), description: kb_lit("View status") });
+    v.push(KbDef { name: kb_lit("opencode.debug"), default: kb_lit("none"), description: kb_lit("View debug info") });
+    v.push(KbDef { name: kb_lit("session.export"), default: kb_lit("<leader>x"), description: kb_lit("Export session to editor") });
+    v.push(KbDef { name: kb_lit("session.copy"), default: kb_lit("none"), description: kb_lit("Copy session transcript") });
+    v.push(KbDef { name: kb_lit("session.copy.id"), default: kb_lit("none"), description: kb_lit("Copy session ID") });
+    v.push(KbDef { name: kb_lit("session.move"), default: kb_lit("none"), description: kb_lit("Manage workspaces") });
+    v.push(KbDef { name: kb_lit("session.new"), default: kb_lit("<leader>n"), description: kb_lit("Create a new session") });
+    v.push(KbDef { name: kb_lit("session.list"), default: kb_lit("<leader>l"), description: kb_lit("List all sessions") });
+    v.push(KbDef { name: kb_lit("open.menu"), default: kb_lit("ctrl+o"), description: kb_lit("Open recent sessions and projects") });
+    v.push(KbDef { name: kb_lit("session.tab.next"), default: kb_lit("ctrl+tab,alt+down"), description: kb_lit("Switch to next open session tab") });
+    return v;
+}
+
+fn kb_defs_4(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("session.tab.previous"), default: kb_lit("ctrl+shift+tab,alt+up"), description: kb_lit("Switch to previous open session tab") });
+    v.push(KbDef { name: kb_lit("session.tab.history.back"), default: kb_lit("none"), description: kb_lit("Go back in session tab history") });
+    v.push(KbDef { name: kb_lit("session.tab.history.forward"), default: kb_lit("ctrl+i"), description: kb_lit("Go forward in session tab history") });
+    v.push(KbDef { name: kb_lit("session.tab.next_unread"), default: kb_lit("alt+shift+down"), description: kb_lit("Switch to next unread session tab") });
+    v.push(KbDef { name: kb_lit("session.tab.previous_unread"), default: kb_lit("alt+shift+up"), description: kb_lit("Switch to previous unread session tab") });
+    v.push(KbDef { name: kb_lit("session.tab.close"), default: kb_lit("<leader>w"), description: kb_lit("Close current session tab") });
+    v.push(KbDef { name: kb_lit("session.tab.reopen"), default: kb_lit("ctrl+shift+t"), description: kb_lit("Reopen last closed session tab") });
+    v.push(KbDef { name: kb_lit("session.timeline"), default: kb_lit("<leader>g"), description: kb_lit("Show session timeline") });
+    v.push(KbDef { name: kb_lit("session.find"), default: kb_lit("<leader>f,super+f"), description: kb_lit("Find in session") });
+    v.push(KbDef { name: kb_lit("session.media.view"), default: kb_lit("<leader>i"), description: kb_lit("View session media") });
+    v.push(KbDef { name: kb_lit("session.fork"), default: kb_lit("none"), description: kb_lit("Fork session from message") });
+    v.push(KbDef { name: kb_lit("session.rename"), default: kb_lit("ctrl+r"), description: kb_lit("Rename session") });
+    v.push(KbDef { name: kb_lit("session.delete"), default: kb_lit("ctrl+d"), description: kb_lit("Delete session") });
+    v.push(KbDef { name: kb_lit("session.share"), default: kb_lit("none"), description: kb_lit("Deprecated: session sharing was removed") });
+    v.push(KbDef { name: kb_lit("session.unshare"), default: kb_lit("none"), description: kb_lit("Deprecated: session sharing was removed") });
+    v.push(KbDef { name: kb_lit("session.interrupt"), default: kb_lit("escape"), description: kb_lit("Interrupt current session") });
+    return v;
+}
+
+fn kb_defs_5(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("session.background"), default: kb_lit("ctrl+b"), description: kb_lit("Background blocking session tools") });
+    v.push(KbDef { name: kb_lit("session.compact"), default: kb_lit("<leader>c"), description: kb_lit("Compact the session") });
+    v.push(KbDef { name: kb_lit("session.aside"), default: kb_lit("none"), description: kb_lit("Ask a side question") });
+    v.push(KbDef { name: kb_lit("session.cd"), default: kb_lit("none"), description: kb_lit("Change working directory") });
+    v.push(KbDef { name: kb_lit("session.queued_prompts"), default: kb_lit("<leader>q"), description: kb_lit("Manage queued prompts") });
+    v.push(KbDef { name: kb_lit("queued_prompt.undo"), default: kb_lit("ctrl+u"), description: kb_lit("Undo queued prompt") });
+    v.push(KbDef { name: kb_lit("queued_prompt.delete"), default: kb_lit("ctrl+d"), description: kb_lit("Delete queued prompt") });
+    v.push(KbDef { name: kb_lit("session.toggle.exploration_grouping"), default: kb_lit("none"), description: kb_lit("Toggle related tool call grouping") });
+    v.push(KbDef { name: kb_lit("session.verbosity.cycle"), default: kb_lit("none"), description: kb_lit("Cycle transcript verbosity") });
+    v.push(KbDef { name: kb_lit("session.child.first"), default: kb_lit("down"), description: kb_lit("Toggle subagent picker") });
+    v.push(KbDef { name: kb_lit("session.child.next"), default: kb_lit("right"), description: kb_lit("Go to next child session") });
+    v.push(KbDef { name: kb_lit("session.child.previous"), default: kb_lit("left"), description: kb_lit("Go to previous child session") });
+    v.push(KbDef { name: kb_lit("session.parent"), default: kb_lit("up"), description: kb_lit("Go to parent session") });
+    v.push(KbDef { name: kb_lit("session.pin.toggle"), default: kb_lit("ctrl+f"), description: kb_lit("Pin or unpin session in the session list") });
+    v.push(KbDef { name: kb_lit("session.quick_switch.1"), default: kb_lit("<leader>1"), description: kb_lit("Switch to session in quick slot 1") });
+    v.push(KbDef { name: kb_lit("session.quick_switch.2"), default: kb_lit("<leader>2"), description: kb_lit("Switch to session in quick slot 2") });
+    return v;
+}
+
+fn kb_defs_6(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("session.quick_switch.3"), default: kb_lit("<leader>3"), description: kb_lit("Switch to session in quick slot 3") });
+    v.push(KbDef { name: kb_lit("session.quick_switch.4"), default: kb_lit("<leader>4"), description: kb_lit("Switch to session in quick slot 4") });
+    v.push(KbDef { name: kb_lit("session.quick_switch.5"), default: kb_lit("<leader>5"), description: kb_lit("Switch to session in quick slot 5") });
+    v.push(KbDef { name: kb_lit("session.quick_switch.6"), default: kb_lit("<leader>6"), description: kb_lit("Switch to session in quick slot 6") });
+    v.push(KbDef { name: kb_lit("session.quick_switch.7"), default: kb_lit("<leader>7"), description: kb_lit("Switch to session in quick slot 7") });
+    v.push(KbDef { name: kb_lit("session.quick_switch.8"), default: kb_lit("<leader>8"), description: kb_lit("Switch to session in quick slot 8") });
+    v.push(KbDef { name: kb_lit("session.quick_switch.9"), default: kb_lit("<leader>9"), description: kb_lit("Switch to session in quick slot 9") });
+    v.push(KbDef { name: kb_lit("session.tab.select.1"), default: kb_lit("<leader>1,ctrl+1"), description: kb_lit("Switch to session tab 1") });
+    v.push(KbDef { name: kb_lit("session.tab.select.2"), default: kb_lit("<leader>2,ctrl+2"), description: kb_lit("Switch to session tab 2") });
+    v.push(KbDef { name: kb_lit("session.tab.select.3"), default: kb_lit("<leader>3,ctrl+3"), description: kb_lit("Switch to session tab 3") });
+    v.push(KbDef { name: kb_lit("session.tab.select.4"), default: kb_lit("<leader>4,ctrl+4"), description: kb_lit("Switch to session tab 4") });
+    v.push(KbDef { name: kb_lit("session.tab.select.5"), default: kb_lit("<leader>5,ctrl+5"), description: kb_lit("Switch to session tab 5") });
+    v.push(KbDef { name: kb_lit("session.tab.select.6"), default: kb_lit("<leader>6,ctrl+6"), description: kb_lit("Switch to session tab 6") });
+    v.push(KbDef { name: kb_lit("session.tab.select.7"), default: kb_lit("<leader>7,ctrl+7"), description: kb_lit("Switch to session tab 7") });
+    v.push(KbDef { name: kb_lit("session.tab.select.8"), default: kb_lit("<leader>8,ctrl+8"), description: kb_lit("Switch to session tab 8") });
+    v.push(KbDef { name: kb_lit("session.tab.select.9"), default: kb_lit("<leader>9,ctrl+9"), description: kb_lit("Switch to session tab 9") });
+    return v;
+}
+
+fn kb_defs_7(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("session.tab.select.10"), default: kb_lit("<leader>0,ctrl+0"), description: kb_lit("Switch to session tab 10") });
+    v.push(KbDef { name: kb_lit("stash.delete"), default: kb_lit("ctrl+d"), description: kb_lit("Delete stash entry") });
+    v.push(KbDef { name: kb_lit("model.dialog.provider"), default: kb_lit("ctrl+a"), description: kb_lit("Open provider list from model dialog") });
+    v.push(KbDef { name: kb_lit("model.dialog.favorite"), default: kb_lit("ctrl+f"), description: kb_lit("Toggle model favorite status") });
+    v.push(KbDef { name: kb_lit("model.dialog.usage"), default: kb_lit("ctrl+u"), description: kb_lit("Open usage limits from model dialog") });
+    v.push(KbDef { name: kb_lit("model.list"), default: kb_lit("<leader>m"), description: kb_lit("List available models") });
+    v.push(KbDef { name: kb_lit("model.cycle_recent"), default: kb_lit("f2"), description: kb_lit("Next recently used model") });
+    v.push(KbDef { name: kb_lit("model.cycle_recent_reverse"), default: kb_lit("shift+f2"), description: kb_lit("Previous recently used model") });
+    v.push(KbDef { name: kb_lit("model.cycle_favorite"), default: kb_lit("none"), description: kb_lit("Next favorite model") });
+    v.push(KbDef { name: kb_lit("model.cycle_favorite_reverse"), default: kb_lit("none"), description: kb_lit("Previous favorite model") });
+    v.push(KbDef { name: kb_lit("mcp.list"), default: kb_lit("none"), description: kb_lit("List MCP servers") });
+    v.push(KbDef { name: kb_lit("usage.show"), default: kb_lit("none"), description: kb_lit("View usage limits") });
+    v.push(KbDef { name: kb_lit("provider.connect"), default: kb_lit("none"), description: kb_lit("Connect integration") });
+    v.push(KbDef { name: kb_lit("agent.list"), default: kb_lit("<leader>a"), description: kb_lit("List agents") });
+    v.push(KbDef { name: kb_lit("agent.cycle"), default: kb_lit("shift+tab"), description: kb_lit("Next agent") });
+    v.push(KbDef { name: kb_lit("agent.cycle.reverse"), default: kb_lit("none"), description: kb_lit("Previous agent") });
+    return v;
+}
+
+fn kb_defs_8(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("variant.cycle"), default: kb_lit("ctrl+t"), description: kb_lit("Cycle model variants") });
+    v.push(KbDef { name: kb_lit("variant.list"), default: kb_lit("none"), description: kb_lit("List model variants") });
+    v.push(KbDef { name: kb_lit("session.page.up"), default: kb_lit("pageup,ctrl+alt+b,kppageup"), description: kb_lit("Scroll messages up by one page") });
+    v.push(KbDef { name: kb_lit("session.page.down"), default: kb_lit("pagedown,ctrl+alt+f,kppagedown"), description: kb_lit("Scroll messages down by one page") });
+    v.push(KbDef { name: kb_lit("session.line.up"), default: kb_lit("ctrl+alt+y"), description: kb_lit("Scroll messages up by one line") });
+    v.push(KbDef { name: kb_lit("session.line.down"), default: kb_lit("ctrl+alt+e"), description: kb_lit("Scroll messages down by one line") });
+    v.push(KbDef { name: kb_lit("session.half.page.up"), default: kb_lit("ctrl+alt+u"), description: kb_lit("Scroll messages up by half page") });
+    v.push(KbDef { name: kb_lit("session.half.page.down"), default: kb_lit("ctrl+alt+d"), description: kb_lit("Scroll messages down by half page") });
+    v.push(KbDef { name: kb_lit("session.first"), default: kb_lit("ctrl+g,home,alt+home,kphome"), description: kb_lit("Navigate to first message") });
+    v.push(KbDef { name: kb_lit("session.last"), default: kb_lit("ctrl+alt+g,end,kpend"), description: kb_lit("Navigate to last message") });
+    v.push(KbDef { name: kb_lit("session.message.next"), default: kb_lit("none"), description: kb_lit("Navigate to next message") });
+    v.push(KbDef { name: kb_lit("session.message.previous"), default: kb_lit("none"), description: kb_lit("Navigate to previous message") });
+    v.push(KbDef { name: kb_lit("session.message.user.next"), default: kb_lit("none"), description: kb_lit("Navigate to next user message") });
+    v.push(KbDef { name: kb_lit("session.message.user.previous"), default: kb_lit("none"), description: kb_lit("Navigate to previous user message") });
+    v.push(KbDef { name: kb_lit("session.messages_last_user"), default: kb_lit("alt+end"), description: kb_lit("Navigate to last user message") });
+    v.push(KbDef { name: kb_lit("messages.copy"), default: kb_lit("<leader>y"), description: kb_lit("Copy message") });
+    return v;
+}
+
+fn kb_defs_9(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("session.undo"), default: kb_lit("<leader>u"), description: kb_lit("Undo message") });
+    v.push(KbDef { name: kb_lit("session.redo"), default: kb_lit("<leader>r"), description: kb_lit("Redo message") });
+    v.push(KbDef { name: kb_lit("session.toggle.thinking"), default: kb_lit("none"), description: kb_lit("Toggle thinking blocks visibility") });
+    v.push(KbDef { name: kb_lit("prompt.submit"), default: kb_lit("none"), description: kb_lit("Submit prompt") });
+    v.push(KbDef { name: kb_lit("prompt.queue"), default: kb_lit("<leader>return"), description: kb_lit("Queue prompt") });
+    v.push(KbDef { name: kb_lit("prompt.editor_context.clear"), default: kb_lit("none"), description: kb_lit("Clear editor context") });
+    v.push(KbDef { name: kb_lit("prompt.images.view"), default: kb_lit("<leader>i"), description: kb_lit("View image attachments") });
+    v.push(KbDef { name: kb_lit("prompt.skills"), default: kb_lit("none"), description: kb_lit("Open skill selector") });
+    v.push(KbDef { name: kb_lit("prompt.stash"), default: kb_lit("none"), description: kb_lit("Stash prompt") });
+    v.push(KbDef { name: kb_lit("prompt.stash.pop"), default: kb_lit("none"), description: kb_lit("Pop stashed prompt") });
+    v.push(KbDef { name: kb_lit("prompt.stash.list"), default: kb_lit("none"), description: kb_lit("List stashed prompts") });
+    v.push(KbDef { name: kb_lit("prompt.clear"), default: kb_lit("ctrl+c"), description: kb_lit("Clear input field") });
+    v.push(KbDef { name: kb_lit("prompt.paste"), default: kb_lit("ctrl+v"), description: kb_lit("Paste from clipboard") });
+    v.push(KbDef { name: kb_lit("input.submit"), default: kb_lit("return"), description: kb_lit("Submit input") });
+    v.push(KbDef { name: kb_lit("input.newline"), default: kb_lit("shift+return,ctrl+return,alt+return,ctrl+j"), description: kb_lit("Insert newline in input") });
+    v.push(KbDef { name: kb_lit("input.move.left"), default: kb_lit("left,ctrl+b"), description: kb_lit("Move cursor left in input") });
+    return v;
+}
+
+fn kb_defs_10(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("input.move.right"), default: kb_lit("right,ctrl+f"), description: kb_lit("Move cursor right in input") });
+    v.push(KbDef { name: kb_lit("input.move.up"), default: kb_lit("up"), description: kb_lit("Move cursor up in input") });
+    v.push(KbDef { name: kb_lit("input.move.down"), default: kb_lit("down"), description: kb_lit("Move cursor down in input") });
+    v.push(KbDef { name: kb_lit("input.select.left"), default: kb_lit("shift+left"), description: kb_lit("Select left in input") });
+    v.push(KbDef { name: kb_lit("input.select.right"), default: kb_lit("shift+right"), description: kb_lit("Select right in input") });
+    v.push(KbDef { name: kb_lit("input.select.up"), default: kb_lit("shift+up"), description: kb_lit("Select up in input") });
+    v.push(KbDef { name: kb_lit("input.select.down"), default: kb_lit("shift+down"), description: kb_lit("Select down in input") });
+    v.push(KbDef { name: kb_lit("input.line.home"), default: kb_lit("ctrl+a"), description: kb_lit("Move to start of line in input") });
+    v.push(KbDef { name: kb_lit("input.line.end"), default: kb_lit("ctrl+e"), description: kb_lit("Move to end of line in input") });
+    v.push(KbDef { name: kb_lit("input.select.line.home"), default: kb_lit("ctrl+shift+a"), description: kb_lit("Select to start of line in input") });
+    v.push(KbDef { name: kb_lit("input.select.line.end"), default: kb_lit("ctrl+shift+e"), description: kb_lit("Select to end of line in input") });
+    v.push(KbDef { name: kb_lit("input.visual.line.home"), default: kb_lit("alt+a"), description: kb_lit("Move to start of visual line in input") });
+    v.push(KbDef { name: kb_lit("input.visual.line.end"), default: kb_lit("alt+e"), description: kb_lit("Move to end of visual line in input") });
+    v.push(KbDef { name: kb_lit("input.select.visual.line.home"), default: kb_lit("alt+shift+a"), description: kb_lit("Select to start of visual line in input") });
+    v.push(KbDef { name: kb_lit("input.select.visual.line.end"), default: kb_lit("alt+shift+e"), description: kb_lit("Select to end of visual line in input") });
+    v.push(KbDef { name: kb_lit("input.buffer.home"), default: kb_lit("none"), description: kb_lit("Move to start of buffer in input") });
+    return v;
+}
+
+fn kb_defs_11(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("input.buffer.end"), default: kb_lit("none"), description: kb_lit("Move to end of buffer in input") });
+    v.push(KbDef { name: kb_lit("input.select.buffer.home"), default: kb_lit("shift+home"), description: kb_lit("Select to start of buffer in input") });
+    v.push(KbDef { name: kb_lit("input.select.buffer.end"), default: kb_lit("shift+end"), description: kb_lit("Select to end of buffer in input") });
+    v.push(KbDef { name: kb_lit("input.delete.line"), default: kb_lit("ctrl+shift+d"), description: kb_lit("Delete line in input") });
+    v.push(KbDef { name: kb_lit("input.delete.to.line.end"), default: kb_lit("ctrl+k"), description: kb_lit("Delete to end of line in input") });
+    v.push(KbDef { name: kb_lit("input.delete.to.line.start"), default: kb_lit("ctrl+u"), description: kb_lit("Delete to start of line in input") });
+    v.push(KbDef { name: kb_lit("input.backspace"), default: kb_lit("backspace,shift+backspace"), description: kb_lit("Backspace in input") });
+    v.push(KbDef { name: kb_lit("input.delete"), default: kb_lit("ctrl+d,delete,shift+delete"), description: kb_lit("Delete character in input") });
+    v.push(KbDef { name: kb_lit("input.undo"), default: kb_lit("ctrl+-,super+z"), description: kb_lit("Undo in input") });
+    v.push(KbDef { name: kb_lit("input.redo"), default: kb_lit("ctrl+.,super+shift+z"), description: kb_lit("Redo in input") });
+    v.push(KbDef { name: kb_lit("input.word.forward"), default: kb_lit("alt+f,alt+right,ctrl+right"), description: kb_lit("Move word forward in input") });
+    v.push(KbDef { name: kb_lit("input.word.backward"), default: kb_lit("alt+b,alt+left,ctrl+left"), description: kb_lit("Move word backward in input") });
+    v.push(KbDef { name: kb_lit("input.select.word.forward"), default: kb_lit("alt+shift+f,alt+shift+right"), description: kb_lit("Select word forward in input") });
+    v.push(KbDef { name: kb_lit("input.select.word.backward"), default: kb_lit("alt+shift+b,alt+shift+left"), description: kb_lit("Select word backward in input") });
+    v.push(KbDef { name: kb_lit("input.delete.word.forward"), default: kb_lit("alt+d,alt+delete,ctrl+delete"), description: kb_lit("Delete word forward in input") });
+    v.push(KbDef { name: kb_lit("input.delete.word.backward"), default: kb_lit("ctrl+w,ctrl+backspace,alt+backspace"), description: kb_lit("Delete word backward in input") });
+    return v;
+}
+
+fn kb_defs_12(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("input.select.all"), default: kb_lit("super+a"), description: kb_lit("Select all in input") });
+    v.push(KbDef { name: kb_lit("prompt.history.previous"), default: kb_lit("up"), description: kb_lit("Previous history item") });
+    v.push(KbDef { name: kb_lit("prompt.history.next"), default: kb_lit("down"), description: kb_lit("Next history item") });
+    v.push(KbDef { name: kb_lit("composer.subagent.up"), default: kb_lit("up"), description: kb_lit("Previous subagent") });
+    v.push(KbDef { name: kb_lit("composer.subagent.down"), default: kb_lit("down"), description: kb_lit("Next subagent") });
+    v.push(KbDef { name: kb_lit("composer.subagent.select"), default: kb_lit("return"), description: kb_lit("Navigate to subagent") });
+    v.push(KbDef { name: kb_lit("composer.subagent.interrupt"), default: kb_lit("ctrl+d"), description: kb_lit("Interrupt subagent") });
+    v.push(KbDef { name: kb_lit("composer.shell.up"), default: kb_lit("up"), description: kb_lit("Previous shell") });
+    v.push(KbDef { name: kb_lit("composer.shell.down"), default: kb_lit("down"), description: kb_lit("Next shell") });
+    v.push(KbDef { name: kb_lit("composer.shell.select"), default: kb_lit("return"), description: kb_lit("View shell output") });
+    v.push(KbDef { name: kb_lit("composer.shell.kill"), default: kb_lit("ctrl+d"), description: kb_lit("Kill shell command") });
+    v.push(KbDef { name: kb_lit("composer.script.up"), default: kb_lit("up"), description: kb_lit("Previous script") });
+    v.push(KbDef { name: kb_lit("composer.script.down"), default: kb_lit("down"), description: kb_lit("Next script") });
+    v.push(KbDef { name: kb_lit("composer.script.cancel"), default: kb_lit("ctrl+d"), description: kb_lit("Cancel script") });
+    v.push(KbDef { name: kb_lit("composer.terminal.up"), default: kb_lit("up,k"), description: kb_lit("Previous terminal") });
+    v.push(KbDef { name: kb_lit("composer.terminal.down"), default: kb_lit("down,j"), description: kb_lit("Next terminal") });
+    return v;
+}
+
+fn kb_defs_13(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("composer.terminal.select"), default: kb_lit("return"), description: kb_lit("Select terminal") });
+    v.push(KbDef { name: kb_lit("dialog.select.prev"), default: kb_lit("up,ctrl+p"), description: kb_lit("Move to previous dialog item") });
+    v.push(KbDef { name: kb_lit("dialog.select.next"), default: kb_lit("down,ctrl+n"), description: kb_lit("Move to next dialog item") });
+    v.push(KbDef { name: kb_lit("dialog.select.page_up"), default: kb_lit("pageup"), description: kb_lit("Move up one page in dialog") });
+    v.push(KbDef { name: kb_lit("dialog.select.page_down"), default: kb_lit("pagedown"), description: kb_lit("Move down one page in dialog") });
+    v.push(KbDef { name: kb_lit("dialog.select.home"), default: kb_lit("home"), description: kb_lit("Move to first dialog item") });
+    v.push(KbDef { name: kb_lit("dialog.select.end"), default: kb_lit("end"), description: kb_lit("Move to last dialog item") });
+    v.push(KbDef { name: kb_lit("dialog.select.submit"), default: kb_lit("return"), description: kb_lit("Submit selected dialog item") });
+    v.push(KbDef { name: kb_lit("dialog.prompt.submit"), default: kb_lit("return"), description: kb_lit("Submit dialog prompt") });
+    v.push(KbDef { name: kb_lit("dialog.integration.rename"), default: kb_lit("ctrl+r"), description: kb_lit("Rename integration account") });
+    v.push(KbDef { name: kb_lit("dialog.integration.delete"), default: kb_lit("ctrl+d"), description: kb_lit("Delete integration account") });
+    v.push(KbDef { name: kb_lit("dialog.integration.copy"), default: kb_lit("tab"), description: kb_lit("Copy authorization link") });
+    v.push(KbDef { name: kb_lit("dialog.worktree.generate"), default: kb_lit("tab"), description: kb_lit("Generate worktree name") });
+    v.push(KbDef { name: kb_lit("dialog.move_session.new"), default: kb_lit("ctrl+a"), description: kb_lit("New worktree") });
+    v.push(KbDef { name: kb_lit("dialog.move_session.move"), default: kb_lit("ctrl+m"), description: kb_lit("Move session to worktree") });
+    v.push(KbDef { name: kb_lit("dialog.move_session.delete"), default: kb_lit("ctrl+d"), description: kb_lit("Delete worktree") });
+    return v;
+}
+
+fn kb_defs_14(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("dialog.move_session.refresh"), default: kb_lit("ctrl+r"), description: kb_lit("Refresh worktrees") });
+    v.push(KbDef { name: kb_lit("prompt.autocomplete.prev"), default: kb_lit("up,ctrl+p"), description: kb_lit("Move to previous autocomplete item") });
+    v.push(KbDef { name: kb_lit("prompt.autocomplete.next"), default: kb_lit("down,ctrl+n"), description: kb_lit("Move to next autocomplete item") });
+    v.push(KbDef { name: kb_lit("prompt.autocomplete.hide"), default: kb_lit("escape"), description: kb_lit("Hide autocomplete") });
+    v.push(KbDef { name: kb_lit("prompt.autocomplete.select"), default: kb_lit("return"), description: kb_lit("Select autocomplete item") });
+    v.push(KbDef { name: kb_lit("prompt.autocomplete.complete"), default: kb_lit("tab"), description: kb_lit("Complete autocomplete item") });
+    v.push(KbDef { name: kb_lit("permission.prompt.fullscreen"), default: kb_lit("ctrl+f"), description: kb_lit("Toggle permission prompt fullscreen") });
+    v.push(KbDef { name: kb_lit("plugins.toggle"), default: kb_lit("return"), description: kb_lit("Toggle plugin") });
+    v.push(KbDef { name: kb_lit("dialog.mcp.toggle"), default: kb_lit("space"), description: kb_lit("Toggle MCP server") });
+    v.push(KbDef { name: kb_lit("dialog.plugins.error"), default: kb_lit("space"), description: kb_lit("View plugin error") });
+    v.push(KbDef { name: kb_lit("dialog.plugins.update"), default: kb_lit("ctrl+u"), description: kb_lit("Update plugin from plugin dialog") });
+    v.push(KbDef { name: kb_lit("dialog.plugins.check"), default: kb_lit("ctrl+r"), description: kb_lit("Check for plugin updates from plugin dialog") });
+    v.push(KbDef { name: kb_lit("terminal.suspend"), default: kb_lit("ctrl+z"), description: kb_lit("Suspend terminal") });
+    v.push(KbDef { name: kb_lit("terminal.title.toggle"), default: kb_lit("none"), description: kb_lit("Toggle terminal title") });
+    v.push(KbDef { name: kb_lit("plugins.list"), default: kb_lit("none"), description: kb_lit("Open plugin manager dialog") });
+    v.push(KbDef { name: kb_lit("which-key.toggle"), default: kb_lit("ctrl+alt+k"), description: kb_lit("Toggle which-key panel") });
+    return v;
+}
+
+fn kb_defs_15(v: Vec<KbDef>) -> Vec<KbDef> {
+    v.push(KbDef { name: kb_lit("which-key.layout.toggle"), default: kb_lit("ctrl+alt+shift+k"), description: kb_lit("Switch which-key layout") });
+    v.push(KbDef { name: kb_lit("which-key.pending.toggle"), default: kb_lit("ctrl+alt+shift+p"), description: kb_lit("Toggle which-key pending preview") });
+    v.push(KbDef { name: kb_lit("which-key.group.previous"), default: kb_lit("ctrl+alt+left,ctrl+alt+["), description: kb_lit("Previous which-key group") });
+    v.push(KbDef { name: kb_lit("which-key.group.next"), default: kb_lit("ctrl+alt+right,ctrl+alt+]"), description: kb_lit("Next which-key group") });
+    v.push(KbDef { name: kb_lit("which-key.scroll.up"), default: kb_lit("ctrl+alt+up,ctrl+alt+p"), description: kb_lit("Scroll which-key up") });
+    v.push(KbDef { name: kb_lit("which-key.scroll.down"), default: kb_lit("ctrl+alt+down,ctrl+alt+n"), description: kb_lit("Scroll which-key down") });
+    v.push(KbDef { name: kb_lit("which-key.page.up"), default: kb_lit("ctrl+alt+pageup"), description: kb_lit("Page which-key up") });
+    v.push(KbDef { name: kb_lit("which-key.page.down"), default: kb_lit("ctrl+alt+pagedown"), description: kb_lit("Page which-key down") });
+    v.push(KbDef { name: kb_lit("which-key.home"), default: kb_lit("ctrl+alt+home"), description: kb_lit("Jump to first which-key binding") });
+    v.push(KbDef { name: kb_lit("which-key.end"), default: kb_lit("ctrl+alt+end"), description: kb_lit("Jump to last which-key binding") });
+    v.push(KbDef { name: kb_lit("media.pip.toggle"), default: kb_lit("<leader>p"), description: kb_lit("Play or pause the picture-in-picture video") });
+    v.push(KbDef { name: kb_lit("media.pip.expand"), default: kb_lit("<leader>o"), description: kb_lit("Open the picture-in-picture video in the media viewer") });
+    v.push(KbDef { name: kb_lit("media.pip.close"), default: kb_lit("none"), description: kb_lit("Close the picture-in-picture video") });
+    return v;
+}
+
+fn kb_definitions() -> Vec<KbDef> {
+    let v: Vec<KbDef> = Vec::new();
+    v = kb_defs_0(v);
+    v = kb_defs_1(v);
+    v = kb_defs_2(v);
+    v = kb_defs_3(v);
+    v = kb_defs_4(v);
+    v = kb_defs_5(v);
+    v = kb_defs_6(v);
+    v = kb_defs_7(v);
+    v = kb_defs_8(v);
+    v = kb_defs_9(v);
+    v = kb_defs_10(v);
+    v = kb_defs_11(v);
+    v = kb_defs_12(v);
+    v = kb_defs_13(v);
+    v = kb_defs_14(v);
+    v = kb_defs_15(v);
+    return v;
+}

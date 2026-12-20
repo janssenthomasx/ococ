@@ -1,0 +1,267 @@
+// Differential harness for tui_keybind (SLA side).
+@import "../src/tui_keybind.sla"
+
+fn lit(s: string) -> Str { return str_from_string(s); }
+
+fn esc(s: Str) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let i: u64 = 0;
+    while i < s.len {
+        let b: i64 = str_byte(s, i);
+        if b == 34 { out.push(92); out.push(34); }
+        else { if b == 92 { out.push(92); out.push(92); }
+        else { if b >= 32 && b <= 126 { out.push(b as u8); }
+        else {
+            out.push(92);
+            out.push(120);
+            let hi: i64 = b / 16;
+            let lo: i64 = b % 16;
+            if hi < 10 { out.push((48 + hi) as u8); } else { out.push((87 + hi) as u8); };
+            if lo < 10 { out.push((48 + lo) as u8); } else { out.push((87 + lo) as u8); };
+        }; }; };
+        i = i + 1;
+    }
+    return str_from_vec(out);
+}
+
+fn fmt_keys(ks: &Vec<Str>) -> Str {
+    let out: Str = lit("[");
+    let i: u64 = 0;
+    while i < len(ks) {
+        if i > 0 { out = str_cat(out, lit(",")); };
+        out = str_cat(out, esc(ks[i]));
+        i = i + 1;
+    }
+    return str_cat(out, lit("]"));
+}
+
+fn fmt_i64(n: i64) -> Str {
+    if n == 0 { return lit("0"); };
+    let neg: i64 = if n < 0 { 1 } else { 0 };
+    let v: u64 = if n < 0 { (0 - n) as u64 } else { n as u64 };
+    let digits: Vec<u8> = Vec::new();
+    let x: u64 = v;
+    while x > 0 { digits.push((48 + (x % 10)) as u8); x = x / 10; }
+    let out: Vec<u8> = Vec::new();
+    if neg != 0 { out.push(45); };
+    let i: u64 = len(digits);
+    while i > 0 { i = i - 1; out.push(digits[i]); }
+    return str_from_vec(out);
+}
+
+fn sec_defs() {
+    let defs: Vec<KbDef> = kb_definitions();
+    str_println(str_cat(lit("count="), fmt_i64(len(defs) as i64)));
+    let i: u64 = 0;
+    while i < len(defs) {
+        let d: KbDef = defs[i];
+        str_println(str_cat(str_cat(str_cat(str_cat(lit("D "), esc(d.name)), lit("|")), esc(d.default)), str_cat(lit("|"), esc(d.description))));
+        i = i + 1;
+    }
+}
+
+fn show_find(name: Str) {
+    match kb_find(name) {
+        KbOptDef::KbDefSome(d) => { str_println(str_cat(str_cat(str_cat(str_cat(lit("F "), esc(name)), lit(" => ")), esc(d.default)), str_cat(lit("|"), esc(d.description)))); },
+        KbOptDef::KbDefNone => { str_println(str_cat(str_cat(lit("F "), esc(name)), lit(" => none"))); },
+    }
+}
+
+fn sec_find() {
+    show_find(lit("leader"));
+    show_find(lit("app.exit"));
+    show_find(lit("which-key.end"));
+    show_find(lit("bogus.name"));
+    show_find(lit(""));
+}
+
+fn show_split(tag: Str, key: Str) {
+    let ks: Vec<Str> = kb_split_keys(key);
+    str_println(str_cat(str_cat(str_cat(tag, lit(" ")), esc(key)), str_cat(lit(" => "), fmt_keys(&ks))));
+}
+
+fn show_splitd(tag: Str, key: Str) {
+    let ks: Vec<Str> = kb_split_default(key);
+    str_println(str_cat(str_cat(str_cat(tag, lit(" ")), esc(key)), str_cat(lit(" => "), fmt_keys(&ks))));
+}
+
+fn sec_split() {
+    show_split(lit("SK"), lit("ctrl+p,ctrl+o"));
+    show_split(lit("SK"), lit("none"));
+    show_split(lit("SK"), lit(""));
+    show_split(lit("SK"), lit(" a , ,b ,none, c "));
+    show_split(lit("SK"), lit("none,ctrl+a"));
+    show_split(lit("SK"), lit("\tctrl+x\n"));
+    show_split(lit("SK"), lit("ctrl+a,,ctrl+b"));
+    show_split(lit("SK"), lit(" none "));
+    show_splitd(lit("SD"), lit("none"));
+    show_splitd(lit("SD"), lit("a,b"));
+    show_splitd(lit("SD"), lit("a,,b"));
+    show_splitd(lit("SD"), lit(""));
+    show_splitd(lit("SD"), lit(" a , b "));
+}
+
+fn show_value(tag: Str, input: Str) {
+    match jsonm_parse(input) {
+        Some(v) => {
+            match kb_keys_of_value(&v) {
+                KbOptKeys::KbKeysSome(ks) => { str_println(str_cat(str_cat(str_cat(tag, lit(" ")), esc(input)), str_cat(lit(" => "), fmt_keys(&ks)))); },
+                KbOptKeys::KbKeysNone => { str_println(str_cat(str_cat(str_cat(tag, lit(" ")), esc(input)), lit(" => none"))); },
+            }
+        },
+        None => { str_println(str_cat(tag, lit(" parse-err"))); },
+    }
+}
+
+fn sec_values() {
+    show_value(lit("V"), lit("false"));
+    show_value(lit("V"), lit("true"));
+    show_value(lit("V"), lit("\"none\""));
+    show_value(lit("V"), lit("\"ctrl+a\""));
+    show_value(lit("V"), lit("42"));
+    show_value(lit("V"), lit("null"));
+    show_value(lit("V"), lit("[\"ctrl+a\", {\"name\":\"x\",\"ctrl\":true}, {\"key\":\"ctrl+b\"}, {\"key\":{\"name\":\"y\",\"shift\":true,\"meta\":true}}, {\"key\":42}, {\"name\":\"z\",\"super\":true,\"hyper\":true,\"shift\":false}, 7, {\"key\":\"none\"}]"));
+    show_value(lit("V"), lit("{\"name\":\"q\",\"ctrl\":true,\"shift\":true}"));
+    show_value(lit("V"), lit("{\"key\":\"ctrl+c,ctrl+d\"}"));
+    show_value(lit("V"), lit("{\"foo\":1}"));
+    show_value(lit("V"), lit("{\"name\":\"w\",\"meta\":true,\"super\":true,\"hyper\":true,\"ctrl\":true,\"shift\":true}"));
+    show_value(lit("V"), lit("{\"key\":{\"name\":\"e\",\"ctrl\":false}}"));
+    show_value(lit("V"), lit("[]"));
+}
+
+fn show_bindings(tag: Str, bindings: &Vec<KbBinding>) {
+    let i: u64 = 0;
+    while i < len(bindings) {
+        let b: KbBinding = bindings[i];
+        str_println(str_cat(str_cat(str_cat(tag, lit(" ")), esc(b.name)), str_cat(lit("="), fmt_keys(&b.keys))));
+        i = i + 1;
+    }
+}
+
+fn resolve_of(input: Str) -> Vec<KbBinding> {
+    match jsonm_parse(input) {
+        Some(v) => { return kb_resolve(&v); },
+        None => { return Vec::new(); },
+    }
+    return Vec::new();
+}
+
+fn sec_resolve() {
+    let b0: Vec<KbBinding> = resolve_of(lit("{}"));
+    show_bindings(lit("R0"), &b0);
+    let b1: Vec<KbBinding> = resolve_of(lit("{\"keybinds\":{\"app.exit\":\"ctrl+q\",\"leader\":false,\"diff.help\":[\"shift+/\",\"?\"],\"session.new\":{\"name\":\"n\",\"ctrl\":true},\"bogus\":\"ctrl+z\",\"session.list\":42,\"prompt.editor\":\"none\"}}"));
+    show_bindings(lit("R1"), &b1);
+    let b2: Vec<KbBinding> = resolve_of(lit("{\"keybinds\":{\"leader\":\"ctrl+a,ctrl+b\"}}"));
+    str_println(str_cat(lit("leader2="), esc(kb_leader_key(&b2))));
+    str_println(str_cat(lit("leader0="), esc(kb_leader_key(&b0))));
+    str_println(str_cat(lit("leader1="), esc(kb_leader_key(&b1))));
+    match jsonm_parse(lit("{\"keybinds\":{\"leader\":\"ctrl+a,ctrl+b\"}}")) {
+        Some(v) => { str_println(str_cat(lit("leaderof="), esc(kb_leader_of(&v)))); },
+        None => { str_println(lit("leaderof=parse-err")); },
+    }
+}
+
+fn show_expand(leader: Str, key: Str) {
+    str_println(str_cat(str_cat(str_cat(str_cat(lit("X "), esc(leader)), lit(" ")), esc(key)), str_cat(lit(" => "), esc(kb_expand_leader(leader, key)))));
+}
+
+fn sec_expand() {
+    show_expand(lit("ctrl+x"), lit("<leader>q"));
+    show_expand(lit(""), lit("<leader>q"));
+    show_expand(lit("ctrl+x"), lit("a<leader>b<leader>"));
+    show_expand(lit("ctrl+x"), lit("<leader"));
+    show_expand(lit("ctrl+x"), lit("<leader><leader>"));
+    show_expand(lit("ctrl+x"), lit("ctrl+p"));
+}
+
+fn show_norm(key: Str) {
+    str_println(str_cat(str_cat(str_cat(lit("N "), esc(key)), lit(" => ")), esc(kb_normalize_key(key))));
+}
+
+fn sec_norm() {
+    show_norm(lit("G"));
+    show_norm(lit("g"));
+    show_norm(lit("shift+?"));
+    show_norm(lit("shift+/"));
+    show_norm(lit("?"));
+    show_norm(lit("ENTER"));
+    show_norm(lit("enter"));
+    show_norm(lit("ctrl+enter"));
+    show_norm(lit("Ctrl+ENTER"));
+    show_norm(lit("esc"));
+    show_norm(lit("ctrl+esc"));
+    show_norm(lit("pgup"));
+    show_norm(lit("shift+pgdown"));
+    show_norm(lit("PGUP"));
+    show_norm(lit("xenter"));
+    show_norm(lit("ctrl+xenter"));
+    show_norm(lit("enterx"));
+    show_norm(lit("A"));
+    show_norm(lit("shift+A"));
+    show_norm(lit("ctrl+pgup"));
+    show_norm(lit("alt+esc"));
+    show_norm(lit(""));
+    show_norm(lit("ctrl+shift+tab"));
+}
+
+fn show_match(bindings: &Vec<KbBinding>, name: Str, key: Str) {
+    str_println(str_cat(str_cat(str_cat(str_cat(lit("M "), esc(name)), lit(" ")), esc(key)), str_cat(lit(" => "), fmt_i64(kb_matches(bindings, name, key)))));
+}
+
+fn sec_match() {
+    let b: Vec<KbBinding> = resolve_of(lit("{}"));
+    show_match(&b, lit("app.exit"), lit("ctrl+c"));
+    show_match(&b, lit("app.exit"), lit("ctrl+d"));
+    show_match(&b, lit("app.exit"), lit("q"));
+    show_match(&b, lit("app.exit"), lit("ctrl+x"));
+    show_match(&b, lit("diff.help"), lit("?"));
+    show_match(&b, lit("diff.help"), lit("shift+/"));
+    show_match(&b, lit("diff.help"), lit("shift+?"));
+    show_match(&b, lit("diff.last"), lit("G"));
+    show_match(&b, lit("diff.last"), lit("shift+g"));
+    show_match(&b, lit("diff.last"), lit("end"));
+    show_match(&b, lit("session.interrupt"), lit("esc"));
+    show_match(&b, lit("session.interrupt"), lit("escape"));
+    show_match(&b, lit("bogus"), lit("ctrl+c"));
+    show_match(&b, lit("prompt.autocomplete.select"), lit("enter"));
+    show_match(&b, lit("prompt.autocomplete.select"), lit("return"));
+    show_match(&b, lit("diff.page.down"), lit("pgdown"));
+    show_match(&b, lit("diff.page.down"), lit("pagedown"));
+}
+
+fn show_leader(bindings: &Vec<KbBinding>, key: Str) {
+    let cmds: Vec<Str> = kb_leader_commands(bindings, key);
+    str_println(str_cat(str_cat(str_cat(lit("L "), esc(key)), lit(" => ")), fmt_keys(&cmds)));
+    match kb_leader_command(bindings, key) {
+        KbOptStr::KbSome(c) => { str_println(str_cat(lit("LC => "), esc(c))); },
+        KbOptStr::KbNone => { str_println(lit("LC => none")); },
+    }
+    str_println(str_cat(str_cat(lit("IL "), esc(key)), str_cat(lit(" => "), fmt_i64(kb_is_leader_key(bindings, key)))));
+}
+
+fn sec_leader() {
+    let b: Vec<KbBinding> = resolve_of(lit("{}"));
+    show_leader(&b, lit("q"));
+    show_leader(&b, lit("1"));
+    show_leader(&b, lit("b"));
+    show_leader(&b, lit("z"));
+    show_leader(&b, lit("left"));
+    show_leader(&b, lit("ctrl+x"));
+    show_leader(&b, lit("e"));
+    show_leader(&b, lit("Q"));
+    let b1: Vec<KbBinding> = resolve_of(lit("{\"keybinds\":{\"leader\":false}}"));
+    show_leader(&b1, lit("q"));
+    str_println(str_cat(lit("ILempty => "), fmt_i64(kb_is_leader_key(&b1, lit("")))));
+}
+
+fn main() {
+    sec_defs();
+    sec_find();
+    sec_split();
+    sec_values();
+    sec_resolve();
+    sec_expand();
+    sec_norm();
+    sec_match();
+    sec_leader();
+}
