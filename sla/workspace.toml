@@ -129,4 +129,5 @@ members = [
     "wellknown",
     "qr",
     "mcp_skill",
+    "worktree_wire",
 ]

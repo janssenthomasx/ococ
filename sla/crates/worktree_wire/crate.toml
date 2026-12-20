@@ -1,0 +1,3 @@
+name = "worktree_wire"
+deps = ["str_util", "json", "float_bits_util"]
+entry = "src/worktree_wire.sla"

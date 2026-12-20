@@ -1,0 +1,1077 @@
+// Differential harness for worktree_wire: mirrors
+// oracle_worktree_wire.ml and prints the identical canonical
+// trace. Host effects are scripted in WwEnv (filesystem table,
+// git results, start-command codes, slug queue, project ids).
+
+@import "../src/worktree_wire.sla"
+
+fn h_lit(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn h_print(s: Str) {
+    str_println(s);
+}
+
+fn h_esc(s: Str) -> Str {
+    let out: Str = h_lit("");
+    let i: i64 = 0;
+    let n: i64 = ww_len(s);
+    while i < n {
+        if ww_byte(s, i) == 27 {
+            out = str_cat(out, h_lit("<ESC>"));
+        } else {
+            out = str_cat(out, ww_sub(s, i, 1));
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_opt_str(value: Option<Str>) -> Str {
+    match value {
+        Some(s) => { return s; },
+        None => { return h_lit("-"); }
+    };
+}
+
+fn h_bool01(b: bool) -> Str {
+    if b { return h_lit("1"); };
+    return h_lit("0");
+}
+
+fn h_error_canon(error: &WwError) -> Str {
+    if error.kind == 0 { return str_cat(str_cat(h_lit("Project_not_found("), error.a), h_lit(")")); };
+    if error.kind == 1 {
+        let dir: Str = h_lit("-");
+        if error.has_b { dir = error.b; };
+        return str_cat(str_cat(str_cat(str_cat(h_lit("Source_directory_not_found("), error.a), h_lit(",")), dir), h_lit(")"));
+    };
+    if error.kind == 2 { return str_cat(str_cat(h_lit("Destination_exists("), error.a), h_lit(")")); };
+    if error.kind == 3 { return str_cat(str_cat(h_lit("Directory_unavailable("), error.a), h_lit(")")); };
+    if error.kind == 4 { return str_cat(str_cat(h_lit("Invalid_directory("), error.a), h_lit(")")); };
+    if error.kind == 5 { return str_cat(str_cat(h_lit("Strategy_unavailable("), error.a), h_lit(")")); };
+    if error.kind == 6 {
+        let force: Str = h_lit("-");
+        if error.force == 0 { force = h_lit("0"); };
+        if error.force == 1 { force = h_lit("1"); };
+        return str_cat(str_cat(str_cat(str_cat(h_lit("Operation("), error.a), h_lit(",")), force), h_lit(")"));
+    };
+    let op: Str = h_lit("list");
+    if error.op == 0 { op = h_lit("create"); };
+    if error.op == 1 { op = h_lit("remove"); };
+    let dir: Str = h_lit("-");
+    if error.has_b { dir = error.b; };
+    let force: Str = h_lit("0");
+    if error.force == 1 { force = h_lit("1"); };
+    return str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(h_lit("Git_worktree("), op), h_lit(",")), dir), h_lit(",")), error.a), h_lit(",")), str_cat(force, h_lit(")")));
+}
+
+fn h_resp_canon(label: Str, response: &WwResponse) {
+    h_print(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(h_lit("R "), label), h_lit(" ")), ww_i64_str(response.status)), h_lit(" [")), response.headers), h_lit("] ")), response.body));
+}
+
+fn h_state_canon(label: Str, env: &WwEnv, wiring: &WwWiring) {
+    let rows: Vec<WwRow> = Vec::new();
+    let i: i64 = 0;
+    while i < len(wiring.service.store.rows) {
+        rows.push(wiring.service.store.rows[i]);
+        i = i + 1;
+    }
+    rows = h_rows_sort(rows);
+    let parts: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(rows) {
+        parts.push(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(rows[i].project_id, h_lit("|")), rows[i].directory), h_lit("|")), h_opt_str(rows[i].strategy)), h_lit("|")), ww_i64_str(rows[i].time_created)));
+        i = i + 1;
+    }
+    h_print(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(h_lit("S "), label), h_lit(" rows=[")), ww_join(&parts, h_lit(";"))), h_lit("] log=[")), ww_join(&env.log, h_lit(";"))), h_lit("]")));
+}
+
+fn h_rows_sort(rows: Vec<WwRow>) -> Vec<WwRow> {
+    let i: i64 = 1;
+    while i < len(rows) {
+        let key: WwRow = rows[i];
+        let j: i64 = i - 1;
+        while j >= 0 && h_row_cmp(&rows[j], &key) > 0 {
+            rows[j + 1] = rows[j];
+            j = j - 1;
+        }
+        rows[j + 1] = key;
+        i = i + 1;
+    }
+    return rows;
+}
+
+fn h_row_cmp(a: &WwRow, b: &WwRow) -> i64 {
+    let c: i64 = ww_str_compare(a.project_id, b.project_id);
+    if c != 0 { return c; };
+    return ww_str_compare(a.directory, b.directory);
+}
+
+fn h_settings_canon(label: Str, settings: &WwSettings) {
+    let ids: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(settings.strategies) {
+        ids.push(settings.strategies[i].id);
+        i = i + 1;
+    }
+    h_print(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(h_lit("SET "), label), h_lit(" dir=")), settings.directory), h_lit(" sel=")), settings.selected), h_lit(" strats=[")), str_cat(ww_join(&ids, h_lit(",")), h_lit("]"))));
+}
+
+fn h_env() -> WwEnv {
+    let env: WwEnv = ww_env_empty();
+    env.fs_dirs.push(h_lit("/proj"));
+    env.fs_dirs.push(h_lit("/proj/sub"));
+    env.fs_dirs.push(h_lit("/data"));
+    env.fs_dirs.push(h_lit("/other"));
+    env.discovers.push(WwDiscover { dir: h_lit("/proj"), top: h_lit("/proj"), common: h_lit("/proj/.git") });
+    env.project_ids.push(WwPair { key: h_lit("/proj"), value: h_lit("proj1") });
+    return env;
+}
+
+fn h_project1() -> WwProject {
+    return WwProject { id: h_lit("proj1"), worktree: h_lit("/proj"), start_command: None };
+}
+
+fn h_projects() -> Vec<WwProject> {
+    let projects: Vec<WwProject> = Vec::new();
+    projects.push(h_project1());
+    return projects;
+}
+
+fn h_wiring() -> WwWiring {
+    return ww_make(h_lit("/data"), h_projects(), None, Vec::new(), true, ww_store_create());
+}
+
+fn h_request(query: Vec<WwPair>, body: Str) -> WwRequest {
+    return WwRequest { query: query, body: body };
+}
+
+fn h_query_pid(pid: Str) -> Vec<WwPair> {
+    let query: Vec<WwPair> = Vec::new();
+    query.push(WwPair { key: h_lit("projectID"), value: pid });
+    return query;
+}
+
+fn h_plugin_def(id: Str, creates: Vec<WwPluginCreate>, removes: Vec<WwPluginRemove>, lists: Vec<WwPluginList>) -> WwStrategyDef {
+    return WwStrategyDef { id: id, script: WwPluginScript { creates: creates, removes: removes, lists: lists } };
+}
+
+fn h_plugin_empty(id: Str) -> WwStrategyDef {
+    return h_plugin_def(id, Vec::new(), Vec::new(), Vec::new());
+}
+
+// ---------- settings ----------
+
+fn h_def_canon(label: Str, def: WwStrategyDef) {
+    match ww_strategy_of_definition(&def) {
+        Some(s) => { h_print(str_cat(str_cat(str_cat(h_lit("D "), label), h_lit(" Some ")), s.id)); },
+        None => { h_print(str_cat(str_cat(h_lit("D "), label), h_lit(" None"))); }
+    };
+}
+
+fn h_settings_scenarios() {
+    h_def_canon(h_lit("trim"), h_plugin_empty(h_lit("  git-x ")));
+    h_def_canon(h_lit("blank"), h_plugin_empty(h_lit("   ")));
+    h_def_canon(h_lit("empty"), h_plugin_empty(h_lit("")));
+    let base: WwSettings = ww_default_settings(h_lit("/data"), h_lit("proj1"));
+    h_settings_canon(h_lit("default"), &base);
+    h_settings_plugins(base);
+    h_settings_loads();
+}
+
+fn h_plugin_defs() -> Vec<WwStrategyDef> {
+    let defs: Vec<WwStrategyDef> = Vec::new();
+    defs.push(h_plugin_empty(h_lit("plug-a")));
+    defs.push(h_plugin_empty(h_lit("plug-b")));
+    return h_plugin_defs_rest(defs);
+}
+
+fn h_plugin_defs_rest(defs: Vec<WwStrategyDef>) -> Vec<WwStrategyDef> {
+    defs.push(h_plugin_empty(h_lit("plug-a")));
+    defs.push(h_plugin_empty(h_lit(" ")));
+    return defs;
+}
+
+fn h_settings_plugins(base: WwSettings) {
+    let defs: Vec<WwStrategyDef> = h_plugin_defs();
+    let settings: WwSettings = ww_apply_plugin_strategies(base, &defs);
+    h_settings_canon(h_lit("plugins"), &settings);
+}
+
+fn h_settings_loads() {
+    let no_plugins: Vec<WwStrategyDef> = Vec::new();
+    h_load_canon(h_lit("load-plain"), h_lit("abcdefgh"), None, &no_plugins);
+    h_load_canon(h_lit("load-config-abs"), h_lit("proj1"), Some(h_lit("{\"directory\":\"/abs/wt\"}")), &no_plugins);
+    h_load_canon(h_lit("load-config-rel"), h_lit("proj1"), Some(h_lit("{\"directory\":\"rel/wt\"}")), &no_plugins);
+    h_load_canon(h_lit("load-config-blank"), h_lit("proj1"), Some(h_lit("{\"directory\":\"  \"}")), &no_plugins);
+    h_load_canon(h_lit("load-config-nonstring"), h_lit("proj1"), Some(h_lit("{\"directory\":42}")), &no_plugins);
+    h_load_canon(h_lit("load-config-winabs"), h_lit("proj1"), Some(h_lit("{\"directory\":\"C:/wt\"}")), &no_plugins);
+    let plugins: Vec<WwStrategyDef> = Vec::new();
+    plugins.push(h_plugin_empty(h_lit("plug-a")));
+    h_load_canon(h_lit("load-plugins"), h_lit("proj1"), Some(h_lit("{\"directory\":\"/abs/wt\"}")), &plugins);
+    h_config_of_scenarios();
+}
+
+
+fn h_load_canon(label: Str, project_id: Str, config: Option<Str>, plugins: &Vec<WwStrategyDef>) {
+    let loaded: WwSettings = ww_load_settings(h_lit("/data"), project_id, h_lit("/proj"), config, plugins);
+    h_settings_canon(label, &loaded);
+}
+
+fn h_config_of(extra: &Vec<WwConfigField>) -> Option<Str> {
+    let found: Option<Str> = None;
+    let i: i64 = 0;
+    while i < len(extra) {
+        match found {
+            Some(_) => {},
+            None => {
+                if ww_eq(extra[i].key, h_lit("worktree")) { found = Some(extra[i].json_text); };
+            }
+        };
+        i = i + 1;
+    }
+    return found;
+}
+
+struct WwConfigField {
+    key: Str,
+    json_text: Str,
+}
+
+fn h_config_of_scenarios() {
+    let extra: Vec<WwConfigField> = Vec::new();
+    extra.push(WwConfigField { key: h_lit("other"), json_text: h_lit("\"x\"") });
+    extra.push(WwConfigField { key: h_lit("worktree"), json_text: h_lit("{\"directory\":\"/cfg/wt\"}") });
+    extra.push(WwConfigField { key: h_lit("worktree"), json_text: h_lit("\"second\"") });
+    match h_config_of(&extra) {
+        Some(text) => { h_print(str_cat(h_lit("C config-of "), text)); },
+        None => { h_print(h_lit("C config-of None")); }
+    };
+    let empty_extra: Vec<WwConfigField> = Vec::new();
+    match h_config_of(&empty_extra) {
+        Some(text) => { h_print(str_cat(h_lit("C config-of-empty "), text)); },
+        None => { h_print(h_lit("C config-of-empty None")); }
+    };
+}
+
+// ---------- handlers: list/create ----------
+
+fn h_list_step(step: HStep, label: Str, query: Vec<WwPair>) -> HStep {
+    let request: WwRequest = h_request(query, h_lit(""));
+    let out: WwHandlerOut = ww_handle_list(step.env, step.wiring, &request);
+    h_resp_canon(label, &out.response);
+    return HStep { env: out.env, wiring: out.wiring };
+}
+
+fn h_list_scenarios() {
+    let step: HStep = HStep { env: h_env(), wiring: h_wiring() };
+    step = h_list_step(step, h_lit("list-noquery"), Vec::new());
+    step = h_list_step(step, h_lit("list-unknown"), h_query_pid(h_lit("nope")));
+    h_list_scenarios_b(step);
+}
+
+fn h_list_scenarios_b(step: HStep) {
+    step = h_list_step(step, h_lit("list-empty"), h_query_pid(h_lit("proj1")));
+    let project: WwProject = h_project1();
+    step.wiring = ww_seed_root(step.wiring, &project);
+    step = h_list_step(step, h_lit("list-seeded"), h_query_pid(h_lit("proj1")));
+    h_state_canon(h_lit("list-seeded"), &step.env, &step.wiring);
+}
+
+struct HStep {
+    env: WwEnv,
+    wiring: WwWiring,
+}
+
+fn h_create_step(step: HStep, label: Str, body: Str) -> HStep {
+    let request: WwRequest = h_request(Vec::new(), body);
+    let out: WwHandlerOut = ww_handle_create(step.env, step.wiring, &request);
+    h_resp_canon(label, &out.response);
+    return HStep { env: out.env, wiring: out.wiring };
+}
+
+fn h_create_scenarios() {
+    let step: HStep = HStep { env: h_env(), wiring: h_wiring() };
+    step.wiring = h_seed(step.wiring);
+    step = h_create_step(step, h_lit("create-badjson"), h_lit("not json"));
+    step = h_create_step(step, h_lit("create-nopid"), h_lit("{}"));
+    h_create_scenarios_b(step);
+}
+
+fn h_create_scenarios_b(step: HStep) {
+    step = h_create_step(step, h_lit("create-unknown"), h_lit("{\"projectID\":\"nope\"}"));
+    step.env.slugs.push(h_lit("brave-fox"));
+    step = h_create_step(step, h_lit("create-ok"), h_lit("{\"projectID\":\"proj1\"}"));
+    h_state_canon(h_lit("create-ok"), &step.env, &step.wiring);
+    h_create_scenarios_c(step);
+}
+
+fn h_create_scenarios_c(step: HStep) {
+    step = h_create_step(step, h_lit("create-named"), h_lit("{\"projectID\":\"proj1\",\"name\":\"feat\",\"branch\":\" dev \"}"));
+    h_state_canon(h_lit("create-named"), &step.env, &step.wiring);
+    step = h_create_step(step, h_lit("create-collide"), h_lit("{\"projectID\":\"proj1\",\"name\":\"feat\"}"));
+    h_create_scenarios_d(step);
+}
+
+fn h_create_scenarios_d(step: HStep) {
+    step = h_create_step(step, h_lit("create-from-unseeded"), h_lit("{\"projectID\":\"proj1\",\"from\":\"/other\"}"));
+    step = h_create_step(step, h_lit("create-from-missing"), h_lit("{\"projectID\":\"proj1\",\"from\":\"/missing\"}"));
+    h_create_scenarios_e(step);
+}
+
+fn h_create_scenarios_e(step: HStep) {
+    step = h_create_step(step, h_lit("create-custom-dir"), h_lit("{\"projectID\":\"proj1\",\"name\":\"x1\",\"directory\":\"/custom/parent\"}"));
+    h_state_canon(h_lit("create-custom-dir"), &step.env, &step.wiring);
+}
+
+fn h_create_exhaust_scenario() {
+    let step: HStep = HStep { env: h_env(), wiring: h_wiring() };
+    step.wiring = h_seed(step.wiring);
+    let parent: Str = h_lit("/data/worktree/proj1");
+    step.env.fs_dirs.push(parent);
+    let suffix: i64 = 1;
+    while suffix <= 10 {
+        let name: Str = h_lit("full");
+        if suffix != 1 { name = str_cat(str_cat(h_lit("full-"), ww_i64_str(suffix)), h_lit("")); };
+        step.env.fs_dirs.push(str_cat(str_cat(parent, h_lit("/")), name));
+        suffix = suffix + 1;
+    }
+    step = h_create_step(step, h_lit("create-exhausted"), h_lit("{\"projectID\":\"proj1\",\"name\":\"full\"}"));
+    h_state_canon(h_lit("create-exhausted"), &step.env, &step.wiring);
+}
+
+fn h_git_fail_step(step: HStep, label: Str, name: Str, code: i64, stdout: Str, stderr: Str) -> HStep {
+    step.env.git_adds.push(WwGitAdd { top: h_lit("/proj"), directory: str_cat(h_lit("/data/worktree/proj1/"), name), ref_name: h_lit("HEAD"), code: code, stdout: stdout, stderr: stderr });
+    return h_create_step(step, label, str_cat(str_cat(h_lit("{\"projectID\":\"proj1\",\"name\":\""), name), h_lit("\"}")));
+}
+
+fn h_create_git_fail_scenario() {
+    let step: HStep = HStep { env: h_env(), wiring: h_wiring() };
+    step.wiring = h_seed(step.wiring);
+    step = h_git_fail_step(step, h_lit("create-git-fail"), h_lit("bad"), 128, h_lit(""), h_lit("fatal: already exists\n"));
+    step = h_git_fail_step(step, h_lit("create-git-fail-stdout"), h_lit("bad2"), 1, h_lit("some stdout"), h_lit("  "));
+    h_create_git_fail_b(step);
+}
+
+fn h_create_git_fail_b(step: HStep) {
+    step = h_git_fail_step(step, h_lit("create-git-fail-empty"), h_lit("bad3"), 1, h_lit(""), h_lit(""));
+    h_state_canon(h_lit("create-git-fail"), &step.env, &step.wiring);
+}
+
+fn h_plugin_creates() -> Vec<WwPluginCreate> {
+    let creates: Vec<WwPluginCreate> = Vec::new();
+    creates.push(WwPluginCreate { source: h_lit("/proj"), directory: h_lit("/data/worktree/proj1/p1"), branch: None, ok: false, info_dir: h_lit(""), error: ww_err_destination_exists(h_lit("/data/worktree/proj1/p1")) });
+    creates.push(WwPluginCreate { source: h_lit("/proj"), directory: h_lit("/data/worktree/proj1/p2"), branch: None, ok: false, info_dir: h_lit(""), error: ww_err_directory_unavailable(h_lit("/proj")) });
+    return h_plugin_creates_b(creates);
+}
+
+fn h_plugin_creates_b(creates: Vec<WwPluginCreate>) -> Vec<WwPluginCreate> {
+    creates.push(WwPluginCreate { source: h_lit("/proj"), directory: h_lit("/data/worktree/proj1/p3"), branch: None, ok: true, info_dir: h_lit("/nowhere/p3"), error: ww_error_empty() });
+    return creates;
+}
+
+fn h_plugin_wiring() -> WwWiring {
+    let plugins: Vec<WwStrategyDef> = Vec::new();
+    plugins.push(h_plugin_def(h_lit("plug"), h_plugin_creates(), Vec::new(), Vec::new()));
+    return ww_make(h_lit("/data"), h_projects(), None, plugins, true, ww_store_create());
+}
+
+fn h_create_plugin_scenarios() {
+    let step: HStep = HStep { env: h_env(), wiring: h_plugin_wiring() };
+    step.wiring = h_seed(step.wiring);
+    step = h_create_step(step, h_lit("create-plugin-wrapped"), h_lit("{\"projectID\":\"proj1\",\"name\":\"p1\"}"));
+    step = h_create_step(step, h_lit("create-plugin-passthrough"), h_lit("{\"projectID\":\"proj1\",\"name\":\"p2\"}"));
+    h_create_plugin_b(step);
+}
+
+fn h_create_plugin_b(step: HStep) {
+    step = h_create_step(step, h_lit("create-plugin-canonical-fail"), h_lit("{\"projectID\":\"proj1\",\"name\":\"p3\"}"));
+    step = h_create_step(step, h_lit("create-plugin-ok"), h_lit("{\"projectID\":\"proj1\",\"name\":\"p4\"}"));
+    h_state_canon(h_lit("create-plugin"), &step.env, &step.wiring);
+}
+
+
+fn h_seed(wiring: WwWiring) -> WwWiring {
+    let project: WwProject = h_project1();
+    return ww_seed_root(wiring, &project);
+}
+
+fn h_seed_start(wiring: WwWiring, command: Str) -> WwWiring {
+    let project: WwProject = h_project_start(command);
+    return ww_seed_root(wiring, &project);
+}
+
+fn h_project_start(command: Str) -> WwProject {
+    return WwProject { id: h_lit("proj1"), worktree: h_lit("/proj"), start_command: Some(command) };
+}
+
+fn h_start_wiring(command: Str) -> WwWiring {
+    let projects: Vec<WwProject> = Vec::new();
+    projects.push(h_project_start(command));
+    return ww_make(h_lit("/data"), projects, None, Vec::new(), true, ww_store_create());
+}
+
+fn h_start_step(step: HStep, label: Str, name: Str, code: i64) -> HStep {
+    step.env.starts = h_starts_replace(step.env.starts, h_lit("make setup"), code);
+    return h_create_step(step, label, str_cat(str_cat(h_lit("{\"projectID\":\"proj1\",\"name\":\""), name), h_lit("\"}")));
+}
+
+fn h_create_start_scenarios() {
+    let step: HStep = HStep { env: h_env(), wiring: h_start_wiring(h_lit("make setup")) };
+    step.wiring = h_seed_start(step.wiring, h_lit("make setup"));
+    step.env.starts.push(WwStart { command: h_lit("make setup"), code: 0 });
+    step = h_create_step(step, h_lit("create-start-ok"), h_lit("{\"projectID\":\"proj1\",\"name\":\"s1\"}"));
+    step = h_start_step(step, h_lit("create-start-fail"), h_lit("s2"), 3);
+    h_create_start_b(step);
+}
+
+fn h_create_start_b(step: HStep) {
+    step = h_start_step(step, h_lit("create-start-fail-generic"), h_lit("s3"), -1);
+    h_state_canon(h_lit("create-start"), &step.env, &step.wiring);
+    let step2: HStep = HStep { env: step.env, wiring: h_start_wiring(h_lit("   ")) };
+    step2.wiring = h_seed_start(step2.wiring, h_lit("   "));
+    h_create_start_c(step2);
+}
+
+fn h_create_start_c(step2: HStep) {
+    step2 = h_create_step(step2, h_lit("create-start-blank"), h_lit("{\"projectID\":\"proj1\",\"name\":\"s4\"}"));
+    h_state_canon(h_lit("create-start-blank"), &step2.env, &step2.wiring);
+}
+
+fn h_starts_replace(starts: Vec<WwStart>, command: Str, code: i64) -> Vec<WwStart> {
+    let out: Vec<WwStart> = Vec::new();
+    let i: i64 = 0;
+    while i < len(starts) {
+        if ww_eq(starts[i].command, command) {
+            out.push(WwStart { command: command, code: code });
+        } else {
+            out.push(starts[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_remove_step(step: HStep, label: Str, body: Str) -> HStep {
+    let request: WwRequest = h_request(Vec::new(), body);
+    let out: WwHandlerOut = ww_handle_remove(step.env, step.wiring, &request);
+    h_resp_canon(label, &out.response);
+    return HStep { env: out.env, wiring: out.wiring };
+}
+
+fn h_refresh_step(step: HStep, label: Str, body: Str) -> HStep {
+    let request: WwRequest = h_request(Vec::new(), body);
+    let out: WwHandlerOut = ww_handle_refresh(step.env, step.wiring, &request);
+    h_resp_canon(label, &out.response);
+    return HStep { env: out.env, wiring: out.wiring };
+}
+
+fn h_create_local_scenario() {
+    let step: HStep = HStep { env: h_env(), wiring: ww_make(h_lit("/data"), h_projects(), None, Vec::new(), false, ww_store_create()) };
+    step.wiring = h_seed(step.wiring);
+    step = h_create_step(step, h_lit("create-local-false"), h_lit("{\"projectID\":\"proj1\"}"));
+    h_create_local_b(step);
+}
+
+fn h_create_local_b(step: HStep) {
+    step = h_remove_step(step, h_lit("remove-local-false"), h_lit("{\"projectID\":\"proj1\",\"directory\":\"/proj\"}"));
+    step = h_refresh_step(step, h_lit("refresh-local-false"), h_lit("{\"projectID\":\"proj1\"}"));
+    h_state_canon(h_lit("local-false"), &step.env, &step.wiring);
+}
+
+// ---------- handlers: remove ----------
+
+fn h_remove_dir_step(step: HStep, label: Str, directory: Str) -> HStep {
+    return h_remove_step(step, label, str_cat(str_cat(h_lit("{\"projectID\":\"proj1\",\"directory\":\""), directory), h_lit("\"}")));
+}
+
+fn h_remove_scenarios() {
+    let step: HStep = HStep { env: h_env(), wiring: h_wiring() };
+    step.wiring = h_seed(step.wiring);
+    step = h_remove_step(step, h_lit("remove-badjson"), h_lit("nope"));
+    step = h_remove_step(step, h_lit("remove-nodir"), h_lit("{\"projectID\":\"proj1\"}"));
+    h_remove_scenarios_b(step);
+}
+
+fn h_remove_scenarios_b(step: HStep) {
+    step = h_remove_dir_step(step, h_lit("remove-unowned"), h_lit("/proj"));
+    step = h_remove_dir_step(step, h_lit("remove-unknown-dir"), h_lit("/other"));
+    h_remove_scenarios_c(step);
+}
+
+fn h_remove_scenarios_c(step: HStep) {
+    step = h_remove_dir_step(step, h_lit("remove-missing-dir"), h_lit("/missing"));
+    step = h_create_step_quiet(step, h_lit("{\"projectID\":\"proj1\",\"name\":\"feat\"}"));
+    h_remove_scenarios_d(step);
+}
+
+fn h_remove_scenarios_d(step: HStep) {
+    step.env.git_removes.push(WwGitRemove { common: h_lit("/proj/.git"), directory: h_lit("/data/worktree/proj1/feat"), force: false, code: 1, stdout: h_lit(""), stderr: h_lit("fatal: '/data/worktree/proj1/feat' contains modified or untracked files") });
+    step = h_remove_dir_step(step, h_lit("remove-dirty"), h_lit("/data/worktree/proj1/feat"));
+    h_remove_scenarios_e(step);
+}
+
+fn h_remove_scenarios_e(step: HStep) {
+    step = h_remove_step(step, h_lit("remove-force"), h_lit("{\"projectID\":\"proj1\",\"directory\":\"/data/worktree/proj1/feat\",\"force\":true}"));
+    h_state_canon(h_lit("remove-force"), &step.env, &step.wiring);
+}
+
+fn h_create_step_quiet(step: HStep, body: Str) -> HStep {
+    let request: WwRequest = h_request(Vec::new(), body);
+    let out: WwHandlerOut = ww_handle_create(step.env, step.wiring, &request);
+    return HStep { env: out.env, wiring: out.wiring };
+}
+
+fn h_remove_discard_scenarios() {
+    let step: HStep = HStep { env: h_env(), wiring: h_wiring() };
+    step.wiring = h_seed(step.wiring);
+    step = h_create_step_quiet(step, h_lit("{\"projectID\":\"proj1\",\"name\":\"feat\"}"));
+    step.env.fs_files.push(h_lit("/data/worktree/proj1/feat/file.txt"));
+    step.env.discovers = h_discovers_without(step.env.discovers, h_lit("/data/worktree/proj1/feat"));
+    h_remove_discard_b(step);
+}
+
+fn h_remove_discard_b(step: HStep) {
+    step = h_remove_step(step, h_lit("remove-discard-noforce"), h_lit("{\"projectID\":\"proj1\",\"directory\":\"/data/worktree/proj1/feat\"}"));
+    step = h_remove_step(step, h_lit("remove-discard-force"), h_lit("{\"projectID\":\"proj1\",\"directory\":\"/data/worktree/proj1/feat\",\"force\":true}"));
+    h_remove_discard_c(step);
+}
+
+fn h_remove_discard_c(step: HStep) {
+    h_print(str_cat(str_cat(str_cat(h_lit("FS feat-dir="), h_bool01(ww_strs_contains(&step.env.fs_dirs, h_lit("/data/worktree/proj1/feat")))), h_lit(" feat-file=")), h_bool01(ww_strs_contains(&step.env.fs_files, h_lit("/data/worktree/proj1/feat/file.txt")))));
+    h_state_canon(h_lit("remove-discard"), &step.env, &step.wiring);
+}
+
+fn h_discovers_without(discovers: Vec<WwDiscover>, dir: Str) -> Vec<WwDiscover> {
+    let out: Vec<WwDiscover> = Vec::new();
+    let i: i64 = 0;
+    while i < len(discovers) {
+        if !ww_eq(discovers[i].dir, dir) { out.push(discovers[i]); };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_remove_project_missing_scenario() {
+    let step: HStep = HStep { env: h_env(), wiring: h_wiring() };
+    step.wiring = h_seed(step.wiring);
+    step = h_create_step_quiet(step, h_lit("{\"projectID\":\"proj1\",\"name\":\"feat\"}"));
+    step.env.fs_dirs = ww_strs_filter_out(step.env.fs_dirs, h_lit("/proj"));
+    step = h_remove_step(step, h_lit("remove-project-missing"), h_lit("{\"projectID\":\"proj1\",\"directory\":\"/data/worktree/proj1/feat\",\"force\":true}"));
+    h_state_canon(h_lit("remove-project-missing"), &step.env, &step.wiring);
+}
+
+fn h_plug_only_wiring() -> WwWiring {
+    let plugins: Vec<WwStrategyDef> = Vec::new();
+    plugins.push(h_plugin_empty(h_lit("plug")));
+    return ww_make(h_lit("/data"), h_projects(), None, plugins, true, ww_store_create());
+}
+
+fn h_remove_strategy_unavailable_scenario() {
+    let step: HStep = HStep { env: h_env(), wiring: h_plug_only_wiring() };
+    step.wiring = h_seed(step.wiring);
+    step = h_create_step_quiet(step, h_lit("{\"projectID\":\"proj1\",\"name\":\"feat\"}"));
+    h_remove_strategy_unavailable_b(step);
+}
+
+fn h_remove_strategy_unavailable_b(step: HStep) {
+    step.wiring = ww_make(h_lit("/data"), h_projects(), None, Vec::new(), true, step.wiring.service.store);
+    step = h_remove_step(step, h_lit("remove-strategy-unavailable"), h_lit("{\"projectID\":\"proj1\",\"directory\":\"/data/worktree/proj1/feat\"}"));
+    h_state_canon(h_lit("remove-strategy-unavailable"), &step.env, &step.wiring);
+}
+
+// ---------- handlers: refresh/dispatch ----------
+
+fn h_refresh_proj_step(step: HStep, label: Str) -> HStep {
+    return h_refresh_step(step, label, h_lit("{\"projectID\":\"proj1\"}"));
+}
+
+fn h_refresh_scenarios() {
+    let step: HStep = HStep { env: h_env(), wiring: h_wiring() };
+    step.wiring = h_seed(step.wiring);
+    step = h_refresh_step(step, h_lit("refresh-badjson"), h_lit("nope"));
+    step = h_refresh_step(step, h_lit("refresh-nopid"), h_lit("{}"));
+    h_refresh_scenarios_b(step);
+}
+
+fn h_refresh_scenarios_b(step: HStep) {
+    step = h_refresh_step(step, h_lit("refresh-nonstring"), h_lit("{\"projectID\":42}"));
+    step = h_refresh_step(step, h_lit("refresh-unknown"), h_lit("{\"projectID\":\"nope\"}"));
+    h_refresh_scenarios_c(step);
+}
+
+fn h_refresh_scenarios_c(step: HStep) {
+    step.env.fs_dirs.push(h_lit("/data/worktree/proj1/feat"));
+    step.env.git_lists.push(WwGitList { top: h_lit("/proj"), code: 0, stdout: h_lit("worktree /proj\nHEAD abc\n\nworktree /data/worktree/proj1/feat\nHEAD def\n\nworktree /missing-wt\nHEAD ghi\n"), stderr: h_lit("") });
+    step = h_refresh_proj_step(step, h_lit("refresh-discover"));
+    h_state_canon(h_lit("refresh-discover"), &step.env, &step.wiring);
+    h_refresh_scenarios_d(step);
+}
+
+fn h_refresh_scenarios_d(step: HStep) {
+    step = h_refresh_proj_step(step, h_lit("refresh-again"));
+    h_state_canon(h_lit("refresh-again"), &step.env, &step.wiring);
+    h_refresh_scenarios_e(step);
+}
+
+fn h_refresh_scenarios_e(step: HStep) {
+    let row_out: WwRowOut = ww_store_create_row(step.wiring.service.store, h_lit("proj1"), h_lit("/gone"), None, false);
+    step.wiring.service.store = row_out.store;
+    step = h_refresh_proj_step(step, h_lit("refresh-stale"));
+    h_state_canon(h_lit("refresh-stale"), &step.env, &step.wiring);
+}
+
+fn h_refresh_claim_scenario() {
+    let step: HStep = HStep { env: h_env(), wiring: h_wiring() };
+    step.wiring = h_seed(step.wiring);
+    step.env.fs_dirs.push(h_lit("/data/worktree/proj1/feat"));
+    let row_out: WwRowOut = ww_store_create_row(step.wiring.service.store, h_lit("proj1"), h_lit("/data/worktree/proj1/feat"), None, false);
+    step.wiring.service.store = row_out.store;
+    h_refresh_claim_b(step);
+}
+
+fn h_refresh_claim_b(step: HStep) {
+    step.env.git_lists.push(WwGitList { top: h_lit("/proj"), code: 0, stdout: h_lit("worktree /proj\n\nworktree /data/worktree/proj1/feat\n"), stderr: h_lit("") });
+    step = h_refresh_proj_step(step, h_lit("refresh-claim"));
+    h_state_canon(h_lit("refresh-claim"), &step.env, &step.wiring);
+    h_refresh_claim_c(step);
+}
+
+fn h_refresh_claim_c(step: HStep) {
+    step.env.git_lists = h_git_lists_replace(step.env.git_lists, h_lit("/proj"), 1, h_lit(""), h_lit("fatal: boom"));
+    step = h_refresh_proj_step(step, h_lit("refresh-list-error"));
+    h_state_canon(h_lit("refresh-list-error"), &step.env, &step.wiring);
+}
+
+fn h_git_lists_replace(lists: Vec<WwGitList>, top: Str, code: i64, stdout: Str, stderr: Str) -> Vec<WwGitList> {
+    let out: Vec<WwGitList> = Vec::new();
+    let i: i64 = 0;
+    while i < len(lists) {
+        if ww_eq(lists[i].top, top) {
+            out.push(WwGitList { top: top, code: code, stdout: stdout, stderr: stderr });
+        } else {
+            out.push(lists[i]);
+        };
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_refresh_project_missing_scenario() {
+    let step: HStep = HStep { env: h_env(), wiring: h_wiring() };
+    step.wiring = h_seed(step.wiring);
+    step.env.fs_dirs = ww_strs_filter_out(step.env.fs_dirs, h_lit("/proj"));
+    step = h_refresh_step(step, h_lit("refresh-project-missing"), h_lit("{\"projectID\":\"proj1\"}"));
+    h_state_canon(h_lit("refresh-project-missing"), &step.env, &step.wiring);
+}
+
+fn h_dispatch_step(step: HStep, label: Str, operation: Str, request: WwRequest) -> HStep {
+    let out: WwDispatchOut = ww_handle(step.env, step.wiring, &request, operation);
+    if out.has {
+        h_resp_canon(label, &out.response);
+    } else {
+        h_print(str_cat(str_cat(h_lit("R "), label), h_lit(" None")));
+    };
+    return HStep { env: out.env, wiring: out.wiring };
+}
+
+fn h_dispatch_body_step(step: HStep, label: Str, operation: Str) -> HStep {
+    return h_dispatch_step(step, label, operation, h_request(Vec::new(), h_lit("{}")));
+}
+
+fn h_dispatch_scenarios() {
+    let step: HStep = HStep { env: h_env(), wiring: h_wiring() };
+    step.wiring = h_seed(step.wiring);
+    step = h_dispatch_step(step, h_lit("dispatch-list"), h_lit("worktree.list"), h_request(h_query_pid(h_lit("proj1")), h_lit("")));
+    step = h_dispatch_body_step(step, h_lit("dispatch-create"), h_lit("worktree.create"));
+    h_dispatch_scenarios_b(step);
+}
+
+fn h_dispatch_scenarios_b(step: HStep) {
+    step = h_dispatch_body_step(step, h_lit("dispatch-remove"), h_lit("worktree.remove"));
+    step = h_dispatch_body_step(step, h_lit("dispatch-refresh"), h_lit("worktree.refresh"));
+    h_dispatch_scenarios_c(step);
+}
+
+fn h_dispatch_scenarios_c(step: HStep) {
+    step = h_dispatch_body_step(step, h_lit("dispatch-bogus"), h_lit("worktree.bogus"));
+    step = h_dispatch_body_step(step, h_lit("dispatch-other"), h_lit("session.list"));
+}
+
+// ---------- sqlite ----------
+
+fn h_sqlite_step(step: HStep, label: Str, directory: Str, strategy: Option<Str>, replace: bool) -> HStep {
+    let q: WwSqliteOut = ww_sqlite_create(step.wiring.service.store, h_lit("proj1"), directory, strategy, replace);
+    step.wiring.service.store = q.store;
+    if q.ok {
+        h_print(str_cat(str_cat(str_cat(h_lit("Q "), label), h_lit(" Ok ")), h_bool01(q.wrote)));
+    } else {
+        h_print(str_cat(str_cat(str_cat(h_lit("Q "), label), h_lit(" Error ")), q.err));
+    };
+    return step;
+}
+
+fn h_sqlite_scenarios() {
+    let step: HStep = HStep { env: h_env(), wiring: ww_make(h_lit("/data"), h_projects(), None, Vec::new(), true, ww_store_create_sqlite()) };
+    step.wiring = h_seed(step.wiring);
+    step = h_create_step(step, h_lit("sqlite-create1"), h_lit("{\"projectID\":\"proj1\",\"name\":\"one\"}"));
+    step = h_create_step(step, h_lit("sqlite-create2"), h_lit("{\"projectID\":\"proj1\",\"name\":\"two\"}"));
+    h_sqlite_b(step);
+}
+
+fn h_sqlite_b(step: HStep) {
+    let request: WwRequest = h_request(h_query_pid(h_lit("proj1")), h_lit(""));
+    let out: WwHandlerOut = ww_handle_list(step.env, step.wiring, &request);
+    step.env = out.env;
+    step.wiring = out.wiring;
+    h_resp_canon(h_lit("sqlite-list"), &out.response);
+    h_state_canon(h_lit("sqlite"), &step.env, &step.wiring);
+    h_sqlite_c(step);
+}
+
+fn h_sqlite_c(step: HStep) {
+    step = h_sqlite_step(step, h_lit("sqlite-relative"), h_lit("relative"), None, false);
+    step = h_sqlite_step(step, h_lit("sqlite-steal"), h_lit("/data/worktree/proj1/one"), Some(h_lit("other")), false);
+    h_sqlite_d(step);
+}
+
+fn h_sqlite_d(step: HStep) {
+    step = h_sqlite_step(step, h_lit("sqlite-replace-clear"), h_lit("/data/worktree/proj1/one"), None, true);
+    h_state_canon(h_lit("sqlite-final"), &step.env, &step.wiring);
+}
+
+// ---------- location ----------
+
+fn h_location_canon(label: Str, out: &WwLocationOut) {
+    if out.ok {
+        h_print(str_cat(str_cat(str_cat(str_cat(h_lit("LOC "), label), h_lit(" ok root=")), out.root), str_cat(h_lit(" dir="), out.directory)));
+    } else {
+        h_print(str_cat(str_cat(str_cat(h_lit("LOC "), label), h_lit(" err ")), h_error_canon(&out.error)));
+    };
+}
+
+fn h_location_step(step: HStep, label: Str, directory: Str, name: Option<Str>) -> HStep {
+    let project: WwProject = h_project1();
+    let out: WwLocationOut = ww_create_location(step.env, step.wiring, &project, directory, name);
+    h_location_canon(label, &out);
+    return HStep { env: out.env, wiring: out.wiring };
+}
+
+fn h_location_scenarios() {
+    let step: HStep = HStep { env: h_env(), wiring: h_wiring() };
+    step.wiring = h_seed(step.wiring);
+    let i: i64 = 0;
+    while i < 6 { step.env.slugs.push(h_lit("brave-fox")); i = i + 1; };
+    step.env.fs_dirs.push(h_lit("/data/worktree/proj1/brave-fox/sub"));
+    step = h_location_step(step, h_lit("loc-subfolder"), h_lit("/proj/sub"), None);
+    h_location_b(step);
+}
+
+fn h_location_b(step: HStep) {
+    step = h_location_step(step, h_lit("loc-root"), h_lit("/proj"), None);
+    step = h_location_step(step, h_lit("loc-missing-sub"), h_lit("/proj/nope"), None);
+    h_location_c(step);
+}
+
+fn h_location_c(step: HStep) {
+    step = h_location_step(step, h_lit("loc-outside"), h_lit("/other/x"), None);
+    step = h_location_step(step, h_lit("loc-dotdot"), h_lit("/proj/..foo"), None);
+    h_location_d(step);
+}
+
+fn h_location_d(step: HStep) {
+    step = h_location_step(step, h_lit("loc-named"), h_lit("/proj"), Some(h_lit("named1")));
+    h_state_canon(h_lit("location"), &step.env, &step.wiring);
+    h_location_e(step);
+}
+
+fn h_location_e(step: HStep) {
+    let step2: HStep = HStep { env: step.env, wiring: ww_make(h_lit("/data"), h_projects(), None, Vec::new(), false, ww_store_create()) };
+    step2.wiring = h_seed(step2.wiring);
+    step2 = h_location_step(step2, h_lit("loc-local-false"), h_lit("/proj"), None);
+    h_print(str_cat(h_lit("RUN "), h_esc(ww_run_line(h_lit("/data/worktree/proj1/brave-fox")))));
+}
+
+// ---------- dialog ----------
+
+fn h_session(session_id: Str, project_id: Str, directory: Str, subpath: Option<Str>) -> WwSession {
+    return WwSession { session_id: session_id, parent_id: None, project_id: project_id, directory: directory, workspace_id: None, subpath: subpath };
+}
+
+fn h_dialog_roots() -> Vec<WwDirectoryEntry> {
+    let roots: Vec<WwDirectoryEntry> = Vec::new();
+    roots.push(WwDirectoryEntry { directory: h_lit("/proj"), strategy: None });
+    roots.push(WwDirectoryEntry { directory: h_lit("/data/worktree/proj1/feat"), strategy: Some(h_lit("git")) });
+    roots.push(WwDirectoryEntry { directory: h_lit("/data/worktree/proj1/brave"), strategy: Some(h_lit("git")) });
+    roots.push(WwDirectoryEntry { directory: h_lit("/other"), strategy: None });
+    roots.push(WwDirectoryEntry { directory: h_lit("/home/u/wt"), strategy: None });
+    return roots;
+}
+
+fn h_dialog_sessions() -> Vec<WwSession> {
+    let sessions: Vec<WwSession> = Vec::new();
+    sessions.push(h_session(h_lit("s1"), h_lit("proj1"), h_lit("/proj/sub"), Some(h_lit("sub"))));
+    sessions.push(h_session(h_lit("s2"), h_lit("proj1"), h_lit("/data/worktree/proj1/feat/pkg"), Some(h_lit("pkg"))));
+    sessions.push(h_session(h_lit("s3"), h_lit("proj1"), h_lit("/proj"), Some(h_lit("."))));
+    sessions.push(h_session(h_lit("s4"), h_lit("other-proj"), h_lit("/proj/x"), Some(h_lit("x"))));
+    sessions.push(h_session(h_lit("s5"), h_lit("proj1"), h_lit("/nowhere/x"), Some(h_lit("x"))));
+    sessions.push(h_session(h_lit("s6"), h_lit("proj1"), h_lit("/proj/sub2"), None));
+    return sessions;
+}
+
+fn h_value_canon(option: &WwDialogOption) -> Str {
+    if option.value_kind == 0 {
+        return str_cat(str_cat(str_cat(h_lit("dir:"), option.value_dir), h_lit(":")), h_bool01(option.value_sub));
+    };
+    return str_cat(h_lit("new:"), option.value_new);
+}
+
+fn h_option_canon(option: &WwDialogOption) -> Str {
+    return str_cat(str_cat(str_cat(str_cat(str_cat(str_cat(option.title, h_lit("|")), option.category), h_lit("|")), h_value_canon(option)), h_lit("|")), h_opt_str(option.title_view));
+}
+
+fn h_dialog_canon(label: Str, state: &WwDialogState) {
+    let opts: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(state.options) {
+        opts.push(h_option_canon(&state.options[i]));
+        i = i + 1;
+    }
+    let filtered: Vec<WwDialogOption> = ww_filtered(state);
+    let titles: Vec<Str> = Vec::new();
+    i = 0;
+    while i < len(filtered) {
+        titles.push(filtered[i].title);
+        i = i + 1;
+    }
+    let out: Str = str_cat(h_lit("D "), label);
+    out = str_cat(out, str_cat(h_lit(" sel="), ww_i64_str(state.selected)));
+    out = str_cat(out, str_cat(h_lit(" td="), h_opt_str(state.to_delete)));
+    out = str_cat(out, str_cat(h_lit(" rem="), h_opt_str(state.removing)));
+    out = str_cat(out, str_cat(h_lit(" load="), h_bool01(state.loading)));
+    out = str_cat(out, str_cat(h_lit(" err="), h_bool01(state.error)));
+    out = str_cat(out, str_cat(h_lit(" q="), state.query));
+    out = str_cat(out, str_cat(h_lit(" opts=["), ww_join(&opts, h_lit(";"))));
+    out = str_cat(out, str_cat(h_lit("] filt=["), ww_join(&titles, h_lit(";"))));
+    out = str_cat(out, h_lit("]"));
+    h_print(out);
+}
+
+fn h_action_canon(label: Str, out: &WwKeyOut) {
+    let text: Str = h_lit("continue");
+    if out.action.kind == 1 { text = str_cat(h_lit("move:"), out.action.directory); };
+    if out.action.kind == 2 { text = h_lit("new"); };
+    if out.action.kind == 3 { text = str_cat(str_cat(str_cat(h_lit("remove:"), out.action.directory), h_lit(":")), h_bool01(out.action.force)); };
+    if out.action.kind == 4 { text = h_lit("refresh"); };
+    if out.action.kind == 5 { text = h_lit("close"); };
+    h_print(str_cat(str_cat(str_cat(h_lit("A "), label), h_lit(" ")), text));
+    h_dialog_canon(label, &out.state);
+}
+
+fn h_render_canon(label: Str, in_session: bool, state: &WwDialogState) {
+    let lines: Vec<Str> = ww_dialog_render(in_session, state);
+    let i: i64 = 0;
+    while i < len(lines) {
+        h_print(str_cat(str_cat(str_cat(h_lit("L "), label), h_lit(" ")), h_esc(lines[i])));
+        i = i + 1;
+    }
+}
+
+fn h_dialog_state_open() -> WwDialogState {
+    let roots: Vec<WwDirectoryEntry> = h_dialog_roots();
+    let sessions: Vec<WwSession> = h_dialog_sessions();
+    return ww_dialog_open(&roots, Some(h_lit("/proj/sub")), &sessions, h_lit("proj1"), h_lit("/home/u"));
+}
+
+fn h_dialog_state_none() -> WwDialogState {
+    let roots: Vec<WwDirectoryEntry> = h_dialog_roots();
+    let sessions: Vec<WwSession> = h_dialog_sessions();
+    return ww_dialog_open(&roots, None, &sessions, h_lit("proj1"), h_lit("/home/u"));
+}
+
+fn h_empty_state() -> WwDialogState {
+    let roots: Vec<WwDirectoryEntry> = Vec::new();
+    let sessions: Vec<WwSession> = Vec::new();
+    return ww_dialog_open(&roots, None, &sessions, h_lit("proj1"), h_lit("/home/u"));
+}
+
+fn h_dialog_scenarios() {
+    let state: WwDialogState = h_dialog_state_open();
+    h_dialog_canon(h_lit("open"), &state);
+    h_render_canon(h_lit("open"), true, &state);
+    h_render_canon(h_lit("open-nosession"), false, &state);
+    let none_state: WwDialogState = h_dialog_state_none();
+    h_dialog_canon(h_lit("open-none"), &none_state);
+    let empty_state: WwDialogState = h_empty_state();
+    h_dialog_canon(h_lit("open-empty"), &empty_state);
+    let loading_state: WwDialogState = ww_dialog_loading();
+    h_render_canon(h_lit("loading"), true, &loading_state);
+    let failed_state: WwDialogState = ww_dialog_failed(ww_dialog_loading());
+    h_render_canon(h_lit("failed"), false, &failed_state);
+    h_render_canon(h_lit("empty"), true, &empty_state);
+}
+
+fn h_with_query(state: WwDialogState, query: Str) -> WwDialogState {
+    state.query = query;
+    return state;
+}
+
+fn h_filter_canon(label: Str, state: WwDialogState, query: Str) {
+    let filtered_state: WwDialogState = h_with_query(state, query);
+    h_dialog_canon(label, &filtered_state);
+}
+
+fn h_filter_render(label: Str, state: WwDialogState, query: Str) {
+    let filtered_state: WwDialogState = h_with_query(state, query);
+    h_render_canon(label, true, &filtered_state);
+}
+
+fn h_dialog_filter_scenarios() {
+    let state: WwDialogState = h_dialog_state_open();
+    h_filter_canon(h_lit("filter-feat"), state, h_lit("feat"));
+    h_filter_canon(h_lit("filter-FEAT"), state, h_lit("FEAT"));
+    h_filter_canon(h_lit("filter-wt"), state, h_lit("wt"));
+    h_filter_canon(h_lit("filter-other"), state, h_lit("other"));
+    h_filter_canon(h_lit("filter-zzz"), state, h_lit("zzz"));
+    h_filter_canon(h_lit("filter-spaces"), state, h_lit("worktree feat"));
+    h_filter_canon(h_lit("filter-pkg"), state, h_lit("pkg"));
+    h_filter_canon(h_lit("filter-home"), state, h_lit("wt"));
+    h_filter_render(h_lit("filter-feat"), state, h_lit("feat"));
+    h_filter_render(h_lit("filter-nomatch"), state, h_lit("zzz"));
+}
+
+fn h_key_step(label: Str, state: WwDialogState, key: Str) -> WwDialogState {
+    let roots: Vec<WwDirectoryEntry> = h_dialog_roots();
+    let out: WwKeyOut = ww_dialog_key(&roots, state, key);
+    h_action_canon(label, &out);
+    return out.state;
+}
+
+fn h_down(state: WwDialogState) -> WwDialogState {
+    let roots: Vec<WwDirectoryEntry> = h_dialog_roots();
+    let out: WwKeyOut = ww_dialog_key(&roots, state, h_lit("down"));
+    return out.state;
+}
+
+fn h_key_state(state: WwDialogState, key: Str) -> WwDialogState {
+    let roots: Vec<WwDirectoryEntry> = h_dialog_roots();
+    let out: WwKeyOut = ww_dialog_key(&roots, state, key);
+    return out.state;
+}
+
+fn h_dialog_key_scenarios() {
+    let state: WwDialogState = h_dialog_state_open();
+    h_key_step(h_lit("key-move"), state, h_lit("ctrl+m"));
+    h_key_step(h_lit("key-new"), state, h_lit("ctrl+a"));
+    h_key_step(h_lit("key-refresh"), state, h_lit("ctrl+r"));
+    h_key_step(h_lit("key-escape"), state, h_lit("escape"));
+    h_key_step(h_lit("key-unknown"), state, h_lit("x"));
+    h_key_step(h_lit("key-up-clamp"), state, h_lit("up"));
+    let down1: WwDialogState = h_down(state);
+    h_dialog_canon(h_lit("key-down1"), &down1);
+    h_key_step(h_lit("key-move-sub"), down1, h_lit("ctrl+m"));
+    h_key_step(h_lit("key-delete-sub"), down1, h_lit("ctrl+d"));
+    let down2: WwDialogState = h_down(down1);
+    h_key_step(h_lit("key-delete-unowned"), down2, h_lit("ctrl+d"));
+    let down3: WwDialogState = h_down(down2);
+    h_key_step(h_lit("key-delete-unowned2"), down3, h_lit("ctrl+d"));
+    let down4: WwDialogState = h_down(down3);
+    h_key_step(h_lit("key-delete-arm"), down4, h_lit("ctrl+d"));
+    let armed: WwDialogState = h_key_state(down4, h_lit("ctrl+d"));
+    h_key_step(h_lit("key-delete-confirm"), armed, h_lit("ctrl+d"));
+    let removing_state: WwDialogState = h_key_state(armed, h_lit("ctrl+d"));
+    h_key_step(h_lit("key-delete-while-removing"), removing_state, h_lit("ctrl+d"));
+    let down_many: WwDialogState = state;
+    let i: i64 = 0;
+    while i < 10 { down_many = h_down(down_many); i = i + 1; };
+    h_dialog_canon(h_lit("key-down-clamp"), &down_many);
+    let empty_state: WwDialogState = h_empty_state();
+    h_key_step(h_lit("key-empty-move"), empty_state, h_lit("ctrl+m"));
+    h_key_step(h_lit("key-empty-delete"), empty_state, h_lit("ctrl+d"));
+    h_key_step(h_lit("key-empty-down"), empty_state, h_lit("down"));
+    let new_options: Vec<WwDialogOption> = Vec::new();
+    new_options.push(WwDialogOption { title: h_lit("New worktree"), title_view: None, deleting: false, removing: false, value_kind: 1, value_dir: h_lit(""), value_sub: false, value_new: h_lit("x"), category: h_lit("Other") });
+    let new_state: WwDialogState = WwDialogState { options: new_options, selected: 0, to_delete: None, removing: None, loading: false, error: false, query: h_lit("") };
+    h_key_step(h_lit("key-new-move"), new_state, h_lit("ctrl+m"));
+    h_key_step(h_lit("key-new-delete"), new_state, h_lit("ctrl+d"));
+}
+
+struct HNameStep {
+    env: WwEnv,
+}
+
+fn h_name_submit(step: HNameStep, label: Str, input: Str) -> HNameStep {
+    let state: WwNameState = WwNameState { input: input };
+    let out: WwNameOut = ww_name_submit(step.env, &state);
+    h_print(str_cat(str_cat(str_cat(h_lit("N "), label), h_lit(" submit=")), out.name));
+    return HNameStep { env: out.env };
+}
+
+fn h_name_render_canon(label: Str, is_new: bool, input: Str) {
+    let state: WwNameState = WwNameState { input: input };
+    let lines: Vec<Str> = ww_name_render(is_new, &state);
+    let i: i64 = 0;
+    while i < len(lines) {
+        h_print(str_cat(str_cat(str_cat(h_lit("L "), label), h_lit(" ")), h_esc(lines[i])));
+        i = i + 1;
+    }
+}
+
+fn h_name_scenarios() {
+    let step: HNameStep = HNameStep { env: h_env() };
+    step.env.slugs.push(h_lit("gen-one"));
+    step.env.slugs.push(h_lit("gen-two"));
+    step.env.slugs.push(h_lit("gen-three"));
+    step = h_name_submit(step, h_lit("plain"), h_lit("My Cool Name!"));
+    step = h_name_submit(step, h_lit("empty"), h_lit(""));
+    h_name_b(step);
+}
+
+fn h_name_b(step: HNameStep) {
+    step = h_name_submit(step, h_lit("dashes"), h_lit("---"));
+    step = h_name_submit(step, h_lit("underscore"), h_lit("a__b"));
+    step = h_name_submit(step, h_lit("spaces"), h_lit("  Spaces  "));
+    h_name_c(step);
+}
+
+fn h_name_c(step: HNameStep) {
+    step = h_name_submit(step, h_lit("accent"), h_lit("café"));
+    step = h_name_submit(step, h_lit("digits"), h_lit("123 abc"));
+    h_name_d(step);
+}
+
+fn h_name_d(step: HNameStep) {
+    let gen_state: WwNameState = WwNameState { input: h_lit("x") };
+    let generated: WwNameGenOut = ww_name_generate(step.env, &gen_state);
+    step.env = generated.env;
+    h_print(str_cat(h_lit("N generate input="), generated.state.input));
+    h_name_render_canon(h_lit("name-new"), true, h_lit(""));
+    h_name_render_canon(h_lit("name-old"), false, h_lit("feat-x"));
+}
+
+fn main() {
+    h_settings_scenarios();
+    h_list_scenarios();
+    h_create_scenarios();
+    h_create_exhaust_scenario();
+    h_create_git_fail_scenario();
+    h_create_plugin_scenarios();
+    h_create_start_scenarios();
+    h_create_local_scenario();
+    h_remove_scenarios();
+    h_remove_discard_scenarios();
+    h_remove_project_missing_scenario();
+    h_remove_strategy_unavailable_scenario();
+    h_refresh_scenarios();
+    h_refresh_claim_scenario();
+    h_refresh_project_missing_scenario();
+    h_dispatch_scenarios();
+    h_sqlite_scenarios();
+    h_location_scenarios();
+    h_dialog_scenarios();
+    h_dialog_filter_scenarios();
+    h_dialog_key_scenarios();
+    h_name_scenarios();
+}
