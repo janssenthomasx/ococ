@@ -487,13 +487,13 @@ struct SassetPrefix {
 
 fn sasset_trim_leading(s: Str, both_seps: bool, sep: i64) -> Str {
     let i: i64 = 0;
-    let go: bool = true;
-    while i < sasset_len(s) && go {
+    let go_on: bool = true;
+    while i < sasset_len(s) && go_on {
         let b: i64 = sasset_byte(s, i);
         if both_seps {
-            if b == 92 || b == 47 { i = i + 1; } else { go = false; };
+            if b == 92 || b == 47 { i = i + 1; } else { go_on = false; };
         } else {
-            if b == sep { i = i + 1; } else { go = false; };
+            if b == sep { i = i + 1; } else { go_on = false; };
         };
     }
     return sasset_sub(s, i, sasset_len(s) - i);
@@ -731,18 +731,16 @@ fn sasset_assoc(fields: &Vec<JsonField>, key: Str) -> Option<Json> {
 // json_string: assoc_opt then the String match; a first
 // non-string value for the key yields None.
 fn sasset_json_string(fields: &Vec<JsonField>, key: Str) -> Option<Str> {
+    let assoc: Option<Json> = sasset_assoc(fields, key);
     let found: Option<Str> = None;
-    let done: bool = false;
-    let i: i64 = 0;
-    while i < len(fields) && !done {
-        if str_equal(fields[i].key, key) {
-            done = true;
-            match &fields[i].value {
-                Json::Text(s) => { found = Some(s); },
+    match assoc {
+        Some(j) => {
+            match j {
+                Json::Text(txt) => { found = Some(txt); },
                 _ => { found = None; },
             }
-        };
-        i = i + 1;
+        },
+        None => { found = None; },
     }
     return found;
 }
@@ -824,12 +822,35 @@ fn sasset_slot_index(prefix: string, index: i64) -> Str {
     return str_cat(sasset_s(prefix), sasset_int_to_str(index));
 }
 
+fn sasset_copy_opt_strs(v: &Option<Vec<Str>>) -> Option<Vec<Str>> {
+    return match v {
+        Some(cs) => { Some(sasset_copy_strs(&cs)) },
+        None => { None }
+    };
+}
+
+fn sasset_files_or_empty(v: &Option<Vec<Json>>) -> Vec<Json> {
+    return match v {
+        Some(f) => { sasset_copy_jsons(&f) },
+        None => { Vec::new() }
+    };
+}
+
+fn sasset_copy_tool_content(c: &MsgToolContent) -> MsgToolContent {
+    return match c {
+        MsgToolContent::ToolText(t) => { MsgToolContent::ToolText(sasset_str_copy(t)) },
+        MsgToolContent::ToolFile(f) => {
+            MsgToolContent::ToolFile(MsgToolFile {
+                uri: sasset_str_copy(f.uri),
+                mime: sasset_str_copy(f.mime),
+                name: copy_opt_str(&f.name),
+            })
+        }
+    };
+}
+
 fn sasset_copy_draft(d: &SassetDraft) -> SassetDraft {
-    let cands: Option<Vec<Str>> = None;
-    match &d.candidates {
-        Some(cs) => { cands = Some(sasset_copy_strs(&cs)); },
-        None => { cands = None; },
-    }
+    let cands: Option<Vec<Str>> = sasset_copy_opt_strs(&d.candidates);
     return SassetDraft {
         slot: d.slot,
         position: d.position,
@@ -1058,7 +1079,8 @@ fn sasset_attachments(windows: bool, metadata: &Option<Vec<JsonField>>, director
     }
     let index: i64 = 0;
     while index < len(listed) {
-        match &listed[index] {
+        let entry: Json = copy_json(&listed[index]);
+        match entry {
             Json::Obj(efields) => {
                 let name_o: Option<Str> = sasset_json_string(&efields, sasset_s("name"));
                 let mime_o: Option<Str> = sasset_json_string(&efields, sasset_s("mime"));
@@ -1169,10 +1191,10 @@ fn sasset_tokenize(line: Str) -> Vec<Str> {
 // remainder still names no asset mime.
 fn sasset_trim_token(token: Str) -> Str {
     let s: Str = token;
-    let go: bool = true;
-    while go {
+    let go_on: bool = true;
+    while go_on {
         if sasset_len(s) == 0 {
-            go = false;
+            go_on = false;
         } else {
             let last: i64 = sasset_byte(s, sasset_len(s) - 1);
             let punct: bool = false;
@@ -1180,7 +1202,7 @@ fn sasset_trim_token(token: Str) -> Str {
                 punct = true;
             };
             if !punct {
-                go = false;
+                go_on = false;
             } else {
                 let m: Option<Str> = sasset_asset_mime(s);
                 let has_mime: bool = false;
@@ -1189,7 +1211,7 @@ fn sasset_trim_token(token: Str) -> Str {
                     None => { has_mime = false; },
                 }
                 if has_mime {
-                    go = false;
+                    go_on = false;
                 } else {
                     s = sasset_sub(s, 0, sasset_len(s) - 1);
                 };
@@ -1382,13 +1404,11 @@ fn sasset_user_file_hash(uri_o: &Option<Str>, bytes_o: &Option<Str>) -> Option<S
 
 fn sasset_user_files(windows: bool, user: &MsgUser, directory: Str, out: &Vec<SassetDraft>) {
     let files: Vec<Json> = Vec::new();
-    match &user.files {
-        Some(f) => { files = sasset_copy_jsons(&f); },
-        None => { files = Vec::new(); },
-    }
+    files = sasset_files_or_empty(&user.files);
     let index: i64 = 0;
     while index < len(files) {
-        match &files[index] {
+        let fentry: Json = copy_json(&files[index]);
+        match fentry {
             Json::Obj(fields) => {
                 let mime_o: Option<Str> = sasset_json_string(&fields, sasset_s("mime"));
                 match mime_o {
@@ -1555,7 +1575,8 @@ fn sasset_read_candidates(direct: &Option<Str>) -> Option<Vec<Str>> {
 fn sasset_tool_files(windows: bool, directory: Str, id: Str, at: i64, source: Str, direct: Option<Str>, content: &Vec<MsgToolContent>, out: &Vec<SassetDraft>) {
     let index: i64 = 0;
     while index < len(content) {
-        match &content[index] {
+        let centry: MsgToolContent = sasset_copy_tool_content(&content[index]);
+        match centry {
             MsgToolContent::ToolFile(f) => {
                 let t: Option<Str> = sasset_asset_type(copy_opt_str(&f.name), f.mime);
                 match t {
@@ -1650,7 +1671,7 @@ fn sasset_tool_part_drafts(windows: bool, directory: Str, home: Option<Str>, com
     if sasset_is_generator(tool.name) { source = sasset_s("generated"); };
     let direct: Option<Str> = None;
     if str_equal(tool.name, sasset_s("read")) {
-        match &named {
+        match copy_opt_str(&named) {
             Some(p) => { direct = sasset_resolve_name(windows, directory, copy_opt_str(&home), p); },
             None => { direct = None; },
         }
@@ -1659,12 +1680,12 @@ fn sasset_tool_part_drafts(windows: bool, directory: Str, home: Option<Str>, com
     sasset_tool_files(windows, directory, tool.id, at, source, direct, &completed.content, out);
     let files_empty: bool = len(out) == before;
     if str_equal(tool.name, sasset_s("write")) {
-        match &named {
+        match copy_opt_str(&named) {
             Some(p) => { sasset_path_draft(windows, directory, copy_opt_str(&home), false, tool.id, at, len(completed.content), p, out); },
             None => { },
         }
     } else if str_equal(tool.name, sasset_s("read")) && files_empty {
-        match &named {
+        match copy_opt_str(&named) {
             Some(p) => { sasset_path_draft(windows, directory, copy_opt_str(&home), true, tool.id, at, len(completed.content), p, out); },
             None => { },
         }
@@ -1681,7 +1702,7 @@ fn sasset_assistant_drafts(windows: bool, directory: Str, home: Option<Str>, tex
         at = at + 1;
     }
     let completed_flag: bool = false;
-    match &asst.time_completed {
+    match copy_opt_i64(&asst.time_completed) {
         Some(x) => { completed_flag = true; },
         None => { completed_flag = false; },
     }
@@ -1761,7 +1782,7 @@ fn sasset_extract(users: &Vec<MsgUser>, assistants: &Vec<MsgAssistant>, syntheti
     let i: i64 = 0;
     while i < len(drafts) {
         let d: &SassetDraft = &drafts[i];
-        match &d.candidates {
+        match sasset_copy_opt_strs(&d.candidates) {
             Some(cs) => {
                 let kept: Vec<Str> = Vec::new();
                 let k: i64 = 0;
@@ -1775,7 +1796,7 @@ fn sasset_extract(users: &Vec<MsgUser>, assistants: &Vec<MsgAssistant>, syntheti
                     out.push(sasset_draft_with_candidates(d, Some(kept)));
                 } else {
                     let has_hash: bool = false;
-                    match &d.hash {
+                    match copy_opt_str(&d.hash) {
                         Some(x) => { has_hash = true; },
                         None => { has_hash = false; },
                     }

@@ -1,0 +1,588 @@
+extname|photo.png|.png
+extname|PHOTO.PNG|.png
+extname|noext|
+extname|.hidden|
+extname|a/b/c.txt|.txt
+extname|a\\b\\c.txt|.txt
+extname|a/b\\c.txt|.txt
+extname|a\\b/c|
+extname|dir.with.dot/file|
+extname|file.tar.gz|.gz
+extname||
+extname|x.|.
+extname|a/b/|
+extname|.png|
+extname|..png|.png
+extname|a..b|.b
+extname|C:\\a\\B.JPEG|.jpeg
+mime|x.png|image/png
+mime|x.PNG|image/png
+mime|x.jpg|image/jpeg
+mime|x.jpeg|image/jpeg
+mime|x.gif|image/gif
+mime|x.webp|image/webp
+mime|x.svg|image/svg+xml
+mime|x.avif|image/avif
+mime|x.bmp|image/bmp
+mime|x.ico|image/x-icon
+mime|x.tif|image/tiff
+mime|x.tiff|image/tiff
+mime|x.mp4|video/mp4
+mime|x.webm|video/webm
+mime|x.mov|video/quicktime
+mime|x.m4v|video/mp4
+mime|x.mp3|audio/mpeg
+mime|x.wav|audio/wav
+mime|x.ogg|audio/ogg
+mime|x.m4a|audio/mp4
+mime|x.flac|audio/flac
+mime|x.aac|audio/aac
+mime|x.pdf|application/pdf
+mime|x.doc|application/msword
+mime|x.docx|application/vnd.openxmlformats-officedocument.wordprocessingml.document
+mime|x.xls|application/vnd.ms-excel
+mime|x.xlsx|application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+mime|x.ppt|application/vnd.ms-powerpoint
+mime|x.pptx|application/vnd.openxmlformats-officedocument.presentationml.presentation
+mime|x.odt|application/vnd.oasis.opendocument.text
+mime|x.ods|application/vnd.oasis.opendocument.spreadsheet
+mime|x.odp|application/vnd.oasis.opendocument.presentation
+mime|x.rtf|application/rtf
+mime|x.csv|-
+mime|x.md|-
+mime|x.txt|-
+mime|x.json|-
+mime|x.zip|application/zip
+mime|x.html|-
+mime|x.htm|-
+mime|x.exe|-
+mime|noext|-
+mime|.png|-
+mime|x.png |-
+mime|dir/x.png|image/png
+mime|a.b.png|image/png
+mime|x.heic|image/heic
+mime|x.heif|image/heif
+mime|x.avi|video/x-msvideo
+mime|x.mkv|video/x-matroska
+mime|x.ogv|video/ogg
+mime|x.aif|audio/aiff
+mime|x.caf|audio/x-caf
+mime|x.oga|audio/ogg
+mime|x.opus|audio/ogg
+mime|x.weba|audio/webm
+mime|x.epub|application/epub+zip
+mime|x.key|application/vnd.apple.keynote
+mime|x.numbers|application/vnd.apple.numbers
+mime|x.pages|application/vnd.apple.pages
+atype|image/png|-|image
+atype|IMAGE/PNG|-|image
+atype| image/png |-|image
+atype|\timage/png\n|-|image
+atype|\x0cimage/png|-|image
+atype|\x0bimage/png|-|-
+atype|video/mp4|-|video
+atype|audio/mpeg|-|audio
+atype|application/pdf|-|document
+atype|application/json|-|-
+atype|application/zip|-|document
+atype|application/octet-stream|-|-
+atype|application/octet-stream|x.png|image
+atype|application/octet-stream|x.pdf|document
+atype|application/octet-stream|x.bin|-
+atype|application/octet-stream|x.txt|-
+atype|text/plain|-|-
+atype|text/plain|x.png|-
+atype||-|-
+atype||x.png|image
+atype||x.zip|document
+atype|   |x.mp4|video
+atype|image/png; charset=binary|-|image
+atype|application/pdf;name=x|-|document
+atype|;image/png|-|-
+atype|;image/png|x.gif|image
+atype|application/rtf|-|document
+atype|application/x-iwork-keynote-sffkey|-|document
+atype|application/vnd.ms-excel|-|document
+atype|application/x-unknown|-|-
+atype|image/|-|image
+atype|image|-|-
+atype|application/octet-stream |x.png|image
+atype|APPLICATION/PDF|-|document
+atype|text/csv|-|-
+atype|application/vnd.openxmlformats-officedocument.wordprocessingml.document|-|document
+atype|text/rtf|-|document
+atype|application/epub+zip|-|document
+atype|application/x-zip-compressed|-|document
+atype|application/vnd.apple.pages|-|document
+atype|application/vnd.apple.keynote|-|document
+atype|video/x-msvideo|-|video
+atype|audio/x-caf|-|audio
+atype||x.epub|document
+atype|application/octet-stream|x.pages|document
+netpath|//srv/share|1
+netpath|\\\\srv\\share|1
+netpath|/\\srv|1
+netpath|\\/srv|1
+netpath|/srv|0
+netpath|srv|0
+netpath|/|0
+netpath||0
+netpath|//|1
+netpath|a//b|0
+windir|C:\\work|1
+windir|C:/work|1
+windir|c:\\|1
+windir|/work|0
+windir|\\\\srv\\share|1
+windir|work|0
+windir|C:|0
+windir|1:\\x|0
+windir||0
+windir|//srv/share|1
+abs|1|C:\\x|1
+abs|1|C:/x|1
+abs|1|\\x|1
+abs|1|/x|1
+abs|1|\\\\srv\\x|1
+abs|1|x\\y|0
+abs|1|C:x|0
+abs|1||0
+abs|0|/x|1
+abs|0|x/y|0
+abs|0|\\x|0
+abs|0||0
+abs|0|//srv|1
+resolve|0|/a/b|c.txt|/a/b/c.txt
+resolve|0|/a/b/|c.txt|/a/b/c.txt
+resolve|0|/a/b|/c/d.txt|/c/d.txt
+resolve|0|/a/b|../c.txt|/a/c.txt
+resolve|0|/a/b|../../c.txt|/c.txt
+resolve|0|/a/b|../../../c.txt|/c.txt
+resolve|0|/a/b|./c/./d.txt|/a/b/c/d.txt
+resolve|0|/a/b|c//d.txt|/a/b/c/d.txt
+resolve|0||c.txt|c.txt
+resolve|0|rel/dir|c.txt|rel/dir/c.txt
+resolve|0|/a/b||/a/b
+resolve|0|/|x.txt|/x.txt
+resolve|0|/a/b|..|/a
+resolve|0|/a/b|../..|/
+resolve|0|a|..|
+resolve|0|/a/b|c\\d.txt|/a/b/c\\d.txt
+resolve|0|/a/b|.|/a/b
+resolve|0|/a|b/../c|/a/c
+resolve|0||/abs/x|/abs/x
+resolve|0|/a/b|x/../../y|/a/y
+resolve|1|C:\\work|a\\b.txt|C:\\work\\a\\b.txt
+resolve|1|C:\\work|a/b.txt|C:\\work\\a\\b.txt
+resolve|1|C:\\work|D:\\x.txt|D:\\x.txt
+resolve|1||C:foo|C:\\oo
+resolve|1|C:\\work|..\\x.txt|C:\\x.txt
+resolve|1|\\\\srv\\share|a.txt|\\\\srv\\share\\a.txt
+resolve|1|\\\\srv\\share|..\\..\\x|\\\\x
+resolve|1|C:\\work|\\rooted.txt|\\rooted.txt
+resolve|1|C:\\work|//srv/share/x|\\\\srv\\share\\x
+resolve|1|C:/work|a.txt|C:\\work\\a.txt
+resolve|1||C:\\x|C:\\x
+resolve|1|C:\\work||C:\\work
+resolve|0|/a/b|C:\\x|/a/b/C:\\x
+relative|0|/a/b|/a/b|.
+relative|0|/a/b|/a/b/c.txt|c.txt
+relative|0|/a/b|/a/c.txt|..//a/c.txt
+relative|0|/a/b|c.txt|c.txt
+relative|0|/a/b|../c.txt|..//a/c.txt
+relative|1|C:\\a|C:\\a\\b.txt|b.txt
+relative|1|C:\\a|D:\\b.txt|..\\D:\\b.txt
+relative|0|/|/x|..//x
+relative|0|/a/b/|/a/b|.
+pct|hello|68656c6c6f
+pct|a%20b|612062
+pct|%41%42|4142
+pct|%4a|4a
+pct|%4A|4a
+pct|%|-
+pct|%4|-
+pct|%zz|-
+pct|%4z|-
+pct|100%|-
+pct|%00|00
+pct|%ff|ff
+pct|a+b|612b62
+pct|%2|-
+pct|%25|25
+pct||
+furl|file:///a/b.txt|/a/b.txt
+furl|file:/a/b.txt|/a/b.txt
+furl|file:a/b.txt|a/b.txt
+furl|file://localhost/a.txt|/a.txt
+furl|file://LOCALHOST/a.txt|/a.txt
+furl|file://host/a.txt|-
+furl|file:///C:/a.txt|C:/a.txt
+furl|file:///c:/a.txt|c:/a.txt
+furl|file:///a%20b.txt|/a b.txt
+furl|file:///a%zz.txt|-
+furl|file:///a.txt#frag|-
+furl|FILE:///a.txt|/a.txt
+furl|filex:///a.txt|-
+furl|file:////evil/share/x|//evil/share/x
+furl|file://localhost|-
+furl|file://|-
+furl|file:|
+furl|http://x/a|-
+furl|file:///a%2Fb.txt|/a/b.txt
+furl|file://localhost:80/a|-
+furl|file:///C:a.txt|C:a.txt
+furl|file:///1:/a|/1:/a
+local|0|file:///a/b.txt|/x|/a/b.txt
+local|0|file:relative.txt|/x/y|/x/y/relative.txt
+local|1|file:///C:/a.txt|D:\\w|C:\\a.txt
+local|0|https://x/a|/x|-
+local|1|file:a\\b.txt|C:\\w|C:\\w\\a\\b.txt
+local|0|file:///a/../b.txt|/x|/b.txt
+b64|QUJD|414243
+b64|QQ==|41
+b64|QUI=|4142
+b64|QQ|41
+b64||
+b64|Q Q\nJ D|410243
+b64|Q!U@J#D|414243
+b64|====|
+b64|QUJDRA==|41424344
+b64|/w==|ff
+b64|+w==|fb
+b64|QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD|414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243414243
+b64|QQQQ|410410
+b64|Q|
+b64|QUJDREVG|414243444546
+sha||e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+sha|abc|ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+sha|ABC|b5d4045c3f466fa91fe2cc6abe79232a1a57cdf104f7a26e716e0a1e2789df78
+sha|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3
+sha|\x00\xff|06eb7d6a69ee19e5fbdf749018d3d2abfa04bcbd1365db312eb86dc7169389b8
+splitcs|a, b, c|3|a;b;c
+splitcs|a,b|1|a,b
+splitcs||1|
+splitcs|a, |2|a;
+splitcs|, a|2|;a
+splitcs|a,  b|2|a; b
+splitcs|a , b|2|a ;b
+splitcs|, |2|;
+findsub|hello|ll|0|2
+findsub|hello|ll|3|-1
+findsub|hello||0|0
+findsub|hello||5|5
+findsub|hello||6|-1
+findsub|aaaa|aa|1|1
+findsub|abc|abcd|0|-1
+findsub||a|0|-1
+findsub|abc|c|2|2
+findsub|abc|c|3|-1
+jsonstr|a|1
+jsonstr|b|-
+jsonstr|c|-
+jsonstr|b|x
+jsonstr|a|-
+jsonstr|a|-
+gen1 n=1
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.png]|-
+gen2 n=2
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.png]|-
+d|generated:1|1|generated|image|image/jpeg|-|-|-|-|[/tmp/b.jpg]|-
+gen3 n=0
+gen4 n=1
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.bin]|-
+gen5 n=1
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.pdf]|-
+gen6 n=1
+d|generated:0|0|generated|video|video/mp4|-|-|-|-|[/tmp/a.mp4]|-
+gen7 n=1
+d|generated:0|0|generated|video|video/mp4|-|-|-|-|[/tmp/v.mp4]|-
+gen8 n=0
+gen9 n=1
+d|generated:0|0|generated|video|video/quicktime|-|-|-|-|[/tmp/v.mov]|-
+gen10 n=1
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.png]|-
+gen11 n=0
+gen12 n=1
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a (x).png]|-
+gen13 n=1
+d|generated:0|0|generated|image|image/png|-|-|-|-|[C:\\pics\\a.png]|-
+gen14 n=0
+gen15 n=0
+gen16 n=0
+gen17 n=1
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.png]|-
+gen18 n=0
+gen19 n=1
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.png]|-
+gen20 n=1
+d|generated:0|0|generated|video|video/mp4|-|-|-|-|[/tmp/v.mp4]|-
+gen21 n=2
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.png]|-
+d|generated:1|1|generated|image|image/gif|-|-|-|-|[/tmp/b.gif]|-
+gen22 n=1
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.png]|-
+gen23 n=0
+gen24 n=0
+gen25 n=1
+d|generated:0|0|generated|video|video/mp4|-|-|-|-|[/tmp/a.png (m)]|-
+gen26 n=2
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.png]|-
+d|generated:1|1|generated|image|image/png|-|-|-|-|[/tmp/b.png]|-
+gen27 n=1
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.zip]|-
+gen28 n=1
+d|generated:0|0|generated|audio|audio/mpeg|-|-|-|-|[/tmp/v.mp3]|-
+att1 n=1
+d|attachment:0|1000000|user|image|image/png|a.png|-|-|-|[/work/a.png]|-
+att2 n=1
+d|attachment:0|1000000|user|document|application/pdf|doc.pdf|-|-|-|[/work/docs/doc.pdf]|-
+att3 n=0
+att4 n=1
+d|attachment:0|1000000|user|document|application/rtf|notes.rtf|-|-|-|[/work/notes.rtf]|-
+att5 n=1
+d|attachment:0|1000000|user|image|image/svg+xml|icon.svg|-|-|-|[/work/icon.svg]|-
+att6 n=0
+att7 n=2
+d|attachment:0|1000000|user|image|image/png|a.png|-|-|-|[/work/a.png]|-
+d|attachment:2|1000002|user|image|image/jpeg|b.jpg|-|-|-|[/work/b.jpg]|-
+att8 n=0
+att9 n=0
+att10 n=0
+att11 n=0
+att12 n=1
+d|attachment:0|1000000|user|image|image/png|a.png|-|-|-|[C:\\work\\sub\\a.png]|-
+att13 n=1
+d|attachment:0|1000000|user|image|application/octet-stream|a.png|-|-|-|[/work/a.png]|-
+att14 n=0
+att15 n=1
+d|attachment:0|1000000|user|image|image/png|a.png|-|-|-|[/work/a.png]|-
+att16 n=1
+d|attachment:0|1000000|user|image|IMAGE/PNG|a.png|-|-|-|[/work/a.png]|-
+att17 n=1
+d|attachment:0|1000000|user|image| image/png ; x|a.png|-|-|-|[/work/a.png]|-
+men1 texts=1
+men1|0|1
+m|/tmp/a.png|image/png|[/tmp/a.png]
+men2 texts=1
+men2|0|2
+m|a.png|image/png|[/work/a.png]
+m|b.jpg|image/jpeg|[/work/b.jpg]
+men3 texts=1
+men3|0|1
+m|code/a.png|image/png|[/work/code/a.png]
+men4 texts=1
+men4|0|1
+m|a.png|image/png|[/work/a.png]
+men5 texts=1
+men5|0|1
+m|a.png|image/png|[/work/a.png]
+men6 texts=1
+men6|0|2
+m|a.png|image/png|[/work/a.png]
+m|b.jpg|image/jpeg|[/work/b.jpg]
+men7 texts=1
+men7|0|1
+m|a.png|image/png|[/work/a.png]
+men8 texts=1
+men8|0|0
+men9 texts=1
+men9|0|0
+men10 texts=1
+men10|0|0
+men11 texts=1
+men11|0|0
+men12 texts=1
+men12|0|0
+men13 texts=1
+men13|0|1
+m|file:///tmp/a.png|image/png|[/tmp/a.png]
+men14 texts=1
+men14|0|1
+m|~/a.png|image/png|[/home/u/a.png]
+men15 texts=1
+men15|0|0
+men16 texts=1
+men16|0|0
+men17 texts=1
+men17|0|0
+men18 texts=1
+men18|0|1
+m|b.png|image/png|[/work/b.png]
+men19 texts=1
+men19|0|1
+m|C:\\pics\\a.png|image/png|[C:\\pics\\a.png]
+men20 texts=1
+men20|0|0
+men21 texts=1
+men21|0|1
+m|a.png|image/png|[/work/a.png]
+men22 texts=1
+men22|0|1
+m|a.png|image/png|[/work/a.png]
+men23 texts=1
+men23|0|1
+m|a.png|image/png|[/work/a.png]
+men24 texts=1
+men24|0|1
+m|a.png|image/png|[/work/a.png]
+men25 texts=1
+men25|0|2
+m|a.png|image/png|[/work/a.png]
+m|b.jpg|image/jpeg|[/work/b.jpg]
+men26 texts=1
+men26|0|1
+m|a.png b.jpg|image/jpeg|[/work/a.png b.jpg]
+men27 texts=1
+men27|0|1
+m|a.png|image/png|[/work/a.png]
+men28 texts=1
+men28|0|1
+m|a.png|image/png|[/work/a.png]
+men29 texts=1
+men29|0|1
+m|x=a.png|image/png|[/work/x=a.png]
+men30 texts=1
+men30|0|1
+m|a.png\rb.jpg|image/jpeg|[/work/a.png\rb.jpg]
+men31 texts=1
+men31|0|1
+m|a.PNG|image/png|[/work/a.PNG]
+men32 texts=2
+men32|0|1
+m|a.png|image/png|[/work/a.png]
+men32|1|1
+m|b.jpg|image/jpeg|[/work/b.jpg]
+men33 texts=1
+men33|0|0
+men34 texts=1
+men34|0|0
+men35 texts=1
+men35|0|0
+men36 texts=1
+men36|0|1
+m|./a.png|image/png|[/work/a.png]
+men37 texts=1
+men37|0|1
+m|../a.png|image/png|[/a.png]
+men38 texts=1
+men38|0|0
+men39 texts=1
+men39|0|1
+m|unclosed a.png|image/png|[/work/unclosed a.png]
+men40 texts=1
+men40|0|1
+m|a.png|image/png|[/work/a.png]
+q1 n=0
+q2 n=1
+d|file:0|0|user|image|image/png|a.png|-|b5d4045c3f466fa91fe2cc6abe79232a1a57cdf104f7a26e716e0a1e2789df78|3|-|-
+q3 n=1
+d|file:0|0|user|image|image/png|a.png|-|-|-|[/tmp/a.png]|-
+q4 n=1
+d|file:0|0|user|image|image/png|-|-|abcdef|-|-|-
+q5 n=1
+d|file:0|0|user|image|image/png|-|-|-|3|-|-
+q6 n=1
+d|file:0|0|user|image|image/png|-|-|559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd|1|-|-
+q7 n=0
+q8 n=1
+d|file:0|0|user|image|application/octet-stream|a.png|-|b5d4045c3f466fa91fe2cc6abe79232a1a57cdf104f7a26e716e0a1e2789df78|3|-|-
+q9 n=1
+d|file:1|1|user|image|image/png|a.png|-|b5d4045c3f466fa91fe2cc6abe79232a1a57cdf104f7a26e716e0a1e2789df78|3|-|-
+q10 n=0
+q11 n=1
+d|file:0|0|user|image|image/png|-|-|-|-|-|-
+q12 n=1
+d|file:0|0|user|image|image/png|-|-|-|-|-|-
+q13 n=1
+d|file:0|0|user|image|image/png|-|-|xyz|3|-|-
+q14 n=2
+d|file:0|0|user|image|image/png|a.png|-|b5d4045c3f466fa91fe2cc6abe79232a1a57cdf104f7a26e716e0a1e2789df78|3|-|-
+d|attachment:0|1000000|user|image|image/jpeg|b.jpg|-|-|-|[/work/b.jpg]|-
+q15 n=0
+q16 n=1
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.png]|-
+q17 n=0
+q18 n=1
+d|text:0:0|0|reply|image|image/png|-|-|-|-|[/work/a.png]|a.png
+q19 n=0
+q20 n=1
+d|tool:t1:0|0|tool|image|image/png|a.png|t1|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|-|[/work/a.png]|-
+q21 n=1
+d|read:t1|1|tool|document|application/pdf|-|t1|-|-|[/work/doc.pdf]|-
+q22 n=0
+q23 n=1
+d|written:t1|0|written|image|image/png|-|t1|-|-|[/work/a.png]|-
+q24 n=2
+d|tool:t1:0|0|tool|image|image/png|a.png|t1|b5d4045c3f466fa91fe2cc6abe79232a1a57cdf104f7a26e716e0a1e2789df78|3|-|-
+d|written:t1|1|written|image|image/png|-|t1|-|-|[/work/b.png]|-
+q25 n=1
+d|tool:t1:0|0|generated|image|image/png|-|t1|b5d4045c3f466fa91fe2cc6abe79232a1a57cdf104f7a26e716e0a1e2789df78|3|-|-
+q26 n=1
+d|tool:t1:0|0|tool|image|image/png|a.png|t1|-|-|[/tmp/a.png]|-
+q27 n=1
+d|read:t1|1|tool|document|application/pdf|-|t1|-|-|[/work/doc.pdf]|-
+q28 n=0
+q29 n=3
+d|written:t1|1000000|written|image|image/png|-|t1|-|-|[/work/w.png]|-
+d|text:0:0|0|reply|image|image/png|-|-|-|-|[/work/a.png]|a.png
+d|text:1:0|2000000|reply|image|image/jpeg|-|-|-|-|[/work/b.jpg]|b.jpg
+q30 n=1
+d|text:0:0|1000000|reply|image|image/jpeg|-|-|-|-|[/work/b.jpg]|b.jpg
+q31 n=1
+d|written:t1|0|written|image|image/png|-|t1|-|-|[/work/a.png]|-
+q32 n=1
+d|written:t1|0|written|image|image/png|-|t1|-|-|[/work/a.png]|-
+q33 n=1
+d|written:t1|0|written|image|image/png|-|t1|-|-|[/work/a.png]|-
+q34 n=1
+d|read:t1|0|tool|document|application/pdf|-|t1|-|-|[/home/u/doc.pdf]|-
+q35 n=0
+q36 n=0
+q37 n=1
+d|read:t1|0|tool|document|application/pdf|-|t1|-|-|[C:\\doc.pdf]|-
+q38 n=1
+d|read:t1|1|tool|document|application/pdf|-|t1|-|-|[/work/doc.pdf]|-
+q39 n=1
+d|written:t1|1|written|image|image/png|-|t1|-|-|[/work/a.png]|-
+q40 n=0
+q41 n=0
+q42 n=0
+q43 n=0
+q44 n=0
+q45 n=0
+q46 n=1
+d|file:0|0|user|image|image/png|a.png|-|1be62b059e8ac368407f102a71e4d7c092f72031720182c09756233cd0006706|3000|-|-
+q47 n=1
+d|file:0|0|user|image|image/png|a.png|-|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|0|-|-
+q48 n=1
+d|tool:t1:0|0|tool|image|image/png|a.png|t1|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|-|-|-
+q49 n=2
+d|written:t1|0|written|image|image/png|-|t1|-|-|[/work/a.png]|-
+d|written:t2|1000000|written|image|image/jpeg|-|t2|-|-|[/work/b.jpg]|-
+q50 n=1
+d|tool:t1:0|0|generated|video|video/mp4|-|t1|b5d4045c3f466fa91fe2cc6abe79232a1a57cdf104f7a26e716e0a1e2789df78|3|-|-
+q51 n=1
+d|file:0|0|user|image|image/png|-|-|-|-|[/work/relative.png]|-
+q52 n=1
+d|generated:0|0|generated|video|video/mp4|-|-|-|-|[/tmp/v.mp4]|-
+r1 n=1
+d|file:0|0|user|image|image/png|a.png|-|b5d4045c3f466fa91fe2cc6abe79232a1a57cdf104f7a26e716e0a1e2789df78|3|-|-
+r2 n=1
+d|file:0|0|user|image|image/png|a.png|-|-|-|[/tmp/a.png]|-
+r3 n=1
+d|generated:0|0|generated|image|image/png|-|-|-|-|[/tmp/a.png]|-
+r4 n=0
+r5 n=1
+d|attachment:0|1000000|user|image|image/png|a.png|-|-|-|[\\\\srv\\share\\sub\\a.png]|-
+r6 n=1
+d|tool:t1:0|0|tool|image|image/png|a.png|t1|cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc|-|-|-
+r7 n=1
+d|text:0:0|0|reply|image|image/png|-|-|-|-|[\\\\srv\\share\\a.png]|a.png
+r8 n=1
+d|file:0|0|user|image|image/png|-|-|-|-|-|-
+r9 n=1
+d|attachment:0|1000000|user|image|image/png|a.png|-|-|-|[/etc/a.png]|-
+r10 n=1
+d|attachment:0|1000000|user|image|image/png|a.png|-|-|-|[D:\\a.png]|-
+done

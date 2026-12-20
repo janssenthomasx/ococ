@@ -3,6 +3,13 @@
 // fixed and never rendered.
 @import "../src/session_asset.sla";
 
+// sla string literals have no \x escape; build raw bytes.
+fn hs_byte_str(b: i64) -> Str {
+    let v: Vec<u8> = Vec::new();
+    v.push(b as u8);
+    return str_from_vec(v);
+}
+
 fn hs_hexdigit(n: i64) -> i64 {
     if n < 10 { return 48 + n; };
     return 97 + n - 10;
@@ -237,16 +244,18 @@ fn hs_att(tag: string, w: i64, meta: &Option<Vec<JsonField>>, dir: Str) {
 }
 
 fn hs_mentioned(tag: string, w: i64, texts: &Vec<Str>, dir: Str, home: Option<Str>) {
+    let tag_str: Str = sasset_s(tag);
     let res: Vec<Vec<SassetMention>> = sasset_mentioned_assets(w == 1, texts, dir, home);
-    str_println(str_cat(str_cat(sasset_s(tag), sasset_s(" texts=")), sasset_int_to_str(len(res))));
+    str_println(str_cat(str_cat(tag_str, sasset_s(" texts=")), sasset_int_to_str(len(res))));
     let ti: i64 = 0;
     while ti < len(res) {
         let inner: &Vec<SassetMention> = &res[ti];
-        str_println(hs_line3(sasset_s(tag), sasset_int_to_str(ti), sasset_int_to_str(len(inner))));
+        str_println(hs_line3(tag_str, sasset_int_to_str(ti), sasset_int_to_str(len(inner))));
         let i: i64 = 0;
         while i < len(inner) {
             let m: &SassetMention = &inner[i];
-            str_println(hs_line4(sasset_s("m"), hs_esc(m.text), hs_esc(m.mime), hs_cands(&Some(sasset_copy_strs(&m.candidates)))));
+            let mcands: Option<Vec<Str>> = Some(sasset_copy_strs(&m.candidates));
+            str_println(hs_line4(sasset_s("m"), hs_esc(m.text), hs_esc(m.mime), hs_cands(&mcands)));
             i = i + 1;
         }
         ti = ti + 1;
@@ -345,14 +354,18 @@ fn hs_base(meta: Option<Vec<JsonField>>) -> MsgBase {
     return MsgBase { id: str_empty(), metadata: meta, time_created: 0 };
 }
 
-fn hs_user(users: &Vec<MsgUser>, files: Option<Vec<Json>>, meta: Option<Vec<JsonField>>) -> MsgMessage {
-    users.push(MsgUser {
+fn hs_mk_user(files: Option<Vec<Json>>, meta: Option<Vec<JsonField>>) -> MsgUser {
+    return MsgUser {
         base: hs_base(meta),
         text: sasset_s("hi"),
         files: files,
         agents: None,
         skills: None,
-    });
+    };
+}
+
+fn hs_user(users: &Vec<MsgUser>, files: Option<Vec<Json>>, meta: Option<Vec<JsonField>>) -> MsgMessage {
+    users.push(hs_mk_user(files, meta));
     return MsgMessage { kind: 0, index: len(users) - 1 };
 }
 
@@ -546,8 +559,8 @@ fn main() {
     hs_atype(sasset_s("IMAGE/PNG"), None);
     hs_atype(sasset_s(" image/png "), None);
     hs_atype(sasset_s("\timage/png\n"), None);
-    hs_atype(sasset_s("\x0cimage/png"), None);
-    hs_atype(sasset_s("\x0bimage/png"), None);
+    hs_atype(str_cat(hs_byte_str(12), sasset_s("image/png")), None);
+    hs_atype(str_cat(hs_byte_str(11), sasset_s("image/png")), None);
     hs_atype(sasset_s("video/mp4"), None);
     hs_atype(sasset_s("audio/mpeg"), None);
     hs_atype(sasset_s("application/pdf"), None);
@@ -587,6 +600,10 @@ fn main() {
     hs_atype(sasset_s("audio/x-caf"), None);
     hs_atype(sasset_s(""), Some(sasset_s("x.epub")));
     hs_atype(sasset_s("application/octet-stream"), Some(sasset_s("x.pages")));
+    hs_main_b();
+}
+
+fn hs_main_b() {
     // ---- network_path / is_windows_directory / is_absolute ----
     hs_netpath(sasset_s("//srv/share"));
     hs_netpath(sasset_s("\\\\srv\\share"));
@@ -711,6 +728,10 @@ fn main() {
     hs_local(0, sasset_s("https://x/a"), sasset_s("/x"));
     hs_local(1, sasset_s("file:a\\b.txt"), sasset_s("C:\\w"));
     hs_local(0, sasset_s("file:///a/../b.txt"), sasset_s("/x"));
+    hs_main_c();
+}
+
+fn hs_main_c() {
     // ---- base64_decode ----
     hs_b64(sasset_s("QUJD"));
     hs_b64(sasset_s("QQ=="));
@@ -768,6 +789,10 @@ fn main() {
     hs_jsonstr(&f3, sasset_s("a"));
     let f4: Vec<JsonField> = Vec::new();
     hs_jsonstr(&f4, sasset_s("a"));
+    hs_main_d();
+}
+
+fn hs_main_d() {
     // ---- generated ----
     let gm: Option<Vec<JsonField>> = hs_gen_meta("generate_image", "completed");
     let gv: Option<Vec<JsonField>> = hs_gen_meta("generate_video", "completed");
@@ -843,6 +868,10 @@ fn main() {
     hs_att("att16", 0, &am16, sasset_s("/work"));
     let am17: Option<Vec<JsonField>> = hs_att_meta(hs_jsons1(hs_att_item("a.png", " image/png ; x", "a.png")));
     hs_att("att17", 0, &am17, sasset_s("/work"));
+    hs_main_d2(hs_meta_copy(&gm), hs_meta_copy(&gv));
+}
+
+fn hs_main_d2(gm: Option<Vec<JsonField>>, gv: Option<Vec<JsonField>>) {
     // ---- mentioned_assets ----
     let mt1: Vec<Str> = Vec::new();
     mt1.push(sasset_s("see /tmp/a.png please"));
@@ -961,6 +990,10 @@ fn main() {
     let mt40: Vec<Str> = Vec::new();
     mt40.push(sasset_s("``a.png``"));
     hs_mentioned("men40", 0, &mt40, sasset_s("/work"), None);
+    hs_main_e(hs_meta_copy(&gm), hs_meta_copy(&gv));
+}
+
+fn hs_main_e(gm: Option<Vec<JsonField>>, gv: Option<Vec<JsonField>>) {
     // ---- drafts_of ----
     let users: Vec<MsgUser> = Vec::new();
     let assistants: Vec<MsgAssistant> = Vec::new();
@@ -984,6 +1017,10 @@ fn main() {
     let u6f: Json = hs_jobj(hs_fields2(hs_field("mime", hs_js("image/png")), hs_field("data", hs_js("QQ=="))));
     let u6: MsgMessage = hs_user(&users, Some(hs_jsons1(u6f)), None);
     hs_drafts("q6", &users, &assistants, &synthetics, &texts, &tools, &completeds, u6, sasset_s("/work"), hs_home());
+    hs_main_e1a(&users, &assistants, &synthetics, &texts, &tools, &completeds, hs_meta_copy(&gm), hs_meta_copy(&gv));
+}
+
+fn hs_main_e1a(users: &Vec<MsgUser>, assistants: &Vec<MsgAssistant>, synthetics: &Vec<MsgSystem>, texts: &Vec<MsgTextPart>, tools: &Vec<MsgToolPart>, completeds: &Vec<MsgCompleted>, gm: Option<Vec<JsonField>>, gv: Option<Vec<JsonField>>) {
     let u7f: Json = hs_jobj(hs_fields3(hs_field("mime", hs_js("text/plain")), hs_field("name", hs_js("a.txt")), hs_field("data", hs_js("QUJD"))));
     let u7: MsgMessage = hs_user(&users, Some(hs_jsons1(u7f)), None);
     hs_drafts("q7", &users, &assistants, &synthetics, &texts, &tools, &completeds, u7, sasset_s("/work"), hs_home());
@@ -1005,6 +1042,10 @@ fn main() {
     let u13f: Json = hs_jobj(hs_fields3(hs_field("mime", hs_js("image/png")), hs_field("uri", hs_js("media:xyz")), hs_field("data", hs_js("QUJD"))));
     let u13: MsgMessage = hs_user(&users, Some(hs_jsons1(u13f)), None);
     hs_drafts("q13", &users, &assistants, &synthetics, &texts, &tools, &completeds, u13, sasset_s("/work"), hs_home());
+    hs_main_e1b(&users, &assistants, &synthetics, &texts, &tools, &completeds, hs_meta_copy(&gm), hs_meta_copy(&gv));
+}
+
+fn hs_main_e1b(users: &Vec<MsgUser>, assistants: &Vec<MsgAssistant>, synthetics: &Vec<MsgSystem>, texts: &Vec<MsgTextPart>, tools: &Vec<MsgToolPart>, completeds: &Vec<MsgCompleted>, gm: Option<Vec<JsonField>>, gv: Option<Vec<JsonField>>) {
     let u14: MsgMessage = hs_user(&users, Some(hs_jsons1(hs_png_file())), hs_att_meta(hs_jsons1(hs_att_item("b.jpg", "image/jpeg", "b.jpg"))));
     hs_drafts("q14", &users, &assistants, &synthetics, &texts, &tools, &completeds, u14, sasset_s("/work"), hs_home());
     let u15files: Vec<Json> = Vec::new();
@@ -1042,6 +1083,10 @@ fn main() {
     let a26: i64 = hs_asst(&assistants, Some(100));
     hs_add_tool(&tools, &completeds, &assistants, a26, "t1", "read", hs_input1("path", hs_js("/work/a.png")), hs_contents1(hs_tfile(sasset_s("file:///tmp/a.png"), "image/png", Some(sasset_s("a.png")))));
     hs_drafts("q26", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a26 }, sasset_s("/work"), hs_home());
+    hs_main_e2(&users, &assistants, &synthetics, &texts, &tools, &completeds, hs_meta_copy(&gm), hs_meta_copy(&gv));
+}
+
+fn hs_main_e2(users: &Vec<MsgUser>, assistants: &Vec<MsgAssistant>, synthetics: &Vec<MsgSystem>, texts: &Vec<MsgTextPart>, tools: &Vec<MsgToolPart>, completeds: &Vec<MsgCompleted>, gm: Option<Vec<JsonField>>, gv: Option<Vec<JsonField>>) {
     let a27: i64 = hs_asst(&assistants, Some(100));
     hs_add_tool(&tools, &completeds, &assistants, a27, "t1", "read", hs_input1("path", hs_js("/work/doc.pdf")), hs_contents1(hs_tfile(sasset_s("https://x/a.png"), "image/png", Some(sasset_s("a.png")))));
     hs_drafts("q27", &users, &assistants, &synthetics, &texts, &tools, &completeds, MsgMessage { kind: 1, index: a27 }, sasset_s("/work"), hs_home());

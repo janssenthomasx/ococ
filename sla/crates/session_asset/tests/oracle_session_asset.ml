@@ -55,8 +55,8 @@ let print_drafts tag ds =
 
 (* ---- Message builders (fixed ids/times) ---- *)
 
-let mk_base ?(metadata = None) () =
-  Message.base ~id:"m1" ~metadata ~time_created:0L ()
+let mk_base ?(metadata : (string * Message.json) list option = None) () =
+  Message.base ~id:"m1" ?metadata ~time_created:0L ()
 
 let mk_user ?(files = None) ?(metadata = None) () : Message.t =
   Message.User
