@@ -165,4 +165,5 @@ members = [
     "provider_gemini",
     "config",
     "tui_themes",
+    "message_json",
 ]

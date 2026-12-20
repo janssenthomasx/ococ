@@ -1,0 +1,1230 @@
+// Differential harness for message_json: mirrors
+// oracle_message_json.ml (real lib/message.ml +
+// lib/message_json.ml).
+@import "../src/message_json.sla";
+
+fn h_print(label: Str, value: Str) {
+    str_println(str_cat(str_cat(label, mj_s("=")), value));
+}
+
+fn h_label(prefix: string, i: i64) -> Str {
+    return str_cat(mj_s(prefix), mj_i64_str(i));
+}
+
+fn h_raw(i: i64, input: Str) {
+    let label: Str = h_label("raw", i);
+    match mj_json_of_string(input) {
+        Ok(v) => {
+            h_print(label, str_cat(mj_s("ok:"), mj_json_to_string(v)));
+        },
+        Err(e) => {
+            h_print(label, str_cat(mj_s("err:"), e));
+        }
+    }
+}
+
+fn h_msg(pool: &MjPool, i: i64, input: Str) {
+    let label: Str = h_label("msg", i);
+    match mj_of_string(input, pool) {
+        Ok(idx) => {
+            let s: Str = mj_to_string(pool, idx);
+            h_print(label, str_cat(mj_s("ok:"), s));
+            match mj_of_string(s, pool) {
+                Ok(idx2) => {
+                    h_print(str_cat(label, mj_s(".rt")),
+                        str_cat(mj_s("ok:"), mj_to_string(pool, idx2)));
+                },
+                Err(e) => {
+                    h_print(str_cat(label, mj_s(".rt")),
+                        str_cat(mj_s("err:"), e));
+                }
+            }
+        },
+        Err(e) => {
+            h_print(label, str_cat(mj_s("err:"), e));
+        }
+    }
+}
+
+fn h_sub_result(label: Str, result: Result<Str, Str>) {
+    match result {
+        Ok(s) => { h_print(label, str_cat(mj_s("ok:"), s)); },
+        Err(e) => { h_print(label, str_cat(mj_s("err:"), e)); }
+    }
+}
+
+fn h_sub(pool: &MjPool, section: string, i: i64, input: Str) {
+    let sec: Str = mj_s(section);
+    let label: Str = str_cat(
+        str_cat(mj_s("sub."), sec), mj_i64_str(i));
+    let value: Json = match mj_json_of_string(input) {
+        Ok(v) => { v },
+        Err(e) => {
+            h_print(label, str_cat(mj_s("parse-err:"), e));
+            return;
+        }
+    };
+    if mj_eq(sec, "model") {
+        match mj_model_ref_of_json(value) {
+            Ok(r) => {
+                h_sub_result(label,
+                    Ok(mj_json_to_string(mj_model_ref_to_json(&r))));
+            },
+            Err(e) => { h_sub_result(label, Err(e)); }
+        }
+    } else if mj_eq(sec, "error") {
+        match mj_error_of_json(value) {
+            Ok(r) => {
+                h_sub_result(label,
+                    Ok(mj_json_to_string(mj_error_to_json(&r))));
+            },
+            Err(e) => { h_sub_result(label, Err(e)); }
+        }
+    } else if mj_eq(sec, "snapshot") {
+        match mj_snapshot_of_json(value) {
+            Ok(r) => {
+                h_sub_result(label,
+                    Ok(mj_json_to_string(mj_snapshot_to_json(&r))));
+            },
+            Err(e) => { h_sub_result(label, Err(e)); }
+        }
+    } else if mj_eq(sec, "retry") {
+        match mj_retry_of_json(value) {
+            Ok(r) => {
+                h_sub_result(label,
+                    Ok(mj_json_to_string(mj_retry_to_json(&r))));
+            },
+            Err(e) => { h_sub_result(label, Err(e)); }
+        }
+    } else if mj_eq(sec, "tokens") {
+        match mj_tokens_of_json(value) {
+            Ok(r) => {
+                h_sub_result(label,
+                    Ok(mj_json_to_string(mj_tokens_to_json(&r))));
+            },
+            Err(e) => { h_sub_result(label, Err(e)); }
+        }
+    } else if mj_eq(sec, "tool_content") {
+        match mj_tool_content_of_json(value) {
+            Ok(r) => {
+                h_sub_result(label,
+                    Ok(mj_json_to_string(mj_tool_content_to_json(&r))));
+            },
+            Err(e) => { h_sub_result(label, Err(e)); }
+        }
+    } else if mj_eq(sec, "tool_contents") {
+        match mj_tool_contents_of_json(value, pool) {
+            Ok(indices) => {
+                h_sub_result(label, Ok(mj_json_to_string(
+                    mj_tool_contents_to_json(pool, &indices))));
+            },
+            Err(e) => { h_sub_result(label, Err(e)); }
+        }
+    } else if mj_eq(sec, "tool_state") {
+        let idx: i64 = mj_content_push_new(pool, 3);
+        match mj_tool_state_of_json(value, pool, idx) {
+            Ok(_) => {
+                h_sub_result(label, Ok(mj_json_to_string(
+                    mj_tool_state_to_json(pool, idx))));
+            },
+            Err(e) => { h_sub_result(label, Err(e)); }
+        }
+    } else if mj_eq(sec, "assistant_content") {
+        match mj_assistant_content_of_json(value, pool) {
+            Ok(idx) => {
+                h_sub_result(label, Ok(mj_json_to_string(
+                    mj_assistant_content_to_json(pool, idx))));
+            },
+            Err(e) => { h_sub_result(label, Err(e)); }
+        }
+    } else if mj_eq(sec, "location") {
+        match mj_location_ref_of_json(value) {
+            Ok(r) => {
+                h_sub_result(label,
+                    Ok(mj_json_to_string(mj_location_ref_to_json(&r))));
+            },
+            Err(e) => { h_sub_result(label, Err(e)); }
+        }
+    } else {
+        match mj_shell_output_of_json(value) {
+            Ok(r) => {
+                h_sub_result(label,
+                    Ok(mj_json_to_string(mj_shell_output_to_json(&r))));
+            },
+            Err(e) => { h_sub_result(label, Err(e)); }
+        }
+    };
+}
+
+fn h_base(id: string, time_created: i64) -> MjBase {
+    return MjBase { id: mj_s(id), metadata: None, time_created: time_created };
+}
+
+fn h_field(key: string, value: Json) -> JsonField {
+    return JsonField { key: mj_s(key), value: value };
+}
+
+fn h_msg_new(pool: &MjPool, kind: i64, id: string, time_created: i64) -> i64 {
+    let base: MjBase = h_base(id, time_created);
+    return mj_msg_push_new(pool, kind, &base);
+}
+
+fn h_print_msg(pool: &MjPool, label: string, idx: i64) {
+    h_print(mj_s(label), mj_to_string(pool, idx));
+}
+
+fn h_constructed_a(pool: &MjPool) {
+    let idx: i64 = h_msg_new(pool, 0, "msg_1", 1000);
+    pool.messages[idx].s[0] = mj_s("hi");
+    h_print_msg(pool, "c.user-min", idx);
+    h_constructed_a2(pool);
+    h_constructed_a3(pool);
+}
+
+fn h_user_full_z() -> Json {
+    let z: Vec<Json> = Vec::new();
+    z.push(Json::Bool(true));
+    z.push(Json::Null);
+    return Json::Arr(z);
+}
+
+fn h_user_full_meta(pool: &MjPool) -> i64 {
+    let meta: Vec<JsonField> = Vec::new();
+    meta.push(h_field("k", Json::Int(1)));
+    meta.push(h_field("k", Json::Int(2)));
+    meta.push(h_field("z", h_user_full_z()));
+    return mj_pool_add_field_list(pool, meta);
+}
+
+fn h_user_full_files(pool: &MjPool, idx: i64) {
+    let files: Vec<Json> = Vec::new();
+    let fo: Vec<JsonField> = Vec::new();
+    fo.push(h_field("a", json_float(0.1)));
+    files.push(Json::Obj(fo));
+    pool.messages[idx].n[36] = mj_pool_add_json_list(pool, files);
+    let agents: Vec<Json> = Vec::new();
+    pool.messages[idx].n[37] = mj_pool_add_json_list(pool, agents);
+}
+
+fn h_user_full_skills(pool: &MjPool, idx: i64) {
+    let skills: Vec<Json> = Vec::new();
+    skills.push(Json::Text(mj_s("s")));
+    skills.push(Json::Int(0 - 4611686018427387904));
+    pool.messages[idx].n[38] = mj_pool_add_json_list(pool, skills);
+}
+
+fn h_constructed_a2(pool: &MjPool) {
+    let base2: MjBase = MjBase {
+        id: mj_s("msg_2"), metadata: None, time_created: -5 };
+    let idx2: i64 = mj_msg_push_new(pool, 0, &base2);
+    pool.messages[idx2].n[43] = h_user_full_meta(pool);
+    pool.messages[idx2].s[0] = mj_s("t\né");
+    h_user_full_files(pool, idx2);
+    h_user_full_skills(pool, idx2);
+    h_print_msg(pool, "c.user-full", idx2);
+}
+
+fn h_constructed_a3(pool: &MjPool) {
+    let idx3: i64 = h_msg_new(pool, 1, "msg_3", 0);
+    pool.messages[idx3].s[1] = mj_s("a");
+    let model: MjModelRef = MjModelRef {
+        id: mj_s("m"), provider_id: mj_s("p"), variant: None };
+    mj_msg_set_model(pool, idx3, &model);
+    h_print_msg(pool, "c.assistant-min", idx3);
+}
+
+fn h_content_text(pool: &MjPool, text: string, native: bool) -> i64 {
+    let idx: i64 = mj_content_push_new(pool, 0);
+    pool.contents[idx].s[0] = mj_s(text);
+    if native {
+        let rec: Vec<JsonField> = Vec::new();
+        rec.push(h_field("x", Json::Int(1)));
+        pool.contents[idx].n[18] = mj_pool_add_field_list(pool, rec);
+    };
+    return idx;
+}
+
+fn h_content_reasoning(
+    pool: &MjPool, text: string, created: i64, completed: i64,
+    native_empty: bool
+) -> i64 {
+    let idx: i64 = mj_content_push_new(pool, 1);
+    pool.contents[idx].s[0] = mj_s(text);
+    if native_empty {
+        let rec: Vec<JsonField> = Vec::new();
+        pool.contents[idx].n[18] = mj_pool_add_field_list(pool, rec);
+    };
+    if created >= 0 {
+        pool.contents[idx].n[0] = 1;
+        pool.contents[idx].n[1] = created;
+    };
+    if completed >= 0 {
+        pool.contents[idx].n[2] = 1;
+        pool.contents[idx].n[3] = completed;
+    };
+    return idx;
+}
+
+fn h_content_compaction(
+    pool: &MjPool, provider: string, id: string, encrypted: string,
+    text: string
+) -> i64 {
+    let id_s: Str = mj_s(id);
+    let encrypted_s: Str = mj_s(encrypted);
+    let text_s: Str = mj_s(text);
+    let idx: i64 = mj_content_push_new(pool, 2);
+    pool.contents[idx].s[1] = mj_s(provider);
+    if mj_len(id_s) > 0 { pool.contents[idx].o[0] = Some(id_s); };
+    if mj_len(encrypted_s) > 0 {
+        pool.contents[idx].o[1] = Some(encrypted_s);
+    };
+    if mj_len(text_s) > 0 { pool.contents[idx].o[2] = Some(text_s); };
+    return idx;
+}
+
+fn h_tool_content_text(pool: &MjPool, text: string) -> i64 {
+    let c: MjToolContent = mj_tool_content_new(0);
+    c.text = mj_s(text);
+    pool.tool_contents.push(c);
+    return len(pool.tool_contents) - 1;
+}
+
+fn h_tool_content_file(
+    pool: &MjPool, uri: string, mime: string, name: string
+) -> i64 {
+    let c: MjToolContent = mj_tool_content_new(1);
+    c.uri = mj_s(uri);
+    c.mime = mj_s(mime);
+    let name_s: Str = mj_s(name);
+    if mj_len(name_s) > 0 { c.name = Some(name_s); };
+    pool.tool_contents.push(c);
+    return len(pool.tool_contents) - 1;
+}
+
+fn h_constructed_content_a(pool: &MjPool, msg_idx: i64) {
+    pool.messages[msg_idx].content.push(h_content_text(pool, "hi", true));
+    pool.messages[msg_idx].content.push(h_content_text(pool, "", false));
+    pool.messages[msg_idx].content.push(
+        h_content_reasoning(pool, "r", 1, -1, false));
+    pool.messages[msg_idx].content.push(
+        h_content_reasoning(pool, "r2", -1, 2, true));
+    pool.messages[msg_idx].content.push(
+        h_content_compaction(pool, "openai", "i1", "enc", "ignored"));
+    pool.messages[msg_idx].content.push(
+        h_content_compaction(pool, "anthropic", "", "", "sum"));
+    pool.messages[msg_idx].content.push(
+        h_content_compaction(pool, "p", "", "", ""));
+}
+
+fn h_constructed_tools_a(pool: &MjPool, msg_idx: i64) {
+    let t1: i64 = mj_content_push_new(pool, 3);
+    pool.contents[t1].s[2] = mj_s("t1");
+    pool.contents[t1].s[3] = mj_s("bash");
+    pool.contents[t1].n[4] = 1;
+    pool.contents[t1].n[5] = 1;
+    let rec: Vec<JsonField> = Vec::new();
+    rec.push(h_field("a", Json::Int(1)));
+    pool.contents[t1].n[18] = mj_pool_add_field_list(pool, rec);
+    pool.contents[t1].n[6] = 0;
+    pool.contents[t1].s[4] = mj_s("partial");
+    pool.contents[t1].n[8] = 101;
+    pool.messages[msg_idx].content.push(t1);
+    let t2: i64 = mj_content_push_new(pool, 3);
+    pool.contents[t2].s[2] = mj_s("t2");
+    pool.contents[t2].s[3] = mj_s("read");
+    pool.contents[t2].n[6] = 1;
+    let input: Vec<JsonField> = Vec::new();
+    input.push(h_field("path", Json::Text(mj_s("/x"))));
+    pool.contents[t2].n[19] = mj_pool_add_field_list(pool, input);
+    let meta: Vec<JsonField> = Vec::new();
+    meta.push(h_field("m", Json::Int(1)));
+    pool.contents[t2].n[20] = mj_pool_add_field_list(pool, meta);
+    pool.contents[t2].n[7] = 1;
+    let data: Vec<Json> = Vec::new();
+    data.push(Json::Int(1));
+    pool.contents[t2].n[21] = mj_pool_add_json(pool, Json::Arr(data));
+    pool.contents[t2].n[8] = 102;
+    pool.contents[t2].n[9] = 1;
+    pool.contents[t2].n[10] = 103;
+    pool.messages[msg_idx].content.push(t2);
+}
+
+fn h_constructed_tools_b(pool: &MjPool, msg_idx: i64) {
+    let t3: i64 = mj_content_push_new(pool, 3);
+    pool.contents[t3].s[2] = mj_s("t3");
+    pool.contents[t3].s[3] = mj_s("edit");
+    pool.contents[t3].n[4] = 1;
+    pool.contents[t3].n[5] = 0;
+    pool.contents[t3].n[6] = 2;
+    let input: Vec<JsonField> = Vec::new();
+    pool.contents[t3].n[19] = mj_pool_add_field_list(pool, input);
+    pool.contents[t3].state_content.push(h_tool_content_text(pool, "done"));
+    pool.contents[t3].state_content.push(
+        h_tool_content_file(pool, "file:///x", "text/plain", "x.txt"));
+    pool.contents[t3].state_content.push(
+        h_tool_content_file(pool, "u", "m", ""));
+    pool.contents[t3].n[17] = 1;
+    let meta: Vec<JsonField> = Vec::new();
+    meta.push(h_field("d", Json::Int(1)));
+    pool.contents[t3].n[20] = mj_pool_add_field_list(pool, meta);
+    pool.contents[t3].n[7] = 1;
+    pool.contents[t3].n[8] = 104;
+    pool.contents[t3].n[9] = 1;
+    pool.contents[t3].n[10] = 105;
+    pool.contents[t3].n[11] = 1;
+    pool.contents[t3].n[12] = 106;
+    pool.messages[msg_idx].content.push(t3);
+    let t4: i64 = mj_content_push_new(pool, 3);
+    pool.contents[t4].s[2] = mj_s("t4");
+    pool.contents[t4].s[3] = mj_s("bad");
+    pool.contents[t4].n[6] = 3;
+    let input4: Vec<JsonField> = Vec::new();
+    input4.push(h_field("q", Json::Int(1)));
+    pool.contents[t4].n[19] = mj_pool_add_field_list(pool, input4);
+    let e4: MjError = MjError {
+        type_: mj_s("tool"), message: mj_s("boom"),
+        status: None, retry_after_ms: None };
+    mj_content_set_state_error(pool, t4, &e4);
+    pool.contents[t4].state_content.push(
+        h_tool_content_text(pool, "partial"));
+    pool.contents[t4].n[17] = 1;
+    let meta4: Vec<JsonField> = Vec::new();
+    pool.contents[t4].n[20] = mj_pool_add_field_list(pool, meta4);
+    pool.contents[t4].n[7] = 1;
+    pool.contents[t4].n[8] = 107;
+    pool.contents[t4].n[11] = 1;
+    pool.contents[t4].n[12] = 108;
+    pool.messages[msg_idx].content.push(t4);
+    let t5: i64 = mj_content_push_new(pool, 3);
+    pool.contents[t5].s[2] = mj_s("t5");
+    pool.contents[t5].s[3] = mj_s("bad2");
+    pool.contents[t5].n[6] = 3;
+    let input5: Vec<JsonField> = Vec::new();
+    pool.contents[t5].n[19] = mj_pool_add_field_list(pool, input5);
+    let e5: MjError = MjError {
+        type_: mj_s("x"), message: mj_s("y"),
+        status: Some(500), retry_after_ms: None };
+    mj_content_set_state_error(pool, t5, &e5);
+    pool.contents[t5].n[8] = 109;
+    pool.messages[msg_idx].content.push(t5);
+}
+
+fn h_tokens(a: f64, b: f64, c: f64, d: f64, e: f64) -> MjTokens {
+    return MjTokens {
+        input: f64_to_bits(a), output: f64_to_bits(b),
+        reasoning: f64_to_bits(c), cache_read: f64_to_bits(d),
+        cache_write: f64_to_bits(e) };
+}
+
+fn h_constructed_assistant_full(pool: &MjPool) {
+    let idx: i64 = h_msg_new(pool, 1, "msg_4", 100);
+    pool.messages[idx].s[1] = mj_s("build");
+    let model: MjModelRef = MjModelRef {
+        id: mj_s("m"), provider_id: mj_s("p"), variant: Some(mj_s("high")) };
+    mj_msg_set_model(pool, idx, &model);
+    pool.messages[idx].o[0] = Some(mj_s("cred"));
+    h_constructed_content_a(pool, idx);
+    h_constructed_tools_a(pool, idx);
+    h_constructed_tools_b(pool, idx);
+    let files: Vec<Str> = Vec::new();
+    files.push(mj_s("f1"));
+    files.push(mj_s("f2"));
+    let snap: MjSnapshot = MjSnapshot {
+        start: Some(mj_s("s")), end_: Some(mj_s("e")), files: Some(files) };
+    mj_msg_set_snapshot(pool, idx, &snap);
+    pool.messages[idx].o[1] = Some(mj_s("stop"));
+    pool.messages[idx].o[2] = Some(mj_s("end_turn"));
+    let native: Vec<JsonField> = Vec::new();
+    native.push(h_field("n", Json::Int(1)));
+    pool.messages[idx].n[40] = mj_pool_add_field_list(pool, native);
+    pool.messages[idx].n[33] = 1;
+    pool.messages[idx].u[0] = f64_to_bits(0.1);
+    let tokens: MjTokens = h_tokens(10.0, 20.5, 0.0, 1.0, 2.0);
+    mj_msg_set_tokens(pool, idx, &tokens);
+    let error: MjError = MjError {
+        type_: mj_s("t"), message: mj_s("m"),
+        status: Some(429), retry_after_ms: Some(100) };
+    mj_msg_set_error(pool, idx, &error);
+    let retry: MjRetry = MjRetry {
+        attempt: 2, at: 123456789,
+        error: MjError { type_: mj_s("x"), message: mj_s("y"),
+                         status: None, retry_after_ms: None } };
+    mj_msg_set_retry(pool, idx, &retry);
+    mj_set_opt_i64_msg(pool, idx, 7, Some(110));
+    mj_set_opt_i64_msg(pool, idx, 9, Some(120));
+    mj_set_opt_i64_msg(pool, idx, 11, Some(130));
+    h_print_msg(pool, "c.assistant-full", idx);
+}
+
+fn h_constructed_b(pool: &MjPool) {
+    let idx: i64 = h_msg_new(pool, 1, "msg_5", 0 - 9223372036854775807 - 1);
+    pool.messages[idx].s[1] = mj_s("a");
+    let model: MjModelRef = MjModelRef {
+        id: mj_s("m"), provider_id: mj_s("p"), variant: None };
+    mj_msg_set_model(pool, idx, &model);
+    let files: Vec<Str> = Vec::new();
+    let snap: MjSnapshot = MjSnapshot {
+        start: None, end_: None, files: Some(files) };
+    mj_msg_set_snapshot(pool, idx, &snap);
+    let native: Vec<JsonField> = Vec::new();
+    pool.messages[idx].n[40] = mj_pool_add_field_list(pool, native);
+    pool.messages[idx].n[33] = 1;
+    pool.messages[idx].u[0] = 9218868437227405312;
+    let tokens: MjTokens = MjTokens {
+        input: 9221120237041090560,
+        output: 18442240474082181120,
+        reasoning: 9223372036854775808,
+        cache_read: 1,
+        cache_write: f64_to_bits(1e308) };
+    mj_msg_set_tokens(pool, idx, &tokens);
+    let retry: MjRetry = MjRetry {
+        attempt: 1, at: 9223372036854775807,
+        error: MjError { type_: mj_s("x"), message: mj_s("y"),
+                         status: None, retry_after_ms: None } };
+    mj_msg_set_retry(pool, idx, &retry);
+    mj_set_opt_i64_msg(pool, idx, 7, Some(9223372036854775807));
+    mj_set_opt_i64_msg(pool, idx, 11, Some(0 - 9223372036854775807 - 1));
+    h_print_msg(pool, "c.assistant-extreme", idx);
+    let sys: i64 = h_msg_new(pool, 2, "msg_6", 1);
+    pool.messages[sys].s[0] = mj_s("sys");
+    pool.messages[sys].o[3] = Some(mj_s("d"));
+    h_print_msg(pool, "c.system", sys);
+    let sys2: i64 = h_msg_new(pool, 2, "msg_6", 1);
+    pool.messages[sys2].s[0] = mj_s("sys");
+    h_print_msg(pool, "c.system-min", sys2);
+    let syn: i64 = h_msg_new(pool, 3, "msg_7", 1);
+    pool.messages[syn].s[0] = mj_s("syn");
+    pool.messages[syn].o[3] = Some(mj_s("d"));
+    h_print_msg(pool, "c.synthetic", syn);
+    let ag: i64 = h_msg_new(pool, 4, "msg_8", 1);
+    pool.messages[ag].s[1] = mj_s("build");
+    pool.messages[ag].o[4] = Some(mj_s("plan"));
+    h_print_msg(pool, "c.agent-selected", ag);
+    let ms: i64 = h_msg_new(pool, 5, "msg_9", 1);
+    let m2: MjModelRef = MjModelRef {
+        id: mj_s("m2"), provider_id: mj_s("p2"), variant: Some(mj_s("v")) };
+    mj_msg_set_model(pool, ms, &m2);
+    let m1: MjModelRef = MjModelRef {
+        id: mj_s("m1"), provider_id: mj_s("p1"), variant: None };
+    mj_set_model_at(pool, ms, 12, 9, &m1);
+    pool.messages[ms].n[0] = 1;
+    h_print_msg(pool, "c.model-selected", ms);
+    let idle: i64 = h_msg_new(pool, 6, "msg_10", 1);
+    pool.messages[idle].s[2] = mj_s("failed");
+    let e: MjError = MjError {
+        type_: mj_s("unknown"), message: mj_s("x"),
+        status: None, retry_after_ms: None };
+    mj_msg_set_error(pool, idle, &e);
+    h_print_msg(pool, "c.idle", idle);
+}
+
+fn h_constructed_c(pool: &MjPool) {
+    let run: i64 = h_msg_new(pool, 7, "msg_11", 1);
+    pool.messages[run].s[3] = mj_s("auto");
+    pool.messages[run].n[13] = 0;
+    pool.messages[run].s[4] = mj_s("partial");
+    h_print_msg(pool, "c.compaction-running", run);
+    let comp: i64 = h_msg_new(pool, 7, "msg_12", 1);
+    pool.messages[comp].s[3] = mj_s("manual");
+    pool.messages[comp].n[13] = 1;
+    let model: MjModelRef = MjModelRef {
+        id: mj_s("m"), provider_id: mj_s("p"), variant: None };
+    mj_set_model_at(pool, comp, 14, 10, &model);
+    pool.messages[comp].n[14] = 1;
+    pool.messages[comp].o[5] = Some(mj_s("c"));
+    let messages: Vec<Json> = Vec::new();
+    let mo: Vec<JsonField> = Vec::new();
+    mo.push(h_field("role", Json::Text(mj_s("user"))));
+    messages.push(Json::Obj(mo));
+    pool.messages[comp].n[39] = mj_pool_add_json_list(pool, messages);
+    let extra: Vec<JsonField> = Vec::new();
+    extra.push(h_field("extra", Json::Int(1)));
+    extra.push(h_field("other", Json::Text(mj_s("z"))));
+    pool.messages[comp].n[41] = mj_pool_add_field_list(pool, extra);
+    pool.messages[comp].s[4] = mj_s("done");
+    pool.messages[comp].n[34] = 1;
+    pool.messages[comp].u[6] = f64_to_bits(1.5);
+    let tokens: MjTokens = h_tokens(1.0, 2.0, 3.0, 4.0, 5.0);
+    mj_set_tokens_at(pool, comp, 7, &tokens);
+    pool.messages[comp].n[15] = 1;
+    h_print_msg(pool, "c.compaction-completed", comp);
+    h_constructed_c2(pool);
+}
+
+fn h_constructed_c2(pool: &MjPool) {
+    let comp2: i64 = h_msg_new(pool, 7, "msg_12", 1);
+    pool.messages[comp2].s[3] = mj_s("auto");
+    pool.messages[comp2].n[13] = 1;
+    let extra2: Vec<JsonField> = Vec::new();
+    extra2.push(h_field("extra", Json::Int(1)));
+    pool.messages[comp2].n[41] = mj_pool_add_field_list(pool, extra2);
+    pool.messages[comp2].s[4] = mj_s("done");
+    h_print_msg(pool, "c.compaction-completed-extra-only", comp2);
+    let comp3: i64 = h_msg_new(pool, 7, "msg_12", 1);
+    pool.messages[comp3].s[3] = mj_s("auto");
+    pool.messages[comp3].n[13] = 1;
+    pool.messages[comp3].s[4] = mj_s("done");
+    h_print_msg(pool, "c.compaction-completed-min", comp3);
+    let fail: i64 = h_msg_new(pool, 7, "msg_13", 1);
+    pool.messages[fail].s[3] = mj_s("auto");
+    pool.messages[fail].n[13] = 2;
+    let e: MjError = MjError {
+        type_: mj_s("compaction"), message: mj_s("no"),
+        status: None, retry_after_ms: None };
+    mj_set_error_at(pool, fail, 18, 25, &e);
+    pool.messages[fail].n[34] = 1;
+    pool.messages[fail].u[6] = f64_to_bits(0.5);
+    let tokens2: MjTokens = h_tokens(1.0, 2.0, 3.0, 4.0, 5.0);
+    mj_set_tokens_at(pool, fail, 7, &tokens2);
+    pool.messages[fail].n[15] = 1;
+    h_print_msg(pool, "c.compaction-failed", fail);
+}
+
+fn h_constructed_d(pool: &MjPool) {
+    let loc: i64 = h_msg_new(pool, 8, "msg_14", 1);
+    let location: MjLocationRef = MjLocationRef {
+        directory: mj_s("/home/u"), workspace_id: Some(mj_s("w1")) };
+    mj_msg_set_location(pool, loc, &location);
+    pool.messages[loc].o[6] = Some(mj_s("pr"));
+    pool.messages[loc].o[7] = Some(mj_s("src"));
+    pool.messages[loc].s[23] = mj_s("/old");
+    pool.messages[loc].o[12] = Some(mj_s("po"));
+    pool.messages[loc].o[13] = Some(mj_s("lib"));
+    pool.messages[loc].n[16] = 1;
+    h_print_msg(pool, "c.location", loc);
+    let skill: i64 = h_msg_new(pool, 9, "msg_15", 1);
+    pool.messages[skill].s[5] = mj_s("sk");
+    pool.messages[skill].s[6] = mj_s("Skill");
+    pool.messages[skill].s[0] = mj_s("body");
+    h_print_msg(pool, "c.skill", skill);
+    let shell: i64 = h_msg_new(pool, 10, "msg_16", 100);
+    pool.messages[shell].s[7] = mj_s("sh1");
+    pool.messages[shell].s[8] = mj_s("ls -la");
+    pool.messages[shell].s[9] = mj_s("exited");
+    pool.messages[shell].n[35] = 1;
+    pool.messages[shell].u[12] = f64_to_bits(0.0);
+    let output: MjShellOutput = MjShellOutput {
+        output: mj_s("a\nb"), cursor: 3, size: 3, truncated: false };
+    mj_msg_set_output(pool, shell, &output);
+    mj_set_opt_i64_msg(pool, shell, 11, Some(200));
+    h_print_msg(pool, "c.shell", shell);
+    let shell2: i64 = h_msg_new(pool, 10, "msg_16", 100);
+    pool.messages[shell2].s[7] = mj_s("sh1");
+    pool.messages[shell2].s[8] = mj_s("sleep");
+    pool.messages[shell2].s[9] = mj_s("running");
+    h_print_msg(pool, "c.shell-min", shell2);
+    let user: i64 = h_msg_new(pool, 0, "msg_17", 9223372036854775807);
+    pool.messages[user].s[0] = mj_s("x");
+    h_print_msg(pool, "c.user-maxtime", user);
+}
+
+fn h_float_case(i: i64, bits: u64) {
+    h_print(h_label("jf", i), mj_json_to_string(Json::Float(bits)));
+}
+
+fn h_constructed_json() {
+    h_float_case(0, f64_to_bits(0.0));
+    h_float_case(1, 9223372036854775808);
+    h_float_case(2, f64_to_bits(1.0));
+    h_float_case(3, f64_to_bits(0.0 - 1.5));
+    h_float_case(4, f64_to_bits(0.1));
+    h_float_case(5, f64_to_bits(1.0 / 3.0));
+    h_float_case(6, f64_to_bits(2.0 / 3.0));
+    h_float_case(7, f64_to_bits(123456789.123456789));
+    h_float_case(8, f64_to_bits(1e14));
+    h_float_case(9, f64_to_bits(999999999999999.0));
+    h_float_case(10, f64_to_bits(1e15));
+    h_float_case(11, f64_to_bits(1e16));
+    h_float_case(12, f64_to_bits(1e-5));
+    h_float_case(13, f64_to_bits(0.0001));
+    h_float_case(14, f64_to_bits(0.000123));
+    h_float_case(15, 1);
+    h_float_case(16, 9223372036854775809);
+    h_float_case(17, f64_to_bits(2.2250738585072014e-308));
+    h_float_case(18, f64_to_bits(1.7976931348623157e308));
+    h_float_case(19, 9218868437227405312);
+    h_float_case(20, 18442240474082181120);
+    h_float_case(21, 9221120237041090560);
+    h_float_case(22, 18444492273895866368);
+    h_float_case(23, f64_to_bits(2.5));
+    h_float_case(24, f64_to_bits(100.0));
+    h_float_case(25, f64_to_bits(123456789012345678.0));
+    h_float_case(26, f64_to_bits(0.30000000000000004));
+    h_float_case(27, f64_to_bits(6.02e23));
+    h_float_case(28, f64_to_bits(1e100));
+    h_float_case(29, f64_to_bits(3.141592653589793));
+    h_float_case(30, f64_to_bits(1e7));
+    h_float_case(31, f64_to_bits(123.456e-7));
+    h_float_case(32, f64_to_bits(4503599627370496.0));
+    h_float_case(33, f64_to_bits(9007199254740992.0));
+    h_float_case(34, f64_to_bits(0.5));
+    h_float_case(35, f64_to_bits(0.25));
+    h_float_case(36, f64_to_bits(123.0));
+    h_float_case(37, f64_to_bits(0.0 - 123.0));
+    h_constructed_json2();
+}
+
+fn h_constructed_json2() {
+    let ints: Vec<i64> = Vec::new();
+    ints.push(0);
+    ints.push(1);
+    ints.push(-1);
+    ints.push(4611686018427387903);
+    ints.push(0 - 4611686018427387904);
+    ints.push(4611686018427387903);
+    ints.push(0 - 4611686018427387904);
+    ints.push(1000000);
+    let i: i64 = 0;
+    while i < len(ints) {
+        h_print(h_label("ji", i), mj_json_to_string(Json::Int(ints[i])));
+        i = i + 1;
+    }
+    h_constructed_json3();
+}
+
+fn h_constructed_json3() {
+    let bytes: Vec<u8> = Vec::new();
+    let b: i64 = 0;
+    while b < 256 {
+        bytes.push(b as u8);
+        b = b + 1;
+    }
+    h_print(mj_s("jesc"),
+        mj_json_to_string(Json::Text(str_from_vec(bytes))));
+    h_constructed_json4();
+}
+
+fn h_nest_inner() -> Json {
+    let inner: Vec<JsonField> = Vec::new();
+    let empty: Vec<Json> = Vec::new();
+    inner.push(h_field("b", Json::Arr(empty)));
+    return Json::Obj(inner);
+}
+
+fn h_nest_arr() -> Vec<Json> {
+    let arr: Vec<Json> = Vec::new();
+    arr.push(h_nest_inner());
+    arr.push(Json::Text(mj_s("x")));
+    return arr;
+}
+
+fn h_constructed_json4() {
+    let outer: Vec<JsonField> = Vec::new();
+    outer.push(h_field("a", Json::Arr(h_nest_arr())));
+    outer.push(h_field("", Json::Null));
+    outer.push(h_field("a", Json::Bool(false)));
+    h_print(mj_s("jnest"), mj_json_to_string(Json::Obj(outer)));
+}
+
+fn h_repeat(s: string, count: i64) -> Str {
+    let out: Str = str_empty();
+    let i: i64 = 0;
+    while i < count {
+        out = str_cat(out, mj_s(s));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn h_generated() {
+    let deep: Str = str_cat(str_cat(h_repeat("[", 1000), mj_s("1")),
+        h_repeat("]", 1000));
+    h_raw(9000, deep);
+    let deep_obj: Str = str_cat(str_cat(
+        h_repeat("{\"a\":", 250), mj_s("1")), h_repeat("}", 250));
+    h_raw(9001, deep_obj);
+    let wide: Str = mj_s("[");
+    let i: i64 = 0;
+    while i < 1000 {
+        if i > 0 { wide = str_cat(wide, mj_s(",")); };
+        wide = str_cat(wide, mj_i64_str(i));
+        i = i + 1;
+    }
+    wide = str_cat(wide, mj_s("]"));
+    h_raw(9002, wide);
+    let long_str: Str = str_cat(str_cat(mj_s("\""), h_repeat("x", 5000)),
+        mj_s("\""));
+    h_raw(9003, long_str);
+    let many: Str = mj_s("{");
+    i = 0;
+    while i < 200 {
+        if i > 0 { many = str_cat(many, mj_s(",")); };
+        many = str_cat(many, str_cat(str_cat(
+            str_cat(mj_s("\"k"), mj_i64_str(i)), mj_s("\":")), mj_i64_str(i)));
+        i = i + 1;
+    }
+    many = str_cat(many, mj_s("}"));
+    h_raw(9004, many);
+    let ctrl_bytes: Vec<u8> = Vec::new();
+    ctrl_bytes.push(1 as u8);
+    let ctrl: Str = str_cat(str_cat(mj_s("\"a"),
+        str_from_vec(ctrl_bytes)), mj_s("b\""));
+    h_raw(9005, ctrl);
+    h_raw(9006, h_repeat("[", 1000));
+}
+
+fn h_pool_restore() {
+    let pool: MjPool = mj_pool_new();
+    match mj_of_string(mj_s("{\"type\":\"nope\"}"), &pool) {
+        Ok(_) => { },
+        Err(_) => { }
+    }
+    h_print(mj_s("pool0"), mj_i64_str(len(pool.messages)));
+    match mj_of_string(mj_s(
+        "{\"id\":\"msg_1\",\"time\":{\"created\":1},\"type\":\"user\",\"text\":\"x\"}"),
+        &pool) {
+        Ok(_) => { },
+        Err(_) => { }
+    }
+    h_print(mj_s("pool1"), mj_i64_str(len(pool.messages)));
+    match mj_of_string(mj_s(
+        "{\"id\":\"msg_1\",\"time\":{\"created\":1},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"completed\",\"input\":{},\"content\":[{\"type\":\"nope\"}]},\"time\":{\"created\":1}}]}"),
+        &pool) {
+        Ok(_) => { },
+        Err(_) => { }
+    }
+    h_print(mj_s("pool2"), mj_i64_str(len(pool.messages)));
+}
+
+fn h_raw_cases_0(pool: &MjPool) {
+    h_raw(0, mj_s("null"));
+    h_raw(1, mj_s("true"));
+    h_raw(2, mj_s("false"));
+    h_raw(3, mj_s("0"));
+    h_raw(4, mj_s("-0"));
+    h_raw(5, mj_s("+0"));
+    h_raw(6, mj_s("1"));
+    h_raw(7, mj_s("-1"));
+    h_raw(8, mj_s("+12"));
+    h_raw(9, mj_s("007"));
+    h_raw(10, mj_s("-007"));
+    h_raw(11, mj_s("4611686018427387903"));
+    h_raw(12, mj_s("4611686018427387904"));
+    h_raw(13, mj_s("-4611686018427387904"));
+    h_raw(14, mj_s("-4611686018427387905"));
+    h_raw(15, mj_s("9223372036854775807"));
+    h_raw(16, mj_s("99999999999999999999999999"));
+    h_raw(17, mj_s("1.0"));
+    h_raw(18, mj_s("-0.0"));
+    h_raw(19, mj_s("0.5"));
+    h_raw(20, mj_s(".5"));
+    h_raw(21, mj_s("-.5"));
+    h_raw(22, mj_s("+.5"));
+    h_raw(23, mj_s("1."));
+    h_raw(24, mj_s("1.e5"));
+    h_raw(25, mj_s("1e2"));
+    h_raw(26, mj_s("1E2"));
+    h_raw(27, mj_s("1e+2"));
+    h_raw(28, mj_s("1e-2"));
+    h_raw(29, mj_s("1.5e300"));
+    h_raw(30, mj_s("1e400"));
+    h_raw(31, mj_s("-1e400"));
+    h_raw(32, mj_s("1e-400"));
+    h_raw(33, mj_s("5e-324"));
+    h_raw(34, mj_s("2.5e-324"));
+    h_raw(35, mj_s("2.4e-324"));
+    h_raw(36, mj_s("4.9406564584124654e-324"));
+    h_raw(37, mj_s("0.1"));
+    h_raw(38, mj_s("0.30000000000000004"));
+    h_raw(39, mj_s("3.141592653589793"));
+}
+fn h_raw_cases_1(pool: &MjPool) {
+    h_raw(40, mj_s("3.14159265358979323846264338327950288"));
+    h_raw(41, mj_s("9007199254740993"));
+    h_raw(42, mj_s("123456789.123456789"));
+    h_raw(43, mj_s("1e15"));
+    h_raw(44, mj_s("999999999999999.0"));
+    h_raw(45, mj_s("1000000000000000.0"));
+    h_raw(46, mj_s("1e-5"));
+    h_raw(47, mj_s("0.0001"));
+    h_raw(48, mj_s("0.00001"));
+    h_raw(49, mj_s("6.02e23"));
+    h_raw(50, mj_s("1.7976931348623157e308"));
+    h_raw(51, mj_s("1.7976931348623159e308"));
+    h_raw(52, mj_s("2.2250738585072014e-308"));
+    h_raw(53, mj_s("1e-320"));
+    h_raw(54, mj_s("123e-10"));
+    h_raw(55, mj_s("0e999"));
+    h_raw(56, mj_s("0.0e-999"));
+    h_raw(57, mj_s("-0e10"));
+    h_raw(58, mj_s("123456789012345678901234567890.5"));
+    h_raw(59, mj_s("1e100000"));
+    h_raw(60, mj_s("1e-100000"));
+    h_raw(61, mj_s("0.000001234567890123456789"));
+    h_raw(62, mj_s("\"\""));
+    h_raw(63, mj_s("\"hello\""));
+    h_raw(64, mj_s("\"a\\nb\\tc\\rd\\be\\ff\\/g\\\\h\\\"i\""));
+    h_raw(65, mj_s("\"\\u0041\\u00e9\\u4e2d\\uffff\\u0000\\u001f\\u007f\\u0080\\u07ff\\u0800\""));
+    h_raw(66, mj_s("\"\\ud83d\\ude00\""));
+    h_raw(67, mj_s("\"\\ud800\""));
+    h_raw(68, mj_s("\"\\udfff\""));
+    h_raw(69, mj_s("\"\\uD83D\\uDE00\""));
+    h_raw(70, mj_s("\"café 中文\""));
+    h_raw(71, mj_s("\"\\u1_41\""));
+    h_raw(72, mj_s("\"\\u141_\""));
+    h_raw(73, mj_s("\"\\u_141\""));
+    h_raw(74, mj_s("\"\\u+141\""));
+    h_raw(75, mj_s("\"\\u00g1\""));
+    h_raw(76, mj_s("\"\\u041\""));
+    h_raw(77, mj_s("\"\\u\""));
+    h_raw(78, mj_s("\"\\x\""));
+    h_raw(79, mj_s("\"abc"));
+}
+fn h_raw_cases_2(pool: &MjPool) {
+    h_raw(80, mj_s("\"abc\\"));
+    h_raw(81, mj_s("\"a\nb\""));
+    h_raw(82, mj_s("[]"));
+    h_raw(83, mj_s("[1,2,3]"));
+    h_raw(84, mj_s("[1,\"a\",true,null,[],{}]"));
+    h_raw(85, mj_s("[[[[1]]]]"));
+    h_raw(86, mj_s("[ ]"));
+    h_raw(87, mj_s("[1,]"));
+    h_raw(88, mj_s("[,1]"));
+    h_raw(89, mj_s("[1 2]"));
+    h_raw(90, mj_s("[1}"));
+    h_raw(91, mj_s("["));
+    h_raw(92, mj_s("[1"));
+    h_raw(93, mj_s("[1,"));
+    h_raw(94, mj_s("{\"a\":1}"));
+    h_raw(95, mj_s("{\"a\":1,\"b\":[2,3],\"a\":4}"));
+    h_raw(96, mj_s("{}"));
+    h_raw(97, mj_s("{ }"));
+    h_raw(98, mj_s("{\"a\"}"));
+    h_raw(99, mj_s("{\"a\":}"));
+    h_raw(100, mj_s("{\"a\":1,}"));
+    h_raw(101, mj_s("{,\"a\":1}"));
+    h_raw(102, mj_s("{a:1}"));
+    h_raw(103, mj_s("{\"a\":1]"));
+    h_raw(104, mj_s("{\"a\":1 \"b\":2}"));
+    h_raw(105, mj_s("{"));
+    h_raw(106, mj_s("{\"a\""));
+    h_raw(107, mj_s("{\"a\":"));
+    h_raw(108, mj_s("{\"a\":1"));
+    h_raw(109, mj_s("{\"\":0}"));
+    h_raw(110, mj_s("{\"\\u0061\":1}"));
+    h_raw(111, mj_s("  [ 1 , 2 ]  "));
+    h_raw(112, mj_s("\t\r\n42 \n"));
+    h_raw(113, mj_s(""));
+    h_raw(114, mj_s("   "));
+    h_raw(115, mj_s("tru"));
+    h_raw(116, mj_s("truex"));
+    h_raw(117, mj_s("fals"));
+    h_raw(118, mj_s("nul"));
+    h_raw(119, mj_s("nulll"));
+}
+fn h_raw_cases_3(pool: &MjPool) {
+    h_raw(120, mj_s("True"));
+    h_raw(121, mj_s("FALSE"));
+    h_raw(122, mj_s("x"));
+    h_raw(123, mj_s("}"));
+    h_raw(124, mj_s(" ]"));
+    h_raw(125, mj_s(","));
+    h_raw(126, mj_s(":"));
+    h_raw(127, mj_s("-"));
+    h_raw(128, mj_s("+"));
+    h_raw(129, mj_s("."));
+    h_raw(130, mj_s("-."));
+    h_raw(131, mj_s("1e"));
+    h_raw(132, mj_s("1e+"));
+    h_raw(133, mj_s("1e-"));
+    h_raw(134, mj_s("--1"));
+    h_raw(135, mj_s("+-1"));
+    h_raw(136, mj_s("-+1"));
+    h_raw(137, mj_s("1..2"));
+    h_raw(138, mj_s("1.2.3"));
+    h_raw(139, mj_s("e5"));
+    h_raw(140, mj_s(".e5"));
+    h_raw(141, mj_s("1a"));
+    h_raw(142, mj_s("0x10"));
+    h_raw(143, mj_s("1_000"));
+    h_raw(144, mj_s("01x"));
+    h_raw(145, mj_s("[01]"));
+    h_raw(146, mj_s("{\"a\":01}"));
+    h_raw(147, mj_s("nan"));
+    h_raw(148, mj_s("inf"));
+    h_raw(149, mj_s("-inf"));
+    h_raw(150, mj_s("Infinity"));
+    h_raw(151, mj_s("1e5e5"));
+    h_raw(152, mj_s("1+-2"));
+    h_raw(153, mj_s("\"\""));
+    h_raw(154, mj_s("[1e2,2.5,-0,0.0]"));
+    h_raw(155, mj_s("{\"nested\":{\"deep\":[true,{\"x\":null}]}}"));
+}
+fn h_msg_cases_0(pool: &MjPool) {
+    h_msg(pool, 0, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 1, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"user\",\"text\":\"\",\"files\":[],\"agents\":[1,\"a\"],\"skills\":null}"));
+    h_msg(pool, 2, mj_s("{\"id\":\"msg_x\",\"metadata\":{\"k\":1,\"k\":2,\"z\":[true]},\"time\":{\"created\":-5},\"text\":\"t\",\"files\":[{\"a\":1}],\"type\":\"user\"}"));
+    h_msg(pool, 3, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[]}"));
+    h_msg(pool, 4, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\",\"variant\":\"v\"},\"credentialID\":\"c\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"native\":{\"x\":1}},{\"type\":\"reasoning\",\"text\":\"r\",\"time\":{\"created\":1,\"completed\":2}},{\"type\":\"reasoning\",\"text\":\"r2\"},{\"type\":\"compaction\",\"provider\":\"openai\",\"id\":\"i1\",\"encrypted\":\"enc\"},{\"type\":\"compaction\",\"provider\":\"anthropic\",\"text\":\"sum\"},{\"type\":\"compaction\",\"provider\":\"p\"}],\"snapshot\":{\"start\":\"s\",\"end\":\"e\",\"files\":[\"f1\",\"f2\"]},\"finish\":\"stop\",\"rawFinish\":\"end_turn\",\"native\":{\"n\":1},\"cost\":0.25,\"tokens\":{\"input\":10,\"output\":20.5,\"reasoning\":0,\"cache\":{\"read\":1,\"write\":2}},\"error\":{\"type\":\"t\",\"message\":\"m\",\"status\":429,\"retryAfterMs\":100},\"retry\":{\"attempt\":2,\"at\":123456789,\"error\":{\"type\":\"x\",\"message\":\"y\"}}}"));
+    h_msg(pool, 5, mj_s("{\"id\":\"msg_2\",\"time\":{\"created\":100,\"firstToken\":110,\"streamed\":120,\"completed\":130},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t1\",\"name\":\"bash\",\"executed\":true,\"native\":{\"a\":1},\"state\":{\"status\":\"streaming\",\"input\":\"partial\"},\"time\":{\"created\":101}},{\"type\":\"tool\",\"id\":\"t2\",\"name\":\"read\",\"state\":{\"status\":\"running\",\"input\":{\"path\":\"/x\"},\"metadata\":{\"m\":1},\"data\":[1,2]},\"time\":{\"created\":102,\"ran\":103}},{\"type\":\"tool\",\"id\":\"t3\",\"name\":\"edit\",\"executed\":false,\"state\":{\"status\":\"completed\",\"input\":{},\"content\":[{\"type\":\"text\",\"text\":\"done\"},{\"type\":\"file\",\"uri\":\"file:///x\",\"mime\":\"text/plain\",\"name\":\"x.txt\"},{\"type\":\"file\",\"uri\":\"u\",\"mime\":\"m\"}],\"metadata\":{\"d\":1}},\"time\":{\"created\":104,\"ran\":105,\"completed\":106}},{\"type\":\"tool\",\"id\":\"t4\",\"name\":\"bad\",\"state\":{\"status\":\"error\",\"input\":{\"q\":1},\"error\":{\"type\":\"tool\",\"message\":\"boom\"},\"content\":[{\"type\":\"text\",\"text\":\"partial\"}],\"metadata\":{}},\"time\":{\"created\":107,\"completed\":108}}]}"));
+    h_msg(pool, 6, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"system\",\"text\":\"sys\",\"description\":\"d\"}"));
+    h_msg(pool, 7, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"system\",\"text\":\"sys\"}"));
+    h_msg(pool, 8, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"text\":\"syn\",\"description\":\"d\",\"type\":\"synthetic\"}"));
+    h_msg(pool, 9, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"text\":\"syn\",\"type\":\"synthetic\"}"));
+    h_msg(pool, 10, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"agent-switched\",\"agent\":\"build\",\"previous\":\"plan\"}"));
+    h_msg(pool, 11, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"agent-switched\",\"agent\":\"build\"}"));
+    h_msg(pool, 12, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"model-switched\",\"model\":{\"id\":\"m2\",\"providerID\":\"p2\",\"variant\":\"high\"},\"previous\":{\"id\":\"m1\",\"providerID\":\"p1\"}}"));
+    h_msg(pool, 13, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"model-switched\",\"model\":{\"id\":\"m2\",\"providerID\":\"p2\"}}"));
+    h_msg(pool, 14, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"idle\",\"outcome\":\"succeeded\"}"));
+    h_msg(pool, 15, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"idle\",\"outcome\":\"failed\",\"error\":{\"type\":\"unknown\",\"message\":\"x\"}}"));
+    h_msg(pool, 16, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"idle\",\"outcome\":\"interrupted\",\"error\":{\"type\":\"aborted\",\"message\":\"y\",\"status\":0}}"));
+    h_msg(pool, 17, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"running\",\"reason\":\"auto\",\"summary\":\"partial\"}"));
+    h_msg(pool, 18, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"completed\",\"reason\":\"manual\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"credentialID\":\"c\",\"native\":{\"messages\":[{\"role\":\"user\"}],\"extra\":1,\"other\":\"z\"},\"summary\":\"done\",\"cost\":1.5,\"tokens\":{\"input\":1,\"output\":2,\"reasoning\":3,\"cache\":{\"read\":4,\"write\":5}}}"));
+    h_msg(pool, 19, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"completed\",\"reason\":\"auto\",\"native\":{\"extra\":1},\"summary\":\"done\"}"));
+    h_msg(pool, 20, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"completed\",\"reason\":\"auto\",\"native\":{\"messages\":[]},\"summary\":\"done\"}"));
+    h_msg(pool, 21, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"completed\",\"reason\":\"auto\",\"summary\":\"done\"}"));
+    h_msg(pool, 22, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"completed\",\"reason\":\"auto\",\"native\":{},\"summary\":\"done\"}"));
+    h_msg(pool, 23, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"failed\",\"reason\":\"auto\",\"tokens\":{\"input\":1,\"output\":2,\"reasoning\":3,\"cache\":{\"read\":4,\"write\":5}},\"cost\":0.5,\"error\":{\"type\":\"compaction\",\"message\":\"no\"}}"));
+    h_msg(pool, 24, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"failed\",\"reason\":\"manual\",\"error\":{\"type\":\"x\",\"message\":\"y\"}}"));
+    h_msg(pool, 25, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"location-switched\",\"location\":{\"directory\":\"/home/u\",\"workspaceID\":\"w1\"},\"projectID\":\"pr\",\"subpath\":\"src\",\"previous\":{\"location\":{\"directory\":\"/old\"},\"projectID\":\"po\",\"subpath\":\"lib\"}}"));
+    h_msg(pool, 26, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"location-switched\",\"location\":{\"directory\":\"/x\"}}"));
+    h_msg(pool, 27, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"location-switched\",\"location\":{\"directory\":\"/x\"},\"previous\":{\"location\":{\"directory\":\"/y\",\"workspaceID\":\"w\"}}}"));
+    h_msg(pool, 28, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"skill\",\"skill\":\"sk\",\"name\":\"Skill\",\"text\":\"body\"}"));
+    h_msg(pool, 29, mj_s("{\"id\":\"msg_3\",\"time\":{\"created\":100,\"completed\":200},\"type\":\"shell\",\"shellID\":\"sh1\",\"command\":\"ls -la\",\"status\":\"exited\",\"exit\":0,\"output\":{\"output\":\"a\\nb\",\"cursor\":3,\"size\":3,\"truncated\":false}}"));
+    h_msg(pool, 30, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"shell\",\"shellID\":\"sh1\",\"command\":\"sleep 1\",\"status\":\"running\"}"));
+    h_msg(pool, 31, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"shell\",\"shellID\":\"sh1\",\"command\":\"x\",\"status\":\"timeout\",\"exit\":-1.5}"));
+    h_msg(pool, 32, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"shell\",\"shellID\":\"sh1\",\"command\":\"x\",\"status\":\"killed\",\"exit\":137.0,\"output\":{\"output\":\"\",\"cursor\":0,\"size\":0,\"truncated\":true}}"));
+    h_msg(pool, 33, mj_s("{\"id\":\"msg_\",\"time\":{\"created\":4611686018427387903},\"type\":\"user\",\"text\":\"max\"}"));
+    h_msg(pool, 34, mj_s("{\"id\":\"msg_\",\"time\":{\"created\":-4611686018427387904},\"type\":\"user\",\"text\":\"min\"}"));
+    h_msg(pool, 35, mj_s("{\"id\":\"msg_\",\"time\":{\"created\":1e15},\"type\":\"user\",\"text\":\"float time\"}"));
+    h_msg(pool, 36, mj_s("{\"id\":\"msg_\",\"time\":{\"created\":9007199254740993.0},\"type\":\"user\",\"text\":\"big float\"}"));
+    h_msg(pool, 37, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"cost\":1e400,\"tokens\":{\"input\":1e400,\"output\":-0.0,\"reasoning\":0.1,\"cache\":{\"read\":5e-324,\"write\":1e-5}}}"));
+    h_msg(pool, 38, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"idle\",\"outcome\":\"failed\",\"error\":{\"type\":\"t\",\"message\":\"m\",\"status\":429.0,\"retryAfterMs\":-5.0}}"));
+    h_msg(pool, 39, mj_s("[]"));
+}
+fn h_msg_cases_1(pool: &MjPool) {
+    h_msg(pool, 40, mj_s("\"user\""));
+    h_msg(pool, 41, mj_s("42"));
+    h_msg(pool, 42, mj_s("null"));
+    h_msg(pool, 43, mj_s("{}"));
+    h_msg(pool, 44, mj_s("{\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 45, mj_s("{\"id\":\"msg_1\",\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 46, mj_s("{\"id\":\"msg_1\",\"time\":{},\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 47, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":\"x\"},\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 48, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1.5},\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 49, mj_s("{\"id\":\"msg_1\",\"time\":5,\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 50, mj_s("{\"id\":\"bad_1\",\"time\":{\"created\":1},\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 51, mj_s("{\"id\":\"msg\",\"time\":{\"created\":1},\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 52, mj_s("{\"id\":\"\",\"time\":{\"created\":1},\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 53, mj_s("{\"id\":5,\"time\":{\"created\":1},\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 54, mj_s("{\"id\":\"msg_1\",\"metadata\":[],\"time\":{\"created\":1},\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 55, mj_s("{\"id\":\"msg_1\",\"metadata\":null,\"time\":{\"created\":1},\"type\":\"user\",\"text\":\"hi\"}"));
+    h_msg(pool, 56, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1},\"type\":5,\"text\":\"hi\"}"));
+    h_msg(pool, 57, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1},\"type\":\"nope\"}"));
+    h_msg(pool, 58, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1},\"type\":\"\"}"));
+    h_msg(pool, 59, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"user\"}"));
+    h_msg(pool, 60, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"user\",\"text\":5}"));
+    h_msg(pool, 61, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"user\",\"text\":\"t\",\"files\":{}}"));
+    h_msg(pool, 62, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"user\",\"text\":\"t\",\"agents\":\"x\"}"));
+    h_msg(pool, 63, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"user\",\"text\":\"t\",\"skills\":5}"));
+    h_msg(pool, 64, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[]}"));
+    h_msg(pool, 65, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":1,\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[]}"));
+    h_msg(pool, 66, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"content\":[]}"));
+    h_msg(pool, 67, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{},\"content\":[]}"));
+    h_msg(pool, 68, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\"},\"content\":[]}"));
+    h_msg(pool, 69, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"providerID\":\"p\"},\"content\":[]}"));
+    h_msg(pool, 70, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\",\"variant\":5},\"content\":[]}"));
+    h_msg(pool, 71, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":\"m\",\"content\":[]}"));
+    h_msg(pool, 72, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"}}"));
+    h_msg(pool, 73, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":{}}"));
+    h_msg(pool, 74, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[5]}"));
+    h_msg(pool, 75, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"nope\"}]}"));
+    h_msg(pool, 76, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"text\":\"x\"}]}"));
+    h_msg(pool, 77, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"text\"}]}"));
+    h_msg(pool, 78, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"text\",\"text\":1}]}"));
+    h_msg(pool, 79, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"text\",\"text\":\"x\",\"native\":[]}]}"));
+}
+fn h_msg_cases_2(pool: &MjPool) {
+    h_msg(pool, 80, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"reasoning\",\"text\":\"r\",\"time\":{\"created\":\"x\"}}]}"));
+    h_msg(pool, 81, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"reasoning\",\"text\":\"r\",\"time\":5}]}"));
+    h_msg(pool, 82, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"compaction\"}]}"));
+    h_msg(pool, 83, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"compaction\",\"provider\":5}]}"));
+    h_msg(pool, 84, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"compaction\",\"provider\":\"p\",\"id\":5,\"encrypted\":true,\"text\":null}]}"));
+    h_msg(pool, 85, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"name\":\"n\",\"state\":{\"status\":\"streaming\",\"input\":\"x\"},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 86, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"state\":{\"status\":\"streaming\",\"input\":\"x\"},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 87, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"executed\":\"yes\",\"state\":{\"status\":\"streaming\",\"input\":\"x\"},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 88, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"native\":[],\"state\":{\"status\":\"streaming\",\"input\":\"x\"},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 89, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 90, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"nope\"},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 91, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 92, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"streaming\"},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 93, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"streaming\",\"input\":5},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 94, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"running\",\"metadata\":{}},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 95, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"running\",\"input\":{}},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 96, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"running\",\"input\":[],\"metadata\":{}},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 97, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"completed\",\"input\":{}},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 98, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"completed\",\"input\":{},\"content\":{}},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 99, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"completed\",\"input\":{},\"content\":[{\"type\":\"nope\"}]},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 100, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"completed\",\"input\":{},\"content\":[{\"type\":\"text\"}]},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 101, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"completed\",\"input\":{},\"content\":[{\"type\":\"file\",\"mime\":\"m\"}]},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 102, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"completed\",\"input\":{},\"content\":[{\"type\":\"file\",\"uri\":\"u\"}]},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 103, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"completed\",\"input\":{},\"content\":[],\"metadata\":[]},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 104, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"error\",\"input\":{}},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 105, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"error\",\"input\":{},\"error\":{}},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 106, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"error\",\"input\":{},\"error\":{\"type\":\"t\"}},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 107, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"error\",\"input\":{},\"error\":{\"type\":\"t\",\"message\":\"m\",\"status\":\"x\"}},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 108, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"error\",\"input\":{},\"error\":{\"type\":\"t\",\"message\":\"m\"},\"content\":{}},\"time\":{\"created\":1}}]}"));
+    h_msg(pool, 109, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"streaming\",\"input\":\"x\"}}]}"));
+    h_msg(pool, 110, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"streaming\",\"input\":\"x\"},\"time\":{}}]}"));
+    h_msg(pool, 111, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"streaming\",\"input\":\"x\"},\"time\":{\"created\":1,\"ran\":\"x\"}}]}"));
+    h_msg(pool, 112, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"nope1\"},{\"type\":\"nope2\"}]}"));
+    h_msg(pool, 113, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[{\"type\":\"text\"},{\"type\":\"nope2\"}]}"));
+    h_msg(pool, 114, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"credentialID\":5}"));
+    h_msg(pool, 115, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"snapshot\":[]}"));
+    h_msg(pool, 116, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"snapshot\":{\"start\":5}}"));
+    h_msg(pool, 117, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"snapshot\":{\"files\":{}}}"));
+    h_msg(pool, 118, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"snapshot\":{\"files\":[\"a\",5,true]}}"));
+    h_msg(pool, 119, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"finish\":5}"));
+}
+fn h_msg_cases_3(pool: &MjPool) {
+    h_msg(pool, 120, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"rawFinish\":5}"));
+    h_msg(pool, 121, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"native\":[]}"));
+    h_msg(pool, 122, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"cost\":\"x\"}"));
+    h_msg(pool, 123, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"tokens\":{}}"));
+    h_msg(pool, 124, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"tokens\":{\"input\":1,\"output\":2,\"reasoning\":3}}"));
+    h_msg(pool, 125, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"tokens\":{\"input\":1,\"output\":2,\"reasoning\":3,\"cache\":{}}}"));
+    h_msg(pool, 126, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"tokens\":{\"input\":\"x\",\"output\":2,\"reasoning\":3,\"cache\":{\"read\":1,\"write\":2}}}"));
+    h_msg(pool, 127, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"error\":{\"type\":\"t\"}}"));
+    h_msg(pool, 128, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"retry\":{}}"));
+    h_msg(pool, 129, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"retry\":{\"attempt\":0,\"at\":1,\"error\":{\"type\":\"t\",\"message\":\"m\"}}}"));
+    h_msg(pool, 130, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"retry\":{\"attempt\":-1,\"at\":1,\"error\":{\"type\":\"t\",\"message\":\"m\"}}}"));
+    h_msg(pool, 131, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"retry\":{\"attempt\":1.5,\"at\":1,\"error\":{\"type\":\"t\",\"message\":\"m\"}}}"));
+    h_msg(pool, 132, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"retry\":{\"attempt\":1,\"error\":{\"type\":\"t\",\"message\":\"m\"}}}"));
+    h_msg(pool, 133, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[],\"retry\":{\"attempt\":1,\"at\":1}}"));
+    h_msg(pool, 134, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1,\"firstToken\":\"x\"},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[]}"));
+    h_msg(pool, 135, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1,\"completed\":1.5},\"type\":\"assistant\",\"agent\":\"a\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"content\":[]}"));
+    h_msg(pool, 136, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"system\"}"));
+    h_msg(pool, 137, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"system\",\"text\":\"t\",\"description\":5}"));
+    h_msg(pool, 138, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"synthetic\",\"description\":\"d\"}"));
+    h_msg(pool, 139, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"agent-switched\"}"));
+    h_msg(pool, 140, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"agent-switched\",\"agent\":\"a\",\"previous\":5}"));
+    h_msg(pool, 141, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"model-switched\"}"));
+    h_msg(pool, 142, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"model-switched\",\"model\":{\"id\":\"m\",\"providerID\":\"p\"},\"previous\":{}}"));
+    h_msg(pool, 143, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"idle\"}"));
+    h_msg(pool, 144, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"idle\",\"outcome\":\"done\"}"));
+    h_msg(pool, 145, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"idle\",\"outcome\":\"failed\",\"error\":[]}"));
+    h_msg(pool, 146, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"reason\":\"auto\",\"summary\":\"s\"}"));
+    h_msg(pool, 147, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"running\",\"summary\":\"s\"}"));
+    h_msg(pool, 148, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"running\",\"reason\":\"x\",\"summary\":\"s\"}"));
+    h_msg(pool, 149, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"bogus\",\"reason\":\"auto\"}"));
+    h_msg(pool, 150, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"running\",\"reason\":\"auto\"}"));
+    h_msg(pool, 151, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"completed\",\"reason\":\"auto\",\"model\":{},\"summary\":\"s\"}"));
+    h_msg(pool, 152, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"completed\",\"reason\":\"auto\",\"credentialID\":5,\"summary\":\"s\"}"));
+    h_msg(pool, 153, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"completed\",\"reason\":\"auto\",\"native\":[],\"summary\":\"s\"}"));
+    h_msg(pool, 154, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"completed\",\"reason\":\"auto\",\"native\":{\"messages\":{}},\"summary\":\"s\"}"));
+    h_msg(pool, 155, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"completed\",\"reason\":\"auto\"}"));
+    h_msg(pool, 156, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"completed\",\"reason\":\"auto\",\"summary\":\"s\",\"cost\":\"x\"}"));
+    h_msg(pool, 157, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"completed\",\"reason\":\"auto\",\"summary\":\"s\",\"tokens\":{}}"));
+    h_msg(pool, 158, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"failed\",\"reason\":\"auto\"}"));
+    h_msg(pool, 159, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"failed\",\"reason\":\"auto\",\"error\":{\"type\":\"t\",\"message\":\"m\"},\"cost\":\"x\"}"));
+}
+fn h_msg_cases_4(pool: &MjPool) {
+    h_msg(pool, 160, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"failed\",\"reason\":\"auto\",\"error\":{\"type\":\"t\",\"message\":\"m\"},\"tokens\":{}}"));
+    h_msg(pool, 161, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"compaction\",\"status\":\"running\",\"reason\":\"auto\",\"summary\":\"s\",\"tokens\":{}}"));
+    h_msg(pool, 162, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"location-switched\"}"));
+    h_msg(pool, 163, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"location-switched\",\"location\":{}}"));
+    h_msg(pool, 164, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"location-switched\",\"location\":{\"directory\":5}}"));
+    h_msg(pool, 165, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"location-switched\",\"location\":{\"directory\":\"/x\",\"workspaceID\":5}}"));
+    h_msg(pool, 166, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"location-switched\",\"location\":{\"directory\":\"/x\"},\"projectID\":5}"));
+    h_msg(pool, 167, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"location-switched\",\"location\":{\"directory\":\"/x\"},\"previous\":[]}"));
+    h_msg(pool, 168, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"location-switched\",\"location\":{\"directory\":\"/x\"},\"previous\":{}}"));
+    h_msg(pool, 169, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"location-switched\",\"location\":{\"directory\":\"/x\"},\"previous\":{\"location\":{}}}"));
+    h_msg(pool, 170, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"location-switched\",\"location\":{\"directory\":\"/x\"},\"previous\":{\"location\":{\"directory\":\"/y\"},\"projectID\":5}}"));
+    h_msg(pool, 171, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"skill\",\"name\":\"n\",\"text\":\"t\"}"));
+    h_msg(pool, 172, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"skill\",\"skill\":\"s\",\"text\":\"t\"}"));
+    h_msg(pool, 173, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"skill\",\"skill\":\"s\",\"name\":\"n\"}"));
+    h_msg(pool, 174, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"shell\",\"command\":\"c\",\"status\":\"running\"}"));
+    h_msg(pool, 175, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"shell\",\"shellID\":\"s\",\"status\":\"running\"}"));
+    h_msg(pool, 176, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"shell\",\"shellID\":\"s\",\"command\":\"c\"}"));
+    h_msg(pool, 177, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"shell\",\"shellID\":\"s\",\"command\":\"c\",\"status\":\"done\"}"));
+    h_msg(pool, 178, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"shell\",\"shellID\":\"s\",\"command\":\"c\",\"status\":\"running\",\"exit\":\"x\"}"));
+    h_msg(pool, 179, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"shell\",\"shellID\":\"s\",\"command\":\"c\",\"status\":\"running\",\"output\":{}}"));
+    h_msg(pool, 180, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"shell\",\"shellID\":\"s\",\"command\":\"c\",\"status\":\"running\",\"output\":{\"output\":\"o\",\"cursor\":0,\"size\":0}}"));
+    h_msg(pool, 181, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"shell\",\"shellID\":\"s\",\"command\":\"c\",\"status\":\"running\",\"output\":{\"output\":\"o\",\"cursor\":0.5,\"size\":0,\"truncated\":false}}"));
+    h_msg(pool, 182, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1000},\"type\":\"shell\",\"shellID\":\"s\",\"command\":\"c\",\"status\":\"running\",\"output\":{\"output\":\"o\",\"cursor\":0,\"size\":0,\"truncated\":\"no\"}}"));
+    h_msg(pool, 183, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1,\"completed\":\"x\"},\"type\":\"shell\",\"shellID\":\"s\",\"command\":\"c\",\"status\":\"exited\"}"));
+    h_msg(pool, 184, mj_s("{\"id\":\"msg_first\",\"id\":\"msg_second\",\"time\":{\"created\":1},\"type\":\"user\",\"text\":\"a\",\"text\":\"b\"}"));
+    h_msg(pool, 185, mj_s("{\"id\":\"msg_1\",\"time\":{\"created\":1,\"created\":2},\"type\":\"user\",\"text\":\"t\"}"));
+    h_msg(pool, 186, mj_s("{\"id\":\"msg_1\",\"metadata\":{\"a\":1,\"a\":2},\"time\":{\"created\":1},\"type\":\"user\",\"text\":\"t\"}"));
+}
+fn h_sub_cases_0(pool: &MjPool) {
+    h_sub(pool, "model", 0, mj_s("{\"id\":\"m\",\"providerID\":\"p\"}"));
+    h_sub(pool, "model", 1, mj_s("{\"id\":\"m\",\"providerID\":\"p\",\"variant\":\"v\"}"));
+    h_sub(pool, "model", 2, mj_s("{}"));
+    h_sub(pool, "model", 3, mj_s("[]"));
+    h_sub(pool, "model", 4, mj_s("{\"id\":1,\"providerID\":\"p\"}"));
+    h_sub(pool, "error", 0, mj_s("{\"type\":\"t\",\"message\":\"m\"}"));
+    h_sub(pool, "error", 1, mj_s("{\"type\":\"t\",\"message\":\"m\",\"status\":500,\"retryAfterMs\":0}"));
+    h_sub(pool, "error", 2, mj_s("{\"type\":\"t\"}"));
+    h_sub(pool, "error", 3, mj_s("5"));
+    h_sub(pool, "snapshot", 0, mj_s("{}"));
+    h_sub(pool, "snapshot", 1, mj_s("{\"start\":\"a\"}"));
+    h_sub(pool, "snapshot", 2, mj_s("{\"end\":\"b\",\"files\":[]}"));
+    h_sub(pool, "snapshot", 3, mj_s("{\"files\":[\"x\",\"y\"]}"));
+    h_sub(pool, "snapshot", 4, mj_s("{\"files\":[1,\"y\"]}"));
+    h_sub(pool, "snapshot", 5, mj_s("{\"files\":\"x\"}"));
+    h_sub(pool, "snapshot", 6, mj_s("[]"));
+    h_sub(pool, "retry", 0, mj_s("{\"attempt\":1,\"at\":0,\"error\":{\"type\":\"t\",\"message\":\"m\"}}"));
+    h_sub(pool, "retry", 1, mj_s("{\"attempt\":3,\"at\":1e15,\"error\":{\"type\":\"t\",\"message\":\"m\",\"status\":1}}"));
+    h_sub(pool, "retry", 2, mj_s("{\"attempt\":0,\"at\":0,\"error\":{\"type\":\"t\",\"message\":\"m\"}}"));
+    h_sub(pool, "retry", 3, mj_s("{}"));
+    h_sub(pool, "tokens", 0, mj_s("{\"input\":1,\"output\":2,\"reasoning\":3,\"cache\":{\"read\":4,\"write\":5}}"));
+    h_sub(pool, "tokens", 1, mj_s("{\"input\":0.1,\"output\":-0.0,\"reasoning\":1e20,\"cache\":{\"read\":0,\"write\":0}}"));
+    h_sub(pool, "tokens", 2, mj_s("{}"));
+    h_sub(pool, "tokens", 3, mj_s("{\"input\":1,\"output\":2,\"reasoning\":3,\"cache\":{\"read\":4}}"));
+    h_sub(pool, "tool_content", 0, mj_s("{\"type\":\"text\",\"text\":\"x\"}"));
+    h_sub(pool, "tool_content", 1, mj_s("{\"type\":\"file\",\"uri\":\"u\",\"mime\":\"m\"}"));
+    h_sub(pool, "tool_content", 2, mj_s("{\"type\":\"file\",\"uri\":\"u\",\"mime\":\"m\",\"name\":\"n\"}"));
+    h_sub(pool, "tool_content", 3, mj_s("{\"type\":\"x\"}"));
+    h_sub(pool, "tool_content", 4, mj_s("{}"));
+    h_sub(pool, "tool_contents", 0, mj_s("[]"));
+    h_sub(pool, "tool_contents", 1, mj_s("[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"file\",\"uri\":\"u\",\"mime\":\"m\"}]"));
+    h_sub(pool, "tool_contents", 2, mj_s("[{\"type\":\"x\"},{\"type\":\"y\"}]"));
+    h_sub(pool, "tool_contents", 3, mj_s("{}"));
+    h_sub(pool, "tool_contents", 4, mj_s("[5]"));
+    h_sub(pool, "tool_state", 0, mj_s("{\"status\":\"streaming\",\"input\":\"x\"}"));
+    h_sub(pool, "tool_state", 1, mj_s("{\"status\":\"running\",\"input\":{},\"metadata\":{}}"));
+    h_sub(pool, "tool_state", 2, mj_s("{\"status\":\"running\",\"input\":{\"a\":1},\"metadata\":{\"b\":2},\"data\":null}"));
+    h_sub(pool, "tool_state", 3, mj_s("{\"status\":\"completed\",\"input\":{},\"content\":[]}"));
+    h_sub(pool, "tool_state", 4, mj_s("{\"status\":\"error\",\"input\":{},\"error\":{\"type\":\"t\",\"message\":\"m\"}}"));
+    h_sub(pool, "tool_state", 5, mj_s("{\"status\":\"x\"}"));
+}
+fn h_sub_cases_1(pool: &MjPool) {
+    h_sub(pool, "tool_state", 6, mj_s("{}"));
+    h_sub(pool, "assistant_content", 0, mj_s("{\"type\":\"text\",\"text\":\"x\"}"));
+    h_sub(pool, "assistant_content", 1, mj_s("{\"type\":\"reasoning\",\"text\":\"r\",\"time\":{\"completed\":5}}"));
+    h_sub(pool, "assistant_content", 2, mj_s("{\"type\":\"compaction\",\"provider\":\"p\"}"));
+    h_sub(pool, "assistant_content", 3, mj_s("{\"type\":\"compaction\",\"provider\":\"p\",\"encrypted\":\"e\",\"text\":\"t\"}"));
+    h_sub(pool, "assistant_content", 4, mj_s("{\"type\":\"tool\",\"id\":\"t\",\"name\":\"n\",\"state\":{\"status\":\"streaming\",\"input\":\"x\"},\"time\":{\"created\":1}}"));
+    h_sub(pool, "assistant_content", 5, mj_s("{\"type\":\"x\"}"));
+    h_sub(pool, "assistant_content", 6, mj_s("[]"));
+    h_sub(pool, "location", 0, mj_s("{\"directory\":\"/x\"}"));
+    h_sub(pool, "location", 1, mj_s("{\"directory\":\"/x\",\"workspaceID\":\"w\"}"));
+    h_sub(pool, "location", 2, mj_s("{}"));
+    h_sub(pool, "location", 3, mj_s("\"/x\""));
+    h_sub(pool, "shell_output", 0, mj_s("{\"output\":\"o\",\"cursor\":1,\"size\":2,\"truncated\":true}"));
+    h_sub(pool, "shell_output", 1, mj_s("{}"));
+    h_sub(pool, "shell_output", 2, mj_s("{\"output\":\"o\",\"cursor\":1,\"size\":2,\"truncated\":1}"));
+}
+fn main() {
+    let pool: MjPool = mj_pool_new();
+    h_raw_cases_0(&pool);
+    h_raw_cases_1(&pool);
+    h_raw_cases_2(&pool);
+    h_raw_cases_3(&pool);
+    h_msg_cases_0(&pool);
+    h_msg_cases_1(&pool);
+    h_msg_cases_2(&pool);
+    h_msg_cases_3(&pool);
+    h_msg_cases_4(&pool);
+    h_sub_cases_0(&pool);
+    h_sub_cases_1(&pool);
+    h_constructed_a(&pool);
+    h_constructed_assistant_full(&pool);
+    h_constructed_b(&pool);
+    h_constructed_c(&pool);
+    h_constructed_d(&pool);
+    h_constructed_json();
+    h_generated();
+    h_pool_restore();
+}

@@ -1,0 +1,4109 @@
+// message_json: SLA port of lib/message_json.ml (JSON
+// encoding/decoding for Session.Message.Info, plus the JSON
+// text writer/parser). Complete behavior equivalence.
+//
+// Representation mappings (behavior identical, see GAPS.md):
+//   - Message.json -> Json (message crate): Int(i64) holds
+//     OCaml's 63-bit int exactly, Float(u64) is the f64 bit
+//     pattern (G6), Text(Str), Arr/Obj preserve list order.
+//   - Message.* record/variant types -> Mj* structs/enums
+//     below (the message crate carries only the Json type).
+//     float fields (tokens, cost, exit) are u64 f64 bits;
+//     int fields are i64 holding 63-bit OCaml ints; int64
+//     fields (times, retry.at) are i64.
+//   - (string * json) list -> Vec<JsonField>; json list ->
+//     Vec<Json>; string list -> Vec<Str>.
+//   - ('a, string) result -> Result<T, Str>, with the exact
+//     OCaml error strings and error precedence (including
+//     List.fold_right rightmost-error-wins in list decoders).
+//   - Printf "%.1f" / "%.17g" and float_of_string /
+//     int_of_string are exact local mirrors (bignum decimal
+//     conversion, round-half-even), since json.sla's number
+//     helpers are approximate and must not be changed here.
+//   - write_json / json_of_string use explicit frame stacks
+//     instead of recursion, so nesting depth is heap-bound.
+// No host services are used: the module is pure.
+@import "../../str_util/src/str_util.sla";
+@import "../../float_bits_util/src/float_bits_util.sla";
+@import "../../message/src/message.sla";
+
+fn mj_s(s: string) -> Str {
+    return str_from_string(s);
+}
+
+fn mj_byte(s: Str, i: i64) -> i64 {
+    return str_byte(s, i as u64);
+}
+
+fn mj_len(s: Str) -> i64 {
+    return s.len as i64;
+}
+
+fn mj_sub(s: Str, start: i64, count: i64) -> Str {
+    return str_sub(s, start as u64, count as u64);
+}
+
+fn mj_eq(a: Str, b: string) -> bool {
+    return str_equal(a, mj_s(b));
+}
+
+// string_of_int for i64 (also used for OCaml 63-bit ints).
+fn mj_i64_str(v: i64) -> Str {
+    if v == 0 { return mj_s("0"); };
+    let neg: bool = v < 0;
+    let mag: u64 = 0;
+    if neg {
+        mag = (0 - (v + 1)) as u64 + 1;
+    } else {
+        mag = v as u64;
+    };
+    let digits: Vec<u8> = Vec::new();
+    while mag > 0 {
+        digits.push((48 + (mag % 10) as i64) as u8);
+        mag = mag / 10;
+    }
+    let out: Vec<u8> = Vec::new();
+    if neg { out.push(45 as u8); };
+    let i: i64 = len(digits) - 1;
+    while i >= 0 {
+        out.push(digits[i]);
+        i = i - 1;
+    }
+    return str_from_vec(out);
+}
+
+// OCaml int bounds (63-bit).
+fn mj_min_int() -> i64 { return 0 - 4611686018427387904; }
+fn mj_max_int() -> i64 { return 4611686018427387903; }
+
+// Int64.to_int: wrap modulo 2^63 into [min_int, max_int].
+fn mj_wrap63(v: i64) -> i64 {
+    return (v << 1) >> 1;
+}
+
+// ---- f64 predicates / conversions (OCaml Float / Int64) ----
+
+struct MjParts {
+    m: u64,
+    e: i64,
+}
+
+// |f| = m * 2^e exactly (finite f; m = 0 for zero).
+fn mj_f64_parts(f: f64) -> MjParts {
+    let bits: u64 = f64_to_bits(f);
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac: u64 = bits & 4503599627370495;
+    if exp_field == 0 {
+        return MjParts { m: frac, e: -1074 };
+    };
+    return MjParts { m: frac | 4503599627370496, e: (exp_field as i64) - 1075 };
+}
+
+fn mj_f64_abs(f: f64) -> f64 {
+    return f64_from_bits(f64_to_bits(f) & 9223372036854775807);
+}
+
+fn mj_f64_neg(f: f64) -> bool {
+    return (f64_to_bits(f) >> 63) == 1;
+}
+
+// Float.is_integer: finite and integer-valued.
+fn mj_is_integer(f: f64) -> bool {
+    let exp_field: u64 = (f64_to_bits(f) >> 52) & 2047;
+    if exp_field == 2047 { return false; };
+    let parts: MjParts = mj_f64_parts(f);
+    if parts.m == 0 { return true; };
+    if parts.e >= 0 { return true; };
+    let sh: i64 = 0 - parts.e;
+    if sh >= 64 { return false; };
+    return (parts.m & ((1 << (sh as u64)) - 1)) == 0;
+}
+
+// int_of_float (63-bit): trunc toward zero; overflow, inf and
+// nan yield 0 (x86 cvttsd2si INT64_MIN wrapped to 63 bits).
+fn mj_int_of_float(f: f64) -> i64 {
+    let lim: f64 = 9223372036854775808.0;
+    if !(f >= (0.0 - lim) && f < lim) { return 0; };
+    let t: i64 = f as i64;
+    return mj_wrap63(t);
+}
+
+// Int64.of_float: trunc toward zero; overflow/inf/nan yield
+// INT64_MIN (cvttsd2si indefinite value).
+fn mj_int64_of_float(f: f64) -> i64 {
+    let lim: f64 = 9223372036854775808.0;
+    if !(f >= (0.0 - lim) && f < lim) {
+        return 0 - 9223372036854775807 - 1;
+    };
+    return f as i64;
+}
+
+// ---- bignum (little-endian u32 limbs, normalized) ----
+
+fn mj_bn_norm(b: &Vec<u32>) {
+    while len(b) > 1 && b[len(b) - 1] == 0 {
+        let dropped: u32 = b.pop().unwrap();
+    }
+}
+
+fn mj_bn_is_zero(b: &Vec<u32>) -> bool {
+    let i: i64 = 0;
+    while i < len(b) {
+        if b[i] != 0 { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+fn mj_bn_copy(b: &Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < len(b) {
+        out.push(b[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mj_bn_bitlen(b: &Vec<u32>) -> i64 {
+    let top: i64 = len(b) - 1;
+    while top > 0 && b[top] == 0 { top = top - 1; }
+    if b[top] == 0 { return 0; };
+    let v: u64 = b[top] as u64;
+    let bits: i64 = 0;
+    while v > 0 {
+        bits = bits + 1;
+        v = v >> 1;
+    }
+    return top * 32 + bits;
+}
+
+fn mj_bn_mul_small(b: &Vec<u32>, m: u32) {
+    let carry: u64 = 0;
+    let i: i64 = 0;
+    while i < len(b) {
+        let cur: u64 = (b[i] as u64) * (m as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+    while carry > 0 {
+        b.push((carry & 4294967295) as u32);
+        carry = carry >> 32;
+    }
+}
+
+fn mj_bn_add_small(b: &Vec<u32>, a: u32) {
+    let carry: u64 = a as u64;
+    let i: i64 = 0;
+    while carry > 0 {
+        if i >= len(b) { b.push(0); };
+        let cur: u64 = (b[i] as u64) + carry;
+        b[i] = (cur & 4294967295) as u32;
+        carry = cur >> 32;
+        i = i + 1;
+    }
+}
+
+fn mj_bn_shl(b: &Vec<u32>, k: i64) -> Vec<u32> {
+    let words: i64 = k / 32;
+    let bits: u64 = (k % 32) as u64;
+    let out: Vec<u32> = Vec::new();
+    let i: i64 = 0;
+    while i < words {
+        out.push(0);
+        i = i + 1;
+    }
+    let carry: u64 = 0;
+    let j: i64 = 0;
+    while j < len(b) {
+        let cur: u64 = ((b[j] as u64) << bits) | carry;
+        out.push((cur & 4294967295) as u32);
+        carry = cur >> 32;
+        j = j + 1;
+    }
+    if carry > 0 { out.push(carry as u32); };
+    mj_bn_norm(&out);
+    return out;
+}
+
+fn mj_bn_cmp(a: &Vec<u32>, b: &Vec<u32>) -> i64 {
+    let la: i64 = mj_bn_bitlen(a);
+    let lb: i64 = mj_bn_bitlen(b);
+    if la != lb {
+        if la < lb { return -1; };
+        return 1;
+    };
+    let i: i64 = len(a) - 1;
+    if len(b) - 1 > i { i = len(b) - 1; };
+    while i >= 0 {
+        let av: u64 = 0;
+        let bv: u64 = 0;
+        if i < len(a) { av = a[i] as u64; };
+        if i < len(b) { bv = b[i] as u64; };
+        if av != bv {
+            if av < bv { return -1; };
+            return 1;
+        };
+        i = i - 1;
+    }
+    return 0;
+}
+
+// a -= b, requires a >= b.
+fn mj_bn_sub(a: &Vec<u32>, b: &Vec<u32>) {
+    let borrow: i64 = 0;
+    let i: i64 = 0;
+    while i < len(a) {
+        let bv: i64 = 0;
+        if i < len(b) { bv = b[i] as i64; };
+        let cur: i64 = (a[i] as i64) - bv - borrow;
+        if cur < 0 {
+            let two32: i64 = 4294967296;
+            a[i] = (cur + two32) as u32;
+            borrow = 1;
+        } else {
+            a[i] = cur as u32;
+            borrow = 0;
+        };
+        i = i + 1;
+    }
+    mj_bn_norm(a);
+}
+
+fn mj_bn_from_u64(v: u64) -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push((v & 4294967295) as u32);
+    b.push((v >> 32) as u32);
+    mj_bn_norm(&b);
+    return b;
+}
+
+fn mj_bn_one() -> Vec<u32> {
+    let b: Vec<u32> = Vec::new();
+    b.push(1);
+    return b;
+}
+
+fn mj_bn_pow10(e: i64) -> Vec<u32> {
+    let b: Vec<u32> = mj_bn_one();
+    let i: i64 = 0;
+    while i < e {
+        mj_bn_mul_small(&b, 10);
+        i = i + 1;
+    }
+    return b;
+}
+
+struct MjDiv {
+    q: u64,
+    rem: Vec<u32>,
+}
+
+// num / den by binary long division; caller guarantees the
+// quotient fits u64 (shift below 64).
+fn mj_bn_divmod(num: &Vec<u32>, den: &Vec<u32>) -> MjDiv {
+    let rem: Vec<u32> = mj_bn_copy(num);
+    let q: u64 = 0;
+    let shift: i64 = mj_bn_bitlen(num) - mj_bn_bitlen(den);
+    let i: i64 = shift;
+    while i >= 0 {
+        let d: Vec<u32> = mj_bn_shl(den, i);
+        if mj_bn_cmp(&rem, &d) >= 0 {
+            mj_bn_sub(&rem, &d);
+            q = q | (1 << (i as u64));
+        };
+        i = i - 1;
+    }
+    return MjDiv { q: q, rem: rem };
+}
+
+// Exact round-half-even of m * 2^e * 10^k to an integer
+// (result assumed to fit i64 comfortably; used for %.17g).
+fn mj_round_scaled_int(m: u64, e: i64, k: i64) -> i64 {
+    if m == 0 { return 0; };
+    let num: Vec<u32> = mj_bn_from_u64(m);
+    let den: Vec<u32> = mj_bn_one();
+    let exp2: i64 = e + k;
+    if k >= 0 {
+        // num = m * 5^k; the 2^k of 10^k folds into exp2.
+        let j: i64 = 0;
+        while j < k {
+            mj_bn_mul_small(&num, 5);
+            j = j + 1;
+        }
+    } else {
+        // den = 5^-k; the 2^k of 10^k folds into exp2.
+        let j: i64 = 0;
+        while j < 0 - k {
+            mj_bn_mul_small(&den, 5);
+            j = j + 1;
+        }
+    };
+    let bl: i64 = mj_bn_bitlen(&num) - mj_bn_bitlen(&den);
+    let kk: i64 = 60 - bl;
+    let n2: Vec<u32> = mj_bn_copy(&num);
+    let d2: Vec<u32> = mj_bn_copy(&den);
+    if kk >= 0 {
+        n2 = mj_bn_shl(&num, kk);
+    } else {
+        d2 = mj_bn_shl(&den, 0 - kk);
+    };
+    let div: MjDiv = mj_bn_divmod(&n2, &d2);
+    let e2: i64 = exp2 - kk;
+    let sh: i64 = 0 - e2;
+    if sh <= 0 {
+        return (div.q << ((0 - sh) as u64)) as i64;
+    };
+    let intpart: u64 = div.q >> (sh as u64);
+    let dropped: u64 = div.q & ((1 << (sh as u64)) - 1);
+    let halfway: u64 = 1 << ((sh - 1) as u64);
+    if dropped > halfway
+        || (dropped == halfway && (!mj_bn_is_zero(&div.rem) || intpart % 2 == 1)) {
+        intpart = intpart + 1;
+    };
+    return intpart as i64;
+}
+
+// ---- Printf mirrors ----
+
+fn mj_pow10_i64(p: i64) -> i64 {
+    let r: i64 = 1;
+    let i: i64 = 0;
+    while i < p {
+        r = r * 10;
+        i = i + 1;
+    }
+    return r;
+}
+
+fn mj_digits_of(m: i64, width: i64) -> Str {
+    let out: Vec<u8> = Vec::new();
+    let div: i64 = mj_pow10_i64(width - 1);
+    let v: i64 = m;
+    while div >= 1 {
+        out.push((48 + v / div) as u8);
+        v = v % div;
+        div = div / 10;
+    }
+    return str_from_vec(out);
+}
+
+fn mj_trim_zeros(s: Str) -> Str {
+    let stop: u64 = s.len;
+    while stop > 0 && str_byte(s, stop - 1) == 48 { stop = stop - 1; }
+    return str_sub(s, 0, stop);
+}
+
+// Printf "%.17g": exact 17 significant digits (round-half-
+// even on the true binary value), C99 %g selection
+// (scientific when decimal exponent < -4 or >= 17), trailing
+// zeros removed, exponent at least two digits. inf/nan keep
+// their sign, as OCaml's caml_format_float does.
+fn mj_format_17g(bits: u64) -> Str {
+    // Bits, not f64: the f64 round-trip canonicalizes NaN
+    // and drops its sign.
+    let f: f64 = f64_from_bits(bits);
+    let neg: bool = (bits >> 63) == 1;
+    let exp_field: u64 = (bits >> 52) & 2047;
+    let frac_field: u64 = bits & 4503599627370495;
+    if exp_field == 2047 {
+        if frac_field != 0 {
+            if neg { return mj_s("-nan"); };
+            return mj_s("nan");
+        };
+        if neg { return mj_s("-inf"); };
+        return mj_s("inf");
+    };
+    if f == 0.0 {
+        if neg { return mj_s("-0"); };
+        return mj_s("0");
+    };
+    let prec: i64 = 17;
+    let a: f64 = mj_f64_abs(f);
+    let x: f64 = a;
+    let e10: i64 = 0;
+    while x >= 10.0 {
+        x = x / 10.0;
+        e10 = e10 + 1;
+    }
+    while x < 1.0 {
+        x = x * 10.0;
+        e10 = e10 - 1;
+    }
+    let parts: MjParts = mj_f64_parts(a);
+    let hi: i64 = mj_pow10_i64(prec);
+    let lo: i64 = mj_pow10_i64(prec - 1);
+    let m: i64 = mj_round_scaled_int(parts.m, parts.e, prec - 1 - e10);
+    if m >= hi {
+        m = lo;
+        e10 = e10 + 1;
+    } else if m < lo {
+        e10 = e10 - 1;
+        m = mj_round_scaled_int(parts.m, parts.e, prec - 1 - e10);
+        if m >= hi {
+            m = lo;
+            e10 = e10 + 1;
+        };
+    };
+    let digits: Str = mj_digits_of(m, prec);
+    let out: Str = str_empty();
+    if neg { out = mj_s("-"); };
+    if e10 >= -4 && e10 < prec {
+        if e10 >= 0 {
+            out = str_cat(out, str_sub(digits, 0, (e10 + 1) as u64));
+            let frac: Str = mj_trim_zeros(
+                str_sub(digits, (e10 + 1) as u64, (prec - 1 - e10) as u64));
+            if frac.len > 0 {
+                out = str_cat(out, mj_s("."));
+                out = str_cat(out, frac);
+            };
+        } else {
+            out = str_cat(out, mj_s("0."));
+            let zeros: i64 = 0 - e10 - 1;
+            let zi: i64 = 0;
+            while zi < zeros {
+                out = str_cat(out, mj_s("0"));
+                zi = zi + 1;
+            }
+            out = str_cat(out, mj_trim_zeros(digits));
+        };
+        return out;
+    };
+    out = str_cat(out, str_sub(digits, 0, 1));
+    let frac: Str = mj_trim_zeros(str_sub(digits, 1, (prec - 1) as u64));
+    if frac.len > 0 {
+        out = str_cat(out, mj_s("."));
+        out = str_cat(out, frac);
+    };
+    out = str_cat(out, mj_s("e"));
+    if e10 < 0 {
+        out = str_cat(out, mj_s("-"));
+        e10 = 0 - e10;
+    } else {
+        out = str_cat(out, mj_s("+"));
+    };
+    if e10 < 10 { out = str_cat(out, mj_s("0")); };
+    out = str_cat(out, mj_i64_str(e10));
+    return out;
+}
+
+// Printf "%.1f" on the write_json branch: f is integer-
+// valued with |f| < 1e15, so the exact form is the integer
+// digits plus ".0" (sign kept for -0).
+fn mj_format_1f_integer(f: f64) -> Str {
+    let i: i64 = f as i64;
+    if i == 0 && mj_f64_neg(f) { return mj_s("-0.0"); };
+    return str_cat(mj_i64_str(i), mj_s(".0"));
+}
+
+// ---- int_of_string / float_of_string mirrors ----
+// Only the forms reachable from json_of_string are needed:
+// int_of_string on a [0-9+-]* run and on "0x" ^ 4 hex-ish
+// chars; float_of_string on a [0-9+-.eE]* run. The mirrors
+// below implement exactly OCaml's acceptance for those
+// alphabets (sign, digits, one dot, exponent; overflow of
+// int_of_string fails, float overflow gives inf).
+
+// int_of_string_opt on [+-]?[0-9]+ with 63-bit range.
+fn mj_int_of_string_opt(s: Str) -> Option<i64> {
+    let n: i64 = mj_len(s);
+    if n == 0 { return None; };
+    let i: i64 = 0;
+    let neg: bool = false;
+    if mj_byte(s, 0) == 45 {
+        neg = true;
+        i = 1;
+    } else if mj_byte(s, 0) == 43 {
+        i = 1;
+    };
+    if i >= n { return None; };
+    let acc: u64 = 0;
+    let limit: u64 = 4611686018427387903;
+    if neg { limit = 4611686018427387904; };
+    while i < n {
+        let b: i64 = mj_byte(s, i);
+        if b < 48 || b > 57 { return None; };
+        let d: u64 = (b - 48) as u64;
+        if acc > (limit - d) / 10 { return None; };
+        acc = acc * 10 + d;
+        i = i + 1;
+    }
+    if neg {
+        if acc == 4611686018427387904 { return Some(mj_min_int()); };
+        return Some(0 - (acc as i64));
+    };
+    return Some(acc as i64);
+}
+
+fn mj_hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48; };
+    if b >= 97 && b <= 102 { return b - 87; };
+    if b >= 65 && b <= 70 { return b - 55; };
+    return -1;
+}
+
+// int_of_string ("0x" ^ hex4) for \u escapes: OCaml allows
+// '_' between/after hex digits but not right after "0x";
+// the value fits 16 bits. None on Failure.
+fn mj_hex4_value(s: Str) -> Option<i64> {
+    // s is exactly the 4 chars after \u.
+    if mj_hex_val(mj_byte(s, 0)) < 0 { return None; };
+    let value: i64 = 0;
+    let i: i64 = 0;
+    while i < 4 {
+        let b: i64 = mj_byte(s, i);
+        if b == 95 {
+            // underscore: skipped
+        } else {
+            let d: i64 = mj_hex_val(b);
+            if d < 0 { return None; };
+            value = value * 16 + d;
+        };
+        i = i + 1;
+    }
+    return Some(value);
+}
+
+// Round q (with remainder rem/den and a sticky bit for
+// dropped decimal digits) to nearest, ties to even.
+fn mj_round_q(q: u64, rem: &Vec<u32>, den: &Vec<u32>, sticky: bool) -> u64 {
+    if mj_bn_is_zero(rem) {
+        // Sticky tail is far below half an ulp here; it only
+        // breaks exact ties, and this is not a tie.
+        return q;
+    };
+    let twice: Vec<u32> = mj_bn_shl(rem, 1);
+    let c: i64 = mj_bn_cmp(&twice, den);
+    if c > 0 { return q + 1; };
+    if c == 0 && (sticky || q % 2 == 1) { return q + 1; };
+    return q;
+}
+
+// Exact bits of sign * (n / d) with an extra sticky bit
+// (true value slightly above n/d), round-to-nearest-even.
+fn mj_ratio_to_bits(sign: bool, n: &Vec<u32>, d: &Vec<u32>, sticky: bool) -> u64 {
+    let sbit: u64 = 0;
+    if sign { sbit = 9223372036854775808; };
+    if mj_bn_is_zero(n) { return sbit; };
+    // e2 = floor(log2(n/d))
+    let bl: i64 = mj_bn_bitlen(n) - mj_bn_bitlen(d);
+    let e2: i64 = bl;
+    if bl >= 0 {
+        let ds: Vec<u32> = mj_bn_shl(d, bl);
+        if mj_bn_cmp(n, &ds) < 0 { e2 = bl - 1; };
+    } else {
+        let ns: Vec<u32> = mj_bn_shl(n, 0 - bl);
+        if mj_bn_cmp(&ns, d) < 0 { e2 = bl - 1; };
+    };
+    if e2 > 1023 { return sbit | 9218868437227405312; };
+    if e2 >= -1022 {
+        let shift: i64 = 52 - e2;
+        let num: Vec<u32> = mj_bn_copy(n);
+        let den: Vec<u32> = mj_bn_copy(d);
+        if shift >= 0 {
+            num = mj_bn_shl(n, shift);
+        } else {
+            den = mj_bn_shl(d, 0 - shift);
+        };
+        let dm: MjDiv = mj_bn_divmod(&num, &den);
+        let q: u64 = mj_round_q(dm.q, &dm.rem, &den, sticky);
+        let e: i64 = e2;
+        if q == 9007199254740992 {
+            q = 4503599627370496;
+            e = e + 1;
+        };
+        if e > 1023 { return sbit | 9218868437227405312; };
+        return sbit | (((e + 1023) as u64) << 52) | (q & 4503599627370495);
+    };
+    // subnormal: q = round(value / 2^-1074)
+    let num: Vec<u32> = mj_bn_shl(n, 1074);
+    let dm: MjDiv = mj_bn_divmod(&num, d);
+    let q: u64 = mj_round_q(dm.q, &dm.rem, d, sticky);
+    if q == 4503599627370496 { return sbit | 4503599627370496; };
+    return sbit | q;
+}
+
+struct MjFloatParse {
+    ok: bool,
+    bits: u64,
+}
+
+// float_of_string_opt on a [0-9+-.eE]* run: OCaml decimal
+// grammar [+-]? (digits [. digits?] | . digits)
+// ([eE] [+-]? digits)?, exact conversion.
+fn mj_float_of_string_opt(s: Str) -> MjFloatParse {
+    let bad: MjFloatParse = MjFloatParse { ok: false, bits: 0 };
+    let n: i64 = mj_len(s);
+    let i: i64 = 0;
+    let sign: bool = false;
+    if i < n && (mj_byte(s, i) == 43 || mj_byte(s, i) == 45) {
+        if mj_byte(s, i) == 45 { sign = true; };
+        i = i + 1;
+    };
+    let int_start: i64 = i;
+    while i < n && mj_byte(s, i) >= 48 && mj_byte(s, i) <= 57 { i = i + 1; }
+    let int_digits: i64 = i - int_start;
+    let frac_start: i64 = i;
+    let frac_digits: i64 = 0;
+    if i < n && mj_byte(s, i) == 46 {
+        i = i + 1;
+        frac_start = i;
+        while i < n && mj_byte(s, i) >= 48 && mj_byte(s, i) <= 57 { i = i + 1; }
+        frac_digits = i - frac_start;
+    };
+    if int_digits + frac_digits == 0 { return bad; };
+    let exp10: i64 = 0 - frac_digits;
+    if i < n && (mj_byte(s, i) == 101 || mj_byte(s, i) == 69) {
+        i = i + 1;
+        let eneg: bool = false;
+        if i < n && (mj_byte(s, i) == 43 || mj_byte(s, i) == 45) {
+            if mj_byte(s, i) == 45 { eneg = true; };
+            i = i + 1;
+        };
+        let estart: i64 = i;
+        let eval: i64 = 0;
+        while i < n && mj_byte(s, i) >= 48 && mj_byte(s, i) <= 57 {
+            if eval < 1000000 {
+                eval = eval * 10 + (mj_byte(s, i) - 48);
+                if eval > 1000000 { eval = 1000000; };
+            };
+            i = i + 1;
+        }
+        if i == estart { return bad; };
+        if eneg { exp10 = exp10 - eval; } else { exp10 = exp10 + eval; };
+    };
+    if i != n { return bad; };
+    let sbit: u64 = 0;
+    if sign { sbit = 9223372036854775808; };
+    // Collect significant digits: skip leading zeros, cap at
+    // 800 digits with a sticky bit for the dropped tail.
+    let digits: Vec<u8> = Vec::new();
+    let sticky: bool = false;
+    let dropped: i64 = 0;
+    let phase: i64 = 0;
+    while phase < 2 {
+        let lo: i64 = int_start;
+        let hi: i64 = int_start + int_digits;
+        if phase == 1 {
+            lo = frac_start;
+            hi = frac_start + frac_digits;
+        };
+        let j: i64 = lo;
+        while j < hi {
+            let b: i64 = mj_byte(s, j);
+            if len(digits) == 0 && b == 48 {
+                // leading zero
+            } else if len(digits) < 800 {
+                digits.push(b as u8);
+            } else {
+                dropped = dropped + 1;
+                if b != 48 { sticky = true; };
+            };
+            j = j + 1;
+        }
+        phase = phase + 1;
+    }
+    if len(digits) == 0 {
+        return MjFloatParse { ok: true, bits: sbit };
+    };
+    exp10 = exp10 + dropped;
+    // Strip trailing zeros.
+    while len(digits) > 1 && digits[len(digits) - 1] == 48 {
+        let t: u8 = digits.pop().unwrap();
+        exp10 = exp10 + 1;
+    }
+    // Decimal exponent of the leading digit.
+    let e_lead: i64 = exp10 + len(digits) - 1;
+    if e_lead > 308 {
+        return MjFloatParse { ok: true, bits: sbit | 9218868437227405312 };
+    };
+    if e_lead < -324 {
+        return MjFloatParse { ok: true, bits: sbit };
+    };
+    let num: Vec<u32> = mj_bn_one();
+    num[0] = 0;
+    let j: i64 = 0;
+    while j < len(digits) {
+        mj_bn_mul_small(&num, 10);
+        mj_bn_add_small(&num, (digits[j] as i64 - 48) as u32);
+        j = j + 1;
+    }
+    let den: Vec<u32> = mj_bn_one();
+    if exp10 >= 0 {
+        let k: i64 = 0;
+        while k < exp10 {
+            mj_bn_mul_small(&num, 10);
+            k = k + 1;
+        }
+    } else {
+        den = mj_bn_pow10(0 - exp10);
+    };
+    return MjFloatParse {
+        ok: true,
+        bits: mj_ratio_to_bits(sign, &num, &den, sticky),
+    };
+}
+
+// ---- Mirrored Message types ----
+// The frontend deep-copies aggregates at every by-value copy
+// with code expanded per field (a copy of a 50-field message
+// struct alone exceeds the fn-size guard), so the big
+// variants (Message.t, AssistantContent) are kind-tagged
+// structs whose fields live in fixed Vec slots, and nested
+// aggregates (content items, tool contents, json lists,
+// records) live in an MjPool referenced by index. Messages
+// and content items are built in place in the pool:
+// mj_of_json / mj_of_string push on success and return the
+// pool index; on error the pool is restored. Small records
+// (model_ref, error, tokens, snapshot, retry, location_ref,
+// shell_output, tool_content) stay typed; mj_msg_* accessors
+// reconstruct/write them from the message slots. float
+// fields are u64 f64 bits; int fields are i64 holding
+// 63-bit OCaml ints; int64 fields are i64.
+
+struct MjModelRef {
+    id: Str,
+    provider_id: Str,
+    variant: Option<Str>,
+}
+
+struct MjError {
+    type_: Str,
+    message: Str,
+    status: Option<i64>,
+    retry_after_ms: Option<i64>,
+}
+
+struct MjSnapshot {
+    start: Option<Str>,
+    end_: Option<Str>,
+    files: Option<Vec<Str>>,
+}
+
+struct MjRetry {
+    attempt: i64,
+    at: i64,
+    error: MjError,
+}
+
+struct MjTokens {
+    input: u64,
+    output: u64,
+    reasoning: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+// Message.tool_content: kind 0 = ToolText, 1 = ToolFile.
+struct MjToolContent {
+    kind: i64,
+    text: Str,
+    uri: Str,
+    mime: Str,
+    name: Option<Str>,
+}
+
+fn mj_empty_model() -> MjModelRef {
+    return MjModelRef { id: str_empty(), provider_id: str_empty(), variant: None };
+}
+
+fn mj_empty_error() -> MjError {
+    return MjError {
+        type_: str_empty(),
+        message: str_empty(),
+        status: None,
+        retry_after_ms: None,
+    };
+}
+
+fn mj_empty_snapshot() -> MjSnapshot {
+    return MjSnapshot { start: None, end_: None, files: None };
+}
+
+fn mj_empty_retry() -> MjRetry {
+    return MjRetry { attempt: 0, at: 0, error: mj_empty_error() };
+}
+
+fn mj_zero_tokens() -> MjTokens {
+    return MjTokens {
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cache_read: 0,
+        cache_write: 0,
+    };
+}
+
+fn mj_tool_content_new(kind: i64) -> MjToolContent {
+    return MjToolContent {
+        kind: kind,
+        text: str_empty(),
+        uri: str_empty(),
+        mime: str_empty(),
+        name: None,
+    };
+}
+
+// Message.assistant_content: kind 0 = Text, 1 = Reasoning,
+// 2 = Compaction_part, 3 = Tool (state_kind 0 = Streaming,
+// 1 = Running, 2 = Completed, 3 = Error).
+// s slots: 0 text, 1 provider, 2 tool_id, 3 tool_name,
+//   4 state_input_text, 5 state_error.type, 6 state_error.message
+// o slots: 0 id, 1 encrypted, 2 comp_text
+// n slots: 0/1 has/time_created, 2/3 has/time_completed,
+//   4/5 has/executed, 6 state_kind, 7 has_state_metadata,
+//   8 tool_time_created, 9/10 has/time_ran,
+//   11/12 has/tool_time_completed,
+//   13/14 has/state_error.status, 15/16 has/state_error.retry,
+//   17 has_state_content, 18 native field-list pool index
+//   (-1 = none), 19 state_input field-list index,
+//   20 state_metadata field-list index,
+//   21 state_data json pool index (-1 = none)
+struct MjAssistantContent {
+    kind: i64,
+    s: Vec<Str>,
+    o: Vec<Option<Str>>,
+    n: Vec<i64>,
+    state_content: Vec<i64>,
+}
+
+struct MjBase {
+    id: Str,
+    metadata: Option<Vec<JsonField>>,
+    time_created: i64,
+}
+
+struct MjLocationRef {
+    directory: Str,
+    workspace_id: Option<Str>,
+}
+
+struct MjShellOutput {
+    output: Str,
+    cursor: i64,
+    size: i64,
+    truncated: bool,
+}
+
+fn mj_empty_location() -> MjLocationRef {
+    return MjLocationRef { directory: str_empty(), workspace_id: None };
+}
+
+fn mj_empty_shell_output() -> MjShellOutput {
+    return MjShellOutput {
+        output: str_empty(),
+        cursor: 0,
+        size: 0,
+        truncated: false,
+    };
+}
+
+// Message.t kinds.
+fn mj_kind_user() -> i64 { return 0; }
+fn mj_kind_assistant() -> i64 { return 1; }
+fn mj_kind_system() -> i64 { return 2; }
+fn mj_kind_synthetic() -> i64 { return 3; }
+fn mj_kind_agent_selected() -> i64 { return 4; }
+fn mj_kind_model_selected() -> i64 { return 5; }
+fn mj_kind_idle() -> i64 { return 6; }
+fn mj_kind_compaction() -> i64 { return 7; }
+fn mj_kind_location_switched() -> i64 { return 8; }
+fn mj_kind_skill() -> i64 { return 9; }
+fn mj_kind_shell() -> i64 { return 10; }
+
+// Message.t. Slot layout:
+// s: 0 text, 1 agent, 2 outcome, 3 reason, 4 comp_summary,
+//   5 skill, 6 name, 7 shell_id, 8 command, 9 status,
+//   10/11 model id/provider, 12/13 previous model id/provider,
+//   14/15 compaction model id/provider,
+//   16/17 error type/message, 18/19 compaction error,
+//   20/21 retry error, 22 location directory,
+//   23 previous location directory, 24 shell output text,
+//   25 base id
+// o: 0 credential_id, 1 finish, 2 raw_finish, 3 description,
+//   4 previous (agent), 5 compaction credential_id,
+//   6 project_id, 7 subpath, 8 model variant,
+//   9 previous model variant, 10 compaction model variant,
+//   11 location workspace_id, 12 previous project_id,
+//   13 previous subpath, 14 previous location workspace_id,
+//   15 snapshot start, 16 snapshot end
+// n: 0 has_previous_model, 1 has_snapshot, 2 has_tokens,
+//   3 has_error, 4 has_retry, 5 retry attempt, 6 retry at,
+//   7/8 has/time_first_token, 9/10 has/time_streamed,
+//   11/12 has/time_completed, 13 comp_kind (0 running,
+//   1 completed, 2 failed), 14 has_comp_model,
+//   15 has_comp_tokens, 16 has_prev_location, 17 has_output,
+//   18 output cursor, 19 output size, 20 output truncated,
+//   21/22 has/error status, 23/24 has/error retry_after_ms,
+//   25/26 has/comp error status, 27/28 has/comp error retry,
+//   29/30 has/retry error status, 31/32 has/retry error retry,
+//   33 has_cost, 34 has_comp_cost, 35 has_exit,
+//   36 files json-list index (-1 = none), 37 agents,
+//   38 skills, 39 native_messages, 40 native field-list
+//   index, 41 native_extra field-list index,
+//   42 snapshot files str-list index, 43 base metadata
+//   field-list index, 44 base time_created
+// u (f64 bits): 0 cost, 1..5 tokens input/output/reasoning/
+//   cache_read/cache_write, 6 comp_cost, 7..11 comp tokens,
+//   12 exit
+// content: assistant content pool indices, in order.
+struct MjMessage {
+    kind: i64,
+    s: Vec<Str>,
+    o: Vec<Option<Str>>,
+    n: Vec<i64>,
+    u: Vec<u64>,
+    content: Vec<i64>,
+}
+
+// Storage pool for messages and their nested aggregates.
+struct MjPool {
+    messages: Vec<MjMessage>,
+    contents: Vec<MjAssistantContent>,
+    tool_contents: Vec<MjToolContent>,
+    jsons: Vec<Json>,
+    json_lists: Vec<Vec<Json>>,
+    field_lists: Vec<Vec<JsonField>>,
+    str_lists: Vec<Vec<Str>>,
+}
+
+fn mj_pool_new() -> MjPool {
+    return MjPool {
+        messages: Vec::new(),
+        contents: Vec::new(),
+        tool_contents: Vec::new(),
+        jsons: Vec::new(),
+        json_lists: Vec::new(),
+        field_lists: Vec::new(),
+        str_lists: Vec::new(),
+    };
+}
+
+struct MjPoolMark {
+    messages: i64,
+    contents: i64,
+    tool_contents: i64,
+    jsons: i64,
+    json_lists: i64,
+    field_lists: i64,
+    str_lists: i64,
+}
+
+fn mj_pool_mark(pool: &MjPool) -> MjPoolMark {
+    return MjPoolMark {
+        messages: len(pool.messages),
+        contents: len(pool.contents),
+        tool_contents: len(pool.tool_contents),
+        jsons: len(pool.jsons),
+        json_lists: len(pool.json_lists),
+        field_lists: len(pool.field_lists),
+        str_lists: len(pool.str_lists),
+    };
+}
+
+fn mj_pool_restore(pool: &MjPool, mark: &MjPoolMark) {
+    while len(pool.messages) > mark.messages {
+        let dropped: MjMessage = pool.messages.pop().unwrap();
+    }
+    while len(pool.contents) > mark.contents {
+        let dropped: MjAssistantContent = pool.contents.pop().unwrap();
+    }
+    while len(pool.tool_contents) > mark.tool_contents {
+        let dropped: MjToolContent = pool.tool_contents.pop().unwrap();
+    }
+    while len(pool.jsons) > mark.jsons {
+        let dropped: Json = pool.jsons.pop().unwrap();
+    }
+    while len(pool.json_lists) > mark.json_lists {
+        let dropped: Vec<Json> = pool.json_lists.pop().unwrap();
+    }
+    while len(pool.field_lists) > mark.field_lists {
+        let dropped: Vec<JsonField> = pool.field_lists.pop().unwrap();
+    }
+    while len(pool.str_lists) > mark.str_lists {
+        let dropped: Vec<Str> = pool.str_lists.pop().unwrap();
+    }
+}
+
+fn mj_pool_add_json(pool: &MjPool, value: Json) -> i64 {
+    pool.jsons.push(value);
+    return len(pool.jsons) - 1;
+}
+
+fn mj_pool_add_json_list(pool: &MjPool, items: Vec<Json>) -> i64 {
+    pool.json_lists.push(items);
+    return len(pool.json_lists) - 1;
+}
+
+fn mj_pool_add_field_list(pool: &MjPool, fields: Vec<JsonField>) -> i64 {
+    pool.field_lists.push(fields);
+    return len(pool.field_lists) - 1;
+}
+
+fn mj_pool_add_str_list(pool: &MjPool, items: Vec<Str>) -> i64 {
+    pool.str_lists.push(items);
+    return len(pool.str_lists) - 1;
+}
+
+// Push a fresh message with the given kind/base onto the
+// pool and return its index. Slots start empty/none.
+fn mj_msg_push_new(pool: &MjPool, kind: i64, base: &MjBase) -> i64 {
+    pool.messages.push(MjMessage {
+        kind: kind,
+        s: Vec::new(),
+        o: Vec::new(),
+        n: Vec::new(),
+        u: Vec::new(),
+        content: Vec::new(),
+    });
+    let idx: i64 = len(pool.messages) - 1;
+    let i: i64 = 0;
+    while i < 26 {
+        pool.messages[idx].s.push(str_empty());
+        i = i + 1;
+    }
+    let none_str: Option<Str> = None;
+    i = 0;
+    while i < 17 {
+        pool.messages[idx].o.push(none_str);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 45 {
+        pool.messages[idx].n.push(0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 13 {
+        pool.messages[idx].u.push(0);
+        i = i + 1;
+    }
+    let k: i64 = 36;
+    while k < 44 {
+        pool.messages[idx].n[k] = -1;
+        k = k + 1;
+    }
+    pool.messages[idx].s[25] = base.id;
+    pool.messages[idx].n[44] = base.time_created;
+    match mj_clone_opt_record(&base.metadata) {
+        Some(fields) => {
+            let fi: i64 = mj_pool_add_field_list(pool, fields);
+            pool.messages[idx].n[43] = fi;
+        },
+        None => { }
+    }
+    return idx;
+}
+
+// Push a fresh assistant content item and return its index.
+fn mj_content_push_new(pool: &MjPool, kind: i64) -> i64 {
+    pool.contents.push(MjAssistantContent {
+        kind: kind,
+        s: Vec::new(),
+        o: Vec::new(),
+        n: Vec::new(),
+        state_content: Vec::new(),
+    });
+    let idx: i64 = len(pool.contents) - 1;
+    let i: i64 = 0;
+    while i < 7 {
+        pool.contents[idx].s.push(str_empty());
+        i = i + 1;
+    }
+    let none_str: Option<Str> = None;
+    i = 0;
+    while i < 3 {
+        pool.contents[idx].o.push(none_str);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 22 {
+        pool.contents[idx].n.push(0);
+        i = i + 1;
+    }
+    let k: i64 = 18;
+    while k < 22 {
+        pool.contents[idx].n[k] = -1;
+        k = k + 1;
+    }
+    return idx;
+}
+
+// Message.base_of for pool.messages[idx].
+fn mj_base_of(pool: &MjPool, idx: i64) -> MjBase {
+    let metadata: Option<Vec<JsonField>> = None;
+    let fi: i64 = pool.messages[idx].n[43];
+    if fi >= 0 {
+        metadata = Some(mj_clone_fields(&pool.field_lists[fi]));
+    };
+    return MjBase {
+        id: pool.messages[idx].s[25],
+        metadata: metadata,
+        time_created: pool.messages[idx].n[44],
+    };
+}
+
+fn mj_clone_fields(v: &Vec<JsonField>) -> Vec<JsonField> {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mj_clone_opt_record(
+    v: &Option<Vec<JsonField>>
+) -> Option<Vec<JsonField>> {
+    return match v {
+        Some(x) => { Some(x) },
+        None => { None }
+    };
+}
+
+// ---- sub-record accessors over message slots ----
+
+fn mj_model_at(
+    pool: &MjPool, idx: i64, s_off: i64, o_idx: i64
+) -> MjModelRef {
+    return MjModelRef {
+        id: pool.messages[idx].s[s_off],
+        provider_id: pool.messages[idx].s[s_off + 1],
+        variant: mj_clone_opt_str(&pool.messages[idx].o[o_idx]),
+    };
+}
+
+fn mj_set_model_at(
+    pool: &MjPool, idx: i64, s_off: i64, o_idx: i64, r: &MjModelRef
+) {
+    pool.messages[idx].s[s_off] = r.id;
+    pool.messages[idx].s[s_off + 1] = r.provider_id;
+    pool.messages[idx].o[o_idx] = mj_clone_opt_str(&r.variant);
+}
+
+fn mj_msg_model(pool: &MjPool, idx: i64) -> MjModelRef {
+    return mj_model_at(pool, idx, 10, 8);
+}
+
+fn mj_msg_set_model(pool: &MjPool, idx: i64, r: &MjModelRef) {
+    mj_set_model_at(pool, idx, 10, 8, r);
+}
+
+fn mj_error_at(
+    pool: &MjPool, idx: i64, s_off: i64, n_off: i64
+) -> MjError {
+    let status: Option<i64> = None;
+    if pool.messages[idx].n[n_off] != 0 {
+        status = Some(pool.messages[idx].n[n_off + 1]);
+    };
+    let retry: Option<i64> = None;
+    if pool.messages[idx].n[n_off + 2] != 0 {
+        retry = Some(pool.messages[idx].n[n_off + 3]);
+    };
+    return MjError {
+        type_: pool.messages[idx].s[s_off],
+        message: pool.messages[idx].s[s_off + 1],
+        status: status,
+        retry_after_ms: retry,
+    };
+}
+
+fn mj_set_error_at(
+    pool: &MjPool, idx: i64, s_off: i64, n_off: i64, e: &MjError
+) {
+    pool.messages[idx].s[s_off] = e.type_;
+    pool.messages[idx].s[s_off + 1] = e.message;
+    match e.status {
+        Some(v) => {
+            pool.messages[idx].n[n_off] = 1;
+            pool.messages[idx].n[n_off + 1] = v;
+        },
+        None => { pool.messages[idx].n[n_off] = 0; }
+    }
+    match e.retry_after_ms {
+        Some(v) => {
+            pool.messages[idx].n[n_off + 2] = 1;
+            pool.messages[idx].n[n_off + 3] = v;
+        },
+        None => { pool.messages[idx].n[n_off + 2] = 0; }
+    }
+}
+
+fn mj_msg_error(pool: &MjPool, idx: i64) -> MjError {
+    return mj_error_at(pool, idx, 16, 21);
+}
+
+fn mj_msg_set_error(pool: &MjPool, idx: i64, e: &MjError) {
+    mj_set_error_at(pool, idx, 16, 21, e);
+    pool.messages[idx].n[3] = 1;
+}
+
+fn mj_tokens_at(pool: &MjPool, idx: i64, u_off: i64) -> MjTokens {
+    return MjTokens {
+        input: pool.messages[idx].u[u_off],
+        output: pool.messages[idx].u[u_off + 1],
+        reasoning: pool.messages[idx].u[u_off + 2],
+        cache_read: pool.messages[idx].u[u_off + 3],
+        cache_write: pool.messages[idx].u[u_off + 4],
+    };
+}
+
+fn mj_set_tokens_at(pool: &MjPool, idx: i64, u_off: i64, t: &MjTokens) {
+    pool.messages[idx].u[u_off] = t.input;
+    pool.messages[idx].u[u_off + 1] = t.output;
+    pool.messages[idx].u[u_off + 2] = t.reasoning;
+    pool.messages[idx].u[u_off + 3] = t.cache_read;
+    pool.messages[idx].u[u_off + 4] = t.cache_write;
+}
+
+fn mj_msg_tokens(pool: &MjPool, idx: i64) -> MjTokens {
+    return mj_tokens_at(pool, idx, 1);
+}
+
+fn mj_msg_set_tokens(pool: &MjPool, idx: i64, t: &MjTokens) {
+    mj_set_tokens_at(pool, idx, 1, t);
+    pool.messages[idx].n[2] = 1;
+}
+
+fn mj_clone_strs(v: &Vec<Str>) -> Vec<Str> {
+    let out: Vec<Str> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mj_msg_snapshot(pool: &MjPool, idx: i64) -> MjSnapshot {
+    let files: Option<Vec<Str>> = None;
+    let fi: i64 = pool.messages[idx].n[42];
+    if fi >= 0 {
+        files = Some(mj_clone_strs(&pool.str_lists[fi]));
+    };
+    return MjSnapshot {
+        start: mj_clone_opt_str(&pool.messages[idx].o[15]),
+        end_: mj_clone_opt_str(&pool.messages[idx].o[16]),
+        files: files,
+    };
+}
+
+fn mj_msg_set_snapshot(pool: &MjPool, idx: i64, snap: &MjSnapshot) {
+    pool.messages[idx].o[15] = mj_clone_opt_str(&snap.start);
+    pool.messages[idx].o[16] = mj_clone_opt_str(&snap.end_);
+    match mj_clone_opt_vec_str(&snap.files) {
+        Some(files) => {
+            let fi: i64 = mj_pool_add_str_list(pool, files);
+            pool.messages[idx].n[42] = fi;
+        },
+        None => { pool.messages[idx].n[42] = -1; }
+    }
+    pool.messages[idx].n[1] = 1;
+}
+
+fn mj_msg_retry(pool: &MjPool, idx: i64) -> MjRetry {
+    return MjRetry {
+        attempt: pool.messages[idx].n[5],
+        at: pool.messages[idx].n[6],
+        error: mj_error_at(pool, idx, 20, 29),
+    };
+}
+
+fn mj_msg_set_retry(pool: &MjPool, idx: i64, retry: &MjRetry) {
+    pool.messages[idx].n[5] = retry.attempt;
+    pool.messages[idx].n[6] = retry.at;
+    mj_set_error_at(pool, idx, 20, 29, &retry.error);
+    pool.messages[idx].n[4] = 1;
+}
+
+fn mj_msg_location(pool: &MjPool, idx: i64) -> MjLocationRef {
+    return MjLocationRef {
+        directory: pool.messages[idx].s[22],
+        workspace_id: mj_clone_opt_str(&pool.messages[idx].o[11]),
+    };
+}
+
+fn mj_msg_set_location(pool: &MjPool, idx: i64, loc: &MjLocationRef) {
+    pool.messages[idx].s[22] = loc.directory;
+    pool.messages[idx].o[11] = mj_clone_opt_str(&loc.workspace_id);
+}
+
+fn mj_msg_output(pool: &MjPool, idx: i64) -> MjShellOutput {
+    return MjShellOutput {
+        output: pool.messages[idx].s[24],
+        cursor: pool.messages[idx].n[18],
+        size: pool.messages[idx].n[19],
+        truncated: pool.messages[idx].n[20] != 0,
+    };
+}
+
+fn mj_msg_set_output(pool: &MjPool, idx: i64, o: &MjShellOutput) {
+    pool.messages[idx].s[24] = o.output;
+    pool.messages[idx].n[18] = o.cursor;
+    pool.messages[idx].n[19] = o.size;
+    if o.truncated {
+        pool.messages[idx].n[20] = 1;
+    } else {
+        pool.messages[idx].n[20] = 0;
+    };
+    pool.messages[idx].n[17] = 1;
+}
+
+fn mj_set_opt_i64_msg(
+    pool: &MjPool, idx: i64, off: i64, v: Option<i64>
+) {
+    match v {
+        Some(x) => {
+            pool.messages[idx].n[off] = 1;
+            pool.messages[idx].n[off + 1] = x;
+        },
+        None => { pool.messages[idx].n[off] = 0; }
+    }
+}
+
+fn mj_set_opt_u64_msg(
+    pool: &MjPool, idx: i64, n_idx: i64, u_idx: i64, v: Option<u64>
+) {
+    match v {
+        Some(x) => {
+            pool.messages[idx].n[n_idx] = 1;
+            pool.messages[idx].u[u_idx] = x;
+        },
+        None => { pool.messages[idx].n[n_idx] = 0; }
+    }
+}
+
+fn mj_opt_i64_slot(has: i64, value: i64) -> Option<i64> {
+    if has != 0 { return Some(value); };
+    return None;
+}
+// ---- field access helpers (OCaml order) ----
+
+// List.assoc_opt: first match wins.
+fn mj_field(name: string, fields: &Vec<JsonField>) -> Option<Json> {
+    let key: Str = mj_s(name);
+    let i: i64 = 0;
+    while i < len(fields) {
+        if str_equal(fields[i].key, key) {
+            return Some(fields[i].value);
+        };
+        i = i + 1;
+    }
+    return None;
+}
+
+fn mj_required(name: string, fields: &Vec<JsonField>) -> Result<Json, Str> {
+    let name_copy: string = format("{}", name);
+    return match mj_field(name, fields) {
+        Some(v) => { Ok(v) },
+        None => { Err(str_cat(mj_s("missing field: "), mj_s(name_copy))) }
+    };
+}
+
+fn mj_record_of_json(value: Json) -> Result<Vec<JsonField>, Str> {
+    return match value {
+        Json::Obj(fields) => { Ok(fields) },
+        _ => { Err(mj_s("expected object")) }
+    };
+}
+
+fn mj_as_string(value: Json) -> Result<Str, Str> {
+    return match value {
+        Json::Text(s) => { Ok(s) },
+        _ => { Err(mj_s("expected string")) }
+    };
+}
+
+fn mj_as_bool(value: Json) -> Result<bool, Str> {
+    return match value {
+        Json::Bool(b) => { Ok(b) },
+        _ => { Err(mj_s("expected boolean")) }
+    };
+}
+
+fn mj_as_array(value: Json) -> Result<Vec<Json>, Str> {
+    return match value {
+        Json::Arr(items) => { Ok(items) },
+        _ => { Err(mj_s("expected array")) }
+    };
+}
+
+// as_float, result as f64 bits.
+fn mj_as_float(value: Json) -> Result<u64, Str> {
+    return match value {
+        Json::Int(i) => { Ok(f64_to_bits(i as f64)) },
+        Json::Float(bits) => { Ok(bits) },
+        _ => { Err(mj_s("expected number")) }
+    };
+}
+
+fn mj_as_int(value: Json) -> Result<i64, Str> {
+    return match value {
+        Json::Int(i) => { Ok(i) },
+        Json::Float(bits) => {
+            let f: f64 = f64_from_bits(bits);
+            if mj_is_integer(f) {
+                Ok(mj_int_of_float(f))
+            } else {
+                Err(mj_s("expected integer"))
+            }
+        },
+        _ => { Err(mj_s("expected integer")) }
+    };
+}
+
+fn mj_as_int64(value: Json) -> Result<i64, Str> {
+    return match value {
+        Json::Int(i) => { Ok(i) },
+        Json::Float(bits) => {
+            let f: f64 = f64_from_bits(bits);
+            if mj_is_integer(f) {
+                Ok(mj_int64_of_float(f))
+            } else {
+                Err(mj_s("expected integer"))
+            }
+        },
+        _ => { Err(mj_s("expected integer")) }
+    };
+}
+
+fn mj_opt_string(fields: &Vec<JsonField>, name: string) -> Result<Option<Str>, Str> {
+    return match mj_field(name, fields) {
+        None => { Ok(None) },
+        Some(v) => {
+            match mj_as_string(v) {
+                Ok(s) => { Ok(Some(s)) },
+                Err(e) => { Err(e) }
+            }
+        }
+    };
+}
+
+fn mj_opt_int(fields: &Vec<JsonField>, name: string) -> Result<Option<i64>, Str> {
+    return match mj_field(name, fields) {
+        None => { Ok(None) },
+        Some(v) => {
+            match mj_as_int(v) {
+                Ok(i) => { Ok(Some(i)) },
+                Err(e) => { Err(e) }
+            }
+        }
+    };
+}
+
+// opt_float, value as f64 bits.
+fn mj_opt_float(fields: &Vec<JsonField>, name: string) -> Result<Option<u64>, Str> {
+    return match mj_field(name, fields) {
+        None => { Ok(None) },
+        Some(v) => {
+            match mj_as_float(v) {
+                Ok(bits) => { Ok(Some(bits)) },
+                Err(e) => { Err(e) }
+            }
+        }
+    };
+}
+
+fn mj_opt_record(
+    fields: &Vec<JsonField>, name: string
+) -> Result<Option<Vec<JsonField>>, Str> {
+    return match mj_field(name, fields) {
+        None => { Ok(None) },
+        Some(v) => {
+            match mj_record_of_json(v) {
+                Ok(r) => { Ok(Some(r)) },
+                Err(e) => { Err(e) }
+            }
+        }
+    };
+}
+
+fn mj_req_string(fields: &Vec<JsonField>, name: string) -> Result<Str, Str> {
+    return match mj_required(name, fields) {
+        Ok(v) => { mj_as_string(v) },
+        Err(e) => { Err(e) }
+    };
+}
+
+fn mj_req_int(fields: &Vec<JsonField>, name: string) -> Result<i64, Str> {
+    return match mj_required(name, fields) {
+        Ok(v) => { mj_as_int(v) },
+        Err(e) => { Err(e) }
+    };
+}
+
+fn mj_req_int64(fields: &Vec<JsonField>, name: string) -> Result<i64, Str> {
+    return match mj_required(name, fields) {
+        Ok(v) => { mj_as_int64(v) },
+        Err(e) => { Err(e) }
+    };
+}
+
+fn mj_req_float(fields: &Vec<JsonField>, name: string) -> Result<u64, Str> {
+    return match mj_required(name, fields) {
+        Ok(v) => { mj_as_float(v) },
+        Err(e) => { Err(e) }
+    };
+}
+
+fn mj_req_bool(fields: &Vec<JsonField>, name: string) -> Result<bool, Str> {
+    return match mj_required(name, fields) {
+        Ok(v) => { mj_as_bool(v) },
+        Err(e) => { Err(e) }
+    };
+}
+
+fn mj_req_record(
+    fields: &Vec<JsonField>, name: string
+) -> Result<Vec<JsonField>, Str> {
+    return match mj_required(name, fields) {
+        Ok(v) => { mj_record_of_json(v) },
+        Err(e) => { Err(e) }
+    };
+}
+
+// ---- encoding helpers ----
+
+fn mj_push(fields: &Vec<JsonField>, name: string, value: Json) {
+    fields.push(JsonField { key: mj_s(name), value: value });
+}
+
+fn mj_push_opt_str(fields: &Vec<JsonField>, name: string, v: &Option<Str>) {
+    match v {
+        Some(s) => { mj_push(fields, name, Json::Text(s)); },
+        None => { }
+    }
+}
+
+fn mj_push_opt_int(fields: &Vec<JsonField>, name: string, v: &Option<i64>) {
+    match v {
+        Some(i) => { mj_push(fields, name, Json::Int(i)); },
+        None => { }
+    }
+}
+
+fn mj_push_opt_float(fields: &Vec<JsonField>, name: string, v: &Option<u64>) {
+    match v {
+        Some(bits) => { mj_push(fields, name, Json::Float(bits)); },
+        None => { }
+    }
+}
+
+fn mj_push_opt_json(fields: &Vec<JsonField>, name: string, v: &Option<Json>) {
+    match v {
+        Some(j) => { mj_push(fields, name, j); },
+        None => { }
+    }
+}
+
+fn mj_push_opt_record(
+    fields: &Vec<JsonField>, name: string, v: &Option<Vec<JsonField>>
+) {
+    match v {
+        Some(r) => { mj_push(fields, name, Json::Obj(r)); },
+        None => { }
+    }
+}
+
+fn mj_int64_to_json(value: i64) -> Json {
+    if value >= mj_min_int() && value <= mj_max_int() {
+        return Json::Int(value);
+    };
+    return Json::Float(f64_to_bits(value as f64));
+}
+
+// time_to_json over (name, value) pairs in order.
+struct MjTimeField {
+    name: Str,
+    value: Option<i64>,
+}
+
+fn mj_time_to_json(fields: Vec<MjTimeField>) -> Json {
+    let out: Vec<JsonField> = Vec::new();
+    let i: i64 = 0;
+    while i < len(fields) {
+        match fields[i].value {
+            Some(v) => {
+                out.push(JsonField {
+                    key: fields[i].name,
+                    value: mj_int64_to_json(v),
+                });
+            },
+            None => { }
+        }
+        i = i + 1;
+    }
+    return Json::Obj(out);
+}
+
+fn mj_tf(name: string, value: Option<i64>) -> MjTimeField {
+    return MjTimeField { name: mj_s(name), value: value };
+}
+
+fn mj_time_field(fields: &Vec<JsonField>, name: string) -> Result<i64, Str> {
+    let name_copy: string = format("{}", name);
+    return match mj_field("time", fields) {
+        None => { Err(mj_s("missing field: time")) },
+        Some(v) => {
+            match mj_record_of_json(v) {
+                Err(e) => { Err(e) },
+                Ok(time) => {
+                    match mj_field(name, &time) {
+                        None => {
+                            Err(str_cat(mj_s("missing field: time."), mj_s(name_copy)))
+                        },
+                        Some(tv) => { mj_as_int64(tv) }
+                    }
+                }
+            }
+        }
+    };
+}
+
+fn mj_opt_time_field(
+    fields: &Vec<JsonField>, name: string
+) -> Result<Option<i64>, Str> {
+    return match mj_field("time", fields) {
+        None => { Ok(None) },
+        Some(v) => {
+            match mj_record_of_json(v) {
+                Err(e) => { Err(e) },
+                Ok(time) => {
+                    match mj_field(name, &time) {
+                        None => { Ok(None) },
+                        Some(tv) => {
+                            match mj_as_int64(tv) {
+                                Ok(t) => { Ok(Some(t)) },
+                                Err(e) => { Err(e) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+}
+
+// Clone helpers for Option fields read through references
+// (matching &field directly is not in the subset).
+fn mj_clone_opt_str(v: &Option<Str>) -> Option<Str> {
+    return match v {
+        Some(x) => { Some(x) },
+        None => { None }
+    };
+}
+
+fn mj_clone_opt_bool(v: &Option<bool>) -> Option<bool> {
+    return match v {
+        Some(x) => { Some(x) },
+        None => { None }
+    };
+}
+
+fn mj_clone_opt_vec_json(v: &Option<Vec<Json>>) -> Option<Vec<Json>> {
+    return match v {
+        Some(x) => { Some(x) },
+        None => { None }
+    };
+}
+
+fn mj_clone_opt_vec_str(v: &Option<Vec<Str>>) -> Option<Vec<Str>> {
+    return match v {
+        Some(x) => { Some(x) },
+        None => { None }
+    };
+}
+
+fn mj_clone_opt_tool_contents(
+    v: &Option<Vec<MjToolContent>>
+) -> Option<Vec<MjToolContent>> {
+    return match v {
+        Some(x) => { Some(x) },
+        None => { None }
+    };
+}
+
+
+// ---- Model.Ref ----
+
+fn mj_model_ref_to_json(r: &MjModelRef) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    mj_push(&fields, "id", Json::Text(r.id));
+    mj_push(&fields, "providerID", Json::Text(r.provider_id));
+    mj_push_opt_str(&fields, "variant", &r.variant);
+    return Json::Obj(fields);
+}
+
+fn mj_model_ref_of_json(value: Json) -> Result<MjModelRef, Str> {
+    let fields: Vec<JsonField> = match mj_record_of_json(value) {
+        Ok(f) => { f },
+        Err(e) => { return Err(e); }
+    };
+    let id: Str = match mj_req_string(&fields, "id") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let provider_id: Str = match mj_req_string(&fields, "providerID") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let variant: Option<Str> = match mj_opt_string(&fields, "variant") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    return Ok(MjModelRef { id: id, provider_id: provider_id, variant: variant });
+}
+
+// ---- SessionError.Error ----
+
+fn mj_error_to_json(error: &MjError) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    mj_push(&fields, "type", Json::Text(error.type_));
+    mj_push(&fields, "message", Json::Text(error.message));
+    mj_push_opt_int(&fields, "status", &error.status);
+    mj_push_opt_int(&fields, "retryAfterMs", &error.retry_after_ms);
+    return Json::Obj(fields);
+}
+
+fn mj_error_of_json(value: Json) -> Result<MjError, Str> {
+    let fields: Vec<JsonField> = match mj_record_of_json(value) {
+        Ok(f) => { f },
+        Err(e) => { return Err(e); }
+    };
+    let type_: Str = match mj_req_string(&fields, "type") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let message: Str = match mj_req_string(&fields, "message") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let status: Option<i64> = match mj_opt_int(&fields, "status") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let retry_after_ms: Option<i64> = match mj_opt_int(&fields, "retryAfterMs") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    return Ok(MjError {
+        type_: type_,
+        message: message,
+        status: status,
+        retry_after_ms: retry_after_ms,
+    });
+}
+
+// ---- Assistant snapshot / retry ----
+
+fn mj_snapshot_to_json(snap: &MjSnapshot) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    mj_push_opt_str(&fields, "start", &snap.start);
+    mj_push_opt_str(&fields, "end", &snap.end_);
+    match mj_clone_opt_vec_str(&snap.files) {
+        Some(files) => {
+            let items: Vec<Json> = Vec::new();
+            let i: i64 = 0;
+            while i < len(files) {
+                items.push(Json::Text(files[i]));
+                i = i + 1;
+            }
+            mj_push(&fields, "files", Json::Arr(items));
+        },
+        None => { }
+    }
+    return Json::Obj(fields);
+}
+
+fn mj_snapshot_of_json(value: Json) -> Result<MjSnapshot, Str> {
+    let fields: Vec<JsonField> = match mj_record_of_json(value) {
+        Ok(f) => { f },
+        Err(e) => { return Err(e); }
+    };
+    let start: Option<Str> = match mj_opt_string(&fields, "start") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let end_: Option<Str> = match mj_opt_string(&fields, "end") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let files: Option<Vec<Str>> = match mj_field("files", &fields) {
+        None => { None },
+        Some(v) => { match v {
+        Json::Arr(items) => {
+            // List.fold_right: rightmost error wins.
+            let out: Vec<Str> = Vec::new();
+            let i: i64 = len(items) - 1;
+            while i >= 0 {
+                match mj_as_string(items[i]) {
+                    Ok(f) => { out.push(f); },
+                    Err(e) => { return Err(e); }
+                }
+                i = i - 1;
+            }
+            let rev: Vec<Str> = Vec::new();
+            let j: i64 = len(out) - 1;
+            while j >= 0 {
+                rev.push(out[j]);
+                j = j - 1;
+            }
+            Some(rev)
+        },
+        _ => { return Err(mj_s("expected snapshot.files array")); }
+        } }
+    };
+    return Ok(MjSnapshot { start: start, end_: end_, files: files });
+}
+
+fn mj_retry_to_json(retry: &MjRetry) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    mj_push(&fields, "attempt", Json::Int(retry.attempt));
+    mj_push(&fields, "at", Json::Float(f64_to_bits(retry.at as f64)));
+    mj_push(&fields, "error", mj_error_to_json(&retry.error));
+    return Json::Obj(fields);
+}
+
+fn mj_retry_of_json(value: Json) -> Result<MjRetry, Str> {
+    let fields: Vec<JsonField> = match mj_record_of_json(value) {
+        Ok(f) => { f },
+        Err(e) => { return Err(e); }
+    };
+    let attempt: i64 = match mj_req_int(&fields, "attempt") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if attempt <= 0 {
+        return Err(mj_s("expected positive retry.attempt"));
+    };
+    let at: i64 = match mj_req_int64(&fields, "at") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let error: MjError = match mj_field("error", &fields) {
+        Some(v) => {
+            match mj_error_of_json(v) {
+                Ok(e) => { e },
+                Err(e) => { return Err(e); }
+            }
+        },
+        None => { return Err(mj_s("missing field: error")); }
+    };
+    return Ok(MjRetry { attempt: attempt, at: at, error: error });
+}
+
+// ---- TokenUsage.Info ----
+
+fn mj_tokens_to_json(tokens: &MjTokens) -> Json {
+    let cache: Vec<JsonField> = Vec::new();
+    mj_push(&cache, "read", Json::Float(tokens.cache_read));
+    mj_push(&cache, "write", Json::Float(tokens.cache_write));
+    let fields: Vec<JsonField> = Vec::new();
+    mj_push(&fields, "input", Json::Float(tokens.input));
+    mj_push(&fields, "output", Json::Float(tokens.output));
+    mj_push(&fields, "reasoning", Json::Float(tokens.reasoning));
+    mj_push(&fields, "cache", Json::Obj(cache));
+    return Json::Obj(fields);
+}
+
+fn mj_tokens_of_json(value: Json) -> Result<MjTokens, Str> {
+    let fields: Vec<JsonField> = match mj_record_of_json(value) {
+        Ok(f) => { f },
+        Err(e) => { return Err(e); }
+    };
+    let input: u64 = match mj_req_float(&fields, "input") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let output: u64 = match mj_req_float(&fields, "output") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let reasoning: u64 = match mj_req_float(&fields, "reasoning") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let cache: Vec<JsonField> = match mj_req_record(&fields, "cache") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let cache_read: u64 = match mj_req_float(&cache, "read") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let cache_write: u64 = match mj_req_float(&cache, "write") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    return Ok(MjTokens {
+        input: input,
+        output: output,
+        reasoning: reasoning,
+        cache_read: cache_read,
+        cache_write: cache_write,
+    });
+}
+
+// ---- Tool.Content ----
+
+fn mj_tool_content_to_json(content: &MjToolContent) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    if content.kind == 0 {
+        mj_push(&fields, "type", Json::Text(mj_s("text")));
+        mj_push(&fields, "text", Json::Text(content.text));
+    } else {
+        mj_push(&fields, "type", Json::Text(mj_s("file")));
+        mj_push(&fields, "uri", Json::Text(content.uri));
+        mj_push(&fields, "mime", Json::Text(content.mime));
+        mj_push_opt_str(&fields, "name", &content.name);
+    };
+    return Json::Obj(fields);
+}
+
+fn mj_tool_content_of_json(value: Json) -> Result<MjToolContent, Str> {
+    let fields: Vec<JsonField> = match mj_record_of_json(value) {
+        Ok(f) => { f },
+        Err(e) => { return Err(e); }
+    };
+    let type_: Str = match mj_req_string(&fields, "type") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if mj_eq(type_, "text") {
+        let text: Str = match mj_req_string(&fields, "text") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+        let out: MjToolContent = mj_tool_content_new(0);
+        out.text = text;
+        return Ok(out);
+    };
+    if mj_eq(type_, "file") {
+        let uri: Str = match mj_req_string(&fields, "uri") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+        let mime: Str = match mj_req_string(&fields, "mime") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+        let name: Option<Str> = match mj_opt_string(&fields, "name") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+        let out: MjToolContent = mj_tool_content_new(1);
+        out.uri = uri;
+        out.mime = mime;
+        out.name = name;
+        return Ok(out);
+    };
+    return Err(str_cat(mj_s("unknown tool content type: "), type_));
+}
+
+
+// ---- Tool.Content lists (pool indices) ----
+
+fn mj_tool_contents_to_json(pool: &MjPool, indices: &Vec<i64>) -> Json {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(indices) {
+        out.push(mj_tool_content_to_json(&pool.tool_contents[indices[i]]));
+        i = i + 1;
+    }
+    return Json::Arr(out);
+}
+
+// Parses a tool content array into the pool, returning the
+// indices in order. List.fold_right: rightmost error wins.
+// On error the pool is restored.
+fn mj_tool_contents_of_json(
+    value: Json, pool: &MjPool
+) -> Result<Vec<i64>, Str> {
+    let items: Vec<Json> = match mj_as_array(value) {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let mark: MjPoolMark = mj_pool_mark(pool);
+    let rev: Vec<i64> = Vec::new();
+    let i: i64 = len(items) - 1;
+    while i >= 0 {
+        match mj_tool_content_of_json(items[i]) {
+            Ok(c) => {
+                pool.tool_contents.push(c);
+                rev.push(len(pool.tool_contents) - 1);
+            },
+            Err(e) => {
+                mj_pool_restore(pool, &mark);
+                return Err(e);
+            }
+        }
+        i = i - 1;
+    }
+    let out: Vec<i64> = Vec::new();
+    let j: i64 = len(rev) - 1;
+    while j >= 0 {
+        out.push(rev[j]);
+        j = j - 1;
+    }
+    return Ok(out);
+}
+
+// ---- ToolState (state slots of an assistant content) ----
+
+fn mj_content_state_error(pool: &MjPool, idx: i64) -> MjError {
+    let status: Option<i64> = None;
+    if pool.contents[idx].n[13] != 0 {
+        status = Some(pool.contents[idx].n[14]);
+    };
+    let retry: Option<i64> = None;
+    if pool.contents[idx].n[15] != 0 {
+        retry = Some(pool.contents[idx].n[16]);
+    };
+    return MjError {
+        type_: pool.contents[idx].s[5],
+        message: pool.contents[idx].s[6],
+        status: status,
+        retry_after_ms: retry,
+    };
+}
+
+fn mj_content_set_state_error(pool: &MjPool, idx: i64, e: &MjError) {
+    pool.contents[idx].s[5] = e.type_;
+    pool.contents[idx].s[6] = e.message;
+    match e.status {
+        Some(v) => {
+            pool.contents[idx].n[13] = 1;
+            pool.contents[idx].n[14] = v;
+        },
+        None => { pool.contents[idx].n[13] = 0; }
+    }
+    match e.retry_after_ms {
+        Some(v) => {
+            pool.contents[idx].n[15] = 1;
+            pool.contents[idx].n[16] = v;
+        },
+        None => { pool.contents[idx].n[15] = 0; }
+    }
+}
+
+fn mj_clone_jsons(v: &Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(v) {
+        out.push(v[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mj_tool_state_to_json(pool: &MjPool, idx: i64) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    let state_kind: i64 = pool.contents[idx].n[6];
+    if state_kind == 0 {
+        mj_push(&fields, "status", Json::Text(mj_s("streaming")));
+        mj_push(&fields, "input", Json::Text(pool.contents[idx].s[4]));
+        return Json::Obj(fields);
+    };
+    if state_kind == 1 {
+        mj_push(&fields, "status", Json::Text(mj_s("running")));
+        mj_push(&fields, "input",
+            Json::Obj(mj_clone_fields(
+                &pool.field_lists[pool.contents[idx].n[19]])));
+        mj_push(&fields, "metadata",
+            Json::Obj(mj_clone_fields(
+                &pool.field_lists[pool.contents[idx].n[20]])));
+        let data_idx: i64 = pool.contents[idx].n[21];
+        if data_idx >= 0 {
+            mj_push(&fields, "data", pool.jsons[data_idx]);
+        };
+        return Json::Obj(fields);
+    };
+    if state_kind == 2 {
+        mj_push(&fields, "status", Json::Text(mj_s("completed")));
+    } else {
+        mj_push(&fields, "status", Json::Text(mj_s("error")));
+    };
+    mj_push(&fields, "input",
+        Json::Obj(mj_clone_fields(
+            &pool.field_lists[pool.contents[idx].n[19]])));
+    if state_kind == 2 {
+        if pool.contents[idx].n[17] != 0 {
+            mj_push(&fields, "content",
+                mj_tool_contents_to_json(pool,
+                    &pool.contents[idx].state_content));
+        };
+    } else {
+        let error: MjError = mj_content_state_error(pool, idx);
+        mj_push(&fields, "error", mj_error_to_json(&error));
+        if pool.contents[idx].n[17] != 0 {
+            mj_push(&fields, "content",
+                mj_tool_contents_to_json(pool,
+                    &pool.contents[idx].state_content));
+        };
+    };
+    if pool.contents[idx].n[7] != 0 {
+        mj_push(&fields, "metadata",
+            Json::Obj(mj_clone_fields(
+                &pool.field_lists[pool.contents[idx].n[20]])));
+    };
+    return Json::Obj(fields);
+}
+
+fn mj_tool_state_streaming(
+    fields: &Vec<JsonField>, pool: &MjPool, idx: i64
+) -> Result<bool, Str> {
+    let input: Str = match mj_req_string(fields, "input") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    pool.contents[idx].n[6] = 0;
+    pool.contents[idx].s[4] = input;
+    return Ok(true);
+}
+
+fn mj_tool_state_running(
+    fields: &Vec<JsonField>, pool: &MjPool, idx: i64
+) -> Result<bool, Str> {
+    let input: Vec<JsonField> = match mj_req_record(fields, "input") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let metadata: Vec<JsonField> = match mj_req_record(fields, "metadata") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    pool.contents[idx].n[6] = 1;
+    pool.contents[idx].n[19] = mj_pool_add_field_list(pool, input);
+    pool.contents[idx].n[20] = mj_pool_add_field_list(pool, metadata);
+    pool.contents[idx].n[7] = 1;
+    match mj_field("data", fields) {
+        Some(data) => {
+            pool.contents[idx].n[21] = mj_pool_add_json(pool, data);
+        },
+        None => { pool.contents[idx].n[21] = -1; }
+    }
+    return Ok(true);
+}
+
+fn mj_tool_state_completed(
+    fields: &Vec<JsonField>, pool: &MjPool, idx: i64
+) -> Result<bool, Str> {
+    let input: Vec<JsonField> = match mj_req_record(fields, "input") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let content: Vec<i64> = match mj_required("content", fields) {
+        Ok(v) => {
+            match mj_tool_contents_of_json(v, pool) {
+                Ok(c) => { c },
+                Err(e) => { return Err(e); }
+            }
+        },
+        Err(e) => { return Err(e); }
+    };
+    let metadata: Option<Vec<JsonField>> =
+        match mj_opt_record(fields, "metadata") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    pool.contents[idx].n[6] = 2;
+    pool.contents[idx].n[19] = mj_pool_add_field_list(pool, input);
+    pool.contents[idx].state_content = content;
+    pool.contents[idx].n[17] = 1;
+    match metadata {
+        Some(md) => {
+            pool.contents[idx].n[20] = mj_pool_add_field_list(pool, md);
+            pool.contents[idx].n[7] = 1;
+        },
+        None => { pool.contents[idx].n[7] = 0; }
+    }
+    return Ok(true);
+}
+
+fn mj_tool_state_error(
+    fields: &Vec<JsonField>, pool: &MjPool, idx: i64
+) -> Result<bool, Str> {
+    let input: Vec<JsonField> = match mj_req_record(fields, "input") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let error: MjError = match mj_required("error", fields) {
+        Ok(v) => {
+            match mj_error_of_json(v) {
+                Ok(e) => { e },
+                Err(e) => { return Err(e); }
+            }
+        },
+        Err(e) => { return Err(e); }
+    };
+    let has_content: bool = false;
+    let content: Vec<i64> = Vec::new();
+    match mj_field("content", fields) {
+        None => { },
+        Some(v) => {
+            match mj_tool_contents_of_json(v, pool) {
+                Ok(c) => {
+                    content = c;
+                    has_content = true;
+                },
+                Err(e) => { return Err(e); }
+            }
+        }
+    }
+    let metadata: Option<Vec<JsonField>> =
+        match mj_opt_record(fields, "metadata") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    pool.contents[idx].n[6] = 3;
+    pool.contents[idx].n[19] = mj_pool_add_field_list(pool, input);
+    mj_content_set_state_error(pool, idx, &error);
+    pool.contents[idx].state_content = content;
+    if has_content {
+        pool.contents[idx].n[17] = 1;
+    } else {
+        pool.contents[idx].n[17] = 0;
+    };
+    match metadata {
+        Some(md) => {
+            pool.contents[idx].n[20] = mj_pool_add_field_list(pool, md);
+            pool.contents[idx].n[7] = 1;
+        },
+        None => { pool.contents[idx].n[7] = 0; }
+    }
+    return Ok(true);
+}
+
+fn mj_tool_state_of_json(
+    value: Json, pool: &MjPool, idx: i64
+) -> Result<bool, Str> {
+    let fields: Vec<JsonField> = match mj_record_of_json(value) {
+        Ok(f) => { f },
+        Err(e) => { return Err(e); }
+    };
+    let status: Str = match mj_req_string(&fields, "status") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if mj_eq(status, "streaming") {
+        return mj_tool_state_streaming(&fields, pool, idx);
+    };
+    if mj_eq(status, "running") {
+        return mj_tool_state_running(&fields, pool, idx);
+    };
+    if mj_eq(status, "completed") {
+        return mj_tool_state_completed(&fields, pool, idx);
+    };
+    if mj_eq(status, "error") {
+        return mj_tool_state_error(&fields, pool, idx);
+    };
+    return Err(str_cat(mj_s("unknown tool state status: "), status));
+}
+
+// ---- AssistantContent ----
+
+fn mj_push_opt_record_idx(
+    fields: &Vec<JsonField>, name: string, pool: &MjPool, fi: i64
+) {
+    if fi >= 0 {
+        mj_push(fields, name,
+            Json::Obj(mj_clone_fields(&pool.field_lists[fi])));
+    };
+}
+
+fn mj_assistant_content_to_json(pool: &MjPool, idx: i64) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    let kind: i64 = pool.contents[idx].kind;
+    if kind == 0 {
+        mj_push(&fields, "type", Json::Text(mj_s("text")));
+        mj_push(&fields, "text", Json::Text(pool.contents[idx].s[0]));
+        mj_push_opt_record_idx(&fields, "native", pool,
+            pool.contents[idx].n[18]);
+    } else if kind == 1 {
+        mj_push(&fields, "type", Json::Text(mj_s("reasoning")));
+        mj_push(&fields, "text", Json::Text(pool.contents[idx].s[0]));
+        mj_push_opt_record_idx(&fields, "native", pool,
+            pool.contents[idx].n[18]);
+        if pool.contents[idx].n[0] != 0 || pool.contents[idx].n[2] != 0 {
+            let tf: Vec<MjTimeField> = Vec::new();
+            tf.push(mj_tf("created", mj_opt_i64_slot(
+                pool.contents[idx].n[0], pool.contents[idx].n[1])));
+            tf.push(mj_tf("completed", mj_opt_i64_slot(
+                pool.contents[idx].n[2], pool.contents[idx].n[3])));
+            mj_push(&fields, "time", mj_time_to_json(tf));
+        };
+    } else if kind == 2 {
+        mj_push(&fields, "type", Json::Text(mj_s("compaction")));
+        mj_push(&fields, "provider", Json::Text(pool.contents[idx].s[1]));
+        mj_push_opt_str(&fields, "id", &pool.contents[idx].o[0]);
+        match mj_clone_opt_str(&pool.contents[idx].o[1]) {
+            Some(encrypted) => {
+                mj_push(&fields, "encrypted", Json::Text(encrypted));
+            },
+            None => {
+                match mj_clone_opt_str(&pool.contents[idx].o[2]) {
+                    Some(text) => {
+                        mj_push(&fields, "text", Json::Text(text));
+                    },
+                    None => { mj_push(&fields, "text", Json::Null); }
+                }
+            }
+        }
+    } else {
+        mj_push(&fields, "type", Json::Text(mj_s("tool")));
+        mj_push(&fields, "id", Json::Text(pool.contents[idx].s[2]));
+        mj_push(&fields, "name", Json::Text(pool.contents[idx].s[3]));
+        if pool.contents[idx].n[4] != 0 {
+            mj_push(&fields, "executed",
+                Json::Bool(pool.contents[idx].n[5] != 0));
+        };
+        mj_push_opt_record_idx(&fields, "native", pool,
+            pool.contents[idx].n[18]);
+        mj_push(&fields, "state", mj_tool_state_to_json(pool, idx));
+        let tf: Vec<MjTimeField> = Vec::new();
+        tf.push(mj_tf("created", Some(pool.contents[idx].n[8])));
+        tf.push(mj_tf("ran", mj_opt_i64_slot(
+            pool.contents[idx].n[9], pool.contents[idx].n[10])));
+        tf.push(mj_tf("completed", mj_opt_i64_slot(
+            pool.contents[idx].n[11], pool.contents[idx].n[12])));
+        mj_push(&fields, "time", mj_time_to_json(tf));
+    };
+    return Json::Obj(fields);
+}
+
+fn mj_opt_string_field(fields: &Vec<JsonField>, name: string) -> Option<Str> {
+    return match mj_field(name, fields) {
+        Some(v) => {
+            match v {
+                Json::Text(s) => { Some(s) },
+                _ => { None }
+            }
+        },
+        None => { None }
+    };
+}
+
+fn mj_set_opt_i64_content(
+    pool: &MjPool, idx: i64, off: i64, v: Option<i64>
+) {
+    match v {
+        Some(x) => {
+            pool.contents[idx].n[off] = 1;
+            pool.contents[idx].n[off + 1] = x;
+        },
+        None => { pool.contents[idx].n[off] = 0; }
+    }
+}
+
+fn mj_content_text_of_json(
+    fields: &Vec<JsonField>, pool: &MjPool
+) -> Result<i64, Str> {
+    let text: Str = match mj_req_string(fields, "text") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let native: Option<Vec<JsonField>> =
+        match mj_opt_record(fields, "native") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    let idx: i64 = mj_content_push_new(pool, 0);
+    pool.contents[idx].s[0] = text;
+    match native {
+        Some(rec) => {
+            pool.contents[idx].n[18] = mj_pool_add_field_list(pool, rec);
+        },
+        None => { }
+    }
+    return Ok(idx);
+}
+
+fn mj_content_reasoning_of_json(
+    fields: &Vec<JsonField>, pool: &MjPool
+) -> Result<i64, Str> {
+    let text: Str = match mj_req_string(fields, "text") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let native: Option<Vec<JsonField>> =
+        match mj_opt_record(fields, "native") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    let time_created: Option<i64> =
+        match mj_opt_time_field(fields, "created") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    let time_completed: Option<i64> =
+        match mj_opt_time_field(fields, "completed") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    let idx: i64 = mj_content_push_new(pool, 1);
+    pool.contents[idx].s[0] = text;
+    match native {
+        Some(rec) => {
+            pool.contents[idx].n[18] = mj_pool_add_field_list(pool, rec);
+        },
+        None => { }
+    }
+    mj_set_opt_i64_content(pool, idx, 0, time_created);
+    mj_set_opt_i64_content(pool, idx, 2, time_completed);
+    return Ok(idx);
+}
+
+fn mj_content_compaction_of_json(
+    fields: &Vec<JsonField>, pool: &MjPool
+) -> Result<i64, Str> {
+    let provider: Str = match mj_req_string(fields, "provider") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let idx: i64 = mj_content_push_new(pool, 2);
+    pool.contents[idx].s[1] = provider;
+    pool.contents[idx].o[0] = mj_opt_string_field(fields, "id");
+    pool.contents[idx].o[1] = mj_opt_string_field(fields, "encrypted");
+    pool.contents[idx].o[2] = mj_opt_string_field(fields, "text");
+    return Ok(idx);
+}
+
+fn mj_content_tool_of_json(
+    fields: &Vec<JsonField>, pool: &MjPool
+) -> Result<i64, Str> {
+    let id: Str = match mj_req_string(fields, "id") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let name: Str = match mj_req_string(fields, "name") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let executed: Option<bool> = match mj_field("executed", fields) {
+        None => { None },
+        Some(v) => {
+            match mj_as_bool(v) {
+                Ok(b) => { Some(b) },
+                Err(e) => { return Err(e); }
+            }
+        }
+    };
+    let native: Option<Vec<JsonField>> =
+        match mj_opt_record(fields, "native") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    let idx: i64 = mj_content_push_new(pool, 3);
+    match mj_required("state", fields) {
+        Ok(v) => {
+            match mj_tool_state_of_json(v, pool, idx) {
+                Ok(_) => { },
+                Err(e) => { return Err(e); }
+            }
+        },
+        Err(e) => { return Err(e); }
+    }
+    let time_created: i64 = match mj_time_field(fields, "created") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let time_ran: Option<i64> = match mj_opt_time_field(fields, "ran") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let time_completed: Option<i64> =
+        match mj_opt_time_field(fields, "completed") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    pool.contents[idx].s[2] = id;
+    pool.contents[idx].s[3] = name;
+    match executed {
+        Some(b) => {
+            pool.contents[idx].n[4] = 1;
+            if b {
+                pool.contents[idx].n[5] = 1;
+            } else {
+                pool.contents[idx].n[5] = 0;
+            };
+        },
+        None => { pool.contents[idx].n[4] = 0; }
+    }
+    match native {
+        Some(rec) => {
+            pool.contents[idx].n[18] = mj_pool_add_field_list(pool, rec);
+        },
+        None => { }
+    }
+    pool.contents[idx].n[8] = time_created;
+    mj_set_opt_i64_content(pool, idx, 9, time_ran);
+    mj_set_opt_i64_content(pool, idx, 11, time_completed);
+    return Ok(idx);
+}
+
+// Parses one assistant content item into the pool and
+// returns its index; on error the pool is restored.
+fn mj_assistant_content_of_json(
+    value: Json, pool: &MjPool
+) -> Result<i64, Str> {
+    let mark: MjPoolMark = mj_pool_mark(pool);
+    let result: Result<i64, Str> =
+        mj_assistant_content_of_json_inner(value, pool);
+    match result {
+        Ok(idx) => { return Ok(idx); },
+        Err(e) => {
+            mj_pool_restore(pool, &mark);
+            return Err(e);
+        }
+    }
+    return Err(mj_s("unreachable"));
+}
+
+fn mj_assistant_content_of_json_inner(
+    value: Json, pool: &MjPool
+) -> Result<i64, Str> {
+    let fields: Vec<JsonField> = match mj_record_of_json(value) {
+        Ok(f) => { f },
+        Err(e) => { return Err(e); }
+    };
+    let type_: Str = match mj_req_string(&fields, "type") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if mj_eq(type_, "text") {
+        return mj_content_text_of_json(&fields, pool);
+    };
+    if mj_eq(type_, "reasoning") {
+        return mj_content_reasoning_of_json(&fields, pool);
+    };
+    if mj_eq(type_, "compaction") {
+        return mj_content_compaction_of_json(&fields, pool);
+    };
+    if mj_eq(type_, "tool") {
+        return mj_content_tool_of_json(&fields, pool);
+    };
+    return Err(str_cat(mj_s("unknown assistant content type: "), type_));
+}
+// ---- Base ----
+
+fn mj_base_of_json(fields: &Vec<JsonField>) -> Result<MjBase, Str> {
+    let id: Str = match mj_req_string(fields, "id") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if !(mj_len(id) >= 4 && str_equal(mj_sub(id, 0, 4), mj_s("msg_"))) {
+        return Err(str_cat(mj_s("invalid message id: "), id));
+    };
+    let metadata: Option<Vec<JsonField>> =
+        match mj_opt_record(fields, "metadata") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    let time_created: i64 = match mj_time_field(fields, "created") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    return Ok(MjBase {
+        id: id,
+        metadata: metadata,
+        time_created: time_created,
+    });
+}
+
+fn mj_opt_json_array(
+    fields: &Vec<JsonField>, name: string
+) -> Result<Option<Vec<Json>>, Str> {
+    return match mj_field(name, fields) {
+        None => { Ok(None) },
+        Some(v) => {
+            match mj_as_array(v) {
+                Ok(items) => { Ok(Some(items)) },
+                Err(e) => { Err(e) }
+            }
+        }
+    };
+}
+
+// ---- Location / shell output ----
+
+fn mj_location_ref_to_json(loc: &MjLocationRef) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    mj_push(&fields, "directory", Json::Text(loc.directory));
+    mj_push_opt_str(&fields, "workspaceID", &loc.workspace_id);
+    return Json::Obj(fields);
+}
+
+fn mj_location_ref_of_json(value: Json) -> Result<MjLocationRef, Str> {
+    let fields: Vec<JsonField> = match mj_record_of_json(value) {
+        Ok(f) => { f },
+        Err(e) => { return Err(e); }
+    };
+    let directory: Str = match mj_req_string(&fields, "directory") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let workspace_id: Option<Str> =
+        match mj_opt_string(&fields, "workspaceID") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    return Ok(MjLocationRef {
+        directory: directory,
+        workspace_id: workspace_id,
+    });
+}
+
+fn mj_shell_output_to_json(o: &MjShellOutput) -> Json {
+    let fields: Vec<JsonField> = Vec::new();
+    mj_push(&fields, "output", Json::Text(o.output));
+    mj_push(&fields, "cursor", Json::Int(o.cursor));
+    mj_push(&fields, "size", Json::Int(o.size));
+    mj_push(&fields, "truncated", Json::Bool(o.truncated));
+    return Json::Obj(fields);
+}
+
+fn mj_shell_output_of_json(value: Json) -> Result<MjShellOutput, Str> {
+    let fields: Vec<JsonField> = match mj_record_of_json(value) {
+        Ok(f) => { f },
+        Err(e) => { return Err(e); }
+    };
+    let output: Str = match mj_req_string(&fields, "output") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let cursor: i64 = match mj_req_int(&fields, "cursor") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let size: i64 = match mj_req_int(&fields, "size") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let truncated: bool = match mj_req_bool(&fields, "truncated") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    return Ok(MjShellOutput {
+        output: output,
+        cursor: cursor,
+        size: size,
+        truncated: truncated,
+    });
+}
+
+
+
+// ---- Message.Info to_json ----
+
+fn mj_base_fields(pool: &MjPool, idx: i64) -> Vec<JsonField> {
+    let fields: Vec<JsonField> = Vec::new();
+    mj_push(&fields, "id", Json::Text(pool.messages[idx].s[25]));
+    mj_push_opt_record_idx(&fields, "metadata", pool,
+        pool.messages[idx].n[43]);
+    let tf: Vec<MjTimeField> = Vec::new();
+    tf.push(mj_tf("created", Some(pool.messages[idx].n[44])));
+    mj_push(&fields, "time", mj_time_to_json(tf));
+    return fields;
+}
+
+// Replace the "time" entry of base fields in place
+// (Assistant / Shell time replaces the Base time object).
+fn mj_replace_time(fields: &Vec<JsonField>, time: Json) {
+    let i: i64 = 0;
+    while i < len(fields) {
+        if mj_eq(fields[i].key, "time") {
+            fields[i].value = time;
+            time = Json::Null;
+            return;
+        };
+        i = i + 1;
+    }
+}
+
+fn mj_push_opt_u64_slot(
+    fields: &Vec<JsonField>, name: string, has: i64, bits: u64
+) {
+    if has != 0 {
+        mj_push(fields, name, Json::Float(bits));
+    };
+}
+
+fn mj_push_opt_json_list_idx(
+    fields: &Vec<JsonField>, name: string, pool: &MjPool, li: i64
+) {
+    if li >= 0 {
+        mj_push(fields, name,
+            Json::Arr(mj_clone_jsons(&pool.json_lists[li])));
+    };
+}
+
+fn mj_to_json_user(pool: &MjPool, idx: i64, fields: &Vec<JsonField>) {
+    mj_push(fields, "text", Json::Text(pool.messages[idx].s[0]));
+    mj_push_opt_json_list_idx(fields, "files", pool,
+        pool.messages[idx].n[36]);
+    mj_push_opt_json_list_idx(fields, "agents", pool,
+        pool.messages[idx].n[37]);
+    mj_push_opt_json_list_idx(fields, "skills", pool,
+        pool.messages[idx].n[38]);
+    mj_push(fields, "type", Json::Text(mj_s("user")));
+}
+
+fn mj_to_json_assistant(pool: &MjPool, idx: i64, fields: &Vec<JsonField>) {
+    let tf: Vec<MjTimeField> = Vec::new();
+    tf.push(mj_tf("created", Some(pool.messages[idx].n[44])));
+    tf.push(mj_tf("firstToken", mj_opt_i64_slot(
+        pool.messages[idx].n[7], pool.messages[idx].n[8])));
+    tf.push(mj_tf("streamed", mj_opt_i64_slot(
+        pool.messages[idx].n[9], pool.messages[idx].n[10])));
+    tf.push(mj_tf("completed", mj_opt_i64_slot(
+        pool.messages[idx].n[11], pool.messages[idx].n[12])));
+    mj_replace_time(fields, mj_time_to_json(tf));
+    mj_push(fields, "type", Json::Text(mj_s("assistant")));
+    mj_push(fields, "agent", Json::Text(pool.messages[idx].s[1]));
+    let model: MjModelRef = mj_msg_model(pool, idx);
+    mj_push(fields, "model", mj_model_ref_to_json(&model));
+    mj_push_opt_str(fields, "credentialID", &pool.messages[idx].o[0]);
+    let content: Vec<Json> = Vec::new();
+    let i: i64 = 0;
+    while i < len(pool.messages[idx].content) {
+        content.push(mj_assistant_content_to_json(
+            pool, pool.messages[idx].content[i]));
+        i = i + 1;
+    }
+    mj_push(fields, "content", Json::Arr(content));
+    if pool.messages[idx].n[1] != 0 {
+        let snap: MjSnapshot = mj_msg_snapshot(pool, idx);
+        mj_push(fields, "snapshot", mj_snapshot_to_json(&snap));
+    };
+    mj_push_opt_str(fields, "finish", &pool.messages[idx].o[1]);
+    mj_push_opt_str(fields, "rawFinish", &pool.messages[idx].o[2]);
+    mj_push_opt_record_idx(fields, "native", pool,
+        pool.messages[idx].n[40]);
+    mj_push_opt_u64_slot(fields, "cost",
+        pool.messages[idx].n[33], pool.messages[idx].u[0]);
+    if pool.messages[idx].n[2] != 0 {
+        let tokens: MjTokens = mj_msg_tokens(pool, idx);
+        mj_push(fields, "tokens", mj_tokens_to_json(&tokens));
+    };
+    if pool.messages[idx].n[3] != 0 {
+        let error: MjError = mj_msg_error(pool, idx);
+        mj_push(fields, "error", mj_error_to_json(&error));
+    };
+    if pool.messages[idx].n[4] != 0 {
+        let retry: MjRetry = mj_msg_retry(pool, idx);
+        mj_push(fields, "retry", mj_retry_to_json(&retry));
+    };
+}
+
+fn mj_to_json_compaction(pool: &MjPool, idx: i64, fields: &Vec<JsonField>) {
+    mj_push(fields, "type", Json::Text(mj_s("compaction")));
+    let comp_kind: i64 = pool.messages[idx].n[13];
+    if comp_kind == 0 {
+        mj_push(fields, "status", Json::Text(mj_s("running")));
+        mj_push(fields, "reason", Json::Text(pool.messages[idx].s[3]));
+        mj_push(fields, "summary", Json::Text(pool.messages[idx].s[4]));
+        return;
+    };
+    if comp_kind == 1 {
+        mj_push(fields, "status", Json::Text(mj_s("completed")));
+        mj_push(fields, "reason", Json::Text(pool.messages[idx].s[3]));
+        if pool.messages[idx].n[14] != 0 {
+            let model: MjModelRef = mj_model_at(pool, idx, 14, 10);
+            mj_push(fields, "model", mj_model_ref_to_json(&model));
+        };
+        mj_push_opt_str(fields, "credentialID", &pool.messages[idx].o[5]);
+        // native: omitted only when no messages and no extra
+        // keys; messages first, then extra.
+        let messages_idx: i64 = pool.messages[idx].n[39];
+        let extra_idx: i64 = pool.messages[idx].n[41];
+        let has_extra: bool = false;
+        if extra_idx >= 0 && len(pool.field_lists[extra_idx]) > 0 {
+            has_extra = true;
+        };
+        if messages_idx >= 0 || has_extra {
+            let native: Vec<JsonField> = Vec::new();
+            if messages_idx >= 0 {
+                mj_push(&native, "messages",
+                    Json::Arr(mj_clone_jsons(
+                        &pool.json_lists[messages_idx])));
+            };
+            if extra_idx >= 0 {
+                let i: i64 = 0;
+                while i < len(pool.field_lists[extra_idx]) {
+                    native.push(pool.field_lists[extra_idx][i]);
+                    i = i + 1;
+                }
+            };
+            mj_push(fields, "native", Json::Obj(native));
+        };
+        mj_push(fields, "summary", Json::Text(pool.messages[idx].s[4]));
+        mj_push_opt_u64_slot(fields, "cost",
+            pool.messages[idx].n[34], pool.messages[idx].u[6]);
+        if pool.messages[idx].n[15] != 0 {
+            let tokens: MjTokens = mj_tokens_at(pool, idx, 7);
+            mj_push(fields, "tokens", mj_tokens_to_json(&tokens));
+        };
+        return;
+    };
+    mj_push(fields, "status", Json::Text(mj_s("failed")));
+    mj_push(fields, "reason", Json::Text(pool.messages[idx].s[3]));
+    // OCaml prepends cost then tokens onto [error]: order
+    // tokens, cost, error.
+    if pool.messages[idx].n[15] != 0 {
+        let tokens: MjTokens = mj_tokens_at(pool, idx, 7);
+        mj_push(fields, "tokens", mj_tokens_to_json(&tokens));
+    };
+    mj_push_opt_u64_slot(fields, "cost",
+        pool.messages[idx].n[34], pool.messages[idx].u[6]);
+    let error: MjError = mj_error_at(pool, idx, 18, 25);
+    mj_push(fields, "error", mj_error_to_json(&error));
+}
+
+fn mj_to_json_location(pool: &MjPool, idx: i64, fields: &Vec<JsonField>) {
+    mj_push(fields, "type", Json::Text(mj_s("location-switched")));
+    let loc: MjLocationRef = mj_msg_location(pool, idx);
+    mj_push(fields, "location", mj_location_ref_to_json(&loc));
+    mj_push_opt_str(fields, "projectID", &pool.messages[idx].o[6]);
+    mj_push_opt_str(fields, "subpath", &pool.messages[idx].o[7]);
+    if pool.messages[idx].n[16] != 0 {
+        let pf: Vec<JsonField> = Vec::new();
+        let prev_loc: MjLocationRef = MjLocationRef {
+            directory: pool.messages[idx].s[23],
+            workspace_id: mj_clone_opt_str(&pool.messages[idx].o[14]),
+        };
+        mj_push(&pf, "location", mj_location_ref_to_json(&prev_loc));
+        mj_push_opt_str(&pf, "projectID", &pool.messages[idx].o[12]);
+        mj_push_opt_str(&pf, "subpath", &pool.messages[idx].o[13]);
+        mj_push(fields, "previous", Json::Obj(pf));
+    };
+}
+
+fn mj_to_json_shell(pool: &MjPool, idx: i64, fields: &Vec<JsonField>) {
+    let tf: Vec<MjTimeField> = Vec::new();
+    tf.push(mj_tf("created", Some(pool.messages[idx].n[44])));
+    tf.push(mj_tf("completed", mj_opt_i64_slot(
+        pool.messages[idx].n[11], pool.messages[idx].n[12])));
+    mj_replace_time(fields, mj_time_to_json(tf));
+    mj_push(fields, "type", Json::Text(mj_s("shell")));
+    mj_push(fields, "shellID", Json::Text(pool.messages[idx].s[7]));
+    mj_push(fields, "command", Json::Text(pool.messages[idx].s[8]));
+    mj_push(fields, "status", Json::Text(pool.messages[idx].s[9]));
+    mj_push_opt_u64_slot(fields, "exit",
+        pool.messages[idx].n[35], pool.messages[idx].u[12]);
+    if pool.messages[idx].n[17] != 0 {
+        let output: MjShellOutput = mj_msg_output(pool, idx);
+        mj_push(fields, "output", mj_shell_output_to_json(&output));
+    };
+}
+
+fn mj_to_json(pool: &MjPool, idx: i64) -> Json {
+    let fields: Vec<JsonField> = mj_base_fields(pool, idx);
+    let kind: i64 = pool.messages[idx].kind;
+    if kind == 0 {
+        mj_to_json_user(pool, idx, &fields);
+    } else if kind == 1 {
+        mj_to_json_assistant(pool, idx, &fields);
+    } else if kind == 2 {
+        mj_push(&fields, "type", Json::Text(mj_s("system")));
+        mj_push(&fields, "text", Json::Text(pool.messages[idx].s[0]));
+        mj_push_opt_str(&fields, "description", &pool.messages[idx].o[3]);
+    } else if kind == 3 {
+        mj_push(&fields, "text", Json::Text(pool.messages[idx].s[0]));
+        mj_push_opt_str(&fields, "description", &pool.messages[idx].o[3]);
+        mj_push(&fields, "type", Json::Text(mj_s("synthetic")));
+    } else if kind == 4 {
+        mj_push(&fields, "type", Json::Text(mj_s("agent-switched")));
+        mj_push(&fields, "agent", Json::Text(pool.messages[idx].s[1]));
+        mj_push_opt_str(&fields, "previous", &pool.messages[idx].o[4]);
+    } else if kind == 5 {
+        mj_push(&fields, "type", Json::Text(mj_s("model-switched")));
+        let model: MjModelRef = mj_msg_model(pool, idx);
+        mj_push(&fields, "model", mj_model_ref_to_json(&model));
+        if pool.messages[idx].n[0] != 0 {
+            let prev: MjModelRef = mj_model_at(pool, idx, 12, 9);
+            mj_push(&fields, "previous", mj_model_ref_to_json(&prev));
+        };
+    } else if kind == 6 {
+        mj_push(&fields, "type", Json::Text(mj_s("idle")));
+        mj_push(&fields, "outcome", Json::Text(pool.messages[idx].s[2]));
+        if pool.messages[idx].n[3] != 0 {
+            let error: MjError = mj_msg_error(pool, idx);
+            mj_push(&fields, "error", mj_error_to_json(&error));
+        };
+    } else if kind == 7 {
+        mj_to_json_compaction(pool, idx, &fields);
+    } else if kind == 8 {
+        mj_to_json_location(pool, idx, &fields);
+    } else if kind == 9 {
+        mj_push(&fields, "type", Json::Text(mj_s("skill")));
+        mj_push(&fields, "skill", Json::Text(pool.messages[idx].s[5]));
+        mj_push(&fields, "name", Json::Text(pool.messages[idx].s[6]));
+        mj_push(&fields, "text", Json::Text(pool.messages[idx].s[0]));
+    } else {
+        mj_to_json_shell(pool, idx, &fields);
+    };
+    return Json::Obj(fields);
+}
+
+// ---- Message.Info of_json ----
+// Each variant parser fills a fresh pool message and
+// returns its index; mj_of_json restores the pool on error.
+
+fn mj_of_user(
+    fields: &Vec<JsonField>, base: &MjBase, pool: &MjPool
+) -> Result<i64, Str> {
+    let text: Str = match mj_req_string(fields, "text") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let files: Option<Vec<Json>> = match mj_opt_json_array(fields, "files") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let agents: Option<Vec<Json>> = match mj_opt_json_array(fields, "agents") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let skills: Option<Vec<Json>> = match mj_opt_json_array(fields, "skills") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let idx: i64 = mj_msg_push_new(pool, 0, base);
+    pool.messages[idx].s[0] = text;
+    match files {
+        Some(items) => {
+            pool.messages[idx].n[36] = mj_pool_add_json_list(pool, items);
+        },
+        None => { }
+    }
+    match agents {
+        Some(items) => {
+            pool.messages[idx].n[37] = mj_pool_add_json_list(pool, items);
+        },
+        None => { }
+    }
+    match skills {
+        Some(items) => {
+            pool.messages[idx].n[38] = mj_pool_add_json_list(pool, items);
+        },
+        None => { }
+    }
+    return Ok(idx);
+}
+
+fn mj_of_assistant_content(
+    fields: &Vec<JsonField>, pool: &MjPool, idx: i64
+) -> Result<bool, Str> {
+    let content_items: Vec<Json> = match mj_required("content", fields) {
+        Ok(v) => {
+            match mj_as_array(v) {
+                Ok(items) => { items },
+                Err(e) => { return Err(e); }
+            }
+        },
+        Err(e) => { return Err(e); }
+    };
+    // List.fold_right: rightmost error wins. Parse from the
+    // right into the pool, then reverse the indices into
+    // place.
+    let rev: Vec<i64> = Vec::new();
+    let i: i64 = len(content_items) - 1;
+    while i >= 0 {
+        match mj_assistant_content_of_json(content_items[i], pool) {
+            Ok(ci) => { rev.push(ci); },
+            Err(e) => { return Err(e); }
+        }
+        i = i - 1;
+    }
+    let j: i64 = len(rev) - 1;
+    while j >= 0 {
+        pool.messages[idx].content.push(rev[j]);
+        j = j - 1;
+    }
+    return Ok(true);
+}
+
+fn mj_of_assistant_options(
+    fields: &Vec<JsonField>, pool: &MjPool, idx: i64
+) -> Result<bool, Str> {
+    match mj_field("snapshot", fields) {
+        None => { },
+        Some(v) => {
+            match mj_snapshot_of_json(v) {
+                Ok(snap) => { mj_msg_set_snapshot(pool, idx, &snap); },
+                Err(e) => { return Err(e); }
+            }
+        }
+    }
+    let finish: Option<Str> = match mj_opt_string(fields, "finish") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let raw_finish: Option<Str> = match mj_opt_string(fields, "rawFinish") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let native: Option<Vec<JsonField>> = match mj_opt_record(fields, "native") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let cost: Option<u64> = match mj_opt_float(fields, "cost") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    match mj_field("tokens", fields) {
+        None => { },
+        Some(v) => {
+            match mj_tokens_of_json(v) {
+                Ok(t) => { mj_msg_set_tokens(pool, idx, &t); },
+                Err(e) => { return Err(e); }
+            }
+        }
+    }
+    match mj_field("error", fields) {
+        None => { },
+        Some(v) => {
+            match mj_error_of_json(v) {
+                Ok(e) => { mj_msg_set_error(pool, idx, &e); },
+                Err(e) => { return Err(e); }
+            }
+        }
+    }
+    match mj_field("retry", fields) {
+        None => { },
+        Some(v) => {
+            match mj_retry_of_json(v) {
+                Ok(r) => { mj_msg_set_retry(pool, idx, &r); },
+                Err(e) => { return Err(e); }
+            }
+        }
+    }
+    pool.messages[idx].o[1] = finish;
+    pool.messages[idx].o[2] = raw_finish;
+    match native {
+        Some(rec) => {
+            pool.messages[idx].n[40] = mj_pool_add_field_list(pool, rec);
+        },
+        None => { }
+    }
+    mj_set_opt_u64_msg(pool, idx, 33, 0, cost);
+    return Ok(true);
+}
+
+fn mj_of_assistant(
+    fields: &Vec<JsonField>, base: &MjBase, pool: &MjPool
+) -> Result<i64, Str> {
+    let agent: Str = match mj_req_string(fields, "agent") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let model: MjModelRef = match mj_required("model", fields) {
+        Ok(v) => {
+            match mj_model_ref_of_json(v) {
+                Ok(m) => { m },
+                Err(e) => { return Err(e); }
+            }
+        },
+        Err(e) => { return Err(e); }
+    };
+    let credential_id: Option<Str> =
+        match mj_opt_string(fields, "credentialID") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    let idx: i64 = mj_msg_push_new(pool, 1, base);
+    match mj_of_assistant_content(fields, pool, idx) {
+        Ok(_) => { },
+        Err(e) => { return Err(e); }
+    }
+    match mj_of_assistant_options(fields, pool, idx) {
+        Ok(_) => { },
+        Err(e) => { return Err(e); }
+    }
+    let time_first_token: Option<i64> =
+        match mj_opt_time_field(fields, "firstToken") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    let time_streamed: Option<i64> =
+        match mj_opt_time_field(fields, "streamed") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    let time_completed: Option<i64> =
+        match mj_opt_time_field(fields, "completed") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    pool.messages[idx].s[1] = agent;
+    mj_msg_set_model(pool, idx, &model);
+    pool.messages[idx].o[0] = credential_id;
+    mj_set_opt_i64_msg(pool, idx, 7, time_first_token);
+    mj_set_opt_i64_msg(pool, idx, 9, time_streamed);
+    mj_set_opt_i64_msg(pool, idx, 11, time_completed);
+    return Ok(idx);
+}
+
+fn mj_of_compaction_completed(
+    fields: &Vec<JsonField>, pool: &MjPool, idx: i64,
+    opt_tokens: Result<Option<MjTokens>, Str>
+) -> Result<bool, Str> {
+    match mj_field("model", fields) {
+        None => { },
+        Some(v) => {
+            match mj_model_ref_of_json(v) {
+                Ok(model) => {
+                    mj_set_model_at(pool, idx, 14, 10, &model);
+                    pool.messages[idx].n[14] = 1;
+                },
+                Err(e) => { return Err(e); }
+            }
+        }
+    }
+    let credential_id: Option<Str> =
+        match mj_opt_string(fields, "credentialID") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    match mj_field("native", fields) {
+        None => { },
+        Some(nv) => { match nv {
+        Json::Obj(native) => {
+            let extra: Vec<JsonField> = Vec::new();
+            let i: i64 = 0;
+            while i < len(native) {
+                if !mj_eq(native[i].key, "messages") {
+                    extra.push(native[i]);
+                };
+                i = i + 1;
+            }
+            match mj_field("messages", &native) {
+                None => { },
+                Some(mv) => {
+                    match mv {
+                        Json::Arr(messages) => {
+                            pool.messages[idx].n[39] =
+                                mj_pool_add_json_list(pool, messages);
+                        },
+                        _ => {
+                            return Err(mj_s("expected native.messages array"));
+                        }
+                    }
+                }
+            }
+            pool.messages[idx].n[41] =
+                mj_pool_add_field_list(pool, extra);
+        },
+        _ => { return Err(mj_s("expected native object")); }
+        } }
+    }
+    let summary: Str = match mj_req_string(fields, "summary") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let cost: Option<u64> = match mj_opt_float(fields, "cost") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    match opt_tokens {
+        Ok(v) => {
+            match v {
+                Some(t) => {
+                    mj_set_tokens_at(pool, idx, 7, &t);
+                    pool.messages[idx].n[15] = 1;
+                },
+                None => { }
+            }
+        },
+        Err(e) => { return Err(e); }
+    }
+    pool.messages[idx].n[13] = 1;
+    pool.messages[idx].o[5] = credential_id;
+    pool.messages[idx].s[4] = summary;
+    mj_set_opt_u64_msg(pool, idx, 34, 6, cost);
+    return Ok(true);
+}
+
+fn mj_of_compaction_failed(
+    fields: &Vec<JsonField>, pool: &MjPool, idx: i64,
+    opt_tokens: Result<Option<MjTokens>, Str>
+) -> Result<bool, Str> {
+    match mj_field("error", fields) {
+        Some(v) => {
+            match mj_error_of_json(v) {
+                Ok(e) => { mj_set_error_at(pool, idx, 18, 25, &e); },
+                Err(e) => { return Err(e); }
+            }
+        },
+        None => { return Err(mj_s("missing field: error")); }
+    }
+    let cost: Option<u64> = match mj_opt_float(fields, "cost") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    match opt_tokens {
+        Ok(v) => {
+            match v {
+                Some(t) => {
+                    mj_set_tokens_at(pool, idx, 7, &t);
+                    pool.messages[idx].n[15] = 1;
+                },
+                None => { }
+            }
+        },
+        Err(e) => { return Err(e); }
+    }
+    pool.messages[idx].n[13] = 2;
+    mj_set_opt_u64_msg(pool, idx, 34, 6, cost);
+    return Ok(true);
+}
+
+fn mj_of_compaction(
+    fields: &Vec<JsonField>, base: &MjBase, pool: &MjPool
+) -> Result<i64, Str> {
+    let status: Str = match mj_req_string(fields, "status") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let reason: Str = match mj_req_string(fields, "reason") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if !(mj_eq(reason, "auto") || mj_eq(reason, "manual")) {
+        return Err(str_cat(mj_s("invalid compaction reason: "), reason));
+    };
+    // OCaml computes opt_tokens eagerly but only surfaces its
+    // error in the completed/failed branches.
+    let opt_tokens: Result<Option<MjTokens>, Str> =
+        match mj_field("tokens", fields) {
+            None => { Ok(None) },
+            Some(v) => {
+                match mj_tokens_of_json(v) {
+                    Ok(t) => { Ok(Some(t)) },
+                    Err(e) => { Err(e) }
+                }
+            }
+        };
+    let idx: i64 = mj_msg_push_new(pool, 7, base);
+    pool.messages[idx].s[3] = reason;
+    if mj_eq(status, "running") {
+        let summary: Str = match mj_req_string(fields, "summary") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+        pool.messages[idx].n[13] = 0;
+        pool.messages[idx].s[4] = summary;
+        return Ok(idx);
+    };
+    if mj_eq(status, "completed") {
+        match mj_of_compaction_completed(fields, pool, idx, opt_tokens) {
+            Ok(_) => { return Ok(idx); },
+            Err(e) => { return Err(e); }
+        }
+    };
+    if mj_eq(status, "failed") {
+        match mj_of_compaction_failed(fields, pool, idx, opt_tokens) {
+            Ok(_) => { return Ok(idx); },
+            Err(e) => { return Err(e); }
+        }
+    };
+    return Err(str_cat(mj_s("invalid compaction status: "), status));
+}
+
+fn mj_of_location_switched(
+    fields: &Vec<JsonField>, base: &MjBase, pool: &MjPool
+) -> Result<i64, Str> {
+    let location: MjLocationRef = match mj_required("location", fields) {
+        Ok(v) => {
+            match mj_location_ref_of_json(v) {
+                Ok(l) => { l },
+                Err(e) => { return Err(e); }
+            }
+        },
+        Err(e) => { return Err(e); }
+    };
+    let project_id: Option<Str> = match mj_opt_string(fields, "projectID") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let subpath: Option<Str> = match mj_opt_string(fields, "subpath") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let idx: i64 = mj_msg_push_new(pool, 8, base);
+    match mj_field("previous", fields) {
+        None => { },
+        Some(v) => {
+            let prev: Vec<JsonField> = match mj_record_of_json(v) {
+                Ok(f) => { f },
+                Err(e) => { return Err(e); }
+            };
+            let loc: MjLocationRef = match mj_required("location", &prev) {
+                Ok(lv) => {
+                    match mj_location_ref_of_json(lv) {
+                        Ok(l) => { l },
+                        Err(e) => { return Err(e); }
+                    }
+                },
+                Err(e) => { return Err(e); }
+            };
+            let prev_project: Option<Str> =
+                match mj_opt_string(&prev, "projectID") {
+                    Ok(x) => { x },
+                    Err(e) => { return Err(e); }
+                };
+            let prev_subpath: Option<Str> =
+                match mj_opt_string(&prev, "subpath") {
+                    Ok(x) => { x },
+                    Err(e) => { return Err(e); }
+                };
+            pool.messages[idx].s[23] = loc.directory;
+            pool.messages[idx].o[14] = mj_clone_opt_str(&loc.workspace_id);
+            pool.messages[idx].o[12] = prev_project;
+            pool.messages[idx].o[13] = prev_subpath;
+            pool.messages[idx].n[16] = 1;
+        }
+    }
+    mj_msg_set_location(pool, idx, &location);
+    pool.messages[idx].o[6] = project_id;
+    pool.messages[idx].o[7] = subpath;
+    return Ok(idx);
+}
+
+fn mj_of_shell(
+    fields: &Vec<JsonField>, base: &MjBase, pool: &MjPool
+) -> Result<i64, Str> {
+    let shell_id: Str = match mj_req_string(fields, "shellID") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let command: Str = match mj_req_string(fields, "command") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let status: Str = match mj_req_string(fields, "status") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if !(mj_eq(status, "running") || mj_eq(status, "exited")
+        || mj_eq(status, "timeout") || mj_eq(status, "killed")) {
+        return Err(str_cat(mj_s("invalid shell status: "), status));
+    };
+    let exit: Option<u64> = match mj_opt_float(fields, "exit") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let idx: i64 = mj_msg_push_new(pool, 10, base);
+    match mj_field("output", fields) {
+        None => { },
+        Some(v) => {
+            match mj_shell_output_of_json(v) {
+                Ok(o) => { mj_msg_set_output(pool, idx, &o); },
+                Err(e) => { return Err(e); }
+            }
+        }
+    }
+    let time_completed: Option<i64> =
+        match mj_opt_time_field(fields, "completed") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    pool.messages[idx].s[7] = shell_id;
+    pool.messages[idx].s[8] = command;
+    pool.messages[idx].s[9] = status;
+    mj_set_opt_u64_msg(pool, idx, 35, 12, exit);
+    mj_set_opt_i64_msg(pool, idx, 11, time_completed);
+    return Ok(idx);
+}
+
+fn mj_of_text_kind(
+    fields: &Vec<JsonField>, base: &MjBase, pool: &MjPool, kind: i64
+) -> Result<i64, Str> {
+    let text: Str = match mj_req_string(fields, "text") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let description: Option<Str> =
+        match mj_opt_string(fields, "description") {
+            Ok(v) => { v },
+            Err(e) => { return Err(e); }
+        };
+    let idx: i64 = mj_msg_push_new(pool, kind, base);
+    pool.messages[idx].s[0] = text;
+    pool.messages[idx].o[3] = description;
+    return Ok(idx);
+}
+
+fn mj_of_agent_selected(
+    fields: &Vec<JsonField>, base: &MjBase, pool: &MjPool
+) -> Result<i64, Str> {
+    let agent: Str = match mj_req_string(fields, "agent") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let previous: Option<Str> = match mj_opt_string(fields, "previous") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let idx: i64 = mj_msg_push_new(pool, 4, base);
+    pool.messages[idx].s[1] = agent;
+    pool.messages[idx].o[4] = previous;
+    return Ok(idx);
+}
+
+fn mj_of_model_selected(
+    fields: &Vec<JsonField>, base: &MjBase, pool: &MjPool
+) -> Result<i64, Str> {
+    let model: MjModelRef = match mj_required("model", fields) {
+        Ok(v) => {
+            match mj_model_ref_of_json(v) {
+                Ok(m) => { m },
+                Err(e) => { return Err(e); }
+            }
+        },
+        Err(e) => { return Err(e); }
+    };
+    let idx: i64 = mj_msg_push_new(pool, 5, base);
+    match mj_field("previous", fields) {
+        None => { },
+        Some(v) => {
+            match mj_model_ref_of_json(v) {
+                Ok(prev) => {
+                    mj_set_model_at(pool, idx, 12, 9, &prev);
+                    pool.messages[idx].n[0] = 1;
+                },
+                Err(e) => { return Err(e); }
+            }
+        }
+    }
+    mj_msg_set_model(pool, idx, &model);
+    return Ok(idx);
+}
+
+fn mj_of_idle(
+    fields: &Vec<JsonField>, base: &MjBase, pool: &MjPool
+) -> Result<i64, Str> {
+    let outcome: Str = match mj_req_string(fields, "outcome") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    if !(mj_eq(outcome, "succeeded") || mj_eq(outcome, "failed")
+        || mj_eq(outcome, "interrupted")) {
+        return Err(str_cat(mj_s("invalid idle outcome: "), outcome));
+    };
+    let idx: i64 = mj_msg_push_new(pool, 6, base);
+    match mj_field("error", fields) {
+        None => { },
+        Some(v) => {
+            match mj_error_of_json(v) {
+                Ok(e) => { mj_msg_set_error(pool, idx, &e); },
+                Err(e) => { return Err(e); }
+            }
+        }
+    }
+    pool.messages[idx].s[2] = outcome;
+    return Ok(idx);
+}
+
+fn mj_of_skill(
+    fields: &Vec<JsonField>, base: &MjBase, pool: &MjPool
+) -> Result<i64, Str> {
+    let skill: Str = match mj_req_string(fields, "skill") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let name: Str = match mj_req_string(fields, "name") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let text: Str = match mj_req_string(fields, "text") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let idx: i64 = mj_msg_push_new(pool, 9, base);
+    pool.messages[idx].s[5] = skill;
+    pool.messages[idx].s[6] = name;
+    pool.messages[idx].s[0] = text;
+    return Ok(idx);
+}
+
+fn mj_of_json_inner(value: Json, pool: &MjPool) -> Result<i64, Str> {
+    let fields: Vec<JsonField> = match mj_record_of_json(value) {
+        Ok(f) => { f },
+        Err(e) => { return Err(e); }
+    };
+    let type_: Str = match mj_req_string(&fields, "type") {
+        Ok(v) => { v },
+        Err(e) => { return Err(e); }
+    };
+    let base: MjBase = match mj_base_of_json(&fields) {
+        Ok(b) => { b },
+        Err(e) => { return Err(e); }
+    };
+    if mj_eq(type_, "user") { return mj_of_user(&fields, &base, pool); };
+    if mj_eq(type_, "assistant") {
+        return mj_of_assistant(&fields, &base, pool);
+    };
+    if mj_eq(type_, "system") {
+        return mj_of_text_kind(&fields, &base, pool, 2);
+    };
+    if mj_eq(type_, "synthetic") {
+        return mj_of_text_kind(&fields, &base, pool, 3);
+    };
+    if mj_eq(type_, "agent-switched") {
+        return mj_of_agent_selected(&fields, &base, pool);
+    };
+    if mj_eq(type_, "model-switched") {
+        return mj_of_model_selected(&fields, &base, pool);
+    };
+    if mj_eq(type_, "idle") { return mj_of_idle(&fields, &base, pool); };
+    if mj_eq(type_, "compaction") {
+        return mj_of_compaction(&fields, &base, pool);
+    };
+    if mj_eq(type_, "location-switched") {
+        return mj_of_location_switched(&fields, &base, pool);
+    };
+    if mj_eq(type_, "skill") { return mj_of_skill(&fields, &base, pool); };
+    if mj_eq(type_, "shell") { return mj_of_shell(&fields, &base, pool); };
+    return Err(str_cat(mj_s("unknown message type: "), type_));
+}
+
+// On success returns the pool index of the message; on
+// error the pool is restored to its entry state.
+fn mj_of_json(value: Json, pool: &MjPool) -> Result<i64, Str> {
+    let mark: MjPoolMark = mj_pool_mark(pool);
+    let result: Result<i64, Str> = mj_of_json_inner(value, pool);
+    match result {
+        Ok(idx) => { return Ok(idx); },
+        Err(e) => {
+            mj_pool_restore(pool, &mark);
+            return Err(e);
+        }
+    }
+    return Err(mj_s("unreachable"));
+}
+// ---- JSON text writing ----
+
+fn mj_buf_push_str(buf: &Vec<u8>, s: Str) {
+    let i: i64 = 0;
+    while i < mj_len(s) {
+        buf.push(mj_byte(s, i) as u8);
+        i = i + 1;
+    }
+}
+
+// escape_string
+fn mj_escape_into(buf: &Vec<u8>, s: Str) {
+    buf.push(34 as u8);
+    let i: i64 = 0;
+    while i < mj_len(s) {
+        let c: i64 = mj_byte(s, i);
+        if c == 34 {
+            mj_buf_push_str(buf, mj_s("\\\""));
+        } else if c == 92 {
+            mj_buf_push_str(buf, mj_s("\\\\"));
+        } else if c == 10 {
+            mj_buf_push_str(buf, mj_s("\\n"));
+        } else if c == 13 {
+            mj_buf_push_str(buf, mj_s("\\r"));
+        } else if c == 9 {
+            mj_buf_push_str(buf, mj_s("\\t"));
+        } else if c == 8 {
+            mj_buf_push_str(buf, mj_s("\\b"));
+        } else if c == 12 {
+            mj_buf_push_str(buf, mj_s("\\f"));
+        } else if c < 32 {
+            // \u00xx, lowercase hex, zero padded to 4.
+            mj_buf_push_str(buf, mj_s("\\u00"));
+            let hex: Str = mj_s("0123456789abcdef");
+            buf.push(mj_byte(hex, c / 16) as u8);
+            buf.push(mj_byte(hex, c % 16) as u8);
+        } else {
+            buf.push(c as u8);
+        };
+        i = i + 1;
+    }
+    buf.push(34 as u8);
+}
+
+
+struct MjWriteState {
+    values: Vec<Json>,
+    idxs: Vec<i64>,
+    started: Vec<bool>,
+}
+
+fn mj_write_pop(st: &MjWriteState) {
+    let dropped: Json = st.values.pop().unwrap();
+    let dropped_idx: i64 = st.idxs.pop().unwrap();
+    let dropped_started: bool = st.started.pop().unwrap();
+}
+
+// Writes a scalar or a container opening. Returns 0 for a
+// scalar, 3 for an empty container (both complete), 1/2
+// for a non-empty array/object awaiting children.
+fn mj_write_open(buf: &Vec<u8>, value: &Json) -> i64 {
+    return match value {
+        Json::Null => {
+            mj_buf_push_str(buf, mj_s("null"));
+            0
+        },
+        Json::Bool(b) => {
+            if b {
+                mj_buf_push_str(buf, mj_s("true"));
+            } else {
+                mj_buf_push_str(buf, mj_s("false"));
+            };
+            0
+        },
+        Json::Int(i) => {
+            mj_buf_push_str(buf, mj_i64_str(i));
+            0
+        },
+        Json::Float(bits) => {
+            let f: f64 = f64_from_bits(bits);
+            if mj_is_integer(f) && mj_f64_abs(f) < 1000000000000000.0 {
+                mj_buf_push_str(buf, mj_format_1f_integer(f));
+            } else {
+                mj_buf_push_str(buf, mj_format_17g(bits));
+            };
+            0
+        },
+        Json::Text(s) => {
+            mj_escape_into(buf, s);
+            0
+        },
+        Json::Arr(items) => {
+            buf.push(91 as u8);
+            if len(items) == 0 {
+                buf.push(93 as u8);
+                3
+            } else {
+                1
+            }
+        },
+        Json::Obj(fields) => {
+            buf.push(123 as u8);
+            if len(fields) == 0 {
+                buf.push(125 as u8);
+                3
+            } else {
+                2
+            }
+        },
+    };
+}
+
+// Emits the next child of the top container frame, or
+// closes it. Returns true when a child frame was pushed.
+fn mj_write_next(buf: &Vec<u8>, st: &MjWriteState) -> bool {
+    let top: i64 = len(st.values) - 1;
+    let pushed: bool = false;
+    match st.values[top] {
+        Json::Arr(items) => {
+            if st.idxs[top] < len(items) {
+                if st.idxs[top] > 0 { buf.push(44 as u8); };
+                let child: Json = items[st.idxs[top]];
+                st.idxs[top] = st.idxs[top] + 1;
+                st.values.push(child);
+                st.idxs.push(0);
+                st.started.push(false);
+                pushed = true;
+            } else {
+                buf.push(93 as u8);
+            };
+        },
+        Json::Obj(fields) => {
+            if st.idxs[top] < len(fields) {
+                if st.idxs[top] > 0 { buf.push(44 as u8); };
+                mj_escape_into(buf, fields[st.idxs[top]].key);
+                buf.push(58 as u8);
+                let child: Json = fields[st.idxs[top]].value;
+                st.idxs[top] = st.idxs[top] + 1;
+                st.values.push(child);
+                st.idxs.push(0);
+                st.started.push(false);
+                pushed = true;
+            } else {
+                buf.push(125 as u8);
+            };
+        },
+        _ => { }
+    }
+    if !pushed {
+        mj_write_pop(st);
+    };
+    return pushed;
+}
+
+// write_json with an explicit frame stack.
+fn mj_write_json(buf: &Vec<u8>, root: Json) {
+    let st: MjWriteState = MjWriteState {
+        values: Vec::new(),
+        idxs: Vec::new(),
+        started: Vec::new(),
+    };
+    st.values.push(root);
+    st.idxs.push(0);
+    st.started.push(false);
+    while len(st.values) > 0 {
+        let top: i64 = len(st.values) - 1;
+        if !st.started[top] {
+            st.started[top] = true;
+            let code: i64 = mj_write_open(buf, &st.values[top]);
+            if code == 0 || code == 3 {
+                mj_write_pop(&st);
+            };
+        } else {
+            let pushed: bool = mj_write_next(buf, &st);
+        };
+    }
+}
+
+fn mj_json_to_string(value: Json) -> Str {
+    let buf: Vec<u8> = Vec::new();
+    mj_write_json(&buf, value);
+    return str_from_vec(buf);
+}
+
+fn mj_to_string(pool: &MjPool, idx: i64) -> Str {
+    return mj_json_to_string(mj_to_json(pool, idx));
+}
+
+// ---- JSON text parsing ----
+
+struct MjParser {
+    input: Str,
+    pos: i64,
+    err: Str,
+    failed: bool,
+}
+
+fn mj_p_fail(p: &MjParser, message: Str) {
+    p.err = str_cat(str_cat(message, mj_s(" at ")), mj_i64_str(p.pos));
+    p.failed = true;
+}
+
+// peek: byte at pos, or -1 at end.
+fn mj_p_peek(p: &MjParser) -> i64 {
+    if p.pos < mj_len(p.input) {
+        return mj_byte(p.input, p.pos);
+    };
+    return -1;
+}
+
+fn mj_p_skip_ws(p: &MjParser) {
+    let going: bool = true;
+    while going && p.pos < mj_len(p.input) {
+        let c: i64 = mj_byte(p.input, p.pos);
+        if c == 32 || c == 10 || c == 13 || c == 9 {
+            p.pos = p.pos + 1;
+        } else {
+            going = false;
+        };
+    }
+}
+
+fn mj_p_expect(p: &MjParser, char: i64) {
+    mj_p_skip_ws(p);
+    if mj_p_peek(p) == char {
+        p.pos = p.pos + 1;
+    } else {
+        let msg: Vec<u8> = Vec::new();
+        mj_buf_push_str(&msg, mj_s("expected "));
+        msg.push(char as u8);
+        mj_p_fail(p, str_from_vec(msg));
+    };
+}
+
+fn mj_p_parse_string(p: &MjParser) -> Str {
+    mj_p_expect(p, 34);
+    if p.failed { return str_empty(); };
+    let buf: Vec<u8> = Vec::new();
+    let done: bool = false;
+    while !done {
+        let c: i64 = mj_p_peek(p);
+        if c < 0 {
+            mj_p_fail(p, mj_s("unterminated string"));
+            return str_empty();
+        } else if c == 34 {
+            p.pos = p.pos + 1;
+            done = true;
+        } else if c == 92 {
+            p.pos = p.pos + 1;
+            let e: i64 = mj_p_peek(p);
+            if e < 0 {
+                mj_p_fail(p, mj_s("unterminated escape"));
+                return str_empty();
+            };
+            p.pos = p.pos + 1;
+            if e == 34 {
+                buf.push(34 as u8);
+            } else if e == 92 {
+                buf.push(92 as u8);
+            } else if e == 47 {
+                buf.push(47 as u8);
+            } else if e == 110 {
+                buf.push(10 as u8);
+            } else if e == 114 {
+                buf.push(13 as u8);
+            } else if e == 116 {
+                buf.push(9 as u8);
+            } else if e == 98 {
+                buf.push(8 as u8);
+            } else if e == 102 {
+                buf.push(12 as u8);
+            } else if e == 117 {
+                if p.pos + 4 > mj_len(p.input) {
+                    mj_p_fail(p, mj_s("short unicode escape"));
+                    return str_empty();
+                };
+                let hex: Str = mj_sub(p.input, p.pos, 4);
+                p.pos = p.pos + 4;
+                let code: i64 = match mj_hex4_value(hex) {
+                    Some(v) => { v },
+                    None => {
+                        mj_p_fail(p, mj_s("bad unicode escape"));
+                        return str_empty();
+                    }
+                };
+                if code < 128 {
+                    buf.push(code as u8);
+                } else if code < 2048 {
+                    buf.push((192 | (code >> 6)) as u8);
+                    buf.push((128 | (code & 63)) as u8);
+                } else {
+                    buf.push((224 | (code >> 12)) as u8);
+                    buf.push((128 | ((code >> 6) & 63)) as u8);
+                    buf.push((128 | (code & 63)) as u8);
+                };
+            } else {
+                mj_p_fail(p, mj_s("bad escape"));
+                return str_empty();
+            };
+        } else {
+            buf.push(c as u8);
+            p.pos = p.pos + 1;
+        };
+    }
+    return str_from_vec(buf);
+}
+
+fn mj_p_parse_number(p: &MjParser) -> Json {
+    let start: i64 = p.pos;
+    let going: bool = true;
+    while going && p.pos < mj_len(p.input) {
+        let c: i64 = mj_byte(p.input, p.pos);
+        if (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46
+            || c == 101 || c == 69 {
+            p.pos = p.pos + 1;
+        } else {
+            going = false;
+        };
+    }
+    let text: Str = mj_sub(p.input, start, p.pos - start);
+    if str_contains_byte(text, 46) || str_contains_byte(text, 101)
+        || str_contains_byte(text, 69) {
+        let r: MjFloatParse = mj_float_of_string_opt(text);
+        if r.ok {
+            return Json::Float(r.bits);
+        };
+        mj_p_fail(p, mj_s("bad number"));
+        return Json::Null;
+    };
+    match mj_int_of_string_opt(text) {
+        Some(i) => { return Json::Int(i); },
+        None => { }
+    }
+    let r: MjFloatParse = mj_float_of_string_opt(text);
+    if r.ok {
+        return Json::Float(r.bits);
+    };
+    mj_p_fail(p, mj_s("bad number"));
+    return Json::Null;
+}
+
+fn mj_p_literal(p: &MjParser, word: string, value: Json) -> Json {
+    let w: Str = mj_s(word);
+    if p.pos + mj_len(w) <= mj_len(p.input)
+        && str_equal(mj_sub(p.input, p.pos, mj_len(w)), w) {
+        p.pos = p.pos + mj_len(w);
+        return value;
+    };
+    mj_p_fail(p, str_cat(mj_s("expected "), w));
+    return Json::Null;
+}
+
+
+struct MjParseFrame {
+    is_obj: bool,
+    items: Vec<Json>,
+    fields: Vec<JsonField>,
+    key: Str,
+}
+
+struct MjParseState {
+    stack: Vec<MjParseFrame>,
+    root: Json,
+    have_root: bool,
+    need_value: bool,
+    value: Json,
+}
+
+fn mj_p_start_obj(p: &MjParser, st: &MjParseState) {
+    p.pos = p.pos + 1;
+    mj_p_skip_ws(p);
+    if mj_p_peek(p) == 125 {
+        p.pos = p.pos + 1;
+        st.value = Json::Obj(Vec::new());
+        st.need_value = false;
+        return;
+    };
+    let key: Str = mj_p_parse_string(p);
+    if !p.failed {
+        mj_p_expect(p, 58);
+    };
+    if !p.failed {
+        st.stack.push(MjParseFrame {
+            is_obj: true,
+            items: Vec::new(),
+            fields: Vec::new(),
+            key: key,
+        });
+    };
+}
+
+fn mj_p_start_arr(p: &MjParser, st: &MjParseState) {
+    p.pos = p.pos + 1;
+    mj_p_skip_ws(p);
+    if mj_p_peek(p) == 93 {
+        p.pos = p.pos + 1;
+        st.value = Json::Arr(Vec::new());
+        st.need_value = false;
+        return;
+    };
+    st.stack.push(MjParseFrame {
+        is_obj: false,
+        items: Vec::new(),
+        fields: Vec::new(),
+        key: str_empty(),
+    });
+}
+
+fn mj_p_step_value(p: &MjParser, st: &MjParseState) {
+    mj_p_skip_ws(p);
+    let c: i64 = mj_p_peek(p);
+    if c < 0 {
+        mj_p_fail(p, mj_s("unexpected end"));
+    } else if c == 123 {
+        mj_p_start_obj(p, st);
+    } else if c == 91 {
+        mj_p_start_arr(p, st);
+    } else if c == 34 {
+        let s: Str = mj_p_parse_string(p);
+        if !p.failed {
+            st.value = Json::Text(s);
+            st.need_value = false;
+        };
+    } else if c == 116 {
+        st.value = mj_p_literal(p, "true", Json::Bool(true));
+        if !p.failed { st.need_value = false; };
+    } else if c == 102 {
+        st.value = mj_p_literal(p, "false", Json::Bool(false));
+        if !p.failed { st.need_value = false; };
+    } else if c == 110 {
+        st.value = mj_p_literal(p, "null", Json::Null);
+        if !p.failed { st.need_value = false; };
+    } else {
+        st.value = mj_p_parse_number(p);
+        if !p.failed { st.need_value = false; };
+    };
+}
+
+fn mj_p_step_deliver(p: &MjParser, st: &MjParseState) {
+    if len(st.stack) == 0 {
+        st.root = st.value;
+        st.value = Json::Null;
+        st.have_root = true;
+        return;
+    };
+    let top: i64 = len(st.stack) - 1;
+    if st.stack[top].is_obj {
+        st.stack[top].fields.push(JsonField {
+            key: st.stack[top].key,
+            value: st.value,
+        });
+    } else {
+        st.stack[top].items.push(st.value);
+    };
+    st.value = Json::Null;
+    mj_p_skip_ws(p);
+    let c: i64 = mj_p_peek(p);
+    if c == 44 {
+        p.pos = p.pos + 1;
+        if st.stack[top].is_obj {
+            let key: Str = mj_p_parse_string(p);
+            if !p.failed {
+                mj_p_expect(p, 58);
+            };
+            if !p.failed {
+                st.stack[top].key = key;
+            };
+        };
+        st.need_value = true;
+    } else if st.stack[top].is_obj && c == 125 {
+        p.pos = p.pos + 1;
+        let frame: MjParseFrame = st.stack.pop().unwrap();
+        st.value = Json::Obj(frame.fields);
+    } else if !st.stack[top].is_obj && c == 93 {
+        p.pos = p.pos + 1;
+        let frame: MjParseFrame = st.stack.pop().unwrap();
+        st.value = Json::Arr(frame.items);
+    } else if st.stack[top].is_obj {
+        mj_p_fail(p, mj_s("expected , or }"));
+    } else {
+        mj_p_fail(p, mj_s("expected , or ]"));
+    };
+}
+
+fn mj_json_of_string(input: Str) -> Result<Json, Str> {
+    let p: MjParser = MjParser {
+        input: input,
+        pos: 0,
+        err: str_empty(),
+        failed: false,
+    };
+    let st: MjParseState = MjParseState {
+        stack: Vec::new(),
+        root: Json::Null,
+        have_root: false,
+        need_value: true,
+        value: Json::Null,
+    };
+    while !st.have_root && !p.failed {
+        if st.need_value {
+            mj_p_step_value(&p, &st);
+        } else {
+            mj_p_step_deliver(&p, &st);
+        };
+    }
+    if p.failed {
+        return Err(p.err);
+    };
+    mj_p_skip_ws(&p);
+    if p.pos != mj_len(input) {
+        return Err(mj_s("trailing characters after JSON value"));
+    };
+    return Ok(st.root);
+}
+
+// On success returns the pool index of the message; on
+// error the pool is restored to its entry state.
+fn mj_of_string(input: Str, pool: &MjPool) -> Result<i64, Str> {
+    return match mj_json_of_string(input) {
+        Ok(value) => { mj_of_json(value, pool) },
+        Err(e) => { Err(e) }
+    };
+}
